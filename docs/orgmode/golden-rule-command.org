@@ -643,6 +643,7 @@ The reactant can have a barrier near the crossing. The configuration =crates/spe
 - *Which path carries the rate.* At the higher temperature it is the path from the higher well. At the lower one it is the path from the deeper well, which goes through the barrier.
 - *A well without a path.* A well behind the barrier has no path at a high temperature. Its entry in =paths= has a refusal of the kind =no-path=, and it adds nothing. The row is refused when no well has a path through one of the crossings.
 - *Several coordinates.* With one coordinate all paths are found. With more the search starts from straight lines between each well and the crossing, and a path that is far from them can be missed.
+- *A path below the minimum.* A reactant that goes on below its minimum on the other side of the crossing can have a path there. The reactant has no states at such an energy, and the rate would be too large. The path is refused with the kind =below-minimum= when its Boltzmann factor is above 2, and the row has a =warning= from 1.2 on.
 
 *** Paths that merge
 At some temperatures two paths of one well merge and disappear. The rate of a path is infinite there. On the other side the well has no path, but still a share of the rate. The command therefore also takes the thermal integral over the energy along the straight lines from the wells to the crossing. =integral_over_leading= in a row is this integral divided by its value by steepest descent, which is what an instanton has. The coupling and the slopes of the states cancel in it.

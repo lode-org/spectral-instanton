@@ -55,6 +55,10 @@ const UNCHECKED: &str = "the crossing is next to a barrier of the reactant, and 
 /// and the turning points in bohr.
 const SAME_PATH: f64 = 1e-6;
 
+/// Boltzmann factor of a path below the minimum of its well from which the row has a warning,
+/// and the one above which the path is refused.
+const BELOW_MINIMUM: [f64; 2] = [1.2, 2.0];
+
 /// What the file of the states was read as.
 #[derive(Clone, Debug, Serialize)]
 pub struct StatesSummary {
@@ -118,7 +122,47 @@ struct Found {
     well: usize,
     crossing: usize,
     /// `None` when the well has no path at this temperature.
-    rate: Option<Result<LobattoGoldenRate, SiError>>,
+    rate: Option<Result<LobattoGoldenRate, NoRate>>,
+}
+
+/// Why a path has no rate.
+#[derive(Clone, Debug)]
+enum NoRate {
+    Error(SiError),
+    /// The path is this energy below the minimum of its well.
+    BelowMinimum(f64),
+}
+
+impl From<SiError> for NoRate {
+    fn from(error: SiError) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl From<NoRate> for SiError {
+    fn from(none: NoRate) -> Self {
+        match none {
+            NoRate::Error(error) => error,
+            NoRate::BelowMinimum(_) => Self::value(none.refusal().reason),
+        }
+    }
+}
+
+impl NoRate {
+    fn refusal(&self) -> Refusal {
+        match self {
+            Self::Error(error) => refused(error),
+            Self::BelowMinimum(depth) => Refusal {
+                kind: "below-minimum".to_string(),
+                reason: format!(
+                    "the path is {:.2} kcal/mol below the minimum of the reactant, where the \
+                     reactant has no states: its surface at the crossing point goes on below the \
+                     minimum, and the rate would be too large",
+                    depth / KCAL_MOL
+                ),
+            },
+        }
+    }
 }
 
 impl Found {
@@ -260,6 +304,28 @@ impl Diabatic {
         )
     }
 
+    /// Energy of the minimum of a well above that of a path. The path has no velocity where it
+    /// turns.
+    fn below_minimum(&self, well: usize, path: &LobattoGoldenRate) -> f64 {
+        let reactant = &self.states[0];
+        reactant.energy(self.minimum(well)) - reactant.energy(path.orbit.turning_reactant())
+    }
+
+    /// The warning for a path that is a little below the minimum of its well.
+    fn barely_below_minimum(&self, paths: &[Found], beta: f64) -> Option<String> {
+        let depths = paths
+            .iter()
+            .filter_map(|path| Some(self.below_minimum(path.well, path.solved()?)));
+        let depth = depths.fold(0.0, f64::max);
+        (beta * depth > ln_certified(BELOW_MINIMUM[0])).then(|| {
+            format!(
+                "the path is {:.2} kcal/mol below the minimum of the reactant, where the reactant \
+                 has no states, and the rate can be too large",
+                depth / KCAL_MOL
+            )
+        })
+    }
+
     /// Refuses a coupling that changes too much around the hop, where it is taken. It can be
     /// zero there, as in the plane of a molecule.
     fn require_even_coupling(&self, well: usize, hop: &[f64], beta: f64) -> Result<(), SiError> {
@@ -389,6 +455,10 @@ impl Diabatic {
                 // The coupling is that of the hop.
                 let rate = rate.map(|rate| {
                     let rate = rate?;
+                    let depth = self.below_minimum(well, &rate);
+                    if beta * depth > ln_certified(BELOW_MINIMUM[1]) {
+                        return Err(NoRate::BelowMinimum(depth));
+                    }
                     self.require_even_coupling(well, rate.orbit.hop(), beta)?;
                     Ok(rate)
                 });
@@ -458,7 +528,7 @@ impl Diabatic {
             .collect();
         let total = match &partitions {
             Ok([_, all]) => Total::of(&paths, self.crossings.len(), *all),
-            Err(error) => Err(error.clone()),
+            Err(error) => Err(NoRate::Error(error.clone())),
         };
         let classical: Result<Vec<f64>, SiError> = self
             .crossings
@@ -500,6 +570,7 @@ impl Diabatic {
             .and_then(|(found, exact)| {
                 far_from_exact("the instanton rate", found + per_second - exact.log_rate)
             });
+        let below = found.and_then(|_| self.barely_below_minimum(&paths, beta));
         let exact_rate = exact.as_ref().ok();
         let exact_rate = exact_rate.map(|rate| exp_certified(rate.log_rate - per_second));
         let classical_rate = classical.as_ref().ok().copied();
@@ -528,8 +599,8 @@ impl Diabatic {
             newton_steps: count(|path| path.orbit.iterations()),
             gradients: count(|path| path.calls.gradients),
             hessians: count(|path| path.calls.hessians),
-            warning: joined(warning.into_iter().chain(far)),
-            refusal: total.as_ref().err().map(refused),
+            warning: joined(warning.into_iter().chain(below).chain(far)),
+            refusal: total.as_ref().err().map(NoRate::refusal),
             exact_refusal: exact.as_ref().err().map(|error| Refusal {
                 kind: "no-exact-result".to_string(),
                 reason: error.to_string(),
@@ -560,7 +631,7 @@ impl Diabatic {
                 action: orbit.map(|orbit| orbit.action()),
                 product_time_fraction: orbit.map(|orbit| 1.0 - orbit.tau() / beta),
                 refusal: match &path.rate {
-                    Some(rate) => rate.as_ref().err().map(refused),
+                    Some(rate) => rate.as_ref().err().map(NoRate::refusal),
                     None => Some(Refusal {
                         kind: "no-path".to_string(),
                         reason: "this well has no path through the crossing at this temperature"
@@ -611,21 +682,21 @@ struct Total {
 
 impl Total {
     /// Sum over the paths, or the first refusal. Every crossing needs a path.
-    fn of(paths: &[Found], crossings: usize, log_partition: f64) -> Result<Self, SiError> {
+    fn of(paths: &[Found], crossings: usize, log_partition: f64) -> Result<Self, NoRate> {
         let mut parts = Vec::with_capacity(paths.len());
         let mut through = Vec::with_capacity(paths.len());
         for own in paths {
             let Some(rate) = &own.rate else { continue };
-            let path = rate.as_ref().map_err(SiError::clone)?;
+            let path = rate.as_ref().map_err(NoRate::clone)?;
             parts.push((path.log_rate_times_zr, path.error.total()));
             through.push(own.crossing);
         }
         for crossing in 0..crossings {
             let mut own = paths.iter().filter(|path| path.crossing == crossing);
             if !own.any(|path| path.rate.is_some()) {
-                return Err(SiError::value(
+                return Err(NoRate::Error(SiError::value(
                     "no well has a path through one of the crossings at this temperature",
-                ));
+                )));
             }
         }
         let log = log_sum(&parts.iter().map(|(log, _)| *log).collect::<Vec<_>>());

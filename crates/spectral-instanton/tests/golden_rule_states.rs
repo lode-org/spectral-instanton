@@ -383,6 +383,35 @@ fn a_second_coordinate_that_does_not_change_leaves_the_rate() {
     }
 }
 
+/// The reactant falls below its minimum behind the barrier, and the crossing is there.
+#[test]
+fn a_path_below_the_minimum_of_the_reactant_is_refused() {
+    let (crossing, slope) = (0.99, 0.03);
+    let height = 0.1 * f64::powi(crossing, 2) - 0.1 * f64::powi(crossing, 3);
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![term(0.1, "x", 2), term(-0.1, "x", 3), term(0.1, "y", 2)],
+        product: vec![
+            constant(height - slope * crossing),
+            term(slope, "x", 1),
+            term(0.1, "y", 2),
+        ],
+        coupling: vec![constant(2e-4)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[crossing, 0.0]]),
+    };
+    let betas = [280.0, 350.0].map(temperature);
+    let report = model.run("below-minimum", &[BARRIER_MASS, 2.0], &betas);
+    let [barely, below] = [0, 1].map(|row| &report["results"][row]);
+    assert!(number(barely, "rate_per_s") > 0.0, "{barely}");
+    let warning = barely["warning"].as_str().unwrap();
+    assert!(warning.contains("below the minimum"), "{warning}");
+    assert_eq!(below["status"], "refused", "{below}");
+    assert!(below["rate_per_s"].is_null() && below["action"].is_null());
+    assert_eq!(below["refusal"]["kind"], "below-minimum", "{below}");
+    assert_eq!(below["paths"][0]["refusal"]["kind"], "below-minimum");
+}
+
 #[test]
 fn the_rate_is_the_sum_over_the_crossings() {
     let mut model = Model::shipped();

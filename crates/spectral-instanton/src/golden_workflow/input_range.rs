@@ -5,6 +5,8 @@
 
 use super::{GoldenConfig, Model, ModelConfig, INVERSE_CM};
 use crate::error::SiError;
+use crate::linalg;
+use crate::nonadiabatic_lobatto::{mass_weighted, row_major};
 use crate::units::KB_HARTREE;
 
 /// The rate is proportional to the square of the coupling.
@@ -68,14 +70,36 @@ pub(super) fn require(config: &GoldenConfig) -> Result<(), SiError> {
     }
 }
 
-/// Refuses a temperature that is too low for the vibrations of the reactant.
+/// Largest frequency of a surface with this Hessian, as a wavenumber. An unstable direction
+/// counts too, because a path needs as many panels for it.
+fn stiffest_wavenumber(hessian: &[f64], masses: &[f64]) -> Result<f64, SiError> {
+    let weighted = row_major(&mass_weighted(hessian, masses)?);
+    let curvatures = linalg::eigvalsh_values(&weighted, masses.len())?;
+    let largest = curvatures.iter().fold(0.0_f64, |most, k| most.max(k.abs()));
+    Ok(largest.sqrt() / INVERSE_CM)
+}
+
+/// Refuses a temperature that is too low for the vibrations of the reactant at its minimum or
+/// of either surface at a crossing point.
 pub(super) fn require_warm(temperatures: &[f64], model: &Model) -> Result<(), SiError> {
-    let wavenumbers = match model {
-        Model::SpinBoson(bath) => bath.frequencies().iter().map(|w| w / INVERSE_CM).collect(),
-        Model::Molecule(molecule) => molecule.summary().reactant_frequencies_cm1,
-        Model::Diabatic(model) => model.summary().reactant_frequencies_cm1,
+    let (mut wavenumbers, (hessians, masses)): (Vec<f64>, _) = match model {
+        Model::SpinBoson(bath) => {
+            let wavenumbers = bath.frequencies().iter().map(|w| w / INVERSE_CM);
+            (wavenumbers.collect(), Default::default())
+        }
+        Model::Molecule(molecule) => (
+            molecule.summary().reactant_frequencies_cm1,
+            molecule.crossing_hessians(),
+        ),
+        Model::Diabatic(model) => (
+            model.summary().reactant_frequencies_cm1,
+            model.crossing_hessians(),
+        ),
         Model::CrossedLines(_) => return Ok(()),
     };
+    for hessian in &hessians {
+        wavenumbers.push(stiffest_wavenumber(hessian, &masses)?);
+    }
     let stiffest = wavenumbers.into_iter().fold(0.0, f64::max);
     let coldest = stiffest * INVERSE_CM / (COLDEST * KB_HARTREE);
     match temperatures.iter().find(|kelvin| **kelvin < coldest) {

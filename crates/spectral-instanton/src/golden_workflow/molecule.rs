@@ -588,6 +588,12 @@ impl Molecule {
         minimum_offset(&self.minimum, gradient, hessian, &masses, beta, true).map(|_| ())
     }
 
+    /// Hessians of both states at the crossing point, and the masses of the coordinates.
+    pub fn crossing_hessians(&self) -> (Vec<Vec<f64>>, Vec<f64>) {
+        let hessians = self.crossed.iter().map(|state| state.hessian.clone());
+        (hessians.collect(), coordinate_masses(&self.masses_amu))
+    }
+
     fn channels(&self) -> Result<Vec<Channel<'_>>, SiError> {
         self.kinds
             .iter()

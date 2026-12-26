@@ -8,8 +8,10 @@
 //! Newton step to the next they are updated with the gradients that the
 //! residual needs anyway ([`crate::carried`]).
 //!
-//! The model decides only how fast the search converges. Every residual, every
-//! test of a step and the final residual limit read the forces of the surface.
+//! Every residual, every test of a step and the final residual limit read the
+//! forces of the surface. The residual does not show how far the jumps of a
+//! cold orbit are shifted against each other, so the surface is also asked for
+//! the stiffness of that shift before an orbit is accepted.
 //! A step that does not contract asks for new Hessians. When it fails from the
 //! same path again, the points are doubled, until the Hessian is measured at
 //! every node, which is the Jacobian of [`ColdCurvature::Surface`].

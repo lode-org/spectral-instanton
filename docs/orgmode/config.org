@@ -215,12 +215,12 @@ Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp
 | ="two-call"=  |                     2 |                3e-4 | Falls with the square of the step.                                                       |
 | ="exact"=     |                     0 |                none | That of the engine's own product. An engine that reports none is refused at once.        |
 
-*The stopping bar contains an estimate of what the step does to* =ln_kappa=. It is =stopping_bar.products=, and it is zero with exact products. A few more products are made at up to 64 points of the orbit, with the step and with half of it, and their differences are weighted by how strongly =ln κ= depends on them. This adds at most 3 % to the force calls, or three points where 3 % does not pay for them. Where the determinant had whole Hessians, only the products at the saddle can err, and only they are measured. On H + CH4, on a surface that is smooth to rounding, =ln_kappa= is off from its value with exact products by:
+*The stopping bar contains an estimate of what the step does to* =ln_kappa=. It is =stopping_bar.products=, and it is zero with exact products. A few more products are made at up to 64 points of the orbit, with the step and with half of it, and their differences are weighted by how strongly =ln κ= depends on them. This adds at most 3 % to the force calls, or three points where 3 % does not pay for them. Those points can miss how the errors add up in the determinant. Its first one or two grids are therefore propagated again with half the step, and the vibrations of the saddle are taken again. The larger of the two estimates counts. The second one added 6 % to the force calls in the median of 3469 models, and up to 19 % where the determinant needs few grids. Where the determinant had whole Hessians, only the products at the saddle can err, and only they are measured. On H + CH4, on a surface that is smooth to rounding, =ln_kappa= is off from its value with exact products by:
 
 | Products        | Quantity |  300 K |  150 K |  100 K |
 |-----------------+----------+--------+--------+--------|
 | four-call, 5e-3 | error    | 1.3e-8 | 8.2e-9 | 8.4e-8 |
-|                 | estimate | 6.9e-8 | 4.6e-7 | 2.0e-6 |
+|                 | estimate | 1.5e-7 | 4.6e-7 | 2.0e-6 |
 | two-call, 3e-4  | error    | 6.2e-7 | 1.4e-6 | 8.0e-6 |
 |                 | estimate | 5.3e-6 | 2.1e-5 | 6.7e-5 |
 | two-call, 1e-3  | error    | 3.6e-6 | 2.1e-5 | 9.8e-5 |
@@ -233,11 +233,11 @@ The difference formula errs most where a mode is soft. For the bent orbit of the
 | Step (bohr) |   5e-3 |   2e-3 |   1e-3 |
 |-------------+--------+--------+--------|
 | error       | 2.9e-4 | 5.4e-6 | 3.3e-7 |
-| estimate    | 3.4e-3 | 8.7e-5 | 5.4e-6 |
+| estimate    | 4.8e-3 | 1.0e-4 | 7.7e-6 |
 
 The other parts of that bar are 6.2e-5. Exact products or a shorter step narrow it. The rate integrated over the bend has a bar of about 0.02 there and gains little. With ="two-call"= at its default step that run is refused. At 40 K the four-call products need the shorter step too: at 5e-3 the row is refused, because the bend is lost. At 2e-3 the row is accepted, and its Gaussian =ln κ= is off by 9.3e-6 with an estimate of 6.8e-5. The integrated one is then 121.21 with a bar of 0.10, against 121.165 with a bar of 0.015 for exact products. Both effects come from a jump in the forces of that surface, which a shorter step does not remove (see [[file:limitations.org][limitations]]). Use exact products for the integral there.
 
-The estimate is a cautious one and not a bound. It adds sizes where errors can cancel, and it sees the orbit only at its points. Noise in the forces makes it larger, but it is then one sample of that noise. In 415 accepted runs at 300, 150 and 100 K with independent random noise on the forces of the products, it was smaller than the error once, by 8 %, and the total bar covered the error every time. Noise that is the same in every call, or that follows the geometry, was not tested. The more noise, the more often the determinant refuses the row.
+The estimate is a cautious one and not a bound. It adds sizes where errors can cancel, and it sees the orbit only at its points. Noise in the forces makes it larger, but it is then one sample of that noise. In 415 accepted runs at 300, 150 and 100 K with independent random noise on the forces of the products, it was smaller than the error once, by 8 %, and the total bar covered the error every time. In 6413 =certified= runs on separable models with a known =ln κ=, with products of both kinds and without noise, the total bar covered the error in all but one. That one is missed with exact products too. Noise that is the same in every call, or that follows the geometry, was not tested. The more noise, the more often the determinant refuses the row.
 
 Noise in the forces enters a product divided by the step. The forces of an electronic-structure code are converged to a threshold and carry such noise, so ="two-call"= needs a larger step there than its default. Vary =hvp_step_bohr= on one temperature before relying on it. It has no meaning with ="exact"= and is refused.
 

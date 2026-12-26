@@ -58,7 +58,11 @@
 //! and does not add a column term.
 //! A gap under the floor
 //! is refined one more level and certified only when that next gap keeps a
-//! ratio below one and the same tail fits. An open segment may return a
+//! ratio below one and the same tail fits. Gaps can be small by chance twice in
+//! a row, and their ratios are then no measure of the next gap. The bar is
+//! never below the gap that the largest of the last three coefficients of the
+//! error series would give at the next level, and a table where that does not
+//! fit goes on ([`DiagonalGaps::next_gap`]). An open segment may return a
 //! level-2 or level-3 extrapolant once three later gaps are in hand. Its
 //! bar is every gap observed after the held value plus the geometric tail
 //! beyond the newest gap, not half the held gap plus one observed step.
@@ -343,6 +347,60 @@ pub struct SectorDet {
     ///
     /// Absent on the chirp log-domain determinant.
     pub kink_schur_abs: Option<f64>,
+    /// What [`Pes::independent_product`] does to [`SectorDet::raw`]. `None`
+    /// for a surface without it, on the chirp log-domain determinant, and
+    /// where [`SectorDet::noise`] holds that change.
+    pub product_change: Option<ProductChange>,
+}
+
+/// Change of a determinant when its products come from other evaluations, such
+/// as differences of forces with half the step.
+///
+/// The first levels of the table are propagated again, with the same points
+/// and the same extrapolation. The errors of the time steps nearly cancel in
+/// the change, and every product counts along the column that it is taken for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProductChange {
+    /// Change of [`SectorDet::raw`] with its sign.
+    pub change: f64,
+    /// How far `change` may still move at the levels that were not repeated.
+    pub spread: f64,
+}
+
+/// Share of the tolerance below which the first level alone is enough.
+const FIRST_LEVEL_SHARE: f64 = 0.01;
+/// Spread of the change of the first level alone, over its size.
+const FIRST_LEVEL_SPREAD: f64 = 10.0;
+/// Margin of [`ProductChange::size`]. With it the error was above the size in 5
+/// of 927 separable models at tight tolerance, all below 4e-7 and by at most
+/// 1.5 times.
+const PRODUCT_CHANGE_MARGIN: f64 = 1.25;
+
+impl ProductChange {
+    /// `changes` are those of `ln D_B + ln D_C` on the first levels.
+    fn of(changes: &[f64]) -> Option<Self> {
+        let [first, rest @ ..] = changes else {
+            return None;
+        };
+        let first = -0.5 * first;
+        let (change, spread) = match rest {
+            [] => (first, FIRST_LEVEL_SPREAD * first.abs()),
+            // The extrapolation of the levels `h` and `h / 2`.
+            [second, ..] => {
+                let second = -0.5 * second;
+                let change = second + (second - first) / 3.0;
+                (change, 2.0 * (change - first).abs())
+            }
+        };
+        Some(Self { change, spread })
+    }
+
+    /// Size of the change of `ln κ`, where `saddle` is that of the part of the
+    /// saddle. The saddle often cancels most of the determinant, so the two are
+    /// added before the size is taken.
+    pub(crate) fn size(self, saddle: f64) -> f64 {
+        PRODUCT_CHANGE_MARGIN * ((self.change + saddle).abs() + self.spread)
+    }
 }
 
 #[derive(Clone)]
@@ -4041,6 +4099,7 @@ where
                 dirichlet_cond: None,
                 neumann_cond: None,
                 kink_schur_abs: None,
+                product_change: None,
             });
         }
         if previous.is_some() && gap.partial_cmp(&last_gap) != Some(std::cmp::Ordering::Less) {
@@ -5332,13 +5391,8 @@ impl DiagonalGaps {
         }
         if self.confirming {
             if 0.5 * gap <= tol {
-                if let Some(tail) = self.tail_of_newest(gap) {
-                    if tail <= tol {
-                        return DiagonalStep::Certify {
-                            bar: advertised_gap_bar(tail, gap),
-                            level,
-                        };
-                    }
+                if let Some(tail) = self.tail_of_newest(gap).filter(|tail| *tail <= tol) {
+                    return self.certify(tail, gap, tol, level);
                 }
             }
             return DiagonalStep::Unbounded { floor: self.last };
@@ -5364,10 +5418,7 @@ impl DiagonalGaps {
                 }
                 Some(_) => {
                     return match self.tail_of_newest(gap) {
-                        Some(tail) if tail <= tol => DiagonalStep::Certify {
-                            bar: advertised_gap_bar(tail, gap),
-                            level,
-                        },
+                        Some(tail) if tail <= tol => self.certify(tail, gap, tol, level),
                         _ => DiagonalStep::Unbounded { floor: self.last },
                     };
                 }
@@ -5379,6 +5430,51 @@ impl DiagonalGaps {
         self.last = gap;
         self.previous.push(gap);
         DiagonalStep::Continue
+    }
+
+    /// Certify the extrapolant whose `tail` fits `tol`, or go on where
+    /// [`DiagonalGaps::next_gap`] does not.
+    fn certify(&mut self, tail: f64, gap: f64, tol: f64, level: usize) -> DiagonalStep {
+        let next = self.next_gap(gap);
+        if next > tol {
+            self.confirming = false;
+            self.last = gap;
+            self.previous.push(gap);
+            return DiagonalStep::Continue;
+        }
+        DiagonalStep::Certify {
+            bar: advertised_gap_bar(tail.max(next), gap),
+            level,
+        }
+    }
+
+    /// Bound of the gap at the next level, from how large the coefficients of
+    /// the error series were and not from how fast the gaps fell.
+    ///
+    /// With the step `h_L = h_1 / L` the gap at level `k` is
+    ///
+    /// ```text
+    /// a_{k−1} / ((k − 1)!)²,   a_m = |f[h_1², …, h_{m+1}²]| h_1^{2m},
+    /// ```
+    ///
+    /// with the divided difference `f[…]` of the values, the `m`-th coefficient
+    /// of the series. The parts of a coefficient that come from the vibrations
+    /// and from the barrier can cancel, for two levels in a row as well. Both
+    /// gaps are then small, and their ratios with them, while the next gap has
+    /// its full size. The coefficients shrink on the whole, so the next one is
+    /// taken as no larger than the largest of the last [`CERTIFYING_RATIOS`].
+    fn next_gap(&self, gap: f64) -> f64 {
+        let level = self.previous.len() + 2;
+        let mut factor = 1.0;
+        std::iter::once(&gap)
+            .chain(self.previous.iter().rev())
+            .take(CERTIFYING_RATIOS)
+            .enumerate()
+            .map(|(back, gap)| {
+                factor /= ((level - back) as f64).powi(2);
+                gap * factor
+            })
+            .fold(0.0, f64::max)
     }
 
     /// [`geometric_tail_of_newest`], and never less than `gap` once the table
@@ -5844,21 +5940,42 @@ where
     /// second way to a product, and where that way fails: the table then keeps
     /// the refusal that it has without the noise.
     fn product_noise(&mut self, levels: &[TableLevel]) -> Option<ProductNoise> {
-        let noise = self.measure_product_noise(levels);
+        let changes = self.independent_changes(levels, |changes| changes.len() == NOISE_LEVELS)?;
+        Some(ProductNoise::of(&changes))
+    }
+
+    /// The same change for an accepted table, extrapolated to no time step.
+    fn product_change(&mut self, levels: &[TableLevel], tol: f64) -> Option<ProductChange> {
+        let small = FIRST_LEVEL_SHARE * tol;
+        let changes = self.independent_changes(levels, |changes| match changes {
+            [first] => 0.5 * first.abs() <= small,
+            _ => true,
+        })?;
+        ProductChange::of(&changes)
+    }
+
+    /// Changes on the first levels, until there are `enough`.
+    fn independent_changes(
+        &mut self,
+        levels: &[TableLevel],
+        enough: impl Fn(&[f64]) -> bool,
+    ) -> Option<Vec<f64>> {
+        let changes = self.measure_independent_changes(levels, enough);
         if self.independent {
             self.independent = false;
             self.drop_columns(self.generation);
         }
-        noise.unwrap_or_else(|error| {
-            eprintln!("sector determinant: the noise of the products was not measured: {error}");
+        changes.unwrap_or_else(|error| {
+            eprintln!("sector determinant: the error of the products was not measured: {error}");
             None
         })
     }
 
-    fn measure_product_noise(
+    fn measure_independent_changes(
         &mut self,
         levels: &[TableLevel],
-    ) -> Result<Option<ProductNoise>, SiError> {
+        enough: impl Fn(&[f64]) -> bool,
+    ) -> Result<Option<Vec<f64>>, SiError> {
         let x = (self.problem.orbit_at)(0.0)?;
         let mut unit = vec![0.0; x.len()];
         unit[0] = 1.0;
@@ -5869,7 +5986,7 @@ where
         self.drop_columns(self.generation);
         self.independent = true;
         let mut changes = Vec::with_capacity(NOISE_LEVELS);
-        for level in levels.iter().take(NOISE_LEVELS) {
+        for level in levels {
             let odd = sector_log_det(self, level.steps, level.star, None)?;
             let even = sector_log_det(self, level.steps, level.star, odd.state.as_ref())?;
             let change = precise(odd.value + even.value - level.value);
@@ -5877,8 +5994,11 @@ where
                 return Err(SiError::runtime("a sector determinant was not finite"));
             }
             changes.push(change);
+            if enough(&changes) {
+                break;
+            }
         }
-        Ok(Some(ProductNoise::of(&changes)))
+        Ok(Some(changes))
     }
 }
 
@@ -6110,10 +6230,12 @@ where
                 // as long as a rate may carry it.
                 let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
                 if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
+                    let bar = summed_sector_bar(bar, prop.ln_bar)?;
+                    let product_change = prop.product_change(&levels, tol);
                     return Ok(SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
-                        bar: summed_sector_bar(bar, prop.ln_bar)?,
+                        bar,
                         continuum_estimate: truncation,
                         noise: 0.0,
                         products: prop.products,
@@ -6122,6 +6244,7 @@ where
                         dirichlet_cond: Some(odd.cond),
                         neumann_cond: Some(even.cond),
                         kink_schur_abs: Some(even.kink_schur_abs),
+                        product_change,
                     });
                 }
                 // More levels do not lower the rounding, and a diagnostic
@@ -6187,6 +6310,7 @@ where
                         dirichlet_cond: Some(dirichlet),
                         neumann_cond: Some(neumann),
                         kink_schur_abs: Some(kink),
+                        product_change: None,
                     });
                 }
             }
@@ -6563,6 +6687,17 @@ mod tests {
         let ratio = largest_ratio(gaps);
         let latest = *gaps.last().expect("a gap");
         latest * ratio / (1.0 - ratio)
+    }
+
+    /// Independent copy of [`DiagonalGaps::next_gap`], from the coefficients.
+    fn next_from_coefficients(gaps: &[f64]) -> f64 {
+        let factorial = |n: usize| (1..=n).map(|i| i as f64).product::<f64>();
+        let largest = (0..gaps.len())
+            .rev()
+            .take(3)
+            .map(|i| gaps[i] * factorial(i + 1).powi(2))
+            .fold(0.0, f64::max);
+        largest / factorial(gaps.len() + 1).powi(2)
     }
 
     /// Everything the extrapolant at gap `held` moved since, plus the tail
@@ -6976,6 +7111,49 @@ mod tests {
         // The rise is out of the last three ratios at the seventh gap. The
         // tail alone is a ninth of it.
         assert_eq!(bar_past_chance(chance, 5e-5), Some((8, 1e-7)));
+    }
+
+    /// Two gaps in a row are small by chance, and the third would be larger.
+    /// The first table is of a barrier with nine coordinates at 0.70 of its
+    /// crossover temperature, off by 3.0e-7 in the logarithm at level 5.
+    #[test]
+    fn two_gaps_that_are_small_by_chance_do_not_certify() {
+        let measured = [3.614e-1, 1.426e-2, 2.447e-5, 5.380e-8];
+        assert!(newest_tail(&measured) < 5.0e-8);
+        assert!(matches!(drive(&measured, 5.0e-8), DiagonalStep::Continue));
+        // The largest of the last three coefficients is charged where it fits.
+        let DiagonalStep::Certify { bar, level: 5 } = drive(&measured, 5.0e-5) else {
+            panic!("the loose tolerance has room for it");
+        };
+        assert!((bar * 3600.0 / 1.426e-2 - 1.0).abs() < 1.0e-12);
+
+        // Series with coefficients that cancel at the third and fourth order.
+        for (third, fourth) in [(1e-2, 1e-2), (1e-2, 1e-4), (1e-4, 1e-4), (-1e-3, 1e-5)] {
+            let series = [0.4, 0.06, third * 0.06, fourth * 0.06, 5e-3, 1e-3, 1e-4];
+            let value = |step: f64| -> f64 {
+                let x = step * step;
+                series.iter().rev().fold(0.0, |sum, a| (sum + a) * x)
+            };
+            let mut nodes = Vec::new();
+            let mut table: Vec<f64> = Vec::new();
+            let mut diagonal = Vec::new();
+            for level in 1..=12 {
+                let x = 1.0 / f64::from(level * level);
+                nodes.push(x);
+                table.push(value(x.sqrt()));
+                for i in (0..table.len() - 1).rev() {
+                    table[i] = table[i + 1] + (table[i + 1] - table[i]) * x / (nodes[i] - x);
+                }
+                diagonal.push(table[0]);
+            }
+            let gaps = diagonal.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+            let (level, bar) = bar_past_chance(gaps, 5.0e-8).expect("a table that converges");
+            let error = 0.5 * diagonal[level - 1].abs();
+            assert!(
+                error <= bar,
+                "{third:e} {fourth:e}: {error:e} at {level}, {bar:e}"
+            );
+        }
     }
 
     #[test]
@@ -7465,8 +7643,12 @@ mod tests {
                 DiagonalStep::Certify { bar, .. } => {
                     let tail = newest_tail(gaps);
                     let certified = *gaps.last().expect("a gap");
-                    assert_eq!(bar.to_bits(), advertised(tail, certified).to_bits());
-                    assert!(tail <= 5.0e-5);
+                    let next = next_from_coefficients(gaps);
+                    assert_eq!(
+                        bar.to_bits(),
+                        advertised(tail.max(next), certified).to_bits()
+                    );
+                    assert!(tail.max(next) <= 5.0e-5);
                 }
                 other => panic!("honest gaps must certify at the same gap, got {other:?}"),
             }
@@ -11274,6 +11456,57 @@ mod tests {
         println!("certified {certified}, priced {priced}, missed {missed}");
         assert!(priced > 300, "priced {priced}, certified {certified}");
         assert_eq!(missed, 0);
+        Ok(())
+    }
+
+    /// The second way to the products of a [`NoisyPair`] as the only one.
+    struct SecondWay(NoisyPair);
+
+    impl Pes for SecondWay {
+        fn evaluate(&mut self, _: &[f64], n: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            blank_deriv(n)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let product = self.0.independent_product(x, v)?;
+            Ok(product.expect("a second way"))
+        }
+    }
+
+    /// The first levels tell what all of them would give with the products of
+    /// the second way, and an accepted table is not changed by that.
+    #[test]
+    fn an_accepted_table_knows_what_its_second_products_change() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let tol = 5.0e-5;
+        let pair = |shift: f64| NoisyPair {
+            shift,
+            independent: true,
+            ..NoisyPair::quiet()
+        };
+        let mut quiet = NoisyPair::quiet();
+        let alone = sector_ratio(&problem, &mut quiet, tol)?;
+        assert_eq!(alone.product_change, None);
+        let mut again = Vec::new();
+        for shift in [1.0e-7, 1.0e-2, -1.0e-2] {
+            let measured = sector_ratio(&problem, &mut pair(shift), tol)?;
+            assert_eq!(measured.raw.to_bits(), alone.raw.to_bits());
+            assert_eq!(measured.bar.to_bits(), alone.bar.to_bits());
+            let found = measured.product_change.expect("a second way");
+            let second = sector_ratio(&problem, &mut SecondWay(pair(shift)), tol)?;
+            let change = second.raw - alone.raw;
+            assert!(change * shift < 0.0, "{shift}: {change:.3e}");
+            assert!(
+                (found.change - change).abs() <= found.spread + 1.0e-12,
+                "{shift}: {found:?}, {change:.3e}"
+            );
+            assert!(found.spread < 11.0 * change.abs(), "{shift}: {found:?}");
+            assert!(found.size(0.0) >= change.abs());
+            again.push(measured.products - alone.products);
+        }
+        // A small change is measured on the first level alone.
+        assert!(again[0] < again[1], "{again:?}");
+        assert!(again[1] < alone.products / 4, "{again:?}");
         Ok(())
     }
 

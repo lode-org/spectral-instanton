@@ -728,6 +728,11 @@ pub struct ColdRate {
     /// `None` on the Dirichlet-to-Neumann route, which itemises its estimate
     /// in `dtn`, and on a rate read from a checkpoint older than the field.
     pub continuum_estimate: Option<f64>,
+    /// Size of the change of `ln κ` when its products come from
+    /// [`Pes::independent_product`], with a margin for what a part of them
+    /// leaves open. It is no part of `bar`. `None` where it was not measured,
+    /// and on a rate read from a checkpoint.
+    pub product_change: Option<f64>,
     /// Allocated orbit tolerance, not a bound derived from `d(ln κ)/dz`.
     pub orbit_bar: f64,
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
@@ -6760,6 +6765,25 @@ pub(crate) struct CountedPes<'p, P: Pes> {
     pub(crate) counter: CallCounter,
 }
 
+/// A surface whose products are those of [`Pes::independent_product`].
+struct IndependentPes<'p, P: Pes>(&'p mut P);
+
+impl<P: Pes> Pes for IndependentPes<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> crate::PesDeriv {
+        self.0.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.0
+            .independent_product(x, v)?
+            .ok_or(SiError::NoDirectional)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+}
+
 impl<'p, P: Pes> CountedPes<'p, P> {
     pub(crate) fn new(inner: &'p mut P) -> Self {
         Self {
@@ -6798,8 +6822,11 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-        self.counter.hessian += 1;
-        self.inner.independent_product(x, v)
+        let product = self.inner.independent_product(x, v);
+        if !matches!(product, Ok(None)) {
+            self.counter.hessian += 1;
+        }
+        product
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -11872,6 +11899,21 @@ fn better_determinant(
     })
 }
 
+/// Vibrations at `x` with the rigid motions of the declared symmetry, or else
+/// of the system, taken out.
+fn modes_of<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    masses: &[f64],
+    declared: Option<crate::rigid::RigidSymmetry>,
+    system: &ColdSystem<'_>,
+) -> Result<SaddleModes, SiError> {
+    match declared {
+        Some(symmetry) => crate::cbe::saddle_modes_for_symmetry(pes, x, masses, symmetry),
+        None => saddle_modes(pes, x, masses, system_motion(system)?),
+    }
+}
+
 fn finish_with_hill<P: Pes>(
     pes: &mut P,
     params: FinishParams<'_, '_>,
@@ -12254,11 +12296,7 @@ fn finish_with_hill<P: Pes>(
         (None, _) => {
             let turn_phis: &[f64] = if quarter { &[0.0] } else { &[0.0, PI] };
             for &phi in turn_phis {
-                let turn = if let Some(symmetry) = declared {
-                    crate::cbe::saddle_modes_for_symmetry(pes, &series(phi, 0), masses, symmetry)?
-                } else {
-                    saddle_modes(pes, &series(phi, 0), masses, system_motion(system)?)?
-                };
+                let turn = modes_of(pes, &series(phi, 0), masses, declared, system)?;
                 turning_hvps += turn.products;
                 let turn_highest = finite_max_abs(&turn.values)
                     .ok_or_else(|| SiError::runtime("a turning-point curvature was not finite"))?;
@@ -12274,6 +12312,7 @@ fn finish_with_hill<P: Pes>(
         ));
     }
     let omega_max = onset::grid_frequency(&saddle.values, beta, highest.sqrt());
+    let mut product_change = None;
     let mut coarse = (omega_max * half).ceil() as usize;
     if (quarter || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep)
         && coarse % 2 == 1
@@ -12475,14 +12514,16 @@ fn finish_with_hill<P: Pes>(
                         Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => false,
                         Err(_) => true,
                     };
-                    if limited && !sector_options.fairgrieve_jepson {
+                    let det = if limited && !sector_options.fairgrieve_jepson {
                         let expanded = ratio(sector_options.with_fairgrieve_jepson(true));
                         let mut det = better_determinant(removed, expanded)?;
                         det.products = counted.counter.hessian;
                         det
                     } else {
                         removed?
-                    }
+                    };
+                    product_change = det.product_change;
+                    det
                 }
                 ColdDeterminant::ChirpLogDomain => {
                     sector_det::sector_ratio_logdomain(&problem, pes, tol, grid)?
@@ -12571,8 +12612,34 @@ fn finish_with_hill<P: Pes>(
             )
         }
     };
+    let mut saddle_again = 0;
+    let product_change = match product_change {
+        None => None,
+        Some(determinant) => {
+            pes.set_phase(Phase::Saddle);
+            let again = modes_of(
+                &mut IndependentPes(pes),
+                system.x_ts,
+                masses,
+                declared,
+                system,
+            );
+            pes.set_phase(Phase::Hill);
+            let saddle = match again {
+                Ok(again) => {
+                    saddle_again = again.products;
+                    saddle_log_2sinh(&again.values, beta)? - log_2sinh
+                }
+                // The saddle had its products from elsewhere.
+                Err(SiError::NoDirectional) => 0.0,
+                Err(error) => return Err(error),
+            };
+            Some(determinant.size(saddle))
+        }
+    };
     let det_hvps = det_products
         .checked_add(turning_hvps)
+        .and_then(|sum| sum.checked_add(saddle_again))
         .and_then(|sum| sum.checked_add(index_hvps))
         .and_then(|sum| {
             sum.checked_add(reflection.as_ref().map_or(0, |verified| verified.products))
@@ -12689,6 +12756,7 @@ fn finish_with_hill<P: Pes>(
         bar,
         det_bar: split.det_bar,
         continuum_estimate,
+        product_change,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -13960,6 +14028,7 @@ fn read_rate(
         bar,
         det_bar,
         continuum_estimate: None,
+        product_change: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -19795,6 +19864,7 @@ pub(crate) mod tests {
             bar: 1e-6,
             det_bar: 1e-8,
             continuum_estimate: None,
+            product_change: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -23294,6 +23364,7 @@ pub(crate) mod tests {
             bar: 0.0,
             det_bar: 0.0,
             continuum_estimate: None,
+            product_change: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -26188,6 +26259,7 @@ pub(crate) mod tests {
                 bar,
                 det_bar,
                 continuum_estimate,
+                product_change,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -26260,6 +26332,7 @@ pub(crate) mod tests {
             ] {
                 assert_finite(value, field);
             }
+            assert_eq!(*product_change, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
             assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {
@@ -29020,6 +29093,45 @@ pub(crate) mod tests {
         assert_eq!(twice.bar.to_bits(), once.bar.to_bits());
     }
 
+    /// The change that the rate reports is that of its determinant and of its
+    /// saddle together. They have opposite signs, and either one alone is much
+    /// larger.
+    #[test]
+    fn a_rate_knows_what_its_second_products_change() -> Result<(), SiError> {
+        let (masses, x_ts) = (coupled_masses(), [0.0, 0.0]);
+        let apart = 1.0e-4;
+        let mut pes = TwiceMeasured {
+            well: CoupledWell::new(1.0),
+            apart,
+        };
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let strict = || {
+            let mut options = ColdOptions::default();
+            options.certify.strict = true;
+            options
+        };
+        let beta = beta_at_pre_codata(200.0);
+        let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
+        let second =
+            cold_ln_kappa_with_options(&mut IndependentPes(&mut pes), &system, beta, strict())?;
+        assert_eq!(second.product_change, None);
+        let change = (second.log_kappa - rate.log_kappa).abs();
+        let found = rate.product_change.expect("a second way");
+        assert!(
+            change > 10.0 * rate.bar && change <= found && found < 3.0 * change,
+            "{change:.3e} {found:.3e} {:.3e}",
+            rate.bar
+        );
+        Ok(())
+    }
+
     /// The reflection is used only where the surface has it to the last bit.
     /// A cubic term of 1e-14 leaves the orbit of 40 K without one.
     #[test]
@@ -29072,6 +29184,7 @@ pub(crate) mod tests {
             coarse_steps: 8,
             dirichlet_cond: None,
             neumann_cond: None,
+            product_change: None,
             kink_schur_abs: None,
         };
         let refused = || Err(SiError::runtime("refused"));
@@ -29870,6 +29983,7 @@ pub(crate) mod tests {
             bar: 0.0,
             det_bar: 0.0,
             continuum_estimate: None,
+            product_change: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,

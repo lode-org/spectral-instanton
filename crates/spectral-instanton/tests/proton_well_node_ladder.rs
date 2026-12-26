@@ -420,6 +420,11 @@ impl<P: Pes> Pes for BeadHessians<P> {
         self.inner.set_phase(phase);
     }
 
+    /// The Hill phase interpolates. The search asks the well itself.
+    fn curvature_depends_on_phase(&self) -> bool {
+        true
+    }
+
     fn spatial_dimension(&self) -> Option<usize> {
         self.inner.spatial_dimension()
     }

@@ -279,7 +279,7 @@ Gaussian-process curvature over a true energy and force surface. Needs the crate
 | Key              | Type    | Default  | Meaning                                                                                                          |
 |------------------+---------+----------+------------------------------------------------------------------------------------------------------------------|
 | =capi=           | path    | required | The gpridge C API shared library.                                                                                |
-| =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats.                                                     |
+| =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats, with both triangles.                                |
 | =hill_true=      | boolean | =false=  | Ask for true-surface curvature in the fluctuation determinant. Read [[file:limitations.org][limitations]] first. |
 | =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with its keys above.                        |
 

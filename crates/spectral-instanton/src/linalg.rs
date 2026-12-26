@@ -7,6 +7,19 @@ use crate::outward::{div_up, neg_ln_one_minus_up};
 
 pub const EPS: f64 = f64::EPSILON;
 
+/// Dot product of two vectors. A longer vector is cut to the length of the
+/// shorter one.
+#[inline]
+pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Euclidean norm of a vector.
+#[inline]
+pub fn norm2(a: &[f64]) -> f64 {
+    dot(a, a).sqrt()
+}
+
 pub fn to_col(a: &[f64], nrows: usize, ncols: usize) -> Vec<f64> {
     let mut c = vec![0.0; nrows * ncols];
     for j in 0..ncols {

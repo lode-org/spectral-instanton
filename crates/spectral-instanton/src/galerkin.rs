@@ -6,7 +6,7 @@ use rgmin::secant::{update_symmetric, SecantKind, SecantOutcome};
 
 use crate::counter::CallCounter;
 use crate::error::{KrylovRefusal, ShapeContext, ShapeRefusal, SiError};
-use crate::linalg::{self, orthonormal_span};
+use crate::linalg::{self, dot, norm2, orthonormal_span};
 use crate::newton::{LinearResidual, NewtonIterate, StepMetric};
 use crate::pes::Pes;
 use crate::spectral::{self, PI};
@@ -1394,14 +1394,6 @@ fn gmres_least_squares(hess: &[f64], restart: usize, used: usize, beta: f64) -> 
         y[i] = if diag == 0.0 { 0.0 } else { s / diag };
     }
     y
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-fn norm2(a: &[f64]) -> f64 {
-    dot(a, a).sqrt()
 }
 
 pub struct NewtonOut {

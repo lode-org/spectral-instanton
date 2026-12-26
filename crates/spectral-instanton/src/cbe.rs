@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use readcon_core::helpers::symbol_to_atomic_number;
 
 use crate::counter::CallCounter;
+use crate::linalg::dot;
 use crate::error::SiError;
 use crate::hill;
 use crate::newton::NewtonIterate;
@@ -881,10 +882,6 @@ fn project_out(vector: &mut [f64], eckart: &[f64], rank: usize) {
             vector[atom] -= coeff * eckart[atom * rank + mode];
         }
     }
-}
-
-fn dot(left: &[f64], right: &[f64]) -> f64 {
-    left.iter().zip(right).map(|(a, b)| a * b).sum()
 }
 
 /// Unstable curvature and the stable vibrations, multiplicity included.

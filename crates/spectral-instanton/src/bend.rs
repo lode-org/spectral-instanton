@@ -51,6 +51,7 @@ use rgmin::continuation::{
 };
 
 use crate::cbe;
+use crate::linalg::dot;
 use crate::cbe_ring::{Factor, Sector};
 use crate::cold::{
     cold_ln_kappa_from_uniform, cold_ln_kappa_with_orbit, system_motion, ColdOptions, ColdRate,
@@ -337,10 +338,6 @@ impl Weight {
     fn over(&self, centre: &Self) -> f64 {
         centre.action - self.action + self.log_prefactor - centre.log_prefactor
     }
-}
-
-pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// `aᵀ b` for row-major `a` with `p` columns and `b` with `q` columns.

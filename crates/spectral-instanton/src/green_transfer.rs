@@ -57,6 +57,7 @@
 //! when the amplitude is constant.
 
 use crate::SiError;
+use crate::linalg::dot;
 use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder};
 
 /// One node of the chain: diagonal block, coupling to the next node, and
@@ -1344,10 +1345,6 @@ struct Piece {
     suffix1: Vec<f64>,
     suffix3: Vec<f64>,
     transfer: Vec<f64>,
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// `Z[abc] = T[ijk] F[ia] F[jb] F[kc]`, one index at a time, each step a

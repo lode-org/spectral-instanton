@@ -13,7 +13,7 @@
 
 use crate::chirp::ChirpMap;
 use crate::error::SiError;
-use crate::linalg::{self, eigh};
+use crate::linalg::{self, dot, eigh};
 use crate::pes::Pes;
 use crate::spectral::PI;
 
@@ -2002,10 +2002,6 @@ fn orthonormalize_present(modes: Vec<Vec<f64>>) -> Result<Vec<Vec<f64>>, SiError
         kept.push(mode);
     }
     Ok(kept)
-}
-
-fn dot(left: &[f64], right: &[f64]) -> f64 {
-    left.iter().zip(right).map(|(a, b)| a * b).sum()
 }
 
 fn saxpy(y: &mut [f64], a: f64, x: &[f64]) {

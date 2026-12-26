@@ -24,9 +24,10 @@
 //! A residual of `ρ · ½ β Δ a` moves the amplitude by `ρ a/2`, because
 //! `S''(a*) = β Δ`.
 
-use super::{dealias_m, dot, AmplitudeMode, ColdMap, ColdOptions, Machine, Point, Tangent};
+use super::{dealias_m, AmplitudeMode, ColdMap, ColdOptions, Machine, Point, Tangent};
 use crate::cbe::SaddleModes;
 use crate::chirp::{self, ChirpGrid, ChirpMap};
+use crate::linalg::dot;
 use crate::{ColdSystem, Pes, SiError};
 use std::f64::consts::PI;
 

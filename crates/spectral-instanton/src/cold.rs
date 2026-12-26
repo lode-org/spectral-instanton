@@ -48,7 +48,7 @@ use crate::hvp_cheb::HillHessian;
 use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
 use crate::fdjet::HessianStepPair;
 use crate::galerkin::{self, dealias_m, KrylovTrace, MinresOutcome, HALVING};
-use crate::linalg;
+use crate::linalg::{self, dot, norm2};
 use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
@@ -2290,10 +2290,6 @@ fn declared_orbit_basis(
     ))
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
 fn project(v: &mut [f64], basis: &[Vec<f64>]) {
     for q in basis {
         let c = dot(q, v);
@@ -3313,8 +3309,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 initial[i] = alpha * guess[i];
                 residual[i] -= alpha * image[i];
             }
-            let rhs_norm = norm(&scaled_rhs);
-            let rest = norm(&pre.apply(&residual));
+            let rhs_norm = norm2(&scaled_rhs);
+            let rest = norm2(&pre.apply(&residual));
             recycled_norm = Some(rhs_norm);
             if rest <= rel * rhs_norm {
                 settled_trace = Some(KrylovTrace {
@@ -3347,7 +3343,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         };
         let mut x = match outcome {
             MinresOutcome::Converged(x) | MinresOutcome::ZeroRhs(x) => x,
-            MinresOutcome::Breakdown { x, residual } if residual <= rel * norm(&pre.apply(rhs)) => {
+            MinresOutcome::Breakdown { x, residual }
+                if residual <= rel * norm2(&pre.apply(rhs)) =>
+            {
                 x
             }
             MinresOutcome::Breakdown { residual, .. } => {
@@ -3412,7 +3410,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         } = call;
         let d = self.d();
         let s_lam = pre.apply(&local.rq_lam);
-        let n_lam = norm(&s_lam);
+        let n_lam = norm2(&s_lam);
         if !(n_lam > 0.0) {
             return Err(SiError::runtime("the orbit residual does not depend on β"));
         }
@@ -3434,9 +3432,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             .recip();
         let mut b = pre.apply(rhs);
         b.push(row * row_rhs);
-        let scale = norm(&b);
+        let scale = norm2(&b);
         let n = s_lam.len();
-        let residual_norm = norm(&b[..n]);
+        let residual_norm = norm2(&b[..n]);
         let rel = if residual_norm > 0.0 {
             rel * residual_norm / scale
         } else {
@@ -3476,7 +3474,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 top.push(row * (dot(&s_t, &y[..n]) + tangent.lam * column * y[n]));
                 Ok(top)
             };
-            let bnorm = norm(&b);
+            let bnorm = norm2(&b);
             let mut initial = vec![0.0; b.len()];
             let mut residual = b.clone();
             if let Some(guess) = recycled {
@@ -3495,7 +3493,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     }
                 }
             }
-            let rnorm = norm(&residual);
+            let rnorm = norm2(&residual);
             if !rnorm.is_finite() {
                 return Err(SiError::NonFinite {
                     quantity: std::borrow::Cow::Borrowed("the bordered residual norm"),
@@ -4290,7 +4288,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             self.linear.step = iteration;
             let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
             let s0 = pre.apply(&local.rq);
-            let n0 = norm(&s0);
+            let n0 = norm2(&s0);
             let (mut dq, dlam, linear) = match &constraint {
                 Constraint::Fixed => (
                     self.solve(&local, pre, point.k_count, &rhs, rel)?,
@@ -4521,8 +4519,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 trust_radius: Some(trust_radius),
                 accepted,
                 tolerance: target,
-                state_step_norm: norm(&dc),
-                weighted_step_norm: norm(&dq),
+                state_step_norm: norm2(&dc),
+                weighted_step_norm: norm2(&dq),
                 krylov_solver,
                 krylov_final_relative_residual,
             });
@@ -4565,7 +4563,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             settled = theta < 1.0 && theta / (1.0 - theta) * dz <= target;
             if matches!(constraint, Constraint::Fixed) {
                 if settled && g1 <= target {
-                    let n1 = norm(&s1);
+                    let n1 = norm2(&s1);
                     let _ = self.residual_contraction_step(n0, n1, rel, dz)?;
                     let correction =
                         self.simplified_fixed(&local, pre, &trial_local, point.k_count, rel)?;
@@ -4603,10 +4601,6 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             }
         }
     }
-}
-
-fn norm(v: &[f64]) -> f64 {
-    dot(v, v).sqrt()
 }
 
 /// Inexact-Newton forcing tolerance `rel = (1/2) * reach / g` in `(0, 1/2]`.
@@ -5521,7 +5515,7 @@ fn projected_morse_index<P: Pes>(
         }
         let mut vkink = crate::dct::cc_project(&xdot, local.grid.m, k_count, d, PI)?;
         project(&mut vkink, &local.rigid);
-        let vnorm = norm(&vkink);
+        let vnorm = norm2(&vkink);
         if xdot.iter().any(|value| !value.is_finite())
             || durations.iter().any(|value| !value.is_finite())
             || !vnorm.is_finite()
@@ -7462,7 +7456,7 @@ fn correct_seeded_orbit<P: Pes>(
         for value in &mut rhs {
             *value = -*value;
         }
-        let rhs_norm = norm(&pre.apply(&rhs));
+        let rhs_norm = norm2(&pre.apply(&rhs));
         if rhs_norm.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Err(SiError::runtime("the beta tangent right hand side is zero"));
         }
@@ -8909,7 +8903,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         for value in &mut rhs {
             *value = -*value;
         }
-        let rhs_norm = norm(&pre.apply(&rhs));
+        let rhs_norm = norm2(&pre.apply(&rhs));
         if !(rhs_norm.is_finite() && rhs_norm > 0.0) {
             return Err(SiError::runtime(
                 "the kink-separation tangent right hand side is not finite and positive",
@@ -9242,7 +9236,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         for value in &mut rhs {
             *value = -*value;
         }
-        let rhs_norm = norm(&pre.apply(&rhs));
+        let rhs_norm = norm2(&pre.apply(&rhs));
         if rhs_norm.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Err(SiError::runtime("the beta tangent right hand side is zero"));
         }
@@ -10704,8 +10698,8 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
                 stage: std::borrow::Cow::Borrowed("orbit_detection"),
             }));
         }
-        orbit_norms.push(norm(&left_projected));
-        orbit_norms.push(norm(&right_projected));
+        orbit_norms.push(norm2(&left_projected));
+        orbit_norms.push(norm2(&right_projected));
         even.push(
             left_projected
                 .iter()
@@ -10726,7 +10720,7 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
             stage: std::borrow::Cow::Borrowed("orbit_extent"),
         })
     })?;
-    let curvature_scale = norm(&saddle.values);
+    let curvature_scale = norm2(&saddle.values);
     if !curvature_scale.is_finite() {
         return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
             stage: std::borrow::Cow::Borrowed("saddle_curvature"),
@@ -10734,7 +10728,7 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
     }
     let tail_uncertainty: f64 = if k_count > 2 {
         ((k_count - 2)..k_count)
-            .map(|mode| norm(&to_basis(&coeff[mode * d..(mode + 1) * d])))
+            .map(|mode| norm2(&to_basis(&coeff[mode * d..(mode + 1) * d])))
             .sum()
     } else {
         0.0
@@ -11098,8 +11092,8 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
                 tolerance: hessian_tolerance,
             }));
         }
-        let left_curvature = norm(&left_operator);
-        let reflected_curvature = norm(&reflected_operator);
+        let left_curvature = norm2(&left_operator);
+        let reflected_curvature = norm2(&reflected_operator);
         if !left_curvature.is_finite() || !reflected_curvature.is_finite() {
             return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
                 stage: std::borrow::Cow::Borrowed("hessian_scale"),
@@ -23074,7 +23068,7 @@ pub(crate) mod tests {
             };
             let local = machine.local(&start)?;
             let pre = machine.precond(&local, start.k_count)?;
-            let n0 = norm(&pre.apply(&local.rq));
+            let n0 = norm2(&pre.apply(&local.rq));
             (0.5 * n0 * n0, n0)
         };
         let (kept, _, _, kept_steps) = fixed_attempt(
@@ -36559,7 +36553,7 @@ pub(crate) mod tests {
         machine.solve(&local, &pre, k0, &rhs, 0.125)?;
         assert_eq!(machine.last_krylov_solver, None);
         assert_eq!(machine.last_krylov.iterations, 0);
-        let shrink = 1.0e-3 / norm(&pre.apply(&rhs));
+        let shrink = 1.0e-3 / norm2(&pre.apply(&rhs));
         let small: Vec<f64> = rhs.iter().map(|value| shrink * value).collect();
         machine.solve_guess = Some(small.iter().rev().copied().collect());
         machine.solve(&local, &pre, k0, &small, 0.125)?;

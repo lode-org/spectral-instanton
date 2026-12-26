@@ -1,1 +1,1 @@
-Every run-time call of `exp`, `ln`, `log2`, `exp_m1`, `ln_1p`, `atan2` and `acos` goes to `rgsafemath-core`. Its results have the same bits on every CPU, while those of the system `libm` depend on whether the CPU has fused multiply-add. Results can change in their last digits.
+Every run-time call of `exp`, `ln`, `log2`, `exp_m1`, `ln_1p`, `atan2` and `acos` with a real argument goes to `rgsafemath-core`. Its results have the same bits on every CPU, while those of the system `libm` depend on whether the CPU has fused multiply-add. Results can change in their last digits.

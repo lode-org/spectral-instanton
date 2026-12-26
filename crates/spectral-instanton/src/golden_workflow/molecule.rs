@@ -50,7 +50,7 @@ use crate::rearrangements::{
 };
 use crate::potlibc::states::{Part, PotlibcStates, SecondOrder, StatesReader};
 use crate::potlibc::{PotlibcStatesConfig, SurfaceCharge};
-use crate::spectral::ExternalMotion;
+use crate::spectral::{molecule_is_linear, ExternalMotion};
 use crate::state_count::{Rotation, Rotor};
 use crate::units::KB_HARTREE;
 use crate::RgpotGate;
@@ -860,26 +860,32 @@ impl Engines {
     }
 
     /// Whether the product relaxes from the crossing point to a minimum. A symmetric geometry can
-    /// end on a saddle, which it leaves with a push along its softest vibration.
-    fn product_holds(&self, molecule: &Molecule, linear: bool, cost: &mut Cost) -> bool {
-        let masses = coordinate_masses(&molecule.masses_amu);
-        let mut look = || -> Option<bool> {
-            let softest = |well: &Well| well.softest_vibration(&masses).ok();
-            let well = self.product_well(&molecule.crossing, linear, cost)?;
-            let (mut curvature, mut push) = softest(well)?;
-            let mut from = well.coordinates.clone();
-            for _ in 0..PUSHES {
-                if curvature > 0.0 {
-                    break;
-                }
-                from.iter_mut().zip(&push).for_each(|(x, step)| *x += step);
-                let well = self.relax_product(&from, false, cost)?;
-                (curvature, push) = softest(&well)?;
-                from = well.coordinates;
-            }
-            Some(curvature > (SOFTEST_WELL * INVERSE_CM).powi(2))
+    /// end on a saddle, see [`Self::holds_from`].
+    fn product_holds(&self, crossing: &[f64], masses: &[f64], cost: &mut Cost) -> bool {
+        let mut look = || {
+            let linear = molecule_is_linear(crossing, masses).ok()?;
+            let well = self.product_well(crossing, linear, cost)?;
+            Some(self.holds_from(well, masses, PUSHES, cost))
         };
         *self.holds.get_or_init(|| look().unwrap_or(false))
+    }
+
+    /// Whether the product is at a minimum, or reaches one with at most `pushes` along the softest
+    /// vibration of a saddle. The two sides of a saddle can differ, and the molecule comes back
+    /// from a minimum on either one.
+    fn holds_from(&self, well: &Well, masses: &[f64], pushes: usize, cost: &mut Cost) -> bool {
+        let Ok((curvature, push)) = well.softest_vibration(masses) else {
+            return false;
+        };
+        if curvature > 0.0 || pushes == 0 {
+            return curvature > (SOFTEST_WELL * INVERSE_CM).powi(2);
+        }
+        [1.0, -1.0].into_iter().any(|side| {
+            let start = well.coordinates.iter().zip(&push);
+            let start: Vec<f64> = start.map(|(x, step)| x + side * step).collect();
+            self.relax_product(&start, false, cost)
+                .is_some_and(|well| self.holds_from(&well, masses, pushes - 1, cost))
+        })
     }
 }
 
@@ -1846,13 +1852,13 @@ impl Molecule {
             });
         }
         let returned = largest_return(solved).filter(|share| *share > DOUBTFUL_RETURN);
-        if let Some(share) = returned {
-            warnings.push(format!(
-                "the molecule vibrates in the product and comes back to the crossing point, with \
-                 {:.0} % of the correlation function of the harmonic surfaces. The rate has the \
-                 first pass only, so it can be much too high",
-                100.0 * share.min(1.0)
-            ));
+        if returned.is_some() {
+            warnings.push(
+                "the molecule vibrates in the product and comes back to the crossing point. The rate \
+                 has the first pass only. The later ones can make the true rate larger or smaller, \
+                 and by how much is not known here"
+                    .to_string(),
+            );
         }
         // An error of the instanton that is too small for a warning of its own adds up with it.
         let small = 0.0..=ln_certified(DOUBTFUL_FACTOR);
@@ -1934,7 +1940,7 @@ impl Molecule {
             );
         }
         warnings.extend(self.rigid_warning());
-        if checks().any(|check| check.quadratic.is_none()) {
+        if checks().any(|check| check.held_return.is_none() && check.quadratic.is_none()) {
             warnings.push(
                 "the rate is not checked against the integral over the time, because the harmonic \
                  surfaces have no path at this temperature"
@@ -2729,8 +2735,8 @@ impl<'a> Channel<'a> {
     ) -> Option<f64> {
         let held = without_free_bends(surfaces, self.molecule.engines.is_some()).ok()??;
         if let Some(engines) = &self.molecule.engines {
-            let linear = self.split.modes == 5;
-            if !engines.product_holds(self.molecule, linear, cost) {
+            let masses = coordinate_masses(&self.molecule.masses_amu);
+            if !engines.product_holds(&self.molecule.crossing, &masses, cost) {
                 return None;
             }
         }
@@ -3011,6 +3017,28 @@ mod tests {
             }
         }
         (energy, gradient)
+    }
+
+    /// A product that also bends down between its second and third bond, without a force at the
+    /// crossing point. `tilt` makes it fall on one side, and `wall` holds it on both.
+    fn bent_product(bond: Bond, tilt: f64, wall: f64) -> EngineEval {
+        Box::new(move |x: &[f64]| {
+            let (mut energy, mut gradient) = product_springs(x, Some(bond));
+            let apart = |j: usize| [0, 1, 2].map(|k| x[3 * j + k] - x[k]);
+            let bonds = [apart(2), apart(3)];
+            let lengths = bonds.map(|bond| blue_norm2(&bond));
+            let change = lengths[0] - lengths[1];
+            energy += -0.08 * change.powi(2) + tilt * change.powi(3) + wall * change.powi(4);
+            let slope = -0.16 * change + 3.0 * tilt * change.powi(2) + 4.0 * wall * change.powi(3);
+            for (j, sign) in [(0, 1.0), (1, -1.0)] {
+                for k in 0..3 {
+                    let part = sign * slope * bonds[j][k] / lengths[j];
+                    gradient[3 * (j + 2) + k] += part;
+                    gradient[k] -= part;
+                }
+            }
+            Ok((energy, gradient))
+        })
     }
 
     fn pyramid(hydrogen: [f64; 3], engines: bool) -> Molecule {
@@ -3912,25 +3940,7 @@ mod tests {
     /// warning at most.
     #[test]
     fn a_bend_without_a_force_brings_back_a_product_that_holds_together() {
-        let bent = |wall: f64| -> EngineEval {
-            Box::new(move |x: &[f64]| {
-                let (mut energy, mut gradient) = springs(x, true);
-                let apart = |j: usize| [0, 1, 2].map(|k| x[3 * j + k] - x[k]);
-                let bonds = [apart(2), apart(3)];
-                let lengths = bonds.map(|bond| blue_norm2(&bond));
-                let change = lengths[0] - lengths[1];
-                energy += -0.08 * change.powi(2) + wall * change.powi(4);
-                let slope = -0.16 * change + 4.0 * wall * change.powi(3);
-                for (j, sign) in [(0, 1.0), (1, -1.0)] {
-                    for k in 0..3 {
-                        let part = sign * slope * bonds[j][k] / lengths[j];
-                        gradient[3 * (j + 2) + k] += part;
-                        gradient[k] -= part;
-                    }
-                }
-                Ok((energy, gradient))
-            })
-        };
+        let bent = |wall: f64| bent_product(|step| pulled(step, 0.3, -0.12), 0.0, wall);
         let molecule = |wall: f64, engines: bool| {
             let mut molecule = pyramid([LIGHT; 3], true);
             let product = RefCell::new(RgpotGate::new(bent(wall)));
@@ -3955,6 +3965,80 @@ mod tests {
             .correlation_return
             .is_none_or(|share| share < DOUBTFUL_RETURN));
         assert!(!open.warning.unwrap_or_default().contains("comes back"));
+    }
+
+    /// The path of an inverted molecule has a negative time on the product, so the correlation
+    /// function is smallest outside the times of the normal regime.
+    #[test]
+    fn a_bend_without_a_force_does_not_hide_the_return_of_an_inverted_molecule() {
+        let bond: Bond = |step| pulled(step, 0.3, 0.3);
+        for engines in [false, true] {
+            let mut molecule = pyramid([LIGHT; 3], true);
+            let product = RefCell::new(RgpotGate::new(bent_product(bond, 0.0, 0.05)));
+            molecule.crossed[1] = State::of_engine(&product, &molecule.crossing).unwrap();
+            if engines {
+                molecule.engines.as_mut().unwrap().states[1] = product;
+            } else {
+                molecule.engines = None;
+            }
+            let row = molecule.thermal_row(1_000.0, 1e-4);
+            assert!(row.product_time_fraction.unwrap() < 0.0);
+            assert_eq!(row.status, "approximate", "{:?}", row.warning);
+            let warning = row.warning.unwrap();
+            assert!(warning.contains("comes back"));
+            assert!(!warning.contains("have no path"), "{warning}");
+        }
+    }
+
+    /// The saddle falls apart on one side and has a well on the other. The sign of a vibration
+    /// is arbitrary, so one of the two mirror images starts on the wrong side.
+    #[test]
+    fn a_product_that_holds_together_on_one_side_of_its_saddle_holds() {
+        let masses = coordinate_masses(&[14.003_074, LIGHT, LIGHT, LIGHT]);
+        let crossing = shipped("reactant").coordinates_bohr;
+        let holds = |tilt: f64| {
+            let bond: Bond = |step| pulled(step, 0.3, -0.12);
+            let states =
+                [0.0, tilt].map(|tilt| RefCell::new(RgpotGate::new(bent_product(bond, tilt, 0.0))));
+            Engines::new(states, 0.0, 0).product_holds(&crossing, &masses, &mut Cost::default())
+        };
+        assert_eq!([0.1, -0.1, 0.0].map(holds), [true, true, false]);
+    }
+
+    /// Three atoms in a row. The middle one sits between two wells, and the row stays straight
+    /// on the way into either of them.
+    #[test]
+    fn a_linear_product_that_stays_linear_holds() {
+        let row = |x: &[f64]| {
+            let (mut energy, mut gradient) = (0.0, vec![0.0; 9]);
+            let apart = |i: usize, j: usize| [0, 1, 2].map(|k| x[3 * j + k] - x[3 * i + k]);
+            let pairs = [(0, 1), (1, 2), (0, 2)];
+            let lengths = pairs.map(|(i, j)| blue_norm2(&apart(i, j)));
+            let (shift, sum) = (lengths[0] - lengths[1], lengths[0] + lengths[1]);
+            energy += -0.05 * shift.powi(2) + 0.2 * shift.powi(4);
+            energy += 0.15 * (sum - 4.0).powi(2) + 0.3 * (sum - lengths[2]);
+            let along = -0.1 * shift + 0.8 * shift.powi(3);
+            let stretch = 0.3 * (sum - 4.0) + 0.3;
+            for ((i, j), (length, slope)) in pairs.into_iter().zip(lengths.into_iter().zip([
+                stretch + along,
+                stretch - along,
+                -0.3,
+            ])) {
+                for (k, part) in apart(i, j).into_iter().enumerate() {
+                    gradient[3 * j + k] += slope * part / length;
+                    gradient[3 * i + k] -= slope * part / length;
+                }
+            }
+            Ok((energy, gradient))
+        };
+        let states = [(); 2].map(|()| {
+            let surface: EngineEval = Box::new(row);
+            RefCell::new(RgpotGate::new(surface))
+        });
+        let masses = coordinate_masses(&[15.994_915, LIGHT, 15.994_915]);
+        let crossing = [0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0];
+        let engines = Engines::new(states, 0.0, 0);
+        assert!(engines.product_holds(&crossing, &masses, &mut Cost::default()));
     }
 
     /// The product bends down a little along the bond that breaks, so nothing comes back. The

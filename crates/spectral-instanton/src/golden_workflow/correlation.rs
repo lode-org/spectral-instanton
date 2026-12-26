@@ -35,6 +35,10 @@ const HALVINGS: i32 = 30;
 const SLOW: f64 = 0.1;
 /// Below this product of a frequency and `beta` a direction is flat and has no period.
 const FLAT: f64 = 1e-5;
+/// Strides over half the time in the search for the line where the function is smallest.
+const STRIDES: f64 = 8.0;
+/// Most strides of this search, to eight times the whole time.
+const MOST_STRIDES: u32 = 128;
 
 /// One surface in its vibrations. An unstable one has an imaginary frequency.
 struct Vibrations {
@@ -400,20 +404,23 @@ impl Correlation {
 
     /// The return on the line where the function is smallest on the real axis. Between two
     /// bound surfaces its logarithm is convex, so there is one such line, and no path is needed
-    /// to find it. `None` when a surface is not bound.
+    /// to find it. In the inverted regime it is before zero or after the whole time. `None` when
+    /// a surface is not bound.
     pub fn returned_without_path(&self) -> Option<f64> {
         let mut frequencies = self.states.iter().flat_map(|state| &state.frequencies);
         if !frequencies.all(|w| w.im == 0.0 && w.re > 0.0) {
             return None;
         }
         let step = 1e-3 * self.beta;
-        let [low, high] = [2.0 * step, self.beta - 2.0 * step];
         let rise = |s: f64| Some(self.log_start(s + step)? - self.log_start(s - step)?);
-        if !(rise(low)? < 0.0 && rise(high)? > 0.0) {
-            return None;
-        }
-        let falls = |s: f64| rise(s).is_some_and(|rise| rise < 0.0);
-        self.behaviour(bisect(low, high, falls))?.returned
+        let half = 0.5 * self.beta;
+        let stride = -half.copysign(rise(half)?) / STRIDES;
+        let falls = |s: f64| rise(s).is_some_and(|rise| rise * stride < 0.0);
+        // The function also rises towards the singularity where the trace stops to converge.
+        let mut places = (1..=MOST_STRIDES).map(|k| half + f64::from(k) * stride);
+        let behind = places.find(|s| !falls(*s))?;
+        self.behaviour(bisect(behind - stride, behind, falls))?
+            .returned
     }
 
     fn returned(&self, modulus: &impl Fn(f64) -> f64, half: f64, width: f64) -> Option<f64> {
@@ -774,6 +781,28 @@ mod tests {
             let without = Correlation::new(held, beta).unwrap();
             let returned = without.returned_without_path().unwrap();
             assert!((returned - expected).abs() < 0.01, "{kelvin} K: {returned}");
+        }
+    }
+
+    /// One of two equal vibrations has the forces, so all of the function comes back after each
+    /// period. The path has the share `f` of its time on the product, below 0 and above 1 in the
+    /// inverted regime.
+    #[test]
+    fn the_return_is_found_wherever_the_path_has_its_time() {
+        let curvature = 0.01_f64.powi(2);
+        let hessian = [curvature, 0.0, 0.0, curvature];
+        for f in [-3.3_f64, -0.3, 0.0005, 0.4, 0.9995, 1.3, 4.3] {
+            let force: f64 = 0.02;
+            let slopes = [[force, 0.0], [force * (1.0 - 1.0 / f), 0.0]];
+            let scale = force / slopes[1][0].abs().max(force);
+            let slopes = slopes.map(|slope| slope.map(|part| part * scale));
+            let surfaces = [0, 1].map(|k| (0.0, &slopes[k][..], &hessian[..]));
+            let correlation = Correlation::new(surfaces, 300.0).unwrap();
+            let returned = correlation.returned_without_path();
+            assert!(
+                returned.is_some_and(|share| (share - 1.0).abs() < 1e-6),
+                "{f}: {returned:?}"
+            );
         }
     }
 

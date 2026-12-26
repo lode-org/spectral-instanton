@@ -390,6 +390,12 @@ pub(crate) fn locate<P: Pes>(
         if !length.is_finite() {
             return Err(missed("The search for one met a flat direction".into()));
         }
+        if !newton && farthest(&x, &of_modes) > 2.0 * length {
+            // What is left is shorter than the way from the place of these modes. A soft
+            // mode can curve the other way here, and the step then leads away.
+            again = true;
+            continue;
+        }
         if !newton && length <= FOUND {
             return Err(missed(format!(
                 "The search for one ended where the surface curves down in {} directions",
@@ -555,6 +561,65 @@ mod tests {
 
         fn has_directional_second_derivative(&self) -> bool {
             false
+        }
+    }
+
+    /// Barrier or well along x with a soft mode across it that is stable there
+    /// and not at `x > 2e-4`.
+    struct Turning(Target);
+
+    impl Turning {
+        fn curvatures(&self, x: &[f64]) -> [f64; 3] {
+            let along = match self.0 {
+                Target::Saddle => -0.06,
+                Target::Minimum => 0.06,
+            };
+            [along, 0.2, 1.0e-5 - 0.05 * x[0]]
+        }
+    }
+
+    impl Pes for Turning {
+        fn evaluate(&mut self, x: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            let c = self.curvatures(x);
+            let energy = 0.5 * (0..3).map(|i| c[i] * x[i] * x[i]).sum::<f64>();
+            PesDeriv {
+                energy: vec![energy],
+                gradient: Some(vec![
+                    c[0] * x[0] - 0.025 * x[2] * x[2],
+                    c[1] * x[1],
+                    c[2] * x[2],
+                ]),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let c = self.curvatures(x);
+            let mixed = -0.05 * x[2];
+            Ok(vec![
+                c[0] * v[0] + mixed * v[2],
+                c[1] * v[1],
+                c[2] * v[2] + mixed * v[0],
+            ])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_mode_that_is_unstable_only_at_the_file_does_not_refuse_it() {
+        for target in [Target::Saddle, Target::Minimum] {
+            // The first file has no force along the soft mode, the second a small one.
+            for off in [0.0, 1.0e-5] {
+                let start = [0.008, 0.0, off];
+                let surface = &mut Turning(target);
+                let search = locate(target, surface, &start, &[AMU; 3], false, false);
+                let found = search.expect("search").found.expect("another geometry");
+                assert!(found.x.iter().all(|x| x.abs() < 1.0e-8), "{:?}", found.x);
+                assert!(found.forces < 10, "{} forces", found.forces);
+            }
         }
     }
 

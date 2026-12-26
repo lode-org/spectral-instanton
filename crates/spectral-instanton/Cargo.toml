@@ -22,7 +22,7 @@ gauss-jacobi-quad = { version = "0.6.1", default-features = false, features = ["
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 lapack = "0.19"
 libc = "0.2"
-rgsafemath-core = { version = "0.12", features = ["ndarray"] }
+rgsafemath-core = { version = "0.14", features = ["ndarray"] }
 libloading = "0.8"
 rayon = "1.12.0"
 # rgsaddle asks for the same two versions. The C ABI of each may be linked once.
@@ -236,3 +236,7 @@ crate-type = ["cdylib"]
 # An independent reference for the elementary functions.
 libm = "=0.2.16"
 serde_json = "1.0.154"
+
+# rgsafemath 0.14 is not on crates.io. This revision has its kernels.
+[patch.crates-io]
+rgsafemath-core = { git = "https://github.com/OmniPotentRPC/rgsafemath", rev = "6a33a666623ec74e2bcace8f5ade8d6e053407b9" }

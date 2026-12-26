@@ -246,6 +246,28 @@ fn a_soft_bath_without_a_barrier_has_a_rate_close_to_the_exact_one() {
     }
 }
 
+/// The classical time on the product is longer than the shortest one of the solver, and still
+/// too short for a path.
+#[test]
+fn a_soft_bath_almost_without_a_barrier_has_a_rate_close_to_the_exact_one() {
+    for force in ["39.99996", "-39.99996"] {
+        let changes = [
+            ("cutoff_cm1 = 500.0", "cutoff_cm1 = 5.0"),
+            (
+                "driving_force_kcal_mol = 10.0",
+                &*format!("driving_force_kcal_mol = {force}"),
+            ),
+        ];
+        let name = format!("almost-no-barrier{force}");
+        let report = report(&golden_rule(&bath(&name, &changes), &[]));
+        let row = &report["results"][0];
+        assert_ne!(row["status"], "refused", "{row}");
+        let ratio = number(row, "ratio_to_classical") / number(row, "exact_ratio_to_classical");
+        assert!((ratio - 1.0).abs() < 1e-3, "{row}");
+        assert!(number(row, "ln_rate_error") < 0.02, "{row}");
+    }
+}
+
 /// Far above the reorganization energy the stiff modes of a cold bath move only close to the
 /// hop. Elements of one length did not resolve this.
 #[test]

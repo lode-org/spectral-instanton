@@ -655,7 +655,7 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
             .filter(|&change| order >= FIRST_ACCEPTED_ORDER && change <= refinement.tolerance);
         levels.push(level);
         if let (Some(factor), Some(mut rate), Some(change)) = (factor, rate, change) {
-            factor.estimate(pair, options.free_cartesian, &mut rate)?;
+            factor.estimate(pair, options, &mut rate)?;
             rate.error.hessians = Some(change);
             return Ok(PathCurvatureRate {
                 rate,
@@ -679,11 +679,12 @@ pub fn lobatto_golden_rule_path_rate<R: Pes, P: Pes>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nonadiabatic_lobatto::mesh::equal_shares;
 
     #[test]
     fn arc_length_of_a_parabola() {
         // One element of degree 2 is the parabola (xi, xi^2).
-        let mesh = PanelMesh::new(2, [1, 1], 2, 3).unwrap();
+        let mesh = PanelMesh::new(2, equal_shares([1, 1]), 2, 3).unwrap();
         let bubble = lobatto_shapes_at(2, 0.0).unwrap().values[2];
         let mut z = vec![0.0; mesh.layout.n_coord + 1];
         let offsets = mesh.layout.element_offsets(0, 0);

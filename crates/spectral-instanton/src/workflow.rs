@@ -102,6 +102,9 @@ pub enum WorkflowCommand {
     Scan,
 }
 
+/// Largest `target`. Looser ones were not tested.
+const LARGEST_TARGET: f64 = 0.1;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowConfig {
@@ -122,6 +125,11 @@ pub struct WorkflowConfig {
     pub determinant: crate::DeterminantRoute,
     #[serde(default)]
     pub strictness: Strictness,
+    /// Largest accepted bar of `ln κ`, 1e-4 without the key. The solver shares it
+    /// out between the orbit and the determinant, and refuses a temperature
+    /// whose bar is larger, with exceptions, see [`StoppingBar::target_met`].
+    #[serde(default)]
+    pub target: Option<f64>,
     #[serde(default)]
     pub kb_convention: KbConvention,
     /// Give the rate that holds through the crossover beside the plain one.
@@ -340,6 +348,8 @@ pub struct WorkflowReport {
     pub command: WorkflowCommand,
     pub system: String,
     pub strictness: Strictness,
+    /// See [`WorkflowConfig::target`].
+    pub target: f64,
     pub kb_convention: KbConvention,
     pub pes: String,
     /// Absent on a surface that is not an rgpot engine.
@@ -400,6 +410,39 @@ pub struct RateRecord {
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_constant: Option<RowRateConstants>,
+}
+
+/// Why the bar of an accepted rate is above the target. `None` when it is not.
+fn above_target(
+    target: f64,
+    bar: f64,
+    formula: Option<RateFormula>,
+    products: Option<f64>,
+) -> Option<String> {
+    if bar <= target {
+        return None;
+    }
+    // A rate is refused above the target, except for what the noise of the
+    // products adds to the determinant.
+    let noisy = bar - products.unwrap_or(0.0) > target;
+    let source = match (formula, products) {
+        (Some(RateFormula::Gaussian), _) if noisy => {
+            "the forces are noisy, and what that does to the determinant is not limited by the \
+             target"
+                .to_string()
+        }
+        (Some(RateFormula::Gaussian), Some(products)) if products > 0.0 => format!(
+            "the Hessian-vector products are differences of forces, and their estimated error of \
+             {products:.1e} is added after the target was checked"
+        ),
+        (Some(RateFormula::BendIntegrated | RateFormula::RotationIntegrated), _) => {
+            "the target does not limit the error of the integral over the soft mode".to_string()
+        }
+        _ => "the target does not limit every part of it".to_string(),
+    };
+    Some(format!(
+        "the bar {bar:.1e} is above the target {target:.1e}: {source}"
+    ))
 }
 
 /// Formula of a returned `ln_kappa`.
@@ -652,12 +695,27 @@ pub struct StoppingBar {
     /// Estimated error of `ln κ` from products that are differences of
     /// forces. `None` where it is not estimated.
     pub products: Option<f64>,
+    /// Whether `total` is at most the target. It can be more in a row that has
+    /// a rate, because the target does not limit three errors:
+    /// [`Self::products`], that of noisy forces in the determinant, and that
+    /// of the integral over a soft mode.
+    pub target_met: Option<bool>,
+    /// Why `total` is above the target.
+    pub above_target: Option<String>,
 }
 
 impl StoppingBar {
     fn add_products(&mut self, error: Option<f64>) {
         self.products = error;
         self.total = self.total.map(|total| total + error.unwrap_or(0.0));
+    }
+
+    fn compare(&mut self, target: f64, formula: Option<RateFormula>) {
+        let Some(total) = self.total else {
+            return;
+        };
+        self.target_met = Some(total <= target);
+        self.above_target = above_target(target, total, formula, self.products);
     }
 }
 
@@ -833,6 +891,7 @@ pub fn execute(
         command,
         system: config.system.name.clone(),
         strictness: config.strictness,
+        target: target(config),
         kb_convention: config.kb_convention,
         pes: config.pes.kind().to_string(),
         hvp: None,
@@ -848,6 +907,20 @@ pub fn execute(
         rate_constant: None,
         orbit_file: None,
     };
+    run_surface(config, command, geometry.as_ref(), &mut report)?;
+    let target = report.target;
+    for row in &mut report.results {
+        row.stopping_bar.compare(target, row.formula);
+    }
+    Ok(report)
+}
+
+fn run_surface(
+    config: &WorkflowConfig,
+    command: WorkflowCommand,
+    geometry: Option<&Geometry>,
+    report: &mut WorkflowReport,
+) -> Result<(), SiError> {
     match &config.pes {
         PesConfig::Eckart {
             opacity,
@@ -879,7 +952,7 @@ pub fn execute(
                             roundoff: Some(rate.roundoff_bar),
                             symmetry: Some(rate.symmetry_bar),
                             products: Some(0.0),
-                            interpolation: None,
+                            ..StoppingBar::default()
                         },
                         evaluations: Evaluations {
                             forces: rate.forces,
@@ -927,7 +1000,7 @@ pub fn execute(
                 &system,
                 || eckart_options(config),
                 vec![],
-                &mut report,
+                report,
                 &mut |_| SurfaceSnapshot::default(),
             );
         }
@@ -954,10 +1027,10 @@ pub fn execute(
                 .first()
                 .copied()
                 .ok_or_else(|| SiError::runtime("proton toy returned no saddle energy"))?;
-            run_generic(config, command, &proton, energy, &mut pes, &mut report);
+            run_generic(config, command, &proton, energy, &mut pes, report);
         }
         PesConfig::Cbe { library } => {
-            let geometry = require_geometry(geometry.as_ref(), "CBE")?;
+            let geometry = require_geometry(geometry, "CBE")?;
             crate::cbe::check_atoms(&geometry.symbols, &geometry.coordinates_bohr)?;
             let mut pes = CbePes::open(library)?;
             let point = pes.evaluate(
@@ -977,7 +1050,7 @@ pub fn execute(
                     .gradient
                     .ok_or_else(|| SiError::runtime("CBE returned no gradient"))
             })?;
-            run_generic(config, command, geometry, energy, &mut pes, &mut report);
+            run_generic(config, command, geometry, energy, &mut pes, report);
         }
         PesConfig::Rgpot {
             engine,
@@ -986,7 +1059,7 @@ pub fn execute(
             hvp_step_bohr,
             check_periodic_images,
         } => {
-            let geometry = require_geometry(geometry.as_ref(), "rgpot")?;
+            let geometry = require_geometry(geometry, "rgpot")?;
             let (mut pes, stats, source) = engine_gate(
                 engine,
                 engine_config,
@@ -1007,7 +1080,7 @@ pub fn execute(
                 geometry,
                 energy,
                 &mut pes,
-                &mut report,
+                report,
                 |gate| engine_stats(gate, &stats),
                 |system, beta, products, calls, free| {
                     engine_step_error(&stats, source, system, beta, products, calls, free).map(Some)
@@ -1017,15 +1090,16 @@ pub fn execute(
         PesConfig::Potlibc(potlibc) => {
             let opened = crate::potlibc::open_surface(
                 potlibc,
-                geometry.as_ref().map(|geometry| crate::potlibc::Atoms {
+                geometry.map(|geometry| crate::potlibc::Atoms {
                     symbols: &geometry.symbols,
                     coordinates_bohr: &geometry.coordinates_bohr,
                 }),
             )?;
+            let published;
             let geometry = match opened.reference {
                 Some(reference) => {
                     report.geometry = Some(reference.origin);
-                    Some(Geometry {
+                    published = Geometry {
                         masses_au: masses_au(
                             config.system.masses_amu.as_deref(),
                             reference.symbols.len(),
@@ -1036,12 +1110,13 @@ pub fn execute(
                         coordinates_bohr: reference.coordinates_bohr,
                         cell_angstrom: [0.0; 9],
                         periodic_axes: [false; 3],
-                    })
+                    };
+                    Some(&published)
                 }
                 None => geometry,
             };
-            check_geometry(config, command, geometry.as_ref())?;
-            let geometry = require_geometry(geometry.as_ref(), "potlibc")?;
+            check_geometry(config, command, geometry)?;
+            let geometry = require_geometry(geometry, "potlibc")?;
             report.charge = Some(opened.charge);
             let (mut pes, surface) = (opened.gate, opened.handle);
             let energy = pes.one(&geometry.coordinates_bohr)?.0;
@@ -1052,7 +1127,7 @@ pub fn execute(
                 geometry,
                 energy,
                 &mut pes,
-                &mut report,
+                report,
                 move |gate| {
                     let latched = gate.take_failure();
                     SurfaceSnapshot {
@@ -1077,7 +1152,7 @@ pub fn execute(
         } => {
             #[cfg(feature = "gpridge")]
             {
-                let geometry = require_geometry(geometry.as_ref(), "gpridge")?;
+                let geometry = require_geometry(geometry, "gpridge")?;
                 let (mut oracle, oracle_stats, source) = build_oracle(oracle, geometry)?;
                 report.hvp = source;
                 let energy = oracle.saddle_energy(&geometry.coordinates_bohr)?;
@@ -1103,7 +1178,7 @@ pub fn execute(
                     geometry,
                     energy,
                     &mut pes,
-                    &mut report,
+                    report,
                     move |gp| gpridge_stats(gp, &oracle_stats),
                     |_, _, _, _, _| Ok(None),
                 );
@@ -1118,7 +1193,7 @@ pub fn execute(
             }
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 fn command_temperatures(config: &WorkflowConfig, command: WorkflowCommand) -> &[f64] {
@@ -1135,9 +1210,34 @@ fn certify_options(config: &WorkflowConfig) -> CertifyOptions {
     }
 }
 
+/// See [`WorkflowConfig::target`].
+fn target(config: &WorkflowConfig) -> f64 {
+    config
+        .target
+        .unwrap_or(crate::hill::LN_KAPPA_CERTIFICATION_BAR)
+}
+
+fn validate_target(config: &WorkflowConfig) -> Result<(), SiError> {
+    let Some(target) = config.target else {
+        return Ok(());
+    };
+    if !(target > 0.0 && target <= LARGEST_TARGET) {
+        return Err(SiError::value(format!(
+            "target is an error of ln kappa: give a number above 0 and up to {LARGEST_TARGET}"
+        )));
+    }
+    if config.strictness == Strictness::Certified {
+        return Err(SiError::value(
+            "strictness = \"certified\" has its own tighter tolerances and takes no target",
+        ));
+    }
+    Ok(())
+}
+
 fn eckart_options(config: &WorkflowConfig) -> ColdOptions<'static> {
     ColdOptions {
         certify: certify_options(config),
+        ln_kappa_target: target(config),
         ..ColdOptions::default()
     }
 }
@@ -1206,6 +1306,7 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     if let Some(settings) = &config.rate_constant {
         settings.validate(config, geometry)?;
     }
+    validate_target(config)?;
     validate_interpolation(config)?;
     uniform::validate(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
@@ -1610,6 +1711,7 @@ fn run_rows<P: Pes>(
                 uniform::record(
                     pes,
                     &system,
+                    target(config),
                     temperature,
                     effective,
                     started,
@@ -1891,6 +1993,7 @@ fn cold_options(config: &WorkflowConfig) -> ColdOptions<'static> {
         estimate: Default::default(),
         principal_axes: false,
         curvature: orbit_route(config).into(),
+        ln_kappa_target: target(config),
         ..ColdOptions::default()
     }
 }
@@ -2144,8 +2247,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
-            products: None,
-            interpolation: None,
+            ..StoppingBar::default()
         },
         evaluations: Evaluations {
             forces: rate.forces + abandoned_forces,
@@ -2386,6 +2488,8 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 "internal_rotation_refusal",
                 "bar_products",
                 "hessians",
+                "target",
+                "target_met",
             ])
             .into_iter()
             .chain(["charge", "charge_note"]),
@@ -2540,6 +2644,14 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                         row.evaluations
                             .hessians
                             .map(|value| value.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    report.target.to_string(),
+                    publish_cell(
+                        refused,
+                        row.stopping_bar
+                            .target_met
+                            .map(|met| met.to_string())
                             .unwrap_or_default(),
                     ),
                 ])
@@ -4374,11 +4486,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,warning,charge,charge_note"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,warning,charge,charge_note"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,,,,,,,,,,,,,,,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -4555,6 +4667,8 @@ mod tests {
                 symmetry: Some(1.25),
                 products: Some(0.0),
                 interpolation: None,
+                target_met: Some(false),
+                above_target: Some("the bar is above the target".to_string()),
             },
             evaluations: Evaluations {
                 forces: 8,
@@ -4747,6 +4861,7 @@ mod tests {
             command: WorkflowCommand::Rate,
             system: "toy".to_string(),
             strictness: Strictness::Production,
+            target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             kb_convention: KbConvention::Codata2018,
             pes: "toy".to_string(),
             hvp: None,
@@ -5450,6 +5565,211 @@ mod tests {
         assert!(symmetry > 0.0);
         assert_eq!(total, determinant + orbit + roundoff + symmetry);
         assert_ne!(total, determinant + orbit + roundoff);
+    }
+
+    fn proton(settings: &str) -> WorkflowConfig {
+        toml::from_str(&format!(
+            "temperatures = [150.0]\nkb_convention = \"pre_codata\"\nuniform = false\n{settings}\n\
+             [system]\nname = \"toy\"\n[pes]\nkind = \"proton\"\n"
+        ))
+        .expect("config")
+    }
+
+    #[test]
+    fn the_target_sets_every_tolerance_and_limits_the_bar() {
+        let run = |settings: &str| {
+            let report = execute(&proton(settings), WorkflowCommand::Rate).expect("proton rate");
+            let row = report.results[0].clone();
+            assert_eq!(row.status, "ok", "{settings}");
+            assert_eq!(row.stopping_bar.target_met, Some(true), "{settings}");
+            assert_eq!(row.stopping_bar.above_target, None, "{settings}");
+            (report.target, row)
+        };
+        let calls = |row: &RateRecord| row.evaluations.forces + 2 * row.evaluations.hvps;
+        let (target, default) = run("");
+        assert_eq!(target, 1e-4);
+        let (_, same) = run("target = 1e-4");
+        assert_eq!(same.ln_kappa, default.ln_kappa);
+        assert_eq!(calls(&same), calls(&default));
+
+        let (_, tight) = run("target = 1e-7\norbit = \"direct\"");
+        let reference = tight.ln_kappa.expect("rate");
+        for orbit in ["direct", "interpolated"] {
+            for determinant in ["direct", "interpolated"] {
+                for target in [1e-3, 1e-2, 1e-1] {
+                    let (stated, loose) = run(&format!(
+                        "target = {target:e}\norbit = \"{orbit}\"\ndeterminant = \"{determinant}\""
+                    ));
+                    assert_eq!(stated, target);
+                    let bar = loose.stopping_bar.total.expect("bar");
+                    assert_eq!(loose.stopping_bar.orbit, Some(0.5 * target));
+                    assert!(bar <= target);
+                    assert!((loose.ln_kappa.expect("rate") - reference).abs() <= bar);
+                    assert!(calls(&loose) < calls(&tight));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_that_no_solve_can_follow_is_refused_by_name() {
+        for settings in [
+            "target = 0.0",
+            "target = -1e-3",
+            "target = nan",
+            "target = 0.2",
+            "target = 1e-3\nstrictness = \"certified\"",
+        ] {
+            let error = execute(&proton(settings), WorkflowCommand::Rate)
+                .err()
+                .unwrap_or_else(|| panic!("{settings} was accepted"));
+            assert!(error.to_string().contains("target"), "{settings}: {error}");
+        }
+        // A bar that rounding keeps above the target is no rate. The opening
+        // basis already rounds the action above the tighter one, so the orbit
+        // search is not started for it.
+        for target in ["1e-11", "1e-13"] {
+            let settings = format!("target = {target}");
+            let report = execute(&proton(&settings), WorkflowCommand::Rate).expect("report");
+            let row = &report.results[0];
+            assert_eq!(row.status, "refused", "{target}");
+            assert_eq!(row.stopping_bar.target_met, None, "{target}");
+            let reason = row.refusal.as_ref().map_or("", |refusal| &refusal.reason);
+            assert_eq!(
+                reason.contains("rounding of the action"),
+                target == "1e-13",
+                "{target}: {reason}"
+            );
+        }
+    }
+
+    /// The proton model with noise in its products, which repeats at the same
+    /// geometry and direction. The independent products carry other noise.
+    struct NoisyWell {
+        well: crate::CoupledWell,
+        noise: f64,
+    }
+
+    impl NoisyWell {
+        fn noisy(&mut self, x: &[f64], v: &[f64], seed: u64) -> Result<Vec<f64>, SiError> {
+            let length = v.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let mut state = seed;
+            for value in x.iter().chain(v) {
+                state = (state ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                state ^= state >> 29;
+            }
+            let mut product = self.well.product(x, v)?;
+            for value in &mut product {
+                state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                state ^= state >> 32;
+                let unit = (state >> 11) as f64 / (1_u64 << 52) as f64 - 1.0;
+                *value += self.noise * unit * length;
+            }
+            Ok(product)
+        }
+    }
+
+    impl Pes for NoisyWell {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::PesDeriv {
+            self.well.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.noisy(x, v, 0x51)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.noisy(x, v, 0xa7).map(Some)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// Only the noise puts these bars above the target. The rate is kept, and
+    /// the row does not count as inside the target.
+    #[test]
+    fn noise_that_puts_the_bar_above_the_target_is_named_in_the_row() {
+        /// Hartree/bohr^2. Its bars are 3.6e-3 and 6.6e-3 with these targets.
+        const NOISE: f64 = 1.5e-6;
+        let masses = crate::coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let e_ts = crate::CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let row = |noise: f64, target: f64| {
+            let mut pes = NoisyWell {
+                well: crate::CoupledWell::new(1.0),
+                noise,
+            };
+            let options = ColdOptions {
+                ln_kappa_target: target,
+                ..ColdOptions::default()
+            };
+            let beta = 1.0 / (KB_DEFAULT * 150.0);
+            let rate = crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)
+                .unwrap_or_else(|error| panic!("noise {noise:e}, target {target:e}: {error}"));
+            let mut row = record_from_cold(150.0, rate, Instant::now());
+            row.stopping_bar.compare(target, row.formula);
+            row
+        };
+        let quiet = row(0.0, 1e-4);
+        assert_eq!(quiet.stopping_bar.target_met, Some(true));
+        let exact = quiet.ln_kappa.expect("rate");
+        for target in [1e-4, 1e-3] {
+            let noisy = row(NOISE, target);
+            let bar = &noisy.stopping_bar;
+            let total = bar.total.expect("bar");
+            assert!(total > target && total <= target + 1e-2, "{total}");
+            assert!((noisy.ln_kappa.expect("rate") - exact).abs() <= total);
+            assert_eq!(bar.target_met, Some(false));
+            let reason = bar.above_target.as_ref().expect("a reason");
+            assert!(reason.contains("noisy"), "{reason}");
+        }
+        // A target that has room for the noise is met.
+        let loose = row(NOISE, 5e-2).stopping_bar;
+        assert_eq!((loose.target_met, loose.above_target), (Some(true), None));
+    }
+
+    #[test]
+    fn an_error_added_after_the_check_is_named_in_the_row() {
+        let shown = |formula, products| {
+            let mut row = measurement_row("ok", None);
+            row.formula = Some(formula);
+            row.stopping_bar = StoppingBar {
+                total: Some(5e-5),
+                ..StoppingBar::default()
+            };
+            row.stopping_bar.add_products(Some(products));
+            row.stopping_bar.compare(1e-4, row.formula);
+            let bar = row.stopping_bar.clone();
+            let text = render(&report_of(row), OutputFormat::Text).expect("text");
+            (bar, text)
+        };
+        let (bar, text) = shown(RateFormula::Gaussian, 2e-5);
+        assert_eq!((bar.target_met, bar.above_target), (Some(true), None));
+        assert!(!text.contains("above the target"), "{text}");
+
+        let (bar, text) = shown(RateFormula::Gaussian, 3e-4);
+        let reason = bar.above_target.expect("a reason");
+        assert_eq!(bar.target_met, Some(false));
+        assert!(reason.contains("differences of forces"), "{reason}");
+        assert!(text.contains("3.5e-4 (above the target)"), "{text}");
+        assert!(text.contains(&format!("150 K: {reason}")), "{text}");
+
+        let (bar, _) = shown(RateFormula::BendIntegrated, 3e-4);
+        let reason = bar.above_target.expect("a reason");
+        assert!(reason.contains("soft mode"), "{reason}");
     }
 
     #[test]

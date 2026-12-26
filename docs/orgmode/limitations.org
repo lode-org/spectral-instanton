@@ -105,7 +105,9 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 * What is not checked about a potlibc surface
 - potlibc publishes elements and not which atom of an element is which. The surface =ch52008=, for example, is for the atoms H C H H H H, and the last of them is the one that comes in. The other four hydrogen atoms are equal, and exchanging two of these changes nothing. A geometry with the incoming atom in one of their places passes the check, and then usually has no stationary point there.
 - The published order is taken as true. A surface for which potlibc publishes a wrong order accepts the wrong geometry.
-- potlibc publishes no charge. =kind = "potlibc"= takes the H_{3}^{+} surfaces to have the charge one and all others none.
+- The charge is only what potlibc says. It changes nothing in the calculation. Where potlibc does not know it, the report says so and =pes.charge= is not checked.
+- potlibc 0.2.2 and older publish no charge. Their H_{3}^{+} surfaces also do not give the ground state.
+- A published geometry is checked for its forces and not for being the saddle point of the reaction that is meant.
 - A surface that is wrong but gives finite numbers that are not all zero is not noticed.
 
 * The golden-rule path rate

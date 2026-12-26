@@ -5,8 +5,8 @@ use super::nested::Rules;
 use super::reference_element::Element;
 use super::stationary::{Problem, Stationary};
 use super::{
-    NoRate, PI, Refusal, RefusedBranch, LARGEST_COUPLING_CHANGE, LARGEST_GAP, LEAST_DEPTH,
-    NEAR_CROSSOVER,
+    NoRate, PI, Refusal, RefusedBranch, FAR_FROM_CROSSOVER, LARGEST_COUPLING_CHANGE,
+    LARGEST_DISAGREEMENT, LARGEST_GAP, LEAST_DEPTH, NEAR_CROSSOVER,
 };
 use crate::error::SiError;
 use crate::quad::{barycentric_weights, lagrange_cardinals};
@@ -92,8 +92,8 @@ pub(super) struct Contribution {
     /// It is zero until [`Surface::integrate_time`].
     pub(super) rate: Result<f64, NoRate>,
     /// See [`Fluctuation`](super::prefactor::Fluctuation).
-    response: f64,
-    curvature: f64,
+    pub(super) response: f64,
+    pub(super) curvature: f64,
     /// Action below the path at rest on the barrier, for a pair of nuclear flux operators
     /// with a maximum in `tau`. It is infinite for all others.
     pub(super) depth: f64,
@@ -146,9 +146,8 @@ impl Surface {
     /// after the other, until the rest is one.
     fn integrate_time(&mut self) {
         while self.known().next().is_some() {
-            let width = -self.sum(|p| p.flux * p.curvature) / self.sum(|p| p.flux);
+            let (width, integral) = self.time_width();
             if width > 0.0 && self.time_spread(width) <= LARGEST_TIME_SPREAD {
-                let integral = (2.0 * PI / width).sqrt();
                 for path in self.paths.iter_mut().filter(|p| p.rate.is_ok()) {
                     path.rate = Ok((path.flux - path.response / width) * integral);
                 }
@@ -163,6 +162,13 @@ impl Surface {
                 }
             }
         }
+    }
+
+    /// Second derivative of minus the action by the imaginary time, as the mean over the
+    /// paths with a rate, and the integral of the Gaussian in real time that it gives.
+    pub(super) fn time_width(&self) -> (f64, f64) {
+        let width = -self.sum(|p| p.flux * p.curvature) / self.sum(|p| p.flux);
+        (width, (2.0 * PI / width).sqrt())
     }
 
     /// Next order of the integral of the paths with a rate over real time by the spread of
@@ -520,16 +526,25 @@ impl<'a> Branches<'a> {
     }
 
     /// The surface of the rate: that with the smallest cost, or a distant one when paths
-    /// with an unknown rate are a relevant part of `c(0)` there, or when the maximum of the
-    /// action is so flat that the integral over time is too large.
+    /// with an unknown rate are a relevant part of `c(0)` there, when the maximum of the
+    /// action is so flat that the integral over time is too large, or when the rate differs
+    /// from that of the distant one by more than [`LARGEST_DISAGREEMENT`] far from the
+    /// crossover.
     pub(super) fn choose(&self, grids: &Grids, refine: bool) -> Result<Choice, SiError> {
         let surface = self.best(&grids.near, refine)?;
         let unknown = surface.hopping_share(Contribution::is_unknown);
-        let distant = if unknown > LARGEST_GAP || surface.action_margin() < NEAR_CROSSOVER {
+        let margin = surface.action_margin();
+        let unreliable = unknown > LARGEST_GAP || margin < NEAR_CROSSOVER;
+        let distant = if unreliable || margin > FAR_FROM_CROSSOVER {
             self.distant(&grids.distant)
         } else {
             None
         };
+        let distant = distant.filter(|distant| {
+            let rates = surface.ln_rate().zip(distant.surface.ln_rate());
+            let limit = LARGEST_DISAGREEMENT.ln();
+            unreliable || rates.is_none_or(|(near, far)| (near - far).abs() > limit)
+        });
         Ok(distant.unwrap_or(Choice {
             surface,
             position_error: None,

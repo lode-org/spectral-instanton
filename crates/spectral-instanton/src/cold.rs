@@ -4999,7 +4999,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let scale = norm(&b);
         let n = s_lam.len();
         let residual_norm = norm(&b[..n]);
-        let rel = if residual_norm > 0.0 {
+        // The secant march keeps the bordered forcing measured against the
+        // whole right-hand side, as it did before this rescale.
+        let rel = if self.secant.is_none() && residual_norm > 0.0 {
             rel * residual_norm / scale
         } else {
             rel

@@ -855,7 +855,7 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     })
 }
 
-const CSV_COLUMNS: [&str; 40] = [
+const CSV_COLUMNS: &[&str] = &[
     "system",
     "command",
     "model",

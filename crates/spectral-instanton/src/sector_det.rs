@@ -58,7 +58,11 @@
 //! and does not add a column term.
 //! A gap under the floor
 //! is refined one more level and certified only when that next gap keeps a
-//! ratio below one and the same tail fits. An open segment may return a
+//! ratio below one and the same tail fits. Gaps can be small by chance twice in
+//! a row, and their ratios are then no measure of the next gap. The bar is
+//! never below the gap that the largest of the last three coefficients of the
+//! error series would give at the next level, and a table where that does not
+//! fit goes on ([`DiagonalGaps::next_gap`]). An open segment may return a
 //! level-2 or level-3 extrapolant once three later gaps are in hand. Its
 //! bar is every gap observed after the held value plus the geometric tail
 //! beyond the newest gap, not half the held gap plus one observed step.
@@ -5385,13 +5389,8 @@ impl DiagonalGaps {
         }
         if self.confirming {
             if 0.5 * gap <= tol {
-                if let Some(tail) = self.tail_of_newest(gap) {
-                    if tail <= tol {
-                        return DiagonalStep::Certify {
-                            bar: advertised_gap_bar(tail, gap),
-                            level,
-                        };
-                    }
+                if let Some(tail) = self.tail_of_newest(gap).filter(|tail| *tail <= tol) {
+                    return self.certify(tail, gap, tol, level);
                 }
             }
             return DiagonalStep::Unbounded { floor: self.last };
@@ -5417,10 +5416,7 @@ impl DiagonalGaps {
                 }
                 Some(_) => {
                     return match self.tail_of_newest(gap) {
-                        Some(tail) if tail <= tol => DiagonalStep::Certify {
-                            bar: advertised_gap_bar(tail, gap),
-                            level,
-                        },
+                        Some(tail) if tail <= tol => self.certify(tail, gap, tol, level),
                         _ => DiagonalStep::Unbounded { floor: self.last },
                     };
                 }
@@ -5432,6 +5428,51 @@ impl DiagonalGaps {
         self.last = gap;
         self.previous.push(gap);
         DiagonalStep::Continue
+    }
+
+    /// Certify the extrapolant whose `tail` fits `tol`, or go on where
+    /// [`DiagonalGaps::next_gap`] does not.
+    fn certify(&mut self, tail: f64, gap: f64, tol: f64, level: usize) -> DiagonalStep {
+        let next = self.next_gap(gap);
+        if next > tol {
+            self.confirming = false;
+            self.last = gap;
+            self.previous.push(gap);
+            return DiagonalStep::Continue;
+        }
+        DiagonalStep::Certify {
+            bar: advertised_gap_bar(tail.max(next), gap),
+            level,
+        }
+    }
+
+    /// Bound of the gap at the next level, from how large the coefficients of
+    /// the error series were and not from how fast the gaps fell.
+    ///
+    /// With the step `h_L = h_1 / L` the gap at level `k` is
+    ///
+    /// ```text
+    /// a_{k−1} / ((k − 1)!)²,   a_m = |f[h_1², …, h_{m+1}²]| h_1^{2m},
+    /// ```
+    ///
+    /// with the divided difference `f[…]` of the values, the `m`-th coefficient
+    /// of the series. The parts of a coefficient that come from the vibrations
+    /// and from the barrier can cancel, for two levels in a row as well. Both
+    /// gaps are then small, and their ratios with them, while the next gap has
+    /// its full size. The coefficients shrink on the whole, so the next one is
+    /// taken as no larger than the largest of the last [`CERTIFYING_RATIOS`].
+    fn next_gap(&self, gap: f64) -> f64 {
+        let level = self.previous.len() + 2;
+        let mut factor = 1.0;
+        std::iter::once(&gap)
+            .chain(self.previous.iter().rev())
+            .take(CERTIFYING_RATIOS)
+            .enumerate()
+            .map(|(back, gap)| {
+                factor /= ((level - back) as f64).powi(2);
+                gap * factor
+            })
+            .fold(0.0, f64::max)
     }
 
     /// [`geometric_tail_of_newest`], and never less than `gap` once the table
@@ -6642,6 +6683,17 @@ mod tests {
         latest * ratio / (1.0 - ratio)
     }
 
+    /// Independent copy of [`DiagonalGaps::next_gap`], from the coefficients.
+    fn next_from_coefficients(gaps: &[f64]) -> f64 {
+        let factorial = |n: usize| (1..=n).map(|i| i as f64).product::<f64>();
+        let largest = (0..gaps.len())
+            .rev()
+            .take(3)
+            .map(|i| gaps[i] * factorial(i + 1).powi(2))
+            .fold(0.0, f64::max);
+        largest / factorial(gaps.len() + 1).powi(2)
+    }
+
     /// Everything the extrapolant at gap `held` moved since, plus the tail
     /// at the larger of the sub-one successive ratios and the decay rates
     /// from the held gap.
@@ -7053,6 +7105,49 @@ mod tests {
         // The rise is out of the last three ratios at the seventh gap. The
         // tail alone is a ninth of it.
         assert_eq!(bar_past_chance(chance, 5e-5), Some((8, 1e-7)));
+    }
+
+    /// Two gaps in a row are small by chance, and the third would be larger.
+    /// The first table is of a barrier with nine coordinates at 0.70 of its
+    /// crossover temperature, off by 3.0e-7 in the logarithm at level 5.
+    #[test]
+    fn two_gaps_that_are_small_by_chance_do_not_certify() {
+        let measured = [3.614e-1, 1.426e-2, 2.447e-5, 5.380e-8];
+        assert!(newest_tail(&measured) < 5.0e-8);
+        assert!(matches!(drive(&measured, 5.0e-8), DiagonalStep::Continue));
+        // The largest of the last three coefficients is charged where it fits.
+        let DiagonalStep::Certify { bar, level: 5 } = drive(&measured, 5.0e-5) else {
+            panic!("the loose tolerance has room for it");
+        };
+        assert!((bar * 3600.0 / 1.426e-2 - 1.0).abs() < 1.0e-12);
+
+        // Series with coefficients that cancel at the third and fourth order.
+        for (third, fourth) in [(1e-2, 1e-2), (1e-2, 1e-4), (1e-4, 1e-4), (-1e-3, 1e-5)] {
+            let series = [0.4, 0.06, third * 0.06, fourth * 0.06, 5e-3, 1e-3, 1e-4];
+            let value = |step: f64| -> f64 {
+                let x = step * step;
+                series.iter().rev().fold(0.0, |sum, a| (sum + a) * x)
+            };
+            let mut nodes = Vec::new();
+            let mut table: Vec<f64> = Vec::new();
+            let mut diagonal = Vec::new();
+            for level in 1..=12 {
+                let x = 1.0 / f64::from(level * level);
+                nodes.push(x);
+                table.push(value(x.sqrt()));
+                for i in (0..table.len() - 1).rev() {
+                    table[i] = table[i + 1] + (table[i + 1] - table[i]) * x / (nodes[i] - x);
+                }
+                diagonal.push(table[0]);
+            }
+            let gaps = diagonal.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+            let (level, bar) = bar_past_chance(gaps, 5.0e-8).expect("a table that converges");
+            let error = 0.5 * diagonal[level - 1].abs();
+            assert!(
+                error <= bar,
+                "{third:e} {fourth:e}: {error:e} at {level}, {bar:e}"
+            );
+        }
     }
 
     #[test]
@@ -7519,8 +7614,12 @@ mod tests {
                 DiagonalStep::Certify { bar, .. } => {
                     let tail = newest_tail(gaps);
                     let certified = *gaps.last().expect("a gap");
-                    assert_eq!(bar.to_bits(), advertised(tail, certified).to_bits());
-                    assert!(tail <= 5.0e-5);
+                    let next = next_from_coefficients(gaps);
+                    assert_eq!(
+                        bar.to_bits(),
+                        advertised(tail.max(next), certified).to_bits()
+                    );
+                    assert!(tail.max(next) <= 5.0e-5);
                 }
                 other => panic!("honest gaps must certify at the same gap, got {other:?}"),
             }

@@ -227,7 +227,7 @@ All in units of =ln κ=. Each is null where the plain rate was refused. These ar
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
 
-The determinant is computed on finer and finer time steps and extrapolated to steps of length zero. =continuum_estimate= is formed from the last change of the extrapolated value and from the rate at which the changes shrink. It assumes that the changes still to come shrink at least as fast as the last ones did. A proof would need a bound on the derivatives of the Hessian along the orbit, which this route does not have.
+The determinant is computed on finer and finer time steps and extrapolated to steps of length zero. =continuum_estimate= is formed from the last change of the extrapolated value and from the rate at which the changes shrink. It assumes that the changes still to come shrink at least as fast as the last ones did. Two of them in a row can be small by chance, so the next one is also taken as large as the largest of the last three coefficients of the error series would make it. A proof would need a bound on the derivatives of the Hessian along the orbit, which this route does not have.
 
 ** =evaluations=
 | Field                                           | Meaning                                                                                                                                                            |

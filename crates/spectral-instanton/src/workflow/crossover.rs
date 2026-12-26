@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, row_is_refused, surface_takes_bend,
     RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand, WorkflowConfig,
@@ -270,10 +271,12 @@ pub(super) fn plain(row: &RateRecord) -> Option<Estimate> {
 /// Put the uniform rate and the recommendation in every row. The plain rows
 /// are finished before the first call here, so their values do not depend on
 /// it, also on a surface that learns from its calls.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn add_uniform<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
     system: &ColdSystem<'_>,
+    left: &Left,
     options: impl Fn() -> ColdOptions<'static>,
     mut orbits: Vec<Option<ColdRate>>,
     report: &mut WorkflowReport,
@@ -365,7 +368,13 @@ pub(super) fn add_uniform<P: Pes>(
             rate.map_err(|error| error.to_string())
         } else {
             match &family {
-                Some(Ok(family)) => family.uniform(beta).map_err(|error| error.to_string()),
+                Some(Ok(family)) => family
+                    .uniform(beta)
+                    .and_then(|mut rate| {
+                        rate.bar.numerical += left.error(beta)?;
+                        Ok(rate)
+                    })
+                    .map_err(|error| error.to_string()),
                 Some(Err(reason)) => Err(reason.clone()),
                 None => Err(format!(
                     "there is no plain orbit at this temperature, and T/Tc = {:.3} is too far \

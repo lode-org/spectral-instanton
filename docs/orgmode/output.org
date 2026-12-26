@@ -24,6 +24,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =pes=            | string         | The surface kind.                                                                             |
 | =hvp=            | object         | Only with an rgpot engine: =method= and =step_bohr= of its Hessian-vector products.           |
 | =geometry=       | string or null | The resolved geometry path, or the atoms and the origin of a geometry that potlibc publishes. |
+| =saddle=         | object         | Only where the saddle is not the geometry of the file. See below.                             |
 | =charge=         | object or null | The charge of a potlibc surface, see below.                                                   |
 | =provenance=     | object         | See below.                                                                                    |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
@@ -45,6 +46,23 @@ Null with every other kind of surface.
 | =crate_version= | The crate version.                                                                               |
 | =blas=          | The BLAS implementation found among the executable's dynamic links.                              |
 | =thread_policy= | =serial=. The calculation runs on one thread.                                                    |
+
+** =saddle=
+A tunneling factor compares the orbit with the saddle, so every row uses the stationary point of the surface next to =system.geometry=. Newton's method finds it. A file with a few decimals misses it by enough to change =ln κ= by more than its bar, and a linear molecule off its axis by the last decimal would turn about that axis.
+
+The file stays as it is when no component of its gradient is above 3e-11 hartree/bohr. Otherwise the search goes up along one mode and down along all others, by at most 0.05 angstrom a step. The one mode is the unstable one with the largest force, or the softest where none is unstable. The modes are made again after every 0.005 angstrom, which costs one Hessian-vector product for each of them, and each step costs one gradient. An rgpot engine is asked twice for each gradient of the search, so that an answer from [[file:config.org][another electronic state]] is seen. H + CH_4 with three decimals takes four gradients and twelve products, which are 54 force calls of an engine without exact products. A gpridge run makes no search.
+
+All rows are refused where there is no saddle within 0.26 angstrom of the file, and the reason says how the search ended. That happens where the surface curves up in every direction at the file, where the search moves away by more than 0.53 angstrom, and where it ends at a saddle further than 0.26 angstrom from the file. A poor geometry can lead to another saddle, so one within 0.26 angstrom of the wanted saddle is not always enough. =moved_angstrom= shows what was found.
+
+Noise in the forces ends the search before it is at the saddle. Six steps that come no closer then show how far away it can be. Twice the largest change of =ln κ= along one of them is in =stopping_bar.products=, in =uniform.bar.numerical= and in the =numerical_bar= of the harmonic rate constant. A row is refused when that is above 0.05. This is an estimate from a few samples of the noise and not a bound.
+
+| Field                       | Meaning                                                             |
+|-----------------------------+---------------------------------------------------------------------|
+| =moved_angstrom=            | Largest distance of an atom from its place in the file.             |
+| =energy_change_hartree=     | Energy of the saddle minus that of the file.                        |
+| =gradient_hartree_per_bohr= | Largest component of the gradient at the geometry of the file, with an almost linear molecule put on its axis. |
+| =coordinates_angstrom=      | The atoms of the saddle, in the order of the file.                  |
+| =forces=, =hvps=            | Surface calls of the search. The rows do not count them.            |
 
 ** =crossover=
 Null for the =orbit= command and with =uniform = false=.
@@ -186,7 +204,7 @@ All in units of =ln κ=. Each is null where the plain rate was refused. These ar
 | =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
 | =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
 | =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
-| =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. |
+| =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
 | =target_met= | Whether =total= is at most the =target= of the run. It can be false in an accepted row for two reasons: =products=, and the integral over a soft bend or an internal rotation. |
 | =above_target= | The reason when =target_met= is false, otherwise null. |
 

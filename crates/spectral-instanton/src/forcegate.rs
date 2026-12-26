@@ -359,6 +359,10 @@ impl<F> Pes for RgpotGate<F>
 where
     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
 {
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        RgpotGate::settled(self, x)
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.hvp(x, v)
     }

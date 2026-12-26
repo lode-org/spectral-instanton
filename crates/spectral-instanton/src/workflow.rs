@@ -489,10 +489,12 @@ pub struct BendSummary {
     pub refusal: Option<String>,
 }
 
-/// How far the bend would move the plain rate, from a small part of the integral.
+/// How far the bend would move the rate: the plain one, from a small part of the
+/// integral, and at and above the crossover the uniform one, from the potential
+/// of the bend at the saddle.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct BendEstimate {
-    /// Estimate of `ln κ` integrated over the bend less the plain one.
+    /// Estimate of `ln κ` integrated over the bend less the one without it.
     pub shift: Option<f64>,
     pub evaluations: UniformCalls,
     /// Why there is no estimate. The bend then counts as soft.
@@ -2101,6 +2103,19 @@ fn run_rows<P: Pes>(
                     turning,
                 );
             }
+            row.wall_seconds += started.elapsed().as_secs_f64();
+        } else if crossover::needs_bend_at_rest(config, row) {
+            let started = Instant::now();
+            let kelvin = effective_temperature(config, row.temperature_k);
+            let beta = 1.0 / (KB_DEFAULT * kelvin);
+            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                crate::bend::shift_at_rest(pes, &system, beta)
+            });
+            row.bend_estimate = Some(BendEstimate {
+                shift: shift.as_ref().ok().copied(),
+                evaluations,
+                refusal: shift.err().map(|error| error.to_string()),
+            });
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);

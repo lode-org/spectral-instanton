@@ -38,7 +38,8 @@ use rayon::prelude::*;
 
 use crate::chirped_hill::{
     chirped_euler_lagrange_residual, free_green, node_symbol, symmetric_eigh, ChirpSchedule,
-    ChirpedActionResidual, ChirpedHillConfig, ChirpedHillResult, HillSector, SaddleError,
+    ChirpedActionResidual, ChirpedHillConfig, ChirpedHillResult, HillSector, LobattoBasis,
+    SaddleError,
 };
 use crate::chirped_kernel::{ChirpedActionQuadrature, ChirpedPhaseSpaceKernel};
 use crate::error::SiError;
@@ -976,63 +977,14 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
 
     let m_nodes = 2 * n_modes + 1;
     let h = 1.0 / (2 * n_modes) as f64;
-    let pi = std::f64::consts::PI;
-    let sqrt2 = std::f64::consts::SQRT_2;
-
-    let mut u_nodes = Vec::with_capacity(m_nodes);
-    let mut weights = Vec::with_capacity(m_nodes);
-    let mut jac_nodes = Vec::with_capacity(m_nodes);
-    let mut tau_nodes = Vec::with_capacity(m_nodes);
-    for m in 0..m_nodes {
-        let u = m as f64 * h;
-        let w = if m == 0 || m + 1 == m_nodes {
-            0.5 * h
-        } else {
-            h
-        };
-        let jac = config.schedule.jacobian(u);
-        let tau = config.schedule.tau(u);
-        u_nodes.push(u);
-        weights.push(w);
-        jac_nodes.push(jac);
-        tau_nodes.push(tau);
-    }
-
-    let mut phi = Array2::zeros((n_modes, m_nodes));
-    let mut dphi = Array2::zeros((n_modes, m_nodes));
-    for k in 0..n_modes {
-        for m in 0..m_nodes {
-            let u = u_nodes[m];
-            match config.sector {
-                HillSector::EvenNeumann => {
-                    if k == 0 {
-                        phi[(k, m)] = 1.0;
-                        dphi[(k, m)] = 0.0;
-                    } else {
-                        let kf = k as f64;
-                        phi[(k, m)] = sqrt2 * (kf * pi * u).cos();
-                        dphi[(k, m)] = -sqrt2 * kf * pi * (kf * pi * u).sin();
-                    }
-                }
-                HillSector::OddDirichlet => {
-                    let kf = (k + 1) as f64;
-                    phi[(k, m)] = sqrt2 * (kf * pi * u).sin();
-                    dphi[(k, m)] = sqrt2 * kf * pi * (kf * pi * u).cos();
-                }
-            }
-        }
-    }
-
-    // Reconstruct path Q(u_m) on the 2N + 1 Lobatto nodes
-    let mut q_nodes = vec![0.0; m_nodes * dof];
-    for m in 0..m_nodes {
-        for n in 0..n_modes {
-            let p = phi[(n, m)];
-            for alpha in 0..dof {
-                q_nodes[m * dof + alpha] += c_modes[n * dof + alpha] * p;
-            }
-        }
-    }
+    let (basis, jac_nodes) = config.lobatto();
+    let weights = &basis.weights;
+    let tau_nodes: Vec<f64> = basis
+        .nodes
+        .iter()
+        .map(|u| config.schedule.tau(*u))
+        .collect();
+    let q_nodes = basis.path(c_modes, dof);
 
     // Step 1: Distributed Lobatto node surface evaluation across MPI ranks + OpenMP/Rayon threads
     let surf_start = Instant::now();
@@ -1182,22 +1134,8 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         }
     }
 
-    let mut k_1d = Array2::zeros((n_modes, n_modes));
-    let mut g_1d = Array2::zeros((n_modes, n_modes));
-    for k in 0..n_modes {
-        for l in k..n_modes {
-            let mut k_sum = 0.0;
-            let mut g_sum = 0.0;
-            for m in 0..m_nodes {
-                k_sum += weights[m] * (dphi[(k, m)] * dphi[(l, m)]) / jac_nodes[m];
-                g_sum += weights[m] * jac_nodes[m] * phi[(k, m)] * phi[(l, m)];
-            }
-            k_1d[(k, l)] = k_sum;
-            k_1d[(l, k)] = k_sum;
-            g_1d[(k, l)] = g_sum;
-            g_1d[(l, k)] = g_sum;
-        }
-    }
+    let k_1d = basis.stiffness(&jac_nodes);
+    let g_1d = basis.metric(&jac_nodes);
     let (g_evals, g_evecs) = symmetric_eigh(g_1d.view()).map_err(map_saddle_err)?;
     let min_metric_eigenvalue = g_evals[0];
     if !(min_metric_eigenvalue.is_finite() && min_metric_eigenvalue > 0.0) {
@@ -1230,7 +1168,7 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         }
     }
     let (mu_1d, q_1d) = symmetric_eigh(k_tilde_1d.view()).map_err(map_saddle_err)?;
-    let phi_tilde = g_inv_sqrt.dot(&phi);
+    let phi_tilde = g_inv_sqrt.dot(&basis.values);
     let phi_hat = q_1d.t().dot(&phi_tilde);
 
     // Assemble the whitened Hill operator H̃ = (G_{1D}^{−1/2} ⊗ I_D) A (G_{1D}^{−1/2} ⊗ I_D)
@@ -1971,23 +1909,7 @@ where
 
                 // Build ChirpedPhaseSpaceKernel on sparse training nodes and evaluate
                 // closed-form Bayesian quadrature across all 2N + 1 Lobatto nodes
-                let h = 1.0 / (2 * n_modes) as f64;
-                let pi = std::f64::consts::PI;
-                let sqrt2 = std::f64::consts::SQRT_2;
-                let mut q_nodes = vec![0.0; m_nodes * d];
-                for m in 0..m_nodes {
-                    let u = (m as f64) * h;
-                    for n in 0..n_modes {
-                        let p = if n == 0 {
-                            1.0
-                        } else {
-                            sqrt2 * ((n as f64) * pi * u).cos()
-                        };
-                        for alpha in 0..d {
-                            q_nodes[m * d + alpha] += c_modes[n * d + alpha] * p;
-                        }
-                    }
-                }
+                let q_nodes = LobattoBasis::new(HillSector::EvenNeumann, n_modes).path(&c_modes, d);
                 let eval_all = pes.try_evaluate(&q_nodes, m_nodes, d, 1)?;
                 let grad_all = eval_all.gradient.ok_or_else(|| {
                     SiError::runtime("chirped_temperature_ladder_hpc: no gradient")

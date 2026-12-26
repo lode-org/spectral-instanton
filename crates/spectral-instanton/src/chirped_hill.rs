@@ -7,12 +7,15 @@
 //! Goswami factor corrects the fixed-energy rate from the action and period of
 //! a family of orbits.
 
+use crate::harmonics;
+use crate::linalg;
 use crate::log_domain::softplus;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use rgsafemath_core::{
     exact_sum_f64, exp_certified, expm1_certified, ln1p_certified, ln_certified, log1mexp,
-    log_sinh_positive,
+    log_sinh_positive, sincospi_certified,
 };
+use std::f64::consts::{PI, SQRT_2};
 use std::fmt;
 
 /// Errors of the chirped Hill operator and the Goswami factor.
@@ -243,17 +246,13 @@ impl ChirpSchedule {
         delta2: f64,
         delta3: f64,
     ) -> (f64, f64, f64) {
-        let pi = std::f64::consts::PI;
-        let s1 = (pi * u).sin();
-        let c1 = (pi * u).cos();
-        let s2 = (2.0 * pi * u).sin();
-        let c2 = (2.0 * pi * u).cos();
-        let s3 = (3.0 * pi * u).sin();
-        let c3 = (3.0 * pi * u).cos();
+        let (s1, c1) = sincospi_certified(u);
+        let (s2, c2) = sincospi_certified(2.0 * u);
+        let (s3, c3) = sincospi_certified(3.0 * u);
         let theta =
-            u - (delta1 / pi) * s1 - (delta2 / (2.0 * pi)) * s2 - (delta3 / (3.0 * pi)) * s3;
+            u - (delta1 / PI) * s1 - (delta2 / (2.0 * PI)) * s2 - (delta3 / (3.0 * PI)) * s3;
         let dtheta = 1.0 - delta1 * c1 - delta2 * c2 - delta3 * c3;
-        let d2theta = pi * delta1 * s1 + 2.0 * pi * delta2 * s2 + 3.0 * pi * delta3 * s3;
+        let d2theta = PI * delta1 * s1 + 2.0 * PI * delta2 * s2 + 3.0 * PI * delta3 * s3;
         (theta, dtheta, d2theta)
     }
 
@@ -543,6 +542,138 @@ pub enum HillSector {
     OddDirichlet,
 }
 
+impl HillSector {
+    /// Calls `visit(k, φ_k(u), φ_k'(u))` for the first `n_modes` functions of
+    /// the sector, counted from 0.
+    fn for_each_mode(self, u: f64, n_modes: usize, mut visit: impl FnMut(usize, f64, f64)) {
+        let slope = |order: usize| SQRT_2 * order as f64 * PI;
+        match self {
+            Self::EvenNeumann => harmonics::for_each(u, n_modes, |order, sine, cosine| {
+                if order == 0 {
+                    visit(0, 1.0, 0.0);
+                } else {
+                    visit(order, SQRT_2 * cosine, -slope(order) * sine);
+                }
+            }),
+            Self::OddDirichlet => harmonics::for_each(u, n_modes + 1, |order, sine, cosine| {
+                if order > 0 {
+                    visit(order - 1, SQRT_2 * sine, slope(order) * cosine);
+                }
+            }),
+        }
+    }
+}
+
+/// The first `N` basis functions of a [`HillSector`] on the `2N + 1` Lobatto
+/// nodes `u_m = m / 2N` of `[0, 1]`, where [`chirped_cosine_hill`] takes the
+/// Hessians.
+///
+/// An orbit is a matrix with one row for each node and one column for each
+/// coordinate. Its coefficients have one row for each basis function.
+#[derive(Clone, Debug)]
+pub struct LobattoBasis {
+    /// The nodes `u_m`.
+    pub nodes: Vec<f64>,
+    /// The quadrature weights. They sum to 1.
+    pub weights: Vec<f64>,
+    /// `φ_k(u_m)` in row `k` and column `m`.
+    pub values: Array2<f64>,
+    /// `φ_k'(u_m)` in row `k` and column `m`.
+    pub slopes: Array2<f64>,
+}
+
+impl LobattoBasis {
+    /// The first `n_modes` functions of `sector`, at least one.
+    pub fn new(sector: HillSector, n_modes: usize) -> Self {
+        let intervals = 2 * n_modes;
+        let nodes: Vec<f64> = (0..=intervals)
+            .map(|m| m as f64 / intervals as f64)
+            .collect();
+        let weights = (0..=intervals)
+            .map(|m| {
+                let share = if m == 0 || m == intervals { 0.5 } else { 1.0 };
+                share / intervals as f64
+            })
+            .collect();
+        let mut values = Array2::zeros((n_modes, nodes.len()));
+        let mut slopes = Array2::zeros((n_modes, nodes.len()));
+        for (m, u) in nodes.iter().enumerate() {
+            sector.for_each_mode(*u, n_modes, |k, value, slope| {
+                values[(k, m)] = value;
+                slopes[(k, m)] = slope;
+            });
+        }
+        Self {
+            nodes,
+            weights,
+            values,
+            slopes,
+        }
+    }
+
+    /// The orbit `Σ_k c_k φ_k(u_m)`.
+    pub fn path(&self, coefficients: &[f64], dof: usize) -> Vec<f64> {
+        expand(&self.values, coefficients, dof)
+    }
+
+    /// The derivative `Σ_k c_k φ_k'(u_m)` of the orbit with respect to `u`.
+    pub fn velocity(&self, coefficients: &[f64], dof: usize) -> Vec<f64> {
+        expand(&self.slopes, coefficients, dof)
+    }
+
+    /// The coefficients `Σ_m w_m φ_k(u_m) q(u_m)` of the orbit `path`.
+    pub fn coefficients(&self, path: &[f64], dof: usize) -> Vec<f64> {
+        let mut out = vec![0.0; self.values.nrows() * dof];
+        for (out, values) in out.chunks_exact_mut(dof.max(1)).zip(self.values.rows()) {
+            for (m, (value, weight)) in values.iter().zip(&self.weights).enumerate() {
+                harmonics::add_scaled(out, weight * value, harmonics::row(path, dof, m));
+            }
+        }
+        out
+    }
+
+    /// The kinetic matrix `∫ φ_k' φ_l' / J du` for the derivative `J` of the
+    /// time at every node.
+    pub(crate) fn stiffness(&self, jacobian: &[f64]) -> Array2<f64> {
+        let weights = self.weights.iter().zip(jacobian).map(|(w, j)| w / j);
+        gram(&self.slopes, &weights.collect::<Vec<_>>())
+    }
+
+    /// The metric `∫ J φ_k φ_l du` for the derivative `J` of the time at every
+    /// node.
+    pub(crate) fn metric(&self, jacobian: &[f64]) -> Array2<f64> {
+        let weights = self.weights.iter().zip(jacobian).map(|(w, j)| w * j);
+        gram(&self.values, &weights.collect::<Vec<_>>())
+    }
+}
+
+/// `Σ_k c_k f_k(u_m)` with one row of `dof` numbers for each column of `table`.
+fn expand(table: &Array2<f64>, coefficients: &[f64], dof: usize) -> Vec<f64> {
+    let mut out = vec![0.0; table.ncols() * dof];
+    for (k, values) in table.rows().into_iter().enumerate() {
+        let coefficient = harmonics::row(coefficients, dof, k);
+        for (out, value) in out.chunks_exact_mut(dof.max(1)).zip(values) {
+            harmonics::add_scaled(out, *value, coefficient);
+        }
+    }
+    out
+}
+
+/// `Σ_m w_m f_k(u_m) f_l(u_m)` for every two rows of `table`.
+fn gram(table: &Array2<f64>, weights: &[f64]) -> Array2<f64> {
+    let rows: Vec<Vec<f64>> = table.rows().into_iter().map(|row| row.to_vec()).collect();
+    let mut gram = Array2::zeros((rows.len(), rows.len()));
+    for (k, row) in rows.iter().enumerate() {
+        let weighted: Vec<f64> = row.iter().zip(weights).map(|(v, w)| v * w).collect();
+        for (l, other) in rows.iter().enumerate().skip(k) {
+            let entry = linalg::dot(&weighted, other);
+            gram[(k, l)] = entry;
+            gram[(l, k)] = entry;
+        }
+    }
+    gram
+}
+
 /// Reparameterized Euclidean action and Euler–Lagrange stationarity residual
 /// along a chirped half-period trajectory `Q(u_m) = q(τ(u_m))`.
 #[derive(Clone, Debug)]
@@ -748,6 +879,18 @@ impl ChirpedHillConfig {
             deflate_zero_modes: 0,
             wkb_tail_modes: 2048,
         }
+    }
+
+    /// The basis on the Lobatto nodes, and the derivative `J` of the time at
+    /// every node.
+    pub(crate) fn lobatto(&self) -> (LobattoBasis, Vec<f64>) {
+        let basis = LobattoBasis::new(self.sector, self.n_modes);
+        let jacobian = basis
+            .nodes
+            .iter()
+            .map(|u| self.schedule.jacobian(*u))
+            .collect();
+        (basis, jacobian)
     }
 
     pub fn with_expected_negative_modes(mut self, expected: Option<usize>) -> Self {
@@ -969,76 +1112,24 @@ pub fn chirped_cosine_hill(
     }
 
     let h = 1.0 / (2 * n_modes) as f64;
-    let pi = std::f64::consts::PI;
-    let sqrt2 = std::f64::consts::SQRT_2;
-
-    // Precompute Lobatto nodes, weights, Jacobians, and basis values φ_k(u_m), φ_k'(u_m).
-    let mut u_nodes = Vec::with_capacity(m_nodes);
-    let mut weights = Vec::with_capacity(m_nodes);
-    let mut jac_nodes = Vec::with_capacity(m_nodes);
-    let mut tau_nodes = Vec::with_capacity(m_nodes);
-    for m in 0..m_nodes {
-        let u = m as f64 * h;
-        let w = if m == 0 || m + 1 == m_nodes {
-            0.5 * h
-        } else {
-            h
-        };
-        let jac = config.schedule.jacobian(u);
-        let tau = config.schedule.tau(u);
-        if !(jac.is_finite() && jac > 0.0 && tau.is_finite()) {
-            return Err(SaddleError::Invalid(
-                "chirp schedule produced a non-positive or non-finite Jacobian".into(),
-            ));
-        }
-        u_nodes.push(u);
-        weights.push(w);
-        jac_nodes.push(jac);
-        tau_nodes.push(tau);
-    }
-
-    let mut phi = Array2::zeros((n_modes, m_nodes));
-    let mut dphi = Array2::zeros((n_modes, m_nodes));
-    for k in 0..n_modes {
-        for m in 0..m_nodes {
-            let u = u_nodes[m];
-            match config.sector {
-                HillSector::EvenNeumann => {
-                    if k == 0 {
-                        phi[(k, m)] = 1.0;
-                        dphi[(k, m)] = 0.0;
-                    } else {
-                        let kf = k as f64;
-                        phi[(k, m)] = sqrt2 * (kf * pi * u).cos();
-                        dphi[(k, m)] = -sqrt2 * kf * pi * (kf * pi * u).sin();
-                    }
-                }
-                HillSector::OddDirichlet => {
-                    let kf = (k + 1) as f64;
-                    phi[(k, m)] = sqrt2 * (kf * pi * u).sin();
-                    dphi[(k, m)] = sqrt2 * kf * pi * (kf * pi * u).cos();
-                }
-            }
-        }
+    let (basis, jac_nodes) = config.lobatto();
+    let tau_nodes: Vec<f64> = basis
+        .nodes
+        .iter()
+        .map(|u| config.schedule.tau(*u))
+        .collect();
+    if jac_nodes.iter().any(|jac| !(jac.is_finite() && *jac > 0.0))
+        || tau_nodes.iter().any(|tau| !tau.is_finite())
+    {
+        return Err(SaddleError::Invalid(
+            "chirp schedule produced a non-positive or non-finite Jacobian".into(),
+        ));
     }
 
     // 1D kinetic matrix K_{kl} = ∫ (φ_k' φ_l' / J) du and physical-time L²(dτ) metric G_{kl} = ∫ J φ_k φ_l du.
-    let mut k_1d = Array2::zeros((n_modes, n_modes));
-    let mut g_1d = Array2::zeros((n_modes, n_modes));
-    for k in 0..n_modes {
-        for l in k..n_modes {
-            let mut k_sum = 0.0;
-            let mut g_sum = 0.0;
-            for m in 0..m_nodes {
-                k_sum += weights[m] * (dphi[(k, m)] * dphi[(l, m)]) / jac_nodes[m];
-                g_sum += weights[m] * jac_nodes[m] * phi[(k, m)] * phi[(l, m)];
-            }
-            k_1d[(k, l)] = k_sum;
-            k_1d[(l, k)] = k_sum;
-            g_1d[(k, l)] = g_sum;
-            g_1d[(l, k)] = g_sum;
-        }
-    }
+    let k_1d = basis.stiffness(&jac_nodes);
+    let g_1d = basis.metric(&jac_nodes);
+    let weights = &basis.weights;
 
     // Verify G_{1D} is strictly positive definite and build G_{1D}^{−1/2}.
     let (g_evals, g_evecs) = symmetric_eigh(g_1d.view())?;
@@ -1078,7 +1169,7 @@ pub fn chirped_cosine_hill(
         }
     }
     let (mu_1d, q_1d) = symmetric_eigh(k_tilde_1d.view())?;
-    let phi_tilde = g_inv_sqrt.dot(&phi);
+    let phi_tilde = g_inv_sqrt.dot(&basis.values);
     let phi_hat = q_1d.t().dot(&phi_tilde);
 
     // Assemble the whitened Hill operator H̃ = (G_{1D}^{−1/2} ⊗ I_D) A (G_{1D}^{−1/2} ⊗ I_D)
@@ -2185,6 +2276,49 @@ pub fn goswami_factor_two_moment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lobatto_basis_is_orthonormal_and_gives_back_the_coefficients() {
+        let (n_modes, dof) = (9, 2);
+        for (sector, first) in [(HillSector::EvenNeumann, 0), (HillSector::OddDirichlet, 1)] {
+            let schedule = ChirpSchedule::Uniform { half_period: 1.0 };
+            let (basis, jacobian) = ChirpedHillConfig::new(schedule, sector, n_modes).lobatto();
+            assert_eq!(basis.nodes.len(), 2 * n_modes + 1);
+            assert_eq!((basis.nodes[0], basis.nodes[2 * n_modes]), (0.0, 1.0));
+            assert!((basis.weights.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+            let (metric, stiffness) = (basis.metric(&jacobian), basis.stiffness(&jacobian));
+            for k in 0..n_modes {
+                for l in 0..n_modes {
+                    let (unit, rate) = if k == l {
+                        (1.0, (std::f64::consts::PI * (k + first) as f64).powi(2))
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    assert!((metric[(k, l)] - unit).abs() < 1e-14, "{sector:?} {k} {l}");
+                    assert!(
+                        (stiffness[(k, l)] - rate).abs() < 1e-11,
+                        "{sector:?} {k} {l}"
+                    );
+                }
+            }
+            let given: Vec<f64> = (0..n_modes * dof)
+                .map(|i| ((5 * i + 2) % 7) as f64 / 7.0 - 0.4)
+                .collect();
+            let path = basis.path(&given, dof);
+            for (found, given) in basis.coefficients(&path, dof).iter().zip(&given) {
+                assert!((found - given).abs() < 1e-14, "{sector:?} {found} {given}");
+            }
+            // The derivative of the orbit from its values at close points.
+            let (step, m) = (1e-6, 5);
+            let at = |u: f64| {
+                let mut sum = 0.0;
+                sector.for_each_mode(u, n_modes, |k, value, _| sum += given[k * dof] * value);
+                sum
+            };
+            let slope = (at(basis.nodes[m] + step) - at(basis.nodes[m] - step)) / (2.0 * step);
+            assert!((basis.velocity(&given, dof)[m * dof] - slope).abs() < 1e-7);
+        }
+    }
 
     #[test]
     fn hyperbolic_match_resolves_small_exponents_and_saturates_at_both_ends() {

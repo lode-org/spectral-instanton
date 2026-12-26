@@ -1,0 +1,1 @@
+`LobattoBasis` holds the nodes, the weights and the basis functions of a `HillSector` on the grid of `chirped_cosine_hill`. It turns coefficients into an orbit or its velocity, and an orbit into coefficients.

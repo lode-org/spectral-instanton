@@ -415,6 +415,9 @@ pub struct GoldenRecord {
     pub newton_steps: Option<usize>,
     pub gradients: Option<usize>,
     pub hessians: Option<usize>,
+    /// Every call of the engines of a molecule in this row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_calls: Option<u64>,
     /// Why the rate is less certain than its status says, from [`joined`]: that it is far from
     /// the exact rate and by which factor, or what the harmonic surfaces of a molecule show.
     pub warning: Option<String>,
@@ -584,6 +587,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         newton_steps: solved.map(|rate| rate.orbit.iterations()),
         gradients: solved.map(|rate| rate.calls.gradients),
         hessians: solved.map(|rate| rate.calls.hessians),
+        engine_calls: None,
         warning: log_rate
             .zip(exact_log_rate)
             .and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact)),
@@ -659,7 +663,7 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
 const REPORT_COLUMNS: [&str; 4] = ["system", "command", "model", "modes"];
 const LAST_COLUMN: &str = "git_sha";
 
-const CSV_COLUMNS: [&str; 19] = [
+const CSV_COLUMNS: [&str; 20] = [
     "temperature_k",
     "status",
     "correlation_return",
@@ -679,6 +683,7 @@ const CSV_COLUMNS: [&str; 19] = [
     "refusal_reason",
     "exact_refusal_reason",
     "warning",
+    "engine_calls",
 ];
 
 fn csv_cells(row: &GoldenRecord) -> Vec<String> {
@@ -705,6 +710,7 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
         refusal.map(|item| item.reason.clone()).unwrap_or_default(),
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
         row.warning.clone().unwrap_or_default(),
+        row.engine_calls.map(|n| n.to_string()).unwrap_or_default(),
     ];
     cells.into()
 }

@@ -42,8 +42,8 @@ use crate::units::KB_HARTREE;
 use crate::RgpotGate;
 use crate::workflow::saddle::{self, Target};
 use crate::workflow::{
-    engine_gate, read_xyz, refusal_kind, resolve_path, EngineGate, Refusal, StationaryPoint,
-    FOUR_CALL_STEP_BOHR,
+    engine_gate, force_calls, read_xyz, refusal_kind, resolve_path, EngineGate, Refusal,
+    StationaryPoint, FOUR_CALL_STEP_BOHR,
 };
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
@@ -321,6 +321,10 @@ pub struct MoleculeSummary {
     pub crossing_height_kcal_mol: f64,
     /// Energy of the product minus that of the reactant at the crossing point.
     pub crossing_gap_kcal_mol: f64,
+    /// Calls of both engines before the first row: for the search of the minimum, at the
+    /// minimum and at the crossing point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_calls: Option<u64>,
 }
 
 /// The crossing points of one kind in a row.
@@ -417,17 +421,27 @@ struct Engines {
     left: saddle::Left,
     /// Minimum of the product below the crossing point, once it was looked for.
     product: OnceCell<Option<Well>>,
+    /// Energies with gradients that both engines had calculated before the first row.
+    first_calls: u64,
 }
 
 impl Engines {
-    fn new(states: [RefCell<EngineGate>; 2], zero: f64) -> Self {
+    fn new(states: [RefCell<EngineGate>; 2], zero: f64, first_calls: u64) -> Self {
         Self {
             states,
             zero,
             minimum: None,
             left: saddle::Left::default(),
             product: OnceCell::new(),
+            first_calls,
         }
+    }
+
+    /// Energies with gradients that both engines have calculated, also for differences and
+    /// for paths that were given up. Only the search for the minimum has calls that are not
+    /// in it, and it comes before the first row.
+    fn calls(&self) -> u64 {
+        self.states.iter().map(|state| state.borrow().calls()).sum()
     }
 
     /// Minimum that the product relaxes to from the crossing point. There is none when the
@@ -527,9 +541,10 @@ impl Molecule {
                         check_images,
                         &minimum,
                     )
-                    .map(|(engine, _, _)| RefCell::new(engine))
+                    .map(|(gate, engine, _)| (RefCell::new(gate), engine))
                 };
-                let states = [open(reactant)?, open(product)?];
+                let (reactant, product) = (open(reactant)?, open(product)?);
+                let states = [reactant.0, product.0];
                 let masses = coordinate_masses(masses_amu);
                 let (moved, bottom, left) =
                     relaxed_reactant(&states[0], &minimum.coordinates_bohr, &masses)?;
@@ -537,10 +552,11 @@ impl Molecule {
                 let at_crossing = |engine| State::of_engine(engine, &crossing.coordinates_bohr);
                 let crossed = [at_crossing(&states[0])?, at_crossing(&states[1])?];
                 let zero = well.energy;
+                let first_calls = force_calls(&reactant.1)? + force_calls(&product.1)?;
                 let engines = Engines {
                     minimum: moved,
                     left,
-                    ..Engines::new(states, zero)
+                    ..Engines::new(states, zero, first_calls)
                 };
                 Self::new(
                     masses_amu,
@@ -690,7 +706,18 @@ impl Molecule {
             reactant_frequencies_cm1: self.frequencies.iter().map(|w| w / INVERSE_CM).collect(),
             crossing_height_kcal_mol: reactant / KCAL_MOL,
             crossing_gap_kcal_mol: (product - reactant) / KCAL_MOL,
+            engine_calls: self.engines.as_ref().map(|engines| engines.first_calls),
         }
+    }
+
+    fn engine_calls(&self) -> Option<u64> {
+        self.engines.as_ref().map(Engines::calls)
+    }
+
+    fn engine_calls_since(&self, before: Option<u64>) -> Option<u64> {
+        self.engine_calls()
+            .zip(before)
+            .map(|(now, before)| now - before)
     }
 
     /// Error of the logarithm of the rate from the minimum of an engine, or the refusal of a
@@ -755,6 +782,7 @@ impl Molecule {
 
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
         let started = Instant::now();
+        let calls_before = self.engine_calls();
         let beta = 1.0 / (KB_HARTREE * temperature);
         let per_second = ln_certified(AU_TIME_S);
         let mut cost = Cost::default();
@@ -819,6 +847,7 @@ impl Molecule {
             newton_steps: found.map(|_| newton_steps),
             gradients: found.map(|_| cost.gradients),
             hessians: found.map(|_| cost.hessians),
+            engine_calls: self.engine_calls_since(calls_before),
             warning: found.and_then(|_| self.warning(&solved)),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
@@ -834,6 +863,7 @@ impl Molecule {
 
     pub fn energy_row(&self, energy_kcal_mol: f64, coupling: f64) -> EnergyRecord {
         let started = Instant::now();
+        let calls_before = self.engine_calls();
         let energy = energy_kcal_mol * KCAL_MOL;
         let mut cost = Cost::default();
         let zero_point = 0.5 * exact_sum_f64(&self.frequencies);
@@ -942,6 +972,7 @@ impl Molecule {
             thermal_paths: cost.paths,
             gradients: cost.gradients,
             hessians: cost.hessians,
+            engine_calls: self.engine_calls_since(calls_before),
             warning: found.and_then(|_| self.warning(&solved)),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
@@ -1602,7 +1633,7 @@ mod tests {
             let surface: EngineEval = Box::new(move |x: &[f64]| Ok(springs(x, product)));
             RefCell::new(RgpotGate::new(surface))
         };
-        let engines = engines.then(|| Engines::new([engine(false), engine(true)], 0.0));
+        let engines = engines.then(|| Engines::new([engine(false), engine(true)], 0.0, 0));
         let masses = [&[14.003_074], &hydrogen[..]].concat();
         let at_minimum = (
             minimum.elements.clone(),
@@ -1835,6 +1866,29 @@ mod tests {
         let error = require_warm(&[6.5], &model).unwrap_err().to_string();
         assert!(error.contains("at least 7.7"), "{error}");
         require_warm(&[8.0], &model).unwrap();
+    }
+
+    #[test]
+    fn a_row_has_every_call_of_the_engines() {
+        let mut molecule = pyramid([LIGHT; 3], true);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counting = |product: bool| {
+            let count = std::sync::Arc::clone(&asked);
+            let surface: EngineEval = Box::new(move |x: &[f64]| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(springs(x, product))
+            });
+            RefCell::new(RgpotGate::new(surface))
+        };
+        let states = [counting(false), counting(true)];
+        molecule.engines = Some(Engines::new(states, 0.0, 0));
+        let calls = || asked.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let row = molecule.thermal_row(400.0, 1e-4);
+        assert_eq!(row.engine_calls, Some(calls()));
+        assert!(row.engine_calls > row.gradients.map(|n| n as u64 + 24 * 10));
+        assert_eq!(molecule.energy_row(9.0, 1e-4).engine_calls, Some(calls()));
+        let quadratic = pyramid([LIGHT; 3], false);
+        assert_eq!(quadratic.thermal_row(400.0, 1e-4).engine_calls, None);
     }
 
     #[test]

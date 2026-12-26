@@ -1,7 +1,7 @@
 /* An rgpot engine for the two states of a diatomic molecule: a Morse curve for the reactant and
  * a repulsive curve for the product. The configuration is text: `reactant` or `product`, and
  * the number of the call, from 0, that comes from another electronic state. No number: every
- * call has the right state. */
+ * call has the right state. An engine says on stderr how many calls it had. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +47,7 @@ engine *rgpot_engine_create(const void *config, size_t size, char *error, size_t
 
 void rgpot_engine_destroy(engine *made)
 {
+    fprintf(stderr, "engine calls: %ld\n", made->calls);
     free(made);
 }
 

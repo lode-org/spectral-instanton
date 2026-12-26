@@ -103,13 +103,14 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =action=                          | $S / \hbar$ of the path.                                                                         |
 | =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
 | =newton_steps=                    | Newton iterations for the path.                                                                  |
-| =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian.                                          |
+| =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian on the mesh that the rate comes from.     |
+| =engine_calls=                    | Every call of the engines in this row, only for a molecule with engines.                         |
 | =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
 | =refusal=                         | Null, or the kind and the reason of a missing instanton rate.                                    |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
 
-CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= comes after them. =git_sha= is last, and there is no wall time.
+CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time.
 
 =ln_rate_error= says how well the instanton equations are solved. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example.
 
@@ -248,7 +249,8 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =stationary_temperature_k=                                 | Temperature of the minimum of $W$.                                                               |
 | =correlation_return=                                       | As above, for the bath or the molecule at this temperature.                                      |
 | =action=, =product_time_fraction=                          | Those of the thermal path at this temperature.                                                   |
-| =thermal_paths=, =gradients=, =hessians=                   | Instantons and evaluations of the surfaces for the whole row.                                    |
+| =thermal_paths=, =gradients=, =hessians=                   | Instantons of the whole row and their evaluations of the surfaces, without refused ones.         |
+| =engine_calls=                                             | As above.                                                                                        |
 | =warning=                                                  | As above. The bath and the molecule are checked at =stationary_temperature_k=.                    |
 | =refusal=, =exact_refusal=, =wall_seconds=                 | As above.                                                                                        |
 
@@ -328,6 +330,8 @@ The =mopac= settings need an rgpot whose MOPAC engine reads them. In rgpot 3.9.0
 
 The path uses differences of gradients as Hessians. Errors of the gradients that change from one geometry to the next are amplified there, so the self-consistent field has to be tight. Take =tolerance = 1e-6= as in the settings above, for the calls take about as long as with a looser one. With =1e-3= the thermal rates change by up to 0.6 %, and =ln_rate_error= grows from 0.002 to 0.016 at 295 K. A rate at a fixed energy needs higher derivatives by the temperature and is less certain. For the methoxy cation =ln_error= is 0.014 at 2.0 kcal/mol, 0.025 at 2.93 and at 4.01 and 0.027 at 6.0 with =1e-6=. With =1e-5= it is up to 0.06.
 
+=engine_calls= counts the energies with gradients that both engines have calculated for a row. The differences for the Hessians, the paths on coarser meshes and those that were given up are in it. The calls for the search of the minimum, at the minimum and at the crossing point come before the first row and are =engine_calls= of =molecule=. CSV has no =molecule=, so take them from the JSON report. Calls that fail count too.
+
 A self-consistent field can settle on another electronic state at some geometries. MOPAC did so through mopacc 0.2.2 for the singlet of this molecule in about 1 of 7000 calls with =tolerance = 1e-5=, at an energy 4.5 eV too high, and rounding decides which call it is. No such call was seen with =1e-6= for this molecule, but there were some for HCOH. Take a later mopacc. One gradient of another state makes a column of a Hessian differ from its row. The command takes such a column again with another step, up to three times. A Hessian that stays asymmetric by more than 5 % of its largest entry is refused: the state then changes close to the path, or the forces are not the derivatives of the energy. Another tolerance or another start of the self-consistent field can help.
 
 The search for the path learns the Hessians from the gradients of its steps, and the prefactor interpolates 10 to 34 Hessians along the path. When these are not enough the command calculates one at every node. =ln_rate_error= contains the error of the interpolation and the noise of the Hessians from differences of gradients, which is the largest part at low temperature. =ln_error= at a fixed energy takes the largest value of this part over the temperatures of the search. This is no bar for noisy forces there: the derivatives by the temperature amplify what changes from one temperature to the next, and =ln_error= can be too small. A rate at one temperature takes about 600 gradients at 400 K and 4500 at 30 K for this molecule with five atoms, with those of the differences and of the minimum, and a rate at one energy 4500 to 9500.
@@ -378,7 +382,7 @@ A row with more than one kind has no =action= and no =product_time_fraction= of 
 A path that leaves the symmetry of its crossing point is refused, because its mirror image is a second path that the count does not contain. An image within 0.2 bohr counts as the same crossing or path, and from 0.1 bohr on the row has a [[*Warnings of a molecule][warning]].
 
 ** Fields of a molecule
-=molecule= in the report has the elements, the masses, the wavenumbers of the reactant, the height of the crossing point and the difference of the two energies there. =modes= is the number of vibrations.
+=molecule= in the report has the elements, the masses, the wavenumbers of the reactant, the height of the crossing point and the difference of the two energies there. With engines it also has =engine_calls=. =modes= is the number of vibrations.
 
 =classical_rate_per_s= is nonadiabatic transition-state theory: classical motion through the lowest crossing with quantum vibrations of the reactant and in the crossing. =classical_refusal= says why it is missing. =exact_rate_per_s= is always null.
 

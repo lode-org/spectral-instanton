@@ -265,6 +265,7 @@ impl Diabatic {
             newton_steps: count(|path| path.orbit.iterations()),
             gradients: count(|path| path.calls.gradients),
             hessians: count(|path| path.calls.hessians),
+            engine_calls: None,
             warning: found
                 .zip(exact.as_ref().ok())
                 .map(|(total, exact)| total.log - exact.log_rate)

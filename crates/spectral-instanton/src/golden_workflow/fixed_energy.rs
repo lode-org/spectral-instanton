@@ -60,6 +60,9 @@ pub struct EnergyRecord {
     pub thermal_paths: usize,
     pub gradients: usize,
     pub hessians: usize,
+    /// Every call of the engines of a molecule in this row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_calls: Option<u64>,
     /// Why the rate is less certain than its status says, as at a temperature. The exact rate is
     /// that at the energy, or for a bath the one at the stationary temperature. A molecule is
     /// checked at that temperature.
@@ -429,6 +432,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         thermal_paths: cost.paths,
         gradients: cost.gradients,
         hessians: cost.hessians,
+        engine_calls: None,
         warning: joined(at_energy.into_iter().chain(thermal)),
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
@@ -437,7 +441,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     }
 }
 
-pub(super) const CSV_COLUMNS: [&str; 22] = [
+pub(super) const CSV_COLUMNS: [&str; 23] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -460,6 +464,7 @@ pub(super) const CSV_COLUMNS: [&str; 22] = [
     "refusal_reason",
     "exact_refusal_reason",
     "warning",
+    "engine_calls",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
@@ -488,6 +493,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         refusal.map(|item| item.reason.clone()).unwrap_or_default(),
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
         row.warning.clone().unwrap_or_default(),
+        row.engine_calls.map(|n| n.to_string()).unwrap_or_default(),
     ];
     cells.into()
 }

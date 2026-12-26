@@ -311,6 +311,8 @@ With =kind = "quadratic"= a state is its energy, gradient and Hessian at the cro
 | =gradient_hartree_bohr=  | Three numbers for each atom.                                  |
 | =hessian_hartree_bohr2=  | All second derivatives in Cartesian coordinates, row by row.  |
 
+The Hessian needs both triangles. A file with zeros in place of one of them is refused, and so is a Hessian that differs from its transpose by more than 5 % of its largest entry. Below that the mean of the two is used.
+
 The optional key =crossing_height_kcal_mol= replaces the energies: it is the height of the crossing point above the minimum, for example from a better method. The surfaces are quadratic in the mass-weighted coordinates without the rigid motions at the crossing point. The path has to stay where this holds.
 
 When the reactant file has a small force left, the energies count from the minimum of its quadratic surface, up to 1 kcal/mol below the structure.

@@ -30,7 +30,7 @@ use crate::nonadiabatic_lobatto::{
     LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, ReactantCheck,
     ReactantWell, RigidSplit,
 };
-use crate::pes::{Pes, PesDeriv};
+use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{distance, equivalent_crossings, rearrangements, EquivalentCrossings};
 use crate::spectral::ExternalMotion;
 use crate::units::KB_HARTREE;
@@ -142,7 +142,7 @@ impl SurfacePoint {
     fn read(path: &Path) -> Result<Self, SiError> {
         let text = fs::read_to_string(path)
             .map_err(|error| SiError::runtime(format!("read {}: {error}", path.display())))?;
-        let point: Self = serde_json::from_str(&text)
+        let mut point: Self = serde_json::from_str(&text)
             .map_err(|error| SiError::value(format!("{}: {error}", path.display())))?;
         let d = 3 * point.elements.len();
         let lists = [
@@ -158,6 +158,13 @@ impl SurfacePoint {
                 point.elements.len()
             )));
         }
+        point.hessian_hartree_bohr2 =
+            symmetric_hessian(&point.hessian_hartree_bohr2, d).map_err(|error| {
+                SiError::value(format!(
+                    "{}: hessian_hartree_bohr2: {error}",
+                    path.display()
+                ))
+            })?;
         Ok(point)
     }
 }

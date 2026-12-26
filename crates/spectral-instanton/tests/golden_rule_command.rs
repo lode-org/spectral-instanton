@@ -682,3 +682,57 @@ fn the_methoxy_examples_differ_in_their_masses_only() {
     assert_ne!(light, mixed);
     assert_eq!(light.replace(LIGHT, MIXED), mixed);
 }
+
+/// The shipped file of one state with its Hessian changed.
+fn with_hessian(state: &str, name: &str, change: impl Fn(usize, usize, f64) -> f64) -> PathBuf {
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
+    let text = std::fs::read_to_string(format!("{files}model_pyramid_{state}.json")).unwrap();
+    let mut point: Value = serde_json::from_str(&text).unwrap();
+    let entries = point["hessian_hartree_bohr2"].as_array_mut().unwrap();
+    let d = entries.len().isqrt();
+    for (i, entry) in entries.iter_mut().enumerate() {
+        *entry = change(i / d, i % d, entry.as_f64().unwrap()).into();
+    }
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-rule-{name}.json"));
+    std::fs::write(&path, point.to_string()).unwrap();
+    path
+}
+
+/// The energy has the symmetric part of the matrix only, so one triangle is another surface.
+#[test]
+fn a_hessian_with_one_triangle_exits_two() {
+    let upper = |row, column, h| if row <= column { h } else { 0.0 };
+    let lower = |row, column, h| if row >= column { h } else { 0.0 };
+    for state in ["minimum", "reactant", "product"] {
+        let files = [
+            with_hessian(state, &format!("{state}-upper"), upper),
+            with_hessian(state, &format!("{state}-lower"), lower),
+        ];
+        for file in files {
+            let shipped = format!("../../testdata/model_pyramid_{state}.json");
+            let name = file.file_stem().unwrap().to_str().unwrap();
+            let config = molecule(name, &[(&shipped, file.to_str().unwrap())]);
+            let output = golden_rule(&config, &[]);
+            assert_eq!(output.status.code(), Some(2), "{name}");
+            assert!(output.stdout.is_empty(), "{name}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("one triangle only"), "{name}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_small_asymmetry_of_a_hessian_does_not_change_the_rate() {
+    let rate = |changes: &[(&str, &str)], name| {
+        let output = golden_rule(&molecule(name, changes), &[]);
+        number(&report(&output)["results"][0], "ln_rate")
+    };
+    let noisy = |row: usize, column: usize, h| h + 1e-3 * f64::from(row.cmp(&column) as i8);
+    let file = with_hessian("reactant", "reactant-noisy", noisy);
+    let shipped = "../../testdata/model_pyramid_reactant.json";
+    let (exact, noisy) = (
+        rate(&[], "symmetric"),
+        rate(&[(shipped, file.to_str().unwrap())], "noisy"),
+    );
+    assert!((noisy - exact).abs() < 1e-9, "{noisy} and {exact}");
+}

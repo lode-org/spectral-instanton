@@ -11263,6 +11263,7 @@ fn jacobi_flow_on_point<P: Pes>(
     k_count: usize,
     beta: f64,
     map: ChirpMap,
+    n_remove: usize,
 ) -> Result<(usize, u64), SiError> {
     let d = masses.len();
     let nodes = crate::orbit::fluctuation_nq(k_count);
@@ -11278,7 +11279,9 @@ fn jacobi_flow_on_point<P: Pes>(
         pes,
         Some(map),
     )?;
-    let flow = crate::shooting::periodic_morse_index(&samples, n)
+    let nulls =
+        crate::shooting::NullEnds::of_orbit(coeff, k_count, beta, masses, n_remove, Some(map))?;
+    let flow = crate::shooting::periodic_morse_index(&samples, n, &nulls)
         .map_err(crate::shooting::ConjugateError::into_si)?;
     Ok((flow, products))
 }
@@ -11479,6 +11482,8 @@ fn finish_with_hill<P: Pes>(
             let (index_one_count, _, _, index_hvps, morse_hessian_cond, morse_kink_schur) =
                 projected;
             if flow_gate {
+                let motion = system_motion(system)?;
+                let atoms = spectral::frame_atoms(motion, masses.len())?;
                 let (flow, products) = jacobi_flow_on_point(
                     pes,
                     masses,
@@ -11486,6 +11491,7 @@ fn finish_with_hill<P: Pes>(
                     point.k_count,
                     beta,
                     local.grid.map,
+                    spectral::rigid_modes(motion, atoms).with_phase(),
                 )?;
                 if flow != index_one_count {
                     // Hu, Wu, and Yang, arXiv:1805.02018, Corollary 1.6 (1.16):
@@ -31450,7 +31456,7 @@ pub(crate) mod tests {
         );
         match shot {
             Ok((samples, n, products)) => {
-                match crate::shooting::periodic_morse_index(&samples, n) {
+                match crate::shooting::periodic_morse_index(&samples, n, &Default::default()) {
                     Ok(flow) => {
                         eprintln!(
                             "jacobi-flow-gate {label} chirp-grid status flow {flow} flow_hvps {products} nodes {} half_nodes {}",

@@ -342,10 +342,98 @@ fn build_fluctuation_samples<P: Pes>(
 }
 
 /// Cyclic monodromy used by the Morse-index lane.
-pub fn jacobi_monodromy(samples: &[JacobiSample], n: usize) -> Result<JacobiMonodromy, SiError> {
+#[cfg(test)]
+pub(crate) fn jacobi_monodromy(
+    samples: &[JacobiSample],
+    n: usize,
+) -> Result<JacobiMonodromy, SiError> {
+    jacobi_monodromy_of_orbit(samples, n, &NullEnds::default())
+}
+
+/// [`jacobi_monodromy`] of an orbit whose exact null solutions are known.
+pub(crate) fn jacobi_monodromy_of_orbit(
+    samples: &[JacobiSample],
+    n: usize,
+    nulls: &NullEnds,
+) -> Result<JacobiMonodromy, SiError> {
     validate_reflection(samples, n).map_err(ConjugateError::into_si)?;
-    let unstable = periodic_morse_index(samples, n).map_err(ConjugateError::into_si)?;
+    let unstable = periodic_morse_index(samples, n, nulls).map_err(ConjugateError::into_si)?;
     Ok(JacobiMonodromy { unstable })
+}
+
+/// Where the exact null solutions of an orbit end at its second turning point.
+///
+/// A rigid motion solves the Jacobi equation and rests at both turning points,
+/// so it is in the kernel of the Neumann sector. The velocity of the orbit
+/// solves it and vanishes there, so it is in the kernel of the Dirichlet
+/// sector. The error of the orbit and of the grid moves their Cayley angles to
+/// either side of the cut. The direction in which they end does not depend on
+/// that side.
+#[derive(Default)]
+pub(crate) struct NullEnds {
+    /// Orthonormal mass-weighted displacements of the rigid motions.
+    rigid: Vec<Vec<f64>>,
+    /// Unit vector along the mass-weighted acceleration, the slope of the
+    /// velocity.
+    acceleration: Vec<Vec<f64>>,
+}
+
+impl NullEnds {
+    /// `n_remove` counts the velocity and the rigid motions, as for the
+    /// fluctuation determinant. The orbit starts at a turning point.
+    pub(crate) fn of_orbit(
+        coeff: &[f64],
+        k_count: usize,
+        beta: f64,
+        masses: &[f64],
+        n_remove: usize,
+        map: Option<ChirpMap>,
+    ) -> Result<Self, SiError> {
+        if n_remove == 0 {
+            return Ok(Self::default());
+        }
+        let d = masses.len();
+        let rigid = if n_remove > 1 {
+            let states = rigid_states(coeff, k_count, beta, masses, 0.5 * beta, map, n_remove)?;
+            orthonormalize_present(
+                states
+                    .into_iter()
+                    .map(|mut state| {
+                        state.truncate(d);
+                        state
+                    })
+                    .collect(),
+            )?
+        } else {
+            Vec::new()
+        };
+        let slope = match map {
+            None => phase_mode(coeff, k_count, beta, masses, 0.5 * beta).split_off(d),
+            // The orbit rests here, so the second derivative on the map is
+            // along the acceleration.
+            Some(map) => cosine_series_on_map(coeff, k_count, d, map, PI, 2)
+                .iter()
+                .zip(masses)
+                .map(|(value, mass)| value * mass.sqrt())
+                .collect(),
+        };
+        let acceleration = if slope.iter().all(|value| *value == 0.0) {
+            Vec::new()
+        } else {
+            orthonormalize_present(vec![slope])?
+        };
+        Ok(Self {
+            rigid,
+            acceleration,
+        })
+    }
+
+    fn of_sector(&self, sector: Sector) -> &[Vec<f64>] {
+        match sector {
+            Sector::Neumann => &self.rigid,
+            Sector::Dirichlet => &self.acceleration,
+        }
+    }
 }
 
 /// Morse index of a reflection-symmetric periodic orbit.
@@ -355,14 +443,16 @@ pub fn jacobi_monodromy(samples: &[JacobiSample], n: usize) -> Result<JacobiMono
 /// the signed spectral flow of the Cayley angle of its Jacobi frame through
 /// odd multiples of π, plus the negative inertia of the curvature at the
 /// Neumann endpoint. An endpoint that lands on the cut with a vanishing
-/// singular value is a kernel, not a negative mode.
+/// singular value is a kernel, not a negative mode. So is a mode near the cut
+/// that ends along one of `nulls`, whichever side of the cut it is on.
 pub(crate) fn periodic_morse_index(
     samples: &[JacobiSample],
     n: usize,
+    nulls: &NullEnds,
 ) -> Result<usize, ConjugateError> {
     let half = half_period_pieces(samples)?;
-    let neumann = sector_flow(&half, n, Sector::Neumann)?;
-    let dirichlet = sector_flow(&half, n, Sector::Dirichlet)?;
+    let neumann = sector_flow(&half, n, Sector::Neumann, nulls)?;
+    let dirichlet = sector_flow(&half, n, Sector::Dirichlet, nulls)?;
     // Interlacing of the Neumann and Dirichlet sectors on a reflection-symmetric
     // orbit: their difference is the negative inertia at the symmetry point and
     // therefore lies in `0..=n`.
@@ -567,8 +657,10 @@ fn sector_flow(
     pieces: &[(f64, Vec<f64>)],
     n: usize,
     sector: Sector,
+    nulls: &NullEnds,
 ) -> Result<usize, ConjugateError> {
     let flow = cayley_flow(pieces, n, sector)?;
+    let null_modes = null_modes(&flow, n, sector, nulls.of_sector(sector))?;
     let phase_roundoff = (flow.substeps as f64) * (n as f64) * PI * f64::EPSILON;
     let mut index = 0i32;
     for mode in 0..n {
@@ -601,7 +693,9 @@ fn sector_flow(
             .is_some_and(|hit| (hit.level - cut).abs() < PI);
         let past_roundoff = (theta - cut).abs() > phase_roundoff;
         let resolved = crossed_inside && past_roundoff;
-        if flow.kernel_modes.contains(&mode) && !resolved {
+        if null_modes.contains(&mode) {
+            index += rounded_turns;
+        } else if flow.kernel_modes.contains(&mode) && !resolved {
             if flow.excluded_modes.contains(&mode)
                 && rounded_turns != floored_turns
                 && theta != cut
@@ -638,6 +732,65 @@ struct CayleyFlow {
     kernel_modes: Vec<usize>,
     excluded_modes: Vec<usize>,
     substeps: usize,
+    /// Frame at the end.
+    y: Vec<f64>,
+    p: Vec<f64>,
+}
+
+/// Kernel modes that end mostly inside the span of `ends`.
+///
+/// The eigenvector of the Cayley matrix holds the coefficients of a mode in the
+/// frame. On the cut the slope of a Neumann mode vanishes and so does the
+/// displacement of a Dirichlet mode, and the other half is its direction.
+fn null_modes(
+    flow: &CayleyFlow,
+    n: usize,
+    sector: Sector,
+    ends: &[Vec<f64>],
+) -> Result<Vec<usize>, ConjugateError> {
+    if ends.is_empty() || flow.kernel_modes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (principal, vectors) = cayley_spectrum(&flow.y, &flow.p, n, sector, true)?;
+    let half = match sector {
+        Sector::Neumann => &flow.y,
+        Sector::Dirichlet => &flow.p,
+    };
+    let mut used = vec![false; n];
+    let mut found = Vec::new();
+    for mode in 0..n {
+        let mut nearest = f64::MAX;
+        let mut pick = 0usize;
+        for candidate in 0..n {
+            let gap = wrap_delta(principal[candidate] - wrap_pi(flow.args[mode])).abs();
+            if !used[candidate] && gap < nearest {
+                nearest = gap;
+                pick = candidate;
+            }
+        }
+        used[pick] = true;
+        if !flow.kernel_modes.contains(&mode) {
+            continue;
+        }
+        let mut real = vec![0.0; n];
+        let mut imaginary = vec![0.0; n];
+        for row in 0..n {
+            for column in 0..n {
+                let weight = vectors[pick * n + column];
+                real[row] += half[row * n + column] * weight.re;
+                imaginary[row] += half[row * n + column] * weight.im;
+            }
+        }
+        let size = dot(&real, &real) + dot(&imaginary, &imaginary);
+        let inside: f64 = ends
+            .iter()
+            .map(|end| dot(end, &real).powi(2) + dot(end, &imaginary).powi(2))
+            .sum();
+        if inside > 0.5 * size {
+            found.push(mode);
+        }
+    }
+    Ok(found)
 }
 
 fn cayley_flow(
@@ -827,6 +980,8 @@ fn cayley_flow(
         kernel_modes,
         excluded_modes,
         substeps,
+        y,
+        p,
     })
 }
 
@@ -1264,6 +1419,23 @@ fn cayley_arguments(
     n: usize,
     sector: Sector,
 ) -> Result<Vec<f64>, ConjugateError> {
+    Ok(cayley_spectrum(y, p, n, sector, false)?.0)
+}
+
+/// Arguments of the Cayley eigenvalues, and with `with_vectors` the
+/// eigenvectors, one column after the other.
+fn cayley_spectrum(
+    y: &[f64],
+    p: &[f64],
+    n: usize,
+    sector: Sector,
+    with_vectors: bool,
+) -> Result<(Vec<f64>, Vec<lapack::c64>), ConjugateError> {
+    let (job, mut vectors) = if with_vectors {
+        (b'V', vec![lapack::c64::new(0.0, 0.0); n * n])
+    } else {
+        (b'N', Vec::new())
+    };
     let mut b = vec![lapack::c64::new(0.0, 0.0); n * n];
     let mut a = vec![lapack::c64::new(0.0, 0.0); n * n];
     for column in 0..n {
@@ -1295,15 +1467,15 @@ fn cayley_arguments(
     unsafe {
         lapack::zgeev(
             b'N',
-            b'N',
+            job,
             n as i32,
             &mut a,
             n as i32,
             &mut eigenvalues,
             &mut [],
             1,
-            &mut [],
-            1,
+            &mut vectors,
+            n as i32,
             &mut work,
             -1,
             &mut rwork,
@@ -1347,15 +1519,15 @@ fn cayley_arguments(
     unsafe {
         lapack::zgeev(
             b'N',
-            b'N',
+            job,
             n as i32,
             &mut a,
             n as i32,
             &mut eigenvalues,
             &mut [],
             1,
-            &mut [],
-            1,
+            &mut vectors,
+            n as i32,
             &mut work,
             lwork,
             &mut rwork,
@@ -1369,7 +1541,7 @@ fn cayley_arguments(
     for value in &eigenvalues {
         arguments.push(value.im.atan2(value.re));
     }
-    Ok(arguments)
+    Ok((arguments, vectors))
 }
 
 /// `ln|det'(M − I)|` from a cyclic multiple-shooting system.
@@ -2710,6 +2882,112 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// Next to the cut the side of a mode is only its error. A mode that ends
+    /// along a known null solution is a kernel on both sides. Any other mode is
+    /// still counted, or refused in the exclusion window.
+    #[test]
+    fn a_known_null_solution_is_a_kernel_on_either_side_of_the_cut() {
+        let beta = 2.0;
+        let slices = 256usize;
+        let dt = beta / slices as f64;
+        for angle in [0.0_f64, 0.37, 1.13] {
+            let (s, c) = angle.sin_cos();
+            let along = vec![vec![c, s]];
+            let across = vec![vec![-s, c]];
+            for size in [1.0e-12, 1.0e-10, 1.0e-8, 1.0e-6, 1.0e-4] {
+                for eps in [-size, size] {
+                    let omega = PI * (1.0 + eps);
+                    let barrier = -omega * omega;
+                    let well = 4.0;
+                    let curvature = vec![
+                        c * c * barrier + s * s * well,
+                        c * s * (barrier - well),
+                        c * s * (barrier - well),
+                        s * s * barrier + c * c * well,
+                    ];
+                    let samples: Vec<JacobiSample> = (0..slices)
+                        .map(|idx| JacobiSample {
+                            tau: (idx as f64 + 0.5) * dt,
+                            duration: dt,
+                            curvature: curvature.clone(),
+                        })
+                        .collect();
+                    let known = NullEnds {
+                        rigid: along.clone(),
+                        acceleration: along.clone(),
+                    };
+                    let count = periodic_morse_index(&samples, 2, &known).expect("a known kernel");
+                    assert_eq!(count, 1, "angle {angle} eps {eps:e}");
+                    let other = NullEnds {
+                        rigid: across.clone(),
+                        acceleration: across.clone(),
+                    };
+                    match periodic_morse_index(&samples, 2, &other) {
+                        Ok(count) => {
+                            assert!(!(0.0..=1.0e-7).contains(&eps), "angle {angle} eps {eps:e}");
+                            assert_eq!(count, if eps > 0.0 { 3 } else { 1 });
+                        }
+                        Err(ConjugateError::Failed(SiError::SpectralExclusion(_))) => {
+                            assert!((0.0..=1.0e-7).contains(&eps), "angle {angle} eps {eps:e}");
+                        }
+                        Err(error) => panic!("angle {angle} eps {eps:e}: {error:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn null_ends_are_the_rigid_motions_and_the_acceleration_of_the_turning_point(
+    ) -> Result<(), SiError> {
+        let beta = 7.0;
+        let k_count = 3usize;
+        let masses: Vec<f64> = [1.0, 2.0, 5.0].iter().flat_map(|m| [*m; 3]).collect();
+        let d = masses.len();
+        let mut coeff = vec![0.0; k_count * d];
+        coeff[..d].copy_from_slice(&[0.0, 0.1, 0.0, 1.4, 0.0, 0.3, -0.2, 1.1, 0.5]);
+        coeff[d..2 * d].copy_from_slice(&[0.3, 0.0, 0.1, -0.2, 0.1, 0.0, 0.0, -0.1, 0.0]);
+        coeff[2 * d..].copy_from_slice(&[0.0, 0.05, 0.0, 0.02, 0.0, -0.03, 0.0, 0.0, 0.01]);
+        let n_remove = crate::spectral::rigid_modes(
+            crate::spectral::ExternalMotion::Molecule { linear: false },
+            3,
+        )
+        .with_phase();
+        let turning = orbit_point(&coeff, k_count, d, beta, 0.5 * beta, None)?;
+        let step = 1.0e-3 * beta;
+        let before = orbit_point(&coeff, k_count, d, beta, 0.5 * beta - step, None)?;
+        let expected: Vec<f64> = (0..d)
+            .map(|i| masses[i].sqrt() * (before[i] - turning[i]))
+            .collect();
+        let expected = orthonormalize_present(vec![expected])?;
+        for map in [None, Some(ChirpMap::new(0.8, 0.05)?)] {
+            let ends = NullEnds::of_orbit(&coeff, k_count, beta, &masses, n_remove, map)?;
+            assert_eq!((ends.rigid.len(), ends.acceleration.len()), (6, 1));
+            // A rotation about the laboratory z axis and a shift along x.
+            let turned: Vec<f64> = (0..d)
+                .map(|i| {
+                    masses[i].sqrt()
+                        * match i % 3 {
+                            0 => 0.4 - turning[i + 1],
+                            1 => turning[i - 1],
+                            _ => 0.0,
+                        }
+                })
+                .collect();
+            let inside: f64 = ends.rigid.iter().map(|end| dot(end, &turned).powi(2)).sum();
+            assert!((inside / dot(&turned, &turned) - 1.0).abs() < 1.0e-12);
+            if map.is_none() {
+                let overlap = dot(&expected[0], &ends.acceleration[0]).abs();
+                assert!((overlap - 1.0).abs() < 1.0e-6, "{overlap}");
+            }
+        }
+        let phase = NullEnds::of_orbit(&coeff, k_count, beta, &masses, 1, None)?;
+        assert_eq!((phase.rigid.len(), phase.acceleration.len()), (0, 1));
+        let none = NullEnds::of_orbit(&coeff, k_count, beta, &masses, 0, None)?;
+        assert_eq!((none.rigid.len(), none.acceleration.len()), (0, 0));
+        Ok(())
     }
 
     #[test]

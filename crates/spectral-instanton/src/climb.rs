@@ -1840,8 +1840,14 @@ where
     }
 
     /// Add corrections until `||Hx - rhs||` is inside the forcing term, which
-    /// is bounded below by the product's rounding bar. A correction that does
-    /// not shrink that residual is an error.
+    /// is bounded below by the product's rounding bar.
+    ///
+    /// MINRES minimizes the residual `r` in the norm `sqrt(sum r_i^2 / M_i)` of
+    /// the free-ring stiffness `M`. That norm falls with every correction, and
+    /// `||r||` can rise on the way. The solve is stuck, and an error, when a
+    /// correction does not shrink the scaled norm. Because `||r||` is at most
+    /// `sqrt(max M)` times the scaled norm, each correction asks for the scaled
+    /// norm that puts `||r||` inside the forcing term.
     fn drive_true_residual(
         &self,
         y: &[f64],
@@ -1850,6 +1856,8 @@ where
         eta: f64,
         mut step: Vec<f64>,
     ) -> Result<Vec<f64>, SiError> {
+        let stiff = free_ring_stiffness(beta, self.k, self.masses.len())?;
+        let stiffest = sup_abs(stiff.iter().copied()).sqrt();
         let mut previous = f64::MAX;
         loop {
             let product = self.product_at(y, beta, &step);
@@ -1878,13 +1886,20 @@ where
                 });
                 return Ok(step);
             }
-            if peak >= previous {
+            let scaled = resid
+                .iter()
+                .zip(&stiff)
+                .map(|(component, stiff)| component * component / stiff)
+                .sum::<f64>()
+                .sqrt();
+            let scaled = finite_norm(scaled, "the scaled MINRES residual")?;
+            if scaled >= previous {
                 return Err(SiError::runtime(format!(
                     "the true MINRES residual {peak} is above {allow}"
                 )));
             }
-            previous = peak;
-            let corr = self.open_direction(y, beta, &resid, eta, &[])?;
+            previous = scaled;
+            let corr = self.open_direction(y, beta, &resid, allow / (stiffest * scaled), &[])?;
             for (slot, component) in step.iter_mut().zip(&corr) {
                 *slot += component;
             }
@@ -3021,6 +3036,84 @@ mod orbit_tests {
         climb.set_saddle(&[0.0]);
         assert!(matches!(climb.at_beta(2.0), Err(SiError::NonFinite { .. })));
         assert!(climb.newton_history().is_empty());
+    }
+
+    /// A climb on a surface with this Hessian product at every point, and a
+    /// random right-hand side.
+    fn quadratic_climb(
+        k: usize,
+        masses: &[f64],
+        product: impl Fn(&[f64]) -> Vec<f64> + Send + 'static,
+        state: &mut u64,
+    ) -> (
+        TemperatureClimb<impl FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>>,
+        Vec<f64>,
+    ) {
+        let mut gate = RgpotGate::new(|x: &[f64]| Ok((0.0, vec![0.0; x.len()])));
+        gate.set_product(move |_x, v| Ok(product(v)));
+        let climb = TemperatureClimb::new(
+            gate,
+            masses,
+            crate::spectral::ExternalMotion::None,
+            0.0,
+            vec![0.0; k * masses.len()],
+            k,
+            &[],
+        );
+        let rhs = (0..k * masses.len())
+            .map(|_| {
+                *state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (*state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            })
+            .collect();
+        (climb, rhs)
+    }
+
+    /// The Euclidean residual rises in some of these solves while MINRES
+    /// still shrinks the residual in its own norm.
+    #[test]
+    fn a_solve_goes_on_when_only_the_euclidean_residual_rises() -> Result<(), SiError> {
+        let beta = 9.0;
+        let k = 16;
+        let mut state = 7_u64;
+        for eta in [0.5, 0.7, 0.9] {
+            for _ in 0..64 {
+                let (climb, rhs) = quadratic_climb(
+                    k,
+                    &[1.0, 3.0],
+                    |v| vec![-2.0 * v[0] + 0.7 * v[1], 0.7 * v[0] + 5.0 * v[1]],
+                    &mut state,
+                );
+                let at = vec![0.0; rhs.len()];
+                let first = climb.open_direction(&at, beta, &rhs, eta, &[])?;
+                let step = climb.drive_true_residual(&at, beta, &rhs, eta, first)?;
+                let left: Vec<f64> = climb
+                    .product_at(&at, beta, &step)
+                    .iter()
+                    .zip(&rhs)
+                    .map(|(product, rhs)| rhs - product)
+                    .collect();
+                assert!(l2(&left) <= eta * l2(&rhs), "{} {}", l2(&left), l2(&rhs));
+            }
+        }
+        Ok(())
+    }
+
+    /// No correction can shrink the part of the residual that the product
+    /// adds by itself.
+    #[test]
+    fn a_solve_that_is_stuck_is_refused() {
+        let mut state = 11_u64;
+        let (climb, rhs) = quadratic_climb(8, &[1.0], |v| vec![2.0 * v[0] + 3.0], &mut state);
+        let at = vec![0.0; rhs.len()];
+        let result = climb.drive_true_residual(&at, 9.0, &rhs, 1.0e-6, vec![0.0; rhs.len()]);
+        let error = result.expect_err("a stuck solve");
+        assert!(
+            error.to_string().contains("the true MINRES residual"),
+            "{error}"
+        );
     }
 
     #[test]

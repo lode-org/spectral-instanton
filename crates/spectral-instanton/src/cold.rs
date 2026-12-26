@@ -2898,6 +2898,28 @@ struct BorderedCall<'a> {
     rel: f64,
 }
 
+/// The path that a correction starts from.
+struct Start {
+    point: Point,
+    /// The evaluation of `point`, when the caller has it already.
+    local: Option<Local>,
+}
+
+impl From<Point> for Start {
+    fn from(point: Point) -> Self {
+        Self { point, local: None }
+    }
+}
+
+impl From<(Point, Local)> for Start {
+    fn from((point, local): (Point, Local)) -> Self {
+        Self {
+            point,
+            local: Some(local),
+        }
+    }
+}
+
 struct CorrectParams<'t, 'r> {
     constraint: Constraint<'t>,
     target: f64,
@@ -4412,7 +4434,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     ///
     /// A strict fixed-β step that raises the merit is an error here, because
     /// the caller has no shorter step to take. See [`Machine::correct_jump`].
-    fn correct(&mut self, start: Point, params: CorrectParams<'_, '_>) -> Result<Outcome, SiError> {
+    fn correct(
+        &mut self,
+        start: impl Into<Start>,
+        params: CorrectParams<'_, '_>,
+    ) -> Result<Outcome, SiError> {
         self.correct_jump(start, params, f64::INFINITY)
     }
 
@@ -4427,10 +4453,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// unless [`Machine::correct_mirrored`] finds the orbit.
     fn correct_jump(
         &mut self,
-        start: Point,
+        start: impl Into<Start>,
         params: CorrectParams<'_, '_>,
         settled: f64,
     ) -> Result<Outcome, SiError> {
+        let start = start.into();
         let carry = self.carry;
         let fixed = matches!(&params.constraint, Constraint::Fixed);
         self.carry = carry && !fixed;
@@ -4446,7 +4473,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         };
         if mirror.is_some() {
             let mirrored = self.correct_mirrored(
-                &start,
+                &start.point,
                 CorrectParams {
                     constraint: Constraint::Fixed,
                     target,
@@ -4466,7 +4493,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             }
             radius = *params.radius;
         }
-        let again = (fixed && params.strict && !params.resume).then(|| start.clone());
+        let again = (fixed && params.strict && !params.resume).then(|| start.point.clone());
         let mut outcome = self.correct_carrying(start, params, settled);
         if let (Err(_), Some(start)) = (&outcome, again) {
             let mirrored = self.correct_mirrored(
@@ -4517,7 +4544,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             return Ok(None);
         };
         self.linear.mirror = Some(mirror);
-        let outcome = self.correct_carrying(start, params, f64::INFINITY);
+        let outcome = self.correct_carrying(start.into(), params, f64::INFINITY);
         self.linear.mirror = None;
         let Outcome::Accepted(mut corrected) = outcome? else {
             return Ok(None);
@@ -4615,7 +4642,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// every Jacobian product calls the surface.
     fn correct_carrying(
         &mut self,
-        start: Point,
+        start: Start,
         params: CorrectParams<'_, '_>,
         jump_settled: f64,
     ) -> Result<Outcome, SiError> {
@@ -4657,8 +4684,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         self.linear.corrector = self.linear.correctors;
         self.linear.correctors += 1;
         let mut previous_forcing: Option<(f64, f64)> = None;
-        let mut point = start;
-        let mut local = self.local(&point)?;
+        let mut point = start.point;
+        let mut local = match start.local {
+            Some(local) => local,
+            None => self.local(&point)?,
+        };
         let mut built: Option<Precond> = None;
         let mut first = !resume;
         let mut diagnostic = carried_diagnostic;
@@ -7724,14 +7754,15 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
 /// seeded rate keeps one attempt, since its callers fall back on a refusal.
 const SEEDED_RETRIES: usize = 8;
 
-/// Fixed-beta correction of a seeded orbit. A rejected step has already
-/// shrunk the radius. The cold continuation retakes such a step in shorter
-/// rungs; a seeded orbit has none, so the correction restarts from the seed
-/// with the smaller radius.
+/// Fixed-beta correction of a seeded orbit, whose evaluation is `local` when
+/// the caller has it. A rejected step has already shrunk the radius. The cold
+/// continuation retakes such a step in shorter rungs; a seeded orbit has none,
+/// so the correction restarts from the seed with the smaller radius.
 #[allow(clippy::too_many_arguments)]
 fn seeded_correct<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
     point: &Point,
+    mut local: Option<Local>,
     target: f64,
     radius: &mut RtrRadius,
     step: f64,
@@ -7741,7 +7772,10 @@ fn seeded_correct<P: Pes>(
 ) -> Result<Corrected, SiError> {
     for _ in 0..attempts {
         if let Outcome::Accepted(corrected) = machine.correct(
-            point.clone(),
+            Start {
+                point: point.clone(),
+                local: local.take(),
+            },
             CorrectParams {
                 constraint: Constraint::Fixed,
                 target,
@@ -8014,6 +8048,7 @@ fn correct_seeded_orbit<P: Pes>(
     let mut corrected = seeded_correct(
         &mut machine,
         &point,
+        None,
         target,
         &mut radius,
         step,
@@ -8061,6 +8096,7 @@ fn correct_seeded_orbit<P: Pes>(
         corrected = seeded_correct(
             &mut machine,
             &lifted,
+            Some(fine),
             target,
             &mut radius,
             step,
@@ -9586,7 +9622,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         }
         target = tol / (lifted.coeff.len() as f64).sqrt();
         corrected = match machine.correct(
-            lifted,
+            (lifted, fine),
             CorrectParams {
                 constraint: Constraint::Fixed,
                 target,
@@ -9838,7 +9874,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         point.coeff = chirp::reproject(&point.coeff, point.k_count, d, &point.map, &fitted_grid)?;
         point.map = fitted;
         let mut radius = RtrRadius::new(delta_lam.abs());
-        let mut start = point;
+        let mut start = Start::from(point);
         let mut resume = false;
         let mut carried_diagnostic: Option<f64> = None;
         let mut doublings = 0usize;
@@ -9890,14 +9926,13 @@ fn cold_ln_kappa_tangent<P: Pes>(
                 extra_checked = true;
             }
             doublings += 1;
-            start = lifted;
             carried_diagnostic = None;
             resume = true;
-            target = tol / (start.coeff.len() as f64).sqrt();
+            target = tol / (lifted.coeff.len() as f64).sqrt();
             let lifted_residual = inf_norm(&fine.rq)?;
             if fine_residual_in_bar(lifted_residual, target) && machine.interpolation.is_none() {
                 match fine_basis_contraction(
-                    machine.contraction_at(&start, &fine, None, target, options.certify.strict)?,
+                    machine.contraction_at(&lifted, &fine, None, target, options.certify.strict)?,
                     target,
                 ) {
                     Some(value) => carried_diagnostic = Some(value),
@@ -9906,6 +9941,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
             } else {
                 resume = false;
             }
+            start = Start::from((lifted, fine));
         };
         match corrected {
             Some(corrected) => {
@@ -10410,7 +10446,7 @@ fn march_to<P: Pes>(
         // Doubling the cosines must not move the residual by more than the
         // rung tolerance; that covers truncation and quadrature together.
         // When it does, the corrector resumes from the lifted orbit.
-        let mut start = pred;
+        let mut start = Start::from(pred);
         let mut resume = false;
         let mut carried_diagnostic: Option<f64> = None;
         let mut stalled = false;
@@ -10542,17 +10578,16 @@ fn march_to<P: Pes>(
                 tangent.q = lift(&tangent.q, point.k_count, d, k_new);
                 point.k_count = k_new;
                 doublings += 1;
-                start = lifted;
                 // The coarse diagnostic belongs to the coarse Jacobian.
                 // A prolonged basis recomputes it, or continues Newton, on
                 // the fine Jacobian. It is never reused.
                 carried_diagnostic = None;
                 resume = true;
                 if terminal {
-                    target = (last_tol / (start.coeff.len() as f64).sqrt()).min(residual_cap);
+                    target = (last_tol / (lifted.coeff.len() as f64).sqrt()).min(residual_cap);
                     let lifted_residual = inf_norm(&fine.rq)?;
                     if lifted_residual <= target && !strict && machine.interpolation.is_none() {
-                        match machine.contraction_at(&start, &fine, quadratic, target, strict)? {
+                        match machine.contraction_at(&lifted, &fine, quadratic, target, strict)? {
                             Some(value) if value <= target => {
                                 carried_diagnostic = Some(value);
                             }
@@ -10569,6 +10604,7 @@ fn march_to<P: Pes>(
                         resume = false;
                     }
                 }
+                start = Start::from((lifted, fine));
             };
         let Some(corrected) = corrected else {
             rejected += 1;
@@ -10584,7 +10620,7 @@ fn march_to<P: Pes>(
         quadratic = corrected.quadratic;
         branch_target = target;
         let mut next = corrected.point;
-        let mut local = corrected.local;
+        let local = corrected.local;
         let mut previous = point.coeff.clone();
         let mut old_tangent = machine.scaled(&tangent.q, next.k_count);
         // Interpolated Hessians do not have the reflection of the surface.
@@ -10629,7 +10665,6 @@ fn march_to<P: Pes>(
             previous = chirp::reproject(&previous, next.k_count, d, &point.map, &grid)?;
             old_tangent = chirp::reproject(&old_tangent, next.k_count, d, &next.map, &grid)?;
             next.map = map;
-            local = machine.local(&next)?;
         }
         if terminal {
             let contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
@@ -10673,7 +10708,7 @@ fn march_to<P: Pes>(
             previous: before,
         } = &mut last_energy
         {
-            let reached = jacobi::orbit_energy(&local, point.beta())?;
+            let reached = jacobi::orbit_energy(&machine.local(&point)?, point.beta())?;
             if reached <= *energy {
                 // Along the oriented secant the previous branch point sits at
                 // arclength `-sign * scale` and this one at zero.
@@ -11031,6 +11066,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 let converged = match seeded_correct(
                     &mut machine,
                     &marched.point,
+                    Some(marched.local),
                     target,
                     &mut radius,
                     lam_target - lam_c,
@@ -24766,6 +24802,99 @@ pub(crate) mod tests {
         );
         assert!(orbit.rejected >= 1);
         assert!(orbit.forces < 4424, "forces {}", orbit.forces);
+        Ok(())
+    }
+
+    /// [`CoupledWell`] with one well above the other, so that no reflection
+    /// maps an orbit onto itself. It remembers the paths it was asked for.
+    struct Paths {
+        well: CoupledWell,
+        asked: usize,
+        seen: std::collections::BTreeSet<Vec<u64>>,
+    }
+
+    impl Paths {
+        /// Of `x³`, which leaves the saddle in place.
+        const TILT: f64 = 1e-3;
+    }
+
+    impl Pes for Paths {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            if n_geom > 1 {
+                self.asked += 1;
+                self.seen.insert(xs.iter().map(|x| x.to_bits()).collect());
+            }
+            let mut got = self.well.evaluate(xs, n_geom, n_dof, deriv);
+            for (energy, at) in got.energy.iter_mut().zip(xs.chunks_exact(n_dof)) {
+                *energy += Self::TILT * at[0].powi(3);
+            }
+            if let Some(gradient) = &mut got.gradient {
+                for (slope, at) in gradient.chunks_exact_mut(n_dof).zip(xs.chunks_exact(n_dof)) {
+                    slope[0] += 3.0 * Self::TILT * at[0].powi(2);
+                }
+            }
+            got
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let mut got = self.well.directional(x, v)?;
+            got.value[0] += 6.0 * Self::TILT * x[0] * v[0];
+            got.cubic[0] += 6.0 * Self::TILT * v[0].powi(2);
+            Ok(got)
+        }
+    }
+
+    /// The surface is asked for each path once: the predictor of every step,
+    /// the trial of every Newton step, and every orbit on twice its cosines.
+    /// A doubled basis goes on from that last evaluation, and the refitted
+    /// grid needs none.
+    #[test]
+    fn the_search_asks_for_no_path_twice() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
+            let mut doublings = 0;
+            for kelvin in [250.0, 150.0, 100.0] {
+                let mut well = Paths {
+                    well: CoupledWell::new(1.0),
+                    asked: 0,
+                    seen: Default::default(),
+                };
+                let orbit = cold_orbit(
+                    &mut well,
+                    &system,
+                    1.0 / (spectral::KB_DEFAULT * kelvin),
+                    ColdOptions {
+                        curvature,
+                        ..ColdOptions::default()
+                    },
+                    ColdPreconditioner::Saddle,
+                )?;
+                let paths = 2 * orbit.rungs + orbit.rejected + orbit.newton_steps + orbit.doublings;
+                assert_eq!(well.asked, paths, "{curvature:?} at {kelvin} K");
+                assert_eq!(well.seen.len(), paths, "{curvature:?} at {kelvin} K");
+                doublings += orbit.doublings;
+            }
+            assert!(doublings > 0, "{curvature:?}");
+        }
         Ok(())
     }
 

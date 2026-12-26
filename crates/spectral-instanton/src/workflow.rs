@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::bend::NEAR_SPLIT;
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
-use crate::step_error::{ln_kappa_step_error, saddle_step_error, step_error_products, Orbit};
+use crate::step_error::{
+    extrapolation, ln_kappa_step_error, saddle_step_error, step_error_products, Orbit,
+};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, BendRate, BendSettings, CbePes, CertifyOptions, ColdCurvature,
@@ -1916,7 +1918,7 @@ fn run_rows<P: Pes>(
                 let differenced = if current.hessians > previous.hessians {
                     Differenced::Saddle
                 } else {
-                    Differenced::Along(orbit)
+                    Differenced::of(solved.as_ref(), orbit)
                 };
                 let failure = step_error(&system, beta, differenced, calls, free)
                     .map(|error| products = error);
@@ -1972,7 +1974,7 @@ fn run_rows<P: Pes>(
                 &mut record,
                 &previous,
                 &mut monitor,
-                |orbit, calls| step_error(&system, beta, Differenced::Along(orbit), calls, free),
+                |bent, calls| step_error(&system, beta, bent, calls, free),
                 |pes, rate| {
                     report.orbit_file = sample_orbit(pes, rate)?;
                     Ok(())
@@ -2024,7 +2026,13 @@ fn run_rows<P: Pes>(
                 match turn.turned_orbit().map(|orbit| {
                     let orbit = orbit?;
                     turned_points = turning(Some(&orbit));
-                    step_error(&system, beta, Differenced::Along(&orbit), calls, free)
+                    step_error(
+                        &system,
+                        beta,
+                        Differenced::of(turn.turned.as_deref(), &orbit),
+                        calls,
+                        free,
+                    )
                 }) {
                     Some(Ok(error)) => {
                         products = error;
@@ -2107,9 +2115,7 @@ fn run_rows<P: Pes>(
                     row,
                     &before,
                     &mut monitor,
-                    |orbit, calls| {
-                        step_error(&system, beta, Differenced::Along(orbit), calls, free)
-                    },
+                    |bent, calls| step_error(&system, beta, bent, calls, free),
                     |_, _| Ok(()),
                     turning,
                 );
@@ -2132,7 +2138,7 @@ fn integrate_bend<P: Pes>(
     record: &mut RateRecord,
     before: &SurfaceSnapshot,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-    mut step_error: impl FnMut(&Orbit, u64) -> Result<Option<f64>, SiError>,
+    mut step_error: impl FnMut(Differenced<'_>, u64) -> Result<Option<f64>, SiError>,
     mut keep: impl FnMut(&mut P, &mut ColdRate) -> Result<(), SiError>,
     turning: impl Fn(Option<&Orbit>) -> Option<[Vec<[f64; 3]>; 2]>,
 ) -> SurfaceSnapshot {
@@ -2150,7 +2156,10 @@ fn integrate_bend<P: Pes>(
         let after = monitor(pes);
         bend_failure = after.failure.clone();
         let calls = calls_between(before, &after);
-        match (bend.bent_orbit.as_ref()).map(|orbit| step_error(orbit, calls)) {
+        let bent = Some(&bend.gaussian).filter(|_| bend.gaussian_orbit == GaussianOrbit::Bent);
+        match (bend.bent_orbit.as_ref())
+            .map(|orbit| step_error(Differenced::of(bent, orbit), calls))
+        {
             Some(Ok(error)) => products = error,
             Some(Err(error)) => rate = Err(error),
             None => {}
@@ -3581,9 +3590,21 @@ const STEP_ERROR_POINTS: std::ops::RangeInclusive<usize> = 3..=64;
 #[derive(Clone, Copy)]
 enum Differenced<'a> {
     /// At the saddle and in the determinant along this orbit.
-    Along(&'a Orbit),
+    Along {
+        orbit: &'a Orbit,
+        /// What half the step changes, where the rate measured it:
+        /// [`ColdRate::product_change`].
+        change: Option<f64>,
+    },
     /// At the saddle only. The determinant had whole Hessians.
     Saddle,
+}
+
+impl<'a> Differenced<'a> {
+    fn of(rate: Option<&ColdRate>, orbit: &'a Orbit) -> Self {
+        let change = rate.and_then(|rate| rate.product_change);
+        Self::Along { orbit, change }
+    }
 }
 
 /// Error of `ln κ` from the step of differenced products. Zero with exact
@@ -3614,7 +3635,7 @@ fn engine_step_error(
             engine.step_pair(&free.point(x), &free.direction(v), source.method, step)?;
         Ok((free.gradient(&run), free.gradient(&half)))
     };
-    let Differenced::Along(orbit) = products else {
+    let Differenced::Along { orbit, change } = products else {
         return saddle_step_error(system, beta, order, pair);
     };
     let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
@@ -3622,7 +3643,12 @@ fn engine_step_error(
         .rev()
         .find(|points| step_error_products(system.masses.len(), *points) <= budget)
         .unwrap_or(*STEP_ERROR_POINTS.start());
-    ln_kappa_step_error(system, beta, orbit, order, points, pair)
+    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, pair)?;
+    // The samples miss how errors add up along the propagated columns, and the
+    // first grids of the determinant can cancel by accident. Neither has been
+    // seen where the other failed.
+    let measured = change.map_or(0.0, |change| extrapolation(order) * change);
+    Ok(sampled.max(measured))
 }
 
 fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot {
@@ -4420,6 +4446,39 @@ mod tests {
         assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
         assert_eq!(error(HvpMethod::Exact), 0.0);
         assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
+    }
+
+    /// The larger of what the samples along the orbit show and what the rate
+    /// measured. The difference between a step and half of it is 15/16 of the
+    /// error of the longer one, for a formula of fourth order.
+    #[test]
+    fn the_step_error_is_the_larger_of_two_estimates() {
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        let (_, handle) = surface_gate(quartic::surface(false), source);
+        let system = ColdSystem {
+            masses: &[1836.0; 3],
+            x_ts: &[1.0, -0.5, 1.0],
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut coeff = vec![0.0; 3 * 8];
+        coeff[..3].copy_from_slice(system.x_ts);
+        coeff[3] = 0.1;
+        let orbit = Orbit::new(&coeff, 8, crate::chirp::ChirpMap::plain(1.0).expect("map"));
+        let error = |change| {
+            let along = Differenced::Along {
+                orbit: &orbit,
+                change,
+            };
+            engine_step_error(&handle, source, &system, 1000.0, along, 1000, None)
+                .expect("step error")
+        };
+        let sampled = error(None);
+        assert!(sampled > 0.0 && sampled.is_finite(), "{sampled}");
+        assert_eq!(error(Some(0.5 * sampled)), sampled);
+        let measured = error(Some(3.0 * sampled));
+        assert!((measured / (3.2 * sampled) - 1.0).abs() < 1e-12);
     }
 
     #[test]

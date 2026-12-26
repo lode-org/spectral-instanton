@@ -52,7 +52,7 @@ U = \frac{V_0 + V_1}{2} - \sqrt{\frac{(V_0 - V_1)^2}{4} + \Delta^2} .
 \]
 The paper takes $k_\mathrm{BO}$ from ring-polymer dynamics. Here it is an instanton rate without any trajectory:
 
-- At a coupling above $k_B T / 2$ it comes from the orbit on $U$, with the uniform formula that also holds close to the crossover. Far above the crossover temperature it is the rate over a parabolic barrier.
+- At a coupling above $k_B T / 2$ it comes from the orbit on $U$, with the uniform formula that also holds close to the crossover. Far above the crossover temperature it is the rate over a parabolic barrier. A mode across the path that is much stiffer along the orbit than at the saddle makes that formula grow too fast. Its factor is then taken into the integral over the energies.
 - $k_\mathrm{BO}(0)$ belongs to a barrier with a cusp. Its orbit is that of the golden rule, and $k_\mathrm{BO}(0) = k_\mathrm{GR}(\Delta)\, \hbar |\dot G| / 2 \pi \Delta^2$ with the gap $G = V_1 - V_0$ along the path at the hop.
 - When this orbit is close to the top of the cusp, a strong friction makes that rate up to three times too large. It is then mixed with the classical rate through the best plane that divides reactant and product. The weight of the classical rate is $e^{-2 g}$, where $g$ is how much the action of the orbit is below that of the path at rest on the cusp, in units of $\hbar$. The factor 2 was chosen to fit published rates of ring-polymer dynamics at $k_\mathrm{BO}(0)$ and has no derivation.
 - The classical rate also limits how much a coupling can speed up the reaction.

@@ -22,7 +22,7 @@ use crate::linalg;
 use crate::pes::{Pes, PesDeriv};
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::{log_two_sinh, PI};
-use crate::uniform_rate::{CrossoverFamily, OwnOrbit};
+use crate::uniform_rate::{CrossoverBar, CrossoverFamily, OwnOrbit};
 
 /// Smallest barrier in units of `k_B T`. The reactant is no state of its own below it.
 const LEAST_BARRIER: f64 = 2.0;
@@ -633,7 +633,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 .and_then(|orbit| orbit.uniform());
             if let Ok(uniform) = uniform {
                 let order = 0.5 * (uniform.ln_kappa - rate.log_kappa).abs();
-                let error = order.hypot(uniform.bar.continuation).hypot(rate.bar);
+                let error = order.hypot(open_in(&uniform.bar)).hypot(rate.bar);
                 return Some((uniform.ln_kappa, error, Method::Uniform));
             }
             // erfc(-x) / 2 with x^2 the action.
@@ -647,19 +647,28 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         }
         let family = CrossoverFamily::new(self, system, crossover, ColdOptions::default).ok()?;
         let soft = family.soft_mode(beta).ok()?;
-        match family.uniform(beta) {
+        // The second one holds where a mode across the path stiffens so much that the first
+        // one is refused.
+        match family.uniform(beta).or_else(|_| family.bounded(beta)) {
             Ok(uniform) => {
                 let order = 0.5 * (uniform.ln_kappa - soft).abs();
                 let bar = uniform.bar;
-                let error = order.hypot(bar.continuation).hypot(bar.numerical);
+                let error = order.hypot(open_in(&bar)).hypot(bar.numerical);
                 Some((uniform.ln_kappa, error, Method::Uniform))
             }
             Err(_) => {
-                let plain = parabolic.unwrap_or(soft);
+                // Below the crossover nothing is left that shows how wrong `soft` is.
+                let plain = parabolic?;
                 Some((soft, 0.5 * (soft - plain).abs(), Method::SoftMode))
             }
         }
     }
+}
+
+/// What the orbits leave open in a uniform rate. The rest of its bar is about the barrier along
+/// the path, and the distance to the other formula stands for it here.
+fn open_in(bar: &CrossoverBar) -> f64 {
+    bar.continuation.hypot(bar.zero_point_push)
 }
 
 /// `ln` of the transmission of a parabolic barrier.

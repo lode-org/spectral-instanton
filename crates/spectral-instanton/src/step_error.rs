@@ -28,7 +28,6 @@ use std::f64::consts::{PI, SQRT_2};
 
 use crate::chirp::ChirpMap;
 use crate::cold::system_motion;
-use crate::carried::invariant_matrix;
 use crate::error::SiError;
 use crate::interpolated::{ScatteredTable, Path};
 use crate::spectral::ExternalMotion;
@@ -163,11 +162,11 @@ impl MeasuredAlong<'_> {
 }
 
 /// Error of `ln κ` when its determinant reads whole Hessians that were made of
-/// the products of [`invariant_matrix`] at a few places of the orbit.
+/// products at a few places of the orbit.
 ///
 /// No other direction of a product occurs, so the error is a matrix at each
-/// place, and nothing is measured along soft modes. `error(x, v)` returns that
-/// of `H v`. It is asked at the saddle and at all sites with `everywhere`, and
+/// place, and nothing is measured along soft modes. `error(x)` returns that of
+/// the Cartesian Hessian. It is asked at the saddle and at all sites with `everywhere`, and
 /// otherwise at the saddle and at both ends of the orbit, where the saddle also
 /// stands for the middle of the path.
 pub(crate) fn measured_step_error(
@@ -175,7 +174,7 @@ pub(crate) fn measured_step_error(
     beta: f64,
     along: &MeasuredAlong<'_>,
     everywhere: bool,
-    mut error: impl FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError>,
+    mut error: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
 ) -> Result<f64, SiError> {
     let d = system.masses.len();
     let motion = system_motion(system)?;
@@ -189,10 +188,7 @@ pub(crate) fn measured_step_error(
         }
         out
     };
-    let mut errors_at = |x: &[f64]| -> Result<Vec<f64>, SiError> {
-        // The directions of `invariant_hessian`, which made the Hessians.
-        invariant_matrix(x, &vec![0.0; d], |v| error(x, v)).map(|errors| weighted(&errors))
-    };
+    let mut errors_at = |x: &[f64]| error(x).map(|errors| weighted(&errors));
     let at_saddle = errors_at(along.saddle)?;
     let mut sites = along.sites.clone();
     if !everywhere {
@@ -669,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn whole_hessians_show_the_error_of_the_vibration_with_few_products() {
+    fn whole_hessians_show_the_error_of_the_vibration_at_few_places() {
         let first = 2.0 * PI / BETA;
         let (barrier, vibration) = (-1.1 * first * first, 0.3 * first * first);
         let system = ColdSystem {
@@ -697,14 +693,14 @@ mod tests {
         let miss = 1e-6;
         let omega = vibration.sqrt();
         let ring = BETA / (4.0 * omega * (0.5 * BETA * omega).tanh()) * miss;
-        for (everywhere, products) in [(true, 10), (false, 6)] {
+        for (everywhere, places) in [(true, 5), (false, 3)] {
             let mut asked = 0;
-            let error = measured_step_error(&system, BETA, &along, everywhere, |_, v| {
+            let error = measured_step_error(&system, BETA, &along, everywhere, |_| {
                 asked += 1;
-                Ok(vec![0.0, miss * v[1]])
+                Ok(vec![0.0, 0.0, 0.0, miss])
             })
             .expect("estimate");
-            assert_eq!(asked, products);
+            assert_eq!(asked, places);
             assert!(
                 (error / (2.0 * ring) - 1.0).abs() < 0.01,
                 "{error:.6e} {ring:.6e}"

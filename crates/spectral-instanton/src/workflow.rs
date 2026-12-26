@@ -3412,15 +3412,19 @@ fn engine_step_error(
         Differenced::Saddle => return saddle_step_error(system, beta, order, pair),
         Differenced::Measured(along, room) => {
             let miss = |everywhere, method, other_step, scale: f64| {
-                measured_step_error(system, beta, along, everywhere, |x, v| {
+                measured_step_error(system, beta, along, everywhere, |x| {
                     let mut engine = lock_engine(handle)?;
-                    let run = engine.difference_product(x, v, source.method, step)?;
-                    let other = engine.difference_product(x, v, method, other_step)?;
-                    Ok(run
-                        .iter()
-                        .zip(&other)
-                        .map(|(a, b)| scale * (a - b))
-                        .collect())
+                    // The directions of `invariant_hessian`, which made the Hessians.
+                    // Its rigid motions have no error without a gradient.
+                    crate::carried::invariant_matrix(x, &vec![0.0; x.len()], |v| {
+                        let run = engine.difference_product(x, v, source.method, step)?;
+                        let other = engine.difference_product(x, v, method, other_step)?;
+                        Ok(run
+                            .iter()
+                            .zip(&other)
+                            .map(|(a, b)| scale * (a - b))
+                            .collect())
+                    })
                 })
             };
             // The engine still knows every force behind these Hessians. Those

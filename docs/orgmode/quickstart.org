@@ -42,6 +42,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
 
 #+begin_src json
 {
+  "charge": null,
   "command": "rate",
   "crossover": {
     "evaluations": {

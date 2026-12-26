@@ -1,0 +1,1 @@
+The search for the cold orbit no longer takes the noise in the forces of an electronic-structure engine for curvature. Between two paths that nearly coincide, noise of 1e-8 hartree/bohr changed the interpolated Hessians so much that the search went on in ever smaller steps, and some rates with NWChem never ended.

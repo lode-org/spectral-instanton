@@ -9,9 +9,14 @@
 //! [`crate::laplace_inversion`].
 
 mod bound_to_free;
+mod correlation;
 mod diabatic;
 mod fixed_energy;
+mod input_range;
+mod line_integral;
+mod line_paths;
 mod molecule;
+mod noise;
 
 use std::fs;
 use std::path::Path;
@@ -23,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S, BOHR_PER_ANGSTROM};
 use crate::error::SiError;
-use crate::nonadiabatic_lobatto::{lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate};
+use crate::nonadiabatic_lobatto::{
+    lobatto_golden_rule_rate, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate,
+};
 use crate::spin_boson::{SpinBoson, APPROXIMATE_RETURN};
 use crate::units::KB_HARTREE;
 use crate::workflow::{
@@ -33,7 +40,7 @@ use crate::workflow::{
 
 use diabatic::Diabatic;
 pub use crate::diabatic_states::StatesConfig;
-pub use diabatic::{CrossingSummary, PathRecord, StatesSummary};
+pub use diabatic::{CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
 use molecule::Molecule;
@@ -149,10 +156,7 @@ impl Model {
 
 /// Two surfaces with a thermal instanton between them.
 trait ThermalPaths {
-    /// Time that the reactant has in the start of the path.
-    fn start_tau(&self, beta: f64) -> f64;
-
-    /// Options of the coarsest path.
+    /// Options of the path. The numbers of elements are those of the coarsest one.
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
         LobattoGoldenOptions::default()
     }
@@ -171,10 +175,6 @@ trait ThermalPaths {
 }
 
 impl ThermalPaths for SpinBoson {
-    fn start_tau(&self, beta: f64) -> f64 {
-        self.crossing_seed(beta).tau
-    }
-
     fn path(
         &self,
         beta: f64,
@@ -187,10 +187,6 @@ impl ThermalPaths for SpinBoson {
 }
 
 impl ThermalPaths for Lines {
-    fn start_tau(&self, beta: f64) -> f64 {
-        self.lines.crossing_seed(beta).tau
-    }
-
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
         LobattoGoldenOptions {
             hop_held: true,
@@ -275,13 +271,7 @@ impl ModelConfig {
                 (Model::CrossedLines(Lines { lines, attempt }), coupling_cm1)
             }
         };
-        let coupling = coupling_cm1 * INVERSE_CM;
-        if !coupling.is_finite() || coupling == 0.0 {
-            return Err(SiError::value(
-                "model.coupling_cm1 has to be finite and not zero",
-            ));
-        }
-        Ok((model, coupling))
+        Ok((model, coupling_cm1 * INVERSE_CM))
     }
 }
 
@@ -304,6 +294,7 @@ impl GoldenConfig {
             )));
         }
         config.rows()?;
+        input_range::require(&config)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             // The files are read once, for the report.
@@ -403,10 +394,16 @@ impl GoldenReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct GoldenRecord {
     pub temperature_k: f64,
-    /// `ok`, `approximate` for a rate that depends on where the time integral ends, or
-    /// `refused`.
+    /// `ok`, `approximate` for a rate that depends on where the time integral ends, that
+    /// steepest descent does not hold for or whose error the noise of an engine leaves unknown,
+    /// or `refused`.
     pub status: &'static str,
-    /// [`SpinBoson::correlation_return`].
+    /// Ratio of the thermal integral over the energy to its value by steepest descent, along
+    /// straight lines, for a crossing next to a barrier of the reactant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integral_over_leading: Option<f64>,
+    /// [`SpinBoson::correlation_return`]. For a molecule it is that of the quadratic surfaces of
+    /// its crossing point.
     pub correlation_return: Option<f64>,
     pub ratio_to_classical: Option<f64>,
     pub exact_ratio_to_classical: Option<f64>,
@@ -419,6 +416,9 @@ pub struct GoldenRecord {
     /// Estimated error of `ln_rate` as a solution of the instanton equations. The
     /// distance of the instanton from the exact rate is not part of it.
     pub ln_rate_error: Option<f64>,
+    /// Part of `ln_rate_error` that the noise of the forces of an engine sets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_bar: Option<f64>,
     /// `S / hbar`.
     pub action: Option<f64>,
     /// Share of `beta hbar` that the path spends on the product.
@@ -426,6 +426,10 @@ pub struct GoldenRecord {
     pub newton_steps: Option<usize>,
     pub gradients: Option<usize>,
     pub hessians: Option<usize>,
+    /// Why the rate is less certain than its status says, from [`joined`]: that it is far from
+    /// the exact rate and by which factor, what the harmonic surfaces of a molecule show,
+    /// or that steepest descent does not hold for paths next to a barrier.
+    pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
     /// Why a molecule has no classical rate.
@@ -443,69 +447,109 @@ pub struct GoldenRecord {
 /// Error of `ln k` that needs no finer path. The instanton itself is not better than one
 /// per cent.
 const FINE_ENOUGH: f64 = 5e-3;
-/// Elements of a long panel, from the first path to the finest.
-const ELEMENTS: [usize; 3] = [2, 4, 8];
-/// Part of the thermal time from which a panel is long. Both are for a small driving force.
-const LONG_PANEL: f64 = 0.25;
+/// Error over that of the coarser mesh from which on a finer mesh does not help.
+const HELPFUL: f64 = 0.7;
+/// Largest number of elements of a path.
+const MOST_ELEMENTS: usize = 16;
+/// Factor to the exact rate, in either direction, above which a row has a warning.
+const FAR_FROM_EXACT: f64 = 1.1;
 
-/// Which of the two panels are long.
-fn long_panels(tau: f64, beta: f64) -> [bool; 2] {
-    [tau, beta - tau].map(|time| time >= LONG_PANEL * beta)
+/// The path on `elements`, and the elements that would resolve it better. A path that is
+/// too coarse for an estimate of its error is a refusal, but tells where to refine.
+fn path_on(
+    model: &(impl ThermalPaths + ?Sized),
+    beta: f64,
+    coupling: f64,
+    elements: &ElementLengths,
+    options: LobattoGoldenOptions,
+) -> (Result<LobattoGoldenRate, SiError>, ElementLengths) {
+    let options = LobattoGoldenOptions {
+        element_shares: Some(elements.shares()),
+        keep_coarse: true,
+        ..options
+    };
+    let found = model.path(beta, coupling, &options);
+    let finer = elements.finer(found.as_ref().ok().map(|rate| &rate.orbit));
+    let found = found.and_then(|rate| {
+        if rate.error.path.is_finite() {
+            Ok(rate)
+        } else {
+            Err(SiError::runtime(
+                "the path is too coarse for an estimate of its error",
+            ))
+        }
+    });
+    (found, finer)
 }
 
-/// Options for a path with `elements` on each long panel.
-fn instanton_options(
-    coarse: LobattoGoldenOptions,
-    elements: usize,
-    long: [bool; 2],
-) -> LobattoGoldenOptions {
-    let on = |long: bool, few: usize| if long { elements } else { few };
-    LobattoGoldenOptions {
-        elements_reactant: on(long[0], coarse.elements_reactant),
-        elements_product: on(long[1], coarse.elements_product),
-        ..coarse
-    }
-}
-
-/// Whether `found` replaces `best`: a result with a smaller error, or the latest refusal
-/// where there is no result.
-fn better<T>(
-    best: &Option<Result<T, SiError>>,
-    found: &Result<T, SiError>,
+/// Result on the first mesh with an error below [`FINE_ENOUGH`], or else the one with the
+/// smallest error. The first mesh is `coarsest`, and each other one is that which `solve`
+/// returns for the mesh before it. The refinement ends at [`MOST_ELEMENTS`], or when it no
+/// longer helps because the error is one of rounding. Without any result the refusal is that
+/// of the finest mesh, and says how many elements that has.
+fn on_a_fine_mesh<T>(
+    coarsest: ElementLengths,
+    mut solve: impl FnMut(&ElementLengths) -> (Result<T, SiError>, ElementLengths),
     error: impl Fn(&T) -> f64,
-) -> bool {
-    match (best, found) {
-        (Some(Ok(best)), Ok(found)) => error(found) < error(best),
-        (Some(Ok(_)), Err(_)) => false,
-        _ => true,
+) -> Result<T, SiError> {
+    let mut elements = coarsest;
+    let (mut best, mut finer) = solve(&elements);
+    loop {
+        let before = best.as_ref().map_or(f64::INFINITY, &error);
+        if before <= FINE_ENOUGH {
+            return best;
+        }
+        if finer.count() > MOST_ELEMENTS {
+            return best.map_err(|error| match refusal_kind(&error) {
+                "numerical-refusal" => SiError::runtime(format!(
+                    "no rate on {} elements, and the command uses at most {MOST_ELEMENTS}: {error}",
+                    elements.count()
+                )),
+                _ => error,
+            });
+        }
+        elements = finer;
+        let found;
+        (found, finer) = solve(&elements);
+        let after = found.as_ref().map_or(f64::INFINITY, &error);
+        if best.is_err() || after < before {
+            best = found;
+        }
+        if before.is_finite() && after > HELPFUL * before {
+            return best;
+        }
     }
 }
 
-/// Rate of the coarsest path with an error below [`FINE_ENOUGH`], or else the one with the
-/// smallest error. The stiff modes decay within a small part of a long panel at low
-/// temperature, and a coarse path does not resolve this.
+/// The thermal instanton on elements that are fine enough for it. The stiff modes decay
+/// within a small part of a long panel at low temperature, and a coarse path does not
+/// resolve this.
 fn instanton(
     model: &impl ThermalPaths,
     beta: f64,
     coupling: f64,
 ) -> Result<LobattoGoldenRate, SiError> {
-    let error = |rate: &LobattoGoldenRate| rate.error.total().unwrap_or(f64::INFINITY);
-    let mut best: Option<Result<LobattoGoldenRate, SiError>> = None;
-    let mut tau = model.start_tau(beta);
-    for elements in ELEMENTS {
-        let options = instanton_options(model.options(beta), elements, long_panels(tau, beta));
-        let found = model.path(beta, coupling, &options);
-        if found.as_ref().is_ok_and(|rate| error(rate) <= FINE_ENOUGH) {
-            return found;
-        }
-        if let Ok(rate) = &found {
-            tau = rate.orbit.tau();
-        }
-        if better(&best, &found, error) {
-            best = Some(found);
-        }
-    }
-    best.unwrap_or_else(|| Err(SiError::value("the instanton path has no elements")))
+    let options = model.options(beta);
+    on_a_fine_mesh(
+        ElementLengths::of(&options),
+        |elements| path_on(model, beta, coupling, elements, options.clone()),
+        |rate| rate.error.total().unwrap_or(f64::INFINITY),
+    )
+}
+
+/// The warning of a row with all its reasons.
+fn joined(reasons: impl IntoIterator<Item = String>) -> Option<String> {
+    let reasons: Vec<String> = reasons.into_iter().collect();
+    (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
+/// The warning of `rate` when it is more than a factor of [`FAR_FROM_EXACT`] from the exact
+/// one. Its argument is the logarithm of the instanton rate over the exact rate.
+fn far_from_exact(rate: &str, log_ratio: f64) -> Option<String> {
+    (log_ratio.abs() > ln_certified(FAR_FROM_EXACT)).then(|| {
+        let ratio = exp_certified(log_ratio);
+        format!("{rate} is {ratio:.2} times the exact golden-rule rate of this model")
+    })
 }
 
 fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
@@ -539,6 +583,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
             Some(_) if returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
             Some(_) => "approximate",
         },
+        integral_over_leading: None,
         correlation_return: returned,
         ratio_to_classical: log_rate.map(ratio),
         exact_ratio_to_classical: exact_log_rate.map(ratio),
@@ -547,11 +592,15 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         classical_rate_per_s: Some(rate(classical)),
         ln_rate: log_rate.map(|value| value - per_second),
         ln_rate_error: solved.and_then(|rate| rate.error.total()),
+        noise_bar: None,
         action: solved.map(|rate| rate.orbit.action()),
         product_time_fraction: solved.map(|rate| 1.0 - rate.orbit.tau() / beta),
         newton_steps: solved.map(|rate| rate.orbit.iterations()),
         gradients: solved.map(|rate| rate.calls.gradients),
         hessians: solved.map(|rate| rate.calls.hessians),
+        warning: log_rate
+            .zip(exact_log_rate)
+            .and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact)),
         refusal: instanton.as_ref().err().map(refusal),
         exact_refusal: exact.as_ref().err().map(refusal),
         classical_refusal: None,
@@ -562,7 +611,9 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
 }
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
+    input_range::require(config)?;
     let (model, coupling) = config.model.build()?;
+    input_range::require_warm(config.temperatures.as_deref().unwrap_or_default(), &model)?;
     let (energy_reference, results) = match (config.rows()?, &model) {
         (Rows::Temperatures(temperatures), Model::SpinBoson(bath)) => {
             let rows = temperatures
@@ -622,7 +673,7 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
 const REPORT_COLUMNS: [&str; 4] = ["system", "command", "model", "modes"];
 const LAST_COLUMN: &str = "git_sha";
 
-const CSV_COLUMNS: [&str; 18] = [
+const CSV_COLUMNS: [&str; 19] = [
     "temperature_k",
     "status",
     "correlation_return",
@@ -641,6 +692,7 @@ const CSV_COLUMNS: [&str; 18] = [
     "refusal_kind",
     "refusal_reason",
     "exact_refusal_reason",
+    "warning",
 ];
 
 fn csv_cells(row: &GoldenRecord) -> Vec<String> {
@@ -666,6 +718,7 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
         refusal.map(|item| item.kind.clone()).unwrap_or_default(),
         refusal.map(|item| item.reason.clone()).unwrap_or_default(),
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
+        row.warning.clone().unwrap_or_default(),
     ];
     cells.into()
 }

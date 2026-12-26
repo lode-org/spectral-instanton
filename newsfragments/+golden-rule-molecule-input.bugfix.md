@@ -1,0 +1,1 @@
+The `golden-rule` command refuses a `crossing_height_kcal_mol` that is not above 0, and quadratic surfaces whose crossing point is not above the minimum of the reactant. It gave a rate with the status `ok` for them. A molecule whose gradients have a net force or a net torque has a warning with their sizes.

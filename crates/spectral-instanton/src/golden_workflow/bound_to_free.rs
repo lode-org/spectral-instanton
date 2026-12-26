@@ -45,8 +45,8 @@ pub(super) struct BoundToFree<'a> {
     pub product: &'a Polynomial,
     pub coupling: &'a Polynomial,
     pub mass: f64,
-    /// Minimum of the reactant.
-    pub minimum: f64,
+    /// Lowest and highest coordinate of a minimum of the reactant.
+    pub minima: [f64; 2],
     /// Energy of the highest crossing.
     pub crossing: f64,
 }
@@ -103,11 +103,12 @@ impl BoundToFree<'_> {
 
     /// Where the functions of the reactant up to `energy` have decayed on the side `sign`.
     fn wall(&self, energy: f64, sign: f64) -> f64 {
-        let step = 0.01 / self.momentum(self.reactant, energy, self.minimum);
-        let (mut x, mut decay) = (self.minimum, 0.0);
+        let minimum = self.minima[usize::from(sign > 0.0)];
+        let step = 0.01 / self.momentum(self.reactant, energy, minimum);
+        let (mut x, mut decay) = (minimum, 0.0);
         while decay < DECAYED {
             // The step grows with the distance, since a well can be far wider than its waves.
-            let step = step.max(1e-3 * (x - self.minimum).abs());
+            let step = step.max(1e-3 * (x - minimum).abs());
             x += sign * step;
             decay = if self.reactant.energy(&[x]) > energy {
                 decay + step * self.momentum(self.reactant, energy, x)
@@ -250,8 +251,8 @@ impl BoundToFree<'_> {
     }
 
     fn with_width(&self, beta: f64, open: f64, finer: f64) -> Result<ExactRate, SiError> {
-        let bottom = self.reactant.energy(&[self.minimum]);
-        let highest = self.crossing.max(bottom) + HIGHEST_LEVEL / beta;
+        let bottoms = self.minima.map(|x| self.reactant.energy(&[x]));
+        let highest = self.crossing.max(bottoms[0]).max(bottoms[1]) + HIGHEST_LEVEL / beta;
         let grid = self.grid(highest, finer)?;
         let n = grid.points;
         let (levels, functions) = self.levels(&grid)?;
@@ -325,7 +326,7 @@ mod tests {
                 product: &product,
                 coupling: &coupling,
                 mass: MASS,
-                minimum: 0.0,
+                minima: [0.0; 2],
                 crossing: 0.035,
             };
             for (beta, expected) in REFERENCE {
@@ -350,7 +351,7 @@ mod tests {
             product,
             coupling: &one,
             mass: MASS,
-            minimum: 0.0,
+            minima: [0.0; 2],
             crossing: 0.03,
         };
         let refusal = |model: BoundToFree<'_>| model.log_rate(1000.0).unwrap_err().to_string();

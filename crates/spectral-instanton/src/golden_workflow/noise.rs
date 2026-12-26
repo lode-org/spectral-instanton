@@ -1,0 +1,238 @@
+//! What the noise of an engine's forces does to a rate.
+//!
+//! The Hessians of a rate are differences of forces over a short step, so they carry the
+//! noise of the forces over that step. The forces along the path and the search for the
+//! minimum have it too, without the division by the step.
+//!
+//! The noise is measured as for the determinant of the `rate` command, by
+//! [`Pes::independent_product`]. This gives a few samples of the noise that all components of
+//! the forces have in one call. A Hessian with noise of this kind has a mixture of the samples
+//! in each column. The rate is put together again with such Hessians, without another call.
+
+use rgsafemath_core::blue_norm2;
+
+use crate::error::SiError;
+use crate::pes::Pes;
+
+/// Directions along which a surface gives a product twice, at one geometry.
+pub(super) const DIRECTIONS: usize = 8;
+/// Noise of a column of [`crate::RgpotGate::checked_hessian`] over that of the difference of
+/// the two products of the engine, all with one step `h`.
+///
+/// For the noise `s` of a force, the central difference over `h` has `s / (sqrt(2) h)`. With
+/// `n(h)` for it, the products `(4 n(h) - n(2 h)) / 3` and `(4 n(h/2) - n(h)) / 3` differ by
+/// `(5 n(h) - n(2 h) - 4 n(h/2)) / 3`, which has `sqrt(357 / 72) s / h`.
+const COLUMN_SHARE: f64 = 0.317_553_7;
+/// Times that a rate is put together again.
+pub(super) const DRAWS: usize = 32;
+/// Error of `ln k` over the standard deviation of its changes. Three standard errors, since
+/// eight directions leave the standard deviation itself uncertain by a quarter.
+const NOISE_FACTOR: f64 = 3.0;
+/// Largest entry of a drawn Hessian over that of the surface. The change of the rate is
+/// taken from smaller noise where the measured one is above this, and is then of first order.
+const FIRST_ORDER: f64 = 1e-4;
+
+/// Signs without a pattern, the same in every run.
+pub(super) struct Signs(u64);
+
+impl Signs {
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub fn next(&mut self) -> f64 {
+        // SplitMix64 of Steele, Lea and Flood, doi:10.1145/2714064.2660195.
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut bits = self.0;
+        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        if (bits ^ (bits >> 31)) & 1 == 0 {
+            1.0
+        } else {
+            -1.0
+        }
+    }
+}
+
+/// Noise of the Hessians of one surface.
+#[derive(Clone, Debug)]
+pub(super) struct HessianNoise {
+    /// Samples of the noise in a column.
+    pub(super) columns: Vec<Vec<f64>>,
+}
+
+impl HessianNoise {
+    /// `None` for a surface that knows no second way to a product.
+    pub fn measure(surface: &mut impl Pes, x: &[f64]) -> Result<Option<Self>, SiError> {
+        let mut signs = Signs::new(1);
+        let length = 1.0 / (x.len() as f64).sqrt();
+        let mut columns = Vec::with_capacity(DIRECTIONS);
+        for _ in 0..DIRECTIONS {
+            let direction: Vec<f64> = x.iter().map(|_| signs.next() * length).collect();
+            let Some(again) = surface.independent_product(x, &direction)? else {
+                return Ok(None);
+            };
+            let product = surface.product(x, &direction)?;
+            let apart = product.iter().zip(again);
+            columns.push(apart.map(|(a, b)| COLUMN_SHARE * (a - b)).collect());
+        }
+        Ok(Some(Self { columns }))
+    }
+
+    /// The samples of two geometries of one surface.
+    pub fn with(&self, other: &Self) -> Self {
+        Self {
+            columns: [&self.columns[..], &other.columns].concat(),
+        }
+    }
+
+    /// Factor below which [`Self::draw`] changes a rate in first order, for a surface with
+    /// `hessian`.
+    pub fn first_order(&self, hessian: &[f64]) -> f64 {
+        let largest = |values: &[f64]| values.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        let noise = self.columns.iter().map(|column| largest(column));
+        let noise = noise.fold(0.0, f64::max) * (self.columns.len() as f64).sqrt();
+        (FIRST_ORDER * largest(hessian) / noise).min(1.0)
+    }
+
+    /// Noise of one Hessian times `scale`, symmetric as the Hessian.
+    pub fn draw(&self, signs: &mut Signs, scale: f64) -> Vec<f64> {
+        let d = self.columns[0].len();
+        let scale = scale / (self.columns.len() as f64).sqrt();
+        let mut noise = vec![0.0; d * d];
+        for column in 0..d {
+            for sample in &self.columns {
+                let share = 0.5 * scale * signs.next();
+                for (row, value) in sample.iter().enumerate() {
+                    noise[row * d + column] += share * value;
+                    noise[column * d + row] += share * value;
+                }
+            }
+        }
+        noise
+    }
+}
+
+/// Root of the mean square of changes that belong to noise times `scale`.
+fn deviation(changes: &[f64], scale: f64) -> f64 {
+    blue_norm2(changes) / (changes.len() as f64).sqrt() / scale
+}
+
+/// Standard deviation from changes that belong to noise times `scale`. It is infinite where
+/// the noise leaves no rate, as when it can take away the minimum along a soft mode.
+pub(super) fn deviation_of(changes: Result<Vec<f64>, SiError>, scale: f64) -> f64 {
+    match changes {
+        Ok(changes) => deviation(&changes, scale),
+        Err(error) => {
+            eprintln!("golden-rule: the noise of the forces leaves the error unknown: {error}");
+            f64::INFINITY
+        }
+    }
+}
+
+/// Error of a logarithm from independent standard deviations.
+pub(super) fn noise_bar(deviations: &[f64]) -> f64 {
+    NOISE_FACTOR * blue_norm2(deviations)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pes::PesDeriv;
+    use crate::RgpotGate;
+
+    /// Curvature in every coordinate of the surface of the tests.
+    const CURVATURE: f64 = 0.3;
+    const STEP: f64 = 5.0e-3;
+
+    /// An engine with noise in each call, and its products from four calls.
+    struct Noisy {
+        signs: Signs,
+        shared: Vec<f64>,
+    }
+
+    impl Noisy {
+        fn force(&mut self, x: &[f64]) -> Vec<f64> {
+            // A sum of twelve signs over its standard deviation.
+            let scale = 1e-7 / 12.0_f64.sqrt();
+            let mut noise = || scale * (0..12).map(|_| self.signs.next()).sum::<f64>();
+            x.iter().map(|x| CURVATURE * x + noise()).collect()
+        }
+
+        fn central(&mut self, x: &[f64], v: &[f64], step: f64) -> Vec<f64> {
+            let [up, down] = [step, -step].map(|step| {
+                let moved: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + step * v).collect();
+                self.force(&moved)
+            });
+            let apart = up.into_iter().zip(down);
+            apart.map(|(a, b)| (a - b) / (2.0 * step)).collect()
+        }
+    }
+
+    impl Pes for Noisy {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            unreachable!("only products are measured")
+        }
+
+        fn product(&mut self, _: &[f64], _: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(self.shared.clone())
+        }
+
+        /// Its calls over one step are those of the product too.
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            let [half, one, two] = [0.5, 1.0, 2.0].map(|part| self.central(x, v, part * STEP));
+            let fourth = |narrow: &[f64], wide: &[f64]| {
+                let pairs = narrow.iter().zip(wide);
+                pairs.map(|(a, b)| (4.0 * a - b) / 3.0).collect::<Vec<_>>()
+            };
+            self.shared = fourth(&one, &two);
+            Ok(Some(fourth(&half, &one)))
+        }
+    }
+
+    /// The drawn Hessians have the size of what the noise does to a Hessian from differences.
+    #[test]
+    fn a_drawn_hessian_is_as_noisy_as_one_from_differences() {
+        let x = [0.2, -0.1, 0.4, 0.0, 0.3, -0.2];
+        let mut noisy = Noisy {
+            signs: Signs::new(7),
+            shared: Vec::new(),
+        };
+        let (mut taken, mut drawn) = (Vec::new(), Vec::new());
+        for _ in 0..40 {
+            let mut gate = RgpotGate::new(|x: &[f64]| Ok((0.0, noisy.force(x))));
+            let hessian = gate.checked_hessian(&x, STEP).unwrap();
+            taken.extend(hessian.iter().enumerate().map(|(k, value)| {
+                let exact = if k % (x.len() + 1) == 0 {
+                    CURVATURE
+                } else {
+                    0.0
+                };
+                value - exact
+            }));
+            let noise = HessianNoise::measure(&mut noisy, &x).unwrap().unwrap();
+            drawn.extend(noise.draw(&mut Signs::new(5), 1.0));
+        }
+        let size = |values: &[f64]| blue_norm2(values) / (values.len() as f64).sqrt();
+        let ratio = size(&drawn) / size(&taken);
+        assert!((ratio - 1.0).abs() < 0.15, "{ratio}");
+    }
+
+    #[test]
+    fn a_surface_without_a_second_way_has_no_noise() {
+        let mut gate = RgpotGate::new(|x: &[f64]| Ok((0.0, x.to_vec())));
+        assert!(HessianNoise::measure(&mut gate, &[0.1, 0.2, 0.3])
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_deviation_is_that_of_the_whole_noise() {
+        assert!((deviation(&[3e-3, -4e-3], 1e-2) - 12.5_f64.sqrt() * 1e-1).abs() < 1e-12);
+        assert!((noise_bar(&[3.0, 4.0]) - 15.0).abs() < 1e-12);
+    }
+}

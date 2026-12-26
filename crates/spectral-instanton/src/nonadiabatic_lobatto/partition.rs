@@ -38,7 +38,7 @@ const CROSSING_OFFSET: f64 = 0.05;
 /// The integration grid of an electronic-structure method leaves a net torque. At four
 /// crossing points with 13 and 22 atoms and B3LYP the rigid part is 0.00007 to 0.0013 of
 /// the largest component.
-const RIGID_FORCE: f64 = 0.01;
+pub(crate) const RIGID_FORCE: f64 = 0.01;
 
 /// Rigid and internal directions of one geometry in mass-weighted coordinates.
 pub(crate) struct RigidSplit {
@@ -256,31 +256,48 @@ pub(crate) fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Largest component of the rigid part of the gradients of a free molecule over the
-/// largest component of the gradients, or the refusal of one above [`RIGID_FORCE`].
+/// Largest component of the rigid part of the gradients of a free molecule, one row of
+/// `points` and `gradients` per point.
 ///
-/// `surfaces` has the points and the gradients of both surfaces, one row per point. With
-/// the orthonormal rigid motions `U` of a point in mass-weighted coordinates, the rigid
+/// With the orthonormal rigid motions `U` of a point in mass-weighted coordinates, the rigid
 /// part of its gradient is `M^1/2 U U^T M^-1/2 g`. It is what the net force and the net
 /// torque leave.
-pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Result<f64, SiError> {
+pub(crate) fn rigid_part(
+    points: &[f64],
+    gradients: &[f64],
+    masses: &[f64],
+) -> Result<f64, SiError> {
     let d = masses.len();
-    let (mut rigid, mut largest) = (0.0_f64, 0.0_f64);
-    for (points, gradients) in surfaces {
-        for (x, gradient) in points.chunks_exact(d).zip(gradients.chunks_exact(d)) {
-            let mut motions = path_rigid_generators(x, masses, &[(0, true)], d)?;
-            for (mut row, mass) in motions.rows_mut().into_iter().zip(masses) {
-                row *= mass.sqrt();
-            }
-            let motions = orthonormal_columns(&motions)?;
-            let force = Array1::from(per_root_mass(gradient, masses));
-            let part = motions.dot(&motions.t().dot(&force));
-            for ((part, mass), value) in part.iter().zip(masses).zip(gradient) {
-                rigid = rigid.max((part * mass.sqrt()).abs());
-                largest = largest.max(value.abs());
-            }
+    let mut rigid = 0.0_f64;
+    for (x, gradient) in points.chunks_exact(d).zip(gradients.chunks_exact(d)) {
+        let mut motions = path_rigid_generators(x, masses, &[(0, true)], d)?;
+        for (mut row, mass) in motions.rows_mut().into_iter().zip(masses) {
+            row *= mass.sqrt();
         }
+        let motions = orthonormal_columns(&motions)?;
+        let force = Array1::from(per_root_mass(gradient, masses));
+        let part = motions.dot(&motions.t().dot(&force));
+        rigid = part.iter().zip(masses).fold(rigid, |most, (part, mass)| {
+            most.max((part * mass.sqrt()).abs())
+        });
     }
+    Ok(rigid)
+}
+
+/// Largest component of the gradients.
+pub(crate) fn largest_component<'a>(gradients: impl IntoIterator<Item = &'a [f64]>) -> f64 {
+    let components = gradients.into_iter().flatten();
+    components.fold(0.0, |most, value| most.max(value.abs()))
+}
+
+/// [`rigid_part`] of both surfaces over the largest component of their gradients, or the refusal
+/// of one above [`RIGID_FORCE`].
+pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Result<f64, SiError> {
+    let mut rigid = 0.0_f64;
+    for (points, gradients) in surfaces {
+        rigid = rigid.max(rigid_part(points, gradients, masses)?);
+    }
+    let largest = largest_component(surfaces.map(|(_, gradients)| gradients));
     let fraction = if rigid > 0.0 { rigid / largest } else { 0.0 };
     if fraction <= RIGID_FORCE {
         return Ok(fraction);
@@ -481,7 +498,7 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
     Ok(exact_sum_f64(&[
         0.5 * (2.0 * PI * pair.hbar).ln(),
         2.0 * (coupling.abs() / pair.hbar).ln(),
-        -0.5 * (-tau_curvature).ln(),
+        -0.5 * tau_curvature.abs().ln(),
         log_fluctuation,
         -action / pair.hbar,
     ]))

@@ -828,6 +828,7 @@ impl Molecule {
             newton_steps: found.map(|_| newton_steps),
             gradients: found.map(|_| cost.gradients),
             hessians: found.map(|_| cost.hessians),
+            warning: None,
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             classical_refusal: classical.as_ref().err().map(|error| Refusal {
@@ -942,6 +943,7 @@ impl Molecule {
             thermal_paths: cost.paths,
             gradients: cost.gradients,
             hessians: cost.hessians,
+            warning: None,
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             channels: Some(self.records(&solved, |solved| rate(solved.log))),
@@ -1385,15 +1387,13 @@ impl<'a> Channel<'a> {
 }
 
 impl ThermalPaths for Channel<'_> {
-    fn start_tau(&self, beta: f64) -> f64 {
-        beta * self.first_start(beta).share
-    }
-
     fn options(&self, beta: f64) -> LobattoGoldenOptions {
         let exact = quadratic_options();
         if self.molecule.engines.is_none() {
             return exact;
         }
+        // A finer mesh only gets shorter elements, and the error of the gradient at a node is
+        // proportional to the length of its element, so this holds on every mesh.
         let nodes = (exact.elements_reactant + exact.elements_product) as f64;
         LobattoGoldenOptions {
             free_cartesian: true,
@@ -1580,8 +1580,6 @@ mod tests {
             let path = channel.solve_quadratic(start.clone(), beta, 1e-4, &options);
             let path = Start::of_path(&path.unwrap(), beta);
             assert!((path.share - start.share).abs() < 1e-4, "{temperature}");
-            // The panels are chosen for this path and not for the free fall.
-            assert!((channel.start_tau(beta) / beta - path.share).abs() < 1e-4);
             assert!(distance(&path.hop, &start.hop) < 5e-3, "{temperature}");
             for (found, expected) in path.turning.iter().zip(&start.turning) {
                 assert!(distance(found, expected) < 5e-3, "{temperature}");

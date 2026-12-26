@@ -1,0 +1,347 @@
+//! The slow part of two coupled states, for the rate on their lower adiabatic surface.
+//!
+//! That surface holds for vibrations slower than the electron. A faster one does not feel the
+//! mixture of the states at the crossing. It follows each state for itself and only makes the
+//! coupling smaller, by the overlap of its two displaced wells. With such modes in the
+//! surface its barrier is too thin, and for a Debye bath the rate on it grows with the number
+//! of modes without end.
+//!
+//! The line between both is `c^2 = (2 D')^2 + v`. `2 D'` is the gap of the adiabatic states
+//! with the smaller coupling `D'`, and `v` is the thermal speed of the gap by the slow modes,
+//! whose root is the rate at which the gap passes through zero. Both depend on the line, which
+//! is the largest one that agrees with itself. The share `1 - (c / w)^4` of the reorganization
+//! energy of a mode with the frequency `w > c` is fast. A slower mode keeps all of it.
+
+use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+
+use crate::error::SiError;
+use crate::linalg;
+use crate::lower_adiabatic::{weighted, Local, TwoStates};
+use crate::pes::{Pes, PesDeriv};
+use crate::spectral::log_two_sinh;
+
+/// Steps to a line that agrees with itself, and its accepted relative change.
+const LINE_STEPS: usize = 1000;
+const LINE_SETTLED: f64 = 1e-10;
+/// Newton steps to the minimum and to the crossing of the slow states.
+const STEPS: usize = 50;
+/// Accepted last step as an energy over `k_B T`.
+const AT_REST: f64 = 1e-16;
+
+/// The vibrations about the crossing with the slopes of the states along them.
+pub(crate) struct Modes {
+    /// Frequencies, zero where the mean of the states does not bend up.
+    frequencies: Vec<f64>,
+    /// Slope of the gap `V1 - V0` and of the mean of the states, in mass-weighted coordinates.
+    gap: Vec<f64>,
+    mean: Vec<f64>,
+    /// The modes, one after the other.
+    vectors: Vec<Vec<f64>>,
+}
+
+/// The states without the fast part of their gap. Their minima keep their energies.
+pub(crate) struct Slow<'a, S> {
+    states: &'a S,
+    origin: Vec<f64>,
+    /// Half of the gradient of the gap that is left out.
+    tilt: Vec<f64>,
+    lift: [f64; 2],
+    /// Factor of the coupling.
+    pub dressing: f64,
+    pub minimum: Vec<f64>,
+    pub frequencies: Vec<f64>,
+    pub crossing: Vec<f64>,
+    /// Share of the thermal time on the reactant for two lines at the crossing.
+    pub share: f64,
+}
+
+/// Thermal mean of the squared momentum of a vibration with unit mass.
+fn squared_momentum(frequency: f64, beta: f64) -> f64 {
+    if frequency > 0.0 {
+        0.5 * frequency / (0.5 * beta * frequency).tanh()
+    } else {
+        1.0 / beta
+    }
+}
+
+fn fast_share(frequency: f64, line: f64) -> f64 {
+    if frequency > line {
+        1.0 - (line / frequency).powi(4)
+    } else {
+        0.0
+    }
+}
+
+impl Modes {
+    pub fn at<S: TwoStates>(states: &S, crossing: &[f64]) -> Result<Self, SiError> {
+        let masses = states.masses();
+        let d = masses.len();
+        let [a, b] = [0, 1].map(|which| weighted(&states.state(which, crossing), masses));
+        let mix = |a: &[f64], b: &[f64], share: f64, of: f64| -> Vec<f64> {
+            a.iter().zip(b).map(|(a, b)| share * a + of * b).collect()
+        };
+        let (curvatures, columns) = linalg::eigh(&mix(&a.1, &b.1, 0.5, 0.5), d)?;
+        let vectors: Vec<Vec<f64>> = (0..d)
+            .map(|k| columns.iter().skip(k).step_by(d).copied().collect())
+            .collect();
+        let along = |slope: Vec<f64>| -> Vec<f64> {
+            let parts = vectors.iter().map(|mode| exact_dot_f64(mode, &slope));
+            parts.collect()
+        };
+        Ok(Self {
+            frequencies: curvatures.iter().map(|c| c.max(0.0).sqrt()).collect(),
+            gap: along(mix(&a.0, &b.0, -1.0, 1.0)),
+            mean: along(mix(&a.0, &b.0, 0.5, 0.5)),
+            vectors,
+        })
+    }
+
+    /// Sum over the vibrations of their reorganization energy times `of` their frequency.
+    fn sum(&self, of: impl Fn(f64) -> f64) -> f64 {
+        let modes = self.frequencies.iter().zip(&self.gap);
+        let parts = modes
+            .filter(|(w, _)| **w > 0.0)
+            .map(|(w, gap)| 0.5 * (gap / w).powi(2) * of(*w));
+        exact_sum_f64(&parts.collect::<Vec<_>>())
+    }
+
+    /// Factor of the coupling by the modes above `line`.
+    pub fn dressing(&self, line: f64, beta: f64) -> f64 {
+        let exponent = self.sum(|w| fast_share(w, line) * squared_momentum(w, beta) / (w * w));
+        exp_certified(-exponent)
+    }
+
+    /// Share of the reorganization energy above `line`.
+    pub fn fast(&self, line: f64) -> f64 {
+        self.sum(|w| fast_share(w, line)) / self.sum(|_| 1.0)
+    }
+
+    pub fn highest_frequency(&self) -> f64 {
+        self.frequencies.iter().fold(0.0, |most, w| most.max(*w))
+    }
+
+    /// The line for the coupling at the crossing.
+    pub fn line(&self, coupling: f64, beta: f64) -> Result<f64, SiError> {
+        let next = |line: f64| {
+            let gap = 2.0 * coupling * self.dressing(line, beta);
+            let parts = self.frequencies.iter().zip(&self.gap);
+            let parts = parts.map(|(w, slope)| {
+                (1.0 - fast_share(*w, line)) * slope * slope * squared_momentum(*w, beta)
+            });
+            let speed = exact_sum_f64(&parts.collect::<Vec<_>>()).sqrt();
+            gap.hypot(speed.sqrt())
+        };
+        // The next line grows with the line, so this ends at the largest one.
+        let mut line = next(f64::INFINITY);
+        for _ in 0..LINE_STEPS {
+            let found = next(line);
+            if (found - line).abs() <= LINE_SETTLED * line {
+                return Ok(found);
+            }
+            line = found;
+        }
+        Err(SiError::runtime(
+            "the line between fast and slow modes did not settle",
+        ))
+    }
+
+    /// The states without the part above `line`, or `None` when no mode is above it.
+    pub fn slow<'a, S: TwoStates>(
+        &self,
+        states: &'a S,
+        [minimum, crossing]: [&[f64]; 2],
+        line: f64,
+        beta: f64,
+    ) -> Result<Option<Slow<'a, S>>, SiError> {
+        let masses = states.masses();
+        let d = masses.len();
+        let mut tilt = vec![0.0; d];
+        let mut lifts = [Vec::new(), Vec::new()];
+        for (k, vector) in self.vectors.iter().enumerate() {
+            let (w, gap, mean) = (self.frequencies[k], self.gap[k], self.mean[k]);
+            let fast = fast_share(w, line);
+            if w <= 0.0 || fast <= 0.0 {
+                continue;
+            }
+            let left = gap * (1.0 - fast).sqrt();
+            for (out, (v, mass)) in tilt.iter_mut().zip(vector.iter().zip(masses)) {
+                *out += 0.5 * (gap - left) * v * mass.sqrt();
+            }
+            for (lift, side) in lifts.iter_mut().zip([-0.5, 0.5]) {
+                let [before, after] = [gap, left].map(|slope| mean + side * slope);
+                lift.push((after - before) * (after + before) / (2.0 * w * w));
+            }
+        }
+        if lifts[0].is_empty() {
+            return Ok(None);
+        }
+        let mut slow = Slow {
+            states,
+            origin: crossing.to_vec(),
+            tilt,
+            lift: lifts.map(|lift| exact_sum_f64(&lift)),
+            dressing: self.dressing(line, beta),
+            minimum: minimum.to_vec(),
+            frequencies: Vec::new(),
+            crossing: crossing.to_vec(),
+            share: 0.5,
+        };
+        slow.find_minimum(beta)?;
+        slow.find_crossing(beta)?;
+        Ok(Some(slow))
+    }
+}
+
+impl<S: TwoStates> Slow<'_, S> {
+    fn find_minimum(&mut self, beta: f64) -> Result<(), SiError> {
+        let d = self.minimum.len();
+        for _ in 0..STEPS {
+            let here = self.state(0, &self.minimum);
+            let (gradient, hessian) = weighted(&here, self.states.masses());
+            let step = linalg::solve(&hessian, d, &gradient)?;
+            if beta * exact_dot_f64(&step, &gradient).abs() <= AT_REST {
+                let (curvatures, _) = linalg::eigh(&hessian, d)?;
+                if curvatures[0] > 0.0 {
+                    self.frequencies = curvatures.iter().map(|c| c.sqrt()).collect();
+                    self.lift.iter_mut().for_each(|lift| *lift -= here.energy);
+                    return Ok(());
+                }
+                break;
+            }
+            let masses = self.states.masses();
+            let moved = step.iter().zip(masses).map(|(s, mass)| s / mass.sqrt());
+            self.minimum
+                .iter_mut()
+                .zip(moved)
+                .for_each(|(x, s)| *x -= s);
+        }
+        Err(SiError::value(
+            "the reactant has no minimum without its fast modes",
+        ))
+    }
+
+    /// The point of lowest energy where both states are equal.
+    fn find_crossing(&mut self, beta: f64) -> Result<(), SiError> {
+        let d = self.crossing.len();
+        let mut factor = 0.0;
+        for _ in 0..STEPS {
+            let states = [0, 1].map(|which| self.state(which, &self.crossing));
+            let gap = states[1].energy - states[0].energy;
+            let [a, b] = states.map(|state| weighted(&state, self.states.masses()));
+            let shares = [0.5 - factor, 0.5 + factor];
+            let n = d + 1;
+            let mut matrix = vec![0.0; n * n];
+            let mut right = vec![0.0; n];
+            for i in 0..d {
+                for j in 0..d {
+                    let k = i * d + j;
+                    matrix[i * n + j] = shares[0] * a.1[k] + shares[1] * b.1[k];
+                }
+                matrix[i * n + d] = b.0[i] - a.0[i];
+                matrix[d * n + i] = b.0[i] - a.0[i];
+                right[i] = -(shares[0] * a.0[i] + shares[1] * b.0[i]);
+            }
+            right[d] = -gap;
+            let step = linalg::solve(&matrix, n, &right)?;
+            let force = exact_dot_f64(&step[..d], &right[..d]).abs() + (step[d] * gap).abs();
+            if beta * force <= AT_REST && (beta * gap).abs() <= 1e-9 {
+                self.share = 0.5 - factor;
+                return if self.share > 0.0 && self.share < 1.0 {
+                    Ok(())
+                } else {
+                    Err(SiError::value(
+                        "the reaction is in the inverted regime without its fast modes",
+                    ))
+                };
+            }
+            factor += step[d];
+            let masses = self.states.masses();
+            let moved = step.iter().zip(masses).map(|(s, mass)| s / mass.sqrt());
+            self.crossing
+                .iter_mut()
+                .zip(moved)
+                .for_each(|(x, s)| *x += s);
+        }
+        Err(SiError::value(
+            "the states do not cross without their fast modes",
+        ))
+    }
+
+    /// `ln` of the partition function of the harmonic reactant.
+    pub fn log_partition(&self, beta: f64) -> Result<f64, SiError> {
+        let parts = self
+            .frequencies
+            .iter()
+            .map(|w| log_two_sinh(0.5 * beta * w));
+        Ok(-exact_sum_f64(&parts.collect::<Result<Vec<_>, _>>()?))
+    }
+
+    pub fn surface(&self, which: usize) -> Surface<'_, Self> {
+        Surface {
+            states: self,
+            which,
+        }
+    }
+
+    /// `ln` of the squared coupling at `x` for a coupling that is multiplied by `factor`.
+    pub fn log_square(&self, x: &[f64], factor: f64) -> f64 {
+        2.0 * ln_certified(factor * self.coupling(x).energy.abs())
+    }
+}
+
+impl<S: TwoStates> TwoStates for Slow<'_, S> {
+    fn masses(&self) -> &[f64] {
+        self.states.masses()
+    }
+
+    fn state(&self, which: usize, x: &[f64]) -> Local {
+        let mut local = self.states.state(which, x);
+        let side = if which == 0 { 1.0 } else { -1.0 };
+        let shift: Vec<f64> = x.iter().zip(&self.origin).map(|(x, o)| x - o).collect();
+        local.energy += side * exact_dot_f64(&self.tilt, &shift) + self.lift[which];
+        let slopes = local.gradient.iter_mut().zip(&self.tilt);
+        slopes.for_each(|(g, tilt)| *g += side * tilt);
+        local
+    }
+
+    fn coupling(&self, x: &[f64]) -> Local {
+        let mut local = self.states.coupling(x);
+        local.energy *= self.dressing;
+        let slopes = local.gradient.iter_mut().chain(&mut local.hessian);
+        slopes.for_each(|value| *value *= self.dressing);
+        local
+    }
+}
+
+/// One of the two states as a surface.
+pub(crate) struct Surface<'a, S> {
+    states: &'a S,
+    which: usize,
+}
+
+impl<S: TwoStates> Pes for Surface<'_, S> {
+    fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        let points = xs.chunks_exact(n_dof);
+        let points: Vec<Local> = points.map(|x| self.states.state(self.which, x)).collect();
+        let all = |of: fn(&Local) -> &Vec<f64>| points.iter().flat_map(of).copied().collect();
+        PesDeriv {
+            energy: points.iter().map(|point| point.energy).collect(),
+            gradient: (deriv >= 1).then(|| all(|point| &point.gradient)),
+            hessian: (deriv >= 2).then(|| all(|point| &point.hessian)),
+        }
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        Ok(Some(self.states.state(self.which, x).hessian))
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let hessian = self.states.state(self.which, x).hessian;
+        let rows = hessian.chunks_exact(x.len());
+        Ok(rows.map(|row| exact_dot_f64(row, v)).collect())
+    }
+}

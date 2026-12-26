@@ -240,7 +240,7 @@ pub(crate) struct CuspOrbit {
     pub sides: [Vec<(f64, Vec<f64>)>; 2],
 }
 
-fn weighted(local: &Local, masses: &[f64]) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn weighted(local: &Local, masses: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let d = masses.len();
     let gradient = local.gradient.iter().zip(masses);
     let hessian = local.hessian.iter().enumerate();

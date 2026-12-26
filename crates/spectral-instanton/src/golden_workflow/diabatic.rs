@@ -9,9 +9,7 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, l
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};
-use super::{
-    far_from_exact, instanton, refused, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL,
-};
+use super::{far_from_exact, instanton, refused, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL};
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig};
 use crate::error::SiError;

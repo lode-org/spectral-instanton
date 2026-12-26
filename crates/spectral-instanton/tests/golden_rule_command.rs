@@ -785,6 +785,17 @@ fn a_molecule_that_cannot_be_used_exits_two() {
     }
 }
 
+/// The time integral of one state with itself has no maximum, and rounding decided on a rate.
+#[test]
+fn one_state_twice_exits_two() {
+    let config = molecule("one-state", &[("pyramid_product", "pyramid_reactant")]);
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("one state"), "{error}");
+}
+
 /// Without an engine the shipped files still have to be complete.
 #[test]
 fn the_methoxy_examples_differ_in_their_masses_only() {

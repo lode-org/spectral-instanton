@@ -187,6 +187,16 @@ pub trait Pes {
         Ok(None)
     }
 
+    /// Refuse an orbit on which the energy or the gradient jumps.
+    ///
+    /// `at(φ)` is the geometry at the mapped angle `φ` of the orbit, which goes
+    /// from one turning point to the other in `[0, π]`. Only a surface whose
+    /// products can miss a jump overrides this.
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        let _ = at;
+        Ok(())
+    }
+
     /// The whole Hessian at `x`, row-major, from a surface that makes one for
     /// less than its products along every coordinate. `None` from any other.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

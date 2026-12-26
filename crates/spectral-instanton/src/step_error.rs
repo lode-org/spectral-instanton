@@ -60,7 +60,8 @@ impl Orbit {
         }
     }
 
-    fn at_mapped(&self, phi: f64) -> Vec<f64> {
+    /// Cartesian coordinates at the mapped angle `phi`.
+    pub fn at_mapped(&self, phi: f64) -> Vec<f64> {
         let d = self.coeff.len() / self.k_count;
         let mut x = vec![0.0; d];
         for (k, row) in self.coeff.chunks_exact(d).enumerate() {

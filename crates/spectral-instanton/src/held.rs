@@ -448,6 +448,11 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         Ok(self.free.gradient(&product))
     }
 
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.surface
+            .check_orbit(&|angle| self.free.point(&at(angle)))
+    }
+
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let product = self
             .surface

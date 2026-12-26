@@ -48,8 +48,9 @@ use crate::workflow::{
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "a barrier left on the lower adiabatic surface and no inverted regime; \
-    the formula that joins the two limits was up to 30 % wrong for the baths where the exact \
-    rate is known, and the error of each row is an estimate that has this in it";
+    the formula that joins the two limits was up to 30 % wrong for the baths of its paper, and \
+    with modes faster than the electron the rate was up to twice the exact one; the error of \
+    each row is an estimate that has this in it";
 
 /// Largest error of the formula itself against exact rates in the paper.
 const LARGEST_THEORY_ERROR: f64 = 0.3;

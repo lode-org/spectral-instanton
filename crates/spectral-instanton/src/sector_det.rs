@@ -6388,7 +6388,9 @@ enum SectorMatch<'r> {
 ///
 /// Both are taken on one grid of `panels` steps a half period, without
 /// extrapolation: the error of the step is almost the same for the two and
-/// cancels from the difference.
+/// cancels from the difference. Where the common `τ*` of the two is no node of
+/// it, each side of `τ*` has a step length of its own, as in
+/// [`sector_ratio_at_corner`].
 pub(crate) fn sector_ratio_change<X, Y, P>(
     from: &SectorProblem<'_, X>,
     to: &SectorProblem<'_, Y>,
@@ -6427,15 +6429,28 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    let star = (problem.tau_star / (0.5 * problem.beta) * panels as f64).round() as usize;
-    if star == 0 || star >= panels {
+    let half = 0.5 * problem.beta;
+    let at = problem.tau_star / half * panels as f64;
+    let star = at.round() as usize;
+    let on_node = (at - star as f64).abs() <= 4.0 * f64::EPSILON * at;
+    let inside = if on_node {
+        star > 0 && star < panels
+    } else {
+        problem.tau_star > 0.0 && problem.tau_star < half
+    };
+    if !inside {
         return Err(SiError::value(format!(
             "the kink time {:.6e} does not fall inside the {panels}-panel half period",
             problem.tau_star
         )));
     }
+    let mesh = if on_node {
+        LegMesh::uniform(half, panels, star)
+    } else {
+        let sides = (at.ceil() as usize, (panels as f64 - at).ceil() as usize);
+        LegMesh::split(half, problem.tau_star, sides, 1)
+    };
     let mut prop = open_propagator(problem, pes, options, None)?;
-    let mesh = LegMesh::uniform(0.5 * problem.beta, panels, star);
     let odd = sector_log_det(&mut prop, mesh, None);
     let both = odd.and_then(|odd| {
         let even = sector_log_det(&mut prop, mesh, odd.state.as_ref())?;

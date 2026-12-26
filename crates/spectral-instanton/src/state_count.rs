@@ -67,7 +67,12 @@ impl Rotor {
                 });
             }
         }
-        let moments = linalg::eigvalsh_values(&tensor, 3)?;
+        Self::of_inertia(&tensor)
+    }
+
+    /// The body with a row-major tensor of inertia.
+    pub fn of_inertia(tensor: &[f64; 9]) -> Result<Self, SiError> {
+        let moments = linalg::eigvalsh_values(tensor, 3)?;
         let largest = moments[2];
         if !(largest.is_finite() && largest > 0.0) {
             return Err(SiError::value("a single atom does not rotate"));

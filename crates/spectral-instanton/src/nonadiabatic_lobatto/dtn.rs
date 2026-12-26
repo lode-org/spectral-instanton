@@ -20,7 +20,7 @@
 use ndarray::Array2;
 use rgsafemath_core::{exact_sum_f64, gamma, log_sinh_positive};
 
-use super::dense::{mass_weighted, row_major, symmetrize};
+use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
 use super::mesh::{OrbitSamples, PanelMesh, Shares, SurfaceCalls, TimeCurvature};
 use super::partition::RigidSplit;
 use super::path_curvature::{nodal_hessians, Curvature};
@@ -31,6 +31,7 @@ use crate::golden::DiabaticPair;
 use crate::linalg;
 use crate::outward::neg_ln_one_minus_up;
 use crate::pes::Pes;
+use crate::ward::mass_center;
 
 const LN_2: f64 = std::f64::consts::LN_2;
 
@@ -53,6 +54,13 @@ pub struct DtnTwoPanelResult {
     pub log_det_s_minus: f64,
     /// `ln det G`, the Gram determinant of the rigid motions at the hop.
     pub log_det_g_rigid_hop: f64,
+    /// `ln det G` with the moment of inertia of the whole path in place of that at the hop.
+    /// Not a number where a turn of the path does not raise its action.
+    pub log_det_g_rigid_path: f64,
+    /// Row-major moment of inertia of the whole path: `beta hbar` times the second derivative
+    /// of its action by the angle between its two ends, in the units of the masses. It is zero
+    /// for coordinates without rigid motions.
+    pub inertia_path: [f64; 9],
     /// Number `r` of rigid motions.
     pub rigid_modes: usize,
     /// Elements of each panel after the split for the stiffest mode.
@@ -79,6 +87,8 @@ pub struct DtnStabilityRow {
 struct Panel {
     dirichlet: Array2<f64>,
     neumann: Array2<f64>,
+    /// `dirichlet - neumann`, which can be far smaller than both.
+    transfer: Array2<f64>,
     /// `H` with `-H <= dLambda <= H` for the rounding error of each operator.
     majorant: Ends<Array2<f64>>,
     /// `ln|det(-Delta)|` and a bound of its rounding error.
@@ -107,6 +117,7 @@ fn sweep_panel(elements: &[Element], duration: f64) -> Result<Panel, SiError> {
     Ok(Panel {
         dirichlet: &state.lambda * duration.signum(),
         neumann: (&state.lambda + &state.delta.value()) * duration.signum(),
+        transfer: state.delta.value() * -duration.signum(),
         majorant: state.majorant.clone(),
         log_det_neg_delta: chain.log_abs_det_delta(last),
         even: bubbles + state.negative.neumann,
@@ -160,6 +171,38 @@ impl Matching {
             }))
         }
     }
+}
+
+/// The path with a rigid motion between its two ends: `beta` times the second derivative of
+/// the action by the motions in the columns of `rigid`, which start at the hop.
+///
+/// Half of the motion goes to each end of the product part. Its operators act on the mean `s`
+/// and on half the difference `d` of the ends, and by the time reversal of the path `s` stays
+/// zero. With `a` for the motion, `M = D - N` of the product and `S_-` the sum of both `D`, the
+/// action has the part `d S_- d + d M a + a M a / 4`: the torque at the ends is `N a`. The hop
+/// follows with `d = -S_-^-1 M a / 2`.
+fn twisted(panels: &[Panel], rigid: &Array2<f64>, beta: f64) -> Result<Array2<f64>, SiError> {
+    let (d, count) = rigid.dim();
+    let moved = panels[1].transfer.dot(rigid);
+    let matching = row_major(&(&panels[0].dirichlet + &panels[1].dirichlet));
+    let hop = linalg::solve_columns(&matching, d, &row_major(&moved), count)?;
+    let hop = from_row_major(d, count, hop)?;
+    Ok(symmetrize(&(rigid.t().dot(&moved) - moved.t().dot(&hop))) * (0.5 * beta))
+}
+
+/// Mass-weighted turns of the atoms at `x` around the three axes through the centre of mass.
+fn turns(x: &[f64], masses: &[f64]) -> Result<Array2<f64>, SiError> {
+    let centre = mass_center(x, masses)?;
+    let place = |atom: usize, axis: usize| x[3 * atom + axis] - centre[axis];
+    Ok(Array2::from_shape_fn((x.len(), 3), |(row, axis)| {
+        let (atom, component) = (row / 3, row % 3);
+        let size = match (3 + component - axis) % 3 {
+            0 => return 0.0,
+            1 => -place(atom, (axis + 2) % 3),
+            _ => place(atom, (axis + 1) % 3),
+        };
+        masses[row].sqrt() * size
+    }))
 }
 
 /// Largest local frequency at the sampled points of one panel.
@@ -311,7 +354,8 @@ pub(super) fn sweep_path(
     if let Some(coupled) = time.on_hop(masses) {
         panels[0].neumann += &coupled;
     }
-    let hop = RigidSplit::new(hop, masses, free)?;
+    let place = hop;
+    let hop = RigidSplit::new(place, masses, free)?;
     let plus = Matching::new(
         [0, 1].map(|alpha| (&panels[alpha].neumann, &panels[alpha].majorant.neumann)),
         |a| hop.reduce(a),
@@ -351,6 +395,18 @@ pub(super) fn sweep_path(
             "the fluctuation determinant is not finite",
         ));
     }
+    let beta = 2.0 * (durations[0] + durations[1]);
+    let (mut log_det_g_rigid_path, mut inertia_path) = (hop.log_det, [0.0; 9]);
+    if hop.modes > 0 {
+        let own = row_major(&twisted(&panels, &hop.rigid, beta)?);
+        let logs: Vec<f64> = linalg::eigvalsh_values(&own, hop.modes)?
+            .iter()
+            .map(|value| if *value > 0.0 { value.ln() } else { f64::NAN })
+            .collect();
+        log_det_g_rigid_path += exact_sum_f64(&logs);
+        let inertia = row_major(&twisted(&panels, &turns(place, masses)?, beta)?);
+        inertia_path.copy_from_slice(&inertia);
+    }
     Ok(DtnTwoPanelResult {
         log_prefactor_ratio,
         rounding: 0.5 * (errors + linalg::EPS * size),
@@ -358,6 +414,8 @@ pub(super) fn sweep_path(
         log_det_s_plus: plus.log_det,
         log_det_s_minus: minus.log_det,
         log_det_g_rigid_hop: hop.log_det,
+        log_det_g_rigid_path,
+        inertia_path,
         rigid_modes: hop.modes,
         elements,
         degree: mesh.degree,

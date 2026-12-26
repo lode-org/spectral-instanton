@@ -9,6 +9,7 @@
 //! correction lives in `pinned_flux`.
 
 use crate::error::SiError;
+use crate::fft::{fft_forward_reim, fft_inverse_reim};
 use crate::gamma2::quartic_two_loop;
 use crate::hvp_jet::{hvp_tower_from_force, Tay};
 use crate::linalg;
@@ -262,30 +263,21 @@ pub fn spectral_second_derivative(samples: &[f64], period: f64) -> Result<Vec<f6
     if n < 2 || !(period > 0.0) || samples.iter().any(|value| !value.is_finite()) {
         return Err(SiError::value("spectral second derivative"));
     }
-    let mut out = vec![0.0; n];
-    for k in 0..n {
+    let mut out = samples.to_vec();
+    let mut imaginary = vec![0.0; n];
+    fft_forward_reim(&mut out, &mut imaginary)?;
+    for (k, (re, im)) in out.iter_mut().zip(&mut imaginary).enumerate() {
         let freq = if k <= n / 2 {
             k as f64
         } else {
             k as f64 - n as f64
         };
         let omega = 2.0 * PI * freq / period;
-        let mut re = 0.0;
-        let mut im = 0.0;
-        for (j, value) in samples.iter().enumerate() {
-            let angle = 2.0 * PI * (k as f64) * (j as f64) / (n as f64);
-            re += value * libm::cos(angle);
-            im -= value * libm::sin(angle);
-        }
-        let scale = n as f64;
-        re /= scale;
-        im /= scale;
         let weight = -(omega * omega);
-        for j in 0..n {
-            let angle = 2.0 * PI * (k as f64) * (j as f64) / (n as f64);
-            out[j] += weight * (re * libm::cos(angle) - im * libm::sin(angle));
-        }
+        *re *= weight;
+        *im *= weight;
     }
+    fft_inverse_reim(&mut out, &mut imaginary)?;
     if out.iter().any(|value| !value.is_finite()) {
         return Err(SiError::runtime(
             "the spectral second derivative was not finite",

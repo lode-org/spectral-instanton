@@ -93,10 +93,21 @@
 //! error. The trapezoidal sums of the curvature over the nodes show it: on the
 //! periodic orbit they agree beyond every power of `h` where the curvature is
 //! smooth. [`curvature_defect`] turns their spread into an error of the ratio
-//! without another call of the surface. The stored bar is never below it, and
-//! a value whose defect is more than the tolerance is taken one level further
-//! as long as the defect falls. Otherwise the refusal is
-//! [`SectorRefusal::CurvatureUnresolved`].
+//! without another call of the surface, and the stored bar is never below it.
+//!
+//! Where the defect is more than the tolerance, or the table certifies
+//! nothing, the sampled curvature is searched for jumps
+//! ([`Propagator::find_jumps`]). Two sides that predict different curvatures in
+//! one interval enclose a jump, and bisection with the surface finds its place.
+//! The half period is then divided there ([`Legs::split`]). Every stretch has
+//! equal steps of its own and reads the curvature at its ends from inside, and
+//! all steps shrink as one over the level. So the series in `h²` holds again
+//! and the table certifies as on a smooth curvature. The node sums of a stretch
+//! carry the terms of its two ends, which [`periodic_sums`] takes off.
+//!
+//! A cusp is continuous and is not divided. Its defect falls as `h²`, and the
+//! table takes further levels as long as the defect falls. What stays above the
+//! tolerance is refused as [`SectorRefusal::CurvatureUnresolved`].
 //!
 //! The grid breaks the time translation of the kink, so the Dirichlet
 //! zero mode `Ψ` has `S = Q_fᵀ Ω Q_b` of order `h²` instead of zero. The
@@ -1025,15 +1036,235 @@ struct Propagator<'p, 'a, X, P> {
     leg_sensitivity: f64,
     /// `|δ ln D|` from [`column_roundoff_ln_bound`], summed over matched sectors.
     ln_bar: f64,
-    /// Trapezoidal sum of the curvature over the nodes of the Neumann legs.
-    /// `None` where a frame did not give the curvature back, and for the
-    /// integrators that do not sample it at equal steps.
-    curvature_sum: Option<Vec<f64>>,
+    /// The curvature that the Neumann legs sampled. `None` where a frame did
+    /// not give it back, and for the integrators that do not sample it at
+    /// equal steps.
+    record: Option<CurvatureRecord>,
     /// Insertion order of `projected`, oldest first. Eviction drops this end.
     order: VecDeque<Vec<u64>>,
     /// Projected curvature columns, keyed by the coordinate bits and the
     /// surface generation.
     projected: HashMap<Vec<u64>, Vec<Vec<f64>>>,
+}
+
+/// Equal steps `h` from `start` on. A leg of the half period is one stretch,
+/// or several that end where the curvature jumps.
+#[derive(Debug, Clone, Copy)]
+struct Stretch {
+    start: f64,
+    h: f64,
+    steps: usize,
+    /// Where the surface is read for the two end nodes: next to a jump on the
+    /// side of this stretch, and at the node itself otherwise.
+    ends: [f64; 2],
+}
+
+impl Stretch {
+    fn new(start: f64, h: f64, steps: usize) -> Self {
+        Self {
+            start,
+            h,
+            steps,
+            ends: [start, start + h * steps as f64],
+        }
+    }
+
+    /// Where the surface is read for node `n`.
+    fn node(&self, n: usize) -> f64 {
+        if n == 0 {
+            self.ends[0]
+        } else if n == self.steps {
+            self.ends[1]
+        } else {
+            self.start + self.h * n as f64
+        }
+    }
+}
+
+/// The two legs of the half period, from its ends to the match at `τ*`.
+struct Legs {
+    forward: Vec<Stretch>,
+    backward: Vec<Stretch>,
+}
+
+impl Legs {
+    fn uniform(half: f64, n_steps: usize, n_star: usize) -> Self {
+        let h = half / n_steps as f64;
+        Self {
+            forward: vec![Stretch::new(0.0, h, n_star)],
+            backward: vec![Stretch::new(half, -h, n_steps - n_star)],
+        }
+    }
+
+    /// Whether the forward leg ends at `time`.
+    fn meet_at(&self, time: f64) -> bool {
+        self.forward.last().is_some_and(|last| {
+            let end = last.start + last.h * last.steps as f64;
+            (end - time).abs() <= 8.0 * f64::EPSILON * time
+        })
+    }
+
+    /// Legs whose stretches end at the `jumps`, at `level` times the panels
+    /// that `coarse` panels of the half period give each of them. All steps
+    /// shrink as one over the level, so the table keeps its series in `h²`.
+    fn split(half: f64, tau_star: f64, coarse: usize, level: usize, jumps: &[Jump]) -> Self {
+        let leg = |from: f64, inside: Vec<&Jump>| {
+            let ahead = tau_star > from;
+            let sides = |jump: &Jump| {
+                if ahead {
+                    [jump.before, jump.after]
+                } else {
+                    [jump.after, jump.before]
+                }
+            };
+            let (mut start, mut read) = (from, from);
+            let mut stretches = Vec::with_capacity(inside.len() + 1);
+            let meeting = jumps
+                .iter()
+                .find(|jump| jump.at == tau_star)
+                .map_or([tau_star; 2], sides);
+            let ends = inside
+                .iter()
+                .map(|jump| (jump.at, sides(jump)))
+                .chain(std::iter::once((tau_star, meeting)));
+            for (end, [near, far]) in ends {
+                let panels = ((end - start).abs() / half * coarse as f64).ceil();
+                let steps = (panels as usize).max(FEWEST_PANELS) * level;
+                stretches.push(Stretch {
+                    start,
+                    h: (end - start) / steps as f64,
+                    steps,
+                    ends: [read, near],
+                });
+                (start, read) = (end, far);
+            }
+            stretches
+        };
+        let mut backward: Vec<&Jump> = jumps.iter().filter(|jump| jump.at > tau_star).collect();
+        backward.reverse();
+        Self {
+            forward: leg(
+                0.0,
+                jumps.iter().filter(|jump| jump.at < tau_star).collect(),
+            ),
+            backward: leg(half, backward),
+        }
+    }
+}
+
+/// Panels of the coarsest level in the shortest stretch.
+const FEWEST_PANELS: usize = 2;
+
+/// A place in the half period where the curvature jumps.
+#[derive(Debug, Clone)]
+struct Jump {
+    at: f64,
+    /// The surface is read here for the side of the smaller times.
+    before: f64,
+    /// And here for the side of the larger times.
+    after: f64,
+    /// Error of the ratio's logarithm from the distance between the two.
+    error: f64,
+}
+
+/// The curvature at the nodes of one stretch, in the order of its steps.
+struct StretchNodes {
+    stretch: Stretch,
+    values: Vec<Vec<f64>>,
+}
+
+/// The curvature that the legs of one level sampled.
+struct CurvatureRecord {
+    /// Trapezoidal sum over the nodes.
+    sum: Vec<f64>,
+    /// `None` where the samples do not fit [`RECORDED_BYTES`].
+    nodes: Option<Vec<StretchNodes>>,
+}
+
+/// Payload of the samples kept for the search for jumps.
+const RECORDED_BYTES: usize = 1 << 26;
+
+impl CurvatureRecord {
+    fn new(dim: usize) -> Self {
+        Self {
+            sum: vec![0.0; dim * dim],
+            nodes: Some(Vec::new()),
+        }
+    }
+
+    fn add(&mut self, weight: f64, omega: Vec<f64>) {
+        for (total, value) in self.sum.iter_mut().zip(&omega) {
+            *total += weight * value;
+        }
+        let bytes = std::mem::size_of_val(&omega[..]);
+        let Some(nodes) = &mut self.nodes else { return };
+        let kept: usize = nodes.iter().map(|stretch| stretch.values.len()).sum();
+        if bytes.saturating_mul(kept + 1) > RECORDED_BYTES {
+            self.nodes = None;
+        } else if let Some(stretch) = nodes.last_mut() {
+            stretch.values.push(omega);
+        }
+    }
+
+    /// What the ends of the stretches add to the node sum in the orders
+    /// `h², h⁴, …` of their steps.
+    ///
+    /// A stretch does not end at turning points of a periodic curvature, so
+    /// its node sum differs from the integral by the Euler–Maclaurin series of
+    /// the odd derivatives at its ends. They are taken from the nodes there.
+    fn end_terms(&self) -> Option<Vec<Vec<f64>>> {
+        let mut terms = vec![vec![0.0; self.sum.len()]; EULER_MACLAURIN.len()];
+        for StretchNodes { stretch, values } in self.nodes.as_ref()? {
+            let count = values.len().min(MOST_END_NODES);
+            let derivatives = derivative_weights(count);
+            for (order, (term, series)) in terms.iter_mut().zip(EULER_MACLAURIN).enumerate() {
+                let Some(weights) = derivatives.get(2 * order + 1) else {
+                    continue;
+                };
+                for (at, weight) in weights.iter().enumerate() {
+                    // The odd derivatives change sign with the direction.
+                    let share = -series * weight * stretch.h.abs();
+                    for end in [&values[at], &values[values.len() - 1 - at]] {
+                        for (sum, value) in term.iter_mut().zip(end) {
+                            *sum += share * value;
+                        }
+                    }
+                }
+            }
+        }
+        Some(terms)
+    }
+}
+
+/// `B_{2m} / (2m)!`.
+const EULER_MACLAURIN: [f64; 4] = [1.0 / 12.0, -1.0 / 720.0, 1.0 / 30_240.0, -1.0 / 1_209_600.0];
+
+/// Nodes at the end of a stretch that give the derivatives there.
+const MOST_END_NODES: usize = 9;
+
+/// Weights of the values at `0, 1, …, count − 1` in the derivatives at zero,
+/// one row for each order, of the polynomial through them.
+fn derivative_weights(count: usize) -> Vec<Vec<f64>> {
+    let mut rows = vec![vec![0.0; count]; count];
+    for i in 0..count {
+        // The Lagrange polynomial of node `i` by its powers.
+        let mut powers = vec![1.0];
+        for j in (0..count).filter(|j| *j != i) {
+            let (root, scale) = (j as f64, i as f64 - j as f64);
+            let mut next = vec![0.0; powers.len() + 1];
+            for (k, power) in powers.iter().enumerate() {
+                next[k + 1] += power / scale;
+                next[k] -= power * root / scale;
+            }
+            powers = next;
+        }
+        let mut factorial = 1.0;
+        for (order, power) in powers.iter().enumerate() {
+            factorial *= order.max(1) as f64;
+            rows[order][i] = factorial * power;
+        }
+    }
+    rows
 }
 
 type LegFrameWithInverse = (
@@ -1043,6 +1274,7 @@ type LegFrameWithInverse = (
     Vec<Vec<TwoFloat>>,
     Vec<f64>,
 );
+type StretchFrame = (Vec<Vec<TwoFloat>>, Vec<Vec<TwoFloat>>, TwoFloat);
 type GridLeg = (
     Vec<Vec<TwoFloat>>,
     Vec<Vec<TwoFloat>>,
@@ -1813,7 +2045,7 @@ where
         step_h: 0.0,
         leg_sensitivity: 0.0,
         ln_bar: 0.0,
-        curvature_sum: None,
+        record: None,
         order: VecDeque::new(),
         projected: HashMap::new(),
     })
@@ -1982,22 +2214,19 @@ where
         Ok(out)
     }
 
-    /// Add `weight Ω` to [`Self::curvature_sum`], with `Ω` from its images
-    /// `Ω y` of a frame. The surface is not called again.
-    fn sum_curvature(&mut self, weight: f64, ys: &[Vec<TwoFloat>], images: &[Vec<TwoFloat>]) {
-        let Some(mut sum) = self.curvature_sum.take() else {
+    /// Add `Ω` at the next node to [`Self::record`], from its images `Ω y` of
+    /// a frame. The surface is not called again.
+    fn record_curvature(&mut self, weight: f64, ys: &[Vec<TwoFloat>], images: &[Vec<TwoFloat>]) {
+        let Some(mut record) = self.record.take() else {
             return;
         };
         // One frame vector and its image a row: `Yᵀ Ωᵀ = (Ω Y)ᵀ`.
         let rows = |columns: &[Vec<TwoFloat>]| -> Vec<f64> {
             columns.iter().flatten().copied().map(precise).collect()
         };
-        let dim = self.problem.dim;
-        if let Ok(omega) = solve_columns(&rows(ys), &rows(images), dim) {
-            for (total, value) in sum.iter_mut().zip(&omega) {
-                *total += weight * value;
-            }
-            self.curvature_sum = Some(sum);
+        if let Ok(omega) = solve_columns(&rows(ys), &rows(images), self.problem.dim) {
+            record.add(weight, omega);
+            self.record = Some(record);
         }
     }
 
@@ -2467,21 +2696,30 @@ where
         Ok((y, p, log_det, r_inv, r_log))
     }
 
-    /// Propagate `(Y, P)` from `start` over `steps` steps of signed size `h`
-    /// and return the orthonormal frame `(Y, P)`, `ln |det R|`, and the
-    /// inverse-growth columns. `dirichlet` marks `Y(start) = 0`, whose first
+    /// Propagate `(Y, P)` over the stretches of a leg and return the
+    /// orthonormal frame `(Y, P)`, `ln |det R|`, and the inverse-growth
+    /// columns. Only the Störmer rule takes more than one stretch. `dirichlet` marks `Y(start) = 0`, whose first
     /// curvature product is zero without a call. Each inverse column is
     /// `mantissa * exp(log_scale)`.
-    fn run_with_inverse(
+    fn run_leg(
         &mut self,
-        start: f64,
-        h: f64,
-        steps: usize,
+        leg: &[Stretch],
         y0: Vec<Vec<f64>>,
         p0: Vec<Vec<f64>>,
         dirichlet: bool,
     ) -> Result<LegFrameWithInverse, SiError> {
+        let &[Stretch {
+            start, h, steps, ..
+        }, ref more @ ..] = leg
+        else {
+            return Err(SiError::value("a sector leg needs at least one step"));
+        };
         self.step_h = h;
+        if self.options.integrator != SymplecticIntegrator::StormerTwoStep && !more.is_empty() {
+            return Err(SiError::value(
+                "only the Störmer rule steps through more than one stretch",
+            ));
+        }
         match self.options.integrator {
             SymplecticIntegrator::StormerTwoStep => {}
             SymplecticIntegrator::StormerVerlet
@@ -2502,26 +2740,53 @@ where
                 return self.run_gauss_legendre4(start, h, steps, y0, p0);
             }
         }
+        let (mut r_inv, mut r_log) = inverse_frame(self.problem.dim);
+        let words = |columns: Vec<Vec<f64>>| -> Vec<Vec<TwoFloat>> {
+            columns
+                .into_iter()
+                .map(|column| column.into_iter().map(TwoFloat::from).collect())
+                .collect()
+        };
+        let (mut y, mut p) = (words(y0), words(p0));
+        let mut log_det = TwoFloat::from(0.0);
+        for (index, stretch) in leg.iter().enumerate() {
+            let zero = dirichlet && index == 0;
+            let grown;
+            (y, p, grown) =
+                self.run_stormer(*stretch, y, p, [zero, dirichlet], (&mut r_inv, &mut r_log))?;
+            log_det += grown;
+        }
+        Ok((y, p, log_det, r_inv, r_log))
+    }
+
+    /// The two-step Störmer rule over one stretch. It starts and ends as the
+    /// velocity form does, so the frame at the end of a stretch starts the
+    /// next one. `zero` says that the frame vanishes at the start.
+    fn run_stormer(
+        &mut self,
+        stretch: Stretch,
+        y0: Vec<Vec<TwoFloat>>,
+        p0: Vec<Vec<TwoFloat>>,
+        [zero, dirichlet]: [bool; 2],
+        (r_inv, r_log): (&mut [Vec<TwoFloat>], &mut [f64]),
+    ) -> Result<StretchFrame, SiError> {
+        let Stretch { h, steps, .. } = stretch;
+        self.step_h = h;
         let dim = self.problem.dim;
-        let (mut r_inv, mut r_log) = inverse_frame(dim);
-        let f0 = if dirichlet {
+        let f0 = if zero {
             vec![vec![0.0; dim]; y0.len()]
         } else {
-            let x = (self.problem.orbit_at)(start)?;
+            let x = (self.problem.orbit_at)(stretch.node(0))?;
+            let y0: Vec<Vec<f64>> = y0
+                .iter()
+                .map(|column| column.iter().copied().map(precise).collect())
+                .collect();
             if dim == 1 {
                 self.curvature(&x, &y0)?
             } else {
                 self.curvature_shared(&x, &y0)?
             }
         };
-        let y0: Vec<Vec<TwoFloat>> = y0
-            .into_iter()
-            .map(|column| column.into_iter().map(TwoFloat::from).collect())
-            .collect();
-        let p0: Vec<Vec<TwoFloat>> = p0
-            .into_iter()
-            .map(|column| column.into_iter().map(TwoFloat::from).collect())
-            .collect();
         let mut block = PreciseBlock {
             prev: y0.clone(),
             cur: y0,
@@ -2531,7 +2796,17 @@ where
                 .iter()
                 .map(|image| image.iter().copied().map(TwoFloat::from).collect())
                 .collect();
-            self.sum_curvature(0.5 * h.abs(), &block.cur, &images);
+            if let Some(nodes) = self
+                .record
+                .as_mut()
+                .and_then(|record| record.nodes.as_mut())
+            {
+                nodes.push(StretchNodes {
+                    stretch,
+                    values: Vec::with_capacity(steps + 1),
+                });
+            }
+            self.record_curvature(0.5 * h.abs(), &block.cur, &images);
         }
         let hq = TwoFloat::from(h);
         for j in 0..block.cur.len() {
@@ -2540,11 +2815,10 @@ where
                     block.cur[j][i] + hq * p0[j][i] + TwoFloat::from(0.5 * h * h * f0[j][i]);
             }
         }
-        let mut log_det =
-            orthonormalise_triple(&mut block.prev, &mut block.cur, &mut r_inv, &mut r_log)?;
+        let mut log_det = orthonormalise_triple(&mut block.prev, &mut block.cur, r_inv, r_log)?;
         let mut next = Vec::new();
         for n in 1..=steps {
-            let x = (self.problem.orbit_at)(start + h * n as f64)?;
+            let x = (self.problem.orbit_at)(stretch.node(n))?;
             // Keep the propagated state and final Wronskian in TwoFloat, but
             // make exactly one directional-product request per column. The
             // production force cache records that one-word request schedule;
@@ -2601,9 +2875,8 @@ where
             }
             let curvature = std::mem::take(&mut next);
             if !dirichlet {
-                // The last node is the match, which both legs sample.
                 let share = if n == steps { 0.5 } else { 1.0 };
-                self.sum_curvature(share * h.abs(), &block.cur, &curvature);
+                self.record_curvature(share * h.abs(), &block.cur, &curvature);
             }
             next = Vec::with_capacity(curvature.len());
             for (j, curvature_column) in curvature.iter().enumerate() {
@@ -2617,8 +2890,7 @@ where
             if n < steps {
                 block.prev = std::mem::take(&mut block.cur);
                 block.cur = std::mem::take(&mut next);
-                log_det +=
-                    orthonormalise_triple(&mut block.prev, &mut block.cur, &mut r_inv, &mut r_log)?;
+                log_det += orthonormalise_triple(&mut block.prev, &mut block.cur, r_inv, r_log)?;
             }
         }
         if steps == 0 {
@@ -2633,8 +2905,8 @@ where
             }
             p.push(col);
         }
-        log_det += orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
-        Ok((y, p, log_det, r_inv, r_log))
+        log_det += orthonormalise_triple(&mut y, &mut p, r_inv, r_log)?;
+        Ok((y, p, log_det))
     }
 }
 
@@ -3027,14 +3299,13 @@ fn block_amplification(cond: f64, smallest: f64, omega_max: f64) -> f64 {
     cond.max(omega_max.min(1.0) / smallest)
 }
 
-/// `ln D` of one sector at `n_steps` panels with the match at panel `n_star`.
+/// `ln D` of one sector on the grid of the two `legs`.
 ///
 /// The Dirichlet call returns the kink-frame state, including the grid shift
 /// `S`. The Neumann call subtracts that shift.
 fn sector_log_det<X, P>(
     prop: &mut Propagator<'_, '_, X, P>,
-    n_steps: usize,
-    n_star: usize,
+    legs: &Legs,
     dirichlet_state: Option<&DirichletState>,
 ) -> Result<SectorLogDet, SiError>
 where
@@ -3045,7 +3316,6 @@ where
     let dirichlet = dirichlet_state.is_none();
     let dim = problem.dim;
     let half = 0.5 * problem.beta;
-    let h = half / n_steps as f64;
     prop.leg_sensitivity = 0.0;
     let zero = vec![vec![0.0; dim]; dim];
     let (y0, p0, yb, pb) = if dirichlet {
@@ -3063,11 +3333,10 @@ where
             zero,
         )
     };
-    let (yf, pf, ln_f, r_inv_f, r_log_f) =
-        prop.run_with_inverse(0.0, h, n_star, y0, p0, dirichlet)?;
+    let (yf, pf, ln_f, r_inv_f, r_log_f) = prop.run_leg(&legs.forward, y0, p0, dirichlet)?;
     let (yb, pb, ln_b, r_inv_b, r_log_b) = match prop.quarter_reflection {
         Some(r_mat) => {
-            if r_mat.len() != dim * dim || 2 * n_star != n_steps {
+            if r_mat.len() != dim * dim || !legs.meet_at(0.5 * half) {
                 return Err(SiError::value(
                     "quarter reflection requires a dim × dim matrix and the midpoint matching panel",
                 ));
@@ -3102,7 +3371,7 @@ where
             }
             (yb_ref, pb_ref, ln_f, r_inv_b_ref, vec![0.0; dim])
         }
-        None => prop.run_with_inverse(half, -h, n_steps - n_star, yb, pb, dirichlet)?,
+        None => prop.run_leg(&legs.backward, yb, pb, dirichlet)?,
     };
     if prop.options.fairgrieve_jepson && prop.leg_sensitivity != 0.0 {
         if !(prop.leg_sensitivity.is_finite() && prop.leg_sensitivity > 0.0) {
@@ -5745,16 +6014,13 @@ fn extrapolation_weights(nodes: &[f64]) -> impl Iterator<Item = f64> + '_ {
     })
 }
 
-/// Add `R S Rᵀ` to `S`: the other half of an orbit whose curvature at the
-/// mirrored time is `R Ω Rᵀ`.
-fn add_reflected(sum: &mut [f64], reflection: &[f64], dim: usize) -> Result<(), SiError> {
+/// Add `R S Rᵀ` to `sum`: the curvature at the mirrored time is `R Ω Rᵀ`.
+fn add_turned(sum: &mut [f64], s: &[f64], reflection: &[f64], dim: usize) -> Result<(), SiError> {
     let view = |a| {
         ArrayView2::from_shape((dim, dim), a)
             .map_err(|_| SiError::runtime("a curvature sum does not fit the subspace"))
     };
-    let turned = view(reflection)?
-        .dot(&view(sum)?)
-        .dot(&view(reflection)?.t());
+    let turned = view(reflection)?.dot(&view(s)?).dot(&view(reflection)?.t());
     for (total, value) in sum.iter_mut().zip(&turned) {
         *total += value;
     }
@@ -5787,39 +6053,514 @@ const CURVATURE_DEFECT_MARGIN: f64 = 4.0;
 /// with the finest sum `S_k` for the integral, times
 /// [`CURVATURE_DEFECT_MARGIN`]. The gaps do not show this error before they
 /// have reached it.
-fn curvature_defect(
-    nodes: &[f64],
-    sums: &[Vec<f64>],
-    dim: usize,
-    half: f64,
-) -> Result<f64, SiError> {
+fn curvature_defect(nodes: &[f64], sums: &[Vec<f64>], response: &Response) -> Result<f64, SiError> {
     let Some(finest) = sums.last() else {
         return Ok(0.0);
     };
-    let symmetric = |a: &dyn Fn(usize) -> f64| -> Vec<f64> {
-        (0..dim * dim)
-            .map(|at| 0.5 * (a(at) + a(at % dim * dim + at / dim)))
-            .collect()
-    };
-    let (values, vectors) = linalg::eigh(&symmetric(&|at| finest[at] / half), dim)?;
-    // `V |λ|^{−1/4}`. A direction without curvature responds over the half
-    // period.
-    let frame = Array2::from_shape_fn((dim, dim), |(row, column)| {
-        vectors[row * dim + column] * values[column].abs().max(half.powi(-2)).powf(-0.25)
-    });
     let mut total = 0.0;
     for (weight, sum) in extrapolation_weights(nodes).zip(sums) {
-        let shift = symmetric(&|at| sum[at] - finest[at]);
+        total += weight.abs() * response.of(&difference(sum, finest))?;
+    }
+    Ok(CURVATURE_DEFECT_MARGIN * total)
+}
+
+/// The node `sums` of the levels as they would be on a periodic grid: without
+/// the terms of the stretches' ends on a grid that is split at `jumps`, and
+/// over the whole half period where only the forward leg was sampled.
+fn periodic_sums<X>(
+    sums: &[Vec<f64>],
+    finest: Option<&CurvatureRecord>,
+    jumps: &[Jump],
+    quarter_reflection: Option<&[f64]>,
+    problem: &SectorProblem<'_, X>,
+) -> Result<Vec<Vec<f64>>, SiError> {
+    let mut out = sums.to_vec();
+    if !jumps.is_empty() {
+        let terms = finest.and_then(CurvatureRecord::end_terms);
+        for (index, sum) in out.iter_mut().enumerate() {
+            let Some(terms) = &terms else {
+                sum.fill(f64::NAN);
+                continue;
+            };
+            // Every step is one over the level.
+            let ratio = (sums.len() as f64 / (index + 1) as f64).powi(2);
+            let mut power = 1.0;
+            for term in terms {
+                power *= ratio;
+                for (total, value) in sum.iter_mut().zip(term) {
+                    *total -= power * value;
+                }
+            }
+        }
+    }
+    if let Some(reflection) = quarter_reflection {
+        for sum in &mut out {
+            let forward = sum.clone();
+            add_turned(sum, &forward, reflection, problem.dim)?;
+        }
+    }
+    Ok(out)
+}
+
+fn difference(left: &[f64], right: &[f64]) -> Vec<f64> {
+    left.iter().zip(right).map(|(a, b)| a - b).collect()
+}
+
+/// How the logarithm of the ratio responds to a change of the curvature's
+/// integral over the half period, in first order: `½ ‖Ω̄^{−1/4} δS Ω̄^{−1/4}‖₁`.
+struct Response {
+    /// `V |λ|^{−1/4}` of the mean curvature `Ω̄`.
+    frame: Array2<f64>,
+}
+
+impl Response {
+    fn new(integral: &[f64], dim: usize, half: f64) -> Result<Self, SiError> {
+        let mean: Vec<f64> = symmetric(integral, dim).iter().map(|s| s / half).collect();
+        let (values, vectors) = linalg::eigh(&mean, dim)?;
+        // A direction without curvature responds over the half period.
+        let frame = Array2::from_shape_fn((dim, dim), |(row, column)| {
+            vectors[row * dim + column] * values[column].abs().max(half.powi(-2)).powf(-0.25)
+        });
+        Ok(Self { frame })
+    }
+
+    /// At the finest of the `sums`, if all of them are finite.
+    fn to(sums: &[Vec<f64>], dim: usize, half: f64) -> Result<Option<Self>, SiError> {
+        if sums.iter().flatten().any(|value| !value.is_finite()) {
+            return Ok(None);
+        }
+        let finest = sums.last();
+        finest.map(|sum| Self::new(sum, dim, half)).transpose()
+    }
+
+    fn of(&self, shift: &[f64]) -> Result<f64, SiError> {
+        let dim = self.frame.nrows();
+        let shift = symmetric(shift, dim);
         let shift = ArrayView2::from_shape((dim, dim), &shift)
             .map_err(|_| SiError::runtime("a curvature sum does not fit the subspace"))?;
-        let scaled: Vec<f64> = frame.t().dot(&shift).dot(&frame).iter().copied().collect();
-        let response: f64 = linalg::eigvalsh(&scaled, dim)?
-            .iter()
-            .map(|v| v.abs())
-            .sum();
-        total += weight.abs() * response;
+        let scaled = self.frame.t().dot(&shift).dot(&self.frame);
+        let scaled: Vec<f64> = scaled.iter().copied().collect();
+        let values = linalg::eigvalsh(&scaled, dim)?;
+        Ok(0.5 * values.iter().map(|value| value.abs()).sum::<f64>())
     }
-    Ok(0.5 * CURVATURE_DEFECT_MARGIN * total)
+}
+
+fn symmetric(a: &[f64], dim: usize) -> Vec<f64> {
+    (0..dim * dim)
+        .map(|at| 0.5 * (a[at] + a[at % dim * dim + at / dim]))
+        .collect()
+}
+
+/// Most nodes on one side of an interval that predict the curvature in it.
+const MOST_SIDE_NODES: usize = 8;
+/// Fewest of them that show a jump beside a smooth change.
+const FEWEST_SIDE_NODES: usize = 3;
+/// The two sides of a jump disagree by this many times their own
+/// [`roughness`]. Next to the interval of the jump, one side holds nodes of
+/// both and is itself rough by half of the disagreement or more.
+const JUMP_OVER_ROUGHNESS: f64 = 4.0;
+/// A jump that costs less than this part of the tolerance is left alone, and
+/// its place is found to a hundredth of that.
+const JUMP_SHARE: f64 = 0.05;
+/// Longest smear on one side of a jump, as a part of the interval between two
+/// nodes. A wider change is none that the grid can be divided at.
+const MOST_SMEAR: f64 = 0.125;
+/// Panels of the node sum over a jump that force differences smear out.
+const SMEAR_PANELS: usize = 32;
+/// Beyond this many places to look at, the surface is rough and not piecewise
+/// smooth.
+const MOST_JUMPS: usize = 64;
+
+/// The value at `ahead` steps past the first of equally spaced `nodes`, which
+/// lead away from it.
+fn extrapolate(nodes: &[&[f64]], ahead: f64) -> Vec<f64> {
+    let mut out = vec![0.0; nodes[0].len()];
+    for (i, node) in nodes.iter().enumerate() {
+        let mut weight = 1.0;
+        for j in 0..nodes.len() {
+            if i != j {
+                weight *= (ahead + j as f64) / (j as f64 - i as f64);
+            }
+        }
+        for (sum, value) in out.iter_mut().zip(*node) {
+            *sum += weight * value;
+        }
+    }
+    out
+}
+
+/// The larger one of the two highest differences but one of `nodes`. The
+/// highest one can vanish by chance.
+fn roughness(nodes: &[&[f64]]) -> Vec<f64> {
+    let last = nodes.len() - 1;
+    let pairs = highest_difference(&nodes[..last])
+        .into_iter()
+        .zip(highest_difference(&nodes[1..]));
+    pairs.map(|(a, b)| a.abs().max(b.abs())).collect()
+}
+
+fn highest_difference(nodes: &[&[f64]]) -> Vec<f64> {
+    let order = nodes.len() - 1;
+    let mut out = vec![0.0; nodes[0].len()];
+    let mut binomial = 1.0;
+    for (i, node) in nodes.iter().enumerate() {
+        for (sum, value) in out.iter_mut().zip(*node) {
+            *sum += binomial * value;
+        }
+        binomial *= -((order - i) as f64) / (i + 1) as f64;
+    }
+    out
+}
+
+fn norm(a: &[f64]) -> f64 {
+    a.iter().map(|value| value * value).sum::<f64>().sqrt()
+}
+
+/// Nodes at one spacing, in the order of time, with what a periodic orbit
+/// shows beyond them.
+struct NodeRow<'r> {
+    start: f64,
+    spacing: f64,
+    values: Vec<&'r [f64]>,
+    /// The curvature is even about the first and the last node.
+    even: bool,
+}
+
+impl NodeRow<'_> {
+    fn node(&self, at: isize) -> Option<&[f64]> {
+        let last = self.values.len() as isize - 1;
+        let inside = (0..=last).contains(&at);
+        let at = match at {
+            _ if inside => at,
+            _ if !self.even => return None,
+            _ if at < 0 => -at,
+            _ => 2 * last - at,
+        };
+        self.values.get(usize::try_from(at).ok()?).copied()
+    }
+
+    /// The nodes on both sides of the interval that reaches from node `at` over
+    /// `span` steps, if they show a jump in it. A jump of one mode can be small
+    /// beside the smooth change of another, so every entry of the curvature is
+    /// judged by itself.
+    fn sides_of_a_jump(&self, at: usize, span: usize) -> Option<Sides<'_>> {
+        let at = at as isize;
+        (FEWEST_SIDE_NODES..=MOST_SIDE_NODES)
+            .rev()
+            .find_map(|count| {
+                let count = count as isize;
+                let left: Option<Vec<_>> = (0..count).map(|i| self.node(at - i)).collect();
+                let right: Option<Vec<_>> = (0..count)
+                    .map(|i| self.node(at + span as isize + i))
+                    .collect();
+                let (left, right) = (left?, right?);
+                let middle = 0.5 * span as f64;
+                let apart = difference(&extrapolate(&right, middle), &extrapolate(&left, middle));
+                let rough = roughness(&left).into_iter().zip(roughness(&right));
+                let entries: Vec<bool> = apart
+                    .iter()
+                    .zip(rough)
+                    .map(|(step, (a, b))| step.abs() > JUMP_OVER_ROUGHNESS * (a + b))
+                    .collect();
+                entries.contains(&true).then_some(Sides {
+                    span: span as f64,
+                    left,
+                    right,
+                    entries,
+                })
+            })
+    }
+}
+
+/// The nodes next to an interval, the nearest ones first.
+struct Sides<'r> {
+    /// Steps of the nodes in the interval.
+    span: f64,
+    left: Vec<&'r [f64]>,
+    right: Vec<&'r [f64]>,
+    /// The entries of the curvature that show a jump.
+    entries: Vec<bool>,
+}
+
+impl Sides<'_> {
+    /// The curvature at `t` of the interval as each side predicts it.
+    fn predicted(&self, side: usize, t: f64) -> Vec<f64> {
+        self.only(match side {
+            0 => extrapolate(&self.left, self.span * t),
+            _ => extrapolate(&self.right, self.span * (1.0 - t)),
+        })
+    }
+
+    fn only(&self, mut value: Vec<f64>) -> Vec<f64> {
+        for (value, _) in value
+            .iter_mut()
+            .zip(&self.entries)
+            .filter(|(_, jumps)| !**jumps)
+        {
+            *value = 0.0;
+        }
+        value
+    }
+}
+
+impl<X, P> Propagator<'_, '_, X, P>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    /// The jumps of the curvature between the recorded nodes that matter at
+    /// `tol`, in the order of time.
+    ///
+    /// The curvature between two nodes is predicted from the nodes on either
+    /// side of them. Where the two predictions disagree by more than each side
+    /// varies, the surface is read inside the interval.
+    fn find_jumps(
+        &mut self,
+        record: Option<&CurvatureRecord>,
+        sums: &[Vec<f64>],
+        half: f64,
+        tol: f64,
+    ) -> Result<Vec<Jump>, SiError> {
+        let Some(stretches) = record.and_then(|record| record.nodes.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        let Some(response) = Response::to(sums, self.problem.dim, half)? else {
+            return Ok(Vec::new());
+        };
+        let mirrored: Vec<Vec<f64>> = match (self.quarter_reflection, &stretches[..]) {
+            (Some(reflection), [forward]) => {
+                let dim = self.problem.dim;
+                let inner = forward.values.iter().rev().skip(1);
+                inner
+                    .map(|value| {
+                        let mut out = vec![0.0; dim * dim];
+                        add_turned(&mut out, value, reflection, dim)?;
+                        Ok(out)
+                    })
+                    .collect::<Result<_, SiError>>()?
+            }
+            _ => Vec::new(),
+        };
+        let values = |stretch: &'_ StretchNodes| stretch.values.len();
+        let mut rows: Vec<NodeRow<'_>> = Vec::with_capacity(stretches.len());
+        if let [forward, backward] = &stretches[..] {
+            if forward.stretch.h == -backward.stretch.h && self.quarter_reflection.is_none() {
+                let ahead = forward.values.iter();
+                let behind = backward.values.iter().rev().skip(1);
+                rows.push(NodeRow {
+                    start: 0.0,
+                    spacing: forward.stretch.h,
+                    values: ahead.chain(behind).map(Vec::as_slice).collect(),
+                    even: true,
+                });
+            }
+        }
+        if let ([forward], false) = (&stretches[..], mirrored.is_empty()) {
+            rows.push(NodeRow {
+                start: 0.0,
+                spacing: forward.stretch.h,
+                values: forward
+                    .values
+                    .iter()
+                    .chain(&mirrored)
+                    .map(Vec::as_slice)
+                    .collect(),
+                even: true,
+            });
+        }
+        if rows.is_empty() {
+            for nodes in stretches.iter().filter(|nodes| values(nodes) > 1) {
+                let Stretch {
+                    start, h, steps, ..
+                } = nodes.stretch;
+                let mut values: Vec<&[f64]> = nodes.values.iter().map(Vec::as_slice).collect();
+                if h < 0.0 {
+                    values.reverse();
+                }
+                rows.push(NodeRow {
+                    start: start.min(start + h * steps as f64),
+                    spacing: h.abs(),
+                    values,
+                    even: false,
+                });
+            }
+        }
+        let mut jumps = Vec::new();
+        let mut looked = 0;
+        for row in &rows {
+            let steps = row.values.len() - 1;
+            let mut found = vec![false; steps];
+            // Force differences give a node very close to a jump a value
+            // between its two sides. The jump then shows across that node.
+            for (span, at) in [1, 2]
+                .into_iter()
+                .flat_map(|span| (0..(steps + 1).saturating_sub(span)).map(move |at| (span, at)))
+            {
+                let from = row.start + row.spacing * at as f64;
+                if self.quarter_reflection.is_some() && from >= self.problem.tau_star {
+                    continue;
+                }
+                if found[at..at + span].contains(&true) {
+                    continue;
+                }
+                let Some(sides) = row.sides_of_a_jump(at, span) else {
+                    continue;
+                };
+                // Half a step of the finest level is the largest shift of a
+                // node sum.
+                let step = difference(&sides.predicted(1, 0.5), &sides.predicted(0, 0.5));
+                let whole = CURVATURE_DEFECT_MARGIN * row.spacing * response.of(&step)?;
+                if 0.5 * whole <= JUMP_SHARE * tol {
+                    continue;
+                }
+                looked += 1;
+                if looked > MOST_JUMPS {
+                    return Ok(Vec::new());
+                }
+                let length = row.spacing * sides.span;
+                let whole = whole * sides.span;
+                let jump = self.locate_jump(from, length, &sides, &response, whole, tol)?;
+                found[at] = jump.is_some();
+                // The mirrored half repeats the jumps of the other one.
+                jumps.extend(jump.filter(|jump| {
+                    self.quarter_reflection.is_none() || jump.at <= self.problem.tau_star
+                }));
+            }
+        }
+        jumps.sort_by(|a, b| a.at.total_cmp(&b.at));
+        Ok(jumps)
+    }
+
+    /// Place of the jump in the interval of length `h` behind `from`, whose
+    /// `sides` predict different curvatures in it. A misplaced jump costs
+    /// `whole` times the part of `h` by which it is off. `None` where the
+    /// surface turns out to be smooth.
+    fn locate_jump(
+        &mut self,
+        from: f64,
+        h: f64,
+        sides: &Sides<'_>,
+        response: &Response,
+        whole: f64,
+        tol: f64,
+    ) -> Result<Option<Jump>, SiError> {
+        let close = 0.01 * JUMP_SHARE * tol;
+        let step = norm(&difference(
+            &sides.predicted(1, 0.5),
+            &sides.predicted(0, 0.5),
+        ));
+        let (mut low, mut high) = (0.0_f64, 1.0_f64);
+        while whole * (high - low) > close {
+            let middle = 0.5 * (low + high);
+            if middle <= low || middle >= high {
+                break;
+            }
+            let value = sides.only(self.curvature_at(from + h * middle)?);
+            let off = |side| norm(&difference(&value, &sides.predicted(side, middle)));
+            if off(0) < off(1) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        // A product from a difference of forces is smeared around the jump, by
+        // the same length on both sides. The surface is read beyond that.
+        let place = 0.5 * (low + high);
+        let mut error = close;
+        let mut beside = [(0.0, Vec::new()), (0.0, Vec::new())];
+        let mut outside = 0.0;
+        for (side, found) in beside.iter_mut().enumerate() {
+            let way = if side == 0 { -1.0 } else { 1.0 };
+            let mut away = high - low;
+            let mut value = sides.only(self.curvature_at(from + h * (place + way * away))?);
+            loop {
+                let further = place + 2.0 * way * away;
+                let next = sides.only(self.curvature_at(from + h * further)?);
+                let smooth = difference(
+                    &sides.predicted(side, further),
+                    &sides.predicted(side, place + way * away),
+                );
+                // Halfway through a smear the curvature is level, too.
+                let left_it =
+                    norm(&difference(&next, &sides.predicted(side, further))) < 0.3 * step;
+                let level = norm(&difference(&next, &value)) <= 2.0 * norm(&smooth) + 1e-3 * step;
+                if left_it && level {
+                    outside += norm(&difference(&next, &value));
+                    break;
+                }
+                away *= 2.0;
+                value = next;
+                if away > MOST_SMEAR {
+                    return Ok(None);
+                }
+            }
+            let there = place + way * away;
+            let moved = difference(&sides.predicted(side, place), &sides.predicted(side, there));
+            error += CURVATURE_DEFECT_MARGIN * h * response.of(&moved)?;
+            *found = (there, value);
+        }
+        let [(before, left), (after, right)] = beside;
+        // A smooth curvature changes as much beside the place as across it.
+        let across = norm(&difference(&right, &left));
+        if across < 0.5 * step || across < 4.0 * outside {
+            return Ok(None);
+        }
+        let mut place = place;
+        let width = after - before;
+        if width <= 8.0 * (high - low) {
+            error += whole * width;
+        } else {
+            // The determinant depends in first order on the integral of the
+            // curvature, so the jump goes where it keeps the integral over the
+            // smear.
+            let jump = difference(&sides.predicted(1, place), &sides.predicted(0, place));
+            let mut mean = vec![0.0; jump.len()];
+            for i in 0..=SMEAR_PANELS {
+                let t = before + width * i as f64 / SMEAR_PANELS as f64;
+                let weight = if i == 0 || i == SMEAR_PANELS {
+                    0.5
+                } else {
+                    1.0
+                };
+                let value = sides.only(self.curvature_at(from + h * t)?);
+                for (sum, above) in mean
+                    .iter_mut()
+                    .zip(difference(&value, &sides.predicted(0, t)))
+                {
+                    *sum += weight / SMEAR_PANELS as f64 * above;
+                }
+            }
+            let along: f64 = mean.iter().zip(&jump).map(|(a, b)| a * b).sum();
+            let behind = (along / norm(&jump).powi(2)).clamp(0.0, 1.0);
+            place = after - width * behind;
+            let rest: Vec<f64> = mean
+                .iter()
+                .zip(&jump)
+                .map(|(a, b)| a - behind * b)
+                .collect();
+            error += whole * width / SMEAR_PANELS as f64
+                + CURVATURE_DEFECT_MARGIN * h * width * response.of(&rest)?;
+        }
+        let [before, after] = [before, after].map(|t| from + h * t);
+        let mut at = from + h * place;
+        // The match divides the half period already.
+        let offset = whole * (at - self.problem.tau_star).abs() / h;
+        if offset <= 2.0 * close {
+            at = self.problem.tau_star;
+            error += offset;
+        }
+        Ok(Some(Jump {
+            at,
+            before,
+            after,
+            error,
+        }))
+    }
+
+    fn curvature_at(&mut self, tau: f64) -> Result<Vec<f64>, SiError> {
+        let x = (self.problem.orbit_at)(tau)?;
+        Ok(self.curvature_matrix(&x)?.matrix)
+    }
 }
 
 /// Bar stored on a certified gap.
@@ -5924,6 +6665,8 @@ where
     }
     let mut prop = open_propagator(problem, pes, options, quarter_reflection)?;
     let mut doubling = 0u8;
+    let mut jumps: Vec<Jump> = Vec::new();
+    let mut fallback: Option<SectorDet> = None;
     loop {
         let scale = 1usize
             .checked_shl(u32::from(doubling))
@@ -5958,7 +6701,8 @@ where
         let mut gaps = DiagonalGaps::new();
         let mut sums: Vec<Vec<f64>> = Vec::new();
         let mut defect_before: Option<f64> = None;
-        let mut fallback: Option<SectorDet> = None;
+        let mut newest: Option<CurvatureRecord> = None;
+        let mut more: Vec<Jump> = Vec::new();
         let mut level = 0usize;
         let refusal = 'levels: loop {
             level += 1;
@@ -5967,17 +6711,22 @@ where
             prop.ln_bar = 0.0;
             let n_steps = coarse * level;
             let star = n_star * level;
-            let odd = sector_log_det(&mut prop, n_steps, star, None)?;
-            let samples = options.integrator == SymplecticIntegrator::StormerTwoStep;
-            prop.curvature_sum = samples.then(|| vec![0.0; problem.dim * problem.dim]);
-            let even = sector_log_det(&mut prop, n_steps, star, odd.state.as_ref())?;
-            if samples {
-                let sum = prop.curvature_sum.take();
-                let mut sum = sum.unwrap_or_else(|| vec![f64::NAN; problem.dim * problem.dim]);
-                if let Some(reflection) = quarter_reflection {
-                    add_reflected(&mut sum, reflection, problem.dim)?;
-                }
-                sums.push(sum);
+            let legs = if jumps.is_empty() {
+                Legs::uniform(half, n_steps, star)
+            } else {
+                Legs::split(half, problem.tau_star, coarse, level, &jumps)
+            };
+            let odd = sector_log_det(&mut prop, &legs, None)?;
+            if options.integrator == SymplecticIntegrator::StormerTwoStep {
+                prop.record = Some(CurvatureRecord::new(problem.dim));
+            }
+            let even = sector_log_det(&mut prop, &legs, odd.state.as_ref())?;
+            if options.integrator == SymplecticIntegrator::StormerTwoStep {
+                newest = prop.record.take();
+                sums.push(match &newest {
+                    Some(record) => record.sum.clone(),
+                    None => vec![f64::NAN; problem.dim * problem.dim],
+                });
             }
             let value = odd.value + even.value;
             if !precise(value).is_finite() {
@@ -6053,10 +6802,15 @@ where
                 if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
                     // The gaps do not show what the curvature does between
                     // the nodes before they have reached it.
-                    let defect = if sums.iter().flatten().all(|value| value.is_finite()) {
-                        curvature_defect(&nodes, &sums, problem.dim, half)?
-                    } else {
-                        f64::INFINITY
+                    let sums =
+                        periodic_sums(&sums, newest.as_ref(), &jumps, quarter_reflection, problem)?;
+                    let defect = match Response::to(&sums, problem.dim, half)? {
+                        Some(response) => {
+                            curvature_defect(&nodes, &sums, &response)?
+                                + jumps.iter().map(|jump| jump.error).sum::<f64>()
+                        }
+                        None if sums.is_empty() => 0.0,
+                        None => f64::INFINITY,
                     };
                     let det = SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
@@ -6070,16 +6824,19 @@ where
                         neumann_cond: Some(even.cond),
                         kink_schur_abs: Some(even.kink_schur_abs),
                     };
-                    if defect <= tol.max(bar) {
+                    // The shifts of the node sums by a jump can cancel by
+                    // chance, so a jump that shows is never left in the grid.
+                    more = prop.find_jumps(newest.as_ref(), &sums, half, tol)?;
+                    if more.is_empty() && defect <= tol.max(bar) {
                         return Ok(det);
+                    }
+                    if defect <= limit {
+                        fallback = Some(det);
                     }
                     // A smooth curvature that the coarse levels do not resolve
                     // converges faster than any power of the step.
-                    if defect < defect_before.unwrap_or(f64::INFINITY) {
+                    if more.is_empty() && defect < defect_before.unwrap_or(f64::INFINITY) {
                         defect_before = Some(defect);
-                        if defect <= limit {
-                            fallback = Some(det);
-                        }
                         gaps.go_on(gap);
                         continue;
                     }
@@ -6112,6 +6869,19 @@ where
                 };
             }
         };
+        if more.is_empty() {
+            let sums = periodic_sums(&sums, newest.as_ref(), &jumps, quarter_reflection, problem)?;
+            more = prop.find_jumps(newest.as_ref(), &sums, half, tol)?;
+        }
+        if !more.is_empty() && jumps.len() + more.len() <= MOST_JUMPS {
+            jumps.append(&mut more);
+            jumps.sort_by(|a, b| a.at.total_cmp(&b.at));
+            eprintln!(
+                "sector determinant: the curvature jumps at {:?} of the half period, splitting the grid there",
+                jumps.iter().map(|jump| jump.at / half).collect::<Vec<_>>()
+            );
+            continue;
+        }
         if let Some(mut det) = fallback {
             det.products = prop.products;
             return Ok(det);
@@ -7531,7 +8301,7 @@ mod tests {
         let identity = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
         let zero = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
         let (_y, _p, _log_det, _inverse, _scale) = propagator
-            .run_with_inverse(0.0, 0.25, 3, identity, zero, false)
+            .run_leg(&[Stretch::new(0.0, 0.25, 3)], identity, zero, false)
             .expect("the recorded determinant schedule replays");
         assert_eq!(propagator.pes.next, propagator.pes.expected.len());
     }
@@ -10588,7 +11358,8 @@ mod tests {
         prop.column_slots = 1;
         let y0 = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
         let p0 = vec![vec![0.0, 0.0], vec![0.0, 1.0]];
-        prop.run_with_inverse(0.0, 0.1, 1, y0, p0, false).unwrap();
+        prop.run_leg(&[Stretch::new(0.0, 0.1, 1)], y0, p0, false)
+            .unwrap();
         assert_eq!(
             prop.products, 3,
             "opening sample plus the shared step spent {}",
@@ -10979,7 +11750,7 @@ mod tests {
         let mut pes = IdentityScale;
         let mut prop = open_pair(&problem, &mut pes);
         prop.options.fairgrieve_jepson = true;
-        let error = match sector_log_det(&mut prop, 2, 1, None) {
+        let error = match sector_log_det(&mut prop, &Legs::uniform(0.5, 2, 1), None) {
             Err(error) => error,
             Ok(_) => panic!("a positive column defect was priced on the fairgrieve route"),
         };
@@ -11026,7 +11797,7 @@ mod tests {
             let mut prop =
                 open_propagator(&problem, &mut pes, SectorOptions::default(), reflection)?;
             prop.column_slots = 1;
-            let _ = sector_log_det(&mut prop, 2, 1, None)?;
+            let _ = sector_log_det(&mut prop, &Legs::uniform(0.5, 2, 1), None)?;
             Ok((prop.leg_sensitivity, prop.ln_bar))
         };
         let (forward, doubled) = measure(Some(&mirror))?;

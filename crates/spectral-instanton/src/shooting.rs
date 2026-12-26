@@ -394,7 +394,22 @@ impl NullEnds {
         }
         let d = masses.len();
         let rigid = if n_remove > 1 {
-            let states = rigid_states(coeff, k_count, beta, masses, 0.5 * beta, map, n_remove)?;
+            let motion = crate::hill::hill_border_motion(d, n_remove)?;
+            let modes = crate::spectral::rigid_modes(motion, d / 3);
+            let geometry = orbit_point(coeff, k_count, d, beta, 0.5 * beta, map)?;
+            // The shape at the turning point sets the number of rotations. It
+            // can be bent when the saddle is linear, or linear when it is not.
+            let axes: Vec<[f64; 3]> = if modes.rotations == 0 {
+                Vec::new()
+            } else {
+                let inertia = crate::spectral::principal_inertia(&geometry, masses)?;
+                (inertia.moments.iter().zip(&inertia.axes))
+                    .filter(|(moment, _)| **moment > inertia.floor)
+                    .map(|(_, axis)| *axis)
+                    .collect()
+            };
+            let rest = vec![0.0; d];
+            let states = rigid_states_about(&geometry, &rest, masses, modes.translations, &axes)?;
             orthonormalize_present(
                 states
                     .into_iter()
@@ -737,11 +752,17 @@ struct CayleyFlow {
     p: Vec<f64>,
 }
 
-/// Kernel modes that end mostly inside the span of `ends`.
+/// Kernel modes that end along `ends`.
 ///
 /// The eigenvector of the Cayley matrix holds the coefficients of a mode in the
 /// frame. On the cut the slope of a Neumann mode vanishes and so does the
 /// displacement of a Dirichlet mode, and the other half is its direction.
+///
+/// Modes that end at the same angle have no direction of their own: any mixture
+/// of them is an eigenvector. The share of `ends` in all kernel modes together
+/// does not depend on the mixture, so it gives the number of null modes. Among
+/// mixed modes, those that did not cross the cut are taken first. A crossing
+/// that may belong to another mode is then still counted or refused.
 fn null_modes(
     flow: &CayleyFlow,
     n: usize,
@@ -752,12 +773,13 @@ fn null_modes(
         return Ok(Vec::new());
     }
     let (principal, vectors) = cayley_spectrum(&flow.y, &flow.p, n, sector, true)?;
+    let vectors = orthonormal_columns(vectors, n)?;
     let half = match sector {
         Sector::Neumann => &flow.y,
         Sector::Dirichlet => &flow.p,
     };
     let mut used = vec![false; n];
-    let mut found = Vec::new();
+    let mut shares = Vec::new();
     for mode in 0..n {
         let mut nearest = f64::MAX;
         let mut pick = 0usize;
@@ -786,11 +808,73 @@ fn null_modes(
             .iter()
             .map(|end| dot(end, &real).powi(2) + dot(end, &imaginary).powi(2))
             .sum();
-        if inside > 0.5 * size {
-            found.push(mode);
+        let share = inside / size;
+        if !share.is_finite() {
+            return Err(SiError::runtime("the direction of a kernel mode was not finite").into());
+        }
+        let crossed = flow.excluded_modes.contains(&mode)
+            || flow
+                .crossings
+                .iter()
+                .rev()
+                .find(|hit| hit.mode == mode)
+                .is_some_and(|hit| (hit.level - flow.args[mode]).abs() < PI);
+        shares.push((mode, share, crossed));
+    }
+    let count = shares
+        .iter()
+        .map(|(_, share, _)| share)
+        .sum::<f64>()
+        .round() as usize;
+    // One direction is clear above 0.9, and clearly another one below 0.1.
+    let rank = |share: f64| (share < 0.9) as u8 + (share < 0.1) as u8;
+    shares.sort_by(|left, right| {
+        rank(left.1)
+            .cmp(&rank(right.1))
+            .then(left.2.cmp(&right.2))
+            .then(right.1.total_cmp(&left.1))
+    });
+    Ok(shares
+        .iter()
+        .take(count)
+        .map(|(mode, _, _)| *mode)
+        .collect())
+}
+
+/// Gram-Schmidt on the columns of an `n` by `n` matrix. The eigenvectors of a
+/// unitary matrix are orthogonal already, except those of equal eigenvalues.
+fn orthonormal_columns(
+    mut columns: Vec<lapack::c64>,
+    n: usize,
+) -> Result<Vec<lapack::c64>, ConjugateError> {
+    for column in 0..n {
+        let (kept, rest) = columns.split_at_mut(column * n);
+        let current = &mut rest[..n];
+        for _ in 0..2 {
+            for previous in kept.chunks_exact(n) {
+                let overlap: lapack::c64 = previous
+                    .iter()
+                    .zip(current.iter())
+                    .map(|(left, right)| left.conj() * right)
+                    .sum();
+                for (slot, value) in current.iter_mut().zip(previous) {
+                    *slot -= overlap * value;
+                }
+            }
+        }
+        let norm = current
+            .iter()
+            .map(|value| value.norm_sqr())
+            .sum::<f64>()
+            .sqrt();
+        if !norm.is_finite() || norm <= n as f64 * f64::EPSILON {
+            return Err(SiError::runtime("the Cayley eigenvectors are linearly dependent").into());
+        }
+        for slot in current {
+            *slot /= norm;
         }
     }
-    Ok(found)
+    Ok(columns)
 }
 
 fn cayley_flow(
@@ -1901,6 +1985,20 @@ fn rigid_states(
     }
     let geometry = orbit_point(coeff, k_count, d, beta, tau, map)?;
     let velocity = orbit_velocity(coeff, k_count, d, beta, tau, map)?;
+    let axes = crate::spectral::rotation_axes(&geometry, masses, modes.rotations)?;
+    rigid_states_about(&geometry, &velocity, masses, modes.translations, &axes)
+}
+
+/// Displacement and slope of the translations and of the rotations about `axes`.
+fn rigid_states_about(
+    geometry: &[f64],
+    velocity: &[f64],
+    masses: &[f64],
+    translations: usize,
+    axes: &[[f64; 3]],
+) -> Result<Vec<Vec<f64>>, SiError> {
+    let d = masses.len();
+    let atoms = d / 3;
     let mut total_mass = 0.0;
     let mut center = [0.0; 3];
     let mut center_velocity = [0.0; 3];
@@ -1921,16 +2019,15 @@ fn rigid_states(
         center[axis] /= total_mass;
         center_velocity[axis] /= total_mass;
     }
-    let mut candidates = Vec::with_capacity(modes.count());
-    for axis in 0..modes.translations {
+    let mut candidates = Vec::with_capacity(translations + axes.len());
+    for axis in 0..translations {
         let mut state = vec![0.0; 2 * d];
         for atom in 0..atoms {
             state[3 * atom + axis] = masses[3 * atom + axis].sqrt();
         }
         candidates.push(state);
     }
-    let axes = crate::spectral::rotation_axes(&geometry, masses, modes.rotations)?;
-    for e in &axes {
+    for e in axes {
         let mut state = vec![0.0; 2 * d];
         for atom in 0..atoms {
             let position = [
@@ -2939,6 +3036,53 @@ mod tests {
         }
     }
 
+    /// Three equal barriers end at one angle, so no eigenvector is along the
+    /// known direction. The number of null modes must not depend on that.
+    #[test]
+    fn a_null_solution_is_found_among_modes_that_end_at_the_same_angle() {
+        let beta = 2.0;
+        let slices = 256usize;
+        let dt = beta / slices as f64;
+        let third = 1.0 / 3.0_f64.sqrt();
+        let half = 0.5_f64.sqrt();
+        let one = vec![vec![third; 3]];
+        let two = vec![
+            vec![half, -half, 0.0],
+            vec![third * half, third * half, -2.0 * third * half],
+        ];
+        for eps in [-1.0e-4, -1.0e-6, 1.0e-10, 1.0e-6, 1.0e-4] {
+            let omega = PI * (1.0 + eps);
+            let mut curvature = vec![0.0; 9];
+            for axis in 0..3 {
+                curvature[4 * axis] = -omega * omega;
+            }
+            let samples: Vec<JacobiSample> = (0..slices)
+                .map(|idx| JacobiSample {
+                    tau: (idx as f64 + 0.5) * dt,
+                    duration: dt,
+                    curvature: curvature.clone(),
+                })
+                .collect();
+            for known in [&one, &two] {
+                let nulls = NullEnds {
+                    rigid: known.clone(),
+                    acceleration: known.clone(),
+                };
+                match periodic_morse_index(&samples, 3, &nulls) {
+                    Ok(count) => {
+                        assert!(!(0.0..=1.0e-7).contains(&eps), "eps {eps:e}");
+                        let past = if eps > 0.0 { 3 - known.len() } else { 0 };
+                        assert_eq!(count, 3 + 2 * past, "known {} eps {eps:e}", known.len());
+                    }
+                    Err(ConjugateError::Failed(SiError::SpectralExclusion(_))) => {
+                        assert!((0.0..=1.0e-7).contains(&eps), "eps {eps:e}");
+                    }
+                    Err(error) => panic!("eps {eps:e}: {error:?}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn null_ends_are_the_rigid_motions_and_the_acceleration_of_the_turning_point(
     ) -> Result<(), SiError> {
@@ -2982,6 +3126,25 @@ mod tests {
                 let overlap = dot(&expected[0], &ends.acceleration[0]).abs();
                 assert!((overlap - 1.0).abs() < 1.0e-6, "{overlap}");
             }
+        }
+        // The shape at the turning point counts, not that of the saddle.
+        let linear_saddle = crate::spectral::rigid_modes(
+            crate::spectral::ExternalMotion::Molecule { linear: true },
+            3,
+        )
+        .with_phase();
+        let bent = NullEnds::of_orbit(&coeff, k_count, beta, &masses, linear_saddle, None)?;
+        assert_eq!(bent.rigid.len(), 6);
+        let mut line = vec![0.0; k_count * d];
+        for (atom, place) in [0.0, 1.1, 2.7].into_iter().enumerate() {
+            for (axis, part) in [0.6, 0.0, 0.8].into_iter().enumerate() {
+                line[3 * atom + axis] = place * part;
+                line[d + 3 * atom + axis] = 0.1 * (atom as f64 - 1.0) * part;
+            }
+        }
+        for count in [n_remove, linear_saddle] {
+            let ends = NullEnds::of_orbit(&line, k_count, beta, &masses, count, None)?;
+            assert_eq!(ends.rigid.len(), 5);
         }
         let phase = NullEnds::of_orbit(&coeff, k_count, beta, &masses, 1, None)?;
         assert_eq!((phase.rigid.len(), phase.acceleration.len()), (0, 1));

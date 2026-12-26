@@ -362,7 +362,8 @@ mod tests {
             );
             assert!(calls.solver_force_requests.is_none());
         }
-        assert_eq!(sum(&rows, |calls| calls.forces), geometries);
+        // No row counts the gradient that shows the geometry to be stationary.
+        assert_eq!(sum(&rows, |calls| calls.forces), geometries - 1);
         assert_eq!(sum(&rows, |calls| calls.hvps), products);
     }
 
@@ -390,11 +391,11 @@ mod tests {
     fn a_monitored_surface_separates_the_gradients_that_the_solver_asked_for() {
         let (rows, [geometries, gradients, _]) = rows(true);
         assert!(gradients < geometries);
-        assert_eq!(sum(&rows, |calls| calls.forces), geometries);
+        assert_eq!(sum(&rows, |calls| calls.forces), geometries - 1);
         let requests = sum(&rows, |calls| {
             calls.solver_force_requests.expect("requests")
         });
-        assert_eq!(requests, gradients);
+        assert_eq!(requests, gradients - 1);
     }
 
     /// A free nonlinear molecule whose light atom goes from one heavy atom to
@@ -549,8 +550,8 @@ mod tests {
         let (rows, received) = soft_bend_rows(&[120.0], true);
         assert_eq!(rows[0].formula, Some(RateFormula::BendIntegrated));
         let bend = rows[0].bend.as_ref().expect("bend");
-        // `attempt` has the energy at the saddle and the calls of the straight
-        // orbit, which no row counts.
+        // `attempt` has the energy at the saddle, the search for the saddle and
+        // the calls of the straight orbit. No row counts the last two.
         assert_eq!(
             rows[0].evaluations.forces + bend.evaluations.forces,
             received - (attempt - 1)

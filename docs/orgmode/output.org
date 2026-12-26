@@ -24,6 +24,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =hvp=            | object         | Only with an rgpot engine: =method= and =step_bohr= of its Hessian-vector products.           |
 | =geometry=       | string or null | The resolved geometry path, or the atoms and the origin of a geometry that potlibc publishes. |
 | =charge=         | object or null | The charge of a potlibc surface, see below.                                                   |
+| =saddle=         | object         | Only where the saddle is not the geometry of the file. See below.                             |
 | =provenance=     | object         | See below.                                                                                    |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
 | =results=        | array          | One row per temperature, in the order evaluated.                                              |
@@ -44,6 +45,19 @@ Null with every other kind of surface.
 | =crate_version= | The crate version.                                                                               |
 | =blas=          | The BLAS implementation found among the executable's dynamic links.                              |
 | =thread_policy= | =serial=. The calculation runs on one thread.                                                    |
+
+** =saddle=
+A tunneling factor compares the orbit with the saddle, so every row uses the stationary point of the surface next to =system.geometry=. Newton's method finds it from the first Hessian. A file with a few decimals misses it by enough to change =ln κ= by more than its bar, and a linear molecule off its axis by the last decimal would turn about that axis.
+
+The search costs one gradient when the file is at the saddle to 1e-10 hartree/bohr. Otherwise it also costs one Hessian-vector product for each vibration and a few gradients. All rows are refused when no saddle is found within 0.26 angstrom of the file. A gpridge run makes no search.
+
+| Field                       | Meaning                                                             |
+|-----------------------------+---------------------------------------------------------------------|
+| =moved_angstrom=            | Largest distance of an atom from its place in the file.             |
+| =energy_change_hartree=     | Energy of the saddle minus that of the file.                        |
+| =gradient_hartree_per_bohr= | Largest component of the gradient at the geometry of the file.      |
+| =coordinates_angstrom=      | The atoms of the saddle, in the order of the file.                  |
+| =forces=, =hvps=            | Surface calls of the search. The rows do not count them.            |
 
 ** =crossover=
 Null for the =orbit= command and with =uniform = false=.

@@ -40,6 +40,7 @@ const SMALLEST_GRADIENT_JUMP: f64 = 1.0e-4;
 
 mod crossover;
 mod rate_constant;
+mod saddle;
 mod text;
 mod uniform;
 
@@ -51,6 +52,7 @@ pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
     RowRateConstants, SpeciesSummary,
 };
+pub use saddle::SaddleShift;
 pub use uniform::RateRoute;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -348,6 +350,10 @@ pub struct WorkflowReport {
     pub geometry: Option<String>,
     /// `None` when the surface is not one of potlibc.
     pub charge: Option<crate::SurfaceCharge>,
+    /// The saddle that the rates refer to. Absent when it is the geometry of
+    /// the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saddle: Option<SaddleShift>,
     pub provenance: Provenance,
     /// The crossover and the orbits behind `uniform`. `None` when the command
     /// or the configuration does not ask for the uniform rate.
@@ -842,6 +848,7 @@ pub fn execute(
             .as_ref()
             .map(|path| path.display().to_string()),
         charge: None,
+        saddle: None,
         provenance,
         crossover: None,
         results: Vec::new(),
@@ -1471,6 +1478,20 @@ fn run_generic_monitored<P: Pes + Send>(
         Option<&FreeCoordinates>,
     ) -> Result<Option<f64>, SiError>,
 ) {
+    let (settled, saddle_energy) = match settle(config, geometry, saddle_energy, pes, report) {
+        Ok(found) => found,
+        Err(error) => {
+            // A failed engine call answers with zeros and explains more.
+            let reason = monitor(pes).failure;
+            for &temperature in command_temperatures(config, command) {
+                let error = (reason.as_ref())
+                    .map_or_else(|| error.clone(), |reason| SiError::runtime(reason.clone()));
+                (report.results).push(refused(temperature, error, Instant::now()));
+            }
+            return;
+        }
+    };
+    let geometry = settled.as_ref().unwrap_or(geometry);
     let atoms = orbit_atoms(config, geometry);
     let free = free_coordinates(&config.system, geometry);
     match &free {
@@ -1517,6 +1538,41 @@ fn run_generic_monitored<P: Pes + Send>(
         report,
         |pes| monitor(pes).failure,
     );
+}
+
+/// The geometry of the saddle where the file misses it, and the energy there.
+fn settle<P: Pes>(
+    config: &WorkflowConfig,
+    geometry: &Geometry,
+    energy: f64,
+    pes: &mut P,
+    report: &mut WorkflowReport,
+) -> Result<(Option<Geometry>, f64), SiError> {
+    let given = &geometry.coordinates_bohr;
+    let system = &config.system;
+    let found = match free_coordinates(system, geometry) {
+        None => {
+            let (molecule, periodic) = (system.molecule, system.periodic);
+            saddle::locate(config, pes, given, &geometry.masses_au, molecule, periodic)?
+                .map(|saddle| (saddle.x.clone(), saddle))
+        }
+        Some(free) => {
+            let mut surface = FreeSurface {
+                surface: pes,
+                free: &free,
+            };
+            let (start, masses) = (free.start(), free.masses());
+            saddle::locate(config, &mut surface, start, masses, false, false)?
+                .map(|saddle| (free.point(&saddle.x), saddle))
+        }
+    };
+    let Some((x, saddle)) = found else {
+        return Ok((None, energy));
+    };
+    report.saddle = Some(saddle.shift(&x, given, energy));
+    let mut settled = geometry.clone();
+    settled.coordinates_bohr = x;
+    Ok((Some(settled), saddle.energy))
 }
 
 /// The rows of a surface in the coordinates that the solver moves. `sample`
@@ -4742,6 +4798,7 @@ mod tests {
             hvp: None,
             geometry: None,
             charge: None,
+            saddle: None,
             provenance: Provenance {
                 git_sha: "0".to_string(),
                 crate_version: "0".to_string(),

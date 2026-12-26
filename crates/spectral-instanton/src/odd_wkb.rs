@@ -76,7 +76,7 @@ use crate::resurgence::{gk15, median_borel_pade, MedianSum, Refusal};
 type C = Complex<f64>;
 
 const PI: f64 = std::f64::consts::PI;
-use crate::complex_special::{digamma_one_plus, ln_gamma_one_plus};
+use crate::complex_special::{self, digamma_one_plus, ln_gamma_one_plus, modulus};
 
 /// Why no period, phase or rate is returned.
 #[derive(Debug, Clone)]
@@ -419,7 +419,7 @@ fn series_div(a: &[C], d: &[C], len: usize) -> Vec<C> {
 
 fn series_sqrt(a: &[C]) -> Vec<C> {
     let mut out = vec![C::new(0.0, 0.0); a.len()];
-    out[0] = a[0].sqrt();
+    out[0] = complex_special::sqrt(a[0]);
     let twice = (out[0] * 2.0).inv();
     for i in 1..a.len() {
         let mut sum = a[i];
@@ -634,25 +634,25 @@ fn complex_turning(c: &[f64], energy: f64) -> Result<C, OddRefusal> {
         for coefficient in c.iter().rev() {
             slope = slope * z + value;
             value = value * z + *coefficient;
-            magnitude = magnitude * z.norm() + coefficient.abs();
+            magnitude = magnitude * modulus(z) + coefficient.abs();
         }
         value -= energy;
-        let noise =
-            f64::EPSILON * (c.len() as f64 * (magnitude + energy.abs()) + slope.norm() * z.norm());
-        if !(value.norm().is_finite() && slope.norm().is_finite()) {
+        let noise = f64::EPSILON
+            * (c.len() as f64 * (magnitude + energy.abs()) + modulus(slope) * modulus(z));
+        if !(modulus(value).is_finite() && modulus(slope).is_finite()) {
             return Err(OddRefusal::NotFinite("the complex turning point"));
         }
-        if value.norm() <= noise {
+        if modulus(value) <= noise {
             break;
         }
-        if slope.norm() == 0.0 {
+        if modulus(slope) == 0.0 {
             return Err(OddRefusal::NotFinite("the top-jet Newton slope"));
         }
         let step = value / slope;
-        if step.norm().is_nan() || step.norm() >= previous {
+        if modulus(step).is_nan() || modulus(step) >= previous {
             return Err(OddRefusal::Iteration("the complex turning point"));
         }
-        previous = step.norm();
+        previous = modulus(step);
         z -= step;
     }
     if !(z.re.is_finite() && z.im.is_finite()) || z.im <= 0.0 {
@@ -852,7 +852,7 @@ fn adaptive_contour<P: Pes>(
         level += 1;
         let fine = contour_pass(contour, source, level)?;
         let change: Vec<f64> = (0..kept)
-            .map(|k| (fine.sums[k] - coarse.sums[k]).norm())
+            .map(|k| modulus(fine.sums[k] - coarse.sums[k]))
             .collect();
         let floor: Vec<f64> = (0..kept)
             .map(|k| fine.truncation[k] + fine.rounding[k] + coarse.rounding[k])
@@ -965,11 +965,11 @@ fn contour_pass<P: Pes>(
         if odd.len() != terms + 1 || odd_probe.len() != terms + 1 || odd_nudged.len() != terms + 1 {
             return Err(OddRefusal::Shape("the Riccati series is too short"));
         }
-        if q0.norm() == 0.0 {
+        if modulus(q0) == 0.0 {
             return Err(OddRefusal::NotFinite("Q vanished on the contour"));
         }
         let flip = match previous {
-            Some(prev) => (odd[0] - prev).norm() > (odd[0] + prev).norm(),
+            Some(prev) => modulus(odd[0] - prev) > modulus(odd[0] + prev),
             None => false,
         };
         if flip {
@@ -977,7 +977,7 @@ fn contour_pass<P: Pes>(
                 *value = -*value;
             }
         }
-        if (odd_nudged[0] - odd[0]).norm() > (odd_nudged[0] + odd[0]).norm() {
+        if modulus(odd_nudged[0] - odd[0]) > modulus(odd_nudged[0] + odd[0]) {
             for value in odd_nudged.iter_mut() {
                 *value = -*value;
             }
@@ -988,15 +988,15 @@ fn contour_pass<P: Pes>(
         previous = Some(odd[0]);
         for k in 0..=terms {
             pass.sums[k] += odd[k] * node.dz;
-            pass.truncation[k] += ((odd[k] - odd_probe[k]) * node.dz).norm();
-            pass.rounding[k] += ((odd_nudged[k] - odd[k]) * node.dz).norm()
-                + (options.order + 1) as f64 * f64::EPSILON * (odd[k] * node.dz).norm();
+            pass.truncation[k] += modulus((odd[k] - odd_probe[k]) * node.dz);
+            pass.rounding[k] += modulus((odd_nudged[k] - odd[k]) * node.dz)
+                + (options.order + 1) as f64 * f64::EPSILON * modulus(odd[k] * node.dz);
         }
         pass.period += node.dz * line.mass / odd[0];
         winding += node.dz * q1 / q0;
     }
     if let (Some(start), Some(end)) = (first, previous) {
-        if (end - start).norm() > (end + start).norm() {
+        if modulus(end - start) > modulus(end + start) {
             return Err(OddRefusal::Shape("the branch of √Q did not close"));
         }
     }
@@ -1558,25 +1558,25 @@ pub fn weber_ground_shift(
     let mut previous = f64::INFINITY;
     loop {
         let (log_gamma, log_gamma_magnitude) = ln_gamma_one_plus(-x).map_err(OddRefusal::Shape)?;
-        let base = (-sigma * x - log_gamma).exp();
+        let base = complex_special::exp(-sigma * x - log_gamma);
         let value = x * base - target;
         let noise = f64::EPSILON
-            * (((sigma * x).norm() + log_gamma_magnitude + 2.0) * (x * base).norm()
-                + target.norm());
+            * ((modulus(sigma * x) + log_gamma_magnitude + 2.0) * modulus(x * base)
+                + modulus(target));
         if !(value.re.is_finite() && value.im.is_finite()) {
             return Err(OddRefusal::NotFinite("the Weber root"));
         }
-        if value.norm() <= noise {
+        if modulus(value) <= noise {
             return Ok(x);
         }
         let slope = base
             * (C::new(1.0, 0.0) - sigma * x
                 + x * digamma_one_plus(-x).map_err(OddRefusal::Shape)?);
         let step = value / slope;
-        if step.norm().is_nan() || step.norm() >= previous {
+        if modulus(step).is_nan() || modulus(step) >= previous {
             return Err(OddRefusal::Iteration("the Weber root"));
         }
-        previous = step.norm();
+        previous = modulus(step);
         x -= step;
     }
 }

@@ -75,6 +75,7 @@ use std::cmp::Ordering::{Equal, Greater, Less};
 
 use rustfft::num_complex::Complex64;
 
+use crate::complex_special::{self, modulus};
 use crate::error::{SiError, ThimbleRefusal};
 use crate::log_domain::softplus;
 use crate::spectral::PI;
@@ -672,9 +673,9 @@ fn logistic(x: f64) -> f64 {
 /// `ln |1 + e^z|`.
 fn log_abs_one_plus_exp(z: Complex64) -> f64 {
     if z.re > 0.0 {
-        z.re + ln_certified((Complex64::new(1.0, 0.0) + (-z).exp()).norm())
+        z.re + ln_certified(modulus(Complex64::new(1.0, 0.0) + complex_special::exp(-z)))
     } else {
-        ln_certified((Complex64::new(1.0, 0.0) + z.exp()).norm())
+        ln_certified(modulus(Complex64::new(1.0, 0.0) + complex_special::exp(z)))
     }
 }
 
@@ -843,7 +844,7 @@ impl<'a> Problem<'a> {
         if !above {
             let lift = (self.beta * (barrier - e0)).re;
             let value =
-                lift - shift - log_abs_one_plus_exp(p0) + 0.5 * ln_certified(product.norm());
+                lift - shift - log_abs_one_plus_exp(p0) + 0.5 * ln_certified(modulus(product));
             return Some((value, p0));
         }
         let ratio = n1 / e1;
@@ -855,8 +856,8 @@ impl<'a> Problem<'a> {
         let phi_above = 2.0 * crest.phi - p0 + crest.curvature * x * x;
         let lift = (self.beta * (barrier - crest.eps - x)).re;
         let value = lift - shift - log_abs_one_plus_exp(phi_above) + 2.0 * crest.log_jacobian
-            - 0.5 * ln_certified(ratio.norm())
-            + ln_certified(e1.norm());
+            - 0.5 * ln_certified(modulus(ratio))
+            + ln_certified(modulus(e1));
         Some((value, phi_above))
     }
 

@@ -11370,6 +11370,10 @@ fn better_determinant(
     expanded: Result<sector_det::SectorDet, SiError>,
 ) -> Result<sector_det::SectorDet, SiError> {
     let (removed, expanded) = match (removed, expanded) {
+        // It names the setting that helps, which the rounding of `removed` does not.
+        (Err(_), Err(noise @ SiError::Sector(SectorRefusal::ProductNoise { .. }))) => {
+            return Err(noise);
+        }
         (removed, Err(_)) => return removed,
         (Err(_), expanded) => return expanded,
         (Ok(removed), Ok(expanded)) => (removed, expanded),
@@ -11984,7 +11988,8 @@ fn finish_with_hill<P: Pes>(
                         ),
                     };
                     let removed = ratio(sector_options);
-                    // Noise of the products is the same in both forms.
+                    // Both forms are of one matrix, so noise of the products is
+                    // the same in them. The expanded one lowers only rounding.
                     let limited = match &removed {
                         Ok(det) => det.bar > tol && det.noise == 0.0,
                         Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => false,
@@ -28427,6 +28432,81 @@ pub(crate) mod tests {
         }
     }
 
+    /// The well of the proton with a second way to its products.
+    struct TwiceMeasured {
+        well: CoupledWell,
+        /// Relative difference of the two ways.
+        apart: f64,
+    }
+
+    impl Pes for TwiceMeasured {
+        fn evaluate(&mut self, xs: &[f64], n: usize, dof: usize, deriv: u8) -> PesDeriv {
+            self.well.evaluate(xs, n, dof, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.well.product(x, v)
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.well.directional(x, v)
+        }
+
+        fn enclosed_product(
+            &mut self,
+            x: &[maryada::Interval],
+            v: &[maryada::Interval],
+        ) -> Result<crate::pes::EnclosedProduct, SiError> {
+            self.well.enclosed_product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            let product = self.well.product(x, v)?;
+            Ok(Some(
+                product
+                    .iter()
+                    .map(|value| value * (1.0 + self.apart))
+                    .collect(),
+            ))
+        }
+    }
+
+    /// At 30 K rounding ends the table of the removed kink. That is no noise of
+    /// the products, and the expanded form still gives the rate.
+    #[test]
+    fn rounding_of_a_deep_rate_does_not_pass_for_noise_of_the_products() {
+        let masses = coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let mut pes = TwiceMeasured {
+            well: CoupledWell::new(1.0),
+            apart: 1.0e-9,
+        };
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let kelvin = spectral::pre_codata_kelvin(30.0);
+        let (options, saddle) = (ColdOptions::default(), ColdPreconditioner::Saddle);
+        let beta = 1.0 / (spectral::KB_DEFAULT * kelvin);
+        let twice = cold_ln_kappa_with_preconditioner(&mut pes, &system, beta, options, saddle)
+            .expect("30 K with a second way to the products");
+        let once = try_proton_rate_with(kelvin, ColdOptions::default(), saddle).expect("30 K");
+        assert_eq!(twice.log_kappa.to_bits(), once.log_kappa.to_bits());
+        assert_eq!(twice.bar.to_bits(), once.bar.to_bits());
+    }
+
     /// The reflection is used only where the surface has it to the last bit.
     /// A cubic term of 1e-14 leaves the orbit of 40 K without one.
     #[test]
@@ -28489,6 +28569,15 @@ pub(crate) mod tests {
             .expect("the bars overlap");
         assert_eq!(kept.bar, 1.0e-9);
         assert!(better_determinant(Ok(det(1.0, 1.0e-9)), Ok(det(1.1, 1.0e-9))).is_err());
+        let noise = SiError::sector(SectorRefusal::ProductNoise {
+            level: 4,
+            bar: 2.5e-2,
+            limit: 1.0e-2,
+        });
+        assert!(matches!(
+            better_determinant(refused(), Err(noise)),
+            Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))
+        ));
         assert_eq!(
             better_determinant(refused(), Ok(det(2.0, 0.0)))
                 .map(|d| d.raw)

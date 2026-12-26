@@ -41,6 +41,9 @@ si_load_modules() {
 si_cargo_env() {
   export CARGO_HOME="${SI_WORK_ROOT}/cargo-home"
   mkdir -p "${CARGO_HOME}"
+  # A dependency from a git repository is fetched with the git command, which
+  # follows the git settings of the site. The client inside cargo does not.
+  export CARGO_NET_GIT_FETCH_WITH_CLI=true
   if [[ -n "${SI_CA_BUNDLE:-}" ]]; then
     export SSL_CERT_FILE="${SI_CA_BUNDLE}"
     export CARGO_HTTP_CAINFO="${SI_CA_BUNDLE}"

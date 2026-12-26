@@ -3711,7 +3711,9 @@ impl EngineSurface {
     }
 
     /// Work out the products that [`Self::product`] is asked for next, all at
-    /// once. A failure is met again when the product is asked for.
+    /// once. A failure is met again when the product is asked for, and what a
+    /// failed batch found out about the surface is forgotten: products that are
+    /// taken again must be judged as if there had been no batch.
     fn expect(&mut self, source: HvpSource, pairs: crate::forcegate::Pairs) -> bool {
         let batch = if source.step_bohr.is_some() {
             self.batch
@@ -3734,10 +3736,14 @@ impl EngineSurface {
         if pairs.iter().any(|(x, v)| x.len() != v.len()) {
             return false;
         }
+        let largest_curvature = self.largest_curvature;
         let products = match source.step_bohr {
             Some(step) => self.difference_products(&pairs, source.method, step),
             None => self.exact_products(&pairs),
         };
+        if products.is_err() {
+            self.largest_curvature = largest_curvature;
+        }
         let asked = pairs.into_iter().map(|pair| (source, pair));
         self.ready.extend(asked.zip(products.into_iter().flatten()));
         !self.ready.is_empty()
@@ -5168,6 +5174,33 @@ mod tests {
         // The weak direction meets it in the batch and when it is taken again.
         let (again, calls) = ask(1 | 1 << 8);
         assert_eq!(calls, 16);
+        for (again, clean) in again.iter().zip(&clean) {
+            assert!((again - clean).abs() < 1e-7, "{again} {clean}");
+        }
+    }
+
+    #[test]
+    fn a_failed_batch_does_not_change_how_its_products_are_judged() {
+        let weak = (vec![0.7, -0.4, 1.1], vec![1.0, 0.0, 0.0]);
+        // Stiff enough to hide a wrong state at twice the step of the weak
+        // direction, and not one at the step.
+        let stiff = (vec![0.7, -0.4, 47.0], vec![0.0, 0.0, 1.0]);
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        let ask = |wrong: u64| {
+            let mut engine = quartic::batched(true);
+            quartic::OTHER_STATE.set(wrong);
+            let mut pairs = [weak.clone(), stiff.clone(), weak.clone()].into_iter();
+            let expected = engine.expect(source, &mut pairs);
+            let product = engine.product(source, &weak.0, &weak.1).expect("product");
+            (expected, product, engine.calls)
+        };
+        let (expected, clean, calls) = ask(0);
+        assert_eq!((expected, calls), (true, 12));
+        // The last product fails with every step. Then the first one meets the
+        // wrong state when it is taken alone.
+        let last = 1 << 8 | 1 << 12 | 1 << 16 | 1 << 20;
+        let (expected, again, calls) = ask(last | 1 << 26);
+        assert_eq!((expected, calls), (false, 32));
         for (again, clean) in again.iter().zip(&clean) {
             assert!((again - clean).abs() < 1e-7, "{again} {clean}");
         }

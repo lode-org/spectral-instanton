@@ -6144,7 +6144,10 @@ where
         let diagnosed = levels.iter().all(|level| {
             level.roundoff.is_finite() && level.conditions.iter().all(|value| value.is_finite())
         });
-        if !problem.precise && diagnosed {
+        // Rounding above `tol` changes with every product and would pass for
+        // their noise. The expanded form of the determinant does not have it.
+        let rounded = !options.fairgrieve_jepson && levels.iter().any(|level| level.roundoff > tol);
+        if !problem.precise && diagnosed && !rounded {
             if let Some(noise) = prop.product_noise(&levels) {
                 let found = noisy_level(&levels, noise, tol);
                 eprintln!(

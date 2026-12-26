@@ -21,7 +21,7 @@ use rgsaddle::eigensolve::relative_zero_tolerance;
 use crate::instanton::require_morse_index;
 use crate::logdet::eigenvalues;
 use crate::GenericPesError;
-use rgsafemath_core::{atan_certified, ln1p_certified, ln_certified};
+use rgsafemath_core::{atan_certified, atanh_certified, ln1p_certified, ln_certified};
 
 /// Functions of one parity in `θ`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +99,7 @@ fn log_product_tail(x: f64, m: usize) -> f64 {
     let angle = if x >= 0.0 {
         atan_certified(root / t)
     } else {
-        -(root / t).atanh()
+        -atanh_certified(root / t)
     };
     let integral = 2.0 * root * angle - t * first;
     let cube = t * (t * t + x);

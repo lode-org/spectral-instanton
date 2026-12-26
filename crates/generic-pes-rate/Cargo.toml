@@ -18,7 +18,7 @@ clap = { version = "4.6.9", features = ["derive"], optional = true }
 csv = { version = "1.4.0", optional = true }
 gauss-jacobi-quad = { version = "0.6.0", default-features = false, features = ["spectral"] }
 minimage = { version = "0.3.5", default-features = false }
-rgsafemath-core = "0.12.0"
+rgsafemath-core = "0.14"
 ndarray = "0.17"
 rgsaddle = { version = "3", default-features = false, features = ["faer"] }
 rustfft = "6.2"
@@ -46,3 +46,7 @@ required-features = ["cli"]
 name = "cli"
 path = "tests/cli.rs"
 required-features = ["cli"]
+
+# rgsafemath 0.14 is not on crates.io. This revision has its kernels.
+[patch.crates-io]
+rgsafemath-core = { git = "https://github.com/OmniPotentRPC/rgsafemath", rev = "6a33a666623ec74e2bcace8f5ade8d6e053407b9" }

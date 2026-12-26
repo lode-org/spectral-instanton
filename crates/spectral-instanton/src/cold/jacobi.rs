@@ -603,14 +603,6 @@ fn check_system(system: &ColdSystem<'_>) -> Result<usize, SiError> {
     Ok(d)
 }
 
-fn orbit_tolerance(options: &ColdOptions<'_>) -> f64 {
-    if options.certify.strict {
-        crate::hill::action_tolerance()
-    } else {
-        cold_budget_half()
-    }
-}
-
 /// The predictor `point + step · tangent` and its local evaluation.
 fn predict<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
@@ -773,7 +765,7 @@ pub fn jacobi_orbit<P: Pes>(
         )));
     }
     pes.set_phase(Phase::Orbit);
-    let tol = orbit_tolerance(&options);
+    let tol = options.accuracy()?.share();
     let mut machine = Machine {
         system,
         saddle: &saddle,
@@ -826,7 +818,7 @@ pub fn jacobi_orbit<P: Pes>(
             lam_target: lam_max,
             grid_map: options.grid_map,
             slope_rung: options.slope_rung,
-            strict: options.certify.strict,
+            accuracy: options.accuracy()?,
             stop: MarchStop::Energy { energy, previous },
             residual_cap: f64::INFINITY,
         };
@@ -923,7 +915,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
         )));
     }
     pes.set_phase(Phase::Orbit);
-    let tol = orbit_tolerance(&options);
+    let tol = options.accuracy()?.share();
     let (
         curve,
         handoff_lams,
@@ -980,7 +972,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             lam_target,
             grid_map: options.grid_map,
             slope_rung: options.slope_rung,
-            strict: options.certify.strict,
+            accuracy: options.accuracy()?,
             stop: MarchStop::BeforeTerminal,
             residual_cap: f64::INFINITY,
         };
@@ -1127,6 +1119,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             beta: beta_orbit,
             tol,
             strict: options.certify.strict,
+            limit: options.ln_kappa_target,
             principal_axes: options.principal_axes,
             sector_options: sector_det::SectorOptions::default(),
             symmetry: QuarterSymmetry::HalfPeriod,

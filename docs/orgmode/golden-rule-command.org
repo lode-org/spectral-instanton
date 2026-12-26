@@ -494,7 +494,7 @@ The instanton takes the vibrations as harmonic, the coupling at the hop only, an
 A row is =approximate= when an energy departs by more than a quarter of $k_B T$, when the square of the coupling changes by more than a quarter, or when the lowest level of the product is above the one in the crossing. These are signs and not an estimate of the error.
 
 ** How far off the example is
-All rows of the example are =approximate=, and the rate is much too high. The comparison is with the golden-rule sum over the quantum states of both surfaces in all coordinates of the molecule, with the coupling at every geometry and the same partition function of the reactant:
+All rows of the example are =approximate=, and the rate is much too high. The comparison is with the golden-rule sum over the quantum states of both surfaces in all coordinates of the molecule, with the coupling at every geometry and the same harmonic partition function of the reactant. The sum comes from a calculation of this project and not from the literature. It is exact in the coordinates for a molecule that does not rotate, and approximate in how the rotation couples to the bend:
 
 | Temperature | Instanton, s⁻¹ | Quantum sum, s⁻¹ | Ratio |
 |-------------+----------------+------------------+-------|
@@ -508,4 +508,6 @@ All rows of the example are =approximate=, and the rate is much too high. The co
 - The bend in the crossing is no harmonic vibration. Its wavenumber of 53 cm⁻¹ gives it more room than the molecule has: the energy stays flat up to a bend of about 70° and is then a wall. A classical integral over the bend, with the coupling that grows along it, makes the rate smaller by a factor of 3 at 300 K and 4 at 2000 K.
 - The product has a well of its own just below the crossing, and its lowest level is 1.9 kcal/mol above the lowest one in the crossing. This is the likely reason for the rest, a factor of 7 at 300 K and of 2 at 1000 K that is gone at 2000 K.
 
-So take such a rate as an order of magnitude at best, and do not use it at low temperature.
+The harmonic partition function of the reactant is wrong too, which the ratios do not show. A classical integral over the well gives 0.74 of it at 300 K, so the instanton is about 15 times above the rate there. The well is only 1.3 kcal/mol deep. At 1000 K and above this is less than $k_B T$, and a rate out of the well has little meaning.
+
+Do not use such a rate as a number. It can be more than ten times too high.

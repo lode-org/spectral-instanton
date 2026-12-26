@@ -844,8 +844,9 @@ impl CayleyFlow {
 /// their own: any mixture of them is an eigenvector. The share of `ends` in such
 /// a group does not depend on the mixture. The shares of all groups together
 /// give the number of null modes, and each group gets its own part of it. In a
-/// group, the modes that did not cross the cut are taken first. A crossing that
-/// may belong to another mode is then still counted or refused.
+/// group, a mode that has its own direction along `ends` is taken first, then
+/// the modes that did not cross the cut. A crossing that may belong to another
+/// mode is then still counted or refused.
 fn null_modes(
     flow: &CayleyFlow,
     n: usize,
@@ -916,6 +917,10 @@ fn null_modes(
     Ok(pick_null_modes(shares, tolerance))
 }
 
+/// Share of the known null directions from which a mode is one of them and not
+/// a mixture.
+const OWN_DIRECTION: f64 = 0.9;
+
 /// How much of the known null directions one kernel mode has.
 struct EndShare {
     mode: usize,
@@ -957,7 +962,7 @@ fn pick_null_modes(mut shares: Vec<EndShare>, tolerance: f64) -> Vec<usize> {
     }
     let mut found = Vec::new();
     for (mut group, count) in groups.into_iter().zip(counts) {
-        group.sort_by_key(|entry| entry.crossed);
+        group.sort_by_key(|entry| (entry.share < OWN_DIRECTION, entry.crossed));
         found.extend(group.iter().take(count).map(|entry| entry.mode));
     }
     found
@@ -3376,6 +3381,30 @@ mod tests {
                 assert_eq!(count(&NullEnds::default()), past, "beta {beta} miss {miss}");
             }
         }
+    }
+
+    /// A mode that ends within rounding of a null mode has its own direction. It
+    /// must not be taken for the null mode, also when only the null mode crossed.
+    #[test]
+    fn a_null_mode_with_its_own_direction_comes_before_its_neighbours() {
+        let tolerance = 1.0e-11;
+        let entry = |mode, offset: f64, share, crossed| EndShare {
+            mode,
+            offset: offset * tolerance,
+            share,
+            crossed,
+        };
+        let pair = vec![entry(0, -0.3, 0.0, false), entry(1, 0.6, 1.0, true)];
+        assert_eq!(pick_null_modes(pair, tolerance), [1]);
+        let chain = vec![
+            entry(0, -0.8, 0.0, false),
+            entry(1, 0.1, 0.0, false),
+            entry(2, 1.0, 0.0, true),
+            entry(3, 1.9, 1.0, true),
+        ];
+        assert_eq!(pick_null_modes(chain, tolerance), [3]);
+        let mixed = vec![entry(0, 0.2, 0.6, true), entry(1, -0.2, 0.4, false)];
+        assert_eq!(pick_null_modes(mixed, tolerance), [1]);
     }
 
     /// The null direction spread over eleven equal modes is a small part of each

@@ -613,8 +613,11 @@ impl<P: Pes> Pes for CallTally<'_, P> {
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-        self.products += 1;
-        self.surface.independent_product(x, v)
+        let product = self.surface.independent_product(x, v);
+        if !matches!(product, Ok(None)) {
+            self.products += 1;
+        }
+        product
     }
 
     fn products(

@@ -341,6 +341,60 @@ pub struct SectorDet {
     ///
     /// Absent on the chirp log-domain determinant.
     pub kink_schur_abs: Option<f64>,
+    /// What [`Pes::independent_product`] does to [`SectorDet::raw`]. `None`
+    /// for a surface without it, on the chirp log-domain determinant, and
+    /// where [`SectorDet::noise`] holds that change.
+    pub product_change: Option<ProductChange>,
+}
+
+/// Change of a determinant when its products come from other evaluations, such
+/// as differences of forces with half the step.
+///
+/// The first levels of the table are propagated again, with the same points
+/// and the same extrapolation. The errors of the time steps nearly cancel in
+/// the change, and every product counts along the column that it is taken for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProductChange {
+    /// Change of [`SectorDet::raw`] with its sign.
+    pub change: f64,
+    /// How far `change` may still move at the levels that were not repeated.
+    pub spread: f64,
+}
+
+/// Share of the tolerance below which the first level alone is enough.
+const FIRST_LEVEL_SHARE: f64 = 0.01;
+/// Spread of the change of the first level alone, over its size.
+const FIRST_LEVEL_SPREAD: f64 = 10.0;
+/// Margin of [`ProductChange::size`]. With it the error was above the size in 5
+/// of 927 separable models at tight tolerance, all below 4e-7 and by at most
+/// 1.5 times.
+const PRODUCT_CHANGE_MARGIN: f64 = 1.25;
+
+impl ProductChange {
+    /// `changes` are those of `ln D_B + ln D_C` on the first levels.
+    fn of(changes: &[f64]) -> Option<Self> {
+        let [first, rest @ ..] = changes else {
+            return None;
+        };
+        let first = -0.5 * first;
+        let (change, spread) = match rest {
+            [] => (first, FIRST_LEVEL_SPREAD * first.abs()),
+            // The extrapolation of the levels `h` and `h / 2`.
+            [second, ..] => {
+                let second = -0.5 * second;
+                let change = second + (second - first) / 3.0;
+                (change, 2.0 * (change - first).abs())
+            }
+        };
+        Some(Self { change, spread })
+    }
+
+    /// Size of the change of `ln κ`, where `saddle` is that of the part of the
+    /// saddle. The saddle often cancels most of the determinant, so the two are
+    /// added before the size is taken.
+    pub(crate) fn size(self, saddle: f64) -> f64 {
+        PRODUCT_CHANGE_MARGIN * ((self.change + saddle).abs() + self.spread)
+    }
 }
 
 #[derive(Clone)]
@@ -4039,6 +4093,7 @@ where
                 dirichlet_cond: None,
                 neumann_cond: None,
                 kink_schur_abs: None,
+                product_change: None,
             });
         }
         if previous.is_some() && gap.partial_cmp(&last_gap) != Some(std::cmp::Ordering::Less) {
@@ -5838,21 +5893,42 @@ where
     /// second way to a product, and where that way fails: the table then keeps
     /// the refusal that it has without the noise.
     fn product_noise(&mut self, levels: &[TableLevel]) -> Option<ProductNoise> {
-        let noise = self.measure_product_noise(levels);
+        let changes = self.independent_changes(levels, |changes| changes.len() == NOISE_LEVELS)?;
+        Some(ProductNoise::of(&changes))
+    }
+
+    /// The same change for an accepted table, extrapolated to no time step.
+    fn product_change(&mut self, levels: &[TableLevel], tol: f64) -> Option<ProductChange> {
+        let small = FIRST_LEVEL_SHARE * tol;
+        let changes = self.independent_changes(levels, |changes| match changes {
+            [first] => 0.5 * first.abs() <= small,
+            _ => true,
+        })?;
+        ProductChange::of(&changes)
+    }
+
+    /// Changes on the first levels, until there are `enough`.
+    fn independent_changes(
+        &mut self,
+        levels: &[TableLevel],
+        enough: impl Fn(&[f64]) -> bool,
+    ) -> Option<Vec<f64>> {
+        let changes = self.measure_independent_changes(levels, enough);
         if self.independent {
             self.independent = false;
             self.drop_columns(self.generation);
         }
-        noise.unwrap_or_else(|error| {
-            eprintln!("sector determinant: the noise of the products was not measured: {error}");
+        changes.unwrap_or_else(|error| {
+            eprintln!("sector determinant: the error of the products was not measured: {error}");
             None
         })
     }
 
-    fn measure_product_noise(
+    fn measure_independent_changes(
         &mut self,
         levels: &[TableLevel],
-    ) -> Result<Option<ProductNoise>, SiError> {
+        enough: impl Fn(&[f64]) -> bool,
+    ) -> Result<Option<Vec<f64>>, SiError> {
         let x = (self.problem.orbit_at)(0.0)?;
         let mut unit = vec![0.0; x.len()];
         unit[0] = 1.0;
@@ -5863,7 +5939,7 @@ where
         self.drop_columns(self.generation);
         self.independent = true;
         let mut changes = Vec::with_capacity(NOISE_LEVELS);
-        for level in levels.iter().take(NOISE_LEVELS) {
+        for level in levels {
             let odd = sector_log_det(self, level.steps, level.star, None)?;
             let even = sector_log_det(self, level.steps, level.star, odd.state.as_ref())?;
             let change = precise(odd.value + even.value - level.value);
@@ -5871,8 +5947,11 @@ where
                 return Err(SiError::runtime("a sector determinant was not finite"));
             }
             changes.push(change);
+            if enough(&changes) {
+                break;
+            }
         }
-        Ok(Some(ProductNoise::of(&changes)))
+        Ok(Some(changes))
     }
 }
 
@@ -6104,10 +6183,12 @@ where
                 // as long as a rate may carry it.
                 let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
                 if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
+                    let bar = summed_sector_bar(bar, prop.ln_bar)?;
+                    let product_change = prop.product_change(&levels, tol);
                     return Ok(SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
-                        bar: summed_sector_bar(bar, prop.ln_bar)?,
+                        bar,
                         continuum_estimate: truncation,
                         noise: 0.0,
                         products: prop.products,
@@ -6116,6 +6197,7 @@ where
                         dirichlet_cond: Some(odd.cond),
                         neumann_cond: Some(even.cond),
                         kink_schur_abs: Some(even.kink_schur_abs),
+                        product_change,
                     });
                 }
                 // More levels do not lower the rounding, and a diagnostic
@@ -6181,6 +6263,7 @@ where
                         dirichlet_cond: Some(dirichlet),
                         neumann_cond: Some(neumann),
                         kink_schur_abs: Some(kink),
+                        product_change: None,
                     });
                 }
             }
@@ -11245,6 +11328,57 @@ mod tests {
         println!("certified {certified}, priced {priced}, missed {missed}");
         assert!(priced > 300, "priced {priced}, certified {certified}");
         assert_eq!(missed, 0);
+        Ok(())
+    }
+
+    /// The second way to the products of a [`NoisyPair`] as the only one.
+    struct SecondWay(NoisyPair);
+
+    impl Pes for SecondWay {
+        fn evaluate(&mut self, _: &[f64], n: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            blank_deriv(n)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let product = self.0.independent_product(x, v)?;
+            Ok(product.expect("a second way"))
+        }
+    }
+
+    /// The first levels tell what all of them would give with the products of
+    /// the second way, and an accepted table is not changed by that.
+    #[test]
+    fn an_accepted_table_knows_what_its_second_products_change() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let tol = 5.0e-5;
+        let pair = |shift: f64| NoisyPair {
+            shift,
+            independent: true,
+            ..NoisyPair::quiet()
+        };
+        let mut quiet = NoisyPair::quiet();
+        let alone = sector_ratio(&problem, &mut quiet, tol)?;
+        assert_eq!(alone.product_change, None);
+        let mut again = Vec::new();
+        for shift in [1.0e-7, 1.0e-2, -1.0e-2] {
+            let measured = sector_ratio(&problem, &mut pair(shift), tol)?;
+            assert_eq!(measured.raw.to_bits(), alone.raw.to_bits());
+            assert_eq!(measured.bar.to_bits(), alone.bar.to_bits());
+            let found = measured.product_change.expect("a second way");
+            let second = sector_ratio(&problem, &mut SecondWay(pair(shift)), tol)?;
+            let change = second.raw - alone.raw;
+            assert!(change * shift < 0.0, "{shift}: {change:.3e}");
+            assert!(
+                (found.change - change).abs() <= found.spread + 1.0e-12,
+                "{shift}: {found:?}, {change:.3e}"
+            );
+            assert!(found.spread < 11.0 * change.abs(), "{shift}: {found:?}");
+            assert!(found.size(0.0) >= change.abs());
+            again.push(measured.products - alone.products);
+        }
+        // A small change is measured on the first level alone.
+        assert!(again[0] < again[1], "{again:?}");
+        assert!(again[1] < alone.products / 4, "{again:?}");
         Ok(())
     }
 

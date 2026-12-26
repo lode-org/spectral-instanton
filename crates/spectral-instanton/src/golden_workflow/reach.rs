@@ -5,6 +5,9 @@
 //! within the thermal width of each vibration. That is looked up on the surfaces themselves.
 //! One path also needs a product that has states at the energies of the crossing.
 
+mod free_bend;
+
+pub use free_bend::FreeBend;
 use ndarray::Array2;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64};
 use serde::Serialize;
@@ -55,6 +58,9 @@ pub struct ReachRecord {
     pub reactant: Option<Departure>,
     pub crossing: Option<Departure>,
     pub coupling: Option<CouplingChange>,
+    /// The integral over the softest bend of a linear crossing, which the rates of the row have
+    /// in place of the harmonic bend. Null without such a bend or without the integral.
+    pub bend: Option<FreeBend>,
     /// Lowest vibrational level of the product minus the one in the crossing, over `k_B T`.
     /// Null when the product has no minimum below the crossing point.
     pub product_level_over_kt: Option<f64>,
@@ -91,12 +97,18 @@ impl ReachRecord {
     pub(super) fn new(
         reactant: Option<Departure>,
         (crossing, coupling): (Option<Departure>, Option<CouplingChange>),
+        bend: Result<Option<FreeBend>, SiError>,
         product_level_over_kt: Option<f64>,
     ) -> Self {
         let mut not_covered = Vec::new();
         let around = "around the minimum of the reactant";
         for (place, departure) in [(around, &reactant), ("in the crossing", &crossing)] {
             not_covered.extend(departure.as_ref().and_then(|found| found.remark(place)));
+        }
+        if let Err(error) = &bend {
+            not_covered.push(format!(
+                "the bend in the crossing is harmonic in the rate, because its integral failed: {error}"
+            ));
         }
         if let Some(change) = coupling.as_ref().filter(|c| far(c.ratio.powi(2) - 1.0)) {
             not_covered.push(format!(
@@ -118,6 +130,7 @@ impl ReachRecord {
             reactant,
             crossing,
             coupling,
+            bend: bend.unwrap_or(None),
             product_level_over_kt,
             not_covered,
             approximate,
@@ -126,7 +139,7 @@ impl ReachRecord {
 
     /// The surfaces gave no answer within the thermal widths.
     pub(super) fn unknown(error: &SiError) -> Self {
-        let mut record = Self::new(None, (None, None), None);
+        let mut record = Self::new(None, (None, None), Ok(None), None);
         let what = format!("whether the vibrations are harmonic is not known: {error}");
         record.not_covered.insert(0, what);
         record.approximate = true;
@@ -303,41 +316,58 @@ impl<'a> Vibrations<'a> {
         let softest = STIFFER * frequency.powi(2);
         let mut along = direction.to_vec();
         let mut x = self.center.clone();
-        let mut energy = self.rest;
         for _ in 0..VALLEY_STEPS {
-            let mut change: Vec<f64> = along.iter().map(|part| step * part).collect();
-            let mut left = f64::INFINITY;
-            let moved = |change: &[f64]| -> Vec<f64> {
-                let steps = x.iter().zip(change).zip(self.masses);
-                steps.map(|((x, c), mass)| x + c / mass.sqrt()).collect()
-            };
-            for _ in 0..CORRECTIONS {
-                let local = Local::new(&moved(&change), self.masses, self.surfaces)?;
-                let next = local.correction(&along, softest)?;
-                left = blue_norm2(&next);
-                add(&mut change, 1.0, &next);
-            }
-            if !(left <= VALLEY_TOLERANCE * step) {
+            let held = |_: &Local| Ok(along.clone());
+            let Some(change) = self.valley_step(&x, &along, step, softest, &held)? else {
                 return Ok(None);
-            }
-            x = moved(&change);
-            energy = (self.surfaces)(&x)?[0].energy;
+            };
+            x = self.moved(&x, &change);
             let size = blue_norm2(&change);
             along = change.iter().map(|part| part / size).collect();
         }
+        let energy = (self.surfaces)(&x)?[0].energy;
         Ok(Some((x, energy)))
     }
 
+    /// The geometry after a change of the mass-weighted coordinates.
+    fn moved(&self, x: &[f64], change: &[f64]) -> Vec<f64> {
+        let steps = x.iter().zip(change).zip(self.masses);
+        steps.map(|((x, c), mass)| x + c / mass.sqrt()).collect()
+    }
+
+    /// The change of the mass-weighted coordinates in one step along the floor of a valley. The
+    /// floor is the lowest place across the direction that `valley` finds. None when the valley
+    /// ends.
+    fn valley_step(
+        &self,
+        x: &[f64],
+        along: &[f64],
+        step: f64,
+        softest: f64,
+        valley: &dyn Fn(&Local) -> Result<Vec<f64>, SiError>,
+    ) -> Result<Option<Vec<f64>>, SiError> {
+        let mut change: Vec<f64> = along.iter().map(|part| step * part).collect();
+        let mut left = f64::INFINITY;
+        for _ in 0..CORRECTIONS {
+            let local = Local::new(&self.moved(x, &change), self.masses, self.surfaces)?;
+            let next = local.correction(&valley(&local)?, softest)?;
+            left = blue_norm2(&next);
+            add(&mut change, 1.0, &next);
+        }
+        Ok((left <= VALLEY_TOLERANCE * step).then_some(change))
+    }
+
     /// The vibration whose energy departs most from the harmonic one, and the one that changes
-    /// `coupling` most.
+    /// `coupling` most. The softest ones up to `covered` are left out.
     pub fn look(
         &self,
         beta: f64,
         coupling: Option<&dyn Fn(&[f64]) -> Result<f64, SiError>>,
+        covered: usize,
     ) -> Result<(Option<Departure>, Option<CouplingChange>), SiError> {
         let mut worst: Option<Departure> = None;
         let mut most: Option<CouplingChange> = None;
-        for (frequency, direction) in &self.modes {
+        for (frequency, direction) in self.modes.iter().skip(covered) {
             let wavenumber_cm1 = frequency / INVERSE_CM;
             let square = mean_square(*frequency, beta);
             let back: Vec<f64> = direction.iter().map(|part| -part).collect();
@@ -394,11 +424,11 @@ fn mean_square(frequency: f64, beta: f64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// An energy with its derivatives as differences.
-    fn state(energy: &dyn Fn(&[f64]) -> f64, x: &[f64]) -> State {
+    pub(in crate::golden_workflow) fn state(energy: &dyn Fn(&[f64]) -> f64, x: &[f64]) -> State {
         let step = 1e-3;
         let d = x.len();
         let at = |moves: &[(usize, f64)]| {
@@ -439,7 +469,7 @@ mod tests {
             let surfaces = |x: &[f64]| Ok(vec![state(&energy, x)]);
             let vibrations = Vibrations::new(&APART, &PAIR, &surfaces).unwrap();
             let coupling = |x: &[f64]| Ok(1.0 + 3.0 * stretch(x));
-            let (found, change) = vibrations.look(beta, Some(&coupling)).unwrap();
+            let (found, change) = vibrations.look(beta, Some(&coupling), 0).unwrap();
             let found = found.unwrap().excess_over_kt.unwrap();
             let expected = beta * quartic * square.powi(2);
             assert!((found - expected).abs() < 1e-3, "{found} {expected}");
@@ -454,12 +484,25 @@ mod tests {
         let product = |x: &[f64]| 0.15 * (stretch(x) - 0.5).powi(2);
         let surfaces = |x: &[f64]| Ok(vec![state(&reactant, x), state(&product, x)]);
         let vibrations = Vibrations::new(&APART, &PAIR, &surfaces).unwrap();
-        let found = vibrations.look(1000.0, None).unwrap();
+        let found = vibrations.look(1000.0, None, 0).unwrap();
         assert!(found.0.is_none());
         assert!((vibrations.lowest_level() - 0.0375).abs() < 1e-9);
-        let level = |over_kt: f64| ReachRecord::new(None, (None, None), Some(over_kt));
-        assert!(!ReachRecord::new(None, found, None).approximate);
+        let level = |over_kt: f64| ReachRecord::new(None, (None, None), Ok(None), Some(over_kt));
+        assert!(!ReachRecord::new(None, found, Ok(None), None).approximate);
         assert!(!level(-1.0).approximate && level(1.0).approximate);
+    }
+
+    /// The two bond lengths of three atoms, and the angle between the bonds.
+    pub(in crate::golden_workflow) fn angle_and_bonds(x: &[f64]) -> ([f64; 2], f64) {
+        let bond = |i: usize| [0, 1, 2].map(|k| x[i + 3 + k] - x[i + k]);
+        let (a, b) = (bond(0), bond(3));
+        let across = [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ];
+        let angle = blue_norm2(&across).atan2(exact_dot_f64(&a, &b));
+        ([blue_norm2(&a), blue_norm2(&b)], angle)
     }
 
     /// Three atoms in a row with stiff bonds and an energy that is the square of the angle.
@@ -468,19 +511,8 @@ mod tests {
         let masses = [2e5, 2e5, 2e5, 2e5, 2e5, 2e5, 1800.0, 1800.0, 1800.0];
         let row = [0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 5.0];
         let (stiffness, beta) = (1.5e-3, 1000.0);
-        let bend = |x: &[f64]| {
-            let bond = |i: usize| [0, 1, 2].map(|k| x[i + 3 + k] - x[i + k]);
-            let (a, b) = (bond(0), bond(3));
-            let lengths = [blue_norm2(&a), blue_norm2(&b)];
-            let across = [
-                a[1] * b[2] - a[2] * b[1],
-                a[2] * b[0] - a[0] * b[2],
-                a[0] * b[1] - a[1] * b[0],
-            ];
-            (lengths, blue_norm2(&across).atan2(exact_dot_f64(&a, &b)))
-        };
         let energy = |x: &[f64]| {
-            let ([a, b], angle) = bend(x);
+            let ([a, b], angle) = angle_and_bonds(x);
             0.2 * ((a - 3.0).powi(2) + (b - 2.0).powi(2)) + 0.5 * stiffness * angle.powi(2)
         };
         let surfaces = |x: &[f64]| Ok(vec![state(&energy, x)]);
@@ -491,10 +523,10 @@ mod tests {
             .along_valley(*frequency, direction, width)
             .unwrap()
             .unwrap();
-        let ([a, b], angle) = bend(&end);
+        let ([a, b], angle) = angle_and_bonds(&end);
         assert!((0.7..1.0).contains(&angle), "{angle}");
         assert!((a - 3.0).abs() < 0.01 && (b - 2.0).abs() < 0.01, "{a} {b}");
-        let (found, _) = vibrations.look(beta, None).unwrap();
+        let (found, _) = vibrations.look(beta, None, 0).unwrap();
         let found = found.unwrap();
         assert!(!far(found.excess_over_kt.unwrap()), "{found:?}");
     }

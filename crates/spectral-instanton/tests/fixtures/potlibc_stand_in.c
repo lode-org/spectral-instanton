@@ -62,6 +62,7 @@ static const surface surfaces[] = {
     {"water", 3, {8, 1, 1}}, {"methyl", 2, {0, 1}},  {"h3plusuno", 3, {1, 1, 1}},
     {"any-size", 0, {0}},    {"no-charge", 1, {1}},   {"turn", 4, {1, 6, 8, 1}},
     {"free-pair", 2, {1, 1}}, {"three-states", 2, {0, 1}},
+    {"tight-bend", 3, {6, 8, 16}}, {"wide-bend", 3, {6, 8, 16}},
 };
 
 /* sech^2 barrier of mass 1 u with opacity 12 at its crossover of 300 K, and two
@@ -73,6 +74,12 @@ static const double across = 0.05;
 static int is(const surface *s, const char *id)
 {
     return strcmp(s->id, id) == 0;
+}
+
+/* Three atoms in a row with two states. */
+static int bends(const surface *s)
+{
+    return is(s, "tight-bend") || is(s, "wide-bend");
 }
 
 /* The force on the first of two atoms on a spring that nothing else holds. */
@@ -121,11 +128,52 @@ int potlibc_get_metadata(const surface *s, potlibc_metadata *m)
 {
     static const double origin[12] = {0.0};
     *m = (potlibc_metadata){s->id,  s->atoms, s->numbers, origin, "", "bohr",
-                            "hartree", "hartree/bohr", is(s, "three-states") ? 23 : 7};
+                            "hartree", "hartree/bohr", is(s, "three-states") || bends(s) ? 23 : 7};
     return SUCCESS;
 }
 
+static double complex apart(const double complex *x, int i, int j);
+
 #ifdef LATER_VERSION
+/* The states of "three-states" along the first bond, and in both the same second bond and the
+ * same energy of the bend. With u = 1 - cos(angle) it is 0.003 u and a wall of u^2, so both
+ * surfaces have the same harmonic bend. The last value is the coupling. */
+static void bend_energies(const surface *s, const double complex *x, double complex *values)
+{
+    double wall = is(s, "tight-bend") ? 0.08 : 0.02;
+    double complex a = apart(x, 0, 1), b = apart(x, 1, 2), dot = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        dot += (x[3 + k] - x[k]) * (x[6 + k] - x[3 + k]);
+    }
+    double complex u = 1.0 - dot / (a * b), s1 = a - 2.5;
+    double complex both = 0.2 * (b - 2.0) * (b - 2.0) + 0.003 * u + wall * u * u;
+    values[0] = 0.17 * s1 * s1 + both;
+    values[1] = 0.0575 - 0.06 * s1 + both;
+    values[2] = 2e-4 * (1.0 + u);
+}
+
+static int evaluate_bend(const surface *s, const double *x, double *states, double *coupling,
+                         double *states_gradient, double *coupling_gradient)
+{
+    double complex z[9], values[3];
+    for (int i = 0; i < 9; ++i) {
+        z[i] = x[i];
+    }
+    bend_energies(s, z, values);
+    states[0] = creal(values[0]);
+    states[1] = creal(values[1]);
+    coupling[0] = creal(values[2]);
+    for (int i = 0; i < 9; ++i) {
+        z[i] = x[i] + 1e-30 * I;
+        bend_energies(s, z, values);
+        z[i] = x[i];
+        states_gradient[i] = cimag(values[0]) / 1e-30;
+        states_gradient[9 + i] = cimag(values[1]) / 1e-30;
+        coupling_gradient[i] = cimag(values[2]) / 1e-30;
+    }
+    return SUCCESS;
+}
+
 int potlibc_get_atom(const surface *s, size_t i, potlibc_atom *atom)
 {
     if (is(s, "three-states") && i == 0) {
@@ -169,7 +217,7 @@ int potlibc_get_reference_geometry(const surface *s, potlibc_reference_geometry 
 
 int potlibc_get_diabatic_state_count(const surface *s, size_t *states)
 {
-    *states = is(s, "three-states") ? 3 : 0;
+    *states = is(s, "three-states") ? 3 : bends(s) ? 2 : 0;
     return SUCCESS;
 }
 
@@ -180,8 +228,10 @@ int potlibc_evaluate_diabatic_states(const surface *s, size_t count, const doubl
                                      double *coupling_gradient)
 {
     double r = 0.0;
-    (void)s;
     (void)count;
+    if (bends(s)) {
+        return evaluate_bend(s, x, states, coupling, states_gradient, coupling_gradient);
+    }
     for (int k = 0; k < 3; ++k) {
         r += (x[3 + k] - x[k]) * (x[3 + k] - x[k]);
     }

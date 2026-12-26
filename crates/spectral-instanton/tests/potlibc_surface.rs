@@ -573,19 +573,23 @@ fn an_unknown_name_lists_the_closest_ones() {
 }
 
 /// `golden-rule` with two states of a stand-in, both atoms at first a little off the minimum
-/// and off the crossing.
-fn golden_rule(library: &Path, surface: &str, atoms: [&str; 2], states: [usize; 2]) -> Output {
+/// and off the crossing. A third atom is in the same row.
+fn golden_rule(library: &Path, surface: &str, atoms: &[&str], states: [usize; 2]) -> Output {
     static CASES: AtomicUsize = AtomicUsize::new(0);
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "potlibc-states-{}",
         CASES.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&directory).expect("create the directory of the case");
-    let [first, second] = atoms;
+    let masses = vec!["24.0"; atoms.len()].join(", ");
     for (file, distance) in [("minimum", 1.33), ("crossing", 1.53)] {
+        let row = atoms.iter().zip([0.0, distance, distance + 1.06]);
+        let lines: String = row
+            .map(|(atom, z)| format!("{atom} 0.0 0.0 {z}\n"))
+            .collect();
         std::fs::write(
             directory.join(format!("{file}.xyz")),
-            format!("2\n\n{first} 0.0 0.0 0.0\n{second} 0.0 0.0 {distance}\n"),
+            format!("{}\n\n{lines}", atoms.len()),
         )
         .expect("write geometry");
     }
@@ -599,7 +603,7 @@ fn golden_rule(library: &Path, surface: &str, atoms: [&str; 2], states: [usize; 
                 name = "stand-in"
                 [model]
                 kind = "diabatic"
-                masses_amu = [24.0, 24.0]
+                masses_amu = [{masses}]
                 [model.states]
                 kind = "potlibc"
                 surface = "{surface}"
@@ -660,7 +664,7 @@ fn two_states_give_the_rate_of_the_same_states_in_one_coordinate() {
     )
     .expect("write config");
     let line = &rows(&run("golden-rule", &config))[0];
-    let found = golden_rule(&libraries()[1], "three-states", ["M", "H"], [1, 3]);
+    let found = golden_rule(&libraries()[1], "three-states", &["M", "H"], [1, 3]);
     let molecule = &rows(&found)[0];
     let ratio = |field: &str| {
         let rate = |row: &serde_json::Value| row[field].as_f64().expect("rate");
@@ -673,6 +677,37 @@ fn two_states_give_the_rate_of_the_same_states_in_one_coordinate() {
     }
 }
 
+/// Two surfaces with the same harmonic vibrations, one with less room for its bend. The bond
+/// lengths and the angle have the volume `sin(angle)`, and the classical integral over it has
+/// the coupling that grows with the bend.
+#[test]
+fn a_linear_crossing_has_the_integral_over_its_bend() {
+    let beta = 1.0 / (3.166_811_563_455_6e-6 * 600.0);
+    let [tight, wide] = [("tight-bend", 0.08), ("wide-bend", 0.02)].map(|(surface, wall)| {
+        let found = golden_rule(&libraries()[1], surface, &["C", "O", "S"], [1, 2]);
+        let row = rows(&found)[0].clone();
+        let bend = row["reach"]["bend"]["ln_factor"].as_f64().expect("bend");
+        let step = 1e-4;
+        let terms = (0..20_000).map(|k| {
+            let u = (f64::from(k) + 0.5) * step;
+            step * (-beta * (0.003 * u + wall * u * u)).exp() * (1.0 + u).powi(2)
+        });
+        let expected = (0.003 * beta * terms.sum::<f64>()).ln();
+        assert!((bend - expected).abs() < 0.05, "{bend} and {expected}");
+        (row, bend)
+    });
+    for field in ["rate_per_s", "classical_rate_per_s"] {
+        let rate = |row: &serde_json::Value| row[field].as_f64().expect("rate");
+        let ratio = (rate(&tight.0) / rate(&wide.0)).ln();
+        let expected = tight.1 - wide.1;
+        assert!(
+            (ratio - expected).abs() < 1e-4,
+            "{field}: {ratio} and {expected}"
+        );
+        assert!(ratio < -0.3, "{ratio}");
+    }
+}
+
 #[test]
 fn states_that_a_surface_does_not_have_are_refused() {
     let [old, new] = libraries();
@@ -681,7 +716,7 @@ fn states_that_a_surface_does_not_have_are_refused() {
         assert_eq!(output.status.code(), Some(2), "{surface} {states:?}");
         String::from_utf8(output.stderr).expect("UTF-8")
     };
-    let pair = ["M", "H"];
+    let pair: &[&str] = &["M", "H"];
     for (states, wrong) in [
         ([1, 4], "1 and 4"),
         ([0, 1], "0 and 1"),
@@ -691,13 +726,13 @@ fn states_that_a_surface_does_not_have_are_refused() {
         assert!(text.contains("the diabatic states 1 to 3"), "{text}");
         assert!(text.contains(wrong), "{text}");
     }
-    let text = message(new, "free-pair", ["H", "H"], [1, 2]);
+    let text = message(new, "free-pair", &["H", "H"], [1, 2]);
     assert!(
         text.contains("one surface without diabatic states"),
         "{text}"
     );
     let text = message(old, "three-states", pair, [1, 3]);
     assert!(text.contains("needs a later one"), "{text}");
-    let text = message(new, "three-states", ["H", "M"], [1, 3]);
+    let text = message(new, "three-states", &["H", "M"], [1, 3]);
     assert!(text.contains("for the atoms M H in this order"), "{text}");
 }

@@ -331,7 +331,7 @@ pub(crate) struct Ring<'p, P: Pes> {
     pub(crate) n: usize,
     pub(crate) d: usize,
     pub(crate) step: f64,
-    spring: f64,
+    pub(crate) spring: f64,
     pub(crate) root: Vec<f64>,
     e_ts: f64,
     /// Factored even sector of the last ring that [`Ring::weight`] saw. It
@@ -395,7 +395,7 @@ pub(crate) fn gram(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
 }
 
 /// `a c` for row-major `a` with `p` columns and `c` of `p × q`.
-fn combine(a: &[f64], p: usize, c: &[f64], q: usize) -> Vec<f64> {
+pub(crate) fn combine(a: &[f64], p: usize, c: &[f64], q: usize) -> Vec<f64> {
     let mut out = Vec::with_capacity(a.len() / p * q);
     for row in a.chunks_exact(p) {
         for j in 0..q {
@@ -501,20 +501,31 @@ impl<'p, P: Pes> Ring<'p, P> {
     /// Mass-weighted Hessian of every bead with `2/β_N²` on its diagonal.
     pub(crate) fn blocks(&mut self, y: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
         let (n, d) = (self.n, self.d);
+        let mut blocks = self.hessians(&self.cartesian(y), n)?;
+        for block in &mut blocks {
+            for a in 0..d {
+                block[a * d + a] += 2.0 * self.spring;
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// Mass-weighted Hessians at `n` Cartesian points.
+    pub(crate) fn hessians(&mut self, x: &[f64], n: usize) -> Result<Vec<Vec<f64>>, SiError> {
         if self.hvps >= self.most_hvps {
             // Not a runtime error, after which a branch would try shorter steps.
             return Err(SiError::value(
                 "the bend is so soft that its estimate takes too many calls",
             ));
         }
-        let x = self.cartesian(y);
+        let d = self.d;
         let mut directions = vec![0.0; d * n * d];
         for a in 0..d {
             for j in 0..n {
                 directions[(a * n + j) * d + a] = 1.0;
             }
         }
-        let columns = self.pes.products(&x, &directions, n, d, d)?;
+        let columns = self.pes.products(x, &directions, n, d, d)?;
         self.hvps += (n * d) as u64;
         Ok((0..n)
             .map(|j| {
@@ -525,11 +536,14 @@ impl<'p, P: Pes> Ring<'p, P> {
                             0.5 * (columns[(a * n + j) * d + b] + columns[(b * n + j) * d + a]);
                         block[a * d + b] = symmetric / (self.root[a] * self.root[b]);
                     }
-                    block[a * d + a] += 2.0 * self.spring;
                 }
                 block
             })
             .collect())
+    }
+
+    pub(crate) fn surface(&mut self) -> &mut P {
+        self.pes
     }
 
     /// Even sector (`end = -1`) or odd sector (`end = 1`) with a border.
@@ -603,7 +617,11 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// The bend of the straight ring `y`: its eigenvalue and vectors.
-    fn soft_pair(&mut self, y: &[f64], rigid: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+    pub(crate) fn soft_pair(
+        &mut self,
+        y: &[f64],
+        rigid: &[f64],
+    ) -> Result<(f64, Vec<f64>), SiError> {
         let blocks = self.blocks(y)?;
         bend_of(&self.sector(&blocks, -1.0, rigid, RIGID))
     }
@@ -913,6 +931,50 @@ fn lowest_pair(values: &[f64]) -> Option<usize> {
             .fold(f64::INFINITY, f64::min);
         gap(i + 1) < DEGENERACY * outside
     })
+}
+
+/// Eigenvalues of `sector` that are smallest in size, in ascending order, and
+/// their vectors as columns.
+pub(crate) fn softest(sector: &Sector, factor: &Factor) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let rows = sector.m * sector.d;
+    let columns = SOFT_BLOCKS[0].min(rows - sector.k);
+    let zeros = vec![0.0; sector.k];
+    let each = |block: &[f64], map: &dyn Fn(&[f64]) -> Vec<f64>| -> Vec<f64> {
+        let mut out = vec![0.0; rows * columns];
+        for c in 0..columns {
+            let column: Vec<f64> = (0..rows).map(|r| block[r * columns + c]).collect();
+            for (r, v) in map(&column).into_iter().enumerate() {
+                out[r * columns + c] = v;
+            }
+        }
+        out
+    };
+    // A fixed start without a symmetry of the molecule.
+    let start: Vec<f64> = (0..rows * columns)
+        .map(|i| (1.0 + 7.3 * i as f64 + 0.37 * (i as f64).powi(2)).sin())
+        .collect();
+    let mut block = orthonormal(&start, columns)?;
+    let mut values = Vec::new();
+    for _ in 0..SOFT_SWEEPS {
+        let next = each(&block, &|column| sector.solve(factor, column, &zeros).0);
+        block = orthonormal(&next, columns)?;
+        let applied = each(&block, &|column| sector.product(column));
+        let (ritz, vectors) = linalg::eigh(&gram(&block, columns, &applied, columns), columns)?;
+        block = combine(&block, columns, &vectors, columns);
+        values = ritz;
+    }
+    Ok((values, block))
+}
+
+/// Whether the ascending `values` at `i` and `i + 1` are a degenerate pair.
+pub(crate) fn is_pair(values: &[f64], i: usize) -> bool {
+    let gap = |j: usize| (values[j] - values[i]).abs();
+    let outside = [i.checked_sub(1), Some(i + 2).filter(|&j| j < values.len())]
+        .into_iter()
+        .flatten()
+        .map(gap)
+        .fold(f64::INFINITY, f64::min);
+    i + 1 < values.len() && gap(i + 1) < DEGENERACY * outside
 }
 
 /// Orthogonal factor of a 2 × 2 matrix.

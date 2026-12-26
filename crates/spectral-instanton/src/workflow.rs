@@ -38,12 +38,16 @@ const OTHER_PRODUCT_STEPS: [f64; 3] = [0.9, 1.1, 0.5];
 /// so far. AM1 of hydroxymethylene stays below 0.004, and a wrong state gives about 1.
 const LARGEST_STEP_CHANGE: f64 = 0.05;
 
+mod anharmonic;
 mod crossover;
 mod rate_constant;
 pub(crate) mod saddle;
 mod text;
 mod uniform;
 
+pub use anharmonic::{
+    AnharmonicBar, AnharmonicCalls, AnharmonicConfig, AnharmonicSummary, ReactantTerm,
+};
 pub use crossover::{
     CrossoverSummary, FailedOrbit, Formula, Recommendation, UniformBar, UniformCalls,
     UniformSummary,
@@ -153,6 +157,9 @@ pub struct WorkflowConfig {
     /// Reactants of an absolute rate constant.
     #[serde(default)]
     pub rate_constant: Option<RateConstantConfig>,
+    /// Give the first-order anharmonic correction beside `ln_kappa`.
+    #[serde(default)]
+    pub anharmonic: Option<AnharmonicConfig>,
 }
 
 fn schema_version() -> u32 {
@@ -420,6 +427,10 @@ pub struct RateRecord {
     /// The rate integrated over an internal rotation and the Gaussian rate,
     /// side by side. `None` when the configuration names no rotation.
     pub internal_rotation: Option<RotationSummary>,
+    /// The first-order anharmonic correction. `None` when the configuration does
+    /// not ask for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anharmonic: Option<AnharmonicSummary>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -919,6 +930,12 @@ impl WorkflowConfig {
         if let Some(settings) = &mut config.rate_constant {
             settings.resolve_paths(base);
         }
+        let reactants = (config.anharmonic.iter_mut())
+            .filter_map(|settings| settings.reactants.as_mut())
+            .flatten();
+        for path in reactants.filter_map(|reactant| reactant.geometry.as_mut()) {
+            resolve_path(base, path);
+        }
         if let Some(output) = &mut config.output {
             if let Some(path) = &mut output.path {
                 if path != Path::new("-") {
@@ -1063,6 +1080,7 @@ fn run_surface(
                         bend_estimate: None,
                         total_evaluations: None,
                         internal_rotation: None,
+                        anharmonic: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
@@ -1088,6 +1106,40 @@ fn run_surface(
                 report,
                 &mut |_| SurfaceSnapshot::default(),
             );
+            if config.anharmonic.is_some() && command == WorkflowCommand::Rate {
+                let mut barrier = barrier.clone();
+                for row in &mut report.results {
+                    let beta =
+                        1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+                    let mut orbit = None;
+                    // The closed form of the row has no orbit to hand out.
+                    let _ = crate::cold::cold_ln_kappa_with_orbit(
+                        &mut barrier,
+                        &system,
+                        beta,
+                        eckart_options(config),
+                        |coeff, k_count, map| {
+                            orbit = Some(Orbit::new(coeff, k_count, map));
+                            Ok(())
+                        },
+                    );
+                    row.anharmonic =
+                        anharmonic::of_path(config, &mut barrier, &system, row, orbit.as_ref());
+                }
+                anharmonic::near_crossover(
+                    config,
+                    &mut barrier,
+                    &system,
+                    || eckart_options(config),
+                    report,
+                    |_| None,
+                );
+                for row in &mut report.results {
+                    let beta =
+                        1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+                    anharmonic::finish(row, beta, &mut |_| Ok(Vec::new()));
+                }
+            }
             for row in &mut report.results {
                 row.total_evaluations =
                     TotalEvaluations::of_row(row, 1, &SurfaceSnapshot::default());
@@ -1396,6 +1448,7 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
         settings.validate(config, geometry)?;
     }
     validate_target(config)?;
+    anharmonic::validate(config, geometry)?;
     validate_interpolation(config)?;
     uniform::validate(config)?;
     let analytic = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
@@ -1723,6 +1776,9 @@ fn run_generic_monitored<P: Pes + Send>(
             },
         ),
     }
+    anharmonic::attach(config, command, geometry, pes, report, |pes| {
+        monitor(pes).failure
+    });
     rate_constant::attach(
         config,
         command,
@@ -2097,6 +2153,19 @@ fn run_rows<P: Pes>(
         let undecided =
             integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
         straight.push(orbit.filter(|_| undecided));
+        if !failed && command == WorkflowCommand::Rate {
+            record.anharmonic = anharmonic::of_path(config, pes, &system, &record, orbit.as_ref());
+            if record.anharmonic.is_some() {
+                previous = monitor(pes);
+                if let (Some(summary), Some(reason)) =
+                    (&mut record.anharmonic, previous.failure.clone())
+                {
+                    summary.path = None;
+                    summary.refusal = Some(reason);
+                }
+                record.wall_seconds = started.elapsed().as_secs_f64();
+            }
+        }
         // A row that a soft mode was integrated for has another orbit.
         orbits.push(solved.filter(|_| record.formula == Some(RateFormula::Gaussian)));
         report.results.push(record);
@@ -2110,6 +2179,14 @@ fn run_rows<P: Pes>(
         orbits,
         report,
         &mut monitor,
+    );
+    anharmonic::near_crossover(
+        config,
+        pes,
+        &system,
+        || cold_options(config),
+        report,
+        |pes| monitor(pes).failure,
     );
     for (row, orbit) in report.results.iter_mut().zip(straight) {
         if let Some(orbit) = orbit {
@@ -2277,7 +2354,8 @@ fn cold_options(config: &WorkflowConfig) -> ColdOptions<'static> {
 
 fn integrates_bend(config: &WorkflowConfig) -> bool {
     config.bend_integral.unwrap_or(
-        config.route == RateRoute::Chirped && matches!(config.pes, PesConfig::Cbe { .. }),
+        (config.route == RateRoute::Chirped || config.anharmonic.is_some())
+            && matches!(config.pes, PesConfig::Cbe { .. }),
     )
 }
 
@@ -2557,6 +2635,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         bend_estimate: None,
         total_evaluations: None,
         internal_rotation: None,
+        anharmonic: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
@@ -2581,6 +2660,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         bend_estimate: None,
         total_evaluations: None,
         internal_rotation: None,
+        anharmonic: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: refusal_reason(&error),
@@ -2637,9 +2717,9 @@ pub fn render(report: &WorkflowReport, format: OutputFormat) -> Result<String, S
                 })
                 .map_err(|error| SiError::runtime(format!("serialize JSON: {error}")))
         }
-        OutputFormat::Csv => {
-            render_csv(report).and_then(|table| rate_constant::add_columns(report, table))
-        }
+        OutputFormat::Csv => render_csv(report)
+            .and_then(|table| rate_constant::add_columns(report, table))
+            .and_then(|table| anharmonic::add_columns(report, table)),
         OutputFormat::Text => Ok(text::render(report)),
     }
 }
@@ -4773,6 +4853,7 @@ mod tests {
             bend_estimate: None,
             total_evaluations: None,
             internal_rotation: None,
+            anharmonic: None,
             refusal: None,
             recommended: None,
             warning: None,
@@ -5118,6 +5199,7 @@ mod tests {
                 ..BendSummary::default()
             }),
             internal_rotation: Some(RotationSummary::default()),
+            anharmonic: None,
             refusal,
             recommended: None,
             warning: None,

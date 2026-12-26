@@ -243,7 +243,7 @@ pub(crate) fn chebyshev_lobatto(count: usize) -> Vec<f64> {
 
 /// Equal cells of mass-weighted length along the orbit from one turning point
 /// to the other.
-struct Path {
+pub(crate) struct Path {
     roots: Vec<f64>,
     /// Mass-weighted positions of the cell ends, `(cells + 1) × d`.
     ends: Vec<f64>,
@@ -251,6 +251,20 @@ struct Path {
 }
 
 impl Path {
+    pub(crate) fn of_orbit(
+        roots: &[f64],
+        coeff: &[f64],
+        k_count: usize,
+        map: ChirpMap,
+    ) -> Result<Self, SiError> {
+        Self::new(roots, coeff, k_count, map, LENGTH_SAMPLES, PATH_CELLS)
+    }
+
+    /// Mass-weighted length of the path.
+    pub(crate) fn length(&self) -> f64 {
+        self.cell * self.cells() as f64
+    }
+
     fn new(
         roots: &[f64],
         coeff: &[f64],
@@ -310,7 +324,7 @@ impl Path {
     }
 
     /// The geometry at `u`, which runs over the length of the path as `[-1, 1]`.
-    fn position(&self, u: f64) -> Vec<f64> {
+    pub(crate) fn position(&self, u: f64) -> Vec<f64> {
         let cells = self.cells();
         let along = (0.5 * (u + 1.0) * cells as f64).clamp(0.0, cells as f64);
         let cell = (along as usize).min(cells - 1);

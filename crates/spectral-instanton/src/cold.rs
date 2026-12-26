@@ -32,7 +32,8 @@ use rgmin::rtr::RtrRadius;
 
 use crate::bordered::{BorderedIteration, BorderedOperator, BorderedSolver};
 use crate::carried::{propagated_curvature, NodalCurvature, Provenance};
-use crate::orbit_hessians::{self, OrbitHessians};
+use crate::node_hessians::{rigid_motions_are_free, NodeHessians};
+use crate::orbit_hessians::{self, LastOrbit, OrbitHessians};
 use crate::cbe::{rounding_gamma, saddle_log_2sinh, saddle_modes, SaddleModes};
 use crate::chirp::{self, ChirpEval, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
@@ -3253,6 +3254,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             self.system.masses,
             point,
             local,
+            None,
             MorseResolution::Nested,
         )?;
         self.counter.hessian = self
@@ -5953,14 +5955,16 @@ fn projected_morse_index<P: Pes>(
     masses: &[f64],
     point: &Point,
     local: &Local,
+    measured: Option<&NodalCurvature>,
     resolution: MorseResolution,
 ) -> Result<ProjectedMorse, SiError> {
     let d = masses.len();
     let k_count = point.k_count;
     let n = k_count * d;
-    let nodal = match local.curvature {
-        Some(_) => None,
-        None => local.nodal(pes, masses)?,
+    let nodal = match (measured, &local.curvature) {
+        (Some(measured), _) => Some(measured),
+        (None, Some(_)) => None,
+        (None, None) => local.nodal(pes, masses)?,
     };
     let (jac, curvatures, products) = action_jacobian_with_curvatures(
         pes,
@@ -6701,15 +6705,21 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     mut options: ColdOptions<'_>,
-    mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+    observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     if !orbit_hessians::can_retry(&options) {
         return orbit_rate(pes, system, beta, &mut options, observe);
     }
-    let (mut rate, abandoned) =
-        orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
-            orbit_rate(pes, system, beta, options, &mut observe)
-        })?;
+    let mut orbit = LastOrbit::default();
+    let found = orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
+        orbit.forget();
+        orbit_rate(pes, system, beta, options, |coeff, k_count, map| {
+            orbit.keep(coeff, k_count, map)
+        })
+    });
+    let handed = orbit.hand_to(observe);
+    let (mut rate, abandoned) = found?;
+    handed?;
     if abandoned.is_some() {
         rate.carried_fallback = abandoned;
     }
@@ -6817,6 +6827,10 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.inner.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.inner.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {
@@ -7238,6 +7252,7 @@ pub(crate) fn cold_path<P: Pes>(
         system.masses,
         &orbit.point,
         &orbit.local,
+        None,
         MorseResolution::Discrete,
     )?;
     if index_one_count != 1 {
@@ -11945,16 +11960,67 @@ fn finish_with_hill<P: Pes>(
     let mut spectrum_bar = 0.0;
     let mut flow_index = None;
     let mut flow_hvps = None;
+    // The index and the determinant read one Hessian for each geometry. The
+    // strict route keeps a product of its own for every column.
+    let reads_nodes = !strict
+        && fluctuation == ColdFluctuation::Shooting
+        && determinant == ColdDeterminant::UniformStormer
+        && curvature != ColdCurvature::Carried
+        && NodeHessians::pays(pes);
+    let mut turns_freely = NodeHessians::<P>::turns_freely(pes, system.molecule);
+    let mut at_nodes: Option<NodalCurvature> = None;
     let shooting_index = match fluctuation {
         ColdFluctuation::Shooting => {
             let projected = match curvature {
                 ColdCurvature::Surface | ColdCurvature::Interpolated => {
+                    let mut asked = CallCounter::default();
+                    if reads_nodes {
+                        let (path, gradient) = (&local.eval.path, &local.eval.gradient);
+                        let whole = match local.whole.get() {
+                            Some(Some(whole)) => Some(whole.clone()),
+                            _ => NodalCurvature::whole(pes, masses, path, gradient)?,
+                        };
+                        at_nodes = Some(match whole {
+                            Some(whole) => whole,
+                            None => {
+                                if turns_freely {
+                                    let stiffest = saddle
+                                        .values
+                                        .iter()
+                                        .fold(0.0, |most, value| value.abs().max(most));
+                                    let d = masses.len();
+                                    let (x, g) = (&path[..d], &gradient[..d]);
+                                    turns_freely =
+                                        rigid_motions_are_free(pes, masses, x, g, stiffest)?;
+                                    asked.hessian += 1;
+                                }
+                                NodalCurvature::surface(
+                                    pes,
+                                    masses,
+                                    turns_freely,
+                                    path,
+                                    gradient,
+                                    &mut asked,
+                                )?
+                            }
+                        });
+                    }
                     let resolution = if sector_options.fairgrieve_jepson {
                         MorseResolution::FairgrieveJepson
                     } else {
                         MorseResolution::Discrete
                     };
-                    let assembled = projected_morse_index(pes, masses, point, local, resolution);
+                    let mut assembled = projected_morse_index(
+                        pes,
+                        masses,
+                        point,
+                        local,
+                        at_nodes.as_ref(),
+                        resolution,
+                    );
+                    if let (true, Ok(index)) = (reads_nodes, &mut assembled) {
+                        index.3 = asked.hessian;
+                    }
                     // The rounding of the assembled matrix covers the
                     // eigenvalue of the kink's shift, which falls as
                     // `e^{−ωβ/2}`. The Schur complement of the kink is of that
@@ -11967,13 +12033,23 @@ fn finish_with_hill<P: Pes>(
                     };
                     if unresolved && !sector_options.fairgrieve_jepson {
                         let resolution = MorseResolution::FairgrieveJepson;
-                        match projected_morse_index(pes, masses, point, local, resolution) {
+                        match projected_morse_index(
+                            pes,
+                            masses,
+                            point,
+                            local,
+                            at_nodes.as_ref(),
+                            resolution,
+                        ) {
                             Ok(mut index) => {
                                 // Both assemblies take the same products.
-                                index.3 = index
-                                    .3
-                                    .checked_mul(2)
-                                    .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+                                index.3 = if reads_nodes {
+                                    asked.hessian
+                                } else {
+                                    index.3.checked_mul(2).ok_or_else(|| {
+                                        SiError::runtime("the HVP count overflowed")
+                                    })?
+                                };
                                 index
                             }
                             Err(_) => assembled?,
@@ -12194,6 +12270,11 @@ fn finish_with_hill<P: Pes>(
         Ok(cosine_series(coeff, k_count, d, map, phi, 0))
     };
     pes.set_phase(Phase::Hill);
+    let mut surface = NodeHessians::new(&mut *pes, turns_freely, reads_nodes);
+    if let Some(at_nodes) = &at_nodes {
+        surface.know(at_nodes, &local.eval.path, masses);
+    }
+    let pes = &mut surface;
     let force_operations = grid
         .nodes()
         .checked_mul(d)
@@ -12448,37 +12529,27 @@ fn finish_with_hill<P: Pes>(
         Some((index_one_count, index_hvps, morse_hessian_cond, morse_kink_schur)) => {
             let det = match determinant {
                 ColdDeterminant::UniformStormer => {
-                    let mut counted = CountedPes {
-                        inner: pes,
-                        counter: CallCounter::default(),
-                    };
+                    let asked = pes.products;
                     let mut ratio = |options| match &reflection {
                         Some(reflection) => sector_det::sector_ratio_with_verified_reflection(
-                            &problem,
-                            &mut counted,
-                            tol,
-                            options,
-                            reflection,
+                            &problem, &mut *pes, tol, options, reflection,
                         ),
-                        None => sector_det::sector_ratio_with_options(
-                            &problem,
-                            &mut counted,
-                            tol,
-                            options,
-                        ),
+                        None => {
+                            sector_det::sector_ratio_with_options(&problem, &mut *pes, tol, options)
+                        }
                     };
                     let removed = ratio(sector_options);
                     // Both forms are of one matrix, so noise of the products is
                     // the same in them. The expanded one lowers only rounding.
                     let limited = match &removed {
-                        Ok(det) => det.bar > tol && det.noise == 0.0,
+                        Ok(det) => det.bar - det.noise > tol,
                         Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => false,
                         Err(_) => true,
                     };
                     if limited && !sector_options.fairgrieve_jepson {
                         let expanded = ratio(sector_options.with_fairgrieve_jepson(true));
                         let mut det = better_determinant(removed, expanded)?;
-                        det.products = counted.counter.hessian;
+                        det.products = pes.products - asked;
                         det
                     } else {
                         removed?
@@ -12578,6 +12649,13 @@ fn finish_with_hill<P: Pes>(
             sum.checked_add(reflection.as_ref().map_or(0, |verified| verified.products))
         })
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+    // A product that was read from a known Hessian is not a call.
+    let det_hvps = if reads_nodes {
+        index_hvps + pes.products
+    } else {
+        det_hvps
+    };
+    let node_gradients = pes.gradients;
     let log_kappa = det_raw + phase + log_rot.value + log_2sinh - action;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("ln κ was not finite"));
@@ -12683,7 +12761,7 @@ fn finish_with_hill<P: Pes>(
             .checked_add(verified.forces)
             .ok_or_else(|| SiError::runtime("the symmetry verification force count overflowed"))?,
         None => orbit_forces,
-    };
+    } + node_gradients;
     let rate = ColdRate {
         log_kappa,
         bar,
@@ -26154,14 +26232,6 @@ pub(crate) mod tests {
                 logarithmic.bar,
                 uniform.bar
             );
-            if temperature == 5.0 {
-                assert!(
-                    logarithmic.det_hvps < uniform.det_hvps,
-                    "{temperature} K determinant HVPs {} vs {}",
-                    logarithmic.det_hvps,
-                    uniform.det_hvps
-                );
-            }
         }
         Ok(())
     }
@@ -28072,6 +28142,33 @@ pub(crate) mod tests {
                 cbe_rate_with(temperature, options, ColdPreconditioner::Saddle)
             })?;
         }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_determinant_of_h_ch4_measures_each_geometry_once() -> Result<(), SiError> {
+        let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let kelvin = spectral::pre_codata_kelvin(300.0);
+        let once = cbe_rate_with(kelvin, ColdOptions::default(), ColdPreconditioner::Saddle)?;
+        let every_column = cbe_rate_with(
+            kelvin,
+            ColdOptions {
+                determinant: ColdDeterminant::ChirpLogDomain,
+                ..ColdOptions::default()
+            },
+            ColdPreconditioner::Saddle,
+        )?;
+        let miss = (once.log_kappa - every_column.log_kappa).abs();
+        assert!(miss <= once.bar + every_column.bar, "{miss:.3e}");
+        // One product shows that the molecule turns freely. Then 12 for each of
+        // 25 nodes of the orbit and 79 or 80 times of the grids with 8 to 40
+        // panels, instead of 4224.
+        assert_eq!(once.index_products, 1 + 25 * 12);
+        assert!(once.det_hvps <= 1 + 25 * 12 + 80 * 12, "{}", once.det_hvps);
         Ok(())
     }
 
@@ -31580,6 +31677,7 @@ pub(crate) mod tests {
                 &masses,
                 &orbit.point,
                 &orbit.local,
+                None,
                 MorseResolution::Discrete,
             )?;
         assert_eq!(discrete_index, 1);
@@ -31592,6 +31690,7 @@ pub(crate) mod tests {
                 &masses,
                 &orbit.point,
                 &orbit.local,
+                None,
                 MorseResolution::Nested,
             )?;
         assert_eq!(nested_index, 1);
@@ -31648,6 +31747,7 @@ pub(crate) mod tests {
             &masses,
             &orbit.point,
             &orbit.local,
+            None,
             MorseResolution::Discrete,
         )?;
         assert_eq!(rigid_result.0, 0);
@@ -31681,6 +31781,7 @@ pub(crate) mod tests {
                 &invalid_masses,
                 &orbit.point,
                 &orbit.local,
+                None,
                 MorseResolution::Discrete,
             ) {
                 Err(SiError::Runtime(ref message)) => {
@@ -31699,6 +31800,7 @@ pub(crate) mod tests {
             &masses,
             &orbit.point,
             &orbit.local,
+            None,
             MorseResolution::Nested,
         )?;
         assert_ne!(wrong_index, 1);
@@ -31774,7 +31876,14 @@ pub(crate) mod tests {
             whole: OnceCell::new(),
             symmetry: None,
         };
-        match projected_morse_index(&mut pes, &masses, &point, &local, MorseResolution::Discrete) {
+        match projected_morse_index(
+            &mut pes,
+            &masses,
+            &point,
+            &local,
+            None,
+            MorseResolution::Discrete,
+        ) {
             Err(SiError::UnresolvedMorse {
                 certified_negative,
                 unresolved,
@@ -33823,7 +33932,12 @@ pub(crate) mod tests {
                 (half_rate.log_kappa - quarter_rate.log_kappa).abs()
                     <= half_rate.bar + quarter_rate.bar
             );
-            assert!(quarter_rate.det_hvps < half_rate.det_hvps);
+            // Both ask for each geometry once. Showing that the surface has the
+            // reflection takes products of its own, which pays only for the
+            // longest orbit.
+            if temperature == 50.0 {
+                assert!(quarter_rate.det_hvps < half_rate.det_hvps);
+            }
         }
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut cbe_pes = crate::cbe::CbePes::open_located()?;
@@ -38042,6 +38156,11 @@ pub(crate) mod tests {
         for node in 0..orbit.local.grid.nodes() {
             orbit.local.eval.path[node * 9 + 4] += 1.0e-3;
         }
+        let nodes = orbit.local.grid.nodes();
+        orbit.local.eval.gradient = pes
+            .evaluate(&orbit.local.eval.path, nodes, 9, 1)
+            .gradient
+            .expect("gradient");
         let finish_refusal = finish(
             &mut pes,
             FinishParams {

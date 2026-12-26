@@ -187,6 +187,14 @@ pub trait Pes {
         Ok(None)
     }
 
+    /// Gives the next answers of [`Self::independent_product`] other noise, a
+    /// repeatable one for each `draw`. `false` from a surface that takes them
+    /// from calls, and from one without noise.
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        let _ = draw;
+        false
+    }
+
     /// The whole Hessian at `x`, row-major, from a surface that makes one for
     /// less than its products along every coordinate. `None` from any other.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -269,6 +277,27 @@ pub trait Pes {
         Ok(products)
     }
 
+    /// The geometries at which the next [`Self::product`] calls need every
+    /// column of the Hessian. A store of Hessians measures them here together.
+    /// Each point comes with its time on the orbit, which turns at `0` and at
+    /// `half`. The default leaves `points` unread, and the products are asked
+    /// for either way.
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        let _ = (points, half);
+        Ok(())
+    }
+
+    /// Whether what [`Self::redraw_noise`] draws may be the course of the
+    /// Hessians along the orbit and no noise, because the points of
+    /// [`Self::expect_hessians`] are too far apart to tell.
+    fn noise_is_open(&self) -> bool {
+        false
+    }
+
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
     ///
     /// A surface implements this by evaluating its force on dual numbers.
@@ -284,6 +313,13 @@ pub trait Pes {
     /// surrogate has just learnt the new gradients, instead of reusing one
     /// factor per cosine count.
     fn curvature_without_surface_calls(&self) -> bool {
+        false
+    }
+
+    /// Whether a Hessian product at one geometry changes with [`Self::set_phase`].
+    /// The determinant of such a surface reads no Hessian that the search for
+    /// the orbit measured.
+    fn curvature_depends_on_phase(&self) -> bool {
         false
     }
 
@@ -338,7 +374,8 @@ pub trait Pes {
 
     /// Which part of the calculation the next calls serve. A surface that
     /// answers Hessians differently for the Newton Jacobian and for the Hill
-    /// determinant reads this; the default ignores it.
+    /// determinant reads this, and says so in
+    /// [`Self::curvature_depends_on_phase`]. The default ignores it.
     fn set_phase(&mut self, _phase: Phase) {}
 
     /// Token for the curvature this surface currently answers.
@@ -478,6 +515,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {
@@ -637,6 +678,10 @@ impl<P: Pes> Pes for CallTally<'_, P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {

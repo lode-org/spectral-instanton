@@ -239,6 +239,10 @@ impl<P: Pes> Pes for Counted<'_, P> {
         self.pes.has_directional_second_derivative()
     }
 
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.pes.curvature_depends_on_phase()
+    }
+
     fn set_phase(&mut self, phase: Phase) {
         self.pes.set_phase(phase);
     }

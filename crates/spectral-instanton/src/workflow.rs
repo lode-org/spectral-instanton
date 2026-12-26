@@ -1986,13 +1986,14 @@ fn run_rows<P: Pes>(
             && record.refusal.is_some()
             && takes_integral(&record)
         {
-            apply_rotation(
-                &mut record,
-                Err(SiError::runtime(
+            let reason = match config.route {
+                RateRoute::Uniform => {
                     "the uniform route returns no orbit that is unstable against the turn; \
-                     use route = \"chirped\"",
-                )),
-            );
+                     use route = \"chirped\""
+                }
+                RateRoute::Chirped => "the refused search returns no orbit to start the turn from",
+            };
+            apply_rotation(&mut record, Err(SiError::runtime(reason)));
         }
         if let (Some(rotation), Some(orbit), false, true) = (
             &config.internal_rotation,
@@ -6023,8 +6024,8 @@ mod tests {
     /// the row does not count as inside the target.
     #[test]
     fn noise_that_puts_the_bar_above_the_target_is_named_in_the_row() {
-        /// Hartree/bohr^2. Its bars are 3.9e-3 and 4.4e-3 with these targets.
-        const NOISE: f64 = 1.0e-6;
+        /// Hartree/bohr^2. Its bars are 5.4e-3 and 3.4e-3 with these targets.
+        const NOISE: f64 = 2.0e-5;
         let masses = crate::coupled_masses();
         let x_ts = [0.0, 0.0];
         let e_ts = crate::CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];

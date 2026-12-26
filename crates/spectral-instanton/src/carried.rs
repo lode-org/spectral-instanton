@@ -325,7 +325,9 @@ impl NodalCurvature {
     /// Each node of `path` takes the matrix of the nearest node of `from` in
     /// the mass-weighted metric, updated by [`bofill`] on the secant between
     /// them. A node whose geometry is bitwise that of its source keeps the
-    /// source's matrix and label; one updated node makes the set a model.
+    /// source's matrix and label; one updated node makes the set a model. A
+    /// node whose secant [`is_noise`] keeps the matrix and also the position of
+    /// its source, so that the next secant is measured from there and is longer.
     /// `None` when an update fails.
     pub(crate) fn carried(
         from: &Self,
@@ -339,8 +341,12 @@ impl NodalCurvature {
                 "the carried curvature does not match the coordinates",
             ));
         }
-        let (q, f) = Self::weigh(path, gradient, masses);
+        let (mut q, mut f) = Self::weigh(path, gradient, masses);
         let nodes = path.len() / d;
+        let noise = GRADIENT_NOISE
+            * f.chunks_exact(d)
+                .map(|at| dot(at, at).sqrt())
+                .fold(0.0, f64::max);
         let mut hessians = Vec::with_capacity(nodes);
         let mut sources = Vec::with_capacity(nodes);
         let mut moved = false;
@@ -367,7 +373,11 @@ impl NodalCurvature {
                 moved = true;
                 let s: Vec<f64> = qt.iter().zip(qu).map(|(a, b)| a - b).collect();
                 let y: Vec<f64> = ft.iter().zip(fu).map(|(a, b)| a - b).collect();
-                if bofill(&mut h, &s, &y, dot(fu, fu).sqrt(), dot(ft, ft).sqrt()) == Secant::Failed
+                if is_noise(&h, &s, &y, noise) {
+                    q[t * d..(t + 1) * d].copy_from_slice(qu);
+                    f[t * d..(t + 1) * d].copy_from_slice(fu);
+                } else if bofill(&mut h, &s, &y, dot(fu, fu).sqrt(), dot(ft, ft).sqrt())
+                    == Secant::Failed
                 {
                     return Ok(None);
                 }
@@ -400,6 +410,26 @@ impl NodalCurvature {
             .map(|a| masses[a].sqrt() * (0..d).map(|b| h[a * d + b] * w[b]).sum::<f64>())
             .collect()
     }
+}
+
+/// Noise of a surface's gradient, by the largest one on the path. The SCF of an
+/// electronic-structure code leaves about this much.
+const GRADIENT_NOISE: f64 = 1.0e-6;
+
+/// The part of a Hessian that `noise / |s|` may reach before a secant is refused.
+const NOISE_IN_HESSIAN: f64 = 0.1;
+
+/// Whether an update of `h` to the secant `h s = y` could take noise of the
+/// gradient for curvature: `s` is so short that the noise divided by it is a
+/// large part of `h`, and `h` predicts `y` to within the noise.
+fn is_noise(h: &[f64], s: &[f64], y: &[f64], noise: f64) -> bool {
+    let norm = |v: &[f64]| dot(v, v).sqrt();
+    let miss: Vec<f64> = y
+        .iter()
+        .zip(h.chunks_exact(s.len()))
+        .map(|(y, row)| y - dot(row, s))
+        .collect();
+    noise > NOISE_IN_HESSIAN * norm(h) * norm(s) && norm(&miss) <= noise
 }
 
 /// Bofill's update of the symmetric `h` to the secant `h s = y`.
@@ -457,20 +487,14 @@ pub(crate) fn bofill(h: &mut [f64], s: &[f64], y: &[f64], from_norm: f64, to_nor
     Secant::Updated
 }
 
-/// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
-/// `d − 6` directional products (`d − 5` for a collinear `x`).
-///
-/// Invariance gives `H t = 0` for every translation `t`, and differentiating
-/// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation
-/// generator `L` and centre `c`. Only the orthogonal complement of those
-/// columns is asked of the surface. The rigid columns inherit the computed
-/// gradient's error, which the surface does not report.
-pub(crate) fn invariant_hessian<P: Pes>(
-    pes: &mut P,
+/// The three translations and the three rotations about the centre of `x`, each
+/// with the image that the Hessian of a surface invariant under them has, see
+/// [`invariant_hessian`].
+#[allow(clippy::type_complexity)]
+pub(crate) fn rigid_columns(
     x: &[f64],
     gradient: &[f64],
-    products: &mut u64,
-) -> Result<Vec<f64>, SiError> {
+) -> Result<Vec<(Vec<f64>, Vec<f64>)>, SiError> {
     let d = x.len();
     if d % 3 != 0 || gradient.len() != d {
         return Err(SiError::value(
@@ -491,7 +515,7 @@ pub(crate) fn invariant_hessian<P: Pes>(
             _ => [-v[1], v[0], 0.0],
         }
     };
-    let mut columns: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(d);
+    let mut columns: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(6);
     for axis in 0..3 {
         let mut t = vec![0.0; d];
         for a in 0..nat {
@@ -520,29 +544,83 @@ pub(crate) fn invariant_hessian<P: Pes>(
         }
         columns.push((r, image));
     }
-    // A rotation inside the span of the others (a collinear geometry) adds
-    // no direction: its residual after two Gram-Schmidt passes is at the
-    // rounding of the column it came from.
-    let drop = rounding_gamma(4 * d)?;
+    Ok(columns)
+}
+
+/// Relative error that the rounding of the gradient may leave in the Hessian
+/// along a rotation.
+const ROTATION_ROUNDING: f64 = 1.0e-12;
+
+/// The rigid motions of [`rigid_columns`], orthonormal, each beside its image.
+///
+/// Near a line one rotation hardly moves the atoms. Its image divided by its
+/// length carries the rounding of the gradient divided by that length, so a
+/// rotation this short is left out, and its direction is asked of the surface
+/// like any other. That is below `γ / `[`ROTATION_ROUNDING`] of the longest
+/// rotation, 0.8 % for three atoms and 3.2 % for twelve.
+pub(crate) fn rigid_basis(
+    x: &[f64],
+    gradient: &[f64],
+) -> Result<Vec<(Vec<f64>, Vec<f64>)>, SiError> {
+    let d = x.len();
+    let mut columns = rigid_columns(x, gradient)?;
+    let mut rotations = columns.split_off(3);
+    let length = |v: &[f64]| dot(v, v).sqrt();
     let mut basis: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(d);
-    for (mut v, mut image) in columns {
-        let scale = dot(&v, &v).sqrt();
-        for _pass in 0..2 {
-            for (q, q_image) in &basis {
-                let c = dot(q, &v);
-                for i in 0..d {
-                    v[i] -= c * q[i];
-                    image[i] -= c * q_image[i];
+    for (mut v, image) in columns {
+        let norm = length(&v);
+        v.iter_mut().for_each(|value| *value /= norm);
+        basis.push((v, image));
+    }
+    let longest = rotations
+        .iter()
+        .fold(0.0, |most, (v, _)| length(v).max(most));
+    let short = rounding_gamma(4 * d)? / ROTATION_ROUNDING * longest;
+    // The longest one goes first, so that only a short one can be left at last.
+    while !rotations.is_empty() {
+        for (v, image) in &mut rotations {
+            for _pass in 0..2 {
+                for (q, q_image) in &basis {
+                    let c = dot(q, v);
+                    for i in 0..d {
+                        v[i] -= c * q[i];
+                        image[i] -= c * q_image[i];
+                    }
                 }
             }
         }
-        let norm = dot(&v, &v).sqrt();
-        if norm > drop * scale {
-            v.iter_mut().for_each(|value| *value /= norm);
-            image.iter_mut().for_each(|value| *value /= norm);
-            basis.push((v, image));
+        rotations.sort_by(|(a, _), (b, _)| length(a).total_cmp(&length(b)));
+        let Some((mut v, mut image)) = rotations.pop() else {
+            break;
+        };
+        let norm = length(&v);
+        if !(norm > short) {
+            break;
         }
+        v.iter_mut().for_each(|value| *value /= norm);
+        image.iter_mut().for_each(|value| *value /= norm);
+        basis.push((v, image));
     }
+    Ok(basis)
+}
+
+/// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
+/// `d − 6` directional products (`d − 5` on a line and next to one, see
+/// [`rigid_basis`]).
+///
+/// Invariance gives `H t = 0` for every translation `t`, and differentiating
+/// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation
+/// generator `L` and centre `c`. Only the orthogonal complement of those
+/// columns is asked of the surface. The rigid columns inherit the computed
+/// gradient's error, which the surface does not report.
+pub(crate) fn invariant_hessian<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    gradient: &[f64],
+    products: &mut u64,
+) -> Result<Vec<f64>, SiError> {
+    let d = x.len();
+    let mut basis = rigid_basis(x, gradient)?;
     while basis.len() < d {
         let mut best: Option<(f64, Vec<f64>)> = None;
         for axis in 0..d {
@@ -674,6 +752,39 @@ mod tests {
             Secant::Failed
         );
         assert_eq!(failed, h);
+    }
+
+    #[test]
+    fn a_short_move_does_not_carry_the_noise_of_the_gradient() {
+        let masses = vec![1.0, 1.0];
+        let h = vec![2.0, 0.5, 0.5, -1.0];
+        let force = |x: &[f64], noise: f64| {
+            vec![
+                1.0 + h[0] * x[0] + h[1] * x[1] + noise,
+                h[2] * x[0] + h[3] * x[1] - noise,
+            ]
+        };
+        let start = [0.1, 0.2];
+        let (q, f) = NodalCurvature::weigh(&start, &force(&start, 0.0), &masses);
+        let from = NodalCurvature {
+            d: 2,
+            q,
+            f,
+            hessians: vec![h.clone()],
+            provenance: Provenance::Surface,
+        };
+        let moved = [0.1 + 1e-9, 0.2];
+        let carried = |noise| {
+            NodalCurvature::carried(&from, &moved, &force(&moved, noise), &masses)
+                .unwrap()
+                .unwrap()
+        };
+        let kept = carried(1e-7);
+        assert_eq!(kept.hessians, vec![h.clone()]);
+        assert_eq!((kept.q, kept.f), (from.q.clone(), from.f.clone()));
+        assert_eq!(kept.provenance, Provenance::Carried);
+        // What the noise cannot explain is curvature.
+        assert_ne!(carried(1e-4).hessians, vec![h.clone()]);
     }
 
     #[test]

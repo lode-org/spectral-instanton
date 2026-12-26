@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, expm1_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
 use super::diabatic::{Crossing, Diabatic, StatesSummary};
@@ -206,6 +206,9 @@ pub struct JoinedRecord {
     pub barrier_kcal_mol: Option<f64>,
     /// Crossover temperature of that barrier over the temperature.
     pub crossover_ratio: Option<f64>,
+    /// `log10` of the growth of the lower-surface rate with the coupling for the particles that
+    /// cross by heat, times their share.
+    pub log10_thermal_growth: Option<f64>,
     /// Frequency above which the modes only make the coupling smaller.
     pub fast_modes_from_cm1: Option<f64>,
     /// Their share of the reorganization energy.
@@ -225,8 +228,8 @@ pub struct JoinedErrors {
     pub lower_surface_limit: f64,
     /// Anharmonicity of the reactant on the lower surface.
     pub reactant: f64,
-    /// The formula lets the golden rule grow with the coupling as much as the lower surface.
-    /// This is the change of the rate when the golden rule does not.
+    /// The formula lets the golden rule grow with the coupling. This is the change of the rate
+    /// when it does not.
     pub growth: f64,
     /// Change of the rate with the line between fast and slow modes.
     pub fast_modes: f64,
@@ -601,6 +604,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         row.lower_surface_method = Some(lower.method.name());
         row.barrier_kcal_mol = Some(lower.barrier / beta / KCAL_MOL);
         row.crossover_ratio = Some(lower.crossover_ratio);
+        row.log10_thermal_growth = Some(lower.thermal_growth() / LN_10);
         row.adiabatic_weight = Some(weight);
         for (joined, moved) in moved.into_iter().zip(&lines[1..]) {
             let joined = joined.map_err(|error| {
@@ -631,22 +635,29 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
     }
 }
 
+/// The published formula multiplies the golden rule by the growth of the lower-surface rate with
+/// the coupling `D`. For particles that cross by heat it is about `exp(beta D)`, which is linear
+/// in `D`, while the exact rate has even powers alone. At a weak coupling such a particle is on
+/// the upper surface as often as on the lower one, and the mean of both is `cosh(beta D)`. The
+/// adiabatic share of the rate keeps the growth of the lower surface.
 fn join(ln_golden: f64, golden_error: f64, lower: LowerRate) -> Joined {
     let golden_weight = 1.0 / (1.0 + exp_certified(ln_golden - lower.limit));
     let weight = 1.0 / (1.0 + exp_certified(lower.limit - ln_golden));
     let formula = ln_certified(1.0 + LARGEST_THEORY_ERROR);
-    let without_growth = exp_certified(lower.limit - lower.ln_rate);
+    let upper = 1.0 + 0.5 * golden_weight * expm1_certified(-2.0 * lower.thermal_growth());
+    let ln_upper = ln_certified(upper);
+    let without_growth = weight + golden_weight * exp_certified(lower.limit - lower.ln_rate);
     let errors = JoinedErrors {
         formula: formula * (weight / FULL_ERROR_FROM).min(1.0),
         golden_rule: golden_weight * golden_error,
         lower_surface: lower.error,
         lower_surface_limit: weight * lower.limit_error,
         reactant: lower.reactant,
-        growth: ln_certified(weight + golden_weight * without_growth).abs(),
+        growth: (ln_certified(without_growth) - ln_upper).abs(),
         fast_modes: 0.0,
     };
     Joined {
-        ln_rate: lower.ln_rate + ln_certified(weight),
+        ln_rate: lower.ln_rate + ln_certified(weight) + ln_upper,
         weight,
         errors,
         lower,
@@ -706,7 +717,7 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     })
 }
 
-const CSV_COLUMNS: [&str; 33] = [
+const CSV_COLUMNS: [&str; 34] = [
     "system",
     "command",
     "model",
@@ -734,6 +745,7 @@ const CSV_COLUMNS: [&str; 33] = [
     "error_fast_modes",
     "barrier_kcal_mol",
     "crossover_ratio",
+    "log10_thermal_growth",
     "fast_modes_from_cm1",
     "fast_mode_share",
     "fast_mode_factor",
@@ -777,6 +789,7 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             part(|errors| errors.fast_modes),
             optional(row.barrier_kcal_mol),
             optional(row.crossover_ratio),
+            optional(row.log10_thermal_growth),
             optional(row.fast_modes_from_cm1),
             optional(row.fast_mode_share),
             optional(row.fast_mode_factor),
@@ -805,4 +818,52 @@ pub fn write_or_print(
         OutputFormat::Csv | OutputFormat::Text => render_csv(report)?,
     };
     write_text(&text, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower_adiabatic::Method;
+
+    /// The logarithm of the rate over the golden rule, and the parts of its error.
+    fn joined(ln_golden: f64, rise: f64, thermal_rise: f64) -> (f64, JoinedErrors) {
+        let limit = -3.0;
+        let lower = LowerRate {
+            ln_rate: limit + rise,
+            error: 0.0,
+            reactant: 0.0,
+            method: Method::Limit,
+            limit,
+            limit_error: 0.0,
+            thermal_rise,
+            crossover_ratio: 0.5,
+            barrier: 5.0,
+        };
+        let joined = join(ln_golden, 0.0, lower);
+        (joined.ln_rate - ln_golden, joined.errors)
+    }
+
+    #[test]
+    fn heat_puts_a_weakly_coupled_particle_on_both_surfaces() {
+        for rise in [0.0_f64, 0.01, 0.5, 2.0] {
+            let (ratio, errors) = joined(-60.0, rise, rise);
+            let mean = rise.cosh().ln();
+            assert!((ratio - mean).abs() < 1e-13, "{ratio} {mean}");
+            assert!((errors.growth - mean).abs() < 1e-13, "{errors:?}");
+            // Without heat the formula is that of the paper.
+            let (ratio, errors) = joined(-60.0, rise, 0.0);
+            assert!((ratio - rise).abs() < 1e-13, "{ratio} {rise}");
+            assert!((errors.growth - rise).abs() < 1e-13, "{errors:?}");
+        }
+        // The particle crosses with less than the whole growth of the rate.
+        assert_eq!(joined(-60.0, 0.5, 0.8).0, joined(-60.0, 0.5, 0.5).0);
+        assert_eq!(joined(-60.0, -0.1, 0.3).0, joined(-60.0, -0.1, 0.0).0);
+    }
+
+    #[test]
+    fn a_strong_coupling_leaves_the_rate_on_the_lower_surface() {
+        let (ratio, errors) = joined(60.0, 2.0, 2.0);
+        assert!((ratio + 60.0 - (-3.0 + 2.0)).abs() < 1e-13, "{ratio}");
+        assert!(errors.growth < 1e-13);
+    }
 }

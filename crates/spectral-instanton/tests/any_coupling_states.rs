@@ -184,7 +184,6 @@ fn a_row_without_one_of_the_limits_is_refused() {
     assert!(table.contains("inverted regime"), "{table}");
 }
 
-/// The rate would miss the other wells of the reactant without a word.
 /// A harmonic well and a line that falls to an open product, with a coupling that grows
 /// across the path. The mode across has 1.3 at the saddle and 3 in the well, in units of the
 /// frequency along it.
@@ -265,6 +264,7 @@ fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bar
     }
 }
 
+/// The rate would miss the other wells of the reactant without a word.
 #[test]
 fn a_reactant_with_several_minima_is_refused() {
     let config = double_well("several-minima", json!([[0.0]]), 263.0, &[1.0]);

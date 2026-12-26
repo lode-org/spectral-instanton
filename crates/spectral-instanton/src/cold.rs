@@ -35274,7 +35274,16 @@ pub(crate) mod tests {
     /// than the trust radius, and rounding decides whether one comes up.
     #[test]
     fn the_interpolated_search_shortens_a_step_that_overflows() -> Result<(), SiError> {
-        for step in [50.0, 1e3, 1e200] {
+        for (step, refusal) in [
+            (50.0, "the trust-region model does not predict a descent"),
+            (100.0, "chirp-grid beta=inf"),
+        ] {
+            let (direct, ..) = constraint_step(step, None)?;
+            let error = direct.err().map(|error| error.to_string());
+            assert!(
+                error.as_ref().is_some_and(|error| error.contains(refusal)),
+                "{step:e}: {error:?}"
+            );
             let (outcome, before, after) = constraint_step(step, Some(OrbitHessians::default()))?;
             assert!(matches!(outcome, Ok(Outcome::Rejected)), "{step:e}");
             assert!(after < before, "{step:e}: {after:e} {before:e}");

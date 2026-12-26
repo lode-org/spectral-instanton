@@ -13,8 +13,13 @@ use crate::units::KB_HARTREE;
 /// The rate is proportional to the square of the coupling.
 const COUPLING_CM1: [f64; 2] = [1e-100, 1e100];
 const LARGEST_ENERGY_KCAL_MOL: f64 = 1e6;
-const LARGEST_CUTOFF_CM1: f64 = 1e6;
+const LARGEST_FREQUENCY_CM1: f64 = 1e6;
 const LARGEST_TEMPERATURE_K: f64 = 1e6;
+/// Sizes of the data of a crossing point.
+const VIBRATION_CM1: [f64; 2] = [1e-3, 1e6];
+const MASS_AMU: [f64; 2] = [1e-6, 1e6];
+const MOMENT_AMU_BOHR2: [f64; 2] = [1e-6, 1e12];
+const SLOPE_HARTREE_BOHR: [f64; 2] = [1e-10, 1e6];
 /// Largest `beta hbar w` of the stiffest vibration. A path has a number of panels that is
 /// proportional to it.
 const COLDEST: f64 = 3e4;
@@ -28,17 +33,23 @@ fn require_at_most(key: &str, value: f64, largest: f64, unit: &str) -> Result<()
     Ok(())
 }
 
-/// Refuses a zero or endless coupling as well.
-fn require_coupling(value: f64) -> Result<(), SiError> {
-    let [smallest, largest] = COUPLING_CM1;
+fn require_between(key: &str, value: f64, limits: [f64; 2], unit: &str) -> Result<(), SiError> {
+    let [smallest, largest] = limits;
     if (smallest..=largest).contains(&value.abs()) {
         return Ok(());
     }
     Err(SiError::value(format!(
-        "model.coupling_cm1 is {value:e} cm^-1, and its size has to be from {smallest:e} to \
-         {largest:e} cm^-1"
+        "{key} is {value:e} {unit}, and its size has to be from {smallest:e} to {largest:e} {unit}"
     )))
 }
+
+/// Refuses a zero or endless coupling as well.
+fn require_coupling(value: f64) -> Result<(), SiError> {
+    require_between("model.coupling_cm1", value, COUPLING_CM1, "cm^-1")
+}
+
+/// A list of the configuration with its key, limits and unit.
+type Sizes<'a> = (&'static str, &'a [f64], [f64; 2], &'static str);
 
 /// Refuses a value of the configuration that is out of range by itself.
 pub(super) fn require(temperatures: &[f64], model: &ModelConfig) -> Result<(), SiError> {
@@ -70,13 +81,106 @@ pub(super) fn require(temperatures: &[f64], model: &ModelConfig) -> Result<(), S
                 ("model.friction_cm1", friction_cm1),
             ] {
                 if let Some(value) = value {
-                    require_at_most(key, *value, LARGEST_CUTOFF_CM1, "cm^-1")?;
+                    require_at_most(key, *value, LARGEST_FREQUENCY_CM1, "cm^-1")?;
                 }
             }
             require_coupling(*coupling_cm1)
         }
         ModelConfig::CrossingLines { coupling_cm1, .. }
         | ModelConfig::Molecule { coupling_cm1, .. } => require_coupling(*coupling_cm1),
+        ModelConfig::CrossingPoint {
+            reduced_mass_amu,
+            mean_gradient_hartree_bohr,
+            gradient_difference_hartree_bohr,
+            masses_amu,
+            reactant_gradient_hartree_bohr,
+            product_gradient_hartree_bohr,
+            coupling_cm1,
+            crossing_height_kcal_mol,
+            reactant_frequencies_cm1,
+            crossing_frequencies_cm1,
+            reactant_moments_amu_bohr2,
+            crossing_moments_amu_bohr2,
+            ..
+        } => {
+            require_at_most(
+                "model.crossing_height_kcal_mol",
+                *crossing_height_kcal_mol,
+                LARGEST_ENERGY_KCAL_MOL,
+                "kcal/mol",
+            )?;
+            let sizes: [Sizes<'_>; 8] = [
+                (
+                    "model.reactant_frequencies_cm1",
+                    reactant_frequencies_cm1,
+                    VIBRATION_CM1,
+                    "cm^-1",
+                ),
+                (
+                    "model.crossing_frequencies_cm1",
+                    crossing_frequencies_cm1,
+                    VIBRATION_CM1,
+                    "cm^-1",
+                ),
+                (
+                    "model.reactant_moments_amu_bohr2",
+                    reactant_moments_amu_bohr2.as_ref().map_or(&[], |own| own),
+                    MOMENT_AMU_BOHR2,
+                    "amu bohr^2",
+                ),
+                (
+                    "model.crossing_moments_amu_bohr2",
+                    crossing_moments_amu_bohr2.as_ref().map_or(&[], |own| own),
+                    MOMENT_AMU_BOHR2,
+                    "amu bohr^2",
+                ),
+                (
+                    "model.masses_amu",
+                    masses_amu.as_deref().unwrap_or_default(),
+                    MASS_AMU,
+                    "amu",
+                ),
+                (
+                    "model.reduced_mass_amu",
+                    reduced_mass_amu.as_slice(),
+                    MASS_AMU,
+                    "amu",
+                ),
+                (
+                    "model.mean_gradient_hartree_bohr",
+                    mean_gradient_hartree_bohr.as_slice(),
+                    SLOPE_HARTREE_BOHR,
+                    "hartree/bohr",
+                ),
+                (
+                    "model.gradient_difference_hartree_bohr",
+                    gradient_difference_hartree_bohr.as_slice(),
+                    SLOPE_HARTREE_BOHR,
+                    "hartree/bohr",
+                ),
+            ];
+            for (key, values, limits, unit) in sizes {
+                // The model refuses a value that is not positive.
+                for value in values.iter().filter(|value| **value > 0.0) {
+                    require_between(key, *value, limits, unit)?;
+                }
+            }
+            for (key, gradient) in [
+                (
+                    "model.reactant_gradient_hartree_bohr",
+                    reactant_gradient_hartree_bohr,
+                ),
+                (
+                    "model.product_gradient_hartree_bohr",
+                    product_gradient_hartree_bohr,
+                ),
+            ] {
+                for component in gradient.iter().flatten().flatten() {
+                    require_at_most(key, *component, SLOPE_HARTREE_BOHR[1], "hartree/bohr")?;
+                }
+            }
+            require_coupling(*coupling_cm1)
+        }
         ModelConfig::Diabatic { .. } => Ok(()),
     }
 }
@@ -109,6 +213,8 @@ pub(super) fn require_warm(temperatures: &[f64], model: &Model) -> Result<(), Si
                 .chain(others.map(|well| well.frequencies_cm1));
             (wavenumbers.flatten().collect(), model.crossing_hessians())
         }
+        Model::CrossingPoint(crossing) => (crossing.wavenumbers(), Vec::new()),
+        // The path of two lines has a closed form.
         Model::CrossedLines(_) => return Ok(()),
     };
     for (hessian, masses) in &crossings {

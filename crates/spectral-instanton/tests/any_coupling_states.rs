@@ -369,3 +369,21 @@ fn a_configuration_that_cannot_be_used_exits_two_and_says_why() {
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(errors.contains("spin-boson and diabatic"), "{errors}");
 }
+
+#[test]
+fn a_crossing_point_has_no_rate_at_any_coupling() {
+    let config = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/config/golden-rule-crossing-point.toml");
+    let text = std::fs::read_to_string(config).unwrap();
+    let start = text.find("energies_kcal_mol").unwrap();
+    let end = text.find("temperatures").unwrap();
+    let path = folder("crossing-point").join("config.toml");
+    std::fs::write(&path, text.replace(&text[start..end], "")).unwrap();
+    let output = any_coupling(&path, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("no rate for the model crossing-point"),
+        "{errors}"
+    );
+}

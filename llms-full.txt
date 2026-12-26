@@ -176,6 +176,31 @@ These are the baths, in units of $k_B T$ and $\hbar$. The couplings are $10^{-0.
 | U2   |                  35.7 |           1.8 |       4.3 |      2.9 |
 | U3   |                    35 |           5.9 |      4.96 |      3.8 |
 
+** The mean-field rate
+The report also has the rate of a second theory, the mean-field ring-polymer instanton of Zarotiadis and Richardson, "Nonadiabatic ImF instanton rate theory", [[https://arxiv.org/abs/2506.20852][arXiv:2506.20852]]. It has one formula for all couplings and joins nothing. The electronic states are traced out over the $N$ beads of a ring, and the paths that never hop are left out:
+\[
+e^{-S_\mathrm{el}} = \mathrm{tr} \prod_{i=1}^{N} e^{-\beta_N V(x_i)} - \sum_{n=0,1} \prod_{i=1}^{N} e^{-\beta_N V_n(x_i)} , \qquad \beta_N = \frac{\beta}{N} , \qquad k = \frac{2}{\beta \hbar} \frac{\mathrm{Im}\, Z}{Z_R} .
+\]
+$V(x)$ is the matrix of both states with their coupling, and $\mathrm{Im}\, Z$ is that of the saddle point of the ring. There are two values, which differ in the reactant alone:
+
+- =log10_mean_field= is the published form. $Z_R$ is that of the reactant without the coupling.
+- =log10_mean_field_coupled_reactant= has $Z_R$ of the reactant on the lower adiabatic surface, whose minimum is deeper. This is not in the paper.
+
+For the bath above the paper has the rates of the published form:
+
+| Coupling over $k_B T$ | Published form | Same in the paper | Coupled reactant | Joined rate | Exact |
+|-----------------------+----------------+-------------------+------------------+-------------+-------|
+|                   0.1 |          -8.06 |             -8.05 |            -8.06 |       -8.00 | -8.00 |
+|                     1 |          -6.03 |             -6.02 |            -6.03 |       -5.99 | -5.98 |
+|                  2.51 |          -5.06 |             -5.06 |            -5.11 |       -5.11 | -5.10 |
+|                  3.16 |          -4.75 |             -4.74 |            -4.82 |       -4.85 | -4.84 |
+
+The reactant matters more for a strong coupling and close wells. For the double well above the value with the coupled reactant is within 0.05 of the exact one at every coupling below the crossover, for $\beta \hbar \omega$ of 3 and 6. The published form is up to three decades too large there: it is -3.35 at a coupling of 6, where the exact value is -6.39.
+
+The theory has a rate only below its own crossover temperature, where the ring is not a point. =mean_field_crossover_ratio= is above one there. Above it the two values are null and =mean_field_refusal= has the reason, while the joined rate stays. The bath above is past it at a coupling of 5.
+
+=mean_field_error= is the error by the number of beads alone. It says nothing about the theory, and this rate has no estimate of its whole error. The number of beads is doubled until $\ln k$ changes by at most 0.03, and the rest is extrapolated.
+
 ** Refused rows
 A row has no rate when one of the limits is missing or the error is too large. =refusal_reason= has the reason with its numbers, and what gives a rate instead:
 
@@ -204,6 +229,11 @@ The exit status and the first fields are those of the other models below, and =s
 | =lower_surface_method=                       | =uniform-instanton=, =instanton= for the orbit alone, =barrier-top= for the integral over the unstable mode, or =from-limit= for $k_\mathrm{BO}(0)$ and its change with the coupling. |
 | =log10_lower_surface_limit=                  | The same for $k_\mathrm{BO}(0)$.                                                               |
 | =adiabatic_weight=                           | $k_\mathrm{GR} / (k_\mathrm{GR} + k_\mathrm{BO}(0))$, zero for the golden rule and one for the adiabatic limit. |
+| =log10_mean_field=                           | $\log_{10}(k \beta \hbar)$ of the mean-field theory in its published form, with the reactant without the coupling. |
+| =log10_mean_field_coupled_reactant=          | The same with the reactant on the lower adiabatic surface. Null when that surface has no such minimum. |
+| =mean_field_error=                           | Error of both by the number of beads, without that of the theory.                              |
+| =mean_field_crossover_ratio=                 | Crossover temperature of the mean-field theory over the temperature.                           |
+| =mean_field_refusal=                         | Null or the reason of a missing mean-field rate. It does not refuse the row.                   |
 | =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth= and =fast_modes=. |
 | =barrier_kcal_mol=                           | Barrier on the lower adiabatic surface.                                                        |
 | =crossover_ratio=                            | Crossover temperature of this barrier over the temperature.                                    |
@@ -1105,7 +1135,19 @@ at the minimum of $W$. The thermal instanton gives $k Z$, and its prefactor is a
 
 A positive $c$ is printed and left out of the result. This happens for two lines near their crossing. The orders after $c$ are as large there and have the opposite sign.
 
-The time of the hop is not treated to this order: $k Z$ is the leading instanton at each temperature. For harmonic surfaces of a molecule of five atoms this makes $N$ about 1 to 2 % too small. It is not in =ln_error=.
+The time of the hop is not treated to this order: $k Z$ is the leading instanton at each temperature. =time_integral_factor= is $N(E)$ with the whole integral over this time, divided by the $N(E)$ of the row. It comes from the same steepest descent, with $k Z$ multiplied by the integral over its leading order. The bath has the integral from its exact rate at a temperature. A molecule has it from its harmonic surfaces at the crossing point, which takes no calls of an engine. For two lines it is 1. The rate in the row does not contain the factor, so that all rates of the command have the same order. Multiply =rate_per_s= and =cumulative_probability= by it for the next order. This is worth it for a molecule whose product curves down strongly at the crossing point: the factor can be several percent and more there.
+
+=ln_error= is an estimate of the whole distance to the exact golden-rule rate over smooth densities of states. It is the sum of the numerical error, the logarithm of =time_integral_factor=, and what steepest descent leaves of $N$ and of $\rho$. The last part comes from $c$: a positive one that is left out, $c^2$, and half of the change of $c$ over the width $\sqrt{W''}$. It is null where the integral over the time is not known. A harmonic molecule of two atoms has an exact rate in each of its levels. With a bond of 2000 cm⁻¹, a crossing 32 kcal/mol above the lowest level and a product that falls apart, for the levels above the lowest one:
+
+| Level | Exact rate over =rate_per_s= | =time_integral_factor= | Error limit, $e^{\text{ln\_error}}$ |
+|-------+------------------------------+------------------------+----------------------------------|
+|     1 |                        1.010 |                  1.014 |                            1.139 |
+|     2 |                        1.011 |                  1.014 |                            1.059 |
+|     3 |                        1.011 |                  1.012 |                            1.035 |
+|     4 |                        1.008 |                  1.010 |                            1.025 |
+|     5 |                        0.987 |                  1.008 |                            1.061 |
+
+The error does not contain what the smooth densities leave out. A small molecule has separate levels, and the rates of neighbouring ones can differ by large factors. $N(E)$ is their average over an energy window that contains many levels.
 
 The exact result for two lines is, with $F^2 = |F_0 F_1|$ and $\delta F = |F_0 - F_1|$,
 \[
@@ -1122,7 +1164,8 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =rate_per_s=, =exact_rate_per_s=                           | $k(E)$ in s⁻¹. Null for two lines without =attempt_frequency_cm1=.                               |
 | =reactant_states_per_kcal_mol=                             | $\rho(E)$.                                                                                       |
 | =ln_cumulative_probability=                                | Logarithm of =cumulative_probability=.                                                           |
-| =ln_error=                                                 | Estimated numerical error of $\ln N$ and $\ln \rho$. The distance to the exact result is not in it. |
+| =ln_error=                                                 | Estimated distance of $\ln k$ to the exact golden-rule rate over smooth densities of states, see above. |
+| =time_integral_factor=                                     | $N(E)$ with the whole integral over the time of the hop, over =cumulative_probability=.            |
 | =next_order=, =reactant_next_order=                        | $c$ for $N$ and for $\rho$. A negative one is contained in them.                                  |
 | =stationary_temperature_k=                                 | Temperature of the minimum of $W$.                                                               |
 | =correlation_return=                                       | As above, for the bath at this temperature.                                                      |
@@ -1131,7 +1174,7 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =warning=                                                  | As above. For the bath it compares the thermal rates at =stationary_temperature_k=.               |
 | =refusal=, =exact_refusal=, =wall_seconds=                 | As above.                                                                                        |
 
-A row is =approximate= when one of the next orders is above 0.05 or below −0.2, or when =correlation_return= is above 0.01. For two lines the energy counts in units of $[\hbar^2 F^4 / 2 m\, \delta F^2]^{1/3}$, 3.0 kcal/mol in the example:
+A row is =approximate= when one of the next orders is above 0.05 or below −0.2, when steepest descent leaves more than 0.2 of $\ln N$ or $\ln \rho$, or when =correlation_return= is above 0.01. For two lines the energy counts in units of $[\hbar^2 F^4 / 2 m\, \delta F^2]^{1/3}$, 3.0 kcal/mol in the example:
 
 | Units below the crossing | Instanton over exact rate | =status=      |
 |--------------------------+---------------------------+---------------|
@@ -1359,7 +1402,7 @@ Isotopes make some of them different. =channels= in a row has one entry for each
 | =masses_amu=               | Masses at the crossing point, in the order of the atoms in its file.       |
 | =equivalent_crossings=     | Number of crossings of this kind.                                          |
 | =rate_per_s=               | Rate through all of them.                                                  |
-| =ln_error=                 | As =ln_rate_error= or =ln_error=, for this kind.                           |
+| =ln_error=                 | As =ln_rate_error=, or as =ln_error= without the part of $\rho$.            |
 | =action=, =product_time_fraction=, =stationary_temperature_k= | Those of its path. The last one is for a fixed energy. |
 | =refusal=                  | Null, or why this kind has no rate.                                        |
 
@@ -1888,6 +1931,7 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - A mode is slow or fast by its frequency alone. For a Debye bath and for one with a strong friction the rate is then mostly too large, by up to 1.9 times in the independent test and 2.1 times in the set before it, at a coupling of 1 to 5 $k_B T$. The error bar holds this, but it is the same on both sides. One that is wider below the rate would say more. A fast bath with a driving force and a low barrier has no rate.
 - The weight that mixes the orbit at a vanishing coupling with a classical rate was chosen to fit published rates of baths. A reaction with other surfaces can need another one.
 - The surfaces are taken as harmonic for the classical rate. The other parts use them as they are, but the vibrations of the reactant are harmonic in both limits.
+- The mean-field rate has no estimate of the error of its theory. In its published form it divides by the reactant without the coupling and is too large at a strong coupling, by up to three decades for a double well. It has no value above its own crossover temperature.
 - One crossing is allowed. The rate has the coupling at the hop in the golden rule and at the crossing in the classical rate.
 
 * The soft-doublet factor is local

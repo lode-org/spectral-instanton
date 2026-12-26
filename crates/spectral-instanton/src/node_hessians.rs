@@ -14,7 +14,7 @@
 
 use rgsafemath_core::dot2;
 
-use crate::carried::{invariant_hessian, NodalCurvature};
+use crate::carried::{invariant_hessian, rigid_columns, NodalCurvature};
 use crate::error::SiError;
 use crate::pes::{
     dense_hessian, whole_hessian, BernsteinOrbit, DirectionalProduct, Pes, PesDeriv, Phase,
@@ -23,14 +23,55 @@ use crate::rigid::RigidSymmetry;
 
 /// Two times that are equal in exact arithmetic give geometries that differ in
 /// their last bits. Below this part of the largest coordinate they are one.
-const SAME_PLACE: f64 = 1.0 / (1_u64 << 44) as f64;
+///
+/// The end of a cold orbit creeps towards the minimum in steps that are not
+/// much longer, and the soft eigenvalue of the determinant needs their
+/// Hessians apart: with 2^-49 the proton model at 44 K is 6e-6 off.
+const SAME_PLACE: f64 = 2.0 * f64::EPSILON;
 
-fn same_place(a: &[f64], b: &[f64]) -> bool {
-    let largest = b.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(a, b)| (a - b).abs() <= SAME_PLACE * largest)
+/// Largest part of the stiffest curvature of the saddle that a rigid motion may
+/// have beside what the gradient says, in a molecule that turns freely.
+const RIGID_MISFIT: f64 = 1.0e-4;
+
+fn rounding_of(x: &[f64]) -> f64 {
+    SAME_PLACE * x.iter().fold(0.0_f64, |most, value| most.max(value.abs()))
+}
+
+fn same_place(a: &[f64], b: &[f64], apart: f64) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= apart)
+}
+
+/// Whether the Hessian at `x` gives a rigid motion what the gradient there says
+/// ([`rigid_columns`]). It takes one product. A surface with an outer field,
+/// or one that is no molecule at all, fails this. `stiffest` is the largest
+/// mass-weighted curvature of the saddle.
+pub(crate) fn rigid_motions_are_free<P: Pes>(
+    surface: &mut P,
+    masses: &[f64],
+    x: &[f64],
+    gradient: &[f64],
+    stiffest: f64,
+) -> Result<bool, SiError> {
+    let d = x.len();
+    let mut motion = vec![0.0; d];
+    let mut image = vec![0.0; d];
+    let weights = [1.0, -0.8, 0.6, 0.5, 0.7, -0.9];
+    for ((column, turned), weight) in rigid_columns(x, gradient)?.iter().zip(weights) {
+        for i in 0..d {
+            motion[i] += weight * column[i];
+            image[i] += weight * turned[i];
+        }
+    }
+    let product = surface.product(x, &motion)?;
+    if product.len() != d {
+        return Err(SiError::value("directional product length"));
+    }
+    let (mut misfit, mut length) = (0.0, 0.0);
+    for i in 0..d {
+        misfit += (product[i] - image[i]).powi(2) / masses[i];
+        length += motion[i] * motion[i] * masses[i];
+    }
+    Ok(misfit.sqrt() <= RIGID_MISFIT * stiffest * length.sqrt())
 }
 
 pub(crate) struct NodeHessians<'p, P> {
@@ -70,7 +111,8 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         !surface.linear_product() && !surface.curvature_without_surface_calls()
     }
 
-    /// Whether [`invariant_hessian`] holds for a free molecule on `surface`.
+    /// Whether [`invariant_hessian`] is meant for a system on `surface`. That it
+    /// holds is for [`rigid_motions_are_free`] to say.
     pub(crate) fn turns_freely(surface: &P, molecule: bool) -> bool {
         molecule && !surface.periodic() && surface.spatial_dimension().is_none_or(|n| n == 3)
     }
@@ -93,27 +135,26 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         }
     }
 
-    fn is_at(&self, index: usize, x: &[f64]) -> bool {
-        self.places
-            .get(index)
-            .is_some_and(|place| same_place(place, x))
-    }
-
     fn find(&self, x: &[f64]) -> Option<usize> {
-        (0..self.places.len()).find(|index| self.is_at(*index, x))
+        let apart = rounding_of(x);
+        // Products come column by column, and the next time follows the last.
+        [self.last, self.last + 1]
+            .into_iter()
+            .chain(0..self.places.len())
+            .find(|index| {
+                (self.places.get(*index)).is_some_and(|place| same_place(place, x, apart))
+            })
     }
 
     fn at(&mut self, x: &[f64]) -> Result<&[f64], SiError> {
         self.forget_an_older_surface();
-        if !self.is_at(self.last, x) {
-            self.last = match self.find(x) {
-                Some(known) => known,
-                None => {
-                    self.measure(vec![x.to_vec()])?;
-                    self.places.len() - 1
-                }
-            };
-        }
+        self.last = match self.find(x) {
+            Some(known) => known,
+            None => {
+                self.measure(vec![x.to_vec()])?;
+                self.places.len() - 1
+            }
+        };
         Ok(&self.hessians[self.last])
     }
 
@@ -211,7 +252,9 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
         let mut unknown: Vec<Vec<f64>> = Vec::new();
         for x in points {
             let x = x?;
-            if self.find(&x).is_none() && !unknown.iter().any(|y| same_place(y, &x)) {
+            let apart = rounding_of(&x);
+            let met = unknown.iter().any(|y| same_place(y, &x, apart));
+            if !met && self.find(&x).is_none() {
                 unknown.push(x);
             }
         }
@@ -368,7 +411,7 @@ mod tests {
         // The second geometry is the first one with other rounding.
         let nudged: Vec<f64> = BENT
             .iter()
-            .map(|x| x * (1.0 + 4.0 * f64::EPSILON))
+            .map(|x| x * (1.0 + f64::EPSILON))
             .collect();
         for x in [&BENT[..], &nudged] {
             let read = nodes.product(x, &v).expect("product");
@@ -378,10 +421,44 @@ mod tests {
         }
         assert_eq!((nodes.products, nodes.gradients), (3, 1));
         let mut elsewhere = BENT;
-        elsewhere[0] += 1e-9;
+        elsewhere[0] += 1e-14;
         nodes.product(&elsewhere, &v).expect("product");
         assert_eq!((nodes.products, nodes.gradients), (6, 2));
         assert_eq!((tally.products, tally.gradients), (6, 2));
+    }
+
+    #[test]
+    fn an_outer_field_shows_in_the_rigid_motions() {
+        /// Springs whose first atom is held to a point by a weak spring.
+        struct Held(Springs, f64);
+        impl Pes for Held {
+            fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+                let mut values = self.0.evaluate(xs, n, d, deriv);
+                if let Some(gradient) = &mut values.gradient {
+                    for c in 0..3 {
+                        gradient[c] += self.1 * xs[c];
+                    }
+                }
+                values
+            }
+            fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+                let mut product = self.0.product(x, v)?;
+                for c in 0..3 {
+                    product[c] += self.1 * v[c];
+                }
+                Ok(product)
+            }
+        }
+        for (hold, free) in [(0.0, true), (1e-2, false)] {
+            let springs = Springs {
+                generation: 0,
+                stiffness: 0.3,
+            };
+            let mut surface = Held(springs, hold);
+            let gradient = surface.evaluate(&BENT, 1, 9, 1).gradient.expect("gradient");
+            let found = rigid_motions_are_free(&mut surface, &[1.0; 9], &BENT, &gradient, 0.9);
+            assert_eq!(found.expect("a product"), free, "{hold}");
+        }
     }
 
     #[test]

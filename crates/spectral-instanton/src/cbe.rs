@@ -16,12 +16,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use readcon_core::helpers::symbol_to_atomic_number;
 
 use crate::counter::CallCounter;
-use crate::error::SiError;
+use crate::error::{ShapeContext, SiError};
 use crate::hill;
 use crate::newton::NewtonIterate;
 use crate::orbit::{self, Instanton};
 use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse, SIGN_OPEN};
-use crate::pes::{CallTally, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{
+    check_finite_batch, check_product_batch, CallTally, DirectionalProduct, Pes, PesDeriv, Phase,
+};
 use crate::spectral::{self, KB_DEFAULT};
 
 #[cfg(test)]
@@ -136,6 +138,9 @@ type CbeJet = unsafe extern "C" fn(
     *mut f64,
 );
 
+type CbeProducts =
+    unsafe extern "C" fn(i32, i32, *const f64, *const f64, *mut f64, *mut i64, *mut f64);
+
 static LIVE: AtomicBool = AtomicBool::new(false);
 
 /// Environment variable naming the H + CH4 surface library.
@@ -226,6 +231,8 @@ pub struct CbePes {
     eval: unsafe extern "C" fn(i32, *const f64, *mut f64, *mut f64, i32),
     hvp: unsafe extern "C" fn(i32, *const f64, *const f64, *mut f64, *mut i64, *mut f64),
     jet: Option<CbeJet>,
+    /// `None` for a library that was built before the symbol existed.
+    products: Option<CbeProducts>,
     ops: Cell<u64>,
     scale: Cell<f64>,
     _lib: libloading::Library,
@@ -274,6 +281,13 @@ impl CbePes {
         let jet = unsafe { lib.get::<CbeJet>(c"cbe_jet".to_bytes_with_nul()) }
             .ok()
             .map(|symbol| *symbol);
+        let products = unsafe { lib.get::<CbeProducts>(c"cbe_products".to_bytes_with_nul()) }
+            .ok()
+            .map(|symbol| *symbol);
+        let products_init =
+            unsafe { lib.get::<unsafe extern "C" fn()>(c"cbe_products_init".to_bytes_with_nul()) }
+                .ok()
+                .map(|symbol| *symbol);
         let fortran_flush = unsafe {
             lib.get::<unsafe extern "C" fn(*const i32)>(c"_gfortran_flush_i4".to_bytes_with_nul())
         }
@@ -294,6 +308,9 @@ impl CbePes {
             libc::dup2(null, 2);
             init_fn();
             hvp_init();
+            if let Some(init) = products_init {
+                init();
+            }
             if let Some(flush) = fortran_flush {
                 let stdout_unit = 6_i32;
                 flush(&stdout_unit);
@@ -309,6 +326,7 @@ impl CbePes {
             eval,
             hvp,
             jet,
+            products,
             ops: Cell::new(0),
             scale: Cell::new(0.0),
             _lib: lib,
@@ -401,6 +419,52 @@ impl CbePes {
         Ok(value)
     }
 
+    /// The products of [`Pes::products`]. The directions at one geometry go
+    /// through the gradient together, so they share the values, the divisions
+    /// and the elementary functions of the potential.
+    pub fn products(
+        &self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        let cells = check_product_batch(points, directions, n_points, n_dof, n_directions)?;
+        Self::batch_shape(points, n_points, n_dof)?;
+        let mut values = Vec::with_capacity(cells);
+        let Some(products) = self.products else {
+            for along in directions.chunks_exact(points.len().max(1)) {
+                values.extend(self.product(points, along)?);
+            }
+            check_finite_batch(&values, ShapeContext::BatchedHvpProduct)?;
+            return Ok(values);
+        };
+        values.resize(cells, 0.0);
+        let count = i32::try_from(n_directions)
+            .map_err(|_| SiError::value("CBE products along too many directions"))?;
+        let mut ops = 0i64;
+        let mut scale = 0.0;
+        unsafe {
+            products(
+                n_points as i32,
+                count,
+                points.as_ptr(),
+                directions.as_ptr(),
+                values.as_mut_ptr(),
+                &mut ops,
+                &mut scale,
+            );
+        }
+        if ops < 0 {
+            return Err(SiError::runtime("CBE product operation count wrapped"));
+        }
+        self.ops.set(ops as u64);
+        self.scale.set(scale);
+        check_finite_batch(&values, ShapeContext::BatchedHvpProduct)?;
+        Ok(values)
+    }
+
     pub fn roundoff(&self) -> f64 {
         self.ops.get() as f64 * f64::EPSILON * self.scale.get()
     }
@@ -445,6 +509,17 @@ impl Pes for CbePes {
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         CbePes::product(self, x, v)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        CbePes::products(self, points, directions, n_points, n_dof, n_directions)
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {

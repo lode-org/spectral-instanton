@@ -283,23 +283,23 @@ pub fn bead_hessians(
     let chunk = 256;
     let mut out = Vec::with_capacity(beads.len());
     for group in beads.chunks(chunk) {
-        let mut xs = Vec::with_capacity(group.len() * d * d);
-        let mut vs = vec![0.0; group.len() * d * d];
-        for (g, bead) in group.iter().enumerate() {
-            for a in 0..d {
-                xs.extend_from_slice(bead);
-                vs[(g * d + a) * d + a] = 1.0;
+        let n = group.len();
+        let xs = group.concat();
+        let mut vs = vec![0.0; d * n * d];
+        for a in 0..d {
+            for g in 0..n {
+                vs[(a * n + g) * d + a] = 1.0;
             }
         }
-        let hv = pes.product(&xs, &vs)?;
-        *products += (group.len() * d) as u64;
-        for g in 0..group.len() {
+        let hv = pes.products(&xs, &vs, n, d, d)?;
+        *products += (n * d) as u64;
+        for g in 0..n {
             let mut h = vec![0.0; d * d];
             for a in 0..d {
                 for b in 0..d {
                     // column a of H is hv of direction e_a
-                    let hab = hv[(g * d + a) * d + b];
-                    let hba = hv[(g * d + b) * d + a];
+                    let hab = hv[(a * n + g) * d + b];
+                    let hba = hv[(b * n + g) * d + a];
                     h[b * d + a] = 0.5 * (hab + hba) * inv_root[a] * inv_root[b];
                 }
             }

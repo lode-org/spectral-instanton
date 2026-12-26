@@ -276,7 +276,7 @@ The size of the effect depends on the molecule. For the pyramid of the example t
 
 With =rotation = true= the partition function of a rigid classical body goes into $k Z$ and into the partition function of the reactant before the inversion. The body in $k Z$ is the molecule at the hop. The average of these rows over the energy is the rate at a temperature.
 
-=angular_momenta = [0, 10, 20]= gives $k(E, J)$. The energy is again the whole one, and $J$ stays the same on the way. The energy moves freely between the vibrations and the $2 J + 1$ levels of the rotation about the body, which are those of a rigid asymmetric top. The $2 J + 1$ directions in space cancel in the rate. The path is that without rotation, so the centrifugal force does not change it. The refusal of an energy below the lowest level of the product does not count the rotation of the product.
+=angular_momenta = [0, 10, 20]= gives $k(E, J)$. The energy is again the whole one, and $J$ stays the same on the way. The energy moves freely between the vibrations and the $2 J + 1$ levels of the rotation about the body, which are those of a rigid asymmetric top. The $2 J + 1$ directions in space cancel in the rate. The path is that without rotation, so the centrifugal force does not change it. The reactant and the product have their lowest level with this $J$, each with the rotation at its own minimum, and an energy below one of them is refused.
 
 Symmetry numbers are in no rate of a molecule. The sum over the equivalent crossings contains them.
 

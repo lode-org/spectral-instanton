@@ -606,7 +606,7 @@ impl StatisticalCrossing {
     fn require_level(&self, rotation: Rotation, energy: f64) -> Result<(), NoResult> {
         require_bound_energy(energy)?;
         match &self.reactant.rotor {
-            Some(rotor) => require_rotation(rotor, rotation, 0.0, energy),
+            Some(rotor) => require_rotation("reactant", rotor, rotation, 0.0, energy),
             None => Ok(()),
         }
     }

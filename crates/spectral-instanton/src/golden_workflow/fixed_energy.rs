@@ -179,16 +179,17 @@ pub(super) fn require_level(state: &str, level: f64, energy: f64) -> Result<(), 
     ))
 }
 
-/// Refusal of an energy at or below the lowest level that the reactant has with this rotation.
+/// Refusal of an energy at or below the lowest level that a state has with this rotation.
 /// `vibrational` is its lowest level without the rotation.
 pub(super) fn require_rotation(
+    state: &str,
     rotor: &Rotor,
     rotation: Rotation,
     vibrational: f64,
     energy: f64,
 ) -> Result<(), NoResult> {
     let Rotation::Momentum(_) = rotation else {
-        return require_level("reactant", vibrational, energy);
+        return require_level(state, vibrational, energy);
     };
     let level = vibrational + rotor.lowest_level(rotation)?;
     if energy > level {
@@ -197,7 +198,7 @@ pub(super) fn require_rotation(
     Err(NoResult::new(
         "no-rate",
         format!(
-            "the reactant has no state at this energy: its lowest level with this angular momentum is at {:.2} kcal/mol",
+            "the {state} has no state at this energy: its lowest level with this angular momentum is at {:.2} kcal/mol",
             level / KCAL_MOL
         ),
     ))

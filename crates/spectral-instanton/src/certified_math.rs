@@ -8,7 +8,9 @@ use crate::error::SiError;
 /// roundoff.
 ///
 /// The certified routes take the elementary functions of an `f64` from
-/// `rgsafemath-core`. The measured error of a certified kernel stays below
+/// `rgsafemath-core`, the logarithm of a two-word number from `twofloat` and
+/// the functions of an interval from `maryada`. The steps are for the first
+/// kind. The measured error of a certified kernel stays below
 /// [`rgsafemath_core::elem::ELEM_CERTIFIED_MAX_ULP`]. `acos` and `atan2` also
 /// round the argument of an arctangent, and stay below six steps. Eight steps
 /// cover them all.

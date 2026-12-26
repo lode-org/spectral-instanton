@@ -36,6 +36,13 @@ Where the bend or an internal rotation is integrated, `path_of_integrated_mode`
 is what \(\Gamma\) loses when that mode is held. It is taken off, so that the
 integral and the first order count every mode once.
 
+At and above \(T_c\) the bend is integrated at the saddle, classically and without
+the change of the barrier frequency with the bend. Its first order is then that of
+this integral alone. With \(u\) the harmonic action of the bend, the action
+\(u+au^2+cu^{3/2}\) and the prefactor \(e^{bu}\) give \(b-2a+3c^2\) as the mean over
+the directions. The quantum part of the bend and its coupling to the barrier are not
+in the integral and stay in \(\Gamma_\mathrm{top}\).
+
 At the barrier top the flux \(\tfrac12\omega/\sin(\tfrac12\beta\omega)\) takes the
 place of \(1/\sin(\tfrac12\beta\omega)\), and the first-order change of \(\omega\) is
 part of \(\Gamma\).

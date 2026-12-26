@@ -23,7 +23,7 @@ use crate::{
     Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError, AMU,
     KB_DEFAULT,
 };
-use crate::forcegate::{LARGEST_ENERGY_JUMP, WRONG_STATE};
+use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
 use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile};
 
 pub(crate) const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
@@ -35,12 +35,11 @@ const OTHER_PRODUCT_STEPS: [f64; 3] = [0.9, 1.1, 0.5];
 /// Largest change of a central difference when its step doubles, by the largest curvature met
 /// so far. AM1 of hydroxymethylene stays below 0.004, and a wrong state gives about 1.
 const LARGEST_STEP_CHANGE: f64 = 0.05;
-/// Hartree/bohr. What an electronic-structure code leaves in a gradient is smaller.
-const SMALLEST_GRADIENT_JUMP: f64 = 1.0e-4;
 
 mod anharmonic;
 mod crossover;
 mod rate_constant;
+mod saddle;
 mod text;
 mod uniform;
 
@@ -55,6 +54,7 @@ pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
     RowRateConstants, SpeciesSummary,
 };
+pub use saddle::SaddleShift;
 pub use uniform::RateRoute;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -142,8 +142,9 @@ pub struct WorkflowConfig {
     /// solve every orbit a second time.
     #[serde(default)]
     pub uniform: Option<bool>,
-    /// Integrate the rate over a soft, doubly degenerate bend of the orbit.
-    /// Default: yes with `kind = "cbe"` on the chirped route and no otherwise.
+    /// Integrate the rate over a soft, doubly degenerate bend of the orbit: at
+    /// every temperature or at none. Default: with `kind = "cbe"` on the chirped
+    /// route where the recommended rate needs it, and nowhere otherwise.
     #[serde(default)]
     pub bend_integral: Option<bool>,
     /// Integrate the rate over a hindered internal rotation. Default: no.
@@ -364,6 +365,10 @@ pub struct WorkflowReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hvp: Option<HvpSource>,
     pub geometry: Option<String>,
+    /// The saddle that the rates refer to. Absent when it is the geometry of
+    /// the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saddle: Option<SaddleShift>,
     /// `None` when the surface is not one of potlibc.
     pub charge: Option<crate::SurfaceCharge>,
     pub provenance: Provenance,
@@ -402,6 +407,9 @@ pub struct RateRecord {
     pub ln_kappa: Option<f64>,
     pub stopping_bar: StoppingBar,
     pub evaluations: Evaluations,
+    /// The calls of `evaluations` and of every other rate and estimate of the
+    /// row. `None` on a refused row.
+    pub total_evaluations: Option<TotalEvaluations>,
     pub components: RateComponents,
     pub orbit: OrbitSummary,
     /// The rate that holds through the crossover.
@@ -409,8 +417,11 @@ pub struct RateRecord {
     /// Why there is no plain rate in a row that has the uniform one.
     pub plain_refusal: Option<Refusal>,
     /// The rate integrated over the bend and the Gaussian rate, side by side.
-    /// `None` when the bend is not integrated on this surface.
+    /// `None` when the bend is not integrated in this row.
     pub bend: Option<BendSummary>,
+    /// What decided whether the bend is integrated. `None` where the
+    /// configuration or a refused orbit decides it.
+    pub bend_estimate: Option<BendEstimate>,
     /// The rate integrated over an internal rotation and the Gaussian rate,
     /// side by side. `None` when the configuration names no rotation.
     pub internal_rotation: Option<RotationSummary>,
@@ -436,8 +447,8 @@ fn above_target(
     }
     let source = match (formula, products) {
         (Some(RateFormula::Gaussian), Some(products)) if products > 0.0 => format!(
-            "the Hessian-vector products are differences of forces, and their estimated error of \
-             {products:.1e} is added after the target was checked"
+            "products that are differences of forces, or noise of the forces at the saddle, leave \
+             an estimated error of {products:.1e}, which is added after the target was checked"
         ),
         (Some(RateFormula::BendIntegrated | RateFormula::RotationIntegrated), _) => {
             "the target does not limit the error of the integral over the soft mode".to_string()
@@ -486,6 +497,21 @@ pub struct BendSummary {
     pub beads: Option<[usize; 2]>,
     pub evaluations: IntegralEvaluations,
     /// Why there is no integrated rate next to a Gaussian one.
+    pub refusal: Option<String>,
+}
+
+/// How far the bend would move the rate: the plain one, from a small part of the
+/// integral, and at and above the crossover the uniform one, from the potential
+/// of the bend at the saddle.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BendEstimate {
+    /// Estimate of `ln κ` integrated over the bend less the one without it.
+    pub shift: Option<f64>,
+    /// Error of the integral at the saddle. `None` below the crossover, where
+    /// nothing measures the estimate.
+    pub bar: Option<f64>,
+    pub evaluations: UniformCalls,
+    /// Why there is no estimate. The bend then counts as soft.
     pub refusal: Option<String>,
 }
 
@@ -696,13 +722,13 @@ pub struct StoppingBar {
     /// with the direct determinant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpolation: Option<f64>,
-    /// Estimated error of `ln κ` from products that are differences of
-    /// forces. `None` where it is not estimated.
+    /// Estimated error of `ln κ` from products that are differences of forces,
+    /// and from what noisy forces leave of the distance to the saddle. `None`
+    /// where it is not estimated.
     pub products: Option<f64>,
     /// Whether `total` is at most the target. It can be more in a row that has
-    /// a rate, because two errors are not known when a rate is accepted: that
-    /// of products that are differences of forces, and that of the integral
-    /// over a soft mode.
+    /// a rate, because two errors are not known when a rate is accepted:
+    /// [`Self::products`], and that of the integral over a soft mode.
     pub target_met: Option<bool>,
     /// Why `total` is above the target.
     pub above_target: Option<String>,
@@ -744,6 +770,57 @@ pub struct Evaluations {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orbit_fallback: Option<String>,
     pub gpridge: Option<GpridgeStats>,
+}
+
+/// Every surface call of a row, without those of `[anharmonic]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct TotalEvaluations {
+    pub forces: u64,
+    pub hvps: u64,
+    pub hessians: Option<u64>,
+    /// A gradient counts one, a product that is not a difference of `forces`
+    /// two, and a whole Hessian one such product for each coordinate. `None`
+    /// with gpridge, whose products come from the fit.
+    pub gradient_equivalents: Option<u64>,
+}
+
+impl TotalEvaluations {
+    /// The calls of `row` on a surface of `coordinates` coordinates. `surface` has
+    /// all calls so far. A row without a plain rate does not say how its products
+    /// were made.
+    fn of_row(row: &RateRecord, coordinates: usize, surface: &SurfaceSnapshot) -> Option<Self> {
+        if row_is_refused(row.status, row.refusal.is_some()) {
+            return None;
+        }
+        let plain = &row.evaluations;
+        // An engine counts the forces of its differenced products in `forces`.
+        let engine = surface.force_calls.is_some();
+        let exact = surface.exact_hvps.is_some_and(|exact| exact > 0);
+        let bend = row.bend.as_ref().map(|bend| &bend.evaluations);
+        let turn = (row.internal_rotation.as_ref()).map(|turn| &turn.evaluations);
+        let integrals = bend.into_iter().chain(turn);
+        let uniform = row.uniform.as_ref().map(|uniform| uniform.evaluations);
+        let estimate = (row.bend_estimate.as_ref()).map(|estimate| estimate.evaluations);
+        let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
+            .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
+            .chain(
+                (uniform.into_iter().chain(estimate))
+                    .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
+            );
+        let mut total = Self::default();
+        for (forces, hvps, hessians) in parts {
+            total.forces += forces;
+            total.hvps += hvps;
+            if let Some(more) = hessians {
+                total.hessians = Some(total.hessians.unwrap_or(0) + more);
+            }
+        }
+        let products = if engine && !exact { 0 } else { total.hvps };
+        let columns = total.hessians.unwrap_or(0) * coordinates as u64;
+        total.gradient_equivalents =
+            (plain.gpridge.is_none()).then(|| total.forces + 2 * (products + columns));
+        Some(total)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -910,6 +987,7 @@ pub fn execute(
             .geometry
             .as_ref()
             .map(|path| path.display().to_string()),
+        saddle: None,
         charge: None,
         provenance,
         crossover: None,
@@ -988,6 +1066,8 @@ fn run_surface(
                         uniform: None,
                         plain_refusal: None,
                         bend: None,
+                        bend_estimate: None,
+                        total_evaluations: None,
                         internal_rotation: None,
                         anharmonic: None,
                         refusal: None,
@@ -1009,6 +1089,7 @@ fn run_surface(
                 config,
                 &mut barrier.clone(),
                 &system,
+                &saddle::Left::default(),
                 || eckart_options(config),
                 vec![],
                 report,
@@ -1047,6 +1128,10 @@ fn run_surface(
                         1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
                     anharmonic::finish(row, beta, &mut |_| Ok(Vec::new()));
                 }
+            }
+            for row in &mut report.results {
+                row.total_evaluations =
+                    TotalEvaluations::of_row(row, 1, &SurfaceSnapshot::default());
             }
         }
         PesConfig::Proton => {
@@ -1618,6 +1703,29 @@ fn run_generic_monitored<P: Pes + Send>(
         Option<&FreeCoordinates>,
     ) -> Result<Option<f64>, SiError>,
 ) {
+    let before = monitor(pes);
+    let found = match &before.failure {
+        Some(reason) => Err(SiError::runtime(reason.clone())),
+        None => settle(config, geometry, saddle_energy, pes, report),
+    };
+    let after = monitor(pes);
+    let (settled, saddle_energy, left) = match found {
+        Ok(found) => found,
+        Err(error) => {
+            // A failed engine call answers with zeros and explains more.
+            let reason = after.failure;
+            for &temperature in command_temperatures(config, command) {
+                let error = (reason.as_ref())
+                    .map_or_else(|| error.clone(), |reason| SiError::runtime(reason.clone()));
+                (report.results).push(refused(temperature, error, Instant::now()));
+            }
+            return;
+        }
+    };
+    if let (Some(saddle), Some(_)) = (&mut report.saddle, after.force_calls) {
+        saddle.forces = calls_between(&before, &after);
+    }
+    let geometry = settled.as_ref().unwrap_or(geometry);
     let atoms = orbit_atoms(config, geometry);
     let free = free_coordinates(&config.system, geometry);
     match &free {
@@ -1627,6 +1735,7 @@ fn run_generic_monitored<P: Pes + Send>(
             geometry,
             None,
             saddle_energy,
+            &left,
             pes,
             report,
             &mut monitor,
@@ -1641,6 +1750,7 @@ fn run_generic_monitored<P: Pes + Send>(
             geometry,
             Some(free),
             saddle_energy,
+            &left,
             &mut FreeSurface { surface: pes, free },
             report,
             |pes: &mut FreeSurface<'_, P>| monitor(pes.surface),
@@ -1663,10 +1773,50 @@ fn run_generic_monitored<P: Pes + Send>(
         command,
         geometry,
         saddle_energy,
+        &left,
         pes,
         report,
         |pes| monitor(pes).failure,
     );
+}
+
+/// The geometry of the saddle where the file misses it, the energy there, and
+/// what the noise of the forces leaves uncertain about it.
+fn settle<P: Pes>(
+    config: &WorkflowConfig,
+    geometry: &Geometry,
+    energy: f64,
+    pes: &mut P,
+    report: &mut WorkflowReport,
+) -> Result<(Option<Geometry>, f64, saddle::Left), SiError> {
+    let given = &geometry.coordinates_bohr;
+    let system = &config.system;
+    let (found, left) = match free_coordinates(system, geometry) {
+        None => {
+            let (molecule, periodic) = (system.molecule, system.periodic);
+            let search =
+                saddle::locate(config, pes, given, &geometry.masses_au, molecule, periodic)?;
+            let point = |saddle: saddle::Saddle| (saddle.x.clone(), saddle);
+            (search.saddle.map(point), search.left)
+        }
+        Some(free) => {
+            let mut surface = FreeSurface {
+                surface: pes,
+                free: &free,
+            };
+            let (start, masses) = (free.start(), free.masses());
+            let search = saddle::locate(config, &mut surface, start, masses, false, false)?;
+            let point = |saddle: saddle::Saddle| (free.point(&saddle.x), saddle);
+            (search.saddle.map(point), search.left)
+        }
+    };
+    let Some((x, saddle)) = found else {
+        return Ok((None, energy, left));
+    };
+    report.saddle = Some(saddle.shift(&x, given, energy));
+    let mut settled = geometry.clone();
+    settled.coordinates_bohr = x;
+    Ok((Some(settled), saddle.energy, left))
 }
 
 /// The rows of a surface in the coordinates that the solver moves. `sample`
@@ -1678,6 +1828,7 @@ fn run_rows<P: Pes>(
     geometry: &Geometry,
     free: Option<&FreeCoordinates>,
     saddle_energy: f64,
+    left: &saddle::Left,
     pes: &mut P,
     report: &mut WorkflowReport,
     mut monitor: impl FnMut(&mut P) -> SurfaceSnapshot,
@@ -1690,6 +1841,17 @@ fn run_rows<P: Pes>(
     ) -> Result<Option<f64>, SiError>,
     sample: impl Fn(&mut P, f64, &CosineOrbit<'_>) -> Result<(OrbitFile, u64), SiError>,
 ) {
+    // The noise that shows in the products also leaves the saddle uncertain.
+    let mut step_error =
+        |system: &ColdSystem<'_>, beta: f64, products: Differenced<'_>, calls: u64, free| {
+            let error = step_error(system, beta, products, calls, free)?;
+            let left = left.error(beta)?;
+            Ok::<_, SiError>(
+                error
+                    .map(|error| error + left)
+                    .or((left > 0.0).then_some(left)),
+            )
+        };
     let writes_orbit = config.orbit_file(command).is_some();
     let turning = |orbit: Option<&Orbit>| orbit.and_then(|orbit| turning_points(orbit, free));
     let mut previous = monitor(pes);
@@ -1714,6 +1876,7 @@ fn run_rows<P: Pes>(
         periodic: moves(config.system.periodic),
     };
     let mut orbits = Vec::new();
+    let mut straight = Vec::new();
     // `execute` asked for the energy at the saddle before this loop. The first
     // accepted row of the uniform route counts it.
     let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
@@ -1811,6 +1974,11 @@ fn run_rows<P: Pes>(
                 current = monitor(pes);
                 failure.map(|()| row)
             }
+            // Above the crossover there is no orbit.
+            (Ok(row), None) => left.error(beta).map(|error| {
+                products = (error > 0.0).then_some(error);
+                row
+            }),
             (result, _) => result,
         };
         let surface_failure = current.failure.as_deref();
@@ -1844,62 +2012,27 @@ fn run_rows<P: Pes>(
             *requests = asked;
         }
         previous = current;
-        if !failed && integrates_bend(config) && takes_integral(&record) {
-            let mut before_bent = None;
-            let mut rate = crate::bend::integrated_rate_watched(
+        // The rate over the bend of a row that has a rate is integrated below, once
+        // it is known whether the recommended one needs it.
+        // The correction needs the integral while the orbit is at hand.
+        let needed = config.bend_integral == Some(true)
+            || config.anharmonic.is_some()
+            || record.refusal.is_some();
+        if !failed && integrates_bend(config) && takes_integral(&record) && needed {
+            previous = integrate_bend(
                 pes,
                 &system,
                 effective,
-                &BendSettings::default(),
-                |pes| before_bent = Some(monitor(pes)),
+                &mut record,
+                &previous,
+                &mut monitor,
+                |orbit, calls| step_error(&system, beta, Differenced::Along(orbit), calls, free),
+                |pes, rate| {
+                    report.orbit_file = sample_orbit(pes, rate)?;
+                    Ok(())
+                },
+                turning,
             );
-            let mut bend_failure = None;
-            if let (Ok(bend), Some(before)) = (&mut rate, &before_bent) {
-                let after = monitor(pes);
-                bend_failure = after.failure.clone();
-                let calls = calls_between(before, &after);
-                match (bend.bent_orbit.as_ref())
-                    .map(|orbit| step_error(&system, beta, Differenced::Along(orbit), calls, free))
-                {
-                    Some(Ok(error)) => products = error,
-                    Some(Err(error)) => rate = Err(error),
-                    None => {}
-                }
-            }
-            // A straight orbit with more negative modes gives no rate. The row then counts
-            // the bent orbit, and so does the orbit file.
-            if record.refusal.is_some() {
-                rate = rate.and_then(|mut bend| {
-                    if bend.gaussian_orbit == GaussianOrbit::Bent {
-                        let counted = bend.gaussian.forces;
-                        report.orbit_file = sample_orbit(pes, &mut bend.gaussian)?;
-                        bend.forces += bend.gaussian.forces - counted;
-                    }
-                    Ok(bend)
-                });
-            }
-            let current = monitor(pes);
-            let failure = before_bent
-                .as_ref()
-                .and_then(|snapshot| snapshot.failure.as_deref())
-                .or(bend_failure.as_deref())
-                .or(current.failure.as_deref());
-            if let Some(reason) = failure {
-                rate = Err(SiError::runtime(reason));
-            }
-            if let Ok(bend) = &mut rate {
-                let error = products.unwrap_or(0.0);
-                bend.gaussian.bar += error;
-                bend.bar.gaussian += error;
-            }
-            let bent = (rate.as_ref().ok()).and_then(|bend| turning(bend.bent_orbit.as_ref()));
-            apply_bend(&mut record, rate);
-            if record.formula == Some(RateFormula::BendIntegrated) {
-                record.orbit.turning_points = bent;
-                record.stopping_bar.products = products;
-            }
-            apply_integral_delta(&mut record, &previous, before_bent.as_ref(), &current);
-            previous = current;
             record.wall_seconds = started.elapsed().as_secs_f64();
         }
         if config.internal_rotation.is_some()
@@ -2002,6 +2135,9 @@ fn run_rows<P: Pes>(
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }
         }
+        let undecided =
+            integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
+        straight.push(orbit.filter(|_| undecided));
         // A row that a soft mode was integrated for has another orbit.
         orbits.push(solved.filter(|_| record.formula == Some(RateFormula::Gaussian)));
         report.results.push(record);
@@ -2010,11 +2146,62 @@ fn run_rows<P: Pes>(
         config,
         pes,
         &system,
+        left,
         || cold_options(config),
         orbits,
         report,
         &mut monitor,
     );
+    for (row, orbit) in report.results.iter_mut().zip(straight) {
+        if let Some(orbit) = orbit {
+            let started = Instant::now();
+            let kelvin = effective_temperature(config, row.temperature_k);
+            let beta = 1.0 / (KB_DEFAULT * kelvin);
+            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                crate::bend::estimated_shift(pes, &system, beta, &orbit)
+            });
+            row.bend_estimate = Some(BendEstimate {
+                shift: shift.as_ref().ok().copied(),
+                bar: None,
+                evaluations,
+                refusal: shift.err().map(|error| error.to_string()),
+            });
+            if crossover::needs_bend(row) {
+                let before = monitor(pes);
+                integrate_bend(
+                    pes,
+                    &system,
+                    kelvin,
+                    row,
+                    &before,
+                    &mut monitor,
+                    |orbit, calls| {
+                        step_error(&system, beta, Differenced::Along(orbit), calls, free)
+                    },
+                    |_, _| Ok(()),
+                    turning,
+                );
+            }
+            row.wall_seconds += started.elapsed().as_secs_f64();
+        } else if crossover::needs_bend_at_rest(config, row) {
+            let started = Instant::now();
+            let kelvin = effective_temperature(config, row.temperature_k);
+            let beta = 1.0 / (KB_DEFAULT * kelvin);
+            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                crate::bend::shift_at_rest(pes, &system, beta)
+            });
+            row.bend_estimate = Some(BendEstimate {
+                shift: shift.as_ref().ok().map(|(shift, _)| *shift),
+                bar: shift.as_ref().ok().map(|(_, error)| *error),
+                evaluations,
+                refusal: shift.err().map(|error| error.to_string()),
+            });
+            row.wall_seconds += started.elapsed().as_secs_f64();
+        }
+        crossover::settle(config, row);
+        let coordinates = geometry.coordinates_bohr.len();
+        row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
+    }
     anharmonic::near_crossover(
         config,
         pes,
@@ -2023,9 +2210,77 @@ fn run_rows<P: Pes>(
         report,
         |pes| monitor(pes).failure,
     );
-    for row in &mut report.results {
-        row.warning = crossover::soft_mode_warning(config, row);
+}
+
+/// Integrate the rate of `record` over the soft bend, and return the calls of the
+/// surface after it. `before` has those before it. `keep` takes the bent orbit
+/// that replaces a straight one of index 3.
+#[allow(clippy::too_many_arguments)]
+fn integrate_bend<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    kelvin: f64,
+    record: &mut RateRecord,
+    before: &SurfaceSnapshot,
+    monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+    mut step_error: impl FnMut(&Orbit, u64) -> Result<Option<f64>, SiError>,
+    mut keep: impl FnMut(&mut P, &mut ColdRate) -> Result<(), SiError>,
+    turning: impl Fn(Option<&Orbit>) -> Option<[Vec<[f64; 3]>; 2]>,
+) -> SurfaceSnapshot {
+    let mut products = record.stopping_bar.products;
+    let mut before_bent = None;
+    let mut rate = crate::bend::integrated_rate_watched(
+        pes,
+        system,
+        kelvin,
+        &BendSettings::default(),
+        |pes| before_bent = Some(monitor(pes)),
+    );
+    let mut bend_failure = None;
+    if let (Ok(bend), Some(before)) = (&mut rate, &before_bent) {
+        let after = monitor(pes);
+        bend_failure = after.failure.clone();
+        let calls = calls_between(before, &after);
+        match (bend.bent_orbit.as_ref()).map(|orbit| step_error(orbit, calls)) {
+            Some(Ok(error)) => products = error,
+            Some(Err(error)) => rate = Err(error),
+            None => {}
+        }
     }
+    // A straight orbit with more negative modes gives no rate. The row then counts
+    // the bent orbit, and so does the orbit file.
+    if record.refusal.is_some() {
+        rate = rate.and_then(|mut bend| {
+            if bend.gaussian_orbit == GaussianOrbit::Bent {
+                let counted = bend.gaussian.forces;
+                keep(pes, &mut bend.gaussian)?;
+                bend.forces += bend.gaussian.forces - counted;
+            }
+            Ok(bend)
+        });
+    }
+    let current = monitor(pes);
+    let failure = before_bent
+        .as_ref()
+        .and_then(|snapshot| snapshot.failure.as_deref())
+        .or(bend_failure.as_deref())
+        .or(current.failure.as_deref());
+    if let Some(reason) = failure {
+        rate = Err(SiError::runtime(reason));
+    }
+    if let Ok(bend) = &mut rate {
+        let error = products.unwrap_or(0.0);
+        bend.gaussian.bar += error;
+        bend.bar.gaussian += error;
+    }
+    let bent = (rate.as_ref().ok()).and_then(|bend| turning(bend.bent_orbit.as_ref()));
+    apply_bend(record, rate);
+    if record.formula == Some(RateFormula::BendIntegrated) {
+        record.orbit.turning_points = bent;
+        record.stopping_bar.products = products;
+    }
+    apply_integral_delta(record, before, before_bent.as_ref(), &current);
+    current
 }
 
 /// Where the atoms of the orbit turn round, in Angstrom.
@@ -2348,6 +2603,8 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         uniform: None,
         plain_refusal: None,
         bend: None,
+        bend_estimate: None,
+        total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
         refusal: None,
@@ -2371,6 +2628,8 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         uniform: None,
         plain_refusal: None,
         bend: None,
+        bend_estimate: None,
+        total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
         refusal: Some(Refusal {
@@ -4373,6 +4632,33 @@ mod tests {
     }
 
     #[test]
+    fn a_differenced_product_is_counted_once_without_a_plain_rate() {
+        let mut row = gaussian_row(8.0);
+        row.evaluations = Evaluations::default();
+        row.bend_estimate = Some(BendEstimate {
+            evaluations: UniformCalls {
+                forces: 300,
+                hvps: 100,
+                hessians: None,
+            },
+            ..BendEstimate::default()
+        });
+        for (force_calls, exact_hvps, equivalents) in [
+            (None, None, 500),
+            (Some(300), Some(0), 300),
+            (Some(300), Some(100), 500),
+        ] {
+            let surface = SurfaceSnapshot {
+                force_calls,
+                exact_hvps,
+                ..SurfaceSnapshot::default()
+            };
+            let total = TotalEvaluations::of_row(&row, 18, &surface).expect("a rate");
+            assert_eq!(total.gradient_equivalents, Some(equivalents));
+        }
+    }
+
+    #[test]
     fn a_refused_row_takes_no_surface_delta() {
         let before = SurfaceSnapshot {
             force_calls: Some(10),
@@ -4428,6 +4714,8 @@ mod tests {
             components: RateComponents::default(),
             orbit: OrbitSummary::default(),
             bend: None,
+            bend_estimate: None,
+            total_evaluations: None,
             internal_rotation: None,
             anharmonic: None,
             refusal: None,
@@ -4550,11 +4838,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,warning,charge,charge_note"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,warning,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,charge,charge_note"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -4625,6 +4913,7 @@ mod tests {
             &config,
             &mut barrier,
             &system,
+            &saddle::Left::default(),
             || eckart_options(&config),
             vec![],
             &mut report,
@@ -4700,6 +4989,7 @@ mod tests {
             &config,
             &mut barrier.clone(),
             &system,
+            &saddle::Left::default(),
             || eckart_options(&config),
             vec![],
             &mut report,
@@ -4734,6 +5024,8 @@ mod tests {
                 target_met: Some(false),
                 above_target: Some("the bar is above the target".to_string()),
             },
+            bend_estimate: None,
+            total_evaluations: None,
             evaluations: Evaluations {
                 forces: 8,
                 solver_force_requests: Some(4),
@@ -4931,6 +5223,7 @@ mod tests {
             pes: "toy".to_string(),
             hvp: None,
             geometry: None,
+            saddle: None,
             charge: None,
             provenance: Provenance {
                 git_sha: "0".to_string(),

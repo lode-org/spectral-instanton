@@ -436,6 +436,11 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         Ok(self.reduce(all, n_geom))
     }
 
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        let (energy, gradient) = self.surface.settled(&self.free.point(x))?;
+        Ok((energy, self.free.gradient(&gradient)))
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         let product = self
             .surface

@@ -52,19 +52,22 @@ pub struct AnharmonicSummary {
     /// not hold, less that of the reactants.
     pub correction: Option<f64>,
     pub bar: AnharmonicBar,
-    /// The formula that is corrected, and its `ln κ`.
+    /// The formula that is corrected, and its `ln κ`. It is the rate before the
+    /// integral over a soft mode, also where `recommended` holds that integral.
     pub formula: Option<&'static str>,
     pub formula_ln_kappa: Option<f64>,
     /// The mode that is integrated and not expanded, and the change of `ln κ`
-    /// by its integral. Zero where `formula` is that integral.
+    /// by its integral. Zero where `formula` is that integral. At and above the
+    /// crossover it is the bend at the saddle.
     pub integrates: Option<&'static str>,
     pub integrated_mode: Option<f64>,
     /// `Γ` of the orbit with all of its modes, or without the integrated one
     /// where the orbit is unstable against it. Next to the crossover and above
     /// it, the mean over the energy of the orbits, at a fixed energy.
     pub path: Option<f64>,
-    /// The part of `path` that belongs to the integrated mode. It is not in
-    /// `correction`.
+    /// The first order of what is integrated. It is not in `correction`. The
+    /// integral at the saddle is classical in the bend and leaves out how the
+    /// bend changes along the path, so both of these stay in `correction`.
     pub path_of_integrated_mode: Option<f64>,
     /// What the barrier top adds to `κ` to first order beyond the orbits below
     /// it. Absent far below the crossover.
@@ -101,6 +104,8 @@ struct Parts {
     /// `β/β_c` of a row that needs the orbits of [`Crossing`].
     near: Option<f64>,
     crossing: Option<Through>,
+    /// Numerical error of `path_of_integrated_mode` at the saddle.
+    of_mode_bar: f64,
 }
 
 impl Parts {
@@ -123,7 +128,8 @@ struct Through {
 /// Estimates, not bounds.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct AnharmonicBar {
-    /// Numerical error of `correction`: the next three.
+    /// Numerical error of `correction`: the next three, and at the saddle that of
+    /// `path_of_integrated_mode`.
     pub numerical: Option<f64>,
     /// Change at the last doubling of the beads.
     pub beads: Option<f64>,
@@ -542,6 +548,7 @@ pub(super) fn near_crossover<P: Pes>(
     let mut first = true;
     for row in &mut report.results {
         let Some(ratio) = near(row) else { continue };
+        let at_rest = crossover::shift_at_rest(row).is_some();
         let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
         let Some(summary) = &mut row.anharmonic else {
             continue;
@@ -572,6 +579,15 @@ pub(super) fn near_crossover<P: Pes>(
                 summary.bar.zero_point_push = sum.push_at_energy;
             }
             summary.parts.crossing = Some(through);
+            if at_rest {
+                let (first, bar, [hvps, forces]) =
+                    crate::bend::first_order_at_rest(pes, system, beta)?;
+                summary.integrates = Some("bend");
+                summary.path_of_integrated_mode = Some(first);
+                summary.parts.of_mode_bar = bar;
+                summary.evaluations.hvps += hvps;
+                summary.evaluations.forces += forces;
+            }
             Ok(())
         };
         if let Err(error) = give(summary) {
@@ -723,6 +739,24 @@ pub(super) fn finish(
         return;
     };
     let parts = std::mem::take(&mut summary.parts);
+    if base.holds_mode && parts.crossing.is_some() {
+        summary.refusal = Some(
+            "the orbit is unstable against the integrated mode, and the integral over the energy \
+             next to the crossover needs stable ones"
+                .to_string(),
+        );
+        return;
+    }
+    // A mode counts as integrated only where both its integral and the first order
+    // of that integral are known.
+    let integral = base
+        .integral
+        .filter(|_| summary.path_of_integrated_mode.is_some());
+    if integral.is_none() && !base.holds_mode {
+        summary.path_of_integrated_mode = None;
+        summary.integrates = None;
+    }
+    let (integral, integral_bar) = integral.unwrap_or_default();
     let terms = match reactants(beta) {
         Ok(terms) => terms,
         Err(reason) => {
@@ -763,7 +797,7 @@ pub(super) fn finish(
         (whole, leading, resummation) = (gamma - apart, 0.0, 0.0);
         summary.path = Some(gamma);
     }
-    let numerical = summary.numerical();
+    let numerical = summary.numerical() + parts.of_mode_bar;
     let correction = whole - integrated;
     // The first order alone. The rest of the correction replaces the shape that
     // the uniform formula continues to where there is no orbit.
@@ -805,15 +839,14 @@ pub(super) fn finish(
     };
     summary.formula = Some(base.formula);
     summary.formula_ln_kappa = Some(base.ln_kappa);
-    summary.integrated_mode = summary.integrates.map(|_| base.integrated);
+    summary.integrated_mode = summary.integrates.map(|_| integral);
     if summary.warning.is_some() {
         return;
     }
-    summary.ln_kappa = Some(base.ln_kappa + base.integrated + correction);
+    summary.ln_kappa = Some(base.ln_kappa + integral + correction);
     // Next to the crossover the value of the formula cancels, and with it its bar.
     let formula_bar = parts.crossing.as_ref().map_or(base.bar, |_| Some(0.0));
-    summary.ln_kappa_bar =
-        (formula_bar.zip(base.integral_bar)).map(|(bar, more)| bar + more + numerical);
+    summary.ln_kappa_bar = formula_bar.map(|bar| bar + integral_bar + numerical);
 }
 
 /// The rate that the correction belongs to.
@@ -823,72 +856,57 @@ struct Base {
     /// Error of the calculation. The first order along the path, which the bar
     /// of the uniform formula estimates, is in the correction.
     bar: Option<f64>,
-    /// Change of `ln κ` by the integral over a soft mode that the formula
-    /// keeps harmonic.
-    integrated: f64,
-    /// What that integral adds to `bar`.
-    integral_bar: Option<f64>,
+    /// `formula` is the rate integrated over a soft mode, about an orbit that is
+    /// unstable against it.
+    holds_mode: bool,
+    /// Change of `ln κ` by the integral over a soft mode that `formula` keeps
+    /// harmonic, and its own error. The recommended rate can hold it already.
+    integral: Option<(f64, f64)>,
 }
 
 impl Base {
     fn of(row: &RateRecord) -> Option<Self> {
         let best = crossover::best(row)?;
-        let (mut ln_kappa, mut bar) = (best.ln_kappa, best.numerical);
-        let mut formula = match &row.recommended {
-            Some(best) => best.formula.name(),
-            None => row.formula?.name(),
-        };
-        // The plain rate stands in for the uniform one where the two agree within
-        // a bar that is wider than the one here. What the continued shape and the
-        // choice of orbits change is not in the correction.
+        if let Some(formula) = crossover::integrated_formula(row) {
+            return Some(Self {
+                formula: formula.name(),
+                ln_kappa: best.ln_kappa,
+                bar: best.numerical,
+                holds_mode: true,
+                integral: None,
+            });
+        }
+        // Where the row recommends the plain rate, the uniform one agrees with it
+        // within a bar that is wider than the one here. What the continued shape
+        // and the choice of orbits change is not in the correction.
         let uniform = row.uniform.as_ref().and_then(|own| {
             let parts = [own.bar.continuation, own.bar.orbits, own.bar.numerical];
             Some((own.ln_kappa?, parts.into_iter().sum()))
         });
-        let either = [Formula::Plain.name(), Formula::Uniform.name()];
-        if let (true, Some(own)) = (either.contains(&formula), uniform) {
-            (ln_kappa, bar) = own;
-            formula = Formula::Uniform.name();
-        }
-        let bend = row.bend.as_ref().map(|bend| {
-            let own = &bend.integrated;
-            let bars = own.bar.total.zip(own.bar.gaussian);
-            (
-                Formula::BendIntegrated,
-                own.ln_kappa,
-                bend.gaussian.ln_kappa,
-                bars,
-            )
-        });
-        let turn = row.internal_rotation.as_ref().map(|turn| {
-            let own = &turn.integrated;
-            let bars = own.bar.total.zip(own.bar.gaussian);
-            (
-                Formula::RotationIntegrated,
-                own.ln_kappa,
-                turn.gaussian.ln_kappa,
-                bars,
-            )
-        });
-        // No wildcard: a formula that holds the integral over a soft mode must not
-        // get its shift again, and at the saddle the sum must leave the mode out.
-        let holds = match row.recommended.as_ref().map(|best| best.formula) {
-            Some(own @ (Formula::BendIntegrated | Formula::RotationIntegrated)) => Some(own),
-            Some(Formula::Uniform | Formula::Plain) | None => None,
+        let (formula, ln_kappa, bar) = match uniform {
+            Some((ln_kappa, bar)) => (Formula::Uniform, ln_kappa, bar),
+            None => (Formula::Plain, row.ln_kappa?, row.stopping_bar.total),
         };
-        let soft = [bend, turn].into_iter().flatten();
-        let soft = soft
-            .filter(|(of, ..)| Some(*of) != holds && of.name() != formula)
-            .find_map(|(_, over, gaussian, bars)| {
-                Some((over? - gaussian?, bars.map(|(total, own)| total - own)))
-            });
-        let (integrated, more) = soft.unwrap_or((0.0, Some(0.0)));
+        let bend = (row.bend.as_ref()).map(|own| {
+            let bar = &own.integrated.bar;
+            (bar.total, bar.gaussian)
+        });
+        let turn = (row.internal_rotation.as_ref()).map(|own| {
+            let bar = &own.integrated.bar;
+            (bar.total, bar.gaussian)
+        });
+        // The integral over the mode of an orbit starts from its plain rate.
+        let of_orbit = || {
+            let shift = crossover::soft_shift(row).filter(|_| !crossover::plain_is_wrong(row))?;
+            let (total, own) = bend.or(turn)?;
+            Some((shift, total? - own?))
+        };
         Some(Self {
-            formula,
+            formula: formula.name(),
             ln_kappa,
             bar,
-            integral_bar: more,
-            integrated,
+            holds_mode: false,
+            integral: crossover::shift_at_rest(row).or_else(of_orbit),
         })
     }
 }

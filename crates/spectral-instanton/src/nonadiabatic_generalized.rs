@@ -94,6 +94,7 @@ use stationary::Problem;
 use surface::{Branches, Choice, Contribution, Grids, Surface};
 
 use crate::error::SiError;
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
 
 pub use biased::{biased_golden_rule_rate_zr, BiasedDoubleHarmonic};
 pub use bo_instanton::{bo_instanton_1d, bo_instanton_1d_rate_zr};
@@ -680,10 +681,10 @@ fn report(
     }
     let evaluations = evaluations + problem.evaluations() - before;
 
-    let ln_time = system.time.ln();
+    let ln_time = ln_certified(system.time);
     let ln_scale = surface.ln_scale();
-    let rate_zr = normal("the rate", ln_scale - ln_time + rate.ln())?;
-    let c0_total = (ln_correlation - 2.0 * ln_time).exp();
+    let rate_zr = normal("the rate", ln_scale - ln_time + ln_certified(rate))?;
+    let c0_total = exp_certified(ln_correlation - 2.0 * ln_time);
     let part = |electronic: usize| {
         let share = surface.sum(|p| match p.rate {
             Ok(value) if p.branch.electronic() == electronic => value,
@@ -700,8 +701,10 @@ fn report(
             multiplicity: p.multiplicity,
             tau: p.sigma * system.time,
             action: p.action * system.hbar(),
-            c0_zr: p.flux * (p.ln_weight - 2.0 * ln_time).exp(),
-            rate_zr: p.rate.map(|rate| rate * (p.ln_weight - ln_time).exp()),
+            c0_zr: p.flux * exp_certified(p.ln_weight - 2.0 * ln_time),
+            rate_zr: p
+                .rate
+                .map(|rate| rate * exp_certified(p.ln_weight - ln_time)),
             residual: p.residual,
         })
         .collect();
@@ -778,12 +781,12 @@ fn expansion_change(
             let path = own.path.as_deref().unwrap_or_default();
             let found = problem.anharmonicity(&own.branch, surface.x_alpha, own.sigma, path, rules);
             if let Ok(found) = found {
-                unknown_at_path.add(share * found.ln_change.exp_m1(), own, found.node);
+                unknown_at_path.add(share * expm1_certified(found.ln_change), own, found.node);
             }
             continue;
         };
-        at_path.add(share * found.anharmonic.exp_m1(), own, found.node);
-        let change = share * found.ln_rate.exp_m1();
+        at_path.add(share * expm1_certified(found.anharmonic), own, found.node);
+        let change = share * expm1_certified(found.ln_rate);
         total += change;
         if largest.map_or(true, |(most, ..)| change.abs() > most) {
             largest = Some((change.abs(), own, found));
@@ -818,7 +821,7 @@ fn expansion_change(
     }
     // Only the width can be the reason without a like change of the minimum.
     let supports = |found: &Change| {
-        let minimum = found.ln_minimum.exp_m1();
+        let minimum = expm1_certified(found.ln_minimum);
         minimum * total.signum() > LARGEST_EXPANSION_CHANGE
     };
     let Some((_, own, found)) = largest.filter(|(.., found)| supports(found)) else {
@@ -836,7 +839,7 @@ fn expansion_change(
 
 /// `exp(ln_value)`, or an error with the logarithm when it is no normal number.
 fn normal(what: &str, ln_value: f64) -> Result<f64, SiError> {
-    let value = ln_value.exp();
+    let value = exp_certified(ln_value);
     if value.is_normal() {
         Ok(value)
     } else {

@@ -41,9 +41,13 @@ use std::f64::consts::PI;
 use rgmin::continuation::{
     continue_natural, Advance, ContinuationError, Leg, NaturalBranch, NaturalOptions,
 };
-use rgsafemath_core::log_sum_exp_certified;
+use rgsafemath_core::{
+    acos_certified, atan2_certified, cospi_certified, exp_certified, ln_certified,
+    log_sum_exp_certified,
+};
 
-use crate::bend::{beside, cosines_of, dot, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
+use crate::bend::{beside, cosines_of, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
+use crate::linalg::dot;
 use crate::cbe_ring::{Factor, Sector};
 use crate::dual::Dual;
 use crate::error::SiError;
@@ -224,7 +228,7 @@ fn dihedral(x: &[[Dual; 3]; 4]) -> (f64, [[Dual; 3]; 4]) {
     let length = inner(g, g).sqrt();
     let u = g.map(|v| v / length);
     let (up, uq) = (cross(u, p), cross(u, q));
-    let angle = inner(up, q).re.atan2(inner(up, uq).re);
+    let angle = atan2_certified(inner(up, q).re, inner(up, uq).re);
     let (high_p, high_q) = (inner(p, u) / length, inner(q, u) / length);
     let (np, nq) = (inner(up, up), inner(uq, uq));
     let df = up.map(|v| -(v / np));
@@ -390,7 +394,7 @@ fn azimuth(x: &[f64], axis: [usize; 2], atom: usize) -> (f64, f64) {
     ];
     let p = at_offset(x, atom, origin);
     let (c, s) = (dot(&p, &e), dot(&p, &h));
-    (s.atan2(c), c.hypot(s))
+    (atan2_certified(s, c), c.hypot(s))
 }
 
 fn greatest_common_divisor(a: usize, b: usize) -> usize {
@@ -491,7 +495,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         let share = (0..ring.n)
             .map(|j| {
                 let lean = if tilt {
-                    0.5 * (PI * (j as f64 + 0.5) / n).cos()
+                    0.5 * cospi_certified((j as f64 + 0.5) / n)
                 } else {
                     0.0
                 };
@@ -652,7 +656,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         let mut log = -ring.action;
         let (sector, borders) = if held {
             let angle = self.angle(&ring.y, ring.angle);
-            log -= angle.norm.ln();
+            log -= ln_certified(angle.norm);
             (
                 self.bordered(&mut blocks, &rigid, &angle, ring.multiplier),
                 RIGID + 1,
@@ -671,7 +675,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             .zip(odd.negative.checked_sub(1))
             .ok_or_else(|| SiError::runtime("a bordered sector lost its border"))?;
         log += linalg::lu_logabs(&gram(&rigid, RIGID, &generators, RIGID), RIGID)?;
-        log += speed.ln() - 0.5 * (even.logabs + odd.logabs);
+        log += ln_certified(speed) - 0.5 * (even.logabs + odd.logabs);
         if !log.is_finite() {
             return Err(SiError::NonFinite {
                 quantity: std::borrow::Cow::Borrowed("weight of a turned ring"),
@@ -780,14 +784,14 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             let mut nodes = gauss_jacobi_rule(order, -0.5, -0.5)?.nodes;
             nodes.sort_by(|a, b| b.total_cmp(a));
             for x in nodes {
-                let offset = x.acos() / self.turn.symmetry as f64;
+                let offset = acos_certified(x) / self.turn.symmetry as f64;
                 logs.push(self.value(origin + offset, fall)?);
                 logs.push(self.value(origin - offset, fall)?);
             }
             order *= 2;
         }
         let step = period / angles as f64;
-        Ok(log_sum_exp_certified(&logs) + step.ln())
+        Ok(log_sum_exp_certified(&logs) + ln_certified(step))
     }
 }
 
@@ -1060,7 +1064,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         (None, None) => return Err(SiError::runtime("no orbit of index 1 was found")),
     };
     // `ln sqrt(β_N/π)` of the coarse ring. The fine one has half its `β_N`.
-    let scale = 0.5 * (beta / ((2 * n) as f64 * PI)).ln();
+    let scale = 0.5 * ln_certified(beta / ((2 * n) as f64 * PI));
     let doubling =
         (fine_low - fine.log_gaussian - 0.5 * std::f64::consts::LN_2) - (low - coarse.log_gaussian);
     let corrected = gaussian + scale - coarse.log_gaussian + (1.0 + RICHARDSON) * doubling;
@@ -1071,10 +1075,10 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         beads: doubling.abs(),
         angle: change,
         coordinate: (tilted - low).abs(),
-        winding: 2.0 * (-turning).exp(),
+        winding: 2.0 * exp_certified(-turning),
     };
     let exchange = if turn.symmetry > 1 {
-        2.0 * (-turning / (turn.symmetry * turn.symmetry) as f64).exp()
+        2.0 * exp_certified(-turning / (turn.symmetry * turn.symmetry) as f64)
     } else {
         0.0
     };

@@ -21,6 +21,7 @@ use rgsaddle::eigensolve::relative_zero_tolerance;
 use crate::instanton::require_morse_index;
 use crate::logdet::eigenvalues;
 use crate::GenericPesError;
+use rgsafemath_core::{atan_certified, ln1p_certified, ln_certified};
 
 /// Functions of one parity in `θ`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,13 +91,13 @@ pub(crate) fn parity_block(
 fn log_product_tail(x: f64, m: usize) -> f64 {
     let start = (m + 1).max(256).max((8.0 * x.abs().sqrt()).ceil() as usize);
     let head: f64 = (m + 1..start)
-        .map(|n| (x / (n as f64).powi(2)).ln_1p())
+        .map(|n| ln1p_certified(x / (n as f64).powi(2)))
         .sum();
     let t = start as f64;
-    let first = (x / (t * t)).ln_1p();
+    let first = ln1p_certified(x / (t * t));
     let root = x.abs().sqrt();
     let angle = if x >= 0.0 {
-        (root / t).atan()
+        atan_certified(root / t)
     } else {
         -(root / t).atanh()
     };
@@ -155,15 +156,15 @@ impl Window {
         let mut response = 0.0;
         let free = |n: usize| if n == 0 { 1.0 } else { (n * n) as f64 };
         for (rank, lambda) in self.even.iter().enumerate() {
-            value += (lambda.abs() / free(rank / self.d)).ln();
+            value += ln_certified(lambda.abs() / free(rank / self.d));
             response += lambda.abs().recip();
         }
         for (rank, lambda) in self.odd.iter().enumerate() {
             let free = free(rank / self.d + 1);
             if skip == Some(rank) {
-                value -= free.ln();
+                value -= ln_certified(free);
             } else {
-                value += (lambda.abs() / free).ln();
+                value += ln_certified(lambda.abs() / free);
                 response += lambda.abs().recip();
             }
         }

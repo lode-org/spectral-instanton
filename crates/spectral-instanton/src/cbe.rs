@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use readcon_core::helpers::symbol_to_atomic_number;
 
 use crate::counter::CallCounter;
+use crate::linalg::dot;
 use crate::error::{ShapeContext, SiError};
 use crate::hill;
 use crate::newton::NewtonIterate;
@@ -25,6 +26,7 @@ use crate::pes::{
     check_finite_batch, check_product_batch, CallTally, DirectionalProduct, Pes, PesDeriv, Phase,
 };
 use crate::spectral::{self, KB_DEFAULT};
+use rgsafemath_core::exp_certified;
 
 #[cfg(test)]
 pub(crate) struct PoisonTolerantMutex<T>(std::sync::Mutex<T>);
@@ -968,10 +970,6 @@ fn project_out(vector: &mut [f64], eckart: &[f64], rank: usize) {
             vector[atom] -= coeff * eckart[atom * rank + mode];
         }
     }
-}
-
-fn dot(left: &[f64], right: &[f64]) -> f64 {
-    left.iter().zip(right).map(|(a, b)| a * b).sum()
 }
 
 /// Unstable curvature and the stable vibrations, multiplicity included.
@@ -2143,7 +2141,7 @@ fn score_at<P: Pes>(
         None => OrbitResponse::default(),
     };
     Ok(Scored {
-        kappa: logk.exp(),
+        kappa: exp_certified(logk),
         log_kappa: logk,
         action,
         phase,

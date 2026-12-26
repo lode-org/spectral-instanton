@@ -34,6 +34,7 @@
 use crate::error::SiError;
 use crate::linalg;
 use crate::outward::{add_up, div_up, mul_down, mul_up, neg_ln_one_minus_up, sub_down};
+use rgsafemath_core::ln_certified;
 
 /// Signed indefinite log-determinant remainder certificate after linear trace:
 /// `|ln|det(I + H⁻¹ Δ)| − tr(H⁻¹ Δ)| ≤ ‖H⁻¹ Δ‖_F² [−ln(1 − r) − r] / r²`
@@ -108,8 +109,8 @@ pub fn signed_logdet_remainder_certificate(
     let h_plus: Vec<f64> = h_mat.iter().zip(delta_mat).map(|(a, b)| a + b).collect();
     let ev_h = linalg::eigvalsh(h_mat, n)?;
     let ev_hp = linalg::eigvalsh(&h_plus, n)?;
-    let exact_log_abs_det: f64 = ev_hp.iter().map(|v| v.abs().ln()).sum::<f64>()
-        - ev_h.iter().map(|v| v.abs().ln()).sum::<f64>();
+    let exact_log_abs_det: f64 = ev_hp.iter().map(|v| ln_certified(v.abs())).sum::<f64>()
+        - ev_h.iter().map(|v| ln_certified(v.abs())).sum::<f64>();
 
     Ok(SignedLogDetRemainder {
         spectral_radius_r: r,
@@ -298,7 +299,7 @@ pub fn transverse_curvature_identifiability_witness(
         id_plus[idx] += alpha * fgft[idx];
     }
     let ev_small = linalg::eigvalsh(&id_plus, k)?;
-    let lemma_delta_l: f64 = -0.5 * ev_small.iter().map(|v| v.abs().ln()).sum::<f64>();
+    let lemma_delta_l: f64 = -0.5 * ev_small.iter().map(|v| ln_certified(v.abs())).sum::<f64>();
 
     // Dense check: H_new = H + α Fᵀ F.
     let mut h_new = h_signed.to_vec();
@@ -316,8 +317,8 @@ pub fn transverse_curvature_identifiability_witness(
     let neg_before = ev_before.iter().filter(|&&v| v < 0.0).count();
     let neg_after = ev_after.iter().filter(|&&v| v < 0.0).count();
     let dense_delta_l = -0.5
-        * (ev_after.iter().map(|v| v.abs().ln()).sum::<f64>()
-            - ev_before.iter().map(|v| v.abs().ln()).sum::<f64>());
+        * (ev_after.iter().map(|v| ln_certified(v.abs())).sum::<f64>()
+            - ev_before.iter().map(|v| ln_certified(v.abs())).sum::<f64>());
 
     Ok(TransverseIdentifiabilityWitness {
         alpha,

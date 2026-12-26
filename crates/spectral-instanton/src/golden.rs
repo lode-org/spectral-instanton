@@ -28,7 +28,10 @@
 //! the mode ladder. The derivation is in `docs/golden-rule.md`.
 
 use maryada::{EnclosureOps, IntervalOps};
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
+use rgsafemath_core::{
+    exp_certified, expm1_certified, ln_certified, repro_dot, repro_sum, sincospi_certified_slice,
+    sinpi_certified_slice,
+};
 
 use crate::error::{Gamma2Refusal, GoldenRefusal, SiError};
 use crate::nonadiabatic_lobatto::{
@@ -268,7 +271,7 @@ impl BarParts {
                 "a golden-rule error contribution is not finite",
             ));
         }
-        let delta_ln = exact_sum_f64(&ln);
+        let delta_ln = repro_sum(&ln);
         let bar = rate.abs() * delta_ln + self.mode_gap;
         if !bar.is_finite() {
             return Err(SiError::runtime("the golden-rule error bar is not finite"));
@@ -454,7 +457,7 @@ where
     let error = mode_error(pair, options, &solved)?;
     let mut rate = solved.rate;
     // An error of `ln k` that is not small changes the rate by more than its first order.
-    rate.contributions.mode_gap = rate.rate.abs() * error.exp_m1();
+    rate.contributions.mode_gap = rate.rate.abs() * expm1_certified(error);
     rate.bar = rate.contributions.rate_bar(rate.rate)?;
     Ok(rate)
 }
@@ -588,7 +591,7 @@ where
     let mut out = solved[1].rate.clone();
     out.rate = rate;
     out.log_rate = if rate > 0.0 {
-        rate.ln()
+        ln_certified(rate)
     } else {
         return Err(SiError::runtime("the golden-rule rate is not positive"));
     };
@@ -614,7 +617,7 @@ fn turning_point_from_coefficients(hop: &[f64], coeff: &[f64], dim: usize) -> Op
             let sign = if mode % 2 == 0 { 1.0 } else { -1.0 };
             terms.push(sign * coeff[mode * dim + axis]);
         }
-        tp[axis] = exact_sum_f64(&terms);
+        tp[axis] = repro_sum(&terms);
     }
     Some(tp)
 }
@@ -716,8 +719,8 @@ where
         .saturating_mul(dim);
     // The two degrees are compared through `ln k`, which exists where `k` is
     // below the smallest number.
-    let step =
-        (low.log_rate - high.log_rate).exp_m1().abs() + coordinates as f64 * 64.0 * f64::EPSILON;
+    let step = expm1_certified(low.log_rate - high.log_rate).abs()
+        + coordinates as f64 * 64.0 * f64::EPSILON;
     let mut contributions = BarParts {
         action: action_gap,
         curvature: curvature_gap,
@@ -746,7 +749,7 @@ where
         hop: high.orbit.hop().to_vec(),
         log_partition: high.log_partition,
         tau_curvature: high.tau_curvature,
-        van_vleck: (2.0 * high.dtn.log_prefactor_ratio).exp(),
+        van_vleck: exp_certified(2.0 * high.dtn.log_prefactor_ratio),
         reactant_hill: high.log_partition,
         segment_hill: high.dtn.log_det_neg_delta,
         iterations: low
@@ -1467,7 +1470,7 @@ where
     let coords = report.coords.to_vec();
     let dim = pair.masses.len();
     let got = surface_batch(&mut surface, &coords, 1, dim)?;
-    let norm = exact_dot_f64(&got.gradient, &got.gradient).sqrt();
+    let norm = repro_dot(&got.gradient, &got.gradient).sqrt();
     if out_of_bound(norm, tolerance) {
         return Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
             gradient: norm,
@@ -1640,7 +1643,7 @@ fn finish<R, P>(
             curvature: d2,
         }));
     }
-    let log_van = exact_sum_f64(&[
+    let log_van = repro_sum(&[
         fluctuations.log_c0,
         fluctuations.log_c1,
         -fluctuations.log_endpoint,
@@ -1649,20 +1652,20 @@ fn finish<R, P>(
     if !(log_van.is_finite() && sign_van > 0.0) {
         return Err(SiError::runtime("the golden-rule prefactor is not real"));
     }
-    let log_argument = log_van - (-d2).ln();
+    let log_argument = log_van - ln_certified(-d2);
     let hbar = pair.hbar;
-    let log_rate = exact_sum_f64(&[
-        0.5 * (2.0 * PI * hbar).ln(),
-        2.0 * (delta.abs() / hbar).ln(),
+    let log_rate = repro_sum(&[
+        0.5 * ln_certified(2.0 * PI * hbar),
+        2.0 * ln_certified(delta.abs() / hbar),
         0.5 * log_argument,
         -assembly.action / hbar,
         -partition.log_z,
     ]);
-    let rate = log_rate.exp();
+    let rate = exp_certified(log_rate);
     if !(log_rate.is_finite() && rate.is_finite()) {
         return Err(SiError::runtime("the golden-rule rate overflowed"));
     }
-    let van = sign_van * log_van.exp();
+    let van = sign_van * exp_certified(log_van);
     let curvature_gap = 0.5 * (d2 - d2_coarse).abs() / d2.abs();
     // Each monodromy bar is already half a Neville gap of ln|det B|.
     // C_n and the endpoint determinant both move with those blocks, so the
@@ -1715,7 +1718,7 @@ fn finish<R, P>(
 
 fn newton_action(hessian: &[f64], gradient: &[f64]) -> Result<f64, SiError> {
     let step = newton_step(hessian, gradient)?;
-    let quad = exact_dot_f64(gradient, &step);
+    let quad = repro_dot(gradient, &step);
     if !quad.is_finite() {
         return Err(SiError::runtime(
             "the golden-rule Newton residual is not finite",
@@ -1761,7 +1764,7 @@ fn schur_tau(hessian: &[f64]) -> Result<f64, SiError> {
     }
     let solved = crate::linalg::solve(&block, n, &column)
         .map_err(|_| SiError::runtime("the golden-rule spectral Hessian is singular"))?;
-    let quad = exact_dot_f64(&column, &solved);
+    let quad = repro_dot(&column, &solved);
     let reduced = hessian[n * nvar + n] - quad;
     if !reduced.is_finite() {
         return Err(SiError::runtime(
@@ -1873,17 +1876,17 @@ where
         &mut accum,
     )?;
     let tau_at = nvar - 1;
-    assembly.action = exact_sum_f64(&accum.action);
-    assembly.gradient[tau_at] = exact_sum_f64(&accum.grad_tau);
-    assembly.hessian[tau_at * nvar + tau_at] = exact_sum_f64(&accum.hess_tau_tau);
+    assembly.action = repro_sum(&accum.action);
+    assembly.gradient[tau_at] = repro_sum(&accum.grad_tau);
+    assembly.hessian[tau_at * nvar + tau_at] = repro_sum(&accum.hess_tau_tau);
     for axis in 0..dim {
-        assembly.gradient[axis] = exact_sum_f64(&accum.grad_hop[axis]);
-        let ht = exact_sum_f64(&accum.hess_hop_tau[axis]);
+        assembly.gradient[axis] = repro_sum(&accum.grad_hop[axis]);
+        let ht = repro_sum(&accum.hess_hop_tau[axis]);
         assembly.hessian[axis * nvar + tau_at] = ht;
         assembly.hessian[tau_at * nvar + axis] = ht;
         for other in 0..dim {
             assembly.hessian[axis * nvar + other] =
-                exact_sum_f64(&accum.hess_hop_hop[axis * dim + other]);
+                repro_sum(&accum.hess_hop_hop[axis * dim + other]);
         }
     }
     if !assembly_finite(&assembly) {
@@ -1904,6 +1907,12 @@ struct SegmentSpec<'a> {
     modes: usize,
     map: &'a TimeMap,
     quad: &'a Quad,
+}
+
+/// The angles `(k + ½) φ` in half-turns of the basis `sin((k + ½) π φ)` of a
+/// segment.
+fn half_odd_orders(modes: usize, phi: f64) -> Vec<f64> {
+    (0..modes).map(|mode| (mode as f64 + 0.5) * phi).collect()
 }
 
 fn add_segment<P: Pes>(
@@ -1939,16 +1948,15 @@ fn add_segment<P: Pes>(
         let (_, ds_dphi) = forward(map, quad.phi[node])?;
         ds[node] = ds_dphi;
         let row_start = node * modes;
-        for mode in 0..modes {
-            let angle = (mode as f64 + 0.5) * PI * quad.phi[node];
-            psi[row_start + mode] = angle.sin();
-            dpsi[row_start + mode] = (mode as f64 + 0.5) * PI * angle.cos();
+        let psi_row = &mut psi[row_start..row_start + modes];
+        let dpsi_row = &mut dpsi[row_start..row_start + modes];
+        sincospi_certified_slice(&half_odd_orders(modes, quad.phi[node]), psi_row, dpsi_row);
+        for (mode, slope) in dpsi_row.iter_mut().enumerate() {
+            *slope *= (mode as f64 + 0.5) * PI;
         }
-        let psi_row = &psi[row_start..row_start + modes];
-        let dpsi_row = &dpsi[row_start..row_start + modes];
         for axis in 0..dim {
-            xs[node * dim + axis] = hop[axis] + exact_dot_f64(&coeff_by_axis[axis], psi_row);
-            slopes[node * dim + axis] = exact_dot_f64(&coeff_by_axis[axis], dpsi_row);
+            xs[node * dim + axis] = hop[axis] + repro_dot(&coeff_by_axis[axis], psi_row);
+            slopes[node * dim + axis] = repro_dot(&coeff_by_axis[axis], dpsi_row);
         }
     }
     let got = surface_batch(pes, &xs, n_node, dim)?;
@@ -1970,7 +1978,7 @@ fn add_segment<P: Pes>(
             let slope = slopes[node * dim + axis];
             slope_sq[axis] = slope * slope;
         }
-        let m_slope2 = exact_dot_f64(masses, &slope_sq);
+        let m_slope2 = repro_dot(masses, &slope_sq);
         let kinetic = 2.0 * m_slope2 / (duration * ds_dphi);
         let kinetic_tau = -2.0 * m_slope2 / (duration * duration * ds_dphi);
         let kinetic_tau2 = 4.0 * m_slope2 / (duration * duration * duration * ds_dphi);
@@ -2044,8 +2052,8 @@ fn add_segment<P: Pes>(
         for axis in 0..dim {
             let slot = mode * dim + axis;
             let ic = coeff_index(segment, mode, axis, dim, modes);
-            assembly.gradient[ic] = exact_sum_f64(&grad_coeff_terms[slot]);
-            let mixed = exact_sum_f64(&hess_coeff_tau_terms[slot]);
+            assembly.gradient[ic] = repro_sum(&grad_coeff_terms[slot]);
+            let mixed = repro_sum(&hess_coeff_tau_terms[slot]);
             assembly.hessian[ic * nvar + tau_at] = mixed;
             assembly.hessian[tau_at * nvar + ic] = mixed;
         }
@@ -2115,7 +2123,7 @@ impl<P: Pes> Pes for HessianProduct<'_, P> {
         let hess = &got.hessian;
         let mut hv = vec![0.0; dim];
         for row in 0..dim {
-            hv[row] = exact_dot_f64(&hess[row * dim..(row + 1) * dim], v);
+            hv[row] = repro_dot(&hess[row * dim..(row + 1) * dim], v);
         }
         let mut scale = 0.0_f64;
         for value in hess {
@@ -2233,7 +2241,7 @@ fn mat_mul(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
             b_col[k] = b[k * n + j];
         }
         for i in 0..n {
-            c[i * n + j] = exact_dot_f64(&a[i * n..(i + 1) * n], &b_col);
+            c[i * n + j] = repro_dot(&a[i * n..(i + 1) * n], &b_col);
         }
     }
     c
@@ -2375,16 +2383,15 @@ fn bounce_point(
         Ok(phi) => phi,
         Err(_) => return vec![f64::NAN; dim],
     };
-    let basis: Vec<f64> = (0..modes)
-        .map(|mode| ((mode as f64 + 0.5) * PI * phi).sin())
-        .collect();
+    let mut basis = vec![0.0; modes];
+    sinpi_certified_slice(&half_odd_orders(modes, phi), &mut basis);
     let mut x = hop.to_vec();
     let mut axis_coeff = vec![0.0; modes];
     for axis in 0..dim {
         for mode in 0..modes {
             axis_coeff[mode] = coeff[mode * dim + axis];
         }
-        x[axis] += exact_dot_f64(&axis_coeff, &basis);
+        x[axis] += repro_dot(&axis_coeff, &basis);
     }
     x
 }

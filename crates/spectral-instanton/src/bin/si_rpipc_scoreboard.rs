@@ -20,6 +20,7 @@ use spectral_instanton::{
     DividingSurface, Eckart, LadderEstimate, Pes, QuarterSymmetry, Reactant, RpiPcLadder,
     RpiPcSystem, RpiPcTerms, SectorOptions, SiError, KB_DEFAULT,
 };
+use rgsafemath_core::{exp_certified, ln_certified};
 
 const PI: f64 = std::f64::consts::PI;
 
@@ -214,7 +215,7 @@ fn corrected(lead: &LadderEstimate, gamma: &LadderEstimate) -> Result<Corrected,
         ));
     }
     let fixed = Corrected {
-        linear: lead.value + factor.ln(),
+        linear: lead.value + ln_certified(factor),
         linear_bar: lead.bar + gamma.bar / factor,
         cumulant: lead.value + gamma.value,
         cumulant_bar: lead.bar + gamma.bar,
@@ -309,7 +310,7 @@ fn eckart(
             beta,
             hbar: 1.0,
         };
-        let offset = beta * pes.barrier + (2.0 * PI * beta).ln();
+        let offset = beta * pes.barrier + ln_certified(2.0 * PI * beta);
         let row = Row {
             rate: &rate,
             x_ts: &origin,
@@ -422,7 +423,7 @@ fn asymmetric(
             beta,
             hbar: 1.0,
         };
-        let offset = 0.5 * (2.0 * PI * beta).ln();
+        let offset = 0.5 * ln_certified(2.0 * PI * beta);
         let row = Row {
             rate: &rate,
             x_ts: &top,
@@ -452,7 +453,10 @@ fn asymmetric(
             }
         };
         let ln_k1 = fixed.linear + offset;
-        let (k0, k1) = ((ladder.lead.value + offset).exp(), ln_k1.exp());
+        let (k0, k1) = (
+            exp_certified(ladder.lead.value + offset),
+            exp_certified(ln_k1),
+        );
         let top_rung = &ladder.rungs[ladder.rungs.len() - 1];
         if !all_finite(&[k0, k1, ladder.gamma.value]) {
             refused(&mut table, "non-finite derived output");

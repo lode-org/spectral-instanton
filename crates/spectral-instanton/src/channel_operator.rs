@@ -37,6 +37,7 @@
 
 use crate::error::SiError;
 use crate::linalg;
+use rgsafemath_core::exp_certified;
 
 /// Minimal complex scalar `(re, im)` for self-contained dense CAP-Green arithmetic.
 #[derive(Debug, Clone, Copy, Default)]
@@ -405,9 +406,9 @@ pub fn uniform_isotope_scale_collinear(
     }
     let a = mass_ratio_m_b_over_m_a.sqrt();
     let s_b = a * s_a;
-    let k0_b = (k0_a / a) * (-(a - 1.0) * s_a).exp();
+    let k0_b = (k0_a / a) * exp_certified(-(a - 1.0) * s_a);
     let gamma1_b = gamma1_a / a;
-    let k1c_b = k0_b * gamma1_b.exp();
+    let k1c_b = k0_b * exp_certified(gamma1_b);
     Ok((s_b, k0_b, gamma1_b, k1c_b))
 }
 

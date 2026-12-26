@@ -27,9 +27,10 @@
 //! Every coefficient comes from the third and fourth derivatives of the
 //! surface at the saddle; nothing is fitted.
 
-use crate::resonant_blocks::ResonantBlock;
+use crate::resonant_blocks::{barrier_factor, ResonantBlock};
 use crate::scattering_composition::Complex;
 use std::collections::BTreeMap;
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
 
 /// Why the normal form was not formed.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,9 +111,9 @@ impl NormalForm {
         let mut var = vec![0.0; m];
         for k in 0..m {
             let x = tau * self.omegas[k];
-            let gap = -(-x).exp_m1();
-            let r = (-x).exp();
-            log_partition += -0.5 * x - gap.ln();
+            let gap = -expm1_certified(-x);
+            let r = exp_certified(-x);
+            log_partition += -0.5 * x - ln_certified(gap);
             mean[k] = 0.5 + r / gap;
             var[k] = r / (gap * gap);
         }
@@ -146,16 +147,12 @@ impl NormalForm {
             ));
         }
         let trace = self.thermal_trace(tau)?;
-        let k = std::f64::consts::PI / c;
-        let (sin, cos) = (k * tau).sin_cos();
-        let m0 = k / sin;
-        let m1 = -k * k * cos / (sin * sin);
-        let m2 = k * k * k * (1.0 + cos * cos) / (sin * sin * sin);
+        let [m0, m1, m2] = barrier_factor(tau, c);
         let ratio = -(self.a / (lambda * lambda) * (tau * m2 + 2.0 * m1)
             - trace.b / lambda * (tau * m1 + m0)
             + trace.d * tau * m0)
             / m0;
-        Ok(((tau * m0).ln() + trace.log_partition, ratio))
+        Ok((ln_certified(tau * m0) + trace.log_partition, ratio))
     }
 
     /// The scalar block of the transverse channel with quanta `n`.
@@ -415,9 +412,9 @@ impl ThermalForm {
                         let log_den = lns[k] + lns[l] + lns[q];
                         // τ sinh(x)/x / (s s s), formed in logarithms when large.
                         let value = if x.abs() >= 1.0 {
-                            x.signum() * (ln_sinh(x.abs()) - log_den).exp() * tau / x
+                            x.signum() * exp_certified(ln_sinh(x.abs()) - log_den) * tau / x
                         } else {
-                            tau * sinhc(x) * (-log_den).exp()
+                            tau * sinhc(x) * exp_certified(-log_den)
                         };
                         integral += value;
                     }

@@ -34,7 +34,7 @@ use crate::bordered::{BorderedIteration, BorderedOperator, BorderedSolver};
 use crate::carried::{propagated_curvature, NodalCurvature, Provenance};
 use crate::orbit_hessians::{self, OrbitHessians};
 use crate::cbe::{rounding_gamma, saddle_log_2sinh, saddle_modes, SaddleModes};
-use crate::chirp::{self, ChirpEval, ChirpGrid, ChirpMap};
+use crate::chirp::{self, cosine_series, ChirpEval, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
 use crate::error::{
     Acc1xRefusal, BudgetRefusal, CheckpointRefusal, CollectiveGenerator, ContinuationFailure,
@@ -47,8 +47,8 @@ use crate::error::{
 use crate::hvp_cheb::HillHessian;
 use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
 use crate::fdjet::HessianStepPair;
-use crate::galerkin::{self, dealias_m, KrylovTrace, MinresOutcome, HALVING};
-use crate::linalg;
+use crate::galerkin::{self, cosine_pair_block, dealias_m, KrylovTrace, MinresOutcome, HALVING};
+use crate::linalg::{self, dot, norm2};
 use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
@@ -73,6 +73,7 @@ use checkpoint::{crc32, version_crc};
 pub use checkpoint::{read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, ColdCheckpoint};
 pub use jacobi::{cold_ln_kappa_jacobi, jacobi_orbit, JacobiOrbit, JacobiRate, PeriodTransfer};
 use onset::Onset;
+use rgsafemath_core::{blue_norm2, exp_certified, expm1_certified, ln_certified, sinpi_certified};
 
 /// The physical system: masses, the saddle, and the external frame.
 ///
@@ -881,7 +882,7 @@ struct Point {
 
 impl Point {
     fn beta(&self) -> f64 {
-        self.beta_exact.unwrap_or_else(|| self.lam.exp())
+        self.beta_exact.unwrap_or_else(|| exp_certified(self.lam))
     }
 }
 
@@ -1343,7 +1344,7 @@ fn rotor_model_from_inertia(
             ));
         }
         axes.push([vectors[mode], vectors[3 + mode], vectors[6 + mode]]);
-        log_inertia += values[mode].ln();
+        log_inertia += ln_certified(values[mode]);
         let part = crate::outward::div_up(eigen_bar, values[mode]);
         log_bar = crate::outward::add_up(log_bar, crate::outward::neg_ln_one_minus_up(part));
     }
@@ -2210,12 +2211,9 @@ fn assemble_scaled_jacobian<P: Pes>(
             }
         }
     }
-    let mut cosines = vec![0.0; k_count];
     for t in 0..nodes {
         let w = 2.0 * grid.weights[t] / grid.rate[t];
-        for (k, slot) in cosines.iter_mut().enumerate() {
-            *slot = grid.map.basis(k, grid.phi[t], 0);
-        }
+        let cosines = grid.map.basis_row(k_count, grid.phi[t]);
         for i in 0..d {
             for j in 0..d {
                 let h = w * hessians[(t * d + i) * d + j] / (masses[i] * masses[j]).sqrt();
@@ -2268,7 +2266,7 @@ fn rigid_shifted_root(
     for r in 0..n {
         project(&mut a[r * n..(r + 1) * n], rigid);
     }
-    let shift = a.iter().fold(0.0_f64, |sum, v| sum.hypot(*v));
+    let shift = blue_norm2(&a);
     for q in rigid {
         for r in 0..n {
             for c in 0..n {
@@ -2347,10 +2345,6 @@ fn declared_orbit_basis(
     Err(SiError::runtime(
         "the orbit preconditioner has no generator for this derived rotation count",
     ))
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 fn project(v: &mut [f64], basis: &[Vec<f64>]) {
@@ -2692,9 +2686,7 @@ fn operator_nodes(grid: &ChirpGrid, k_count: usize) -> Result<OperatorNodes, SiE
     let mut node_cosines = Vec::with_capacity(nodes * k_count);
     for t in 0..nodes {
         node_weights.push(2.0 * grid.weights[t] / grid.rate[t]);
-        for k in 0..k_count {
-            node_cosines.push(grid.map.basis(k, grid.phi[t], 0));
-        }
+        node_cosines.extend(grid.map.basis_row(k_count, grid.phi[t]));
     }
     Ok((kinetic, node_weights, node_cosines))
 }
@@ -3372,8 +3364,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 initial[i] = alpha * guess[i];
                 residual[i] -= alpha * image[i];
             }
-            let rhs_norm = norm(&scaled_rhs);
-            let rest = norm(&pre.apply(&residual));
+            let rhs_norm = norm2(&scaled_rhs);
+            let rest = norm2(&pre.apply(&residual));
             recycled_norm = Some(rhs_norm);
             if rest <= rel * rhs_norm {
                 settled_trace = Some(KrylovTrace {
@@ -3406,7 +3398,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         };
         let mut x = match outcome {
             MinresOutcome::Converged(x) | MinresOutcome::ZeroRhs(x) => x,
-            MinresOutcome::Breakdown { x, residual } if residual <= rel * norm(&pre.apply(rhs)) => {
+            MinresOutcome::Breakdown { x, residual }
+                if residual <= rel * norm2(&pre.apply(rhs)) =>
+            {
                 x
             }
             MinresOutcome::Breakdown { residual, .. } => {
@@ -3471,7 +3465,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         } = call;
         let d = self.d();
         let s_lam = pre.apply(&local.rq_lam);
-        let n_lam = norm(&s_lam);
+        let n_lam = norm2(&s_lam);
         if !(n_lam > 0.0) {
             return Err(SiError::runtime("the orbit residual does not depend on β"));
         }
@@ -3493,9 +3487,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             .recip();
         let mut b = pre.apply(rhs);
         b.push(row * row_rhs);
-        let scale = norm(&b);
+        let scale = norm2(&b);
         let n = s_lam.len();
-        let residual_norm = norm(&b[..n]);
+        let residual_norm = norm2(&b[..n]);
         let rel = if residual_norm > 0.0 {
             rel * residual_norm / scale
         } else {
@@ -3535,7 +3529,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 top.push(row * (dot(&s_t, &y[..n]) + tangent.lam * column * y[n]));
                 Ok(top)
             };
-            let bnorm = norm(&b);
+            let bnorm = norm2(&b);
             let mut initial = vec![0.0; b.len()];
             let mut residual = b.clone();
             if let Some(guess) = recycled {
@@ -3554,7 +3548,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     }
                 }
             }
-            let rnorm = norm(&residual);
+            let rnorm = norm2(&residual);
             if !rnorm.is_finite() {
                 return Err(SiError::NonFinite {
                     quantity: std::borrow::Cow::Borrowed("the bordered residual norm"),
@@ -4349,7 +4343,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             self.linear.step = iteration;
             let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
             let s0 = pre.apply(&local.rq);
-            let n0 = norm(&s0);
+            let n0 = norm2(&s0);
             let (mut dq, dlam, linear) = match &constraint {
                 Constraint::Fixed => (
                     self.solve(&local, pre, point.k_count, &rhs, rel)?,
@@ -4580,8 +4574,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 trust_radius: Some(trust_radius),
                 accepted,
                 tolerance: target,
-                state_step_norm: norm(&dc),
-                weighted_step_norm: norm(&dq),
+                state_step_norm: norm2(&dc),
+                weighted_step_norm: norm2(&dq),
                 krylov_solver,
                 krylov_final_relative_residual,
             });
@@ -4624,7 +4618,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             settled = theta < 1.0 && theta / (1.0 - theta) * dz <= target;
             if matches!(constraint, Constraint::Fixed) {
                 if settled && g1 <= target {
-                    let n1 = norm(&s1);
+                    let n1 = norm2(&s1);
                     let _ = self.residual_contraction_step(n0, n1, rel, dz)?;
                     let correction =
                         self.simplified_fixed(&local, pre, &trial_local, point.k_count, rel)?;
@@ -4662,10 +4656,6 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             }
         }
     }
-}
-
-fn norm(v: &[f64]) -> f64 {
-    dot(v, v).sqrt()
 }
 
 /// Inexact-Newton forcing tolerance `rel = (1/2) * reach / g` in `(0, 1/2]`.
@@ -4986,7 +4976,8 @@ fn action_jacobian_with_curvatures<P: Pes>(
             "the Jacobian path does not match the chirp grid",
         ));
     }
-    let mut jac = vec![0.0; n * n];
+    let mut weights = Vec::with_capacity(nodes);
+    let mut hessians = Vec::with_capacity(nodes * d * d);
     let mut curvatures = Vec::with_capacity(nodes);
     let mut products = 0u64;
     let unit = vec![1.0; d];
@@ -4995,9 +4986,9 @@ fn action_jacobian_with_curvatures<P: Pes>(
         if !rate.is_finite() || rate <= 0.0 {
             return Err(SiError::runtime("the chirp grid rate is not positive"));
         }
-        let weight = 2.0 * grid.weights[t] / rate;
+        weights.push(2.0 * grid.weights[t] / rate);
         let geometry = &path[t * d..(t + 1) * d];
-        let hessian = match nodal {
+        let hessian: Vec<f64> = match nodal {
             Some(nodal) => nodal.hessians[t]
                 .iter()
                 .enumerate()
@@ -5023,34 +5014,59 @@ fn action_jacobian_with_curvatures<P: Pes>(
             }
             curvatures.push(w_node);
         }
-        let phi = grid.phi[t];
-        for k in 0..k_count {
-            let ck = grid.map.basis(k, phi, 0);
-            for l in 0..k_count {
-                let factor = weight * ck * grid.map.basis(l, phi, 0);
+        hessians.extend(hessian);
+    }
+    let mut jac = if grid.map.amplitude_mode() == AmplitudeMode::Envelope {
+        modulated_pair_block(grid, &weights, &hessians, d, k_count)
+    } else {
+        cosine_pair_block(&grid.phi, &weights, &hessians, d, k_count)
+    };
+    // The kinetic part joins no two coordinates and is proportional to the mass.
+    for l in 0..k_count {
+        let mut probe = vec![0.0; k_count];
+        probe[l] = 1.0;
+        let kinetic = chirp::kinetic_gradient(&probe, k_count, &[1.0], grid)?;
+        if kinetic.len() != k_count {
+            return Err(SiError::runtime(
+                "the kinetic Jacobian column has the wrong length",
+            ));
+        }
+        for (k, value) in kinetic.iter().enumerate() {
+            for (a, mass) in masses.iter().enumerate() {
+                jac[(k * d + a) * n + l * d + a] += mass * value;
+            }
+        }
+    }
+    Ok((jac, curvatures, products))
+}
+
+/// [`cosine_pair_block`] for the modulated basis of `grid`. The product of two of
+/// its functions is not a sum of two cosines, so each pair is summed over the nodes.
+fn modulated_pair_block(
+    grid: &ChirpGrid,
+    weights: &[f64],
+    hessians: &[f64],
+    d: usize,
+    k_count: usize,
+) -> Vec<f64> {
+    let n = k_count * d;
+    let mut block = vec![0.0; n * n];
+    for (t, weight) in weights.iter().enumerate() {
+        let hessian = &hessians[t * d * d..(t + 1) * d * d];
+        let basis = grid.map.basis_row(k_count, grid.phi[t]);
+        for (k, left) in basis.iter().enumerate() {
+            for (l, right) in basis.iter().enumerate() {
+                let factor = weight * left * right;
                 for a in 0..d {
                     let row = k * d + a;
                     for b in 0..d {
-                        jac[row * n + l * d + b] += factor * hessian[a * d + b];
+                        block[row * n + l * d + b] += factor * hessian[a * d + b];
                     }
                 }
             }
         }
     }
-    for column in 0..n {
-        let mut probe = vec![0.0; n];
-        probe[column] = 1.0;
-        let kinetic = chirp::kinetic_gradient(&probe, k_count, masses, grid)?;
-        if kinetic.len() != n {
-            return Err(SiError::runtime(
-                "the kinetic Jacobian column has the wrong length",
-            ));
-        }
-        for (row, value) in kinetic.iter().enumerate() {
-            jac[row * n + column] += *value;
-        }
-    }
-    Ok((jac, curvatures, products))
+    block
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5320,13 +5336,13 @@ fn spectrum_condition_number(values: &[f64]) -> Result<f64, SiError> {
     // `max/min` overflows to `+∞` when both eigenvalues are finite. The ratio
     // is formed in logs, and a non-finite result is a typed refusal: an
     // accepted rate must not carry a non-finite condition diagnostic.
-    let log_ratio = max_abs.ln() - min_abs.ln();
+    let log_ratio = ln_certified(max_abs) - ln_certified(min_abs);
     if !log_ratio.is_finite() {
         return Err(SiError::runtime(
             "the reduced cosine Hessian condition number overflowed",
         ));
     }
-    let ratio = log_ratio.exp();
+    let ratio = exp_certified(log_ratio);
     if !ratio.is_finite() {
         return Err(SiError::runtime(
             "the reduced cosine Hessian condition number overflowed",
@@ -5534,7 +5550,12 @@ fn projected_morse_index<P: Pes>(
             }
         }
     }
-    let projected_values = linalg::eigvalsh_values(&projected, n)?;
+    // Without a rigid motion the projected matrix is `weighted` itself.
+    let projected_values = if local.rigid.is_empty() {
+        raw_values.clone()
+    } else {
+        linalg::eigvalsh_values(&projected, n)?
+    };
     let weighted_tol = morse_tolerance(&weighted, n)?;
     let projected_tol = morse_tolerance(&projected, n)?;
     let tolerance = if weighted_tol < projected_tol {
@@ -5570,7 +5591,7 @@ fn projected_morse_index<P: Pes>(
         }
         let mut vkink = crate::dct::cc_project(&xdot, local.grid.m, k_count, d, PI)?;
         project(&mut vkink, &local.rigid);
-        let vnorm = norm(&vkink);
+        let vnorm = norm2(&vkink);
         if xdot.iter().any(|value| !value.is_finite())
             || durations.iter().any(|value| !value.is_finite())
             || !vnorm.is_finite()
@@ -5912,8 +5933,7 @@ fn enclosed_morse_index(
         if weight.is_nan() || weight < 0.0 {
             return Err(SiError::runtime("a chirp quadrature weight is negative"));
         }
-        let phi = grid.phi[t];
-        let c: Vec<f64> = (0..k_count).map(|k| grid.map.basis(k, phi, 0)).collect();
+        let c = grid.map.basis_row(k_count, grid.phi[t]);
         for k in 0..k_count {
             for l in 0..k_count {
                 let factor = weight * c[k] * c[l];
@@ -5976,7 +5996,12 @@ fn enclosed_morse_index(
             }
         }
     }
-    let projected_values = linalg::eigvalsh_values(&projected, n)?;
+    // Without a rigid motion the projected matrix is `weighted` itself.
+    let projected_values = if local.rigid.is_empty() {
+        raw_values.clone()
+    } else {
+        linalg::eigvalsh_values(&projected, n)?
+    };
     let restricted = count_strictly_negative(&projected_values)?;
     let border_negative = match raw.checked_sub(restricted) {
         Some(count) => count,
@@ -7461,7 +7486,9 @@ fn correct_seeded_orbit<P: Pes>(
         return Err(SiError::runtime("the saddle has no unstable curvature"));
     }
     let omega_b = (-lowest).sqrt();
-    if beta.ln().partial_cmp(&(2.0 * PI / omega_b).ln()) != Some(std::cmp::Ordering::Greater) {
+    if ln_certified(beta).partial_cmp(&ln_certified(2.0 * PI / omega_b))
+        != Some(std::cmp::Ordering::Greater)
+    {
         return Err(SiError::value("the target beta is not below the crossover"));
     }
     let _ = molecular_ts_axes(system.x_ts, system.masses, molecular_axes(pes, system)?)?;
@@ -7493,12 +7520,12 @@ fn correct_seeded_orbit<P: Pes>(
     let mut point = Point {
         coeff: coeff.to_vec(),
         k_count,
-        lam: seed_beta.ln(),
+        lam: ln_certified(seed_beta),
         map,
         beta_exact: None,
     };
     let target = tol / (point.coeff.len() as f64).sqrt();
-    let delta_lam = beta.ln() - point.lam;
+    let delta_lam = ln_certified(beta) - point.lam;
     if delta_lam != 0.0 {
         let local = machine.local(&point)?;
         let pre = machine.precond(&local, point.k_count)?;
@@ -7506,7 +7533,7 @@ fn correct_seeded_orbit<P: Pes>(
         for value in &mut rhs {
             *value = -*value;
         }
-        let rhs_norm = norm(&pre.apply(&rhs));
+        let rhs_norm = norm2(&pre.apply(&rhs));
         if rhs_norm.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Err(SiError::runtime("the beta tangent right hand side is zero"));
         }
@@ -7521,7 +7548,7 @@ fn correct_seeded_orbit<P: Pes>(
         for (coefficient, tangent) in point.coeff.iter_mut().zip(delta_coeff) {
             *coefficient += delta_lam * tangent;
         }
-        point.lam = beta.ln();
+        point.lam = ln_certified(beta);
         machine.solve_guess = Some(tangent);
     }
     let step = if delta_lam == 0.0 {
@@ -7591,7 +7618,7 @@ fn correct_seeded_orbit<P: Pes>(
     let final_point = Point {
         coeff,
         k_count,
-        lam: beta.ln(),
+        lam: ln_certified(beta),
         map: corrected.local.grid.map,
         beta_exact: None,
     };
@@ -7628,14 +7655,6 @@ fn correct_seeded_orbit<P: Pes>(
 /// from 150 K to 30 K passed the cosine gate after exactly two doublings
 /// while `ln κ` still sat outside the bar `finish` charges.
 const TANGENT_GATE_DOUBLINGS_BEFORE_ANOTHER_LIFT: usize = 2;
-
-/// Fraction of the action's residual target a carried orbit is converged to
-/// before its determinant is read.
-///
-/// The determinant moves at first order in the orbit error. On the
-/// pre-CODATA 50 K proton a carried orbit at residual 8e-7, inside the
-/// action target, put `ln det` 1.6e-4 from the strict orbit.
-const CARRIED_DETERMINANT_RESIDUAL_FRACTION: f64 = 1e-2;
 
 /// Largest β ratio for which a reprojected asymptotic stage may shorten an
 /// overshooting Newton step. The linear model still predicts a decrease.
@@ -8796,7 +8815,7 @@ fn asymptotic_overlap_step(
             "the asymptotic overlap is not a finite step in beta",
         ));
     }
-    let progress = -2.0 * (-overlap).exp_m1() / (omega_tail * beta_from);
+    let progress = -2.0 * expm1_certified(-overlap) / (omega_tail * beta_from);
     if !progress.is_finite() {
         return Err(SiError::runtime(
             "the asymptotic continuation distance is not finite",
@@ -8888,14 +8907,14 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         omega_b,
         motion,
     )?;
-    let lam_c = (2.0 * PI / omega_b).ln();
-    let lam_target = beta.ln();
+    let lam_c = ln_certified(2.0 * PI / omega_b);
+    let lam_target = ln_certified(beta);
     if lam_target.partial_cmp(&lam_c) != Some(std::cmp::Ordering::Greater) {
         return Err(SiError::value(
             "the asymptotic ladder target is not below the crossover",
         ));
     }
-    let lam_seed = seed_beta.ln();
+    let lam_seed = ln_certified(seed_beta);
     let delta_lam = lam_target - lam_seed;
     if delta_lam.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return Err(SiError::value(
@@ -8953,7 +8972,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         for value in &mut rhs {
             *value = -*value;
         }
-        let rhs_norm = norm(&pre.apply(&rhs));
+        let rhs_norm = norm2(&pre.apply(&rhs));
         if !(rhs_norm.is_finite() && rhs_norm > 0.0) {
             return Err(SiError::runtime(
                 "the kink-separation tangent right hand side is not finite and positive",
@@ -8969,11 +8988,11 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         let delta_coeff = machine.scaled(&tangent, point.k_count);
         let last = stage == stages;
         let stage_lam = if last {
-            beta.ln()
+            ln_certified(beta)
         } else {
             lam_seed + stage as f64 * delta_lam / stages as f64
         };
-        let beta_to = if last { beta } else { stage_lam.exp() };
+        let beta_to = if last { beta } else { exp_certified(stage_lam) };
         asymptotic_overlap_step(
             &mut point.coeff,
             &delta_coeff,
@@ -9212,12 +9231,12 @@ fn cold_ln_kappa_tangent<P: Pes>(
         return Err(SiError::runtime("the saddle has no unstable curvature"));
     }
     let omega_b = (-lowest).sqrt();
-    let lam_c = (2.0 * PI / omega_b).ln();
-    let lam_target = beta.ln();
+    let lam_c = ln_certified(2.0 * PI / omega_b);
+    let lam_target = ln_certified(beta);
     if lam_target.partial_cmp(&lam_c) != Some(std::cmp::Ordering::Greater) {
         return Err(SiError::value(format!(
             "β {beta:.6e} is not below the crossover {:.6e}; the saddle is the only orbit",
-            lam_c.exp()
+            exp_certified(lam_c)
         )));
     }
     pes.set_phase(Phase::Orbit);
@@ -9271,7 +9290,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         let mut point = Point {
             coeff: seed.coeff.clone(),
             k_count: seed.k_count,
-            lam: seed_beta.ln(),
+            lam: ln_certified(seed_beta),
             map,
             beta_exact: None,
         };
@@ -9283,7 +9302,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         for value in &mut rhs {
             *value = -*value;
         }
-        let rhs_norm = norm(&pre.apply(&rhs));
+        let rhs_norm = norm2(&pre.apply(&rhs));
         if rhs_norm.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Err(SiError::runtime("the beta tangent right hand side is zero"));
         }
@@ -9515,7 +9534,7 @@ pub(super) fn opening_map(options: &ColdOptions) -> Result<ChirpMap, SiError> {
     ChirpMap::from_parts(
         options.map == ColdMap::Plain,
         0.5 * PI,
-        (2.0 * PI / 3.0).sin(),
+        sinpi_certified(2.0 / 3.0),
         options.amplitude,
         options.amplitude_coefficient,
     )
@@ -10240,7 +10259,7 @@ fn crossover<P: Pes>(pes: &mut P, system: &ColdSystem<'_>) -> Result<Crossover, 
         return Err(SiError::runtime("the saddle has no unstable curvature"));
     }
     let omega_b = (-lowest).sqrt();
-    let lam_c = (2.0 * PI / omega_b).ln();
+    let lam_c = ln_certified(2.0 * PI / omega_b);
     Ok(Crossover {
         saddle,
         at,
@@ -10347,12 +10366,12 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         Ok(crossover) => crossover,
         Err(error) => return Err(refuse(error, linear)),
     };
-    let lam_target = beta.ln();
+    let lam_target = ln_certified(beta);
     if !(lam_target > lam_c) {
         return Err(refuse(
             SiError::value(format!(
                 "β {beta:.6e} is not below the crossover {:.6e}; the saddle is the only orbit",
-                lam_c.exp()
+                exp_certified(lam_c)
             )),
             linear,
         ));
@@ -10490,7 +10509,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         // interpolated curvature only needs the forces.
         if curvature != ColdCurvature::Surface && !options.certify.strict {
             let tol = accuracy.search();
-            let target = CARRIED_DETERMINANT_RESIDUAL_FRACTION * tol
+            let target = crate::orbit::DETERMINANT_RESIDUAL_FRACTION * tol
                 / (marched.point.coeff.len() as f64).sqrt();
             if marched.residual_norm > target {
                 let (gradient, hessian, steps) = (
@@ -10775,8 +10794,8 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
                 stage: std::borrow::Cow::Borrowed("orbit_detection"),
             }));
         }
-        orbit_norms.push(norm(&left_projected));
-        orbit_norms.push(norm(&right_projected));
+        orbit_norms.push(norm2(&left_projected));
+        orbit_norms.push(norm2(&right_projected));
         even.push(
             left_projected
                 .iter()
@@ -10797,7 +10816,7 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
             stage: std::borrow::Cow::Borrowed("orbit_extent"),
         })
     })?;
-    let curvature_scale = norm(&saddle.values);
+    let curvature_scale = norm2(&saddle.values);
     if !curvature_scale.is_finite() {
         return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
             stage: std::borrow::Cow::Borrowed("saddle_curvature"),
@@ -10805,7 +10824,7 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
     }
     let tail_uncertainty: f64 = if k_count > 2 {
         ((k_count - 2)..k_count)
-            .map(|mode| norm(&to_basis(&coeff[mode * d..(mode + 1) * d])))
+            .map(|mode| norm2(&to_basis(&coeff[mode * d..(mode + 1) * d])))
             .sum()
     } else {
         0.0
@@ -11169,8 +11188,8 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
                 tolerance: hessian_tolerance,
             }));
         }
-        let left_curvature = norm(&left_operator);
-        let reflected_curvature = norm(&reflected_operator);
+        let left_curvature = norm2(&left_operator);
+        let reflected_curvature = norm2(&reflected_operator);
         if !left_curvature.is_finite() || !reflected_curvature.is_finite() {
             return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
                 stage: std::borrow::Cow::Borrowed("hessian_scale"),
@@ -11655,11 +11674,9 @@ fn finish_with_hill<P: Pes>(
         }
         (basis, dim, spatial)
     };
-    let series = |phi: f64, order: u32| cosine_series(coeff, k_count, d, map, phi, order);
-    let orbit_at = |tau: f64| -> Result<Vec<f64>, SiError> {
-        let phi = map.forward(omega * tau)?;
-        Ok(cosine_series(coeff, k_count, d, map, phi, 0))
-    };
+    let position = |phi: f64| cosine_series(coeff, k_count, d, map, phi, 0);
+    let orbit_at =
+        |tau: f64| -> Result<Vec<f64>, SiError> { Ok(position(map.forward(omega * tau)?)) };
     pes.set_phase(Phase::Hill);
     let force_operations = grid
         .nodes()
@@ -11722,9 +11739,9 @@ fn finish_with_hill<P: Pes>(
             let turn_phis: &[f64] = if quarter { &[0.0] } else { &[0.0, PI] };
             for &phi in turn_phis {
                 let turn = if let Some(symmetry) = declared {
-                    crate::cbe::saddle_modes_for_symmetry(pes, &series(phi, 0), masses, symmetry)?
+                    crate::cbe::saddle_modes_for_symmetry(pes, &position(phi), masses, symmetry)?
                 } else {
-                    saddle_modes(pes, &series(phi, 0), masses, system_motion(system)?)?
+                    saddle_modes(pes, &position(phi), masses, system_motion(system)?)?
                 };
                 turning_hvps += turn.products;
                 let turn_highest = finite_max_abs(&turn.values)
@@ -11765,9 +11782,7 @@ fn finish_with_hill<P: Pes>(
     let at = map.inverse(phi_star)?;
     let rate = omega / at.g;
     let accel = -omega * at.g_phi / (at.g * at.g) * rate;
-    let x_star = series(phi_star, 0);
-    let xp = series(phi_star, 1);
-    let xpp = series(phi_star, 2);
+    let [x_star, xp, xpp] = chirp::cosine_series_jet(coeff, k_count, d, map, phi_star);
     let vel: Vec<f64> = (0..d).map(|a| xp[a] * rate).collect();
     let acc: Vec<f64> = (0..d)
         .map(|a| xpp[a] * rate * rate + xp[a] * accel)
@@ -12055,7 +12070,7 @@ fn finish_with_hill<P: Pes>(
         if lam > 0.0 {
             let w = lam.sqrt();
             let u = 0.5 * beta * w;
-            let coth = (1.0 + (-2.0 * u).exp()) / -((-2.0 * u).exp_m1());
+            let coth = (1.0 + exp_certified(-2.0 * u)) / -expm1_certified(-2.0 * u);
             let term = (beta / (4.0 * w)) * coth * saddle_round;
             saddle_roundoff = crate::bound::add_bar(saddle_roundoff, crate::bound::widen_bar(term));
         }
@@ -12238,25 +12253,6 @@ fn finish_with_hill<P: Pes>(
     Ok((rate, certificate))
 }
 
-/// Sum of `coeff_k` times [`ChirpMap::basis`] at `phi`. Orders above 1 read as 2.
-fn cosine_series(
-    coeff: &[f64],
-    k_count: usize,
-    d: usize,
-    map: ChirpMap,
-    phi: f64,
-    order: u32,
-) -> Vec<f64> {
-    let mut out = vec![0.0; d];
-    for k in 0..k_count {
-        let sample = map.basis(k, phi, order);
-        for a in 0..d {
-            out[a] += coeff[k * d + a] * sample;
-        }
-    }
-    out
-}
-
 /// Position, velocity and acceleration in `τ`.
 type Motion = (Vec<f64>, Vec<f64>, Vec<f64>);
 
@@ -12273,13 +12269,12 @@ fn orbit_motion(
     let at = map.inverse(phi)?;
     let rate = omega / at.g;
     let accel = -omega * at.g_phi / (at.g * at.g) * rate;
-    let xp = cosine_series(coeff, k_count, d, map, phi, 1);
-    let xpp = cosine_series(coeff, k_count, d, map, phi, 2);
+    let [x, xp, xpp] = chirp::cosine_series_jet(coeff, k_count, d, map, phi);
     let vel = (0..d).map(|a| xp[a] * rate).collect();
     let acc = (0..d)
         .map(|a| xpp[a] * rate * rate + xp[a] * accel)
         .collect();
-    Ok((cosine_series(coeff, k_count, d, map, phi, 0), vel, acc))
+    Ok((x, vel, acc))
 }
 
 /// The rigid-rotation generator `e_axis × (x − x_com)` of every atom, with
@@ -13254,7 +13249,7 @@ fn read_dtn_record(inp: &mut Get<'_>, bounds: bool) -> Result<DtnDet, SiError> {
     } else {
         let mut log_abs = 0.0;
         for _ in 0..get_usize(inp)? {
-            log_abs += inp.f64()?.abs().ln();
+            log_abs += ln_certified(inp.f64()?.abs());
         }
         log_abs
     };
@@ -23172,7 +23167,7 @@ pub(crate) mod tests {
             };
             let local = machine.local(&start)?;
             let pre = machine.precond(&local, start.k_count)?;
-            let n0 = norm(&pre.apply(&local.rq));
+            let n0 = norm2(&pre.apply(&local.rq));
             (0.5 * n0 * n0, n0)
         };
         let (kept, _, _, kept_steps) = fixed_attempt(
@@ -32135,6 +32130,67 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The entries are sums over the nodes at angles that are rounded once, and the
+    /// operator reads the same angles from the nodes of its transform.
+    #[test]
+    fn every_assembled_column_is_the_operator_on_a_unit_vector() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let e_ts = pes.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let (k_count, d) = (5usize, 2usize);
+        let n = k_count * d;
+        let mut coeff = vec![0.0; n];
+        for (slot, value) in coeff[d..].iter_mut().zip([0.1, -0.2, 0.03, 0.05, -0.01]) {
+            *slot = value;
+        }
+        let chirped = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        for map in [
+            ChirpMap::plain(0.5 * PI)?,
+            chirped,
+            chirped.with_amplitude(AmplitudeMode::Envelope, 0.3)?,
+        ] {
+            let grid = ChirpGrid::new(map, 1.0, dealias_m(k_count))?;
+            let mut counter = CallCounter::default();
+            let eval = chirp::evaluate(
+                &coeff,
+                k_count,
+                &masses,
+                &grid,
+                e_ts,
+                &mut pes,
+                &mut counter,
+            )?;
+            let (jac, _, products) = action_jacobian_with_curvatures(
+                &mut pes, &masses, k_count, &grid, &eval.path, None, false,
+            )?;
+            assert_eq!(products, (grid.nodes() * d) as u64);
+            for column in 0..n {
+                let mut unit = vec![0.0; n];
+                unit[column] = 1.0;
+                let image = chirp::jacobian_matvec(
+                    &eval.path,
+                    k_count,
+                    &masses,
+                    &grid,
+                    &unit,
+                    &mut pes,
+                    &mut counter,
+                )?;
+                let scale = image
+                    .iter()
+                    .fold(1.0_f64, |most, value| most.max(value.abs()));
+                for (row, value) in image.iter().enumerate() {
+                    let gap = (jac[row * n + column] - value).abs();
+                    assert!(
+                        gap <= 16.0 * n as f64 * f64::EPSILON * scale,
+                        "{map:?}, entry {row} {column}: {gap:e} of {scale:e}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn correct_handles_carried_quadratic_below_and_above_target_across_constraints(
     ) -> Result<(), SiError> {
@@ -36683,7 +36739,7 @@ pub(crate) mod tests {
         machine.solve(&local, &pre, k0, &rhs, 0.125)?;
         assert_eq!(machine.last_krylov_solver, None);
         assert_eq!(machine.last_krylov.iterations, 0);
-        let shrink = 1.0e-3 / norm(&pre.apply(&rhs));
+        let shrink = 1.0e-3 / norm2(&pre.apply(&rhs));
         let small: Vec<f64> = rhs.iter().map(|value| shrink * value).collect();
         machine.solve_guess = Some(small.iter().rev().copied().collect());
         machine.solve(&local, &pre, k0, &small, 0.125)?;

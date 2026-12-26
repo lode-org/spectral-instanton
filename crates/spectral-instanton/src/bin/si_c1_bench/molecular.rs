@@ -35,6 +35,7 @@ use crate::orca::{
 use crate::output::write_record;
 use crate::symmetry::Symmetry;
 use crate::BenchError;
+use rgsafemath_core::exp_certified;
 
 const HARTREE_IN_KCAL_MOL: f64 = 627.509_474_063_1;
 const WAVENUMBER_IN_HARTREE: f64 = 4.556_335_252_912_0e-6;
@@ -286,7 +287,7 @@ fn level_fields(levels: &[CurvatureLevel], paths: f64) -> Value {
         .map(|level| {
             let rate = level
                 .log_rate
-                .map(|log_rate| per_second(paths * log_rate.exp()));
+                .map(|log_rate| per_second(paths * exp_certified(log_rate)));
             json!({
                 "order": level.order,
                 "hessians": level.hessians,

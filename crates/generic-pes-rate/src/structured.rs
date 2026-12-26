@@ -17,6 +17,7 @@ use rustfft::FftPlanner;
 
 use crate::logdet::{dense_logabs, jacobi_sym};
 use crate::GenericPesError;
+use rgsafemath_core::{cospi_certified, ln_certified};
 
 thread_local! {
     static DFT_FORWARD: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
@@ -82,9 +83,8 @@ pub fn logdet_constant_ring(
     let mut log_abs = 0.0;
     let mut n_neg = 0usize;
     for j in 0..beads {
-        let theta = 2.0 * std::f64::consts::PI * j as f64 / beads as f64;
         let mut block = mean.to_vec();
-        let shift = -2.0 * spring * theta.cos();
+        let shift = -2.0 * spring * cospi_certified(2.0 * j as f64 / beads as f64);
         for a in 0..n {
             block[a * n + a] += shift;
         }
@@ -120,7 +120,7 @@ pub fn logdet_circulant_spikes(
         if norm <= zero_tol {
             return Err(GenericPesError::Saddle(SaddleError::Singular(k)));
         }
-        log_c += norm.ln();
+        log_c += ln_certified(norm);
     }
     let r = spikes.len();
     let mut gram = vec![0.0; r * r];
@@ -221,9 +221,8 @@ fn solve_constant_ring(
     }
     let mut solved = vec![(0.0, 0.0); beads * n];
     for j in 0..beads {
-        let theta = 2.0 * std::f64::consts::PI * j as f64 / beads as f64;
         let mut block = mean.to_vec();
-        let shift = -2.0 * spring * theta.cos();
+        let shift = -2.0 * spring * cospi_certified(2.0 * j as f64 / beads as f64);
         for a in 0..n {
             block[a * n + a] += shift;
         }

@@ -12,6 +12,7 @@ use spectral_instanton::{
     exact_eckart_rate, paper_eckart, paper_tst_rate, rank_absolute_errors, resolve_error_sign,
     symmetric_eckart_rate, Acc1xRate, Acc1xTerm, Eckart, ScatteringRate, SiError, KB_DEFAULT,
 };
+use rgsafemath_core::exp_certified;
 
 /// Writes the rows of one system. An error ends the record after the rows the
 /// system wrote before it.
@@ -139,7 +140,7 @@ fn asymmetric_rows(out: &mut Vec<u8>) -> Result<(), SiError> {
     match asymmetric_eckart_rate() {
         Ok(rate) => {
             let exact = converged_asymmetric_scattering()?;
-            let scale = exact.rate * (-exact.ln_kappa).exp();
+            let scale = exact.rate * exp_certified(-exact.ln_kappa);
             if !(scale > 0.0) || !scale.is_finite() {
                 return Err(SiError::value("the asymmetric TST scale was not positive"));
             }
@@ -178,7 +179,7 @@ fn uncoupled_rows(out: &mut Vec<u8>) -> Result<(), SiError> {
     writeln!(
         out,
         "eckart-morse adiabatic-limit ln_ratio={limit:.10} rate={:.6e}",
-        uncoupled.rate * limit.exp()
+        uncoupled.rate * exp_certified(limit)
     )
     .map_err(io_err)
 }
@@ -202,7 +203,7 @@ fn paper_tst(reduced: f64) -> Result<f64, SiError> {
     let paper = paper_eckart();
     let barrier = paper.barrier();
     let beta = reduced * paper.gamma / barrier;
-    let rate = (-beta * barrier).exp() / (2.0 * PI * beta * paper.mass).sqrt();
+    let rate = exp_certified(-beta * barrier) / (2.0 * PI * beta * paper.mass).sqrt();
     if !(rate > 0.0) || !rate.is_finite() {
         return Err(SiError::value("the paper TST rate was not positive"));
     }
@@ -223,7 +224,7 @@ fn write_rate(
         ));
     }
     let k = |ln_kappa: f64| -> Result<f64, SiError> {
-        let value = k_scale * ln_kappa.exp();
+        let value = k_scale * exp_certified(ln_kappa);
         if !(value > 0.0) || !value.is_finite() {
             return Err(SiError::value("a reported rate was not positive"));
         }

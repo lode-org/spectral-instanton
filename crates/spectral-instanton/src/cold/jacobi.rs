@@ -42,14 +42,7 @@ use ndarray::ArrayView1;
 use rgmin::vecops;
 
 use super::*;
-
-fn vdot(a: &[f64], b: &[f64]) -> f64 {
-    vecops::dot(ArrayView1::from(a), ArrayView1::from(b))
-}
-
-fn vnorm(a: &[f64]) -> f64 {
-    vecops::nrm2(ArrayView1::from(a))
-}
+use rgsafemath_core::{exp_certified, ln_certified};
 
 /// `‖v‖_∞`, a refusal on any non-finite entry.
 fn vsup(v: &[f64], what: &str) -> Result<f64, SiError> {
@@ -150,7 +143,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         k_count: usize,
         corner: f64,
     ) -> Result<Bordered<'a>, SiError> {
-        let border = vnorm(&pre.apply(&local.rq_lam));
+        let border = norm2(&pre.apply(&local.rq_lam));
         if !(border > 0.0 && border.is_finite()) {
             return Err(SiError::runtime(
                 "the orbit residual does not depend on β, so the energy border is empty",
@@ -173,7 +166,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let n = rhs.len() - 1;
         let mut scaled = system.pre.apply(&rhs[..n]);
         scaled.push(system.sigma * rhs[n]);
-        vnorm(&scaled)
+        norm2(&scaled)
     }
 
     /// `∇²W v` in mass-weighted coordinates with the rigid generators
@@ -215,7 +208,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         for (slot, border) in out.iter_mut().zip(&local.rq_lam) {
             *slot += border * lam;
         }
-        out.push(vdot(&local.rq_lam, &v[..n]) + system.corner * lam);
+        out.push(dot(&local.rq_lam, &v[..n]) + system.corner * lam);
         Ok(out)
     }
 
@@ -382,8 +375,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 trust_radius: None,
                 accepted,
                 tolerance: target,
-                state_step_norm: norm(&dc),
-                weighted_step_norm: norm(dq),
+                state_step_norm: norm2(&dc),
+                weighted_step_norm: norm2(dq),
                 krylov_solver: self.last_krylov_solver,
                 krylov_final_relative_residual: self
                     .last_krylov_solver
@@ -642,7 +635,7 @@ fn branch_energy<P: Pes>(
     let beta = handoff.point.beta();
     let energy = orbit_energy(&local, beta)?;
     let slope =
-        (vdot(&local.rq_lam, &handoff.tangent.q) + local.eval.b_int * handoff.tangent.lam) / beta;
+        (dot(&local.rq_lam, &handoff.tangent.q) + local.eval.b_int * handoff.tangent.lam) / beta;
     let predicted = energy + handoff.step * slope;
     if !predicted.is_finite() {
         return Err(SiError::runtime(
@@ -765,11 +758,11 @@ pub fn jacobi_orbit<P: Pes>(
         omega_b,
         lam_c,
     } = crossover(pes, system)?;
-    let lam_max = beta_max.ln();
+    let lam_max = ln_certified(beta_max);
     if lam_max.partial_cmp(&lam_c) != Some(Ordering::Greater) {
         return Err(SiError::value(format!(
             "beta_max {beta_max:.6e} is not below the crossover {:.6e}",
-            lam_c.exp()
+            exp_certified(lam_c)
         )));
     }
     pes.set_phase(Phase::Orbit);
@@ -915,11 +908,11 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
         omega_b,
         lam_c,
     } = crossover(pes, system)?;
-    let lam_target = beta.ln();
+    let lam_target = ln_certified(beta);
     if lam_target.partial_cmp(&lam_c) != Some(Ordering::Greater) {
         return Err(SiError::value(format!(
             "β {beta:.6e} is not below the crossover {:.6e}; the saddle is the only orbit",
-            lam_c.exp()
+            exp_certified(lam_c)
         )));
     }
     pes.set_phase(Phase::Orbit);
@@ -1268,10 +1261,10 @@ mod tests {
             .collect();
         let hv = machine.jacobi_apply(&bordered, &v)?;
         let hu = machine.jacobi_apply(&bordered, &u)?;
-        let uhv = vdot(&u, &hv);
-        let vhu = vdot(&v, &hu);
+        let uhv = dot(&u, &hv);
+        let vhu = dot(&v, &hu);
         let gamma = rounding_gamma(local.grid.nodes() * (2 * machine.d() + 4))?;
-        let rounding = gamma * (vnorm(&u) * vnorm(&hv) + vnorm(&v) * vnorm(&hu));
+        let rounding = gamma * (norm2(&u) * norm2(&hv) + norm2(&v) * norm2(&hu));
         assert!(
             (uhv - vhu).abs() <= rounding,
             "uHv {uhv:.17e} vHu {vhu:.17e} rounding {rounding:.3e}"

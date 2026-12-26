@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 /// Energy, gradient, and Hessian counts, matching `CallCounter` in spectral.py.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CallCounter {
@@ -27,7 +30,7 @@ impl CallCounter {
 
 /// Physical evaluation rows by phase and requested derivative, for one rate calculation.
 #[derive(Clone, Debug, Default)]
-pub struct SurfaceLedger(std::sync::Arc<std::sync::Mutex<[[u64; 4]; 5]>>);
+pub struct SurfaceLedger(Arc<[[AtomicU64; 4]; 5]>);
 
 impl SurfaceLedger {
     pub(crate) fn record(&self, phase: crate::Phase, operation: usize, rows: usize) {
@@ -41,7 +44,7 @@ impl SurfaceLedger {
     }
 
     fn add(&self, phase: usize, operation: usize, rows: usize) {
-        self.0.lock().expect("surface ledger")[phase][operation] += rows as u64;
+        self.0[phase][operation].fetch_add(rows as u64, Ordering::Relaxed);
     }
 
     pub fn gradient_row(&self, phase: crate::Phase) {
@@ -55,7 +58,6 @@ impl SurfaceLedger {
     /// Energy, force and dense Hessian requests are disjoint. Directional jets
     /// are reported separately because they do not invoke a gradient backend.
     pub fn json(&self) -> String {
-        let rows = self.0.lock().expect("surface ledger");
         let phases = [
             "seed",
             "optimization",
@@ -66,7 +68,9 @@ impl SurfaceLedger {
         let mut calls = Vec::new();
         let mut operations = Vec::new();
         let mut total = 0;
-        for (phase, &[energy, gradient, hessian, jet]) in phases.iter().zip(rows.iter()) {
+        for (phase, row) in phases.iter().zip(self.0.iter()) {
+            let [energy, gradient, hessian, jet] =
+                row.each_ref().map(|rows| rows.load(Ordering::Relaxed));
             let count = energy + gradient + hessian;
             total += count;
             calls.push(format!(r#""{phase}":{count}"#));

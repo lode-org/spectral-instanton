@@ -48,7 +48,7 @@ use crate::chirped_hill::{ChirpSchedule, ChirpedHillConfig};
 use crate::error::SiError;
 use crate::linalg;
 use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
-use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder};
+use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder, exp_certified, ln_certified};
 
 /// Exact fourth-order covariance $\operatorname{Cov}(u^\top H_w(w_L) v,\; p^\top H_w(w_R) q)$
 /// for the unit squared-exponential kernel $k(\delta) = \exp(-\tfrac{1}{2}\|\delta\|^2)$
@@ -56,7 +56,7 @@ use rgsafemath_core::{SpdFactor, SpdFactorError, StorageOrder};
 pub fn cov_hh_form(delta: &[f64], u: &[f64], v: &[f64], p: &[f64], q: &[f64]) -> f64 {
     let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
     let r2 = dot(delta, delta);
-    let k = (-0.5 * r2).exp();
+    let k = exp_certified(-0.5 * r2);
     let du = dot(delta, u);
     let dv = dot(delta, v);
     let dp = dot(delta, p);
@@ -85,7 +85,7 @@ pub fn cov_hh_form(delta: &[f64], u: &[f64], v: &[f64], p: &[f64], q: &[f64]) ->
 pub fn cov_grad_hform(delta: &[f64], s: &[f64], p: &[f64], q: &[f64]) -> f64 {
     let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
     let r2 = dot(delta, delta);
-    let k = (-0.5 * r2).exp();
+    let k = exp_certified(-0.5 * r2);
     let ds = dot(delta, s);
     let dp = dot(delta, p);
     let dq = dot(delta, q);
@@ -100,7 +100,7 @@ pub fn cov_grad_hform(delta: &[f64], s: &[f64], p: &[f64], q: &[f64]) -> f64 {
 pub fn cov_e_hform(delta: &[f64], p: &[f64], q: &[f64]) -> f64 {
     let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
     let r2 = dot(delta, delta);
-    let k = (-0.5 * r2).exp();
+    let k = exp_certified(-0.5 * r2);
     let dp = dot(delta, p);
     let dq = dot(delta, q);
     let pq = dot(p, q);
@@ -463,7 +463,7 @@ impl ChirpedPhaseSpaceKernel {
                     let wb = &w_points[ib];
                     let delta: Vec<f64> = wa.iter().zip(wb).map(|(x, y)| x - y).collect();
                     let r2: f64 = delta.iter().map(|x| x * x).sum();
-                    let kk = (-0.5 * r2).exp();
+                    let kk = exp_certified(-0.5 * r2);
                     let col_base = ib * (1 + d);
                     // EE
                     block[col_base] = kk;
@@ -593,12 +593,12 @@ impl ChirpedPhaseSpaceKernel {
         let alpha: Vec<f64> = alpha_s.iter().zip(&scale).map(|(a, s)| a / s).collect();
 
         let quad: f64 = ys.iter().zip(&alpha_s).map(|(yi, ai)| yi * ai).sum();
-        let logdet_scale: f64 = scale.iter().map(|s| s.ln()).sum();
+        let logdet_scale: f64 = scale.iter().map(|s| ln_certified(*s)).sum();
         let logdet = factor.log_det() + 2.0 * logdet_scale;
         let n_f64 = n_total as f64;
         self.signal_variance = (quad / n_f64).max(1.0e-18);
         self.log_marginal =
-            -0.5 * quad - 0.5 * logdet - 0.5 * n_f64 * (2.0 * std::f64::consts::PI).ln();
+            -0.5 * quad - 0.5 * logdet - 0.5 * n_f64 * ln_certified(2.0 * std::f64::consts::PI);
         self.factor = Some(factor);
         self.scale = scale;
         self.alpha = alpha;
@@ -681,7 +681,7 @@ impl ChirpedPhaseSpaceKernel {
             let wt = self.to_w(&self.points_z[idx * d..(idx + 1) * d]);
             let dl: Vec<f64> = wq.iter().zip(&wt).map(|(a, b)| a - b).collect();
             let r2: f64 = dl.iter().map(|x| x * x).sum();
-            let kk = (-0.5 * r2).exp();
+            let kk = exp_certified(-0.5 * r2);
             let base = idx * (1 + d);
             let a_e = self.alpha[base];
 
@@ -815,7 +815,7 @@ impl ChirpedPhaseSpaceKernel {
             let wt = self.to_w(&self.points_z[idx * d..(idx + 1) * d]);
             let dl: Vec<f64> = wq.iter().zip(&wt).map(|(a, b)| a - b).collect();
             let r2: f64 = dl.iter().map(|x| x * x).sum();
-            let kk = (-0.5 * r2).exp();
+            let kk = exp_certified(-0.5 * r2);
             let base = idx * (1 + d);
             match grad_component {
                 None => {
@@ -1056,7 +1056,7 @@ impl ChirpedPhaseSpaceKernel {
                         .zip(&w_queries[n])
                         .map(|(a, b)| (a - b) * (a - b))
                         .sum();
-                    (-0.5 * r2).exp()
+                    exp_certified(-0.5 * r2)
                 };
                 let dot_v: f64 = whitened_cross[m]
                     .iter()
@@ -1505,7 +1505,7 @@ impl ChirpedPathHessianKernel {
         for i in 0..n {
             for j in 0..n {
                 let d = (c[i] - c[j]) / ell;
-                kern[i * n + j] = (-0.5 * d * d).exp();
+                kern[i * n + j] = exp_certified(-0.5 * d * d);
             }
             kern[i * n + i] += self.jitter;
         }
@@ -1559,7 +1559,7 @@ impl ChirpedPathHessianKernel {
             let mut score = 0.0;
             for q in quad {
                 let s2 = (q / (n as f64)).max(1.0e-18);
-                score += -0.5 * (n as f64) * s2.ln() - 0.5 * logdet;
+                score += -0.5 * (n as f64) * ln_certified(s2) - 0.5 * logdet;
             }
             if score > best_score {
                 best_score = score;
@@ -1613,7 +1613,7 @@ impl ChirpedPathHessianKernel {
                     .iter()
                     .map(|&ct| {
                         let delta = (cq - ct) / self.length;
-                        (-0.5 * delta * delta).exp()
+                        exp_certified(-0.5 * delta * delta)
                     })
                     .collect();
                 let mut mean = vec![0.0; d2];

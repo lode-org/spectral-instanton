@@ -11,9 +11,10 @@ use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 
 use crate::error::SiError;
-use crate::linalg::{self, EPS};
+use crate::linalg::{self, dot, EPS};
 use crate::pes::Pes;
 use crate::spectral::{cosine_path, PI};
+use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
 
 /// Log-absolute primed determinant on the uniform grid, and the grid length.
 pub fn path_primed<P: Pes>(
@@ -142,12 +143,12 @@ pub fn matsubara_raw(
         let omega2 = eigenvalues[index];
         let (phi, dphi) = oscillator_ratio(omega2, beta)?;
         // k ≠ 0, both signs, plus the kept k = 0 eigenvalue.
-        log_ratio += phi + phi + omega2.abs().ln();
+        log_ratio += phi + phi + ln_certified(omega2.abs());
         let deriv = -dphi - 0.5 / omega2;
         slope += deriv.abs();
         kept += 1.0;
     }
-    let raw = -0.5 * log_ratio - kept * beta.ln();
+    let raw = -0.5 * log_ratio - kept * ln_certified(beta);
     finite_pair(raw, slope)
 }
 
@@ -189,7 +190,7 @@ fn ln_sinh_over(a: f64) -> Result<(f64, f64), SiError> {
         let u_bar = f64::EPSILON * (1.0 + u.abs());
         let du_bar = f64::EPSILON * (1.0 + du.abs());
         if term.abs() <= u_bar && dterm.abs() <= du_bar {
-            return finite_pair(u.ln_1p(), du / (1.0 + u));
+            return finite_pair(ln1p_certified(u), du / (1.0 + u));
         }
         let next = term * (a * a) / ((2.0 * m + 2.0) * (2.0 * m + 3.0));
         if next.abs() >= term.abs() {
@@ -201,8 +202,8 @@ fn ln_sinh_over(a: f64) -> Result<(f64, f64), SiError> {
         dterm = term * (2.0 * (m + 1.0)) / a;
         m += 1.0;
     }
-    let hidden = (-2.0 * a).exp();
-    let phi = a - 2.0f64.ln() - a.ln() + (-hidden).ln_1p();
+    let hidden = exp_certified(-2.0 * a);
+    let phi = a - ln_certified(2.0) - ln_certified(a) + ln1p_certified(-hidden);
     // `cosh/sinh` is the derivative while both are finite. Past the overflow
     // they are `coth(a) = (1 + e^{-2a}) / (1 - e^{-2a})`, the derivative of
     // the closed form above.
@@ -244,7 +245,7 @@ fn ln_sin_over(a: f64) -> Result<(f64, f64), SiError> {
                     "a negative curvature sat on a Matsubara node",
                 ));
             }
-            return finite_pair(base.ln(), du / base);
+            return finite_pair(ln_certified(base), du / base);
         }
         let next = -term * (a * a) / ((2.0 * m + 2.0) * (2.0 * m + 3.0));
         if next.abs() >= term.abs() {
@@ -268,7 +269,7 @@ fn ln_sin_over(a: f64) -> Result<(f64, f64), SiError> {
             "a negative curvature sat on a Matsubara node",
         ));
     }
-    finite_pair(ratio.abs().ln(), a.cos() / sine - 1.0 / a)
+    finite_pair(ln_certified(ratio.abs()), a.cos() / sine - 1.0 / a)
 }
 
 fn bead_primed<P: Pes>(
@@ -317,7 +318,7 @@ fn cancelled_kept(eigenvalues: &[f64], removed: &[f64], alpha: f64) -> Result<f6
         if ratio == 0.0 || !ratio.is_finite() {
             return Err(SiError::value("kept mode cancelled the shift"));
         }
-        back += ratio.abs().ln();
+        back += ln_certified(ratio.abs());
     }
     Ok(shifted - back)
 }
@@ -452,10 +453,6 @@ fn lanczos_from(
         }
     }
     linalg::eigvalsh(&tri, built)
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 fn saxpy(y: &mut [f64], a: f64, x: &[f64]) {

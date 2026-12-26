@@ -21,7 +21,7 @@ use readcon_core::types::{ConFrame, ConFrameBuilder};
 use readcon_core::writer::write_frames_to_vec;
 use serde_json::{json, Value};
 
-use crate::chirp::{cosine_coefficients, ChirpMap};
+use crate::chirp::{cosine_coefficients, cosine_series, ChirpMap};
 use crate::units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV};
 use crate::workflow::{
     OutputConfig, OutputFormat, PesConfig, WorkflowCommand, WorkflowConfig, WorkflowReport,
@@ -105,6 +105,27 @@ pub struct OrbitFile {
     frames: Vec<ConFrame>,
 }
 
+/// The orbit of one rated row of a report, kept for the corpus of orbits.
+#[derive(Clone, Debug)]
+pub struct RowOrbit {
+    /// Index of the row in [`WorkflowReport::results`].
+    pub row: usize,
+    /// Temperature of that row, in kelvin.
+    pub temperature_k: f64,
+    pub orbit: OrbitFile,
+}
+
+/// One trajectory that [`write_orbit_corpus`] appended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CorpusTrajectory {
+    /// Identifier of the trajectory in the corpus.
+    pub trajectory: u64,
+    /// Temperature of its row, in kelvin.
+    pub temperature_k: f64,
+    /// Number of its frames.
+    pub frames: u32,
+}
+
 /// The orbit on `panels + 1` evenly spaced nodes of the half period, in atomic units.
 struct Nodes {
     panels: usize,
@@ -131,12 +152,8 @@ impl PlainSeries {
             let mut samples = vec![0.0; (panels + 1) * d];
             for (node, sample) in samples.chunks_exact_mut(d).enumerate() {
                 let phi = orbit.map.forward(PI * node as f64 / panels as f64)?;
-                for (k, row) in orbit.coeff.chunks_exact(d).take(orbit.k_count).enumerate() {
-                    let basis = orbit.map.basis(k, phi, 0);
-                    for (value, c) in sample.iter_mut().zip(row) {
-                        *value += basis * c;
-                    }
-                }
+                let position = cosine_series(orbit.coeff, orbit.k_count, d, orbit.map, phi, 0);
+                sample.copy_from_slice(&position);
             }
             let mut coeff = cosine_coefficients(&samples, panels, d, panels)?;
             let mut tail = 0.0;
@@ -404,35 +421,68 @@ impl WorkflowConfig {
             .and_then(|output| output.orbit_file.as_deref())
     }
 
+    /// The corpus that the orbits of a run are appended to.
+    pub fn orbit_corpus(&self) -> Option<&Path> {
+        self.output
+            .as_ref()
+            .and_then(|output| output.orbit_corpus.as_deref())
+    }
+
+    fn output_mut(&mut self) -> &mut OutputConfig {
+        self.output.get_or_insert(OutputConfig {
+            format: OutputFormat::Json,
+            path: None,
+            orbit_file: None,
+            orbit_corpus: None,
+        })
+    }
+
     /// Replace `[output].orbit_file`.
     pub fn set_orbit_file(&mut self, path: PathBuf) {
-        self.output
-            .get_or_insert(OutputConfig {
-                format: OutputFormat::Json,
-                path: None,
-                orbit_file: None,
-            })
-            .orbit_file = Some(path);
+        self.output_mut().orbit_file = Some(path);
+    }
+
+    /// Replace `[output].orbit_corpus`.
+    pub fn set_orbit_corpus(&mut self, path: PathBuf) {
+        self.output_mut().orbit_corpus = Some(path);
     }
 }
 
-/// Refuse, before the solve, a request for an orbit file that could not be written.
+/// Refuse, before the solve, a request for an orbit file or a corpus of orbits that could
+/// not be written.
 pub(crate) fn check_request(
     config: &WorkflowConfig,
     command: WorkflowCommand,
 ) -> Result<(), SiError> {
-    let Some(path) = config.orbit_file(command) else {
-        return Ok(());
-    };
-    if matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton) {
-        return Err(SiError::value(
-            "an orbit file holds atoms, and the analytic toy systems have none",
-        ));
+    let toy = matches!(config.pes, PesConfig::Eckart { .. } | PesConfig::Proton);
+    if let Some(path) = config.orbit_file(command) {
+        if toy {
+            return Err(SiError::value(
+                "an orbit file holds atoms, and the analytic toy systems have none",
+            ));
+        }
+        if path == Path::new("-") {
+            return Err(SiError::value(
+                "the orbit file needs a path; standard output carries the report",
+            ));
+        }
     }
-    if path == Path::new("-") {
-        return Err(SiError::value(
-            "the orbit file needs a path; standard output carries the report",
-        ));
+    if let Some(path) = config.orbit_corpus() {
+        if cfg!(not(feature = "orbit-corpus")) {
+            return Err(SiError::value(
+                "this build writes no corpus of orbits; build it with the orbit-corpus feature",
+            ));
+        }
+        if toy {
+            return Err(SiError::value(
+                "a corpus of orbits holds atoms, and the analytic toy systems have none",
+            ));
+        }
+        if path == Path::new("-") {
+            return Err(SiError::value(
+                "the corpus of orbits needs a directory; standard output carries the report",
+            ));
+        }
     }
     Ok(())
 }
@@ -475,6 +525,98 @@ pub fn write_orbit_file(
             ))
         })?
         .write(path)
+}
+
+/// Append each orbit to the corpus at `path` as one trajectory, numbered after the last
+/// trajectory there. `orbits` gives the temperature in kelvin, the orbit and the report
+/// of each.
+#[cfg(feature = "orbit-corpus")]
+fn append_orbits(
+    path: &Path,
+    source: &str,
+    orbits: &[(f64, &OrbitFile, Value)],
+) -> Result<Vec<CorpusTrajectory>, SiError> {
+    let failed = |error: readcon_db::Error| {
+        SiError::runtime(format!("corpus of orbits {}: {error}", path.display()))
+    };
+    let corpus = readcon_db::ConCorpus::open(path).map_err(failed)?;
+    let mut trajectory = corpus
+        .list_frame_keys()
+        .map_err(failed)?
+        .iter()
+        .map(|key| key.traj_id)
+        .max()
+        .map_or(1, |last| last + 1);
+    let mut written = Vec::with_capacity(orbits.len());
+    for (temperature_k, orbit, report) in orbits {
+        let frames = corpus
+            .append_trajectory_frames(trajectory, orbit.frames(), source)
+            .map_err(failed)?;
+        corpus
+            .set_trajectory_metadata(trajectory, json!({ "spectral_rate_report": report }))
+            .map_err(failed)?;
+        written.push(CorpusTrajectory {
+            trajectory,
+            temperature_k: *temperature_k,
+            frames,
+        });
+        trajectory += 1;
+    }
+    corpus.close();
+    Ok(written)
+}
+
+/// Append the orbits of `report` to the corpus that `config` names.
+///
+/// Each rated row whose orbit the run kept becomes one trajectory, numbered after the
+/// last trajectory of the corpus. The metadata of the trajectory is the object
+/// `{"spectral_rate_report": ...}` with a copy of the report that has this row alone in
+/// `results`. A configuration that names no corpus appends nothing.
+#[cfg(feature = "orbit-corpus")]
+pub fn write_orbit_corpus(
+    config: &WorkflowConfig,
+    report: &WorkflowReport,
+) -> Result<Vec<CorpusTrajectory>, SiError> {
+    let Some(path) = config.orbit_corpus() else {
+        return Ok(Vec::new());
+    };
+    if report.orbits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let whole = serde_json::to_value(report)
+        .map_err(|error| SiError::runtime(format!("the report as JSON: {error}")))?;
+    let source = format!(
+        "spectral-instanton {} {}",
+        env!("CARGO_PKG_VERSION"),
+        whole["command"].as_str().unwrap_or("run")
+    );
+    let mut orbits = Vec::with_capacity(report.orbits.len());
+    for kept in &report.orbits {
+        let row = report
+            .results
+            .get(kept.row)
+            .filter(|row| row.temperature_k == kept.temperature_k)
+            .ok_or_else(|| {
+                SiError::runtime(format!(
+                    "the orbit at {} K has no row in the report",
+                    kept.temperature_k
+                ))
+            })?;
+        let mut one = whole.clone();
+        one["results"] = Value::Array(vec![whole["results"][kept.row].clone()]);
+        orbits.push((row.temperature_k, &kept.orbit, one));
+    }
+    append_orbits(path, &source, &orbits)
+}
+
+/// A build without the `orbit-corpus` feature appends nothing: [`check_request`] refuses
+/// the request before the run.
+#[cfg(not(feature = "orbit-corpus"))]
+pub fn write_orbit_corpus(
+    _config: &WorkflowConfig,
+    _report: &WorkflowReport,
+) -> Result<Vec<CorpusTrajectory>, SiError> {
+    Ok(Vec::new())
 }
 
 #[cfg(test)]
@@ -568,6 +710,53 @@ mod tests {
             .get("spectral_orbit")
             .unwrap()
             .clone()
+    }
+
+    #[cfg(feature = "orbit-corpus")]
+    #[test]
+    fn a_corpus_takes_each_orbit_as_a_trajectory_with_its_report() {
+        use readcon_db::{ConCorpus, FrameKey};
+
+        let orbit = |modes: usize| {
+            let coeff = series(modes);
+            let map = ChirpMap::plain(1.0).unwrap();
+            sample(&coeff, map, harmonic_action(&coeff), 0.0).unwrap().0
+        };
+        let (warm, cold) = (orbit(4), orbit(6));
+        let report = |kelvin: f64| json!({ "results": [{ "temperature_k": kelvin }] });
+        let rows = [(300.0, &warm, report(300.0)), (250.0, &cold, report(250.0))];
+        let directory = std::env::temp_dir().join(format!("orbit-corpus-{}", std::process::id()));
+        let first = append_orbits(&directory, "test", &rows).unwrap();
+        let second = append_orbits(&directory, "test", &rows[1..]).unwrap();
+        assert_eq!(
+            first.iter().map(|t| t.trajectory).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(second[0].trajectory, 3);
+        assert_eq!(second[0].temperature_k, 250.0);
+
+        let corpus = ConCorpus::open_readonly(&directory).unwrap();
+        for (written, (kelvin, orbit, report)) in first.iter().zip(&rows) {
+            assert_eq!(written.temperature_k, *kelvin);
+            assert_eq!(written.frames as usize, orbit.frames().len());
+            let metadata = corpus
+                .trajectory_metadata(written.trajectory)
+                .unwrap()
+                .unwrap();
+            assert_eq!(metadata["spectral_rate_report"], *report);
+            let text = corpus
+                .get_frame_text(FrameKey {
+                    traj_id: written.trajectory,
+                    frame_idx: 0,
+                })
+                .unwrap();
+            let stored = ConFrameIterator::new(&text).next().unwrap().unwrap();
+            let kept = stored.header.metadata.get("spectral_orbit").unwrap();
+            assert_eq!(kept["cosines"], record(orbit)["cosines"]);
+            assert_eq!(kept["nodes"], record(orbit)["nodes"]);
+        }
+        corpus.close();
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

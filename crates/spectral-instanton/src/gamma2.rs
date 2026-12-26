@@ -19,7 +19,11 @@ use crate::linalg;
 use crate::log_domain::{log_cosh, softplus};
 use crate::pes::Pes;
 use crate::spectral::{cosine_at, cosine_path, PI as SPECTRAL_PI};
-use rgsafemath_core::log_sinh_positive;
+use crate::two_word::precise;
+use rgsafemath_core::{
+    cospi_certified, exp_certified, expm1_certified, ln1p_certified, ln_certified,
+    log_sinh_positive, sincospi_certified,
+};
 use twofloat::TwoFloat;
 
 const PI: f64 = SPECTRAL_PI;
@@ -267,7 +271,7 @@ pub fn eckart_penetration(mass: f64, width: f64, height: f64, b: f64) -> Result<
     if !strictly_positive(gamma) || !strictly_greater(b, 1.0) {
         return Err(SiError::runtime("the Eckart parameter is not positive"));
     }
-    let correction = -0.5 * (b - 1.0).ln() + PI * PI / (4.0 * gamma);
+    let correction = -0.5 * ln_certified(b - 1.0) + PI * PI / (4.0 * gamma);
     if !correction.is_finite() {
         return Err(SiError::runtime(
             "the Eckart penetration correction was not finite",
@@ -619,7 +623,7 @@ pub fn eckart_quadrature_estimate_ln_kappa(
         return Err(SiError::runtime("the Eckart barrier transmission vanished"));
     }
     let half_tol = 0.5 * tol;
-    let log_tail_ratio = -half_tol.ln() - log_t_top;
+    let log_tail_ratio = -ln_certified(half_tol) - log_t_top;
     let mut emax = if log_tail_ratio > 0.0 {
         height + log_tail_ratio / beta
     } else {
@@ -641,7 +645,8 @@ pub fn eckart_quadrature_estimate_ln_kappa(
                 }
                 let log_transmission = eckart_log_transmission(energy, mass, width, height)?;
                 Ok::<Option<f64>, SiError>(Some(
-                    log_spacing + log_weight + jacobian.ln() + log_transmission - beta * energy,
+                    log_spacing + log_weight + ln_certified(jacobian) + log_transmission
+                        - beta * energy,
                 ))
             },
         )?
@@ -649,16 +654,16 @@ pub fn eckart_quadrature_estimate_ln_kappa(
         if !log_integral.is_finite() {
             return Err(SiError::runtime("the Eckart rate vanished"));
         }
-        let log_kappa = beta.ln() + beta * height + log_integral;
+        let log_kappa = ln_certified(beta) + beta * height + log_integral;
         if let Some(coarse) = previous_log_integral {
-            let relative_step = (coarse - log_integral).exp_m1().abs();
+            let relative_step = expm1_certified(coarse - log_integral).abs();
             let quad_err = relative_step / 3.0;
             if quad_err <= half_tol {
                 let log_tail_bound = -beta * (emax - height) - log_kappa;
-                if log_tail_bound <= half_tol.ln() {
+                if log_tail_bound <= ln_certified(half_tol) {
                     return Ok(log_kappa);
                 }
-                emax = height + (-half_tol.ln() - log_kappa) / beta;
+                emax = height + (-ln_certified(half_tol) - log_kappa) / beta;
                 previous_log_integral = None;
                 continue;
             }
@@ -796,8 +801,8 @@ pub fn cumulant_resummed_first_order(
     Ok(CumulantCorrection {
         expansion_parameter,
         first_order_factor,
-        first_order_log: expansion_parameter.ln_1p(),
-        resummed_factor: expansion_parameter.exp(),
+        first_order_log: ln1p_certified(expansion_parameter),
+        resummed_factor: exp_certified(expansion_parameter),
         resummed_log: expansion_parameter,
     })
 }
@@ -968,7 +973,7 @@ fn first_order_richardson(
             stage: std::borrow::Cow::Borrowed("bead_refinement"),
         }));
     }
-    let step = precise_value(fine - coarse).abs();
+    let step = precise(fine - coarse).abs();
     if !step.is_finite() {
         return Err(SiError::gamma2(Gamma2Refusal::NumericalEnclosure {
             stage: std::borrow::Cow::Borrowed("bead_refinement"),
@@ -976,7 +981,7 @@ fn first_order_richardson(
     }
     // A sharp Matsubara cutoff omits sum_{k>B/2} O(k^-2) = O(B^-1).
     // Doubling B therefore removes the leading term with 2*fine - coarse.
-    let extrapolated = precise_value(TwoFloat::from(2.0) * fine - coarse);
+    let extrapolated = precise(TwoFloat::from(2.0) * fine - coarse);
     if !extrapolated.is_finite() {
         return Err(SiError::gamma2(Gamma2Refusal::NumericalEnclosure {
             stage: std::borrow::Cow::Borrowed("bead_extrapolation"),
@@ -1050,7 +1055,7 @@ fn orbit_wick_mapped<P: Pes + Send>(
             .checked_add(used_j)
             .ok_or_else(|| SiError::runtime("orbit wick jet count wrapped"))?;
         if let Some((prev, previous_inner_estimate, previous_stationarity_error)) = previous {
-            let step = precise_value(gamma - prev).abs();
+            let step = precise(gamma - prev).abs();
             let (extrap, refinement_step, propagated_stationarity) = first_order_richardson(
                 prev,
                 previous_inner_estimate,
@@ -1877,10 +1882,6 @@ fn schur_temple_gap(
         return Ok(None);
     }
     Ok(Some(candidate_lower))
-}
-
-fn precise_value(value: TwoFloat) -> f64 {
-    value.hi() + value.lo()
 }
 
 struct SymmetricSpectrumEnclosure {
@@ -2741,7 +2742,7 @@ fn static_scalar_diagrams<P: Pes>(
         let eigenvalue = TwoFloat::from(masses[0]) * TwoFloat::from(frequency * frequency)
             / TwoFloat::from(dt)
             + TwoFloat::from(dt) * TwoFloat::from(curvature);
-        let eigenvalue_nearest = precise_value(eigenvalue);
+        let eigenvalue_nearest = precise(eigenvalue);
         if !strictly_positive(eigenvalue_nearest) {
             return Err(SiError::gamma2(Gamma2Refusal::ReactantNotMinimum {
                 curvature_upper: eigenvalue_nearest,
@@ -2753,8 +2754,8 @@ fn static_scalar_diagrams<P: Pes>(
     for separation in 0..beads {
         let mut sum = TwoFloat::from(0.0);
         for (mode, inverse) in inverse_eigenvalues.iter().enumerate() {
-            let angle = 2.0 * PI * (mode * separation) as f64 / beads as f64;
-            sum += TwoFloat::from(angle.cos()) * *inverse;
+            let cosine = cospi_certified(2.0 * (mode * separation) as f64 / beads as f64);
+            sum += TwoFloat::from(cosine) * *inverse;
         }
         green.push(sum / TwoFloat::from(beads as f64));
     }
@@ -2785,9 +2786,7 @@ fn static_scalar_diagrams<P: Pes>(
             stage: std::borrow::Cow::Borrowed("static_scalar_diagrams"),
         }));
     }
-    let scale = precise_value(quartic_diagram).abs()
-        + precise_value(tadpole).abs()
-        + precise_value(sunset).abs();
+    let scale = precise(quartic_diagram).abs() + precise(tadpole).abs() + precise(sunset).abs();
     let operations = beads
         .checked_mul(beads)
         .and_then(|count| count.checked_mul(8))
@@ -2865,7 +2864,7 @@ fn local_quartic_and_source<P: Pes>(
                 form += TwoFloat::from(vp[idx]) * TwoFloat::from(jet.quartic[idx]);
                 source[idx] += dt * eval_p * jet.cubic[idx];
             }
-            let form_value = precise_value(form);
+            let form_value = precise(form);
             diag_forms[p][bead] = form_value;
             diag_bars[p][bead] = add_up(
                 mul_up(d as f64, jet.roundoff()),
@@ -2912,8 +2911,8 @@ fn local_quartic_and_source<P: Pes>(
                     f_sum += TwoFloat::from(sum_dir[idx]) * TwoFloat::from(jp.quartic[idx]);
                     f_diff += TwoFloat::from(diff_dir[idx]) * TwoFloat::from(jm.quartic[idx]);
                 }
-                let f_sum_value = precise_value(f_sum);
-                let f_diff_value = precise_value(f_diff);
+                let f_sum_value = precise(f_sum);
+                let f_diff_value = precise(f_diff);
                 let f_sum_bar = add_up(
                     mul_up(d as f64, jp.roundoff()),
                     mul_up(f64::EPSILON, f_sum_value.abs()),
@@ -2948,7 +2947,7 @@ fn local_quartic_and_source<P: Pes>(
             }
         }
     }
-    let total_value = precise_value(total);
+    let total_value = precise(total);
     total_bar = add_up(total_bar, mul_up(f64::EPSILON, total_value.abs()));
     let scale = 0.125 * dt;
     Ok((-scale * total_value, source, mul_up(scale, total_bar)))
@@ -2965,7 +2964,7 @@ fn enclosed_polarization(terms: &[(f64, f64)], divisor: f64) -> Result<(f64, f64
         absolute = add_up(absolute, mul_up(coefficient.abs(), value.abs()));
     }
     let divided = sum / TwoFloat::from(divisor);
-    let value = precise_value(divided);
+    let value = precise(divided);
     let operations = terms
         .len()
         .checked_mul(2)
@@ -3342,9 +3341,8 @@ fn sunset_deterministic<P: Pes>(
                     bounded_axis_dot(&time_modes[left_mode], &sols[column], left_axis, d)?;
                 let (right, right_rounding) =
                     bounded_axis_dot(&time_modes[right_mode], &sols[row], right_axis, d)?;
-                let value = precise_value(
-                    (TwoFloat::from(left) + TwoFloat::from(right)) / TwoFloat::from(2.0),
-                );
+                let value =
+                    precise((TwoFloat::from(left) + TwoFloat::from(right)) / TwoFloat::from(2.0));
                 let left_error = add_up(
                     left_rounding,
                     mul_up(fourier_enclosure.norm_upper, sol_errors[column]),
@@ -3519,8 +3517,7 @@ fn sunset_deterministic<P: Pes>(
             sunset += contraction;
         }
     }
-    let value =
-        precise_value(TwoFloat::from(dt) * TwoFloat::from(dt) * sunset / TwoFloat::from(12.0));
+    let value = precise(TwoFloat::from(dt) * TwoFloat::from(dt) * sunset / TwoFloat::from(12.0));
     let green_operations = big
         .checked_mul(big)
         .and_then(|count| count.checked_mul(rank))
@@ -3758,9 +3755,9 @@ fn fourier_modes(beads: usize, k_max: usize) -> Vec<Vec<f64>> {
         let mut vc = vec![0.0; beads];
         let mut vs = vec![0.0; beads];
         for bead in 0..beads {
-            let angle = 2.0 * PI * (k * bead) as f64 / beads as f64;
-            vc[bead] = scale * angle.cos();
-            vs[bead] = scale * angle.sin();
+            let (sine, cosine) = sincospi_certified(2.0 * (k * bead) as f64 / beads as f64);
+            vc[bead] = scale * cosine;
+            vs[bead] = scale * sine;
         }
         modes.push(vc);
         modes.push(vs);
@@ -4579,7 +4576,7 @@ fn dot_vec(left: &[f64], right: &[f64]) -> f64 {
         .fold(TwoFloat::from(0.0), |sum, (a, b)| {
             sum + TwoFloat::from(*a) * TwoFloat::from(*b)
         });
-    precise_value(value)
+    precise(value)
 }
 
 fn project_generators(vector: &[f64], generators: &[Vec<f64>]) -> Vec<f64> {
@@ -4625,7 +4622,7 @@ pub fn eckart_semiclassical(mass: f64, width: f64, height: f64, b: f64) -> Resul
     if !strictly_positive(kinetic) {
         return Err(SiError::runtime("the Eckart orbit has no kinetic weight"));
     }
-    let phase = 0.5 * (2.0 * PI * kinetic).ln();
+    let phase = 0.5 * ln_certified(2.0 * PI * kinetic);
     let rate = phase - action;
     if !rate.is_finite() {
         return Err(SiError::runtime(
@@ -6370,7 +6367,7 @@ mod tests {
                 expected += TwoFloat::from(third[left] * third[right] * element.powi(3));
             }
         }
-        let expected = dt * dt * precise_value(expected) / 12.0;
+        let expected = dt * dt * precise(expected) / 12.0;
 
         let mut sunset_pes = Cubic {
             curvature: 2.0,

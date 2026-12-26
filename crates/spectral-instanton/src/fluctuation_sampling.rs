@@ -24,11 +24,12 @@
 
 use crate::counter::CallCounter;
 use crate::error::SiError;
+use crate::harmonics;
 use crate::linalg::eigh;
 use crate::pes::Pes;
 use crate::spectral::fluctuation_samples;
 use rgmin::laplace_quad::psis_smooth_log_weights;
-use rgsafemath_core::log_sum_exp_certified;
+use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, log_sum_exp_certified};
 use std::f64::consts::PI;
 
 /// Result of [`anharmonic_fluctuation_factor`].
@@ -87,12 +88,12 @@ impl Xoshiro {
         ((self.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     }
     fn normal(&mut self) -> f64 {
-        (-2.0 * self.uniform().ln()).sqrt() * (2.0 * PI * self.uniform()).cos()
+        (-2.0 * ln_certified(self.uniform())).sqrt() * cospi_certified(2.0 * self.uniform())
     }
 }
 
 fn log_mean_exp(v: &[f64]) -> f64 {
-    log_sum_exp_certified(v) - (v.len() as f64).ln()
+    log_sum_exp_certified(v) - ln_certified(v.len() as f64)
 }
 
 /// The second variation about a path, diagonalized, with what a draw needs.
@@ -151,11 +152,11 @@ impl Fluctuations {
         let kernel: Vec<f64> = (0..nq)
             .map(|s| {
                 let mut sum = 0.0;
-                for k in 1..=nq / 2 {
+                harmonics::for_each_cosine(2.0 * s as f64 / nq as f64, nq / 2 + 1, |k, cosine| {
                     let nu = omega * k as f64;
                     let weight = if k == nq / 2 { 1.0 } else { 2.0 };
-                    sum += weight * nu * nu * (2.0 * PI * (k * s) as f64 / nq as f64).cos();
-                }
+                    sum += weight * nu * nu * cosine;
+                });
                 sum / nq as f64
             })
             .collect();
@@ -181,15 +182,14 @@ impl Fluctuations {
             let mut tangent = vec![0.0; n];
             for i in 0..nq {
                 let (mut velocity, mut acceleration) = (vec![0.0; d], vec![0.0; d]);
-                for k in 1..k_count {
+                harmonics::for_each(2.0 * i as f64 / nq as f64, k_count, |k, s, c| {
                     let nu = omega * k as f64;
-                    let (s, c) = (nu * dt * i as f64).sin_cos();
                     for p in 0..d {
                         let amp = coeff[k * d + p] * root[p];
                         velocity[p] -= nu * amp * s;
                         acceleration[p] -= nu * nu * amp * c;
                     }
-                }
+                });
                 // At a turning point the tangent is the acceleration.
                 let turning = i == 0 || 2 * i == nq;
                 let along = if turning { &acceleration } else { &velocity };
@@ -358,7 +358,7 @@ pub fn anharmonic_fluctuation_factor<P: Pes>(
     let ln_factor = log_mean_exp(&logs);
     let per_pair: Vec<f64> = pair_weights
         .iter()
-        .map(|p| 0.5 * ((p[0] - ln_factor).exp() + (p[1] - ln_factor).exp()))
+        .map(|p| 0.5 * (exp_certified(p[0] - ln_factor) + exp_certified(p[1] - ln_factor)))
         .collect();
     let mean = per_pair.iter().sum::<f64>() / pairs as f64;
     let spread = per_pair.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (pairs - 1) as f64;
@@ -453,7 +453,7 @@ pub fn annealed_fluctuation_factor<P: Pes>(
         let (mut s1, mut s2) = (0.0, 0.0);
         for &v in ds {
             let wgt = if v.is_finite() {
-                (-step * (v - lo)).exp()
+                exp_certified(-step * (v - lo))
             } else {
                 0.0
             };
@@ -494,7 +494,7 @@ pub fn annealed_fluctuation_factor<P: Pes>(
         ladder.push(lambda);
         // Systematic resampling on the incremental weights.
         let top = logs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let weights: Vec<f64> = logs.iter().map(|v| (v - top).exp()).collect();
+        let weights: Vec<f64> = logs.iter().map(|v| exp_certified(v - top)).collect();
         let total: f64 = weights.iter().sum();
         let offset = rng.uniform();
         let (mut cursor, mut running) = (0usize, weights[0]);
@@ -522,7 +522,7 @@ pub fn annealed_fluctuation_factor<P: Pes>(
                 let taylor = fl.taylor(&eta);
                 let new = fl.shift(pes, &eta, 1.0, taylor);
                 tried += 1;
-                if new.is_finite() && rng.uniform().ln() < -lambda * (new - ds[i]) {
+                if new.is_finite() && ln_certified(rng.uniform()) < -lambda * (new - ds[i]) {
                     z[i].copy_from_slice(&trial);
                     ds[i] = new;
                     hit += 1;

@@ -5,7 +5,7 @@
 //! Matsubara product and completed by the sinh tail of the mean curvature,
 //! is the same ratio `hill_log_ratio` returns in hill.py.
 
-use rgmin::vecops::Acc;
+use rgmin::vecops::{dot_slice, Acc};
 use rustfft::num_complex::Complex;
 
 use crate::error::{PrefactorRefusal, SiError};
@@ -14,6 +14,9 @@ use crate::hill_band::{
     FREQUENCY, UNIT,
 };
 use crate::linalg::{self, EPS};
+use rgsafemath_core::{
+    exp_certified, ln1p_certified, ln_certified, sincospi_certified, sinpi_certified,
+};
 
 fn prefactor_invalid(detail: &'static str) -> SiError {
     SiError::prefactor(PrefactorRefusal::InvalidInput { detail })
@@ -324,22 +327,23 @@ fn sinh_tail(omega2: f64, beta: f64, modes: usize) -> f64 {
     for k in 1..=modes {
         let nu = 2.0 * PI * k as f64 / beta;
         let nu2 = nu * nu;
-        partial += (nu2 + omega2).abs().ln() - nu2.ln();
+        partial += ln_certified((nu2 + omega2).abs()) - ln_certified(nu2);
     }
     let full = if omega2 > 0.0 {
         let arg = 0.5 * beta * omega2.sqrt();
         let sinh = arg.sinh();
         if sinh.is_finite() {
-            (sinh / arg).ln()
+            ln_certified(sinh / arg)
         } else {
             // sinh overflows past arg ~ 710 (a stiff mode at low temperature);
             // ln(sinh(x) / x) = ln(2 sinh x) - ln 2 - ln x stays finite.
-            crate::spectral::log_two_sinh(arg)
-                .map_or(f64::NAN, |value| value - std::f64::consts::LN_2 - arg.ln())
+            crate::spectral::log_two_sinh(arg).map_or(f64::NAN, |value| {
+                value - std::f64::consts::LN_2 - ln_certified(arg)
+            })
         }
     } else if omega2 < 0.0 {
         let arg = 0.5 * beta * (-omega2).sqrt();
-        (arg.sin() / arg).abs().ln()
+        ln_certified((arg.sin() / arg).abs())
     } else {
         0.0
     };
@@ -380,7 +384,7 @@ fn curvature_weight(u: f64) -> Option<f64> {
             return Some(1.0 / u + PI * PI / 3.0);
         }
         let coth = if y > 40.0 {
-            let e = (-2.0 * y).exp();
+            let e = exp_certified(-2.0 * y);
             1.0 + 2.0 * e / (1.0 - e)
         } else {
             y.cosh() / y.sinh()
@@ -393,12 +397,11 @@ fn curvature_weight(u: f64) -> Option<f64> {
         }
     } else {
         let s = (-u).sqrt();
-        let y = PI * s;
-        let sine = y.sin();
+        let (sine, cosine) = sincospi_certified(s);
         if sine.abs() <= 1.0e-10 {
             return None;
         }
-        let weight = -PI * y.cos() / sine / s;
+        let weight = -PI * cosine / sine / s;
         if weight.is_finite() {
             Some(weight)
         } else {
@@ -434,7 +437,7 @@ fn equal_square(u: f64) -> Option<f64> {
             1.0 / (u * u) + PI.powi(4) / 45.0
         } else {
             let (coth, csch2) = if y > 40.0 {
-                let e = (-y).exp();
+                let e = exp_certified(-y);
                 let e2 = e * e;
                 let coth = 1.0 + 2.0 * e2 / (1.0 - e2);
                 let csch = 2.0 * e / (1.0 - e2);
@@ -447,12 +450,11 @@ fn equal_square(u: f64) -> Option<f64> {
         }
     } else {
         let t = (-u).sqrt();
-        let y = PI * t;
-        let sine = y.sin();
+        let (sine, cosine) = sincospi_certified(t);
         if sine.abs() <= 1.0e-10 {
             return None;
         }
-        let cot = y.cos() / sine;
+        let cot = cosine / sine;
         PI * cot / (2.0 * t.powi(3)) + PI * PI / (sine * sine * 2.0 * t * t)
     };
     if sum.is_finite() {
@@ -488,16 +490,6 @@ fn pair_omitting_zero(n2: f64, other: f64) -> Option<f64> {
     }
 }
 
-fn sincospi(x: f64) -> (f64, f64) {
-    let k = x.round();
-    let (s, c) = (PI * (x - k)).sin_cos();
-    if k % 2.0 == 0.0 {
-        (s, c)
-    } else {
-        (-s, -c)
-    }
-}
-
 /// Nonzero-lag negative-negative dimensionless pair sum
 /// `Σ_j 1 / ((j² + u) ((j - n)² + v))` for `u = -a² < 0`, `v = -b² < 0`, `n ≠ 0`.
 ///
@@ -513,16 +505,19 @@ fn dimensionless_pair_neg_neg(n: i32, u: f64, v: f64) -> Option<f64> {
     let nf = ni as f64;
     let a = (-u.min(v)).sqrt();
     let b = (-u.max(v)).sqrt();
-    let (sa, ca) = sincospi(a);
-    let (sb, cb) = sincospi(b);
+    let (sa, ca) = sincospi_certified(a);
+    let (sb, cb) = sincospi_certified(b);
     if sa.abs() <= 1.0e-10 || sb.abs() <= 1.0e-10 {
         return None;
     }
     let pair = |x: f64, sin_px: f64| {
         let d = x - nf;
         let ratio = if d.abs() <= 0.5 {
-            let t = PI * d;
-            let sinc = if t == 0.0 { 1.0 } else { t.sin() / t };
+            let sinc = if d == 0.0 {
+                1.0
+            } else {
+                sinpi_certified(d) / (PI * d)
+            };
             if ni % 2 == 0 {
                 PI * sinc
             } else {
@@ -1150,56 +1145,146 @@ fn g_abs_upper(j: i64, omega: f64, nu: f64, curvature_guard: f64) -> Option<f64>
     }
 }
 
-/// Explicit absolute pair sum plus a rigorous ultraviolet tail.
+/// Largest number of factors, in doubles, that the pair sums of one tail keep between
+/// lags. Past it a pair computes its factors again at each lag.
+const PAIR_FACTORS_KEPT: usize = 1 << 22;
+
+/// Upper bounds on `|g_a(j)|` and `|g_b(j)|` of one pair of curvatures for `j >= 0`,
+/// kept while the lag changes. `g(j) = 1/(ν j² + w)` is even in `j`.
 ///
-/// Each factor uses [`g_abs_upper`].
-/// The closed cotangent sum is singular at a removable lag.
-/// This sum is the bound on that lag.
-/// A window whose tail is too large grows by the terms it lacks.
-fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
-    let n_abs = i64::from(n.unsigned_abs());
-    let reach = |w: f64| -> Option<i64> {
-        if w >= 0.0 {
-            return Some(0);
+/// Each factor is [`g_abs_upper`]. A shell whose denominator lies inside the guard is
+/// NaN, and a window that reaches it has no sum.
+struct PairFactors {
+    w_a: f64,
+    w_b: f64,
+    nu: f64,
+    curvature_guard: f64,
+    a: Vec<f64>,
+    b: Vec<f64>,
+}
+
+impl PairFactors {
+    fn new(w_a: f64, w_b: f64, nu: f64) -> Self {
+        Self {
+            w_a,
+            w_b,
+            nu,
+            curvature_guard: 8.0 * EPS * (w_a.abs() + w_b.abs()),
+            a: Vec::new(),
+            b: Vec::new(),
         }
-        let alpha = (-w / nu).sqrt();
-        if !(alpha.is_finite() && alpha < 1.0e6) {
-            return None;
-        }
-        Some(alpha.ceil() as i64)
-    };
-    let mut j_cap = n_abs
-        .saturating_add(reach(w_a)?.max(reach(w_b)?))
-        .saturating_add(8)
-        .clamp(8, 200_000);
-    let curvature_guard = 8.0 * EPS * (w_a.abs() + w_b.abs());
-    let term = |j: i64| -> Option<f64> {
-        let ga = g_abs_upper(j, w_a, nu, curvature_guard)?;
-        let gb = g_abs_upper(j - i64::from(n), w_b, nu, curvature_guard)?;
-        Some(ga * gb)
-    };
-    let mut partial = term(0)?;
-    let mut summed = 0i64;
-    loop {
-        for j in summed + 1..=j_cap {
-            partial += term(j)? + term(-j)?;
-        }
-        summed = j_cap;
-        if !partial.is_finite() {
-            return None;
-        }
-        let terms = (2 * j_cap + 1) as f64;
-        let window = partial * (1.0 + 8.0 * terms * f64::EPSILON);
-        let gap = (j_cap - n_abs) as f64;
-        let tail = absolute_pair_tail(gap, w_a, w_b, nu)?;
-        if tail <= window * 1.0e-9 + 1.0e-18 || j_cap >= 200_000 {
-            let sum = window + tail;
-            if sum.is_finite() && sum >= 0.0 {
-                return Some(sum);
+    }
+
+    fn held(&self) -> usize {
+        self.a.len() + self.b.len()
+    }
+
+    fn release(&mut self) {
+        self.a = Vec::new();
+        self.b = Vec::new();
+    }
+
+    /// `Σ_{|j| <= cap} a(|j|) b(|j - n|)` for `n <= cap`.
+    ///
+    /// The three ranges of `j` on which `|j - n|` is monotone are summed apart, the two
+    /// long ones as compensated dot products of the kept factors.
+    fn window(&mut self, n: usize, cap: usize) -> f64 {
+        let (nu, guard) = (self.nu, self.curvature_guard);
+        let fill = |factors: &mut Vec<f64>, last: usize, w: f64| {
+            for j in factors.len()..=last {
+                factors.push(g_abs_upper(j as i64, w, nu, guard).unwrap_or(f64::NAN));
             }
+        };
+        fill(&mut self.a, cap, self.w_a);
+        fill(&mut self.b, cap + n, self.w_b);
+        let (a, b) = (&self.a, &self.b);
+        let above = dot_slice(&a[n..=cap], &b[..=cap - n]);
+        let below = dot_slice(&a[1..=cap], &b[n + 1..=cap + n]);
+        let between: f64 = (0..n).map(|j| a[j] * b[n - j]).sum();
+        above + below + between
+    }
+
+    /// Explicit absolute pair sum plus a rigorous ultraviolet tail.
+    ///
+    /// The closed cotangent sum is singular at a removable lag.
+    /// This sum is the bound on that lag.
+    /// A window whose tail is too large grows by the terms it lacks.
+    fn direct(&mut self, n: i32) -> Option<f64> {
+        let (w_a, w_b, nu) = (self.w_a, self.w_b, self.nu);
+        let n_abs = i64::from(n.unsigned_abs());
+        let reach = |w: f64| -> Option<i64> {
+            if w >= 0.0 {
+                return Some(0);
+            }
+            let alpha = (-w / nu).sqrt();
+            if !(alpha.is_finite() && alpha < 1.0e6) {
+                return None;
+            }
+            Some(alpha.ceil() as i64)
+        };
+        let mut j_cap = n_abs
+            .saturating_add(reach(w_a)?.max(reach(w_b)?))
+            .saturating_add(8)
+            .clamp(8, 200_000);
+        if j_cap <= n_abs {
+            // No shell lies beyond the lag, so the tail has no bound.
             return None;
         }
-        j_cap = (j_cap.saturating_mul(2)).min(200_000);
+        loop {
+            let partial = self.window(n_abs as usize, j_cap as usize);
+            if !partial.is_finite() {
+                return None;
+            }
+            let terms = (2 * j_cap + 1) as f64;
+            let window = partial * (1.0 + 8.0 * terms * f64::EPSILON);
+            let gap = (j_cap - n_abs) as f64;
+            let tail = absolute_pair_tail(gap, w_a, w_b, nu)?;
+            if tail <= window * 1.0e-9 + 1.0e-18 || j_cap >= 200_000 {
+                let sum = window + tail;
+                if sum.is_finite() && sum >= 0.0 {
+                    return Some(sum);
+                }
+                return None;
+            }
+            j_cap = (j_cap.saturating_mul(2)).min(200_000);
+        }
+    }
+}
+
+/// [`PairFactors::direct`] of a pair whose factors are not kept.
+#[cfg(test)]
+fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
+    PairFactors::new(w_a, w_b, nu).direct(n)
+}
+
+/// The pair factors of the curvatures of one tail, by pair of modes.
+struct PairCache {
+    d: usize,
+    slots: Vec<Option<PairFactors>>,
+    held: usize,
+}
+
+impl PairCache {
+    fn new(d: usize) -> Self {
+        Self {
+            d,
+            slots: (0..d * d).map(|_| None).collect(),
+            held: 0,
+        }
+    }
+
+    /// [`absolute_pair_sum_with`] of modes `a` and `b` at `lag`.
+    fn sum(&mut self, lag: i32, a: usize, b: usize, omega: &[f64], nu: f64) -> Option<f64> {
+        let slot = self.slots[a * self.d + b]
+            .get_or_insert_with(|| PairFactors::new(omega[a], omega[b], nu));
+        let before = slot.held();
+        let sum = absolute_pair_sum_with(lag, slot);
+        self.held = self.held - before + slot.held();
+        if self.held > PAIR_FACTORS_KEPT {
+            self.held -= slot.held();
+            slot.release();
+        }
+        sum
     }
 }
 
@@ -1223,7 +1308,8 @@ fn explicit_pair_helps(w: f64, nu: f64) -> bool {
 /// A root at `1e6` or above refuses the pair sum.
 /// The bound keeps the larger of the closed sum and that window.
 /// A guard failure on that window refuses the pair sum.
-fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
+fn absolute_pair_sum_with(n: i32, factors: &mut PairFactors) -> Option<f64> {
+    let (w_a, w_b, nu) = (factors.w_a, factors.w_b, factors.nu);
     if n == 0 || !(nu.is_finite() && nu > 0.0 && w_a.is_finite() && w_b.is_finite()) {
         return None;
     }
@@ -1252,27 +1338,35 @@ fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
     if !explicit_pair_helps(w_a, nu) && !explicit_pair_helps(w_b, nu) {
         return match closed {
             Some(sum) => Some(sum),
-            None => absolute_pair_direct(n, w_a, w_b, nu),
+            None => factors.direct(n),
         };
     }
-    let explicit = absolute_pair_direct(n, w_a, w_b, nu)?;
+    let explicit = factors.direct(n)?;
     Some(match closed {
         Some(sum) => sum.max(explicit),
         None => explicit,
     })
 }
 
+/// [`absolute_pair_sum_with`] of a pair whose factors are not kept.
+#[cfg(test)]
+fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
+    absolute_pair_sum_with(n, &mut PairFactors::new(w_a, w_b, nu))
+}
+
 /// Absolute second order charge of one rotated Fourier bin.
 ///
 /// `j -> -j` maps the pair sum at `-lag` to the one at `lag`, and `j -> lag - j`
 /// exchanges its curvatures. One sum prices both signs and both orders.
-fn harmonic_abs_charge(
+/// `pairs` keeps the factors of each pair of modes from one lag to the next.
+fn harmonic_abs_charge_with(
     rotated: &[Complex<f64>],
     d: usize,
     omega: &[f64],
     bad: &[bool],
     lag: i32,
     nu: f64,
+    pairs: &mut PairCache,
 ) -> f64 {
     let mut acc = 0.0;
     for a in 0..d {
@@ -1287,7 +1381,7 @@ fn harmonic_abs_charge(
             if power == 0.0 {
                 continue;
             }
-            let Some(sum) = absolute_pair_sum(lag, omega[a], omega[b], nu) else {
+            let Some(sum) = pairs.sum(lag, a, b, omega, nu) else {
                 return f64::INFINITY;
             };
             acc += 0.5 * power * sum;
@@ -1297,6 +1391,19 @@ fn harmonic_abs_charge(
         }
     }
     acc
+}
+
+/// [`harmonic_abs_charge_with`] of one bin whose factors are not kept.
+#[cfg(test)]
+fn harmonic_abs_charge(
+    rotated: &[Complex<f64>],
+    d: usize,
+    omega: &[f64],
+    bad: &[bool],
+    lag: i32,
+    nu: f64,
+) -> f64 {
+    harmonic_abs_charge_with(rotated, d, omega, bad, lag, nu, &mut PairCache::new(d))
 }
 
 /// Add finite nonnegative computed bounds without rounding a sum down.
@@ -1342,6 +1449,7 @@ fn fourier_tail_suffix(
     let mixed = bad.iter().any(|flag| *flag);
     let nu = (2.0 * PI / beta).powi(2);
     let mut tails = vec![FourierTail::default(); n_avail + 1];
+    let mut pairs = PairCache::new(d);
     // Both callers retain at least harmonic 1. Do not evaluate its pair here.
     for n in (2..=n_avail).rev() {
         let block = blk_c(hat, n, d);
@@ -1362,7 +1470,7 @@ fn fourier_tail_suffix(
             }
             (
                 positive,
-                harmonic_abs_charge(&rotated, d, omega, &bad, n as i32, nu),
+                harmonic_abs_charge_with(&rotated, d, omega, &bad, n as i32, nu, &mut pairs),
             )
         };
         // The softest positive curvature bounds every positive-positive
@@ -2421,7 +2529,7 @@ fn geometric_mode(
     if !(ratio > 0.0 && ratio < 1.0) {
         return None;
     }
-    let steps = (tol / a1).ln() / ratio.ln();
+    let steps = ln_certified(tol / a1) / ln_certified(ratio);
     if steps <= 0.0 {
         return None;
     }
@@ -2988,7 +3096,7 @@ fn signed_sector_perturbation(
     }
     linear *= -0.5;
     let remainder = delta * delta / (4.0 * (1.0 - delta));
-    let logdet_a: f64 = lam.iter().map(|v| v.abs().ln()).sum();
+    let logdet_a: f64 = lam.iter().map(|v| ln_certified(v.abs())).sum();
     let (logdet_apd, neg_apd) = linalg::ldl_logabs_inertia_in_place(&mut apd_sym, m, zero_bar)?;
     if neg_apd != neg {
         return Err(SiError::runtime(
@@ -3250,7 +3358,7 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     third = (third.abs() + section.core.error()).copysign(third);
     logdet_inst += coupling;
     let log_ratio = logdet_inst - free + tail;
-    let raw = -0.5 * log_ratio - (d as f64 - n_remove as f64) * beta.ln();
+    let raw = -0.5 * log_ratio - (d as f64 - n_remove as f64) * ln_certified(beta);
     if !(log_ratio.is_finite() && raw.is_finite() && third.is_finite()) {
         return Err(SiError::runtime("the Hill ratio is not finite"));
     }
@@ -3562,7 +3670,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
         let mut sum = 0.0;
         for k in (modes + 1)..=k_cut {
             let kf = k as f64;
-            sum += (a2 / (kf * kf)).ln_1p();
+            sum += ln1p_certified(a2 / (kf * kf));
         }
         let [s2, s4, s6, s8] = inverse_power_tails(k_cut);
         let a4 = a2 * a2;
@@ -3581,7 +3689,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
         let nu2 = nu * nu;
         let ratio = omega2 / nu2;
         if omega2 > 0.0 {
-            partial += ratio.ln_1p();
+            partial += ln1p_certified(ratio);
         } else {
             let shifted = (nu2 + omega2).abs();
             if !shifted.is_finite() || shifted <= 0.0 {
@@ -3589,7 +3697,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
                     "negative curvature hit a Matsubara resonance in sinh_tail_stable",
                 ));
             }
-            partial += shifted.ln() - nu2.ln();
+            partial += ln_certified(shifted) - ln_certified(nu2);
         }
     }
     let full = if omega2 > 0.0 {
@@ -3598,7 +3706,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
             let a2 = arg * arg;
             a2 * (1.0 / 6.0 + a2 * (-1.0 / 180.0 + a2 / 2835.0))
         } else {
-            crate::spectral::log_two_sinh(arg)? - (2.0 * arg).ln()
+            crate::spectral::log_two_sinh(arg)? - ln_certified(2.0 * arg)
         }
     } else {
         let arg = 0.5 * beta * (-omega2).sqrt();
@@ -3614,7 +3722,7 @@ pub(crate) fn sinh_tail_stable(omega2: f64, beta: f64, modes: usize) -> Result<f
                 "negative curvature hit a sin(a)/a zero in sinh_tail_stable",
             ));
         }
-        mag.ln()
+        ln_certified(mag)
     };
     let tail = 2.0 * (full - partial);
     if !tail.is_finite() {
@@ -3669,7 +3777,7 @@ pub(crate) fn exterior_green_sum(omega2: f64, beta: f64, modes: usize) -> Result
     let full = if omega2 > 0.0 {
         let arg = 0.5 * beta * magnitude;
         let coth = if arg > 20.0 {
-            1.0 + 2.0 * (-2.0 * arg).exp()
+            1.0 + 2.0 * exp_certified(-2.0 * arg)
         } else {
             arg.cosh() / arg.sinh()
         };
@@ -3834,7 +3942,7 @@ fn hill_section(
     };
     let (mut free, mut size) = (Acc::new(), 0.0);
     for k in 1..=modes {
-        let term = 2.0 * frequency_sq(k).ln();
+        let term = 2.0 * ln_certified(frequency_sq(k));
         free.add(term);
         size += term.abs();
     }
@@ -3998,7 +4106,7 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
     let (_, v_nmax, _) = vertex_shell(hat, nq, d);
     let third = third_order(hat, nq, &ref_omega, &rot, beta, modes, v_nmax);
     let log_ratio = logdet_inst - free + harmonic_tail + first_order_tail + coupling_tail;
-    let beta_term = (d as f64 - n_remove as f64) * beta.ln();
+    let beta_term = (d as f64 - n_remove as f64) * ln_certified(beta);
     let core_raw = -0.5 * (logdet_inst - free) - beta_term;
     let raw = -0.5 * log_ratio - beta_term;
     let total_tail_shift = -0.5 * (harmonic_tail + first_order_tail + coupling_tail);
@@ -4132,7 +4240,7 @@ pub fn hill_log_ratio_local_harmonic(
         0.5 * ((0.25 * deriv_power * sum_nu6).abs() + section.core.error());
 
     let log_ratio = logdet_inst - free + local_tail + residual_coupling;
-    let beta_term = (d as f64 - n_remove as f64) * beta.ln();
+    let beta_term = (d as f64 - n_remove as f64) * ln_certified(beta);
     let core_raw = -0.5 * (logdet_inst - free) - beta_term;
     let raw = -0.5 * log_ratio - beta_term;
     let total_tail_shift = -0.5 * (local_tail + residual_coupling);

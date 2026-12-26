@@ -52,13 +52,16 @@
 //! cubic-phase dispersion `V_η(v) = (1 - η)v + ηv³` and an analytic Mobius
 //! asymmetry `α ∈ (-1, 1)` in half-angle form.
 
+use crate::bound::ActionSum;
 use crate::chirp::{self, ChirpGrid, ChirpMap};
 use gauss_jacobi_quad::MapPoint;
 use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
+use crate::harmonics::{self, half_turns};
 use crate::pes::Pes;
 use crate::spectral::{self, PI};
+use rgsafemath_core::{atan2_certified, exp_certified, ln1p_certified, ln_certified};
 
 /// Basis family used to represent and adapt the cold instanton orbit.
 ///
@@ -103,7 +106,7 @@ fn sinhc_pair(h: f64) -> Result<(f64, f64), SiError> {
 fn asinh_gap(hi: f64, lo: f64, gap: f64) -> f64 {
     let roots = (1.0 + hi * hi).sqrt() + (1.0 + lo * lo).sqrt();
     let bracket = 1.0 + (hi + lo) / roots;
-    (gap * bracket * (-lo.asinh()).exp()).ln_1p()
+    ln1p_certified(gap * bracket * exp_certified(-lo.asinh()))
 }
 
 /// Nonlinear WKB cubic-phase + Mobius asymmetric chirp map `θ ↦ φ`.
@@ -313,7 +316,7 @@ impl NonlinearChirpMap {
         let a_minus = self.s_minus + h_minus;
         let one_minus_u = 2.0 * self.sigma * a_plus.cosh() * h_plus.sinh();
         let one_plus_u = 2.0 * self.sigma * a_minus.cosh() * h_minus.sinh();
-        let theta = 2.0 * one_minus_u.sqrt().atan2(one_plus_u.sqrt());
+        let theta = 2.0 * atan2_certified(one_minus_u.sqrt(), one_plus_u.sqrt());
         let (sc_plus, e_plus) = sinhc_pair(h_plus)?;
         let (sc_minus, e_minus) = sinhc_pair(h_minus)?;
         let product = a_plus.cosh() * sc_plus * w_plus * a_minus.cosh() * sc_minus * w_minus;
@@ -398,7 +401,7 @@ impl NonlinearChirpMap {
         let qp1 = one_p_a * big_q_plus / inv_denom;
         let qm1 = one_m_a * big_q_minus / inv_denom;
         if self.eta == 0.0 {
-            let phi = 2.0 * qp1.sqrt().atan2(qm1.sqrt());
+            let phi = 2.0 * atan2_certified(qp1.sqrt(), qm1.sqrt());
             if !phi.is_finite() {
                 return Err(SiError::runtime(
                     "nonlinear chirp forward map produced a non-finite phase",
@@ -428,7 +431,7 @@ impl NonlinearChirpMap {
         }
         let q_plus = qp1 / factor_plus;
         let q_minus = qm1 / factor_minus;
-        let phi = 2.0 * q_plus.sqrt().atan2(q_minus.sqrt());
+        let phi = 2.0 * atan2_certified(q_plus.sqrt(), q_minus.sqrt());
         if !phi.is_finite() {
             return Err(SiError::runtime(
                 "nonlinear chirp forward map produced a non-finite phase",
@@ -623,28 +626,12 @@ pub fn evaluate<P: Pes>(
     let pot = potential_projection(&gradient, k_count, d, grid)?;
     let kin = kinetic_gradient(coeff, k_count, masses, grid)?;
     let xphi = chirp::phi_derivative(coeff, k_count, d, grid.m)?;
-    let mut action = 0.0;
-    let mut b_int = 0.0;
-    let mut priced = crate::bound::ActionBound::new();
-    for t in 0..nodes {
-        let mut density = 0.0;
-        let mut wide_density = crate::bound::Density::zero();
-        for a in 0..d {
-            let sample = xphi[t * d + a];
-            density += masses[a] * sample * sample;
-            let _ = wide_density.include(masses[a], sample);
-        }
-        let w = 2.0 * grid.weights[t];
-        b_int += w * density * grid.rate[t];
-        action += w * (0.5 * density * grid.rate[t] + (got.energy[t] - e_ts) / grid.rate[t]);
-        let _ = priced.include_node(&wide_density, got.energy[t], e_ts, w, grid.rate[t]);
-    }
-    if !action.is_finite() || !b_int.is_finite() {
+    let sum = ActionSum::new(masses, &xphi, &got.energy, e_ts, &grid.weights, &grid.rate);
+    if !sum.action.is_finite() || !sum.b_int.is_finite() {
         return Err(SiError::runtime("the pulse-shaped action is not finite"));
     }
-    // The pulse sum uses the chirp action enclosure. A non-finite action
-    // refuses here, so the returned width stays finite.
-    let action_width = priced.error(action)?;
+    // A non-finite action refuses here, so the returned width stays finite.
+    let action_width = sum.width()?;
     let mut residual = pot.clone();
     let mut residual_log_beta = pot;
     for i in 0..residual.len() {
@@ -656,8 +643,8 @@ pub fn evaluate<P: Pes>(
     Ok(chirp::ChirpEval {
         residual,
         residual_log_beta,
-        action,
-        b_int,
+        action: sum.action,
+        b_int: sum.b_int,
         path,
         gradient,
         action_width,
@@ -721,11 +708,10 @@ pub fn gram_matrices(k_count: usize, grid: &PulseGrid) -> Result<(Vec<f64>, Vec<
                     "the pulse grid phase rate is not positive and finite",
                 ));
             }
-            let p = grid.phi[t];
-            for k in 0..k_count {
-                slopes[k] = k as f64 * (k as f64 * p).sin();
-                values[k] = (k as f64 * p).cos();
-            }
+            harmonics::for_each(half_turns(grid.phi[t]), k_count, |k, sine, cosine| {
+                slopes[k] = k as f64 * sine;
+                values[k] = cosine;
+            });
             Ok((2.0 * grid.weights[t], grid.rate[t]))
         },
     )?;
@@ -925,13 +911,12 @@ pub fn spectral_tail_jet(
                 "the spectral-tail source map slope is not positive and finite",
             ));
         }
-        let ph = old_phi[t];
+        let mut dx_dphi = vec![0.0; d];
+        harmonics::for_each(half_turns(old_phi[t]), k_count, |k, wave, _| {
+            harmonics::add_scaled(&mut dx_dphi, wave, harmonics::row(&sine, d, k));
+        });
         for a in 0..d {
-            let mut dx_dphi = 0.0;
-            for k in 1..k_count {
-                dx_dphi += sine[k * d + a] * (k as f64 * ph).sin();
-            }
-            let dx_dtheta = dx_dphi / g_old;
+            let dx_dtheta = dx_dphi[a] / g_old;
             s_th[t * d + a] = dx_dtheta * dtheta_dth[t];
             s_ls[t * d + a] = dx_dtheta * dtheta_dls[t];
         }
@@ -995,7 +980,7 @@ fn spectral_tail_candidate(
         return None;
     }
     let new_th = theta_star + step_theta;
-    let new_sig = (sigma.ln() + step_log).exp();
+    let new_sig = exp_certified(ln_certified(sigma) + step_log);
     if !(new_th.is_finite() && (0.0..PI).contains(&new_th) && new_sig.is_normal()) {
         return None;
     }

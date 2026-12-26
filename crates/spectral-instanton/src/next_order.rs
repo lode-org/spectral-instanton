@@ -9,11 +9,13 @@
 //! correction lives in `pinned_flux`.
 
 use crate::error::SiError;
+use crate::fft::{fft_forward_reim, fft_inverse_reim};
 use crate::gamma2::quartic_two_loop;
 use crate::hvp_jet::{hvp_tower_from_force, Tay};
 use crate::linalg;
 use crate::quantum_rate::Eckart;
 use crate::spectral::PI;
+use rgsafemath_core::{exp_certified, ln1p_certified};
 
 /// Open Dirichlet chain, or a periodic ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +85,7 @@ pub fn apply_first_order(
             "the first-order factor lies outside the expansion disk",
         ));
     }
-    let linear = hbar_gamma1.ln_1p();
+    let linear = ln1p_certified(hbar_gamma1);
     if !linear.is_finite() {
         return Err(SiError::runtime("the linear rate factor was not finite"));
     }
@@ -261,30 +263,21 @@ pub fn spectral_second_derivative(samples: &[f64], period: f64) -> Result<Vec<f6
     if n < 2 || !(period > 0.0) || samples.iter().any(|value| !value.is_finite()) {
         return Err(SiError::value("spectral second derivative"));
     }
-    let mut out = vec![0.0; n];
-    for k in 0..n {
+    let mut out = samples.to_vec();
+    let mut imaginary = vec![0.0; n];
+    fft_forward_reim(&mut out, &mut imaginary)?;
+    for (k, (re, im)) in out.iter_mut().zip(&mut imaginary).enumerate() {
         let freq = if k <= n / 2 {
             k as f64
         } else {
             k as f64 - n as f64
         };
         let omega = 2.0 * PI * freq / period;
-        let mut re = 0.0;
-        let mut im = 0.0;
-        for (j, value) in samples.iter().enumerate() {
-            let angle = 2.0 * PI * (k as f64) * (j as f64) / (n as f64);
-            re += value * libm::cos(angle);
-            im -= value * libm::sin(angle);
-        }
-        let scale = n as f64;
-        re /= scale;
-        im /= scale;
         let weight = -(omega * omega);
-        for j in 0..n {
-            let angle = 2.0 * PI * (k as f64) * (j as f64) / (n as f64);
-            out[j] += weight * (re * libm::cos(angle) - im * libm::sin(angle));
-        }
+        *re *= weight;
+        *im *= weight;
     }
+    fft_inverse_reim(&mut out, &mut imaginary)?;
     if out.iter().any(|value| !value.is_finite()) {
         return Err(SiError::runtime(
             "the spectral second derivative was not finite",
@@ -458,7 +451,7 @@ pub(crate) fn sample_eckart(
 ) -> Result<EckartSamples, SiError> {
     let omega = (2.0 * barrier.barrier / (barrier.mass * barrier.width * barrier.width)).sqrt();
     let epsilon = reduced_energy(reduced_beta)?;
-    let turning = libm::acosh(1.0 / libm::sqrt(epsilon));
+    let turning = libm::acosh(1.0 / epsilon.sqrt());
     let table = quarter_table(turning, omega, 8192)?;
     let beta = reduced_beta * 2.0 * PI / omega;
     let mut position = vec![0.0; nodes];
@@ -468,7 +461,7 @@ pub(crate) fn sample_eckart(
         let fraction = i as f64 / nodes as f64;
         let (u, sign) = orbit_coordinate(&table, fraction);
         let gap = sech2_gap(u.abs(), turning);
-        let speed = omega * libm::sqrt(gap);
+        let speed = omega * gap.sqrt();
         position[i] = barrier.width * u;
         velocity[i] = barrier.width * sign * speed;
         let sech2 = 1.0 / libm::cosh(u).powi(2);
@@ -576,14 +569,14 @@ fn turning_integrand(z: f64, turning: f64, omega: f64) -> Result<f64, SiError> {
         if !(inside > 0.0) {
             return Err(SiError::runtime("the Eckart turning-point slope vanished"));
         }
-        2.0 * turning / libm::sqrt(inside)
+        2.0 * turning / inside.sqrt()
     } else {
         let coordinate = turning * (1.0 - z * z);
         let gap = sech2_gap(coordinate, turning);
         if !(gap > 0.0) {
             return Err(SiError::runtime("the Eckart orbit left the barrier"));
         }
-        2.0 * turning * z / libm::sqrt(gap)
+        2.0 * turning * z / gap.sqrt()
     };
     Ok(speed / omega)
 }
@@ -623,7 +616,7 @@ fn reduced_energy(reduced_beta: f64) -> Result<f64, SiError> {
 }
 
 fn quarter_integral(epsilon: f64) -> Result<f64, SiError> {
-    let turning = libm::acosh(1.0 / libm::sqrt(epsilon));
+    let turning = libm::acosh(1.0 / epsilon.sqrt());
     let panels = 4096usize;
     let dz = 1.0 / panels as f64;
     let mut sum = 0.0;
@@ -632,11 +625,11 @@ fn quarter_integral(epsilon: f64) -> Result<f64, SiError> {
         let weight = if z == 0.0 {
             let sech_t = 1.0 / libm::cosh(turning);
             let inside = 2.0 * sech_t * sech_t * libm::tanh(turning) * turning;
-            2.0 * turning / libm::sqrt(inside)
+            2.0 * turning / inside.sqrt()
         } else {
             let u = turning * (1.0 - z * z);
             let gap = sech2_gap(u, turning);
-            2.0 * turning * z / libm::sqrt(gap)
+            2.0 * turning * z / gap.sqrt()
         };
         let trap = if i == 0 || i == panels { 0.5 } else { 1.0 };
         sum += trap * weight;
@@ -691,7 +684,7 @@ pub fn quartic_window_gamma(half: f64, points: usize) -> Result<f64, SiError> {
     let mut acceleration = vec![0.0; n];
     for i in 0..n {
         let t = nodes[i];
-        let shape = 1.0 / (1.0 + libm::exp(-t));
+        let shape = 1.0 / (1.0 + exp_certified(-t));
         let tower = hvp_tower_from_force(&[shape], &[1.0], quartic_force)?;
         curvature[i] = tower.hvp[0];
         third[i] = tower.cubic[0];

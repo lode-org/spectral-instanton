@@ -52,8 +52,8 @@ inside \(10^{-4}\).
 ## Why the earlier total was larger
 
 The kit's harness rows store `CallCounter.gradient` and
-`CallCounter.hessian`. The published lane added those two fields. In
-`product_jacobian_matvec` the host evaluates one `pes.product` at each node
+`CallCounter.hessian`. The published lane added those two fields. At the
+base revision `product_jacobian_matvec` evaluates one `pes.product` at each node
 and then calls `counter.add(nodes, 2)` (`galerkin.rs`). `CallCounter::add`
 with `deriv == 2` increments `energy`, `gradient`, and `hessian` by the same
 node count. Adding `gradient` to `hessian` therefore counts those products

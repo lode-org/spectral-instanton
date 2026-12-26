@@ -44,12 +44,14 @@ use std::f64::consts::PI;
 
 use crate::counter::CallCounter;
 use crate::error::{SiError, TwoLoopRefusal};
+use crate::harmonics::{self, cosine_table};
 use crate::hill::{action_tolerance, LN_KAPPA_CERTIFICATION_BAR};
 use crate::linalg;
 use crate::orbit::{solve_orbit, OrbitSeed};
 use crate::outward::{add_up, div_up, neg_ln_one_minus_up, sub_down};
 use crate::pes::Pes;
 use crate::quad::gauss_legendre_rule;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 /// Largest Fourier truncation of the propagator the dense kernels hold.
 const K_TOP_LIMIT: usize = 512;
@@ -125,7 +127,8 @@ fn derivatives<P: Pes>(pes: &mut P, x: &[f64]) -> Result<Derivs, SiError> {
 }
 
 fn cos_matrix(k_count: usize, theta: &[f64]) -> Array2<f64> {
-    Array2::from_shape_fn((theta.len(), k_count), |(j, k)| (theta[j] * k as f64).cos())
+    let table = cosine_table(theta, k_count);
+    Array2::from_shape_fn((theta.len(), k_count), |(j, k)| table[j * k_count + k])
 }
 
 fn full_circle(n: usize) -> Vec<f64> {
@@ -390,14 +393,17 @@ impl<'a> Setup<'a> {
             }
             force[j] = -mass * nu * nu * s;
         }
-        let mut what = vec![0.0; n_modes + 1];
-        for (n, w) in what.iter_mut().enumerate() {
-            let mut s = 0.0;
-            for (v, th) in d.v2.iter().zip(theta.iter()) {
-                s += v * (n as f64 * th).cos();
-            }
-            *w = s / nf as f64;
-        }
+        let orders = n_modes + 1;
+        let waves = cosine_table(&theta, orders);
+        let what: Vec<f64> = (0..orders)
+            .map(|n| {
+                let mut s = 0.0;
+                for (v, waves) in d.v2.iter().zip(waves.chunks_exact(orders)) {
+                    s += v * waves[n];
+                }
+                s / nf as f64
+            })
+            .collect();
         let mut b_kin = 0.0;
         for (k, ck) in coeff.iter().enumerate().skip(1) {
             b_kin += (k * k) as f64 * ck * ck;
@@ -611,13 +617,15 @@ fn diagrams_on_grid(s: &Setup, sp: &Spectrum, n: usize) -> Result<Grid, SiError>
     let mut ec = Array2::<f64>::zeros((n, kf));
     let mut es = Array2::<f64>::zeros((n, ko));
     for j in 0..n {
-        let th = 2.0 * PI * j as f64 / n as f64;
-        ec[[j, 0]] = 1.0 / beta.sqrt();
-        for k in 1..kf {
-            let amp = (2.0 / beta).sqrt();
-            ec[[j, k]] = amp * (k as f64 * th).cos();
-            es[[j, k - 1]] = amp * (k as f64 * th).sin();
-        }
+        let amp = (2.0 / beta).sqrt();
+        harmonics::for_each(2.0 * j as f64 / n as f64, kf, |k, sine, cosine| {
+            if k == 0 {
+                ec[[j, 0]] = 1.0 / beta.sqrt();
+            } else {
+                ec[[j, k]] = amp * cosine;
+                es[[j, k - 1]] = amp * sine;
+            }
+        });
     }
     let mut g = ec.dot(ge).dot(&ec.t());
     g += &es.dot(go).dot(&es.t());
@@ -848,7 +856,7 @@ pub struct SpatialSlope {
 
 impl TwoLoop {
     pub fn ln_kappa_linear(&self) -> f64 {
-        self.ln_kappa_instanton + (1.0 + self.gamma1).ln()
+        self.ln_kappa_instanton + ln_certified(1.0 + self.gamma1)
     }
     pub fn ln_kappa_cumulant(&self) -> f64 {
         self.ln_kappa_instanton + self.gamma1
@@ -869,7 +877,7 @@ impl TwoLoop {
     /// where the transmission is one instead of `exp(-W)`. Neither the linear
     /// nor the cumulant form sees it.
     pub fn bar_top(&self) -> f64 {
-        (-self.action_deficit).exp()
+        exp_certified(-self.action_deficit)
     }
     /// `(|dc̃/dβ| + bar) W''^{1/2}`: the variation of the spatial shift over
     /// the thermal energy window, which the series truncated at order ħ
@@ -937,7 +945,7 @@ impl TwoLoop {
     /// `ln(1+Γ₁)` and their sum are finite. A non-finite input, logarithm
     /// or sum is [`TwoLoopRefusal::NonFinite`].
     pub fn certified_linear(&self) -> Result<f64, SiError> {
-        let ln_one_plus = (1.0 + self.gamma1).ln();
+        let ln_one_plus = ln_certified(1.0 + self.gamma1);
         let estimate = self.ln_kappa_instanton + ln_one_plus;
         if !self.gamma1.is_finite()
             || !self.ln_kappa_instanton.is_finite()
@@ -1101,7 +1109,8 @@ fn finite_inputs(inputs: &[(&'static str, f64)]) -> Result<(), SiError> {
 }
 
 fn ln_kappa_instanton(saddle: &Saddle, beta: f64, j: &Jets, l: &Laplace) -> f64 {
-    beta.ln() + beta * (saddle.energy - j.e[0]) - j.w[0] + 0.5 * (2.0 * PI / l.w2).ln()
+    ln_certified(beta) + beta * (saddle.energy - j.e[0]) - j.w[0]
+        + 0.5 * ln_certified(2.0 * PI / l.w2)
 }
 
 /// The order-ħ correction at period `beta` about the instanton of the
@@ -1592,10 +1601,10 @@ fn gl_integrate<F: FnMut(f64) -> Result<f64, SiError>>(
 /// Kemble factor `1/(1 + e^w)` without overflow.
 fn kemble(w: f64) -> f64 {
     if w > 0.0 {
-        let e = (-w).exp();
+        let e = exp_certified(-w);
         e / (1.0 + e)
     } else {
-        1.0 / (1.0 + w.exp())
+        1.0 / (1.0 + exp_certified(w))
     }
 }
 
@@ -1751,7 +1760,7 @@ fn uniform_chain<P: Pes>(
     let beta = tl.beta;
     let beta_c = crossover(mass, &saddle)?;
     let ctil = tl.spatial;
-    let weight = |e: f64| (beta * (saddle.energy - e)).exp();
+    let weight = |e: f64| exp_certified(beta * (saddle.energy - e));
     let anchors = [
         beta_c + 0.25 * (beta - beta_c),
         beta_c + 0.5 * (beta - beta_c),
@@ -1805,7 +1814,7 @@ fn uniform_chain<P: Pes>(
         let above = |anchor: f64| -> Result<[f64; 2], SiError> {
             let nd = lookup(&nodes, anchor)?;
             let w2 = -1.0 / nd.slope;
-            let reach = -f64::EPSILON.ln() / beta;
+            let reach = -ln_certified(f64::EPSILON) / beta;
             let mut out = [0.0; 2];
             for (i, &panels) in [8usize, 16].iter().enumerate() {
                 let mut sum = 0.0;
@@ -1836,7 +1845,7 @@ fn uniform_chain<P: Pes>(
     let model = tl.bar_series() + variation;
     let (up, _) = integral(ctil + model)?;
     let (dn, _) = integral(ctil - model)?;
-    let bar_model = 0.5 * (up[0].ln() - dn[0].ln()).abs();
+    let bar_model = 0.5 * (ln_certified(up[0]) - ln_certified(dn[0])).abs();
 
     let n_k = total1;
     if !lt(0.0, n_k) {
@@ -1844,7 +1853,7 @@ fn uniform_chain<P: Pes>(
             integral: n_k,
         }));
     }
-    let ln_kappa = beta.ln() + n_k.ln();
+    let ln_kappa = ln_certified(beta) + ln_certified(n_k);
     let physics_scale = (bar_tail + bar_cont) / n_k + bar_model;
     if !physics_scale.is_finite() {
         return Err(refuse(TwoLoopRefusal::NonFinite {
@@ -1883,13 +1892,13 @@ pub struct AsymmetricEckart {
 impl AsymmetricEckart {
     pub fn saddle(&self) -> f64 {
         let s = (self.a + self.b) / (2.0 * self.b);
-        self.ell * (s / (1.0 - s)).ln()
+        self.ell * ln_certified(s / (1.0 - s))
     }
     pub fn barrier(&self) -> f64 {
         (self.a + self.b) * (self.a + self.b) / (4.0 * self.b)
     }
     fn derivs(&self, x: f64) -> [f64; 5] {
-        let s = 1.0 / (1.0 + (-x / self.ell).exp());
+        let s = 1.0 / (1.0 + exp_certified(-x / self.ell));
         let mut poly = vec![0.0, self.a + self.b, -self.b];
         let mut out = [0.0; 5];
         let eval = |p: &[f64]| p.iter().rev().fold(0.0, |acc, c| acc * s + c);

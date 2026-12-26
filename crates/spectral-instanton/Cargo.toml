@@ -16,7 +16,7 @@ publish = false
 [dependencies]
 dlpk = { version = "0.1.5", features = ["ndarray"] }
 eindir-core = { version = "0.6.0", features = ["capi"] }
-gauss-jacobi-quad = { version = "0.6.0", default-features = false, features = ["spectral"] }
+gauss-jacobi-quad = { version = "0.6.1", default-features = false, features = ["spectral"] }
 # Dense and sparse complex LU, QR, SVD and symmetric eigensolves; the same
 # faer line rgsaddle builds on. Sequential inside: parallelism is over energies.
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
@@ -32,13 +32,15 @@ minimage = { version = "0.3.5", default-features = false, features = ["capi"] }
 # CON spec v4. readcon-db 0.4 has the same requirement, so a program that links
 # both keeps one copy.
 readcon-core = { version = "0.27.3", default-features = false }
+# The corpus of orbits. 0.4.1 asks for rustc 1.91.1, above the 1.89 of this crate.
+readcon-db = { version = "=0.4.0", default-features = false, optional = true }
 # IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
 maryada = "=0.2.1"
 ndarray = "0.17"
-rgmin = { version = "2", default-features = false }
-rgsaddle = { version = "3", default-features = false, features = ["faer"] }
+rgmin = { version = "2.2.1", default-features = false }
+rgsaddle = { version = "3.2", default-features = false, features = ["faer"] }
 # Fixed-energy line instanton, which rgsaddle does not carry.
-rginstanton = { version = "0.8", default-features = false }
+rginstanton = { version = "0.9", default-features = false }
 rgpot-core = { version = "3.8.0", default-features = false, features = ["engine"] }
 rustfft = "6.2"
 twofloat = "0.8.4"
@@ -82,6 +84,9 @@ cuda = []
 hpc = ["openmp", "mpi", "dlpack", "cuda", "capnp-wire"]
 pyo3 = ["dep:pyo3"]
 conf = ["dep:rgconf"]
+# Append the orbit of every rated temperature to a readcon-db corpus. Builds
+# LMDB and zstd from their C sources.
+orbit-corpus = ["dep:readcon-db"]
 # Build the H + CH4 (CBE) surface library into OUT_DIR with python3 and
 # gfortran, from the potential sources in the repository checkout. Tests that
 # need that surface are ignored without it.

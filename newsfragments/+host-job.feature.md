@@ -1,0 +1,1 @@
+A configuration takes a `[host]` table with the job file of a host program. The file is an eOn `config.ini`, or a TOML file with the canonical names of rgconf. A configuration without `temperatures` takes the temperature that the file sets. The JSON report has a `host` record with the line that set it. The table needs the `conf` feature, which the CI builds and tests.

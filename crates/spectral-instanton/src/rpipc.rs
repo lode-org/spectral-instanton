@@ -15,12 +15,13 @@
 //!
 //! Coordinates are mass weighted, so every degree of freedom has unit mass.
 
-use crate::chirp::ChirpMap;
+use crate::chirp::{cosine_series, ChirpMap};
 use crate::cold::ColdRate;
 use crate::error::{RpiPcRefusal, SiError};
-use crate::linalg;
+use crate::linalg::{self, dot};
 use crate::pes::{Pes, Phase};
-use rgsafemath_core::SpdFactorError;
+use crate::spectral::log_two_sinh;
+use rgsafemath_core::{SpdFactorError, ln_certified};
 
 const PI: f64 = std::f64::consts::PI;
 const MAX_NEWTON: usize = 64;
@@ -42,10 +43,6 @@ fn finite(value: f64, stage: &'static str) -> Result<f64, SiError> {
             stage: stage.into(),
         }))
     }
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// A dividing plane `n · (q − q‡) = 0` in mass-weighted coordinates.
@@ -140,14 +137,7 @@ pub fn spectral_orbit(
         let theta = (omega * tau).rem_euclid(2.0 * PI);
         let folded = if theta > PI { 2.0 * PI - theta } else { theta };
         let phi = map.forward(folded)?;
-        let mut sample = vec![0.0; dimensions];
-        for k in 0..k_count {
-            let wave = map.basis(k, phi, 0);
-            for (coordinate, slot) in sample.iter_mut().enumerate() {
-                *slot += wave * rate.coeff[k * dimensions + coordinate];
-            }
-        }
-        Ok(sample)
+        Ok(cosine_series(&rate.coeff, k_count, dimensions, map, phi, 0))
     })
 }
 
@@ -806,7 +796,7 @@ fn symmetric_inverse(
             }
         }
     }
-    let logdet = values.iter().map(|v| v.abs().ln()).sum::<f64>();
+    let logdet = values.iter().map(|v| ln_certified(v.abs())).sum::<f64>();
     let negative = values.iter().filter(|v| **v < 0.0).count();
     Ok((
         inverse,
@@ -1198,13 +1188,15 @@ fn ln_leading_flux(
     let (nf, na, nb, f, m) = (counts[0], counts[1], counts[2], counts[3], counts[4]);
     let (da, db) = (steps[0], steps[1]);
     let two_pi_hbar = 2.0 * PI * hbar;
-    let ln_norm = -(4.0_f64).ln()
-        - 0.5 * nf as f64 * two_pi_hbar.ln()
-        - 0.5 * (na * f) as f64 * da.ln()
-        - 0.5 * (nb * f) as f64 * db.ln();
-    let ln_a = ln_norm + hbar.ln() + 0.5 * m as f64 * two_pi_hbar.ln() - 0.5 * logdet + (-phi).ln();
+    let ln_norm = -ln_certified(4.0)
+        - 0.5 * nf as f64 * ln_certified(two_pi_hbar)
+        - 0.5 * (na * f) as f64 * ln_certified(da)
+        - 0.5 * (nb * f) as f64 * ln_certified(db);
+    let ln_a = ln_norm + ln_certified(hbar) + 0.5 * m as f64 * ln_certified(two_pi_hbar)
+        - 0.5 * logdet
+        + ln_certified(-phi);
     finite(
-        ln_a - hbar.ln() + 0.5 * (two_pi_hbar / s2.abs()).ln() - action / hbar,
+        ln_a - ln_certified(hbar) + 0.5 * ln_certified(two_pi_hbar / s2.abs()) - action / hbar,
         "leading flux",
     )
 }
@@ -1514,7 +1506,7 @@ fn reactant_terms<P: Pes>(
     let spatial = spatial_ab(pes, frame, calls, &ring, &path, &g, &t)?;
     let action = total * beads.energy[0];
     let delta = ring.da();
-    let ln_zr = -0.5 * (n * f) as f64 * delta.ln() - 0.5 * logdet - action / system.hbar;
+    let ln_zr = -0.5 * (n * f) as f64 * ln_certified(delta) - 0.5 * logdet - action / system.hbar;
     Ok((
         [
             -spatial.quartic / 8.0,
@@ -2163,9 +2155,9 @@ pub fn ln_tst_flux<P: Pes>(
     let mut ln_z = 0.0;
     for value in values.iter().filter(|v| **v > 0.0) {
         let half = 0.5 * beta * hbar * value.sqrt();
-        ln_z -= half + (-(-2.0 * half).exp()).ln_1p();
+        ln_z -= log_two_sinh(half)?;
     }
-    let ln_flux = ln_z - beta * energy - (2.0 * PI * beta * hbar).ln();
+    let ln_flux = ln_z - beta * energy - ln_certified(2.0 * PI * beta * hbar);
     finite(ln_flux, "transition-state flux")
 }
 

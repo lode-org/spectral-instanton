@@ -63,6 +63,7 @@ use crate::hill_band::{HillCore, HillCoreInverse};
 use crate::linalg;
 use crate::pes::Pes;
 use crate::spectral::{self, ExternalMotion};
+use rgsafemath_core::{cospi_certified, ln1p_certified};
 
 /// Square of the highest frequency of the Green's function over the largest
 /// curvature. The modes above take the curvature at their own time and no
@@ -406,7 +407,7 @@ pub(crate) fn orbit_response<P: Pes>(
 /// zero on the way.
 fn beyond_first_order(first: f64, doubt: f64) -> Option<f64> {
     let most = first.abs() + doubt;
-    (most < 0.5).then(|| (-0.5 * (-2.0 * most).ln_1p() - first.abs()).max(doubt))
+    (most < 0.5).then(|| (-0.5 * ln1p_certified(-2.0 * most) - first.abs()).max(doubt))
 }
 
 /// Nodes of the first time average: `nq` halved while the grid and its half
@@ -454,7 +455,7 @@ fn highest_cosines(values: &[f64]) -> f64 {
     let half = values.len() - 1;
     let nodes = 2 * half;
     let turn: Vec<f64> = (0..nodes)
-        .map(|j| (2.0 * PI * j as f64 / nodes as f64).cos())
+        .map(|j| cospi_certified(2.0 * j as f64 / nodes as f64))
         .collect();
     (half / 2 + 1..=half)
         .map(|mode| 2.0 * cosine_mean(values, |j| turn[mode * j % nodes]).abs())

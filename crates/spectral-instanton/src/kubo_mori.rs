@@ -33,6 +33,7 @@ use crate::error::SiError;
 use crate::golden::gauss_legendre;
 use crate::linalg;
 use crate::quad::gauss_legendre_rule;
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
 
 /// Logarithmic mean `Λ(p, q) = (p − q) / (ln p − ln q)` for `p, q > 0`,
 /// using the exact smooth Taylor limit near `p = q`.
@@ -47,7 +48,7 @@ pub fn log_mean(p: f64, q: f64) -> f64 {
         // = q * (1 + eps/2 - eps^2/12 + eps^3/24 - 19 eps^4/720).
         q * (1.0 + eps * (0.5 + eps * (-1.0 / 12.0 + eps * (1.0 / 24.0 - 19.0 * eps / 720.0))))
     } else {
-        (p - q) / ratio.ln()
+        (p - q) / ln_certified(ratio)
     }
 }
 
@@ -123,7 +124,7 @@ pub fn eval_kubo_mori_real(
         let wq = quad_weights[q];
         let p: Vec<f64> = evals
             .iter()
-            .map(|&ev| (-beta * energies[q] + ev - max_exp).exp())
+            .map(|&ev| exp_certified(-beta * energies[q] + ev - max_exp))
             .collect();
         for &pa in &p {
             z_shift += wq * pa;
@@ -178,7 +179,7 @@ pub fn eval_kubo_mori_real(
         return Err(SiError::runtime("non-positive Kubo-Mori partition sum"));
     }
     let inv_z = 1.0 / z_shift;
-    let log_z = z_shift.ln() + max_exp;
+    let log_z = ln_certified(z_shift) + max_exp;
     let grad: Vec<f64> = first.iter().map(|&v| v * inv_z).collect();
     let mut cov = vec![0.0; m * m];
     for i in 0..m {
@@ -222,7 +223,7 @@ fn pauli_eval_at(e_grid: &[f64], s: f64, t: f64) -> (f64, f64, f64, f64) {
         } else {
             2.0
         } * (h / 3.0);
-        let a0 = 0.4 * (-0.5 * e).exp();
+        let a0 = 0.4 * exp_certified(-0.5 * e);
         let b0 = -0.5 / (1.0 + e);
         let a = [0.8 / (1.0 + e), 0.35, 0.0];
         let b = [-0.65 / (1.0 + e), 0.0, 0.4];
@@ -236,7 +237,7 @@ fn pauli_eval_at(e_grid: &[f64], s: f64, t: f64) -> (f64, f64, f64, f64) {
         let rb = (v[0] * b[0] + v[1] * b[1] + v[2] * b[2]) / r;
         let ab = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let rab = (ab - ra * rb) / r;
-        let ex = 2.0 * (-1.4 * e - 2.2 + 0.9 * (e - 1.0).tanh() + s * a0 + t * b0).exp();
+        let ex = 2.0 * exp_certified(-1.4 * e - 2.2 + 0.9 * (e - 1.0).tanh() + s * a0 + t * b0);
         let ch = r.cosh();
         let sh = r.sinh();
         zf += w * ex * ch;
@@ -247,7 +248,7 @@ fn pauli_eval_at(e_grid: &[f64], s: f64, t: f64) -> (f64, f64, f64, f64) {
     let ga = za / zf;
     let gb = zb / zf;
     let cov_ab = zab / zf - ga * gb;
-    (zf.ln(), ga, gb, cov_ab)
+    (ln_certified(zf), ga, gb, cov_ab)
 }
 
 /// Run the two-channel noncommuting Pauli composition benchmark, verifying the
@@ -276,15 +277,15 @@ pub fn pauli_composition_benchmark() -> Result<PauliCompositionResult, SiError> 
         }
     }
     let exact_inter = ljoint - la - lb;
-    let naive_prod = (la + lb).exp();
-    let joint_val = ljoint.exp();
+    let naive_prod = exp_certified(la + lb);
+    let joint_val = exp_certified(ljoint);
     Ok(PauliCompositionResult {
         log_factor_a: la,
         log_factor_b: lb,
         log_factor_joint: ljoint,
         naive_product_factor: naive_prod,
         joint_factor: joint_val,
-        naive_relative_error: (la + lb - ljoint).exp_m1(),
+        naive_relative_error: expm1_certified(la + lb - ljoint),
         exact_log_interaction: exact_inter,
         cov_integral_interaction: cov_int,
         interaction_abs_diff: (exact_inter - cov_int).abs(),
@@ -380,14 +381,15 @@ impl PositivePanelMoments {
     /// `∫_a^b exp(−β E) dμ(E)` using the precomputed moments (zero oracle calls).
     pub fn thermal_enclosure(&self, beta: f64) -> (f64, f64) {
         let lower = self.gauss_weights[0]
-            * (-beta * (self.mid + self.rad * self.gauss_nodes[0])).exp()
-            + self.gauss_weights[1] * (-beta * (self.mid + self.rad * self.gauss_nodes[1])).exp();
+            * exp_certified(-beta * (self.mid + self.rad * self.gauss_nodes[0]))
+            + self.gauss_weights[1]
+                * exp_certified(-beta * (self.mid + self.rad * self.gauss_nodes[1]));
         let upper = self.lobatto_weights[0]
-            * (-beta * (self.mid + self.rad * self.lobatto_nodes[0])).exp()
+            * exp_certified(-beta * (self.mid + self.rad * self.lobatto_nodes[0]))
             + self.lobatto_weights[1]
-                * (-beta * (self.mid + self.rad * self.lobatto_nodes[1])).exp()
+                * exp_certified(-beta * (self.mid + self.rad * self.lobatto_nodes[1]))
             + self.lobatto_weights[2]
-                * (-beta * (self.mid + self.rad * self.lobatto_nodes[2])).exp();
+                * exp_certified(-beta * (self.mid + self.rad * self.lobatto_nodes[2]));
         (lower, upper)
     }
 }

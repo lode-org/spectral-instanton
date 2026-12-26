@@ -23,7 +23,7 @@ use spectral_instanton::capnp_io::{
     read_hpc_scaling_report, write_hpc_scaling_report, ConOrbitRefData, HostProvenanceData,
     HpcScalingEntryData, HpcScalingReportData,
 };
-use spectral_instanton::chirped_hill::{ChirpSchedule, ChirpedHillConfig, HillSector};
+use spectral_instanton::chirped_hill::{ChirpSchedule, ChirpedHillConfig, HillSector, LobattoBasis};
 use spectral_instanton::chirped_kernel::ChirpedPhaseSpaceKernel;
 use spectral_instanton::dft::{CrystalFrame, CrystalLayout, AMU_TO_AU, BOHR_PER_ANGSTROM};
 use spectral_instanton::dlpack::{
@@ -162,38 +162,18 @@ fn project_coupled_kink(
     sched: &ChirpSchedule,
     pes: &CoupledBouncePes,
 ) -> Vec<f64> {
-    let m_nodes = 2 * n_modes + 1;
-    let h = 1.0 / (2 * n_modes) as f64;
-    let pi = std::f64::consts::PI;
-    let sqrt2 = std::f64::consts::SQRT_2;
-    let mut c_modes = vec![0.0; n_modes * d];
     let omega_bar = (4.0 * pes.barrier_height / (pes.well_half_span * pes.well_half_span))
         .sqrt()
         .max(0.5);
-    for n in 0..n_modes {
-        for m in 0..m_nodes {
-            let u = m as f64 * h;
-            let wu = if m == 0 || m + 1 == m_nodes {
-                0.5 * h
-            } else {
-                h
-            };
-            let tau = sched.tau(u);
-            let q0 = -pes.well_half_span * (0.5 * omega_bar * tau).tanh();
-            let phi = if n == 0 {
-                1.0
-            } else {
-                sqrt2 * ((n as f64) * pi * u).cos()
-            };
-            c_modes[n * d] += wu * q0 * phi;
-            for a in 1..d {
-                let w2 = pes.omegas[a] * pes.omegas[a];
-                let qa = (pes.couplings[a] / w2) * q0;
-                c_modes[n * d + a] += wu * qa * phi;
-            }
+    let basis = LobattoBasis::new(HillSector::EvenNeumann, n_modes);
+    let mut path = vec![0.0; basis.nodes.len() * d];
+    for (q, u) in path.chunks_exact_mut(d).zip(&basis.nodes) {
+        q[0] = -pes.well_half_span * (0.5 * omega_bar * sched.tau(*u)).tanh();
+        for a in 1..d {
+            q[a] = pes.couplings[a] / (pes.omegas[a] * pes.omegas[a]) * q[0];
         }
     }
-    c_modes
+    basis.coefficients(&path, d)
 }
 
 fn load_f64_file(path: &Path) -> Result<Vec<f64>, SiError> {
@@ -570,28 +550,15 @@ fn export_orbit_con(out_dir: &Path, sys: &BuiltSystem) -> Result<Option<ConOrbit
     let Some(ref template) = sys.template_frame else {
         return Ok(None);
     };
-    let m_nodes = 2 * sys.sp_modes + 1;
-    let h = 1.0 / (2 * sys.sp_modes) as f64;
-    let pi = std::f64::consts::PI;
-    let sqrt2 = std::f64::consts::SQRT_2;
     let d = sys.dof;
-    let mut coords_a = vec![0.0_f64; m_nodes * d];
-    for m in 0..m_nodes {
-        let u = (m as f64) * h;
-        for atom in 0..(d / 3) {
-            let base_pos = template.positions.as_f64_row(atom);
-            for c in 0..3 {
-                let alpha = 3 * atom + c;
-                let mut disp = 0.0;
-                for n in 0..sys.sp_modes {
-                    let p = if n == 0 {
-                        1.0
-                    } else {
-                        sqrt2 * ((n as f64) * pi * u).cos()
-                    };
-                    disp += sys.c_modes[n * d + alpha] * p;
-                }
-                coords_a[m * d + alpha] = base_pos[c] + 0.05 * disp;
+    let basis = LobattoBasis::new(HillSector::EvenNeumann, sys.sp_modes);
+    let m_nodes = basis.nodes.len();
+    let mut coords_a = basis.path(&sys.c_modes, d);
+    for frame in coords_a.chunks_exact_mut(d) {
+        for (atom, position) in frame.chunks_exact_mut(3).enumerate() {
+            let base = template.positions.as_f64_row(atom);
+            for (x, base) in position.iter_mut().zip(base) {
+                *x = base + 0.05 * *x;
             }
         }
     }

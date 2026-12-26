@@ -1,6 +1,7 @@
 //! Core-only signed cubic prefix. The bound covers exact-arithmetic TT
 //! truncation, not floating-point roundoff or error in the Hill operator.
 use crate::{linalg, SiError};
+use crate::linalg::dot;
 #[derive(Clone)]
 struct Core {
     l: usize,
@@ -211,9 +212,6 @@ pub struct SunsetBound {
     pub truncation_bound: f64,
     pub max_rank: usize,
     pub max_core_entries: usize,
-}
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 /// Exact cubic rank-one features; signs enter the right vertex. Transfer
 /// matrices have identity border and act on the first d coordinates.

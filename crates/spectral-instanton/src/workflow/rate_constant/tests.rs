@@ -300,10 +300,12 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
             blas: String::new(),
             thread_policy: String::new(),
         },
+        host: None,
         crossover: None,
         results: Vec::new(),
         rate_constant: None,
         orbit_file: None,
+        orbits: Vec::new(),
     }
 }
 

@@ -49,6 +49,7 @@ use crate::quad::gauss_legendre_rule;
 use crate::soft_mode::erfcx;
 use crate::{linalg, SiError};
 use std::f64::consts::PI;
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
 
 /// `exp(−|x|) I₀(x)`, the exponentially scaled modified Bessel function.
 ///
@@ -71,7 +72,7 @@ pub fn i0e(x: f64) -> f64 {
                 break;
             }
         }
-        sum * (-x).exp()
+        sum * exp_certified(-x)
     } else {
         let mut term = 1.0;
         let mut sum = 1.0;
@@ -178,7 +179,7 @@ impl C3vDoubletJet {
         } else {
             (g + (g * g - self.kappa * self.lambda).sqrt()) / self.kappa
         };
-        let decay = (2.0 * hbar * (1.0 / tol).ln() / self.kappa).powf(0.25);
+        let decay = (2.0 * hbar * ln_certified(1.0 / tol) / self.kappa).powf(0.25);
         dominate.max(decay)
     }
 
@@ -187,9 +188,9 @@ impl C3vDoubletJet {
     fn ln_radial(&self, r: f64, hbar: f64, extra: f64) -> f64 {
         let r2 = r * r;
         let x = self.gamma.abs() * r2 * r / hbar;
-        r.ln() - (0.5 * self.lambda * r2 + self.kappa * r2 * r2) / hbar
+        ln_certified(r) - (0.5 * self.lambda * r2 + self.kappa * r2 * r2) / hbar
             + x
-            + i0e(x).ln()
+            + ln_certified(i0e(x))
             + extra * r2 * r2
     }
 
@@ -212,7 +213,7 @@ impl C3vDoubletJet {
                 let a = p as f64 * h;
                 for (xi, wi) in rule.nodes.iter().zip(&rule.weights) {
                     let r = a + 0.5 * h * (xi + 1.0);
-                    sum += 0.5 * h * wi * self.ln_radial(r, hbar, 0.0).exp();
+                    sum += 0.5 * h * wi * exp_certified(self.ln_radial(r, hbar, 0.0));
                 }
             }
             sum
@@ -237,10 +238,10 @@ impl C3vDoubletJet {
         // ∫_R^∞ r exp(−κ r⁴/(2ħ)) dr = ½ sqrt(πħ/(2κ)) erfc(R² sqrt(κ/(2ħ))).
         let a = (self.kappa / (2.0 * hbar)).sqrt();
         let z = a * radius * radius;
-        let tail = 0.25 * PI.sqrt() / a * erfcx(z) * (-z * z).exp();
+        let tail = 0.25 * PI.sqrt() / a * erfcx(z) * exp_certified(-z * z);
         let total = 2.0 * PI * value;
         Ok(DoubletCarrier {
-            ln_integral: total.ln(),
+            ln_integral: ln_certified(total),
             ratio_to_harmonic: (self.lambda > 0.0).then(|| total * self.lambda / (2.0 * PI * hbar)),
             radius,
             relative_tail: tail / value,
@@ -271,7 +272,7 @@ impl C3vDoubletJet {
             kappa: self.kappa - s2 / (8.0 * hbar),
             ..*self
         };
-        let mean = first.carrier(hbar, tol)?.ln_integral.exp();
+        let mean = exp_certified(first.carrier(hbar, tol)?.ln_integral);
         // Both replicas are confined by κ − σ²/(4ħ) > 0.
         let confined = Self {
             kappa: self.kappa - s2 / (4.0 * hbar),
@@ -289,7 +290,7 @@ impl C3vDoubletJet {
                 for (xi, wi) in rule.nodes.iter().zip(&rule.weights) {
                     let ri = a + 0.5 * h * (xi + 1.0);
                     r.push(ri);
-                    lw.push((0.5 * h * wi).ln() + self.ln_radial(ri, hbar, couple));
+                    lw.push(ln_certified(0.5 * h * wi) + self.ln_radial(ri, hbar, couple));
                 }
             }
             let mut sum = 0.0;
@@ -297,9 +298,9 @@ impl C3vDoubletJet {
                 // Symmetric in (i, j): the cross term is 2 σ² r₁² r₂²/(8ħ²).
                 let mut row = 0.0;
                 for j in 0..i {
-                    row += (lw[i] + lw[j] + 2.0 * couple * r[i] * r[i] * r[j] * r[j]).exp();
+                    row += exp_certified(lw[i] + lw[j] + 2.0 * couple * r[i] * r[i] * r[j] * r[j]);
                 }
-                sum += 2.0 * row + (2.0 * lw[i] + 2.0 * couple * r[i].powi(4)).exp();
+                sum += 2.0 * row + exp_certified(2.0 * lw[i] + 2.0 * couple * r[i].powi(4));
             }
             sum
         };
@@ -588,8 +589,8 @@ pub fn paired_gradient_curvature_gain(r: f64, nu: f64) -> Result<f64, SiError> {
     }
     let r2 = r * r;
     // 1 − (1 − 4r²) e^{−2r²} without cancellation at small r.
-    let denom = -(-2.0 * r2).exp_m1() + 4.0 * r2 * (-2.0 * r2).exp() + nu;
-    Ok(2.0 * r2 * (3.0 - r2).powi(2) * (-r2).exp() / denom)
+    let denom = -expm1_certified(-2.0 * r2) + 4.0 * r2 * exp_certified(-2.0 * r2) + nu;
+    Ok(2.0 * r2 * (3.0 - r2).powi(2) * exp_certified(-r2) / denom)
 }
 
 /// Small-noise optimum of [`paired_gradient_curvature_gain`],

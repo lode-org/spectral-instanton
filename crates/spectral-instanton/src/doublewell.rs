@@ -4,11 +4,16 @@
 //! `run_doublewell.py` does. The same surface is also a `Pes`.
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
+use rgmin::chord::{chord_newton, ChordOptions, ChordProblem, ChordStep, JacobianSource};
 
 use crate::error::{CertifiedQuantity, SiError, Uncertified};
+use crate::galerkin::{self, KrylovTrace, MinresOutcome, NodalJacobian};
+use crate::harmonics;
 use crate::hill::{self, HillRatio, LN_KAPPA_TARGET};
+use crate::orbit::DETERMINANT_RESIDUAL_FRACTION;
 use crate::pes::{Pes, PesDeriv};
 use crate::resurgence::StieltjesWitness;
+use rgsafemath_core::{cospi_certified, exp_certified, ln_certified};
 
 const PI: f64 = std::f64::consts::PI;
 
@@ -36,12 +41,12 @@ pub fn well(v0: f64) -> Well {
 }
 
 pub fn splitting(phi: f64, action: f64) -> f64 {
-    let theta = (1.0 / phi) * (action / (2.0 * PI)).sqrt() * (-action).exp();
+    let theta = (1.0 / phi) * (action / (2.0 * PI)).sqrt() * exp_certified(-action);
     2.0 * theta
 }
 
 fn half_length_omega() -> f64 {
-    (6.0 / LN_KAPPA_TARGET).ln()
+    ln_certified(6.0 / LN_KAPPA_TARGET)
 }
 
 fn u_of(tau: f64, info: &Well) -> f64 {
@@ -89,7 +94,7 @@ pub fn spectral_splitting(v0: f64) -> Result<Split, SiError> {
     let hw = hill::hill_log_ratio_with_index::<0>(&constant, nq, 1, beta, 0, Some(modes), true)?;
     let logdet_k = hk.logdet_inst + hk.tail;
     let logdet_w = hw.logdet_inst + hw.tail;
-    let phi2 = (logdet_k - logdet_w).exp();
+    let phi2 = exp_certified(logdet_k - logdet_w);
     let phi = phi2.sqrt();
     Ok(Split {
         phi2,
@@ -1164,10 +1169,10 @@ fn cosine_index(
 ) -> Result<usize, SiError> {
     let d = masses.len();
     let n = k_count * d;
-    let m = crate::galerkin::dealias_m(k_count);
     if k_count < 2 {
         return Err(SiError::value("coupled index"));
     }
+    let jacobian = NodalJacobian::measure(coeff, k_count, beta, masses, pes, counter)?;
     let mut v = crate::galerkin::cosine_index_seed(coeff, k_count, d)?;
     let mut v_prev = vec![0.0; n];
     let mut beta_prev = 0.0;
@@ -1175,9 +1180,7 @@ fn cosine_index(
     let mut alpha = Vec::new();
     let mut beta_off = Vec::new();
     loop {
-        let mut w = crate::galerkin::product_jacobian_matvec(
-            coeff, m, k_count, d, beta, masses, &v, pes, counter,
-        )?;
+        let mut w = jacobian.product(&v)?;
         let diag = dot_local(&v, &w);
         for i in 0..n {
             w[i] -= diag * v[i] + beta_prev * v_prev[i];
@@ -1373,72 +1376,6 @@ fn soft_cosine_count(
     count.min(k_count)
 }
 
-/// Coarse Galerkin block of the orbit Jacobian, from one directional product
-/// per coordinate at each quadrature node. The full cosine Hessian is not stored.
-fn coarse_jacobian(
-    coeff: &[f64],
-    k_count: usize,
-    k_coarse: usize,
-    beta: f64,
-    masses: &[f64],
-    pes: &mut CoupledWell,
-    counter: &mut crate::counter::CallCounter,
-    m: usize,
-) -> Result<Vec<f64>, SiError> {
-    let d = masses.len();
-    let n_c = k_coarse * d;
-    let (theta, _, weights) = crate::galerkin::cc_grid(m, beta)?;
-    let nodes = theta.len();
-    let x = crate::dct::cc_synthesize(coeff, k_count, d, m)?;
-    let mut block = vec![0.0; n_c * n_c];
-    let mut columns = vec![0.0; nodes * d * d];
-    for b in 0..d {
-        for t in 0..nodes {
-            let mut direction = vec![0.0; d];
-            direction[b] = 1.0;
-            let hv = pes.product(&x[t * d..(t + 1) * d], &direction)?;
-            if hv.len() != d {
-                return Err(SiError::value("coarse Jacobian product length"));
-            }
-            counter.add_products(1);
-            for a in 0..d {
-                columns[(t * d + a) * d + b] = hv[a];
-            }
-        }
-    }
-    let omega = 2.0 * PI / beta;
-    for k in 0..k_coarse {
-        for l in 0..k_coarse {
-            for a in 0..d {
-                for b in 0..d {
-                    let mut sum = 0.0;
-                    for t in 0..nodes {
-                        let weight =
-                            weights[t] * (theta[t] * k as f64).cos() * (theta[t] * l as f64).cos();
-                        sum += weight * columns[(t * d + a) * d + b];
-                    }
-                    block[(k * d + a) * n_c + (l * d + b)] = sum;
-                }
-            }
-        }
-    }
-    for k in 1..k_coarse {
-        let fac = (omega * k as f64).powi(2) * (beta / 2.0);
-        for a in 0..d {
-            let i = k * d + a;
-            block[i * n_c + i] += masses[a] * fac;
-        }
-    }
-    for i in 0..n_c {
-        for j in (i + 1)..n_c {
-            let mean = 0.5 * (block[i * n_c + j] + block[j * n_c + i]);
-            block[i * n_c + j] = mean;
-            block[j * n_c + i] = mean;
-        }
-    }
-    Ok(block)
-}
-
 fn coarse_scale(block: &[f64], n_c: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
     let (values, vectors) = crate::linalg::eigh(block, n_c)?;
     let scale = values
@@ -1484,10 +1421,158 @@ fn apply_block_scale(
     out
 }
 
-/// Newton with the free-particle diagonal as the MINRES preconditioner.
+/// The cosine equations of the coupled well as [`chord_newton`] sees them.
 ///
-/// The constant mode has no kinetic term, so it uses the first Matsubara
-/// stiffness. That keeps the preconditioner positive.
+/// A Jacobian is the Hessian at every node. MINRES applies it without the
+/// surface, and the driver keeps it while the steps contract.
+struct CoupledNewton<'a> {
+    k_count: usize,
+    beta: f64,
+    masses: &'a [f64],
+    tol: f64,
+    /// Free-particle diagonal, the preconditioner of the stiff cosines.
+    stiff: Vec<f64>,
+    /// Cosines whose preconditioner is a block of the Jacobian.
+    k_coarse: usize,
+    pes: &'a mut CoupledWell,
+    counter: &'a mut crate::counter::CallCounter,
+    linear: KrylovTrace,
+    krylov: usize,
+    iterates: Vec<crate::newton::NewtonIterate>,
+}
+
+/// A Jacobian and the inverse square root of its block of soft cosines.
+struct CoupledFactor<'a> {
+    jacobian: NodalJacobian<'a>,
+    coarse: Option<(Vec<f64>, Vec<f64>)>,
+}
+
+impl<'a> ChordProblem for CoupledNewton<'a> {
+    /// The residual and its mass-weighted largest entry.
+    type Evaluation = (Vec<f64>, f64);
+    type Factor = CoupledFactor<'a>;
+    type Error = SiError;
+
+    fn evaluate(&mut self, x: &[f64]) -> Result<Self::Evaluation, SiError> {
+        let m = galerkin::dealias_m(self.k_count);
+        let (k_count, masses) = (self.k_count, self.masses);
+        let at = galerkin::galerkin_cc(
+            x,
+            k_count,
+            self.beta,
+            masses,
+            self.pes,
+            self.counter,
+            false,
+            m,
+        )?;
+        galerkin::projected_residual(&at.residual, k_count, masses.len(), &[], 0, masses)
+    }
+
+    fn residual_norm(&self, at: &Self::Evaluation) -> f64 {
+        at.1
+    }
+
+    fn factor(
+        &mut self,
+        x: &[f64],
+        _: &Self::Evaluation,
+        _: usize,
+    ) -> Result<Option<(Self::Factor, JacobianSource)>, SiError> {
+        let (k_count, k_coarse) = (self.k_count, self.k_coarse);
+        let jacobian =
+            NodalJacobian::measure(x, k_count, self.beta, self.masses, self.pes, self.counter)?;
+        let coarse = if (2..k_count).contains(&k_coarse) {
+            let block = jacobian.leading_block(k_coarse)?;
+            Some(coarse_scale(&block, k_coarse * self.masses.len())?)
+        } else {
+            None
+        };
+        let factor = CoupledFactor { jacobian, coarse };
+        Ok(Some((factor, JacobianSource::Measured)))
+    }
+
+    fn correction(
+        &mut self,
+        factor: &Self::Factor,
+        _: &[f64],
+        at: &Self::Evaluation,
+    ) -> Result<Vec<f64>, SiError> {
+        let rhs: Vec<f64> = at.0.iter().map(|value| -value).collect();
+        let n_c = self.k_coarse * self.masses.len();
+        let stiff = &self.stiff;
+        let run = galerkin::minres_open_scaled_traced(
+            |direction| factor.jacobian.product(direction),
+            &rhs,
+            self.tol,
+            |z| {
+                Ok(match &factor.coarse {
+                    Some((vectors, inv_sqrt)) => {
+                        apply_block_scale(z, stiff, vectors, inv_sqrt, n_c)
+                    }
+                    None => z
+                        .iter()
+                        .zip(stiff)
+                        .map(|(value, pivot)| value / pivot.sqrt())
+                        .collect(),
+                })
+            },
+        )?;
+        self.linear = run.trace;
+        self.krylov += run.trace.iterations;
+        match run.outcome {
+            MinresOutcome::ZeroRhs(step)
+            | MinresOutcome::Converged(step)
+            | MinresOutcome::Breakdown { x: step, .. }
+            | MinresOutcome::Exhausted { x: step, .. } => Ok(step),
+            MinresOutcome::OnTrustBoundary(_) => Err(SiError::runtime(
+                "preconditioned MINRES stopped on a trust boundary",
+            )),
+        }
+    }
+
+    fn admissible(&mut self, x: &[f64], trial: &[f64]) -> bool {
+        galerkin::keeps_its_kinetic_integral(x, trial, self.k_count, self.beta, self.masses)
+    }
+
+    fn observe(&mut self, step: &ChordStep, correction: &[f64]) -> Result<(), SiError> {
+        let (step_norm, state_step_norm, weighted_step_norm) =
+            galerkin::coefficient_step_norms(correction, self.masses, step.damping)?;
+        let trace = self.linear;
+        self.iterates.push(crate::newton::NewtonIterate {
+            iteration: step.iteration,
+            residual_norm: step.after,
+            step_norm,
+            step_metric: crate::newton::StepMetric::CoefficientInfinity,
+            krylov_iterations: trace.iterations,
+            relative_residual: trace.relative(),
+            linear_residual: if trace.estimated {
+                crate::newton::LinearResidual::MinresEstimate
+            } else {
+                crate::newton::LinearResidual::True
+            },
+            line_search: Some(step.damping),
+            trust_radius: None,
+            accepted: step.accepted,
+            tolerance: self.tol,
+            state_step_norm,
+            weighted_step_norm,
+            krylov_solver: Some(crate::newton::KrylovSolver::Minres),
+            krylov_final_relative_residual: trace.relative_checked(),
+        });
+        Ok(())
+    }
+}
+
+/// Chord Newton on the cosines of the coupled well.
+///
+/// `tol` is the residual bar of the orbit. It settles the action, which is
+/// stationary there. The determinant is read on the same orbit, so the steps go
+/// on to [`DETERMINANT_RESIDUAL_FRACTION`] of the bar, or to the residual that
+/// rounding allows.
+///
+/// The constant mode has no kinetic term, so its preconditioner takes the
+/// first Matsubara stiffness. That keeps the preconditioner positive.
 fn newton_coupled(
     coeff_in: &[f64],
     k_count: usize,
@@ -1498,11 +1583,8 @@ fn newton_coupled(
     tol: f64,
 ) -> Result<(Vec<f64>, Vec<crate::newton::NewtonIterate>), SiError> {
     let d = masses.len();
-    let m = crate::galerkin::dealias_m(k_count);
-    let mut coeff = coeff_in.to_vec();
     let omega = 2.0 * PI / beta;
     let reactant = pes.spring();
-    let nodes = m + 1;
     let mut stiff = vec![0.0; k_count * d];
     for mode in 0..k_count {
         let harmonic = if mode == 0 { 1.0 } else { mode as f64 };
@@ -1513,130 +1595,39 @@ fn newton_coupled(
             stiff[mode * d + a] = masses[a] * kinetic + potential * reactant;
         }
     }
-    let mut guard = 0usize;
-    let mut iterates = Vec::new();
-    let mut residual_evals = 0u64;
-    let mut matvecs = 0u64;
-    let forces_before = counter.gradient;
-    let hvps_before = counter.hessian;
     let k_coarse = soft_cosine_count(k_count, omega, beta, masses, reactant);
-    loop {
-        residual_evals += 1;
-        let current =
-            crate::galerkin::galerkin_cc(&coeff, k_count, beta, masses, pes, counter, false, m)?;
-        let (_, gmax) =
-            crate::galerkin::projected_residual(&current.residual, k_count, d, &[], 0, masses)?;
-        if gmax < tol {
-            eprintln!(
-                "orbit profile: newton {guard} krylov {matvecs} coarse {k_coarse} cosines {k_count} nodes {nodes} residual_evals {residual_evals} forces {} hvps {} formula residual_evals*nodes and matvecs*nodes",
-                counter.gradient - forces_before,
-                counter.hessian - hvps_before,
-            );
-            return Ok((coeff, iterates));
-        }
-        guard += 1;
-        if guard > crate::galerkin::ORBIT_STEPS {
-            return Err(SiError::runtime("Newton did not finish"));
-        }
-        let rhs: Vec<f64> = current.residual.iter().map(|value| -value).collect();
-        let coarse = if k_coarse < k_count && k_coarse >= 2 {
-            let block = coarse_jacobian(&coeff, k_count, k_coarse, beta, masses, pes, counter, m)?;
-            Some(coarse_scale(&block, k_coarse * d)?)
-        } else {
-            None
-        };
-        let apply = |z: &[f64]| -> Result<Vec<f64>, SiError> {
-            Ok(if let Some((vectors, inv_sqrt)) = &coarse {
-                apply_block_scale(z, &stiff, vectors, inv_sqrt, k_coarse * d)
-            } else {
-                z.iter()
-                    .zip(&stiff)
-                    .map(|(value, pivot)| value / pivot.sqrt())
-                    .collect()
-            })
-        };
-        let run = crate::galerkin::minres_open_scaled_traced(
-            |direction| {
-                matvecs += 1;
-                crate::galerkin::product_jacobian_matvec(
-                    &coeff, m, k_count, d, beta, masses, direction, pes, counter,
-                )
-            },
-            &rhs,
-            tol,
-            apply,
-        )?;
-        let trace = run.trace;
-        let step = match run.outcome {
-            crate::galerkin::MinresOutcome::ZeroRhs(step)
-            | crate::galerkin::MinresOutcome::Converged(step)
-            | crate::galerkin::MinresOutcome::Breakdown { x: step, .. }
-            | crate::galerkin::MinresOutcome::Exhausted { x: step, .. } => step,
-            crate::galerkin::MinresOutcome::OnTrustBoundary(_) => {
-                return Err(SiError::runtime(
-                    "preconditioned MINRES stopped on a trust boundary",
-                ));
-            }
-        };
-        let (_, b_now) = crate::spectral::kinetic_integrals(&coeff, k_count, d, beta, masses);
-        let kept = crate::galerkin::HALVING * crate::galerkin::HALVING;
-        let mut accepted = None;
-        let mut tried_factor = 1.0;
-        let mut tried_residual = gmax;
-        for factor in [
-            1.0,
-            crate::galerkin::HALVING,
-            kept,
-            kept * crate::galerkin::HALVING,
-        ] {
-            residual_evals += 1;
-            let mut trial = coeff.clone();
-            for (slot, change) in trial.iter_mut().zip(&step) {
-                *slot += factor * change;
-            }
-            let got = crate::galerkin::galerkin_cc(
-                &trial, k_count, beta, masses, pes, counter, false, m,
-            )?;
-            let (_, trial_max) =
-                crate::galerkin::projected_residual(&got.residual, k_count, d, &[], 0, masses)?;
-            let (_, b_trial) = crate::spectral::kinetic_integrals(&trial, k_count, d, beta, masses);
-            tried_factor = factor;
-            tried_residual = trial_max;
-            if trial_max < gmax && b_trial >= kept * b_now {
-                accepted = Some(trial);
-                break;
-            }
-        }
-        let (step_norm, state_step_norm, weighted_step_norm) =
-            crate::galerkin::coefficient_step_norms(&step, masses, tried_factor)?;
-        iterates.push(crate::newton::NewtonIterate {
-            iteration: guard - 1,
-            residual_norm: tried_residual,
-            step_norm,
-            step_metric: crate::newton::StepMetric::CoefficientInfinity,
-            krylov_iterations: trace.iterations,
-            relative_residual: trace.relative(),
-            linear_residual: if trace.estimated {
-                crate::newton::LinearResidual::MinresEstimate
-            } else {
-                crate::newton::LinearResidual::True
-            },
-            line_search: Some(tried_factor),
-            trust_radius: None,
-            accepted: accepted.is_some(),
-            tolerance: tol,
-            state_step_norm,
-            weighted_step_norm,
-            krylov_solver: Some(crate::newton::KrylovSolver::Minres),
-            krylov_final_relative_residual: trace.relative_checked(),
-        });
-        let Some(trial) = accepted else {
-            return Err(SiError::runtime(format!(
-                "Newton step rejected down to one eighth at residual {gmax:.3e} with {k_count} cosines"
-            )));
-        };
-        coeff = trial;
-    }
+    let before = *counter;
+    let mut problem = CoupledNewton {
+        k_count,
+        beta,
+        masses,
+        tol,
+        stiff,
+        k_coarse,
+        pes,
+        counter,
+        linear: KrylovTrace::exact_zero(),
+        krylov: 0,
+        iterates: Vec::new(),
+    };
+    let options = ChordOptions::default()
+        .with_tolerance(DETERMINANT_RESIDUAL_FRACTION * tol)
+        .with_floor(Some(tol))
+        .with_max_steps(galerkin::ORBIT_STEPS)
+        .with_slow_contraction(galerkin::HALVING)
+        .with_refresh_above(Some(galerkin::stale_contraction(d)));
+    let solved = chord_newton(&mut problem, coeff_in.to_vec(), None, &options)
+        .map_err(|error| galerkin::chord_refusal(error, k_count))?;
+    eprintln!(
+        "orbit profile: {} steps on {} Jacobians, krylov {} coarse {k_coarse} cosines {k_count} residual {:.1e} forces {} hvps {}",
+        solved.steps,
+        solved.factorizations,
+        problem.krylov,
+        solved.measure,
+        problem.counter.gradient - before.gradient,
+        problem.counter.hessian - before.hessian,
+    );
+    Ok((solved.x, problem.iterates))
 }
 
 fn project_coupled(beta: f64, well: &CoupledWell) -> Result<(Vec<f64>, usize), SiError> {
@@ -1696,16 +1687,13 @@ fn sample_coupled(well: &CoupledWell, gamma: f64, panels: usize) -> Vec<f64> {
     let x0 = well.x0();
     let alpha = well.alpha();
     for j in 0..panels {
-        let theta = 2.0 * PI * j as f64 / panels as f64;
-        let x = x0 * (gamma * theta.cos()).tanh();
+        let turns = 2.0 * j as f64 / panels as f64;
+        let x = x0 * (gamma * cospi_certified(turns)).tanh();
         let y = alpha * x * x;
-        let point = [x, y];
-        for k in 0..modes {
-            let weight = (k as f64 * theta).cos();
-            for a in 0..2 {
-                coeff[k * 2 + a] += point[a] * weight;
-            }
-        }
+        harmonics::for_each_cosine(turns, modes, |k, weight| {
+            coeff[k * 2] += x * weight;
+            coeff[k * 2 + 1] += y * weight;
+        });
     }
     let inv = 1.0 / panels as f64;
     for a in 0..2 {
@@ -1732,16 +1720,14 @@ fn transverse_response(
         .checked_mul(4)
         .ok_or_else(|| SiError::runtime("the transverse response grid overflowed"))?;
     let mut square = vec![0.0; modes];
+    let mut row = vec![0.0; modes];
     for j in 0..panels {
-        let theta = 2.0 * PI * j as f64 / panels as f64;
         let mut x = 0.0;
-        for k in 0..modes {
-            x += coeff[k * 2] * (k as f64 * theta).cos();
-        }
-        let value = x * x;
-        for k in 0..modes {
-            square[k] += value * (k as f64 * theta).cos();
-        }
+        harmonics::for_each_cosine(2.0 * j as f64 / panels as f64, modes, |k, cosine| {
+            row[k] = cosine;
+            x += coeff[k * 2] * cosine;
+        });
+        harmonics::add_scaled(&mut square, x * x, &row);
     }
     let inv = 1.0 / panels as f64;
     square[0] *= inv;

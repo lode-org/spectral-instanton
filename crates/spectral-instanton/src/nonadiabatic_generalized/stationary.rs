@@ -20,6 +20,7 @@ use super::closed_ring::{NewtonStep, Reduction, Ring};
 use super::half_ring::Mesh;
 use super::model::Reduced;
 use super::{Refusal, PI};
+use rgsafemath_core::expm1_certified;
 
 /// Longest step of `sigma`.
 const LONGEST_STEP: f64 = 0.1;
@@ -132,7 +133,7 @@ impl Problem<'_> {
         let alone = action(0.0)?;
         let mut larger = 1.0_f64;
         while larger.is_finite() {
-            let part = -(action(larger * self.system.coupling)? - alone).exp_m1();
+            let part = -expm1_certified(action(larger * self.system.coupling)? - alone);
             if part >= RESOLVED_PART {
                 return Ok(part / larger / larger);
             }

@@ -1,0 +1,1 @@
+The error bound of the chirped and of the pulse-shaped action comes from double-double sums on the error-free transforms of rgsafemath. It replaces interval arithmetic on 128-bit integers and gives the same bounds. The rate of the coupled double well has the same digits and takes 1.64 times less time at 150 K and 1.20 times less at 100 K. Each is the median of ten paired runs.

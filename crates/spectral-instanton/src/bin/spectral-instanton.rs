@@ -23,11 +23,11 @@ struct Cli {
 enum Command {
     /// Compute ln kappa, and rate constants when reactants are given, for the
     /// configured temperatures.
-    Rate(Arguments),
+    Rate(RateArguments),
     /// Solve and summarize the first configured temperature's orbit.
     Orbit(OrbitArguments),
     /// Evaluate every configured temperature as a scan.
-    Scan(Arguments),
+    Scan(RateArguments),
     /// Golden-rule rate of a two-state model, at weak coupling only.
     ///
     /// Compares the instanton with the exact golden-rule rate of the same model, at the
@@ -74,6 +74,27 @@ struct Arguments {
     output: Option<PathBuf>,
     #[arg(skip)]
     orbit_file: Option<PathBuf>,
+    #[arg(skip)]
+    orbit_corpus: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct RateArguments {
+    #[command(flatten)]
+    common: Arguments,
+    /// Append the orbit of every rated temperature to this readcon-db corpus, one
+    /// trajectory each. Overrides orbit_corpus in the configuration.
+    #[arg(long, value_name = "DIRECTORY")]
+    orbit_corpus: Option<PathBuf>,
+}
+
+impl From<RateArguments> for Arguments {
+    fn from(arguments: RateArguments) -> Self {
+        Self {
+            orbit_corpus: arguments.orbit_corpus,
+            ..arguments.common
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -84,12 +105,17 @@ struct OrbitArguments {
     /// Overrides orbit_file in the configuration.
     #[arg(long, value_name = "PATH")]
     orbit_file: Option<PathBuf>,
+    /// Append the orbit to this readcon-db corpus as one trajectory. Overrides
+    /// orbit_corpus in the configuration.
+    #[arg(long, value_name = "DIRECTORY")]
+    orbit_corpus: Option<PathBuf>,
 }
 
 impl From<OrbitArguments> for Arguments {
     fn from(arguments: OrbitArguments) -> Self {
         Self {
             orbit_file: arguments.orbit_file,
+            orbit_corpus: arguments.orbit_corpus,
             ..arguments.common
         }
     }
@@ -178,15 +204,25 @@ fn run(
     if let Some(path) = arguments.orbit_file.take() {
         config.set_orbit_file(path);
     }
+    if let Some(path) = arguments.orbit_corpus.take() {
+        config.set_orbit_corpus(path);
+    }
     let (format, output) = destination(&arguments, config.output.as_ref());
     let orbit_file = config.orbit_file(command);
-    let different_files = || match (output, orbit_file) {
-        (Some(report), Some(orbit)) if same_file(report, orbit) => {
-            Err(spectral_instanton::SiError::value(
+    let orbit_corpus = config.orbit_corpus();
+    let different_files = || {
+        let same = |first: Option<&Path>, second: Option<&Path>| matches!((first, second), (Some(first), Some(second)) if same_file(first, second));
+        if same(output, orbit_file) {
+            return Err(spectral_instanton::SiError::value(
                 "the report and the orbit file need different paths",
-            ))
+            ));
         }
-        _ => Ok(()),
+        if same(output, orbit_corpus) || same(orbit_file, orbit_corpus) {
+            return Err(spectral_instanton::SiError::value(
+                "the corpus of orbits needs a path of its own",
+            ));
+        }
+        Ok(())
     };
     different_files()?;
     let report = execute(&config, command)?;
@@ -196,6 +232,7 @@ fn run(
         // A link to a file that did not exist before the report was written shows only now.
         different_files()?;
         spectral_instanton::write_orbit_file(&config, command, &report)?;
+        spectral_instanton::write_orbit_corpus(&config, &report)?;
     }
     Ok(accepted)
 }
@@ -253,9 +290,9 @@ fn run_joined(arguments: Arguments) -> Result<bool, spectral_instanton::SiError>
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Rate(arguments) => run(WorkflowCommand::Rate, arguments),
+        Command::Rate(arguments) => run(WorkflowCommand::Rate, arguments.into()),
         Command::Orbit(arguments) => run(WorkflowCommand::Orbit, arguments.into()),
-        Command::Scan(arguments) => run(WorkflowCommand::Scan, arguments),
+        Command::Scan(arguments) => run(WorkflowCommand::Scan, arguments.into()),
         Command::GoldenRule(arguments) => run_golden_rule(arguments),
         Command::AnyCoupling(arguments) => run_any_coupling(arguments),
     };

@@ -9,6 +9,7 @@ use spectral_instanton::{
     cbe_masses, dunham_family, matched_leading, pes_normal_form, pre_codata_kelvin, spectral_kappa,
     CbePes, ColdSystem, FamilyNode, LeadingPrimitive, Pes, SiError, KB_DEFAULT,
 };
+use rgsafemath_core::ln1p_certified;
 
 const INTERVALS: usize = 24;
 const PANELS: usize = 400;
@@ -166,7 +167,7 @@ fn main() -> Result<(), SiError> {
             nf.thermal.thermal_ratio(tau).ok().map(|(log_k0, ratio)| {
                 (
                     log_k0 - nf.log_partition(tau).unwrap_or(f64::NAN),
-                    log_k0 - nf.log_partition(tau).unwrap_or(f64::NAN) + ratio.ln_1p(),
+                    log_k0 - nf.log_partition(tau).unwrap_or(f64::NAN) + ln1p_certified(ratio),
                     ratio,
                 )
             })

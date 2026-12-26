@@ -1,0 +1,1 @@
+The curvature part of the second variation of a chirped orbit comes from the cosine transform of the uniform grid. That matrix gives the Morse index of the orbit. It added up every pair of basis functions at every node. The kinetic part is computed for one coordinate and scaled by the masses.

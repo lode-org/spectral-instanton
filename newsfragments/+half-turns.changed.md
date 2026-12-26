@@ -1,0 +1,1 @@
+Sines and cosines of a multiple of pi come from the half-turn kernels of rgsafemath. They are exact where the angle is a whole number of half-turns, so a pole of the parabolic rate or a node of a basis function is hit exactly. The soft-mode model of the Eckart barrier evaluates its basis once per quadrature point.

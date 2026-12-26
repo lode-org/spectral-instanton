@@ -37,6 +37,7 @@ use crate::error::SiError;
 use crate::linalg;
 use crate::pes::Pes;
 use crate::spectral::{eckart_basis, ts_terms, ExternalMotion};
+use rgsafemath_core::ln_certified;
 
 const SQRT2: f64 = std::f64::consts::SQRT_2;
 
@@ -94,7 +95,7 @@ fn inverse(block: &[f64], d: usize) -> Result<(Vec<f64>, f64, usize), SiError> {
         if *lambda == 0.0 || !lambda.is_finite() {
             return Err(SiError::runtime("a bead pivot of the ring is singular"));
         }
-        logabs += lambda.abs().ln();
+        logabs += ln_certified(lambda.abs());
         if *lambda < 0.0 {
             negative += 1;
         }
@@ -572,13 +573,14 @@ pub fn ring_rung(
     }
     let log_det = even_factor.logabs + odd_factor.logabs;
     let removed = 7.0;
-    let raw = removed * n.ln() - (n * d as f64 - removed) * beta_n.ln() - 0.5 * log_det;
-    let phase_log = 0.5 * (2.0 * std::f64::consts::PI * bn * n / beta).ln();
+    let raw =
+        removed * ln_certified(n) - (n * d as f64 - removed) * ln_certified(beta_n) - 0.5 * log_det;
+    let phase_log = 0.5 * ln_certified(2.0 * std::f64::consts::PI * bn * n / beta);
     let action = beta_n * potential + 0.5 * bn / beta_n;
-    let eight_pi = (8.0 * std::f64::consts::PI).ln();
-    let log_rot = 0.5 * (eight_pi + log_i_ring - 3.0 * beta_n.ln())
-        - 3.0 * n.ln()
-        - 0.5 * (eight_pi + saddle.log_det_i - 3.0 * beta.ln());
+    let eight_pi = ln_certified(8.0 * std::f64::consts::PI);
+    let log_rot = 0.5 * (eight_pi + log_i_ring - 3.0 * ln_certified(beta_n))
+        - 3.0 * ln_certified(n)
+        - 0.5 * (eight_pi + saddle.log_det_i - 3.0 * ln_certified(beta));
     let log_kappa = raw + phase_log + log_rot + saddle.log_2sinh - action;
     Ok((
         RingRung {

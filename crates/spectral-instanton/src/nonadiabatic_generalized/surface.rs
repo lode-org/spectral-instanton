@@ -10,6 +10,7 @@ use super::{
 };
 use crate::error::SiError;
 use crate::quad::{barycentric_weights, lagrange_cardinals};
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
 
 /// Cost of a surface at the wells, added to `ln c(0)` in proportion to `x_alpha`.
 ///
@@ -208,7 +209,7 @@ impl Surface {
     /// `ln` of the sum of `|c(0)|` over the paths without a rate that change the state.
     fn ln_unknown(&self) -> f64 {
         let unknown = self.hopping().filter(|p| p.rate.is_err());
-        largest_exponent(unknown.clone()) + scaled_sum(unknown, |p| p.flux.abs()).ln()
+        largest_exponent(unknown.clone()) + ln_certified(scaled_sum(unknown, |p| p.flux.abs()))
     }
 
     /// Whether the paths with an unknown part of the rate are too few to matter.
@@ -226,7 +227,7 @@ impl Surface {
     pub(super) fn ln_correlation(&self) -> f64 {
         let sum = scaled_sum(self.paths.iter(), |p| p.flux);
         if sum > 0.0 {
-            largest_exponent(self.paths.iter()) + sum.ln()
+            largest_exponent(self.paths.iter()) + ln_certified(sum)
         } else {
             f64::INFINITY
         }
@@ -235,14 +236,14 @@ impl Surface {
     /// `ln` of the rate in reduced units, `None` without a positive one.
     fn ln_rate(&self) -> Option<f64> {
         let rate = self.sum(|p| p.rate.unwrap_or(0.0));
-        (rate > 0.0).then(|| self.ln_scale() + rate.ln())
+        (rate > 0.0).then(|| self.ln_scale() + ln_certified(rate))
     }
 
     /// Relative change of the rate from this surface to `other`. It is zero when neither
     /// has a rate, and infinite when one of them has none.
     pub(super) fn rate_change(&self, other: &Self) -> f64 {
         match (self.ln_rate(), other.ln_rate()) {
-            (Some(before), Some(after)) => (after - before).exp_m1().abs(),
+            (Some(before), Some(after)) => expm1_certified(after - before).abs(),
             (None, None) => 0.0,
             _ => f64::INFINITY,
         }
@@ -305,7 +306,7 @@ fn scaled_sum<'a>(
 ) -> f64 {
     let scale = largest_exponent(paths.clone());
     paths
-        .map(|p| p.multiplicity as f64 * value(p) * (p.ln_weight - scale).exp())
+        .map(|p| p.multiplicity as f64 * value(p) * exp_certified(p.ln_weight - scale))
         .sum()
 }
 
@@ -480,7 +481,7 @@ impl<'a> Branches<'a> {
                 multiplicity,
                 sigma: point.ring.sigma,
                 action: value.action,
-                ln_weight: value.ln_weight + part.ln(),
+                ln_weight: value.ln_weight + ln_certified(part),
                 flux: value.flux,
                 rate: rate.map(|()| 0.0),
                 response: value.response,
@@ -542,7 +543,7 @@ impl<'a> Branches<'a> {
         };
         let distant = distant.filter(|distant| {
             let rates = surface.ln_rate().zip(distant.surface.ln_rate());
-            let limit = LARGEST_DISAGREEMENT.ln();
+            let limit = ln_certified(LARGEST_DISAGREEMENT);
             unreliable || rates.is_none_or(|(near, far)| (near - far).abs() > limit)
         });
         Ok(distant.unwrap_or(Choice {
@@ -609,7 +610,9 @@ impl<'a> Branches<'a> {
             .ring_evaluations
             .set(weaker.ring_evaluations.get());
         match (surface.ln_rate(), second_order.ln_rate()) {
-            (Some(rate), Some(limit)) => (rate - limit + 2.0 * WEAKER.ln()).exp_m1().abs(),
+            (Some(rate), Some(limit)) => {
+                expm1_certified(rate - limit + 2.0 * ln_certified(WEAKER)).abs()
+            }
             _ => f64::INFINITY,
         }
     }

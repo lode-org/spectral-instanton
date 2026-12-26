@@ -29,7 +29,7 @@ use crate::chirp::ChirpMap;
 use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
 use crate::orbit_hessians;
-use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{measured_hessian, products_one_by_one, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
@@ -466,6 +466,7 @@ enum Answer {
     Hessian(Result<Option<Vec<f64>>, SiError>),
     Values(Result<PesDeriv, SiError>),
     Product(Result<Vec<f64>, SiError>),
+    Products(Result<Vec<f64>, SiError>),
     Directional(Result<DirectionalProduct, SiError>),
 }
 
@@ -623,6 +624,28 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
             Answer::Product(surface.product(x, v))
         }) {
             Answer::Product(product) => product,
+            _ => Err(SiError::runtime("a replayed answer has another kind")),
+        }
+    }
+
+    /// A batch of the orbit search goes to the surface as it is. On the orbit the
+    /// fit answers every product.
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        if self.0.borrow().on_orbit {
+            return products_one_by_one(self, points, directions, n_points, n_dof, n_directions);
+        }
+        let asked = question(0x23, [n_points, n_directions], [points, directions]);
+        match self.0.borrow_mut().answer(asked, |surface| {
+            Answer::Products(surface.products(points, directions, n_points, n_dof, n_directions))
+        }) {
+            Answer::Products(products) => products,
             _ => Err(SiError::runtime("a replayed answer has another kind")),
         }
     }
@@ -862,6 +885,66 @@ mod tests {
             assert_eq!((rate.orbit_hvps, rate.det_hvps), (0, 0));
             assert_eq!(surface.products, rate.hvps);
             assert!(2 * surface.hessians < direct.hessians);
+        });
+    }
+
+    /// [`CoupledWell`] with a count of its batches and of the products outside
+    /// them.
+    struct Batched {
+        well: CoupledWell,
+        batches: u64,
+        alone: u64,
+    }
+
+    impl Pes for Batched {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            self.well.evaluate(xs, n_geom, n_dof, deriv)
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            self.alone += 1;
+            self.well.directional(x, v)
+        }
+
+        fn products(
+            &mut self,
+            points: &[f64],
+            directions: &[f64],
+            n_points: usize,
+            n_dof: usize,
+            n_directions: usize,
+        ) -> Result<Vec<f64>, SiError> {
+            assert_eq!((n_points, n_directions), (1, 2));
+            self.batches += 1;
+            self.well
+                .products(points, directions, n_points, n_dof, n_directions)
+        }
+    }
+
+    /// The Hessians of the search are batches of the surface, and its answers
+    /// serve the passes with more points too.
+    #[test]
+    fn the_search_behind_the_determinant_keeps_its_batches() {
+        proton(|system, beta| {
+            let options = || ColdOptions {
+                curvature: ColdCurvature::Interpolated,
+                ..ColdOptions::default()
+            };
+            let expected = cold_ln_kappa_interpolated(&mut Counted::new(), system, beta, options())
+                .expect("interpolated rate");
+            let mut surface = Batched {
+                well: CoupledWell::new(1.0),
+                batches: 0,
+                alone: 0,
+            };
+            let found = cold_ln_kappa_interpolated(&mut surface, system, beta, options())
+                .expect("interpolated rate");
+            let rate = &found.rate;
+            assert_eq!(rate.log_kappa.to_bits(), expected.rate.log_kappa.to_bits());
+            assert_eq!(rate.hvps, expected.rate.hvps);
+            assert!(rate.orbit_hvps > 0);
+            assert_eq!(2 * surface.batches, rate.orbit_hvps);
+            assert_eq!(surface.alone, rate.saddle_hvps + rate.det_hvps);
         });
     }
 

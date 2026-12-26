@@ -705,7 +705,7 @@ pub struct CarriedFallback {
 pub struct ColdRate {
     pub log_kappa: f64,
     /// Estimate combining determinant extrapolation (`det_bar`, excluding
-    /// determinant-leg roundoff), the allocated orbit tolerance (`orbit_bar`),
+    /// determinant-leg roundoff), the share of the orbit (`orbit_bar`),
     /// nominal floating-point roundoff and the rotational backward-error
     /// estimate on `log_rot` (`roundoff_bar`), and any verified reflection
     /// tolerance (`symmetry_bar`); this is not an enclosure of every numerical
@@ -721,7 +721,10 @@ pub struct ColdRate {
     /// `None` on the Dirichlet-to-Neumann route, which itemises its estimate
     /// in `dtn`, and on a rate read from a checkpoint older than the field.
     pub continuum_estimate: Option<f64>,
-    /// Allocated orbit tolerance, not a bound derived from `d(ln κ)/dz`.
+    /// Error that the distance of the point from the orbit leaves in `ln κ`,
+    /// or the tolerance where that is larger. It is measured with the last
+    /// correction of the fixed-β corrector and is not a bound. After an
+    /// interpolated search it is the tolerance.
     pub orbit_bar: f64,
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
     pub roundoff_bar: f64,
@@ -2439,6 +2442,17 @@ struct Local {
     /// Surface declaration that built `rigid`. `None` when dimension three
     /// stays on [`ColdSystem`].
     symmetry: Option<crate::rigid::RigidSymmetry>,
+    /// The correction by which the fixed-β corrector accepted this point.
+    correction: Option<LastCorrection>,
+}
+
+/// The last correction of an accepted fixed-β orbit, from which `finish`
+/// measures the error of `ln κ` that the orbit leaves ([`orbit_error`]).
+struct LastCorrection {
+    /// The correction of the coefficients.
+    step: Vec<f64>,
+    /// Estimated distance of the point from the orbit, in lengths of `step`.
+    left: f64,
 }
 
 impl Local {
@@ -2526,6 +2540,9 @@ struct Linear<'s> {
     /// The coordinates that change sign under the reflection in whose class
     /// a fixed-β solve runs. `None` solves on every path.
     mirror: Option<Vec<bool>>,
+    /// What [`Machine::contraction_at`] leaves for the corrector that resumes
+    /// from its point: the way from there to the orbit.
+    resumed: Option<LastCorrection>,
     #[cfg(test)]
     shadows: Vec<Shadow<'s>>,
 }
@@ -3121,6 +3138,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             curvature,
             whole: OnceCell::new(),
             symmetry,
+            correction: None,
         })
     }
 
@@ -3884,10 +3902,53 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let rel = forcing_tolerance(g, target, quadratic, true)?;
         let pre = self.precond(local, point.k_count)?;
         let pair = self.correction_pair(point, local, &pre, rel)?;
-        contraction_diagnostic(
-            self.correction_norm(&pair.newton, 0.0, point.k_count),
-            self.correction_norm(&pair.simplified, 0.0, point.k_count),
-        )
+        let step = self.correction_norm(&pair.newton, 0.0, point.k_count);
+        let simplified = self.correction_norm(&pair.simplified, 0.0, point.k_count);
+        let diagnostic = contraction_diagnostic(step, simplified)?;
+        self.linear.resumed = diagnostic
+            .filter(|_| self.interpolation.is_none() && step > 0.0)
+            .map(|_| {
+                let both: Vec<f64> = pair
+                    .newton
+                    .iter()
+                    .zip(&pair.simplified)
+                    .map(|(newton, simplified)| newton + simplified)
+                    .collect();
+                LastCorrection {
+                    step: self.scaled(&both, point.k_count),
+                    left: correction_left(simplified / step, rel),
+                }
+            });
+        Ok(diagnostic)
+    }
+
+    /// `point` moved by the correction that accepts it.
+    ///
+    /// The corrector measures how far the accepted point is from the orbit,
+    /// and compares that with an allowance that knows nothing of `ln κ`. The
+    /// determinant is of first order in the distance, with a factor of 15 in
+    /// `ln κ` below a barrier of the form `exp(-u² - 2u⁴)`. The correction is
+    /// known, so it is taken; the new residual costs no Hessian product. Where
+    /// it does not lower the residual, the point stays and the whole
+    /// correction is its distance.
+    fn take_correction(
+        &mut self,
+        point: Point,
+        mut local: Local,
+        mut last: LastCorrection,
+    ) -> Result<(Point, Local), SiError> {
+        let mut moved = point.clone();
+        for (slot, step) in moved.coeff.iter_mut().zip(&last.step) {
+            *slot += step;
+        }
+        let mut moved_local = self.local(&moved)?;
+        if inf_norm(&moved_local.rq)? < inf_norm(&local.rq)? {
+            moved_local.correction = Some(last);
+            return Ok((moved, moved_local));
+        }
+        last.left += 1.0;
+        local.correction = Some(last);
+        Ok((point, local))
     }
 
     /// The terminal stage of a strict fixed-β corrector whose residual meets
@@ -3968,6 +4029,10 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             let overlap = self.metric_dot(&before, &last, k_count);
             match sequence.push(size, overlap)? {
                 CorrectionVerdict::Settled(diagnostic) => {
+                    trial_local.correction = (size > 0.0).then(|| LastCorrection {
+                        step: self.scaled(&last, k_count),
+                        left: diagnostic / size,
+                    });
                     return Ok(TerminalStage::Settled {
                         point: trial,
                         local: trial_local,
@@ -4232,6 +4297,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 Some(_) => {}
             }
         }
+        let mut last = self.linear.resumed.take().filter(|_| resume);
         self.border_guess = None;
         self.linear.corrector = self.linear.correctors;
         self.linear.correctors += 1;
@@ -4317,6 +4383,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 Constraint::Arclength { .. } => !first && !uncorrected,
             };
             if g <= target && done {
+                if let Some(last) = last.take() {
+                    (point, local) = self.take_correction(point, local, last)?;
+                }
                 let residual_norm = inf_norm(&self.scaled(&local.eval.residual, point.k_count))?;
                 return Ok(Outcome::Accepted(Corrected {
                     point,
@@ -4482,6 +4551,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     // correction that at least halves is taken. The gates on
                     // the point that is returned are the same.
                     if let Some(moved) = contracted {
+                        last = None;
                         let (to, to_local) = *moved;
                         stationary = Some((
                             std::mem::replace(&mut point, to),
@@ -4622,13 +4692,25 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             // requires the path-metric contraction diagnostic to meet the target.
             // That diagnostic is a monitor, not an error certificate.
             settled = theta < 1.0 && theta / (1.0 - theta) * dz <= target;
+            last = None;
             if matches!(constraint, Constraint::Fixed) {
                 if settled && g1 <= target {
                     let n1 = norm(&s1);
                     let _ = self.residual_contraction_step(n0, n1, rel, dz)?;
+                    let rel = if self.interpolation.is_none() {
+                        rel.min(LAST_CORRECTION_FORCING)
+                    } else {
+                        rel
+                    };
                     let correction =
                         self.simplified_fixed(&local, pre, &trial_local, point.k_count, rel)?;
                     let simplified = self.correction_norm(&correction, 0.0, point.k_count);
+                    if self.interpolation.is_none() && 0.0 < simplified && simplified < dz {
+                        last = Some(LastCorrection {
+                            step: self.scaled(&correction, point.k_count),
+                            left: correction_left(simplified / dz, rel),
+                        });
+                    }
                     diagnostic = contraction_diagnostic(dz, simplified)?;
                     settled = match diagnostic {
                         Some(value) => value <= target,
@@ -4950,6 +5032,18 @@ fn contraction_diagnostic(step: f64, simplified: f64) -> Result<Option<f64>, SiE
         ));
     }
     Ok(Some(estimate))
+}
+
+/// Largest relative residual of the linear solve for the last correction of
+/// an orbit. The error of that solve stays in the orbit.
+const LAST_CORRECTION_FORCING: f64 = 0.1;
+
+/// The part of a simplified Newton correction that taking it leaves over.
+///
+/// The next one is smaller by the contraction `theta`, and the linear solve
+/// was wrong by `rel`.
+fn correction_left(theta: f64, rel: f64) -> f64 {
+    theta / (1.0 - theta) + rel
 }
 
 /// Excess of the raw negative tally over the border directions inside it.
@@ -6534,6 +6628,7 @@ fn observed_rate<P: Pes>(
                 corrector: 0,
                 step: 0,
                 solves: 0,
+                resumed: None,
                 mirror: None,
                 #[cfg(test)]
                 shadows: Vec::new(),
@@ -6559,6 +6654,7 @@ fn observed_rate<P: Pes>(
                         corrector: 0,
                         step: 0,
                         solves: 0,
+                        resumed: None,
                         mirror: None,
                         #[cfg(test)]
                         shadows: Vec::new(),
@@ -11336,6 +11432,22 @@ fn better_determinant(
     })
 }
 
+/// Error of `ln κ` that an accepted orbit leaves.
+///
+/// The corrector knows its distance from the orbit but not what that does to
+/// `ln κ`. The determinant, the phase and the rotational term are of first
+/// order in the distance, and the factor depends on the barrier, so it is
+/// measured: `change` is the difference of `ln κ` between the orbit and the
+/// path without its last correction, and `left` is the part of that correction
+/// which is still missing. The action is of second order and is left out.
+fn orbit_error(change: f64, left: f64) -> Result<f64, SiError> {
+    let error = left * change.abs();
+    if !error.is_finite() {
+        return Err(SiError::runtime("the error of the orbit was not finite"));
+    }
+    Ok(error)
+}
+
 fn finish_with_hill<P: Pes>(
     pes: &mut P,
     params: FinishParams<'_, '_>,
@@ -11762,13 +11874,6 @@ fn finish_with_hill<P: Pes>(
     let at = map.inverse(phi_star)?;
     let rate = omega / at.g;
     let accel = -omega * at.g_phi / (at.g * at.g) * rate;
-    let x_star = series(phi_star, 0);
-    let xp = series(phi_star, 1);
-    let xpp = series(phi_star, 2);
-    let vel: Vec<f64> = (0..d).map(|a| xp[a] * rate).collect();
-    let acc: Vec<f64> = (0..d)
-        .map(|a| xpp[a] * rate * rate + xp[a] * accel)
-        .collect();
     let to_basis = |v: &[f64]| -> Vec<f64> {
         (0..dim)
             .map(|i| {
@@ -11777,24 +11882,6 @@ fn finish_with_hill<P: Pes>(
                     .sum()
             })
             .collect()
-    };
-    let xphi_nodes = chirp::grid_series(coeff, k_count, d, grid, 1)?;
-    // Time translation, odd: ψ = M^{1/2} ẋ.
-    let psi_t = to_basis(&vel);
-    let psi_t_dot = to_basis(&acc);
-    let mut norm_t = 0.0;
-    for t in 0..grid.nodes() {
-        let v: Vec<f64> = (0..d)
-            .map(|a| xphi_nodes[t * d + a] * grid.rate[t])
-            .collect();
-        let p = to_basis(&v);
-        norm_t += grid.weights[t] / grid.rate[t] * dot(&p, &p);
-    }
-    let dirichlet = SectorModes {
-        psi: psi_t,
-        psi_dot: psi_t_dot,
-        norm: vec![norm_t],
-        count: 1,
     };
     let molecular = if principal_axes {
         molecular_axes(pes, system)?
@@ -11839,42 +11926,73 @@ fn finish_with_hill<P: Pes>(
         }
         out
     };
-    let neumann = if rotation_axes.is_empty() {
-        SectorModes::none()
-    } else {
-        let rotation_count = rotation_axes.len();
-        let mut psi = vec![0.0; dim * rotation_count];
-        let mut psi_dot = vec![0.0; dim * rotation_count];
-        for (axis, direction) in rotation_axes.iter().copied().enumerate() {
-            let p = to_basis(&rotation(&x_star, direction));
-            let pd = to_basis(&rotation(&vel, direction));
-            for i in 0..dim {
-                psi[i * rotation_count + axis] = p[i];
-                psi_dot[i * rotation_count + axis] = pd[i];
-            }
-        }
-        let mut norm = vec![0.0; rotation_count * rotation_count];
+    // The zero modes of a path on the grid of the orbit, matched at `τ*`.
+    let zero_modes = |coeff: &[f64], path: &[f64]| -> Result<(SectorModes, SectorModes), SiError> {
+        let at_match = |order: u32| cosine_series(coeff, k_count, d, map, phi_star, order);
+        let x_star = at_match(0);
+        let xp = at_match(1);
+        let xpp = at_match(2);
+        let vel: Vec<f64> = (0..d).map(|a| xp[a] * rate).collect();
+        let acc: Vec<f64> = (0..d)
+            .map(|a| xpp[a] * rate * rate + xp[a] * accel)
+            .collect();
+        let xphi_nodes = chirp::grid_series(coeff, k_count, d, grid, 1)?;
+        // Time translation, odd: ψ = M^{1/2} ẋ.
+        let psi_t = to_basis(&vel);
+        let psi_t_dot = to_basis(&acc);
+        let mut norm_t = 0.0;
         for t in 0..grid.nodes() {
-            let x = &local.eval.path[t * d..(t + 1) * d];
-            let cols: Vec<Vec<f64>> = rotation_axes
-                .iter()
-                .copied()
-                .map(|direction| to_basis(&rotation(x, direction)))
+            let v: Vec<f64> = (0..d)
+                .map(|a| xphi_nodes[t * d + a] * grid.rate[t])
                 .collect();
-            let w = grid.weights[t] / grid.rate[t];
-            for i in 0..rotation_count {
-                for j in 0..rotation_count {
-                    norm[i * rotation_count + j] += w * dot(&cols[i], &cols[j]);
+            let p = to_basis(&v);
+            norm_t += grid.weights[t] / grid.rate[t] * dot(&p, &p);
+        }
+        let dirichlet = SectorModes {
+            psi: psi_t,
+            psi_dot: psi_t_dot,
+            norm: vec![norm_t],
+            count: 1,
+        };
+        let neumann = if rotation_axes.is_empty() {
+            SectorModes::none()
+        } else {
+            let rotation_count = rotation_axes.len();
+            let mut psi = vec![0.0; dim * rotation_count];
+            let mut psi_dot = vec![0.0; dim * rotation_count];
+            for (axis, direction) in rotation_axes.iter().copied().enumerate() {
+                let p = to_basis(&rotation(&x_star, direction));
+                let pd = to_basis(&rotation(&vel, direction));
+                for i in 0..dim {
+                    psi[i * rotation_count + axis] = p[i];
+                    psi_dot[i * rotation_count + axis] = pd[i];
                 }
             }
-        }
-        SectorModes {
-            psi,
-            psi_dot,
-            norm,
-            count: rotation_count,
-        }
+            let mut norm = vec![0.0; rotation_count * rotation_count];
+            for t in 0..grid.nodes() {
+                let x = &path[t * d..(t + 1) * d];
+                let cols: Vec<Vec<f64>> = rotation_axes
+                    .iter()
+                    .copied()
+                    .map(|direction| to_basis(&rotation(x, direction)))
+                    .collect();
+                let w = grid.weights[t] / grid.rate[t];
+                for i in 0..rotation_count {
+                    for j in 0..rotation_count {
+                        norm[i * rotation_count + j] += w * dot(&cols[i], &cols[j]);
+                    }
+                }
+            }
+            SectorModes {
+                psi,
+                psi_dot,
+                norm,
+                count: rotation_count,
+            }
+        };
+        Ok((dirichlet, neumann))
     };
+    let (dirichlet, neumann) = zero_modes(coeff, &local.eval.path)?;
     let problem = SectorProblem {
         beta,
         masses,
@@ -11892,6 +12010,59 @@ fn finish_with_hill<P: Pes>(
         removed,
         precise: strict,
     };
+    let panel_determinant =
+        |pes: &mut P, coeff: &[f64], dirichlet: &SectorModes, neumann: &SectorModes| {
+            if dirichlet.count + neumann.count >= dim {
+                return Err(SiError::dtn(DtnRefusal::ZeroModesFillSector));
+            }
+            let kinematics = |tau: f64| orbit_motion(coeff, k_count, d, map, omega, tau);
+            let alignment = |tau: f64| -> Result<f64, SiError> {
+                let (_, vel, acc) = kinematics(tau)?;
+                Ok(dot(&to_basis(&vel), &to_basis(&acc)))
+            };
+            let centred = centred_kink(&alignment, tau_kink, half / coarse as f64, half)?;
+            let (dirichlet_count, neumann_count) = (dirichlet.count, neumann.count);
+            let modes_at = |tau: f64| -> Result<DtnModes, SiError> {
+                let (x, vel, _) = kinematics(tau)?;
+                let kink = to_basis(&vel);
+                let mut neumann = vec![0.0; dim * neumann_count];
+                for (axis, direction) in rotation_axes.iter().copied().enumerate() {
+                    let column = to_basis(&rotation(&x, direction));
+                    for i in 0..dim {
+                        neumann[i * neumann_count + axis] = column[i];
+                    }
+                }
+                Ok(DtnModes {
+                    dirichlet: kink,
+                    neumann,
+                })
+            };
+            let panels = DtnProblem {
+                beta,
+                masses,
+                basis: &basis,
+                dim,
+                free,
+                orbit_at: |tau: f64| {
+                    Ok(cosine_series(
+                        coeff,
+                        k_count,
+                        d,
+                        map,
+                        map.forward(omega * tau)?,
+                        0,
+                    ))
+                },
+                modes_at,
+                dirichlet_count,
+                neumann_count,
+                dirichlet_norm: dirichlet.norm.clone(),
+                neumann_norm: neumann.norm.clone(),
+                tau_star: centred,
+                omega_max,
+            };
+            sector_dtn::dtn_ratio(&panels, pes, tol)
+        };
     let (
         det_raw,
         det_bar,
@@ -11966,47 +12137,7 @@ fn finish_with_hill<P: Pes>(
             )
         }
         None => {
-            if problem.dirichlet.count + problem.neumann.count >= dim {
-                return Err(SiError::dtn(DtnRefusal::ZeroModesFillSector));
-            }
-            let kinematics = |tau: f64| orbit_motion(coeff, k_count, d, map, omega, tau);
-            let alignment = |tau: f64| -> Result<f64, SiError> {
-                let (_, vel, acc) = kinematics(tau)?;
-                Ok(dot(&to_basis(&vel), &to_basis(&acc)))
-            };
-            let centred = centred_kink(&alignment, tau_kink, half / coarse as f64, half)?;
-            let (dirichlet_count, neumann_count) = (problem.dirichlet.count, problem.neumann.count);
-            let modes_at = |tau: f64| -> Result<DtnModes, SiError> {
-                let (x, vel, _) = kinematics(tau)?;
-                let kink = to_basis(&vel);
-                let mut neumann = vec![0.0; dim * neumann_count];
-                for (axis, direction) in rotation_axes.iter().copied().enumerate() {
-                    let column = to_basis(&rotation(&x, direction));
-                    for i in 0..dim {
-                        neumann[i * neumann_count + axis] = column[i];
-                    }
-                }
-                Ok(DtnModes {
-                    dirichlet: kink,
-                    neumann,
-                })
-            };
-            let panels = DtnProblem {
-                beta,
-                masses,
-                basis: &basis,
-                dim,
-                free,
-                orbit_at: &problem.orbit_at,
-                modes_at,
-                dirichlet_count,
-                neumann_count,
-                dirichlet_norm: problem.dirichlet.norm.clone(),
-                neumann_norm: problem.neumann.norm.clone(),
-                tau_star: centred,
-                omega_max,
-            };
-            let det = sector_dtn::dtn_ratio(&panels, pes, tol)?;
+            let det = panel_determinant(pes, coeff, &problem.dirichlet, &problem.neumann)?;
             if det.inertia.index != 1 {
                 return Err(SiError::index(1, det.inertia.index));
             }
@@ -12036,6 +12167,64 @@ fn finish_with_hill<P: Pes>(
             sum.checked_add(reflection.as_ref().map_or(0, |verified| verified.products))
         })
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+    let (orbit_error, error_products) = match &local.correction {
+        None => (0.0, 0),
+        Some(correction) => {
+            let step = |at: usize| correction.step.get(at).copied().unwrap_or(0.0);
+            let before: Vec<f64> = coeff
+                .iter()
+                .enumerate()
+                .map(|(at, c)| c - step(at))
+                .collect();
+            let path = chirp::grid_series(&before, k_count, d, grid, 0)?;
+            let (dirichlet, neumann) = zero_modes(&before, &path)?;
+            let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
+            let log_rot_before = match rotor {
+                Some(transition) => {
+                    molecular_log_rot(&path, grid, half, masses, system.x_ts, transition)?.value
+                }
+                None => 0.0,
+            };
+            let other = SectorProblem {
+                beta,
+                masses,
+                basis: &basis,
+                dim,
+                free,
+                orbit_at: |tau: f64| {
+                    let phi = map.forward(omega * tau)?;
+                    Ok(cosine_series(&before, k_count, d, map, phi, 0))
+                },
+                tau_star,
+                omega_max,
+                dirichlet,
+                neumann,
+                removed,
+                precise: strict,
+            };
+            let rest = spectral::thermal_phase(b_int * kinetic)? + log_rot_before
+                - (phase + log_rot.value);
+            let (change, products) = if dtn.is_some() {
+                let there = panel_determinant(pes, &before, &other.dirichlet, &other.neumann)?;
+                (there.raw - det_raw, there.products)
+            } else {
+                // Twice the coarse grid on which the levels converged. The
+                // cells of the log-domain determinant are no such grid.
+                let doublings = match determinant {
+                    ColdDeterminant::ChirpLogDomain => 1,
+                    _ => det_panels.div_ceil(coarse),
+                };
+                let panels = doublings
+                    .checked_mul(2 * coarse)
+                    .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
+                sector_det::sector_ratio_change(&problem, &other, pes, panels, sector_options)?
+            };
+            (orbit_error(change + rest, correction.left)?, products)
+        }
+    };
+    let det_hvps = det_hvps
+        .checked_add(error_products)
+        .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
     let log_kappa = det_raw + phase + log_rot.value + log_2sinh - action;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("ln κ was not finite"));
@@ -12057,7 +12246,9 @@ fn finish_with_hill<P: Pes>(
             saddle_roundoff = crate::bound::add_bar(saddle_roundoff, crate::bound::widen_bar(term));
         }
     }
-    let orbit_bar = tol;
+    // The share also covers what the finite basis leaves, which no correction
+    // shows, so a smaller measured error does not lower the bar.
+    let orbit_bar = tol.max(orbit_error);
     let priced = local.eval.action_width;
     if !(priced.is_finite() && priced >= 0.0) {
         return Err(SiError::numeric(NumericRefusal::UncertifiedRate));
@@ -24226,12 +24417,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// `V(x) = V₀ exp(−u² − q u⁴)`, `u = x/a`, in units with `V₀ = m = 1`.
+    /// `V(x) = V₀ exp(−u² − q u⁴)`, `u = x/a`, with `m = 1`.
     ///
     /// The quartic term of `V` is `(1/2 − q) u⁴`. At `q = 0.45` the top is
     /// almost a parabola, so β stays near the crossover while the orbit grows
     /// and then rises within one arclength step. At `q = 2` β falls first.
     struct SteepGaussian {
+        height: f64,
         width: f64,
         quartic: f64,
     }
@@ -24239,16 +24431,31 @@ pub(crate) mod tests {
     impl SteepGaussian {
         /// `ln κ` at `β = ratio β_c`, with `β_c V₀ = opacity`.
         fn log_kappa(quartic: f64, opacity: f64, ratio: f64) -> Result<ColdRate, SiError> {
-            // β_c = opacity in units of 1/V₀, and ω_b² = 2/a² for unit mass.
-            let width = opacity * 2.0_f64.sqrt() / (2.0 * PI);
-            let system = ColdSystem {
+            Self::new(1.0, quartic, opacity).rate(ratio * opacity)
+        }
+
+        /// The barrier with `β_c V₀ = opacity`, where `ω_b² = 2 V₀/a²`.
+        fn new(height: f64, quartic: f64, opacity: f64) -> Self {
+            Self {
+                height,
+                width: opacity / (PI * (2.0 * height).sqrt()),
+                quartic,
+            }
+        }
+
+        fn system(&self) -> ColdSystem<'static> {
+            ColdSystem {
                 masses: &[1.0],
                 x_ts: &[0.0],
-                e_ts: 1.0,
+                e_ts: self.height,
                 molecule: false,
                 periodic: false,
-            };
-            cold_ln_kappa(&mut Self { width, quartic }, &system, ratio * opacity)
+            }
+        }
+
+        fn rate(&mut self, beta: f64) -> Result<ColdRate, SiError> {
+            let system = self.system();
+            cold_ln_kappa(self, &system, beta)
         }
     }
 
@@ -24276,6 +24483,7 @@ pub(crate) mod tests {
                         + four)
                     / self.width.powi(4),
             ]
+            .map(|term| self.height * term)
         }
     }
 
@@ -24310,6 +24518,104 @@ pub(crate) mod tests {
                 scale: jet[2..].iter().fold(0.0, |most, term| term.abs().max(most)),
             })
         }
+    }
+
+    /// The search accepted these orbits one Newton correction early, at a
+    /// distance within its allowance. `ln κ` was off by 9.99e-5 at 96.2 K with
+    /// a bar of 7.2e-5, and by 4.3e-5 and 2.7e-5 at the other two. The
+    /// allowance is in atomic units, so the crossover is at 300 K here. The
+    /// references are quadratures of the periodic orbit.
+    #[test]
+    fn an_orbit_takes_the_correction_that_accepts_it() -> Result<(), SiError> {
+        for (kelvin, opacity, exact) in [
+            (96.2, 3.0, 6.097_282_608),
+            (89.7, 3.0, 6.692_413_125),
+            (99.0, 6.0, 12.350_988_546),
+        ] {
+            let thermal = crate::units::KB_HARTREE * 300.0;
+            let rate = SteepGaussian::new(opacity * thermal, 2.0, opacity)
+                .rate(1.0 / (crate::units::KB_HARTREE * kelvin))?;
+            let error = (rate.log_kappa - exact).abs();
+            assert!(
+                error <= rate.bar,
+                "{kelvin}: {error:e} against {:e}",
+                rate.bar
+            );
+            assert!(error < 1e-5, "{kelvin}: {error:e}");
+        }
+        Ok(())
+    }
+
+    /// The same orbit with 0.6 of its last correction undone. The whole of it
+    /// is an error of 1e-4, which the certification bar refuses. The error
+    /// share has to grow with the error.
+    #[test]
+    fn an_orbit_short_of_its_correction_widens_the_bar() -> Result<(), SiError> {
+        let (opacity, exact) = (3.0, 6.097_282_608);
+        let beta = 1.0 / (crate::units::KB_HARTREE * 96.2);
+        let mut pes = SteepGaussian::new(opacity * crate::units::KB_HARTREE * 300.0, 2.0, opacity);
+        let system = pes.system();
+        let mut orbit = cold_orbit(
+            &mut pes,
+            &system,
+            beta,
+            ColdOptions::default(),
+            ColdPreconditioner::Saddle,
+        )?;
+        let point = &mut orbit.point;
+        let local = &mut orbit.local;
+        let correction = local
+            .correction
+            .as_mut()
+            .expect("the accepted orbit keeps its last correction");
+        assert!(correction.left < 0.5, "{}", correction.left);
+        let undone = 0.6;
+        correction.left += undone;
+        for (slot, step) in point.coeff.iter_mut().zip(&correction.step) {
+            *slot -= undone * step;
+        }
+        local.eval = chirp::evaluate(
+            &point.coeff,
+            point.k_count,
+            system.masses,
+            &local.grid,
+            system.e_ts,
+            &mut pes,
+            &mut CallCounter::default(),
+        )?;
+        let rate = finish(
+            &mut pes,
+            FinishParams {
+                system: &system,
+                orbit: &orbit,
+                beta,
+                tol: cold_budget_half(),
+                strict: false,
+                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+                principal_axes: false,
+                sector_options: sector_det::SectorOptions::default(),
+                symmetry: QuarterSymmetry::HalfPeriod,
+                determinant: ColdDeterminant::UniformStormer,
+                fluctuation: ColdFluctuation::Shooting,
+                curvature: ColdCurvature::Surface,
+                flow_gate: false,
+            },
+        )?;
+        let error = (rate.log_kappa - exact).abs();
+        assert!(error > cold_budget_half(), "{error:e}");
+        assert!(
+            error <= rate.orbit_bar,
+            "{error:e} against {:e}",
+            rate.orbit_bar
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_correction_leaves_its_contraction_and_the_error_of_its_solve() {
+        assert_eq!(correction_left(0.0, 0.0), 0.0);
+        assert_eq!(correction_left(0.5, 0.1), 1.1);
+        assert!(correction_left(1.0, 0.1).is_infinite());
     }
 
     /// The jump that replaces an overshooting step was longer than that step
@@ -29650,6 +29956,7 @@ pub(crate) mod tests {
             curvature: None,
             whole: OnceCell::new(),
             symmetry: None,
+            correction: None,
         };
         let pre = Precond::Nodal(AbsoluteRoot {
             n: 1,
@@ -31093,6 +31400,7 @@ pub(crate) mod tests {
             curvature: None,
             whole: OnceCell::new(),
             symmetry: None,
+            correction: None,
         };
         match projected_morse_index(&mut pes, &masses, &point, &local, MorseResolution::Discrete) {
             Err(SiError::UnresolvedMorse {
@@ -34258,7 +34566,7 @@ pub(crate) mod tests {
             "the orbit tolerance is the default path's"
         );
         assert!(
-            4 * seeded.forces < direct.forces,
+            3 * seeded.forces < direct.forces,
             "{} forces against the continuation's {}: a converged orbit seeded at its own beta costs a fraction of it",
             seeded.forces,
             direct.forces
@@ -35130,6 +35438,7 @@ pub(crate) mod tests {
             curvature: None,
             whole: OnceCell::new(),
             symmetry: None,
+            correction: None,
         };
         let pre = Precond::Nodal(AbsoluteRoot {
             n,
@@ -36121,6 +36430,7 @@ pub(crate) mod tests {
                 rigid: Vec::new(),
                 curvature: None,
                 symmetry: None,
+                correction: None,
             },
             residual_norm: 0.0,
             contraction_diagnostic: 1.0,
@@ -37948,6 +38258,7 @@ pub(crate) mod tests {
                 rigid: Vec::new(),
                 curvature: None,
                 symmetry: None,
+                correction: None,
             },
             residual_norm: 0.0,
             contraction_diagnostic: 1.0,

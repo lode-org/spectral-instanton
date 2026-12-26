@@ -5746,6 +5746,71 @@ where
     sector_ratio_impl(problem, pes, tol, options, Some(&reflection.matrix))
 }
 
+/// Change of [`SectorDet::raw`] from `from` to `to`, two paths of one orbit
+/// that lie close together, and the products spent.
+///
+/// Both are taken on one grid of `panels` steps a half period, without
+/// extrapolation: the error of the step is almost the same for the two and
+/// cancels from the difference.
+pub(crate) fn sector_ratio_change<X, Y, P>(
+    from: &SectorProblem<'_, X>,
+    to: &SectorProblem<'_, Y>,
+    pes: &mut P,
+    panels: usize,
+    options: SectorOptions,
+) -> Result<(f64, u64), SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    Y: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let mut products = 0;
+    let mut change = |options| -> Result<f64, SiError> {
+        let there = log_det_on_one_grid(to, pes, panels, options, &mut products)?;
+        let here = log_det_on_one_grid(from, pes, panels, options, &mut products)?;
+        Ok(-0.5 * precise(there - here))
+    };
+    let change = match change(options) {
+        Err(_) if !options.fairgrieve_jepson => change(options.with_fairgrieve_jepson(true))?,
+        first => first?,
+    };
+    Ok((change, products))
+}
+
+/// `ln(D_B D_C)` on one grid of `panels` steps a half period, with the error
+/// of that step.
+fn log_det_on_one_grid<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    panels: usize,
+    options: SectorOptions,
+    products: &mut u64,
+) -> Result<TwoFloat, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let star = (problem.tau_star / (0.5 * problem.beta) * panels as f64).round() as usize;
+    if star == 0 || star >= panels {
+        return Err(SiError::value(format!(
+            "the kink time {:.6e} does not fall inside the {panels}-panel half period",
+            problem.tau_star
+        )));
+    }
+    let mut prop = open_propagator(problem, pes, options, None)?;
+    let odd = sector_log_det(&mut prop, panels, star, None);
+    let both = odd.and_then(|odd| {
+        let even = sector_log_det(&mut prop, panels, star, odd.state.as_ref())?;
+        Ok(odd.value + even.value)
+    });
+    *products += prop.products;
+    let both = both?;
+    if !precise(both).is_finite() {
+        return Err(SiError::runtime("a sector determinant was not finite"));
+    }
+    Ok(both)
+}
+
 fn sector_ratio_impl<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,

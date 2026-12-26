@@ -128,8 +128,7 @@ pub struct WorkflowConfig {
     pub strictness: Strictness,
     /// Largest accepted bar of `ln κ`, 1e-4 without the key. The solver shares it
     /// out between the orbit and the determinant, and refuses a temperature
-    /// whose bar is larger. The error of products that are differences of
-    /// forces joins the bar after that check, see [`StoppingBar::target_met`].
+    /// whose bar is larger, with exceptions, see [`StoppingBar::target_met`].
     #[serde(default)]
     pub target: Option<f64>,
     #[serde(default)]
@@ -435,7 +434,15 @@ fn above_target(
     if bar <= target {
         return None;
     }
+    // A rate is refused above the target, except for what the noise of the
+    // products adds to the determinant.
+    let noisy = bar - products.unwrap_or(0.0) > target;
     let source = match (formula, products) {
+        (Some(RateFormula::Gaussian), _) if noisy => {
+            "the forces are noisy, and what that does to the determinant is not limited by the \
+             target"
+                .to_string()
+        }
         (Some(RateFormula::Gaussian), Some(products)) if products > 0.0 => format!(
             "products that are differences of forces, or noise of the forces at the saddle, leave \
              an estimated error of {products:.1e}, which is added after the target was checked"
@@ -712,8 +719,9 @@ pub struct StoppingBar {
     /// where it is not estimated.
     pub products: Option<f64>,
     /// Whether `total` is at most the target. It can be more in a row that has
-    /// a rate, because two errors are not known when a rate is accepted:
-    /// [`Self::products`], and that of the integral over a soft mode.
+    /// a rate, because the target does not limit three errors:
+    /// [`Self::products`], that of noisy forces in the determinant, and that
+    /// of the integral over a soft mode.
     pub target_met: Option<bool>,
     /// Why `total` is above the target.
     pub above_target: Option<String>,
@@ -3523,6 +3531,16 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     let mut gate = RgpotGate::new(callback);
     let curvature = Arc::clone(&handle);
     gate.set_product(move |x, v| lock_engine(&curvature)?.product(source, x, v));
+    if let Some(step) = source.step_bohr {
+        // Half the step moves every point of the difference and doubles the
+        // noise of the forces in the product.
+        let halved = HvpSource {
+            step_bohr: Some(0.5 * step),
+            ..source
+        };
+        let again = Arc::clone(&handle);
+        gate.set_independent_product(move |x, v| lock_engine(&again)?.product(halved, x, v));
+    }
     (gate, handle)
 }
 
@@ -3652,6 +3670,13 @@ impl Pes for WorkflowOracle {
         match self {
             Self::Cbe(pes) => pes.product(x, v),
             Self::Rgpot(pes) => pes.product(x, v),
+        }
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        match self {
+            Self::Cbe(pes) => pes.independent_product(x, v),
+            Self::Rgpot(pes) => pes.independent_product(x, v),
         }
     }
 
@@ -3840,6 +3865,21 @@ fn blas_provenance() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wrapper of the gpridge route hands on both ways to a product.
+    #[cfg(feature = "gpridge")]
+    #[test]
+    fn the_gpridge_oracle_passes_on_the_independent_product() {
+        let forces: EngineEval = Box::new(|x| Ok((0.0, vec![0.0; x.len()])));
+        let mut gate = RgpotGate::new(forces);
+        gate.set_product(|_, v| Ok(v.to_vec()));
+        gate.set_independent_product(|_, v| Ok(v.iter().map(|value| 2.0 * value).collect()));
+        let mut oracle = WorkflowOracle::Rgpot(gate);
+        let (x, v) = ([0.0; 3], [1.0, 2.0, 3.0]);
+        assert_eq!(oracle.product(&x, &v).unwrap(), v);
+        let independent = oracle.independent_product(&x, &v).unwrap();
+        assert_eq!(independent, Some(vec![2.0, 4.0, 6.0]));
+    }
 
     #[test]
     fn a_refused_row_prints_no_counts() {
@@ -5868,6 +5908,103 @@ mod tests {
                 "{target}: {reason}"
             );
         }
+    }
+
+    /// The proton model with noise in its products, which repeats at the same
+    /// geometry and direction. The independent products carry other noise. It
+    /// changes fast from one grid point to the next, but rounding does not
+    /// change it, so that every machine has the same noise.
+    struct NoisyWell {
+        well: crate::CoupledWell,
+        noise: f64,
+    }
+
+    impl NoisyWell {
+        fn noisy(&mut self, x: &[f64], v: &[f64], phase: f64) -> Result<Vec<f64>, SiError> {
+            let length = v.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let at: f64 = (x.iter().copied())
+                .chain(v.iter().map(|value| value / length))
+                .zip(1_u32..)
+                .map(|(value, i)| value * f64::from(i + 1).sqrt())
+                .sum();
+            let mut product = self.well.product(x, v)?;
+            for (value, i) in product.iter_mut().zip(1_u32..) {
+                *value += self.noise * length * (1.0e4 * at + phase * f64::from(i)).sin();
+            }
+            Ok(product)
+        }
+    }
+
+    impl Pes for NoisyWell {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::PesDeriv {
+            self.well.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.noisy(x, v, 1.0)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.noisy(x, v, 2.0).map(Some)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// Only the noise puts these bars above the target. The rate is kept, and
+    /// the row does not count as inside the target.
+    #[test]
+    fn noise_that_puts_the_bar_above_the_target_is_named_in_the_row() {
+        /// Hartree/bohr^2. Its bars are 3.9e-3 and 4.4e-3 with these targets.
+        const NOISE: f64 = 1.0e-6;
+        let masses = crate::coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let e_ts = crate::CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let row = |noise: f64, target: f64| {
+            let mut pes = NoisyWell {
+                well: crate::CoupledWell::new(1.0),
+                noise,
+            };
+            let options = ColdOptions {
+                ln_kappa_target: target,
+                ..ColdOptions::default()
+            };
+            let beta = 1.0 / (KB_DEFAULT * 150.0);
+            let rate = crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)
+                .unwrap_or_else(|error| panic!("noise {noise:e}, target {target:e}: {error}"));
+            let mut row = record_from_cold(150.0, rate, Instant::now());
+            row.stopping_bar.compare(target, row.formula);
+            row
+        };
+        let quiet = row(0.0, 1e-4);
+        assert_eq!(quiet.stopping_bar.target_met, Some(true));
+        let exact = quiet.ln_kappa.expect("rate");
+        for target in [1e-4, 1e-3] {
+            let noisy = row(NOISE, target);
+            let bar = &noisy.stopping_bar;
+            let total = bar.total.expect("bar");
+            assert!(total > target && total <= target + 1e-2, "{total}");
+            assert!((noisy.ln_kappa.expect("rate") - exact).abs() <= total);
+            assert_eq!(bar.target_met, Some(false));
+            let reason = bar.above_target.as_ref().expect("a reason");
+            assert!(reason.contains("noisy"), "{reason}");
+        }
+        // A target that has room for the noise is met.
+        let loose = row(NOISE, 5e-2).stopping_bar;
+        assert_eq!((loose.target_met, loose.above_target), (Some(true), None));
     }
 
     #[test]

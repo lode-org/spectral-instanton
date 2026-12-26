@@ -352,10 +352,9 @@ fn path_on(
         if rate.error.path.is_finite() {
             Ok(rate)
         } else {
-            Err(SiError::runtime(format!(
-                "the path is still too coarse on {} elements, and the command uses at most {MOST_ELEMENTS}",
-                elements.count()
-            )))
+            Err(SiError::runtime(
+                "the path is too coarse for an estimate of its error",
+            ))
         }
     });
     (found, finer)
@@ -364,7 +363,8 @@ fn path_on(
 /// Result on the first mesh with an error below [`FINE_ENOUGH`], or else the one with the
 /// smallest error. Each mesh is that which `solve` returns for the mesh before it. The
 /// refinement ends at [`MOST_ELEMENTS`], or when it no longer helps because the error is
-/// one of rounding. Without any result the refusal is that of the finest mesh.
+/// one of rounding. Without any result the refusal is that of the finest mesh, and says how
+/// many elements that has.
 fn on_a_fine_mesh<T>(
     mut solve: impl FnMut(&ElementLengths) -> (Result<T, SiError>, ElementLengths),
     error: impl Fn(&T) -> f64,
@@ -373,8 +373,17 @@ fn on_a_fine_mesh<T>(
     let (mut best, mut finer) = solve(&elements);
     loop {
         let before = best.as_ref().map_or(f64::INFINITY, &error);
-        if before <= FINE_ENOUGH || finer.count() > MOST_ELEMENTS {
+        if before <= FINE_ENOUGH {
             return best;
+        }
+        if finer.count() > MOST_ELEMENTS {
+            return best.map_err(|error| match refusal_kind(&error) {
+                "numerical-refusal" => SiError::runtime(format!(
+                    "no rate on {} elements, and the command uses at most {MOST_ELEMENTS}: {error}",
+                    elements.count()
+                )),
+                _ => error,
+            });
         }
         elements = finer;
         let found;

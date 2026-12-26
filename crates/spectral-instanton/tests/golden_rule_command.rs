@@ -246,18 +246,30 @@ fn a_soft_bath_without_a_barrier_has_a_rate_close_to_the_exact_one() {
     }
 }
 
-/// Far in the inverted regime at 10 K the finest path is still too coarse.
-const REFUSED: [(&str, &str); 2] = [
-    ("modes = 12", "modes = 6"),
-    (
-        "driving_force_kcal_mol = 10.0",
-        "driving_force_kcal_mol = 100.0",
-    ),
-];
+/// Far above the reorganization energy the stiff modes of a cold bath move only close to the
+/// hop. Elements of one length did not resolve this.
+#[test]
+fn a_cold_bath_far_in_the_inverted_regime_has_a_rate_close_to_the_exact_one() {
+    for (force, temperature, largest) in [("100.0", "30.0", 0.05), ("120.0", "40.0", 0.04)] {
+        let changes = [
+            (
+                "driving_force_kcal_mol = 10.0",
+                &*format!("driving_force_kcal_mol = {force}"),
+            ),
+            ("[300.0]", &*format!("[{temperature}]")),
+        ];
+        let name = format!("cold-inverted{force}");
+        let report = report(&golden_rule(&bath(&name, &changes), &[]));
+        assert_near_the_exact_rate(&report["results"][0], largest);
+    }
+}
+
+/// At 1 K no path of this bath is found on the largest number of elements.
+const REFUSED: (&str, &str) = ("modes = 12", "modes = 6");
 
 #[test]
 fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
-    let change = [("[300.0]", "[300.0, 10.0]"), REFUSED[0], REFUSED[1]];
+    let change = [("[300.0]", "[300.0, 1.0]"), REFUSED];
     let config = bath("mixed", &change);
     let output = golden_rule(&config, &[]);
     assert_eq!(output.status.code(), Some(0));
@@ -265,7 +277,8 @@ fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
     assert_eq!(report["results"][0]["status"], "ok");
     let row = &report["results"][1];
     assert_eq!(row["status"], "refused");
-    assert!(!row["refusal"]["reason"].as_str().unwrap().is_empty());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("at most 16"), "{reason}");
     for key in [
         "ratio_to_classical",
         "rate_per_s",
@@ -293,10 +306,7 @@ fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
 
 #[test]
 fn the_exit_status_is_three_when_every_row_is_refused() {
-    let output = golden_rule(
-        &bath("refused", &[("[300.0]", "[10.0]"), REFUSED[0], REFUSED[1]]),
-        &[],
-    );
+    let output = golden_rule(&bath("refused", &[("[300.0]", "[1.0]"), REFUSED]), &[]);
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(report(&output)["results"][0]["status"], "refused");
 }

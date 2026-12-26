@@ -354,7 +354,7 @@ pub(super) fn sweep_path(
 
 /// [`sweep_path`] for the path `z` of `mesh`, with the surface Hessians that
 /// `curvature` stands for. `orbit_hessians` are those at the quadrature nodes of the
-/// path itself.
+/// path itself. The Hessians that the elements took come with the result.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
@@ -367,11 +367,12 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
     curvature: Curvature<'_>,
     orbit_hessians: &[Vec<Vec<f64>>; 2],
     calls: &mut SurfaceCalls,
-) -> Result<DtnTwoPanelResult, SiError> {
+) -> Result<(DtnTwoPanelResult, [Vec<Vec<f64>>; 2]), SiError> {
     let masses = pair.masses.clone();
     let durations = mesh.half_durations(z, pair.period);
     let hop = &z[..mesh.layout.dim];
-    sweep_path(
+    let mut taken = [Vec::new(), Vec::new()];
+    let found = sweep_path(
         sweep,
         hop,
         durations,
@@ -379,12 +380,15 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
         free,
         time,
         &mut |alpha, nodes| {
-            if nodes == mesh.nodes(alpha) {
-                return Ok(orbit_hessians[alpha].clone());
-            }
-            nodal_hessians(pair, mesh, z, samples, alpha, nodes, curvature, free, calls)
+            taken[alpha] = if nodes == mesh.nodes(alpha) {
+                orbit_hessians[alpha].clone()
+            } else {
+                nodal_hessians(pair, mesh, z, samples, alpha, nodes, curvature, free, calls)?
+            };
+            Ok(taken[alpha].clone())
         },
-    )
+    )?;
+    Ok((found, taken))
 }
 
 /// Compare the sum of logarithms with the plain binary64 product of the same

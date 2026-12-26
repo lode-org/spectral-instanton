@@ -88,6 +88,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =classical_rate_per_s=            | Marcus theory, $\frac{\Delta^2}{\hbar} \sqrt{\pi \beta / \lambda}\, e^{-\beta (\lambda - \epsilon)^2 / 4 \lambda}$, in s⁻¹. |
 | =ln_rate=                         | Logarithm of =rate_per_s=.                                                                       |
 | =ln_rate_error=                   | Estimated numerical error of =ln_rate=.                                                          |
+| =noise_bar=                       | The part of =ln_rate_error= that [[*Noise of the forces][noise of the forces]] makes. Only for a molecule with engines. |
 | =action=                          | $S / \hbar$ of the path.                                                                         |
 | =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
 | =newton_steps=                    | Newton iterations for the path.                                                                  |
@@ -213,6 +214,7 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =reactant_states_per_kcal_mol=                             | $\rho(E)$.                                                                                       |
 | =ln_cumulative_probability=                                | Logarithm of =cumulative_probability=.                                                           |
 | =ln_error=                                                 | Estimated numerical error of $\ln N$ and $\ln \rho$. The distance to the exact result is not in it. |
+| =noise_bar=                                                | The part of =ln_error= that [[*Noise of the forces][noise of the forces]] makes. Only for a molecule with engines. |
 | =next_order=, =reactant_next_order=                        | $c$ for $N$ and for $\rho$. A negative one is contained in them.                                  |
 | =stationary_temperature_k=                                 | Temperature of the minimum of $W$.                                                               |
 | =correlation_return=                                       | As above, for the bath at this temperature.                                                      |
@@ -294,7 +296,7 @@ done
 
 The =mopac= settings need an rgpot whose MOPAC engine reads them. In rgpot 3.9.0 that engine knows the neutral singlet only and refuses them.
 
-The path uses differences of gradients as Hessians. Errors of the gradients that change from one geometry to the next are amplified there, so the self-consistent field has to be tight. With =tolerance = 1e-3= in the settings above the thermal rates change by less than 0.1 %. A rate at a fixed energy needs higher derivatives by the temperature and is less certain, so take =tolerance = 1e-6= for it. The calls take about as long. For the methoxy cation =ln_error= is then 0.004 at 2.0 kcal/mol, 0.03 at 2.93, 0.008 at 4.01 and 0.004 at 6.0. With =1e-5= it is up to 0.1.
+The path uses differences of gradients as Hessians, also where the engine has products of its own. Errors of the gradients that change from one geometry to the next are amplified there, so the self-consistent field has to be tight. =noise_bar= in a row says what they do to it, see [[*Noise of the forces][below]]. With =tolerance = 1e-3= in the settings above the thermal rates change by less than 0.1 %. A rate at a fixed energy needs higher derivatives by the temperature and is less certain, so take =tolerance = 1e-6= for it. The calls take about as long. For the methoxy cation =ln_error= is then 0.004 at 2.0 kcal/mol, 0.03 at 2.93, 0.008 at 4.01 and 0.004 at 6.0. With =1e-5= it is up to 0.1.
 
 A self-consistent field can settle on another electronic state at some geometries. MOPAC did so through mopacc 0.2.2 for the singlet of this molecule in about 1 of 7000 calls with =tolerance = 1e-5=, at an energy 4.5 eV too high, and rounding decides which call it is. No such call was seen with =1e-6= for this molecule, but there were some for HCOH. Take a later mopacc. One gradient of another state makes a column of a Hessian differ from its row. The command takes such a column again with another step, up to three times. A Hessian that stays asymmetric by more than 5 % of its largest entry is refused: the state then changes close to the path, or the forces are not the derivatives of the energy. Another tolerance or another start of the self-consistent field can help.
 
@@ -309,6 +311,13 @@ The rate has the vibrations of the reactant in it, and these change in first ord
 | =gradient_hartree_per_bohr= | Largest component of the gradient at the file.                      |
 | =coordinates_angstrom=      | The atoms of the minimum, in the order of the file.                 |
 | =forces=, =hvps=            | Gradients of the search, and the Hessian-vector products from them. |
+
+** Noise of the forces
+An engine that ends its self-consistent field early gives forces with an error that jumps from one geometry to the next. A Hessian from differences divides it by the step of 0.005 bohr. For the stretch of an OH molecule at 200 K, noise of 1e-5 eV/Å in each force scatters $\ln k$ by 3e-4. Most of it comes from the Hessian of the minimum, which gives the vibrations of the reactant, and most of the rest from the Hessians along the path.
+
+The command measures this noise once for each file. It takes products of the Hessian along eight directions twice, with the step and with half of it, at the minimum on the reactant and at the crossing on both states. This is the measurement of the [[file:config.org][=rate= command]], and it costs 192 gradients for a molecule of any size. The rate is then put together 32 times with noise of this size on every Hessian, without another call. =noise_bar= is three times the standard deviation of $\ln k$, and a part of =ln_rate_error= and =ln_error=. An engine without noise leaves only rounding in it, below 1e-7 for OH.
+
+A rate at a fixed energy has the fourth derivative of $\ln(k Z)$ by the temperature in its next order $c$. That enlarges the noise: for OH at 5 kcal/mol the same forces scatter $\ln N$ by about 0.08. The noise is taken as that at the two structures, and noise in the energies is not measured. When a call of the measurement fails, the row has no =noise_bar= and the reason is on the error output.
 
 ** Quadratic surfaces
 With =kind = "quadratic"= a state is its energy, gradient and Hessian at the crossing point, from any method. The keys =minimum=, =reactant= and =product= name JSON files with these fields. The first one is the reactant at its minimum, the other two are the states at the crossing point.
@@ -335,7 +344,7 @@ Isotopes make some of them different. =channels= in a row has one entry for each
 | =masses_amu=               | Masses at the crossing point, in the order of the atoms in its file.       |
 | =equivalent_crossings=     | Number of crossings of this kind.                                          |
 | =rate_per_s=               | Rate through all of them.                                                  |
-| =ln_error=                 | As =ln_rate_error= or =ln_error=, for this kind.                           |
+| =ln_error=                 | As =ln_rate_error= or =ln_error=, for this kind, with its noise.           |
 | =action=, =product_time_fraction=, =stationary_temperature_k= | Those of its path. The last one is for a fixed energy. |
 | =refusal=                  | Null, or why this kind has no rate.                                        |
 

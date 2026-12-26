@@ -42,6 +42,9 @@ pub struct EnergyRecord {
     /// Estimated error of `ln N(E)` as a solution of the equations, with that of the density
     /// of states. The distance of the instanton from the exact result is not part of it.
     pub ln_error: Option<f64>,
+    /// Part of `ln_error` that the noise of the forces of an engine sets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_bar: Option<f64>,
     /// Next order of steepest descent in the logarithm of `N(E)`. A negative one is contained
     /// in `N(E)`, see [`crate::laplace_inversion`].
     pub next_order: Option<f64>,
@@ -395,6 +398,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         ln_error: flux
             .map(|flux| flux.at.total_error() + density.map_or(0.0, |density| density.error))
             .filter(|error| error.is_finite()),
+        noise_bar: None,
         next_order,
         reactant_next_order,
         stationary_temperature_k: flux.map(|flux| 1.0 / (KB_HARTREE * flux.at.beta)),

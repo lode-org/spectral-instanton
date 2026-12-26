@@ -45,6 +45,7 @@ mod dense;
 mod dtn;
 mod mesh;
 mod newton;
+mod noise;
 mod partition;
 mod path_curvature;
 mod refine;
@@ -63,6 +64,7 @@ use mesh::{
     PanelMesh, TimeCurvature,
 };
 use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
+use noise::TakenHessians;
 use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFactor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 use refine::Tube;
@@ -549,6 +551,7 @@ pub struct LobattoGoldenRate {
     /// Evaluations for the path, the determinant and the reactant. Hessians that the
     /// caller brings along with [`Curvature::Path`] are not among them.
     pub calls: SurfaceCalls,
+    hessians: TakenHessians,
 }
 
 fn trace_label(variable: &str, label: &'static str) -> Option<&'static str> {
@@ -884,10 +887,7 @@ struct PathFactor {
     dtn: DtnTwoPanelResult,
     time: TimeCurvature,
     hessian_source: [HessianSource; 2],
-    /// Hessians at the quadrature nodes of the path.
-    hessians: [Vec<Vec<f64>>; 2],
-    /// Elements of the determinant.
-    sweep: SweepMesh,
+    hessians: TakenHessians,
 }
 
 impl PathFactor {
@@ -916,7 +916,7 @@ impl PathFactor {
         // Without a held hop an unstable fluctuation is the first thing to be refused.
         let held = held.then(curvature_by_time).transpose()?;
         let time = held.clone().unwrap_or_else(|| 0.0.into());
-        let dtn = two_panel_determinant(
+        let (dtn, swept) = two_panel_determinant(
             pair, mesh, z, samples, &sweep, free, &time, curvature, &hessians, calls,
         )?;
         let time = match held {
@@ -927,8 +927,13 @@ impl PathFactor {
             dtn,
             time,
             hessian_source,
-            hessians,
-            sweep,
+            hessians: TakenHessians {
+                path: hessians,
+                swept,
+                sweep,
+                free,
+                hop_held: options.hop_held,
+            },
         })
     }
 
@@ -974,6 +979,7 @@ impl PathFactor {
             dtn: self.dtn.clone(),
             hessian_source: self.hessian_source,
             calls,
+            hessians: self.hessians.clone(),
         })
     }
 
@@ -998,14 +1004,15 @@ impl PathFactor {
             beside_stop: orbit.beside_stop,
             nodes: &orbit.mesh.element.nodes,
             samples: &orbit.samples,
-            hessians: &self.hessians,
+            hessians: &self.hessians.path,
             clock: &|time| Ok((time, 1.0)),
         };
         let (tube, degree) = (Tube::new(&path)?, orbit.mesh.layout.degree);
-        let determinant = tube.determinant_error(&self.sweep, self.dtn.log_prefactor_ratio)?;
+        let sweep = &self.hessians.sweep;
+        let determinant = tube.determinant_error(sweep, self.dtn.log_prefactor_ratio)?;
         let finest = SweepMesh {
-            degree: self.sweep.degree + 4,
-            ..self.sweep
+            degree: sweep.degree + 4,
+            ..*sweep
         };
         let mut coupling = |hop: &[f64]| pair.resolve_coupling(hop);
         rate.error.path = tube.path_error(&finest, [1; 2], degree, &mut coupling)?;

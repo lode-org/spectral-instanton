@@ -251,6 +251,7 @@ impl Diabatic {
             classical_rate_per_s: classical_rate,
             ln_rate: found.map(|total| total.log - per_second),
             ln_rate_error: found.and_then(|total| total.error),
+            noise_bar: None,
             action: single.map(|path| path.orbit.action()),
             product_time_fraction: single.map(|path| 1.0 - path.orbit.tau() / beta),
             newton_steps: count(|path| path.orbit.iterations()),

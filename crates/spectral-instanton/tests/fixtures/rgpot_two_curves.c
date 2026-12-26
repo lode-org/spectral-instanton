@@ -1,8 +1,11 @@
 /* An rgpot engine for the two states of a diatomic molecule: a Morse curve for the reactant and
- * a repulsive curve for the product. The configuration is text: `reactant` or `product`, and
- * the number of the call, from 0, that comes from another electronic state. No number: every
- * call has the right state. */
+ * a repulsive curve for the product. The configuration is text: `reactant` or `product`, the
+ * number of the call, from 0, that comes from another electronic state, then the standard
+ * deviation of the noise of each force in eV/angstrom, and its seed. No number: every call has
+ * the right state, and the forces have no noise. The noise is the same whenever a geometry
+ * comes again. */
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +24,8 @@ typedef struct {
     int product;
     long calls;
     long wrong;
+    double noise;
+    unsigned long seed;
 } engine;
 
 int rgpot_engine_abi_version(void)
@@ -40,7 +45,7 @@ engine *rgpot_engine_create(const void *config, size_t size, char *error, size_t
     }
     memcpy(text, config, size);
     made->wrong = -1;
-    sscanf(text, "%15s %ld", state, &made->wrong);
+    sscanf(text, "%15s %ld %lf %lu", state, &made->wrong, &made->noise, &made->seed);
     made->product = strcmp(state, "product") == 0;
     return made;
 }
@@ -48,6 +53,35 @@ engine *rgpot_engine_create(const void *config, size_t size, char *error, size_t
 void rgpot_engine_destroy(engine *made)
 {
     free(made);
+}
+
+/* SplitMix64. */
+static uint64_t mix(uint64_t bits)
+{
+    bits += 0x9e3779b97f4a7c15u;
+    bits = (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9u;
+    bits = (bits ^ (bits >> 27)) * 0x94d049bb133111ebu;
+    return bits ^ (bits >> 31);
+}
+
+static double uniform(uint64_t *state)
+{
+    *state = mix(*state);
+    return ((double)(*state >> 12) + 0.5) / 4503599627370496.0;
+}
+
+static void add_noise(const engine *made, const double *x, double *forces)
+{
+    uint64_t state = mix(2 * made->seed + (made->product ? 1 : 0));
+    for (int i = 0; i < 6; i++) {
+        uint64_t bits;
+        memcpy(&bits, x + i, sizeof bits);
+        state = mix(state ^ bits);
+    }
+    for (int i = 0; i < 6; i++) {
+        double size = sqrt(-2.0 * log(uniform(&state)));
+        forces[i] += made->noise * size * cos(2.0 * acos(-1.0) * uniform(&state));
+    }
 }
 
 static double morse(double r, double *slope)
@@ -84,6 +118,9 @@ int rgpot_engine_force(engine *made, long atoms, const double *x, const int *num
     for (int i = 0; i < 3; i++) {
         forces[i] = slope * apart[i] / r * hartree / bohr;
         forces[3 + i] = -forces[i];
+    }
+    if (made->noise > 0.0) {
+        add_noise(made, x, forces);
     }
     return 0;
 }

@@ -1,32 +1,92 @@
-//! Digamma, `ln Γ(1+z)` and the integer zeta used by the odd-action and
-//! dissipative-Hill paths.
+//! Functions of a complex number: the elementary ones from the kernels of
+//! `rgsafemath_core`, and digamma, `ln Γ(1+z)` and the integer zeta.
 //!
 //! The series and the recurrence are different contracts: the series need
 //! `|z| < 1`, and the recurrence needs a positive real part.
 
 use rustfft::num_complex::Complex;
-use rgsafemath_core::{atan2_certified, ln_certified, pow_certified};
+use rgsafemath_core::{
+    atan2_certified, exp_certified, hypot_certified, ln_certified, pow_certified, sincos_certified,
+    sinhcosh_certified,
+};
 
 /// Euler-Mascheroni constant, the constant term of the digamma series.
 pub(crate) const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
 type C = Complex<f64>;
 
+/// `|z|`.
+pub(crate) fn modulus(z: C) -> f64 {
+    hypot_certified(z.re, z.im)
+}
+
+/// `e^z`.
+pub(crate) fn exp(z: C) -> C {
+    let magnitude = exp_certified(z.re);
+    let (sine, cosine) = sincos_certified(z.im);
+    C::new(magnitude * cosine, magnitude * sine)
+}
+
+/// The principal square root, with the sign of `Im z` on the branch cut.
+pub(crate) fn sqrt(z: C) -> C {
+    if z.re == 0.0 && z.im == 0.0 {
+        return C::new(0.0, z.im);
+    }
+    let magnitude = modulus(z);
+    if z.re >= 0.0 {
+        let real = ((magnitude + z.re) * 0.5).sqrt();
+        C::new(real, z.im / (2.0 * real))
+    } else {
+        let imaginary = ((magnitude - z.re) * 0.5).sqrt().copysign(z.im);
+        C::new(z.im / (2.0 * imaginary), imaginary)
+    }
+}
+
+/// The principal logarithm.
+pub(crate) fn ln(z: C) -> C {
+    C::new(ln_certified(modulus(z)), atan2_certified(z.im, z.re))
+}
+
+/// The principal inverse hyperbolic cosine.
+pub(crate) fn acosh(z: C) -> C {
+    ln(z + sqrt(z - C::new(1.0, 0.0)) * sqrt(z + C::new(1.0, 0.0)))
+}
+
+/// `(sinh z, cosh z)`.
+pub(crate) fn sinhcosh(z: C) -> (C, C) {
+    let (sine, cosine) = sincos_certified(z.im);
+    let (sinh, cosh) = sinhcosh_certified(z.re);
+    (
+        C::new(sinh * cosine, cosh * sine),
+        C::new(cosh * cosine, sinh * sine),
+    )
+}
+
+/// `(sin z, cos z)`.
+pub(crate) fn sincos(z: C) -> (C, C) {
+    let (sine, cosine) = sincos_certified(z.re);
+    let (sinh, cosh) = sinhcosh_certified(z.im);
+    (
+        C::new(sine * cosh, cosine * sinh),
+        C::new(cosine * cosh, -sine * sinh),
+    )
+}
+
 /// `ln Γ(1 + z)` for `|z| < 1` from `-γ z + Σ_{k≥2} ζ(k) (-z)^k / k`,
 /// summed until a term no longer changes the sum, and `Σ |term|`.
 pub(crate) fn ln_gamma_one_plus(z: C) -> Result<(C, f64), &'static str> {
-    if z.norm().is_nan() || z.norm() >= 1.0 {
+    if modulus(z).is_nan() || modulus(z) >= 1.0 {
         return Err("the ln Γ series needs |z| < 1");
     }
     let mut sum = C::new(-EULER_GAMMA, 0.0) * z;
-    let mut magnitude = sum.norm();
+    let mut magnitude = modulus(sum);
     let mut power = -z;
     let mut k = 2;
     loop {
         power *= -z;
         let term = power * (zeta(k) / k as f64);
         let next = sum + term;
-        magnitude += term.norm();
+        magnitude += modulus(term);
         if next == sum {
             return Ok((sum, magnitude));
         }
@@ -38,7 +98,7 @@ pub(crate) fn ln_gamma_one_plus(z: C) -> Result<(C, f64), &'static str> {
 /// `ψ(1 + z) = -γ + Σ_{k≥2} (-1)^k ζ(k) z^{k-1}` for `|z| < 1`, summed
 /// until a term no longer changes the sum.
 pub(crate) fn digamma_one_plus(z: C) -> Result<C, &'static str> {
-    if z.norm().is_nan() || z.norm() >= 1.0 {
+    if modulus(z).is_nan() || modulus(z) >= 1.0 {
         return Err("the ψ series needs |z| < 1");
     }
     let mut sum = C::new(-EULER_GAMMA, 0.0);

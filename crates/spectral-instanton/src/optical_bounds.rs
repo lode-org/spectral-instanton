@@ -46,6 +46,7 @@ use faer::linalg::solvers::SolveCore;
 use faer::{c64, Mat};
 
 use crate::coherent_certificate::TraceEnclosure;
+use crate::complex_special::{self, modulus};
 use crate::error::SiError;
 use crate::log_domain::log2;
 use rgsafemath_core::{asinh_certified, cosh_certified, exp_certified, sinh_certified};
@@ -920,7 +921,7 @@ pub fn validated_window_contour(
     while let Some((x, y)) = stack.pop() {
         let c = (x + y) * 0.5;
         let diff = y - x;
-        let seg_len = diff.norm();
+        let seg_len = modulus(diff);
         let delta = 0.5 * seg_len;
         let r_disk = 2.0 * delta;
         let gi = invert_shifted(a_mat, c)?;
@@ -978,7 +979,7 @@ pub fn validated_window_contour(
             let z = x + diff * t01;
             let gz = invert_shifted(a_mat, z)?;
             let exp_arg = -(z - za) * beta;
-            let weight_z = diff * w * exp_arg.exp();
+            let weight_z = diff * w * complex_special::exp(exp_arg);
             for i in 0..n {
                 for j in 0..n {
                     result[(i, j)] += gz[(i, j)] * weight_z;

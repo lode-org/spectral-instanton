@@ -2310,6 +2310,7 @@ fn project(v: &mut [f64], basis: &[Vec<f64>]) {
 
 /// `P D^{-1} J D^{-1} P v`, with `D` the square roots of the masses and `P` the
 /// projection off the rigid basis and into the class of `mirror`.
+#[allow(clippy::too_many_arguments)]
 fn scaled_product<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,

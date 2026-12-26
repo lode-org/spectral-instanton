@@ -42,8 +42,8 @@ use crate::units::KB_HARTREE;
 use crate::RgpotGate;
 use crate::workflow::saddle::{self, Target};
 use crate::workflow::{
-    engine_gate, read_xyz, refusal_kind, resolve_path, EngineGate, Refusal, StationaryPoint,
-    FOUR_CALL_STEP_BOHR,
+    engine_gate, force_calls, read_xyz, refusal_kind, resolve_path, EngineGate, Refusal,
+    StationaryPoint, FOUR_CALL_STEP_BOHR,
 };
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
@@ -421,26 +421,25 @@ struct Engines {
     left: saddle::Left,
     /// Minimum of the product below the crossing point, once it was looked for.
     product: OnceCell<Option<Well>>,
-    /// [`Self::calls`] before the first row.
+    /// Energies with gradients that both engines had calculated before the first row.
     first_calls: u64,
 }
 
 impl Engines {
-    fn new(states: [RefCell<EngineGate>; 2], zero: f64) -> Self {
-        let mut engines = Self {
+    fn new(states: [RefCell<EngineGate>; 2], zero: f64, first_calls: u64) -> Self {
+        Self {
             states,
             zero,
             minimum: None,
             left: saddle::Left::default(),
             product: OnceCell::new(),
-            first_calls: 0,
-        };
-        engines.first_calls = engines.calls();
-        engines
+            first_calls,
+        }
     }
 
     /// Energies with gradients that both engines have calculated, also for differences and
-    /// for paths that were given up.
+    /// for paths that were given up. Only the search for the minimum has calls that are not
+    /// in it, and it comes before the first row.
     fn calls(&self) -> u64 {
         self.states.iter().map(|state| state.borrow().calls()).sum()
     }
@@ -542,9 +541,10 @@ impl Molecule {
                         check_images,
                         &minimum,
                     )
-                    .map(|(engine, _, _)| RefCell::new(engine))
+                    .map(|(gate, engine, _)| (RefCell::new(gate), engine))
                 };
-                let states = [open(reactant)?, open(product)?];
+                let (reactant, product) = (open(reactant)?, open(product)?);
+                let states = [reactant.0, product.0];
                 let masses = coordinate_masses(masses_amu);
                 let (moved, bottom, left) =
                     relaxed_reactant(&states[0], &minimum.coordinates_bohr, &masses)?;
@@ -552,10 +552,11 @@ impl Molecule {
                 let at_crossing = |engine| State::of_engine(engine, &crossing.coordinates_bohr);
                 let crossed = [at_crossing(&states[0])?, at_crossing(&states[1])?];
                 let zero = well.energy;
+                let first_calls = force_calls(&reactant.1)? + force_calls(&product.1)?;
                 let engines = Engines {
                     minimum: moved,
                     left,
-                    ..Engines::new(states, zero)
+                    ..Engines::new(states, zero, first_calls)
                 };
                 Self::new(
                     masses_amu,
@@ -1632,7 +1633,7 @@ mod tests {
             let surface: EngineEval = Box::new(move |x: &[f64]| Ok(springs(x, product)));
             RefCell::new(RgpotGate::new(surface))
         };
-        let engines = engines.then(|| Engines::new([engine(false), engine(true)], 0.0));
+        let engines = engines.then(|| Engines::new([engine(false), engine(true)], 0.0, 0));
         let masses = [&[14.003_074], &hydrogen[..]].concat();
         let at_minimum = (
             minimum.elements.clone(),
@@ -1880,11 +1881,8 @@ mod tests {
             RefCell::new(RgpotGate::new(surface))
         };
         let states = [counting(false), counting(true)];
-        State::of_engine(&states[0], &molecule.minimum).unwrap();
-        molecule.engines = Some(Engines::new(states, 0.0));
+        molecule.engines = Some(Engines::new(states, 0.0, 0));
         let calls = || asked.swap(0, std::sync::atomic::Ordering::Relaxed);
-        // The minimum itself, its neighbour, and two geometries for each of twelve coordinates.
-        assert_eq!((molecule.summary().engine_calls, calls()), (Some(26), 26));
         let row = molecule.thermal_row(400.0, 1e-4);
         assert_eq!(row.engine_calls, Some(calls()));
         assert!(row.engine_calls > row.gradients.map(|n| n as u64 + 24 * 10));

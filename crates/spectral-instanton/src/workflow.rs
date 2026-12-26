@@ -3372,6 +3372,12 @@ pub(crate) fn engine_gate(
     Ok((gate, handle, source))
 }
 
+/// Energies with gradients that the engine has calculated, also those for products, which the
+/// gate does not count.
+pub(crate) fn force_calls(engine: &EngineHandle) -> Result<u64, SiError> {
+    Ok(lock_engine(engine)?.calls)
+}
+
 fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, EngineHandle) {
     let handle = Arc::new(Mutex::new(surface));
     let evaluator = Arc::clone(&handle);

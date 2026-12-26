@@ -1,7 +1,7 @@
 //! `golden-rule` with rgpot engines takes the minimum of the reactant from the surface.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -34,9 +34,9 @@ fn engine() -> &'static Path {
     })
 }
 
-/// The report for a file whose bond is longer than that of the minimum by `off` angstrom, or
-/// what the command says instead. `wrong` is the call of the reactant from another state.
-fn run(name: &str, off: f64, wrong: i64, rows: &str) -> Result<Value, String> {
+/// The command for a file whose bond is longer than that of the minimum by `off` angstrom.
+/// `wrong` is the call of the reactant from another state.
+fn command(name: &str, off: f64, wrong: i64, rows: &str) -> Output {
     let place = directory().join(name);
     std::fs::create_dir_all(&place).expect("create the directory of the case");
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
@@ -68,11 +68,16 @@ fn run(name: &str, off: f64, wrong: i64, rows: &str) -> Result<Value, String> {
             "#
         ),
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+    Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("golden-rule")
         .arg(place.join("config.toml"))
         .output()
-        .expect("run spectral-instanton");
+        .expect("run spectral-instanton")
+}
+
+/// The report of [`command`], or what it says instead.
+fn run(name: &str, off: f64, wrong: i64, rows: &str) -> Result<Value, String> {
+    let output = command(name, off, wrong, rows);
     serde_json::from_slice(&output.stdout)
         .map_err(|_| String::from_utf8_lossy(&output.stderr).into_owned())
 }
@@ -123,6 +128,26 @@ fn a_rate_does_not_depend_on_the_distance_of_the_file_from_the_minimum() {
                 "{kind} {name}: {moved}"
             );
         }
+    }
+}
+
+#[test]
+fn the_report_has_every_call_that_the_engines_count() {
+    for (name, off) in [("at", 0.0), ("off", 0.02)] {
+        let rows = "temperatures = [200.0, 600.0]";
+        let output = command(&format!("calls-{name}"), off, -1, rows);
+        let counted: u64 = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter_map(|line| line.strip_prefix("engine calls: ")?.parse::<u64>().ok())
+            .sum();
+        let report: Value = serde_json::from_slice(&output.stdout).expect("a report");
+        let rows = report["results"].as_array().expect("rows");
+        let named: u64 = std::iter::once(&report["molecule"])
+            .chain(rows)
+            .map(|part| part["engine_calls"].as_u64().expect("a count"))
+            .sum();
+        assert!(counted > 0);
+        assert_eq!(named, counted, "{name}: {report:#}");
     }
 }
 

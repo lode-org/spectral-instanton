@@ -1652,7 +1652,7 @@ impl Molecule {
                 .map(|solved| &solved.check)
         };
         let quadratic = || checks().filter_map(|check| check.quadratic.as_ref());
-        let factors = solved.iter().flatten().flatten();
+        let factors = || solved.iter().flatten().flatten();
         let mut warnings = Vec::new();
         if total.unknown_error {
             warnings.push(match self.unmeasured_noise() {
@@ -1663,7 +1663,8 @@ impl Molecule {
                 None => UNKNOWN_ERROR.to_string(),
             });
         }
-        if let Some(share) = largest_return(solved).filter(|share| *share > DOUBTFUL_RETURN) {
+        let returned = largest_return(solved).filter(|share| *share > DOUBTFUL_RETURN);
+        if let Some(share) = returned {
             warnings.push(format!(
                 "{:.0} % of the correlation function of the harmonic surfaces comes back, so the \
                  rate depends on where the integral over the time ends",
@@ -1671,7 +1672,7 @@ impl Molecule {
             ));
         }
         let furthest = |a: &f64, b: &f64| a.abs().total_cmp(&b.abs());
-        let ratio = factors
+        let ratio = factors()
             .filter_map(|solved| {
                 let check = solved.check.quadratic.as_ref();
                 let returns = check.is_some_and(|check| {
@@ -1722,6 +1723,26 @@ impl Molecule {
                 "a singularity of the correlation function of the harmonic surfaces separates the \
                  path from the integral over the time, and nothing is known about the error of the \
                  rate"
+                    .to_string(),
+            );
+        }
+        if checks().any(|check| check.quadratic.is_none()) {
+            warnings.push(
+                "the rate is not checked against the integral over the time, because the harmonic \
+                 surfaces have no path at this temperature"
+                    .to_string(),
+            );
+        }
+        let partial = |solved: &Solved| {
+            solved.check.quadratic.as_ref().is_some_and(|own| {
+                !matches!(own.integral, Integral::Unknown)
+                    && (own.returned.is_none() || solved.log_factor().is_none())
+            })
+        };
+        if returned.is_none() && factors().any(partial) {
+            warnings.push(
+                "the integral over the time on the harmonic surfaces is not known in full, so the \
+                 rate is only partly checked against it"
                     .to_string(),
             );
         }
@@ -1858,13 +1879,20 @@ struct Channel<'a> {
     /// The last path, from which the next one starts.
     last: RefCell<Option<(f64, Start)>>,
     /// The paths on the quadratic surfaces that engines needed so far, with their `beta` and
-    /// coupling. `None` where there is none.
+    /// coupling.
     quadratic: RefCell<Vec<([f64; 2], QuadraticPath)>>,
     /// Hessians of the engines along the last path, and at the crossing point before it.
     nearby: RefCell<NearbyHessians>,
 }
 
-type QuadraticPath = Option<(Start, Leading)>;
+/// The path on the quadratic surfaces for a rate on those of engines.
+#[derive(Clone)]
+struct QuadraticPath {
+    /// Where the search from the free fall ended, if on a path.
+    start: Option<Start>,
+    /// `None` where no search found a path.
+    leading: Option<Leading>,
+}
 
 /// Sizes of the net force and of the net torque around the centre of mass.
 fn net_pull(x: &[f64], gradient: &[f64], masses_amu: &[f64]) -> [f64; 2] {
@@ -2107,8 +2135,15 @@ impl<'a> Channel<'a> {
         }
     }
 
-    /// Path on the quadratic surfaces. It costs no gradients.
+    /// What the quadratic surfaces have at `beta` and `coupling`. It costs no gradients.
+    ///
+    /// Where a surface curves down, the search from the free fall can end on no path or on a
+    /// wrong one. The check of the rate then takes the closed path, but an engine must not
+    /// start from it, see [`Self::first_start`].
     fn quadratic_path(&self, beta: f64, coupling: f64) -> QuadraticPath {
+        /// Difference of the part of the time on the reactant between two paths, more than
+        /// the error of one.
+        const ANOTHER: f64 = 1e-3;
         let key = [beta, coupling];
         let known = |paths: &Vec<([f64; 2], QuadraticPath)>| {
             let mut paths = paths.iter();
@@ -2117,20 +2152,28 @@ impl<'a> Channel<'a> {
         if let Some(path) = known(&self.quadratic.borrow()) {
             return path;
         }
-        let start = self.free_fall(beta);
-        let found = self.solve_quadratic(start, beta, coupling, &self.quadratic_options());
-        let path = found.ok().map(|path| {
+        let search = |start: Start| {
+            let found = self.solve_quadratic(start, beta, coupling, &self.quadratic_options());
+            let path = found.ok()?;
             let leading = Leading::of_path(&path, beta, coupling);
-            (Start::of_path(&path, beta), leading)
-        });
+            Some((Start::of_path(&path, beta), leading))
+        };
+        let (start, fallen) = search(self.free_fall(beta)).unzip();
+        let share = start.as_ref().map_or(f64::NAN, |start| start.share);
+        let leading = match closed_path(&self.internal, beta) {
+            Some(closed) if (closed.share - share).abs() < ANOTHER => fallen,
+            Some(closed) => search(closed).map(|(_, leading)| leading),
+            None => fallen,
+        };
+        let path = QuadraticPath { start, leading };
         self.quadratic.borrow_mut().push((key, path.clone()));
         path
     }
 
-    /// The same in the coordinates of the engines.
+    /// Path on the quadratic surfaces that a search finds from the free fall, in the coordinates
+    /// of the engines.
     fn quadratic_start(&self, beta: f64, coupling: f64) -> Option<Start> {
-        let (start, _) = self.quadratic_path(beta, coupling)?;
-        Some(self.placed(start))
+        Some(self.placed(self.quadratic_path(beta, coupling).start?))
     }
 
     fn placed(&self, start: Start) -> Start {
@@ -2362,7 +2405,7 @@ impl<'a> Channel<'a> {
         coupling: f64,
     ) -> Option<(Correlation, Leading)> {
         let leading = if self.molecule.engines.is_some() {
-            self.quadratic_path(beta, coupling)?.1
+            self.quadratic_path(beta, coupling).leading?
         } else {
             Leading::of_path(path, beta, coupling)
         };
@@ -2724,6 +2767,45 @@ mod tests {
             path.unwrap().log_rate
         });
         assert!((closed - fallen).abs() < 1e-10, "{closed} and {fallen}");
+    }
+
+    /// The search from the free fall ends on no path at a curvature of 1.3 and on a wrong one
+    /// at 1.6. With engines the check still has to know the path.
+    #[test]
+    fn the_check_of_an_engine_takes_the_closed_path_where_the_free_fall_misses_it() {
+        let beta = 1.0 / (KB_HARTREE * 300.0);
+        for (curvature, falls_on_a_path) in [(0.3, true), (1.3, false), (1.6, true)] {
+            let molecule = steep_pyramid(curvature);
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let closed = channel.crossing_start(beta);
+            let expected = channel
+                .solve_quadratic(closed, beta, 1e-4, &channel.quadratic_options())
+                .map(|path| Leading::of_path(&path, beta, 1e-4))
+                .unwrap();
+            let found = channel.quadratic_path(beta, 1e-4);
+            assert_eq!(found.start.is_some(), falls_on_a_path, "{curvature}");
+            let leading = found.leading.unwrap();
+            let off = leading.log_integral - expected.log_integral;
+            assert!(off.abs() < 1e-8, "{curvature}: {off}");
+            let off = (leading.product_time - expected.product_time) / beta;
+            assert!(off.abs() < 1e-6, "{curvature}: {off}");
+        }
+    }
+
+    /// Both quadratic surfaces curve down here, too much for a path as long as the thermal
+    /// time. Those of the engines do not.
+    #[test]
+    fn a_rate_of_an_engine_without_a_check_says_so() {
+        let mut molecule = pyramid([LIGHT; 3], true);
+        let steep = steep_pyramid(1.6).crossed[1].hessian.clone();
+        for state in &mut molecule.crossed {
+            state.hessian.clone_from(&steep);
+        }
+        let row = molecule.thermal_row(300.0, 1e-4);
+        assert!(row.rate_per_s.is_some(), "{:?}", row.refusal);
+        assert!(row.correlation_return.is_none());
+        let warning = row.warning.unwrap();
+        assert!(warning.contains("is not checked"), "{warning}");
     }
 
     /// Both ways round last at most half a period of the direction that curves down.

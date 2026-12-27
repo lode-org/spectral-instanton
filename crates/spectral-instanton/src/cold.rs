@@ -26219,10 +26219,13 @@ pub(crate) mod tests {
         let system = pes.system();
         let (options, preconditioner) = (ColdOptions::default(), ColdPreconditioner::Saddle);
         let orbit = cold_orbit(&mut pes, &system, beta, options, preconditioner)?;
+        // The direct determinant moves the orbit once.
+        let direct = cold_ln_kappa(&mut pes, &system, beta)?;
+        assert!(direct.forces > orbit.forces);
         let mut calls = crate::pes::CallTally::new(&mut pes);
         let options = ColdOptions::default();
         let rate = crate::cold_ln_kappa_interpolated(&mut calls, &system, beta, options)?.rate;
-        assert!(rate.forces > orbit.forces);
+        assert_eq!(rate.forces, direct.forces);
         assert_eq!(calls.gradients, rate.forces);
         assert_eq!(calls.products, rate.hvps);
         let error = (rate.log_kappa - 7.064_836_795).abs();

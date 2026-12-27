@@ -449,6 +449,10 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
 
     /// `H v` with the Hessian of `index` from the second way of the surface.
     fn product_again(&mut self, index: usize, v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        // Whole Hessians are no differences, whatever the products are.
+        if self.whole {
+            return Ok(None);
+        }
         self.known.last = index;
         if self.again.len() <= index {
             self.again.resize(index + 1, None);
@@ -823,6 +827,12 @@ mod tests {
             assert_eq!((nodes.products, nodes.gradients), (19, 0));
         }
         assert!(!nodes.redraw_noise(1));
+        assert!(matches!(nodes.independent_product(&BENT, &v), Ok(None)));
+
+        let mut surface = TwoWays(springs(), Some(1e-3));
+        let mut nodes = NodeHessians::new(&mut surface, false, true);
+        nodes.measure_again();
+        nodes.whole = true;
         assert!(matches!(nodes.independent_product(&BENT, &v), Ok(None)));
 
         let mut surface = TwoWays(springs(), None);

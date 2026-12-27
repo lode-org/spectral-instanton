@@ -14,7 +14,7 @@ use crate::cbe::{rounding_gamma, SaddleModes};
 use crate::chirp::cosine_coefficients;
 use crate::counter::CallCounter;
 use crate::error::SiError;
-use crate::linalg::{self, dot};
+use crate::linalg::{self, dot, project};
 use crate::pes::{whole_hessian, Pes};
 
 /// Where a set of nodal Hessians came from.
@@ -677,36 +677,58 @@ fn invariant_directions(
         basis.push(v);
         images.push(image);
     }
-    while basis.len() < d {
-        let mut best: Option<(f64, Vec<f64>)> = None;
-        for axis in 0..d {
+    complete(&mut basis, d)?;
+    Ok((basis, images))
+}
+
+/// Append to the orthonormal `basis` what it lacks of `d` coordinates.
+///
+/// Each new direction is the coordinate axis with the longest part outside of
+/// the basis, after two passes of Gram-Schmidt. The first pass of every axis
+/// goes on from one direction to the next. The second one takes out rounding
+/// errors and moves the square of a length by less than `64 d ε`, so only the
+/// axes that are this close to the longest go through it.
+fn complete(basis: &mut Vec<Vec<f64>>, d: usize) -> Result<(), SiError> {
+    let mut axes: Vec<Vec<f64>> = (0..d)
+        .map(|axis| {
             let mut v = vec![0.0; d];
             v[axis] = 1.0;
-            for _pass in 0..2 {
-                for q in &basis {
-                    let c = dot(q, &v);
-                    for i in 0..d {
-                        v[i] -= c * q[i];
-                    }
-                }
+            project(&mut v, basis);
+            v
+        })
+        .collect();
+    let second_pass = rounding_gamma(64 * d)?;
+    while basis.len() < d {
+        let squares: Vec<f64> = axes.iter().map(|v| dot(v, v)).collect();
+        let longest = squares.iter().fold(0.0_f64, |most, v| most.max(*v));
+        let mut best: Option<(f64, usize, Vec<f64>)> = None;
+        for (at, square) in squares.into_iter().enumerate() {
+            if square < longest - second_pass {
+                continue;
             }
-            let norm = dot(&v, &v);
-            if best.as_ref().is_none_or(|(old, _)| norm > *old) {
-                best = Some((norm, v));
+            let mut v = axes[at].clone();
+            project(&mut v, basis);
+            let square = dot(&v, &v);
+            if best.as_ref().is_none_or(|(old, ..)| square > *old) {
+                best = Some((square, at, v));
             }
         }
-        let (norm, mut v) =
+        let (square, at, mut v) =
             best.ok_or_else(|| SiError::runtime("the rigid complement has no candidate"))?;
-        if norm.is_nan() || norm <= 0.0 {
+        if square.is_nan() || square <= 0.0 {
             return Err(SiError::runtime(
                 "the rigid complement lost its independent direction",
             ));
         }
-        let norm = norm.sqrt();
+        let norm = square.sqrt();
         v.iter_mut().for_each(|value| *value /= norm);
+        axes.remove(at);
+        for axis in &mut axes {
+            project(axis, std::slice::from_ref(&v));
+        }
         basis.push(v);
     }
-    Ok((basis, images))
+    Ok(())
 }
 
 /// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
@@ -795,6 +817,68 @@ pub(crate) fn propagated_curvature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`complete`] with two passes of every axis for each direction.
+    fn complete_anew(basis: &mut Vec<Vec<f64>>, d: usize) {
+        while basis.len() < d {
+            let mut best: Option<(f64, Vec<f64>)> = None;
+            for axis in 0..d {
+                let mut v = vec![0.0; d];
+                v[axis] = 1.0;
+                project(&mut v, basis);
+                project(&mut v, basis);
+                let square = dot(&v, &v);
+                if best.as_ref().is_none_or(|(old, _)| square > *old) {
+                    best = Some((square, v));
+                }
+            }
+            let (square, mut v) = best.expect("a direction");
+            v.iter_mut().for_each(|value| *value /= square.sqrt());
+            basis.push(v);
+        }
+    }
+
+    /// Molecules with and without symmetry, up to twelve atoms.
+    fn molecules() -> Vec<Vec<f64>> {
+        let shaken = |atoms: usize| -> Vec<f64> {
+            (0..3 * atoms)
+                .map(|i| 3.0 * ((i * i * 7 + 13 * i + 5 * atoms) % 31) as f64 / 31.0)
+                .collect()
+        };
+        let ring = |atoms: usize, height: f64| -> Vec<f64> {
+            (0..atoms)
+                .flat_map(|a| {
+                    let turn = std::f64::consts::TAU * a as f64 / atoms as f64;
+                    [2.0 * turn.cos(), 2.0 * turn.sin(), height]
+                })
+                .collect()
+        };
+        let line = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.7, 0.0, 0.0, 3.4];
+        let mut cone = ring(3, -0.6);
+        cone.extend([0.0, 0.0, 0.0, 0.0, 0.0, 2.6, 0.0, 0.0, 4.3]);
+        let mut all: Vec<Vec<f64>> = (2..=12).map(shaken).collect();
+        all.extend([line, ring(4, 0.0), ring(6, 0.0), cone]);
+        all
+    }
+
+    #[test]
+    fn directions_beside_the_rigid_motions_are_those_of_a_full_search() -> Result<(), SiError> {
+        for x in molecules() {
+            let d = x.len();
+            let gradient: Vec<f64> = x.iter().map(|value| 0.1 * value - 0.05).collect();
+            let (basis, images) = invariant_directions(&x, &gradient)?;
+            let mut full = basis[..images.len()].to_vec();
+            complete_anew(&mut full, d);
+            assert_eq!(basis, full, "{x:?}");
+            for (i, a) in basis.iter().enumerate() {
+                for (j, b) in basis.iter().enumerate() {
+                    let unit = if i == j { 1.0 } else { 0.0 };
+                    assert!((dot(a, b) - unit).abs() < 4e-15, "{i} {j} of {x:?}");
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn bofill_meets_the_secant_and_scales_by_powers_of_two() {

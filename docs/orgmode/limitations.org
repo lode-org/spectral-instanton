@@ -90,6 +90,7 @@ Treat such a value as uncertified. A change of a few tenths in =ln κ= between t
 * The interpolated determinant is checked by an estimate
 With =determinant = "interpolated"= the Hessians of the determinant are interpolated between points of the orbit. =stopping_bar.interpolation= is the change of =ln κ= when the number of points was last doubled. This is an estimate and not a bound.
 
+- Noise in the Hessians is estimated too. The estimate takes it as equally large at every point and at the saddle, and independent between geometries. Noise that changes slowly along the orbit looks like curvature and is not seen.
 - A change of the curvature that is narrower than the spacing of the points is not seen. A surface with a switching function or a seam on the path is an example. =determinant = "direct"= samples every time step.
 - The count of negative directions that gates the rate reads the interpolated Hessians too.
 - It was compared with the direct determinant on H + CH4 from 300 K to 60 K and on the =proton= model from 300 K to 50 K. The two values of =ln κ= differed by less than the bar, at most by =1e-5=. No other molecule and no bent orbit was compared.

@@ -5929,7 +5929,7 @@ const NOISE_DRAWS: u64 = 8;
 
 /// The noise charged for them, in root mean squares of the draws. A Student
 /// variable with eight degrees of freedom is above it once in 250 times.
-const NOISE_ROOM: f64 = 4.0;
+pub(crate) const NOISE_ROOM: f64 = 4.0;
 
 /// Two first draws below this part of the bar need no others. One alone can be
 /// small by chance.
@@ -6181,7 +6181,7 @@ where
     }
 }
 
-fn within_noise_limit(level: usize, bar: f64) -> Result<(), SiError> {
+pub(crate) fn within_noise_limit(level: usize, bar: f64) -> Result<(), SiError> {
     if bar <= PRODUCT_NOISE_LIMIT {
         return Ok(());
     }

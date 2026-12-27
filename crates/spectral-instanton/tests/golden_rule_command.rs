@@ -1,5 +1,6 @@
 //! The `golden-rule` command from its configuration to its report.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -918,9 +919,18 @@ fn energies_and_temperatures_together_give_rows_and_averages() {
         number(&alone["results"][0], "rate_per_s"),
         1e-12,
     );
-    let output = golden_rule(&config, &["--format", "csv"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("two tables"));
+    let lines = csv_lines(&golden_rule(&config, &["--format", "csv"]));
+    assert_eq!(lines.len(), 3);
+    for (line, row) in lines.iter().zip(rows.iter().chain([&both["averages"][0]])) {
+        for key in [
+            "energy_kcal_mol",
+            "temperature_k",
+            "angular_momentum",
+            "rate_per_s",
+        ] {
+            assert_eq!(line[key].parse().ok(), row[key].as_f64(), "{key}");
+        }
+    }
 }
 
 /// A rotating body takes a part of the energy, and at the crossing point it has about as many
@@ -1334,6 +1344,42 @@ fn symmetry_numbers_multiply_every_rate_of_a_crossing_point() {
     let [one, all] =
         [&single, &three].map(|report| number(&report["averages"][0], "weak_coupling_rate_per_s"));
     assert_close("average", all, 3.0 * one, 1e-12);
+}
+
+/// The lines of a CSV report by the names of their columns.
+fn csv_lines(output: &Output) -> Vec<HashMap<String, String>> {
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(output));
+    let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+    reader.deserialize().map(Result::unwrap).collect()
+}
+
+/// The averages of the shipped example are below its rows, and no value differs from the JSON.
+#[test]
+fn the_csv_of_a_crossing_point_has_the_averages() {
+    let config = crossing("csv-both", &[]);
+    let report = report(&golden_rule(&config, &[]));
+    let rows = report["results"].as_array().unwrap().iter();
+    let rows: Vec<&Value> = rows.chain(report["averages"].as_array().unwrap()).collect();
+    let lines = csv_lines(&golden_rule(&config, &["--format", "csv"]));
+    assert_eq!(lines.len(), rows.len());
+    for (line, row) in lines.iter().zip(rows) {
+        for (key, value) in row.as_object().unwrap() {
+            let cell = |key: &str| line[key].as_str();
+            match value {
+                _ if key == "wall_seconds" => {}
+                Value::Object(refusal) => {
+                    assert_eq!(cell(&format!("{key}_kind")), refusal["kind"]);
+                    assert_eq!(cell(&format!("{key}_reason")), refusal["reason"]);
+                }
+                Value::Null if key.ends_with("refusal") => {
+                    assert_eq!(cell(&format!("{key}_kind")), "", "{key}");
+                }
+                Value::Null => assert_eq!(cell(key), "", "{key}"),
+                Value::Number(number) => assert_eq!(cell(key).parse().ok(), number.as_f64()),
+                _ => assert_eq!(cell(key), value.as_str().unwrap()),
+            }
+        }
+    }
 }
 
 #[test]

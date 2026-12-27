@@ -215,7 +215,6 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
     let config = GoldenConfig::from_path(&arguments.config)?;
     refuse_text(&arguments, config.output.as_ref())?;
     let (format, output) = destination(&arguments, config.output.as_ref());
-    config.require_format(format)?;
     let report = golden_workflow::execute(&config)?;
     golden_workflow::write_or_print(&report, format, output)?;
     if let Some(warning) = report

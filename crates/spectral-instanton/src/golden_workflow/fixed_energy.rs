@@ -134,6 +134,9 @@ impl EnergyRecord {
     }
 }
 
+/// Kind of the refusal of a golden-rule probability above 1.
+const STRONG_COUPLING: &str = "strong-coupling";
+
 /// Why a row has no result, with the kind of the report.
 #[derive(Clone)]
 pub(super) struct NoResult {
@@ -159,6 +162,11 @@ impl NoResult {
             closed: true,
             ..self
         }
+    }
+
+    /// Whether this is the refusal of [`require_weak_coupling`].
+    pub fn is_strong_coupling(&self) -> bool {
+        self.kind == STRONG_COUPLING
     }
 
     pub fn refusal(&self) -> Refusal {
@@ -422,7 +430,7 @@ pub(super) fn require_weak_coupling(probability: f64) -> Result<(), NoResult> {
         return Ok(());
     }
     Err(NoResult::new(
-        "strong-coupling",
+        STRONG_COUPLING,
         format!(
             "the golden rule gives a probability of {probability:.3} to change the state, which is \
              above 1: the coupling is too strong for the golden rule here"
@@ -578,9 +586,10 @@ pub(super) fn flux(
 ) -> Result<Flux, SiError> {
     let coarsest = ElementLengths::of(&model.options(start));
     let mut start = start;
+    let mut has_rate = false;
     let solve = |elements: &ElementLengths, steps: usize| {
         let mut finer = elements.finer(None);
-        let mut no_path = false;
+        let no_value = Cell::new(false);
         let paths: RefCell<Vec<(f64, LobattoGoldenRate)>> = RefCell::default();
         let of_hessians = Cell::new(0.0_f64);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
@@ -592,8 +601,7 @@ pub(super) fn flux(
             };
             let found;
             (found, finer) = path_on(model, beta, coupling, elements, options);
-            no_path |= found.is_err();
-            let found = found?;
+            let found = found.inspect_err(|_| no_value.set(true))?;
             let of_this = found.error.hessians.unwrap_or(f64::INFINITY);
             of_hessians.set(of_hessians.get().max(of_this));
             cost.paths += 1;
@@ -607,6 +615,10 @@ pub(super) fn flux(
                 log: model.log_internal_flux(&found, beta),
                 error: found.error.total().unwrap_or(f64::INFINITY),
             };
+            // The rotation of a coarse path need not have a value.
+            if !sample.log.is_finite() {
+                no_value.set(true);
+            }
             paths.borrow_mut().push((beta, found));
             Ok(sample)
         };
@@ -623,10 +635,13 @@ pub(super) fn flux(
         });
         if let Ok(flux) = &found {
             start = flux.at.beta;
+            has_rate = true;
         }
-        // With a path at every temperature, a finer mesh does not find the one of the energy.
+        // With a flux at every temperature, a finer mesh does not find the one of the energy.
+        // The rate of a coarser mesh stays.
+        let another = has_rate || no_value.get();
         let found = match found {
-            Err(error) if no_path || matches!(error, SiError::Coarse(_)) => Err(error),
+            Err(error) if another || matches!(error, SiError::Coarse(_)) => Err(error),
             settled => Ok(settled),
         };
         (found, finer)
@@ -1075,5 +1090,62 @@ mod tests {
         assert_eq!(warning(35.0), None);
         let expected = "the rate at 955 K that this one comes from is 1.70 times the exact golden-rule rate of this model";
         assert_eq!(warning(50.0).as_deref(), Some(expected));
+    }
+
+    /// A bath without a flux on the coarsest mesh, or with one of a large error there. A finer
+    /// mesh then has the same flux at every temperature, which is that of no energy.
+    struct WithoutSomeRates {
+        bath: SpinBoson,
+        start: f64,
+        coarsest: usize,
+        has_coarsest: bool,
+    }
+
+    impl ThermalPaths for WithoutSomeRates {
+        fn path(
+            &self,
+            beta: f64,
+            coupling: f64,
+            options: &LobattoGoldenOptions,
+        ) -> Result<LobattoGoldenRate, SiError> {
+            let elements: usize = options.element_shares.iter().flatten().map(Vec::len).sum();
+            let is_coarsest = elements == self.coarsest;
+            if self.has_coarsest && !is_coarsest {
+                return self.bath.path(self.start, coupling, options);
+            }
+            let mut found = self.bath.path(beta, coupling, options)?;
+            if self.has_coarsest {
+                found.error.path = 0.02;
+            } else if is_coarsest {
+                found.log_rate_times_zr = f64::NAN;
+            }
+            Ok(found)
+        }
+    }
+
+    #[test]
+    fn a_mesh_without_a_flux_leaves_the_rate_of_the_others() {
+        let bath = SpinBoson::debye(12, 40.0 * KCAL_MOL, 2.278e-3, 10.0 * KCAL_MOL).unwrap();
+        let energy = 10.0 * KCAL_MOL;
+        let start = bath.start(energy).unwrap();
+        let coarsest = ElementLengths::of(&bath.options(start)).count();
+        let at_energy = |model: &dyn ThermalPaths| {
+            let mut cost = Cost::default();
+            let found = flux(model, bath.surface_energy(energy), start, 5e-5, &mut cost);
+            (found.unwrap().at, cost.paths)
+        };
+        let without = |has_coarsest: bool| WithoutSomeRates {
+            bath: bath.clone(),
+            start,
+            coarsest,
+            has_coarsest,
+        };
+        let (whole, once) = at_energy(&bath);
+        let (kept, paths) = at_energy(&without(true));
+        assert!(kept.error > 0.01 && paths > once, "{paths} and {once}");
+        assert!((kept.log - whole.log).abs() < 1e-9);
+        let (finer, _) = at_energy(&without(false));
+        assert!(finer.error < 0.01, "{}", finer.error);
+        assert!((finer.log - whole.log).abs() < 0.01);
     }
 }

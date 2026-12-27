@@ -622,10 +622,11 @@ With =determinant = "interpolated"= as well, the whole rate at 100 K takes 11 67
 The largest printed error of =ln κ= that you accept, as an absolute number. A temperature whose error comes out larger is refused, with the exceptions below. A larger target costs less, by a little or by a lot (see the table). Half of it is the tolerance of the orbit and half that of the determinant, and =determinant = "interpolated"= adds points until =ln κ= changes by less than a tenth of it.
 
 - *It bounds the numerical error only.* The error of the semiclassical approximation is a different number, =recommended.bar=, and mostly the larger one. A target far below it buys digits that the theory does not have.
-- *The exceptions.* The target does not limit three errors, and they do not refuse the temperature. When one of them lifts the printed error above the target, the text report writes =(above the target)= beside the error and gives the reason below the table, and =stopping_bar.target_met= is false in JSON and CSV.
+- *The exceptions.* The target does not limit four errors, and they do not refuse the temperature. When one of them lifts the printed error above the target, the text report writes =(above the target)= beside the error and gives the reason below the table, and =stopping_bar.target_met= is false in JSON and CSV.
   - An rgpot engine can form its products from differences of forces. The error that the step of the difference makes, =stopping_bar.products=, is known only after the rate was accepted and is added to the printed error then. So is what noise of the forces leaves of the distance to [[file:output.org][the saddle]].
-  - Noise in those forces can stop the determinant from converging. It has a limit of its own, 0.01, see [[*=kind = "rgpot"=][below]].
+  - Noise in those forces can stop the determinant from converging. It has a limit of its own, 0.01, or 1 where the forces are too noisy for the orbit as well, see [[*=kind = "rgpot"=][below]].
   - The integrals over a soft bend and over an internal rotation have errors of their own.
+  - Forces can be too noisy for the target, because the self-consistent field of the engine ends early. The search then takes the smallest target that the noise allows and goes on from the orbit that it has. The printed error grows with it, and the reason says how much smaller the noise has to be. See [[file:limitations.org][limitations]].
 - *A refused temperature is repeated with the default target.* Close to the crossover temperature the orbit is short, and a search with a loose tolerance can end on the saddle point or miss the orbit. The row then has =evaluations.orbit_fallback= with the reason, and the calls of both runs are counted. A loose target therefore refuses nothing that the default accepts.
 - *The part of the orbit is an allowance and not a bound.* The search stops at a residual, and half of =target= stands for what the rest does to =ln κ=. With =orbit = "direct"= that error is measured, and one above the allowance widens the bar. What the finite cosine series of the orbit leaves out is estimated from the residual that twice the cosines show. Above a tenth of the allowance the orbit takes one correction with twice the cosines. Close to the crossover of a low barrier this matters: for the Eckart barrier with =opacity = 2= and a crossover temperature of 100 K the error at 88.1 K is 2e-6 beside a bar of 5.1e-5, and 5.8e-5 without the correction. A target above the default is searched with half of the allowance to leave a margin.
 - *What it saves depends on* =determinant=. The table shows H + CH4 on the =cbe= surface in gradients, with two gradients for a Hessian-vector product. The real error of every rate in it is below =4e-5=.
@@ -753,7 +754,7 @@ The estimate is a cautious one and not a bound. It adds sizes where errors can c
 
 Noise in the forces enters a product divided by the step. The forces of an electronic-structure code are converged to a threshold and carry such noise, so ="two-call"= needs a larger step there than its default. Vary =hvp_step_bohr= on one temperature before relying on it. It has no meaning with ="exact"= and is refused.
 
-*Noise that stops the determinant.* The determinant is extrapolated from grids with more and more points, and noise in the products ends that after a few of them. Such a row is measured before it is refused: the products of the first four grids are taken again with half the step, which moves every point, and what the determinant changes by is the noise. The row then gets the rate of the grid with the smallest bar. The noise is in =determinant= and =continuum_estimate= of =stopping_bar=, and it may take up to 0.01 of =ln κ=. The bar is an estimate from four samples and no bound. For HCOH with AM1 at 500 K and the self-consistent field converged to 10^{-6}, =ln κ= is 4.4212 with a bar of 0.0029, against 4.4209 from a much tighter field. It takes about twice the force calls.
+*Noise that stops the determinant.* The determinant is extrapolated from grids with more and more points, and noise in the products ends that after a few of them. Such a row is measured before it is refused: the products of the first four grids are taken again with half the step, which moves every point, and what the determinant changes by is the noise. The row then gets the rate of the grid with the smallest bar. The noise is in =determinant= and =continuum_estimate= of =stopping_bar=, and it may take up to 0.01 of =ln κ=, or up to 1 where the forces are too noisy for the orbit as well. The bar is an estimate from four samples and no bound. For HCOH with AM1 at 500 K and the self-consistent field converged to 10^{-6}, =ln κ= is 4.4212 with a bar of 0.0029, against 4.4209 from a much tighter field. It takes about twice the force calls.
 
 More noise than that is refused with =product_noise=, and the message names two settings. A tighter self-consistent field in the settings of the engine lowers the noise of the forces. A longer =hvp_step_bohr= divides it by the step: for HCOH, 0.02 in place of 0.005 made the products about nine times quieter, at the price of a larger error of the step, which =stopping_bar.products= shows. With =strictness = "certified"= noise gets no such bar and the row stays refused.
 
@@ -2243,6 +2244,16 @@ The cosine series of an orbit converges fast only on a surface whose higher deri
 
 With =strictness = "certified"= the search can then need more cosines than its limit of 4096. The temperature is refused with the kind =insufficient-resolution= and a reason that starts with =cosine_limit=. This happens for collinear H + H_{2} on the LSTH surface at 80 % of the crossover temperature. The refusal says nothing against the surface or the geometry. =strictness = "production"= has a wider tolerance for the orbit and needs far fewer cosines, but its determinant has a tolerance of its own, which such a surface can also miss.
 
+* An orbit is as exact as the forces
+An engine ends its self-consistent field at a limit, and what is left of the error changes from one geometry to the next. The orbit is where a weighted sum of forces is zero, so it is known only up to the same sum of their errors. More cosines do not help: they let in as much noise as they average out. The search recognises this when it no longer comes closer. It then takes the smallest target that the noise allows and finishes with that one.
+
+- *The rate has a larger bar, and says so.* =stopping_bar.target_met= is false, =force_noise= is the size of the noise and =above_target= says how much smaller it has to be. A converged field is the better way: in NWChem set =thresh 1e-7=.
+- *It was tested on H + H_{2}.* With NWChem at =thresh 1e-4=, its default, and at =thresh 3e-5=, both searches gave a rate at 200, 300 and 400 K. The error of =ln κ= was 0.002 to 0.005 and the bar 0.004 to 0.026. Random errors of 3e-7 to 1e-5 hartree/bohr were tested at 150, 200 and 300 K, and with H + CH_{4} errors of 2e-8 to 2e-6 at 150 and 300 K. No rate was outside its bar.
+- *A large bar is still a rate.* With Hessians from differences of such forces the bar can exceed 1, a factor of 3 in the rate. Read it before you use the number.
+- *An error that is alike along the whole path is not seen.* It looks like the surface itself, and the bar does not hold it.
+- *A target above 0.1 is not taken.* Where the noise asks for more, the temperature is refused with the kind =force-noise=.
+- =strictness = "certified"= has no larger target. The row is then calculated with ="production"=, and its =status= is =noise-limited=.
+
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
 
@@ -2948,7 +2959,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 | Status | Meaning                                                                     |
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
-| 3      | The report was written and every row is =refused=.                          |
+| 3      | The report was written and no row is =ok=: each is =refused= or =noise-limited=. |
 | 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
@@ -3021,7 +3032,7 @@ Null for the =orbit= command and with =uniform = false=.
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
-| =status=        | string         | =ok= when the row has a rate, else =refused=.   |
+| =status=        | string         | =ok= when the row has a rate, else =refused=. =noise-limited= when the row asked for =strictness = "certified"= and has the rate of ="production"=, because the forces are too noisy for more. |
 | =recommended=   | object or null | The value to use, and why.                      |
 | =warning=       | string or null | What can make the rate wrong by more than its bar. |
 | =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
@@ -3204,8 +3215,10 @@ All in units of =ln κ=. Each is null where the plain rate was refused. These ar
 | =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
 | =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
-| =target_met= | Whether =total= is at most the =target= of the run. It can be false in an accepted row for three reasons: =products=, noise of the forces in the determinant, and the integral over a soft bend or an internal rotation. |
+| =target_met= | Whether =total= is at most the =target= of the run. It can be false in a row with a rate for four reasons: =products=, noise of the forces in the determinant, noise of the forces in the orbit, and the integral over a soft bend or an internal rotation. Always false in a =noise-limited= row. |
 | =above_target= | The reason when =target_met= is false, otherwise null. |
+| =force_noise= | Typical error of one component of a force, in hartree/bohr, that changes from one geometry to the next. Only where it kept the orbit from the target, otherwise null. =orbit= then belongs to the smallest target that this noise allows. |
+| =force_noise_allowed= | The =force_noise= with which the target can be reached, in hartree/bohr. Null with =force_noise=. |
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
 
@@ -3269,7 +3282,7 @@ Where the plain rate was refused each of these fields is null.
 ** =refusal= and =plain_refusal=
 | Field    | Meaning                                                                                                                                                      |
 |----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =insufficient-memory=, =numerical-refusal=. |
+| =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =insufficient-memory=, =force-noise=, =numerical-refusal=. |
 | =reason= | The message of the underlying error.                                                                                                                         |
 
 * Rate constants
@@ -3349,7 +3362,8 @@ uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
 uniform_bar_zero_point_push, uniform_zero_point_push,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
 bend_estimate_shift, bend_estimate_refusal, total_forces,
-total_hvps, total_hessians, total_gradient_equivalents, warning, charge, charge_note
+total_hvps, total_hessians, total_gradient_equivalents, warning, charge, charge_note,
+force_noise, force_noise_allowed
 #+end_src
 
 With =[rate_constant]= these follow:
@@ -3608,6 +3622,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "above_target": null,
         "continuum_estimate": 3.018319364613294e-8,
         "determinant": 6.617444900424222e-24,
+        "force_noise": null,
+        "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 6.268279838284546e-12,
@@ -3691,6 +3707,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "above_target": null,
         "continuum_estimate": 8.000006348769544e-9,
         "determinant": 1.6543612251060553e-24,
+        "force_noise": null,
+        "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 2.855338721085438e-11,
@@ -3751,7 +3769,7 @@ Expected: one row at 150 K with =status= =ok=, =ln_kappa= =1114.3970945222256=, 
 | Status | Meaning                                                          |
 |--------+------------------------------------------------------------------|
 | 0      | The report was written and at least one temperature has a rate.  |
-| 3      | The report was written and every temperature in it was refused.  |
+| 3      | The report was written and no temperature has the rate that was asked for. |
 | 2      | The configuration could not be read, or the run could not start. |
 
 * Optional: H + CH4 on the CBE surface

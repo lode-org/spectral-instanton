@@ -113,6 +113,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "above_target": null,
         "continuum_estimate": 3.018319364613294e-8,
         "determinant": 6.617444900424222e-24,
+        "force_noise": null,
+        "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 6.268279838284546e-12,
@@ -196,6 +198,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "above_target": null,
         "continuum_estimate": 8.000006348769544e-9,
         "determinant": 1.6543612251060553e-24,
+        "force_noise": null,
+        "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 2.855338721085438e-11,
@@ -256,7 +260,7 @@ Expected: one row at 150 K with =status= =ok=, =ln_kappa= =1114.3970945222256=, 
 | Status | Meaning                                                          |
 |--------+------------------------------------------------------------------|
 | 0      | The report was written and at least one temperature has a rate.  |
-| 3      | The report was written and every temperature in it was refused.  |
+| 3      | The report was written and no temperature has the rate that was asked for. |
 | 2      | The configuration could not be read, or the run could not start. |
 
 * Optional: H + CH4 on the CBE surface

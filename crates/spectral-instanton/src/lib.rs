@@ -263,6 +263,7 @@ mod orbit_energy;
 mod orbit_file;
 pub use orbit_file::{write_orbit_file, OrbitFile};
 mod orbit_response;
+mod path_derivatives;
 mod pbc;
 mod pes;
 mod preconditioner;

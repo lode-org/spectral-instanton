@@ -22,7 +22,8 @@
 //! rigid motions, so a point takes six products fewer than coordinates.
 //!
 //! The orbit search is the one of the caller's [`ColdCurvature`]. It runs once,
-//! and every set of points takes the determinant on its orbit.
+//! and every set of points takes the determinant on its orbit. The Morse index is
+//! tested with the points whose rate is accepted.
 
 use std::f64::consts::PI;
 
@@ -53,7 +54,8 @@ const LEVELS: [usize; 7] = [5, 9, 17, 33, 65, 129, 257];
 const MISSING_MARGIN: f64 = 3.0;
 
 /// A refusal on fewer points may come from the interpolation. From this level
-/// on it is returned when the level before refused as well.
+/// on it is returned when the level before refused as well, and one of the Morse
+/// index at once.
 const TRUSTED_REFUSAL: usize = 65;
 
 /// Samples of the path that measure its length.
@@ -167,42 +169,47 @@ fn converged<P: Pes>(
     let mut response: Option<f64> = None;
     let mut refusal: Option<SiError> = None;
     let mut above: Option<SiError> = None;
+    let limit = options.ln_kappa_target;
     for &nodes in &LEVELS {
         above = None;
+        let refused_before = refusal.take().is_some();
+        let mut found = None;
         fitted.measure(nodes)?;
-        match orbit.rate_with_options(&mut fitted, system, beta, options) {
-            Ok(mut rate) => {
-                // Where the determinant moved the orbit, the rate counts products
-                // that the fit gave. Forces that only the points before asked for
-                // are not in it.
-                rate.orbit_hvps = orbit.products();
-                rate.forces = orbit.forces() + fitted.asked.gradient;
+        match orbit.rate_of_index_one(&mut fitted, system, beta, options) {
+            Ok(rate) => {
                 let change = previous.map(|before| (rate.log_kappa - before).abs());
                 let missed = response.map(|response| response * fitted.fit.missing);
                 previous = Some(rate.log_kappa);
                 response = change.map(|change| change / fitted.fit.added);
-                refusal = None;
                 if let (Some(change), Some(missed)) = (change, missed) {
                     // Where the points before added nothing and these miss
                     // nothing, the product is no number and `max` takes the change.
                     let change = change.max(MISSING_MARGIN * missed);
-                    match settled(
-                        rate,
-                        nodes,
-                        change,
-                        fitted.asked.hessian,
-                        options.ln_kappa_target,
-                    ) {
-                        Ok(found) => return Ok(found),
+                    match settled(rate, nodes, change, fitted.asked.hessian, limit) {
+                        Ok(rate) => found = Some(rate),
                         Err(error) => above = Some(error),
                     }
                 }
             }
-            Err(error) => {
-                if fitted.surface_refused || (nodes >= TRUSTED_REFUSAL && refusal.is_some()) {
-                    return Err(error);
-                }
-                refusal = Some(error);
+            Err(error) if fitted.surface_refused => return Err(error),
+            Err(error) => refusal = Some(error),
+        }
+        // The index takes two spectra of a matrix with a row for every coefficient
+        // of the path. So it is tested on a rate that meets the target, and from
+        // the points on whose refusal is trusted.
+        if let Some(mut found) = found {
+            let path = &found.rate.coeff;
+            let (hessian_cond, kink_schur) =
+                orbit.test_index(&mut fitted, system, beta, options, path)?;
+            found.rate.morse_hessian_cond = hessian_cond;
+            found.rate.morse_kink_schur = kink_schur;
+            count(&mut found.rate, &orbit, &fitted.asked);
+            return Ok(found);
+        }
+        if nodes >= TRUSTED_REFUSAL {
+            orbit.test_index(&mut fitted, system, beta, options, coeff)?;
+            if refused_before && refusal.is_some() {
+                break;
             }
         }
     }
@@ -248,6 +255,16 @@ fn settled(
         nodes,
         change,
     })
+}
+
+/// Counts what the surface gave. The rate itself counts products of the fit
+/// where the determinant moved the orbit, and it does not know the forces that
+/// only the points before asked for.
+fn count(rate: &mut ColdRate, orbit: &FoundOrbit, asked: &CallCounter) {
+    rate.forces = orbit.forces() + asked.gradient;
+    rate.orbit_hvps = orbit.products();
+    rate.det_hvps = asked.hessian;
+    rate.hvps = rate.saddle_hvps + rate.orbit_hvps + rate.det_hvps;
 }
 
 /// The length of the polygon through `positions` up to each of them.
@@ -1176,11 +1193,15 @@ mod tests {
     const PROTONS: [f64; 2] = [1837.15; 2];
     const BARRIER: f64 = 0.015;
 
-    /// An Eckart barrier along `x` and a vibration along `y`, which is softer in
-    /// a place beside the top of the barrier.
+    const WAVENUMBER: f64 = 1.0 / 219_474.631_363_2;
+
+    /// An Eckart barrier along `x` and a vibration along `y`, whose spring
+    /// constant falls by the part `depth` of it at some places on the `x` axis.
     struct SoftPlace {
         frequency: f64,
+        places: &'static [f64],
         width: f64,
+        depth: f64,
     }
 
     impl SoftPlace {
@@ -1196,7 +1217,12 @@ mod tests {
                 ]
             };
             let top = bell(x, 0.6);
-            let soft = bell(x - 0.1, self.width).map(|part| -0.6 * part);
+            let mut soft = [0.0; 3];
+            for place in self.places {
+                for (sum, part) in soft.iter_mut().zip(bell(x - place, self.width)) {
+                    *sum -= self.depth * part;
+                }
+            }
             let spring = PROTONS[1] * self.frequency.powi(2);
             let stretch = 0.5 * spring * y * y;
             (
@@ -1237,20 +1263,24 @@ mod tests {
         }
     }
 
-    /// Asserts that the interpolated rate over the barrier with a soft place has
-    /// the direct one inside its bar.
+    const OVER_THE_SOFT_PLACE: ColdSystem<'static> = ColdSystem {
+        masses: &PROTONS,
+        x_ts: &[0.0, 0.0],
+        e_ts: BARRIER,
+        molecule: false,
+        periodic: false,
+    };
+
+    /// Asserts that the interpolated rate over the barrier with a soft place beside
+    /// its top has the direct one inside its bar.
     fn meets_the_direct_rate(wavenumber: f64, width: f64, temperature: f64, target: f64) {
-        let system = ColdSystem {
-            masses: &PROTONS,
-            x_ts: &[0.0, 0.0],
-            e_ts: BARRIER,
-            molecule: false,
-            periodic: false,
-        };
+        let system = OVER_THE_SOFT_PLACE;
         let beta = 1.0 / (KB_DEFAULT * temperature);
         let mut surface = SoftPlace {
-            frequency: wavenumber / 219_474.631_363_2,
+            frequency: wavenumber * WAVENUMBER,
+            places: &[0.1],
             width,
+            depth: 0.6,
         };
         let direct =
             cold_ln_kappa_with_options(&mut surface, &system, beta, ColdOptions::default())
@@ -1283,6 +1313,63 @@ mod tests {
     #[test]
     fn points_without_a_rate_do_not_hide_the_change_across_them() {
         meets_the_direct_rate(1500.0, 0.25, 93.0, LN_KAPPA_CERTIFICATION_BAR);
+    }
+
+    /// The vibration is unstable at both ends of the path. Its two negative modes
+    /// are even in time, so the determinant has the sign that it has for one.
+    #[test]
+    fn an_index_that_the_determinant_does_not_show_is_refused() {
+        let system = OVER_THE_SOFT_PLACE;
+        let beta = 1.0 / (KB_DEFAULT * 200.0);
+        let mut surface = SoftPlace {
+            frequency: 1500.0 * WAVENUMBER,
+            places: &[-0.7, 0.7],
+            width: 0.25,
+            depth: 2.0,
+        };
+        let mut options = ColdOptions::default();
+        let orbit = FoundOrbit::with_options(&mut surface, &system, beta, &mut options)
+            .expect("the path along the axis");
+        let rate = orbit.rate_of_index_one(&mut surface, &system, beta, &options);
+        assert!(rate.is_ok(), "{:?}", rate.err());
+
+        let direct =
+            cold_ln_kappa_with_options(&mut surface, &system, beta, ColdOptions::default());
+        let found = cold_ln_kappa_interpolated(&mut surface, &system, beta, ColdOptions::default());
+        for refused in [direct.err(), found.err()] {
+            assert!(
+                matches!(
+                    refused,
+                    Some(SiError::Index {
+                        expected: 1,
+                        found: 3,
+                        ..
+                    })
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// The index is tested on the points of the accepted rate alone, and its
+    /// condition number is the one of the direct route.
+    #[test]
+    fn an_accepted_rate_has_the_index_of_the_direct_one() {
+        proton(|system, beta| {
+            let mut well = CoupledWell::new(1.0);
+            let direct =
+                cold_ln_kappa_with_options(&mut well, system, beta, ColdOptions::default())
+                    .expect("direct rate");
+            let found = cold_ln_kappa_interpolated(&mut well, system, beta, ColdOptions::default())
+                .expect("interpolated rate");
+            let (here, there) = (found.rate.morse_hessian_cond, direct.morse_hessian_cond);
+            assert!(there > 1.0, "{there:.6e}");
+            assert!(
+                (here / there - 1.0).abs() < 1.0e-3,
+                "{here:.6e} beside {there:.6e}"
+            );
+            assert_eq!(found.rate.morse_kink_schur, direct.morse_kink_schur);
+        });
     }
 
     /// The coefficients of `1 / (5/4 - u)` halve from one to the next, so what

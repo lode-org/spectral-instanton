@@ -134,6 +134,9 @@ impl EnergyRecord {
     }
 }
 
+/// Kind of the refusal of a golden-rule probability above 1.
+const STRONG_COUPLING: &str = "strong-coupling";
+
 /// Why a row has no result, with the kind of the report.
 #[derive(Clone)]
 pub(super) struct NoResult {
@@ -159,6 +162,11 @@ impl NoResult {
             closed: true,
             ..self
         }
+    }
+
+    /// Whether this is the refusal of [`require_weak_coupling`].
+    pub fn is_strong_coupling(&self) -> bool {
+        self.kind == STRONG_COUPLING
     }
 
     pub fn refusal(&self) -> Refusal {
@@ -422,7 +430,7 @@ pub(super) fn require_weak_coupling(probability: f64) -> Result<(), NoResult> {
         return Ok(());
     }
     Err(NoResult::new(
-        "strong-coupling",
+        STRONG_COUPLING,
         format!(
             "the golden rule gives a probability of {probability:.3} to change the state, which is \
              above 1: the coupling is too strong for the golden rule here"

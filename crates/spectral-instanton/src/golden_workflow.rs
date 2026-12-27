@@ -1096,34 +1096,73 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
     cells.into()
 }
 
-fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
-    let failed = |error: csv::Error| SiError::runtime(format!("serialize CSV: {error}"));
-    let (mut columns, mut rows): (Vec<&str>, Vec<Vec<String>>) = match &report.results {
-        GoldenResults::Temperatures(rows) => {
-            (CSV_COLUMNS.into(), rows.iter().map(csv_cells).collect())
-        }
-        GoldenResults::Energies(rows) => (
-            fixed_energy::CSV_COLUMNS.into(),
-            rows.iter().map(fixed_energy::csv_cells).collect(),
-        ),
-        GoldenResults::CrossingTemperatures(rows) => (
-            crossing_point::THERMAL_COLUMNS.into(),
-            rows.iter().map(crossing_point::thermal_cells).collect(),
-        ),
-        GoldenResults::CrossingEnergies(rows) => (
-            crossing_point::ENERGY_COLUMNS.into(),
-            rows.iter().map(crossing_point::energy_cells).collect(),
-        ),
-    };
-    if let GoldenResults::Energies(records) = &report.results {
-        if records.iter().any(|row| row.angular_momentum.is_some()) {
-            columns.push("angular_momentum");
-            for (cells, record) in rows.iter_mut().zip(records) {
-                let momentum = record.angular_momentum.map(|j| j.to_string());
-                cells.push(momentum.unwrap_or_default());
+/// Rows with the names of their columns.
+struct Table {
+    columns: Vec<&'static str>,
+    rows: Vec<Vec<String>>,
+}
+
+impl Table {
+    fn of(results: &GoldenResults) -> Self {
+        let (columns, rows): (Vec<&str>, Vec<Vec<String>>) = match results {
+            GoldenResults::Temperatures(rows) => {
+                (CSV_COLUMNS.into(), rows.iter().map(csv_cells).collect())
+            }
+            GoldenResults::Energies(rows) => (
+                fixed_energy::CSV_COLUMNS.into(),
+                rows.iter().map(fixed_energy::csv_cells).collect(),
+            ),
+            GoldenResults::CrossingTemperatures(rows) => (
+                crossing_point::THERMAL_COLUMNS.into(),
+                rows.iter().map(crossing_point::thermal_cells).collect(),
+            ),
+            GoldenResults::CrossingEnergies(rows) => (
+                crossing_point::ENERGY_COLUMNS.into(),
+                rows.iter().map(crossing_point::energy_cells).collect(),
+            ),
+        };
+        let mut table = Self { columns, rows };
+        if let GoldenResults::Energies(records) = results {
+            if records.iter().any(|row| row.angular_momentum.is_some()) {
+                table.columns.push("angular_momentum");
+                for (cells, record) in table.rows.iter_mut().zip(records) {
+                    let momentum = record.angular_momentum.map(|j| j.to_string());
+                    cells.push(momentum.unwrap_or_default());
+                }
             }
         }
+        table
     }
+
+    /// The rows of `other` below these. A column that only one of the tables has is empty in the
+    /// rows of the other one.
+    fn append(&mut self, other: Self) {
+        for column in &other.columns {
+            if !self.columns.contains(column) {
+                self.columns.push(column);
+            }
+        }
+        for cells in &mut self.rows {
+            cells.resize(self.columns.len(), String::new());
+        }
+        self.rows.extend(other.rows.into_iter().map(|cells| {
+            let mut line = vec![String::new(); self.columns.len()];
+            for (column, cell) in other.columns.iter().zip(cells) {
+                let place = self.columns.iter().position(|own| own == column);
+                line[place.expect("a column of both tables")] = cell;
+            }
+            line
+        }));
+    }
+}
+
+fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
+    let failed = |error: csv::Error| SiError::runtime(format!("serialize CSV: {error}"));
+    let mut table = Table::of(&report.results);
+    if let Some(averages) = &report.averages {
+        table.append(Table::of(averages));
+    }
+    let Table { columns, rows } = table;
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer
         .write_record(REPORT_COLUMNS.iter().chain(&columns).chain([&LAST_COLUMN]))
@@ -1143,19 +1182,6 @@ fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
         .into_inner()
         .map_err(|error| SiError::runtime(format!("finish CSV: {error}")))?;
     String::from_utf8(bytes).map_err(|error| SiError::runtime(format!("CSV UTF-8: {error}")))
-}
-
-impl GoldenConfig {
-    /// Refuses CSV for energies and temperatures together, which are two tables.
-    pub fn require_format(&self, format: OutputFormat) -> Result<(), SiError> {
-        let both = self.temperatures.is_some() && self.energies_kcal_mol.is_some();
-        if both && matches!(format, OutputFormat::Csv) {
-            return Err(SiError::value(
-                "energies and temperatures together are two tables; use json, or csv with one of them",
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Write the report to `path`, or to standard output without one.

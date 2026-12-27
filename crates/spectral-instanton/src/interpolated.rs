@@ -172,6 +172,11 @@ fn converged<P: Pes>(
         fitted.measure(nodes)?;
         match orbit.rate_with_options(&mut fitted, system, beta, options) {
             Ok(mut rate) => {
+                // Where the determinant moved the orbit, the rate counts products
+                // that the fit gave. Forces that only the points before asked for
+                // are not in it.
+                rate.orbit_hvps = orbit.products();
+                rate.forces = orbit.forces() + fitted.asked.gradient;
                 let change = previous.map(|before| (rate.log_kappa - before).abs());
                 let missed = response.map(|response| response * fitted.fit.missing);
                 previous = Some(rate.log_kappa);
@@ -181,7 +186,6 @@ fn converged<P: Pes>(
                     // Where the points before added nothing and these miss
                     // nothing, the product is no number and `max` takes the change.
                     let change = change.max(MISSING_MARGIN * missed);
-                    rate.forces += fitted.asked.gradient;
                     match settled(
                         rate,
                         nodes,
@@ -624,7 +628,11 @@ struct Fitted<'p, P> {
     surface: &'p mut P,
     path: Path,
     fit: HessianFit,
-    /// Gradients and products that the determinant took.
+    /// The forces that the determinant asked for, with their question. It can
+    /// move the orbit by its last correction, and every set of points moves it to
+    /// the same place.
+    forces: Vec<(Vec<f64>, u8, PesDeriv)>,
+    /// Gradients and products that the surface gave.
     asked: CallCounter,
     /// The surface refused a question about the determinant.
     surface_refused: bool,
@@ -642,9 +650,21 @@ impl<'p, P: Pes> Fitted<'p, P> {
             path: Path::new(&roots, coeff, k_count, map, LENGTH_SAMPLES, PATH_CELLS)?,
             fit: HessianFit::new(NodeHessians::turns_freely(&*surface, system.molecule)),
             surface,
+            forces: Vec::new(),
             asked: CallCounter::default(),
             surface_refused: false,
         })
+    }
+
+    fn known(&self, xs: &[f64], deriv: u8) -> Option<PesDeriv> {
+        let mut forces = self.forces.iter();
+        let known = forces.find(|(at, order, _)| *order == deriv && at == xs);
+        known.map(|(_, _, answer)| answer.clone())
+    }
+
+    fn keep(&mut self, xs: &[f64], n_geom: usize, deriv: u8, answer: &PesDeriv) {
+        self.asked.add(n_geom, deriv.min(1));
+        self.forces.push((xs.to_vec(), deriv, answer.clone()));
     }
 
     fn measure(&mut self, nodes: usize) -> Result<(), SiError> {
@@ -656,7 +676,12 @@ impl<'p, P: Pes> Fitted<'p, P> {
 
 impl<P: Pes> Pes for Fitted<'_, P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
-        self.surface.evaluate(xs, n_geom, n_dof, deriv)
+        if let Some(answer) = self.known(xs, deriv) {
+            return answer;
+        }
+        let answer = self.surface.evaluate(xs, n_geom, n_dof, deriv);
+        self.keep(xs, n_geom, deriv, &answer);
+        answer
     }
 
     fn try_evaluate(
@@ -666,9 +691,15 @@ impl<P: Pes> Pes for Fitted<'_, P> {
         n_dof: usize,
         deriv: u8,
     ) -> Result<PesDeriv, SiError> {
-        self.surface
+        if let Some(answer) = self.known(xs, deriv) {
+            return Ok(answer);
+        }
+        let answer = self
+            .surface
             .try_evaluate(xs, n_geom, n_dof, deriv)
-            .inspect_err(|_| self.surface_refused = true)
+            .inspect_err(|_| self.surface_refused = true)?;
+        self.keep(xs, n_geom, deriv, &answer);
+        Ok(answer)
     }
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {

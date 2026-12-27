@@ -7534,6 +7534,16 @@ impl FoundOrbit {
         (&point.coeff, point.k_count, point.map)
     }
 
+    /// The gradients of the search.
+    pub(crate) fn forces(&self) -> u64 {
+        self.orbit.forces
+    }
+
+    /// The Hessian products of the search.
+    pub(crate) fn products(&self) -> u64 {
+        self.orbit.hvps
+    }
+
     /// The rate of [`cold_ln_kappa_with_options`] on this orbit, with the
     /// Hessians of `pes`.
     pub(crate) fn rate_with_options<P: Pes>(
@@ -26191,6 +26201,26 @@ pub(crate) mod tests {
             );
             assert!(error < 1e-5, "{kelvin}: {error:e}");
         }
+        Ok(())
+    }
+
+    /// The last of these orbits again. The interpolated determinant moves it for
+    /// every set of points. The surface gives the forces there once, and none of
+    /// the products that show the need for it.
+    #[test]
+    fn the_interpolated_determinant_counts_the_cost_of_a_moved_orbit() -> Result<(), SiError> {
+        let (mut pes, beta) = steep_barrier_at(59.6, 2.0);
+        let system = pes.system();
+        let (options, preconditioner) = (ColdOptions::default(), ColdPreconditioner::Saddle);
+        let orbit = cold_orbit(&mut pes, &system, beta, options, preconditioner)?;
+        let mut calls = crate::pes::CallTally::new(&mut pes);
+        let options = ColdOptions::default();
+        let rate = crate::cold_ln_kappa_interpolated(&mut calls, &system, beta, options)?.rate;
+        assert!(rate.forces > orbit.forces);
+        assert_eq!(calls.gradients, rate.forces);
+        assert_eq!(calls.products, rate.hvps);
+        let error = (rate.log_kappa - 7.064_836_795).abs();
+        assert!(error <= rate.bar && error < 1.0e-5, "{error:e}");
         Ok(())
     }
 

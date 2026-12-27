@@ -35,6 +35,17 @@ pub fn norm2(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+/// Take the part of `v` along each vector of the orthonormal `basis` out of it,
+/// one after another.
+pub fn project(v: &mut [f64], basis: &[Vec<f64>]) {
+    for q in basis {
+        let c = dot(q, v);
+        for (slot, value) in v.iter_mut().zip(q) {
+            *slot -= c * value;
+        }
+    }
+}
+
 pub fn to_col(a: &[f64], nrows: usize, ncols: usize) -> Vec<f64> {
     let mut c = vec![0.0; nrows * ncols];
     for j in 0..ncols {

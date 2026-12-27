@@ -24,7 +24,7 @@ use rgmin::{
 use rgsafemath_core::cospi_certified;
 
 use crate::error::SiError;
-use crate::linalg::{dot, norm2};
+use crate::linalg::{dot, norm2, project};
 use crate::forcegate::RgpotGate;
 use crate::galerkin::{self, dealias_m, KrylovTrace, ORBIT_STEPS};
 use crate::harmonics::half_turns;
@@ -1725,13 +1725,13 @@ where
         finite_norm(eta, "the MINRES forcing term")?;
         let stiff = free_ring_stiffness(beta, self.k, self.masses.len())?;
         let mut rhs_perp = rhs.to_vec();
-        project_out_many(&mut rhs_perp, soft);
+        project(&mut rhs_perp, soft);
         let run = galerkin::minres_preconditioned_open_traced(
             |direction| {
                 let mut projected = direction.to_vec();
-                project_out_many(&mut projected, soft);
+                project(&mut projected, soft);
                 let mut product = self.product_at(y, beta, &projected);
-                project_out_many(&mut product, soft);
+                project(&mut product, soft);
                 Ok(product)
             },
             &rhs_perp,
@@ -1750,7 +1750,7 @@ where
             galerkin::MinresOutcome::Breakdown { x, .. }
             | galerkin::MinresOutcome::Exhausted { x, .. } => {
                 let mut product = self.product_at(y, beta, &x);
-                project_out_many(&mut product, soft);
+                project(&mut product, soft);
                 let mut peak = 0.0_f64;
                 for (got, want) in product.iter().zip(&rhs_perp) {
                     let magnitude =
@@ -1768,7 +1768,7 @@ where
                 }
             }
         };
-        project_out_many(&mut step, soft);
+        project(&mut step, soft);
         for mode in soft {
             let image = self.product_at(y, beta, mode);
             let curvature = dot(mode, &image);
@@ -2344,15 +2344,6 @@ fn free_ring_stiffness(beta: f64, k: usize, n_dof: usize) -> Result<Vec<f64>, Si
         }
     }
     Ok(diag)
-}
-
-fn project_out_many(vector: &mut [f64], modes: &[Vec<f64>]) {
-    for mode in modes {
-        let coeff = dot(vector, mode);
-        for (slot, basis) in vector.iter_mut().zip(mode) {
-            *slot -= coeff * basis;
-        }
-    }
 }
 
 fn kinetic_y(beta: f64, mode: usize) -> f64 {

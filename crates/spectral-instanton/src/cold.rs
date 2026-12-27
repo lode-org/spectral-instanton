@@ -49,7 +49,7 @@ use crate::hvp_cheb::HillHessian;
 use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
 use crate::fdjet::HessianStepPair;
 use crate::galerkin::{self, cosine_pair_block, dealias_m, KrylovTrace, MinresOutcome, HALVING};
-use crate::linalg::{self, dot, norm2};
+use crate::linalg::{self, dot, norm2, project};
 use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
@@ -2384,15 +2384,6 @@ fn declared_orbit_basis(
     Err(SiError::runtime(
         "the orbit preconditioner has no generator for this derived rotation count",
     ))
-}
-
-fn project(v: &mut [f64], basis: &[Vec<f64>]) {
-    for q in basis {
-        let c = dot(q, v);
-        for (slot, value) in v.iter_mut().zip(q) {
-            *slot -= c * value;
-        }
-    }
 }
 
 /// `P D^{-1} J D^{-1} P v`, with `D` the square roots of the masses and `P` the

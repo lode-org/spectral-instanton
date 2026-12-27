@@ -266,6 +266,7 @@ pub enum GoldenRefusal {
     SeedLength { expected: usize, found: usize },
     /// `newton_tolerance` is not a positive finite number, or it is above 0.1 for
     /// a path on two Lobatto panels or on beads.
+    /// Or `newton_goal` is not a positive finite number.
     NewtonTolerance,
     /// An orbit sample is not a finite point, so the monodromy is not built.
     NonFiniteOrbit,

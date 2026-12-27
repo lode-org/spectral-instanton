@@ -6235,6 +6235,43 @@ fn declared_kink_schur(
     .resolved()?)
 }
 
+/// Cosines of the basis in which the index of a point is counted.
+///
+/// An orbit behind a jump of the force was accepted before the doubling that
+/// measures its tail. Its index is that of the accepted basis: the matrix of
+/// the doubled one takes eight times as long to diagonalize.
+fn index_cosines(point: &Point, local: &Local) -> usize {
+    match &local.correction {
+        Some(last) if last.beyond > 0.0 => point.k_count / 2,
+        _ => point.k_count,
+    }
+}
+
+/// The rigid directions of `local` in the first `k_count` cosines.
+fn index_rigid(
+    point: &Point,
+    local: &Local,
+    k_count: usize,
+    d: usize,
+) -> Result<Vec<Vec<f64>>, SiError> {
+    let mut rigid = local.rigid.clone();
+    if rigid
+        .iter()
+        .any(|direction| direction.len() != point.k_count * d)
+    {
+        return Err(SiError::runtime(
+            "a rigid generator does not match the Jacobian",
+        ));
+    }
+    if k_count < point.k_count {
+        for direction in &mut rigid {
+            direction.truncate(k_count * d);
+        }
+        orthonormal_generators(&mut rigid, k_count * d)?;
+    }
+    Ok(rigid)
+}
+
 /// Negative inertia of `P D^{-1} J D^{-1} P`.
 ///
 /// `J` is the chirped action Jacobian. `D` is the mass on each coefficient
@@ -6251,8 +6288,9 @@ fn projected_morse_index<P: Pes>(
     resolution: MorseResolution,
 ) -> Result<ProjectedMorse, SiError> {
     let d = masses.len();
-    let k_count = point.k_count;
+    let k_count = index_cosines(point, local);
     let n = k_count * d;
+    let rigid = index_rigid(point, local, k_count, d)?;
     let nodal = match (measured, &local.curvature) {
         (Some(measured), _) => Some(measured),
         (None, Some(_)) => None,
@@ -6290,15 +6328,8 @@ fn projected_morse_index<P: Pes>(
             weighted[column * n + row] = mean;
         }
     }
-    for direction in &local.rigid {
-        if direction.len() != n {
-            return Err(SiError::runtime(
-                "a rigid generator does not match the Jacobian",
-            ));
-        }
-    }
     let raw_values = linalg::eigvalsh_values(&weighted, n)?;
-    let mut projected = project_symmetric(&weighted, n, &local.rigid);
+    let mut projected = project_symmetric(&weighted, n, &rigid);
     let mut scale = 0.0_f64;
     for i in 0..n {
         scale = scale.max(projected[i * n + i].abs());
@@ -6311,7 +6342,7 @@ fn projected_morse_index<P: Pes>(
     if scale == 0.0 {
         scale = 1.0;
     }
-    for direction in &local.rigid {
+    for direction in &rigid {
         for row in 0..n {
             let left = scale * direction[row];
             for column in 0..n {
@@ -6334,7 +6365,7 @@ fn projected_morse_index<P: Pes>(
         {
             return Err(SiError::numeric(NumericRefusal::UncertifiedRate));
         }
-        let xphi = chirp::grid_series(&point.coeff, k_count, d, &local.grid, 1)?;
+        let xphi = chirp::grid_series(&point.coeff, point.k_count, d, &local.grid, 1)?;
         let nodes = local.grid.nodes();
         let mut xdot = vec![0.0; nodes * d];
         let mut durations = Vec::with_capacity(nodes);
@@ -6354,7 +6385,7 @@ fn projected_morse_index<P: Pes>(
             }
         }
         let mut vkink = crate::dct::cc_project(&xdot, local.grid.m, k_count, d, PI)?;
-        project(&mut vkink, &local.rigid);
+        project(&mut vkink, &rigid);
         let vnorm = norm(&vkink);
         if xdot.iter().any(|value| !value.is_finite())
             || durations.iter().any(|value| !value.is_finite())
@@ -6369,7 +6400,7 @@ fn projected_morse_index<P: Pes>(
             for val in &mut vkink {
                 *val /= vnorm;
             }
-            let mut basis_with_kink = local.rigid.clone();
+            let mut basis_with_kink = rigid.clone();
             basis_with_kink.push(vkink.clone());
             let mut trans = project_symmetric(&weighted, n, &basis_with_kink);
             for direction in &basis_with_kink {
@@ -6395,10 +6426,10 @@ fn projected_morse_index<P: Pes>(
             // (Cauchy interlacing). With every eigenvalue of the deflated
             // matrix resolved, one open eigenvalue is the kink's own, and the
             // sign of its Schur complement below counts it.
-            if raw.unresolved > local.rigid.len() + 1 {
+            if raw.unresolved > rigid.len() + 1 {
                 return Err(SiError::unresolved_morse(
                     raw.negative,
-                    raw.unresolved - local.rigid.len(),
+                    raw.unresolved - rigid.len(),
                     tolerance,
                     raw.smallest_abs,
                 ));
@@ -6416,7 +6447,7 @@ fn projected_morse_index<P: Pes>(
                 psi_dot_star[a] =
                     (xdot[(t_star + 1) * d + a] - xdot[(t_star - 1) * d + a]) / dt_span;
             }
-            let sigma_fj = if local.rigid.is_empty() {
+            let sigma_fj = if rigid.is_empty() {
                 sector_det::fj_grid_kink_schur(
                     &durations,
                     &curvatures,
@@ -6601,10 +6632,10 @@ fn projected_morse_index<P: Pes>(
                     restricted.smallest_abs,
                 ));
             }
-            if raw.unresolved > local.rigid.len() {
+            if raw.unresolved > rigid.len() {
                 return Err(SiError::unresolved_morse(
                     raw.negative,
-                    raw.unresolved - local.rigid.len(),
+                    raw.unresolved - rigid.len(),
                     tolerance,
                     raw.smallest_abs,
                 ));
@@ -6624,7 +6655,7 @@ fn projected_morse_index<P: Pes>(
     // Nested principal spaces give an a-posteriori geometric-tail gate for
     // the lowest Ritz value. This certifies the observed finite-basis
     // contraction; it is not an infinite-dimensional convergence proof.
-    let widths = nested_morse_widths(point.k_count, d)?;
+    let widths = nested_morse_widths(k_count, d)?;
     let mut values = [0.0; 3];
     let mut arithmetic = [0.0; 3];
     for (level, width) in widths.into_iter().enumerate() {

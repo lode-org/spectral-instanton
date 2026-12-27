@@ -135,6 +135,57 @@ struct Stiffer {
     drop: f64,
 }
 
+impl Stiffer {
+    /// Opacity `beta_c`, and the frequencies in units of `1/β_c`.
+    fn new(beta_c: f64, far: f64, drop: f64) -> Self {
+        Self {
+            mass: 2.0 * (beta_c / (2.0 * PI)).powi(2),
+            far: far / beta_c,
+            drop: drop / beta_c,
+        }
+    }
+
+    /// The rate from the orbit at `ratio` alone.
+    fn alone(&mut self, beta_c: f64, ratio: f64) -> CrossoverRate {
+        let masses = [self.mass; 2];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0; 2],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = ratio * beta_c;
+        let plain = cold_ln_kappa(self, &system, beta).expect("orbit");
+        OwnOrbit::new(self, &system, beta, beta_c, &plain)
+            .and_then(|orbit| orbit.uniform())
+            .expect("uniform")
+    }
+
+    /// The usual orbits and the closer ones.
+    fn families(mut self, beta_c: f64) -> [CrossoverFamily; 2] {
+        let masses = [self.mass; 2];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0; 2],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let usual =
+            CrossoverFamily::new(&mut self, &system, beta_c, ColdOptions::default).expect("orbits");
+        let closer = CrossoverFamily::closer(
+            &mut self,
+            &system,
+            beta_c,
+            ColdOptions::default,
+            &usual.orbits,
+        )
+        .expect("closer orbits");
+        [usual, closer]
+    }
+}
+
 impl Pes for Stiffer {
     fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
         let mut energy = vec![];
@@ -189,16 +240,11 @@ struct Noisy {
 }
 
 impl Noisy {
-    fn differenced(&self, x: &[f64], v: &[f64], salt: u64) -> Vec<f64> {
-        let mut state = salt;
-        for value in x.iter().chain(v) {
-            state = (state ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            state ^= state >> 29;
-        }
-        state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        let unit = ((state ^ (state >> 32)) >> 11) as f64 / (1_u64 << 52) as f64 - 1.0;
+    /// The noise changes fast along the path, but rounding does not change it, so
+    /// that every machine has the same noise.
+    fn differenced(&self, x: &[f64], v: &[f64], phase: f64) -> Vec<f64> {
         let mut product = self.barrier.hessian_times(x, v);
-        product[0] += self.noise * unit * v[0];
+        product[0] += self.noise * (1.0e4 * x[0] + phase).sin() * v[0];
         product
     }
 }
@@ -214,12 +260,12 @@ impl Pes for Noisy {
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.since += 1;
-        Ok(self.differenced(x, v, 0x51))
+        Ok(self.differenced(x, v, 0.9))
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.since = 0;
-        Ok(Some(self.differenced(x, v, 0xa7)))
+        Ok(Some(self.differenced(x, v, 2.9)))
     }
 }
 
@@ -424,7 +470,9 @@ fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
 
 /// Noise that is too large ends the determinant with its own refusal, and no
 /// search for a corner follows the measurement of the noise. Small noise does not
-/// hide a corner, and is in the bar of the grid that has it as a node.
+/// hide a corner. Where the grid with the corner as a node converges beside the
+/// noise, the rate gives it as the change with the products, and in its bar where
+/// it does not.
 #[test]
 fn noise_of_the_products_starts_no_search_for_a_corner() {
     let run = |profile: Profile, noise: f64| {
@@ -437,7 +485,7 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
         let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
         (rate, surface.since)
     };
-    let (refused, since) = run(narrow, 1e-3);
+    let (refused, since) = run(narrow, 1e-2);
     let refusal = refused.expect_err("noise above the limit").to_string();
     assert!(
         refusal.starts_with("sector_refusal:product_noise:"),
@@ -445,14 +493,20 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
     );
     assert_eq!(since, 0, "products after the noise was known");
     let quiet = run(ridge::<10>, 0.0).0.expect("quiet corner");
-    let noisy = run(ridge::<10>, 1e-5).0.expect("noisy corner");
-    let change = (noisy.log_kappa - quiet.log_kappa).abs();
-    assert!(
-        noisy.bar > 2.0 * quiet.bar && change < noisy.bar,
-        "{change:e} {:e} {:e}",
-        noisy.bar,
-        quiet.bar
-    );
+    assert_eq!(quiet.product_change, Some(0.0));
+    for (noise, converges) in [(1e-5, true), (1e-4, false)] {
+        let noisy = run(ridge::<10>, noise).0.expect("noisy corner");
+        let change = (noisy.log_kappa - quiet.log_kappa).abs();
+        let measured = noisy.product_change.unwrap_or(0.0);
+        let place = format!("{noise:e}: {change:e} {:e} {measured:e}", noisy.bar);
+        assert_eq!(noisy.product_change.is_some(), converges, "{place}");
+        assert!(change < noisy.bar + measured, "{place}");
+        if converges {
+            assert!(measured > 0.0, "{place}");
+        } else {
+            assert!(noisy.bar > 2.0 * quiet.bar, "{place}");
+        }
+    }
 }
 
 #[test]
@@ -527,35 +581,13 @@ fn a_barrier_that_narrows_too_fast_is_refused_above_the_crossover() {
 #[test]
 fn closer_orbits_agree_with_the_usual_ones_and_refuse_the_same_barrier() {
     let beta_c = 12.0;
-    let mass = 2.0 * (beta_c / (2.0 * PI)).powi(2);
-    let mut surface = Stiffer {
-        mass,
-        far: 30.0 / beta_c,
-        drop: 2.0 / beta_c,
-    };
+    let surface = Stiffer::new(beta_c, 30.0, 2.0);
     let lower = Eckart {
         barrier: 1.0 - 0.5 * surface.drop,
         width: 1.0,
-        mass,
+        mass: surface.mass,
     };
-    let masses = [mass; 2];
-    let system = ColdSystem {
-        masses: &masses,
-        x_ts: &[0.0; 2],
-        e_ts: 1.0,
-        molecule: false,
-        periodic: false,
-    };
-    let usual =
-        CrossoverFamily::new(&mut surface, &system, beta_c, ColdOptions::default).expect("orbits");
-    let closer = CrossoverFamily::closer(
-        &mut surface,
-        &system,
-        beta_c,
-        ColdOptions::default,
-        &usual.orbits,
-    )
-    .expect("closer orbits");
+    let [usual, closer] = surface.families(beta_c);
     assert_eq!(closer.orbits[2..], usual.orbits[..2]);
     for ratio in [0.5, 0.7, 0.9, 1.1] {
         let exact = exact_eckart_rate(&lower, 1.0 / (KB_DEFAULT * ratio * beta_c))
@@ -588,6 +620,152 @@ fn closer_orbits_agree_with_the_usual_ones_and_refuse_the_same_barrier() {
     )
     .and_then(|family| family.uniform(0.7 * case.beta_c));
     assert!(refusal.is_err());
+}
+
+/// Exact `ln κ` of [`Stiffer`] from two-dimensional scattering, as `(β_c, far β_c,
+/// drop β_c)` with the values at `β/β_c` = 0.5, 0.7, 0.9, 1 and 1.1.
+const STIFFER: [([f64; 3], [f64; 5]); 5] = [
+    ([12.0, 17.6, 8.6], [0.298, 0.557, 0.894, 1.096, 1.320]),
+    ([12.0, 30.0, 8.6], [0.310, 0.568, 0.908, 1.111, 1.337]),
+    ([20.0, 30.0, 8.6], [0.359, 0.700, 1.188, 1.502, 1.871]),
+    ([12.0, 30.0, 5.4], [0.365, 0.680, 1.104, 1.360, 1.649]),
+    ([12.0, 30.0, 2.0], [0.425, 0.803, 1.322, 1.642, 2.007]),
+];
+
+#[test]
+fn the_bar_covers_a_mode_that_is_much_stiffer_along_the_orbit() {
+    for ([beta_c, far, drop], exact) in STIFFER {
+        let [usual, _] = Stiffer::new(beta_c, far, drop).families(beta_c);
+        for (ratio, exact) in [0.5, 0.7, 0.9, 1.0, 1.1].into_iter().zip(exact) {
+            let rate = usual.uniform(ratio * beta_c).expect("uniform");
+            let place = format!("opacity {beta_c}, far {far}, drop {drop}, β/βc {ratio}");
+            assert_covers(&rate, exact, &place);
+            assert!(rate.bar.total() < 1.0, "{place}: {:?}", rate.bar);
+        }
+    }
+}
+
+#[test]
+fn a_mode_that_takes_most_of_the_barrier_away_is_refused_by_name() {
+    let beta_c = 12.0;
+    for family in Stiffer::new(beta_c, 17.6, 8.6).families(beta_c) {
+        for refusal in [
+            family.uniform(beta_c / 3.0).expect_err("uniform"),
+            family.bounded(beta_c / 3.0).expect_err("bounded"),
+        ] {
+            assert!(
+                refusal.to_string().contains("stiffer along the orbits"),
+                "{refusal}"
+            );
+        }
+    }
+}
+
+/// The same below the crossover, where a row has its own orbit, as `β/β_c` and
+/// `ln κ`.
+const STIFFER_BELOW: [([f64; 3], [[f64; 2]; 4]); 4] = [
+    (
+        [20.0, 30.0, 8.6],
+        [[1.1, 1.871], [1.22, 2.399], [1.35, 3.090], [1.49, 3.987]],
+    ),
+    (
+        [40.0, 30.0, 8.6],
+        [[1.1, 2.640], [1.22, 3.687], [1.35, 5.243], [1.49, 7.431]],
+    ),
+    (
+        [30.0, 30.0, 14.0],
+        [[1.11, 2.011], [1.22, 2.594], [1.35, 3.468], [1.49, 4.670]],
+    ),
+    (
+        [40.0, 36.0, 16.0],
+        [[1.11, 2.273], [1.22, 3.024], [1.35, 4.216], [1.49, 5.928]],
+    ),
+];
+
+#[test]
+fn the_bar_of_one_orbit_covers_a_mode_that_is_stiffer_along_it() {
+    let mut shares = vec![];
+    for ([beta_c, far, drop], exact) in STIFFER_BELOW {
+        for [ratio, exact] in exact {
+            let rate = Stiffer::new(beta_c, far, drop).alone(beta_c, ratio);
+            let place = format!("opacity {beta_c}, far {far}, drop {drop}, β/βc {ratio}");
+            assert_covers(&rate, exact, &place);
+            assert!(rate.bar.total() < 0.9, "{place}: {:?}", rate.bar);
+            assert!(rate.bar.zero_point_push > 0.0, "{place}: {:?}", rate.bar);
+            shares.push(rate.zero_point_push);
+        }
+    }
+    // The term is in the bar alone where that holds it, and else in the value.
+    assert_eq!(shares[..2], [0.0; 2]);
+    assert!(shares[11] > 0.3, "{shares:?}");
+}
+
+/// The zero-point energy has nothing to push where the mode keeps its frequency.
+#[test]
+fn a_mode_that_keeps_its_frequency_adds_nothing_to_the_bar_of_the_push() {
+    for ratio in [1.11, 1.49, 2.5] {
+        let rate = Stiffer::new(20.0, 30.0, 0.0).alone(20.0, ratio);
+        assert_eq!(rate.zero_point_push, 0.0);
+        assert!(rate.bar.zero_point_push < 1e-6, "{ratio}: {:?}", rate.bar);
+    }
+}
+
+#[test]
+fn the_rate_of_one_orbit_has_no_step_where_its_mode_stiffens() {
+    let mut last: Option<CrossoverRate> = None;
+    let mut shares = (0, 0);
+    for step in 0..30 {
+        let ratio = 1.22 + 0.009 * f64::from(step);
+        let next = Stiffer::new(30.0, 30.0, 14.0).alone(30.0, ratio);
+        shares.0 += usize::from(next.zero_point_push == 0.0);
+        shares.1 += usize::from(next.zero_point_push > 0.0);
+        if let Some(last) = last {
+            let step = next.ln_kappa - last.ln_kappa;
+            assert!((0.0..0.25).contains(&step), "{ratio}: {step}");
+            let wider = next.bar.total() - last.bar.total();
+            assert!(wider.abs() < 0.1, "{ratio}: {wider}");
+        }
+        last = Some(next);
+    }
+    assert!(shares.0 > 0 && shares.1 > 0, "{shares:?}");
+}
+
+/// The integral over the energies takes over gradually.
+#[test]
+fn the_rate_of_a_stiffening_mode_has_no_step_in_the_temperature() {
+    let beta_c = 12.0;
+    let [usual, _] = Stiffer::new(beta_c, 17.6, 7.0).families(beta_c);
+    let mut last: Option<f64> = None;
+    for step in 0..400 {
+        let ratio = 0.5 + 0.0025 * f64::from(step);
+        let next = usual.uniform(ratio * beta_c).ok().map(|rate| rate.ln_kappa);
+        if let (Some(last), Some(next)) = (last, next) {
+            assert!((next - last).abs() < 0.03, "{ratio}: {last} to {next}");
+        }
+        last = next;
+    }
+}
+
+#[test]
+fn the_integral_over_the_energies_covers_a_narrow_barrier_or_refuses_it() {
+    for opacity in [12.0, 24.0] {
+        for profile in [narrowing as Profile, gaussian] {
+            let mut case = Case::new(profile, 0.0, 0.0, opacity);
+            let family = case.family().expect("orbits");
+            for ratio in [0.3, 0.5, 0.7, 0.9, 1.0, 1.1, 1.3] {
+                let place = format!("opacity {opacity}, β/βc {ratio}");
+                match family.bounded(ratio * case.beta_c) {
+                    Ok(rate) => assert_covers(&rate, case.exact(0.0, ratio), &place),
+                    Err(refusal) => assert!(ratio < 0.8, "{place}: {refusal}"),
+                }
+            }
+        }
+        let mut case = Case::new(narrow, 0.0, 0.0, opacity);
+        let family = case.family().expect("orbits");
+        for ratio in [0.3, 0.7, 1.0, 1.3] {
+            assert!(family.bounded(ratio * case.beta_c).is_err(), "{ratio}");
+        }
+    }
 }
 
 #[test]

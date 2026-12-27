@@ -11,6 +11,7 @@
 //! surface's reported roundoff.
 
 use crate::cbe::{rounding_gamma, SaddleModes};
+use crate::chirp::cosine_coefficients;
 use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::linalg;
@@ -343,7 +344,9 @@ impl NodalCurvature {
     /// Each node of `path` takes the matrix of the nearest node of `from` in
     /// the mass-weighted metric, updated by [`bofill`] on the secant between
     /// them. A node whose geometry is bitwise that of its source keeps the
-    /// source's matrix and label; one updated node makes the set a model.
+    /// source's matrix and label; one updated node makes the set a model. A
+    /// node whose secant [`is_noise`] keeps the matrix and also the position of
+    /// its source, so that the next secant is measured from there and is longer.
     /// `None` when an update fails.
     pub(crate) fn carried(
         from: &Self,
@@ -357,8 +360,13 @@ impl NodalCurvature {
                 "the carried curvature does not match the coordinates",
             ));
         }
-        let (q, f) = Self::weigh(path, gradient, masses);
+        let (mut q, mut f) = Self::weigh(path, gradient, masses);
         let nodes = path.len() / d;
+        let steepest = f
+            .chunks_exact(d)
+            .map(|at| dot(at, at).sqrt())
+            .fold(0.0, f64::max);
+        let noise = (GRADIENT_NOISE * steepest).max(NOISE_MARGIN * path_noise(&f, d)?);
         let mut hessians = Vec::with_capacity(nodes);
         let mut sources = Vec::with_capacity(nodes);
         let mut moved = false;
@@ -385,7 +393,11 @@ impl NodalCurvature {
                 moved = true;
                 let s: Vec<f64> = qt.iter().zip(qu).map(|(a, b)| a - b).collect();
                 let y: Vec<f64> = ft.iter().zip(fu).map(|(a, b)| a - b).collect();
-                if bofill(&mut h, &s, &y, dot(fu, fu).sqrt(), dot(ft, ft).sqrt()) == Secant::Failed
+                if is_noise(&h, &s, &y, noise) {
+                    q[t * d..(t + 1) * d].copy_from_slice(qu);
+                    f[t * d..(t + 1) * d].copy_from_slice(fu);
+                } else if bofill(&mut h, &s, &y, dot(fu, fu).sqrt(), dot(ft, ft).sqrt())
+                    == Secant::Failed
                 {
                     return Ok(None);
                 }
@@ -418,6 +430,52 @@ impl NodalCurvature {
             .map(|a| masses[a].sqrt() * (0..d).map(|b| h[a * d + b] * w[b]).sum::<f64>())
             .collect()
     }
+}
+
+/// Noise of a surface's gradient, by the largest one on the path, where
+/// [`path_noise`] finds less. The SCF of an electronic-structure code leaves
+/// about this much.
+const GRADIENT_NOISE: f64 = 1.0e-6;
+
+/// The largest error of a gradient difference by the noise of [`path_noise`],
+/// which is the size of a typical error. SCF cycles end at different depths, so
+/// some geometries are far noisier than others.
+const NOISE_MARGIN: f64 = 10.0;
+
+/// Typical noise of the gradients `f` at the nodes of a path, as a norm.
+///
+/// Along an orbit the gradient is a smooth function, and its cosine
+/// coefficients fall to rounding. Noise is as large in the last ones as in the
+/// first, and an orbit has twice the nodes that its own series needs. The last
+/// quarter is read in two halves and the smaller one counts, because a series
+/// that still falls there is not noise. An error that is smooth along the path
+/// does not show.
+fn path_noise(f: &[f64], d: usize) -> Result<f64, SiError> {
+    let panels = (f.len() / d).saturating_sub(1);
+    if panels < 6 {
+        return Ok(0.0);
+    }
+    let coeff = cosine_coefficients(f, panels, d, panels)?;
+    let quarter = (panels / 4).max(2);
+    let (early, late) = coeff[(panels - quarter) * d..].split_at(quarter.div_ceil(2) * d);
+    let level = |part: &[f64]| (dot(part, part) * d as f64 / part.len() as f64).sqrt();
+    Ok(level(early).min(level(late)) * (0.5 * panels as f64).sqrt())
+}
+
+/// The part of a Hessian that `noise / |s|` may reach before a secant is refused.
+const NOISE_IN_HESSIAN: f64 = 0.1;
+
+/// Whether an update of `h` to the secant `h s = y` could take noise of the
+/// gradient for curvature: `s` is so short that the noise divided by it is a
+/// large part of `h`, and `h` predicts `y` to within the noise.
+fn is_noise(h: &[f64], s: &[f64], y: &[f64], noise: f64) -> bool {
+    let norm = |v: &[f64]| dot(v, v).sqrt();
+    let miss: Vec<f64> = y
+        .iter()
+        .zip(h.chunks_exact(s.len()))
+        .map(|(y, row)| y - dot(row, s))
+        .collect();
+    noise > NOISE_IN_HESSIAN * norm(h) * norm(s) && norm(&miss) <= noise
 }
 
 /// Bofill's update of the symmetric `h` to the secant `h s = y`.
@@ -475,6 +533,186 @@ pub(crate) fn bofill(h: &mut [f64], s: &[f64], y: &[f64], from_norm: f64, to_nor
     Secant::Updated
 }
 
+/// The three translations and the three rotations about the centre of `x`, each
+/// with the image that the Hessian of a surface invariant under them has, see
+/// [`invariant_hessian`].
+#[allow(clippy::type_complexity)]
+pub(crate) fn rigid_columns(
+    x: &[f64],
+    gradient: &[f64],
+) -> Result<Vec<(Vec<f64>, Vec<f64>)>, SiError> {
+    let d = x.len();
+    if d % 3 != 0 || gradient.len() != d {
+        return Err(SiError::value(
+            "a rigid-body Hessian needs three coordinates per atom and a gradient",
+        ));
+    }
+    let nat = d / 3;
+    let mut centre = [0.0; 3];
+    for a in 0..nat {
+        for c in 0..3 {
+            centre[c] += x[3 * a + c] / nat as f64;
+        }
+    }
+    let cross = |e: usize, v: [f64; 3]| -> [f64; 3] {
+        match e {
+            0 => [0.0, -v[2], v[1]],
+            1 => [v[2], 0.0, -v[0]],
+            _ => [-v[1], v[0], 0.0],
+        }
+    };
+    let mut columns: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(6);
+    for axis in 0..3 {
+        let mut t = vec![0.0; d];
+        for a in 0..nat {
+            t[3 * a + axis] = 1.0;
+        }
+        columns.push((t, vec![0.0; d]));
+    }
+    for axis in 0..3 {
+        let mut r = vec![0.0; d];
+        let mut image = vec![0.0; d];
+        for a in 0..nat {
+            let arm = cross(
+                axis,
+                [
+                    x[3 * a] - centre[0],
+                    x[3 * a + 1] - centre[1],
+                    x[3 * a + 2] - centre[2],
+                ],
+            );
+            let force = cross(
+                axis,
+                [gradient[3 * a], gradient[3 * a + 1], gradient[3 * a + 2]],
+            );
+            r[3 * a..3 * a + 3].copy_from_slice(&arm);
+            image[3 * a..3 * a + 3].copy_from_slice(&force);
+        }
+        columns.push((r, image));
+    }
+    Ok(columns)
+}
+
+/// Relative error that the rounding of the gradient may leave in the Hessian
+/// along a rotation.
+const ROTATION_ROUNDING: f64 = 1.0e-12;
+
+/// The rigid motions of [`rigid_columns`], orthonormal, each beside its image.
+///
+/// Near a line one rotation hardly moves the atoms. Its image divided by its
+/// length carries the rounding of the gradient divided by that length, so a
+/// rotation this short is left out, and its direction is asked of the surface
+/// like any other. That is below `γ / `[`ROTATION_ROUNDING`] of the longest
+/// rotation, 0.8 % for three atoms and 3.2 % for twelve.
+pub(crate) fn rigid_basis(
+    x: &[f64],
+    gradient: &[f64],
+) -> Result<Vec<(Vec<f64>, Vec<f64>)>, SiError> {
+    let d = x.len();
+    let mut columns = rigid_columns(x, gradient)?;
+    let mut rotations = columns.split_off(3);
+    let length = |v: &[f64]| dot(v, v).sqrt();
+    let mut basis: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(d);
+    for (mut v, image) in columns {
+        let norm = length(&v);
+        v.iter_mut().for_each(|value| *value /= norm);
+        basis.push((v, image));
+    }
+    let longest = rotations
+        .iter()
+        .fold(0.0, |most, (v, _)| length(v).max(most));
+    let short = rounding_gamma(4 * d)? / ROTATION_ROUNDING * longest;
+    // The longest one goes first, so that only a short one can be left at last.
+    while !rotations.is_empty() {
+        for (v, image) in &mut rotations {
+            for _pass in 0..2 {
+                for (q, q_image) in &basis {
+                    let c = dot(q, v);
+                    for i in 0..d {
+                        v[i] -= c * q[i];
+                        image[i] -= c * q_image[i];
+                    }
+                }
+            }
+        }
+        rotations.sort_by(|(a, _), (b, _)| length(a).total_cmp(&length(b)));
+        let Some((mut v, mut image)) = rotations.pop() else {
+            break;
+        };
+        let norm = length(&v);
+        if !(norm > short) {
+            break;
+        }
+        v.iter_mut().for_each(|value| *value /= norm);
+        image.iter_mut().for_each(|value| *value /= norm);
+        basis.push((v, image));
+    }
+    Ok(basis)
+}
+
+/// Announce the products of one [`invariant_hessian`] at each of `nodes`, a
+/// geometry with its gradient, so that a surface with batches works them all
+/// out together. The Hessians are to be asked for next, in the same order and
+/// each geometry once. Returns what [`Pes::expect_products`] returns.
+pub(crate) fn expect_invariant_hessians<'a, P: Pes>(
+    pes: &mut P,
+    nodes: &mut dyn Iterator<Item = (&'a [f64], &'a [f64])>,
+) -> bool {
+    pes.expect_products(&mut nodes.flat_map(|(x, gradient)| {
+        // `invariant_hessian` refuses a geometry without directions.
+        let (basis, images) = invariant_directions(x, gradient).unwrap_or_default();
+        let asked = basis.into_iter().skip(images.len());
+        asked.map(|v| (x.to_vec(), v))
+    }))
+}
+
+/// An orthonormal basis for [`invariant_hessian`], and the image of its rigid
+/// directions, which come first.
+#[allow(clippy::type_complexity)]
+fn invariant_directions(
+    x: &[f64],
+    gradient: &[f64],
+) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), SiError> {
+    let d = x.len();
+    let rigid = rigid_basis(x, gradient)?;
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(d);
+    let mut images: Vec<Vec<f64>> = Vec::with_capacity(d);
+    for (v, image) in rigid {
+        basis.push(v);
+        images.push(image);
+    }
+    while basis.len() < d {
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        for axis in 0..d {
+            let mut v = vec![0.0; d];
+            v[axis] = 1.0;
+            for _pass in 0..2 {
+                for q in &basis {
+                    let c = dot(q, &v);
+                    for i in 0..d {
+                        v[i] -= c * q[i];
+                    }
+                }
+            }
+            let norm = dot(&v, &v);
+            if best.as_ref().is_none_or(|(old, _)| norm > *old) {
+                best = Some((norm, v));
+            }
+        }
+        let (norm, mut v) =
+            best.ok_or_else(|| SiError::runtime("the rigid complement has no candidate"))?;
+        if norm.is_nan() || norm <= 0.0 {
+            return Err(SiError::runtime(
+                "the rigid complement lost its independent direction",
+            ));
+        }
+        let norm = norm.sqrt();
+        v.iter_mut().for_each(|value| *value /= norm);
+        basis.push(v);
+    }
+    Ok((basis, images))
+}
+
 /// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
 /// `d − 6` directional products (`d − 5` for a collinear `x`).
 ///
@@ -513,135 +751,6 @@ pub(crate) fn invariant_hessian<P: Pes>(
     }
     symmetrize(&mut hessian, d);
     Ok(hessian)
-}
-
-/// Announce the products of one [`invariant_hessian`] at each of `nodes`, a
-/// geometry with its gradient, so that a surface with batches works them all
-/// out together. The Hessians are to be asked for next, in the same order and
-/// each geometry once. Returns what [`Pes::expect_products`] returns.
-pub(crate) fn expect_invariant_hessians<'a, P: Pes>(
-    pes: &mut P,
-    nodes: &mut dyn Iterator<Item = (&'a [f64], &'a [f64])>,
-) -> bool {
-    pes.expect_products(&mut nodes.flat_map(|(x, gradient)| {
-        // `invariant_hessian` refuses a geometry without directions.
-        let (basis, images) = invariant_directions(x, gradient).unwrap_or_default();
-        let asked = basis.into_iter().skip(images.len());
-        asked.map(|v| (x.to_vec(), v))
-    }))
-}
-
-/// An orthonormal basis for [`invariant_hessian`], and the image of its rigid
-/// directions, which come first.
-#[allow(clippy::type_complexity)]
-fn invariant_directions(
-    x: &[f64],
-    gradient: &[f64],
-) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>), SiError> {
-    let d = x.len();
-    if d % 3 != 0 || gradient.len() != d {
-        return Err(SiError::value(
-            "a rigid-body Hessian needs three coordinates per atom and a gradient",
-        ));
-    }
-    let nat = d / 3;
-    let mut centre = [0.0; 3];
-    for a in 0..nat {
-        for c in 0..3 {
-            centre[c] += x[3 * a + c] / nat as f64;
-        }
-    }
-    let cross = |e: usize, v: [f64; 3]| -> [f64; 3] {
-        match e {
-            0 => [0.0, -v[2], v[1]],
-            1 => [v[2], 0.0, -v[0]],
-            _ => [-v[1], v[0], 0.0],
-        }
-    };
-    let mut columns: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(d);
-    for axis in 0..3 {
-        let mut t = vec![0.0; d];
-        for a in 0..nat {
-            t[3 * a + axis] = 1.0;
-        }
-        columns.push((t, vec![0.0; d]));
-    }
-    for axis in 0..3 {
-        let mut r = vec![0.0; d];
-        let mut image = vec![0.0; d];
-        for a in 0..nat {
-            let arm = cross(
-                axis,
-                [
-                    x[3 * a] - centre[0],
-                    x[3 * a + 1] - centre[1],
-                    x[3 * a + 2] - centre[2],
-                ],
-            );
-            let force = cross(
-                axis,
-                [gradient[3 * a], gradient[3 * a + 1], gradient[3 * a + 2]],
-            );
-            r[3 * a..3 * a + 3].copy_from_slice(&arm);
-            image[3 * a..3 * a + 3].copy_from_slice(&force);
-        }
-        columns.push((r, image));
-    }
-    // A rotation inside the span of the others (a collinear geometry) adds
-    // no direction: its residual after two Gram-Schmidt passes is at the
-    // rounding of the column it came from.
-    let drop = rounding_gamma(4 * d)?;
-    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(d);
-    let mut images: Vec<Vec<f64>> = Vec::with_capacity(d);
-    for (mut v, mut image) in columns {
-        let scale = dot(&v, &v).sqrt();
-        for _pass in 0..2 {
-            for (q, q_image) in basis.iter().zip(&images) {
-                let c = dot(q, &v);
-                for i in 0..d {
-                    v[i] -= c * q[i];
-                    image[i] -= c * q_image[i];
-                }
-            }
-        }
-        let norm = dot(&v, &v).sqrt();
-        if norm > drop * scale {
-            v.iter_mut().for_each(|value| *value /= norm);
-            image.iter_mut().for_each(|value| *value /= norm);
-            basis.push(v);
-            images.push(image);
-        }
-    }
-    while basis.len() < d {
-        let mut best: Option<(f64, Vec<f64>)> = None;
-        for axis in 0..d {
-            let mut v = vec![0.0; d];
-            v[axis] = 1.0;
-            for _pass in 0..2 {
-                for q in &basis {
-                    let c = dot(q, &v);
-                    for i in 0..d {
-                        v[i] -= c * q[i];
-                    }
-                }
-            }
-            let norm = dot(&v, &v);
-            if best.as_ref().is_none_or(|(old, _)| norm > *old) {
-                best = Some((norm, v));
-            }
-        }
-        let (norm, mut v) =
-            best.ok_or_else(|| SiError::runtime("the rigid complement has no candidate"))?;
-        if norm.is_nan() || norm <= 0.0 {
-            return Err(SiError::runtime(
-                "the rigid complement lost its independent direction",
-            ));
-        }
-        let norm = norm.sqrt();
-        v.iter_mut().for_each(|value| *value /= norm);
-        basis.push(v);
-    }
-    Ok((basis, images))
 }
 
 /// Upper bound on the largest curvature magnitude of `Bᵀ W B`, the
@@ -727,6 +836,138 @@ mod tests {
             Secant::Failed
         );
         assert_eq!(failed, h);
+    }
+
+    #[test]
+    fn a_short_move_does_not_carry_the_noise_of_the_gradient() {
+        let masses = vec![1.0, 1.0];
+        let h = vec![2.0, 0.5, 0.5, -1.0];
+        let force = |x: &[f64], noise: f64| {
+            vec![
+                1.0 + h[0] * x[0] + h[1] * x[1] + noise,
+                h[2] * x[0] + h[3] * x[1] - noise,
+            ]
+        };
+        let start = [0.1, 0.2];
+        let (q, f) = NodalCurvature::weigh(&start, &force(&start, 0.0), &masses);
+        let from = NodalCurvature {
+            d: 2,
+            q,
+            f,
+            hessians: vec![h.clone()],
+            provenance: Provenance::Surface,
+        };
+        let moved = [0.1 + 1e-9, 0.2];
+        let carried = |noise| {
+            NodalCurvature::carried(&from, &moved, &force(&moved, noise), &masses)
+                .unwrap()
+                .unwrap()
+        };
+        let kept = carried(1e-7);
+        assert_eq!(kept.hessians, vec![h.clone()]);
+        assert_eq!((kept.q, kept.f), (from.q.clone(), from.f.clone()));
+        assert_eq!(kept.provenance, Provenance::Carried);
+        // What the noise cannot explain is curvature.
+        assert_ne!(carried(1e-4).hessians, vec![h.clone()]);
+    }
+
+    /// Gradients of size 1 at the nodes of a smooth path, with `error` on top.
+    fn gradients_on_a_path(panels: usize, error: impl Fn(usize) -> f64) -> Vec<f64> {
+        (0..=panels)
+            .flat_map(|t| {
+                let c = (std::f64::consts::PI * t as f64 / panels as f64).cos();
+                let e = error(t);
+                [(1.5 * c).sin() + e, (-c * c).exp() - e]
+            })
+            .collect()
+    }
+
+    /// Errors of size 1 that differ from node to node without a pattern.
+    fn jumps(t: usize) -> f64 {
+        let at = (t * t * 7 + t * 13) % 31;
+        (at as f64 - 15.0) / 9.0
+    }
+
+    #[test]
+    fn the_gradients_of_a_path_show_their_own_noise() {
+        let noise = |panels, error: &dyn Fn(usize) -> f64| {
+            path_noise(&gradients_on_a_path(panels, error), 2).unwrap()
+        };
+        for panels in [48, 96] {
+            assert!(noise(panels, &|_| 0.0) < 1e-13);
+            for size in [1e-8, 1e-5] {
+                let mean = (0..=panels)
+                    .map(|t| 2.0 * (size * jumps(t)).powi(2))
+                    .sum::<f64>()
+                    / (panels + 1) as f64;
+                let measured = noise(panels, &|t| size * jumps(t)) / mean.sqrt();
+                assert!(
+                    (0.4..=2.0).contains(&measured),
+                    "{panels} {size}: {measured}"
+                );
+            }
+            // An error without jumps looks like the surface.
+            let smooth = |t: usize| {
+                let c = (std::f64::consts::PI * t as f64 / panels as f64).cos();
+                1e-5 * (4.0 * c).sin()
+            };
+            assert!(noise(panels, &smooth) < 1e-10);
+        }
+        // A series that still falls at its end is not noise of the size of its
+        // terms: the last ones bound it.
+        let steep = |panels: usize| {
+            let f: Vec<f64> = (0..=panels)
+                .map(|t| {
+                    let c = (std::f64::consts::PI * t as f64 / panels as f64).cos();
+                    1.0 / (1.0 + 4.0 * c * c)
+                })
+                .collect();
+            path_noise(&f, 1).unwrap()
+        };
+        assert!(steep(24) < 1e-4, "{}", steep(24));
+        assert_eq!(path_noise(&[1.0; 6], 1).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn a_noisy_path_needs_a_longer_move_for_a_secant() {
+        let panels = 48;
+        let masses = vec![1.0, 1.0];
+        let path = |shift: f64| -> Vec<f64> {
+            (0..=panels)
+                .flat_map(|t| {
+                    let c = (std::f64::consts::PI * t as f64 / panels as f64).cos();
+                    [c + shift, 0.0]
+                })
+                .collect()
+        };
+        // On this surface the gradient is the position, so the Hessian is 1.
+        let gradient = |shift: f64, size: f64, from: usize| -> Vec<f64> {
+            path(shift)
+                .iter()
+                .enumerate()
+                .map(|(at, x)| x + size * jumps(at / 2 + from))
+                .collect()
+        };
+        let h = vec![1.0, 0.0, 0.0, 1.0];
+        let updated = |shift: f64, size: f64| {
+            let (q, f) = NodalCurvature::weigh(&path(0.0), &gradient(0.0, size, 0), &masses);
+            let from = NodalCurvature {
+                d: 2,
+                q,
+                f,
+                hessians: vec![h.clone(); panels + 1],
+                provenance: Provenance::Surface,
+            };
+            let to =
+                NodalCurvature::carried(&from, &path(shift), &gradient(shift, size, 5), &masses)
+                    .unwrap()
+                    .unwrap();
+            to.hessians.iter().filter(|now| **now != h).count()
+        };
+        // Errors of 1e-5 on a move of 1e-5 are ten times the fixed limit.
+        assert_eq!(updated(1e-5, 1e-5), 0);
+        // The same errors do not hide a move of 0.01.
+        assert!(updated(1e-2, 1e-5) > panels / 2);
     }
 
     #[test]

@@ -29,7 +29,7 @@ use rgpot_core::types::{rgpot_force_input_t, rgpot_force_out_t};
 /// Largest difference of a mixed second derivative and its transpose that counts as noise,
 /// by the largest entry. Differences of converged gradients stay below 0.001, and a gradient
 /// of another electronic state gives about 1.
-const LARGEST_ASYMMETRY: f64 = 0.05;
+pub(crate) const LARGEST_ASYMMETRY: f64 = 0.05;
 
 /// Largest difference in hartree between the change of an energy over a short step and the
 /// integral of the gradients that counts as noise. AM1 of hydroxymethylene stays below 3e-6,
@@ -56,6 +56,8 @@ pub(crate) const WRONG_STATE: &str = "Either the self-consistent field settles o
 
 /// Steps of [`RgpotGate::checked_hessian`] after the first one, by that one.
 const OTHER_STEPS: [f64; 3] = [0.9, 1.1, 0.8];
+
+type OrbitCheck = Box<dyn FnMut(&dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> + Send>;
 
 fn geometry_key(x: &[f64]) -> Vec<u64> {
     x.iter().map(|x| x.to_bits()).collect()
@@ -104,6 +106,7 @@ pub struct RgpotGate<F> {
     pot: PotentialImpl,
     product: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     independent: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
+    orbit_check: Option<OrbitCheck>,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     batch: Option<Batch>,
     expected: Option<Expected>,
@@ -137,6 +140,7 @@ where
             pot,
             product: None,
             independent: None,
+            orbit_check: None,
             hessian: None,
             batch: None,
             expected: None,
@@ -183,6 +187,14 @@ where
         H: FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
     {
         self.independent = Some(Box::new(product));
+    }
+
+    /// Closure for [`Pes::check_orbit`]. A later call replaces the one stored here.
+    pub(crate) fn set_orbit_check<H>(&mut self, check: H)
+    where
+        H: FnMut(&dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> + Send + 'static,
+    {
+        self.orbit_check = Some(Box::new(check));
     }
 
     /// Exact energy Hessian. A later call replaces the one stored here.
@@ -243,6 +255,7 @@ where
         answered
     }
 
+    /// Energies with gradients that the surface was asked for, also those that failed.
     pub fn calls(&self) -> u64 {
         self.hook.calls
     }
@@ -438,16 +451,8 @@ where
         self.hvp(x, v)
     }
 
-    fn expect_products(&mut self, pairs: Pairs) -> bool {
-        self.expected
-            .as_mut()
-            .is_some_and(|expected| expected(false, pairs))
-    }
-
-    fn expect_independent_products(&mut self, pairs: Pairs) -> bool {
-        self.expected
-            .as_mut()
-            .is_some_and(|expected| expected(true, pairs))
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.orbit_check.as_mut().map_or(Ok(()), |check| check(at))
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -463,6 +468,18 @@ where
             return Err(SiError::value("Hessian action length"));
         }
         Ok(Some(out))
+    }
+
+    fn expect_products(&mut self, pairs: Pairs) -> bool {
+        self.expected
+            .as_mut()
+            .is_some_and(|expected| expected(false, pairs))
+    }
+
+    fn expect_independent_products(&mut self, pairs: Pairs) -> bool {
+        self.expected
+            .as_mut()
+            .is_some_and(|expected| expected(true, pairs))
     }
 
     /// The matrix from [`Self::set_hessian`].
@@ -509,7 +526,6 @@ where
                 }
             }
         }
-        self.hook.hits -= answered;
         if self.failed.is_none() {
             if let Err(error) = self.settle_path(xs, &mut points) {
                 self.failed = Some(error);
@@ -517,6 +533,7 @@ where
         }
         let energy = points.iter().map(|point| point.0).collect();
         let gradient = points.into_iter().flat_map(|point| point.1).collect();
+        self.hook.hits -= answered;
         let hessian = if deriv >= 2 {
             let mut blocks = Vec::with_capacity(n_geom * n_dof * n_dof);
             for i in 0..n_geom {
@@ -707,13 +724,13 @@ where
         hook.hits += 1;
         cached.clone()
     } else {
+        hook.calls += 1;
         let got = (hook.eval)(&x)?;
         if got.1.len() != n_dof {
             return Err(SiError::runtime(
                 "the surface gradient length does not match the geometry",
             ));
         }
-        hook.calls += 1;
         hook.cache.insert(key, got.clone());
         got
     };
@@ -735,6 +752,18 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn a_call_that_fails_is_counted() {
+        let mut gate = RgpotGate::new(|x: &[f64]| match x[0] {
+            x if x > 0.0 => Err(SiError::runtime("the engine did not converge")),
+            x => Ok((0.5 * x * x, vec![x])),
+        });
+        gate.one(&[-1.0]).unwrap();
+        gate.one(&[-1.0]).unwrap();
+        gate.one(&[1.0]).unwrap_err();
+        assert_eq!((gate.calls(), gate.hits()), (2, 1));
+    }
 
     #[test]
     fn a_settled_energy_is_never_that_of_another_state() {

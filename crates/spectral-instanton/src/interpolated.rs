@@ -28,7 +28,7 @@ use crate::bound::publish_cold_split;
 use crate::chirp::ChirpMap;
 use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
-use crate::orbit_hessians;
+use crate::orbit_hessians::{self, LastOrbit};
 use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
@@ -114,10 +114,16 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
     if !orbit_hessians::can_retry(&options) {
         return converged(pes, system, beta, &mut options, &mut observe);
     }
-    let (mut found, abandoned) =
-        orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
-            converged(pes, system, beta, options, &mut observe)
-        })?;
+    let mut orbit = LastOrbit::default();
+    let found = orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
+        orbit.forget();
+        converged(pes, system, beta, options, |coeff, k_count, map| {
+            orbit.keep(coeff, k_count, map)
+        })
+    });
+    let handed = orbit.hand_to(observe);
+    let (mut found, abandoned) = found?;
+    handed?;
     if abandoned.is_some() {
         found.rate.carried_fallback = abandoned;
     }
@@ -628,6 +634,16 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
             && session.surface.expect_products(pairs)
     }
 
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        let session = &mut *self.0.borrow_mut();
+        !session.on_orbit
+            && session.next == session.record.len()
+            && session.surface.expect_independent_products(pairs)
+    }
+
     /// The orbit search only: on the orbit the products of the fit are cheaper.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let session = &mut *self.0.borrow_mut();
@@ -659,7 +675,12 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
     }
 
     fn curvature_without_surface_calls(&self) -> bool {
-        self.0.borrow().surface.curvature_without_surface_calls()
+        let session = self.0.borrow();
+        session.on_orbit || session.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.0.borrow().surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {

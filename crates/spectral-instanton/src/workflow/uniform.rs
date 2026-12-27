@@ -554,6 +554,72 @@ mod tests {
         (report, [pes.geometries, pes.products])
     }
 
+    /// [`SoftBend`] with lengths and energies in other units. The harmonic saddle
+    /// stays, and every order of the anharmonicity takes a factor `SCALE²`.
+    struct Shrunk<const TENTHS: u32>;
+
+    impl<const TENTHS: u32> Shrunk<TENTHS> {
+        const SCALE: f64 = TENTHS as f64 / 10.0;
+    }
+
+    impl<const TENTHS: u32> Pes for Shrunk<TENTHS> {
+        fn evaluate(&mut self, xs: &[f64], n: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let xs: Vec<f64> = xs.iter().map(|x| Self::SCALE * x).collect();
+            let mut out = SoftBend.evaluate(&xs, n, n_dof, deriv);
+            (out.energy.iter_mut()).for_each(|energy| *energy /= Self::SCALE.powi(2));
+            for value in out.gradient.iter_mut().flatten() {
+                *value /= Self::SCALE;
+            }
+            out
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let x: Vec<f64> = x.iter().map(|x| Self::SCALE * x).collect();
+            SoftBend.product(&x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_first_order_of_the_bend_at_the_saddle_is_that_of_its_integral() {
+        fn at<const TENTHS: u32>(beta: f64) -> [f64; 2] {
+            let mut pes = Shrunk::<TENTHS>;
+            let geometry = SoftBend::geometry();
+            let scale = Shrunk::<TENTHS>::SCALE;
+            let x: Vec<f64> = (geometry.coordinates_bohr.iter())
+                .map(|x| x / scale)
+                .collect();
+            let system = ColdSystem {
+                masses: &geometry.masses_au,
+                x_ts: &x,
+                e_ts: pes.evaluate(&x, 1, 18, 0).energy[0],
+                molecule: true,
+                periodic: false,
+            };
+            let (shift, _) = crate::bend::shift_at_rest(&mut pes, &system, beta).expect("shift");
+            let (first, bar, _) =
+                crate::bend::first_order_at_rest(&mut pes, &system, beta).expect("first order");
+            assert!(bar < 0.02 * first.abs(), "{first} {bar}");
+            [shift, first].map(|value| value / scale.powi(2))
+        }
+        for temperature in [300.0, 400.0] {
+            let beta = 1.0 / (KB_DEFAULT * temperature);
+            let [_, whole] = at::<10>(beta);
+            let [half, half_first] = at::<4>(beta);
+            let [small, small_first] = at::<2>(beta);
+            for first in [half_first, small_first] {
+                assert!((first / whole - 1.0).abs() < 0.02, "{first} {whole}");
+            }
+            // What is left of the integral is of the next order, four times smaller.
+            let [far, near] = [half, small].map(|value| value - whole);
+            assert!(near.abs() < 0.1 * whole.abs(), "{small} {whole}");
+            assert!((far / near - 4.0).abs() < 1.0, "{far} {near}");
+        }
+    }
+
     /// The bend is integrated next to the orbit with `bend_integral = true`, and
     /// after the uniform rates of all rows without it.
     #[test]

@@ -31,7 +31,7 @@ use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{
-    curvature_corner, sector_ratio_at_corner, sector_ratio_with_options,
+    curvature_corner, sector_ratio_at_corner, sector_ratio_change, sector_ratio_with_options,
     sector_ratio_with_verified_reflection, SectorDet, SectorModes, SectorOptions, SectorProblem,
     VerifiedReflection,
 };
@@ -1389,6 +1389,37 @@ fn a_cusp_is_found_and_its_determinant_is_covered() -> Result<(), SiError> {
             let (corner, det) = problem.at_corner(5e-5)?;
             assert!((corner - at).abs() < 1e-3, "{name}: {corner}");
             problem.covered_by(&name, &det);
+        }
+    }
+    Ok(())
+}
+
+/// The same surface along a path that runs a little ahead has its corner a
+/// little earlier. With the match of both at the corner of the first, the
+/// change of the determinant is right up to a share that falls with the step.
+#[test]
+fn the_change_of_a_determinant_with_a_cusp_is_measured_at_the_cusp() -> Result<(), SiError> {
+    let (beta, ahead) = (16.0, 1e-4);
+    for at in [3.9, 4.0, 4.33, 6.1] {
+        let cusp = |at: f64| Problem::new(beta, 3.5, vec![bent([0.5, 0.5], [1.5, 0.2], at, beta)]);
+        let problem = cusp(at);
+        let exact = cusp(at - ahead).exact() - problem.exact();
+        let panels = problem.panels();
+        for (finer, share) in [(2, 0.08), (8, 0.02)] {
+            let (change, _) = problem.propagated(panels, at, |here, pes| {
+                let ran_ahead = |tau: f64| (here.orbit_at)(tau + ahead);
+                let there = SectorProblem {
+                    orbit_at: &ran_ahead as &dyn Fn(f64) -> Result<Vec<f64>, SiError>,
+                    dirichlet: SectorModes::none(),
+                    neumann: SectorModes::none(),
+                    ..*here
+                };
+                sector_ratio_change(here, &there, pes, finer * panels, SectorOptions::default())
+            })?;
+            assert!(
+                (change - exact).abs() < share * exact.abs(),
+                "cusp at {at}: {change:e} for {exact:e}"
+            );
         }
     }
     Ok(())

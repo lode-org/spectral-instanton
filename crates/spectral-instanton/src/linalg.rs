@@ -2,7 +2,7 @@
 //! Reference BLAS is the serial paper path. Set a threaded BLAS to one thread
 //! before a timed run if the process is not linked to the reference library.
 
-use rgmin::vecops::dot_slice;
+use rgsafemath_core::dot2;
 
 use crate::error::{SiError, SpdRefusal};
 use crate::outward::{div_up, neg_ln_one_minus_up};
@@ -899,14 +899,14 @@ pub(crate) fn compress_symmetric(a: &[f64], n: usize, basis: &[Vec<f64>]) -> Vec
     }
     let images: Vec<Vec<f64>> = basis
         .iter()
-        .map(|q| a.chunks_exact(n).map(|row| dot_slice(row, q)).collect())
+        .map(|q| a.chunks_exact(n).map(|row| dot2(row, q)).collect())
         .collect();
     let halves: Vec<Vec<f64>> = images
         .iter()
         .map(|image| {
             let mut half = image.clone();
             for q in basis {
-                let share = 0.5 * dot_slice(q, image);
+                let share = 0.5 * dot2(q, image);
                 for (slot, value) in half.iter_mut().zip(q) {
                     *slot -= share * value;
                 }

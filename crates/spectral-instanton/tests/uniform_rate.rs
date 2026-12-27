@@ -700,6 +700,48 @@ fn the_bar_of_one_orbit_covers_a_mode_that_is_stiffer_along_it() {
     assert!(shares[11] > 0.3, "{shares:?}");
 }
 
+/// Below two thirds of the crossover temperature the orbit that runs three times
+/// counts as well. The exact values at `β/β_c` 1.6, 1.8 and 2.1 are from
+/// scattering in both coordinates.
+#[test]
+fn the_bar_covers_a_stiffer_mode_where_an_orbit_runs_three_times() {
+    for (drop, exact) in [
+        (2.0, [4.556, 5.900, 8.185]),
+        (5.4, [3.629, 4.674, 6.472]),
+        (8.6, [2.848, 3.637, 5.004]),
+    ] {
+        for (ratio, exact) in [1.6, 1.8, 2.1].into_iter().zip(exact) {
+            let rate = Stiffer::new(12.0, 30.0, drop).alone(12.0, ratio);
+            assert_covers(&rate, exact, &format!("drop {drop}, β/βc {ratio}"));
+            assert!(rate.bar.total() < 1.0, "{drop}, {ratio}: {:?}", rate.bar);
+        }
+    }
+}
+
+/// The term is not zero where it starts. What it changes there is small against
+/// the bar.
+#[test]
+fn the_orbit_that_runs_three_times_starts_with_a_small_step() {
+    for drop in [0.0, 5.4, 8.6] {
+        let [before, after] =
+            [1.4999, 1.5001].map(|ratio| Stiffer::new(12.0, 30.0, drop).alone(12.0, ratio));
+        let step = after.ln_kappa - before.ln_kappa;
+        assert!(step.abs() < 0.1 * after.bar.total(), "{drop}: {step}");
+        let wider = after.bar.total() - before.bar.total();
+        assert!(wider.abs() < 0.01, "{drop}: {wider}");
+    }
+}
+
+/// A mode that hardly stiffens leaves the rate where it is without one.
+#[test]
+fn the_orbit_that_runs_three_times_has_no_step_in_the_stiffening() {
+    for ratio in [1.6, 2.1, 3.2] {
+        let [without, with] =
+            [0.0, 1e-3].map(|drop| Stiffer::new(12.0, 30.0, drop).alone(12.0, ratio).ln_kappa);
+        assert!((with - without).abs() < 2e-3, "{ratio}: {with} {without}");
+    }
+}
+
 /// The zero-point energy has nothing to push where the mode keeps its frequency.
 #[test]
 fn a_mode_that_keeps_its_frequency_adds_nothing_to_the_bar_of_the_push() {

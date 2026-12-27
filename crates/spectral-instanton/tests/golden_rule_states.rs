@@ -557,6 +557,205 @@ fn an_inverted_crossing_has_a_negative_time_on_the_product() {
     }
 }
 
+/// A soft well and a line that crosses it on its steep side. The leading order has 0.21 times
+/// the exact rate.
+fn soft_well() -> Model {
+    Model {
+        coordinates: json!(["x"]),
+        reactant: vec![
+            term(0.0411796544, "x", 2),
+            term(0.0418627505, "x", 3),
+            term(0.0240916756, "x", 4),
+            term(0.0137793303, "x", 5),
+            term(0.0046799505, "x", 6),
+        ],
+        product: vec![constant(-0.0062477659), term(-0.0201297862, "x", 1)],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[0.0]]),
+        crossings: json!([[-1.0523]]),
+    }
+}
+
+/// `model` with a vibration in a second coordinate and `coupled`, a term of the reactant.
+fn with_a_vibration(mut model: Model, coupled: Option<Value>) -> Model {
+    let add = |point: &Value| json!([point[0], 0.0]);
+    model.coordinates = json!(["x", "y"]);
+    model.reactant.push(term(0.02, "y", 2));
+    model.reactant.extend(coupled);
+    model.product.push(term(0.02, "y", 2));
+    model.minima = json!([add(&model.minima[0])]);
+    model.crossings = json!([add(&model.crossings[0])]);
+    model
+}
+
+#[test]
+fn an_inverted_rate_far_from_the_exact_one_is_not_ok() {
+    let ratio = 0.2086;
+    let one = soft_well().run("soft", &[1.0071927], &[526.3]);
+    let row = &one["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    let found = number(row, "rate_per_s") / number(row, "exact_rate_per_s");
+    assert!((found - ratio).abs() < 1e-3, "{row}");
+    assert!(row["paths"][0]["instanton_over_exact_on_line"].is_null());
+
+    // Without an exact rate the line through the hop has the same ratio.
+    let two = with_a_vibration(soft_well(), None).run("soft-two", &[1.0071927; 2], &[526.3]);
+    let row = &two["results"][0];
+    assert!(row["exact_rate_per_s"].is_null());
+    assert_eq!(row["status"], "approximate", "{row}");
+    let on_line = number(&row["paths"][0], "instanton_over_exact_on_line");
+    assert!((on_line / found - 1.0).abs() < 1e-3, "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("0.21 times the exact"), "{warning}");
+}
+
+#[test]
+fn an_inverted_rate_that_the_line_confirms_stays_ok() {
+    let mut model = Model::shipped();
+    model.reactant = vec![term(0.17, "x", 2)];
+    model.product = vec![constant(-0.03), term(0.18, "x", 1)];
+    model.coupling = vec![constant(2e-4)];
+    model.crossings = json!([[0.2]]);
+    let mixed = json!({"coefficient": 0.01, "powers": {"x": 1, "y": 2}});
+    let report = with_a_vibration(model, Some(mixed)).run("confirmed", &[1.008; 2], &[300.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    let on_line = number(&row["paths"][0], "instanton_over_exact_on_line");
+    assert!((on_line - 1.08).abs() < 0.02, "{row}");
+}
+
+/// Quadratic states whose product holds the system. The ratios are those to a sum over the time
+/// with numpy.
+#[test]
+fn an_inverted_rate_of_quadratic_states_is_checked_with_the_time_integral() {
+    let mixed = |k: f64| json!({"coefficient": k, "powers": {"x": 1, "y": 1}});
+    let model = |reactant: [f64; 2], product: [f64; 5], xy: f64, crossing: [f64; 2]| Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![term(reactant[0], "x", 2), term(reactant[1], "y", 2)],
+        product: vec![
+            constant(product[0]),
+            term(product[1], "x", 1),
+            term(product[2], "x", 2),
+            term(product[3], "y", 1),
+            term(product[4], "y", 2),
+            mixed(xy),
+        ],
+        coupling: vec![constant(1e-5)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([crossing]),
+    };
+    let far = model(
+        [0.0403742138, 0.0284585223],
+        [
+            -0.0251652505,
+            0.0151894216,
+            0.0364181362,
+            0.0213168135,
+            0.0219425098,
+        ],
+        -0.0147443984,
+        [-0.8678, 1.9038],
+    );
+    let near = model(
+        [0.0188353929, 0.0062452644],
+        [
+            -0.0493995166,
+            0.0322182429,
+            0.0163742929,
+            -0.0097815926,
+            0.0054602386,
+        ],
+        -0.0040827284,
+        [1.1009, -1.2738],
+    );
+    // The stationary point of the action alone is at a singularity here.
+    let mixed = |k: f64, a: &str, b: &str| json!({"coefficient": k, "powers": {a: 1, b: 1}});
+    let three = Model {
+        coordinates: json!(["x", "y", "z"]),
+        reactant: vec![
+            term(0.2831066217, "x", 2),
+            term(0.1624863564, "y", 2),
+            term(0.2341660582, "z", 2),
+        ],
+        product: vec![
+            constant(-0.0718083576),
+            term(-0.0277344116, "x", 1),
+            term(0.1378913135, "x", 2),
+            term(0.0959090332, "y", 1),
+            term(0.0979707594, "y", 2),
+            term(-0.0065801252, "z", 1),
+            term(0.2524987746, "z", 2),
+            mixed(0.026296258, "x", "y"),
+            mixed(0.0423152873, "x", "z"),
+            mixed(-0.0483392271, "y", "z"),
+        ],
+        coupling: vec![constant(1e-5)],
+        minima: json!([[0.0, 0.0, 0.0]]),
+        crossings: json!([[-0.0974, 0.6423, -0.6841]]),
+    };
+    for (name, model, masses, ratio, status) in [
+        ("quadratic-far", far, &[8.0; 2][..], 0.652, "approximate"),
+        ("quadratic-near", near, &[8.0; 2], 1.003, "ok"),
+        ("quadratic-three", three, &[8.0; 3], 0.915, "ok"),
+    ] {
+        let row = &model.run(name, masses, &[300.0])["results"][0];
+        assert_eq!(row["status"], status, "{row}");
+        let found = number(row, "harmonic_ratio_to_exact");
+        assert!((found - ratio).abs() < 2e-3, "{row}");
+        assert!(row["paths"][0]["instanton_over_exact_on_line"].is_null());
+    }
+}
+
+/// The product turns between the hop and the minimum, so there is no line to compare with. The
+/// rate is 0.38 times the exact one of a grid.
+#[test]
+fn an_inverted_rate_without_a_check_is_not_ok() {
+    let mixed = |k: f64, x: i32, y: i32| json!({"coefficient": k, "powers": {"x": x, "y": y}});
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![
+            term(0.031085874, "x", 2),
+            term(-0.0487812609, "x", 3),
+            term(0.0374904714, "x", 4),
+            term(-0.0235054516, "x", 5),
+            term(0.0164656349, "x", 6),
+            term(0.0200703728, "y", 2),
+            mixed(0.0115982827, 2, 1),
+            mixed(-0.0183974549, 1, 2),
+            term(0.0068941506, "y", 4),
+        ],
+        product: vec![
+            constant(-0.0089865261),
+            term(0.0230654469, "x", 1),
+            term(0.0796359902, "y", 2),
+            term(-0.000380288, "y", 1),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[0.1987, -0.2842]]),
+    };
+    let row = &model.run("unchecked", &[1.00782503, 1.00782503], &[300.0])["results"][0];
+    assert!(number(row, "product_time_fraction") < 0.0, "{row}");
+    assert_eq!(row["status"], "approximate", "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("was not possible"), "{warning}");
+}
+
+#[test]
+fn a_crossing_below_that_of_the_file_is_named() {
+    let mut model = Model::shipped();
+    model.reactant = vec![term(0.1, "x", 2)];
+    model.product = vec![constant(0.02), term(0.03, "x", 1)];
+    model.coupling = vec![constant(2e-4)];
+    for (crossing, status, lower) in [(0.62, "refused", true), (-0.32, "ok", false)] {
+        model.crossings = json!([[crossing]]);
+        let row = &model.run(&format!("lower-{lower}"), &[12.0], &[600.0])["results"][0];
+        assert_eq!(row["status"], status, "{row}");
+        let warning = row["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.contains("also cross at 6.49"), lower, "{warning}");
+    }
+}
+
 /// Rounding leaves a coupling of 1e-26 at the hop, which is no rate.
 #[test]
 fn a_coupling_that_vanishes_at_the_crossing_is_refused() {

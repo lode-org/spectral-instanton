@@ -162,7 +162,6 @@ impl Polynomial {
     }
 
     /// The polynomial with these coefficients of the powers 0, 1, 2, ...
-    #[cfg(test)]
     pub fn in_one_coordinate(coefficients: &[f64]) -> Self {
         let term = |(power, coefficient): (i32, &f64)| Term {
             coefficient: *coefficient,
@@ -209,6 +208,41 @@ impl Polynomial {
     pub fn degree(&self) -> i32 {
         let of = |term: &Term| term.powers.iter().map(|(_, power)| *power).sum();
         self.terms.iter().map(of).max().unwrap_or(0)
+    }
+
+    /// The polynomial in `s` at the points `origin + s direction`, without the terms that at
+    /// `s = scale` are smaller than the part `rounding` of the largest one.
+    pub fn on_line(&self, origin: &[f64], direction: &[f64], scale: f64, rounding: f64) -> Self {
+        let mut coefficients: Vec<f64> = vec![0.0];
+        for term in &self.terms {
+            let mut product = vec![term.coefficient];
+            for &(place, power) in &term.powers {
+                for _ in 0..power {
+                    product.push(0.0);
+                    for i in (0..product.len()).rev() {
+                        let below = if i > 0 { product[i - 1] } else { 0.0 };
+                        product[i] = origin[place] * product[i] + direction[place] * below;
+                    }
+                }
+            }
+            if product.len() > coefficients.len() {
+                coefficients.resize(product.len(), 0.0);
+            }
+            for (sum, part) in coefficients.iter_mut().zip(product) {
+                *sum += part;
+            }
+        }
+        let sizes = (0..).zip(&coefficients);
+        let sizes: Vec<f64> = sizes.map(|(k, c)| (c * scale.powi(k)).abs()).collect();
+        let smallest = rounding * sizes.iter().copied().fold(0.0, f64::max);
+        for (coefficient, size) in coefficients.iter_mut().zip(sizes) {
+            if size < smallest {
+                *coefficient = 0.0;
+            }
+        }
+        let degree = coefficients.iter().rposition(|c| *c != 0.0);
+        coefficients.truncate(degree.unwrap_or(0) + 1);
+        Self::in_one_coordinate(&coefficients)
     }
 
     /// Degree and leading coefficient in one coordinate.

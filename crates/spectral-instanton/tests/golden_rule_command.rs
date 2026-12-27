@@ -145,7 +145,12 @@ fn a_rate_far_from_the_exact_one_has_a_warning() {
         ];
         let config = bath(&format!("stiff-{driving_force}"), &changes);
         let row = &report(&golden_rule(&config, &[]))["results"][0];
-        assert_eq!(row["status"], "ok", "{row}");
+        let status = if driving_force == "50.0" {
+            "approximate"
+        } else {
+            "ok"
+        };
+        assert_eq!(row["status"], status, "{row}");
         assert!(number(row, "ln_rate_error") < 5e-3, "{row}");
         let text = times.map(|times| {
             format!("the instanton rate is {times} times the exact golden-rule rate of this model")

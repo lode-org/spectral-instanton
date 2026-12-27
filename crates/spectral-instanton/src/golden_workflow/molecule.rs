@@ -26,8 +26,9 @@ use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::reach::{ReachRecord, Vibrations};
 use super::turning::{Frame, Turning};
 use super::{
-    instanton, instanton_within, is_normal, joined, start_share, GoldenRecord, ThermalPaths,
-    FAR_FROM_EXACT, FINE_ENOUGH, INVERSE_CM, INVERTED_SHARE, KCAL_MOL, START_SHARE,
+    instanton, instanton_within, is_normal, joined, start_share, within, GoldenRecord,
+    ThermalPaths, FAR_FROM_EXACT, FINE_ENOUGH, INVERSE_CM, INVERTED_SHARE, KCAL_MOL, START_SHARE,
+    WRONG,
 };
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
@@ -1509,6 +1510,7 @@ impl Molecule {
                 Some(total) if total.unknown_error => "approximate",
                 Some(_) if reach.as_ref().is_some_and(|reach| reach.approximate) => "approximate",
                 Some(_) if comes_back(&solved) => "approximate",
+                Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) => "ok",
             },
             integral_over_leading: None,
@@ -1688,6 +1690,7 @@ impl Molecule {
                     if !total.unknown_error
                         && settled
                         && !comes_back(&solved)
+                        && self.inverted_is_right(&solved)
                         && descends(reactant_next_order)
                         && orders().all(|next| descends(Some(next))) =>
                 {
@@ -1820,6 +1823,21 @@ impl Molecule {
         Some(exact_sum_f64(&rates) / exact_sum_f64(&exact))
     }
 
+    /// Whether the exact rate of the quadratic surfaces confirms every path of the inverted
+    /// regime. Wells of an engine that are not harmonic have an error that these surfaces do not
+    /// show.
+    fn inverted_is_right(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+        let mut inverted = solved
+            .iter()
+            .flatten()
+            .flatten()
+            .filter(|own| own.is_inverted());
+        inverted.all(|own| {
+            let ratio = own.log_ratio_to_exact();
+            self.engines.is_none() && ratio.is_some_and(|ratio| within(WRONG, ratio))
+        })
+    }
+
     /// What makes the rate of a row less certain than its status says.
     fn warning(
         &self,
@@ -1924,6 +1942,13 @@ impl Molecule {
                 if energy < 0.0 { "lower" } else { "higher" },
                 ratio / ln_certified(10.0),
             ));
+        }
+        if self.engines.is_some() && factors().any(Solved::is_inverted) {
+            warnings.push(
+                "the rate is in the inverted regime, where a well that is not harmonic can take it \
+                 far from the exact one, and this was not checked with the engine"
+                    .to_string(),
+            );
         }
         if unknown {
             warnings.push(
@@ -2088,6 +2113,10 @@ impl Solved {
 
     fn product_share(&self) -> f64 {
         1.0 - self.path.orbit.tau() / self.beta
+    }
+
+    fn is_inverted(&self) -> bool {
+        !is_normal(self.product_share())
     }
 
     fn temperature(&self) -> f64 {
@@ -3457,6 +3486,9 @@ mod tests {
                 assert!(row.product_time_fraction.unwrap() < 0.0);
                 let warning = row.warning.unwrap_or_default();
                 assert!(!warning.contains("singularity"), "{warning}");
+                let unchecked = warning.contains("was not checked with the engine");
+                assert_eq!(unchecked, engines, "{warning}");
+                assert!(!engines || row.status == "approximate", "{}", row.status);
                 row.ln_rate.unwrap()
             });
             let gap = (a - b).abs();

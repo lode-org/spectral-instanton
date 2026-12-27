@@ -401,6 +401,16 @@ impl ProductChange {
         Some(Self { change, spread })
     }
 
+    /// Root mean square of several draws of the noise, with the sign of the
+    /// first. One draw is left as it is.
+    fn mean_square(draws: &[Self]) -> Option<Self> {
+        let first = draws.first()?;
+        Some(Self {
+            change: root_mean_square(draws, |draw| draw.change).copysign(first.change),
+            spread: root_mean_square(draws, |draw| draw.spread),
+        })
+    }
+
     /// Size of the change of `ln κ`, where `saddle` is that of the part of the
     /// saddle. The saddle often cancels most of the determinant, so the two are
     /// added before the size is taken.
@@ -5955,6 +5965,15 @@ struct TableLevel {
     conditions: [f64; 3],
 }
 
+/// The size of a single draw is exact, also where its square underflows.
+fn root_mean_square<T>(draws: &[T], of: impl Fn(&T) -> f64) -> f64 {
+    if let [only] = draws {
+        return of(only).abs();
+    }
+    let squares: f64 = draws.iter().map(|draw| of(draw).powi(2)).sum();
+    (squares / draws.len().max(1) as f64).sqrt()
+}
+
 /// What noise in the products does to `ln D_B + ln D_C`.
 #[derive(Clone, Copy, Debug)]
 struct ProductNoise {
@@ -5967,13 +5986,9 @@ struct ProductNoise {
 impl ProductNoise {
     /// Root mean square of several measurements.
     fn mean_square(draws: &[Self]) -> Self {
-        let mean = |of: fn(&Self) -> f64| {
-            let squares: f64 = draws.iter().map(|draw| of(draw).powi(2)).sum();
-            (squares / draws.len().max(1) as f64).sqrt()
-        };
         Self {
-            offset: mean(|draw| draw.offset),
-            scatter: mean(|draw| draw.scatter),
+            offset: root_mean_square(draws, |draw| draw.offset),
+            scatter: root_mean_square(draws, |draw| draw.scatter),
         }
     }
 
@@ -6061,26 +6076,33 @@ where
     /// second way to a product, and where that way fails: the table then keeps
     /// the refusal that it has without the noise.
     fn product_noise(&mut self, levels: &[TableLevel]) -> Option<ProductNoise> {
-        let changes = self.independent_changes(levels, |changes| changes.len() == NOISE_LEVELS)?;
-        Some(ProductNoise::of(&changes))
+        let draws = self.independent_changes(levels, |changes| changes.len() == NOISE_LEVELS)?;
+        let noises: Vec<_> = draws
+            .iter()
+            .map(|changes| ProductNoise::of(changes))
+            .collect();
+        Some(ProductNoise::mean_square(&noises))
     }
 
     /// The same change for an accepted table, extrapolated to no time step.
     fn product_change(&mut self, levels: &[TableLevel], tol: f64) -> Option<ProductChange> {
         let small = FIRST_LEVEL_SHARE * tol;
-        let changes = self.independent_changes(levels, |changes| match changes {
+        let draws = self.independent_changes(levels, |changes| match changes {
             [first] => 0.5 * first.abs() <= small,
             _ => true,
         })?;
-        ProductChange::of(&changes)
+        let changes: Option<Vec<_>> = draws.iter().map(|draw| ProductChange::of(draw)).collect();
+        ProductChange::mean_square(&changes?)
     }
 
-    /// Changes on the first levels, until there are `enough`.
+    /// Changes on the first levels, until there are `enough`, for every draw of
+    /// the noise. The levels share a draw, so only their changes in one draw may
+    /// be compared.
     fn independent_changes(
         &mut self,
         levels: &[TableLevel],
         enough: impl Fn(&[f64]) -> bool,
-    ) -> Option<Vec<f64>> {
+    ) -> Option<Vec<Vec<f64>>> {
         let changes = self.measure_independent_changes(levels, enough);
         if self.independent {
             self.independent = false;
@@ -6096,7 +6118,7 @@ where
         &mut self,
         levels: &[TableLevel],
         enough: impl Fn(&[f64]) -> bool,
-    ) -> Result<Option<Vec<f64>>, SiError> {
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
         let x = (self.problem.orbit_at)(0.0)?;
         let mut unit = vec![0.0; x.len()];
         unit[0] = 1.0;
@@ -6105,21 +6127,14 @@ where
         }
         self.products += 1;
         if !self.pes.redraw_noise(1) {
-            return Ok(Some(self.changes(levels, &enough)?));
+            return Ok(Some(vec![self.changes(levels, &enough)?]));
         }
-        let mut draws: Vec<Vec<f64>> = Vec::with_capacity(NOISE_DRAWS as usize);
+        let mut draws = Vec::with_capacity(NOISE_DRAWS as usize);
         for draw in 1..=NOISE_DRAWS {
             self.pes.redraw_noise(draw);
             draws.push(self.changes(levels, &enough)?);
         }
-        let count = draws.iter().map(Vec::len).min().unwrap_or(0);
-        let mut combined = Vec::with_capacity(count);
-        for level in 0..count {
-            let squares: f64 = draws.iter().map(|draw| draw[level].powi(2)).sum();
-            let size = (squares / draws.len().max(1) as f64).sqrt();
-            combined.push(size.copysign(draws[0][level]));
-        }
-        Ok(Some(combined))
+        Ok(Some(draws))
     }
 
     /// Change of `ln D_B + ln D_C` at each of `levels` with the independent
@@ -12039,6 +12054,77 @@ mod tests {
         assert_eq!(announced.alone, 1);
         assert!(announced.asked > 20, "{}", announced.asked);
         assert!(announced.next.is_empty());
+        Ok(())
+    }
+
+    /// Shifts the independent products of all levels by a size that every draw
+    /// gives another sign, and not at all in the first one.
+    struct Redrawn {
+        surface: NoisyPair,
+        draw: u64,
+    }
+
+    impl Pes for Redrawn {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::pes::PesDeriv {
+            self.surface.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.surface.product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.surface.shift = match self.draw {
+                0 | 1 => 0.0,
+                draw if draw % 2 == 0 => 1.0e-2,
+                _ => -1.0e-2,
+            };
+            self.surface.independent_product(x, v)
+        }
+
+        fn redraw_noise(&mut self, draw: u64) -> bool {
+            self.draw = draw;
+            true
+        }
+    }
+
+    /// The levels share a draw of the noise, so what one draw moves all of them by
+    /// is no scatter between them.
+    #[test]
+    fn every_draw_of_the_noise_is_measured_on_its_own() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let mut surface = Redrawn {
+            surface: NoisyPair {
+                noise: 1.0e-7,
+                independent: true,
+                ..NoisyPair::quiet()
+            },
+            draw: 0,
+        };
+        let mut prop = open_propagator(&problem, &mut surface, SectorOptions::default(), None)?;
+        let mut levels = Vec::new();
+        for panels in [16, 32, 48] {
+            let mesh = LegMesh::uniform(0.5 * problem.beta, panels, panels / 2);
+            let odd = sector_log_det(&mut prop, mesh, None)?;
+            let even = sector_log_det(&mut prop, mesh, odd.state.as_ref())?;
+            levels.push(TableLevel {
+                mesh,
+                value: odd.value + even.value,
+                extrapolant: 0.0,
+                gap: f64::INFINITY,
+                lebesgue: 1.0,
+                roundoff: 0.0,
+                column_bar: 0.0,
+                conditions: [1.0; 3],
+            });
+        }
+        let noise = prop.product_noise(&levels).expect("a second way");
+        assert!(noise.offset > 1.0e-3, "{noise:?}");
+        assert!(noise.scatter < 0.1 * noise.offset, "{noise:?}");
         Ok(())
     }
 

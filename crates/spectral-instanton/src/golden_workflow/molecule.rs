@@ -36,7 +36,7 @@ use crate::error::SiError;
 use crate::golden::DiabaticPair;
 use crate::laplace_inversion::AtEnergy;
 use crate::linalg;
-use crate::line::{self, straighten};
+use crate::line::{self, different_rigid_motions, straighten};
 use crate::nonadiabatic_lobatto::{
     harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_rate,
     lobatto_golden_rule_sparse_rate, log_rigid_factor, mass_weighted, minimum_offset,
@@ -2262,9 +2262,7 @@ impl<'a> Channel<'a> {
         let split = RigidSplit::new(&molecule.crossing, &masses, true)?;
         let vibrations = masses.len() - split.modes;
         if vibrations != molecule.modes() {
-            return Err(SiError::value(
-                "the crossing point and the reactant minimum have different rigid motions",
-            ));
+            return Err(different_rigid_motions("the crossing point"));
         }
         let reduce = |state: &State| -> Result<Quadratic, SiError> {
             let slope = per_root_mass(&state.gradient, &masses);
@@ -2654,7 +2652,7 @@ impl<'a> Channel<'a> {
         }
         // Three translations and two rotations.
         let linear = path.dtn.rigid_modes == 5;
-        Rotor::of_inertia(&path.dtn.inertia_path, linear)
+        Rotor::of_moments(path.dtn.moments_path, linear)
             .and_then(|rotor| rotor.log_partition(self.rotation))
             .map_or(f64::NAN, |turning| turning(beta))
     }
@@ -3398,8 +3396,7 @@ mod tests {
         let channel = &molecule.channels(Rotation::Without).unwrap()[0];
         let beta = 1.0 / (KB_HARTREE * 295.0);
         let path = instanton(channel, beta, 1e-4).unwrap();
-        let moments = linalg::eigvalsh_values(&path.dtn.inertia_path, 3).unwrap();
-        for (moment, expected) in moments.iter().zip([6.4781, 6.5282, 9.5911]) {
+        for (moment, expected) in path.dtn.moments_path.iter().zip([6.4781, 6.5282, 9.5911]) {
             let moment = moment / AMU_TO_AU;
             assert!((moment - expected).abs() < 2e-3, "{moment} {expected}");
         }
@@ -3407,7 +3404,7 @@ mod tests {
         assert!((0.5 * off + 0.085).abs() < 1e-3, "{off}");
         // The mass of the path is that of the hop, so only the turns differ.
         let turning = |rotor: Rotor| rotor.log_partition(Rotation::Whole).unwrap()(beta);
-        let whole = turning(Rotor::of_inertia(&path.dtn.inertia_path, false).unwrap());
+        let whole = turning(Rotor::of_moments(path.dtn.moments_path, false).unwrap());
         let hop = turning(Rotor::of_atoms(path.orbit.hop(), &channel.masses).unwrap());
         assert!(
             (0.5 * off - (whole - hop)).abs() < 1e-9,

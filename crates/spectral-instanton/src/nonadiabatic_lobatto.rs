@@ -61,6 +61,7 @@ mod tests;
 
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
+use crate::line::different_rigid_motions;
 use crate::pes::{Pes, Phase};
 use crate::quad::lobatto_shapes_at;
 
@@ -1054,9 +1055,7 @@ impl PathFactor {
         calls: SurfaceCalls,
     ) -> Result<LobattoGoldenRate, SiError> {
         if !reactant.has_rigid_modes(self.dtn.rigid_modes) {
-            return Err(SiError::value(
-                "the hop and the reactant minimum have different rigid motions",
-            ));
+            return Err(different_rigid_motions("the hop"));
         }
         let log_rate_times_zr = log_unnormalized_rate(
             pair,

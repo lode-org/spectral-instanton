@@ -44,6 +44,7 @@ use super::{
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
+use crate::line::different_rigid_motions;
 use crate::pes::Pes;
 use crate::quad::gauss_legendre_rule;
 
@@ -605,9 +606,7 @@ fn rate_in_front<R: Pes, P: Pes>(
     let found = in_front(pair, orbit, seed, options, calls)?;
     let reactant = reactant_factor(pair, seed, options, calls)?;
     if !reactant.has_rigid_modes(found.determinant.rigid_modes) {
-        return Err(SiError::value(
-            "the hop and the reactant minimum have different rigid motions",
-        ));
+        return Err(different_rigid_motions("the hop"));
     }
     let path = match finer(pair, orbit, seed, options, calls) {
         Ok(finer) => (finer.log_rate_times_zr - found.log_rate_times_zr).abs() + found.error,

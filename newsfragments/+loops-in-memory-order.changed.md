@@ -1,0 +1,1 @@
+The preconditioner of the orbit search, the projected product of the determinant and the noise of stored Hessians read memory in order. With `determinant = "interpolated"` a rate of H + CH4 at 100 K takes 8.5 s in place of 9.9 s on one core, and by default 3.0 s in place of 3.1 s. Every bit stays.

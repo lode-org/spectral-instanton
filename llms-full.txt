@@ -1076,7 +1076,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =newton_steps=                    | Newton iterations for the path.                                                                  |
 | =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian on the mesh that the rate comes from.     |
 | =engine_calls=                    | Every call of the engines in this row, only for a molecule with engines.                         |
-| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that [[*Paths that merge][paths merge]], that a [[*A branch point in the inverted regime][branch point]] may be near, that [[*Noise of the forces][noise of the forces]] leaves no error, or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
+| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that [[*Paths that merge][paths merge]], that a [[*A branch point in the inverted regime][branch point]] may be near, that [[*Noise of the forces][noise of the forces]] leaves no error, that a molecule is [[*Linear molecules][almost linear]], or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
 | =refusal=                         | Null, or the kind and the reason of a missing instanton rate. A rate above 10³⁰⁸ s⁻¹ is missing with the kind =no-number=. |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
@@ -1512,6 +1512,9 @@ A quadratic surface turns and moves with the molecule. For every place of the at
 The search for a path starts from the path in closed form, which two quadratic surfaces have for given times. A surface may curve down at the crossing point, as a product does that falls apart. The path can then spend less than half a period of that motion on it, and more of the time goes to the other surface. A search on surfaces from rgpot starts from a free fall, because such a surface mostly flattens soon after the crossing point.
 
 When the reactant file has a small force left, the energies count from the minimum of its quadratic surface, up to 1 kcal/mol below the structure.
+
+** Linear molecules
+The command decides from the coordinates in the files whether the minimum and the crossing point are linear, and =modes= in the report has the number of vibrations. A molecule is linear when no atom is further than 5e-6 bohr from the best line through all atoms, and its atoms are then put on this line. Six decimals in ångström or bohr are enough. From there to 0.01 bohr the molecule counts as bent, and =warning= has the distance. A wrong count changes the rate by several percent or more. [[file:limitations.org][The limitations]] have the reasons for these two numbers.
 
 ** Equivalent crossings
 A minimum often reaches several crossings that are the same but for the numbers of the atoms or a reflection. The command finds them from the two structures: every rearrangement of atoms of one element that leaves the minimum as it is takes the crossing point to one of them. The rate is the sum over all. The methoxy cation has three, one for each hydrogen atom that stays.
@@ -2336,6 +2339,21 @@ The surrogate loop (=surrogate_orbit=) returns its last orbit together with the 
 * Zero modes are removed by rank
 The unbordered determinant drops a fixed number of eigenvalues of smallest magnitude: seven for a molecule. If the system has fewer true zero modes than that (a linear molecule, an atom held fixed, an orbit that keeps a symmetry), a small genuine vibration is dropped in place of a zero mode, and nothing flags it. This concerns callers of the library. The command finds linear molecules by itself and takes the coordinates that a =.con= file fixes out before the determinant.
 
+* A molecule that is almost linear
+A linear molecule has two rotations, and one vibration more than a bent one. The commands =rate=, =golden-rule= and their rates at fixed energies decide this in one way for a saddle, a reactant and a crossing point: from the largest distance of an atom from the best line through all atoms.
+
+| Largest distance    | Counted as | Vibrations of $N$ atoms | Warning |
+|---------------------+------------+-------------------------+---------|
+| up to 5e-6 bohr     | linear     | $3N - 5$                | no      |
+| 5e-6 to 0.01 bohr   | bent       | $3N - 6$                | yes     |
+| from 0.01 bohr      | bent       | $3N - 6$                | no      |
+
+The first limit is what a file with six decimals in ångström needs: rounding moves an atom by up to 1.6e-6 bohr, and the best line can leave one atom of a long chain up to three times as far away. The masses do not count, and neither does the distance from the origin. At the second limit a molecule like water has an angle of about 179 degrees.
+
+The warning names the distance. When the molecule is really linear, its rate is wrong: the third rotation takes the place of a bend. Give the coordinates with six decimals, or put the atoms on one line. When it is really bent by this little, it turns about its long axis so easily that a rigid rotor is a poor model in either count.
+
+The commands =rate= and =golden-rule= with an engine first move the atoms to the saddle or to the minimum, so a file of theirs can have fewer decimals. A crossing point stays where the file has it. A model of the kind =crossing-point= has moments of inertia and no coordinates, and that of =generic-pes-rate= says itself whether a molecule is linear.
+
 * The cosine route of the companion crate
 These limits hold for =rate= and =rate_sweep= of =generic-pes-rate= and for its command.
 
@@ -2496,7 +2514,7 @@ The corresponding free operator contains the derivative term alone. Normalize bo
 For each time-averaged curvature eigenvalue the analytic Matsubara product supplies only the part outside the retained window. The explicitly factored low frequencies must be subtracted from the full logarithmic product. Off-diagonal couplings require separate tail corrections.
 
 - *The negative mode.* The orbit is a saddle of the action with exactly one negative direction. The code takes $\ln|\det|$ and counts the negative eigenvalues separately. A rate is returned only when that count is one on the routes that count it; the =orbit.morse_index= field carries the count.
-- *Zero modes.* Time translation always gives one. A free nonlinear molecule has six more independent rigid motions. A linear configuration requires a rank check.
+- *Zero modes.* Time translation always gives one. A free nonlinear molecule has six more independent rigid motions. A linear one has five, and one vibration more. [[file:limitations.org][The limitations]] say when a molecule counts as linear.
 - *Elimination in a band.* The Fourier coefficients of $\Lambda$ along the orbit fall off exponentially, so a mode couples to its near neighbours only. The bordered determinant eliminates the high modes in a band by a Cholesky factorization, which also shows that they are positive definite. The Schur complement on the lowest modes and the zero-mode border stays a dense matrix, and its negative directions are those of the whole (Haynsworth). An orbit released from rest is even in time: its cosines and sines decouple and are factored one after the other. A coupling is dropped only within a bound on the change of $\ln|\det|$ that follows from norms of the blocks of the inverse, at most a tenth of the tolerance of the determinant, and the bound is added to the error estimate of the determinant. The widths follow from the tolerance. Where a band saves nothing, as for one or two coordinates, the matrix is factored whole. =HillRatio.sectors= holds the rows, the rows eliminated, the widest coupling kept, the operations and the bound of each part. With the environment variable =SI_PROFILE_HILL= set the uniform route prints them.
 - *Exterior Matsubara sums.* Nonzero-lag negative-negative pair sums use a range-reduced divided-difference =sinpi= and =sinc= form so removable lag coincidences ($a + b = |n|$ or $|a - b| = |n|$) stay finite while true integer Matsubara poles remain refused. The exterior pair matrix evaluates the wing-reflected Laurent and Hurwitz-zeta series directly instead of subtracting an interior window from the full closed sum, avoiding cancellation at large cutoffs.
 - *Translation-free exterior tail.* A border with rigid motions beside the phase mode states that the potential is invariant under total translations. =hill_log_ratio_bordered= then applies an atom-space Householder reflector tensored with the three Cartesian axes to strip the three kinetic-only translation channels from the exterior Fourier harmonics alone, leaving the finite bordered determinant and the free normalization unchanged. The cutoff follows from the remaining channels. The mean curvature of a translation is rounding noise of either sign, and at zero curvature the constant harmonic of the free propagator diverges, so a translation priced like a vibration would put an infinite charge on every omitted harmonic that couples to it.
@@ -2990,7 +3008,7 @@ Null with every other kind of surface.
 | =thread_policy= | =serial=. The calculation runs on one thread.                                                    |
 
 ** =saddle=
-A tunneling factor compares the orbit with the saddle, so every row uses the stationary point of the surface next to =system.geometry=. Newton's method finds it. A file with a few decimals misses it by enough to change =ln κ= by more than its bar, and a linear molecule off its axis by the last decimal would turn about that axis.
+A tunneling factor compares the orbit with the saddle, so every row uses the stationary point of the surface next to =system.geometry=. Newton's method finds it. A file with a few decimals misses it by enough to change =ln κ= by more than its bar, and an atom off the axis of a linear molecule by the third decimal would make it turn about that axis.
 
 The file stays as it is when no component of its gradient is above 3e-11 hartree/bohr. Otherwise the search goes up along one mode and down along all others, by at most 0.05 angstrom a step. The one mode is the unstable one with the largest force, or the softest where none is unstable. The modes are made again after every 0.005 angstrom, which costs one Hessian-vector product for each of them, and each step costs one gradient. An rgpot engine is asked twice for each gradient of the search, so that an answer from [[file:config.org][another electronic state]] is seen. H + CH_4 with three decimals takes four gradients and twelve products, which are 54 force calls of an engine without exact products. A gpridge run makes no search.
 
@@ -3002,7 +3020,7 @@ Noise in the forces ends the search before it is at the saddle. Six steps that c
 |-----------------------------+---------------------------------------------------------------------|
 | =moved_angstrom=            | Largest distance of an atom from its place in the file.             |
 | =energy_change_hartree=     | Energy of the saddle minus that of the file.                        |
-| =gradient_hartree_per_bohr= | Largest component of the gradient at the geometry of the file, with an almost linear molecule put on its axis. |
+| =gradient_hartree_per_bohr= | Largest component of the gradient at the geometry of the file, with a linear molecule put on its axis. |
 | =coordinates_angstrom=      | The atoms of the saddle, in the order of the file.                  |
 | =forces=, =hvps=            | Surface calls of the search. The rows do not count them.            |
 
@@ -3139,6 +3157,8 @@ Towards the crossover the integrated rate fails with the plain one that it is bu
 This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the sum of both. The integral lets the path follow the mode and so has =uniform.zero_point_push= for it. That share is therefore taken off the uniform rate and added to the bar. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, and the =shift= of =bend_estimate= from the saddle takes the place of the bracket. The two approximations meet at the crossover to within 0.1 in the models that were tested. Where the plain rate does not follow the orbits farther below the crossover, the uniform one is kept and =warning= names the shift that it leaves out.
 
 ** =warning=
+A saddle or a reactant that is almost linear has a warning too, see [[file:limitations.org][the limitations]].
+
 Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
 
 At and above the crossover the warning is set where the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.

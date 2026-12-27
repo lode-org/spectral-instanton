@@ -1307,7 +1307,7 @@ fn inertia_rounding_bar(frame: &[f64], masses: &[f64], inertia: &[f64; 9]) -> Re
 }
 
 /// Certified logarithms of the principal moments for a rank already chosen
-/// by [`spectral::molecule_is_linear`] or [`spectral::inertia_is_linear`].
+/// by [`spectral::molecule_is_linear`].
 ///
 /// The eigenvalue bars are the certification, not a second linear detector.
 fn rotor_model_from_inertia(
@@ -1425,6 +1425,38 @@ fn rotor_model(x: &[f64], masses: &[f64]) -> Result<RotorModel, SiError> {
     rotor_model_from_inertia(&inertia, bar, kind)
 }
 
+/// Whether an orbit stays on one straight line, by the count of its saddle.
+///
+/// `frames` holds one geometry after another about one centre of mass. Each is
+/// counted together with the first, so a line that swings is not straight.
+fn orbit_kind(frames: &[f64], masses: &[f64]) -> Result<RotorKind, SiError> {
+    let d = masses.len();
+    if d == 0 || frames.is_empty() || !frames.len().is_multiple_of(d) {
+        return Err(SiError::value(
+            "an orbit frame has one Cartesian block per atom",
+        ));
+    }
+    let (first, rest) = frames.split_at(d);
+    let linear = if rest.is_empty() {
+        spectral::molecule_is_linear(first, masses)?
+    } else {
+        let twice = [masses, masses].concat();
+        let mut linear = true;
+        for frame in rest.chunks_exact(d) {
+            linear = spectral::molecule_is_linear(&[first, frame].concat(), &twice)?;
+            if !linear {
+                break;
+            }
+        }
+        linear
+    };
+    Ok(if linear {
+        RotorKind::Linear
+    } else {
+        RotorKind::Nonlinear
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RotationalPiece {
     value: f64,
@@ -1435,10 +1467,12 @@ struct RotationalPiece {
 ///
 /// Both linear and nonlinear rotors propagate `bar` into [`ColdRate::bar`] so
 /// near-linear geometries whose smallest principal inertia is not well
-/// separated from zero fail closed at the certification bar.
+/// separated from zero fail closed at the certification bar. `kind` is the
+/// [`orbit_kind`] of the frames behind `average`.
 fn rotational_piece(
     average: &[f64; 9],
     average_bar: f64,
+    kind: RotorKind,
     transition: &RotorModel,
     nonlinear_transition_log: f64,
 ) -> Result<RotationalPiece, SiError> {
@@ -1456,17 +1490,12 @@ fn rotational_piece(
     if values.iter().any(|value| *value < -floor) {
         return Err(SiError::SingularInertia);
     }
-    let kind = if spectral::inertia_is_linear(&values)? {
-        RotorKind::Linear
-    } else {
-        RotorKind::Nonlinear
-    };
-    let averaged = rotor_model_from_inertia(average, average_bar, kind)?;
-    if averaged.kind != transition.kind {
+    if kind != transition.kind {
         return Err(SiError::runtime(
             "the orbit and transition state do not have the same rotor rank",
         ));
     }
+    let averaged = rotor_model_from_inertia(average, average_bar, kind)?;
     let reference = 0.5 * (averaged.log_inertia - transition.log_inertia);
     let value = match transition.kind {
         RotorKind::Linear => reference,
@@ -1495,8 +1524,8 @@ fn rotational_piece(
 /// perturbs a true zero by about `ε ||I||`. Squaring the singular-value
 /// cutoff lands inside that absolute error, so the two tests are not the
 /// same comparison. This floor is only the consistency check that the
-/// moments selected by the generator rank are the ones the eigensolve can
-/// tell from roundoff. The mode count itself is the rank.
+/// moments selected by [`spectral::molecule_is_linear`] are the ones the
+/// eigensolve can tell from roundoff. It never decides the count.
 ///
 /// The product `64 ε I_max` is refused unless it is finite and strictly
 /// positive. A positive subnormal `I_max` underflows that product to zero,
@@ -1539,9 +1568,10 @@ fn principal_axis(
 /// Transition-state rigid rank, `ln det I‡` on the active rotational
 /// subspace, and the active principal axes.
 ///
-/// The rank is the numerical rank of the Euclidean generators. The active
-/// axes are the largest principal moments of that rotational count. `i_max`
-/// must be finite before any roundoff floor is formed.
+/// [`spectral::molecule_is_linear`] alone decides between two and three
+/// rotations. The active axes are the largest principal moments of that
+/// count, and each must clear the roundoff of the eigensolve. `i_max` must be
+/// finite before any roundoff floor is formed.
 fn molecular_ts_axes(
     x_ts: &[f64],
     masses: &[f64],
@@ -1557,24 +1587,15 @@ fn molecular_ts_axes(
         ));
     }
     let layout = spectral::cartesian_molecule(d)?;
-    let (q_ts, log_i_ts, evals) = spectral::eckart_rank_basis(x_ts, masses)?;
-    let ts_rank = if q_ts.is_empty() { 0 } else { q_ts.len() / d };
-    let (_body, counted) = spectral::classify_rigid_rank(d, layout.n_atoms, ts_rank)?;
-    if counted != ts_rank {
-        return Err(SiError::RigidRankMismatch {
-            orbit_rank: ts_rank,
-            ts_rank: counted,
-        });
-    }
-    let rotations = match ts_rank.checked_sub(layout.translations) {
-        Some(rotations) => rotations,
-        None => {
-            return Err(SiError::RigidRankMismatch {
-                orbit_rank: ts_rank,
-                ts_rank: counted,
-            })
-        }
+    let (_, _, evals) = spectral::eckart_rank_basis(x_ts, masses)?;
+    let rotations = if layout.n_atoms == 1 {
+        0
+    } else if spectral::molecule_is_linear(x_ts, masses)? {
+        2
+    } else {
+        3
     };
+    let ts_rank = layout.translations + rotations;
     for value in &evals {
         if !value.is_finite() {
             return Err(SiError::NonFiniteInertia);
@@ -1591,10 +1612,7 @@ fn molecular_ts_axes(
                 ts_rot_rank: 0,
             });
         }
-        if !log_i_ts.is_finite() {
-            return Err(SiError::NonFiniteInertia);
-        }
-        return Ok((ts_rank, log_i_ts, Vec::new()));
+        return Ok((ts_rank, 0.0, Vec::new()));
     }
     let i_max = match evals.last() {
         Some(value) => *value,
@@ -1605,13 +1623,15 @@ fn molecular_ts_axes(
         }
     };
     let floor = inertia_roundoff_floor(i_max)?;
-    let active_count = evals.iter().filter(|&&value| value > floor).count();
+    let active = &evals[evals.len().saturating_sub(rotations)..];
+    let active_count = active.iter().filter(|&&value| value > floor).count();
     if active_count != rotations {
         return Err(SiError::RotationalRankMismatch {
             orbit_rot_rank: active_count,
             ts_rot_rank: rotations,
         });
     }
+    let log_i_ts: f64 = active.iter().map(|value| value.ln()).sum();
     let m_atom: Vec<f64> = (0..layout.n_atoms)
         .map(|atom| masses[atom * layout.spatial])
         .collect();
@@ -1858,8 +1878,8 @@ fn rigid_basis_laboratory(
 /// quadrature.
 ///
 /// `expected_rank` is the transition-state generator rank. Rotation axes are
-/// the principal axes of the orbit inertia whose moments clear the roundoff
-/// floor; the kept count must equal that rank.
+/// the principal axes of the orbit inertia, without the one along the line of
+/// a straight orbit; the kept count must equal that rank.
 ///
 /// Every Cartesian mass entry is finite and strictly positive, and the
 /// entries of one atom agree exactly. The basis then uses that one scalar.
@@ -1966,15 +1986,19 @@ fn rigid_basis_principal(
     }
     let n_trans = gens.len();
     if nat > 1 {
-        let i_max = match ieval.last() {
-            Some(value) => *value,
-            None => return Err(SiError::runtime("the orbit inertia spectrum is empty")),
-        };
-        let floor = inertia_roundoff_floor(i_max)?;
-        for (column, &moment) in ieval.iter().enumerate().take(spatial) {
-            if moment.partial_cmp(&floor) != Some(std::cmp::Ordering::Greater) {
-                continue;
+        // Every frame about the centre of mass of the zeroth coefficient, so
+        // that the count sees the offset the saddle has.
+        let mut frames = coeff.to_vec();
+        for frame in frames.chunks_exact_mut(d).skip(1) {
+            for (slot, value) in frame.iter_mut().enumerate() {
+                *value += com[slot % spatial];
             }
+        }
+        let along_line = match orbit_kind(&frames, masses)? {
+            RotorKind::Linear => 1,
+            RotorKind::Nonlinear => 0,
+        };
+        for column in along_line..spatial {
             let e = principal_axis(&ivec, spatial, column)?;
             let mut g = vec![0.0; n];
             for k in 0..k_count {
@@ -13617,7 +13641,13 @@ fn molecular_log_rot(
             log_i_ts
         }
     };
-    rotational_piece(&avg, average_bar, transition, nonlinear_transition_log)
+    rotational_piece(
+        &avg,
+        average_bar,
+        orbit_kind(path, masses)?,
+        transition,
+        nonlinear_transition_log,
+    )
 }
 
 /// Add the saddle spectrum bar and refuse a total above `limit`. `noise_bar`,
@@ -25968,6 +25998,7 @@ pub(crate) mod tests {
         let piece = rotational_piece(
             &average,
             inertia_rounding_bar(&scaled, &atom_masses, &average)?,
+            orbit_kind(&scaled, &masses)?,
             &model,
             model.log_inertia,
         )?;
@@ -26019,6 +26050,7 @@ pub(crate) mod tests {
         let piece = rotational_piece(
             &average,
             inertia_rounding_bar(&scaled, &atom_masses, &average)?,
+            orbit_kind(&scaled, &masses)?,
             &model,
             transition_log,
         )?;
@@ -26062,7 +26094,7 @@ pub(crate) mod tests {
         let mut bad_inertia = average;
         bad_inertia[0] = f64::NAN;
         assert!(rotor_model_from_inertia(&bad_inertia, 0.0, RotorKind::Nonlinear).is_err());
-        assert!(rotational_piece(&bad_inertia, 0.0, &model, transition_log).is_err());
+        assert!(rotational_piece(&bad_inertia, 0.0, model.kind, &model, transition_log).is_err());
         assert!(rotor_model(&[0.0; 6], &[1.0; 3]).is_err());
         assert!(rotor_model(&[0.0; 3], &[1.0; 3]).is_err());
         assert!(rotor_model(&[0.0; 7], &[1.0; 7]).is_err());
@@ -26221,7 +26253,13 @@ pub(crate) mod tests {
         let mut unbounded = model.clone();
         unbounded.log_bar = f64::INFINITY;
         assert!(refused(
-            rotational_piece(&average, average_bar, &unbounded, model.log_inertia),
+            rotational_piece(
+                &average,
+                average_bar,
+                model.kind,
+                &unbounded,
+                model.log_inertia
+            ),
             "the rotational partition function was not finite"
         ));
 
@@ -26367,7 +26405,7 @@ pub(crate) mod tests {
         )?;
         let wide = [0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 8.0];
         let averaged = rotor_model_from_inertia(&wide, 0.0, RotorKind::Linear)?;
-        let piece = rotational_piece(&wide, 0.0, &linear, f64::NAN)?;
+        let piece = rotational_piece(&wide, 0.0, RotorKind::Linear, &linear, f64::NAN)?;
         let reference = 0.5 * (averaged.log_inertia - linear.log_inertia);
         assert!(close(piece.value, 2.0_f64.ln()));
         assert!(close(
@@ -26384,7 +26422,13 @@ pub(crate) mod tests {
         )?;
         let doubled = [2.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 8.0];
         let averaged = rotor_model_from_inertia(&doubled, 0.0, RotorKind::Nonlinear)?;
-        let piece = rotational_piece(&doubled, 0.0, &bent, bent.log_inertia + 0.1)?;
+        let piece = rotational_piece(
+            &doubled,
+            0.0,
+            RotorKind::Nonlinear,
+            &bent,
+            bent.log_inertia + 0.1,
+        )?;
         let reference = 0.5 * (averaged.log_inertia - bent.log_inertia);
         let value = 0.5 * (spectral::log_abs_det3(&doubled)? - bent.log_inertia - 0.1);
         assert!(close(piece.value, value));
@@ -26438,6 +26482,7 @@ pub(crate) mod tests {
         let piece = rotational_piece(
             &average,
             inertia_rounding_bar(&bent, &atom_masses, &average)?,
+            orbit_kind(&bent, &masses)?,
             &model,
             transition_log,
         )?;
@@ -36160,8 +36205,8 @@ pub(crate) mod tests {
     }
 
     /// A negative principal moment is not the vanished axis of a linear rotor.
-    /// `inertia_is_linear` still counts it as absent; the averaged tensor is
-    /// not positive semidefinite, so the rotational piece refuses.
+    /// The averaged tensor is not positive semidefinite, so the rotational
+    /// piece refuses, whatever the frames are counted as.
     #[test]
     fn a_negative_principal_moment_is_singular_inertia() -> Result<(), SiError> {
         let linear = rotor_model_from_inertia(
@@ -36170,7 +36215,7 @@ pub(crate) mod tests {
             RotorKind::Linear,
         )?;
         let negative = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        match rotational_piece(&negative, 0.0, &linear, f64::NAN) {
+        match rotational_piece(&negative, 0.0, RotorKind::Linear, &linear, f64::NAN) {
             Err(SiError::SingularInertia) => {}
             Ok(piece) => {
                 return Err(SiError::runtime(format!(
@@ -36182,7 +36227,7 @@ pub(crate) mod tests {
         }
         let floor = inertia_roundoff_floor(4.0)?;
         let roundoff = [-0.5 * floor, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 4.0];
-        rotational_piece(&roundoff, 0.0, &linear, f64::NAN)?;
+        rotational_piece(&roundoff, 0.0, RotorKind::Linear, &linear, f64::NAN)?;
         Ok(())
     }
 
@@ -36212,10 +36257,22 @@ pub(crate) mod tests {
             * (inertia_rounding_bar(&frame, &m_atom, &inertia)?
                 + rounding_gamma(2 * grid.nodes() + 1)? * frobenius(&inertia.map(f64::abs)));
         assert_eq!(transition.kind, RotorKind::Linear);
-        let expected = rotational_piece(&avg, bar, &transition, transition.log_inertia)?;
+        let expected = rotational_piece(
+            &avg,
+            bar,
+            transition.kind,
+            &transition,
+            transition.log_inertia,
+        )?;
         assert!(close(piece.value, expected.value));
         assert!(close(piece.bar, expected.bar));
-        let unbarred = rotational_piece(&avg, 0.0, &transition, transition.log_inertia)?;
+        let unbarred = rotational_piece(
+            &avg,
+            0.0,
+            transition.kind,
+            &transition,
+            transition.log_inertia,
+        )?;
         assert!(!close(piece.bar, unbarred.bar));
         Ok(())
     }
@@ -39084,7 +39141,13 @@ pub(crate) mod tests {
         );
         let average = spectral::inertia_tensor(&bent_frame, &atom_masses);
         let average_bar = inertia_rounding_bar(&bent_frame, &atom_masses, &average)?;
-        let piece_refusal = rotational_piece(&average, average_bar, &model, model.log_inertia);
+        let piece_refusal = rotational_piece(
+            &average,
+            average_bar,
+            orbit_kind(&bent_frame, &masses)?,
+            &model,
+            model.log_inertia,
+        );
         assert!(
             matches!(
                 &piece_refusal,
@@ -40160,6 +40223,60 @@ pub(crate) mod tests {
                 .to_bits(),
             product.to_bits()
         );
+    }
+
+    /// The saddle and the orbit count rotations as `molecule_is_linear` does,
+    /// however a straight molecule lies and however far away it is.
+    #[test]
+    fn a_turned_straight_molecule_has_one_count_of_rotations() -> Result<(), SiError> {
+        let masses = [1.0, 1.0, 1.0, 12.0, 12.0, 12.0, 14.0, 14.0, 14.0];
+        let placed = |along: [f64; 3], far: f64, stretch: f64| -> Vec<f64> {
+            [-1.7, 0.1, 2.3]
+                .iter()
+                .flat_map(|s| along.map(|part| far + stretch * s * part))
+                .collect()
+        };
+        let mut turns = vec![0.0, 0.5, 1.0];
+        turns.extend((0..60).map(|step| 10.0_f64.powf(-16.0 + 0.25 * f64::from(step))));
+        for far in [0.0, 1.0, 97.3, 1234.5] {
+            for turn in &turns {
+                let (sin, cos) = f64::sin_cos(*turn);
+                let along = [cos, 0.6 * sin, 0.8 * sin];
+                let x = placed(along, far, 1.0);
+                let at = format!("turned by {turn:e}, {far} away");
+                assert!(spectral::molecule_is_linear(&x, &masses)?, "{at}");
+                let (rank, _, axes) = molecular_ts_axes(&x, &masses, true)?;
+                assert_eq!((rank, axes.len()), (5, 2), "{at}");
+                // The zeroth coefficient carries the place, the others do not.
+                let coeff = [
+                    x.clone(),
+                    placed(along, 0.0, 0.1),
+                    placed(along, 0.0, -1e-9),
+                ]
+                .concat();
+                let basis = rigid_basis_principal(&coeff, 3, &masses, true, rank)?;
+                assert_eq!(basis.len(), rank, "{at}");
+                let path = [x.clone(), placed(along, far, 1.1), placed(along, far, 0.9)].concat();
+                assert_eq!(orbit_kind(&path, &masses)?, RotorKind::Linear, "{at}");
+            }
+        }
+        // Noise in the forces leaves an orbit a little off its line.
+        let line = placed([1.0, 0.0, 0.0], 0.0, 1.0);
+        let mut noisy = [line.clone(), line.clone(), line].concat();
+        noisy[10] += 1e-6;
+        noisy[14] -= 1e-6;
+        assert_eq!(orbit_kind(&noisy, &masses)?, RotorKind::Linear);
+        let mut coeff = noisy;
+        coeff.truncate(18);
+        assert_eq!(rigid_basis_principal(&coeff, 2, &masses, true, 5)?.len(), 5);
+        let swung = [
+            placed([1.0, 0.0, 0.0], 0.0, 1.0),
+            placed([0.8, 0.6, 0.0], 0.0, 1.0),
+        ]
+        .concat();
+        assert_eq!(orbit_kind(&swung, &masses)?, RotorKind::Nonlinear);
+        assert!(orbit_kind(&swung[1..], &masses).is_err());
+        Ok(())
     }
 
     #[test]

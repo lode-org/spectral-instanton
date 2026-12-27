@@ -13,8 +13,10 @@ use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
 
 use crate::error::SiError;
 use crate::linalg;
+use crate::spectral::molecule_is_linear;
 
-/// Smallest moment of inertia over the largest one below which a molecule is linear.
+/// Smallest moment of inertia over the largest one below which moments without a geometry are
+/// those of a linear molecule.
 const LINEAR: f64 = 1e-6;
 /// Largest angular momentum. The levels need a matrix with twice as many rows.
 const LARGEST_MOMENTUM: u32 = 500;
@@ -35,6 +37,7 @@ pub(crate) enum Rotation {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rotor {
     moments: [f64; 3],
+    linear: bool,
 }
 
 impl Rotor {
@@ -45,7 +48,8 @@ impl Rotor {
                 "the three moments of inertia have to be positive and finite",
             ));
         }
-        Ok(Self { moments })
+        let linear = moments[0] < LINEAR * moments[2];
+        Ok(Self { moments, linear })
     }
 
     /// The body of atoms at `x` with a mass for every coordinate.
@@ -67,22 +71,25 @@ impl Rotor {
                 });
             }
         }
-        Self::of_inertia(&tensor)
+        Self::of_inertia(&tensor, molecule_is_linear(x, masses)?)
     }
 
-    /// The body with a row-major tensor of inertia.
-    pub fn of_inertia(tensor: &[f64; 9]) -> Result<Self, SiError> {
+    /// The body with a row-major tensor of inertia, whose atoms say whether it is linear.
+    pub fn of_inertia(tensor: &[f64; 9], linear: bool) -> Result<Self, SiError> {
         let moments = linalg::eigvalsh_values(tensor, 3)?;
         let largest = moments[2];
         if !(largest.is_finite() && largest > 0.0) {
             return Err(SiError::value("a single atom does not rotate"));
         }
-        // The small moment of a linear molecule is zero to rounding.
-        Self::new([moments[0].max(0.1 * LINEAR * largest), moments[1], largest])
-    }
-
-    fn is_linear(&self) -> bool {
-        self.moments[0] < LINEAR * self.moments[2]
+        if !linear {
+            return Ok(Self {
+                linear,
+                ..Self::new([moments[0], moments[1], largest])?
+            });
+        }
+        // The moment of a linear molecule about its line has no use and can be zero.
+        let line = 0.1 * LINEAR * largest;
+        Self::new([line, moments[1], largest])
     }
 
     /// Energies of the `2 J + 1` levels of one angular momentum, without the `2 J + 1`
@@ -96,7 +103,7 @@ impl Rotor {
         let j = f64::from(momentum);
         let square = j * (j + 1.0);
         let [a, b, c] = self.moments.map(|moment| 0.5 / moment);
-        if self.is_linear() {
+        if self.linear {
             return Ok(vec![c * square]);
         }
         // The states with the projection k on the axis of the smallest moment. The other two
@@ -136,7 +143,7 @@ impl Rotor {
         };
         // Q = 2 I / beta, or sqrt(pi I_1 I_2 I_3) (2 / beta)^(3/2).
         let power = self.classical_power(rotation);
-        let log_scale = match (rotation, self.is_linear()) {
+        let log_scale = match (rotation, self.linear) {
             (Rotation::Whole, true) => ln_certified(2.0 * self.moments[2]),
             (Rotation::Whole, false) => ln_certified(8.0 * PI * self.volume()) * 0.5,
             _ => 0.0,
@@ -154,7 +161,7 @@ impl Rotor {
 
     /// The power of `1 / beta` in the partition function of this part of the rotation.
     pub fn classical_power(&self, rotation: Rotation) -> f64 {
-        match (rotation, self.is_linear()) {
+        match (rotation, self.linear) {
             (Rotation::Whole, true) => 1.0,
             (Rotation::Whole, false) => 1.5,
             _ => 0.0,
@@ -194,7 +201,7 @@ impl Rotor {
     /// Number of classical states of the whole rotation below `energy`.
     pub fn states_below(&self, energy: f64) -> f64 {
         let energy = energy.max(0.0);
-        if self.is_linear() {
+        if self.linear {
             2.0 * self.moments[2] * energy
         } else {
             8.0 / 3.0 * (2.0 * self.volume()).sqrt() * energy.powf(1.5)
@@ -327,7 +334,7 @@ mod tests {
     fn all_angular_momenta_together_are_the_classical_rotation() {
         let bent = Rotor::new([40.0, 90.0, 120.0]).unwrap();
         let line = Rotor::of_atoms(&[0.0, 0.0, 0.0, 0.0, 0.0, 2.0], &[40.0; 6]).unwrap();
-        assert!(line.is_linear() && !bent.is_linear());
+        assert!(line.linear && !bent.linear);
         for (rotor, largest) in [(bent, 0.01), (line, 0.01)] {
             let beta = 0.8;
             let sum: f64 = (0..90)

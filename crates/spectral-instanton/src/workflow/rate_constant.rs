@@ -17,13 +17,14 @@ use rgsafemath_core::{exact_sum_f64, gamma};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
-use super::saddle::{newton_step, straighten, strain, Left};
+use super::saddle::{newton_step, strain, Left};
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
     WorkflowConfig, WorkflowReport,
 };
 use crate::cartesian::canonical_minimum;
 use crate::cbe::{saddle_log_2sinh, saddle_modes};
+use crate::line::{self, straighten};
 use crate::outward::{add_up, sub_down};
 use crate::pbc::face_distances;
 use crate::spectral::{self, ExternalMotion};
@@ -430,12 +431,21 @@ pub(super) fn attach<P: Pes + Send>(
                 (reaction.rate_constants(unit, beta, left.error(beta)?, kappas)).map(Some)
             })
             .collect::<Result<Vec<_>, SiError>>()?;
-        Ok((reaction.summary, rows))
+        let names = (settings.reactants.iter()).map(|one| format!("the reactant {}", one.name));
+        let names: Vec<String> = names.collect();
+        let places: Vec<_> = (names.iter().zip(&reaction.reactants))
+            .map(|(name, body)| (name.as_str(), &body.x))
+            .collect();
+        let almost_linear = line::warning(&places);
+        Ok((reaction.summary, rows, almost_linear))
     });
     let (reaction, refusal) = match constants {
-        Ok((summary, rows)) => {
+        Ok((summary, rows, almost_linear)) => {
             for (row, constants) in report.results.iter_mut().zip(rows) {
                 row.rate_constant = constants;
+                if let Some(text) = &almost_linear {
+                    row.warn(text);
+                }
             }
             (Some(summary), None)
         }
@@ -1295,7 +1305,7 @@ fn relax<P: Pes + Send>(
     let mut x = held.moved_back(&found.coords.to_vec());
     let mut best: Option<Body> = None;
     for _ in 0..NEWTON_STEPS {
-        straighten(&mut x, masses)?;
+        straighten(&mut x)?;
         let (body, step) = harmonic(part, &x, masses)?;
         let scale = body.curvatures.iter().fold(0.0_f64, |a, c| a.max(c.abs()));
         let floor = gamma(body.curvatures.len()) * scale;

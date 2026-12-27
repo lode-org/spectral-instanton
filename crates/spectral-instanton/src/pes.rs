@@ -515,6 +515,164 @@ pub trait Pes {
     }
 }
 
+/// A borrowed surface is a surface. With `&mut dyn Pes` for `P` one compiled copy
+/// of a function serves every surface.
+// A method without a line here would answer with the default of the trait.
+#[deny(clippy::missing_trait_methods)]
+impl<P: Pes + ?Sized> Pes for &mut P {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        (**self).evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        (**self).try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        (**self).settled(x)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        (**self).product(x, v)
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        (**self).independent_product(x, v)
+    }
+
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        (**self).redraw_noise(draw)
+    }
+
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        (**self).check_orbit(at)
+    }
+
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        (**self).whole_hessian(x)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        (**self).products(points, directions, n_points, n_dof, n_directions)
+    }
+
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        (**self).expect_hessians(points, half)
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        (**self).expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        (**self).expect_independent_products(pairs)
+    }
+
+    fn noise_is_open(&self) -> bool {
+        (**self).noise_is_open()
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        (**self).directional(x, v)
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        (**self).curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        (**self).curvature_depends_on_phase()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        (**self).values_without_surface_calls()
+    }
+
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<EnclosedProduct, SiError> {
+        (**self).enclosed_product(x, v)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        (**self).has_directional_second_derivative()
+    }
+
+    fn taylor_jet(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        order: usize,
+    ) -> Result<Vec<maryada::Interval>, TaylorRefusal> {
+        (**self).taylor_jet(x, v, order)
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        (**self).set_phase(phase)
+    }
+
+    fn generation(&self) -> u64 {
+        (**self).generation()
+    }
+
+    fn linear_product(&self) -> bool {
+        (**self).linear_product()
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        (**self).spatial_dimension()
+    }
+
+    fn periodic(&self) -> bool {
+        (**self).periodic()
+    }
+
+    fn rigid_symmetry(
+        &self,
+        x: &[f64],
+        masses: &[f64],
+    ) -> Result<crate::rigid::RigidSymmetry, SiError> {
+        (**self).rigid_symmetry(x, masses)
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        (**self).certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(&mut self, orbit: &BernsteinOrbit<'_>) -> Result<f64, SiError> {
+        (**self).certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        (**self).coupled_well_mpfr_v0()
+    }
+}
+
 pub use crate::rigid::{cartesian_rigid_symmetry, RigidSymmetry};
 
 /// A surface whose coordinates are a free Cartesian molecule or a periodic cell.

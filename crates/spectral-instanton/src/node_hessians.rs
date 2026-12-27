@@ -801,8 +801,6 @@ mod tests {
         assert_eq!(nodes.products, 120);
     }
 
-    /// One oscillation of a sharp jump, once with points that resolve it and
-    /// once with too few of them.
     #[test]
     fn the_noise_keeps_every_bit_of_its_sums() {
         let d = 3;
@@ -864,6 +862,8 @@ mod tests {
         }
     }
 
+    /// One oscillation of a sharp jump, once with points that resolve it and
+    /// once with too few of them.
     #[test]
     fn a_coarse_course_is_not_called_noise() {
         let mut state = 5;

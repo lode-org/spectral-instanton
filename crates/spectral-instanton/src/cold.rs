@@ -7145,8 +7145,8 @@ pub(crate) fn orbit_rate<P: Pes>(
 
 /// Forwards every call to `inner` and counts gradients and Hessian-vector
 /// products, so an abandoned attempt still reports its cost.
-pub(crate) struct CountedPes<'p, P: Pes> {
-    pub(crate) inner: &'p mut P,
+pub(crate) struct CountedPes<'p> {
+    pub(crate) inner: &'p mut dyn Pes,
     pub(crate) counter: CallCounter,
 }
 
@@ -7169,8 +7169,8 @@ impl<P: Pes> Pes for IndependentPes<'_, P> {
     }
 }
 
-impl<'p, P: Pes> CountedPes<'p, P> {
-    pub(crate) fn new(inner: &'p mut P) -> Self {
+impl<'p> CountedPes<'p> {
+    pub(crate) fn new(inner: &'p mut dyn Pes) -> Self {
         Self {
             inner,
             counter: CallCounter::default(),
@@ -7178,7 +7178,7 @@ impl<'p, P: Pes> CountedPes<'p, P> {
     }
 }
 
-impl<P: Pes> Pes for CountedPes<'_, P> {
+impl Pes for CountedPes<'_> {
     fn evaluate(
         &mut self,
         xs: &[f64],
@@ -12852,7 +12852,7 @@ fn finish_with_hill<P: Pes>(
         Ok(cosine_series(coeff, k_count, d, map, phi, 0))
     };
     pes.set_phase(Phase::Hill);
-    let mut surface = NodeHessians::new(&mut *pes, turns_freely, reads_nodes);
+    let mut surface = NodeHessians::<dyn Pes>::new(&mut *pes, turns_freely, reads_nodes);
     if let Some(at_nodes) = &at_nodes {
         surface.know(at_nodes, &local.eval.path, masses);
     }
@@ -13111,7 +13111,7 @@ fn finish_with_hill<P: Pes>(
     };
     // A corner of the curvature at which the determinant was matched.
     let mut corner = None;
-    let panel_determinant = |pes: &mut NodeHessians<'_, P>,
+    let panel_determinant = |pes: &mut NodeHessians<'_, dyn Pes>,
                              coeff: &[f64],
                              dirichlet: &SectorModes,
                              neumann: &SectorModes| {
@@ -13187,7 +13187,7 @@ fn finish_with_hill<P: Pes>(
             let det = match determinant {
                 ColdDeterminant::UniformStormer => {
                     let asked = pes.products;
-                    let at_corner = |pes: &mut NodeHessians<'_, P>, options, tau: f64| {
+                    let at_corner = |pes: &mut NodeHessians<'_, dyn Pes>, options, tau: f64| {
                         sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
                     };
                     let mut ratio = |options| {
@@ -13429,7 +13429,7 @@ fn finish_with_hill<P: Pes>(
             // The wrapper above is rebuilt on the surface underneath, so a
             // corrected orbit does not nest another NodeHessians.
             return finish_with_hill(
-                &mut *pes.surface,
+                &mut pes.surface,
                 FinishParams {
                     orbit: &orbit,
                     ..params

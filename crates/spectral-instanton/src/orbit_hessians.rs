@@ -292,7 +292,7 @@ impl LastOrbit {
 pub(crate) fn or_on_the_surface<P: Pes, R>(
     pes: &mut P,
     options: &mut ColdOptions<'_>,
-    mut run: impl FnMut(&mut CountedPes<'_, P>, &mut ColdOptions<'_>) -> Result<R, SiError>,
+    mut run: impl FnMut(&mut CountedPes<'_>, &mut ColdOptions<'_>) -> Result<R, SiError>,
 ) -> Result<(R, Option<CarriedFallback>), SiError> {
     let mut counted = CountedPes::new(pes);
     let mut abandoned: Option<CarriedFallback> = None;

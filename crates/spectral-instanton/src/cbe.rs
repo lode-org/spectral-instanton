@@ -1563,7 +1563,7 @@ fn rate_on_uniform_orbit<P: Pes>(
         rayleigh_products: rayleigh_calls.hessian,
     };
     require_index_one(&inst)?;
-    let mut calls = CallTally::new(&mut *pes);
+    let mut calls = CallTally::<dyn Pes>::new(&mut *pes);
     let first = uniform_rate_on_orbit(&setting, &inst, counter, &mut calls, hill);
     let share = match &first {
         Ok(rate) if rate.orbit_response.charge() <= tol => return first,

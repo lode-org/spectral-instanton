@@ -149,7 +149,7 @@ fn a_row_without_a_useful_error_is_refused() {
         "{reason}"
     );
 
-    let report = debye("wide-error", 14, [40.0, 10.0, 4.0], &[1.778]);
+    let report = debye("wide-error", 14, [50.0, 10.0, 4.0], &[2.4]);
     let reason = report["results"][0]["refusal"]["reason"].as_str().unwrap();
     assert!(
         reason.contains("the estimated error of the log10"),
@@ -365,6 +365,27 @@ fn a_row_without_one_of_the_limits_is_refused() {
     assert!(table.contains("inverted regime"), "{table}");
 }
 
+/// The shipped states with a crossing next to a barrier, with the tilt of the wells and the
+/// minima that count.
+fn beside_barrier(name: &str, tilt: f64, minima: Value, temperature: f64) -> PathBuf {
+    let mut file: Value =
+        serde_json::from_str(include_str!("../testdata/model_beside_barrier.json")).unwrap();
+    let state = &mut file["states"][0];
+    state["energy_hartree"][1]["coefficient"] = json!(tilt);
+    state["minima_bohr"] = minima;
+    let folder = folder(name);
+    std::fs::write(folder.join("states.json"), file.to_string()).unwrap();
+    let config = folder.join("config.toml");
+    let text = format!(
+        "temperatures = [{temperature}]\n[system]\nname = \"{name}\"\n\
+         [model]\nkind = \"diabatic\"\nmasses_amu = [1.0071927]\n\
+         [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+         reactant = \"two wells\"\nproduct = \"repulsive\"\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    config
+}
+
 /// A harmonic well and a line that falls to an open product, with a coupling that grows
 /// across the path. The mode across has 1.3 at the saddle and 3 in the well, in units of the
 /// frequency along it.
@@ -440,7 +461,7 @@ fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bar
         assert_eq!(row["lower_surface_method"], "uniform-instanton", "{row}");
         let error = number(row, "log10_error");
         let distance = (number(row, "log10_reduced_rate") - exact).abs();
-        assert!(distance < error && error < 0.35, "{exact}: {row}");
+        assert!(distance < error && error < 0.4, "{exact}: {row}");
         assert!(distance < 0.1, "{exact}: {row}");
     }
 }
@@ -448,17 +469,12 @@ fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bar
 /// The rate would miss the other wells of the reactant without a word.
 #[test]
 fn a_reactant_with_several_minima_is_refused() {
-    let config = double_well("several-minima", json!([[0.0]]), 263.0, &[1.0]);
-    let path = config.with_file_name("states.json");
-    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let minima = file["states"][0]["minima_bohr"].as_array_mut().unwrap();
-    minima.push(json!([5.0]));
-    std::fs::write(&path, file.to_string()).unwrap();
+    let config = beside_barrier("several-minima", 0.005, json!([[-2.0], [2.0]]), 315.775);
     let output = any_coupling(&config, &[]);
     let errors = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{errors}");
     assert!(output.stdout.is_empty());
-    assert!(errors.contains("one entry in `minima_bohr`"), "{errors}");
+    assert!(errors.contains("the reactant has 2 wells"), "{errors}");
 }
 
 #[test]

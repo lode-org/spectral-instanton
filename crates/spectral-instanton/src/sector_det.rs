@@ -2499,36 +2499,29 @@ where
                         next.push(column.into_iter().map(TwoFloat::from).collect());
                     }
                 } else {
-                    // The propagated block has `dim` columns. Express each discarded
-                    // low word in that current column basis, then apply the same
-                    // combination to the already-computed curvature images. This
+                    // The propagated block has `dim` columns. Express the discarded
+                    // low words in that current column basis, then apply the same
+                    // combinations to the already-computed curvature images. This
                     // retains the low-word action without another surface request.
                     let mut basis = vec![0.0; dim * dim];
-                    for row in 0..dim {
-                        for column in 0..dim {
-                            basis[row * dim + column] = current[column][row];
+                    let mut low = vec![0.0; dim * dim];
+                    for (column, (words, rounded)) in block.cur.iter().zip(&current).enumerate() {
+                        for (row, (word, high)) in words.iter().zip(rounded).enumerate() {
+                            basis[row * dim + column] = *high;
+                            low[row * dim + column] = precise(*word - TwoFloat::from(*high));
                         }
                     }
-                    next.clear();
-                    next.reserve(dim);
-                    for column in 0..dim {
-                        let low: Vec<f64> = (0..dim)
-                            .map(|row| {
-                                precise(
-                                    block.cur[column][row] - TwoFloat::from(current[column][row]),
-                                )
-                            })
-                            .collect();
-                        let coordinates = linalg::solve(&basis, dim, &low)?;
-                        let mut image = vec![TwoFloat::from(0.0); dim];
-                        for (row, image_row) in image.iter_mut().enumerate() {
-                            *image_row = TwoFloat::from(high[column][row]);
-                            for source in 0..dim {
-                                *image_row += TwoFloat::from(coordinates[source])
-                                    * TwoFloat::from(high[source][row]);
-                            }
+                    let coordinates = solve_columns(&basis, &low, dim)?;
+                    let images: Vec<Vec<TwoFloat>> = high
+                        .into_iter()
+                        .map(|column| column.into_iter().map(TwoFloat::from).collect())
+                        .collect();
+                    next.clone_from(&images);
+                    for (column, image) in next.iter_mut().enumerate() {
+                        for (source, other) in images.iter().enumerate() {
+                            let part = TwoFloat::from(coordinates[source * dim + column]);
+                            add_scaled(image, part, other);
                         }
-                        next.push(image);
                     }
                 }
             }

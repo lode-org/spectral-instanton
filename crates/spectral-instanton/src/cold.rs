@@ -17098,6 +17098,12 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
                     out.f64(*bar);
                     out.f64(*limit);
                 }
+                SectorRefusal::LevelLimit { level, gap, tol } => {
+                    out.u8(7);
+                    put_usize(out, *level)?;
+                    out.f64(*gap);
+                    out.f64(*tol);
+                }
             }
         }
         SiError::UnresolvedKinkSign { value, radius } => {
@@ -18204,6 +18210,11 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
                 bar: inp.f64()?,
                 limit: inp.f64()?,
             })),
+            7 => Ok(SiError::sector(SectorRefusal::LevelLimit {
+                level: get_usize(inp)?,
+                gap: inp.f64()?,
+                tol: inp.f64()?,
+            })),
             _ => Err(SiError::runtime("cold checkpoint sector tag is unknown")),
         },
         40 => Ok(SiError::UnresolvedKinkSign {
@@ -19270,6 +19281,7 @@ pub(crate) mod tests {
             | SectorRefusal::UnboundedGap { .. }
             | SectorRefusal::Stalled { .. }
             | SectorRefusal::ProductNoise { .. }
+            | SectorRefusal::LevelLimit { .. }
             | SectorRefusal::Uncertified { .. } => {}
         }
     }
@@ -19938,6 +19950,11 @@ pub(crate) mod tests {
                 level: 4,
                 bar: 2.5e-2,
                 limit: 1.0e-2,
+            }),
+            SiError::sector(SectorRefusal::LevelLimit {
+                level: 24,
+                gap: 2.0e-5,
+                tol: 5.0e-5,
             }),
             SiError::UnresolvedKinkSign {
                 value: 1.5,

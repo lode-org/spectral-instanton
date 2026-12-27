@@ -62,7 +62,8 @@
 //! a row, and their ratios are then no measure of the next gap. The bar is
 //! never below the gap that the largest of the last three coefficients of the
 //! error series would give at the next level, and a table where that does not
-//! fit goes on ([`DiagonalGaps::next_gap`]). An open segment may return a
+//! fit goes on ([`DiagonalGaps::next_gap`]). A strict table allows for
+//! coefficients that grow from level to level. An open segment may return a
 //! level-2 or level-3 extrapolant once three later gaps are in hand. Its
 //! bar is every gap observed after the held value plus the geometric tail
 //! beyond the newest gap, not half the held gap plus one observed step.
@@ -93,6 +94,15 @@
 //! second-order rule without extrapolation, `((k − 1)/k)²`. Any other gap
 //! inside the tolerance that follows a small one and did not fall at least by
 //! that contraction starts the three further levels again.
+//!
+//! A tight tolerance is reached only after several such gaps, and the further
+//! levels are then spent outside of it. A strict table, and one in the expanded
+//! form, in which a refused table is computed again, goes on past them while
+//! its gaps still fall fast enough to come inside the tolerance soon
+//! ([`DiagonalGaps::falls_inside`]). The tests that certify it stay the same.
+//!
+//! No level is taken past the 24th, whatever asks for it. The table is then
+//! refused as [`SectorRefusal::LevelLimit`].
 //!
 //! Products from differences of forces carry the noise of those forces, which
 //! the extrapolation amplifies by the same `Λ`. Their gaps stop falling far
@@ -181,7 +191,8 @@ pub struct SectorOptions {
     /// that contains zero is refused rather than accepted.
     pub fairgrieve_jepson: bool,
     /// Doublings of the coarse Störmer count after a table that certified
-    /// nothing, [`SectorRefusal::UnboundedGap`] or [`SectorRefusal::Stalled`].
+    /// nothing, [`SectorRefusal::UnboundedGap`], [`SectorRefusal::Stalled`] or
+    /// [`SectorRefusal::LevelLimit`].
     ///
     /// Zero, the default, returns that table's refusal. Each doubling
     /// discards the uncertified Neville table and rebuilds it on twice as
@@ -5354,6 +5365,12 @@ struct DiagonalGaps {
     moved: f64,
     /// Levels left for [`DiagonalGaps::refine_past`].
     spare_levels: usize,
+    /// How much larger a coefficient of the error series can be than the one
+    /// before, see [`DiagonalGaps::next_gap`].
+    growth: f64,
+    /// Whether the table goes on past its spare levels while
+    /// [`DiagonalGaps::falls_inside`] holds.
+    persistent: bool,
 }
 
 /// Consecutive gap ratios a certificate needs.
@@ -5365,6 +5382,29 @@ struct DiagonalGaps {
 /// with the largest of them charged to every later level, is the evidence a
 /// certificate rests on.
 const CERTIFYING_RATIOS: usize = 3;
+
+/// Growth of the coefficients from level to level that a strict table allows
+/// for in [`DiagonalGaps::next_gap`].
+///
+/// The strict tolerance has no room for a gap that is small by chance. On 23,866
+/// tables of random one-dimensional barriers, coefficients that do not grow left
+/// 331 bars below the error of their determinant, by up to 19 times, and one
+/// rate outside its bar. With 20 there were 4 such bars, with 25 none. The
+/// coefficients of nine in ten tables grow by less than 24 a level. It is a
+/// measured number and no bound.
+const STRICT_GROWTH: f64 = 25.0;
+
+/// Last level of a table.
+///
+/// Two kinds of table would go on without it. Gaps that fall at every level,
+/// but ever more slowly, ask for the next one until they are inside the
+/// tolerance. And [`DiagonalGaps::bar_of_rise`] gives a table its spare levels
+/// again at every gap that is small by chance, so a table with such a gap at
+/// every second level never spends them.
+///
+/// The highest level seen on model barriers is 19, with the strict tolerance.
+/// All levels up to 24 cost 1.6 times the products of those up to 19.
+const LAST_LEVEL: usize = 24;
 
 #[derive(Debug, Clone, Copy)]
 enum DiagonalStep {
@@ -5386,6 +5426,18 @@ enum DiagonalStep {
         floor: f64,
     },
     Stall,
+    /// The table asks for a level past [`LAST_LEVEL`].
+    LevelLimit,
+}
+
+/// Whether a table goes on past a gap that certified nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PastGap {
+    Refine,
+    /// The spare levels are used up and the next one would certify nothing.
+    Spent,
+    /// The next level would lie past [`LAST_LEVEL`].
+    LevelLimit,
 }
 
 /// What a gap says once the rounding error of the extrapolants is known.
@@ -5413,6 +5465,21 @@ impl DiagonalGaps {
             held_index: 0,
             moved: 0.0,
             spare_levels: CERTIFYING_RATIOS,
+            growth: 1.0,
+            persistent: false,
+        }
+    }
+
+    /// A periodic determinant, `strict` at the strict tolerance and `expanded`
+    /// in the form that a refused table is computed again in.
+    ///
+    /// The plain form at the usual tolerance is not persistent: a rate that the
+    /// expanded one gives keeps its digits.
+    fn periodic(strict: bool, expanded: bool) -> Self {
+        Self {
+            growth: if strict { STRICT_GROWTH } else { 1.0 },
+            persistent: strict || expanded,
+            ..Self::new()
         }
     }
 
@@ -5435,7 +5502,18 @@ impl DiagonalGaps {
         }
     }
 
-    /// Decide what this diagonal gap does.
+    /// Decide what this diagonal gap does. A gap that asks for another level at
+    /// [`LAST_LEVEL`] ends the table.
+    fn observe(&mut self, gap: f64, tol: f64, level: usize) -> DiagonalStep {
+        match self.judge(gap, tol, level) {
+            DiagonalStep::Continue | DiagonalStep::Hold if level >= LAST_LEVEL => {
+                DiagonalStep::LevelLimit
+            }
+            step => step,
+        }
+    }
+
+    /// What this diagonal gap says of the table, without a limit on its levels.
     ///
     /// The periodic determinant waits until [`CERTIFYING_RATIOS`] gaps are
     /// stored, so the newest gap closes that many ratios. A
@@ -5445,7 +5523,7 @@ impl DiagonalGaps {
     /// one. Clearing the floor is not a certificate. The bar is the tail
     /// [`geometric_tail_of_newest`], and a tail outside the tolerance is
     /// refused.
-    fn observe(&mut self, gap: f64, tol: f64, level: usize) -> DiagonalStep {
+    fn judge(&mut self, gap: f64, tol: f64, level: usize) -> DiagonalStep {
         if !gap.is_finite() {
             return DiagonalStep::NonFinite;
         }
@@ -5553,8 +5631,10 @@ impl DiagonalGaps {
     /// of the series. The parts of a coefficient that come from the vibrations
     /// and from the barrier can cancel, for two levels in a row as well. Both
     /// gaps are then small, and their ratios with them, while the next gap has
-    /// its full size. The coefficients shrink on the whole, so the next one is
-    /// taken as no larger than the largest of the last [`CERTIFYING_RATIOS`].
+    /// its full size. The next coefficient is taken as no larger than the
+    /// largest of the last [`CERTIFYING_RATIOS`] makes it when each is at most
+    /// `growth` times the one before. A growth of one says that they shrink on the
+    /// whole. They do not always: a strict table takes [`STRICT_GROWTH`].
     fn next_gap(&self, gap: f64) -> f64 {
         let level = self.previous.len() + 2;
         let mut factor = 1.0;
@@ -5563,7 +5643,7 @@ impl DiagonalGaps {
             .take(CERTIFYING_RATIOS)
             .enumerate()
             .map(|(back, gap)| {
-                factor /= ((level - back) as f64).powi(2);
+                factor *= self.growth / ((level - back) as f64).powi(2);
                 gap * factor
             })
             .fold(0.0, f64::max)
@@ -5581,24 +5661,46 @@ impl DiagonalGaps {
         })
     }
 
-    /// Go on to the next level past a gap that certified nothing, and say
-    /// whether a level was left for it.
+    /// Go on to the next level past a gap that certified nothing, if one is
+    /// left for it.
     ///
     /// The error of the diagonal can change sign from one level to the next.
     /// The gap there is small by chance, and the next one then grows or shows
     /// a ratio near one although the table converges. [`CERTIFYING_RATIOS`]
     /// further levels move the chance gap out of the window of ratios that a
     /// certificate rests on. A table that converges to nothing is refused
-    /// once they are spent.
-    fn refine_past(&mut self, gap: f64) -> bool {
-        if self.spare_levels == 0 {
-            return false;
+    /// once they are spent, or, where it is persistent, once its gaps no
+    /// longer fall fast enough. None is taken past [`LAST_LEVEL`].
+    fn refine_past(&mut self, gap: f64, roundoff: f64, tol: f64) -> PastGap {
+        if self.spare_levels == 0 && !(self.persistent && self.falls_inside(gap, roundoff, tol)) {
+            return PastGap::Spent;
         }
-        self.spare_levels -= 1;
+        if self.previous.len() + 2 >= LAST_LEVEL {
+            return PastGap::LevelLimit;
+        }
+        self.spare_levels = self.spare_levels.saturating_sub(1);
         self.confirming = false;
         self.last = gap;
         self.previous.push(gap);
-        true
+        PastGap::Refine
+    }
+
+    /// Whether the contraction that ends at `gap` would bring the tail inside
+    /// `tol` within [`CERTIFYING_RATIOS`] levels.
+    ///
+    /// The contraction is that of the last level or, for each level, that of
+    /// the last two together: the gap between them may be small by chance. A
+    /// gap inside the rounding shows no contraction, and
+    /// [`DiagonalGaps::beside_rounding`] can certify it at the next level.
+    fn falls_inside(&self, gap: f64, roundoff: f64, tol: f64) -> bool {
+        let fits =
+            |q: f64| q < 1.0 && gap * q.powi(CERTIFYING_RATIOS as i32 + 1) / (1.0 - q) <= tol;
+        match *self.previous {
+            [.., before, last] => {
+                gap <= 2.0 * roundoff || fits(gap / last) || fits((gap / before).sqrt())
+            }
+            _ => false,
+        }
     }
 
     /// Judge the `step` that [`DiagonalGaps::observe`] made of `gap` by the
@@ -6557,7 +6659,7 @@ where
         }
         let mut h2: Vec<TwoFloat> = Vec::new();
         let mut table: Vec<TwoFloat> = Vec::new();
-        let mut gaps = DiagonalGaps::new();
+        let mut gaps = DiagonalGaps::periodic(problem.precise, options.fairgrieve_jepson);
         let mut levels: Vec<TableLevel> = Vec::new();
         let mut level = 0usize;
         let refusal = 'levels: loop {
@@ -6632,6 +6734,9 @@ where
                 let step = gaps.observe(gap, tol, level);
                 let bar = match step {
                     DiagonalStep::Continue => continue,
+                    DiagonalStep::LevelLimit => {
+                        break 'levels SectorRefusal::LevelLimit { level, gap, tol };
+                    }
                     DiagonalStep::NonFinite => {
                         return Err(SiError::sector(SectorRefusal::NonFiniteGap { level }));
                     }
@@ -6689,10 +6794,15 @@ where
                 }
                 // More levels do not lower the rounding, and a diagnostic
                 // that is not finite stays so.
-                if bar.is_none() && roundoff.is_some() && gaps.refine_past(gap) {
-                    continue;
-                }
+                let past = match roundoff {
+                    Some(roundoff) if bar.is_none() => gaps.refine_past(gap, roundoff, tol),
+                    _ => PastGap::Spent,
+                };
                 break 'levels match step {
+                    _ if past == PastGap::Refine => continue,
+                    _ if past == PastGap::LevelLimit => {
+                        SectorRefusal::LevelLimit { level, gap, tol }
+                    }
                     DiagonalStep::Unbounded { floor } if bar.is_none() => {
                         SectorRefusal::UnboundedGap { level, gap, floor }
                     }
@@ -6918,6 +7028,13 @@ pub fn segment_monodromy<P: Pes>(
                 }
                 DiagonalStep::Stall => {
                     return Err(SiError::golden(GoldenRefusal::MonodromyStalled { level }));
+                }
+                DiagonalStep::LevelLimit => {
+                    return Err(SiError::sector(SectorRefusal::LevelLimit {
+                        level,
+                        gap,
+                        tol,
+                    }));
                 }
                 DiagonalStep::Continue => None,
             };
@@ -7541,7 +7658,7 @@ mod tests {
             match watch.observe(gap, tol, i + 2) {
                 DiagonalStep::Continue => {}
                 DiagonalStep::Certify { bar, level } => return Some((level, bar)),
-                _ if watch.refine_past(gap) => {}
+                _ if watch.refine_past(gap, 0.0, tol) == PastGap::Refine => {}
                 _ => return None,
             }
         }
@@ -7657,7 +7774,8 @@ mod tests {
                 FloorStep::Refine => None,
                 FloorStep::Certify { bar, .. } => Some(bar),
                 FloorStep::Above => {
-                    assert!(watch.refine_past(gap), "refused at {gap:e}");
+                    let past = watch.refine_past(gap, 5e-8, 5e-8);
+                    assert_eq!(past, PastGap::Refine, "refused at {gap:e}");
                     None
                 }
             }
@@ -7701,7 +7819,15 @@ mod tests {
     /// its spare levels. Returns the level and the bar, or `None` where the
     /// table is refused.
     fn decide(gaps: &[f64], roundoff: f64, tol: f64) -> Option<(usize, f64)> {
-        let mut watch = DiagonalGaps::new();
+        decide_with(DiagonalGaps::new(), gaps, roundoff, tol)
+    }
+
+    fn decide_with(
+        mut watch: DiagonalGaps,
+        gaps: &[f64],
+        roundoff: f64,
+        tol: f64,
+    ) -> Option<(usize, f64)> {
         for (i, &gap) in gaps.iter().enumerate() {
             let step = watch.observe(gap, tol, i + 2);
             if matches!(step, DiagonalStep::Continue) {
@@ -7714,13 +7840,67 @@ mod tests {
                     if let Some((bar, _)) = watch.bar_of_rise(gap, roundoff, tol) {
                         return Some((i + 2, bar));
                     }
-                    if !watch.refine_past(gap) {
+                    if watch.refine_past(gap, roundoff, tol) != PastGap::Refine {
                         return None;
                     }
                 }
             }
         }
         panic!("the table was never decided")
+    }
+
+    /// The gaps of `1/(1 + x² + 1.797x⁴)` with opacity 4.40 at 139 K. Those of
+    /// levels 5 and 9 are small by chance, and the coefficients of the series
+    /// grow. Level 9 is off by `1.5e-7`.
+    #[test]
+    fn a_strict_table_with_growing_coefficients_does_not_stop_at_a_chance_gap() {
+        let gaps = [
+            4.065e-1, 1.215e-1, 1.472e-2, 4.250e-5, 3.343e-4, 8.448e-5, 1.143e-5, 1.023e-8,
+            3.728e-7, 7.739e-8, 4.616e-9, 1.201e-9, 3.397e-10, 3.582e-11,
+        ];
+        let (tol, roundoff) = (5e-8, 1.449e-12);
+        let (level, bar) = decide(&gaps, roundoff, tol).expect("a certificate");
+        assert!(level == 9 && bar < 1.5e-7, "{level} {bar:e}");
+        let strict = DiagonalGaps::periodic(true, false);
+        let (level, bar) = decide_with(strict, &gaps, roundoff, tol).expect("a certificate");
+        let left: f64 = gaps[level - 1..].iter().sum();
+        assert!(
+            level > 9 && left <= bar && bar <= tol,
+            "{level} {bar:e} {left:e}"
+        );
+    }
+
+    /// The gaps of `exp(−x² − 3.91x⁴)` with opacity 4.69 at 160 K. Three rises use up
+    /// the spare levels, and the gap of level 11 lies outside the tolerance.
+    #[test]
+    fn a_strict_table_goes_on_past_its_spare_levels_while_it_falls() {
+        let gaps = [
+            1.2, 0.24, 9.5e-3, 1.4e-2, 2.4e-3, 2.9e-5, 7.2e-5, 1.1e-5, 9.6e-8, 2.8e-7, 4.2e-8,
+            4.8e-10, 8.8e-10, 1.8e-10,
+        ];
+        assert_eq!(decide(&gaps, 2.5e-11, 5e-8), None);
+        let strict = DiagonalGaps::periodic(true, false);
+        let (level, bar) = decide_with(strict, &gaps, 2.5e-11, 5e-8).expect("a certificate");
+        let left: f64 = gaps[level - 1..].iter().sum();
+        assert!(
+            level <= 14 && 0.5 * left <= bar && bar <= 5e-8,
+            "{level} {bar:e}"
+        );
+    }
+
+    /// The gaps of `exp(−x² − 0.475x⁴ − 1.883x⁶)` with opacity 5.74 at 128 K. The
+    /// newest falls by a fifth, and the last two together by a factor of 18.
+    #[test]
+    fn a_table_that_falls_over_two_levels_goes_on_without_spare_levels() {
+        for persistent in [false, true] {
+            let mut watch = DiagonalGaps {
+                previous: vec![1.086e-4, 1.167e-4, 4.044e-5, 7.828e-6, 7.999e-7, 5.404e-8],
+                spare_levels: 0,
+                ..DiagonalGaps::periodic(persistent, false)
+            };
+            let past = watch.refine_past(4.369e-8, 4.5e-10, 5e-8);
+            assert_eq!(past == PastGap::Refine, persistent);
+        }
     }
 
     /// The gaps of OH + CH4 on the PES-2014 surface at 70 K. Two of them are
@@ -7741,6 +7921,48 @@ mod tests {
         // however far below the tolerance it is.
         let growing = [1e-2, 1e-4, 2e-6, 1e-10, 2.1e-6, 2.2e-6, 2.3e-6, 2.4e-6];
         assert_eq!(decide(&growing, 1e-12, tol), None);
+    }
+
+    /// Every second gap is small by chance, and over two levels the table falls
+    /// hardly faster than a rule without extrapolation. Each rise starts the
+    /// spare levels again and no bar ever fits.
+    #[test]
+    fn a_table_with_a_dip_at_every_second_level_ends_at_the_level_limit() {
+        let tol = 5e-5;
+        let mut watch = DiagonalGaps::periodic(false, true);
+        let end = (2..100_i32).find_map(|level| {
+            let part = if level % 2 == 0 { 1.0 } else { 0.7 };
+            let gap = 75.0 * tol * part * f64::from(level).powf(-2.1);
+            if matches!(
+                watch.observe(gap, tol, level as usize),
+                DiagonalStep::Continue
+            ) {
+                return None;
+            }
+            assert_eq!(watch.bar_of_rise(gap, 0.0, tol), None, "{level}");
+            let past = watch.refine_past(gap, 0.0, tol);
+            (past != PastGap::Refine).then_some((level, past))
+        });
+        assert_eq!(end, Some((24, PastGap::LevelLimit)));
+    }
+
+    /// Gaps that fall by a tenth at every level are never refused for what they
+    /// show. From `1e3` they would need some 150 levels to come inside the tolerance.
+    #[test]
+    fn a_table_that_falls_slowly_at_every_level_ends_at_the_level_limit() {
+        for mut watch in [DiagonalGaps::new(), DiagonalGaps::holding_early()] {
+            let end = (2..200_i32).find_map(|level| {
+                let gap = 1e3 * 0.9_f64.powi(level);
+                match watch.observe(gap, 5e-5, level as usize) {
+                    DiagonalStep::Continue => None,
+                    step => Some((level, step)),
+                }
+            });
+            assert!(
+                matches!(end, Some((24, DiagonalStep::LevelLimit))),
+                "{end:?}"
+            );
+        }
     }
 
     /// The gaps of two one-dimensional barriers, `1/(1 + x²)` at opacity 12 and
@@ -7820,7 +8042,12 @@ mod tests {
     /// every such table, and no table is certified outside the tolerance.
     #[test]
     fn the_bar_of_a_rise_covers_the_error_next_to_an_instability() {
-        let tol = 5e-5;
+        cover_the_error_next_to_an_instability(5e-5, DiagonalGaps::new);
+        let strict = || DiagonalGaps::periodic(true, false);
+        cover_the_error_next_to_an_instability(5e-8, strict);
+    }
+
+    fn cover_the_error_next_to_an_instability(tol: f64, table_of: fn() -> DiagonalGaps) {
         let (mut certified, mut refused, mut dips) = (0, 0, 0);
         for seed in 0..40_000 {
             let part = |k: f64| (k * (f64::from(seed) + 1.0)).fract();
@@ -7829,7 +8056,7 @@ mod tests {
             let (c, d) = (2.0 * part(0.569_840_291) - 1.0, part(0.438_579_021) - 0.5);
             let value = |x: f64| (lambda + c * x + d * x * x).abs().ln();
             let (mut h2, mut table): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-            let mut watch = DiagonalGaps::new();
+            let mut watch = table_of();
             let mut rose = false;
             let bar = loop {
                 let level = h2.len() + 1;
@@ -7853,7 +8080,7 @@ mod tests {
                                 rose = true;
                                 break Some(bar);
                             }
-                            if !watch.refine_past(gap) {
+                            if watch.refine_past(gap, roundoff, tol) != PastGap::Refine {
                                 break None;
                             }
                         }
@@ -7870,7 +8097,10 @@ mod tests {
             certified += 1;
             dips += u32::from(rose);
         }
-        assert!(certified > 10_000 && refused > 5_000 && dips > 100);
+        assert!(
+            certified > 10_000 && refused > 5_000 && dips > 100,
+            "{certified} {refused} {dips}"
+        );
     }
 
     #[test]
@@ -7897,11 +8127,15 @@ mod tests {
         let floor = 1e-7;
         for q in [0.01_f64, 0.1, 0.3, 0.5, 0.7] {
             let (mut certified, mut worst) = (0, 0.0_f64);
+            // The slowest series starts lower, to meet the rounding error
+            // before the last level.
+            let start = if q > 0.5 { 3e-5 } else { 1.0 };
             for seed in 0..400 {
                 let sign = if seed % 2 == 0 { 1.0 } else { -1.0 };
                 let error = |k: usize| {
                     let phase = (12.9898 * k as f64 + 78.233 * f64::from(seed)).sin() * 43_758.545;
-                    (sign * q).powi(k as i32) + floor * (2.0 * (phase - phase.floor()) - 1.0)
+                    start * (sign * q).powi(k as i32)
+                        + floor * (2.0 * (phase - phase.floor()) - 1.0)
                 };
                 let tol = floor * [1e-3, 0.3, 3.0, 100.0][seed as usize / 2 % 4];
                 let mut newest = 1;

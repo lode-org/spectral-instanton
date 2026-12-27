@@ -686,6 +686,9 @@ struct Check {
     quadratic: Option<QuadraticCheck>,
     /// Distance of the path from its farthest image, in bohr.
     image: f64,
+    /// Largest distance of an atom from the crossing point at the hop, in bohr, when no path leads
+    /// from there to this temperature.
+    elsewhere: Option<f64>,
 }
 
 struct QuadraticCheck {
@@ -1960,6 +1963,16 @@ impl Molecule {
                     .to_string(),
             );
         }
+        if let Some(far) = checks()
+            .filter_map(|check| check.elsewhere)
+            .max_by(f64::total_cmp)
+        {
+            warnings.push(format!(
+                "no path leads from the crossing point to this temperature. This one is the path of \
+                 the integral over the time, and an atom is {far:.2} bohr away from the crossing \
+                 point at the hop"
+            ));
+        }
         let path = checks().map(|check| check.image).fold(0.0, f64::max);
         let images = [
             ("crossing point", self.crossings.undecided_image),
@@ -2395,29 +2408,33 @@ impl<'a> Channel<'a> {
         }
     }
 
+    /// The path that leads from the crossing point at a high temperature to `beta` on the quadratic
+    /// surfaces. In the inverted regime there is none.
+    fn followed_path(&self, beta: f64) -> Option<Start> {
+        let share = start_share(self.normal().1);
+        let correlation = is_normal(share).then(|| self.correlation_at(beta).ok())??;
+        let (time, hop) = correlation.path_from(1.0 - share)?;
+        let times = [beta - time, time];
+        let [reactant, product] = [0, 1].map(|k| {
+            let state = Principal::new(&self.internal[k]).ok()?;
+            Some(state.turning(&hop, times[k]).0)
+        });
+        let turning = [reactant?, product?];
+        Some(Start {
+            share: times[0] / beta,
+            hop,
+            turning,
+        })
+    }
+
     /// The path of the crossing point on the quadratic surfaces.
     ///
-    /// The surfaces can cross a second time, and [`closed_path`] can be the path there. The one
-    /// of the crossing point is followed from a high temperature. Where no path comes from there,
-    /// as in the inverted regime, the closed one is all there is.
+    /// The surfaces can cross a second time, and [`closed_path`] can be the path there. Where no
+    /// path leads from the crossing point, the closed one is all there is, see
+    /// [`Check::elsewhere`].
     fn crossing_path(&self, beta: f64) -> Option<Start> {
-        let share = start_share(self.normal().1);
-        let followed = || {
-            let correlation = is_normal(share).then(|| self.correlation_at(beta).ok())??;
-            let (time, hop) = correlation.path_from(1.0 - share)?;
-            let times = [beta - time, time];
-            let [reactant, product] = [0, 1].map(|k| {
-                let state = Principal::new(&self.internal[k]).ok()?;
-                Some(state.turning(&hop, times[k]).0)
-            });
-            let turning = [reactant?, product?];
-            Some(Start {
-                share: times[0] / beta,
-                hop,
-                turning,
-            })
-        };
-        followed().or_else(|| closed_path(&self.internal, beta))
+        self.followed_path(beta)
+            .or_else(|| closed_path(&self.internal, beta))
     }
 
     /// The same as one in space.
@@ -2885,6 +2902,15 @@ impl<'a> Channel<'a> {
         }
     }
 
+    /// See [`Check::elsewhere`]. The path of an engine is not the one of the quadratic surfaces.
+    fn elsewhere(&self, path: &LobattoGoldenRate, beta: f64) -> Option<f64> {
+        let normal = is_normal(start_share(self.normal().1));
+        if self.molecule.engines.is_some() || !normal || self.followed_path(beta).is_some() {
+            return None;
+        }
+        Some(distance(path.orbit.hop(), &self.molecule.crossing))
+    }
+
     /// Compares the instanton with the integral over the real time on the quadratic surfaces.
     fn check(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64, cost: &mut Cost) -> Check {
         let surfaces = self.internal.each_ref().map(|surface| {
@@ -2903,6 +2929,7 @@ impl<'a> Channel<'a> {
                 held_return,
                 quadratic: None,
                 image: self.farthest_image(path),
+                elsewhere: self.elsewhere(path, beta),
             };
         }
         let quadratic = self.correlation(path, beta, coupling);
@@ -2924,6 +2951,7 @@ impl<'a> Channel<'a> {
                 }
             }),
             image: self.farthest_image(path),
+            elsewhere: self.elsewhere(path, beta),
         }
     }
 }
@@ -3396,6 +3424,31 @@ mod tests {
             let off = (leading.product_time - expected.product_time) / beta;
             assert!(off.abs() < 1e-6, "{curvature}: {off}");
         }
+    }
+
+    /// The product falls when two hydrogens part, and the crossing point is a saddle of the seam.
+    #[test]
+    fn a_path_from_another_place_has_a_warning() {
+        let mut molecule = pyramid([LIGHT; 3], false);
+        let apart = [0, 1, 2].map(|k| molecule.crossing[6 + k] - molecule.crossing[9 + k]);
+        let length = blue_norm2(&apart);
+        let mut along = [0.0; 12];
+        for k in 0..3 {
+            along[6 + k] = apart[k] / length;
+            along[9 + k] = -apart[k] / length;
+        }
+        for (row, a) in molecule.crossed[1].hessian.chunks_mut(12).zip(&along) {
+            for (value, b) in row.iter_mut().zip(&along) {
+                *value -= 0.6 * a * b;
+            }
+        }
+        let row = molecule.thermal_row(2_000.0, 1e-4);
+        assert_ne!(row.status, "refused", "{:?}", row.refusal);
+        let warning = row.warning.unwrap();
+        assert!(
+            warning.contains("no path leads from the crossing point"),
+            "{warning}"
+        );
     }
 
     /// The product falls so steeply at a curvature of 1.6 that it meets the reactant again close

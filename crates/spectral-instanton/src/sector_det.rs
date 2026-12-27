@@ -2698,7 +2698,7 @@ fn frame_coordinates_precise(
     (psi, psi_dot, r): Functions<'_>,
 ) -> Result<Vec<Vec<TwoFloat>>, SiError> {
     let function = |matrix: &[f64], m: usize| -> Vec<TwoFloat> {
-        let values = matrix.iter().skip(m).step_by(r);
+        let values = matrix.iter().skip(m).step_by(r).take(y.len());
         values.copied().map(TwoFloat::from).collect()
     };
     let mut cols: Vec<Vec<TwoFloat>> = (0..r)
@@ -2872,7 +2872,7 @@ fn between(
     right: &[TwoFloat],
     dim: usize,
 ) -> Vec<TwoFloat> {
-    let (rows, cols) = (left.len() / dim, right.len() / dim);
+    let (rows, cols) = (left.len() / dim.max(1), right.len() / dim.max(1));
     let half = matmul_precise(&transposed(left, rows), matrix, rows, dim, dim);
     matmul_precise(&half, right, rows, dim, cols)
 }
@@ -2957,7 +2957,7 @@ impl Matching {
         kinks: Functions<'_>,
         shift: &[TwoFloat],
     ) -> Result<(), SiError> {
-        let kept = self.uc.len() / forward.0.len();
+        let kept = self.uc.len() / forward.0.len().max(1);
         let kf = frame_coordinates_precise(forward, kinks)?;
         let kf = coordinates_in(&self.uc, &kf, kept)?;
         let kb = frame_coordinates_precise(backward, kinks)?;
@@ -2977,7 +2977,8 @@ impl Matching {
 struct DirichletState {
     /// The Wronskians between the kinks, `rk × rk`.
     shift: Vec<TwoFloat>,
-    /// The same without the coupling of the kinks to the rest.
+    /// The same, without the coupling of the kinks to the rest where the sector
+    /// is decoupled.
     s_fj: Vec<TwoFloat>,
     yf: Vec<Vec<TwoFloat>>,
     pf: Vec<Vec<TwoFloat>>,
@@ -3071,8 +3072,8 @@ impl DirichletState {
 struct NeumannBlock {
     /// `kept × kept`, row-major.
     matrix: Vec<TwoFloat>,
-    /// The kinks of the forward and of the backward leg in the bases of the
-    /// block.
+    /// The kinks of the forward leg in the coordinates of `uc`, and those of
+    /// the backward leg in the coordinates of `vc`.
     kf: Vec<Vec<TwoFloat>>,
     kb: Vec<Vec<TwoFloat>>,
 }
@@ -3171,7 +3172,8 @@ struct SectorLogDet {
     state: Option<DirichletState>,
     /// Condition number of the reduced block.
     cond: f64,
-    /// Magnitude of the kink's Schur complement.
+    /// Magnitude of the kink's Schur complement, or on the removal form the
+    /// smallest singular value of the Neumann block.
     kink_schur_abs: f64,
     /// Error of `value` per unit roundoff, from [`block_amplification`].
     amplification: f64,
@@ -3237,7 +3239,8 @@ impl LegMesh {
 /// `ln D` of one sector on `mesh`, matched where its two legs meet.
 ///
 /// The Dirichlet call returns the kink-frame state, including the grid shift
-/// `S`. The Neumann call subtracts that shift.
+/// `S`. The Neumann call subtracts that shift, or on the Fairgrieve–Jepson form
+/// builds its block from the decoupled state.
 fn sector_log_det<X, P>(
     prop: &mut Propagator<'_, '_, X, P>,
     mesh: LegMesh,
@@ -9283,7 +9286,7 @@ mod tests {
     #[test]
     fn fj_grid_kink_schur_uses_the_negative_forward_block() {
         // One binary step each way and zero curvature. The production literal
-        // inside `fj_grid_kink_schur` is the `-1` passed to
+        // is the `-1` that `NeumannBlock::new` passes to
         // `inverse_growth_block`. This oracle writes that minus itself, so
         // flipping the production literal to `+1` lands on `positive`.
         let h = 0.25_f64;

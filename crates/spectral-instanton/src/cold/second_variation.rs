@@ -16,8 +16,9 @@
 //! With `A` the matrix on the complement of the rigid motions, the second
 //! eigenvalue of `A` is at least the lowest of `A + τ v vᵀ` (Cauchy
 //! interlacing). One Cholesky factorization of `A + τ v vᵀ − s` then shows that
-//! every eigenvalue but one lies above `s`, and its solves give the lowest. A
-//! matrix where that fails, as every one of another index, gets its whole
+//! every eigenvalue but one lies above `s`, and its solves give the lowest. The
+//! residual of its vector for `A` itself bounds what those solves lose. A matrix
+//! where one of the two fails, as every one of another index, gets its whole
 //! spectrum.
 
 use ndarray::{Array1, ArrayView1, ArrayView2};
@@ -42,8 +43,9 @@ const LANCZOS_STEPS: usize = 80;
 const LOWEST_RESIDUAL: f64 = 1e-8;
 
 /// The same for the second and the highest eigenvalue, which only enter the
-/// condition number.
-const END_RESIDUAL: f64 = 1e-3;
+/// condition number. A residual shows that an eigenvalue is near, and not that it
+/// is the outermost one. The steps to this residual give that one time to appear.
+const END_RESIDUAL: f64 = 1e-4;
 
 /// The second variation, `n × n` with `n = k_count · d`, for the Cartesian
 /// Hessians `hessians[t]` at the nodes.
@@ -114,10 +116,10 @@ fn summed_jacobian(
 ///
 /// Three are returned where every eigenvalue but the lowest is shown to be above
 /// `tolerance`. `soft` is a unit vector near the lowest eigenvector and `lift` a
-/// value of the order of the largest diagonal entry. Without `soft` the lowest
-/// has to be above `tolerance` as well, and it stands with the highest alone. The
-/// lowest is as accurate as that of the whole spectrum. The two others are for a
-/// condition number and hold to about three digits.
+/// value of the order of the largest diagonal entry. The lowest then errs by at
+/// most `tolerance`. Without `soft` it has to be above `tolerance` as well, and it
+/// stands with the highest alone. These two and the second are for a condition
+/// number and hold to about three digits.
 pub(super) fn ends(
     matrix: &[f64],
     n: usize,
@@ -194,28 +196,45 @@ fn factored_ends(
     let mut near = image.clone();
     vecops::scale(1.0 / vecops::nrm2(image.view()), &mut near);
     vecops::axpy(1.0, start.view(), &mut near);
-    let inverse = outer_pairs(near, [LOWEST_RESIDUAL, END_RESIDUAL], |x| {
+    let Some(inverse) = outer_pairs(near, [LOWEST_RESIDUAL, END_RESIDUAL], |x| {
         let mut solution = solve(x)?;
         let share = lift * vecops::dot(image.view(), x) / pivot;
         vecops::axpy(share, image.view(), &mut solution);
         Ok(solution)
-    })?;
-    Ok(inverse.map(|inverse| {
-        let vector = inverse.vector.view();
-        let lowest =
-            vecops::dot(vector, vecops::gemv(dense, vector).view()) / vecops::dot(vector, vector);
-        vec![lowest, floor + 1.0 / inverse.highest, top.highest]
-    }))
+    })?
+    else {
+        return Ok(None);
+    };
+    let mut vector = inverse.vector;
+    vecops::scale(1.0 / vecops::nrm2(vector.view()), &mut vector);
+    let mut rest = vecops::gemv(dense, vector.view());
+    let lowest = vecops::dot(vector.view(), rest.view());
+    vecops::axpy(-lowest, vector.view(), &mut rest);
+    let residual = vecops::nrm2(rest.view());
+    // The solves lose their digits where `raised` is close to singular. This
+    // residual is that of `matrix`, so an eigenvalue lies within it of `lowest`.
+    // One eigenvalue lies below `floor`, and this has to be it. The others are
+    // above `tolerance`, so the quotient errs by at most the square of the
+    // residual over the distance to `tolerance`.
+    let lowest_found =
+        lowest + residual < floor && residual * residual <= tolerance * (tolerance - lowest);
+    Ok(lowest_found.then(|| vec![lowest, floor + 1.0 / inverse.highest, top.highest]))
 }
 
-/// A unit vector without the symmetry of any matrix, the same for every call.
+/// A unit vector with entries of one size and signs without a pattern, the same
+/// for every call. An eigenvector at an end of the spectrum has few large
+/// entries, and this vector has a share of it wherever they are.
 fn scattered(n: usize) -> Array1<f64> {
-    let mut vector: Array1<f64> = (1..=n)
-        .map(|i| (i as f64 * 0.618_033_988_749_895).fract() - 0.5)
-        .collect();
-    let size = vecops::nrm2(vector.view());
-    vecops::scale(1.0 / size, &mut vector);
-    vector
+    let size = 1.0 / (n as f64).sqrt();
+    (1..=n)
+        .map(|i| {
+            if (i as f64 * 0.618_033_988_749_895).fract() < 0.5 {
+                -size
+            } else {
+                size
+            }
+        })
+        .collect()
 }
 
 /// The two ends of the spectrum of a symmetric operator.
@@ -348,9 +367,9 @@ mod tests {
     }
 
     /// A symmetric matrix with the given eigenvalues, and its eigenvectors in rows.
-    fn with_eigenvalues(values: &[f64]) -> (Vec<f64>, Vec<Vec<f64>>) {
+    fn with_eigenvalues(values: &[f64], seed: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
         let n = values.len();
-        let mut mixing = numbers(1, n * n);
+        let mut mixing = numbers(seed, n * n);
         for row in 0..n {
             for column in 0..row {
                 mixing[row * n + column] = mixing[column * n + row];
@@ -390,7 +409,7 @@ mod tests {
     fn three_eigenvalues_stand_for_an_index_of_one() {
         let values = eigenvalues(-2e-3, 1.5e-3);
         let n = values.len();
-        let (matrix, vectors) = with_eigenvalues(&values);
+        let (matrix, vectors) = with_eigenvalues(&values, 1);
         // The velocity of a path is not the eigenvector itself.
         let soft = unit(
             (0..n)
@@ -413,7 +432,7 @@ mod tests {
     fn a_positive_matrix_has_two_ends() {
         let values = eigenvalues(1e-3, 1.5e-3);
         let n = values.len();
-        let (matrix, _) = with_eigenvalues(&values);
+        let (matrix, _) = with_eigenvalues(&values, 1);
         let ends = ends(&matrix, n, None, 1.0, TOLERANCE).unwrap();
         assert_eq!(ends.len(), 2);
         assert!((ends[0] / values[0] - 1.0).abs() <= 1e-3, "{}", ends[0]);
@@ -431,7 +450,7 @@ mod tests {
         ] {
             let values = eigenvalues(lowest, second);
             let n = values.len();
-            let (matrix, vectors) = with_eigenvalues(&values);
+            let (matrix, vectors) = with_eigenvalues(&values, 1);
             let found = ends(&matrix, n, Some(&vectors[near]), 1.0, TOLERANCE).unwrap();
             assert_eq!(found.len(), n, "{what}");
             let rounding = n as f64 * f64::EPSILON * values[n - 1];
@@ -443,8 +462,86 @@ mod tests {
             );
         }
         // Without a soft direction the lowest has to be positive.
-        let (matrix, _) = with_eigenvalues(&eigenvalues(-2e-3, 1.5e-3));
+        let (matrix, _) = with_eigenvalues(&eigenvalues(-2e-3, 1.5e-3), 1);
         assert_eq!(ends(&matrix, 150, None, 1.0, TOLERANCE).unwrap().len(), 150);
+    }
+
+    #[test]
+    fn a_factor_close_to_singular_does_not_hide_the_lowest() {
+        // The second eigenvalue stands where the factorization is shifted to.
+        for lowest in [-0.5, -0.1] {
+            for seed in 1..=12 {
+                for second in [2.0 * TOLERANCE, 2.0001 * TOLERANCE, 2.1 * TOLERANCE] {
+                    let values = eigenvalues(lowest, second);
+                    let n = values.len();
+                    let (matrix, vectors) = with_eigenvalues(&values, seed);
+                    let found = ends(&matrix, n, Some(&vectors[0]), 1.0, TOLERANCE).unwrap();
+                    let gap = (found[0] - lowest).abs();
+                    assert!(
+                        gap <= TOLERANCE,
+                        "{lowest}, {second:e}, seed {seed}: {gap:e}"
+                    );
+                    let negative = found.iter().filter(|value| **value < -TOLERANCE).count();
+                    assert_eq!(negative, 1, "{lowest}, {second:e}, seed {seed}");
+                }
+            }
+        }
+        // A direction beside the lowest eigenvector lifts the lowest to that place.
+        let n = 150;
+        let mut matrix = vec![0.0; n * n];
+        for i in 0..n {
+            matrix[i * (n + 1)] = match i {
+                0 => -0.5,
+                1 => 0.05,
+                _ => 0.1 + 2.9 * (i - 2) as f64 / (n - 3) as f64,
+            };
+        }
+        let mut soft = vec![0.0; n];
+        soft[..2].copy_from_slice(&[0.961_375_277_529_485_4, 0.275_240_941_277_101_64]);
+        let tolerance = 7.99e-13;
+        let found = ends(&matrix, n, Some(&soft), 3.0, tolerance).unwrap();
+        assert!((found[0] + 0.5).abs() <= tolerance, "{}", found[0]);
+    }
+
+    #[test]
+    fn the_ends_are_the_outermost_eigenvalues_wherever_they_sit() {
+        let n = 150;
+        for place in 0..n {
+            // Two eigenvalues stand out at each end, close to each other.
+            let mut values: Vec<f64> = (0..n)
+                .map(|i| 1e-2 * 30.0_f64.powf(i as f64 / (n - 1) as f64))
+                .collect();
+            for (away, value) in [(0, 3.15), (4, 3.0), (75, 1e-3), (79, 1.05e-3)] {
+                values[(place + away) % n] = value;
+            }
+            let diagonal = |values: &[f64]| -> Vec<f64> {
+                let mut matrix = vec![0.0; n * n];
+                for (i, value) in values.iter().enumerate() {
+                    matrix[i * (n + 1)] = *value;
+                }
+                matrix
+            };
+            let found = ends(&diagonal(&values), n, None, 1.0, 1e-12).unwrap();
+            assert_eq!(found.len(), 2);
+            let direction = (place + 30) % n;
+            values[direction] = -2e-3;
+            let mut soft = vec![0.0; n];
+            soft[direction] = 1.0;
+            let beside = ends(&diagonal(&values), n, Some(&soft), 3.0, 1e-12).unwrap();
+            assert_eq!(beside.len(), 3);
+            for (value, exact) in [
+                (found[0], 1e-3),
+                (found[1], 3.15),
+                (beside[0], -2e-3),
+                (beside[1], 1e-3),
+                (beside[2], 3.15),
+            ] {
+                assert!(
+                    (value / exact - 1.0).abs() <= 1e-3,
+                    "{place}: {value} for {exact}"
+                );
+            }
+        }
     }
 
     #[test]

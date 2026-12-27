@@ -23,6 +23,7 @@ mod line_paths;
 mod molecule;
 mod noise;
 mod reach;
+mod real_time;
 mod turning;
 
 use std::fs;
@@ -55,6 +56,7 @@ use fixed_energy::FixedEnergy;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
+pub use real_time::TimeIntegralRecord;
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
 const KCAL_MOL: f64 = 1.0 / 627.509_474_063_1;
@@ -618,8 +620,8 @@ impl GoldenReport {
 pub struct GoldenRecord {
     pub temperature_k: f64,
     /// `ok`, `approximate` for a rate that depends on where the time integral ends, that
-    /// steepest descent does not hold for, whose error is unknown for the noise of an engine or
-    /// that [`ReachRecord`] has remarks on, or `refused`.
+    /// steepest descent does not hold for, whose error is above a factor of 2 or unknown for the
+    /// noise of an engine, or that [`ReachRecord`] has remarks on, or `refused`.
     pub status: &'static str,
     /// Ratio of the thermal integral over the energy to its value by steepest descent, along
     /// straight lines, for a crossing next to a barrier of the reactant.
@@ -642,7 +644,8 @@ pub struct GoldenRecord {
     pub ln_rate: Option<f64>,
     /// Estimated error of `ln_rate` as a solution of the instanton equations. The
     /// distance of the instanton from the exact rate is not part of it. With an integral over
-    /// a bend it has the error of the sum over its steps.
+    /// a bend it has the error of the sum over its steps. With an integral over real time the
+    /// estimated distance to the exact rate is part of it.
     pub ln_rate_error: Option<f64>,
     /// Part of `ln_rate_error` that the noise of the forces of an engine sets.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -672,6 +675,9 @@ pub struct GoldenRecord {
     /// The paths through the crossings of diabatic states.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paths: Option<Vec<PathRecord>>,
+    /// The integral over real time that has the place of the paths through inverted crossings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_integral: Option<TimeIntegralRecord>,
     /// What the rate leaves out, for the states of a potlibc surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<ReachRecord>,
@@ -926,6 +932,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         classical_refusal: None,
         channels: None,
         paths: None,
+        time_integral: None,
         reach: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }

@@ -894,7 +894,7 @@ pub fn orthonormal_span(a: &[f64], m: usize, n: usize) -> Result<(Vec<f64>, usiz
 /// operations.
 pub(crate) fn compress_symmetric(a: &[f64], n: usize, basis: &[Vec<f64>]) -> Vec<f64> {
     let mut out = a.to_vec();
-    if basis.is_empty() {
+    if basis.is_empty() || n == 0 {
         return out;
     }
     let images: Vec<Vec<f64>> = basis
@@ -1698,6 +1698,7 @@ mod tests {
                 );
             }
         }
+        assert!(compress_symmetric(&[], 0, &[Vec::new()]).is_empty());
     }
 
     #[test]

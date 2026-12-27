@@ -6021,8 +6021,9 @@ fn spectrum_condition_number(values: &[f64]) -> Result<f64, SiError> {
     Ok(ratio)
 }
 
-/// Index, lowest projected eigenvalue, nested Ritz radius, directional
-/// products, Hessian condition number and `σ̂_FJ`.
+/// Index, lowest eigenvalue of the projected matrix, nested Ritz radius,
+/// directional products, Hessian condition number and `σ̂_FJ`. Where the kink is
+/// deflated, the lowest eigenvalue is that of the matrix without it.
 type ProjectedMorse = (usize, f64, Result<f64, SiError>, u64, f64, f64);
 
 /// Fairgrieve–Jepson kink Schur on the complement of a declared layout.
@@ -6263,6 +6264,9 @@ fn projected_morse_index<P: Pes>(
                 "a rigid generator does not match the Jacobian",
             ));
         }
+    }
+    if weighted.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::value("the second variation is not finite"));
     }
     let mut projected = linalg::compress_symmetric(&weighted, n, &local.rigid);
     let mut scale = 0.0_f64;
@@ -32660,6 +32664,60 @@ pub(crate) mod tests {
             let h = &self.h;
             Ok(vec![h[0] * v[0] + h[1] * v[1], h[2] * v[0] + h[3] * v[1]])
         }
+    }
+
+    /// A path that stands still, for a surface with one Hessian everywhere.
+    fn resting_path(masses: &[f64], rigid: Vec<f64>) -> Result<(Point, Local), SiError> {
+        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let k_count = 1usize;
+        let grid = ChirpGrid::new(map, 1.0, dealias_m(k_count))?;
+        let nodes = grid.nodes();
+        let point = Point {
+            coeff: vec![0.0; k_count * masses.len()],
+            k_count,
+            lam: 0.0,
+            map,
+            beta_exact: None,
+        };
+        let local = Local {
+            grid,
+            eval: ChirpEval {
+                residual: Vec::new(),
+                residual_log_beta: Vec::new(),
+                action: 0.0,
+                b_int: 0.0,
+                path: vec![0.0; nodes * masses.len()],
+                gradient: Vec::new(),
+                action_width: 0.0,
+            },
+            rq: Vec::new(),
+            rq_lam: Vec::new(),
+            rigid: vec![rigid],
+            curvature: None,
+            whole: OnceCell::new(),
+            symmetry: None,
+            correction: None,
+        };
+        Ok((point, local))
+    }
+
+    #[test]
+    fn a_product_that_is_not_finite_is_an_invalid_input_of_the_index() -> Result<(), SiError> {
+        let masses = [1.0, 1.0];
+        let (point, local) = resting_path(&masses, vec![1.0, 0.0])?;
+        for resolution in [
+            MorseResolution::Discrete,
+            MorseResolution::Nested,
+            MorseResolution::FairgrieveJepson,
+        ] {
+            let mut pes = SoftComplement {
+                h: [f64::NAN, 0.0, 0.0, 1.0],
+            };
+            let refused =
+                projected_morse_index(&mut pes, &masses, &point, &local, None, resolution);
+            assert!(matches!(refused, Err(SiError::Value(_))), "{refused:?}");
+        }
+        Ok(())
     }
 
     #[test]

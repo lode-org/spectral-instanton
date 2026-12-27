@@ -196,10 +196,10 @@ fn factored_ends(
         return Ok(None);
     }
     let mut near = unit(image.clone());
-    add_scaled(&mut near, 1.0, &start);
+    linalg::add_scaled(&mut near, 1.0, &start);
     let Some(inverse) = outer_pairs(near, [LOWEST_RESIDUAL, END_RESIDUAL], |x| {
         let mut solution = solve(x)?;
-        add_scaled(&mut solution, lift * linalg::dot(&image, x) / pivot, &image);
+        linalg::add_scaled(&mut solution, lift * linalg::dot(&image, x) / pivot, &image);
         Ok(solution)
     })?
     else {
@@ -208,7 +208,7 @@ fn factored_ends(
     let vector = unit(inverse.vector);
     let mut rest = product(&vector);
     let lowest = linalg::dot(&vector, &rest);
-    add_scaled(&mut rest, -lowest, &vector);
+    linalg::add_scaled(&mut rest, -lowest, &vector);
     let residual = linalg::norm2(&rest);
     // The solves lose their digits where `raised` is close to singular. This
     // residual is that of `matrix`, so an eigenvalue lies within it of `lowest`.
@@ -218,13 +218,6 @@ fn factored_ends(
     let lowest_found =
         lowest + residual < floor && residual * residual <= tolerance * (tolerance - lowest);
     Ok(lowest_found.then(|| vec![lowest, floor + 1.0 / inverse.highest, top.highest]))
-}
-
-/// `y += a x`.
-fn add_scaled(y: &mut [f64], a: f64, x: &[f64]) {
-    for (slot, value) in y.iter_mut().zip(x) {
-        *slot += a * value;
-    }
 }
 
 /// `vector` over its length.
@@ -298,7 +291,7 @@ fn outer_pairs(
         if settled(0, allowed[0]) && settled(step - 1, allowed[1]) {
             let mut vector = vec![0.0; n];
             for (j, direction) in basis.iter().enumerate() {
-                add_scaled(&mut vector, vectors[j * step], direction);
+                linalg::add_scaled(&mut vector, vectors[j * step], direction);
             }
             return Ok(Some(OuterPairs {
                 vector,

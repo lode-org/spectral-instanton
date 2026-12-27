@@ -22,6 +22,7 @@ use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
 use crate::harmonics::{self, half_turns};
+use crate::linalg;
 use crate::pes::{rows, Pes, PesDeriv};
 use crate::spectral::PI;
 use rgsafemath_core::{
@@ -491,7 +492,7 @@ pub(crate) fn cosine_series(
 ) -> Vec<f64> {
     let mut sum = vec![0.0; d];
     map.for_each_mode(k_count, phi, order, |k, value| {
-        harmonics::add_scaled(&mut sum, value, harmonics::row(coeff, d, k));
+        linalg::add_scaled(&mut sum, value, harmonics::row(coeff, d, k));
     });
     sum
 }
@@ -511,7 +512,7 @@ pub(crate) fn cosine_series_jet(
     harmonics::for_each(x, k_count, |k, sine, cosine| {
         for (order, sum) in (0..).zip(&mut jet) {
             let value = mode_sample(modulation, k, (sine, cosine), order);
-            harmonics::add_scaled(sum, value, harmonics::row(coeff, d, k));
+            linalg::add_scaled(sum, value, harmonics::row(coeff, d, k));
         }
     });
     jet

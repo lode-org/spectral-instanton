@@ -2650,7 +2650,7 @@ fn eval_cosine_order(
             1 => -w * sine,
             _ => -w * w * cosine,
         };
-        harmonics::add_scaled(&mut out, factor, harmonics::row(coeff, d, k));
+        linalg::add_scaled(&mut out, factor, harmonics::row(coeff, d, k));
     });
     out
 }

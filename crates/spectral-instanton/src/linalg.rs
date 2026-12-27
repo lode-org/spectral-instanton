@@ -48,6 +48,15 @@ pub fn to_col(a: &[f64], nrows: usize, ncols: usize) -> Vec<f64> {
     c
 }
 
+/// `y += a x`. A sum over the columns of a matrix by this function reads memory
+/// in order, and every entry adds its terms in the order of the columns.
+#[inline]
+pub fn add_scaled(y: &mut [f64], a: f64, x: &[f64]) {
+    for (slot, value) in y.iter_mut().zip(x) {
+        *slot += a * value;
+    }
+}
+
 pub fn eye(n: usize) -> Vec<f64> {
     let mut a = vec![0.0; n * n];
     for i in 0..n {

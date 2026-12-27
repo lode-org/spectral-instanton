@@ -59,6 +59,7 @@ use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
 use crate::harmonics::{self, half_turns};
+use crate::linalg;
 use crate::pes::{rows, Pes};
 use crate::spectral::{self, PI};
 use rgsafemath_core::{
@@ -925,7 +926,7 @@ pub fn spectral_tail_jet(
         }
         let mut dx_dphi = vec![0.0; d];
         harmonics::for_each(half_turns(old_phi[t]), k_count, |k, wave, _| {
-            harmonics::add_scaled(&mut dx_dphi, wave, harmonics::row(&sine, d, k));
+            linalg::add_scaled(&mut dx_dphi, wave, harmonics::row(&sine, d, k));
         });
         for a in 0..d {
             let dx_dtheta = dx_dphi[a] / g_old;

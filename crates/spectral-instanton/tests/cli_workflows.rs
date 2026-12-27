@@ -567,7 +567,9 @@ fn the_interpolated_determinant_is_opt_in_and_reports_its_estimate() {
         let calls = &interpolated["evaluations"];
         assert_eq!(
             calls["determinant_hvps"].as_u64(),
-            calls["interpolation_nodes"].as_u64().map(|nodes| 2 * nodes)
+            calls["interpolation_nodes"]
+                .as_u64()
+                .map(|nodes| 2 * (nodes + 8))
         );
         assert!(
             calls["determinant_hvps"].as_u64() < direct["evaluations"]["determinant_hvps"].as_u64()

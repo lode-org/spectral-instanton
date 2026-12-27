@@ -76,8 +76,9 @@ const PHASE_STEP: f64 = 1.0;
 const START: f64 = 1e-5;
 /// Steps of the first sum over the time, in inverse widths of the energy gap.
 const TIME_STEP: f64 = 0.25;
-/// Longest time of a line, in inverse widths of the energy gap, and most steps to it.
-const LONGEST: f64 = 100.0;
+/// Longest time of a line, in inverse widths of the energy gap, and most steps to it. A product that
+/// falls slowly next to a vibration needs more than 100 widths.
+const LONGEST: f64 = 250.0;
 const MOST_TIMES: usize = 1500;
 /// Size of `C` over its value at the start where the integral ends, relative to the integral.
 const DECAYED: f64 = 1e-6;
@@ -110,6 +111,10 @@ const SMALL_SHARE: f64 = 0.01;
 const LARGE: f64 = 1.0;
 /// The same above which a contour says nothing about the rate.
 const USELESS: f64 = 5.0;
+/// The same up to which the error of an instanton still has to hold the contour.
+const FARTHEST: f64 = 100.0;
+/// Factor that holds the instanton rate in 99.5 % of 3468 rows of models with an inverted crossing.
+const INSTANTON: f64 = 5.0;
 /// The same above which the instanton has the better rate.
 const RIVAL: f64 = 1.5;
 /// Green's function between two nodes, relative to the largest one, below which it is left out.
@@ -340,19 +345,45 @@ pub(super) struct TimeIntegral {
     /// Lowest and highest `ln (k Z)` of all contours, where the next order is as large as the
     /// leading one.
     pub large: Option<[f64; 2]>,
+    /// Every how many points of the contour the sum has.
+    skip: usize,
 }
 
 /// Why no contour gives a rate with an error.
 #[derive(Clone, Debug)]
 pub(super) struct Unsure {
     pub reason: SiError,
-    /// `ln (k Z)` of the best contour, for a row without an instanton.
-    pub log: Option<f64>,
+    /// `ln (k Z)` of the best contour, for a row without an instanton, and the size of its next
+    /// order.
+    best: Option<[f64; 2]>,
+    /// `ln (k Z)` of all contours whose next order is below [`FARTHEST`].
+    near: Vec<f64>,
+}
+
+impl Unsure {
+    /// The error of a rate with `ln (k Z)` of `log` that is not from these contours.
+    pub fn error(&self, log: f64) -> f64 {
+        let away = self.near.iter().map(|near| (near - log).abs());
+        ln_certified(INSTANTON) + away.fold(0.0, f64::max)
+    }
+
+    /// The best contour in place of an instanton. Without an error when its next order is too large.
+    pub fn best(&self) -> Option<Taken> {
+        self.best.map(|[log, size]| Taken {
+            log,
+            error: (size < USELESS).then(|| 1.75 * size + 0.01 + self.error(log)),
+            of_path: false,
+        })
+    }
 }
 
 impl From<SiError> for Unsure {
     fn from(reason: SiError) -> Self {
-        Self { reason, log: None }
+        Self {
+            reason,
+            best: None,
+            near: Vec::new(),
+        }
     }
 }
 
@@ -388,7 +419,8 @@ impl Chosen {
     ) -> Result<Option<Self>, Unsure> {
         let unsure = |reason: String, own: &TimeIntegral| Unsure {
             reason: SiError::runtime(reason),
-            log: Some(own.log_rate_times_z()).filter(|own| own.is_finite()),
+            best: Some([own.log_rate_times_z(), own.size]).filter(|[own, _]| own.is_finite()),
+            near: Vec::new(),
         };
         let least = |straight: bool, value: fn(&TimeIntegral) -> f64| {
             let own = known
@@ -482,6 +514,7 @@ impl TimeIntegral {
             difference: (of_line - of_curve).abs(),
             share: Some(share),
             large: None,
+            skip: line.skip,
         }
     }
 
@@ -504,9 +537,8 @@ impl TimeIntegral {
     }
 
     /// The rate next to an instanton with `ln (k Z)` of `path`. Where the next order is as large as
-    /// the leading one the error holds the instanton and every contour, and there is none without an
-    /// instanton. The rate is that of the
-    /// instanton when no contour could be the right one.
+    /// the leading one the error holds the instanton and every contour, and it is larger without an
+    /// instanton. The rate is that of the instanton when no contour could be the right one.
     pub fn next_to(&self, path: Option<f64>) -> Taken {
         let own = self.log_rate_times_z();
         let Some([lowest, highest]) = self.large else {
@@ -520,9 +552,10 @@ impl TimeIntegral {
         let log = instead.unwrap_or(own);
         let ends = [Some(lowest), Some(highest), path].into_iter().flatten();
         let difference = ends.map(|end| (end - log).abs()).fold(0.0, f64::max);
+        let unchecked = path.map_or(ln_certified(INSTANTON), |_| 0.0);
         Taken {
             log,
-            error: path.map(|_| 1.75 * self.size + 0.01 + difference),
+            error: Some(1.75 * self.size + 0.01 + difference + unchecked),
             of_path: instead.is_some(),
         }
     }
@@ -900,9 +933,15 @@ impl<'a> RealTime<'a> {
         if endless && !known.iter().any(|(contour, _)| contour.is_straight()) {
             return Ok(None);
         }
+        let near = known.iter().filter(|(_, own)| own.size < FARTHEST);
+        let near: Vec<f64> = near.map(|(_, own)| own.log_rate_times_z()).collect();
         let mut last = None;
         loop {
-            let Some(chosen) = Chosen::of(&known, last.as_ref())? else {
+            let chosen = Chosen::of(&known, last.as_ref()).map_err(|unsure| Unsure {
+                near: near.clone(),
+                ..unsure
+            })?;
+            let Some(chosen) = chosen else {
                 return failure.map_or(Ok(None), |error| Err(error.into()));
             };
             let mut counted = chosen.counted.iter();
@@ -915,9 +954,11 @@ impl<'a> RealTime<'a> {
             };
             // The other contours are still there.
             known.retain(|(other, _)| *other != contour);
+            let own = &chosen.integral;
             last = Some(Unsure {
                 reason,
-                log: Some(chosen.integral.log_rate_times_z()).filter(|log| log.is_finite()),
+                best: Some([own.log_rate_times_z(), own.size]).filter(|[own, _]| own.is_finite()),
+                near: Vec::new(),
             });
         }
     }
@@ -936,7 +977,8 @@ impl<'a> RealTime<'a> {
                 ),
                 Failure::Other(error) => error,
             })?;
-        let changes = finer.iter().map(|finer| (own.log - finer.log).abs());
+        let same = finer.iter().filter(|finer| finer.skip == own.skip);
+        let changes = same.map(|finer| (own.log - finer.log).abs());
         let change = changes.fold(f64::INFINITY, f64::min);
         if change < SAME {
             return Ok(());
@@ -1301,6 +1343,7 @@ impl<'a> RealTime<'a> {
             difference: 0.0,
             share: None,
             large: None,
+            skip,
         })
     }
 

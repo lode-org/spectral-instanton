@@ -1,0 +1,1 @@
+`saddle_index`, `kemble_ln_kappa` and `continuum_threshold` count a second, soft negative mode of a large system, and refuse a saddle with `SiError::UnresolvedMorse` when the Lanczos check cannot settle its index. Before, such a point passed as a first-order saddle. `si-gpridge-cpmd` and `si-same-host` warn when the index is certain but not 1.

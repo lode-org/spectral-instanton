@@ -719,7 +719,10 @@ pub enum ColdLadderRoute {
 }
 
 /// An attempt with carried or interpolated Hessians, or with a target above the
-/// default, that was abandoned for the Surface route or the default target.
+/// default, that was abandoned for the Surface route or the default target. On
+/// an orbit found with carried Hessians it can also be the test of the index
+/// alone. Its enclosure stayed open, and the test of the Surface route gave the
+/// index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarriedFallback {
     /// The error that ended the attempt.

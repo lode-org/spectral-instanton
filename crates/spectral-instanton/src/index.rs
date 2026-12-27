@@ -90,19 +90,24 @@ impl FreeMotion {
 
     /// Orthonormal directions of these motions at `x`, one in each row.
     ///
-    /// Atoms close to one line hardly move when they turn about it, and at a
-    /// linear saddle that small motion is a bend. Such a rotation is one of
-    /// these motions only when its curvature, which the gradient of a free
-    /// molecule gives exactly, is below `flat`.
+    /// Atoms close to one line hardly move when they turn about it, and next to
+    /// a linear saddle that small motion is a bend. A linear molecule bends as
+    /// easily in every plane, while one that is bent for good turns freely and
+    /// resists only a change of its angle. Such a rotation is therefore one of
+    /// these motions only when its curvature is small against that of the bend
+    /// in the plane of the atoms. `step` is the displacement of the difference
+    /// of gradients for the latter.
     fn directions(
         self,
         x: ArrayView1<f64>,
-        flat: f64,
-        gradient: impl FnOnce() -> Result<Array1<f64>, SaddleError>,
+        step: f64,
+        gradient: impl Fn(ArrayView1<f64>) -> Result<Array1<f64>, SaddleError>,
     ) -> Result<Array2<f64>, SaddleError> {
         // Shortest and longest motion of an orthonormal rotation, as a ratio.
         const NEAR_A_LINE: f64 = 0.05;
         const ON_A_LINE: f64 = 1e-5;
+        // Curvature of a free rotation against that of the bend.
+        const FREE: f64 = 0.1;
         let n = x.len();
         let (dimension, turns) = match self {
             Self::Held => return Ok(Array2::zeros((0, n))),
@@ -154,22 +159,21 @@ impl FreeMotion {
                 .iter()
                 .map(|square| square.max(0.0).sqrt())
                 .collect();
-            let doubtful = |length: f64| length < NEAR_A_LINE * longest;
-            let turned_gradient = if (lengths.iter())
-                .any(|&length| doubtful(length) && length > ON_A_LINE * longest)
-            {
-                Some(turned(&gradient()?))
-            } else {
-                None
-            };
+            let norm = |vector: &Array1<f64>| vector.dot(vector).sqrt();
             for (column, &length) in lengths.iter().enumerate() {
                 if length <= ON_A_LINE * longest {
                     continue;
                 }
-                if let (true, Some(turned)) = (doubtful(length), &turned_gradient) {
-                    // The Hessian takes the motion to the turned gradient.
-                    let action = combined(turned, column);
-                    if action.dot(&action).sqrt() > flat * length {
+                if length < NEAR_A_LINE * longest {
+                    // The Hessian takes the rotation to the turned gradient.
+                    let turning = norm(&combined(&turned(&gradient(x)?), column)) / length;
+                    // The rotation, turned once more, moves the atoms to the line.
+                    let motion = combined(&moved, column);
+                    let bend = combined(&turned(&motion), column) * (step / length);
+                    let ahead = gradient((&x + &bend).view())?;
+                    let behind = gradient((&x - &bend).view())?;
+                    let bending = norm(&(ahead - behind)) / (2.0 * step);
+                    if turning > FREE * bending {
                         continue;
                     }
                 }
@@ -198,8 +202,8 @@ impl From<ExternalMotion> for FreeMotion {
 struct Loose<'a, S> {
     surface: &'a S,
     motion: FreeMotion,
-    /// Curvature that is no mode of its own.
-    flat: f64,
+    /// Displacement for a difference of gradients.
+    step: f64,
 }
 
 impl<S: PointSurface> PointSurface for Loose<'_, S> {
@@ -216,7 +220,7 @@ impl<S: PointSurface> PointSurface for Loose<'_, S> {
     }
 
     fn excluded_modes(&self, x: ArrayView1<f64>) -> Result<Array2<f64>, SaddleError> {
-        (self.motion).directions(x, self.flat, || Ok(self.surface.eval(x)?.1))
+        (self.motion).directions(x, self.step, |x| Ok(self.surface.eval(x)?.1))
     }
 }
 
@@ -243,7 +247,7 @@ pub(crate) fn settled_index<S: PointSurface>(
     let surface = Loose {
         surface,
         motion,
-        flat: check.negative.abs(),
+        step: check.step,
     };
     let report = index_at(&surface, x, check)
         .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
@@ -597,6 +601,20 @@ mod tests {
         }
     }
 
+    /// Errors of `noise` in a gradient, the same ones at each call with `x`.
+    fn add_noise(noise: f64, x: &[f64], gradient: &mut [f64]) {
+        let mut word = 7u64;
+        for value in x {
+            word = (word ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            word ^= word >> 29;
+        }
+        for slot in gradient {
+            word = word.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(1);
+            word ^= word >> 31;
+            *slot += noise * ((word >> 11) as f64 / (1u64 << 52) as f64 - 1.0);
+        }
+    }
+
     /// Three atoms on a triangle with free motions and one negative mode, and
     /// errors of `noise` in the gradient.
     fn noisy_triangle(noise: f64) -> (RgpotGate<Evaluate>, [f64; 9]) {
@@ -618,16 +636,7 @@ mod tests {
                     gradient[3 * a + k] -= slope;
                 }
             }
-            let mut word = 7u64;
-            for value in x {
-                word = (word ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                word ^= word >> 29;
-            }
-            for slot in &mut gradient {
-                word = word.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(1);
-                word ^= word >> 31;
-                *slot += noise * ((word >> 11) as f64 / (1u64 << 52) as f64 - 1.0);
-            }
+            add_noise(noise, x, &mut gradient);
             Ok((energy, gradient))
         });
         (RgpotGate::new(evaluate), x)
@@ -649,35 +658,77 @@ mod tests {
         Ok(())
     }
 
+    /// Three atoms with two bonds and an energy `of` the bond lengths and the
+    /// cosine between them, which gives the value and its three slopes. The
+    /// gradient has errors of `noise`.
+    fn two_bonds(
+        noise: f64,
+        of: impl Fn(f64, f64, f64) -> (f64, [f64; 3]) + Send + 'static,
+    ) -> RgpotGate<Evaluate> {
+        RgpotGate::new(Box::new(move |x: &[f64]| {
+            let u: [f64; 3] = std::array::from_fn(|k| x[k] - x[3 + k]);
+            let v: [f64; 3] = std::array::from_fn(|k| x[6 + k] - x[3 + k]);
+            let dot =
+                |a: &[f64; 3], b: &[f64; 3]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+            let (r, s) = (dot(&u, &u).sqrt(), dot(&v, &v).sqrt());
+            let cosine = dot(&u, &v) / (r * s);
+            let (energy, [by_r, by_s, by_cosine]) = of(r, s, cosine);
+            let mut gradient = vec![0.0; 9];
+            for k in 0..3 {
+                let first =
+                    by_r * u[k] / r + by_cosine * (v[k] / (r * s) - cosine * u[k] / (r * r));
+                let last = by_s * v[k] / s + by_cosine * (u[k] / (r * s) - cosine * v[k] / (s * s));
+                gradient[k] = first;
+                gradient[6 + k] = last;
+                gradient[3 + k] = -first - last;
+            }
+            add_noise(noise, x, &mut gradient);
+            Ok((energy, gradient))
+        }))
+    }
+
     #[test]
     fn a_bend_of_atoms_close_to_a_line_is_counted() -> Result<(), SiError> {
         // Two stiff bonds, and an energy that falls as the angle opens to a line.
-        for off in [0.0, 1e-12, 1e-7, 1e-3, 0.03] {
-            let gate = RgpotGate::new(|x: &[f64]| {
-                let u: [f64; 3] = std::array::from_fn(|k| x[k] - x[3 + k]);
-                let v: [f64; 3] = std::array::from_fn(|k| x[6 + k] - x[3 + k]);
-                let dot = |a: &[f64; 3], b: &[f64; 3]| -> f64 {
-                    a.iter().zip(b).map(|(a, b)| a * b).sum()
-                };
-                let (r, s) = (dot(&u, &u).sqrt(), dot(&v, &v).sqrt());
-                let cosine = dot(&u, &v) / (r * s);
+        for (off, noise) in [0.0, 1e-12, 1e-7, 1e-3, 0.03]
+            .into_iter()
+            .flat_map(|off| [(off, 0.0), (off, 5e-7)])
+        {
+            let gate = two_bonds(noise, |r, s, cosine| {
                 let energy =
                     0.5 * (r - 1.0).powi(2) + 0.5 * (s - 1.2).powi(2) - 0.3 * (1.0 + cosine);
-                let mut gradient = vec![0.0; 9];
-                for k in 0..3 {
-                    let first =
-                        (r - 1.0) * u[k] / r - 0.3 * (v[k] / (r * s) - cosine * u[k] / (r * r));
-                    let last =
-                        (s - 1.2) * v[k] / s - 0.3 * (u[k] / (r * s) - cosine * v[k] / (s * s));
-                    gradient[k] = first;
-                    gradient[6 + k] = last;
-                    gradient[3 + k] = -first - last;
-                }
-                Ok((energy, gradient))
+                (energy, [r - 1.0, s - 1.2, -0.3])
             });
             let x = [-1.0, 0.0, 0.0, 0.0, off, 0.0, 1.2, 0.0, 0.0];
             let (_, report) = saddle_index(gate.with_layout(Some(3), false), &x)?;
-            assert_eq!(report.negative, 2, "{off}: {:?}", report.values);
+            assert_eq!(report.negative, 2, "{off}, {noise}: {:?}", report.values);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_molecule_bent_by_a_few_degrees_turns_about_its_long_axis() -> Result<(), SiError> {
+        // A saddle with 175 degrees between its bonds, and geometries that miss
+        // it by what an optimizer leaves.
+        let bent = 175f64.to_radians();
+        for miss in [-1e-4, 0.0, 1e-4] {
+            for noise in [0.0, 5e-7, 5e-6] {
+                let gate = two_bonds(noise, move |r, s, cosine| {
+                    let (sum, difference, bend) = (r + s - 2.7, r - s, cosine - bent.cos());
+                    let energy =
+                        0.5 * sum.powi(2) - 0.25 * difference.powi(2) + 50.0 * bend.powi(2);
+                    let slopes = [sum - 0.5 * difference, sum + 0.5 * difference, 100.0 * bend];
+                    (energy, slopes)
+                });
+                let (along, off) = (1.35 * (0.5 * bent).sin(), 1.35 * (0.5 * bent).cos() + miss);
+                let x = [-along, 0.0, 0.0, 0.0, off, 0.0, along, 0.0, 0.0];
+                let (_, report) = saddle_index(gate.with_layout(Some(3), false), &x)?;
+                assert!(
+                    report.is_first_order() && report.values.len() == 3,
+                    "{miss}, {noise}: {:?}",
+                    report.values
+                );
+            }
         }
         Ok(())
     }
@@ -687,7 +738,7 @@ mod tests {
         let bent = [0.0, 0.0, 0.0, 1.0, 0.9, 0.0, 2.1, 0.0, 0.0, 0.3, 0.2, 1.0];
         let line = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0];
         let count = |motion: FreeMotion, x: &[f64]| -> Result<usize, SaddleError> {
-            let still = || Ok(Array1::zeros(x.len()));
+            let still = |x: ArrayView1<f64>| Ok(Array1::zeros(x.len()));
             let rows = motion.directions(ArrayView1::from(x), 1e-4, still)?;
             for (i, one) in rows.rows().into_iter().enumerate() {
                 for (j, other) in rows.rows().into_iter().enumerate() {

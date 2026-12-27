@@ -111,6 +111,7 @@ pub use rgmin::EisenstatWalker;
 mod detprime;
 pub mod dft;
 mod doublewell;
+mod energy_fit;
 mod error;
 #[cfg(feature = "certify_mpfr")]
 pub mod mpfr_cheb;

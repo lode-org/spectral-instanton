@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use readcon_core::helpers::symbol_to_atomic_number;
 
 use crate::counter::CallCounter;
+use crate::energy_fit;
 use crate::error::SiError;
 use crate::hill;
 use crate::newton::NewtonIterate;
@@ -1115,7 +1116,7 @@ pub struct CbeLnKappa {
     pub log_kappa: f64,
     pub bar: f64,
     /// Geometries at which the surface gave an energy, alone or with its
-    /// gradient. `orbit_forces` counts the gradients.
+    /// gradient. `orbit_forces` and `action_forces` count the gradients.
     pub forces: u64,
     /// Every directional product: those of the saddle, the orbit and the
     /// Hill grid below, and those of `orbit_response`. When the orbit was
@@ -1132,6 +1133,8 @@ pub struct CbeLnKappa {
     pub log_2sinh: f64,
     /// Gradients spent in the orbit Newton, including the amplitude scan.
     pub orbit_forces: u64,
+    /// Gradients at the nodes of the action, and between them and the saddle.
+    pub action_forces: u64,
     /// Directional products in the orbit Newton.
     pub orbit_hvps: u64,
     /// Lanczos products that built the saddle vibration spectrum.
@@ -1143,6 +1146,8 @@ pub struct CbeLnKappa {
     /// What the remaining error of the orbit does to the determinant, the
     /// phase and the rotation. `bar` contains its charge.
     pub orbit_response: OrbitResponse,
+    /// The part of `bar` that [`crate::ColdRate::energy_bar`] describes.
+    pub energy_bar: Option<f64>,
     /// Newton steps of the orbit solve, in the order taken. Diagnostics only:
     /// no field above reads this record.
     pub newton: Vec<NewtonIterate>,
@@ -1551,6 +1556,7 @@ fn rate_on_uniform_orbit<P: Pes>(
     // same grid is solved once more to a smaller residual.
     let (geometries, products) = (calls.geometries, calls.products);
     counter.energy += geometries;
+    let orbit_gradients = counter.gradient;
     calls.set_phase(Phase::Orbit);
     let second = orbit::tighten_orbit(
         inst,
@@ -1569,8 +1575,11 @@ fn rate_on_uniform_orbit<P: Pes>(
         require_index_one(&tighter)?;
         uniform_rate_on_orbit(&setting, &tighter, counter, &mut calls, hill)
     });
+    // All gradients since the first orbit that the solves did not take.
+    let action_forces = calls.gradients - (counter.gradient - orbit_gradients);
     match (first, second) {
         (_, Ok(mut rate)) => {
+            rate.action_forces = action_forces;
             rate.hvps += products;
             Ok(rate)
         }
@@ -1582,6 +1591,7 @@ fn rate_on_uniform_orbit<P: Pes>(
             rate.forces += calls.geometries - geometries;
             rate.hvps += calls.products - products;
             rate.orbit_forces = counter.gradient;
+            rate.action_forces = action_forces;
             rate.orbit_hvps = counter.hessian;
             Ok(rate)
         }
@@ -1830,8 +1840,29 @@ fn uniform_rate_on_orbit<P: Pes>(
     let hill_final = det_products;
     let tau: Vec<f64> = (0..nq).map(|i| i as f64 * beta / nq as f64).collect();
     let path = spectral::cosine_path(&inst.coeff, inst.k_count, d, beta, &tau);
-    let energies = pes.evaluate(&path, nq, d, 0);
+    let energies = pes.evaluate(&path, nq, d, 1);
     counter.add(nq, 0);
+    // The first half of the period holds the nodes `τ = β φ / 2π`.
+    let nodes = nq / 2 + 1;
+    let mut velocity =
+        spectral::cosine_velocity(&inst.coeff, inst.k_count, d, beta, &tau[..nodes])?;
+    for v in &mut velocity {
+        *v *= beta / (2.0 * spectral::PI);
+    }
+    let gradient = energies
+        .gradient
+        .as_deref()
+        .and_then(|gradient| gradient.get(..nodes * d))
+        .ok_or_else(energy_fit::no_gradient)?;
+    let mismatch = energy_fit::along(&energies.energy[..nodes], gradient, &velocity)?;
+    let link_forces = energy_fit::from_saddle(
+        pes,
+        (x_ts, e_ts),
+        &path[..nodes * d],
+        &energies.energy[..nodes],
+        gradient,
+    )?;
+    counter.add(link_forces as usize, 0);
     let mut sum = 0.0;
     for energy in &energies.energy {
         sum += energy - e_ts;
@@ -1867,11 +1898,13 @@ fn uniform_rate_on_orbit<P: Pes>(
         .and_then(|total| total.checked_add(setting.rayleigh_products))
         .and_then(|total| total.checked_add(orbit_response.products))
         .ok_or_else(|| SiError::runtime("CBE HVP count overflowed"))?;
+    let bar = bar + orbit_response.charge();
+    let energy_bar = energy_fit::charge(beta * mismatch, bar);
     Ok(CbeLnKappa {
         coeff: inst.coeff.clone(),
         k_count: inst.k_count,
         log_kappa,
-        bar: bar + orbit_response.charge(),
+        bar: bar + energy_bar.unwrap_or(0.0),
         forces: counter.energy,
         hvps,
         products: det_products,
@@ -1883,11 +1916,13 @@ fn uniform_rate_on_orbit<P: Pes>(
         log_rot,
         log_2sinh,
         orbit_forces,
+        action_forces: nq as u64 + link_forces,
         orbit_hvps,
         saddle_hvps: setting.spectrum_products,
         rayleigh_hvps: setting.rayleigh_products,
         hill_final_hvps: hill_final,
         orbit_response,
+        energy_bar,
         newton: inst.newton.clone(),
     })
 }

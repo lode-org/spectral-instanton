@@ -37,6 +37,7 @@ use crate::orbit_hessians::{self, LastOrbit, OrbitHessians};
 use crate::cbe::{rounding_gamma, saddle_log_2sinh, saddle_modes, SaddleModes};
 use crate::chirp::{self, ChirpEval, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
+use crate::energy_fit;
 use crate::error::{
     Acc1xRefusal, BudgetRefusal, CheckpointRefusal, CollectiveGenerator, ContinuationFailure,
     CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal, GoldenRefusal, InertiaStage,
@@ -738,6 +739,11 @@ pub struct ColdRate {
     /// leaves open. It is no part of `bar`. `None` where it was not measured,
     /// and on a rate read from a checkpoint.
     pub product_change: Option<f64>,
+    /// Estimate of what energies along the orbit that do not fit its gradients
+    /// do to the action. `bar` contains it, and the target does not limit it.
+    /// `None` where it is below one hundredth of the rest of `bar`, and on a
+    /// rate read from a checkpoint.
+    pub energy_bar: Option<f64>,
     /// Error that the distance of the point from the orbit leaves in `ln κ`,
     /// or the tolerance where that is larger. It is measured with the last
     /// correction of the fixed-β corrector, unless the distance is too small to
@@ -12417,6 +12423,25 @@ fn finish_with_hill<P: Pes>(
     let newton = newton.clone();
     let masses = system.masses;
     pes.set_phase(Phase::Orbit);
+    if fluctuation == ColdFluctuation::DtnPanels {
+        if matches!(curvature, ColdCurvature::Carried) {
+            return Err(SiError::value(
+                "carried nodal curvature is not combined with the DTN fluctuation route",
+            ));
+        }
+        if flow_gate {
+            return Err(SiError::dtn(DtnRefusal::ShootingControls));
+        }
+    }
+    let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
+    let mismatch = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
+    let link_forces = energy_fit::from_saddle(
+        pes,
+        (system.x_ts, system.e_ts),
+        &local.eval.path,
+        &local.eval.energy,
+        &local.eval.gradient,
+    )?;
     let mut nodal: Option<(NodalCurvature, Vec<f64>)> = None;
     let mut index_margin: Option<(f64, f64)> = None;
     let mut spectrum_bar = 0.0;
@@ -12600,17 +12625,7 @@ fn finish_with_hill<P: Pes>(
                 morse_kink_schur,
             ))
         }
-        ColdFluctuation::DtnPanels => {
-            if matches!(curvature, ColdCurvature::Carried) {
-                return Err(SiError::value(
-                    "carried nodal curvature is not combined with the DTN fluctuation route",
-                ));
-            }
-            if flow_gate {
-                return Err(SiError::dtn(DtnRefusal::ShootingControls));
-            }
-            None
-        }
+        ColdFluctuation::DtnPanels => None,
     };
     onset::refuse_collapsed(system, orbit, beta)?;
     let d = masses.len();
@@ -13426,7 +13441,13 @@ fn finish_with_hill<P: Pes>(
             .checked_add(verified.forces)
             .ok_or_else(|| SiError::runtime("the symmetry verification force count overflowed"))?,
         None => orbit_forces,
-    } + node_gradients;
+    }
+    .checked_add(node_gradients)
+    .and_then(|forces| forces.checked_add(link_forces))
+    .ok_or_else(|| SiError::runtime("the force count overflowed"))?;
+    // The limit above is on what the solver can reduce.
+    let energy_bar = energy_fit::charge(beta * mismatch, bar);
+    let bar = energy_bar.map_or(bar, |charge| crate::bound::add_bar(bar, charge));
     let rate = ColdRate {
         log_kappa,
         bar,
@@ -13434,6 +13455,7 @@ fn finish_with_hill<P: Pes>(
         continuum_estimate,
         det_noise: Some(det_noise),
         product_change,
+        energy_bar,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -14724,6 +14746,7 @@ fn read_rate(
         continuum_estimate: None,
         det_noise: None,
         product_change: None,
+        energy_bar: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -20599,6 +20622,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             det_noise: None,
             product_change: None,
+            energy_bar: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -24100,6 +24124,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             det_noise: None,
             product_change: None,
+            energy_bar: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -27205,6 +27230,7 @@ pub(crate) mod tests {
                 continuum_estimate,
                 det_noise,
                 product_change,
+                energy_bar,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -27279,6 +27305,7 @@ pub(crate) mod tests {
             }
             assert_eq!(*det_noise, Some(0.0));
             assert_eq!(*product_change, None);
+            assert_eq!(*energy_bar, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
             assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {
@@ -30963,6 +30990,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             det_noise: None,
             product_change: None,
+            energy_bar: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -31412,6 +31440,7 @@ pub(crate) mod tests {
             b_int: 0.0,
             path: vec![0.0; nodes],
             gradient: vec![0.0; nodes],
+            energy: Vec::new(),
             action_width: 0.0,
         };
         let local = Local {
@@ -32864,6 +32893,7 @@ pub(crate) mod tests {
                 b_int: 0.0,
                 path: vec![0.0; nodes * masses.len()],
                 gradient: Vec::new(),
+                energy: Vec::new(),
                 action_width: 0.0,
             },
             rq: Vec::new(),
@@ -38059,6 +38089,7 @@ pub(crate) mod tests {
                     b_int: 0.0,
                     path: vec![0.0],
                     gradient: vec![0.0],
+                    energy: Vec::new(),
                     action_width: 0.0,
                 },
                 rq: vec![0.0; 3],
@@ -39892,6 +39923,7 @@ pub(crate) mod tests {
                     b_int: 0.0,
                     path: vec![0.0],
                     gradient: vec![0.0],
+                    energy: Vec::new(),
                     action_width: 0.0,
                 },
                 rq: vec![0.0; 3],

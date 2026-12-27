@@ -6219,6 +6219,11 @@ fn declared_kink_schur(
 /// The rigid kernel is then shifted to the positive scale of the projected
 /// matrix, so its structural zeros are not a negative-eigenvalue cutoff.
 /// The returned index is that complement's negative inertia.
+///
+/// The spectrum of `D^{-1} J D^{-1}` itself is not taken. By Cauchy's
+/// interlacing theorem that matrix has at least as many negative eigenvalues as
+/// the complement of the `r` rigid directions. Where the complement has none
+/// within the rounding, it has at most `r` there.
 fn projected_morse_index<P: Pes>(
     pes: &mut P,
     masses: &[f64],
@@ -6274,7 +6279,6 @@ fn projected_morse_index<P: Pes>(
             ));
         }
     }
-    let raw_values = linalg::eigvalsh_values(&weighted, n)?;
     let mut projected = project_symmetric(&weighted, n, &local.rigid);
     let mut scale = 0.0_f64;
     for i in 0..n {
@@ -6296,7 +6300,6 @@ fn projected_morse_index<P: Pes>(
             }
         }
     }
-    let projected_values = linalg::eigvalsh_values(&projected, n)?;
     let weighted_tol = morse_tolerance(&weighted, n)?;
     let projected_tol = morse_tolerance(&projected, n)?;
     let tolerance = if weighted_tol < projected_tol {
@@ -6305,7 +6308,6 @@ fn projected_morse_index<P: Pes>(
         weighted_tol
     };
     if matches!(resolution, MorseResolution::FairgrieveJepson) {
-        let raw = enclosed_inertia(&raw_values, tolerance)?;
         if local.grid.map.amplitude_mode() == AmplitudeMode::Envelope
             && local.grid.map.amplitude_coefficient() != 0.0
         {
@@ -6372,19 +6374,6 @@ fn projected_morse_index<P: Pes>(
             // (Cauchy interlacing). With every eigenvalue of the deflated
             // matrix resolved, one open eigenvalue is the kink's own, and the
             // sign of its Schur complement below counts it.
-            if raw.unresolved > local.rigid.len() + 1 {
-                return Err(SiError::unresolved_morse(
-                    raw.negative,
-                    raw.unresolved - local.rigid.len(),
-                    tolerance,
-                    raw.smallest_abs,
-                ));
-            }
-            let trans_border = match raw.negative.checked_sub(trans_enclosed.negative) {
-                Some(count) => count,
-                None => return Err(SiError::morse_border(raw.negative, trans_enclosed.negative)),
-            };
-            let trans_index = morse_index(raw.negative, trans_border)?;
             let dt_span =
                 0.5 * durations[t_star - 1] + durations[t_star] + 0.5 * durations[t_star + 1];
             let psi_star = &xdot[t_star * d..(t_star + 1) * d];
@@ -6536,8 +6525,8 @@ fn projected_morse_index<P: Pes>(
             let kink_neg =
                 usize::from(sigma_fj.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater));
             return Ok((
-                trans_index + kink_neg,
-                projected_values[0],
+                trans_enclosed.negative + kink_neg,
+                trans_values[0],
                 Ok(0.0),
                 products,
                 trans_cond,
@@ -6545,54 +6534,22 @@ fn projected_morse_index<P: Pes>(
             ));
         }
     }
-    let (raw_negative, restricted_negative, hessian_cond) =
-        if matches!(resolution, MorseResolution::Nested) {
-            let count_negative = |values: &[f64]| -> Result<usize, SiError> {
-                let mut count = 0;
-                for value in values {
-                    if !value.is_finite() {
-                        return Err(SiError::runtime(
-                            "a second-variation eigenvalue was not finite",
-                        ));
-                    }
-                    if *value < 0.0 {
-                        count += 1;
-                    }
-                }
-                Ok(count)
-            };
-            (
-                count_negative(&raw_values)?,
-                count_negative(&projected_values)?,
-                0.0,
-            )
-        } else {
-            let raw = enclosed_inertia(&raw_values, tolerance)?;
-            let hessian_cond = spectrum_condition_number(&projected_values)?;
-            let restricted = enclosed_inertia(&projected_values, tolerance)?;
-            if restricted.unresolved > 0 {
-                return Err(SiError::unresolved_morse(
-                    restricted.negative,
-                    restricted.unresolved,
-                    tolerance,
-                    restricted.smallest_abs,
-                ));
-            }
-            if raw.unresolved > local.rigid.len() {
-                return Err(SiError::unresolved_morse(
-                    raw.negative,
-                    raw.unresolved - local.rigid.len(),
-                    tolerance,
-                    raw.smallest_abs,
-                ));
-            }
-            (raw.negative, restricted.negative, hessian_cond)
-        };
-    let border_negative = match raw_negative.checked_sub(restricted_negative) {
-        Some(count) => count,
-        None => return Err(SiError::morse_border(raw_negative, restricted_negative)),
+    let projected_values = linalg::eigvalsh_values(&projected, n)?;
+    let (index, hessian_cond) = if matches!(resolution, MorseResolution::Nested) {
+        (count_strictly_negative(&projected_values)?, 0.0)
+    } else {
+        let hessian_cond = spectrum_condition_number(&projected_values)?;
+        let restricted = enclosed_inertia(&projected_values, tolerance)?;
+        if restricted.unresolved > 0 {
+            return Err(SiError::unresolved_morse(
+                restricted.negative,
+                restricted.unresolved,
+                tolerance,
+                restricted.smallest_abs,
+            ));
+        }
+        (restricted.negative, hessian_cond)
     };
-    let index = morse_index(raw_negative, border_negative)?;
     let lowest = projected_values[0];
     if index != 1 || !matches!(resolution, MorseResolution::Nested) {
         return Ok((index, lowest, Ok(0.0), products, hessian_cond, 0.0));

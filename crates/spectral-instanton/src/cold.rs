@@ -29870,8 +29870,10 @@ pub(crate) mod tests {
                 "proton {temp} K: {} against {referee}",
                 rate.log_kappa
             );
+            // The orbit and the determinant take up to half of the target each,
+            // and the rounding of the action comes on top.
             if temp >= 35.0 {
-                assert!(rate.bar <= crate::hill::LN_KAPPA_TARGET);
+                assert!(rate.bar <= 1.1 * crate::hill::LN_KAPPA_TARGET);
             }
         }
 

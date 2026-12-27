@@ -31,15 +31,16 @@ fn engine() -> &'static Path {
 
 /// The row of a rate at 250 K. `wrong` says which calls come from the other state.
 fn row(name: &str, wrong: &str, route: &str, keys: &str) -> serde_json::Value {
-    let report = report(name, [0.0; 3], wrong, route, keys);
+    let report = report(name, [0.0; 3], 250.0, wrong, route, keys);
     report["results"][0].clone()
 }
 
-/// The report of a rate at 250 K from a file with the atom at `place_of_atom`, in angstrom.
-/// The saddle is at the origin.
+/// The report of a rate at `temperature`, in kelvin, from a file with the atom at
+/// `place_of_atom`, in angstrom. The saddle is at the origin.
 fn report(
     name: &str,
     place_of_atom: [f64; 3],
+    temperature: f64,
     wrong: &str,
     route: &str,
     keys: &str,
@@ -55,7 +56,7 @@ fn report(
         format!(
             r#"
                 schema_version = 1
-                temperatures = [250.0]
+                temperatures = [{temperature:?}]
                 route = "{route}"
                 [system]
                 name = "two states"
@@ -128,13 +129,13 @@ fn a_gradient_of_another_state_does_not_move_the_saddle() {
         ("far", [0.13, 0.05, -0.05]),
     ] {
         let distance = away.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let clean = report(&format!("{name}-clean"), away, "", "chirped", "");
+        let clean = report(&format!("{name}-clean"), away, 250.0, "", "chirped", "");
         // The energy at the file and the check of the translation come before the search.
         let calls = number(&clean["saddle"], "forces") as i64 + 5;
         assert!(calls > 10, "{clean}");
         for at in std::iter::once(-1).chain(0..calls) {
             let wrong = format!("{at} 0");
-            let report = report(&format!("{name}-{at}"), away, &wrong, "chirped", "");
+            let report = report(&format!("{name}-{at}"), away, 250.0, &wrong, "chirped", "");
             let found = number(&report["results"][0], "ln_kappa");
             assert!(
                 (found - at_the_saddle).abs() < 1e-5,
@@ -158,16 +159,24 @@ fn a_state_that_keeps_changing_is_refused_with_the_reason() {
 /// the row keeps its rate, says what failed and has no error bar.
 #[test]
 fn a_failure_while_the_error_is_measured_leaves_the_rate() {
-    let clean = row("measured", "", "chirped", "");
+    let row = |name: &str, wrong: &str| {
+        report(name, [0.0; 3], 150.0, wrong, "chirped", "")["results"][0].clone()
+    };
+    let clean = row("measured", "");
     let calls = number(&clean["evaluations"], "forces") as i64;
     assert!(number(&clean["stopping_bar"], "total") > 0.0);
     let mut places = Vec::new();
     for at in (0..calls).rev() {
-        let failed = row("fails", &format!("-1 0 {at}"), "chirped", "");
+        let failed = row("fails", &format!("-1 0 {at}"));
         let bar = &failed["stopping_bar"];
-        // An earlier call is one that the rate itself needs.
         let Some(reason) = bar["products_failure"].as_str() else {
-            break;
+            // A few calls between the two measurements are asked for again.
+            if places.len() == 2 {
+                break;
+            }
+            assert_eq!(failed["status"], "ok", "{at}");
+            assert!(number(bar, "total") > 0.0, "{at}: {bar}");
+            continue;
         };
         assert_eq!(failed["status"], "ok", "{at}");
         assert_eq!(failed["ln_kappa"], clean["ln_kappa"], "{at}");
@@ -178,12 +187,13 @@ fn a_failure_while_the_error_is_measured_leaves_the_rate() {
         assert!(reason.contains("rgpot force"), "{reason}");
         let warning = failed["warning"].as_str().expect("warning");
         assert!(warning.contains(reason), "{warning}");
-        let known = ["half the step", "of the saddle", "of the determinant"];
+        let known = ["half the step", "of the saddle"];
         let place = known.iter().position(|place| reason.contains(place));
         if places.last() != Some(&place) {
             places.push(place);
         }
     }
-    // From the last call to the first one of them.
-    assert_eq!(places, [Some(0), Some(1), Some(2)]);
+    // From the last call backwards. A failure in the second measurement of the determinant
+    // starts the determinant again.
+    assert_eq!(places, [Some(0), Some(1)]);
 }

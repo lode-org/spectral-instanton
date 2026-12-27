@@ -549,7 +549,7 @@ pub struct MoleculeSummary {
     /// Energy of the product minus that of the reactant at the crossing point.
     pub crossing_gap_kcal_mol: f64,
     /// Calls of both engines before the first row: for the search of the minimum, at the
-    /// minimum and at the crossing point.
+    /// minimum and at the crossing point, and for the noise of the forces there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine_calls: Option<u64>,
     /// Present when the states are those of a potlibc surface.
@@ -1024,8 +1024,8 @@ impl Molecule {
                 let at_crossing = |engine| State::of_engine(engine, &crossing.coordinates_bohr);
                 let crossed = [at_crossing(&states[0])?, at_crossing(&states[1])?];
                 let zero = well.energy;
-                let first_calls = force_calls(&reactant.1)? + force_calls(&product.1)?;
                 let noise = EngineNoise::measure(&states, &bottom, &crossing.coordinates_bohr);
+                let first_calls = force_calls(&reactant.1)? + force_calls(&product.1)?;
                 let engines = Engines {
                     minimum: moved,
                     left,

@@ -1021,7 +1021,7 @@ fn a_molecule_with_a_net_force_has_a_warning_that_states_its_size() {
         let shipped = format!("../../testdata/model_pyramid_{state}.json");
         let report = report(&golden_rule(&molecule(name, &[(&shipped, &file)]), &[]));
         let row = &report["results"][0];
-        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["status"], "approximate", "{row}");
         row["warning"].as_str().unwrap().to_string()
     };
     let force = |size: f64| std::array::from_fn(|i| if i % 3 == 0 { 0.25 * size } else { 0.0 });

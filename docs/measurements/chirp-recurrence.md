@@ -113,9 +113,11 @@ With the opt-in `ColdCurvature::Carried` route, the same arms count:
 
 When the carried orbit cannot be built, the rate is recomputed from the
 start on the surface route, and `ColdRate::carried_fallback` records the
-reason and the abandoned attempt's forces and HVPs.  Refusals at the final
-orbit (the enclosed index, its Weyl gap, the saddle enclosure, the bar) are
-returned, not retried.  At the pre-CODATA proton 50 K row under OpenBLAS,
+reason and the abandoned attempt's forces and HVPs.  Where the Weyl gap does
+not settle the enclosed index of the final orbit, the test of the surface route
+takes over on that orbit, and the same field records it.  The other refusals at
+the final orbit (the index, the saddle enclosure, the bar) are returned, not
+retried.  At the pre-CODATA proton 50 K row under OpenBLAS,
 the carried continuation reaches a branch point whose surface Newton step
 is rejected from a predictor that already meets the residual target.  The
 rate is then the surface route's bit for bit, after 29,812 abandoned forces

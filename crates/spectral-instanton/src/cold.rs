@@ -13576,10 +13576,8 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
         &orbit,
         beta,
         tol,
-        options.certify.strict,
         options.ln_kappa_target,
-        options.certify.jacobi_flow,
-        options.certify.feast_hill,
+        options.certify,
     )?;
     rate.secant_applied = applied;
     rate.secant_skipped = skipped;
@@ -13677,18 +13675,20 @@ fn uniform_cosines_at(
 }
 
 /// One curvature pass on a uniform grid and the bordered Hill determinant.
-#[allow(clippy::too_many_arguments)]
 fn finish_hill<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     orbit: &ColdOrbit,
     beta: f64,
     tol: f64,
-    strict: bool,
     limit: f64,
-    flow_gate: bool,
-    feast_hill: bool,
+    certify: CertifyOptions,
 ) -> Result<ColdSecantRate, SiError> {
+    let CertifyOptions {
+        strict,
+        jacobi_flow: flow_gate,
+        feast_hill,
+    } = certify;
     let masses = system.masses;
     let d = masses.len();
     let point = &orbit.point;

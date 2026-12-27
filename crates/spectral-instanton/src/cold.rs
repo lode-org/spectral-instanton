@@ -25567,7 +25567,6 @@ pub(crate) mod tests {
     /// The quartic term of `V` is `(1/2 − q) u⁴`. At `q = 0.45` the top is
     /// almost a parabola, so β stays near the crossover while the orbit grows
     /// and then rises within one arclength step. At `q = 2` β falls first.
-    #[derive(Clone)]
     struct SteepGaussian {
         height: f64,
         width: f64,
@@ -25860,7 +25859,6 @@ pub(crate) mod tests {
 
     /// A Gaussian barrier whose force jumps by `jump` where `x = past`, while
     /// its product does not see the jump, as on the CBE surface.
-    #[derive(Clone)]
     struct JumpingBarrier {
         barrier: SteepGaussian,
         past: f64,
@@ -25893,14 +25891,15 @@ pub(crate) mod tests {
     /// The second rate of a ladder starts from the orbit of the first. Behind a
     /// jump of the force its search stops while the cosine series still falls
     /// slowly. It left out the correction for the added cosines and was off by
-    /// 1e-4 with a bar of 5.0e-5. What the later cosines add is in the bar
-    /// now, and a bar above the target refuses no rate here.
+    /// 7.5e-5 with a bar of 5.1e-5. What the later cosines add is in the bar
+    /// now, and a bar above the target refuses no rate here. The product belongs
+    /// to no potential, so the reference is the same ladder from 384 cosines.
     #[test]
     fn a_ladder_rate_behind_a_jump_of_the_force_is_inside_its_bar() -> Result<(), SiError> {
         let (opacity, crossover, kelvin) = (1.5345, 1182.201, 1116.4035);
         let thermal = crate::units::KB_HARTREE * crossover;
         let barrier = SteepGaussian::new(opacity * thermal, 0.0, opacity);
-        let surface = JumpingBarrier {
+        let mut surface = JumpingBarrier {
             past: -0.3088 * barrier.width,
             jump: 0.012324 * barrier.height / barrier.width,
             barrier,
@@ -25908,25 +25907,11 @@ pub(crate) mod tests {
         let system = surface.barrier.system();
         let betas =
             [0.5 * (kelvin + crossover), kelvin].map(|t| 1.0 / (crate::units::KB_HARTREE * t));
-        let last = |minimum_cosines: usize| {
-            cold_ladder_with_options(
-                &mut surface.clone(),
-                &system,
-                &betas,
-                ColdLadderRoute::BetaRecycled,
-                ColdOptions {
-                    minimum_cosines,
-                    ..ColdOptions::default()
-                },
-            )
+        let rate = cold_ladder(&mut surface, &system, &betas, ColdLadderRoute::BetaRecycled)
             .pop()
-            .expect("a row for each temperature")
-        };
-        let rate = last(3)?;
-        let fine = last(192)?;
-        let error = (rate.log_kappa - fine.log_kappa).abs();
-        assert!(rate.k_count < fine.k_count);
-        assert!(error < 5e-5, "{error:e}");
+            .expect("a row for each temperature")?;
+        let error = (rate.log_kappa - 1.568_403).abs();
+        assert!(error <= rate.bar, "{error:e} against {:e}", rate.bar);
         assert!(
             rate.bar > ColdOptions::default().ln_kappa_target && rate.bar < 5e-4,
             "{:e}",

@@ -2912,9 +2912,9 @@ impl ThermalPaths for Channel<'_> {
             free_cartesian: true,
             ..self.quadratic_options()
         };
-        if self.molecule.engines.is_none() {
+        let Some(engines) = &self.molecule.engines else {
             return exact;
-        }
+        };
         // A finer mesh only gets shorter elements, and the error of the gradient at a node is
         // proportional to the length of its element, so this holds on every mesh.
         let nodes = (exact.elements_reactant + exact.elements_product) as f64;
@@ -2923,6 +2923,7 @@ impl ThermalPaths for Channel<'_> {
             extra_quad_nodes: 0,
             newton_tolerance: (GRADIENT_ERROR * beta / nodes).max(ENGINE_TOLERANCE),
             min_split: 1e-4,
+            keep_hessians: matches!(engines.noise, Ok(Some(_))),
             ..exact
         }
     }
@@ -3682,12 +3683,16 @@ mod tests {
     fn no_noise_on_the_hessians_changes_nothing() {
         let molecule = pyramid([LIGHT; 3], true);
         let beta = 1.0 / (KB_HARTREE * 600.0);
-        let path = instanton(
-            &molecule.channels(Rotation::Without).unwrap()[0],
-            beta,
-            1e-4,
-        )
-        .unwrap();
+        // A channel starts the next path from the last one, so each path has a channel of its own.
+        let solved = |keep_hessians: bool| {
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let options = LobattoGoldenOptions {
+                keep_hessians,
+                ..channel.options(beta)
+            };
+            channel.path(beta, 1e-4, &options).unwrap()
+        };
+        let path = solved(true);
         let changes = |size: f64| {
             let mut signs = Signs::new(1);
             let mut noise = |_| (0..144).map(|_| size * signs.next()).collect();
@@ -3696,6 +3701,11 @@ mod tests {
         assert!(changes(0.0).abs() < 1e-12, "{:e}", changes(0.0));
         let ratio = changes(2e-6) / changes(1e-6);
         assert!((ratio - 2.0).abs() < 1e-3, "{ratio}");
+
+        let light = solved(false);
+        assert_eq!(light.log_rate, path.log_rate);
+        let mut none = |_| vec![0.0; 144];
+        assert!(light.changes_by_hessian_noise(1, &mut none).is_err());
     }
 
     /// Only the measurement of the noise asks for these products.

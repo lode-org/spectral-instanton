@@ -60,6 +60,8 @@ mod start;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::pes::{Pes, Phase};
@@ -71,7 +73,7 @@ use mesh::{
     OrbitSamples, PanelMesh, Shares, TimeCurvature,
 };
 use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
-use noise::TakenHessians;
+use noise::{SweptHessians, TakenHessians};
 use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFactor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 use refine::Tube;
@@ -160,6 +162,9 @@ pub struct LobattoGoldenOptions {
     /// Give a path whose elements are too coarse for an estimate of its error, with an
     /// infinite error in place of [`GoldenRefusal::CoarsePath`].
     pub keep_coarse: bool,
+    /// Keep the Hessians of the path and of its determinant with the rate. Only the noise of an
+    /// engine needs them, and for a path of many modes they are most of the memory.
+    pub keep_hessians: bool,
 }
 
 impl Default for LobattoGoldenOptions {
@@ -183,6 +188,7 @@ impl Default for LobattoGoldenOptions {
             branch_points: false,
             near_seed: false,
             keep_coarse: false,
+            keep_hessians: false,
         }
     }
 }
@@ -639,7 +645,7 @@ pub struct LobattoGoldenRate {
     /// Evaluations for the path, the determinant and the reactant. Hessians that the
     /// caller brings along with [`Curvature::Path`] are not among them.
     pub calls: SurfaceCalls,
-    hessians: TakenHessians,
+    hessians: Option<Arc<TakenHessians>>,
 }
 
 impl LobattoGoldenRate {
@@ -994,7 +1000,8 @@ struct PathFactor {
     dtn: DtnTwoPanelResult,
     time: TimeCurvature,
     hessian_source: [HessianSource; 2],
-    hessians: TakenHessians,
+    hessians: Arc<TakenHessians>,
+    keep_hessians: bool,
 }
 
 impl PathFactor {
@@ -1023,8 +1030,10 @@ impl PathFactor {
         // Without a held hop an unstable fluctuation is the first thing to be refused.
         let held = held.then(curvature_by_time).transpose()?;
         let time = held.clone().unwrap_or_else(|| 0.0.into());
-        let (dtn, swept, swept_nodes) = two_panel_determinant(
-            pair, mesh, z, samples, &sweep, free, &time, curvature, &hessians, calls,
+        let mut swept = SweptHessians::default();
+        let kept = options.keep_hessians.then_some(&mut swept);
+        let dtn = two_panel_determinant(
+            pair, mesh, z, samples, &sweep, free, &time, curvature, &hessians, calls, kept,
         )?;
         let time = match held {
             Some(time) => time,
@@ -1034,14 +1043,14 @@ impl PathFactor {
             dtn,
             time,
             hessian_source,
-            hessians: TakenHessians {
+            hessians: Arc::new(TakenHessians {
                 path: hessians,
                 swept,
-                swept_nodes,
                 sweep,
                 free,
                 hop_held: options.hop_held,
-            },
+            }),
+            keep_hessians: options.keep_hessians,
         })
     }
 
@@ -1088,7 +1097,7 @@ impl PathFactor {
             branch: None,
             hessian_source: self.hessian_source,
             calls,
-            hessians: self.hessians.clone(),
+            hessians: self.keep_hessians.then(|| Arc::clone(&self.hessians)),
         })
     }
 

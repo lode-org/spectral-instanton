@@ -8003,7 +8003,7 @@ mod tests {
             energies: Some(1.3e-4),
             ..StoppingBar::default()
         };
-        bar.compare(1e-4, Some(RateFormula::Gaussian));
+        bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
         let reason = bar.above_target.expect("a reason");
         assert!(reason.contains("do not quite fit"), "{reason}");
         assert!(reason.contains("Tighter convergence"), "{reason}");

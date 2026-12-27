@@ -3,7 +3,9 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROTON_150K_REFEREE: f64 = 1_114.397_094_521_986;
-const CBE_300K_REFEREE: f64 = 2.273_406_079_128_106_8;
+/// 2.27340607912810677 on the surface with the rounded unit of its forces. The
+/// Python reference moves by -6.441e-7 with the exact unit.
+const CBE_300K_REFEREE: f64 = 2.273_405_435_0;
 
 fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -28442,7 +28442,7 @@ pub(crate) mod tests {
         }
         let cbe = cbe_rate_at(150.0).expect("cbe 150 K");
         // The strict rate on 192 cosines, whose residual is 1e-10.
-        assert_referee(&cbe, 11.450_259_570_400_785, 1);
+        assert_referee(&cbe, 11.450_263_478_533_152, 1);
         assert_cold_diagnostics(&cbe);
     }
 
@@ -29019,10 +29019,10 @@ pub(crate) mod tests {
         for (temperature, reference) in [
             // The shooting referee of
             // `cbe_300k_agrees_with_the_shooting_referee_inside_its_bar`.
-            (spectral::pre_codata_kelvin(300.0), 2.273_406_079_128_106_8),
+            (spectral::pre_codata_kelvin(300.0), 2.273_405_435_0),
             // Strict rates on 192 cosines, whose residuals are 1e-10 and 3e-10.
-            (150.0, 11.450_259_570_400_785),
-            (100.0, 28.543_969_281_245_083),
+            (150.0, 11.450_263_478_533_152),
+            (100.0, 28.543_978_050_928_288),
         ] {
             assert_default_orbit_reaches(reference, |fluctuation| {
                 let options = ColdOptions {
@@ -30161,7 +30161,9 @@ pub(crate) mod tests {
         // Recorded repository code outputs at 2014 k_B (`docs/measurements/exact-wkb-uniform.md`
         // and `docs/measurements/eigvalsh-dsyevd-audit.md`; `11.45022621209` from `cbe::cbe_ln_kappa`
         // at 150 K and `28.543903951198` from the unchirped `cold_ln_kappa` reference run at 100 K).
-        for (temp, referee) in [(150.0, 11.45022621209), (100.0, 28.543903951198)] {
+        // They were found with the rounded unit of the forces; the exact unit moves them by 3.908e-6
+        // and 8.774e-6.
+        for (temp, referee) in [(150.0, 11.4502301202), (100.0, 28.5439127255)] {
             let kelvin = spectral::pre_codata_kelvin(temp);
             let rate = cbe_rate_at(kelvin)?;
             assert_referee(&rate, referee, 1);
@@ -30185,6 +30187,9 @@ pub(crate) mod tests {
     }
 
     /// H+CH4 at the 2014 `k_B` the shooting referee uses.
+    ///
+    /// The referee found 2.27340607912810677 on the surface with the rounded
+    /// unit of its forces. The exact unit moves its rate by -6.441e-7.
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
@@ -30193,7 +30198,7 @@ pub(crate) mod tests {
     fn cbe_300k_agrees_with_the_shooting_referee_inside_its_bar() -> Result<(), SiError> {
         let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
         let rate = cbe_rate_at(spectral::pre_codata_kelvin(300.0))?;
-        assert_referee(&rate, 2.27340607912810677, 1);
+        assert_referee(&rate, 2.273_405_435_0, 1);
         Ok(())
     }
 
@@ -32067,7 +32072,7 @@ pub(crate) mod tests {
         // The strict rate on 192 cosines, whose residual is 5e-14. The 2014-k_B
         // shooting referee is
         // `cbe_300k_agrees_with_the_shooting_referee_inside_its_bar`.
-        assert_referee(&rate, 2.273_407_441_615_983_5, 1);
+        assert_referee(&rate, 2.273_406_797_500_543, 1);
         assert_eq!(rate.k_count, 24);
         assert_eq!(rate.newton_steps, 17);
         assert_eq!(rate.forces, 1_162);
@@ -41110,12 +41115,12 @@ pub(crate) mod tests {
         }
         let strict = cbe_rate_at(335.55)?;
         // The strict rate on 192 cosines, whose residual is 6e-16.
-        assert_referee(&strict, 2.272_733_704_859_944_3, 1);
+        assert_referee(&strict, 2.272_732_913_092_209_4, 1);
         assert_eq!(strict.forces, 1_270);
         assert_eq!(strict.newton_steps, 17);
         assert_eq!(strict.k_count, 24);
         let default = cbe_rate_at_with_options(335.55, false)?;
-        assert_referee(&default, 2.272_733_704_859_944_3, 1);
+        assert_referee(&default, 2.272_732_913_092_209_4, 1);
         Ok(())
     }
 

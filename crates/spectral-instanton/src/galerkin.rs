@@ -1827,10 +1827,8 @@ pub(crate) fn cosine_pair_block(
     d: usize,
     k_count: usize,
 ) -> Vec<f64> {
-    let n = k_count * d;
-    let mut block = vec![0.0; n * n];
     if k_count == 0 || d == 0 {
-        return block;
+        return Vec::new();
     }
     let cell = d * d;
     let orders = 2 * k_count - 1;
@@ -1844,10 +1842,18 @@ pub(crate) fn cosine_pair_block(
             }
         }
     }
+    pair_block(&transform, d, k_count)
+}
+
+/// The matrix of [`cosine_pair_block`] from the cosine sums of its samples at the
+/// orders `0..2 k_count − 1`, `orders × d²`.
+pub(crate) fn pair_block(sums: &[f64], d: usize, k_count: usize) -> Vec<f64> {
+    let (n, cell) = (k_count * d, d * d);
+    let mut block = vec![0.0; n * n];
     for k in 0..k_count {
         for l in 0..k_count {
-            let difference = &transform[k.abs_diff(l) * cell..][..cell];
-            let sum = &transform[(k + l) * cell..][..cell];
+            let difference = &sums[k.abs_diff(l) * cell..][..cell];
+            let sum = &sums[(k + l) * cell..][..cell];
             for a in 0..d {
                 let row = &mut block[(k * d + a) * n + l * d..][..d];
                 for b in 0..d {

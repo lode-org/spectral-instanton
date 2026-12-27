@@ -435,7 +435,7 @@ impl AnchorBlockPreconditioner {
                 "a rigid direction does not match the bordered operator",
             ));
         }
-        let mut projected = project_symmetric(&matrix, n, op.rigid);
+        let mut projected = linalg::compress_symmetric(&matrix, n, op.rigid);
         let mut sigma = 0.0_f64;
         for i in 0..n {
             sigma = sigma.max(projected[i * n + i].abs());
@@ -509,44 +509,6 @@ impl BorderedPreconditioner for AnchorBlockPreconditioner {
         }
         Ok((z, last))
     }
-}
-
-/// `P A P`, with `P = I − BBᵀ` for orthonormal `B`, then symmetrized.
-fn project_symmetric(matrix: &[f64], n: usize, basis: &[Vec<f64>]) -> Vec<f64> {
-    let rank = basis.len();
-    let mut image = vec![0.0; rank * n];
-    for (r, q) in basis.iter().enumerate() {
-        for i in 0..n {
-            image[r * n + i] = (0..n).map(|j| matrix[i * n + j] * q[j]).sum();
-        }
-    }
-    let mut gram = vec![0.0; rank * rank];
-    for l in 0..rank {
-        for r in 0..rank {
-            gram[l * rank + r] = (0..n).map(|i| basis[l][i] * image[r * n + i]).sum();
-        }
-    }
-    let mut out = matrix.to_vec();
-    for i in 0..n {
-        for j in 0..n {
-            let mut value = out[i * n + j];
-            for l in 0..rank {
-                value -= basis[l][i] * image[l * n + j] + image[l * n + i] * basis[l][j];
-                for r in 0..rank {
-                    value += basis[l][i] * gram[l * rank + r] * basis[r][j];
-                }
-            }
-            out[i * n + j] = value;
-        }
-    }
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let mean = 0.5 * (out[i * n + j] + out[j * n + i]);
-            out[i * n + j] = mean;
-            out[j * n + i] = mean;
-        }
-    }
-    out
 }
 
 /// Central-difference Hessian from `2d` gradients in one batch, symmetrised.

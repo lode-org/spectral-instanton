@@ -2,6 +2,8 @@
 //! Reference BLAS is the serial paper path. Set a threaded BLAS to one thread
 //! before a timed run if the process is not linked to the reference library.
 
+use rgmin::vecops::dot_slice;
+
 use crate::error::{SiError, SpdRefusal};
 use crate::outward::{div_up, neg_ln_one_minus_up};
 use rgmin::vecops;
@@ -906,6 +908,44 @@ pub fn orthonormal_span(a: &[f64], m: usize, n: usize) -> Result<(Vec<f64>, usiz
     Ok((q, rank))
 }
 
+/// `P A P` for a symmetric `a` and `P = I − BBᵀ` with the orthonormal columns
+/// `basis` of `B`.
+///
+/// With `Z = AB − ½ B(BᵀAB)` it is `A − BZᵀ − ZBᵀ`, so `r` columns take `4rn²`
+/// operations.
+pub(crate) fn compress_symmetric(a: &[f64], n: usize, basis: &[Vec<f64>]) -> Vec<f64> {
+    let mut out = a.to_vec();
+    if basis.is_empty() {
+        return out;
+    }
+    let images: Vec<Vec<f64>> = basis
+        .iter()
+        .map(|q| a.chunks_exact(n).map(|row| dot_slice(row, q)).collect())
+        .collect();
+    let halves: Vec<Vec<f64>> = images
+        .iter()
+        .map(|image| {
+            let mut half = image.clone();
+            for q in basis {
+                let share = 0.5 * dot_slice(q, image);
+                for (slot, value) in half.iter_mut().zip(q) {
+                    *slot -= share * value;
+                }
+            }
+            half
+        })
+        .collect();
+    for (i, row) in out.chunks_exact_mut(n).enumerate() {
+        for (q, z) in basis.iter().zip(&halves) {
+            let (left, right) = (q[i], z[i]);
+            for ((slot, z), q) in row.iter_mut().zip(z).zip(q) {
+                *slot -= left * z + right * q;
+            }
+        }
+    }
+    out
+}
+
 /// Bunch-Kaufman factor of a symmetric matrix, for repeated solves.
 #[derive(Clone)]
 pub struct SymFactor {
@@ -1672,6 +1712,52 @@ mod tests {
         let exact = 1.017_000_517_144_850_7e-6;
         assert!(bar >= exact, "{bar:e} is below {exact:e}");
         assert!(bar <= exact * (1.0 + 2e-15), "{bar:e}");
+    }
+
+    #[test]
+    fn a_compression_is_the_product_with_the_projection_on_both_sides() {
+        let n = 9;
+        let a: Vec<f64> = (0..n * n)
+            .map(|at| {
+                let (i, j) = (at / n, at % n);
+                1.0 / (1 + i + j) as f64 - ((i * j) % 5) as f64
+            })
+            .collect();
+        // Two orthonormal columns: a plane rotation of two unit vectors, and a
+        // unit vector with more than one entry beside them.
+        let mut first = vec![0.0; n];
+        (first[1], first[4]) = (0.6, 0.8);
+        let mut second = vec![0.0; n];
+        (second[0], second[7]) = (-0.8, 0.6);
+        assert_eq!(compress_symmetric(&a, n, &[]), a);
+        for basis in [vec![first.clone()], vec![first, second]] {
+            let mut projection = vec![0.0; n * n];
+            for i in 0..n {
+                projection[i * (n + 1)] = 1.0;
+                for j in 0..n {
+                    for q in &basis {
+                        projection[i * n + j] -= q[i] * q[j];
+                    }
+                }
+            }
+            let product = |left: &[f64], right: &[f64]| -> Vec<f64> {
+                (0..n * n)
+                    .map(|at| {
+                        (0..n)
+                            .map(|k| left[at / n * n + k] * right[k * n + at % n])
+                            .sum()
+                    })
+                    .collect()
+            };
+            let expected = product(&product(&projection, &a), &projection);
+            let found = compress_symmetric(&a, n, &basis);
+            for (at, (found, expected)) in found.iter().zip(&expected).enumerate() {
+                assert!(
+                    (found - expected).abs() <= 1e-14,
+                    "{at}: {found} {expected}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -22880,9 +22880,9 @@ pub(crate) mod tests {
                 floor: 4.0e-12,
             },
             SiError::UncertifiedNodalModel {
-                model_bar: 8.706297e-2,
-                block: 8.676508e-2,
-                jacobian: 2.978904e-4,
+                model_bar: 8.362168e-2,
+                block: 8.333630e-2,
+                jacobian: 2.853796e-4,
                 limit: 1.0e-4,
             },
             SiError::budget(BudgetRefusal::GenerationRestarts {
@@ -22999,6 +22999,39 @@ pub(crate) mod tests {
     fn checkpoint_errors_round_trip_every_variant() -> Result<(), SiError> {
         for err in checkpoint_error_samples() {
             cover_error(&err)?;
+        }
+        Ok(())
+    }
+
+    /// The checkpoint sample of [`SiError::UncertifiedNodalModel`] is the
+    /// recorded Powell 150 K bar, not an earlier measurement of that row.
+    #[test]
+    fn checkpoint_error_sample_uses_the_recorded_powell_150k_bar() -> Result<(), SiError> {
+        let (block, jacobian, model_bar) = recorded_nodal_model_bar(NodalUpdate::Powell, 150.0);
+        let sample = checkpoint_error_samples()
+            .into_iter()
+            .find_map(|err| match err {
+                SiError::UncertifiedNodalModel {
+                    model_bar,
+                    block,
+                    jacobian,
+                    limit,
+                } => Some((model_bar, block, jacobian, limit)),
+                _ => None,
+            });
+        let Some((got_bar, got_block, got_jacobian, limit)) = sample else {
+            return Err(SiError::runtime(
+                "checkpoint samples omit UncertifiedNodalModel",
+            ));
+        };
+        if limit != crate::hill::LN_KAPPA_CERTIFICATION_BAR
+            || got_bar.to_bits() != model_bar.to_bits()
+            || got_block.to_bits() != block.to_bits()
+            || got_jacobian.to_bits() != jacobian.to_bits()
+        {
+            return Err(SiError::runtime(format!(
+                "the checkpoint error sample still has the retired Powell 150 K bar model_bar={got_bar:.6e} block={got_block:.6e} jacobian={got_jacobian:.6e}, recorded model_bar={model_bar:.6e} block={block:.6e} jacobian={jacobian:.6e}"
+            )));
         }
         Ok(())
     }
@@ -47177,6 +47210,47 @@ pub(crate) mod tests {
             (NodalUpdate::Powell, 100.0) => (1.749700e-3, 1.938483e-4, 1.943548e-3),
             (NodalUpdate::Bofill, 100.0) => (4.993295e-4, 1.923754e-5, 5.185671e-4),
             _ => panic!("no recorded nodal model bar for {update:?} at {temperature} K"),
+        }
+    }
+
+    /// The 150 K nodal rows moved with the whole-side forcing.
+    /// The measurement note must not keep attributing every nodal row to
+    /// `7a02c0fa`.
+    #[test]
+    fn the_nodal_model_note_splits_the_150_k_rows_from_7a02c0fa() {
+        let note = include_str!("../../../docs/measurements/cold-secant.md");
+        if note.contains("The nodal model rows were recorded on `7a02c0fa` with OpenBLAS.") {
+            panic!("cold-secant.md attributes every nodal model row to 7a02c0fa");
+        }
+        if !note.contains("The 100 K nodal model rows were remeasured on `ea39d578` with reference BLAS 3.12.0 and reference LAPACK 3.12.0.") {
+            panic!("cold-secant.md dropped the 100 K nodal remeasure on ea39d578");
+        }
+        if !note.contains("The 150 K nodal model rows were recorded with the secant bordered forcing kept on the whole right-hand side.")
+        {
+            panic!(
+                "cold-secant.md does not record the 150 K nodal rows against the whole-side forcing"
+            );
+        }
+        let (block, jacobian, model_bar) = recorded_nodal_model_bar(NodalUpdate::Powell, 150.0);
+        let row = format!(
+            "| 150 | Powell | `{block:.6e}` | `{jacobian:.6e}` | `{model_bar:.6e}` | uncertified |"
+        );
+        if !note.contains(&row) {
+            panic!("cold-secant.md dropped the recorded 150 K Powell nodal bar {row}");
+        }
+        let (block, jacobian, model_bar) = recorded_nodal_model_bar(NodalUpdate::Powell, 100.0);
+        let row = format!(
+            "| 100 | Powell | `{block:.6e}` | `{jacobian:.6e}` | `{model_bar:.6e}` | uncertified |"
+        );
+        if !note.contains(&row) {
+            panic!("cold-secant.md dropped the recorded 100 K Powell nodal bar {row}");
+        }
+        let (block, jacobian, model_bar) = recorded_nodal_model_bar(NodalUpdate::Bofill, 100.0);
+        let row = format!(
+            "| 100 | Bofill | `{block:.6e}` | `{jacobian:.6e}` | `{model_bar:.6e}` | uncertified |"
+        );
+        if !note.contains(&row) {
+            panic!("cold-secant.md dropped the recorded 100 K Bofill nodal bar {row}");
         }
     }
 

@@ -5,8 +5,12 @@ It then takes the surface curvature once on a uniform grid and evaluates one bor
 `ColdCurvature::Products` is the default path.
 The default Hill spectrum is the dense eigensolver.
 The secant proton rows at 150 K and 100 K, the 50 K bar, the 30 K outcome and the secant H + CH4 rows were recorded with the opt-in FEAST Hill window on OpenBLAS.
+The 150 K and 100 K proton secant rows were measured on one thread of reference BLAS 3.12.0 and reference LAPACK 3.12.0 (`libblas3` and `liblapack3` 3.12.0-3build1.1) with that FEAST window, after the bordered forcing stayed on the whole side and the certification bar summed upward.
+This measurement was taken after the series was rebased onto `b986d755`.
 The other rows, and the gradient and HVP counts at 50 K and 30 K, were recorded on base commit `31fc7631` with the dense Hill spectrum.
-The nodal model rows were recorded on `7a02c0fa` with OpenBLAS.
+The 100 K nodal model rows were remeasured on `ea39d578` with reference BLAS 3.12.0 and reference LAPACK 3.12.0.
+Develop's cold orbit search moved both 100 K blocks, and the 150 K blocks still print the previous six digits.
+The 150 K nodal model rows were recorded with the secant bordered forcing kept on the whole right-hand side.
 The malonaldehyde rows are the status lines `si-malonaldehyde-rgpot` prints.
 Proton and H + CH4 temperatures are `pre_codata_kelvin(T)`.
 Malonaldehyde temperatures are raw kelvin, as the driver uses.
@@ -90,7 +94,6 @@ A sum above `1e-4` in ln kappa is `SiError::UncertifiedNodalModel`.
 That is the model measurement.
 The Hill rate is a different bar, and a 150 K Powell rate can certify while this model bar stays above the limit.
 The fields record the block supremum, the Jacobian supremum, the upward sum, and the limit.
-The 150 K rows were recorded with the secant bordered forcing kept on the whole right-hand side.
 
 | T (K) | schedule | block | Jacobian | model bar | label |
 |---:|:---|---:|---:|---:|:---|

@@ -108,7 +108,10 @@ pub enum CoupledRefusal {
     },
 }
 
-/// Why a requested quarter-orbit reduction was not admitted.
+/// Why an earlier version did not admit a requested quarter-orbit reduction.
+///
+/// No rate is refused for this any more: without a reflection the whole half
+/// period is propagated. A checkpoint of an earlier version may hold one.
 #[derive(Debug, Clone)]
 pub enum SymmetryRefusal {
     KinkCentre {

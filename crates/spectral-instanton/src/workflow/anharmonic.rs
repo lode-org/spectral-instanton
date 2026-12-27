@@ -308,8 +308,10 @@ pub(super) fn of_path<P: Pes>(
     let mut sum = || -> Result<AnharmonicSummary, SiError> {
         let angle = turn.map(|turn| Turn::new(turn, pes, system)).transpose()?;
         let rigid = Rigid::of(pes, system)?;
-        let mut summary = AnharmonicSummary::default();
-        summary.ratio = Some(beta / rigid.beta_c);
+        let mut summary = AnharmonicSummary {
+            ratio: Some(beta / rigid.beta_c),
+            ..AnharmonicSummary::default()
+        };
         let held = match (&angle, bend) {
             (Some(angle), _) => Some(Held::Turn(angle)),
             (None, true) => Some(Held::Bend),

@@ -436,15 +436,22 @@ pub(super) fn path_rate(
     beta: f64,
     delta: f64,
     opts: &GeneralizedLobattoOptions,
-) -> Result<GeneralizedNaRate, GeneralizedNaRefusal> {
+) -> PathRate {
     let of_surface = || lobatto_generalized_na_rate(model, beta, delta, opts);
-    let Some(grown) = grown_rate(model, beta, delta, opts)? else {
-        return of_surface();
+    let grown = match grown_rate(model, beta, delta, opts) {
+        Ok(Some(grown)) => grown,
+        Ok(None) => return of_surface().into(),
+        Err(error) => return Err(error.into()).into(),
     };
-    let Grown { holds, close, .. } = grown;
+    let Grown {
+        holds,
+        close,
+        low_barrier,
+        ..
+    } = grown;
     let mut grown = grown.rate;
     if holds && !close {
-        return Ok(grown);
+        return Ok(grown).into();
     }
     let compare = |rate: &mut GeneralizedNaRate, other: &GeneralizedNaRate| {
         if close {
@@ -454,16 +461,44 @@ pub(super) fn path_rate(
         rate.hess_evals += other.hess_evals;
     };
     match of_surface() {
-        Ok(other) if holds => {
-            compare(&mut grown, &other);
-            Ok(grown)
-        }
-        Ok(mut rate) => {
+        Ok(mut rate) if !holds => {
             compare(&mut rate, &grown);
-            Ok(rate)
+            Ok(rate).into()
         }
-        Err(_) if holds => Ok(grown),
-        Err(refusal) => Err(refusal),
+        Err(refusal) if !holds => PathRate {
+            rate: Err(refusal),
+            beyond: close.then_some(grown),
+            low_barrier: false,
+        },
+        other => {
+            if let Ok(other) = other {
+                compare(&mut grown, &other);
+            }
+            PathRate {
+                rate: Ok(grown),
+                beyond: None,
+                low_barrier,
+            }
+        }
+    }
+}
+
+/// What [`path_rate`] found.
+pub(super) struct PathRate {
+    pub(super) rate: Result<GeneralizedNaRate, GeneralizedNaRefusal>,
+    /// Without a rate, the golden rule times its growth when it is just beyond its limits.
+    pub(super) beyond: Option<GeneralizedNaRate>,
+    /// Whether the rate has a growth that is close to its limit for the reaction over the top.
+    pub(super) low_barrier: bool,
+}
+
+impl From<Result<GeneralizedNaRate, GeneralizedNaRefusal>> for PathRate {
+    fn from(rate: Result<GeneralizedNaRate, GeneralizedNaRefusal>) -> Self {
+        Self {
+            rate,
+            beyond: None,
+            low_barrier: false,
+        }
     }
 }
 
@@ -474,6 +509,8 @@ struct Grown {
     holds: bool,
     /// Whether it is close to one of them, on either side.
     close: bool,
+    /// Whether this is the one for the reaction over the top.
+    low_barrier: bool,
 }
 
 /// `None` far beyond the limits of the growth and without a golden rule.
@@ -523,6 +560,7 @@ fn grown_rate(
             && (size < CLOSE_GROWTH[1]
                 || uncertain > CLOSE_UNCERTAIN[0]
                 || energy < CLOSE_ENERGY_RATIO[1]),
+        low_barrier: uncertain > CLOSE_UNCERTAIN[0],
     }))
 }
 

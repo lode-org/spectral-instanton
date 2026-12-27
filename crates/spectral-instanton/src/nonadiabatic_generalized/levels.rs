@@ -27,7 +27,7 @@
 //! below its edge. Both states are then [`lowered`] in their wells, which takes the place of the
 //! change to `E'_n`, and `W_0` belongs to the lowered states.
 
-use super::growth::{graded, half_gaps, lowered, path_rate, Barrier, CLOSE_ENERGY_RATIO};
+use super::growth::{graded, half_gaps, lowered, path_rate, Barrier, PathRate, CLOSE_ENERGY_RATIO};
 use super::model::{GeneralizedNaModel, Reduced};
 use super::{
     GeneralizedLobattoOptions, GeneralizedNaRate, GeneralizedNaRefusal, LARGEST_UNCERTAIN_GROWTH,
@@ -348,8 +348,8 @@ impl<'a> Range<'a> {
 ///   without a rate, with the same limit as the growth and an estimated error below 1.
 ///
 /// Close to the limits between them two ways are computed, and their difference is
-/// [`GeneralizedNaRate::other_change`]. A given position of the dividing surface always has the
-/// rate of this surface.
+/// [`GeneralizedNaRate::other_change`]. Over a low barrier the growth is compared with the levels
+/// at every energy. A given position of the dividing surface always has the rate of this surface.
 ///
 /// # Errors
 ///
@@ -360,11 +360,14 @@ pub fn any_coupling_na_rate(
     delta: f64,
     opts: &GeneralizedLobattoOptions,
 ) -> Result<GeneralizedNaRate, GeneralizedNaRefusal> {
-    let found = path_rate(model, beta, delta, opts);
+    let PathRate {
+        rate: found,
+        beyond,
+        low_barrier,
+    } = path_rate(model, beta, delta, opts);
+    let clear = |energy: f64| energy >= CLOSE_ENERGY_RATIO[1] && !low_barrier;
     let holds = match &found {
-        Ok(rate) => rate
-            .path_energy()
-            .is_none_or(|energy| energy >= CLOSE_ENERGY_RATIO[1]),
+        Ok(rate) => rate.path_energy().is_none_or(clear),
         Err(refusal) => matches!(refusal, GeneralizedNaRefusal::Invalid(_)),
     };
     if holds || !opts.xa_grid.is_empty() {
@@ -395,6 +398,9 @@ pub fn any_coupling_na_rate(
                 return Err(refusal);
             };
             rate.path_refusal = Some(Box::new(refusal));
+            if let Some(growth) = beyond {
+                rate.compare(&growth);
+            }
             Ok(rate)
         }
     }

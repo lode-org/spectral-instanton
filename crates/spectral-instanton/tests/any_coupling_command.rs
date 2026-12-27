@@ -557,6 +557,29 @@ fn the_step_to_the_growth_is_in_the_error_on_both_sides() {
     }
 }
 
+/// No path has a rate at the first temperature. At the second one the growth is 24 % too large.
+#[test]
+fn the_step_from_the_levels_to_the_growth_is_in_the_error_on_both_sides() {
+    let change = [
+        ("x0 = 4.0", "x0 = 3.0"),
+        ("[6.0]", "[3.65, 3.7]"),
+        (COUPLINGS, "[1.5]"),
+    ];
+    let report = report(&any_coupling(&well("levels-growth", &change), &[]));
+    let [levels, grown] = [0, 1].map(|i| &report["results"][i]);
+    assert!(number(levels, "levels") > 2.0 && grown["levels"].is_null());
+    assert!(
+        close(number(levels, "ratio_to_exact"), 1.0, 0.03),
+        "{levels}"
+    );
+    for row in [levels, grown] {
+        assert!(number(row, "surface_error") > 0.2, "{row}");
+    }
+    assert!(levels["warning"].is_null(), "{levels}");
+    let warning = grown["warning"].as_str().unwrap();
+    assert!(warning.contains("sum over the levels"), "{warning}");
+}
+
 /// At the larger coupling hardly any barrier is left, and the rate is 1.4 times the exact one.
 #[test]
 fn a_growth_that_is_not_certain_has_a_warning() {

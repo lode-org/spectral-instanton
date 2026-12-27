@@ -160,7 +160,7 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 
 On a =rotation-integrated= row the =orbit= fields describe the orbit turned by half a period, =stopping_bar= has only its =total= and =products=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
 
-=stopping_bar=, =evaluations=, =components= and =orbit= belong to the plain rate. Where the plain rate was refused they are null, also when the row is =ok= because it has a uniform rate. Read =recommended.ln_kappa= to get one rate at every temperature.
+=stopping_bar=, =evaluations=, =components= and =orbit= belong to the plain rate. Where the plain rate was refused they are null, also when the row is =ok= because it has a uniform rate. A =noise-limited= row keeps the reason and the noise in =stopping_bar=. Read =recommended.ln_kappa= to get one rate at every temperature.
 
 ** =bend_estimate=
 Below the crossover it is null with =bend_integral= in the configuration, on a surface or route that leaves the bend out by default, and on a row without a plain rate. At and above the crossover it is null where the bend is not integrated below it either: with =bend_integral = false=, with =[internal_rotation]=, and on a surface or route that leaves the bend out by default.

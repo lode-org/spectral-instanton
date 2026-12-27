@@ -1616,6 +1616,16 @@ impl SiError {
         self.has_no_series() || matches!(self, Self::Sector(SectorRefusal::ProductNoise { .. }))
     }
 
+    /// Whether noise of the forces can end a calculation this way.
+    pub(crate) fn can_be_noise(&self) -> bool {
+        matches!(
+            self,
+            Self::ColdContinuation(_)
+                | Self::Continuation(_)
+                | Self::Sector(SectorRefusal::ProductNoise { .. })
+        )
+    }
+
     pub fn value(msg: impl Into<String>) -> Self {
         SiError::Value(msg.into())
     }

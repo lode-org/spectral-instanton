@@ -469,6 +469,7 @@ pub struct RateRecord {
 const NOISE_LIMITED: &str = "noise-limited";
 
 /// Noise of the forces that keeps a determinant from `certified`.
+#[derive(Clone)]
 struct NoisyForces {
     /// What it leaves uncertain in `ln κ`.
     ln_kappa_error: f64,
@@ -479,8 +480,11 @@ struct NoisyForces {
 impl NoisyForces {
     /// The settings that the noise leaves room for. A gap of the determinant
     /// may show three times the noise, and half of the target is for the orbit.
+    /// Twice the target of `certified` keeps the bar of the row above that.
     fn loosen(&self, config: &WorkflowConfig) -> WorkflowConfig {
-        let target = (6.0 * self.ln_kappa_error).min(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        let least = 2.0 * crate::hill::ln_kappa_target();
+        let target =
+            (6.0 * self.ln_kappa_error).clamp(least, crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         WorkflowConfig {
             strictness: Strictness::Production,
             target: Some(target),
@@ -511,13 +515,30 @@ impl NoisyForces {
             },
         );
         format!(
-            "{size}. A lower SCF limit of the engine gives a smaller bar, although GFN2-xTB did not \
-             reach the accuracy that was asked for with any"
+            "{size}. With an electronic-structure engine a lower SCF limit gives a smaller bar, but \
+             may still not reach the accuracy that was asked for"
         )
     }
 
     /// Mark a row that was calculated with [`Self::loosen`].
     fn mark(&self, asked: &WorkflowConfig, row: &mut RateRecord) {
+        let total = row.stopping_bar.total.or(numerical_of_uniform(row));
+        let how = format!(
+            "The row was calculated with strictness = \"production\" and target = {:.1e} instead",
+            target(&self.loosen(asked))
+        );
+        self.mark_with(row, total, &how);
+    }
+
+    /// Mark a row that takes its rate from the orbits near the crossover, which
+    /// were calculated for a row with this noise.
+    fn mark_shared(&self, row: &mut RateRecord) {
+        let how = "The orbits near the crossover temperature that its rate rests on were \
+                   calculated with strictness = \"production\" instead";
+        self.mark_with(row, numerical_of_uniform(row), how);
+    }
+
+    fn mark_with(&self, row: &mut RateRecord, shown: Option<f64>, how: &str) {
         if row_is_refused(row.status, row.refusal.is_some()) {
             return;
         }
@@ -526,16 +547,16 @@ impl NoisyForces {
         bar.target_met = Some(false);
         bar.force_noise = self.force;
         bar.force_noise_allowed = self.allowed();
-        let shown = (bar.total).map_or("the bar".to_string(), |total| {
-            format!("the bar {total:.1e}")
-        });
+        let shown = shown.map_or("the bar".to_string(), |bar| format!("the bar {bar:.1e}"));
         bar.above_target = Some(format!(
-            "{shown} is above the accuracy that was asked for: {}. The row was calculated with \
-             strictness = \"production\" and target = {:.1e} instead",
-            self.reason(),
-            target(&self.loosen(asked))
+            "{shown} is above the accuracy that was asked for: {}. {how}",
+            self.reason()
         ));
     }
+}
+
+fn numerical_of_uniform(row: &RateRecord) -> Option<f64> {
+    row.uniform.as_ref()?.bar.numerical
 }
 
 /// Why the bar of an accepted rate is above the target. `None` when it is not.
@@ -1223,6 +1244,7 @@ fn run_surface(
                 &saddle::Left::default(),
                 || eckart_options(config),
                 vec![],
+                &[],
                 report,
                 &mut |_| SurfaceSnapshot::default(),
             );
@@ -2054,6 +2076,7 @@ fn run_rows<P: Pes>(
     });
     let source = report.hvp;
     let mut limited: Vec<Option<NoisyForces>> = Vec::new();
+    let mut lost_to_noise = Vec::new();
     let mut orbits = Vec::new();
     let mut straight = Vec::new();
     // `execute` asked for the energy at the saddle before this loop. The first
@@ -2181,6 +2204,8 @@ fn run_rows<P: Pes>(
             }
         };
         let config = loosened.as_ref().unwrap_or(config);
+        let lost = noisy.is_some() && result.as_ref().is_err_and(SiError::can_be_noise);
+        lost_to_noise.push(lost);
         let mut current = monitor(pes);
         let mut products = None;
         let result = match (result, &orbit) {
@@ -2386,6 +2411,9 @@ fn run_rows<P: Pes>(
         ..config.clone()
     };
     let asked = config;
+    let worst = (limited.iter().flatten())
+        .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
+        .cloned();
     let config = if limited.iter().any(Option::is_some) {
         &loosened
     } else {
@@ -2398,6 +2426,7 @@ fn run_rows<P: Pes>(
         left,
         || cold_options(config),
         orbits,
+        &lost_to_noise,
         report,
         &mut monitor,
     );
@@ -2446,8 +2475,10 @@ fn run_rows<P: Pes>(
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);
-        if let Some(noisy) = noisy {
-            noisy.mark(asked, row);
+        match (noisy, &worst) {
+            (Some(noisy), _) => noisy.mark(asked, row),
+            (None, Some(worst)) if crossover::shares_orbits(row) => worst.mark_shared(row),
+            _ => {}
         }
         let coordinates = geometry.coordinates_bohr.len();
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
@@ -2968,11 +2999,12 @@ fn blank_refused_measurements(value: &mut serde_json::Value) {
         let status = row
             .get("status")
             .and_then(|item| item.as_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_string();
         let refusal_present = ["refusal", "plain_refusal"]
             .iter()
             .any(|key| matches!(row.get(*key), Some(item) if !item.is_null()));
-        if !row_is_refused(status, refusal_present) {
+        if !row_is_refused(&status, refusal_present) {
             continue;
         }
         for key in ["ln_kappa", "formula", "bend", "internal_rotation"] {
@@ -2980,10 +3012,22 @@ fn blank_refused_measurements(value: &mut serde_json::Value) {
                 *slot = serde_json::Value::Null;
             }
         }
+        // These belong to the rate of the row, whichever that is.
+        let noise = [
+            "target_met",
+            "above_target",
+            "force_noise",
+            "force_noise_allowed",
+        ];
+        let kept =
+            (status == NOISE_LIMITED).then(|| noise.map(|key| row["stopping_bar"][key].clone()));
         for key in ["stopping_bar", "evaluations", "components", "orbit"] {
             if let Some(object) = row.get_mut(key) {
                 null_object_fields(object);
             }
+        }
+        for (key, value) in noise.into_iter().zip(kept.into_iter().flatten()) {
+            row["stopping_bar"][key] = value;
         }
     }
 }
@@ -6357,6 +6401,7 @@ mod tests {
             &saddle::Left::default(),
             || eckart_options(&config),
             vec![],
+            &[],
             &mut report,
             &mut |_| SurfaceSnapshot::default(),
         );
@@ -6433,6 +6478,7 @@ mod tests {
             &saddle::Left::default(),
             || eckart_options(&config),
             vec![],
+            &[],
             &mut report,
             &mut |_| SurfaceSnapshot::default(),
         );
@@ -7691,6 +7737,102 @@ mod tests {
             assert!(text.contains("(noise-limited)"), "{text}");
             assert!(text.contains(reason), "{text}");
         }
+    }
+
+    /// A row with only the uniform rate, from orbits that a colder and noisier
+    /// row made the run search for as `production`.
+    #[test]
+    fn a_rate_from_orbits_of_a_noisier_row_is_not_certified_either() {
+        let noisy = NoisyForces {
+            ln_kappa_error: 1.0e-6,
+            force: Some(2.0e-9),
+        };
+        let mut row = measurement_row("ok", None);
+        assert!(!crossover::shares_orbits(&row));
+        row.uniform = Some(crossover::UniformSummary {
+            temperature_ratio: 0.5,
+            ln_kappa: Some(1.0),
+            ..Default::default()
+        });
+        assert!(!crossover::shares_orbits(&row), "it has its own orbit");
+        row.uniform.as_mut().unwrap().temperature_ratio = 0.95;
+        assert!(crossover::shares_orbits(&row));
+        row.ln_kappa = None;
+        row.plain_refusal = Some(Refusal {
+            kind: "numerical-refusal".to_string(),
+            reason: "no orbit".to_string(),
+        });
+        noisy.mark_shared(&mut row);
+        assert_eq!(row.status, NOISE_LIMITED);
+
+        let json = render(&report_of(row), OutputFormat::Json).expect("JSON");
+        let json: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+        let bar = &json["results"][0]["stopping_bar"];
+        assert_eq!(bar["target_met"], false);
+        assert_eq!(bar["force_noise"], 2.0e-9);
+        let allowed = bar["force_noise_allowed"].as_f64().expect("a number");
+        assert!((allowed - 1.0e-10).abs() < 1.0e-20, "{allowed}");
+        assert!(bar["total"].is_null());
+        let reason = bar["above_target"].as_str().expect("a reason");
+        assert!(reason.contains("orbits near the crossover"), "{reason}");
+    }
+
+    /// Noise that ended the search of a row ends that of its neighbours too, but
+    /// not close to the crossover, where only they give a rate.
+    #[test]
+    fn no_neighbours_are_searched_for_after_noise_ended_the_search() {
+        let run = |temperature: f64, lost: bool| {
+            let mut config = proton("");
+            config.uniform = Some(true);
+            config.temperatures = vec![temperature];
+            let mut pes = crate::CoupledWell::new(1.0);
+            let masses = crate::coupled_masses();
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &[0.0, 0.0],
+                e_ts: pes.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0],
+                molecule: false,
+                periodic: false,
+            };
+            let refusal = Refusal {
+                kind: "numerical-refusal".to_string(),
+                reason: "no orbit".to_string(),
+            };
+            let mut row = measurement_row("refused", Some(refusal));
+            row.ln_kappa = None;
+            row.temperature_k = temperature;
+            let mut report = report_of(row);
+            let left = saddle::Left::default();
+            crossover::add_uniform(
+                &config,
+                &mut pes,
+                &system,
+                &left,
+                || cold_options(&config),
+                vec![],
+                &[lost],
+                &mut report,
+                &mut |_| SurfaceSnapshot::default(),
+            );
+            report
+        };
+        let tc = run(1000.0, true).results[0]
+            .uniform
+            .as_ref()
+            .map(|u| 1000.0 / u.temperature_ratio);
+        let tc = tc.expect("a crossover");
+        let ln_kappa = |report: &WorkflowReport| report.results[0].uniform.as_ref()?.ln_kappa;
+        assert!(ln_kappa(&run(tc / 1.15, false)).is_some());
+        assert!(ln_kappa(&run(tc / 1.03, true)).is_some());
+        let lost = run(tc / 1.15, true);
+        assert_eq!(ln_kappa(&lost), None);
+        let summary = lost.crossover.expect("a summary");
+        assert!(summary.orbits_at.is_empty() && summary.failed_orbits.is_empty());
+        let reason = lost.results[0].uniform.as_ref().unwrap().refusal.as_ref();
+        assert!(
+            reason.expect("a reason").contains("noise of the forces"),
+            "{reason:?}"
+        );
     }
 
     #[test]

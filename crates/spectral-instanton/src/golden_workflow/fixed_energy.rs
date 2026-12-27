@@ -605,7 +605,7 @@ pub(super) fn flux(
             let found = path(beta)?;
             let sample = ThermalLog {
                 log: model.log_internal_flux(&found, beta),
-                error: found.error.total().unwrap_or(f64::INFINITY),
+                error: found.error.of_elements().unwrap_or(f64::INFINITY),
             };
             paths.push((beta, found));
             Ok(sample)

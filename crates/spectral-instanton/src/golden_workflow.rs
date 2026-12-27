@@ -832,7 +832,7 @@ fn instanton_within(
             };
             path_on(model, beta, coupling, elements, options)
         },
-        |rate| rate.error.total().unwrap_or(f64::INFINITY),
+        |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
     )
 }
 
@@ -1176,6 +1176,7 @@ pub fn write_or_print(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nonadiabatic_lobatto::ReactantCheck;
 
     /// Error of the result on each mesh in turn, `None` for a mesh without one, and the error
     /// of the result that is reported with whether each solved mesh had all its Newton steps.
@@ -1211,5 +1212,60 @@ mod tests {
         for (errors, best, full) in cases {
             assert_eq!(refined(errors), (best, full.to_vec()));
         }
+    }
+
+    /// Two crossed lines whose paths have an error from their Hessians.
+    struct RoughHessians {
+        lines: Lines,
+        error: f64,
+        solved: std::cell::Cell<usize>,
+    }
+
+    impl ThermalPaths for RoughHessians {
+        fn options(&self, beta: f64) -> LobattoGoldenOptions {
+            LobattoGoldenOptions {
+                reactant_check: ReactantCheck::NoReactant,
+                ..self.lines.options(beta)
+            }
+        }
+
+        fn path(
+            &self,
+            beta: f64,
+            coupling: f64,
+            options: &LobattoGoldenOptions,
+        ) -> Result<LobattoGoldenRate, SiError> {
+            self.solved.set(self.solved.get() + 1);
+            let mut found = self.lines.path(beta, coupling, options)?;
+            found.error.hessians = Some(self.error);
+            Ok(found)
+        }
+    }
+
+    /// Finer elements cost more engine calls and leave this error as it is. At a fixed energy
+    /// it is a part of the error once.
+    #[test]
+    fn an_error_of_the_hessians_asks_for_no_finer_elements() {
+        const ERROR: f64 = 0.1;
+        let energy = -5.0 * KCAL_MOL;
+        let [exact, rough] = [0.0, ERROR].map(|error| {
+            let lines = Lines {
+                lines: CrossedLines::new(AMU_TO_AU, [0.03, -0.02]).unwrap(),
+                attempt: None,
+            };
+            let start = lines.start(energy).unwrap();
+            let model = RoughHessians {
+                lines,
+                error,
+                solved: Default::default(),
+            };
+            instanton(&model, start, 5e-5).unwrap();
+            let thermal = model.solved.take();
+            let mut cost = fixed_energy::Cost::default();
+            let flux = fixed_energy::flux(&model, energy, start, 5e-5, &mut cost).unwrap();
+            ([thermal, model.solved.take()], flux.total_error())
+        });
+        assert_eq!(rough.0, exact.0);
+        assert!((rough.1 - exact.1 - ERROR).abs() < 1e-6 * ERROR);
     }
 }

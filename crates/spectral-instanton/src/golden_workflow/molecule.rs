@@ -279,16 +279,12 @@ impl Quadratic {
         bound.then(|| curvatures.iter().map(|value| value.sqrt()).collect())
     }
 
-    /// The minimum and the lowest vibrational level there, or `None` without a minimum.
+    /// The minimum and its energy, or `None` without a minimum.
     fn bottom(&self) -> Option<(Vec<f64>, f64)> {
-        let frequencies = self.frequencies()?;
+        self.frequencies()?;
         let shift = linalg::solve(&self.hessian, self.gradient.len(), &self.gradient).ok()?;
-        let level = exact_sum_f64(&[
-            self.energy,
-            -0.5 * exact_dot_f64(&self.gradient, &shift),
-            0.5 * exact_sum_f64(&frequencies),
-        ]);
-        Some((shift.iter().map(|value| -value).collect(), level))
+        let energy = self.energy - 0.5 * exact_dot_f64(&self.gradient, &shift);
+        Some((shift.iter().map(|value| -value).collect(), energy))
     }
 }
 
@@ -2277,25 +2273,34 @@ impl<'a> Channel<'a> {
     /// can be above that of the reactant minimum, and the geometry of the product there. The
     /// minimum of an engine is the reactant.
     fn lowest_levels(&self, cost: &mut Cost) -> (Option<f64>, Option<(Vec<f64>, f64)>) {
-        let Some(engines) = &self.molecule.engines else {
-            let [reactant, product] = [0, 1].map(|state| self.internal[state].bottom());
-            let product = product.map(|(internal, level)| (self.geometry(&internal), level));
-            return (reactant.map(|(_, level)| level), product);
-        };
-        let linear = self.split.modes == 5;
-        let level = |well: &Well| {
+        let level = |coordinates: Vec<f64>, energy: f64, hessian: &[f64]| {
             let shape = ReactantWell {
-                coordinates: &well.coordinates,
+                coordinates: &coordinates,
                 energy: 0.0,
-                hessian: &well.hessian,
+                hessian,
                 spin_degeneracy: 1.0,
             };
             let (partition, _) = reactant_partition(&shape, &self.masses, 1.0, 1.0, true).ok()?;
             let zero_point = 0.5 * exact_sum_f64(&partition.frequencies);
-            Some((well.coordinates.clone(), well.energy + zero_point))
+            Some((coordinates, energy + zero_point))
         };
+        let Some(engines) = &self.molecule.engines else {
+            let [reactant, product] = [0, 1].map(|state| {
+                let (internal, energy) = self.internal[state].bottom()?;
+                let place = self.geometry(&internal);
+                let hessian = self
+                    .turning(state)
+                    .evaluate(&place, 1, place.len(), 2)
+                    .hessian?;
+                level(place, energy, &hessian)
+            });
+            return (reactant.map(|(_, level)| level), product);
+        };
+        let linear = self.split.modes == 5;
         let product = engines.product_well(&self.molecule.crossing, linear, cost);
-        (None, product.and_then(level))
+        let product =
+            product.and_then(|well| level(well.coordinates.clone(), well.energy, &well.hessian));
+        (None, product)
     }
 
     /// The states of the quadratic surface of the reactant at the crossing point, at an energy

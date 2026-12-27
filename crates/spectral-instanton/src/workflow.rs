@@ -475,16 +475,41 @@ struct NoisyForces {
     ln_kappa_error: f64,
     /// Typical error of one component in hartree/bohr, where that was measured.
     force: Option<f64>,
+    /// How far two forms of the determinant were apart, where that showed it.
+    forms_apart: Option<f64>,
 }
 
 impl NoisyForces {
+    /// The noise that refused a determinant. `differences` says whether the
+    /// products are differences of forces.
+    fn met_in(error: &SiError, differences: bool) -> Option<Self> {
+        let (ln_kappa_error, forms_apart) = match error {
+            SiError::Sector(crate::SectorRefusal::ProductNoise { bar, .. }) => (*bar, None),
+            // Both forms have converged. With exact products only a fault of the
+            // calculation would explain that they disagree.
+            SiError::Sector(crate::SectorRefusal::FormsApart { apart, .. }) if differences => {
+                (*apart, Some(*apart))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            ln_kappa_error,
+            force: None,
+            forms_apart,
+        })
+    }
+
+    /// The error of the `products` in the bar of a row, not less than what two
+    /// forms of the determinant have shown of it.
+    fn charge(&self, products: Option<f64>) -> Option<f64> {
+        let shown = self.forms_apart.into_iter().chain(products);
+        shown.reduce(f64::max)
+    }
+
     /// The settings that the noise leaves room for. A gap of the determinant
     /// may show three times the noise, and half of the target is for the orbit.
-    /// Twice the target of `certified` keeps the bar of the row above that.
     fn loosen(&self, config: &WorkflowConfig) -> WorkflowConfig {
-        let least = 2.0 * crate::hill::ln_kappa_target();
-        let target =
-            (6.0 * self.ln_kappa_error).clamp(least, crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        let target = (6.0 * self.ln_kappa_error).min(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         WorkflowConfig {
             strictness: Strictness::Production,
             target: Some(target),
@@ -547,11 +572,14 @@ impl NoisyForces {
         bar.target_met = Some(false);
         bar.force_noise = self.force;
         bar.force_noise_allowed = self.allowed();
-        let shown = shown.map_or("the bar".to_string(), |bar| format!("the bar {bar:.1e}"));
-        bar.above_target = Some(format!(
-            "{shown} is above the accuracy that was asked for: {}. {how}",
-            self.reason()
-        ));
+        // The estimate of a small noise can stay below that accuracy.
+        let missed = match shown {
+            Some(bar) if bar > crate::hill::ln_kappa_target() => {
+                format!("the bar {bar:.1e} is above the accuracy that was asked for")
+            }
+            _ => "the accuracy that was asked for is out of reach".to_string(),
+        };
+        bar.above_target = Some(format!("{missed}: {}. {how}", self.reason()));
     }
 }
 
@@ -2075,6 +2103,7 @@ fn run_rows<P: Pes>(
         None
     });
     let source = report.hvp;
+    let differences = source.is_some_and(|source| source.noise_per_force().is_some());
     let mut limited: Vec<Option<NoisyForces>> = Vec::new();
     let mut lost_to_noise = Vec::new();
     let mut orbits = Vec::new();
@@ -2106,6 +2135,7 @@ fn run_rows<P: Pes>(
             Some(NoisyForces {
                 ln_kappa_error: error,
                 force: source.and_then(|source| Some(noise.product / source.noise_per_force()?)),
+                forms_apart: None,
             })
         });
         let mut loosened = noisy.as_ref().map(announce);
@@ -2190,18 +2220,16 @@ fn run_rows<P: Pes>(
                     })
                 }
             };
-            match &result {
-                Err(SiError::Sector(crate::SectorRefusal::ProductNoise { bar, .. }))
-                    if config.strictness == Strictness::Certified =>
-                {
-                    let found = noisy.insert(NoisyForces {
-                        ln_kappa_error: *bar,
-                        force: None,
-                    });
-                    loosened = Some(announce(found));
+            let met = match &result {
+                Err(error) if config.strictness == Strictness::Certified => {
+                    NoisyForces::met_in(error, differences)
                 }
-                _ => break result,
-            }
+                _ => None,
+            };
+            let Some(found) = met else {
+                break result;
+            };
+            loosened = Some(announce(noisy.insert(found)));
         };
         let config = loosened.as_ref().unwrap_or(config);
         let lost = noisy.is_some() && result.as_ref().is_err_and(SiError::can_be_noise);
@@ -2218,8 +2246,9 @@ fn run_rows<P: Pes>(
                 } else {
                     Differenced::of(solved.as_ref(), orbit)
                 };
-                let failure = step_error(&system, beta, differenced, calls, free)
-                    .map(|error| products = error);
+                let failure = step_error(&system, beta, differenced, calls, free).map(|error| {
+                    products = (noisy.as_ref()).map_or(error, |noisy| noisy.charge(error));
+                });
                 current = monitor(pes);
                 failure.map(|()| row)
             }
@@ -7739,6 +7768,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn two_forms_that_disagree_leave_a_rate_whose_bar_covers_the_difference() {
+        let apart = SiError::sector(crate::SectorRefusal::FormsApart {
+            apart: 5.2e-7,
+            removed: 5.2e-8,
+            expanded: 5.6e-9,
+        });
+        assert!(NoisyForces::met_in(&apart, false).is_none());
+        assert!(NoisyForces::met_in(&SiError::runtime("another refusal"), true).is_none());
+
+        let noisy = NoisyForces::met_in(&apart, true).expect("noise");
+        let asked = proton("strictness = \"certified\"\n");
+        let report = execute(&noisy.loosen(&asked), WorkflowCommand::Rate).expect("report");
+        let mut row = report.results.into_iter().next().expect("a row");
+        assert!(row.ln_kappa.is_some(), "{:?}", row.refusal);
+        row.stopping_bar.total = Some(1.0e-8);
+        row.stopping_bar.add_products(noisy.charge(Some(3.0e-8)));
+        noisy.mark(&asked, &mut row);
+        assert_eq!(row.status, NOISE_LIMITED);
+        assert_eq!(row.stopping_bar.target_met, Some(false));
+        assert!(row.stopping_bar.total.expect("a bar") >= 5.2e-7);
+        assert_eq!(noisy.charge(None), Some(5.2e-7));
+        assert_eq!(noisy.charge(Some(2.0e-6)), Some(2.0e-6));
+    }
+
     /// A row with only the uniform rate, from orbits that a colder and noisier
     /// row made the run search for as `production`.
     #[test]
@@ -7746,6 +7800,7 @@ mod tests {
         let noisy = NoisyForces {
             ln_kappa_error: 1.0e-6,
             force: Some(2.0e-9),
+            forms_apart: None,
         };
         let mut row = measurement_row("ok", None);
         assert!(!crossover::shares_orbits(&row));
@@ -7769,6 +7824,14 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&json).expect("JSON");
         let bar = &json["results"][0]["stopping_bar"];
         assert_eq!(bar["target_met"], false);
+        let missed = |total: f64| {
+            let mut row = measurement_row("ok", None);
+            row.stopping_bar.total = Some(total);
+            noisy.mark(&proton(""), &mut row);
+            row.stopping_bar.above_target.expect("a reason")
+        };
+        assert!(missed(2.0e-6).starts_with("the bar 2.0e-6 is above"));
+        assert!(missed(6.0e-8).starts_with("the accuracy that was asked for is out of reach"));
         assert_eq!(bar["force_noise"], 2.0e-9);
         let allowed = bar["force_noise_allowed"].as_f64().expect("a number");
         assert!((allowed - 1.0e-10).abs() < 1.0e-20, "{allowed}");

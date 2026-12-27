@@ -164,17 +164,17 @@ fn a_failure_while_the_error_is_measured_leaves_the_rate() {
     let mut places = Vec::new();
     for at in (0..calls).rev() {
         let failed = row("fails", &format!("-1 0 {at}"), "chirped", "");
-        if failed["ln_kappa"].is_null() {
+        let bar = &failed["stopping_bar"];
+        // An earlier call is one that the rate itself needs.
+        let Some(reason) = bar["products_failure"].as_str() else {
             break;
-        }
+        };
         assert_eq!(failed["status"], "ok", "{at}");
         assert_eq!(failed["ln_kappa"], clean["ln_kappa"], "{at}");
-        let bar = &failed["stopping_bar"];
         assert!(bar["total"].is_null() && bar["products"].is_null(), "{bar}");
         assert!(bar["target_met"].is_null(), "{bar}");
         assert_eq!(bar["determinant"], clean["stopping_bar"]["determinant"]);
         assert!(failed["recommended"]["bar"].is_null(), "{failed}");
-        let reason = bar["products_failure"].as_str().expect("reason");
         assert!(reason.contains("rgpot force"), "{reason}");
         let warning = failed["warning"].as_str().expect("warning");
         assert!(warning.contains(reason), "{warning}");

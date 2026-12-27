@@ -4,7 +4,7 @@
 use std::fmt::Write;
 
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
-use super::{above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport};
+use super::{above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, NOISE_LIMITED};
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
                       calculation, not a bound. Where they are missing, nothing here estimates \
@@ -64,7 +64,11 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 let above = best
                     .numerical
                     .and_then(|bar| missed_target(row, report.target, bar));
-                let mark = above.as_ref().map_or("", |_| " (above the target)");
+                let mark = match &above {
+                    Some(_) if row.status == NOISE_LIMITED => " (noise-limited)",
+                    Some(_) => " (above the target)",
+                    None => "",
+                };
                 let numerical = best.numerical.map(|bar| format!("{bar:.1e}{mark}"));
                 notes.extend(above.map(|text| format!("{} K: {text}", row.temperature_k)));
                 cells.push(numerical.unwrap_or("-".to_string()));
@@ -258,6 +262,9 @@ fn formula(row: &RateRecord) -> Option<&'static str> {
 
 /// Why `bar`, that of the rate in the table, is above the target.
 fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
+    if row.status == NOISE_LIMITED {
+        return row.stopping_bar.above_target.clone();
+    }
     let formula = match row.recommended.as_ref().map(|best| best.formula) {
         Some(Formula::Uniform) => None,
         Some(Formula::BendIntegrated | Formula::UniformBendIntegrated) => {

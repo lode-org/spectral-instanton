@@ -112,8 +112,8 @@ impl From<Format> for OutputFormat {
     }
 }
 
-/// Exit status when the report was written but every row in it is a refusal.
-const EVERY_ROW_REFUSED: i32 = 3;
+/// Exit status when the report was written but no row in it is a rate as accurate as asked.
+const NO_ROW_AS_ASKED: i32 = 3;
 
 /// Whether two paths name one file, which may not exist yet.
 fn same_file(first: &Path, second: &Path) -> bool {
@@ -196,6 +196,10 @@ fn run(
         // A link to a file that did not exist before the report was written shows only now.
         different_files()?;
         spectral_instanton::write_orbit_file(&config, command, &report)?;
+        if report.results.iter().all(|row| row.status != "ok") {
+            eprintln!("spectral-instanton: no configured temperature reached the accuracy that was asked for");
+            std::process::exit(NO_ROW_AS_ASKED);
+        }
     }
     Ok(accepted)
 }
@@ -263,7 +267,7 @@ fn main() {
         Ok(true) => {}
         Ok(false) => {
             eprintln!("spectral-instanton: every configured temperature or energy was refused");
-            std::process::exit(EVERY_ROW_REFUSED);
+            std::process::exit(NO_ROW_AS_ASKED);
         }
         Err(error) => {
             eprintln!("spectral-instanton refusal: {error}");

@@ -102,6 +102,8 @@
 //! and the extrapolation keeps. What the changes differ by is the scatter `σ`
 //! of one level. Where `Λσ` explains the gaps, the level with the smallest bar
 //! is returned, with the offset and `Λσ` in the place of `F` ([`noisy_level`]).
+//! A strict determinant is refused instead. Two gaps in a row that rose start
+//! the measurement early, because noise grows with every further level.
 //!
 //! A surface that stores its Hessians gives every level the same noise. The
 //! gaps then hardly show it, also in a table that converges. The levels are
@@ -1074,6 +1076,8 @@ struct Propagator<'p, 'a, X, P> {
     products: u64,
     /// Take the products from [`Pes::independent_product`].
     independent: bool,
+    /// How many of those failed and were replaced by the ordinary product.
+    missing: usize,
     options: SectorOptions,
     quarter_reflection: Option<&'p [f64]>,
     /// [`Pes::generation`] the stored columns were built at.
@@ -1870,6 +1874,7 @@ where
         pes,
         products: 0,
         independent: false,
+        missing: 0,
         options,
         quarter_reflection,
         generation,
@@ -1902,9 +1907,18 @@ where
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.products += 1;
         let product = if self.independent {
-            self.pes.independent_product(x, v)?.ok_or_else(|| {
-                SiError::runtime("the surface returned no independent Hessian product")
-            })?
+            match self.pes.independent_product(x, v) {
+                Ok(product) => product.ok_or_else(|| {
+                    SiError::runtime("the surface returned no independent Hessian product")
+                })?,
+                // The ordinary product passed here before. It hides the noise
+                // of one sample among thousands.
+                Err(_) if self.missing < MISSING_PRODUCTS => {
+                    self.missing += 1;
+                    self.pes.product(x, v)?
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             self.pes.product(x, v)?
         };
@@ -5918,11 +5932,15 @@ fn lebesgue_constant(nodes: &[f64]) -> f64 {
 pub const PRODUCT_NOISE_LIMIT: f64 = 1.0e-2;
 
 /// Levels that are propagated a second time to measure the noise.
-const NOISE_LEVELS: usize = 4;
+pub(crate) const NOISE_LEVELS: usize = 4;
+
+/// Products of the second way that may fail before the noise counts as not
+/// measured.
+const MISSING_PRODUCTS: usize = 10;
 
 /// How many times the scatter measured on [`NOISE_LEVELS`] levels the newest
 /// gap of a table may show and still count as the same noise.
-const SCATTER_ROOM: f64 = 3.0;
+pub(crate) const SCATTER_ROOM: f64 = 3.0;
 
 /// Draws of the noise in stored Hessians that price what every level shares.
 const NOISE_DRAWS: u64 = 8;
@@ -5957,11 +5975,11 @@ struct TableLevel {
 
 /// What noise in the products does to `ln D_B + ln D_C`.
 #[derive(Clone, Copy, Debug)]
-struct ProductNoise {
+pub(crate) struct ProductNoise {
     /// Change that all levels share.
-    offset: f64,
+    pub(crate) offset: f64,
     /// Largest distance of the change of one level from that.
-    scatter: f64,
+    pub(crate) scatter: f64,
 }
 
 impl ProductNoise {
@@ -5977,7 +5995,7 @@ impl ProductNoise {
         }
     }
 
-    fn of(changes: &[f64]) -> Self {
+    pub(crate) fn of(changes: &[f64]) -> Self {
         let mean = changes.iter().sum::<f64>() / changes.len().max(1) as f64;
         Self {
             offset: mean.abs(),
@@ -6056,6 +6074,76 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
+    /// The level that noise in the products leaves of a table without a
+    /// certificate, or the refusal when that is too much. `None` where noise
+    /// does not explain the table. `measured` keeps the noise for a second call.
+    ///
+    /// A strict determinant charges no estimate and is refused for any noise.
+    fn limited_by_noise(
+        &mut self,
+        levels: &[TableLevel],
+        measured: &mut Option<Option<ProductNoise>>,
+        tol: f64,
+        coarse: usize,
+    ) -> Option<Result<SectorDet, SiError>> {
+        let diagnosed = levels.iter().all(|level| {
+            level.roundoff.is_finite() && level.conditions.iter().all(|value| value.is_finite())
+        });
+        // Rounding above `tol` changes with every product and would pass for
+        // their noise. The expanded form of the determinant does not have it.
+        let rounded =
+            !self.options.fairgrieve_jepson && levels.iter().any(|level| level.roundoff > tol);
+        if !diagnosed || rounded || self.pes.noise_is_open() {
+            return None;
+        }
+        let noise = (*measured.get_or_insert_with(|| self.product_noise(levels)))?;
+        let found = noisy_level(levels, noise, tol);
+        eprintln!(
+            "sector determinant: the noise of the products shifts every level by {:.3e} and each by {:.3e}, {}",
+            noise.offset,
+            noise.scatter,
+            found.map_or_else(
+                || "which does not explain the gaps".to_owned(),
+                |(at, bar, _)| format!("bar {bar:.3e} at level {}", at + 1)
+            )
+        );
+        let (at, bar, truncation) = found?;
+        let bar = match self.shared_noise(&levels[..=at], bar) {
+            Ok(0.0) => bar,
+            Ok(noise) => truncation + noise,
+            Err(error) => return Some(Err(error)),
+        };
+        if self.problem.precise {
+            return Some(Err(SiError::sector(SectorRefusal::ProductNoise {
+                level: at + 1,
+                bar,
+                limit: tol,
+            })));
+        }
+        if let Err(error) = within_noise_limit(at + 1, bar) {
+            return Some(Err(error));
+        }
+        let level = &levels[at];
+        let [dirichlet, neumann, kink] = level.conditions;
+        let d = self.problem.masses.len() as f64;
+        Some(
+            summed_sector_bar(bar, level.column_bar).map(|total| SectorDet {
+                raw: -0.5 * (d * 4.0_f64.ln() + level.extrapolant)
+                    + self.problem.removed as f64 * self.problem.beta.ln(),
+                bar: total,
+                continuum_estimate: truncation,
+                noise: bar,
+                products: self.products,
+                levels: at + 1,
+                coarse_steps: coarse,
+                dirichlet_cond: Some(dirichlet),
+                neumann_cond: Some(neumann),
+                kink_schur_abs: Some(kink),
+                product_change: None,
+            }),
+        )
+    }
+
     /// Change of `ln D_B + ln D_C` on the first levels of a table when the
     /// products come from other evaluations. `None` for a surface that has no
     /// second way to a product, and where that way fails: the table then keeps
@@ -6131,6 +6219,7 @@ where
     ) -> Result<Vec<f64>, SiError> {
         self.drop_columns(self.generation);
         self.independent = true;
+        self.missing = 0;
         let mut changes = Vec::with_capacity(NOISE_LEVELS);
         for level in levels {
             let odd = sector_log_det(self, level.mesh, None)?;
@@ -6560,6 +6649,7 @@ where
         let mut gaps = DiagonalGaps::new();
         let mut levels: Vec<TableLevel> = Vec::new();
         let mut level = 0usize;
+        let mut noise = None;
         let refusal = 'levels: loop {
             level += 1;
             // The diagonal gap bounds the coarser rows. The column term added
@@ -6689,8 +6779,19 @@ where
                 }
                 // More levels do not lower the rounding, and a diagnostic
                 // that is not finite stays so.
-                if bar.is_none() && roundoff.is_some() && gaps.refine_past(gap) {
-                    continue;
+                if bar.is_none() && roundoff.is_some() {
+                    // The gap after a dip is large by chance and the next one
+                    // falls again. Noise grows with every level.
+                    let rises = levels[1..].windows(2).rev().take(2);
+                    if rises.filter(|pair| pair[1].gap > pair[0].gap).count() == 2 {
+                        if let Some(found) = prop.limited_by_noise(&levels, &mut noise, tol, coarse)
+                        {
+                            return found;
+                        }
+                    }
+                    if gaps.refine_past(gap) {
+                        continue;
+                    }
                 }
                 break 'levels match step {
                     DiagonalStep::Unbounded { floor } if bar.is_none() => {
@@ -6709,57 +6810,15 @@ where
                 };
             }
         };
-        // A strict determinant charges no estimate.
-        let diagnosed = levels.iter().all(|level| {
-            level.roundoff.is_finite() && level.conditions.iter().all(|value| value.is_finite())
-        });
-        // Rounding above `tol` changes with every product and would pass for
-        // their noise. The expanded form of the determinant does not have it.
-        let rounded = !options.fairgrieve_jepson && levels.iter().any(|level| level.roundoff > tol);
-        let explains = !problem.precise && diagnosed && !rounded;
-        if let Some(newest) = levels.last().filter(|_| explains) {
+        if let Some(newest) = levels.last() {
             for finer in FINER_COURSE {
                 if prop.pes.noise_is_open() {
                     prop.expect_level(newest.mesh.refined(finer))?;
                 }
             }
         }
-        if explains && !prop.pes.noise_is_open() {
-            if let Some(noise) = prop.product_noise(&levels) {
-                let found = noisy_level(&levels, noise, tol);
-                eprintln!(
-                    "sector determinant: the noise of the products shifts every level by {:.3e} and each by {:.3e}, {}",
-                    noise.offset,
-                    noise.scatter,
-                    found.map_or_else(
-                        || "which does not explain the gaps".to_owned(),
-                        |(at, bar, _)| format!("bar {bar:.3e} at level {}", at + 1)
-                    )
-                );
-                if let Some((at, bar, truncation)) = found {
-                    let bar = match prop.shared_noise(&levels[..=at], bar)? {
-                        0.0 => bar,
-                        noise => truncation + noise,
-                    };
-                    within_noise_limit(at + 1, bar)?;
-                    let level = &levels[at];
-                    let [dirichlet, neumann, kink] = level.conditions;
-                    return Ok(SectorDet {
-                        raw: -0.5 * (d as f64 * 4.0_f64.ln() + level.extrapolant)
-                            + problem.removed as f64 * problem.beta.ln(),
-                        bar: summed_sector_bar(bar, level.column_bar)?,
-                        continuum_estimate: truncation,
-                        noise: bar,
-                        products: prop.products,
-                        levels: at + 1,
-                        coarse_steps: coarse,
-                        dirichlet_cond: Some(dirichlet),
-                        neumann_cond: Some(neumann),
-                        kink_schur_abs: Some(kink),
-                        product_change: None,
-                    });
-                }
-            }
+        if let Some(found) = prop.limited_by_noise(&levels, &mut noise, tol, coarse) {
+            return found;
         }
         if doubling >= options.unbounded_grid_doublings {
             return Err(SiError::sector(refusal));
@@ -11791,6 +11850,8 @@ mod tests {
         independent: bool,
         /// Independent products before the first one that fails.
         working: usize,
+        /// How many fail then.
+        failing: usize,
         /// Products of the first way.
         products: usize,
     }
@@ -11803,6 +11864,7 @@ mod tests {
                 shift: 0.0,
                 independent: false,
                 working: usize::MAX,
+                failing: usize::MAX,
                 products: 0,
             }
         }
@@ -11841,10 +11903,11 @@ mod tests {
             x: &[f64],
             v: &[f64],
         ) -> Result<Option<Vec<f64>>, SiError> {
-            if self.working == 0 {
+            if self.working == 0 && self.failing > 0 {
+                self.failing -= 1;
                 return Err(SiError::runtime("the engine gave no forces"));
             }
-            self.working -= 1;
+            self.working = self.working.saturating_sub(1);
             let mut product = self.differenced(x, v, 0xa7);
             for (value, v) in product.iter_mut().zip(v) {
                 *value += self.shift * v;
@@ -12068,10 +12131,40 @@ mod tests {
             let plain = run(seed, None);
             refused += usize::from(plain.0.is_err());
             for working in [0, 1, 40] {
-                assert_eq!(run(seed, Some(working)), plain, "{seed} {working}");
+                let failed = run(seed, Some(working));
+                assert_eq!(failed.0, plain.0, "{seed} {working}");
+                // Each grid replaces a few before it gives up.
+                assert!(
+                    failed.1 - plain.1 <= 2 * MISSING_PRODUCTS,
+                    "{seed} {working}"
+                );
             }
         }
         assert!(refused > 0);
+    }
+
+    /// An engine that gives wrong forces at a single geometry is measured.
+    #[test]
+    fn single_products_that_fail_do_not_end_the_measurement() {
+        let problem = noisy_problem(false);
+        let run = |failing: usize| {
+            let mut noisy = NoisyPair {
+                seed: 3,
+                noise: 3.0e-3,
+                independent: true,
+                working: 40,
+                failing,
+                ..NoisyPair::quiet()
+            };
+            sector_ratio(&problem, &mut noisy, 5.0e-5)
+        };
+        let whole = run(0).expect("a rate").noise;
+        let holes = run(3).expect("a rate").noise;
+        assert!(
+            whole > 0.0 && (holes / whole - 1.0).abs() < 0.5,
+            "{holes} {whole}"
+        );
+        run(usize::MAX).expect_err("no measurement");
     }
 
     #[test]
@@ -12106,7 +12199,7 @@ mod tests {
         assert!(
             matches!(
                 error,
-                SiError::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
+                SiError::Sector(SectorRefusal::ProductNoise { limit, .. }) if limit == 5.0e-5
             ),
             "{error}"
         );

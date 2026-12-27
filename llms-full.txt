@@ -755,7 +755,7 @@ Noise in the forces enters a product divided by the step. The forces of an elect
 
 *Noise that stops the determinant.* The determinant is extrapolated from grids with more and more points, and noise in the products ends that after a few of them. Such a row is measured before it is refused: the products of the first four grids are taken again with half the step, which moves every point, and what the determinant changes by is the noise. The row then gets the rate of the grid with the smallest bar. The noise is in =determinant= and =continuum_estimate= of =stopping_bar=, and it may take up to 0.01 of =ln κ=. The bar is an estimate from four samples and no bound. For HCOH with AM1 at 500 K and the self-consistent field converged to 10^{-6}, =ln κ= is 4.4212 with a bar of 0.0029, against 4.4209 from a much tighter field. It takes about twice the force calls.
 
-More noise than that is refused with =product_noise=, and the message names two settings. A tighter self-consistent field in the settings of the engine lowers the noise of the forces. A longer =hvp_step_bohr= divides it by the step: for HCOH, 0.02 in place of 0.005 made the products about nine times quieter, at the price of a larger error of the step, which =stopping_bar.products= shows. With =strictness = "certified"= noise gets no such bar and the row stays refused.
+More noise than that is refused with =product_noise=, and the message names two settings. A tighter self-consistent field in the settings of the engine lowers the noise of the forces. A longer =hvp_step_bohr= divides it by the step: for HCOH, 0.02 in place of 0.005 made the products about nine times quieter, at the price of a larger error of the step, which =stopping_bar.products= shows. With =strictness = "certified"= noise gets no such bar: the row is calculated as =production= and has =status= =noise-limited=, see [[file:output.org][the output]]. One wrong gradient does not stop the measurement. Up to ten products that fail with half the step are taken with the whole one, and then show no noise.
 
 *Another electronic state.* A self-consistent field can settle on an excited state at some geometries, and rounding decides at which. AM1 did so for the singlet of HCOH in about 1 of 9000 calls through mopacc 0.2.2, at an energy 5.3 eV too high. Without a check one such gradient at the saddle moved $\ln \kappa$ of a test surface from 3.1 to 15.1, and one on the path with =route = "uniform"= from 3.1 to 1.5. A run therefore compares the calls that it makes anyway:
 
@@ -2948,7 +2948,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 | Status | Meaning                                                                     |
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
-| 3      | The report was written and every row is =refused=.                          |
+| 3      | The report was written and no row has =status= =ok=: each is =refused= or =noise-limited=. |
 | 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
@@ -2959,7 +2959,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =schema_version= | integer        | =1=.                                                                                          |
 | =command=        | string         | =rate=, =orbit= or =scan=.                                                                    |
 | =system=         | string         | =system.name= from the configuration.                                                         |
-| =strictness=     | string         | =production= or =certified=.                                                                  |
+| =strictness=     | string         | =production= or =certified=, as asked for.                                                    |
 | =target=         | number         | The largest accepted error of =ln κ=, see [[file:config.org][the configuration]].             |
 | =kb_convention=  | string         | =codata2018= or =pre_codata=.                                                                 |
 | =pes=            | string         | The surface kind.                                                                             |
@@ -3021,7 +3021,7 @@ Null for the =orbit= command and with =uniform = false=.
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
-| =status=        | string         | =ok= when the row has a rate, else =refused=.   |
+| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), else =refused=. |
 | =recommended=   | object or null | The value to use, and why.                      |
 | =warning=       | string or null | What can make the rate wrong by more than its bar. |
 | =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
@@ -3206,6 +3206,10 @@ All in units of =ln κ=. Each is null where the plain rate was refused. These ar
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
 | =target_met= | Whether =total= is at most the =target= of the run. It can be false in an accepted row for three reasons: =products=, noise of the forces in the determinant, and the integral over a soft bend or an internal rotation. |
 | =above_target= | The reason when =target_met= is false, otherwise null. |
+| =force_noise= | Typical error of one force component in hartree/bohr that jumps from one geometry to the next. Null where no limit was lifted for it, and where the noise showed only in the determinant. |
+| =force_noise_allowed= | The =force_noise= at which the accuracy that was asked for can be reached. |
+
+*A row that misses* =certified=. With =strictness = "certified"= an engine that forms its products from differences of forces is measured at the saddle before the first orbit is searched for. Where the noise of its forces is too large, standard error says so at once, and the row is calculated with =strictness = "production"= and the smallest target that the noise leaves room for, at most =1e-4=. When the noise shows only in the determinant, the row is calculated again in the same way. It then has =status= =noise-limited=, =target_met= is false whatever =total= is, =above_target= has the reason, and the CSV gives its =strictness= as =production=. The rate and its bar are as good as those of a =production= run. A run in which no row is =ok= ends with exit status 3, so a script that needs =certified= stops.
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
 
@@ -3349,7 +3353,8 @@ uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
 uniform_bar_zero_point_push, uniform_zero_point_push,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
 bend_estimate_shift, bend_estimate_refusal, total_forces,
-total_hvps, total_hessians, total_gradient_equivalents, warning, charge, charge_note
+total_hvps, total_hessians, total_gradient_equivalents, warning, charge, charge_note,
+force_noise, force_noise_allowed
 #+end_src
 
 With =[rate_constant]= these follow:
@@ -3466,7 +3471,7 @@ Raises:
 - =ValueError= for an unknown =command= or =format=;
 - =RuntimeError= when the configuration cannot be read or the run cannot start, with the message the command would print.
 
-A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows.
+A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for.
 
 #+begin_src python
 import json
@@ -3476,7 +3481,7 @@ report = json.loads(
     spectral_instanton.run("examples/config/eckart.toml", command="rate")
 )
 for row in report["results"]:
-    if row["status"] == "ok":
+    if row["status"] != "refused":
         best = row["recommended"]
         print(row["temperature_k"], best["ln_kappa"], best["bar"], best["formula"])
     else:
@@ -3608,6 +3613,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "above_target": null,
         "continuum_estimate": 3.018319364613294e-8,
         "determinant": 6.617444900424222e-24,
+        "force_noise": null,
+        "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 6.268279838284546e-12,
@@ -3691,6 +3698,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "above_target": null,
         "continuum_estimate": 8.000006348769544e-9,
         "determinant": 1.6543612251060553e-24,
+        "force_noise": null,
+        "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 2.855338721085438e-11,
@@ -3820,6 +3829,10 @@ capnp encode /path/to/rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
 cargo run --release --bin spectral-instanton -- \
   scan examples/config/malonaldehyde-xtb.toml
 #+end_src
+
+=malonaldehyde_xtb.capnp= sets the SCF limit =accuracy = 0.0001=. The products are differences of forces, so their error comes from this limit. With libxtb 6.6.1 behind the interface of rgpot, 100 K then takes about 93,000 force calls, and =ln κ= is 6.587957 with a numerical error of =5.8e-5=. With =target = 1e-5= it takes 149,000 calls and the error is =5.5e-6=.
+
+This engine does not reach =strictness = "certified"=. A larger =hvp_step_bohr= did not help. Asked for it, the program gives the rate with the error that it reaches and says that the noise of the forces is the reason.
 
 Any rgpot engine that implements the registered generic engine ABI can replace xtb by changing only =pes.engine= and =pes.config=.
 

@@ -130,6 +130,8 @@ standard error. The first command prints this report on standard output
         "above_target": null,
         "continuum_estimate": 3.018319364613294e-8,
         "determinant": 6.617444900424222e-24,
+        "force_noise": null,
+        "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 6.268279838284546e-12,
@@ -203,6 +205,8 @@ standard error. The first command prints this report on standard output
         "above_target": null,
         "continuum_estimate": 8.000006348769544e-9,
         "determinant": 1.6543612251060553e-24,
+        "force_noise": null,
+        "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 2.855338721085438e-11,
@@ -366,6 +370,18 @@ capnp encode /path/to/rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
 cargo run --release --bin spectral-instanton -- \
   scan examples/config/malonaldehyde-xtb.toml
 ```
+
+`malonaldehyde_xtb.capnp` sets the SCF limit `accuracy = 0.0001`. The
+products are differences of forces, so their error comes from this
+limit. With libxtb 6.6.1 behind the interface of rgpot, 100 K then takes
+about 93,000 force calls, and `ln κ` is 6.587957 with a numerical error
+of `5.8e-5`. With `target = 1e-5` it takes 149,000 calls and the error
+is `5.5e-6`.
+
+This engine does not reach `strictness = "certified"`. A larger
+`hvp_step_bohr` did not help. Asked for it, the program gives the rate
+with the error that it reaches and says that the noise of the forces is
+the reason.
 
 Any rgpot engine that implements the registered generic engine ABI can
 replace xtb by changing only `pes.engine` and `pes.config`.

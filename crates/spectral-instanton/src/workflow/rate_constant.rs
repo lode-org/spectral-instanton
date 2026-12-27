@@ -1088,10 +1088,15 @@ impl<P: Pes> Pes for Part<'_, P> {
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         self.calls.hvps += 1;
         let jet = self.pes.directional(&self.embed(x), &self.direction(v))?;
+        // A surface with exact products alone returns no higher derivatives.
+        let known = |series: &[f64]| match series {
+            [] => Vec::new(),
+            _ => take(series, self.atoms),
+        };
         Ok(DirectionalProduct {
             value: take(&jet.value, self.atoms),
-            cubic: take(&jet.cubic, self.atoms),
-            quartic: take(&jet.quartic, self.atoms),
+            cubic: known(&jet.cubic),
+            quartic: known(&jet.quartic),
             ..jet
         })
     }

@@ -844,7 +844,8 @@ pub struct ColdRate {
     pub newton: Vec<NewtonIterate>,
     /// Spectral condition number `max |λ_i| / min |λ_i|` of the reduced cosine
     /// Hessian (`projected` on the removal route, or the kink-bordered
-    /// transverse Hessian `trans` on the Fairgrieve–Jepson route).
+    /// transverse Hessian `trans` on the Fairgrieve–Jepson route). It holds to
+    /// about three digits.
     pub morse_hessian_cond: f64,
     /// Orientation-invariant Fairgrieve–Jepson Wronskian kink Schur complement
     /// `σ̂_FJ` when `fairgrieve_jepson` is enabled (`0.0` on the removal route).
@@ -6137,6 +6138,64 @@ fn declared_kink_schur(
     .resolved()?)
 }
 
+/// The mass-weighted velocity of a path.
+struct Kink {
+    /// At the nodes, `nodes × d`.
+    velocity: Vec<f64>,
+    /// The imaginary time of every node's cell.
+    durations: Vec<f64>,
+    /// The inner node where the path is fastest.
+    fastest: usize,
+    /// The unit vector along its cosine projection without the rigid motions.
+    /// `None` for a path that stands still.
+    direction: Option<Vec<f64>>,
+}
+
+impl Kink {
+    fn of(masses: &[f64], point: &Point, local: &Local) -> Result<Self, SiError> {
+        let d = masses.len();
+        let grid = &local.grid;
+        let nodes = grid.nodes();
+        let slopes = chirp::grid_series(&point.coeff, point.k_count, d, grid, 1)?;
+        let mut velocity = vec![0.0; nodes * d];
+        let mut durations = Vec::with_capacity(nodes);
+        let mut fastest = nodes / 2;
+        let mut most = 0.0_f64;
+        for t in 0..nodes {
+            durations.push(grid.weights[t] / grid.rate[t]);
+            let mut square = 0.0;
+            for a in 0..d {
+                let v = masses[a].sqrt() * grid.rate[t] * slopes[t * d + a];
+                velocity[t * d + a] = v;
+                square += v * v;
+            }
+            if t > 0 && t + 1 < nodes && square > most {
+                most = square;
+                fastest = t;
+            }
+        }
+        let mut direction = crate::dct::cc_project(&velocity, grid.m, point.k_count, d, PI)?;
+        project(&mut direction, &local.rigid);
+        let size = norm(&direction);
+        if velocity.iter().any(|value| !value.is_finite())
+            || durations.iter().any(|value| !value.is_finite())
+            || !size.is_finite()
+            || !most.is_finite()
+        {
+            return Err(SiError::runtime("the velocity of the path was not finite"));
+        }
+        for value in &mut direction {
+            *value /= size;
+        }
+        Ok(Self {
+            velocity,
+            durations,
+            fastest,
+            direction: (size > 0.0 && most > 0.0 && nodes >= 3).then_some(direction),
+        })
+    }
+}
+
 /// Negative inertia of `P D^{-1} J D^{-1} P`.
 ///
 /// `J` is the chirped action Jacobian. `D` is the mass on each coefficient
@@ -6148,7 +6207,8 @@ fn declared_kink_schur(
 /// The spectrum of `D^{-1} J D^{-1}` itself is not taken. By Cauchy's
 /// interlacing theorem that matrix has at least as many negative eigenvalues as
 /// the complement of the `r` rigid directions. Where the complement has none
-/// within the rounding, it has at most `r` there.
+/// within the rounding, it has at most `r` there. The complement itself gives its
+/// whole spectrum only where its index is not one ([`second_variation::ends`]).
 fn projected_morse_index<P: Pes>(
     pes: &mut P,
     masses: &[f64],
@@ -6232,59 +6292,26 @@ fn projected_morse_index<P: Pes>(
     } else {
         weighted_tol
     };
-    if matches!(resolution, MorseResolution::FairgrieveJepson) {
-        if local.grid.map.amplitude_mode() == AmplitudeMode::Envelope
-            && local.grid.map.amplitude_coefficient() != 0.0
-        {
-            return Err(SiError::numeric(NumericRefusal::UncertifiedRate));
-        }
-        let xphi = chirp::grid_series(&point.coeff, k_count, d, &local.grid, 1)?;
-        let nodes = local.grid.nodes();
-        let mut xdot = vec![0.0; nodes * d];
-        let mut durations = Vec::with_capacity(nodes);
-        let mut t_star = nodes / 2;
-        let mut max_ke = 0.0_f64;
-        for t in 0..nodes {
-            durations.push(local.grid.weights[t] / local.grid.rate[t]);
-            let mut ke = 0.0;
-            for a in 0..d {
-                let v = masses[a].sqrt() * local.grid.rate[t] * xphi[t * d + a];
-                xdot[t * d + a] = v;
-                ke += v * v;
-            }
-            if t > 0 && t + 1 < nodes && ke > max_ke {
-                max_ke = ke;
-                t_star = t;
-            }
-        }
-        let mut vkink = crate::dct::cc_project(&xdot, local.grid.m, k_count, d, PI)?;
-        project(&mut vkink, &local.rigid);
-        let vnorm = norm(&vkink);
-        if xdot.iter().any(|value| !value.is_finite())
-            || durations.iter().any(|value| !value.is_finite())
-            || !vnorm.is_finite()
-            || !max_ke.is_finite()
-        {
-            return Err(SiError::runtime(
-                "the Fairgrieve-Jepson kink velocity was not finite",
-            ));
-        }
-        if vnorm > 0.0 && max_ke > 0.0 && nodes >= 3 {
-            for val in &mut vkink {
-                *val /= vnorm;
-            }
-            let mut basis_with_kink = local.rigid.clone();
-            basis_with_kink.push(vkink.clone());
-            let mut trans = linalg::compress_symmetric(&weighted, n, &basis_with_kink);
-            for direction in &basis_with_kink {
-                for row in 0..n {
-                    let left = scale * direction[row];
-                    for column in 0..n {
-                        trans[row * n + column] += left * direction[column];
-                    }
+    let deflates = matches!(resolution, MorseResolution::FairgrieveJepson);
+    if deflates
+        && local.grid.map.amplitude_mode() == AmplitudeMode::Envelope
+        && local.grid.map.amplitude_coefficient() != 0.0
+    {
+        return Err(SiError::numeric(NumericRefusal::UncertifiedRate));
+    }
+    let kink = Kink::of(masses, point, local)?;
+    if deflates {
+        if let Some(direction) = &kink.direction {
+            let (xdot, durations, t_star) = (&kink.velocity, &kink.durations, kink.fastest);
+            let removed = std::slice::from_ref(direction);
+            let mut trans = linalg::compress_symmetric(&projected, n, removed);
+            for row in 0..n {
+                let left = scale * direction[row];
+                for column in 0..n {
+                    trans[row * n + column] += left * direction[column];
                 }
             }
-            let trans_values = linalg::eigvalsh_values(&trans, n)?;
+            let trans_values = second_variation::ends(&trans, n, None, scale, tolerance)?;
             let trans_cond = spectrum_condition_number(&trans_values)?;
             let trans_enclosed = enclosed_inertia(&trans_values, tolerance)?;
             if trans_enclosed.unresolved > 0 {
@@ -6309,7 +6336,7 @@ fn projected_morse_index<P: Pes>(
             }
             let sigma_fj = if local.rigid.is_empty() {
                 sector_det::fj_grid_kink_schur(
-                    &durations,
+                    durations,
                     &curvatures,
                     d,
                     t_star,
@@ -6321,7 +6348,7 @@ fn projected_morse_index<P: Pes>(
             } else if let Some(symmetry) = local.symmetry {
                 declared_kink_schur(
                     masses,
-                    &durations,
+                    durations,
                     &curvatures,
                     symmetry,
                     t_star,
@@ -6352,7 +6379,7 @@ fn projected_morse_index<P: Pes>(
                         basis[r * dim + c] = vecs[r * d + 3 + c];
                     }
                 }
-                let mut sub_curvatures = Vec::with_capacity(nodes);
+                let mut sub_curvatures = Vec::with_capacity(curvatures.len());
                 for w in &curvatures {
                     let mut sub = vec![0.0; dim * dim];
                     for i in 0..dim {
@@ -6428,7 +6455,7 @@ fn projected_morse_index<P: Pes>(
                     }
                 }
                 sector_det::fj_grid_kink_schur(
-                    &durations,
+                    durations,
                     &sub_curvatures,
                     dim,
                     t_star,
@@ -6459,7 +6486,8 @@ fn projected_morse_index<P: Pes>(
             ));
         }
     }
-    let projected_values = linalg::eigvalsh_values(&projected, n)?;
+    let soft = kink.direction.as_deref();
+    let projected_values = second_variation::ends(&projected, n, soft, scale, tolerance)?;
     let (index, hessian_cond) = if matches!(resolution, MorseResolution::Nested) {
         (count_strictly_negative(&projected_values)?, 0.0)
     } else {

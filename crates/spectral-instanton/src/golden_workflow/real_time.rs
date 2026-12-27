@@ -10,11 +10,16 @@
 //! leading order is wrong there: the path from time zero to the instanton crosses places where it
 //! is not unique.
 //!
-//! The integral of the leading order has the same value on every line, until the line crosses a pair
-//! of complex times where the path is not unique. Such a pair can be close to the real axis on either
-//! side of a minimum of `ln C`. So `ln C` is followed on the real axis from time zero, where the path
-//! rests at the minimum of the reactant, to negative times. A line starts at zero and at each
-//! minimum on the way.
+//! The integral of the leading order has the same value on every contour, until the contour crosses
+//! a pair of complex times where the path is not unique. Such pairs can be close to the real axis on
+//! either side of a minimum of `ln C`, and then the contours fall into groups with different values.
+//! So `ln C` is followed on the real axis from time zero, where the path rests at the minimum of the
+//! reactant, to negative times. A curve starts at each minimum on the way, and on it `C` falls and
+//! keeps its phase. The curve is short, and nothing cancels on it. Straight lines before the first
+//! minimum are there because the curve can be on the wrong side of such a pair, or because there is
+//! no minimum. The exact `ln C` has no concave part on the real axis, and the exact `|C|` on a
+//! straight line is nowhere larger than at its start. So the straight lines start before the first
+//! concave part, and a line that breaks the second condition has no integral.
 //!
 //! The next order of `C` in `hbar` has two loops,
 //! ```text
@@ -22,8 +27,9 @@
 //! ```
 //! with the third and fourth derivatives of the surfaces, the first and second ones of `ln D` at
 //! the hops, and the Green's functions of the path. That of the partition function is taken off.
-//! `int |C q| dt` over the integral is large on a line where the leading order fails or cancels,
-//! and the line where it is smallest is taken. It gives the error of the rate too.
+//! `int |C q| dt` over the integral is large on a contour where the leading order fails. The
+//! contour is taken where it is smallest, with a part for what cancels on the contour. It gives the
+//! error of the rate too, together with the distance to the other contours that could be right.
 //!
 //! The path is complex, so the surfaces have to be known at complex coordinates, as polynomials
 //! are.
@@ -53,7 +59,7 @@ use crate::workflow::Refusal;
 /// Degree of an element.
 const DEGREE: usize = 10;
 /// Largest `omega |h|` of an element.
-const PHASE: f64 = 2.5;
+const PHASE: f64 = 4.0;
 const MOST_ELEMENTS: usize = 60;
 /// Step of the last Newton iteration, relative to one bohr or to the size of the coordinates.
 /// The next one would be about its square.
@@ -74,21 +80,35 @@ const LONGEST: f64 = 100.0;
 const MOST_TIMES: usize = 1500;
 /// Size of `C` over its value at the start where the integral ends, relative to the integral.
 const DECAYED: f64 = 1e-6;
-/// Change of the integral with half the time step.
-const SUMMED: f64 = 1e-4;
+/// Change of the integral with every second time only. That with all times is much better.
+const SUMMED: f64 = 1e-3;
+/// Largest `|C|` on a straight line over that at its start. It is one for the exact `C`.
+const BOUND: f64 = 2.0;
 /// Change of `ln (k Z)` on finer elements that is accepted.
 const SAME: f64 = 0.01;
-/// Largest step on the real axis and the last time there, in units of `beta`.
+/// Largest step on the way to a time on the real axis, that of the search for the minima, and the
+/// last time there, in units of `beta`.
 const AXIS_STEP: f64 = 0.02;
+const SEARCH_STEP: f64 = 0.0025;
 const AXIS_END: f64 = 2.0;
-/// How fast a line from a minimum comes back to real time, in units of its start.
-const LEAN: f64 = 0.7;
-/// Largest `int |C q| dt` over the integral of a line that is taken. A line from a minimum with
-/// less than the first one goes before all others.
-const GOOD: f64 = 0.5;
-const USABLE: f64 = 2.0;
-/// Next order below which it stays out of the rate.
-const LOWEST_ORDER: f64 = -0.5;
+/// Starts of the straight lines, relative to the first minimum or the first concave part.
+const STARTS: [f64; 3] = [0.25, 0.5, 0.75];
+/// Step of `sqrt(ln C_0 - ln C)` on a curve, and the number of steps.
+const FALL_STEP: f64 = 0.25;
+const FALL_STEPS: usize = 15;
+/// Smallest part of the integral, relative to the largest one, whose next order counts.
+const COUNTED: f64 = 1e-3;
+/// Weight of what cancels on a contour next to the size of its next order.
+const CANCELS: f64 = 0.1;
+/// Largest `int |C q| dt` over the integral of a contour that is taken.
+const USABLE: f64 = 1.0;
+/// The same for a contour that could be right too, and how often it can be that of the contour that
+/// is taken.
+const RIVAL: f64 = 1.5;
+const RIVAL_RATIO: f64 = 6.0;
+/// Green's function between two nodes, relative to the largest one, below which it is left out.
+/// It counts with its third power.
+const FAR: f64 = 1e-3;
 /// Largest number of coordinates of all nodes with a next order.
 const MOST_UNKNOWNS: usize = 1200;
 
@@ -242,14 +262,18 @@ pub struct TimeIntegralRecord {
     pub rate_per_s: Option<f64>,
     /// At the leading order in `hbar`.
     pub leading_rate_per_s: Option<f64>,
-    /// Next order over the leading one. It is part of the rate, except below -0.5.
+    /// Next order `q` over the leading one. The rate has the factor `1 + q`, or `1 / (1 - q)` where
+    /// `q` is negative.
     pub next_order: Option<f64>,
     /// Integral of the size of the next order over that of the leading one. It is larger than
     /// `next_order` where parts of the integral cancel.
     pub next_order_size: Option<f64>,
-    /// Estimated distance of `ln k` to the exact golden-rule rate, `1.5 next_order_size + 0.01`.
+    /// Largest difference in `ln k` to another contour that could be the right one.
+    pub ln_contour_difference: Option<f64>,
+    /// Estimated distance of `ln k` to the exact golden-rule rate,
+    /// `1.75 next_order_size + 0.01 + ln_contour_difference`.
     pub ln_error: Option<f64>,
-    /// Share of `beta hbar` on the product where the line starts.
+    /// Share of `beta hbar` on the product where the contour starts.
     pub start_time_fraction: Option<f64>,
     /// Mean geometry of the hop.
     pub hop_bohr: Option<Vec<f64>>,
@@ -273,6 +297,7 @@ impl TimeIntegralRecord {
             leading_rate_per_s: rate(|own| own.log),
             next_order: own.map(|own| own.next_order),
             next_order_size: own.map(|own| own.size),
+            ln_contour_difference: own.map(|own| own.difference),
             ln_error: own.map(TimeIntegral::error),
             start_time_fraction: own.map(|own| own.start / beta),
             hop_bohr: own.map(|own| own.hop.clone()),
@@ -281,12 +306,12 @@ impl TimeIntegralRecord {
     }
 }
 
-/// The integral on one line, and what is known about its error.
+/// The integral on one contour, and what is known about its error.
 #[derive(Clone, Debug)]
 pub(super) struct TimeIntegral {
     /// `ln (k Z)` at the leading order.
     pub log: f64,
-    /// Time on the product at the start of the line, at most zero.
+    /// Time on the product at the start of the contour, at most zero.
     pub start: f64,
     /// Mean geometry of the hop.
     pub hop: Vec<f64>,
@@ -294,46 +319,63 @@ pub(super) struct TimeIntegral {
     pub next_order: f64,
     /// `int |C q| dt` over the integral.
     pub size: f64,
+    /// `int |C| dt` over the integral.
+    pub cancels: f64,
+    /// Largest difference of `ln (k Z)` to another contour that could be the right one.
+    pub difference: f64,
 }
 
 impl TimeIntegral {
     /// `ln (k Z)` with the next order.
     pub fn log_rate_times_z(&self) -> f64 {
-        if self.next_order > LOWEST_ORDER {
-            self.log + self.next_order.ln_1p()
-        } else {
-            self.log
-        }
+        self.log + self.next_order.abs().ln_1p().copysign(self.next_order)
     }
 
     /// Error of `ln k`, with the distance to the exact rate.
     pub fn error(&self) -> f64 {
-        1.5 * self.size + 0.01
+        1.75 * self.size + 0.01 + self.difference
+    }
+
+    /// The contour with the smallest value is taken.
+    fn doubt(&self) -> f64 {
+        self.size + CANCELS * (self.cancels - 1.0)
     }
 }
 
-/// A line of complex time `start exp(-(lean t / start)^2) + i t`.
-#[derive(Clone, Copy)]
-struct Line {
-    start: f64,
-    lean: f64,
+/// A point of a contour, and `C dz / i` there with the step, relative to `C` at the start.
+struct Part {
+    size: c64,
+    path: Path,
 }
 
-impl Line {
-    fn straight(start: f64) -> Self {
-        Self { start, lean: 0.0 }
-    }
+/// Points of a contour from the real axis upwards. The other half is its mirror image.
+struct Points {
+    /// `ln C` at the start.
+    origin: f64,
+    parts: Vec<Part>,
+    /// The next order is smooth, so every `smooth`th point is enough for it.
+    smooth: usize,
+}
 
-    /// The time after `t`, and `dz / i dt`.
-    fn at(&self, t: f64) -> (c64, c64) {
-        if self.lean == 0.0 {
-            return (c64::new(self.start, t), c64::new(1.0, 0.0));
-        }
-        let scaled = self.lean * t / self.start;
-        let real = self.start * (-scaled * scaled).exp();
-        let slope = 2.0 * scaled * self.lean / self.start * real;
-        (c64::new(real, t), c64::new(1.0, slope))
+impl Points {
+    /// Every `skip`th point with its part of the integral.
+    fn taken(&self, skip: usize) -> impl Iterator<Item = (c64, &Path)> + '_ {
+        let taken = self.parts.iter().enumerate().step_by(skip);
+        taken.map(move |(k, part)| {
+            let weight = if k == 0 { 1.0 } else { 2.0 } * skip as f64;
+            (part.size * weight, &part.path)
+        })
     }
+}
+
+/// Where a contour starts, and how it goes on.
+#[derive(Clone, Copy, Debug)]
+enum Contour {
+    /// `start + i t`.
+    Straight(f64),
+    /// The curve from the minimum next to `near` on which `C` falls and keeps its phase. `width` is
+    /// the scale of the time there.
+    Falling { near: f64, width: f64 },
 }
 
 pub(super) struct RealTime<'a> {
@@ -640,119 +682,119 @@ impl<'a> RealTime<'a> {
         path.log_factor * 0.5 - path.action + (coupling * coupling).ln()
     }
 
-    /// The integral on the line where the next order is smallest. Finer elements have to give the
-    /// same. `None` when the correlation function does not decay on any line, as for a product
-    /// that is bound.
+    /// The integral on the contour that is most likely the right one, see [`TimeIntegral::doubt`].
+    /// Finer elements have to give the same. `None` when the correlation function does not decay on
+    /// the straight lines, as for a product that is bound.
     pub fn integral(&self) -> Result<Option<TimeIntegral>, SiError> {
-        let (minima, end) = self.minima()?;
-        let mut lines = vec![Line::straight(0.0)];
-        lines.extend(minima.iter().map(|start| Line {
-            start: *start,
-            lean: LEAN,
-        }));
-        if minima.is_empty() {
-            lines.extend([0.25, 0.5, 0.75, 1.0].map(|share| Line::straight(share * end)));
-        }
-        let mut smallest = f64::INFINITY;
-        let mut failure = None;
-        let mut endless = false;
-        let mut best: Option<(bool, TimeIntegral, Line)> = None;
-        let found: Vec<_> = lines
-            .par_iter()
-            .map(|line| self.on_line(*line, 0, true))
+        let found: Vec<_> = self
+            .contours()?
+            .into_par_iter()
+            .map(|contour| (contour, self.along(contour, 0, true)))
             .collect();
-        for (line, found) in lines.into_iter().zip(found) {
-            let found = match found {
-                Ok(found) => found,
-                Err(Failure::Endless) => {
-                    endless = true;
-                    continue;
-                }
+        let endless = |(_, found): &(_, Result<_, Failure>)| matches!(found, Err(Failure::Endless));
+        let endless = found.iter().any(endless);
+        let mut failure = None;
+        let mut known: Vec<(Contour, TimeIntegral)> = Vec::new();
+        for (contour, found) in found {
+            match found {
+                Ok(own) => known.extend(own.into_iter().map(|own| (contour, own))),
+                Err(Failure::Endless) => {}
                 Err(Failure::Other(error)) => {
                     failure.get_or_insert(error);
-                    continue;
                 }
-            };
-            smallest = smallest.min(found.size);
-            let first = line.lean > 0.0 && found.size < GOOD;
-            let better = best.as_ref().is_none_or(|(other_first, other, _)| {
-                (first, other.size) > (*other_first, found.size)
-            });
-            if found.size < USABLE && better {
-                best = Some((first, found, line));
             }
         }
-        let Some((_, best, line)) = best else {
-            if endless && smallest.is_infinite() {
-                return Ok(None);
-            }
-            return Err(match failure {
-                Some(error) if smallest.is_infinite() => error,
-                _ => SiError::runtime(format!(
-                    "the integral over real time has no line where the next order in hbar is small \
-                     enough: its size is {smallest:.1e} of the integral, and at most {USABLE} is \
-                     accepted"
-                )),
-            });
+        let straight = |(contour, _): &(_, _)| matches!(contour, Contour::Straight(_));
+        if endless && !known.iter().any(straight) {
+            return Ok(None);
+        }
+        let doubt = |own: &&(Contour, TimeIntegral)| own.1.doubt();
+        let best = known.iter().min_by(|a, b| doubt(a).total_cmp(&doubt(b)));
+        let Some((contour, best)) = best else {
+            return failure.map_or(Ok(None), Err);
         };
+        if !(best.size < USABLE) {
+            return Err(SiError::runtime(format!(
+                "the integral over real time has no contour where the next order in hbar is small \
+                 enough: its size is {:.1e} of the integral, and it has to be less than {USABLE}",
+                best.size
+            )));
+        }
+        let own = best.log_rate_times_z();
+        let difference = known
+            .iter()
+            .filter(|(_, other)| other.size < RIVAL.min(RIVAL_RATIO * best.size))
+            .map(|(_, other)| (other.log_rate_times_z() - own).abs())
+            .fold(0.0, f64::max);
         let finer = self
-            .on_line(line, 1, false)
+            .along(*contour, 1, false)
             .map_err(|failure| match failure {
                 Failure::Endless => SiError::runtime(
                     "the correlation function does not decay in the real time on finer elements",
                 ),
                 Failure::Other(error) => error,
             })?;
-        let change = (best.log - finer.log).abs();
+        let change = finer
+            .iter()
+            .map(|finer| (best.log - finer.log).abs())
+            .fold(f64::INFINITY, f64::min);
         if change < SAME {
-            return Ok(Some(best));
+            return Ok(Some(TimeIntegral {
+                difference,
+                ..best.clone()
+            }));
         }
         Err(SiError::runtime(format!(
             "ln k from the integral over real time changes by {change:.1e} on finer elements"
         )))
     }
 
-    /// Minima of `ln C` on the real axis below time zero, and the time where the path ends.
-    fn minima(&self) -> Result<(Vec<f64>, f64), SiError> {
-        let mut farthest = -0.25 * self.beta;
-        loop {
-            if let Some((logs, end)) = self.descend(farthest)? {
-                let lowest = |w: &&[(f64, f64)]| w[1].1 < w[0].1 && w[1].1 <= w[2].1;
-                let minima = logs.windows(3).filter(lowest).map(|w| w[1].0);
-                return Ok((minima.collect(), end));
-            }
-            farthest *= 2.0;
-        }
+    /// A curve from each minimum of `ln C` on the real axis below time zero, and straight lines
+    /// before the first of them and before the first concave part.
+    fn contours(&self) -> Result<Vec<Contour>, SiError> {
+        let logs = self.axis()?;
+        let step = SEARCH_STEP * self.beta;
+        let bend = |w: &[(f64, f64)]| (w[0].1 - 2.0 * w[1].1 + w[2].1) / (step * step);
+        let lowest = |w: &[(f64, f64)]| w[1].1 < w[0].1 && w[1].1 <= w[2].1;
+        let first = logs.windows(3).find(|w| lowest(w) || bend(w) < 0.0);
+        let first = first.map(|w| w[1]).or(logs.last().copied());
+        let first = first.map_or(0.0, |(time, _)| time);
+        let straight = STARTS.map(|share| Contour::Straight(share * first));
+        let falling = logs
+            .windows(3)
+            .filter(|w| lowest(w))
+            .map(|w| Contour::Falling {
+                near: w[1].0,
+                width: bend(w).abs().sqrt().recip().min(0.1 * self.beta),
+            });
+        Ok(straight.into_iter().chain(falling).collect())
     }
 
-    /// Times on the real axis with `ln C`, and the last of them. `None` when `farthest` comes before
-    /// the end.
-    #[allow(clippy::type_complexity)]
-    fn descend(&self, farthest: f64) -> Result<Option<(Vec<(f64, f64)>, f64)>, SiError> {
-        let counts = self.counts(c64::new(farthest, 0.0))?;
-        let rest = self.rest(counts, true)?;
-        let small = 0.01 * self.beta;
-        let width = self.width(&rest, small)?;
-        let step = (0.5 * width).min(AXIS_STEP * self.beta);
-        let mut path = rest;
-        let mut before = None;
-        let mut logs = vec![(path.z.re, self.log(&path).re)];
-        loop {
-            let z = path.z.re - step;
-            if z < -AXIS_END * self.beta {
-                break;
+    /// Times on the real axis with `ln C`, from zero to where the path ends.
+    fn axis(&self) -> Result<Vec<(f64, f64)>, SiError> {
+        let mut farthest = -0.25 * self.beta;
+        'elements: loop {
+            let counts = self.counts(c64::new(farthest, 0.0))?;
+            let mut path = self.rest(counts, true)?;
+            let mut before = None;
+            let mut logs = vec![(path.z.re, self.log(&path).re)];
+            loop {
+                let z = path.z.re - SEARCH_STEP * self.beta;
+                if z < -AXIS_END * self.beta {
+                    return Ok(logs);
+                }
+                if z < farthest {
+                    farthest *= 2.0;
+                    continue 'elements;
+                }
+                let next = self.follow(before.as_ref(), &path, c64::new(z, 0.0), AXIS_HALVINGS);
+                let Some(next) = next.ok().filter(|next| self.is_lowest(next)) else {
+                    return Ok(logs);
+                };
+                logs.push((z, self.log(&next).re));
+                before = Some(std::mem::replace(&mut path, next));
             }
-            if z < farthest {
-                return Ok(None);
-            }
-            let next = self.follow(before.as_ref(), &path, c64::new(z, 0.0), AXIS_HALVINGS);
-            let Some(next) = next.ok().filter(|next| self.is_lowest(next)) else {
-                break;
-            };
-            logs.push((z, self.log(&next).re));
-            before = Some(std::mem::replace(&mut path, next));
         }
-        Ok(Some((logs, path.z.re)))
     }
 
     /// Whether the hop is a minimum of the action, and a maximum with the turning points held, as
@@ -775,79 +817,39 @@ impl<'a> RealTime<'a> {
         Ok(fall.abs().sqrt().recip())
     }
 
-    /// The integral on `line`, on elements that are enough for all of its times and `refined`
-    /// more on each side. The next order is zero unless it is `wanted`.
-    fn on_line(&self, line: Line, refined: usize, wanted: bool) -> Result<TimeIntegral, Failure> {
-        // The product has the time `z / 2`, and its elements grow with it.
-        let mut farthest = c64::new(line.start, self.beta);
-        loop {
-            let counts = self.counts(farthest)?.map(|count| count + refined);
-            match self.up_to(line, counts, farthest.im, wanted)? {
-                Some(found) => return Ok(found),
-                None => farthest.im *= 2.0,
-            }
-        }
-    }
-
-    /// `None` when the integral needs times after `last`.
-    fn up_to(
+    /// The integral on `contour`, on elements that are enough for all of its times and `refined`
+    /// more on each side. A curve has a second one with every second point. The next order is zero
+    /// unless it is `wanted`.
+    fn along(
         &self,
-        line: Line,
-        counts: [usize; 2],
-        last: f64,
+        contour: Contour,
+        refined: usize,
         wanted: bool,
-    ) -> Result<Option<TimeIntegral>, Failure> {
-        let rest = self.rest(counts, line.start < 0.0)?;
-        let first = if line.start != 0.0 {
-            self.walk(&rest, line.start)?
-        } else {
-            rest.clone()
+    ) -> Result<Vec<TimeIntegral>, Failure> {
+        // The product has the time `z / 2`, and its elements grow with it.
+        let (start, mut last) = match contour {
+            Contour::Straight(start) => (start, self.beta),
+            Contour::Falling { near, .. } => (near, 0.5 * self.beta),
         };
-        let line = Line {
-            start: first.z.re,
-            ..line
-        };
-        let origin = self.log(&first).re;
-        let width = self.width(&first, 0.01 * self.beta)?;
-        let width = width.min(0.1 * self.beta);
-        let mut step = TIME_STEP * width;
-        let mut before = None;
         loop {
-            let Some(paths) = self.sample(&first, line, [step, last, LONGEST * width], origin)?
-            else {
-                return Ok(None);
+            let counts = self.counts(c64::new(start, last))?;
+            let rest = self.rest(counts.map(|count| count + refined), true)?;
+            let (points, skips): (_, &[usize]) = match contour {
+                Contour::Straight(start) => (self.straight(&rest, start, last)?, &[1]),
+                Contour::Falling { near, width } => {
+                    (self.falling(&rest, near, width, last)?, &[1, 2])
+                }
             };
-            let value = |path: &Path| (self.log(path) - origin).exp() * line.at(path.z.im).1;
-            let sum = |of: &dyn Fn(&Path) -> c64| {
-                let parts = paths.iter().map(of);
-                2.0 * step * (parts.map(|part| part.re).sum::<f64>() - 0.5 * of(&paths[0]).re)
-            };
-            let integral = sum(&value);
-            if before.is_none_or(|before: f64| !((integral / before - 1.0).abs() < SUMMED)) {
-                before = Some(integral);
-                step *= 0.5;
+            let Some(points) = points else {
+                last *= 2.0;
                 continue;
-            }
-            if !(integral > 0.0) {
-                return Err(Failure::Other(SiError::runtime(
-                    "the integral over the real time is not positive",
-                )));
-            }
-            let hop = (0..self.d())
-                .map(|i| sum(&|path| value(path) * self.hop(path)[i]) / integral)
-                .collect();
-            let (next_order, size) = if wanted {
-                self.next_order_of(&rest, &paths, step, &value, integral)?
-            } else {
-                (0.0, 0.0)
             };
-            return Ok(Some(TimeIntegral {
-                log: origin + integral.ln(),
-                start: line.start,
-                hop,
-                next_order,
-                size,
-            }));
+            let orders = match wanted {
+                true => self.orders(&rest, &points)?,
+                false => Vec::new(),
+            };
+            let sums = skips.iter().map(|skip| self.sum(&points, *skip, &orders));
+            return Ok(sums.collect::<Result<_, _>>()?);
         }
     }
 
@@ -863,12 +865,47 @@ impl<'a> RealTime<'a> {
         Ok(path)
     }
 
+    /// Points of a straight line that are enough for the integral, or `None` for times after
+    /// `last`.
+    fn straight(&self, rest: &Path, start: f64, last: f64) -> Result<Option<Points>, Failure> {
+        let first = self.walk(rest, start)?;
+        let origin = self.log(&first).re;
+        let width = self.width(&first, 0.01 * self.beta)?;
+        let width = width.min(0.1 * self.beta);
+        let mut step = TIME_STEP * width;
+        let mut smooth = 2;
+        loop {
+            let paths = self.sample(&first, [step, last, LONGEST * width], origin)?;
+            let Some(paths) = paths else {
+                return Ok(None);
+            };
+            let sum = |skip: usize| {
+                let values = paths.iter().step_by(skip);
+                let sum: f64 = values.map(|path| (self.log(path) - origin).exp().re).sum();
+                skip as f64 * (sum - 0.5)
+            };
+            if !((sum(2) / sum(1) - 1.0).abs() < SUMMED) {
+                step *= 0.5;
+                smooth *= 2;
+                continue;
+            }
+            let part = |path: Path| Part {
+                size: (self.log(&path) - origin).exp() * step,
+                path,
+            };
+            return Ok(Some(Points {
+                origin,
+                parts: paths.into_iter().map(part).collect(),
+                smooth,
+            }));
+        }
+    }
+
     /// Paths at the times `k step` until `C` has decayed, or `None` for times after `last`. No time
     /// is after `longest`.
     fn sample(
         &self,
         first: &Path,
-        line: Line,
         [step, last, longest]: [f64; 3],
         origin: f64,
     ) -> Result<Option<Vec<Path>>, Failure> {
@@ -886,8 +923,14 @@ impl<'a> RealTime<'a> {
                 return Ok(None);
             }
             let before = k.checked_sub(2).map(|k| &paths[k]);
-            let next = self.follow(before, &paths[k - 1], line.at(t).0, HALVINGS)?;
+            let z = c64::new(first.z.re, t);
+            let next = self.follow(before, &paths[k - 1], z, HALVINGS)?;
             let value = (self.log(&next) - origin).exp();
+            if !(value.norm() < BOUND) {
+                return Err(Failure::Other(SiError::runtime(
+                    "the correlation function grows with the real time",
+                )));
+            }
             sum += value.re;
             small = if value.norm() < DECAYED * sum.abs() {
                 small + 1
@@ -899,42 +942,167 @@ impl<'a> RealTime<'a> {
         Ok(Some(paths))
     }
 
-    /// Next order of the integral less that of the partition function, over the integral.
-    fn next_order_of(
+    /// `ln C` with the phase that is next to that of `near`.
+    fn log_next_to(&self, path: &Path, near: c64) -> c64 {
+        let mut log = self.log(path);
+        log.im -= 2.0 * PI * ((log.im - near.im) / (2.0 * PI)).round();
+        log
+    }
+
+    /// `ln C` and its slope and curvature, from the times `delta` before and after.
+    fn slopes(&self, path: &Path, near: c64, delta: f64) -> Result<[c64; 3], SiError> {
+        let own = self.log_next_to(path, near);
+        let at = |z: c64| -> Result<c64, SiError> {
+            Ok(self.log_next_to(&self.follow(None, path, z, HALVINGS)?, own))
+        };
+        let (up, down) = (at(path.z + delta)?, at(path.z - delta)?);
+        let bend = (up + down - own * 2.0) / (delta * delta);
+        Ok([own, (up - down) / (2.0 * delta), bend])
+    }
+
+    /// Points of the curve `ln C = ln C_0 - u^2` from the minimum next to `near` at equal steps
+    /// of `u`, or `None` for times after `last`.
+    fn falling(
         &self,
         rest: &Path,
-        paths: &[Path],
-        step: f64,
-        value: &dyn Fn(&Path) -> c64,
-        integral: f64,
-    ) -> Result<(f64, f64), SiError> {
+        near: f64,
+        width: f64,
+        last: f64,
+    ) -> Result<Option<Points>, SiError> {
+        let mut path = self.walk(rest, near)?;
+        let delta = 0.02 * width;
+        let (origin, bend) = loop {
+            let [own, slope, bend] = self.slopes(&path, zero(), delta)?;
+            let step = -slope.re / bend.re;
+            if !(bend.re > 0.0 && (path.z.re + step - near).abs() < width) {
+                return Err(SiError::runtime(
+                    "the correlation function has no minimum next to one of its lowest values",
+                ));
+            }
+            if step.abs() < 1e-6 * width {
+                break (own.re, bend.re);
+            }
+            path = self.follow(None, &path, path.z + step, HALVINGS)?;
+        };
+        // `dz / du` at the last point.
+        let mut speed = c64::new(0.0, (2.0 / bend).sqrt());
+        let mut own = c64::new(origin, 0.0);
+        let part = |path: &Path, speed: c64, u: f64| Part {
+            size: speed * c64::new(0.0, -FALL_STEP * (-u * u).exp()),
+            path: path.clone(),
+        };
+        let mut parts = vec![part(&path, speed, 0.0)];
+        let (mut u, mut step) = (0.0, FALL_STEP);
+        while parts.len() <= FALL_STEPS {
+            let end = parts.len() as f64 * FALL_STEP;
+            let next = (u + step).min(end);
+            let goal = c64::new(origin - next * next, 0.0);
+            match self.fall(&path, own, path.z + speed * (next - u), goal, width) {
+                Ok((found, log, slope)) => {
+                    (path, own, u) = (found, log, next);
+                    speed = -2.0 * u / slope;
+                }
+                Err(error) if step < FALL_STEP / 32.0 => return Err(error),
+                Err(_) => {
+                    step *= 0.5;
+                    continue;
+                }
+            }
+            if path.z.im > last {
+                return Ok(None);
+            }
+            if u == end {
+                parts.push(part(&path, speed, u));
+                step = FALL_STEP.min(2.0 * step);
+            }
+        }
+        Ok(Some(Points {
+            origin,
+            parts,
+            smooth: 1,
+        }))
+    }
+
+    /// The path where `ln C` is `goal`, from the time `guess`, with `ln C` and its slope.
+    fn fall(
+        &self,
+        from: &Path,
+        own: c64,
+        guess: c64,
+        goal: c64,
+        width: f64,
+    ) -> Result<(Path, c64, c64), SiError> {
+        let lost = || SiError::runtime("the curve on which the correlation function falls is lost");
+        let mut path = self.follow(None, from, guess, AXIS_HALVINGS)?;
+        let mut near = own;
+        for _ in 0..8 {
+            let [log, slope, _] = self.slopes(&path, near, 0.004 * width)?;
+            if (log - goal).norm() < 1e-7 {
+                return Ok((path, log, slope));
+            }
+            let step = (goal - log) / slope;
+            if !(step.norm() < 0.5 * width) {
+                return Err(lost());
+            }
+            path = self.follow(None, &path, path.z + step, AXIS_HALVINGS)?;
+            near = log;
+        }
+        Err(lost())
+    }
+
+    /// The next order at every `smooth`th point less that of the partition function. It is zero
+    /// where the point hardly counts.
+    fn orders(&self, rest: &Path, points: &Points) -> Result<Vec<c64>, SiError> {
         let reactant = self.next_order(rest, false)?.re;
-        // The next order is smooth, so every fourth time is enough for its size.
-        let skip = 4;
-        let times: Vec<(f64, c64, &Path)> = paths
-            .iter()
-            .enumerate()
-            .step_by(skip)
-            .map(|(k, path)| (if k == 0 { 0.5 } else { 1.0 }, value(path), path))
-            .filter(|(_, size, _)| size.norm() * step > 1e-4 * integral)
-            .collect();
-        let parts: Result<Vec<c64>, SiError> = times
-            .par_iter()
-            .map(|(weight, size, path)| {
-                Ok(*size * (self.next_order(path, true)? - reactant) * *weight)
+        let own: Vec<_> = points.taken(points.smooth).collect();
+        let largest = own.iter().fold(0.0_f64, |a, (size, _)| a.max(size.norm()));
+        own.par_iter()
+            .map(|(size, path)| match size.norm() > COUNTED * largest {
+                true => Ok(self.next_order(path, true)? - reactant),
+                false => Ok(zero()),
             })
-            .collect();
-        let parts = parts?;
-        let sum: f64 = parts.iter().map(|part| part.re).sum();
-        let size_sum: f64 = parts.iter().map(|part| part.norm()).sum();
-        let over = 2.0 * step * skip as f64 / integral;
-        let (order, size) = (over * sum, over * size_sum);
-        if !(order.is_finite() && size.is_finite()) {
+            .collect()
+    }
+
+    /// The integral from every `skip`th of its points, with the next `orders`.
+    fn sum(&self, points: &Points, skip: usize, orders: &[c64]) -> Result<TimeIntegral, SiError> {
+        let taken = |skip: usize| points.taken(skip);
+        let integral: f64 = taken(skip).map(|(size, _)| size.re).sum();
+        if !(integral > 0.0) {
             return Err(SiError::runtime(
-                "the next order of the integral over real time is not finite",
+                "the integral over the real time is not positive",
             ));
         }
-        Ok((order, size))
+        let (mut next_order, mut size) = (0.0, 0.0);
+        if !orders.is_empty() {
+            let skip = skip * points.smooth;
+            for ((part, _), own) in taken(skip).zip(orders.iter().step_by(skip / points.smooth)) {
+                next_order += (part * *own).re / integral;
+                size += (part * *own).norm() / integral;
+            }
+            if !(next_order.is_finite() && size.is_finite()) {
+                return Err(SiError::runtime(
+                    "the next order of the integral over real time is not finite",
+                ));
+            }
+        }
+        let hop = (0..self.d())
+            .map(|i| {
+                let sum: f64 = taken(skip)
+                    .map(|(size, path)| (size * self.hop(path)[i]).re)
+                    .sum();
+                sum / integral
+            })
+            .collect();
+        Ok(TimeIntegral {
+            log: points.origin + integral.ln(),
+            start: points.parts[0].path.z.re,
+            hop,
+            next_order,
+            size,
+            cancels: taken(skip).map(|(size, _)| size.norm()).sum::<f64>() / integral,
+            difference: 0.0,
+        })
     }
 
     /// The two-loop term of `ln C`, or that of the partition function without the coupling.
@@ -972,32 +1140,25 @@ impl<'a> RealTime<'a> {
                 }
                 for k in 0..=p {
                     let weight = h * (0.5 * self.element.weights[k]);
-                    vertices.push((
-                        place(side, element * p + k),
-                        weight,
-                        side,
-                        &x[k * d..(k + 1) * d],
-                    ));
+                    match vertices.last_mut() {
+                        Some((_, last, _, _)) if element > 0 && k == 0 => *last += weight,
+                        _ => {
+                            let node = place(side, element * p + k);
+                            vertices.push((node, weight, side, &x[k * d..(k + 1) * d]));
+                        }
+                    }
                 }
             }
         }
-        let inverse = |a: &Matrix| solve(a, &Matrix::identity(a.nrows(), a.nrows())).0;
-        let even = inverse(&matrix);
-        let count = (nodes - 2) * d;
-        let odd = inverse(&Matrix::from_fn(count, count, |i, j| {
-            matrix[(i + d, j + d)]
-        }));
-        let odd_at = |i: usize, j: usize| {
-            let within = |k: usize| k >= d && k < count + d;
-            if within(i) && within(j) {
-                odd[(i - d, j - d)]
-            } else {
-                zero()
-            }
-        };
+        let even = solve(&matrix, &Matrix::identity(nodes * d, nodes * d)).0;
+        // The same with both turning points held.
+        let end = |k: usize| if k < d { k } else { k + (nodes - 2) * d };
+        let ends = Matrix::from_fn(2 * d, 2 * d, |i, j| even[(end(i), end(j))]);
+        let to_ends = Matrix::from_fn(2 * d, nodes * d, |i, j| even[(end(i), j)]);
+        let odd = &even - to_ends.transpose() * solve(&ends, &to_ends).0;
         // Both paths of the loop, on the same half and on the other one.
         let green = |i: usize, j: usize| {
-            let (even, odd) = (even[(i, j)], odd_at(i, j));
+            let (even, odd) = (even[(i, j)], odd[(i, j)]);
             [(even + odd) * 0.5, (even - odd) * 0.5]
         };
         let mut total = zero();
@@ -1054,30 +1215,45 @@ impl<'a> RealTime<'a> {
                 }
             }
         }
+        let size = |value: &[c64; 2]| value[0].norm_sqr().max(value[1].norm_sqr());
+        let near = |i: usize, j: usize| -> Vec<[c64; 2]> {
+            let entry = |k: usize| green(i * d + k / d, j * d + k % d);
+            (0..d * d).map(entry).collect()
+        };
+        let largest = vertices
+            .iter()
+            .flat_map(|(node, ..)| near(*node, *node))
+            .fold(0.0_f64, |largest, value| largest.max(size(&value)));
+        let mut turned = [vec![zero(); d * d * d], vec![zero(); d * d * d]];
         for (i, (node, weight, _, _)) in vertices.iter().enumerate() {
-            for (j, (other, other_weight, _, _)) in vertices.iter().enumerate() {
-                let between: Vec<[c64; 2]> = (0..d * d)
-                    .map(|k| green(node * d + k / d, other * d + k % d))
-                    .collect();
+            for (j, (other, other_weight, _, _)) in vertices[..=i].iter().enumerate() {
+                let between = near(*node, *other);
+                if between
+                    .iter()
+                    .all(|value| size(value) < FAR * FAR * largest)
+                {
+                    continue;
+                }
                 let mut sum = zero();
                 for half in [0, 1] {
                     // One index of the third derivatives after the other.
-                    let turn = |values: &[c64]| {
-                        let mut turned = vec![zero(); d * d * d];
+                    turned[0].copy_from_slice(&thirds[j]);
+                    for _ in 0..3 {
+                        let [from, to] = &mut turned;
                         for rest in 0..d * d {
                             for a in 0..d {
-                                turned[rest * d + a] = (0..d).fold(zero(), |sum, b| {
-                                    sum + between[a * d + b][half] * values[b * d * d + rest]
+                                to[rest * d + a] = (0..d).fold(zero(), |sum, b| {
+                                    sum + between[a * d + b][half] * from[b * d * d + rest]
                                 });
                             }
                         }
-                        turned
-                    };
-                    let turned = turn(&turn(&turn(&thirds[j])));
-                    let product = thirds[i].iter().zip(&turned);
-                    sum += product.fold(zero(), |sum, (a, b)| sum + *a * *b) * (2.0 / 12.0);
+                        turned.swap(0, 1);
+                    }
+                    let product = thirds[i].iter().zip(&turned[0]);
+                    sum += product.fold(zero(), |sum, (a, b)| sum + *a * *b);
                 }
-                total += *weight * *other_weight * sum;
+                let twice = if i == j { 1.0 } else { 2.0 };
+                total += *weight * *other_weight * sum * (twice * 2.0 / 12.0);
             }
         }
         Ok(total)

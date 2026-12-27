@@ -5354,6 +5354,8 @@ struct DiagonalGaps {
     moved: f64,
     /// Levels left for [`DiagonalGaps::refine_past`].
     spare_levels: usize,
+    /// How many gaps were stored when the last spare level was taken.
+    spared_at: usize,
 }
 
 /// Consecutive gap ratios a certificate needs.
@@ -5413,6 +5415,7 @@ impl DiagonalGaps {
             held_index: 0,
             moved: 0.0,
             spare_levels: CERTIFYING_RATIOS,
+            spared_at: 0,
         }
     }
 
@@ -5598,6 +5601,7 @@ impl DiagonalGaps {
         self.confirming = false;
         self.last = gap;
         self.previous.push(gap);
+        self.spared_at = self.previous.len();
         true
     }
 
@@ -5706,7 +5710,8 @@ impl DiagonalGaps {
     /// [`DiagonalGaps::refine_past`] has to move the dip out of the window of a
     /// certificate. It gets all its levels for that, however many went to
     /// earlier gaps, if the gap is inside `tol`. A gap outside is a grid too
-    /// coarse for the series.
+    /// coarse for the series. There only the level that the dip itself took is
+    /// given back: it moved nothing out of the window.
     fn bar_of_rise(&mut self, gap: f64, roundoff: f64, tol: f64) -> Option<(f64, f64)> {
         let dip = self.dip_below(gap)?;
         let level = (self.previous.len() + 2) as f64;
@@ -5717,6 +5722,8 @@ impl DiagonalGaps {
         }
         if 0.5 * gap <= tol {
             self.spare_levels = CERTIFYING_RATIOS;
+        } else if self.spared_at == self.previous.len() {
+            self.spare_levels += 1;
         }
         None
     }
@@ -7780,6 +7787,22 @@ mod tests {
             2.896e-6,
         ];
         assert_eq!(decide(&coarse, 1.515e-10, 5e-5), None);
+    }
+
+    /// The gaps of a barrier of 26 kT with two further modes, at 0.8 of the
+    /// crossover temperature. The dip at the fifth level is just inside the
+    /// tolerance and the rise after it just outside. With a tolerance above the
+    /// rise or below the dip the table was certified, and between them refused.
+    #[test]
+    fn a_chance_dip_takes_no_spare_level_for_itself() {
+        let gaps = [
+            1.086e-1, 4.976e-4, 2.654e-4, 5.221e-7, 2.068e-6, 1.974e-7, 1.126e-8, 5.25e-10, 1e-11,
+        ];
+        for tol in [2.5e-7, 4e-7, 5e-7] {
+            let (level, bar) = decide(&gaps, 2.5e-11, tol).expect("a certificate");
+            assert_eq!(level, 9, "{tol:e}");
+            assert!(bar >= gaps[7] && bar <= tol, "{tol:e}: {bar:e}");
+        }
     }
 
     /// The gaps of `exp(−x² − 2x⁴)` at opacity 3 and 108 K for a crossover at

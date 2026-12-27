@@ -1,0 +1,1 @@
+`rate` no longer refuses a temperature with `unbounded_gap` because one gap of the determinant fell just inside the `target` by chance. That gap used up one of the levels that are spare for such dips, so the table ended one level before its error was certified. For one of 1,200 barriers a rate was refused at one `target` and given at a smaller and at a larger one.

@@ -2122,45 +2122,12 @@ mod tests {
         let m_nodes = 2 * n_modes + 1;
         let cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
 
-        // Project half-bounce q(tau) = -tanh(tau) onto cosine basis on u in [0, 1]
-        let h = 1.0 / (2 * n_modes) as f64;
-        let pi = std::f64::consts::PI;
-        let sqrt2 = std::f64::consts::SQRT_2;
-        let mut c_modes = vec![0.0; n_modes];
-        for k in 0..n_modes {
-            let mut sum = 0.0;
-            for m in 0..m_nodes {
-                let u = m as f64 * h;
-                let w = if m == 0 || m + 1 == m_nodes {
-                    0.5 * h
-                } else {
-                    h
-                };
-                let q = -sched.tau(u).tanh();
-                let phi = if k == 0 {
-                    1.0
-                } else {
-                    sqrt2 * (k as f64 * pi * u).cos()
-                };
-                sum += w * q * phi;
-            }
-            c_modes[k] = sum;
-        }
-
-        // Reconstruct the Lobatto Hessians to pass to serial chirped_cosine_hill
+        // The half-bounce q(tau) = -tanh(tau) on the cosine basis, at the Lobatto nodes.
+        let (basis, _) = cfg.lobatto();
+        let bounce: Vec<f64> = basis.nodes.iter().map(|u| -sched.tau(*u).tanh()).collect();
+        let c_modes = basis.coefficients(&bounce, 1);
+        let q_nodes = basis.path(&c_modes, 1);
         let mut pes_serial = PoeschlTeller1D { omega_ref };
-        let mut q_nodes = vec![0.0; m_nodes];
-        for m in 0..m_nodes {
-            let u = m as f64 * h;
-            for k in 0..n_modes {
-                let phi = if k == 0 {
-                    1.0
-                } else {
-                    sqrt2 * (k as f64 * pi * u).cos()
-                };
-                q_nodes[m] += c_modes[k] * phi;
-            }
-        }
         let eval = pes_serial.evaluate(&q_nodes, m_nodes, 1, 2);
         let h_slice = eval.hessian.unwrap();
         let hessians: Vec<Array2<f64>> = h_slice

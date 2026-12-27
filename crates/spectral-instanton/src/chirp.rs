@@ -2084,7 +2084,8 @@ mod tests {
             let grid = ChirpGrid::new(map, 7.0, 2 * k_count).unwrap();
             let entry = |k: usize, p: f64| {
                 if mode == AmplitudeMode::None {
-                    (k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos())
+                    let (sine, cosine) = sincospi_certified(k as f64 * half_turns(p));
+                    (k as f64 * sine, cosine)
                 } else {
                     (-basis_value(&grid, k, p, 1), basis_value(&grid, k, p, 0))
                 }

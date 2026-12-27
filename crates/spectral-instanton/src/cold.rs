@@ -42121,7 +42121,9 @@ pub(crate) mod tests {
             let phi = map.forward(folded)?;
             let expected =
                 map.basis(0, phi, 0) * rate.coeff[0] + map.basis(1, phi, 0) * rate.coeff[1];
-            let plain = rate.coeff[0] + phi.cos() * rate.coeff[1];
+            let plain = rate.coeff[0]
+                + rgsafemath_core::cospi_certified(crate::harmonics::half_turns(phi))
+                    * rate.coeff[1];
             let got = orbit(tau)?;
             if got[0].to_bits() != expected.to_bits() {
                 return Err(SiError::runtime(format!(
@@ -42158,7 +42160,9 @@ pub(crate) mod tests {
                 theta
             };
             let phi = none.forward(folded)?;
-            let expected = plain_rate.coeff[0] + phi.cos() * plain_rate.coeff[1];
+            let expected = plain_rate.coeff[0]
+                + rgsafemath_core::cospi_certified(crate::harmonics::half_turns(phi))
+                    * plain_rate.coeff[1];
             let got = plain_orbit(tau)?;
             if got[0].to_bits() != expected.to_bits() {
                 return Err(SiError::runtime(format!(

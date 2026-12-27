@@ -28,6 +28,10 @@ use crate::{CertifyOptions, ColdOptions, ColdSystem, Pes, SiError, KB_DEFAULT};
 const LARGEST_PART: f64 = 0.5;
 /// Largest numerical error with which `ln_kappa` is still given.
 const LARGEST_NUMERICAL: f64 = 0.1;
+/// Temperature over the crossover temperature below which the correction is not
+/// reliable. It was chosen after seeing 69 exact rates of fourteen models, of which
+/// eight lie above it.
+const COLDEST_RATIO: f64 = 0.6;
 /// Accepted change of the sum at the barrier top. The poles multiply it.
 const SADDLE_SETTLED: f64 = 2e-4;
 /// Displacement in bohr off the line of a linear run that is still rounding.
@@ -81,12 +85,12 @@ pub struct AnharmonicSummary {
     /// one is not looked at, nor motion along the path. Next to the crossover
     /// this and `zero_point_push` are those of the nearest orbit.
     pub largest_mode: Option<f64>,
-    /// The corrected value. Absent where `warning` is present.
+    /// The corrected value. Absent where a size is above its limit.
     pub ln_kappa: Option<f64>,
     /// Numerical bar of `ln_kappa`. The error of the theory is in `bar`.
     pub ln_kappa_bar: Option<f64>,
-    /// Which size is above its limit. Its absence does not mean that the first
-    /// order is enough.
+    /// Which size is above its limit, or that the row is too cold for the first
+    /// order. Its absence does not mean that the first order is enough.
     pub warning: Option<String>,
     /// Beads of the finest full ring.
     pub beads: Option<usize>,
@@ -649,6 +653,31 @@ pub(super) fn attach<P: Pes + Send>(
 
 type Reactants = Result<Vec<(String, PathSum)>, String>;
 
+/// Add to every corrected row far below the crossover that its correction is not
+/// reliable. No size of the row shows this, so the value stays.
+pub(super) fn warn_in_the_cold(results: &mut [RateRecord]) {
+    for row in results {
+        let Some(ratio) = row.uniform.as_ref().map(|own| own.temperature_ratio) else {
+            continue;
+        };
+        let Some(own) = &mut row.anharmonic else {
+            continue;
+        };
+        if own.correction.is_none() || ratio >= COLDEST_RATIO {
+            continue;
+        }
+        let cold = format!(
+            "the correction is not reliable at {ratio:.2} of the crossover temperature. Below \
+             {COLDEST_RATIO} of it the first order failed against exact rates of models with a soft \
+             bend, by more than its bar, and the bar does not show it"
+        );
+        own.warning = Some(match own.warning.take() {
+            Some(size) => format!("{size}. Also, {cold}"),
+            None => cold,
+        });
+    }
+}
+
 fn reactant_sums<P: Pes>(
     settings: &RateConstantConfig,
     geometry: &Geometry,
@@ -993,11 +1022,43 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workflow::{execute, run_generic_monitored, SurfaceSnapshot};
+    use crate::workflow::{crossover::UniformSummary, execute, run_generic_monitored, SurfaceSnapshot};
     use crate::AsymmetricEckart;
     use std::f64::consts::PI;
 
     const CROSSOVER: f64 = 300.0;
+
+    #[test]
+    fn a_correction_far_below_the_crossover_keeps_its_value_and_has_a_warning() {
+        let settled = |ratio, correction, warning: Option<&str>| {
+            let mut row = RateRecord {
+                uniform: Some(UniformSummary {
+                    temperature_ratio: ratio,
+                    ..UniformSummary::default()
+                }),
+                anharmonic: Some(AnharmonicSummary {
+                    correction,
+                    ln_kappa: correction,
+                    warning: warning.map(str::to_string),
+                    ..AnharmonicSummary::default()
+                }),
+                ..RateRecord::default()
+            };
+            warn_in_the_cold(std::slice::from_mut(&mut row));
+            let own = row.anharmonic.expect("correction");
+            assert_eq!(own.ln_kappa, correction);
+            own.warning
+        };
+        let cold = settled(0.587, Some(0.4), None).expect("a warning");
+        assert!(cold.contains("not reliable at 0.59"), "{cold}");
+        let both = settled(0.44, Some(0.6), Some("too large")).expect("a warning");
+        assert!(
+            both.starts_with("too large. Also, the correction is not reliable"),
+            "{both}"
+        );
+        assert_eq!(settled(0.6, Some(0.4), None), None);
+        assert_eq!(settled(0.44, None, None), None);
+    }
 
     #[test]
     fn the_push_of_the_zero_point_energy_counts_once() {

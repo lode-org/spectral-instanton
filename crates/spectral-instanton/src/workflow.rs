@@ -390,6 +390,10 @@ pub struct WorkflowReport {
     /// or the configuration does not ask for the uniform rate.
     pub crossover: Option<CrossoverSummary>,
     pub results: Vec<RateRecord>,
+    /// What no bar of `recommended`, `uniform` or a rate constant has a part for.
+    /// Absent where nothing is across the path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_leaves_out: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_constant: Option<RateConstantReport>,
     /// The orbit of an `orbit` run whose configuration names a file for it. See
@@ -1026,6 +1030,7 @@ pub fn execute(
         provenance,
         crossover: None,
         results: Vec::new(),
+        bar_leaves_out: None,
         rate_constant: None,
         orbit_file: None,
     };
@@ -1816,6 +1821,25 @@ fn run_generic_monitored<P: Pes + Send>(
     anharmonic::attach(config, command, geometry, pes, report, |pes| {
         monitor(pes).failure
     });
+    let coordinates = geometry.coordinates_bohr.len();
+    if crossover::has_modes_across(&config.system, coordinates, free.as_ref()) {
+        anharmonic::warn_in_the_cold(&mut report.results);
+        let corrected = |row: &RateRecord| {
+            (row.anharmonic.as_ref()).is_some_and(|own| own.correction.is_some())
+        };
+        if report.results.iter().any(corrected) {
+            report.bar_leaves_out = Some(
+                "the anharmonicity of the modes across the path, other than how their zero-point \
+                 energy moves the path. The first-order correction estimates it",
+            );
+        } else if (report.results.iter()).any(|row| crossover::best(row).is_some()) {
+            report.bar_leaves_out = Some(
+                "the anharmonicity of the modes across the path, other than how their zero-point \
+                 energy moves the path. For a molecule the table [anharmonic] estimates it with \
+                 the rate command",
+            );
+        }
+    }
     let mut step = monitor(pes).shorter_step;
     loop {
         rate_constant::attach(
@@ -6503,6 +6527,7 @@ mod tests {
             },
             crossover: None,
             results: vec![row],
+            bar_leaves_out: None,
             rate_constant: None,
             orbit_file: None,
         }

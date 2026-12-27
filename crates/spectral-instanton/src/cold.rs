@@ -716,9 +716,9 @@ pub struct ColdRate {
     /// Estimate combining determinant extrapolation (`det_bar`, excluding
     /// determinant-leg roundoff), the share of the orbit (`orbit_bar`),
     /// nominal floating-point roundoff and the rotational backward-error
-    /// estimate on `log_rot` (`roundoff_bar`), and any verified reflection
-    /// tolerance (`symmetry_bar`); this is not an enclosure of every numerical
-    /// error.
+    /// estimate on `log_rot` (`roundoff_bar`), and what a verified reflection
+    /// does to the determinant (`symmetry_bar`); this is not an enclosure of
+    /// every numerical error.
     pub bar: f64,
     /// A-posteriori Romberg extrapolation step estimate in `ln det`, excluding
     /// determinant-leg floating-point roundoff.
@@ -752,8 +752,8 @@ pub struct ColdRate {
     pub orbit_bar: f64,
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
     pub roundoff_bar: f64,
-    /// Dimensionless parity tolerance of an admitted reflection, or zero for
-    /// the default half-period path.
+    /// Error of `ln κ` from the reflected leg of the determinant, measured
+    /// against the propagated one, or zero for the default half-period path.
     pub symmetry_bar: f64,
     pub forces: u64,
     pub hvps: u64,
@@ -11568,6 +11568,10 @@ struct SymmetryTolerance {
 /// The simplified-Newton contraction diagnostic is not an error bound and is
 /// deliberately excluded from this acceptance tolerance. There is no
 /// absolute floor or fixed square-root-epsilon heuristic.
+///
+/// The tolerance admits a reflection or not. It is a distance over a distance
+/// and no error of `ln κ`, which [`sector_det::SectorDet::reflection_error`]
+/// measures.
 fn symmetry_tolerance(
     orbit_extent: f64,
     curvature_scale: f64,
@@ -11890,14 +11894,14 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
             }
         }
     }
+    // Both residuals are `4 V (VᵀV - I) Vᵀ` for the columns `V` of `odd_basis`,
+    // plus the products above. The decomposition leaves its vectors orthonormal
+    // to the unit roundoff times its larger dimension.
     let algebra_tolerance = rounding_gamma(
-        dim.checked_mul(2)
-            .and_then(|value| {
-                odd_basis
-                    .len()
-                    .checked_mul(4)
-                    .and_then(|construction| value.checked_add(construction))
-            })
+        dim.max(odd.len())
+            .checked_add(odd_basis.len())
+            .and_then(|value| value.checked_mul(4))
+            .and_then(|value| value.checked_add(dim.checked_mul(2)?))
             .ok_or_else(|| SiError::runtime("reflection algebra count overflowed"))?,
     )?;
     if !isometry.is_finite() || !involution.is_finite() {
@@ -12229,7 +12233,6 @@ fn detect_and_verify_quarter_reflection<P: Pes>(
         matrix,
         products: verification_products,
         forces: verification_forces,
-        tolerance: tolerance.relative,
     })
 }
 
@@ -12832,6 +12835,7 @@ fn finish_with_hill<P: Pes>(
     }
     let omega_max = onset::grid_frequency(&saddle.values, beta, highest.sqrt());
     let mut product_change = None;
+    let mut symmetry_bar = 0.0;
     let mut coarse = (omega_max * half).ceil() as usize;
     if (quarter || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep)
         && coarse % 2 == 1
@@ -13135,6 +13139,7 @@ fn finish_with_hill<P: Pes>(
                     };
                     det.products = pes.products - asked;
                     product_change = det.product_change;
+                    symmetry_bar = det.reflection_error;
                     det
                 }
                 ColdDeterminant::ChirpLogDomain => {
@@ -13371,9 +13376,6 @@ fn finish_with_hill<P: Pes>(
         action_roundoff.is_finite() && action_roundoff >= 0.0 && priced > action_roundoff;
     let roundoff_bar =
         crate::bound::sum_bar(&[action_piece, phase_roundoff, rot_roundoff, saddle_roundoff]);
-    let symmetry_bar = reflection
-        .as_ref()
-        .map_or(0.0, |verified| verified.tolerance);
     let heuristic_roundoff = crate::bound::sum_bar(&[
         action_roundoff,
         phase_roundoff,
@@ -30185,6 +30187,7 @@ pub(crate) mod tests {
             dirichlet_cond: None,
             neumann_cond: None,
             product_change: None,
+            reflection_error: 0.0,
             kink_schur_abs: None,
         };
         let refused = || Err(SiError::runtime("refused"));
@@ -34914,6 +34917,297 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// `V0 exp(-u² - quartic u⁴ + skew u³)`, without mirror symmetry where
+    /// `skew` is not zero.
+    struct SteepBarrier {
+        height: f64,
+        width: f64,
+        quartic: f64,
+        skew: f64,
+        mass: f64,
+    }
+
+    impl SteepBarrier {
+        /// The height is in units of `kB` times the crossover temperature.
+        fn new(height: f64, crossover: f64, mass: f64, quartic: f64, skew: f64) -> Self {
+            let height = height * spectral::KB_DEFAULT * crossover;
+            Self {
+                height,
+                width: (2.0 * height / mass).sqrt() / (2.0 * PI * spectral::KB_DEFAULT * crossover),
+                quartic,
+                skew,
+                mass,
+            }
+        }
+
+        /// The potential and its first four derivatives.
+        fn jet(&self, x: f64) -> [f64; 5] {
+            let u = x / self.width;
+            let (p, s) = (self.quartic, self.skew);
+            let value = self.height * (-u * u - p * u.powi(4) + s * u.powi(3)).exp();
+            // Derivatives of the exponent.
+            let a = -2.0 * u - 4.0 * p * u.powi(3) + 3.0 * s * u * u;
+            let b = -2.0 - 12.0 * p * u * u + 6.0 * s * u;
+            let c = -24.0 * p * u + 6.0 * s;
+            let d = -24.0 * p;
+            [
+                value,
+                value * a / self.width,
+                value * (a * a + b) / self.width.powi(2),
+                value * (a.powi(3) + 3.0 * a * b + c) / self.width.powi(3),
+                value * (a.powi(4) + 6.0 * a * a * b + 4.0 * a * c + 3.0 * b * b + d)
+                    / self.width.powi(4),
+            ]
+        }
+    }
+
+    impl Pes for SteepBarrier {
+        fn evaluate(&mut self, xs: &[f64], n: usize, _d: usize, deriv: u8) -> PesDeriv {
+            let jets: Vec<_> = xs[..n].iter().map(|&x| self.jet(x)).collect();
+            let column = |at: usize| jets.iter().map(|jet| jet[at]).collect::<Vec<_>>();
+            PesDeriv {
+                energy: column(0),
+                gradient: (deriv >= 1).then(|| column(1)),
+                hessian: (deriv >= 2).then(|| column(2)),
+            }
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            true
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::DirectionalProduct, SiError> {
+            let jet = self.jet(x[0]);
+            Ok(crate::DirectionalProduct {
+                value: vec![jet[2] * v[0]],
+                cubic: vec![jet[3] * v[0].powi(2)],
+                quartic: vec![jet[4] * v[0].powi(3)],
+                ops: 40,
+                scale: jet[2..]
+                    .iter()
+                    .fold(0.0, |most: f64, term| most.max(term.abs())),
+            })
+        }
+    }
+
+    /// A symmetric [`SteepBarrier`] along `x` with `stiffness (y - bend x²)² / 2`
+    /// beside it, in coordinates turned by `angle`.
+    struct TurnedBarrier {
+        steep: SteepBarrier,
+        stiffness: f64,
+        bend: f64,
+        angle: f64,
+    }
+
+    impl TurnedBarrier {
+        fn into_valley(&self, q: &[f64]) -> [f64; 2] {
+            let (sin, cos) = self.angle.sin_cos();
+            [cos * q[0] + sin * q[1], cos * q[1] - sin * q[0]]
+        }
+
+        fn out_of_valley(&self, q: [f64; 2]) -> [f64; 2] {
+            let (sin, cos) = self.angle.sin_cos();
+            [cos * q[0] - sin * q[1], sin * q[0] + cos * q[1]]
+        }
+
+        /// Taylor coefficients of the gradient along `v`.
+        fn gradient_series(&self, q: &[f64], v: &[f64]) -> [[f64; 2]; 4] {
+            let ([x, y], [vx, vy]) = (self.into_valley(q), self.into_valley(v));
+            let jet = self.steep.jet(x);
+            let force = [
+                y - self.bend * x * x,
+                vy - 2.0 * self.bend * x * vx,
+                -self.bend * vx * vx,
+                0.0,
+            ]
+            .map(|term| self.stiffness * term);
+            let mut factor = 1.0;
+            std::array::from_fn(|n| {
+                if n > 0 {
+                    factor *= vx / n as f64;
+                }
+                let before = if n > 0 { force[n - 1] } else { 0.0 };
+                let along = jet[n + 1] * factor - 2.0 * self.bend * (x * force[n] + vx * before);
+                self.out_of_valley([along, force[n]])
+            })
+        }
+    }
+
+    impl Pes for TurnedBarrier {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let points = || xs[..n * d].chunks(d);
+            PesDeriv {
+                energy: points()
+                    .map(|q| {
+                        let [x, y] = self.into_valley(q);
+                        let shift = y - self.bend * x * x;
+                        self.steep.jet(x)[0] + 0.5 * self.stiffness * shift * shift
+                    })
+                    .collect(),
+                gradient: (deriv >= 1).then(|| {
+                    points()
+                        .flat_map(|q| self.gradient_series(q, &[0.0, 0.0])[0])
+                        .collect()
+                }),
+                hessian: (deriv >= 2).then(|| {
+                    points()
+                        .flat_map(|q| {
+                            let [a, b] = [[1.0, 0.0], [0.0, 1.0]]
+                                .map(|axis| self.gradient_series(q, &axis)[1]);
+                            [a[0], b[0], a[1], b[1]]
+                        })
+                        .collect()
+                }),
+            }
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            true
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::DirectionalProduct, SiError> {
+            let series = self.gradient_series(x, v);
+            Ok(crate::DirectionalProduct {
+                value: series[1].to_vec(),
+                cubic: series[2].map(|term| 2.0 * term).to_vec(),
+                quartic: series[3].map(|term| 6.0 * term).to_vec(),
+                ops: 80,
+                scale: self.stiffness.max(self.steep.jet(0.0)[2].abs()),
+            })
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(self.gradient_series(x, v)[1].to_vec())
+        }
+    }
+
+    #[test]
+    fn a_symmetric_barrier_is_not_refused_for_its_reflection() -> Result<(), SiError> {
+        // From the period and the action integrals with 30 digits. The parity
+        // tolerance alone was above the certification bar at each of them.
+        for (temperature, exact) in [
+            (120.0, 4.518_776_628_085_872),
+            (191.0, 2.417_367_756_431_194),
+            (226.0, 1.993_111_020_958_91),
+        ] {
+            let mut pes = SteepBarrier::new(3.0, 300.0, 1_836.15, 2.0, 0.0);
+            let system = ColdSystem {
+                masses: &[pes.mass],
+                x_ts: &[0.0],
+                e_ts: pes.height,
+                molecule: false,
+                periodic: false,
+            };
+            let rate = cold_ln_kappa_with_symmetry(
+                &mut pes,
+                &system,
+                1.0 / (spectral::KB_DEFAULT * temperature),
+                ColdOptions::default(),
+                QuarterSymmetry::Auto,
+            )?;
+            assert!(rate.symmetry_bar > 0.0);
+            assert!(
+                (rate.log_kappa - exact).abs() <= rate.bar,
+                "{temperature} K: {} is not within {:.2e} of {exact}",
+                rate.log_kappa,
+                rate.bar
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_bar_of_a_reflection_holds_a_broken_symmetry() -> Result<(), SiError> {
+        for skew in [-1.0e-5, 1.0e-5] {
+            let mut pes = SteepBarrier::new(13.0, 210.0, 2_600.0, 0.15, skew);
+            let system = ColdSystem {
+                masses: &[pes.mass],
+                x_ts: &[0.0],
+                e_ts: pes.height,
+                molecule: false,
+                periodic: false,
+            };
+            let beta = 1.0 / (spectral::KB_DEFAULT * 190.0);
+            let orbit = cold_orbit(
+                &mut pes,
+                &system,
+                beta,
+                ColdOptions::default(),
+                ColdPreconditioner::Saddle,
+            )?;
+            let mut rate = |symmetry| {
+                finish(
+                    &mut pes,
+                    FinishParams {
+                        system: &system,
+                        orbit: &orbit,
+                        beta,
+                        tol: cold_budget_half(),
+                        strict: false,
+                        limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+                        principal_axes: false,
+                        sector_options: crate::sector_det::SectorOptions::default(),
+                        symmetry,
+                        determinant: ColdDeterminant::UniformStormer,
+                        fluctuation: ColdFluctuation::Shooting,
+                        curvature: ColdCurvature::Surface,
+                        flow_gate: false,
+                    },
+                )
+            };
+            let half = rate(QuarterSymmetry::HalfPeriod)?;
+            let quarter = rate(QuarterSymmetry::Auto)?;
+            let error = (quarter.log_kappa - half.log_kappa).abs();
+            let rest = quarter.det_bar + half.det_bar;
+            assert_eq!(half.symmetry_bar, 0.0);
+            assert!(error > 10.0 * rest, "{error:.2e} against {rest:.2e}");
+            assert!(
+                error <= quarter.symmetry_bar + rest && quarter.symmetry_bar < 2.0 * error,
+                "the reflection moves ln kappa by {error:.2e}, its bar is {:.2e}",
+                quarter.symmetry_bar
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_rounding_of_a_turned_reflection_is_no_refusal() -> Result<(), SiError> {
+        for step in 0..12 {
+            let steep = SteepBarrier::new(3.0, 300.0, 1_836.15, 2.0, 0.0);
+            let (mass, height, width) = (steep.mass, steep.height, steep.width);
+            let mut pes = TurnedBarrier {
+                steep,
+                stiffness: mass * (1.5 * 2.0 * PI * spectral::KB_DEFAULT * 300.0).powi(2),
+                bend: 0.3 / width,
+                angle: 0.1 + 0.25 * step as f64,
+            };
+            let system = ColdSystem {
+                masses: &[mass, mass],
+                x_ts: &[0.0, 0.0],
+                e_ts: height,
+                molecule: false,
+                periodic: false,
+            };
+            let rate = cold_ln_kappa_with_symmetry(
+                &mut pes,
+                &system,
+                1.0 / (spectral::KB_DEFAULT * 226.0),
+                ColdOptions::default(),
+                QuarterSymmetry::Auto,
+            );
+            assert!(rate.is_ok(), "angle {}: {:?}", pes.angle, rate.err());
+        }
+        Ok(())
+    }
+
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
@@ -34964,7 +35258,7 @@ pub(crate) mod tests {
             // reflection takes products of its own, which pays only for the
             // longest orbit.
             if temperature == 50.0 {
-                assert!(quarter_rate.det_hvps < half_rate.det_hvps);
+                assert!(quarter_rate.symmetry_bar > 0.0 && half_rate.symmetry_bar == 0.0);
             }
         }
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -36151,10 +36445,10 @@ pub(crate) mod tests {
                 "symmetry verification did not add its force evaluations",
             ));
         }
-        if !(quarter_rate.det_hvps < half_rate.det_hvps) {
+        if !(quarter_rate.symmetry_bar > 0.0 && half_rate.symmetry_bar == 0.0) {
             return Err(SiError::runtime(format!(
-                "reflected det_hvps {} did not fall below {}",
-                quarter_rate.det_hvps, half_rate.det_hvps
+                "the reflection was charged {:.3e} and the propagated half {:.3e}",
+                quarter_rate.symmetry_bar, half_rate.symmetry_bar
             )));
         }
         let off_diagonal = reflection_off_diagonal(&mut pes, &system, &quarter_rate, beta)?;

@@ -225,9 +225,6 @@ pub(crate) struct VerifiedReflection {
     pub(crate) products: u64,
     /// Gradient evaluations spent proving the reflection on the orbit nodes.
     pub(crate) forces: u64,
-    /// Dimensionless parity tolerance charged to `ln κ` when this reflection
-    /// is admitted. It is added to the determinant bar, not folded by a maximum.
-    pub(crate) tolerance: f64,
 }
 
 /// Zero modes of one sector, in the propagated coordinates.
@@ -368,6 +365,10 @@ pub struct SectorDet {
     /// for a surface without it, on the chirp log-domain determinant, and
     /// where [`SectorDet::noise`] holds that change.
     pub product_change: Option<ProductChange>,
+    /// What the image of the first leg does to [`SectorDet::raw`] in the place
+    /// of the second leg. Zero where both legs were propagated. It is no part
+    /// of [`SectorDet::bar`].
+    pub reflection_error: f64,
 }
 
 /// Change of a determinant when its products come from other evaluations, such
@@ -388,6 +389,10 @@ pub struct ProductChange {
 const FIRST_LEVEL_SHARE: f64 = 0.01;
 /// Spread of the change of the first level alone, over its size.
 const FIRST_LEVEL_SPREAD: f64 = 10.0;
+/// Levels at which the reflected determinant is compared with both legs
+/// propagated. Two do not show an asymmetry of the path in cosines that the
+/// first level does not resolve.
+const REFLECTION_LEVELS: usize = 3;
 /// Margin of [`ProductChange::size`]. With it the error was above the size in 5
 /// of 927 separable models at tight tolerance, all below 4e-7 and by at most
 /// 1.5 times.
@@ -1110,6 +1115,9 @@ struct Propagator<'p, 'a, X, P> {
     /// Projected curvature columns, keyed by the coordinate bits and the
     /// surface generation.
     projected: HashMap<Vec<u64>, Vec<Vec<f64>>>,
+    /// First legs of the levels that [`Self::reflection_error`] takes again,
+    /// by the surface generation, the panels and the sector.
+    first_legs: HashMap<(u64, usize, bool), LegFrameWithInverse>,
 }
 
 type LegFrameWithInverse = (
@@ -1892,6 +1900,7 @@ where
         ln_bar: 0.0,
         order: VecDeque::new(),
         projected: HashMap::new(),
+        first_legs: HashMap::new(),
     })
 }
 
@@ -3201,8 +3210,18 @@ where
             zero,
         )
     };
-    let (yf, pf, ln_f, r_inv_f, r_log_f) =
-        prop.run_with_inverse(0.0, h_f, n_f, y0, p0, dirichlet)?;
+    let key = (prop.pes.generation(), n_f, dirichlet);
+    let reflected = prop.quarter_reflection.is_some();
+    let kept = (!reflected).then(|| prop.first_legs.remove(&key)).flatten();
+    let first = match kept {
+        Some(leg) => leg,
+        None => prop.run_with_inverse(0.0, h_f, n_f, y0, p0, dirichlet)?,
+    };
+    // Both sectors of each level.
+    if reflected && !prop.independent && prop.first_legs.len() < 2 * REFLECTION_LEVELS {
+        prop.first_legs.insert(key, first.clone());
+    }
+    let (yf, pf, ln_f, r_inv_f, r_log_f) = first;
     let (yb, pb, ln_b, r_inv_b, r_log_b) = match prop.quarter_reflection {
         Some(r_mat) => {
             if r_mat.len() != dim * dim || n_f != n_b {
@@ -4203,6 +4222,7 @@ where
                 neumann_cond: None,
                 kink_schur_abs: None,
                 product_change: None,
+                reflection_error: 0.0,
             });
         }
         if previous.is_some() && gap.partial_cmp(&last_gap) != Some(std::cmp::Ordering::Less) {
@@ -6177,6 +6197,59 @@ where
         ProductChange::of(&changes)
     }
 
+    /// Bound on what the reflection does to [`SectorDet::raw`].
+    ///
+    /// The reflection enters the determinant only as the image of the first leg
+    /// in the place of the second one. On the grid of a level the error of that
+    /// is the difference from the determinant with both legs propagated. It
+    /// holds the asymmetry of the path as well as that of the surface.
+    ///
+    /// The difference has a series in `h²` like the two determinants. A leading
+    /// term `c h²` leaves `c h_j²` at the last measured level, and each step
+    /// between two levels gives a value of `c`. The largest of them is charged
+    /// with the square of the step length one level before, which covers what
+    /// the higher terms add. The last term is the rounding `F` of both
+    /// determinants.
+    fn reflection_error(&mut self, levels: &[TableLevel]) -> Result<f64, SiError> {
+        let Some(reflection) = self.quarter_reflection.take() else {
+            return Ok(0.0);
+        };
+        let column_bar = self.ln_bar;
+        let error = self.measure_reflection(levels);
+        self.ln_bar = column_bar;
+        self.quarter_reflection = Some(reflection);
+        error
+    }
+
+    fn measure_reflection(&mut self, levels: &[TableLevel]) -> Result<f64, SiError> {
+        let mut last: Option<(f64, f64)> = None;
+        let (mut coefficient, mut remainder, mut rounding) = (0.0_f64, None, 0.0_f64);
+        for level in levels.iter().take(REFLECTION_LEVELS) {
+            self.expect_level(level.mesh)?;
+            let odd = sector_log_det(self, level.mesh, None)?;
+            let even = sector_log_det(self, level.mesh, odd.state.as_ref())?;
+            let change = 0.5 * precise(odd.value + even.value - level.value);
+            if !change.is_finite() {
+                return Err(SiError::runtime(
+                    "the error of the reflection was not finite",
+                ));
+            }
+            let h2 = level.mesh.forward.0.powi(2);
+            if let Some((h2_before, before)) = last {
+                coefficient = coefficient.max((change - before).abs() / (h2_before - h2));
+                remainder = Some(coefficient * h2_before);
+            }
+            rounding = rounding.max(2.0 * level.roundoff);
+            last = Some((h2, change));
+        }
+        match (last, remainder) {
+            (Some((_, change)), Some(remainder)) => Ok(change.abs() + remainder + rounding),
+            _ => Err(SiError::runtime(
+                "the error of the reflection needs two levels of the determinant",
+            )),
+        }
+    }
+
     /// Changes on the first levels, until there are `enough`.
     fn independent_changes(
         &mut self,
@@ -6661,6 +6734,7 @@ where
         let mut table: Vec<TwoFloat> = Vec::new();
         let mut gaps = DiagonalGaps::periodic(problem.precise, options.fairgrieve_jepson);
         let mut levels: Vec<TableLevel> = Vec::new();
+        prop.first_legs.clear();
         let mut level = 0usize;
         let refusal = 'levels: loop {
             level += 1;
@@ -6777,6 +6851,7 @@ where
                     }
                     within_noise_limit(level, noise)?;
                     let product_change = prop.product_change(&levels, tol);
+                    let reflection_error = prop.reflection_error(&levels)?;
                     return Ok(SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
@@ -6790,6 +6865,7 @@ where
                         neumann_cond: Some(even.cond),
                         kink_schur_abs: Some(even.kink_schur_abs),
                         product_change,
+                        reflection_error,
                     });
                 }
                 // More levels do not lower the rounding, and a diagnostic
@@ -6852,6 +6928,7 @@ where
                         noise => truncation + noise,
                     };
                     within_noise_limit(at + 1, bar)?;
+                    let reflection_error = prop.reflection_error(&levels)?;
                     let level = &levels[at];
                     let [dirichlet, neumann, kink] = level.conditions;
                     return Ok(SectorDet {
@@ -6867,6 +6944,7 @@ where
                         neumann_cond: Some(neumann),
                         kink_schur_abs: Some(kink),
                         product_change: None,
+                        reflection_error,
                     });
                 }
             }

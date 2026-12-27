@@ -380,10 +380,12 @@ pub struct ColdOptions<'trace> {
     /// None mode leaves `a` unread in the basis. A nonzero `a` still selects
     /// ladder version 10.
     pub amplitude_coefficient: f64,
-    /// Largest bar of `ln κ`: a rate with a larger one is refused. Only the
-    /// noise of the products may put it above, in the determinant by up to 0.01
-    /// and in the measured error of the orbit. Half of it is the allowance of
-    /// the orbit and the other half that of the determinant, except with
+    /// Largest bar of `ln κ`: a rate with a larger one is refused. Only two
+    /// errors may put it above. One is the noise of the products, in the
+    /// determinant by up to 0.01 and in the measured error of the orbit. The
+    /// other is what the cosine series leaves out of an orbit that started from
+    /// a finished one and whose force jumps. Half of it is the allowance of the
+    /// orbit and the other half that of the determinant, except with
     /// [`CertifyOptions::strict`], which has tighter ones of its
     /// own. A rate that is refused with a larger target than the default is
     /// computed again with the default. A ladder checkpoint does not store the
@@ -2541,6 +2543,10 @@ struct LastCorrection {
     size: f64,
     /// Estimated distance of the point from the orbit, in lengths of `step`.
     left: f64,
+    /// What the basis leaves out of the orbit, in lengths of `step`.
+    beyond: f64,
+    /// Whether the point holds this correction and must not take it again.
+    taken: bool,
 }
 
 impl LastCorrection {
@@ -2551,12 +2557,20 @@ impl LastCorrection {
             step,
             size,
             left: 1.0 / (1.0 - theta) + rel,
+            beyond: 0.0,
+            taken: false,
         }
+    }
+
+    /// Distance of the point from the orbit without a cut in the basis, in
+    /// lengths of `step`.
+    fn distance(&self) -> f64 {
+        self.left + self.beyond
     }
 
     /// Whether the orbit is so close that its error is not worth measuring.
     fn negligible(&self, tol: f64) -> bool {
-        self.left * self.size * LARGEST_ORBIT_FACTOR <= ORBIT_ERROR_SHARE * tol
+        self.distance() * self.size * LARGEST_ORBIT_FACTOR <= ORBIT_ERROR_SHARE * tol
     }
 }
 
@@ -4479,12 +4493,17 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     ///
     /// The interpolated search has no surface Jacobian for that measurement. It
     /// takes the correction or keeps its basis.
+    ///
+    /// The correction does not show the modes beyond the doubled basis. They
+    /// are `beyond` times as large: nothing where the series falls fast, and
+    /// [`TAIL_BEHIND_A_JUMP`] where the force jumps.
     fn take_tail(
         &mut self,
         corrected: Corrected,
         lifted: Point,
         fine: Local,
         shift: f64,
+        beyond: f64,
         tol: f64,
         strict: bool,
     ) -> Result<Corrected, SiError> {
@@ -4506,15 +4525,17 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let point = self.moved(&lifted, &tail);
         let local = self.local(&point)?;
         let contraction = inf_norm(&local.rq)? / inf_norm(&fine.rq)?;
-        let (point, mut local, last) = if contraction <= HALVING {
+        let (point, mut local, mut last) = if contraction <= HALVING {
             let mut last = LastCorrection::untaken(step, size, contraction, rel);
             last.left -= 1.0;
+            last.taken = true;
             (point, local, last)
         } else if self.interpolation.is_some() {
             return Ok(corrected);
         } else {
             (lifted, fine, LastCorrection::untaken(step, size, 0.0, rel))
         };
+        last.beyond = beyond;
         let residual_norm = inf_norm(&self.scaled(&local.eval.residual, k_count))?;
         let contraction_diagnostic = Some(last.left * last.size);
         local.correction = self.interpolation.is_none().then_some(last);
@@ -4609,6 +4630,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         step: self.scaled(&last, k_count),
                         size,
                         left: diagnostic / size,
+                        beyond: 0.0,
+                        taken: diagnostic < size,
                     });
                     return Ok(TerminalStage::Settled {
                         point: trial,
@@ -6235,6 +6258,43 @@ fn declared_kink_schur(
     .resolved()?)
 }
 
+/// Cosines of the basis in which the index of a point is counted.
+///
+/// An orbit behind a jump of the force was accepted before the doubling that
+/// measures its tail. Its index is that of the accepted basis: the matrix of
+/// the doubled one takes eight times as long to diagonalize.
+fn index_cosines(point: &Point, local: &Local) -> usize {
+    match &local.correction {
+        Some(last) if last.beyond > 0.0 => point.k_count / 2,
+        _ => point.k_count,
+    }
+}
+
+/// The rigid directions of `local` in the first `k_count` cosines.
+fn index_rigid(
+    point: &Point,
+    local: &Local,
+    k_count: usize,
+    d: usize,
+) -> Result<Vec<Vec<f64>>, SiError> {
+    let mut rigid = local.rigid.clone();
+    if rigid
+        .iter()
+        .any(|direction| direction.len() != point.k_count * d)
+    {
+        return Err(SiError::runtime(
+            "a rigid generator does not match the Jacobian",
+        ));
+    }
+    if k_count < point.k_count {
+        for direction in &mut rigid {
+            direction.truncate(k_count * d);
+        }
+        orthonormal_generators(&mut rigid, k_count * d)?;
+    }
+    Ok(rigid)
+}
+
 /// Negative inertia of `P D^{-1} J D^{-1} P`.
 ///
 /// `J` is the chirped action Jacobian. `D` is the mass on each coefficient
@@ -6251,8 +6311,9 @@ fn projected_morse_index<P: Pes>(
     resolution: MorseResolution,
 ) -> Result<ProjectedMorse, SiError> {
     let d = masses.len();
-    let k_count = point.k_count;
+    let k_count = index_cosines(point, local);
     let n = k_count * d;
+    let rigid = index_rigid(point, local, k_count, d)?;
     let nodal = match (measured, &local.curvature) {
         (Some(measured), _) => Some(measured),
         (None, Some(_)) => None,
@@ -6290,15 +6351,8 @@ fn projected_morse_index<P: Pes>(
             weighted[column * n + row] = mean;
         }
     }
-    for direction in &local.rigid {
-        if direction.len() != n {
-            return Err(SiError::runtime(
-                "a rigid generator does not match the Jacobian",
-            ));
-        }
-    }
     let raw_values = linalg::eigvalsh_values(&weighted, n)?;
-    let mut projected = project_symmetric(&weighted, n, &local.rigid);
+    let mut projected = project_symmetric(&weighted, n, &rigid);
     let mut scale = 0.0_f64;
     for i in 0..n {
         scale = scale.max(projected[i * n + i].abs());
@@ -6311,7 +6365,7 @@ fn projected_morse_index<P: Pes>(
     if scale == 0.0 {
         scale = 1.0;
     }
-    for direction in &local.rigid {
+    for direction in &rigid {
         for row in 0..n {
             let left = scale * direction[row];
             for column in 0..n {
@@ -6334,7 +6388,7 @@ fn projected_morse_index<P: Pes>(
         {
             return Err(SiError::numeric(NumericRefusal::UncertifiedRate));
         }
-        let xphi = chirp::grid_series(&point.coeff, k_count, d, &local.grid, 1)?;
+        let xphi = chirp::grid_series(&point.coeff, point.k_count, d, &local.grid, 1)?;
         let nodes = local.grid.nodes();
         let mut xdot = vec![0.0; nodes * d];
         let mut durations = Vec::with_capacity(nodes);
@@ -6354,7 +6408,7 @@ fn projected_morse_index<P: Pes>(
             }
         }
         let mut vkink = crate::dct::cc_project(&xdot, local.grid.m, k_count, d, PI)?;
-        project(&mut vkink, &local.rigid);
+        project(&mut vkink, &rigid);
         let vnorm = norm(&vkink);
         if xdot.iter().any(|value| !value.is_finite())
             || durations.iter().any(|value| !value.is_finite())
@@ -6369,7 +6423,7 @@ fn projected_morse_index<P: Pes>(
             for val in &mut vkink {
                 *val /= vnorm;
             }
-            let mut basis_with_kink = local.rigid.clone();
+            let mut basis_with_kink = rigid.clone();
             basis_with_kink.push(vkink.clone());
             let mut trans = project_symmetric(&weighted, n, &basis_with_kink);
             for direction in &basis_with_kink {
@@ -6395,10 +6449,10 @@ fn projected_morse_index<P: Pes>(
             // (Cauchy interlacing). With every eigenvalue of the deflated
             // matrix resolved, one open eigenvalue is the kink's own, and the
             // sign of its Schur complement below counts it.
-            if raw.unresolved > local.rigid.len() + 1 {
+            if raw.unresolved > rigid.len() + 1 {
                 return Err(SiError::unresolved_morse(
                     raw.negative,
-                    raw.unresolved - local.rigid.len(),
+                    raw.unresolved - rigid.len(),
                     tolerance,
                     raw.smallest_abs,
                 ));
@@ -6416,7 +6470,7 @@ fn projected_morse_index<P: Pes>(
                 psi_dot_star[a] =
                     (xdot[(t_star + 1) * d + a] - xdot[(t_star - 1) * d + a]) / dt_span;
             }
-            let sigma_fj = if local.rigid.is_empty() {
+            let sigma_fj = if rigid.is_empty() {
                 sector_det::fj_grid_kink_schur(
                     &durations,
                     &curvatures,
@@ -6601,10 +6655,10 @@ fn projected_morse_index<P: Pes>(
                     restricted.smallest_abs,
                 ));
             }
-            if raw.unresolved > local.rigid.len() {
+            if raw.unresolved > rigid.len() {
                 return Err(SiError::unresolved_morse(
                     raw.negative,
-                    raw.unresolved - local.rigid.len(),
+                    raw.unresolved - rigid.len(),
                     tolerance,
                     raw.smallest_abs,
                 ));
@@ -6624,7 +6678,7 @@ fn projected_morse_index<P: Pes>(
     // Nested principal spaces give an a-posteriori geometric-tail gate for
     // the lowest Ritz value. This certifies the observed finite-basis
     // contraction; it is not an infinite-dimensional convergence proof.
-    let widths = nested_morse_widths(point.k_count, d)?;
+    let widths = nested_morse_widths(k_count, d)?;
     let mut values = [0.0; 3];
     let mut arithmetic = [0.0; 3];
     for (level, width) in widths.into_iter().enumerate() {
@@ -7862,6 +7916,8 @@ impl ColdOrbit {
             step: last.step.clone(),
             size: last.size,
             left,
+            beyond: last.beyond,
+            taken: left < 1.0,
         });
         let total = |a: u64, b: u64| {
             a.checked_add(b)
@@ -8439,10 +8495,12 @@ fn correct_seeded_orbit<P: Pes>(
         let coarse = lift(&corrected.local.rq, corrected.point.k_count, d, k_new);
         let shift = sup_abs_diff(&fine.rq, &coarse)?;
         if shift <= target {
-            corrected = machine.take_tail(corrected, lifted, fine, shift, tol, strict)?;
+            corrected = machine.take_tail(corrected, lifted, fine, shift, 0.0, tol, strict)?;
             break;
         }
         if !strict && machine.rough_doubling_holds(&fine, &coarse, shift, shift_before, tol)? {
+            let beyond = TAIL_BEHIND_A_JUMP;
+            corrected = machine.take_tail(corrected, lifted, fine, shift, beyond, tol, strict)?;
             break;
         }
         shift_before = shift;
@@ -8506,6 +8564,11 @@ fn correct_seeded_orbit<P: Pes>(
 /// out, at least, when the force has no jump along the orbit. A jump leaves a
 /// tail in `1 / k`, which a doubling only halves.
 const SMOOTH_FALL: f64 = 0.25;
+
+/// What the modes beyond a doubled basis move an orbit whose force jumps, in
+/// units of what the doubling moved it. A doubling halves the residual that is
+/// left out, so all later ones add as much as the last.
+const TAIL_BEHIND_A_JUMP: f64 = 1.0;
 
 /// Whether the residual that the doubling to `k_new` cosines adds, `shift`,
 /// falls too slowly against `before`, that of the doubling before, for a force
@@ -9982,7 +10045,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         let shift = sup_abs_diff(&fine.rq, &coarse)?;
         let within_target = shift <= target;
         if asymptotic_cosine_gate(within_target, doublings, shift, target, tol)? {
-            corrected = machine.take_tail(corrected, lifted, fine, shift, tol, false)?;
+            corrected = machine.take_tail(corrected, lifted, fine, shift, 0.0, tol, false)?;
             break;
         }
         if machine.rough_doubling_holds(
@@ -10309,6 +10372,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
                     lifted,
                     fine,
                     shift,
+                    0.0,
                     tol,
                     options.certify.strict,
                 )?);
@@ -10975,7 +11039,7 @@ fn march_to<P: Pes>(
                 };
                 if residual_rung_holds(shift, target, slope_raise) {
                     break Some(if terminal {
-                        machine.take_tail(c, lifted, fine, shift, last_tol, strict)?
+                        machine.take_tail(c, lifted, fine, shift, 0.0, last_tol, strict)?
                     } else {
                         c
                     });
@@ -13295,7 +13359,7 @@ fn finish_with_hill<P: Pes>(
                 let here = matched_at(match_at)?;
                 sector_det::sector_ratio_change(&here, &other, pes, panels, sector_options)?
             };
-            (orbit_error(change + rest, correction.left)?, products)
+            (orbit_error(change + rest, correction.distance())?, products)
         }
     };
     let det_hvps = det_hvps
@@ -13311,7 +13375,7 @@ fn finish_with_hill<P: Pes>(
     // falls with the correction while the asymmetry does not.
     if let Some(correction) = measured.filter(|correction| {
         reflection.is_none()
-            && correction.left >= 1.0
+            && !correction.taken
             && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
     }) {
         let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
@@ -13353,7 +13417,10 @@ fn finish_with_hill<P: Pes>(
     // shows, so a smaller measured error does not lower the bar.
     let orbit_bar = tol.max(orbit_error);
     // The products can be all of it then, and their noise refuses no rate here.
-    let noise_bar = if orbit_error <= products_error {
+    // Nor does the slow series of an orbit whose force jumps, which more cosines
+    // hardly shorten.
+    let behind_a_jump = measured.is_some_and(|correction| correction.beyond > 0.0);
+    let noise_bar = if orbit_error <= products_error || behind_a_jump {
         noise_bar + (orbit_bar - tol)
     } else {
         noise_bar
@@ -13381,7 +13448,8 @@ fn finish_with_hill<P: Pes>(
         saddle_roundoff,
     ]);
     let exceeds_share = strict && orbit_bar.max(det_bar) > 0.5 * limit;
-    // The noise of the products has a limit of its own.
+    // The noise of the products has a limit of its own, and `noise_bar` also
+    // holds what a jump of the force leaves out of the orbit.
     let refuse_total = |total: f64| -> Result<(), SiError> {
         if !total.is_finite() || exceeds_share || total - noise_bar > limit {
             Err(SiError::runtime(format!(
@@ -25884,6 +25952,70 @@ pub(crate) mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// A Gaussian barrier whose force jumps by `jump` where `x = past`, while
+    /// its product does not see the jump, as on the CBE surface.
+    struct JumpingBarrier {
+        barrier: SteepGaussian,
+        past: f64,
+        jump: f64,
+    }
+
+    impl Pes for JumpingBarrier {
+        fn evaluate(&mut self, xs: &[f64], n: usize, dof: usize, deriv: u8) -> PesDeriv {
+            let mut out = self.barrier.evaluate(xs, n, dof, deriv);
+            for (at, beyond) in xs.iter().map(|x| self.past - x).enumerate() {
+                if beyond > 0.0 {
+                    out.energy[at] -= self.jump * beyond;
+                    if let Some(gradient) = &mut out.gradient {
+                        gradient[at] += self.jump;
+                    }
+                }
+            }
+            out
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.barrier.directional(x, v)
+        }
+    }
+
+    /// The second rate of a ladder starts from the orbit of the first. Behind a
+    /// jump of the force its search stops while the cosine series still falls
+    /// slowly. It left out the correction for the added cosines and was off by
+    /// 7.5e-5 with a bar of 5.1e-5. What the later cosines add is in the bar
+    /// now, and a bar above the target refuses no rate here. The reference is
+    /// the same ladder from 384 cosines. It lacks the jump in the determinant as
+    /// this rate does: the quadrature of the periodic orbit gives 1.593306.
+    #[test]
+    fn a_ladder_rate_behind_a_jump_holds_what_its_cosines_leave() -> Result<(), SiError> {
+        let (opacity, crossover, kelvin) = (1.5345, 1182.201, 1116.4035);
+        let thermal = crate::units::KB_HARTREE * crossover;
+        let barrier = SteepGaussian::new(opacity * thermal, 0.0, opacity);
+        let mut surface = JumpingBarrier {
+            past: -0.3088 * barrier.width,
+            jump: 0.012324 * barrier.height / barrier.width,
+            barrier,
+        };
+        let system = surface.barrier.system();
+        let betas =
+            [0.5 * (kelvin + crossover), kelvin].map(|t| 1.0 / (crate::units::KB_HARTREE * t));
+        let rate = cold_ladder(&mut surface, &system, &betas, ColdLadderRoute::BetaRecycled)
+            .pop()
+            .expect("a row for each temperature")?;
+        let error = (rate.log_kappa - 1.568_403).abs();
+        assert!(error <= rate.bar, "{error:e} against {:e}", rate.bar);
+        assert!(
+            rate.bar > ColdOptions::default().ln_kappa_target && rate.bar < 5e-4,
+            "{:e}",
+            rate.bar
+        );
         Ok(())
     }
 

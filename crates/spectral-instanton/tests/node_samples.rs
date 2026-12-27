@@ -548,10 +548,15 @@ fn an_imaginary_time_outside_one_period_is_refused() {
         ),
         "an imaginary time lies outside one period"
     );
-    assert_eq!(
-        value_message(cosine_velocity(&coeff, 2, 1, beta, &[-1.0]).expect_err("negative time")),
-        "an imaginary time lies outside one period"
-    );
+    for outside in [-1.0, 2.0 * beta, 4e17] {
+        assert_eq!(
+            value_message(
+                cosine_velocity(&coeff, 2, 1, beta, &[outside]).expect_err("outside the period")
+            ),
+            "an imaginary time lies outside one period",
+            "{outside:e}"
+        );
+    }
     assert_eq!(
         value_message(cosine_velocity(&coeff, 2, 1, beta, &[]).expect_err("empty")),
         "an imaginary time is missing"

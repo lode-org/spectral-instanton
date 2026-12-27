@@ -910,11 +910,11 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{refused, BendSummary, RotationSummary};
     use super::*;
 
-    fn row(plain: f64, integrated: f64) -> RateRecord {
+    pub(in crate::workflow) fn row(plain: f64, integrated: f64) -> RateRecord {
         let mut row = refused(60.0, SiError::runtime("none"), Instant::now());
         row.status = "ok";
         row.refusal = None;

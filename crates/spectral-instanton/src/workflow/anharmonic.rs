@@ -886,10 +886,12 @@ impl Base {
         }
         // Where the row recommends the plain rate, the uniform one agrees with it
         // within a bar that is wider than the one here. What the continued shape
-        // and the choice of orbits change is not in the correction.
+        // and the choice of orbits change is not in the correction. What the uniform
+        // rate can have of the push of the zero-point energy is in it.
         let uniform = row.uniform.as_ref().and_then(|own| {
             let parts = [own.bar.continuation, own.bar.orbits, own.bar.numerical];
-            Some((own.ln_kappa?, parts.into_iter().sum()))
+            let without_push = own.ln_kappa? - own.zero_point_push.unwrap_or(0.0);
+            Some((without_push, parts.into_iter().sum()))
         });
         let (formula, ln_kappa, bar) = match uniform {
             Some((ln_kappa, bar)) => (Formula::Uniform, ln_kappa, bar),
@@ -996,6 +998,19 @@ mod tests {
     use std::f64::consts::PI;
 
     const CROSSOVER: f64 = 300.0;
+
+    #[test]
+    fn the_push_of_the_zero_point_energy_counts_once() {
+        let mut row = crossover::tests::row(1.0, 0.8);
+        row.uniform = Some(crossover::UniformSummary {
+            ln_kappa: Some(2.0),
+            zero_point_push: Some(0.3),
+            ..Default::default()
+        });
+        assert_eq!(Base::of(&row).unwrap().ln_kappa, 1.7);
+        row.uniform.as_mut().unwrap().zero_point_push = None;
+        assert_eq!(Base::of(&row).unwrap().ln_kappa, 2.0);
+    }
 
     /// The barrier `y/(1+y) V∞ + 4 V0 y/(1+y)²` with the given `V1/kTc` and
     /// `V∞/V1`, in atomic units.

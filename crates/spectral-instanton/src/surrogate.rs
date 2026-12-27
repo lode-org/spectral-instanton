@@ -41,6 +41,7 @@ use crate::cold::{cold_ln_kappa_with_orbit, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
 use crate::interpolated::{chebyshev_lobatto, ScatteredTable, Path};
 use crate::linalg::eigh;
+use crate::line::MolecularLine;
 use crate::step_error::{measured_step_error, MeasuredAlong, Orbit};
 use crate::pes::{whole_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
 
@@ -396,31 +397,18 @@ struct Learnt {
     measured: usize,
 }
 
-/// Largest distance of an atom from the line of a collinear geometry, by the
-/// length of the molecule.
-const ON_AXIS: f64 = 1e-9;
-
-/// Direction of the line that all atoms lie on.
+/// Direction of the line that the atoms of a linear molecule lie on.
 ///
 /// Noise in the forces has components that this symmetry forbids. They would
 /// bend the orbit of a linear molecule a little, and the rotation about a line
 /// that is almost straight is singular.
 fn axis(x: &[f64]) -> Option<[f64; 3]> {
-    let from = |atom: &[f64]| [atom[0] - x[0], atom[1] - x[1], atom[2] - x[2]];
-    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let arm = (x.chunks_exact(3).map(from)).max_by(|a, b| dot(*a, *a).total_cmp(&dot(*b, *b)))?;
-    let length = dot(arm, arm).sqrt();
-    if length <= 0.0 {
+    // One atom, or several at one place, have no direction.
+    if x.chunks_exact(3).all(|atom| atom == &x[..3]) {
         return None;
     }
-    let axis = arm.map(|value| value / length);
-    (x.chunks_exact(3).map(from))
-        .all(|arm| {
-            let along = dot(arm, axis);
-            let off = [0, 1, 2].map(|c| arm[c] - along * axis[c]);
-            dot(off, off).sqrt() <= ON_AXIS * length
-        })
-        .then_some(axis)
+    let line = MolecularLine::through(x).ok()?;
+    line.is_linear().then_some(line.axis)
 }
 
 /// The gradient that a collinear geometry can have.
@@ -1407,6 +1395,12 @@ mod tests {
         let mut bent = x.clone();
         bent[1] += 1e-4;
         assert!(axis(&bent).is_none());
+        // Off the line by what the count of the rotations allows.
+        let mut turned = x.clone();
+        turned[1] += 4e-6;
+        assert!(axis(&turned).is_some());
+        assert!(axis(&x[..3]).is_none());
+        assert!(axis(&[1.0; 6]).is_none());
 
         let mut gradient = on_line([0.3, -0.2, 0.1])
             .iter()

@@ -24,7 +24,7 @@ pub const BENT_DISTANCE: f64 = 1e-2;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MolecularLine {
     centre: [f64; 3],
-    axis: [f64; 3],
+    pub axis: [f64; 3],
     /// Largest distance of an atom from the line, in bohr.
     pub off_axis: f64,
     /// Largest `off_axis` of a linear molecule.

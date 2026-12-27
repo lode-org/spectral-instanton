@@ -26,7 +26,7 @@ use crate::step_error::{
     extrapolation, ln_kappa_step_error, product_noise, saddle_step_error, step_error_products,
     Orbit, Row,
 };
-use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
+use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE, KB_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, BendRate, BendSettings, CbePes, CertifyOptions, ColdCurvature,
     ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, ForceNoise, GaussianOrbit,
@@ -1341,7 +1341,8 @@ fn run_surface(
                 .first()
                 .copied()
                 .ok_or_else(|| SiError::runtime("CBE returned no saddle energy"))?;
-            check_translation(&config.system, geometry, |x| {
+            let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+            check_translation(&config.system, geometry, softest, |x| {
                 let point = pes.evaluate(x, 1, x.len(), 1);
                 point
                     .gradient
@@ -1372,7 +1373,8 @@ fn run_surface(
                 use_whole_hessians(&mut pes, &stats)?;
             }
             let energy = pes.settled(&geometry.coordinates_bohr)?.0;
-            check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
+            let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+            check_translation(&config.system, geometry, softest, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
                 command,
@@ -1419,7 +1421,8 @@ fn run_surface(
             report.charge = Some(opened.charge);
             let (mut pes, surface) = (opened.gate, opened.handle);
             let energy = pes.one(&geometry.coordinates_bohr)?.0;
-            check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
+            let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+            check_translation(&config.system, geometry, softest, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
                 command,
@@ -1458,7 +1461,8 @@ fn run_surface(
                 let (mut oracle, oracle_stats, source) = build_oracle(oracle, geometry)?;
                 report.hvp = source;
                 let energy = oracle.saddle_energy(&geometry.coordinates_bohr)?;
-                check_translation(&config.system, geometry, |x| oracle.gradient(x))?;
+                let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+                check_translation(&config.system, geometry, softest, |x| oracle.gradient(x))?;
                 let hessian = read_f64_inline(saddle_hessian)?;
                 let policy = if *hill_true {
                     crate::HillPolicy::True
@@ -1689,11 +1693,23 @@ fn orbit_atoms<'a>(config: &'a WorkflowConfig, geometry: &'a Geometry) -> OrbitA
     }
 }
 
+/// Force constant of the weakest hold of the whole system that matters at the
+/// lowest of the temperatures. A crossover there has a barrier with the
+/// frequency `2π k T`, and a hold far below it does not differ from none.
+fn softest_hold(temperatures: &[f64], masses_au: &[f64]) -> f64 {
+    const SHARE: f64 = 1e-3;
+    let lowest = temperatures.iter().copied().fold(f64::INFINITY, f64::min);
+    let total: f64 = masses_au.iter().step_by(3).sum();
+    SHARE * total * (std::f64::consts::TAU * KB_HARTREE * lowest).powi(2)
+}
+
 /// Hold `system.periodic` against the surface: free translations must be left
 /// out of the rate, and the vibrations of a held system must stay in it.
+/// `softest` is that of [`translation`].
 fn check_translation(
     system: &SystemConfig,
     geometry: &Geometry,
+    softest: f64,
     mut gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
 ) -> Result<(), SiError> {
     if geometry.has_fixed() {
@@ -1704,7 +1720,7 @@ fn check_translation(
         return Ok(());
     }
     match (
-        translation(&geometry.coordinates_bohr, &mut gradient)?,
+        translation(&geometry.coordinates_bohr, softest, &mut gradient)?,
         system.periodic,
     ) {
         (Translation::Free, false) => Err(SiError::value(
@@ -7343,6 +7359,14 @@ mod tests {
     }
 
     #[test]
+    fn the_softest_hold_follows_the_lowest_temperature() {
+        // Hydrogen: 2.9e-10 hartree/bohr^2 has its crossover at 0.02 K.
+        let hold = softest_hold(&[300.0, 0.02], &[1837.15; 3]);
+        assert!((hold / 2.9e-13 - 1.0).abs() < 0.01, "{hold:e}");
+        assert_eq!(softest_hold(&[], &[1837.15; 3]), f64::INFINITY);
+    }
+
+    #[test]
     fn a_periodic_system_needs_a_surface_that_repeats_its_atoms() {
         let version = r#"{"con_spec_version":2}"#;
         let crystal = con_with_cell("repeats", version, "8.0 8.0 8.0", "90.0 90.0 90.0");
@@ -7376,8 +7400,9 @@ mod tests {
         let held = [true, true, true, false, false, false];
         for fixed in [[false; 6], held] {
             geometry.fixed = fixed.to_vec();
-            check_translation(&system, &geometry, pair(true)).expect("a crystal");
-            let error = check_translation(&system, &geometry, pair(false)).expect_err("isolated");
+            check_translation(&system, &geometry, 1.0, pair(true)).expect("a crystal");
+            let error =
+                check_translation(&system, &geometry, 1.0, pair(false)).expect_err("isolated");
             assert!(error.to_string().contains("does not repeat"), "{error}");
         }
 
@@ -7386,7 +7411,7 @@ mod tests {
             (forces.iter_mut().zip(x)).for_each(|(force, x)| *force += x);
             Ok(forces)
         };
-        let error = check_translation(&system, &geometry, spring).expect_err("a fixed point");
+        let error = check_translation(&system, &geometry, 1.0, spring).expect_err("a fixed point");
         assert!(error.to_string().contains("does not repeat"), "{error}");
 
         let layer = |x: &[f64]| {
@@ -7396,7 +7421,7 @@ mod tests {
             Ok(forces)
         };
         geometry.periodic_axes = [true, true, false];
-        check_translation(&system, &geometry, layer).expect("a slab with an open axis");
+        check_translation(&system, &geometry, 1.0, layer).expect("a slab with an open axis");
 
         let home = geometry.coordinates_bohr.clone();
         let bounded = |x: &[f64]| {
@@ -7405,7 +7430,7 @@ mod tests {
             }
             pair(true)(x)
         };
-        let error = check_translation(&system, &geometry, bounded).expect_err("not checked");
+        let error = check_translation(&system, &geometry, 1.0, bounded).expect_err("not checked");
         assert!(error.to_string().contains("cannot be checked"), "{error}");
         assert!(error.to_string().contains("outside the cell"), "{error}");
 

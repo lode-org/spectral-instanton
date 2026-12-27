@@ -2076,10 +2076,13 @@ fn no_exact_result() -> NoResult {
 
 impl Solved {
     /// Logarithm of the integral over the time divided by its leading order, in `N(E)` for a
-    /// row at an energy.
+    /// row at an energy. There the factor at the temperature of the path does not replace a
+    /// missing one: it belongs to another integral.
     fn log_factor(&self) -> Option<f64> {
-        let at_temperature = || self.check.quadratic.as_ref()?.log_factor();
-        self.log_time_factor.or_else(at_temperature)
+        match self.next_order {
+            Some(_) => self.log_time_factor,
+            None => self.check.quadratic.as_ref()?.log_factor(),
+        }
     }
 
     fn log_ratio_to_exact(&self) -> Option<f64> {
@@ -4037,6 +4040,17 @@ mod tests {
         assert_eq!(only.warning, None);
         let [second, only] = [second, only].map(|row| row.ln_rate.unwrap());
         assert!((second - only).abs() < 1e-3, "{second} {only}");
+    }
+
+    /// The integral at the temperature of the path is not the one of a row at an energy.
+    #[test]
+    fn a_row_at_an_energy_gives_no_factor_of_a_temperature() {
+        let row = pyramid([LIGHT, HEAVY, HEAVY], false).energy_row(3.0, None, 1e-4);
+        assert_ne!(row.status, "refused", "{:?}", row.refusal);
+        assert_eq!(row.time_integral_factor, None);
+        let warning = row.warning.unwrap();
+        assert!(!warning.contains("times the integral"), "{warning}");
+        assert!(warning.contains("not known in full"), "{warning}");
     }
 
     #[test]

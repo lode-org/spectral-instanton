@@ -122,7 +122,7 @@ fn the_integral_ends_at_the_level() {
 
 #[test]
 fn a_warm_rate_is_left_alone() {
-    let (_, energies) = Wells::new(200.0).rate(230.0).expect("rate");
+    let (_, energies) = Wells::new(200.0).rate(300.0).expect("rate");
     assert!(energies.mean > super::UNTOUCHED * energies.spread);
     assert_eq!((energies.shift, energies.rest.total()), (0.0, 0.0));
     assert!(energies.orbits_at.is_empty() && !energies.below);

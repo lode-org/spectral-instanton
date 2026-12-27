@@ -447,16 +447,21 @@ impl Threshold {
             }));
         }
 
-        let whole = self.over(&orbits, orbit, &orbits)?;
-        let mut change = 0.0_f64;
-        if orbits.len() > LEAST_ORBITS {
-            for skip in 1..orbits.len() - 1 {
-                let mut fewer = orbits.clone();
-                fewer.remove(skip);
-                let other = self.over(&fewer, orbit, &orbits)?;
-                change = change.max((other.ln - whole.ln).abs());
+        // Where the energy flattens out above the level, the polynomials can turn
+        // before the coldest orbit. Without it the tail beyond the next one
+        // stands for those energies, and what it leaves open goes into the bar.
+        let (whole, change) = loop {
+            match self.with_change(&orbits, orbit) {
+                Ok(found) => break found,
+                Err(error) => {
+                    let colder = orbits[orbits.len() - 1].ratio > orbit.ratio;
+                    if !colder || orbits.len() == LEAST_ORBITS {
+                        return Err(error);
+                    }
+                    orbits.pop();
+                }
             }
-        }
+        };
         if let Some(own) = whole.own {
             energies.mean = own.mean;
             energies.spread = own.variance.sqrt();
@@ -471,6 +476,21 @@ impl Threshold {
             .filter(|ratio| *ratio != orbit.ratio)
             .collect();
         Ok(())
+    }
+
+    /// The integral, and the largest change when one orbit is dropped.
+    fn with_change(&self, orbits: &[OwnOrbit], row: &OwnOrbit) -> Result<(Integral, f64), SiError> {
+        let whole = self.over(orbits, row, orbits)?;
+        let mut change = 0.0_f64;
+        if orbits.len() > LEAST_ORBITS {
+            for skip in 1..orbits.len() - 1 {
+                let mut fewer = orbits.to_vec();
+                fewer.remove(skip);
+                let other = self.over(&fewer, row, orbits)?;
+                change = change.max((other.ln - whole.ln).abs());
+            }
+        }
+        Ok((whole, change))
     }
 
     /// Integral of `N(E) e^{-βE}` from the level to the energy at the coldest

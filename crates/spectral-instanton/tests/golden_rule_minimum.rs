@@ -246,6 +246,9 @@ fn the_error_holds_the_noise_of_the_forces() {
         let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
         assert!((least..8.0).contains(&ratio), "{kind}: {ratio}");
         let smallest = found.iter().map(|row| row[1]).fold(f64::INFINITY, f64::min);
-        assert!(3.0 * mean(&|row| row[0] - exact) < smallest, "{kind}: {smallest}");
+        assert!(
+            3.0 * mean(&|row| row[0] - exact) < smallest,
+            "{kind}: {smallest}"
+        );
     }
 }

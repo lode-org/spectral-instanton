@@ -213,7 +213,9 @@ impl Channel<'_> {
         let mut left = 0.0_f64;
         // The fluctuations mostly grow towards the reactant.
         let mut lift = match found.filter(|_| own.is_some()) {
-            Some(found) => found.lift.abs().clamp(0.5 * FIRST_LIFT * unit, unit) * found.lift.signum(),
+            Some(found) => {
+                found.lift.abs().clamp(0.5 * FIRST_LIFT * unit, unit) * found.lift.signum()
+            }
             None => -FIRST_LIFT * unit,
         };
         for _ in 0..MOST_LIFTS {
@@ -267,7 +269,9 @@ impl Channel<'_> {
             let harmonic = || -> Option<f64> {
                 let (correlation, time) = fixed.as_ref()?;
                 let one = Carried::new(correlation, *time, None)?;
-                let all = one.correlation.log_settled(one.time, &self.free_rotation()?)?;
+                let all = one
+                    .correlation
+                    .log_settled(one.time, &self.free_rotation()?)?;
                 Some((all.log - one.behaviour.log_integral?).abs() + all.spread)
             };
             // The harmonic surface of a product that only pushes can still hold the molecule.
@@ -322,8 +326,8 @@ impl Channel<'_> {
         }
         // The turning shifts the energy of the product, and with it the phase of every later pass.
         let all = self.free_rotation().and_then(|rotation| {
-            let [own, fixed] = [&carried, &fixed]
-                .map(|one| one.correlation.log_settled(one.time, &rotation));
+            let [own, fixed] =
+                [&carried, &fixed].map(|one| one.correlation.log_settled(one.time, &rotation));
             own.zip(fixed)
         });
         match all {
@@ -380,7 +384,8 @@ impl Channel<'_> {
         let own = linalg::eigvalsh_values(&reactant, 3).ok()?;
         let (moments, axes) = linalg::eigh(&product, 3).ok()?;
         let ratio = |i: usize, j: usize| -> f64 {
-            let parts = (0..9).map(|cell| axes[cell / 3 * 3 + i] * reactant[cell] * axes[cell % 3 * 3 + j]);
+            let parts =
+                (0..9).map(|cell| axes[cell / 3 * 3 + i] * reactant[cell] * axes[cell % 3 * 3 + j]);
             parts.sum::<f64>() / (moments[i] * moments[j]).sqrt()
         };
         let ratios: Vec<f64> = (0..9).map(|cell| ratio(cell / 3, cell % 3)).collect();
@@ -397,14 +402,18 @@ impl Channel<'_> {
 /// smaller, because the time and the width of the integrand come from their differences.
 fn deviation_by_paths(points: &[Lifted], drawn: Vec<Option<DrawnChanges>>) -> Option<f64> {
     let drawn: Vec<DrawnChanges> = drawn.into_iter().collect::<Option<_>>()?;
-    let scale = drawn.iter().fold(1.0, |least: f64, one| least.min(one.scale));
+    let scale = drawn
+        .iter()
+        .fold(1.0, |least: f64, one| least.min(one.scale));
     let expected = hop_time(points)?.log;
     let changes: Result<Vec<Vec<HessianChange>>, SiError> =
         drawn.into_iter().map(|one| one.changes).collect();
     let changes = changes.and_then(|changes| {
         let change = |draw: usize| {
             let paths = points.iter().zip(&changes);
-            let noisy: Vec<Lifted> = paths.map(|(point, all)| point.changed(&all[draw])).collect();
+            let noisy: Vec<Lifted> = paths
+                .map(|(point, all)| point.changed(&all[draw]))
+                .collect();
             let found = hop_time(&noisy).ok_or_else(|| {
                 SiError::value("the integral over the time has no saddle with this noise")
             })?;
@@ -420,7 +429,10 @@ fn deviation_by_paths(points: &[Lifted], drawn: Vec<Option<DrawnChanges>>) -> Op
 fn downhill(points: &[Lifted]) -> f64 {
     let value = |point: &&Lifted| point.log_integrand();
     let by_value = |a: &&Lifted, b: &&Lifted| value(a).total_cmp(&value(b));
-    let lowest = points.iter().min_by(by_value).map_or(0.0, |point| point.lift);
+    let lowest = points
+        .iter()
+        .min_by(by_value)
+        .map_or(0.0, |point| point.lift);
     let step = FIRST_LIFT * points[0].curvature.sqrt();
     if points.iter().all(|point| point.lift <= lowest) {
         lowest + step

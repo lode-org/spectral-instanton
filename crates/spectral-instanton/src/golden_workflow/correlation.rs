@@ -191,12 +191,18 @@ pub(super) struct FreeRotation {
 impl FreeRotation {
     /// Logarithm of the classical trace for the times on both states.
     fn log_classical(ratios: &[f64], [reactant, product]: [c64; 2]) -> c64 {
-        let logs = ratios.iter().map(|ratio| (reactant + product * *ratio).ln());
+        let logs = ratios
+            .iter()
+            .map(|ratio| (reactant + product * *ratio).ln());
         logs.fold(c64::new(0.0, 0.0), |sum, log| sum - log * 0.5)
     }
 
     fn mean_ratio(&self) -> f64 {
-        let logs: Vec<f64> = self.ratios.iter().map(|ratio| ln_certified(*ratio)).collect();
+        let logs: Vec<f64> = self
+            .ratios
+            .iter()
+            .map(|ratio| ln_certified(*ratio))
+            .collect();
         exp_certified(exact_sum_f64(&logs) / logs.len() as f64)
     }
 
@@ -484,10 +490,7 @@ impl Correlation {
         let converges = |s: f64| self.log_start(s).is_some();
         let [mut low, mut high] =
             [-self.beta, 2.0 * self.beta].map(|end| bisect(from, end, converges));
-        let value = |s: f64| {
-            self.log_start(s)
-                .map_or(f64::INFINITY, |log| log + more(s))
-        };
+        let value = |s: f64| self.log_start(s).map_or(f64::INFINITY, |log| log + more(s));
         let step = 1e-6 * self.beta;
         for _ in 0..SMALLEST {
             let middle = 0.5 * (low + high);
@@ -541,7 +544,8 @@ impl Correlation {
             let share = if k == 0 { 0.5 } else { 1.0 };
             let vibrations = c64::new(angle.cos(), angle.sin()) * (share * size);
             let window = |length: f64| exp_certified(-0.5 * (t / length).powi(2));
-            let turned = (FreeRotation::log_classical(&rotation.ratios, times(t)) - classical).exp();
+            let turned =
+                (FreeRotation::log_classical(&rotation.ratios, times(t)) - classical).exp();
             for (sum, length) in sums.iter_mut().zip(windows) {
                 sum.push((vibrations * turned).re * window(length));
             }
@@ -557,7 +561,9 @@ impl Correlation {
         }
         let logs = found.map(ln_certified);
         let changes = [logs[0] - logs[2], logs[1] - logs[2], logs[4] - logs[3]];
-        let spread = changes.iter().fold(0.0, |most: f64, change| most.max(change.abs()));
+        let spread = changes
+            .iter()
+            .fold(0.0, |most: f64, change| most.max(change.abs()));
         (spread < SETTLED).then_some(Settled {
             log: start.log + logs[2],
             spread,

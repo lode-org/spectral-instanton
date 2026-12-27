@@ -152,7 +152,8 @@ pub(super) fn hop_time(points: &[Lifted]) -> Option<HopTime> {
     let factor = Polynomial::of_values(points, |point| {
         Some(point.log_integrand() - point.exponent())
     })?;
-    let at = |order: usize, time: f64| action.derivative(order, time) + factor.derivative(order, time);
+    let at =
+        |order: usize, time: f64| action.derivative(order, time) + factor.derivative(order, time);
     let width = points[0].curvature.sqrt();
     let [first, last] = ends(points);
     let rises = |time: f64| at(1, time) > 0.0;

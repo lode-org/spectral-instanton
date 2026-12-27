@@ -40,9 +40,9 @@ use crate::nonadiabatic_lobatto::{
     harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_rate,
     lobatto_golden_rule_sparse_rate, log_rigid_factor, mass_weighted, minimum_offset,
     na_tst_and_wc_rate, per_root_mass, raised_by_noise, reactant_partition, rigid_part, row_major,
-    CrossingPoint, ElementLengths, HessianChange, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
-    NaTstWcRate, NearbyHessians, PathCurvatureOptions, PlacedHessian, ReactantCheck, ReactantWell,
-    RigidSplit, SurfaceCalls, RIGID_FORCE,
+    CrossingPoint, ElementLengths, HessianChange, LobattoGoldenOptions, LobattoGoldenRate,
+    LobattoGoldenSeed, NaTstWcRate, NearbyHessians, PathCurvatureOptions, PlacedHessian,
+    ReactantCheck, ReactantWell, RigidSplit, SurfaceCalls, RIGID_FORCE,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
@@ -943,7 +943,9 @@ fn longest_link(x: &[f64]) -> f64 {
         let difference: Vec<f64> = atoms[a].iter().zip(atoms[b]).map(|(p, q)| p - q).collect();
         blue_norm2(&difference)
     };
-    let mut free: Vec<(usize, f64)> = (1..atoms.len()).map(|atom| (atom, apart(0, atom))).collect();
+    let mut free: Vec<(usize, f64)> = (1..atoms.len())
+        .map(|atom| (atom, apart(0, atom)))
+        .collect();
     let mut longest = 0.0_f64;
     while let Some(next) = (0..free.len()).min_by(|a, b| free[*a].1.total_cmp(&free[*b].1)) {
         let (atom, link) = free.swap_remove(next);
@@ -1900,9 +1902,9 @@ impl Molecule {
         let open: Vec<(&Solved, f64)> = channels
             .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?, kind.count as f64)))
             .collect();
-        let largest = open
-            .iter()
-            .fold(f64::MIN, |most, (solved, _)| most.max(solved.log_instanton()));
+        let largest = open.iter().fold(f64::MIN, |most, (solved, _)| {
+            most.max(solved.log_instanton())
+        });
         let mut rates = Vec::with_capacity(open.len());
         let mut exact = Vec::with_capacity(open.len());
         for (solved, count) in open {
@@ -2067,10 +2069,11 @@ impl Molecule {
             );
         }
         let partial = |solved: &Solved| {
-            !solved.has_the_integral() && solved.check.quadratic.as_ref().is_some_and(|own| {
-                !matches!(own.integral, Integral::Unknown)
-                    && (own.returned.is_none() || solved.log_factor().is_none())
-            })
+            !solved.has_the_integral()
+                && solved.check.quadratic.as_ref().is_some_and(|own| {
+                    !matches!(own.integral, Integral::Unknown)
+                        && (own.returned.is_none() || solved.log_factor().is_none())
+                })
         };
         if factors().any(partial) {
             warnings.push(
@@ -2180,7 +2183,12 @@ fn largest_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> O
     checks
         .filter_map(|solved| {
             let on_the_line = solved.beyond.and_then(|beyond| beyond.returned);
-            solved.check.returned().into_iter().chain(on_the_line).max_by(f64::total_cmp)
+            solved
+                .check
+                .returned()
+                .into_iter()
+                .chain(on_the_line)
+                .max_by(f64::total_cmp)
         })
         .max_by(f64::total_cmp)
 }
@@ -3983,11 +3991,16 @@ mod tests {
         let row = molecule.thermal_row(400.0, 1e-4);
         let changed = changed.load(std::sync::atomic::Ordering::Relaxed);
         assert!(changed > 2, "{changed}");
-        let [jumped, smooth] = [row, smooth]
-            .map(|row| [of_instanton(&row), row.ln_rate.unwrap()]);
-        assert!((jumped[0] - smooth[0]).abs() < 1e-5, "{jumped:?} {smooth:?}");
+        let [jumped, smooth] = [row, smooth].map(|row| [of_instanton(&row), row.ln_rate.unwrap()]);
+        assert!(
+            (jumped[0] - smooth[0]).abs() < 1e-5,
+            "{jumped:?} {smooth:?}"
+        );
         // The paths at other times have fewer digits.
-        assert!((jumped[1] - smooth[1]).abs() < 1e-3, "{jumped:?} {smooth:?}");
+        assert!(
+            (jumped[1] - smooth[1]).abs() < 1e-3,
+            "{jumped:?} {smooth:?}"
+        );
     }
 
     /// With one deuterium the two kinds of crossing have different quadratic products. Only
@@ -4022,14 +4035,25 @@ mod tests {
         assert!(engine.correlation_return.unwrap() > 0.9);
         let warning = engine.warning.unwrap();
         assert!(warning.contains("first pass only"), "{warning}");
-        let refusal = pyramid([LIGHT; 3], false).thermal_row(600.0, 1e-4).refusal.unwrap();
+        let refusal = pyramid([LIGHT; 3], false)
+            .thermal_row(600.0, 1e-4)
+            .refusal
+            .unwrap();
         assert_eq!(refusal.kind, "no-rate");
-        assert!(refusal.reason.contains("does not settle"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("does not settle"),
+            "{}",
+            refusal.reason
+        );
 
         let warm = pyramid([LIGHT; 3], false).thermal_row(2_000.0, 1e-4);
         assert_eq!(warm.status, "approximate", "{:?}", warm.refusal);
         assert!(warm.correlation_return.unwrap() > DOUBTFUL_RETURN);
-        assert!(warm.ln_rate_error.unwrap() < 0.2, "{:?}", warm.ln_rate_error);
+        assert!(
+            warm.ln_rate_error.unwrap() < 0.2,
+            "{:?}",
+            warm.ln_rate_error
+        );
         let warning = warm.warning.unwrap();
         assert!(warning.contains("has all later passes"), "{warning}");
         let energy = pyramid([LIGHT; 3], false).energy_row(4.0, None, 1e-4);
@@ -4121,7 +4145,10 @@ mod tests {
         let (depth, range, rest, crossing) = (0.17, 1.2, 1.83, 2.2);
         let morse = move |r: f64| {
             let part = 1.0 - exp_certified(-range * (r - rest));
-            (depth * part * part, 2.0 * depth * range * part * (1.0 - part))
+            (
+                depth * part * part,
+                2.0 * depth * range * part * (1.0 - part),
+            )
         };
         let pushes = move |r: f64| (morse(crossing).0 + 0.3 / r - 0.3 / crossing, -0.3 / (r * r));
         let engine = |product: bool| -> RefCell<EngineGate> {
@@ -4137,7 +4164,8 @@ mod tests {
         let [reactant, product] = [engine(false), engine(true)];
         let place = |r: f64| vec![0.0, 0.0, 0.0, 0.48 * r, 0.6 * r, 0.64 * r];
         let elements = || vec!["O".to_string(), "H".to_string()];
-        let state = |engine: &RefCell<EngineGate>, r: f64| State::of_engine(engine, &place(r)).unwrap();
+        let state =
+            |engine: &RefCell<EngineGate>, r: f64| State::of_engine(engine, &place(r)).unwrap();
         let at_minimum = (elements(), place(rest), state(&reactant, rest));
         let crossed = [&reactant, &product].map(|engine| state(engine, crossing));
         let at_crossing = (elements(), place(crossing), crossed);
@@ -4289,9 +4317,15 @@ mod tests {
             (rate.unwrap(), ratio.unwrap())
         });
         let parts: Vec<(f64, f64)> = parts.collect();
-        assert!((parts[0].1 - 0.928).abs() < 2e-3 && (parts[1].1 - 0.886).abs() < 2e-3, "{parts:?}");
+        assert!(
+            (parts[0].1 - 0.928).abs() < 2e-3 && (parts[1].1 - 0.886).abs() < 2e-3,
+            "{parts:?}"
+        );
         let ratio = row.harmonic_ratio_to_exact.unwrap();
-        assert!(parts[1].1 < ratio && ratio < parts[0].1, "{parts:?} {ratio}");
+        assert!(
+            parts[1].1 < ratio && ratio < parts[0].1,
+            "{parts:?} {ratio}"
+        );
         // The rate has the integral itself.
         assert_eq!(row.warning, None);
         let whole = row.integral_over_leading.unwrap();

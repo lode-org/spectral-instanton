@@ -74,6 +74,7 @@ mod flux_side;
 mod flux_states;
 mod growth;
 mod half_ring;
+mod levels;
 mod limits;
 mod mat2;
 mod model;
@@ -112,7 +113,8 @@ pub use flux_side::{
     ExactFluxSideRate, ProjectedFluxSideRate, LARGEST_DRIFT, LARGEST_ROUNDING,
 };
 pub use limits::{eyring_tst_rate_zr, golden_rule_analytic_rate_zr, marcus_rate_zr};
-pub use growth::{any_coupling_na_rate, LARGEST_UNCERTAIN_GROWTH};
+pub use growth::LARGEST_UNCERTAIN_GROWTH;
+pub use levels::any_coupling_na_rate;
 pub use model::{GeneralizedNaModel, ZarotiadisDoubleHarmonic};
 pub use predissociation::{exact_predissociation_rate, BoundCurve, Predissociation, RepulsiveCurve};
 pub use refusal::{GeneralizedNaRefusal, NoRate, Place, Refusal};
@@ -218,8 +220,9 @@ pub const LARGEST_NEAR_SPREAD: f64 = 0.03;
 pub const LARGEST_SURPLUS: f64 = 0.25;
 
 /// Energy of the path above both the reactant and the product, in units of the zero-point
-/// energy, below which the rate is too small. It was 10 to 40 % too small there, and most of
-/// those below 0.7 times the exact one have a [`GeneralizedNaRate::next_order`] above 1.
+/// energy, below which [`any_coupling_na_rate`] adds up the decays of the levels. The rate of the
+/// path was 0.55 to 1.4 times the exact one there, and most of those below 0.7 times the exact
+/// one have a [`GeneralizedNaRate::next_order`] above 1.
 ///
 /// Close to the crossover the rate becomes too large and the two errors cancel. A rate near the
 /// crossing with a margin below [`CLEAR_OF_CROSSOVER`] can therefore be right.
@@ -400,8 +403,19 @@ pub struct GeneralizedNaRate {
     pub growth: Option<f64>,
     /// Estimated relative error of [`Self::growth`], a part of [`Self::theory_error`].
     pub growth_error: Option<f64>,
-    /// Relative change to the other one of these two rates, close to the limits of the growth.
+    /// Relative change to another way to the rate, close to the limits between two of them.
     pub other_change: Option<f64>,
+    /// The way that [`Self::other_change`] is about.
+    pub other_way: Option<RateWay>,
+    /// Number of levels of the reactant with an equal share that would give this rate, when it
+    /// is the sum over their decays. A cold reactant has only one or two.
+    ///
+    /// [`Self::growth`] is then the mean growth of the levels. The surface, its path and all
+    /// that is said about them belong to the rate that this one replaces. They are empty or not
+    /// a number with a [`Self::path_refusal`].
+    pub levels: Option<f64>,
+    /// Why no path has a rate, when the sum over the levels stands in for it.
+    pub path_refusal: Option<Box<GeneralizedNaRefusal>>,
     /// Relative change that is already in [`Self::rate_zr`], from the sum over the paths to the
     /// rate. `None` unless the surface has only the golden rule and the coupling is weak, and
     /// with a given [`GeneralizedLobattoOptions::xa_grid`].
@@ -524,7 +538,47 @@ pub struct GeneralizedNaRate {
     pub quad_nodes_per_instanton: usize,
 }
 
+/// Way to a rate of [`any_coupling_na_rate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateWay {
+    /// The paths through a dividing surface at the coupling itself.
+    Surface,
+    /// The golden rule times its growth with the coupling.
+    Growth,
+    /// The sum over the levels of the reactant.
+    Levels,
+}
+
 impl GeneralizedNaRate {
+    /// How this rate was made.
+    #[must_use]
+    pub fn way(&self) -> RateWay {
+        match (self.levels, self.growth) {
+            (Some(_), _) => RateWay::Levels,
+            (None, Some(_)) => RateWay::Growth,
+            (None, None) => RateWay::Surface,
+        }
+    }
+
+    /// Larger one of the energies of the path above the reactant and the product, over the
+    /// zero-point energy.
+    fn path_energy(&self) -> Option<f64> {
+        let ratios = self.energy_ratio.zip(self.product_energy_ratio);
+        ratios.map(|(reactant, product)| reactant.max(product))
+    }
+
+    /// Take the difference to `other` into the error, if it is the largest one so far.
+    fn compare(&mut self, other: &Self) {
+        let change = other.rate_zr / self.rate_zr - 1.0;
+        if self
+            .other_change
+            .is_none_or(|last| last.abs() < change.abs())
+        {
+            self.other_change = Some(change);
+            self.other_way = Some(other.way());
+        }
+    }
+
     /// Estimated relative error of the rate by the choice of the dividing surface: the largest
     /// one of [`Self::other_change`], [`Self::correction_left`], [`Self::surface_change`] and
     /// [`Self::position_error`]. The last two are about the rate before the
@@ -1041,6 +1095,9 @@ fn report(
         growth: None,
         growth_error: None,
         other_change: None,
+        other_way: None,
+        levels: None,
+        path_refusal: None,
         correction,
         correction_left,
         c0_total,

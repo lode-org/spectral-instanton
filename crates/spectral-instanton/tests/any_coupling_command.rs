@@ -8,6 +8,11 @@ use serde_json::Value;
 const WELL: &str = include_str!("../examples/config/any-coupling-double-well.toml");
 const COUPLINGS: &str = "[0.25, 1.5, 3.0]";
 
+/// A surface that the solver finds itself for the shipped model at a weak coupling. A given one
+/// keeps the rate of its paths in the cold.
+const AT_THE_OPTIMUM: (&str, &str) = ("[output]", "[solver]\nsurface_position = 0.72\n\n[output]");
+const AT_THE_CROSSING: (&str, &str) = ("[output]", "[solver]\nsurface_position = 0.0\n\n[output]");
+
 fn any_coupling(config: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("any-coupling")
@@ -112,22 +117,33 @@ fn a_weak_coupling_gives_a_rate_near_the_exact_one() {
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.2), "{row}");
 }
 
-/// The rate was 0.61 times the exact one at the second temperature, and nothing in the row said why.
+/// The rate of a path was 0.61 times the exact one here. The levels know the shape of the well.
 #[test]
-fn a_cold_well_that_is_not_harmonic_is_refused_by_name() {
-    let change = [("[6.0]", "[8.0, 16.0]"), (COUPLINGS, "[1e-4]")];
-    let report = report(&any_coupling(&well("cold", &change), &[]));
-    let row = &report["results"][0];
-    assert_eq!(row["status"], "ok");
-    assert!(number(row, "expansion_change").abs() < 0.05);
-    let row = &report["results"][1];
+fn a_cold_well_that_is_not_harmonic_is_refused_by_name_for_a_surface_only() {
+    let cold = [("[6.0]", "[16.0]"), (COUPLINGS, "[1e-4]")];
+    let own = report(&any_coupling(&well("cold", &cold), &[]));
+    let row = &own["results"][0];
+    assert!(close(number(row, "ratio_to_exact"), 1.0, 0.01), "{row}");
+    assert!(number(row, "levels") > 1.0, "{row}");
+    for key in [
+        "warning",
+        "surface_position",
+        "energy_ratio",
+        "elements_per_panel",
+    ] {
+        assert!(row[key].is_null(), "{key}");
+    }
+
+    let surface = [cold[0], cold[1], AT_THE_OPTIMUM];
+    let given = report(&any_coupling(&well("cold-surface", &surface), &[]));
+    let row = &given["results"][0];
     assert_eq!(row["status"], "refused");
     assert_eq!(row["refusal"]["kind"], "anharmonic");
     let reason = row["refusal"]["reason"].as_str().unwrap();
     for part in ["well is not harmonic", "changes the rate by about +"] {
         assert!(reason.contains(part), "{reason}");
     }
-    assert!(row["expansion_change"].is_null());
+    assert!(row["expansion_change"].is_null() && row["levels"].is_null());
     assert!(number(row, "exact_rate_zr") > 0.0);
 }
 
@@ -211,7 +227,7 @@ fn a_fixed_distant_surface_gives_the_golden_rule() {
 
 #[test]
 fn a_refused_row_has_no_rate_and_keeps_the_exact_one() {
-    let config = well("mixed", &[(COUPLINGS, "[3.0, 7.0]")]);
+    let config = well("mixed", &[(COUPLINGS, "[3.0, 7.0]"), AT_THE_CROSSING]);
     let output = any_coupling(&config, &[]);
     assert_eq!(output.status.code(), Some(0));
     let report = report(&output);
@@ -237,23 +253,31 @@ fn a_refused_row_has_no_rate_and_keeps_the_exact_one() {
     assert_eq!(&rows[1][place("refusal_kind")], "no-maximum");
 }
 
-/// At `beta = 14` the rate was 0.68 times the exact one.
+/// At `beta = 14` the rate was 0.68 times the exact one. The levels have it.
 #[test]
 fn a_large_next_order_of_the_time_integral_warns_and_then_refuses() {
-    let config = well(
-        "time-integral",
-        &[(COUPLINGS, "[1e-4]"), ("[6.0]", "[6.0, 10.0, 14.0]")],
-    );
-    let report = report(&any_coupling(&config, &[]));
+    let change = [(COUPLINGS, "[1e-4]"), ("[6.0]", "[6.0, 10.0, 14.0]")];
+    let own = report(&any_coupling(&well("time-integral", &change), &[]));
+    for row in &own["results"].as_array().unwrap()[1..] {
+        assert!(close(number(row, "ratio_to_exact"), 1.0, 0.01), "{row}");
+        assert!(
+            row["next_order"].is_null() && row["warning"].is_null(),
+            "{row}"
+        );
+    }
+
+    let change = [change[0], change[1], AT_THE_OPTIMUM];
+    let report = report(&any_coupling(&well("time-integral-surface", &change), &[]));
     let [mild, cold, coldest] = [0, 1, 2].map(|i| &report["results"][i]);
     assert!(close(number(mild, "next_order"), 0.042, 0.05), "{mild}");
     assert!(mild["warning"].is_null());
-    assert!(close(number(cold, "next_order"), 0.275, 0.05), "{cold}");
+    assert!(close(number(cold, "next_order"), 0.294, 0.05), "{cold}");
     let warning = cold["warning"].as_str().unwrap();
     assert!(warning.contains("zero-point energy") && warning.contains("next order"));
+    assert!(warning.contains("0.55 to 1.4 times"), "{warning}");
     assert_eq!(coldest["refusal"]["kind"], "time-integral");
     let reason = coldest["refusal"]["reason"].as_str().unwrap();
-    assert!(reason.contains("+2.1 times the rate"), "{reason}");
+    assert!(reason.contains("+2.2 times the rate"), "{reason}");
     assert!(number(coldest, "exact_rate_zr") > 0.0);
 }
 
@@ -277,7 +301,7 @@ fn a_cold_rate_with_a_strong_bias_has_no_warning() {
 
 #[test]
 fn the_exit_status_is_three_when_every_row_is_refused() {
-    let output = any_coupling(&well("refused", &[(COUPLINGS, "[7.0]")]), &[]);
+    let output = any_coupling(&well("refused", &[(COUPLINGS, "[9.5]")]), &[]);
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(report(&output)["results"][0]["status"], "refused");
 }
@@ -353,17 +377,25 @@ fn a_cold_biased_model_gives_its_golden_rule() {
 /// The first rate was 1.74 times the exact one, with the status `ok`.
 #[test]
 fn biased_wells_at_medium_coupling_have_their_exact_rate_beside_them() {
-    let row = |name: &str, x0: &str, bias: &str, beta: &str, coupling: &str| {
+    let row = |name: &str, x0: &str, bias: &str, beta: &str, coupling: &str, solver: &str| {
         let kind = format!("biased-harmonic\"\nbias = {bias}");
         let change = [
             ("double-harmonic\"", kind.as_str()),
             ("x0 = 4.0", x0),
             ("[6.0]", beta),
             (COUPLINGS, coupling),
+            ("[output]", solver),
         ];
         report(&any_coupling(&well(name, &change), &[]))["results"][0].take()
     };
-    let found = row("medium", "x0 = 2.5361", "2.5887", "[5.9039]", "[0.5201]");
+    let found = row(
+        "medium",
+        "x0 = 2.5361",
+        "2.5887",
+        "[5.9039]",
+        "[0.5201]",
+        "[output]",
+    );
     assert_eq!(found["status"], "ok");
     assert!(close(number(&found, "projected_rate_zr"), 6.793e-5, 0.001));
     assert!(close(number(&found, "ratio_to_projected"), 1.0, 0.03));
@@ -373,16 +405,33 @@ fn biased_wells_at_medium_coupling_have_their_exact_rate_beside_them() {
     let reason = found["exact_refusal"]["reason"].as_str().unwrap();
     assert!(reason.contains("projected_rate_zr"), "{reason}");
 
-    let refused = row("strong", "x0 = 2.6518", "1.4364", "[2.8575]", "[0.7902]");
+    // The best surface has the golden rule only. The levels have the rate.
+    let strong = |name: &str, solver: &str| {
+        let row = row(
+            name,
+            "x0 = 2.6518",
+            "1.4364",
+            "[2.8575]",
+            "[0.7902]",
+            solver,
+        );
+        assert!(close(number(&row, "projected_rate_zr"), 2.731e-4, 0.002));
+        row
+    };
+    let found = strong("strong", "[output]");
+    assert!(
+        close(number(&found, "ratio_to_projected"), 1.0, 0.01),
+        "{found}"
+    );
+    assert!(number(&found, "levels") > 2.0 && found["warning"].is_null());
+    let refused = strong(
+        "strong-surface",
+        "[solver]\nsurface_position = 2.6\n[output]",
+    );
     assert_eq!(refused["refusal"]["kind"], "strong-coupling");
-    assert!(close(
-        number(&refused, "projected_rate_zr"),
-        2.731e-4,
-        0.002
-    ));
 }
 
-/// The row had status `ok` and a rate.
+/// The path has no rate here, and the one level of the reactant has it.
 #[test]
 fn a_correlation_function_that_does_not_decay_is_refused() {
     let change = [
@@ -391,7 +440,14 @@ fn a_correlation_function_that_does_not_decay_is_refused() {
         ("[6.0]", "[22.7378]"),
         (COUPLINGS, "[0.03581]"),
     ];
-    let report = report(&any_coupling(&well("undamped", &change), &[]));
+    let own = report(&any_coupling(&well("undamped", &change), &[]));
+    let row = &own["results"][0];
+    assert!(close(number(row, "ratio_to_projected"), 1.0, 0.01), "{row}");
+    assert!(close(number(row, "levels"), 1.0, 0.01), "{row}");
+    assert!(row["golden_rule_rate_zr"].is_null() && row["warning"].is_null());
+
+    let change = [change[0], change[1], change[2], change[3], AT_THE_CROSSING];
+    let report = report(&any_coupling(&well("undamped-surface", &change), &[]));
     let row = &report["results"][0];
     assert_eq!(row["status"], "refused");
     assert!(row["rate_zr"].is_null());
@@ -402,27 +458,36 @@ fn a_correlation_function_that_does_not_decay_is_refused() {
     assert!(row["golden_rule_rate_zr"].is_null());
 }
 
-/// The rate is 1.20 times its integral over one period, and the only warning was that it is too
-/// small.
+/// The rate of the surface is 1.3 times the exact one. At the larger coupling the golden rule is
+/// 0.44 times it, and the warning said that it is too large as well.
 #[test]
 fn a_rate_that_is_too_large_because_the_correlation_comes_back_has_a_warning() {
     let change = [
         ("double-harmonic\"", "biased-harmonic\"\nbias = 0.1174"),
         ("x0 = 4.0", "x0 = 3.0"),
         ("[6.0]", "[11.89]"),
-        (COUPLINGS, "[1e-3]"),
+        (COUPLINGS, "[1e-3, 1.0]"),
     ];
-    let report = report(&any_coupling(&well("comes-back", &change), &[]));
-    let row = &report["results"][0];
-    assert_eq!(row["status"], "ok");
-    assert!(number(row, "next_order").abs() < 0.02);
-    let excess = number(row, "return_excess");
-    assert!(close(excess, 0.17, 0.05), "{row}");
-    assert!(number(row, "rate_error") > excess, "{row}");
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("17 % of the rate"), "{warning}");
-    assert!(!warning.contains("too small"), "{warning}");
-    assert!(warning.contains("golden rule"), "{warning}");
+    let own = report(&any_coupling(&well("comes-back", &change), &[]));
+    for row in own["results"].as_array().unwrap() {
+        assert!(close(number(row, "ratio_to_projected"), 1.0, 0.01), "{row}");
+        assert!(row["warning"].is_null(), "{row}");
+    }
+
+    let change = [change[0], change[1], change[2], change[3], AT_THE_CROSSING];
+    let report = report(&any_coupling(&well("comes-back-surface", &change), &[]));
+    let [weak, strong] = [0, 1].map(|i| &report["results"][i]);
+    for row in [weak, strong] {
+        let excess = number(row, "return_excess");
+        assert!(close(excess, 0.16, 0.05), "{row}");
+        assert!(number(row, "rate_error") > excess, "{row}");
+        let warning = row["warning"].as_str().unwrap();
+        assert!(warning.contains("16 % of the rate"), "{warning}");
+        assert!(!warning.contains("too small"), "{warning}");
+    }
+    assert!(weak["warning"].as_str().unwrap().contains("golden rule"));
+    assert!(number(strong, "golden_rule_rate_zr") < 0.5 * number(strong, "projected_rate_zr"));
+    assert!(!strong["warning"].as_str().unwrap().contains("golden rule"));
 }
 
 /// These rates were 0.67, 1.42 and 0.86 times the exact ones, the first one without a warning and
@@ -521,24 +586,6 @@ fn a_coupling_without_growth_keeps_the_rate_of_its_surface() {
     assert!(row["status"] == "ok" && row["growth"].is_null(), "{row}");
 }
 
-/// The golden rule is 0.44 times the exact rate here, and the warning said that it is too large.
-#[test]
-fn a_warning_says_nothing_about_a_golden_rule_with_another_error() {
-    let change = [
-        ("double-harmonic\"", "biased-harmonic\"\nbias = 0.1174"),
-        ("x0 = 4.0", "x0 = 3.0"),
-        ("[6.0]", "[11.89]"),
-        (COUPLINGS, "[1.0]"),
-    ];
-    let report = report(&any_coupling(&well("other-error", &change), &[]));
-    let row = &report["results"][0];
-    assert_eq!(row["status"], "ok");
-    assert!(number(row, "golden_rule_rate_zr") < 0.5 * number(row, "projected_rate_zr"));
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("too large"), "{warning}");
-    assert!(!warning.contains("golden rule"), "{warning}");
-}
-
 /// Four branches had no value on the mesh of this rate, and nothing in the row said so.
 #[test]
 fn a_rate_that_would_miss_branches_is_refused_by_name() {
@@ -557,7 +604,15 @@ fn a_rate_that_would_miss_branches_is_refused_by_name() {
     let limit = number(&row, "golden_rule_rate_zr");
     assert!(close(number(&row, "rate_zr"), limit, 0.05), "{row}");
 
+    // The levels of the reactant need no path.
     let row = run("few-steps", "[solver]\nnewton_steps = 30\n[output]");
+    assert!(
+        close(number(&row, "ratio_to_projected"), 1.0, 0.001),
+        "{row}"
+    );
+
+    let solver = "[solver]\nnewton_steps = 30\nsurface_position = 2.48\n[output]";
+    let row = run("few-steps-surface", solver);
     assert_eq!(row["refusal"]["kind"], "unresolved");
     assert!(number(&row, "unresolved_branches") > 0.0 && row["rate_zr"].is_null());
     let reason = row["refusal"]["reason"].as_str().unwrap();
@@ -619,7 +674,7 @@ fn a_bond_without_a_single_exact_rate_says_where_that_starts() {
 }
 
 /// At 275 K the rate comes from a distant surface. The path of SH at 150 K has the wrong
-/// imaginary time, and its rate would be 3.3 times the exact one.
+/// imaginary time, and its rate would be 3.3 times the exact one. The levels have the rate there.
 #[test]
 fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
     let bond = include_str!("../examples/config/any-coupling-predissociation.toml");
@@ -659,8 +714,9 @@ fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
     assert!(row["warning"].is_null(), "{row}");
     let row = &deuteride["results"][1];
     assert!(close(number(row, "energy_ratio"), 1.4, 0.05), "{row}");
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("next order"), "{warning}");
+    assert!(close(number(row, "ratio_to_exact"), 1.0, 0.01), "{row}");
+    assert!(number(row, "levels") < 2.0, "{row}");
+    assert!(row["warning"].is_null(), "{row}");
 
     // The surface changes between these temperatures, 248 and 249 K, and the rate went from 1.12
     // to 1.00 times the exact one.
@@ -671,36 +727,51 @@ fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
         "{cold} {warm}"
     );
 
-    // At 150 K the rate is 0.76 times the exact one.
+    // At 150 K the path gave 0.76 times the exact rate.
     let coldest = run("sd-cold", "[2105.166832]", None);
     let row = &coldest["results"][0];
-    let missing = 1.0 / number(row, "ratio_to_exact") - 1.0;
+    assert!(close(number(row, "ratio_to_exact"), 1.0, 0.01), "{row}");
     assert!(
-        missing > 0.3 && missing < number(row, "rate_error"),
+        row["warning"].is_null() && number(row, "rate_error") < 0.05,
         "{row}"
     );
 
-    // Close to the crossover nothing shows which one of two surfaces is right.
+    // Close to the crossover nothing shows which one of two surfaces is right. The levels need
+    // none, and the difference to the path stays in the error.
     let crossover = run("sh-step", "[954.003096, 951.129593]", Some("1781.011519"));
-    for (i, side) in ["too large", "too small"].into_iter().enumerate() {
-        let row = &crossover["results"][i];
-        let warning = row["warning"].as_str().unwrap();
-        assert!(
-            warning.contains("choice of the dividing surface"),
-            "{warning}"
-        );
-        assert!(warning.contains(&format!("may be {side}")), "{warning}");
+    for row in crossover["results"].as_array().unwrap() {
+        assert!(close(number(row, "ratio_to_exact"), 1.0, 0.01), "{row}");
+        assert!(row["warning"].is_null(), "{row}");
+        assert!(number(row, "surface_error") > 0.1, "{row}");
     }
 
     let hydride = run("sh", "[2105.166832, 971.615461]", Some("1781.011519"));
-    // At 325 K the path has little energy too, but the rate is 9 % too large.
-    let row = &hydride["results"][1];
-    assert!(number(row, "ratio_to_exact") > 1.05 && number(row, "energy_ratio") < 1.8);
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("next order") && !warning.contains("too small"));
     let row = &hydride["results"][0];
-    assert_eq!(row["refusal"]["kind"], "imaginary-time");
-    assert!(number(row, "exact_rate_zr") > 0.0);
+    assert!(
+        row["energy_ratio"].is_null() && row["surface_position"].is_null(),
+        "{row}"
+    );
+    for row in hydride["results"].as_array().unwrap() {
+        assert!(close(number(row, "ratio_to_exact"), 1.0, 0.01), "{row}");
+        assert!(row["warning"].is_null(), "{row}");
+    }
+}
+
+/// Every level is above the barrier or close to it. No path has a rate there, and a weak hop
+/// needs none.
+#[test]
+fn a_warm_reaction_with_a_weak_coupling_has_its_golden_rule() {
+    let change = [
+        ("x0 = 4.0", "x0 = 1.6"),
+        ("[6.0]", "[1.0]"),
+        (COUPLINGS, "[1e-4, 1.0]"),
+    ];
+    let report = report(&any_coupling(&well("warm-weak", &change), &[]));
+    let [weak, strong] = [0, 1].map(|i| &report["results"][i]);
+    assert!(close(number(weak, "ratio_to_exact"), 1.0, 0.01), "{weak}");
+    assert!(number(weak, "rate_error") < 0.05, "{weak}");
+    assert!(weak["warning"].is_null() && weak["energy_ratio"].is_null());
+    assert_eq!(strong["refusal"]["kind"], "no-maximum", "{strong}");
 }
 
 /// `exact.time` counts from the frequency of the bound state, whose default is `10 / omega`.

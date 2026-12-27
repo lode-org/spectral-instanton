@@ -137,7 +137,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =newton_steps=                    | Newton iterations for the path.                                                                  |
 | =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian on the mesh that the rate comes from.     |
 | =engine_calls=                    | Every call of the engines in this row, only for a molecule with engines.                         |
-| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that [[*Paths that merge][paths merge]], that a [[*A branch point in the inverted regime][branch point]] may be near, that [[*Noise of the forces][noise of the forces]] leaves no error, or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
+| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that [[*Paths that merge][paths merge]], that a [[*A branch point in the inverted regime][branch point]] may be near, that [[*Noise of the forces][noise of the forces]] leaves no error, that a molecule is [[*Linear molecules][almost linear]], or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
 | =refusal=                         | Null, or the kind and the reason of a missing instanton rate. A rate above 10³⁰⁸ s⁻¹ is missing with the kind =no-number=. |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
@@ -578,6 +578,9 @@ A quadratic surface turns and moves with the molecule. For every place of the at
 The search for a path starts from the path in closed form, which two quadratic surfaces have for given times. A surface may curve down at the crossing point, as a product does that falls apart. The path can then spend less than half a period of that motion on it, and more of the time goes to the other surface. A search on surfaces from rgpot starts from a free fall, because such a surface mostly flattens soon after the crossing point.
 
 When the reactant file has a small force left, the energies count from the minimum of its quadratic surface, up to 1 kcal/mol below the structure.
+
+** Linear molecules
+The command decides from the coordinates in the files whether the minimum and the crossing point are linear, and =modes= in the report has the number of vibrations. A molecule is linear when no atom is further than 5e-6 bohr from the best line through all atoms, and its atoms are then put on this line. Six decimals in ångström or bohr are enough. From there to 0.01 bohr the molecule counts as bent, and =warning= has the distance. A wrong count changes the rate by several percent or more. [[file:limitations.org][The limitations]] have the reasons for these two numbers.
 
 ** Equivalent crossings
 A minimum often reaches several crossings that are the same but for the numbers of the atoms or a reflection. The command finds them from the two structures: every rearrangement of atoms of one element that leaves the minimum as it is takes the crossing point to one of them. The rate is the sum over all. The methoxy cation has three, one for each hydrogen atom that stays.

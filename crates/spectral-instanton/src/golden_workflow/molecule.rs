@@ -36,6 +36,7 @@ use crate::error::SiError;
 use crate::golden::DiabaticPair;
 use crate::laplace_inversion::AtEnergy;
 use crate::linalg;
+use crate::line::{self, straighten};
 use crate::nonadiabatic_lobatto::{
     harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_rate,
     lobatto_golden_rule_sparse_rate, log_rigid_factor, mass_weighted, minimum_offset,
@@ -781,6 +782,8 @@ pub(super) struct Molecule {
     /// Whether an energy contains the rotation.
     rotates: bool,
     source: Option<StatesSource>,
+    /// What to know about a geometry that is almost linear.
+    almost_linear: Option<String>,
 }
 
 struct Engines {
@@ -1000,7 +1003,8 @@ impl Molecule {
                 product,
             } => {
                 let minimum = read_xyz(minimum, Some(masses_amu))?;
-                let crossing = read_xyz(crossing, Some(masses_amu))?;
+                let mut crossing = read_xyz(crossing, Some(masses_amu))?;
+                straighten(&mut crossing.coordinates_bohr)?;
                 let open = |state: &EngineConfig| {
                     // A free molecule has no periodic images.
                     let check_images = false;
@@ -1060,6 +1064,8 @@ impl Molecule {
                 if masses_amu.len() != minimum.elements.len() {
                     return Err(mass_count());
                 }
+                straighten(&mut minimum.coordinates_bohr)?;
+                straighten(&mut reactant.coordinates_bohr)?;
                 let (depth, _) = height_of_minimum(
                     &minimum.coordinates_bohr,
                     &minimum.gradient_hartree_bohr,
@@ -1110,6 +1116,8 @@ impl Molecule {
         config: &PotlibcStatesConfig,
     ) -> Result<(Self, f64), SiError> {
         let mut read = PotlibcStates::read(masses_amu, config)?;
+        straighten(&mut read.minimum)?;
+        straighten(&mut read.crossing)?;
         let (minimum, crossing) = (read.minimum.clone(), read.crossing.clone());
         let well = read.second_order(Part::Reactant, &minimum)?;
         let reactant = read.second_order(Part::Reactant, &crossing)?;
@@ -1179,7 +1187,12 @@ impl Molecule {
         };
         let well = (&minimum[..], &bottom[..], &reactant.hessian[..]);
         let crossings = equivalent_crossings(&elements, masses_amu, well, &crossing)?;
+        let almost_linear = line::warning(&[
+            ("the reactant minimum", &minimum),
+            ("the crossing point", &crossing),
+        ]);
         let mut molecule = Self {
+            almost_linear,
             elements,
             masses_amu: masses_amu.to_vec(),
             minimum,
@@ -1533,7 +1546,12 @@ impl Molecule {
             gradients: found.map(|_| cost.gradients),
             hessians: found.map(|_| cost.hessians),
             engine_calls: self.engine_calls_since(calls_before),
-            warning: found.and_then(|total| self.warning(&solved, total)),
+            warning: joined(
+                (found
+                    .and_then(|total| self.warning(&solved, total))
+                    .into_iter())
+                .chain(self.almost_linear.clone()),
+            ),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             classical_refusal: classical.as_ref().err().map(|error| Refusal {
@@ -1724,17 +1742,24 @@ impl Molecule {
             gradients: cost.gradients,
             hessians: cost.hessians,
             engine_calls: self.engine_calls_since(calls_before),
-            warning: found.and_then(|total| {
-                let widths = (solved.iter().flatten().flatten()).filter_map(|one| one.widths);
-                let near = near_the_lowest_level(widths.fold(f64::INFINITY, f64::min));
-                let levels = level_scatter.and_then(|scatter| separate_levels(scatter, width));
-                joined(
-                    self.warning(&solved, total)
-                        .into_iter()
-                        .chain(near)
-                        .chain(levels),
-                )
-            }),
+            warning: joined(
+                (found
+                    .and_then(|total| {
+                        let widths =
+                            (solved.iter().flatten().flatten()).filter_map(|one| one.widths);
+                        let near = near_the_lowest_level(widths.fold(f64::INFINITY, f64::min));
+                        let levels =
+                            level_scatter.and_then(|scatter| separate_levels(scatter, width));
+                        joined(
+                            self.warning(&solved, total)
+                                .into_iter()
+                                .chain(near)
+                                .chain(levels),
+                        )
+                    })
+                    .into_iter())
+                .chain(self.almost_linear.clone()),
+            ),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
             channels: Some(self.records(&solved, |solved| rate(solved.log))),
@@ -2649,7 +2674,9 @@ impl<'a> Channel<'a> {
         if self.rotation == Rotation::Without {
             return 0.0;
         }
-        Rotor::of_inertia(&path.dtn.inertia_path)
+        // Three translations and two rotations.
+        let linear = path.dtn.rigid_modes == 5;
+        Rotor::of_inertia(&path.dtn.inertia_path, linear)
             .and_then(|rotor| rotor.log_partition(self.rotation))
             .map_or(f64::NAN, |turning| turning(beta))
     }
@@ -3430,7 +3457,7 @@ mod tests {
         assert!((0.5 * off + 0.085).abs() < 1e-3, "{off}");
         // The mass of the path is that of the hop, so only the turns differ.
         let turning = |rotor: Rotor| rotor.log_partition(Rotation::Whole).unwrap()(beta);
-        let whole = turning(Rotor::of_inertia(&path.dtn.inertia_path).unwrap());
+        let whole = turning(Rotor::of_inertia(&path.dtn.inertia_path, false).unwrap());
         let hop = turning(Rotor::of_atoms(path.orbit.hop(), &channel.masses).unwrap());
         assert!(
             (0.5 * off - (whole - hop)).abs() < 1e-9,

@@ -218,6 +218,21 @@ The surrogate loop (=surrogate_orbit=) returns its last orbit together with the 
 * Zero modes are removed by rank
 The unbordered determinant drops a fixed number of eigenvalues of smallest magnitude: seven for a molecule. If the system has fewer true zero modes than that (a linear molecule, an atom held fixed, an orbit that keeps a symmetry), a small genuine vibration is dropped in place of a zero mode, and nothing flags it. This concerns callers of the library. The command finds linear molecules by itself and takes the coordinates that a =.con= file fixes out before the determinant.
 
+* A molecule that is almost linear
+A linear molecule has two rotations, and one vibration more than a bent one. The commands =rate=, =golden-rule= and their rates at fixed energies decide this in one way for a saddle, a reactant and a crossing point: from the largest distance of an atom from the best line through all atoms.
+
+| Largest distance    | Counted as | Vibrations of $N$ atoms | Warning |
+|---------------------+------------+-------------------------+---------|
+| up to 5e-6 bohr     | linear     | $3N - 5$                | no      |
+| 5e-6 to 0.01 bohr   | bent       | $3N - 6$                | yes     |
+| from 0.01 bohr      | bent       | $3N - 6$                | no      |
+
+The first limit is what a file with six decimals in ångström needs: rounding moves an atom by up to 1.6e-6 bohr, and the best line can leave one atom of a long chain up to three times as far away. The masses do not count, and neither does the distance from the origin. At the second limit a molecule like water has an angle of about 179 degrees.
+
+The warning names the distance. When the molecule is really linear, its rate is wrong: the third rotation takes the place of a bend. Give the coordinates with six decimals, or put the atoms on one line. When it is really bent by this little, it turns about its long axis so easily that a rigid rotor is a poor model in either count.
+
+The commands =rate= and =golden-rule= with an engine first move the atoms to the saddle or to the minimum, so a file of theirs can have fewer decimals. A crossing point stays where the file has it. A model of the kind =crossing-point= has moments of inertia and no coordinates, and that of =generic-pes-rate= says itself whether a molecule is linear.
+
 * The cosine route of the companion crate
 These limits hold for =rate= and =rate_sweep= of =generic-pes-rate= and for its command.
 

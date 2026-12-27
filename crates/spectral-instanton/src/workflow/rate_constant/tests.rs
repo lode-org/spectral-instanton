@@ -888,6 +888,92 @@ fn a_rounded_geometry_has_the_rate_of_the_saddle() {
     }
 }
 
+/// A harmonic saddle of three atoms that are almost in a row.
+struct AlmostLinear {
+    saddle: Vec<f64>,
+}
+
+impl AlmostLinear {
+    fn force(&self, moved: &[f64]) -> Vec<f64> {
+        let across = [1.0, -2.0, 1.0];
+        let mut force = vec![0.0; 9];
+        for axis in 0..3 {
+            let bend: f64 = (0..3).map(|a| across[a] * moved[3 * a + axis]).sum();
+            let curvature = if axis == 2 { -0.02 } else { 0.01 };
+            for a in 0..3 {
+                force[3 * a + axis] += curvature * bend * across[a];
+            }
+        }
+        let stretch = 0.2 * (moved[8] - moved[2]);
+        force[8] += stretch;
+        force[2] -= stretch;
+        force
+    }
+}
+
+impl Pes for AlmostLinear {
+    fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, _: u8) -> PesDeriv {
+        let mut energy = Vec::new();
+        let mut gradient = Vec::new();
+        for x in xs.chunks(n_dof) {
+            let moved: Vec<f64> = x.iter().zip(&self.saddle).map(|(x, s)| x - s).collect();
+            let force = self.force(&moved);
+            energy.push(0.5 * force.iter().zip(&moved).map(|(f, x)| f * x).sum::<f64>());
+            gradient.extend(force);
+        }
+        PesDeriv {
+            energy,
+            gradient: Some(gradient),
+            hessian: None,
+        }
+    }
+
+    fn product(&mut self, _: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        Ok(self.force(v))
+    }
+}
+
+#[test]
+fn an_almost_linear_saddle_has_one_warning_for_all_temperatures() {
+    let mut config = leps_config("", ATOM_AND_DIATOMIC);
+    config.rate_constant = None;
+    for (off, warned) in [(1.0e-6, false), (1.0e-4, true), (0.3, false)] {
+        let mut geometry = leps_geometry();
+        geometry.coordinates_bohr[3] = off;
+        let mut surface = AlmostLinear {
+            saddle: geometry.coordinates_bohr.clone(),
+        };
+        let mut report = empty_report(&config);
+        run_generic_monitored(
+            &config,
+            WorkflowCommand::Rate,
+            &geometry,
+            0.0,
+            &mut surface,
+            &mut report,
+            |_| SurfaceSnapshot::default(),
+            |_, _, _, _, _| Ok(Some(0.0)),
+        );
+        assert_eq!(report.results.len(), 2);
+        for row in &report.results {
+            let text = row.warning.as_deref().unwrap_or_default();
+            assert_eq!(
+                text.contains("bohr in the saddle. This is almost linear"),
+                warned,
+                "{off} {text}"
+            );
+        }
+        let text = super::super::render(&report, OutputFormat::Text).unwrap();
+        let notes = text.matches("almost linear").count();
+        assert_eq!(notes, usize::from(warned), "{text}");
+        assert_eq!(
+            text.contains("250, 200 K warning: the largest distance"),
+            warned,
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn a_geometry_far_from_the_saddle_is_refused() {
     let mut config = leps_config("", ATOM_AND_DIATOMIC);

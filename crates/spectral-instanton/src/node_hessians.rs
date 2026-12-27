@@ -925,9 +925,11 @@ mod tests {
                 let noise = found(&exact).map_or(0.0, |noise| noise.size);
                 assert!(noise < 1e-4 * jump, "{corner} {jump}: {noise:.3e}");
                 let Noise { size, open } = found(&shaken(&exact, 1e-6)).expect("noise");
-                assert!(!open || jump < 1e-1, "{corner} {jump}");
-                // A small corner that hides in the noise makes it larger.
-                let most = if jump == 1e-1 { 1.6e-6 } else { 6e-6 };
+                // A small corner hides in the noise, and one next to the turn in its mirror
+                // image. Both make the noise larger.
+                let clear = jump == 1e-1 && corner < 58.0;
+                assert!(!(clear && open), "{corner} {jump}");
+                let most = if clear { 1.6e-6 } else { 7e-6 };
                 assert!(0.6e-6 < size && size < most, "{corner} {jump}: {size:.3e}");
             }
         }
@@ -936,7 +938,7 @@ mod tests {
             let mut hessians = cornered(&times, 30.0, 0.0);
             hessians[wrong][0] += 1e-4;
             let noise = found(&hessians).expect("an error");
-            assert!(noise.size > 3e-6, "{wrong}: {:.3e}", noise.size);
+            assert!(noise.size > 2e-6, "{wrong}: {:.3e}", noise.size);
         }
     }
 

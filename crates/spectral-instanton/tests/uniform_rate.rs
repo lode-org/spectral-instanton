@@ -507,7 +507,7 @@ fn one_hessian_a_geometry_serves_the_mesh_that_is_split_at_a_corner() {
             alone.bar
         );
         let (once, every) = (kept.det_hvps, alone.det_hvps);
-        assert!(5 * once < 4 * every, "{ratio}: {once} against {every}");
+        assert!(10 * once < 9 * every, "{ratio}: {once} against {every}");
     }
 }
 

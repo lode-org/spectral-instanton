@@ -1,0 +1,1 @@
+`rginstanton` 0.9 finds the start of a fixed-energy path with fewer surface calls, and other points where the valley bends, so results of `si-lineb-2018` move. The comparison rate of H + CH4 at 300 K takes 6,763 surface calls instead of 8,635 and moves from `ln κ` 2.3218 to 2.3233. The crate now compiles one version of `rgsafemath-core`, 0.12.

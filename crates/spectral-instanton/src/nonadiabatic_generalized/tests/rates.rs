@@ -187,17 +187,20 @@ fn rate_approaches_the_born_oppenheimer_instanton() {
 }
 
 /// A distant surface leaves only the electronic flux, which is the golden rule. The wells
-/// do not end at their minima, which would change the rate at the low temperature.
+/// do not end at their minima, which would change the rate at the low temperature. Without a
+/// bias their correlation function does not decay there.
 #[test]
 fn a_distant_surface_gives_the_golden_rule() {
-    for (beta, error) in [(6.0, 1e-5), (12.0, 1e-4)] {
-        let model = ZarotiadisDoubleHarmonic {
-            beta,
-            ..ZarotiadisDoubleHarmonic::paper_default()
+    for (beta, bias, error) in [(6.0, 0.0, 1e-5), (48.0, 8.0, 1e-4)] {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0: 4.0,
+            bias,
         };
-        let wells = BiasedHarmonic { bias: 0.0 };
-        let found = lobatto_generalized_na_rate(&wells, beta, 1e-4, &at(10.0)).unwrap();
-        let expected = golden_rule_analytic_rate_zr(&model, 1e-4);
+        let found = lobatto_generalized_na_rate(&model, beta, 1e-4, &at(10.0)).unwrap();
+        let expected = biased_golden_rule_rate_zr(&model, beta, 1e-4);
         assert_close(
             found.rate_zr / expected,
             1.0,
@@ -601,6 +604,46 @@ fn the_next_order_is_unknown_where_the_path_jumps() {
     };
     let found = rate(&model, 5.0, &GeneralizedLobattoOptions::default());
     assert_eq!(found.next_order, None);
+}
+
+/// The integral over time can drop the branch that has the path of its pair, because its part
+/// falls most slowly, and keep other branches of the pair.
+#[test]
+fn the_next_order_is_unknown_without_the_path_of_a_pair() {
+    let model = ZarotiadisDoubleHarmonic {
+        x0: 3.0,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let problem = Problem {
+        system: Reduced::new(&model, model.beta, 5.0).unwrap(),
+        mesh: Mesh::new(4, Element::new(6).unwrap()),
+        max_newton_iters: 60,
+        tolerance: 1e-10,
+        ring_evaluations: Cell::new(0),
+        coarse: Cell::new(false),
+    };
+    let rules = Rules::new().unwrap();
+    let mut surface = Branches::new(&problem, Symmetry::Reflection, &rules).at(0.0);
+    let total = |surface: &Surface| surface.sum(|p| p.rate.unwrap_or(0.0));
+    assert!(next_order(&problem, &surface, total(&surface)).is_some());
+
+    let with_path: Vec<Branch> = surface
+        .paths
+        .iter()
+        .filter(|p| p.path.is_some() && p.rate.is_ok())
+        .map(|p| p.branch)
+        .collect();
+    let rest =
+        |own: &Branch| surface.known_share(|p| p.branch.flux == own.flux && p.branch != *own);
+    let own = with_path
+        .into_iter()
+        .max_by(|a, b| rest(a).total_cmp(&rest(b)))
+        .unwrap();
+    assert!(rest(&own) > 0.1, "{}", rest(&own));
+    for path in surface.paths.iter_mut().filter(|p| p.branch == own) {
+        path.rate = Err(NoRate::NoMaximum);
+    }
+    assert_eq!(next_order(&problem, &surface, total(&surface)), None);
 }
 
 /// The main path is that of the pair of flux operators with the largest rate over all its

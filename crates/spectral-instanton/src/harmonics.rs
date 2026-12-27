@@ -11,6 +11,8 @@ use std::ops::Range;
 
 use rgsafemath_core::{cospi_certified_slice, sincospi_certified_slice};
 
+use crate::linalg::add_scaled;
+
 /// Orders per call of a kernel. Their angles and values stay on the stack.
 const BLOCK: usize = 32;
 
@@ -87,13 +89,6 @@ pub(crate) fn cosine_sums(
 /// Row `k` of a matrix with `d` columns.
 pub(crate) fn row(matrix: &[f64], d: usize, k: usize) -> &[f64] {
     &matrix[k * d..(k + 1) * d]
-}
-
-/// `out += scale · row`.
-pub(crate) fn add_scaled(out: &mut [f64], scale: f64, row: &[f64]) {
-    for (out, value) in out.iter_mut().zip(row) {
-        *out += scale * value;
-    }
 }
 
 #[cfg(test)]

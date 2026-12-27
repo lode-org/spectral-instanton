@@ -633,7 +633,7 @@ impl LobattoBasis {
         let mut out = vec![0.0; self.values.nrows() * dof];
         for (out, values) in out.chunks_exact_mut(dof.max(1)).zip(self.values.rows()) {
             for (m, (value, weight)) in values.iter().zip(&self.weights).enumerate() {
-                harmonics::add_scaled(out, weight * value, harmonics::row(path, dof, m));
+                linalg::add_scaled(out, weight * value, harmonics::row(path, dof, m));
             }
         }
         out
@@ -660,7 +660,7 @@ fn expand(table: &Array2<f64>, coefficients: &[f64], dof: usize) -> Vec<f64> {
     for (k, values) in table.rows().into_iter().enumerate() {
         let coefficient = harmonics::row(coefficients, dof, k);
         for (out, value) in out.chunks_exact_mut(dof.max(1)).zip(values) {
-            harmonics::add_scaled(out, *value, coefficient);
+            linalg::add_scaled(out, *value, coefficient);
         }
     }
     out

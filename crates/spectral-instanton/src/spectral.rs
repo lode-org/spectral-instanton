@@ -47,7 +47,7 @@ pub(crate) fn cosine_slope(
     let mut slope = vec![0.0; d];
     harmonics::for_each(2.0 * tau / beta, k_count, |k, sine, _| {
         let weight = -omega * k as f64 * sine;
-        harmonics::add_scaled(&mut slope, weight, harmonics::row(coeff, d, k));
+        linalg::add_scaled(&mut slope, weight, harmonics::row(coeff, d, k));
     });
     slope
 }
@@ -1521,7 +1521,7 @@ pub fn interpolate_even_samples(coarse: &[f64], n: usize, nq: usize, tail: usize
     for (t, out) in out.chunks_exact_mut(tail.max(1)).enumerate() {
         harmonics::for_each_cosine(2.0 * t as f64 / nq as f64, modes, |l, cosine| {
             let weight = if l == 0 || l == half { 1.0 } else { 2.0 };
-            harmonics::add_scaled(out, weight * cosine, harmonics::row(&a, tail, l));
+            linalg::add_scaled(out, weight * cosine, harmonics::row(&a, tail, l));
         });
     }
     out

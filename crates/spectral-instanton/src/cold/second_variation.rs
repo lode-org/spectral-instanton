@@ -21,8 +21,7 @@
 //! where one of the two fails, as every one of another index, gets its whole
 //! spectrum.
 
-use ndarray::{Array1, ArrayView1, ArrayView2};
-use rgmin::vecops;
+use rgsafemath_core::gemv_dot2;
 
 use super::{AmplitudeMode, PI};
 use crate::cbe::rounding_gamma;
@@ -167,16 +166,19 @@ fn factored_ends(
     if distance.is_nan() || distance > tolerance {
         return Ok(None);
     }
-    let solve = |rhs: ArrayView1<'_, f64>| -> Result<Array1<f64>, SiError> {
+    let solve = |rhs: &[f64]| -> Result<Vec<f64>, SiError> {
         let mut solution = vec![0.0; n];
-        linalg::solve_spd_into(&factor, &rhs.to_vec(), &mut solution).map_err(SiError::Spd)?;
-        Ok(Array1::from(solution))
+        linalg::solve_spd_into(&factor, rhs, &mut solution).map_err(SiError::Spd)?;
+        Ok(solution)
     };
-    let dense = ArrayView2::from_shape((n, n), matrix)
-        .map_err(|_| SiError::value("the second variation is not a square matrix"))?;
+    let product = |x: &[f64]| -> Vec<f64> {
+        let mut image = vec![0.0; n];
+        gemv_dot2(matrix, n, n, x, &mut image);
+        image
+    };
     let start = scattered(n);
     let Some(top) = outer_pairs(start.clone(), [f64::INFINITY, END_RESIDUAL], |x| {
-        Ok(vecops::gemv(dense, x))
+        Ok(product(x))
     })?
     else {
         return Ok(None);
@@ -188,29 +190,26 @@ fn factored_ends(
     // The inverse of `matrix − floor` is that of `raised` with the lift taken
     // out again (Sherman and Morrison). The sign of the pivot is that of the
     // lowest eigenvalue of `matrix − floor`.
-    let image = solve(ArrayView1::from(soft))?;
-    let pivot = 1.0 - lift * vecops::dot(ArrayView1::from(soft), image.view());
+    let image = solve(soft)?;
+    let pivot = 1.0 - lift * linalg::dot(soft, &image);
     if pivot.is_nan() || pivot >= 0.0 {
         return Ok(None);
     }
-    let mut near = image.clone();
-    vecops::scale(1.0 / vecops::nrm2(image.view()), &mut near);
-    vecops::axpy(1.0, start.view(), &mut near);
+    let mut near = unit(image.clone());
+    linalg::add_scaled(&mut near, 1.0, &start);
     let Some(inverse) = outer_pairs(near, [LOWEST_RESIDUAL, END_RESIDUAL], |x| {
         let mut solution = solve(x)?;
-        let share = lift * vecops::dot(image.view(), x) / pivot;
-        vecops::axpy(share, image.view(), &mut solution);
+        linalg::add_scaled(&mut solution, lift * linalg::dot(&image, x) / pivot, &image);
         Ok(solution)
     })?
     else {
         return Ok(None);
     };
-    let mut vector = inverse.vector;
-    vecops::scale(1.0 / vecops::nrm2(vector.view()), &mut vector);
-    let mut rest = vecops::gemv(dense, vector.view());
-    let lowest = vecops::dot(vector.view(), rest.view());
-    vecops::axpy(-lowest, vector.view(), &mut rest);
-    let residual = vecops::nrm2(rest.view());
+    let vector = unit(inverse.vector);
+    let mut rest = product(&vector);
+    let lowest = linalg::dot(&vector, &rest);
+    linalg::add_scaled(&mut rest, -lowest, &vector);
+    let residual = linalg::norm2(&rest);
     // The solves lose their digits where `raised` is close to singular. This
     // residual is that of `matrix`, so an eigenvalue lies within it of `lowest`.
     // One eigenvalue lies below `floor`, and this has to be it. The others are
@@ -221,10 +220,16 @@ fn factored_ends(
     Ok(lowest_found.then(|| vec![lowest, floor + 1.0 / inverse.highest, top.highest]))
 }
 
+/// `vector` over its length.
+fn unit(vector: Vec<f64>) -> Vec<f64> {
+    let size = linalg::norm2(&vector);
+    vector.into_iter().map(|value| value / size).collect()
+}
+
 /// A unit vector with entries of one size and signs without a pattern, the same
 /// for every call. An eigenvector at an end of the spectrum has few large
 /// entries, and this vector has a share of it wherever they are.
-fn scattered(n: usize) -> Array1<f64> {
+fn scattered(n: usize) -> Vec<f64> {
     let size = 1.0 / (n as f64).sqrt();
     (1..=n)
         .map(|i| {
@@ -240,7 +245,7 @@ fn scattered(n: usize) -> Array1<f64> {
 /// The two ends of the spectrum of a symmetric operator.
 struct OuterPairs {
     /// The Ritz vector of the lowest eigenvalue.
-    vector: Array1<f64>,
+    vector: Vec<f64>,
     highest: f64,
 }
 
@@ -248,29 +253,24 @@ struct OuterPairs {
 /// the lowest and of the highest Ritz pair are at most `allowed` times their
 /// values. `None` where [`LANCZOS_STEPS`] products do not reach that.
 fn outer_pairs(
-    start: Array1<f64>,
+    start: Vec<f64>,
     allowed: [f64; 2],
-    mut apply: impl FnMut(ArrayView1<'_, f64>) -> Result<Array1<f64>, SiError>,
+    mut apply: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
 ) -> Result<Option<OuterPairs>, SiError> {
     let n = start.len();
-    let mut basis: Vec<Array1<f64>> = Vec::new();
+    let mut basis: Vec<Vec<f64>> = Vec::new();
     let mut diagonal = Vec::new();
     let mut border = Vec::new();
-    let mut size = vecops::nrm2(start.view());
     let mut next = start;
     for step in 1..=LANCZOS_STEPS.min(n) {
-        vecops::scale(1.0 / size, &mut next);
-        let image = apply(next.view())?;
-        diagonal.push(vecops::dot(next.view(), image.view()));
+        next = unit(next);
+        let image = apply(&next)?;
+        diagonal.push(linalg::dot(&next, &image));
         basis.push(next);
         next = image;
-        for _ in 0..2 {
-            for direction in &basis {
-                let share = vecops::dot(direction.view(), next.view());
-                vecops::axpy(-share, direction.view(), &mut next);
-            }
-        }
-        size = vecops::nrm2(next.view());
+        linalg::project(&mut next, &basis);
+        linalg::project(&mut next, &basis);
+        let size = linalg::norm2(&next);
         let mut small = vec![0.0; step * step];
         for (j, value) in diagonal.iter().enumerate() {
             small[j * (step + 1)] = *value;
@@ -289,9 +289,9 @@ fn outer_pairs(
             size * vectors[(step - 1) * step + column].abs() / values[column].abs() <= allowed
         };
         if settled(0, allowed[0]) && settled(step - 1, allowed[1]) {
-            let mut vector = Array1::zeros(n);
+            let mut vector = vec![0.0; n];
             for (j, direction) in basis.iter().enumerate() {
-                vecops::axpy(vectors[j * step], direction.view(), &mut vector);
+                linalg::add_scaled(&mut vector, vectors[j * step], direction);
             }
             return Ok(Some(OuterPairs {
                 vector,
@@ -396,11 +396,6 @@ mod tests {
         let mut values = vec![lowest, second];
         values.extend((1..=148).map(|j| 2e-3 + 3.0 * (j as f64 / 148.0).powi(2)));
         values
-    }
-
-    fn unit(vector: Vec<f64>) -> Vec<f64> {
-        let size = vector.iter().map(|value| value * value).sum::<f64>().sqrt();
-        vector.into_iter().map(|value| value / size).collect()
     }
 
     const TOLERANCE: f64 = 1e-11;

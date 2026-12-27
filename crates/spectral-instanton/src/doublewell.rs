@@ -1757,7 +1757,7 @@ fn transverse_response(
             row[k] = cosine;
             x += coeff[k * 2] * cosine;
         });
-        harmonics::add_scaled(&mut square, x * x, &row);
+        crate::linalg::add_scaled(&mut square, x * x, &row);
     }
     let inv = 1.0 / panels as f64;
     square[0] *= inv;

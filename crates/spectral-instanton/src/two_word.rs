@@ -49,7 +49,8 @@ pub(crate) fn divide(y: &mut [TwoFloat], a: TwoFloat) {
     dd_divide(words_mut(y), [a.hi(), a.lo()]);
 }
 
-/// `x · y`.
+/// `x · y`: a compensated sum of the products without those of two lower words.
+/// Its error stays below `(n / 16 + 12)² u² Σ |xᵢ yᵢ|`, `u = 2⁻⁵³`.
 pub(crate) fn dot(x: &[TwoFloat], y: &[TwoFloat]) -> TwoFloat {
     let [hi, lo] = dd_dot(words(x), words(y));
     TwoFloat::new_add(hi, lo)
@@ -493,6 +494,24 @@ mod tests {
             }
         }
         assert!(complement(&columns, 2).is_err());
+    }
+
+    #[test]
+    fn a_complement_leaves_out_the_axes_that_the_columns_fill() {
+        let [zero, one] = [0.0, 1.0].map(TwoFloat::from);
+        let basis = complement(&[vec![one, zero, zero]], 3).expect("two directions are left");
+        assert_eq!(basis, [zero, zero, one, zero, zero, one]);
+        // What 29 columns leave of each of 30 axes is a thirtieth of its square.
+        let flat = vec![quotient(one, TwoFloat::from(30.0).sqrt()); 30];
+        let others = complement(std::slice::from_ref(&flat), 30).expect("29 directions are left");
+        let others: Vec<Vec<TwoFloat>> = (0..29)
+            .map(|j| (0..30).map(|i| others[i * 29 + j]).collect())
+            .collect();
+        let last = complement(&others, 30).expect("one direction is left");
+        for (value, want) in last.iter().zip(&flat) {
+            let error = (*value - *want).hi();
+            assert!(error.abs() < 1e-29, "{error:e}");
+        }
     }
 
     #[test]

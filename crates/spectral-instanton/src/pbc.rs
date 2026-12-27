@@ -594,7 +594,8 @@ pub(crate) fn translation(
     let atoms = (x.len() / 3) as f64;
     // The rounding of an ordinary surface is below 1e-9 hartree/bohr. A barrier
     // for the lowest temperatures can be softer than that.
-    let least = 1e-9_f64.min(softest * length / atoms.sqrt());
+    let rounding = 8.0 * f64::EPSILON * start.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let least = 1e-9_f64.min((softest * length / atoms.sqrt()).max(rounding));
     Ok(if together <= (1e-6 * against).max(least) {
         Translation::Free
     } else if together > 1e-2 * against {
@@ -636,6 +637,20 @@ mod tests {
         assert_eq!(atom(2.9e-10, 1.0), Translation::Free);
         assert_eq!(atom(2.9e-10, 2.9e-13), Translation::Held);
         assert_eq!(atom(0.0, 2.9e-13), Translation::Free);
+        // The last digit of a force that is the same everywhere.
+        let mut calls = 0;
+        let constant = |_: &[f64]| {
+            calls += 1;
+            Ok(vec![
+                0.1 * (1.0 + f64::EPSILON * f64::from(calls)),
+                0.0,
+                0.0,
+            ])
+        };
+        assert_eq!(
+            translation(&x[..3], 1e-30, constant).expect("atom"),
+            Translation::Free
+        );
         assert!(translation(&x, 1.0, |_| Err(SiError::runtime("no"))).is_err());
     }
 }

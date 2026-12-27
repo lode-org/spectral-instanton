@@ -1208,7 +1208,7 @@ fn run_surface(
                 .first()
                 .copied()
                 .ok_or_else(|| SiError::runtime("CBE returned no saddle energy"))?;
-            let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+            let softest = softest_hold(command_temperatures(config, command), &geometry.masses_au);
             check_translation(&config.system, geometry, softest, |x| {
                 let point = pes.evaluate(x, 1, x.len(), 1);
                 point
@@ -1240,7 +1240,7 @@ fn run_surface(
                 use_whole_hessians(&mut pes, &stats)?;
             }
             let energy = pes.settled(&geometry.coordinates_bohr)?.0;
-            let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+            let softest = softest_hold(command_temperatures(config, command), &geometry.masses_au);
             check_translation(&config.system, geometry, softest, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
@@ -1288,7 +1288,7 @@ fn run_surface(
             report.charge = Some(opened.charge);
             let (mut pes, surface) = (opened.gate, opened.handle);
             let energy = pes.one(&geometry.coordinates_bohr)?.0;
-            let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+            let softest = softest_hold(command_temperatures(config, command), &geometry.masses_au);
             check_translation(&config.system, geometry, softest, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
@@ -1327,7 +1327,8 @@ fn run_surface(
                 let (mut oracle, oracle_stats, source) = build_oracle(oracle, geometry)?;
                 report.hvp = source;
                 let energy = oracle.saddle_energy(&geometry.coordinates_bohr)?;
-                let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+                let softest =
+                    softest_hold(command_temperatures(config, command), &geometry.masses_au);
                 check_translation(&config.system, geometry, softest, |x| oracle.gradient(x))?;
                 let hessian = read_f64_inline(saddle_hessian)?;
                 let policy = if *hill_true {

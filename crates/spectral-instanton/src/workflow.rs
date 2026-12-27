@@ -768,6 +768,10 @@ pub struct StoppingBar {
     /// fit its gradients. Absent where it is less than one hundredth of the rest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub energies: Option<f64>,
+    /// Why the error in `products` is unknown although the surface has a way to
+    /// measure it. Every bar of the row that would contain it is then `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub products_failure: Option<String>,
     /// Whether `total` is at most the target. It can be more in a row that has
     /// a rate, because the target does not limit four errors:
     /// [`Self::products`], [`Self::energies`], that of noisy forces in the
@@ -778,9 +782,24 @@ pub struct StoppingBar {
 }
 
 impl StoppingBar {
-    fn add_products(&mut self, error: Option<f64>) {
-        self.products = error;
-        self.total = self.total.map(|total| total + error.unwrap_or(0.0));
+    /// `total` keeps the parts that are known until [`RateRecord::forget_bars`].
+    fn add_products(&mut self, error: ProductError) {
+        self.total = self.total.map(|total| total + error.known());
+        self.set_products(error);
+    }
+
+    fn set_products(&mut self, error: ProductError) {
+        (self.products, self.products_failure) = match error {
+            ProductError::Estimate(size) => (size, None),
+            ProductError::Unknown(reason) => (None, Some(reason)),
+        };
+    }
+
+    fn product_error(&self) -> ProductError {
+        match &self.products_failure {
+            Some(reason) => ProductError::Unknown(reason.clone()),
+            None => ProductError::Estimate(self.products),
+        }
     }
 
     fn compare(&mut self, target: f64, formula: Option<RateFormula>) {
@@ -789,6 +808,49 @@ impl StoppingBar {
         };
         self.target_met = Some(total <= target);
         self.above_target = above_target(target, total, formula, self);
+    }
+}
+
+/// What the products and the place of the saddle leave uncertain in `ln κ`.
+#[derive(Clone, Debug)]
+enum ProductError {
+    /// `None` where the surface has no estimate.
+    Estimate(Option<f64>),
+    /// Why the measurement failed.
+    Unknown(String),
+}
+
+impl ProductError {
+    fn known(&self) -> f64 {
+        match self {
+            Self::Estimate(size) => size.unwrap_or(0.0),
+            Self::Unknown(_) => 0.0,
+        }
+    }
+}
+
+impl RateRecord {
+    /// Take away the bars of all rates of the row where a part of them is
+    /// unknown.
+    fn forget_bars(&mut self) {
+        if self.stopping_bar.products_failure.is_none() {
+            return;
+        }
+        self.stopping_bar.total = None;
+        if let Some(bend) = &mut self.bend {
+            bend.integrated.bar.total = None;
+            bend.integrated.bar.gaussian = None;
+            bend.gaussian.bar = None;
+        }
+        if let Some(turn) = &mut self.internal_rotation {
+            turn.integrated.bar.total = None;
+            turn.integrated.bar.gaussian = None;
+            turn.gaussian.bar = None;
+        }
+        if let Some(uniform) = &mut self.uniform {
+            uniform.bar.total = None;
+            uniform.bar.numerical = None;
+        }
     }
 }
 
@@ -1266,7 +1328,7 @@ fn run_surface(
                 report,
                 |gate| engine_stats(gate, &stats),
                 |system, beta, products, calls, free| {
-                    engine_step_error(&stats, source, system, beta, products, calls, free).map(Some)
+                    engine_step_error(&stats, source, system, beta, products, calls, free)
                 },
             );
         }
@@ -1327,7 +1389,7 @@ fn run_surface(
                         gp: None,
                     }
                 },
-                |_, _, _, _, _| Ok(Some(0.0)),
+                |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
             );
         }
         PesConfig::Gpridge {
@@ -1366,7 +1428,7 @@ fn run_surface(
                     &mut pes,
                     report,
                     move |gp| gpridge_stats(gp, &oracle_stats),
-                    |_, _, _, _, _| Ok(None),
+                    |_, _, _, _, _| Ok(ProductError::Estimate(None)),
                 );
             }
             #[cfg(not(feature = "gpridge"))]
@@ -1722,7 +1784,7 @@ fn run_generic<P: Pes + Send>(
         pes,
         report,
         |_| SurfaceSnapshot::default(),
-        |_, _, _, _, _| Ok(Some(0.0)),
+        |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
     );
 }
 
@@ -1762,7 +1824,7 @@ fn run_generic_monitored<P: Pes + Send>(
         Differenced<'_>,
         u64,
         Option<&FreeCoordinates>,
-    ) -> Result<Option<f64>, SiError>,
+    ) -> Result<ProductError, SiError>,
 ) {
     let before = monitor(pes);
     let mut step = before.shorter_step;
@@ -1947,19 +2009,21 @@ fn run_rows<P: Pes>(
         Differenced<'_>,
         u64,
         Option<&FreeCoordinates>,
-    ) -> Result<Option<f64>, SiError>,
+    ) -> Result<ProductError, SiError>,
     sample: impl Fn(&mut P, f64, &CosineOrbit<'_>) -> Result<(OrbitFile, u64), SiError>,
 ) {
     // The noise that shows in the products also leaves the saddle uncertain.
     let mut step_error =
         |system: &ColdSystem<'_>, beta: f64, products: Differenced<'_>, calls: u64, free| {
-            let error = step_error(system, beta, products, calls, free)?;
             let left = left.error(beta)?;
-            Ok::<_, SiError>(
-                error
-                    .map(|error| error + left)
-                    .or((left > 0.0).then_some(left)),
-            )
+            Ok::<_, SiError>(match step_error(system, beta, products, calls, free)? {
+                ProductError::Estimate(error) => ProductError::Estimate(
+                    error
+                        .map(|error| error + left)
+                        .or((left > 0.0).then_some(left)),
+                ),
+                unknown => unknown,
+            })
         };
     let writes_orbit = config.orbit_file(command).is_some();
     let turning = |orbit: Option<&Orbit>| orbit.and_then(|orbit| turning_points(orbit, free));
@@ -2075,7 +2139,7 @@ fn run_rows<P: Pes>(
             }
         };
         let mut current = monitor(pes);
-        let mut products = None;
+        let mut products = ProductError::Estimate(None);
         let result = match (result, &orbit) {
             (Ok(row), Some(orbit)) if current.failure.is_none() => {
                 let calls = calls_between(&previous, &current);
@@ -2093,7 +2157,7 @@ fn run_rows<P: Pes>(
             }
             // Above the crossover there is no orbit.
             (Ok(row), None) => left.error(beta).map(|error| {
-                products = (error > 0.0).then_some(error);
+                products = ProductError::Estimate((error > 0.0).then_some(error));
                 row
             }),
             (result, _) => result,
@@ -2104,7 +2168,7 @@ fn run_rows<P: Pes>(
         let mut record = match (result, surface_failure) {
             (_, Some(reason)) => refused(temperature, SiError::runtime(reason), started),
             (Ok(mut row), None) => {
-                row.stopping_bar.add_products(products);
+                row.stopping_bar.add_products(products.clone());
                 row.orbit.turning_points = turning(orbit.as_ref());
                 row
             }
@@ -2217,9 +2281,9 @@ fn run_rows<P: Pes>(
                     )
                 }) {
                     Some(Ok(error)) => {
+                        turn.gaussian_bar += error.known();
+                        turn.bar.gaussian += error.known();
                         products = error;
-                        turn.gaussian_bar += error.unwrap_or(0.0);
-                        turn.bar.gaussian += error.unwrap_or(0.0);
                     }
                     Some(Err(error)) => rate = Err(error),
                     None => {}
@@ -2248,7 +2312,7 @@ fn run_rows<P: Pes>(
             apply_rotation(&mut record, rate);
             if record.formula == Some(RateFormula::RotationIntegrated) {
                 record.orbit.turning_points = turned_points;
-                record.stopping_bar.products = products;
+                record.stopping_bar.set_products(products);
             }
             apply_integral_delta(&mut record, &previous, before_turned.as_ref(), &current);
             previous = current;
@@ -2363,11 +2427,11 @@ fn integrate_bend<P: Pes>(
     record: &mut RateRecord,
     before: &SurfaceSnapshot,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-    mut step_error: impl FnMut(Differenced<'_>, u64) -> Result<Option<f64>, SiError>,
+    mut step_error: impl FnMut(Differenced<'_>, u64) -> Result<ProductError, SiError>,
     mut keep: impl FnMut(&mut P, &mut ColdRate) -> Result<(), SiError>,
     turning: impl Fn(Option<&Orbit>) -> Option<[Vec<[f64; 3]>; 2]>,
 ) -> SurfaceSnapshot {
-    let mut products = record.stopping_bar.products;
+    let mut products = record.stopping_bar.product_error();
     let mut before_bent = None;
     let mut rate = crate::bend::integrated_rate_watched(
         pes,
@@ -2412,7 +2476,7 @@ fn integrate_bend<P: Pes>(
         rate = Err(SiError::runtime(reason));
     }
     if let Ok(bend) = &mut rate {
-        let error = products.unwrap_or(0.0);
+        let error = products.known();
         bend.gaussian.bar += error;
         bend.bar.gaussian += error;
     }
@@ -2420,7 +2484,7 @@ fn integrate_bend<P: Pes>(
     apply_bend(record, rate);
     if record.formula == Some(RateFormula::BendIntegrated) {
         record.orbit.turning_points = bent;
-        record.stopping_bar.products = products;
+        record.stopping_bar.set_products(products);
     }
     apply_integral_delta(record, before, before_bent.as_ref(), &current);
     current
@@ -3496,6 +3560,8 @@ pub(crate) struct EngineSurface {
     other_steps: u64,
     /// The line of the last one of them.
     mixed: Option<Line>,
+    /// Differences disagreed on a smooth surface, and the step cannot be shortened.
+    too_long: bool,
 }
 
 /// The displacements of a differenced product.
@@ -3557,6 +3623,7 @@ impl EngineSurface {
                 jumped: false,
                 other_steps: 0,
                 mixed: None,
+                too_long: false,
             })
         };
         if let Some(angles) = skew_angles(&geometry.cell_angstrom) {
@@ -3974,11 +4041,20 @@ impl EngineSurface {
     /// smooth surface. Where the run chose the step, it is shorter from here on, and the caller
     /// starts again.
     fn shorten_step(&mut self, failed: f64) -> SiError {
-        self.shorten();
+        if self.own_step && self.shortened < SHORTER_STEPS.len() {
+            self.shorten();
+        } else {
+            self.too_long = true;
+        }
         SiError::runtime(format!(
             "the displacements of {failed:.1e} bohr in a differenced Hessian-vector product are too long for this surface: near one geometry the product changes by more than {:.0} % with the displacement, and the gradients between show no jump. Set a shorter hvp_step_bohr",
             100.0 * LARGEST_STEP_CHANGE,
         ))
+    }
+
+    /// Whether products disagreed because of the surface or the step, and not of a failed call.
+    fn misfit(&self) -> bool {
+        self.jumped || self.too_long
     }
 
     /// Factor of the step of the differenced products.
@@ -4297,7 +4373,7 @@ enum Differenced<'a> {
         orbit: &'a Orbit,
         /// What half the step changes, where the rate measured it:
         /// [`ColdRate::product_change`].
-        change: Option<f64>,
+        change: Option<&'a Result<f64, String>>,
     },
     /// At the saddle only. The determinant had whole Hessians.
     Saddle,
@@ -4306,15 +4382,41 @@ enum Differenced<'a> {
 }
 
 impl<'a> Differenced<'a> {
-    fn of(rate: Option<&ColdRate>, orbit: &'a Orbit) -> Self {
-        let change = rate.and_then(|rate| rate.product_change);
+    fn of(rate: Option<&'a ColdRate>, orbit: &'a Orbit) -> Self {
+        let change = rate.and_then(|rate| rate.product_change.as_ref());
         Self::Along { orbit, change }
     }
 }
 
 /// Error of `ln κ` from the step of differenced products. Zero with exact
 /// products. `calls` is what the rate took.
+///
+/// The rate stands without this error, so a call that fails here leaves it unknown. An
+/// `Err` is what the comparison finds about the surface: no rate holds where it jumps, or
+/// where the step is too long for it.
 fn engine_step_error(
+    handle: &EngineHandle,
+    source: HvpSource,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    products: Differenced<'_>,
+    calls: u64,
+    free: Option<&FreeCoordinates>,
+) -> Result<ProductError, SiError> {
+    if let (Some(_), Differenced::Along { orbit, .. }) = (source.step_bohr, &products) {
+        lock_engine(handle)?.check_orbit(&|angle| {
+            let x = orbit.at_mapped(angle);
+            free.map_or_else(|| x.clone(), |free| free.point(&x))
+        })?;
+    }
+    match compared_step_error(handle, source, system, beta, products, calls, free) {
+        Ok(error) => Ok(ProductError::Estimate(Some(error))),
+        Err(error) if lock_engine(handle)?.misfit() => Err(error),
+        Err(error) => Ok(ProductError::Unknown(error.to_string())),
+    }
+}
+
+fn compared_step_error(
     handle: &EngineHandle,
     source: HvpSource,
     system: &ColdSystem<'_>,
@@ -4347,19 +4449,22 @@ fn engine_step_error(
         let kept = |(run, half): &Row| (free.gradient(run), free.gradient(half));
         Ok(products.iter().map(kept).collect())
     };
-    let Differenced::Along { orbit, change } = products else {
-        return saddle_step_error(system, beta, order, pairs);
+    let failed = |error: SiError| {
+        SiError::runtime(format!("the comparison with half the step failed: {error}"))
     };
-    lock_engine(handle)?.check_orbit(&|angle| {
-        let x = orbit.at_mapped(angle);
-        free.map_or_else(|| x.clone(), |free| free.point(&x))
-    })?;
+    let Differenced::Along { orbit, change } = products else {
+        return saddle_step_error(system, beta, order, pairs).map_err(failed);
+    };
+    // The samples below can miss most of what the failed measurement was for.
+    let change = change
+        .map(|change| change.as_ref().map_err(SiError::runtime))
+        .transpose()?;
     let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
     let points = STEP_ERROR_POINTS
         .rev()
         .find(|points| step_error_products(system.masses.len(), *points) <= budget)
         .unwrap_or(*STEP_ERROR_POINTS.start());
-    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, pairs)?;
+    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, pairs).map_err(failed)?;
     // The samples miss how errors add up along the propagated columns, and the
     // first grids of the determinant can cancel by accident. Neither has been
     // seen where the other failed.
@@ -5267,6 +5372,7 @@ mod tests {
                 jumped: false,
                 other_steps: 0,
                 mixed: None,
+                too_long: false,
             }
         }
     }
@@ -5467,7 +5573,7 @@ mod tests {
         };
         let error = |method| {
             let source = HvpSource::new(method, None).expect("source");
-            engine_step_error(
+            let error = engine_step_error(
                 &handle,
                 source,
                 &system,
@@ -5475,14 +5581,21 @@ mod tests {
                 Differenced::Saddle,
                 1_000_000,
                 None,
-            )
-            .expect("step error")
+            );
+            size(error.expect("step error"))
         };
         // Six calls for each coordinate, however many the rate took.
         assert!(error(HvpMethod::FourCall) < 1e-6);
         assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
         assert_eq!(error(HvpMethod::Exact), 0.0);
         assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
+    }
+
+    fn size(error: ProductError) -> f64 {
+        match error {
+            ProductError::Estimate(Some(size)) => size,
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The larger of what the samples along the orbit show and what the rate
@@ -5503,19 +5616,32 @@ mod tests {
         coeff[..3].copy_from_slice(system.x_ts);
         coeff[3] = 0.1;
         let orbit = Orbit::new(&coeff, 8, crate::chirp::ChirpMap::plain(1.0).expect("map"));
-        let error = |change| {
+        let ask = |change: Option<Result<f64, String>>| {
             let along = Differenced::Along {
                 orbit: &orbit,
-                change,
+                change: change.as_ref(),
             };
             engine_step_error(&handle, source, &system, 1000.0, along, 1000, None)
-                .expect("step error")
         };
+        let error = |change: Option<f64>| size(ask(change.map(Ok)).expect("step error"));
         let sampled = error(None);
         assert!(sampled > 0.0 && sampled.is_finite(), "{sampled}");
         assert_eq!(error(Some(0.5 * sampled)), sampled);
         let measured = error(Some(3.0 * sampled));
         assert!((measured / (3.2 * sampled) - 1.0).abs() < 1e-12);
+        // The samples do not stand in for a measurement that failed.
+        let calls = || lock_engine(&handle).expect("engine").calls;
+        let before = calls();
+        let ProductError::Unknown(unknown) = ask(Some(Err("no answer".into()))).expect("rate")
+        else {
+            panic!("the error is not known");
+        };
+        assert!(unknown.contains("no answer"), "{unknown}");
+        assert_eq!(calls(), before);
+        // What the measurement found about the surface does.
+        lock_engine(&handle).expect("engine").jumped = true;
+        let refused = ask(Some(Err("a jump".into()))).expect_err("a jump");
+        assert!(refused.to_string().contains("a jump"), "{refused}");
     }
 
     #[test]
@@ -5660,7 +5786,6 @@ mod tests {
                 |gate| engine_stats(gate, &handle),
                 |system, beta, products, calls, free| {
                     engine_step_error(&handle, source, system, beta, products, calls, free)
-                        .map(Some)
                 },
             );
             let calls = lock_engine(&handle).expect("engine").calls;
@@ -6432,6 +6557,7 @@ mod tests {
                 roundoff: Some(0.0),
                 symmetry: Some(1.25),
                 products: Some(0.0),
+                products_failure: None,
                 interpolation: None,
                 energies: None,
                 target_met: Some(false),
@@ -7601,7 +7727,8 @@ mod tests {
                 total: Some(5e-5),
                 ..StoppingBar::default()
             };
-            row.stopping_bar.add_products(Some(products));
+            row.stopping_bar
+                .add_products(ProductError::Estimate(Some(products)));
             row.stopping_bar.compare(1e-4, row.formula);
             let bar = row.stopping_bar.clone();
             let text = render(&report_of(row), OutputFormat::Text).expect("text");

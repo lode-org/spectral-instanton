@@ -176,7 +176,7 @@ mod tests {
             &mut pes,
             &mut report,
             monitor,
-            |_, _, _, _, _| Ok(Some(0.0)),
+            |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
         );
         let calls = [pes.geometries, pes.gradients, pes.products];
         for row in &report.results {
@@ -335,7 +335,7 @@ mod tests {
             &mut pes,
             &mut report,
             |_| SurfaceSnapshot::default(),
-            |_, _, _, _, _| Ok(Some(0.0)),
+            |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
         );
         let row = &report.results[0];
         let refusal = row.refusal.as_ref().expect("a refused row");

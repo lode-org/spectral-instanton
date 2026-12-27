@@ -553,11 +553,12 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
     );
     assert_eq!(since, 0, "products after the noise was known");
     let quiet = run(ridge::<10>, 0.0).0.expect("quiet corner");
-    assert_eq!(quiet.product_change, Some(0.0));
+    assert_eq!(quiet.product_change, Some(Ok(0.0)));
     for (noise, converges) in [(1e-5, true), (1e-4, false)] {
         let noisy = run(ridge::<10>, noise).0.expect("noisy corner");
         let change = (noisy.log_kappa - quiet.log_kappa).abs();
-        let measured = noisy.product_change.unwrap_or(0.0);
+        let found = noisy.product_change.clone();
+        let measured = found.map_or(0.0, |change| change.expect("no product fails"));
         let place = format!("{noise:e}: {change:e} {:e} {measured:e}", noisy.bar);
         assert_eq!(noisy.product_change.is_some(), converges, "{place}");
         assert!(change < noisy.bar + measured, "{place}");

@@ -150,6 +150,7 @@ fn converged<P: Pes>(
             system,
             beta,
             &mut pass,
+            Default::default(),
             |coeff, k_count, map| {
                 observe(coeff, k_count, map)?;
                 session.borrow_mut().measure(coeff, k_count, map, nodes)

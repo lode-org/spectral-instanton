@@ -196,9 +196,22 @@ pub struct SectorOptions {
     /// restarts inside one column build and one mebibyte of `f64` payload.
     /// Eight is a handful of refits inside one sweep.
     pub curvature: crate::pes::CurvatureBudget,
+    /// The orbit is one of several behind a fit, such as
+    /// [`crate::CrossoverFamily`]. Noise of the products may then take up to 0.1
+    /// of `ln κ` and not 0.01, because the fit changes by more without the orbit.
+    pub behind_a_fit: bool,
 }
 
 impl SectorOptions {
+    /// Largest error of `ln κ` that the noise of the products may leave.
+    fn noise_limit(&self) -> f64 {
+        if self.behind_a_fit {
+            FITTED_NOISE_LIMIT
+        } else {
+            PRODUCT_NOISE_LIMIT
+        }
+    }
+
     /// Enable the in-repo adaptation of Fairgrieve and Jepson's trivial-multiplier removal.
     pub fn with_fairgrieve_jepson(mut self, enabled: bool) -> Self {
         self.fairgrieve_jepson = enabled;
@@ -329,8 +342,8 @@ pub struct SectorDet {
     /// above this part and the column term.
     pub continuum_estimate: f64,
     /// Part of [`SectorDet::bar`] that the noise of the products sets, at most
-    /// [`PRODUCT_NOISE_LIMIT`]. Zero where the table converged without it and
-    /// no stored Hessian carries it.
+    /// [`PRODUCT_NOISE_LIMIT`] unless [`SectorOptions::behind_a_fit`]. Zero where
+    /// the table converged without it and no stored Hessian carries it.
     pub noise: f64,
     pub products: u64,
     pub levels: usize,
@@ -5917,6 +5930,11 @@ fn lebesgue_constant(nodes: &[f64]) -> f64 {
 /// [`LN_KAPPA_CERTIFICATION_BAR`]: crate::hill::LN_KAPPA_CERTIFICATION_BAR
 pub const PRODUCT_NOISE_LIMIT: f64 = 1.0e-2;
 
+/// The same for one of several orbits behind a fit. The rate of H + CH4 at 300 K
+/// moves by 0.005 without one of its four orbits. Without two it has only the
+/// orbit of the temperature itself, and moves by 0.04.
+const FITTED_NOISE_LIMIT: f64 = 1.0e-1;
+
 /// Levels that are propagated a second time to measure the noise.
 const NOISE_LEVELS: usize = 4;
 
@@ -6181,14 +6199,14 @@ where
     }
 }
 
-fn within_noise_limit(level: usize, bar: f64) -> Result<(), SiError> {
-    if bar <= PRODUCT_NOISE_LIMIT {
+fn within_noise_limit(level: usize, bar: f64, limit: f64) -> Result<(), SiError> {
+    if bar <= limit {
         return Ok(());
     }
     Err(SiError::sector(SectorRefusal::ProductNoise {
         level,
         bar,
-        limit: PRODUCT_NOISE_LIMIT,
+        limit,
     }))
 }
 
@@ -6670,7 +6688,7 @@ where
                         prop.expect_level(mesh.refined(finer))?;
                         noise = prop.shared_noise(&levels, bar)?;
                     }
-                    within_noise_limit(level, noise)?;
+                    within_noise_limit(level, noise, options.noise_limit())?;
                     let product_change = prop.product_change(&levels, tol);
                     return Ok(SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
@@ -6741,7 +6759,7 @@ where
                         0.0 => bar,
                         noise => truncation + noise,
                     };
-                    within_noise_limit(at + 1, bar)?;
+                    within_noise_limit(at + 1, bar, options.noise_limit())?;
                     let level = &levels[at];
                     let [dirichlet, neumann, kink] = level.conditions;
                     return Ok(SectorDet {
@@ -12143,5 +12161,17 @@ mod tests {
         // The newest gap is ten times what the noise makes of two levels.
         let stalled = table(&[1.0e-1, 1.0e-3, 5.0e-5, 1.0e-4, 5.0e-3]);
         assert!(noisy_level(&stalled, noise, 5.0e-5).is_none());
+    }
+
+    #[test]
+    fn an_orbit_behind_a_fit_may_carry_more_noise() {
+        let alone = SectorOptions::default();
+        let fitted = SectorOptions {
+            behind_a_fit: true,
+            ..alone
+        };
+        assert!(within_noise_limit(3, 0.02, alone.noise_limit()).is_err());
+        assert!(within_noise_limit(3, 0.02, fitted.noise_limit()).is_ok());
+        assert!(within_noise_limit(3, 0.11, fitted.noise_limit()).is_err());
     }
 }

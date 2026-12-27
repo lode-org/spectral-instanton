@@ -2013,11 +2013,18 @@ fn run_rows<P: Pes>(
                 })
             }
             (RateRoute::Chirped, crate::DeterminantRoute::Direct) => {
-                crate::cold::found_or_on_the_surface(pes, &system, beta, options, &mut found_orbit)
-                    .and_then(|mut rate| {
-                        keep_orbit(pes, &mut rate)?;
-                        Ok(record_from_cold(temperature, rate, started))
-                    })
+                crate::cold::found_or_on_the_surface(
+                    pes,
+                    &system,
+                    beta,
+                    options,
+                    Default::default(),
+                    &mut found_orbit,
+                )
+                .and_then(|mut rate| {
+                    keep_orbit(pes, &mut rate)?;
+                    Ok(record_from_cold(temperature, rate, started))
+                })
             }
             (RateRoute::Chirped, crate::DeterminantRoute::Interpolated) => {
                 crate::interpolated::interpolated_with_orbit(

@@ -509,6 +509,46 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
     }
 }
 
+/// Next to the crossover the fit magnifies the noise of its orbits, and without
+/// one of them it gives another rate.
+#[test]
+fn the_numerical_bar_holds_the_noise_of_the_orbits() {
+    let case = Case::new(gaussian, 0.0, 0.0, 12.0);
+    let system = case.system();
+    let family = |noise: f64| {
+        let mut surface = Noisy {
+            barrier: Barrier::line(gaussian),
+            noise,
+            since: 0,
+        };
+        CrossoverFamily::new(&mut surface, &system, case.beta_c, ColdOptions::default)
+            .expect("family")
+    };
+    let largest =
+        |family: &CrossoverFamily| family.orbits.iter().map(|o| o.bar).fold(0.0, f64::max);
+    let quiet = family(0.0);
+    let mut above_the_limit_of_one_orbit = 0;
+    for noise in [3e-4, 1e-3, 2e-3, 3e-3] {
+        let noisy = family(noise);
+        assert_eq!(noisy.orbits.len(), 4, "{noise:e}: {:?}", noisy.refused);
+        above_the_limit_of_one_orbit += usize::from(largest(&noisy) > 1.01e-2);
+        for ratio in [0.6, 0.8, 0.95, 1.0, 1.05, 1.15] {
+            let at =
+                |family: &CrossoverFamily| family.uniform(ratio * case.beta_c).expect("uniform");
+            let (rate, known) = (at(&noisy), at(&quiet));
+            let error = (rate.ln_kappa - known.ln_kappa).abs();
+            let bar = rate.bar.numerical;
+            assert!(error <= bar, "{noise:e}, β/βc {ratio}: {error:e} {bar:e}");
+            assert!(bar >= largest(&noisy));
+            assert!(known.bar.numerical <= 1.5 * largest(&quiet));
+            if ratio == 1.0 {
+                assert!(bar > 1.5 * largest(&noisy), "{noise:e}: {bar:e}");
+            }
+        }
+    }
+    assert!(above_the_limit_of_one_orbit > 0);
+}
+
 #[test]
 fn a_third_derivative_that_jumps_at_the_top_leaves_a_rate_on_both_sides() {
     let mut case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);

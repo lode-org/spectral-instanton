@@ -433,16 +433,6 @@ impl ProductChange {
         Some(Self { change, spread })
     }
 
-    /// Root mean square of several draws of the noise, with the sign of the
-    /// first. One draw is left as it is.
-    fn mean_square(draws: &[Self]) -> Option<Self> {
-        let first = draws.first()?;
-        Some(Self {
-            change: root_mean_square(draws, |draw| draw.change).copysign(first.change),
-            spread: root_mean_square(draws, |draw| draw.spread),
-        })
-    }
-
     /// Size of the change of `ln κ`, where `saddle` is that of the part of the
     /// saddle. The saddle often cancels most of the determinant, so the two are
     /// added before the size is taken.
@@ -6223,38 +6213,47 @@ where
     /// products come from other evaluations. `None` for a surface that has no
     /// second way to a product, and where that way fails: the table then keeps
     /// the refusal that it has without the noise.
+    ///
+    /// The levels share a draw of the noise in stored Hessians, so only their
+    /// changes in one draw may be compared.
     fn product_noise(&mut self, levels: &[TableLevel]) -> Option<ProductNoise> {
-        match self.independent_changes(levels, |changes| changes.len() == NOISE_LEVELS) {
-            Ok(Some(draws)) => {
-                let noises: Vec<_> = draws.iter().map(|changes| ProductNoise::of(changes)).collect();
-                Some(ProductNoise::mean_square(&noises))
-            }
-            Ok(None) => None,
-            Err(error) => {
-                eprintln!(
-                    "sector determinant: the noise of the products was not measured: {error}"
-                );
-                None
+        let draws = if self.pes.redraw_noise(1) {
+            NOISE_DRAWS
+        } else {
+            1
+        };
+        let mut noises = Vec::with_capacity(draws as usize);
+        for draw in 1..=draws {
+            self.pes.redraw_noise(draw);
+            match self.independent_changes(levels, |at| at.len() == NOISE_LEVELS) {
+                Ok(Some(changes)) => noises.push(ProductNoise::of(&changes)),
+                Ok(None) => return None,
+                Err(error) => {
+                    eprintln!(
+                        "sector determinant: the noise of the products was not measured: {error}"
+                    );
+                    return None;
+                }
             }
         }
+        Some(ProductNoise::mean_square(&noises))
     }
 
-    /// The same change for an accepted table, extrapolated to no time step.
+    /// The same change for an accepted table, extrapolated to no time step. It
+    /// is for the error of a difference step, so stored Hessians are measured
+    /// again. Their noise is in [`Self::shared_noise`].
     fn product_change(
         &mut self,
         levels: &[TableLevel],
         tol: f64,
     ) -> Option<Result<ProductChange, String>> {
         let small = FIRST_LEVEL_SHARE * tol;
-        let draws = self.independent_changes(levels, |changes| match changes {
+        self.pes.measure_again();
+        match self.independent_changes(levels, |changes| match changes {
             [first] => 0.5 * first.abs() <= small,
             _ => true,
-        });
-        match draws {
-            Ok(Some(draws)) => {
-                let changes: Option<Vec<_>> = draws.iter().map(|draw| ProductChange::of(draw)).collect();
-                ProductChange::mean_square(&changes?).map(Ok)
-            }
+        }) {
+            Ok(Some(changes)) => ProductChange::of(&changes).map(Ok),
             Ok(None) => None,
             Err(error) => Some(Err(format!(
                 "the second measurement of the determinant failed: {error}"
@@ -6315,14 +6314,12 @@ where
         }
     }
 
-    /// Changes on the first levels, until there are `enough`, for every draw of
-    /// the noise. The levels share a draw, so only their changes in one draw may
-    /// be compared.
+    /// Changes on the first levels, until there are `enough`.
     fn independent_changes(
         &mut self,
         levels: &[TableLevel],
         enough: impl Fn(&[f64]) -> bool,
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<f64>>, SiError> {
         let changes = self.measure_independent_changes(levels, enough);
         if self.independent {
             self.independent = false;
@@ -6335,7 +6332,7 @@ where
         &mut self,
         levels: &[TableLevel],
         enough: impl Fn(&[f64]) -> bool,
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<f64>>, SiError> {
         let x = (self.problem.orbit_at)(0.0)?;
         let mut unit = vec![0.0; x.len()];
         unit[0] = 1.0;
@@ -6343,15 +6340,7 @@ where
             return Ok(None);
         }
         self.products += 1;
-        if !self.pes.redraw_noise(1) {
-            return Ok(Some(vec![self.changes(levels, &enough)?]));
-        }
-        let mut draws = Vec::with_capacity(NOISE_DRAWS as usize);
-        for draw in 1..=NOISE_DRAWS {
-            self.pes.redraw_noise(draw);
-            draws.push(self.changes(levels, &enough)?);
-        }
-        Ok(Some(draws))
+        self.changes(levels, &enough).map(Some)
     }
 
     /// Change of `ln D_B + ln D_C` at each of `levels` with the independent
@@ -6998,6 +6987,12 @@ where
                     };
                     within_noise_limit(at + 1, bar, options.noise_limit())?;
                     let reflection_error = prop.reflection_error(&levels)?;
+                    // Redrawn noise leaves out the error of a difference step.
+                    let product_change = if prop.pes.redraw_noise(1) {
+                        prop.product_change(&levels[..=at], tol)
+                    } else {
+                        None
+                    };
                     let level = &levels[at];
                     let [dirichlet, neumann, kink] = level.conditions;
                     return Ok(SectorDet {
@@ -7012,7 +7007,7 @@ where
                         dirichlet_cond: Some(dirichlet),
                         neumann_cond: Some(neumann),
                         kink_schur_abs: Some(kink),
-                        product_change: None,
+                        product_change,
                         reflection_error,
                     });
                 }

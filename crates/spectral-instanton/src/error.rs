@@ -1213,6 +1213,13 @@ pub enum SiError {
         spent: u64,
         limit: u64,
     },
+    /// `what` needs more memory than the system has left. Both sizes are in bytes, and
+    /// nothing of it was allocated.
+    Memory {
+        what: Cow<'static, str>,
+        needed: usize,
+        available: usize,
+    },
     /// The true engine, started at the orbit a surrogate settled on, did not
     /// agree with the surrogate's rate to within `bar` in `passes` validation
     /// passes. `validated` is the last pass's rate, `None` if it refused.
@@ -1593,6 +1600,22 @@ impl fmt::Display for RpiPcRefusal {
 }
 
 impl SiError {
+    /// Whether the table of a determinant has no series in the time step. The
+    /// cause then lies in the curvature along the orbit. Noise of the products
+    /// that is measured has a refusal of its own and is no such cause.
+    pub(crate) fn has_no_series(&self) -> bool {
+        matches!(
+            self,
+            Self::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
+        )
+    }
+
+    /// Whether a tighter orbit is refused for the same cause. It has the same
+    /// curvature and the same products.
+    pub(crate) fn stays_on_a_tighter_orbit(&self) -> bool {
+        self.has_no_series() || matches!(self, Self::Sector(SectorRefusal::ProductNoise { .. }))
+    }
+
     pub fn value(msg: impl Into<String>) -> Self {
         SiError::Value(msg.into())
     }
@@ -2472,6 +2495,16 @@ impl fmt::Display for SiError {
             SiError::BudgetExhausted { what, spent, limit } => {
                 write!(f, "budget_exhausted:{what}:spent={spent}:limit={limit}")
             }
+            SiError::Memory {
+                what,
+                needed,
+                available,
+            } => write!(
+                f,
+                "{what} needs {:.1} GB of memory, and {:.1} GB are free",
+                *needed as f64 / 1e9,
+                *available as f64 / 1e9
+            ),
             SiError::ValidationRefused {
                 passes,
                 hybrid,
@@ -3059,8 +3092,9 @@ mod tests {
             level: 4,
             bar: 0.025,
             limit: 0.01,
-        })
-        .to_string();
+        });
+        assert!(!noise.has_no_series() && noise.stays_on_a_tighter_orbit());
+        let noise = noise.to_string();
         assert!(noise.starts_with(
             "sector_refusal:product_noise:level=4:bar=2.500000e-2:limit=1.000000e-2: "
         ));

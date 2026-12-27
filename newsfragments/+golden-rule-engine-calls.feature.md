@@ -1,0 +1,1 @@
+The report of `spectral-instanton golden-rule` has `engine_calls` for a molecule on rgpot engines: every call of both engines in a row, with those for Hessians, coarser meshes and paths that were given up. The `gradients` and `hessians` of a rate at a temperature are only those on the mesh that the rate comes from. The calls before the first row are in `molecule`.

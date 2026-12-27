@@ -4014,7 +4014,7 @@ mod tests {
         let mono = crate::shooting::jacobi_monodromy(&samples, n)?;
         let sturm = crate::shooting::sturm_oscillations(&samples, n, beta)
             .map_err(crate::shooting::ConjugateError::into_si)?;
-        let flow = crate::shooting::periodic_morse_index(&samples, n)
+        let flow = crate::shooting::periodic_morse_index(&samples, n, &Default::default())
             .map_err(crate::shooting::ConjugateError::into_si)?;
         if flow != mono.unstable {
             return Err(SiError::runtime(
@@ -4399,7 +4399,9 @@ mod tests {
     /// H + CH4 as an engine that makes whole Hessians.
     struct WholeCbe {
         surface: CbePes,
+        /// Those of the determinant are not counted.
         hessians: u64,
+        phase: Phase,
     }
 
     impl Pes for WholeCbe {
@@ -4416,8 +4418,13 @@ mod tests {
         }
 
         fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-            self.hessians += 1;
+            self.hessians += u64::from(self.phase != Phase::Hill);
             crate::dense_hessian(&mut self.surface, x).map(Some)
+        }
+
+        fn set_phase(&mut self, phase: Phase) {
+            self.phase = phase;
+            self.surface.set_phase(phase);
         }
     }
 
@@ -4441,6 +4448,7 @@ mod tests {
         let mut surface = WholeCbe {
             surface,
             hessians: 0,
+            phase: Phase::Saddle,
         };
         let beta = 1.0 / (KB_DEFAULT * 100.0);
         let mut run = |curvature| {

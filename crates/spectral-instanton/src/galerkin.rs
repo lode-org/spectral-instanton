@@ -9,7 +9,7 @@ use crate::error::{KrylovRefusal, ShapeContext, ShapeRefusal, SiError};
 use crate::harmonics::cosine_table;
 use crate::linalg::{self, dot, norm2, orthonormal_span};
 use crate::newton::{LinearResidual, NewtonIterate, StepMetric};
-use crate::pes::Pes;
+use crate::pes::{axes_along, Pes};
 use crate::spectral::{self, PI};
 #[cfg(test)]
 use crate::trace::{SolverEvent, SolverTraceSink};
@@ -1517,6 +1517,7 @@ fn nodal_hessians<P: Pes>(
     counter: &mut CallCounter,
 ) -> Result<Vec<f64>, SiError> {
     let mut hessians = vec![0.0; x.len() * d];
+    pes.expect_products(&mut axes_along(x, d));
     for b in 0..d {
         let mut direction = vec![0.0; d];
         direction[b] = 1.0;

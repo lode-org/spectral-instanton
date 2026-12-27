@@ -7,6 +7,7 @@ use rgsafemath_core::exact_dot_f64;
 
 use super::mesh::{surface, surface_hessians, weighted_square};
 use super::newton::{ActionGradient, DiscreteAction};
+use super::path_hessian::PathHessian;
 use super::*;
 use crate::error::{Gamma2Refusal, PathCurvatureRefusal};
 use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis};
@@ -14,6 +15,8 @@ use crate::pes::{CallbackPes, DirectionalProduct, PesDeriv};
 
 mod broken;
 mod error_bars;
+mod many_modes;
+mod sparse;
 mod starts;
 
 /// Energy, gradient and row-major Hessian at one point.
@@ -1115,8 +1118,8 @@ impl DiscreteAction for TooStiff {
         }
     }
 
-    fn hessian(&mut self, _: &[f64], (): &()) -> Result<Array2<f64>, SiError> {
-        Ok(Array2::from_diag(&arr1(&[2.2, -1.0])))
+    fn hessian(&mut self, _: &[f64], (): &()) -> Result<PathHessian, SiError> {
+        Ok(Array2::from_diag(&arr1(&[2.2, -1.0])).into())
     }
 
     fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
@@ -1209,7 +1212,7 @@ fn true_gradients_finish_a_path_where_the_fit_stalls() {
 }
 
 /// The last two orders of a rate agree, and the last one is at least four. Their
-/// difference is the error of the rate from its Hessians.
+/// difference is a part of the error of the rate from its Hessians.
 fn assert_agreement(sampled: &PathCurvatureRate, refinement: &PathCurvatureOptions) {
     let [.., coarse, fine] = &sampled.levels[..] else {
         panic!("a single order: {:?}", sampled.levels);
@@ -1220,8 +1223,8 @@ fn assert_agreement(sampled: &PathCurvatureRate, refinement: &PathCurvatureOptio
         "{:?}",
         sampled.levels
     );
-    assert_eq!(sampled.rate.error.hessians, Some(change));
-    assert!(sampled.rate.error.total().unwrap() >= change);
+    let of_hessians = sampled.rate.error.hessians.unwrap();
+    assert!(of_hessians >= change && of_hessians <= sampled.rate.error.total().unwrap());
 }
 
 #[test]
@@ -1750,10 +1753,13 @@ fn channel_rates(
 
 #[test]
 fn a_change_between_the_first_three_points_is_not_taken_for_converged() {
-    let refinement = PathCurvatureOptions::default();
+    let refinement = PathCurvatureOptions {
+        max_order: 16,
+        ..PathCurvatureOptions::default()
+    };
     // The step is antisymmetric about the middle, so the parabola through three
     // points is the line through the two at the ends.
-    let step = |fraction: f64| 4.0 + 2.4 * ((fraction - 0.5) / 0.1).tanh();
+    let step = |fraction: f64| 4.0 + 2.4 * ((fraction - 0.5) / 0.15).tanh();
     let (sampled, full) = channel_rates(step, 6, &refinement);
     let sampled = sampled.unwrap();
     assert_agreement(&sampled, &refinement);

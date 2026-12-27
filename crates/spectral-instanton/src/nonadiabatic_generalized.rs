@@ -130,6 +130,14 @@ pub const DISTANT_POSITIONS: [f64; 6] = [0.5, 0.62, 0.76, 0.92, 1.25, 1.75];
 /// Largest number of elements per panel that the refinement of a mesh reaches.
 pub const MOST_ELEMENTS: usize = 64;
 
+/// Largest part of the correlation function of two closed wells that is left after half a
+/// period of their motion.
+///
+/// The integral over time is that of a Gaussian without an end. Against the integral of the
+/// golden rule up to half a period it is 1.20 to 1.23 times too large at this limit, 1.8 at
+/// 0.9 and 2.6 at 0.95. Below 0.7 the two are always within 15 %.
+pub const LARGEST_RETURN: f64 = 0.75;
+
 /// Largest [`GeneralizedNaRate::mesh_error`], the relative change of the rate when all
 /// elements are halved. The error of the rate on the finer mesh is about a seventh of it.
 pub const LARGEST_MESH_ERROR: f64 = 5e-3;
@@ -459,6 +467,8 @@ pub struct GeneralizedNaRate {
 ///   at another imaginary time, where the rate would be more than 20 % smaller.
 /// - [`GeneralizedNaRefusal::TimeIntegral`]: the next order of the integral over time is
 ///   larger than the rate, which happens at low temperature.
+/// - [`GeneralizedNaRefusal::NoDecay`]: two closed wells whose correlation function comes back
+///   before it is gone, see [`LARGEST_RETURN`].
 /// - [`GeneralizedNaRefusal::NoRate`]: no branch with a rate.
 /// - [`GeneralizedNaRefusal::Mesh`]: 64 elements per panel do not resolve the rate.
 pub fn lobatto_generalized_na_rate(
@@ -567,12 +577,20 @@ struct Checks {
 /// where the higher derivatives are those of the path of its pair.
 fn next_order(problem: &Problem, surface: &Surface, rate: f64) -> Option<f64> {
     let (width, integral) = surface.time_width();
-    let (mut total, mut unknown) = (0.0, 0.0);
-    for own in surface
+    let with_path = surface
         .paths
         .iter()
-        .filter(|p| p.path.is_some() && p.rate.is_ok())
-    {
+        .filter(|p| p.path.is_some() && p.rate.is_ok());
+    // The integral over time can leave a pair without the branch that has its path.
+    let mut unknown = surface.sum(|p| {
+        let same_pair = |own: &Contribution| p.branch.flux == own.branch.flux;
+        match p.rate {
+            Ok(part) if !with_path.clone().any(same_pair) => (part / rate).abs(),
+            _ => 0.0,
+        }
+    });
+    let mut total = 0.0;
+    for own in with_path {
         let same_pair = |p: &Contribution| p.branch.flux == own.branch.flux;
         let share = surface.sum(|p| match p.rate {
             Ok(rate) if same_pair(p) => rate,
@@ -678,6 +696,16 @@ fn report(
     let too_large = |size: f64| size.abs() > LARGEST_NEXT_ORDER && !(crossover && size < 0.0);
     if let Some(size) = next_order.filter(|&size| too_large(size)) {
         return Err(GeneralizedNaRefusal::TimeIntegral { next_order: size });
+    }
+    if let Some(frequency) = system.closed_frequency() {
+        // One vibration gives `exp(-K (1 - cos(w t)) / w^2)` with the second derivative `K`.
+        let remaining = (-2.0 * surface.width() / frequency.powi(2)).exp();
+        if remaining > LARGEST_RETURN {
+            return Err(GeneralizedNaRefusal::NoDecay {
+                remaining,
+                half_period: PI / frequency * system.time,
+            });
+        }
     }
     let evaluations = evaluations + problem.evaluations() - before;
 

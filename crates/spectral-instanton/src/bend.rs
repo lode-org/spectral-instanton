@@ -97,6 +97,19 @@ const LAGUERRE: [(f64, f64); 2] = [
     (2.294_280_360_279_042, 0.278_517_733_569_240_8),
 ];
 
+/// Points on each ray of [`shift_at_rest`], and by how much its integrand has
+/// fallen at the end of the ray, in natural logarithms. The shift uses the second
+/// order and its error the change from the first.
+const REST_ORDERS: [usize; 2] = [8, 12];
+const REST_FALL: f64 = 10.0;
+/// Rays of [`shift_at_rest`]. Four of them leave no error from the third and the
+/// sixth harmonic of the direction, whatever the first one is.
+const REST_RAYS: [[f64; 2]; 4] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+
+/// Steps of [`first_order_at_rest`] along a ray, over the radius where a harmonic
+/// bend has fallen by one natural logarithm. The second is twice the first.
+const FIRST_ORDER_STEPS: [f64; 2] = [0.25, 0.5];
+
 /// Discretization of the bend integral.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -215,6 +228,10 @@ impl<P: Pes> Pes for Counted<'_, P> {
         self.pes.evaluate(xs, n_geom, n_dof, deriv)
     }
 
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.pes.check_orbit(at)
+    }
+
     fn try_evaluate(
         &mut self,
         xs: &[f64],
@@ -232,8 +249,22 @@ impl<P: Pes> Pes for Counted<'_, P> {
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-        self.hvps += 1;
-        self.pes.independent_product(x, v)
+        let product = self.pes.independent_product(x, v);
+        if !matches!(product, Ok(None)) {
+            self.hvps += 1;
+        }
+        product
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        self.pes.expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.pes.expect_independent_products(pairs)
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
@@ -243,6 +274,10 @@ impl<P: Pes> Pes for Counted<'_, P> {
 
     fn has_directional_second_derivative(&self) -> bool {
         self.pes.has_directional_second_derivative()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.pes.curvature_depends_on_phase()
     }
 
     fn set_phase(&mut self, phase: Phase) {
@@ -325,7 +360,7 @@ pub(crate) struct Ring<'p, P: Pes> {
     pub(crate) n: usize,
     pub(crate) d: usize,
     pub(crate) step: f64,
-    spring: f64,
+    pub(crate) spring: f64,
     pub(crate) root: Vec<f64>,
     e_ts: f64,
     /// Factored even sector of the last ring that [`Ring::weight`] saw. It
@@ -385,7 +420,7 @@ pub(crate) fn gram(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
 }
 
 /// `a c` for row-major `a` with `p` columns and `c` of `p × q`.
-fn combine(a: &[f64], p: usize, c: &[f64], q: usize) -> Vec<f64> {
+pub(crate) fn combine(a: &[f64], p: usize, c: &[f64], q: usize) -> Vec<f64> {
     let mut out = Vec::with_capacity(a.len() / p * q);
     for row in a.chunks_exact(p) {
         for j in 0..q {
@@ -491,20 +526,31 @@ impl<'p, P: Pes> Ring<'p, P> {
     /// Mass-weighted Hessian of every bead with `2/β_N²` on its diagonal.
     pub(crate) fn blocks(&mut self, y: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
         let (n, d) = (self.n, self.d);
+        let mut blocks = self.hessians(&self.cartesian(y), n)?;
+        for block in &mut blocks {
+            for a in 0..d {
+                block[a * d + a] += 2.0 * self.spring;
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// Mass-weighted Hessians at `n` Cartesian points.
+    pub(crate) fn hessians(&mut self, x: &[f64], n: usize) -> Result<Vec<Vec<f64>>, SiError> {
         if self.hvps >= self.most_hvps {
             // Not a runtime error, after which a branch would try shorter steps.
             return Err(SiError::value(
                 "the bend is so soft that its estimate takes too many calls",
             ));
         }
-        let x = self.cartesian(y);
+        let d = self.d;
         let mut directions = vec![0.0; d * n * d];
         for a in 0..d {
             for j in 0..n {
                 directions[(a * n + j) * d + a] = 1.0;
             }
         }
-        let columns = self.pes.products(&x, &directions, n, d, d)?;
+        let columns = self.pes.products(x, &directions, n, d, d)?;
         self.hvps += (n * d) as u64;
         Ok((0..n)
             .map(|j| {
@@ -515,11 +561,14 @@ impl<'p, P: Pes> Ring<'p, P> {
                             0.5 * (columns[(a * n + j) * d + b] + columns[(b * n + j) * d + a]);
                         block[a * d + b] = symmetric / (self.root[a] * self.root[b]);
                     }
-                    block[a * d + a] += 2.0 * self.spring;
                 }
                 block
             })
             .collect())
+    }
+
+    pub(crate) fn surface(&mut self) -> &mut P {
+        self.pes
     }
 
     /// Even sector (`end = -1`) or odd sector (`end = 1`) with a border.
@@ -592,15 +641,23 @@ impl<'p, P: Pes> Ring<'p, P> {
         ))
     }
 
-    /// The bend of the straight ring `y`: its eigenvalue and vectors.
-    fn soft_pair(&mut self, y: &[f64], rigid: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+    /// The bend of the straight ring `y`: its eigenvalue and vectors. `rigid` are
+    /// the columns of the rigid motions.
+    pub(crate) fn soft_pair(
+        &mut self,
+        y: &[f64],
+        rigid: &[f64],
+    ) -> Result<(f64, Vec<f64>), SiError> {
         let blocks = self.blocks(y)?;
-        bend_of(&self.sector(&blocks, -1.0, rigid, RIGID))
+        bend_of(&self.sector(&blocks, -1.0, rigid, rigid.len() / y.len()))
     }
 
     /// The bend is held at its value when `held`, and is one of the Gaussian
     /// modes otherwise.
     fn weight(&mut self, y: &[f64], frame: &Frame, held: bool) -> Result<Weight, SiError> {
+        if self.n == 1 {
+            return self.weight_at_rest(y, frame);
+        }
         let (action, _) = self.gradient(y)?;
         let blocks = self.blocks(y)?;
         let (border, borders) = if held {
@@ -631,6 +688,63 @@ impl<'p, P: Pes> Ring<'p, P> {
         })
     }
 
+    /// The weight of a ring of one bead, a molecule at rest with its bend held.
+    /// The mode along the barrier is left out: its share is in the rate that the
+    /// bend is compared with. Every other mode has its quantum fluctuation.
+    fn weight_at_rest(&mut self, y: &[f64], frame: &Frame) -> Result<Weight, SiError> {
+        let (d, borders) = (self.d, RIGID + 2);
+        let (action, _) = self.gradient(y)?;
+        let blocks = self.blocks(y)?;
+        let sector = self.sector(&blocks, -1.0, &frame.border, borders);
+        let factor = sector.factor()?;
+        let negative = factor
+            .negative
+            .checked_sub(borders)
+            .ok_or_else(|| SiError::runtime("a bordered sector lost its border"))?;
+        let generators = self.generators(y);
+        let rigid = orthonormal(&generators, RIGID)?;
+        let inside = combine(&rigid, RIGID, &gram(&rigid, RIGID, &sector.diag[0], d), d);
+        let twice = combine(&inside, d, &rigid, RIGID);
+        // The rigid motions go above every vibration.
+        let above = 2.0 * sector.diag[0].iter().map(|v| v * v).sum::<f64>().sqrt();
+        let mut vibrations = sector.diag[0].clone();
+        for a in 0..d {
+            for b in 0..d {
+                let rows = (0..RIGID).map(|k| {
+                    let (left, right) = (rigid[a * RIGID + k], rigid[b * RIGID + k]);
+                    (above * left + twice[a * RIGID + k]) * right
+                });
+                vibrations[a * d + b] += rows.sum::<f64>() - inside[a * d + b] - inside[b * d + a];
+            }
+        }
+        let (values, _) = linalg::eigh(&vibrations, d)?;
+        let mut log_prefactor =
+            linalg::lu_logabs(&gram(&frame.rigid, RIGID, &generators, RIGID), RIGID)?
+                - 0.5 * factor.logabs
+                + 0.5 * values[0].abs().ln();
+        for value in &values[1..d - RIGID] {
+            let angle = self.step * value.abs().sqrt();
+            log_prefactor += if angle < 1e-6 {
+                0.0
+            } else if *value > 0.0 {
+                // `ln(sinh(x)/x)` without overflow.
+                -(angle + (-(-2.0 * angle).exp()).ln_1p() - (2.0 * angle).ln())
+            } else if angle < PI {
+                (angle / angle.sin()).ln()
+            } else {
+                return Err(SiError::runtime(
+                    "a second mode at the saddle is unstable at a fixed bend",
+                ));
+            };
+        }
+        self.kept = Some((sector, factor));
+        Ok(Weight {
+            action,
+            log_prefactor,
+            index: (negative, 0),
+        })
+    }
+
     /// Frame through the straight ring `y` with the bend plane `plane`.
     fn frame(&mut self, y: Vec<f64>, plane: Vec<f64>) -> Result<Frame, SiError> {
         let rigid = orthonormal(&self.generators(&y), RIGID)?;
@@ -643,7 +757,9 @@ impl<'p, P: Pes> Ring<'p, P> {
         let plane = combine(&clean, 2, &polar(&gram(&clean, 2, &plane, 2)), 2);
         let mut velocity = self.velocity(&y);
         let norm = dot(&velocity, &velocity).sqrt();
-        velocity.iter_mut().for_each(|v| *v /= norm);
+        if self.n > 1 {
+            velocity.iter_mut().for_each(|v| *v /= norm);
+        }
         let border = beside(&rigid, RIGID, &plane, 2);
         let mut frame = Frame {
             y,
@@ -830,17 +946,27 @@ fn nearest_zero(
     Ok((values, block))
 }
 
+/// The modes of `sector` nearest zero as [`nearest_zero`] gives them, in the
+/// narrowest block.
+pub(crate) fn softest(sector: &Sector, factor: &Factor) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let width = SOFT_BLOCKS[0].min(sector.m * sector.d - sector.k);
+    nearest_zero(sector, factor, width)
+}
+
 /// First of the two lowest equal values in an ascending list.
 fn lowest_pair(values: &[f64]) -> Option<usize> {
-    (0..values.len().saturating_sub(1)).find(|&i| {
-        let gap = |j: usize| (values[j] - values[i]).abs();
-        let outside = [i.checked_sub(1), Some(i + 2).filter(|&j| j < values.len())]
-            .into_iter()
-            .flatten()
-            .map(gap)
-            .fold(f64::INFINITY, f64::min);
-        gap(i + 1) < DEGENERACY * outside
-    })
+    (0..values.len()).find(|&i| is_pair(values, i))
+}
+
+/// Whether the ascending `values` at `i` and `i + 1` are a degenerate pair.
+pub(crate) fn is_pair(values: &[f64], i: usize) -> bool {
+    let gap = |j: usize| (values[j] - values[i]).abs();
+    let outside = [i.checked_sub(1), Some(i + 2).filter(|&j| j < values.len())]
+        .into_iter()
+        .flatten()
+        .map(gap)
+        .fold(f64::INFINITY, f64::min);
+    i + 1 < values.len() && gap(i + 1) < DEGENERACY * outside
 }
 
 /// Orthogonal factor of a 2 × 2 matrix.
@@ -1200,6 +1326,121 @@ pub(crate) fn estimated_shift<P: Pes>(
         });
     }
     Ok(shift)
+}
+
+/// The ring of one bead at the saddle with the curvature of the action along the
+/// bend, which rises as `curvature r²/2`.
+fn rest_frame<P: Pes>(
+    ring: &mut Ring<'_, P>,
+    system: &ColdSystem<'_>,
+) -> Result<(Frame, f64), SiError> {
+    let start: Vec<f64> = (system.x_ts.iter().zip(&ring.root))
+        .map(|(x, r)| x * r)
+        .collect();
+    let y = ring.relax(start)?;
+    let rigid = orthonormal(&ring.generators(&y), RIGID)?;
+    let (eigenvalue, plane) = ring.soft_pair(&y, &rigid)?;
+    let curvature = 2.0 * ring.step * eigenvalue;
+    if !(curvature > 0.0) {
+        return Err(SiError::runtime(
+            "the saddle is unstable against the bend, so it is no saddle of index 1",
+        ));
+    }
+    Ok((ring.frame(y, plane)?, curvature))
+}
+
+/// `ln κ` with the bend's own potential at the saddle less the one with a
+/// harmonic bend, at and above the crossover, where the path rests there.
+///
+/// The bend is integrated classically over that potential with every other mode
+/// relaxed, and with the quantum fluctuations about each point. The second number
+/// estimates the error of this integral.
+pub(crate) fn shift_at_rest<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+) -> Result<(f64, f64), SiError> {
+    require_molecule(system)?;
+    let mut ring = Ring::new(pes, system, beta, 1);
+    let (frame, curvature) = rest_frame(&mut ring, system)?;
+    let [mut coarse, mut sum, mut beyond] = [0.0; 3];
+    for direction in REST_RAYS {
+        let mut ray = Ray {
+            ring: &mut ring,
+            frame: &frame,
+            direction,
+        };
+        let end = ray.end(REST_FALL)?;
+        let [first, second] = ray.integrate(end.radius, REST_ORDERS)?;
+        coarse += first.exp();
+        sum += second.exp();
+        beyond += end.beyond.exp();
+    }
+    // A harmonic bend gives `1/curvature` on every ray.
+    let shift = (curvature * sum / REST_RAYS.len() as f64).ln();
+    let error = (coarse / sum).ln().abs() + beyond / sum;
+    if !(shift + error).is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
+        });
+    }
+    Ok((shift, error))
+}
+
+/// What [`shift_at_rest`] is to first order in the anharmonicity, its error, and
+/// the Hessian products and forces that it took.
+///
+/// With `u = curvature r²/2`, whose mean over a harmonic bend is 1, the action
+/// is `u + a u² + c u^(3/2)` and the logarithm of the prefactor `b u`. This is
+/// then the mean of `b - 2a + 3c²` over the rays.
+pub(crate) fn first_order_at_rest<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+) -> Result<(f64, f64, [u64; 2]), SiError> {
+    require_molecule(system)?;
+    let mut ring = Ring::new(pes, system, beta, 1);
+    let (frame, curvature) = rest_frame(&mut ring, system)?;
+    // The action and the logarithm of the prefactor at both steps of a ray.
+    let mut rises = Vec::with_capacity(REST_RAYS.len());
+    for direction in REST_RAYS {
+        let mut ray = Ray {
+            ring: &mut ring,
+            frame: &frame,
+            direction,
+        };
+        let mut held = Held::start(&frame);
+        let mut rise = [[0.0; 2]; 2];
+        for (rise, step) in rise.iter_mut().zip(FIRST_ORDER_STEPS) {
+            held = ray.follow(held, step * (2.0 / curvature).sqrt())?;
+            let weight = ray.ring.weight(held.ring(), &frame, true)?;
+            weight.require_index_one()?;
+            *rise = [
+                weight.action - frame.centre.action,
+                weight.log_prefactor - frame.centre.log_prefactor,
+            ];
+        }
+        rises.push(rise);
+    }
+    let half = REST_RAYS.len() / 2;
+    let [near, far] = [0, 1].map(|which: usize| {
+        let u = FIRST_ORDER_STEPS[which].powi(2);
+        // The ray `half` places on points the other way.
+        let axes = (0..half).map(|i| {
+            let ([ahead, up], [behind, down]) = (rises[i][which], rises[i + half][which]);
+            let quartic = (0.5 * (ahead + behind) / u - 1.0) / u;
+            let cubic = 0.5 * (ahead - behind) / u.powf(1.5);
+            0.5 * (up + down) / u - 2.0 * quartic + 3.0 * cubic * cubic
+        });
+        axes.sum::<f64>() / half as f64
+    });
+    let change = (near - far) * RICHARDSON;
+    if !change.is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("first order of the bend at the saddle"),
+        });
+    }
+    Ok((near + change, change.abs(), [ring.hvps, ring.forces]))
 }
 
 /// Rate at `temperature` integrated over the soft bend of the straight orbit,

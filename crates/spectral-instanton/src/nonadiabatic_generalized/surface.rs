@@ -172,6 +172,11 @@ impl Surface {
         (width, (2.0 * PI / width).sqrt())
     }
 
+    /// Second derivative of `-ln c` in real time at `t = 0`, for the paths with a rate.
+    pub(super) fn width(&self) -> f64 {
+        self.time_width().0
+    }
+
     /// Next order of the integral of the paths with a rate over real time by the spread of
     /// their second derivatives `k` about the mean `K = width`.
     ///

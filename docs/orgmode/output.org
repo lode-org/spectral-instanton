@@ -206,7 +206,7 @@ At and above the crossover the warning is set where the integral over the bend a
 
 Just above the temperature where the orbit splits, two counts of its negative modes can disagree. The integral is then refused with both routes, and the rate that is left diverges; the warning says so. Below that temperature only =route = "chirped"= integrates over an internal rotation.
 
-Two warnings belong to =reactant_level=. One says that orbits lie below the lowest level of the reactants. The other says that more than half of the bar is its part =reactant_level.bar.threshold=.
+Three warnings belong to =reactant_level=. One says that the energies below the lowest level of the reactants were not taken out of the rate, and why. One says that orbits lie below the lowest level of the reactants. The other says that more than half of the bar is its part =reactant_level.bar.threshold=.
 
 ** =reactant_level=
 Present where the lowest level of two separate reactants is known, from =[rate_constant]= or from =reactant_level_hartree=. Energies are in hartree and are total energies: the orbit, the vibrations across it and the rotation.
@@ -214,15 +214,21 @@ Present where the lowest level of two separate reactants is known, from =[rate_c
 | Field                   | Meaning                                                                                   |
 |-------------------------+-------------------------------------------------------------------------------------------|
 | =level_hartree=         | The level, on the scale of the surface.                                                   |
+| =level_bar_hartree=     | What the two reactants still have between them at the distance where their energy is calculated. Zero for =reactant_level_hartree=. |
 | =mean_energy_hartree=   | Mean energy of the plain rate above the level. Negative where there is a well on both sides and it is cold. |
 | =spread_hartree=        | Standard deviation of the energies.                                                       |
 | =shift=                 | What =recommended.ln_kappa= has for the energies from the level up alone.                 |
 | =bar.threshold=         | Part of =recommended.bar=: what a level of a well close to the reactant level, or the reflection of slow reactants, can change. |
 | =bar.orbits=            | Part of =recommended.bar=: what one orbit less changes, and the energies beyond the orbits. |
+| =bar.level=             | Part of =recommended.bar=: what =level_bar_hartree= changes.                              |
 | =orbits_at=             | =β/β_c= of the further orbits behind =shift=.                                             |
 | =refusal=               | Why the integral over the energies was not made, or null.                                 |
 
-The rate stays as it is where the mean energy lies three or more spreads above the level. From two spreads on the bar grows, and below two the rate is an integral over the energies from the level up. Up to about seven more orbits are solved for it, and the rows share them. Where the integral is refused, =shift= and the bar are those of a normal distribution of the energies. Rates integrated over a bend or an internal rotation are left as they are, and =refusal= says so.
+The rate stays as it is where the mean energy lies three or more spreads above the level. From two spreads on the bar grows, and below two the rate is an integral over the energies from the level up. Up to about seven more orbits are solved for it, and the rows share them. Where the integral is refused, =shift= and the bar are those of a normal distribution of the energies.
+
+Rates integrated over a bend or an internal rotation keep the energies below the level, because only those of the plain rate are known. =refusal= says so, and =mean_energy_hartree= and =spread_hartree= are those of the plain rate. The row has a =warning= as well where that mean energy lies less than three spreads above the level or is not known.
+
+No rate is changed where =level_bar_hartree= is =kT= or more. Many fitted surfaces do not hold at the 20 Å where the reactants are put. Set =rate_constant.separation_angstrom= to a distance that the fit covers at once and twice.
 
 ** =uniform=
 | Field               | Meaning                                                                                                                                    |
@@ -430,10 +436,10 @@ uniform_bar_zero_point_push, uniform_zero_point_push,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
 bend_estimate_shift, bend_estimate_refusal, total_forces,
 total_hvps, total_hessians, total_gradient_equivalents, warning,
-reactant_level_hartree, reactant_level_mean_energy_hartree,
-reactant_level_spread_hartree, reactant_level_shift,
-reactant_level_bar_threshold, reactant_level_bar_orbits,
-reactant_level_refusal, charge, charge_note
+reactant_level_hartree, reactant_level_bar_hartree,
+reactant_level_mean_energy_hartree, reactant_level_spread_hartree,
+reactant_level_shift, reactant_level_bar_threshold,
+reactant_level_bar_orbits, reactant_level_bar_level, reactant_level_refusal, charge, charge_note
 #+end_src
 
 With =[rate_constant]= these follow:

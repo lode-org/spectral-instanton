@@ -17,6 +17,7 @@ use rgsafemath_core::{exact_sum_f64, gamma};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
+use super::reactant_level::Level;
 use super::saddle::{newton_step, straighten, strain, Left};
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
@@ -33,7 +34,7 @@ use crate::{DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, KB_DEFAULT};
 /// CODATA 2018.
 const ATOMIC_UNIT_OF_TIME_S: f64 = 2.418_884_326_585_7e-17;
 /// CODATA 2018.
-const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_20;
+pub(super) const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_20;
 const HARTREE_TO_KCAL_MOL: f64 = 627.509_474;
 
 /// Default of `separation_angstrom`.
@@ -690,11 +691,15 @@ impl Reaction {
 
     /// Energy of the lowest level of two separate reactants. One reactant is
     /// bound, and its levels are not the energies from one of them up.
-    pub(super) fn lowest_level(&self, saddle_energy: f64) -> Option<f64> {
+    pub(super) fn lowest_level(&self, saddle_energy: f64) -> Option<Level> {
         (self.reactants.len() == 2).then(|| {
             let vibrations = self.reactants.iter().flat_map(|body| &body.curvatures);
             let zero_point: f64 = vibrations.map(|curvature| 0.5 * curvature.sqrt()).sum();
-            saddle_energy - self.summary.barrier_hartree + zero_point
+            let offsets: f64 = self.reactants.iter().map(|body| body.offset).sum();
+            Level {
+                energy: saddle_energy - self.summary.barrier_hartree + zero_point,
+                bar: self.interaction + offsets,
+            }
         })
     }
 

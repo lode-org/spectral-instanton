@@ -298,7 +298,7 @@ With this table =rate= and =scan= report absolute rate constants beside =ln κ=:
 |--------------------------------+-----------------+----------+------------------------------------------------------------------------|
 | =saddle_symmetry_number=       | number          | =1=      | Rotational symmetry number of the saddle.                              |
 | =saddle_electronic_degeneracy= | number          | =1=      | Electronic degeneracy of the saddle.                                   |
-| =separation_angstrom=          | number          | =20=     | Closest approach of two reactants when the energy of both is computed. |
+| =separation_angstrom=          | number          | =20=     | Closest approach of two reactants when the energy of both is computed. The energy is computed at twice that distance as well, and the change goes into the bar. Take less where the surface is a fit that ends before. |
 | =[[rate_constant.reactants]]=  | array of tables | required | One or two reactants.                                                  |
 
 Each reactant has:

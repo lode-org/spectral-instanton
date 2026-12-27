@@ -39,7 +39,7 @@ use crate::CertifyOptions;
 use rgsafemath_core::exact_sum_f64;
 
 mod energies;
-pub(crate) use energies::{Energies, Threshold};
+pub(crate) use energies::{Energies, Threshold, UNTOUCHED};
 
 /// Distances `β/β_c - 1` of the orbits behind the values next to the
 /// crossover. Orbits closer in have an action gap below one: they see only the

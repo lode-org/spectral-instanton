@@ -22,7 +22,7 @@ use crate::spectral::{log_two_sinh, PI};
 
 /// Distance from the reactant level, in spreads of the energy, from which on
 /// the rate stays as it is.
-const UNTOUCHED: f64 = 3.0;
+pub const UNTOUCHED: f64 = 3.0;
 /// Distance below which the energies are integrated.
 const INTEGRATED: f64 = 2.0;
 /// Orbits for the integral lie at `β/β_c` of `FIRST STEP^j`, so that several
@@ -101,6 +101,18 @@ pub struct Energies {
     pub refusal: Option<String>,
 }
 
+impl Energies {
+    /// What a level higher by `bar` changes, for a normal distribution of the
+    /// energies. That is close, because `bar` is small against the spread.
+    pub fn if_level_moves(&self, bar: f64) -> Result<f64, SiError> {
+        if bar == 0.0 || self.spread == 0.0 {
+            return Ok(0.0);
+        }
+        let share = |mean: f64| ln_share(mean / self.spread);
+        Ok((share(self.mean - bar)? - share(self.mean)?).abs())
+    }
+}
+
 /// `ln A` and `h` of some orbits as polynomials in `ln β`.
 struct Band {
     middle: f64,
@@ -172,11 +184,6 @@ struct Moments {
 }
 
 impl Moments {
-    /// `ln` of the plain rate.
-    fn ln_rate(&self) -> f64 {
-        self.ln_weight + 0.5 * (2.0 * PI * self.of_path).ln()
-    }
-
     /// `ln` of `N(E) e^{-βE}` at the mean energy at `own_beta`.
     fn ln_density(&self, own_beta: f64, beta: f64) -> f64 {
         self.ln_weight + (own_beta - beta) * self.mean + 0.5 * (self.of_path / self.variance).ln()
@@ -198,7 +205,8 @@ struct Integral {
     threshold: f64,
     /// What the energies beyond the orbits leave open.
     open: f64,
-    own: Moments,
+    /// At the row, where it lies in the range.
+    own: Option<Moments>,
     below: bool,
 }
 
@@ -262,6 +270,13 @@ impl Threshold {
         }
     }
 
+    /// `ln` of the plain rate of an orbit, on the scale of [`Moments::ln_weight`].
+    fn ln_rate(&self, orbit: &OwnOrbit) -> Result<f64, SiError> {
+        let beta = orbit.ratio * self.beta_c;
+        let [gap, factor] = Band::alone(orbit).parts(orbit.ratio);
+        Ok(self.ln_harmonic(beta)? + gap + factor - beta.ln())
+    }
+
     fn rough(&self, orbit: &OwnOrbit) -> Result<Rough, SiError> {
         let beta = orbit.ratio * self.beta_c;
         let step = DIFFERENCE * beta;
@@ -284,6 +299,13 @@ impl Threshold {
         })
     }
 
+    /// Mean energy of the plain rate above the level and its spread, zero where
+    /// one orbit does not show it.
+    pub fn of_one_orbit(&self, orbit: &OwnOrbit) -> Result<[f64; 2], SiError> {
+        let own = self.rough(orbit)?;
+        Ok([own.mean, own.variance.max(0.0).sqrt()])
+    }
+
     /// Energy below which the wave outside the barrier is not semiclassical.
     fn quantum(&self) -> f64 {
         let top = self.barrier + 0.5 * self.frequencies.iter().sum::<f64>();
@@ -298,19 +320,18 @@ impl Threshold {
         orbit: &OwnOrbit,
         solve: impl FnMut(f64) -> Result<OwnOrbit, SiError>,
     ) -> Result<Energies, SiError> {
-        let own = self.rough(orbit)?;
+        let [mean, spread] = self.of_one_orbit(orbit)?;
         let beta = orbit.ratio * self.beta_c;
         // One orbit does not show how fast its energy falls where the barrier
         // ends, and a colder one than that is close to the level.
-        let known = own.variance > 0.0;
-        let spread = if known { own.variance.sqrt() } else { 0.0 };
-        let z = own.mean / spread;
+        let known = spread > 0.0;
+        let z = mean / spread;
         let mut energies = Energies {
-            mean: own.mean,
+            mean,
             spread,
             shift: 0.0,
             rest: Rest::default(),
-            below: own.mean < self.heat(beta),
+            below: mean < self.heat(beta),
             orbits_at: Vec::new(),
             refusal: None,
         };
@@ -326,7 +347,7 @@ impl Threshold {
         }
         let share = ln_share(z)?;
         energies.rest = Rest {
-            threshold: self.gaussian_threshold(own.mean, spread),
+            threshold: self.gaussian_threshold(mean, spread),
             orbits: share.abs(),
         };
         if z < INTEGRATED {
@@ -408,24 +429,38 @@ impl Threshold {
             }
             step += 1.0;
         }
+        // One orbit below the level closes the range, and the colder ones tell
+        // nothing about the energies above it.
+        let mut closes = None;
+        for (index, one) in orbits.iter().enumerate() {
+            if self.rough(one)?.mean < 0.0 {
+                closes = Some(index);
+                break;
+            }
+        }
+        if let Some(index) = closes {
+            orbits.truncate((index + 1).max(LEAST_ORBITS));
+        }
         if orbits.len() < LEAST_ORBITS {
             return Err(failed.unwrap_or_else(|| {
                 SiError::runtime("there are too few orbits between this one and the crossover")
             }));
         }
 
-        let whole = self.over(&orbits, orbit.ratio, &orbits)?;
+        let whole = self.over(&orbits, orbit, &orbits)?;
         let mut change = 0.0_f64;
         if orbits.len() > LEAST_ORBITS {
             for skip in 1..orbits.len() - 1 {
                 let mut fewer = orbits.clone();
                 fewer.remove(skip);
-                let other = self.over(&fewer, orbit.ratio, &orbits)?;
+                let other = self.over(&fewer, orbit, &orbits)?;
                 change = change.max((other.ln - whole.ln).abs());
             }
         }
-        energies.mean = whole.own.mean;
-        energies.spread = whole.own.variance.sqrt();
+        if let Some(own) = whole.own {
+            energies.mean = own.mean;
+            energies.spread = own.variance.sqrt();
+        }
         energies.below = whole.below;
         energies.shift = whole.ln;
         energies.rest = Rest {
@@ -464,13 +499,12 @@ impl Threshold {
     fn over(
         &self,
         orbits: &[OwnOrbit],
-        ratio: f64,
+        row: &OwnOrbit,
         range: &[OwnOrbit],
     ) -> Result<Integral, SiError> {
         let band = Band::through(orbits)?;
-        let beta = ratio * self.beta_c;
-        let own = self.moments(&band, ratio)?;
-        let unit = own.ln_rate();
+        let beta = row.ratio * self.beta_c;
+        let unit = self.ln_rate(row)?;
         let ends = [range[0].ratio, range[range.len() - 1].ratio];
         let warmest = self.moments(&band, ends[0])?;
         let last = self.rough(&range[range.len() - 1])?;
@@ -531,12 +565,14 @@ impl Threshold {
                 "no orbit has an energy above the reactant level",
             ));
         }
+        let own = (row.ratio <= ends[1]).then(|| self.moments(&band, row.ratio).ok());
+        let below = last.mean < self.heat(own_cold) || self.rough(row)?.mean < self.heat(beta);
         Ok(Integral {
             ln: inside.ln(),
             threshold: 2.0 * (sums[1] / sums[0]).ln(),
             open: ((most - likely + warmer) / inside).ln_1p(),
-            own,
-            below: last.mean < self.heat(own_cold) || own.mean < self.heat(beta),
+            own: own.flatten(),
+            below,
         })
     }
 }

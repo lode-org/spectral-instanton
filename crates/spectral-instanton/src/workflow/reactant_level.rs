@@ -6,23 +6,34 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::crossover::{self, counted};
+use super::rate_constant::HARTREE_TO_WAVENUMBER;
 use super::{
     cold_options, Formula, RateFormula, RateRecord, SurfaceSnapshot, WorkflowConfig, WorkflowReport,
 };
 use crate::cbe::saddle_modes;
 use crate::cold::system_motion;
 use crate::spectral::PI;
-use crate::uniform_rate::{Energies, Threshold};
+use crate::uniform_rate::{Energies, Threshold, UNTOUCHED};
 use crate::{cold_ln_kappa_with_options, ColdSystem, OwnOrbit, Pes, SiError};
 
 /// Smallest change of `ln κ` that is worth a sentence.
 const VISIBLE: f64 = 0.005;
+
+/// The lowest level of the separate reactants, in hartree on the scale of the
+/// surface, and the most that it is known to.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Level {
+    pub energy: f64,
+    pub bar: f64,
+}
 
 /// Energies in hartree above `level_hartree`.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct LevelSummary {
     /// The lowest level of the separate reactants on the scale of the surface.
     pub level_hartree: f64,
+    /// What two reactants still have between them where the surface was asked.
+    pub level_bar_hartree: f64,
     /// Mean energy of the plain rate, that of its orbit with the vibrations and
     /// rotations. Below zero the rate counts energies that no reactants have.
     pub mean_energy_hartree: Option<f64>,
@@ -42,15 +53,19 @@ pub struct LevelBar {
     /// change.
     pub threshold: Option<f64>,
     pub orbits: Option<f64>,
+    /// What the bar of the level itself changes.
+    pub level: Option<f64>,
 }
 
-pub(super) const CSV_COLUMNS: [&str; 7] = [
+pub(super) const CSV_COLUMNS: [&str; 9] = [
     "reactant_level_hartree",
+    "reactant_level_bar_hartree",
     "reactant_level_mean_energy_hartree",
     "reactant_level_spread_hartree",
     "reactant_level_shift",
     "reactant_level_bar_threshold",
     "reactant_level_bar_orbits",
+    "reactant_level_bar_level",
     "reactant_level_refusal",
 ];
 
@@ -59,11 +74,13 @@ pub(super) fn cells(row: &RateRecord) -> [String; CSV_COLUMNS.len()] {
     let of = |read: fn(&LevelSummary) -> Option<f64>| super::optional(level.and_then(read));
     [
         of(|level| Some(level.level_hartree)),
+        of(|level| Some(level.level_bar_hartree)),
         of(|level| level.mean_energy_hartree),
         of(|level| level.spread_hartree),
         of(|level| level.shift),
         of(|level| level.bar.threshold),
         of(|level| level.bar.orbits),
+        of(|level| level.bar.level),
         level
             .and_then(|level| level.refusal.clone())
             .unwrap_or_default(),
@@ -94,7 +111,7 @@ pub(super) fn cut<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
     system: &ColdSystem<'_>,
-    level: f64,
+    level: Level,
     report: &mut WorkflowReport,
     mut monitor: impl FnMut(&mut P) -> SurfaceSnapshot,
 ) {
@@ -109,23 +126,30 @@ pub(super) fn cut<P: Pes>(
             continue;
         }
         let mut summary = LevelSummary {
-            level_hartree: level,
+            level_hartree: level.energy,
+            level_bar_hartree: level.bar,
             ..LevelSummary::default()
         };
         let own = row.uniform.as_ref().and_then(|uniform| uniform.own);
-        let energies = match (whole_rate(row), own) {
-            (Err(reason), _) => Err(reason.to_string()),
+        let kelvin = super::effective_temperature(config, row.temperature_k);
+        let energies = match (known(level, kelvin), own) {
+            (Err(reason), _) => Err(reason),
             (Ok(()), None) => Err("this temperature has no orbit of its own".to_string()),
             (Ok(()), Some(own)) => {
+                let whole = whole_rate(row);
                 let (energies, calls) = counted(pes, &mut monitor, |pes| {
                     let threshold = threshold.get_or_insert_with(|| {
-                        against(pes, system, level, &own, row.temperature_k, config)
+                        against(pes, system, level.energy, &own, row.temperature_k, config)
                             .map_err(|error| error.to_string())
                     });
                     let threshold = threshold
                         .as_ref()
                         .map_err(|reason| SiError::runtime(reason.clone()))?;
-                    threshold.energies(&own, |ratio| {
+                    if let Err(reason) = whole {
+                        let plain = threshold.of_one_orbit(&own)?;
+                        return Ok(Found::Plain(plain, reason));
+                    }
+                    let energies = threshold.energies(&own, |ratio| {
                         let known = solved.iter().find(|(at, _)| *at == ratio);
                         let orbit = match known {
                             Some((_, orbit)) => orbit.clone(),
@@ -137,7 +161,9 @@ pub(super) fn cut<P: Pes>(
                             }
                         };
                         orbit.map_err(SiError::runtime)
-                    })
+                    })?;
+                    let moved = energies.if_level_moves(level.bar)?;
+                    Ok(Found::Cut(energies, moved))
                 });
                 if let Some(crossover) = &mut report.crossover {
                     crossover.count(calls);
@@ -146,14 +172,36 @@ pub(super) fn cut<P: Pes>(
             }
         };
         match energies {
-            Ok(energies) => apply(row, &mut summary, energies),
-            Err(reason) => summary.refusal = Some(reason),
+            Ok(Found::Cut(energies, moved)) => apply(row, &mut summary, energies, moved),
+            Ok(Found::Plain(plain, reason)) => leave(row, &mut summary, Some(plain), reason),
+            Err(reason) => leave(row, &mut summary, None, &reason),
         }
         row.reactant_level = Some(summary);
     }
     if let Some(crossover) = &mut report.crossover {
         crossover.wall_seconds += started.elapsed().as_secs_f64();
     }
+}
+
+enum Found {
+    /// With what the bar of the level changes.
+    Cut(Energies, f64),
+    /// Mean and spread of the plain rate, and why the recommended one is not cut.
+    Plain([f64; 2], &'static str),
+}
+
+/// An uncertainty of `kT` in the level is one of a factor e in every rate from
+/// the reactants, and the energies near the level mean nothing then.
+fn known(level: Level, kelvin: f64) -> Result<(), String> {
+    if level.bar < super::KB_DEFAULT * kelvin {
+        return Ok(());
+    }
+    Err(format!(
+        "the lowest level of the reactants is only known to {:.0} cm^-1, because the energy of \
+         the surface still changes that much when the reactants move farther apart. A surface may \
+         not hold as far out as rate_constant.separation_angstrom puts them",
+        level.bar * HARTREE_TO_WAVENUMBER
+    ))
 }
 
 /// Whether the recommended rate is the one whose energies the orbit has.
@@ -216,20 +264,58 @@ fn against<P: Pes>(
     }
 }
 
-fn apply(row: &mut RateRecord, summary: &mut LevelSummary, energies: Energies) {
+/// A rate that keeps the energies below the level, for `reason`. `plain` is the
+/// mean energy and the spread of the plain rate.
+fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2]>, reason: &str) {
+    summary.refusal = Some(reason.to_string());
+    if let Some([mean, spread]) = plain {
+        summary.mean_energy_hartree = Some(mean);
+        summary.spread_hartree = Some(spread);
+    }
+    let warm = plain.is_some_and(|[mean, spread]| spread > 0.0 && mean >= UNTOUCHED * spread);
+    let ratio = row.uniform.as_ref().map(|own| own.temperature_ratio);
+    if warm || ratio.is_none_or(|ratio| ratio >= 1.0) {
+        return;
+    }
+    let of_plain = plain.map_or(String::new(), |[mean, _]| {
+        format!(
+            ". The mean energy of the plain rate lies {:.0} cm^-1 {} that level",
+            mean.abs() * HARTREE_TO_WAVENUMBER,
+            if mean < 0.0 { "below" } else { "above" }
+        )
+    });
+    warn(
+        row,
+        format!(
+            "energies below the lowest level of the reactants were not taken out of this rate: \
+             {reason}. It can be too high for that, and the bar does not contain it{of_plain}"
+        ),
+    );
+}
+
+fn warn(row: &mut RateRecord, warning: String) {
+    row.warning = Some(match row.warning.take() {
+        Some(other) => format!("{other}. Also, {warning}"),
+        None => warning,
+    });
+}
+
+/// `moved` is what the bar of the level changes.
+fn apply(row: &mut RateRecord, summary: &mut LevelSummary, energies: Energies, moved: f64) {
     summary.mean_energy_hartree = Some(energies.mean);
     summary.spread_hartree = Some(energies.spread);
     summary.shift = Some(energies.shift);
     summary.bar = LevelBar {
         threshold: Some(energies.rest.threshold),
         orbits: Some(energies.rest.orbits),
+        level: Some(moved),
     };
     summary.orbits_at = energies.orbits_at;
     summary.refusal = energies.refusal;
     let Some(best) = &mut row.recommended else {
         return;
     };
-    best.bar = best.bar.map(|bar| bar + energies.rest.total());
+    best.bar = best.bar.map(|bar| bar + energies.rest.total() + moved);
     if energies.shift != 0.0 {
         best.ln_kappa += energies.shift;
         if energies.shift.abs() >= VISIBLE {
@@ -262,10 +348,7 @@ fn apply(row: &mut RateRecord, summary: &mut LevelSummary, energies: Energies) {
         None
     };
     if let Some(warning) = warning {
-        row.warning = Some(match row.warning.take() {
-            Some(other) => format!("{other}. Also, {warning}"),
-            None => warning,
-        });
+        warn(row, warning);
     }
 }
 

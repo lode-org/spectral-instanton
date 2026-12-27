@@ -1847,7 +1847,8 @@ fn run_generic_monitored<P: Pes + Send>(
         step = shorter_step;
     };
     let found = reaction.as_ref().and_then(|solved| solved.as_ref().ok());
-    let level = (config.reactant_level_hartree)
+    let given = |energy| reactant_level::Level { energy, bar: 0.0 };
+    let level = (config.reactant_level_hartree.map(given))
         .or_else(|| found.and_then(|reaction| reaction.lowest_level(saddle_energy)));
     if let Some(level) = level {
         let system = cold_system(config, geometry, free.as_ref(), saddle_energy);

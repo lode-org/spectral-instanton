@@ -449,16 +449,18 @@ pub enum ColdCurvature {
     /// At the final orbit, `d` directional products per node with the
     /// surface's reported roundoff give the Morse index behind a numerical
     /// Weyl gap and the Störmer frequency bound at every node, and the saddle
-    /// spectrum's enclosure enters the bar. A spectral decision inside its
+    /// spectrum's enclosure enters the bar. A saddle curvature inside that
     /// enclosure refuses with [`SiError::UnresolvedSpectrum`].
     ///
     /// Any error while the carried orbit is built (saddle, Hill phase or
     /// continuation) abandons it, and the rate is recomputed from the start
     /// on [`ColdCurvature::Surface`] with the same bordered preconditioner,
     /// restart, forcing and observer; [`ColdRate::carried_fallback`] records
-    /// why and what the abandoned attempt cost. Refusals at the final orbit
-    /// (the index, its Weyl gap, the saddle enclosure, the bar) are returned
-    /// as they are, not retried.
+    /// why and what the abandoned attempt cost. Where the Weyl gap does not
+    /// settle the index of the final orbit, the test and the frequency bound of
+    /// [`ColdCurvature::Surface`] take over on that orbit, with the same
+    /// record. The other refusals there (the index, the saddle enclosure, the
+    /// bar) are returned as they are, not retried.
     Carried,
     /// The Jacobian of every Newton solve reads nodal Hessians that are
     /// measured at a few nodes and interpolated along the path. They only
@@ -828,7 +830,9 @@ pub struct ColdRate {
     /// attempt that failed and was replaced by the Surface route, using the same bordered
     /// preconditioner, restart, forcing and observer. Every other field is
     /// then that Surface route's, bit for bit; `forces` and `hvps` exclude
-    /// the abandoned attempt, which is counted here.
+    /// the abandoned attempt, which is counted here. An attempt that failed in
+    /// the test of the index only has no `forces` here, and the rate is the
+    /// one on its orbit.
     pub carried_fallback: Option<CarriedFallback>,
     /// Mass-weighted derivative energy in the last quarter of cosine modes.
     pub cosine_tail_fraction: f64,
@@ -7524,7 +7528,9 @@ impl FoundOrbit {
     ) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
         let params = self.params(system, beta, options, controls)?;
         let (mut rate, certificate) = finish_with_hill(pes, params, hill)?;
-        rate.carried_fallback.clone_from(&self.abandoned);
+        if self.abandoned.is_some() {
+            rate.carried_fallback.clone_from(&self.abandoned);
+        }
         Ok((rate, certificate))
     }
 
@@ -12527,6 +12533,8 @@ struct OrbitIndex {
     reads_nodes: bool,
     turns_freely: bool,
     at_nodes: Option<NodalCurvature>,
+    /// The test with enclosed Hessians that did not settle the index.
+    unsettled: Option<CarriedFallback>,
 }
 
 impl OrbitIndex {
@@ -12542,6 +12550,7 @@ impl OrbitIndex {
             reads_nodes: false,
             turns_freely: false,
             at_nodes: None,
+            unsettled: None,
         }
     }
 }
@@ -12693,8 +12702,25 @@ fn orbit_index<P: Pes>(
                             return Err(SiError::runtime("the index Hessians carry no error bound"))
                         }
                     };
-                    let (count, gap, radius) =
-                        enclosed_morse_index(masses, point, local, &enclosed.hessians, &errors)?;
+                    let counted =
+                        enclosed_morse_index(masses, point, local, &enclosed.hessians, &errors);
+                    // The eigenvalue of the kink's shift falls as `e^{−ωβ/2}`,
+                    // and the enclosure of the matrix does not. The test of the
+                    // default route has the kink's Schur complement for it.
+                    if let Err(refused @ SiError::UnresolvedSpectrum { .. }) = counted {
+                        let params = FinishParams {
+                            curvature: ColdCurvature::Surface,
+                            ..*params
+                        };
+                        let mut index = orbit_index(pes, &params, point, local)?;
+                        index.unsettled = Some(CarriedFallback {
+                            reason: refused.to_string(),
+                            forces: 0,
+                            hvps: products,
+                        });
+                        return Ok(index);
+                    }
+                    let (count, gap, radius) = counted?;
                     index_margin = Some((gap, radius));
                     nodal = Some((enclosed, errors));
                     let enclosure = saddle.enclosure.ok_or(SiError::RouteUnavailable {
@@ -12779,6 +12805,7 @@ fn orbit_index<P: Pes>(
         reads_nodes,
         turns_freely,
         at_nodes,
+        unsettled: None,
     })
 }
 
@@ -12806,6 +12833,7 @@ fn rate_on<P: Pes>(
         reads_nodes,
         turns_freely,
         at_nodes,
+        unsettled,
     } = match test {
         IndexTest::First => orbit_index(pes, &params, &params.orbit.point, &params.orbit.local)?,
         IndexTest::Later => OrbitIndex::assumed(),
@@ -13702,7 +13730,7 @@ fn rate_on<P: Pes>(
         index_hvps: if nodal.is_some() { index_hvps } else { 0 },
         index_margin,
         spectrum_bar,
-        carried_fallback: None,
+        carried_fallback: unsettled,
         cosine_tail_fraction,
         theta_star: map.theta_star,
         sigma: map.sigma,
@@ -26086,14 +26114,55 @@ pub(crate) mod tests {
             },
             ..ColdOptions::default()
         };
-        let mut middle = f64::NAN;
-        found_or_on_the_surface(&mut well, &system, beta, options, |coeff, k_count, map| {
-            let omega = 2.0 * PI / beta;
-            let (place, ..) = orbit_motion(coeff, k_count, 2, map, omega, 0.25 * beta)?;
-            middle = place[0];
-            Ok(())
-        })?;
-        assert!(middle.abs() < 1e-8, "x = {middle:.3e} bohr");
+        let preconditioner = ColdPreconditioner::Saddle;
+        let point = cold_orbit(&mut well, &system, beta, options, preconditioner)?.point;
+        let (omega, quarter) = (2.0 * PI / beta, 0.25 * beta);
+        let (middle, ..) = orbit_motion(&point.coeff, point.k_count, 2, point.map, omega, quarter)?;
+        assert!(middle[0].abs() < 1e-8, "x = {:.3e} bohr", middle[0]);
+        Ok(())
+    }
+
+    /// At 50 K the second variation of the orbit has an eigenvalue of `2e-8`,
+    /// inside the enclosure of a strict search with carried Hessians.
+    #[test]
+    fn a_carried_orbit_has_a_rate_where_the_enclosure_leaves_its_index_open() -> Result<(), SiError>
+    {
+        let rate_with = |curvature: ColdCurvature| {
+            let masses = coupled_masses();
+            let mut well = CoupledWell::new(1.0);
+            let e_ts = well.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &[0.0, 0.0],
+                e_ts,
+                molecule: false,
+                periodic: false,
+            };
+            let options = ColdOptions {
+                curvature,
+                certify: CertifyOptions {
+                    strict: true,
+                    ..CertifyOptions::default()
+                },
+                ..ColdOptions::default()
+            };
+            let beta = 1.0 / (spectral::KB_DEFAULT * 50.0);
+            cold_ln_kappa_with_options(&mut well, &system, beta, options)
+        };
+        let surface = rate_with(ColdCurvature::Surface)?;
+        let carried = rate_with(ColdCurvature::Carried)?;
+        let gap = (carried.log_kappa - surface.log_kappa).abs();
+        assert!(gap <= surface.bar.min(carried.bar), "gap {gap:.3e}");
+        let unsettled = carried
+            .carried_fallback
+            .expect("a record of the open index");
+        assert!(
+            unsettled.reason.contains("cold Morse index"),
+            "{unsettled:?}"
+        );
+        assert_eq!(unsettled.forces, 0);
+        assert!(unsettled.hvps > 0);
+        assert!(carried.index_margin.is_none() && carried.spectrum_bar == 0.0);
         Ok(())
     }
 

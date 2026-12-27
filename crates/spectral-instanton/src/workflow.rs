@@ -1766,7 +1766,7 @@ fn run_generic_monitored<P: Pes + Send>(
     let (found, after) = loop {
         let found = match &before.failure {
             Some(reason) => Err(SiError::runtime(reason.clone())),
-            None => settle(config, geometry, saddle_energy, pes, report),
+            None => settle(config, command, geometry, saddle_energy, pes, report),
         };
         let after = monitor(pes);
         if after.shorter_step == step {
@@ -1857,6 +1857,7 @@ fn run_generic_monitored<P: Pes + Send>(
 /// what the noise of the forces leaves uncertain about it.
 fn settle<P: Pes>(
     config: &WorkflowConfig,
+    command: WorkflowCommand,
     geometry: &Geometry,
     energy: f64,
     pes: &mut P,
@@ -1868,12 +1869,25 @@ fn settle<P: Pes>(
     }
     let given = &geometry.coordinates_bohr;
     let system = &config.system;
+    let temperatures = command_temperatures(config, command).iter();
+    let lowest = temperatures.fold(f64::INFINITY, |a, t| {
+        a.min(effective_temperature(config, *t))
+    });
+    let slowest = std::f64::consts::TAU * KB_DEFAULT * lowest;
     let (found, left) = match free_coordinates(system, geometry) {
         None => {
             let (molecule, periodic) = (system.molecule, system.periodic);
             let masses = &geometry.masses_au;
-            let search =
-                saddle::locate(Target::Saddle, pes, given, masses, molecule, periodic, None)?;
+            let search = saddle::locate(
+                Target::Saddle,
+                pes,
+                given,
+                masses,
+                molecule,
+                periodic,
+                None,
+                slowest,
+            )?;
             let point = |saddle: saddle::Found| (saddle.x.clone(), saddle);
             (search.found.map(point), search.left)
         }
@@ -1892,6 +1906,7 @@ fn settle<P: Pes>(
                 false,
                 false,
                 kept,
+                slowest,
             )?;
             let point = |saddle: saddle::Found| (free.point(&saddle.x), saddle);
             (search.found.map(point), search.left)

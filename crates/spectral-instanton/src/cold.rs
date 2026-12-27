@@ -29651,6 +29651,11 @@ pub(crate) mod tests {
             apart: 1.0e-4,
             fails_after: None,
         };
+        let strict = || {
+            let mut options = ColdOptions::default();
+            options.certify.strict = true;
+            options
+        };
         let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
         let found = rate
             .product_change

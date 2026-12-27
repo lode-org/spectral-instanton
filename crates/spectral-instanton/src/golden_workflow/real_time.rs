@@ -100,8 +100,11 @@ const FALL_STEPS: usize = 15;
 const COUNTED: f64 = 1e-3;
 /// Weight of what cancels on a contour next to the size of its next order.
 const CANCELS: f64 = 0.1;
-/// Largest `int |C q| dt` over the integral of a contour that is taken.
-const USABLE: f64 = 1.0;
+/// `int |C q| dt` over the integral of the contour that is taken above which the next order is as
+/// large as the leading one. The error then has to hold every contour and the instanton.
+const LARGE: f64 = 1.0;
+/// The same above which a contour says nothing about the rate.
+const USELESS: f64 = 5.0;
 /// The same for a contour that could be right too, and how often it can be that of the contour that
 /// is taken.
 const RIVAL: f64 = 1.5;
@@ -283,7 +286,7 @@ pub struct TimeIntegralRecord {
 impl TimeIntegralRecord {
     /// `log_unit` is `ln Z` and that of the unit of time.
     pub(super) fn new(
-        found: &Result<TimeIntegral, SiError>,
+        found: &Result<TimeIntegral, Unsure>,
         log_unit: Option<f64>,
         beta: f64,
     ) -> Self {
@@ -301,7 +304,7 @@ impl TimeIntegralRecord {
             ln_error: own.map(TimeIntegral::error),
             start_time_fraction: own.map(|own| own.start / beta),
             hop_bohr: own.map(|own| own.hop.clone()),
-            refusal: found.as_ref().err().map(refused),
+            refusal: found.as_ref().err().map(|unsure| refused(&unsure.reason)),
         }
     }
 }
@@ -323,6 +326,31 @@ pub(super) struct TimeIntegral {
     pub cancels: f64,
     /// Largest difference of `ln (k Z)` to another contour that could be the right one.
     pub difference: f64,
+    /// Lowest and highest `ln (k Z)` of all contours, where the next order is as large as the
+    /// leading one.
+    pub large: Option<[f64; 2]>,
+}
+
+/// Why no contour gives a rate with an error.
+#[derive(Clone, Debug)]
+pub(super) struct Unsure {
+    pub reason: SiError,
+    /// `ln (k Z)` of the best contour, for a row without an instanton.
+    pub log: Option<f64>,
+}
+
+impl From<SiError> for Unsure {
+    fn from(reason: SiError) -> Self {
+        Self { reason, log: None }
+    }
+}
+
+/// `ln (k Z)` of a row and its error.
+pub(super) struct Taken {
+    pub log: f64,
+    pub error: Option<f64>,
+    /// That it is the rate of the instanton.
+    pub of_path: bool,
 }
 
 impl TimeIntegral {
@@ -334,6 +362,30 @@ impl TimeIntegral {
     /// Error of `ln k`, with the distance to the exact rate.
     pub fn error(&self) -> f64 {
         1.75 * self.size + 0.01 + self.difference
+    }
+
+    /// The rate next to an instanton with `ln (k Z)` of `path`. Where the next order is as large as
+    /// the leading one the error holds the instanton and every contour, and there is none without an
+    /// instanton. The rate is that of the
+    /// instanton when no contour could be the right one.
+    pub fn next_to(&self, path: Option<f64>) -> Taken {
+        let own = self.log_rate_times_z();
+        let Some([lowest, highest]) = self.large else {
+            return Taken {
+                log: own,
+                error: Some(self.error()),
+                of_path: false,
+            };
+        };
+        let instead = path.filter(|_| self.size >= RIVAL);
+        let log = instead.unwrap_or(own);
+        let ends = [Some(lowest), Some(highest), path].into_iter().flatten();
+        let difference = ends.map(|end| (end - log).abs()).fold(0.0, f64::max);
+        Taken {
+            log,
+            error: path.map(|_| 1.75 * self.size + 0.01 + difference),
+            of_path: instead.is_some(),
+        }
     }
 
     /// The contour with the smallest value is taken.
@@ -683,9 +735,10 @@ impl<'a> RealTime<'a> {
     }
 
     /// The integral on the contour that is most likely the right one, see [`TimeIntegral::doubt`].
+    /// An error when no contour says anything about the rate.
     /// Finer elements have to give the same. `None` when the correlation function does not decay on
     /// the straight lines, as for a product that is bound.
-    pub fn integral(&self) -> Result<Option<TimeIntegral>, SiError> {
+    pub fn integral(&self) -> Result<Option<TimeIntegral>, Unsure> {
         let found: Vec<_> = self
             .contours()?
             .into_par_iter()
@@ -711,21 +764,37 @@ impl<'a> RealTime<'a> {
         let doubt = |own: &&(Contour, TimeIntegral)| own.1.doubt();
         let best = known.iter().min_by(|a, b| doubt(a).total_cmp(&doubt(b)));
         let Some((contour, best)) = best else {
-            return failure.map_or(Ok(None), Err);
+            return failure.map_or(Ok(None), |error| Err(error.into()));
         };
-        if !(best.size < USABLE) {
-            return Err(SiError::runtime(format!(
-                "the integral over real time has no contour where the next order in hbar is small \
-                 enough: its size is {:.1e} of the integral, and it has to be less than {USABLE}",
+        let own = best.log_rate_times_z();
+        let unsure = |reason: SiError| Unsure {
+            reason,
+            log: Some(own).filter(|own| own.is_finite()),
+        };
+        let is_large = !(best.size < LARGE);
+        if is_large && !(best.size < USELESS) {
+            return Err(unsure(SiError::runtime(format!(
+                "the next order in hbar is {:.1e} times the integral over real time or more on every \
+                 contour",
                 best.size
+            ))));
+        }
+        if is_large && !known.iter().any(straight) {
+            return Err(unsure(SiError::runtime(
+                "the next order in hbar is as large as the integral over real time on the only \
+                 contour, and no other one can check it",
             )));
         }
-        let own = best.log_rate_times_z();
-        let difference = known
-            .iter()
-            .filter(|(_, other)| other.size < RIVAL.min(RIVAL_RATIO * best.size))
-            .map(|(_, other)| (other.log_rate_times_z() - own).abs())
-            .fold(0.0, f64::max);
+        let limit = match is_large {
+            true => USELESS,
+            false => RIVAL.min(RIVAL_RATIO * best.size),
+        };
+        let others = known.iter().filter(|(_, other)| other.size < limit);
+        let [lowest, highest] = others.fold([own; 2], |[lowest, highest], (_, other)| {
+            let other = other.log_rate_times_z();
+            [other.min(lowest), other.max(highest)]
+        });
+        let difference = (highest - own).max(own - lowest);
         let finer = self
             .along(*contour, 1, false)
             .map_err(|failure| match failure {
@@ -733,7 +802,8 @@ impl<'a> RealTime<'a> {
                     "the correlation function does not decay in the real time on finer elements",
                 ),
                 Failure::Other(error) => error,
-            })?;
+            })
+            .map_err(unsure)?;
         let change = finer
             .iter()
             .map(|finer| (best.log - finer.log).abs())
@@ -741,12 +811,13 @@ impl<'a> RealTime<'a> {
         if change < SAME {
             return Ok(Some(TimeIntegral {
                 difference,
+                large: is_large.then_some([lowest, highest]),
                 ..best.clone()
             }));
         }
-        Err(SiError::runtime(format!(
+        Err(unsure(SiError::runtime(format!(
             "ln k from the integral over real time changes by {change:.1e} on finer elements"
-        )))
+        ))))
     }
 
     /// A curve from each minimum of `ln C` on the real axis below time zero, and straight lines
@@ -1102,6 +1173,7 @@ impl<'a> RealTime<'a> {
             size,
             cancels: taken(skip).map(|(size, _)| size.norm()).sum::<f64>() / integral,
             difference: 0.0,
+            large: None,
         })
     }
 

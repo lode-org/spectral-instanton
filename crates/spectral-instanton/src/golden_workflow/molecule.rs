@@ -1541,6 +1541,7 @@ impl Molecule {
             channels: Some(self.records(&solved, |solved| solved.log)),
             paths: None,
             time_integral: None,
+            target_met: None,
             reach,
             wall_seconds: started.elapsed().as_secs_f64(),
         }

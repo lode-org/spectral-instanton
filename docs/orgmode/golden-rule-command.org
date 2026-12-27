@@ -122,7 +122,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | Field                             | Meaning                                                                                          |
 |-----------------------------------+--------------------------------------------------------------------------------------------------|
 | =temperature_k=                   | The temperature.                                                                                 |
-| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, when a molecule comes back to the crossing point, when [[*Paths that merge][paths merge]], when a [[*A branch point in the inverted regime][branch point]] is not under control, when =reach= has a reason or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, when a molecule comes back to the crossing point, when [[*Paths that merge][paths merge]], when a [[*A branch point in the inverted regime][branch point]] is not under control, when the error bar of an [[*The integral over real time][integral over real time]] is above a factor of 2 or missing, when =reach= has a reason or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
 | =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
 | =harmonic_ratio_to_exact=         | For a molecule, instanton over exact rate on its harmonic surfaces, see [[*Error on the harmonic surfaces][there]]. Null for the other models. |
 | =ratio_to_classical=              | Instanton rate over the classical rate. Null for a rate without an error because of [[*Noise of the forces][noise]]. |
@@ -130,7 +130,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =rate_per_s=, =exact_rate_per_s=  | Both rates in s⁻¹.                                                                               |
 | =classical_rate_per_s=            | Marcus theory, $\frac{\Delta^2}{\hbar} \sqrt{\pi \beta / \lambda}\, e^{-\beta (\lambda - \epsilon)^2 / 4 \lambda}$, in s⁻¹. |
 | =ln_rate=                         | Logarithm of =rate_per_s=.                                                                       |
-| =ln_rate_error=                   | Estimated numerical error of =ln_rate=.                                                          |
+| =ln_rate_error=                   | Estimated numerical error of =ln_rate=. With an [[*The integral over real time][integral over real time]] it is the estimated distance to the exact rate, or null when nothing can estimate it. |
 | =noise_bar=                       | The part of =ln_rate_error= that [[*Noise of the forces][noise of the forces]] makes. Only for a molecule with engines. |
 | =action=                          | $S / \hbar$ of the path.                                                                         |
 | =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
@@ -142,6 +142,8 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
 | =reach=                           | For states from potlibc only: [[*What the rate leaves out][what the rate leaves out]].            |
+| =target_met=                      | Only with =time_integral=: whether =ln_rate_error= is at most a factor of 2. It is false too when there is no error bar. |
+| =time_integral=                   | For states from a file only: the [[*The integral over real time][integral over real time]] of an inverted crossing. |
 
 CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time.
 
@@ -728,7 +730,7 @@ The command moves each point to the minimum or to the lowest crossing next to it
 A normal mode with the wavenumber $\tilde\nu$ in units of $\sqrt{\mathrm{u}}\,\mathrm{bohr}$ is a coordinate with the mass 1 and the coefficient $\frac{1}{2} \cdot 1822.888 \cdot (4.55634 \times 10^{-6}\, \tilde\nu)^2$.
 
 ** The coupling
-The rate has the coupling at the hop. This is the leading order, and the error is about the square of the change of the coupling over the width of the path. A row is refused when the coupling changes by more than half of its value over the thermal width of the reactant around the hop. A coupling that is zero at the crossing, as at a conical intersection, is such a case.
+The rate has the coupling at the hop, except for an [[*The integral over real time][integral over real time]]. This is the leading order, and the error is about the square of the change of the coupling over the width of the path. A row is refused when the coupling changes by more than half of its value over the thermal width of the reactant around the hop. A coupling that is zero at the crossing, as at a conical intersection, is such a case.
 
 ** A crossing next to a barrier
 The reactant can have a barrier near the crossing. The configuration =crates/spectral-instanton/examples/config/golden-rule-beside-barrier.toml= is model A of Ye et al., J. Chem. Theory Comput. (2025), doi:10.1021/acs.jctc.5c01040. The reactant has two wells with a barrier between them, and it crosses a repulsive line on the side of the higher well. Both wells are in =minima_bohr=:
@@ -792,6 +794,53 @@ The configuration =crates/spectral-instanton/examples/config/golden-rule-branch-
 | =product_time_fraction= | Its share of $\beta\hbar$ on the product.                                                       |
 
 The other fields of the path are those of the stationary one.
+
+** The integral over real time
+An instanton is steepest descent of an integral over real time,
+\[
+k Z = \int_{-\infty}^{\infty} \mathrm{d}t \; C(z_0 + \mathrm{i} t) ,
+\]
+with the flux correlation function $C$ and a time $z_0$ on the product. In the inverted regime $z_0$ is negative. A reactant well that gets wider towards the crossing breaks this step: between time zero and the instanton $C$ has branch points close to the real axis. In one such well with a mass of 1 u the instanton rate is 0.21 times the exact rate at 526 K, and the error of its path is $10^{-9}$.
+
+So a row with an inverted crossing between states from a file has the integral itself. It needs one well in =minima_bohr= and a correlation function that decays, as for a product that falls without end. For a bound product $C$ comes back, and the row has the rates of its [[*Paths][paths]], unless $C$ has decayed before.
+
+- *Contours.* The integral has the same value on every contour, until the contour crosses a pair of branch points. The command follows $\ln C$ on the real axis from time zero. At each minimum starts a curve on which $C$ falls and keeps its phase. Three straight lines start between zero and the first minimum. A line on which $C$ gets larger than twice its value at the start has no result, because the exact $C$ cannot do that.
+- *Next order.* $C$ has the leading order in $\hbar$, and the next order $q$ with two loops is calculated along the same contour. It has the anharmonic parts of both states and the change of the coupling. The rate is the integral times $1 + q$, or divided by $1 - q$ when $q$ is negative.
+- *Choice.* The contour where the integral of $|C q|$ is smallest is taken, with a small weight for what cancels on the contour.
+- *Error bar.* =ln_rate_error= has 1.75 times the size of the next order, 0.01, and the largest difference to another contour that could be the right one. A row with a bar above a factor of 2 is =approximate= with =target_met= false, and its =warning= has the factor.
+- *A large next order.* When the integral of $|C q|$ is as large as that of $C$ on the best contour, the row still has a rate. It is that of the integral up to 1.5 times, and that of the instanton above. The bar then holds every contour up to 5 times and the instanton, so it is often a factor of 10 or more.
+- *No error bar.* When no contour says anything about the rate, the row has the rate of the instanton, a null =ln_rate_error=, and the reason in =warning=. When a path is there but its instanton fails, it has the rate of the best contour. Both can be off by more than a factor of 10.
+
+For the well above this gives, relative to the exact rates:
+
+| Temperature | Instanton | =rate_per_s= | =ln_rate_error= |
+|-------------+-----------+--------------+-----------------|
+| 1053 K      |      0.20 |         0.94 |            0.15 |
+| 526 K       |      0.21 |         0.99 |            0.08 |
+| 316 K       |      0.21 |         0.99 |            0.07 |
+| 211 K       |      0.21 |         0.99 |            0.07 |
+
+*How good it is.* Two tests had 348 random models that the method was not fitted to, with one and two coordinates at 200 to 1000 K, 1392 rows in all.
+- 1118 rows are =ok=, and the largest of their errors is a factor of 1.71.
+- 274 rows are =approximate=. 28 of these are off by more than a factor of 2, the worst by a factor of 5.7 with a bar of a factor of 3.2.
+- The error bar holds the exact rate in 1366 of the 1380 rows that have one. The other 14 are from four wells with one coordinate. In the worst =ok= row the rate is 1.30 times the exact one with a bar of 0.13.
+- In steep wells the straight lines and the curve can disagree, and then the command can take the wrong one of them. In one model with two coordinates the rate is 2.2 to 2.3 times the exact one for this reason, where the instanton has 1.6 to 1.8 times. The row is =approximate=, and its bar holds the exact rate.
+
+=time_integral= in a row has these fields:
+
+| Field                    | Meaning                                                                                  |
+|--------------------------+------------------------------------------------------------------------------------------|
+| =rate_per_s=             | The rate of the integral, without the paths through other crossings.                      |
+| =leading_rate_per_s=     | The same without the next order.                                                         |
+| =next_order=             | $q$, the next order over the leading one.                                                |
+| =next_order_size=        | The integral of $\vert C q \vert$ over that of $C$.                                      |
+| =ln_contour_difference=  | The largest difference in $\ln k$ to another contour that could be the right one.         |
+| =ln_error=               | The error bar of this rate. With a large next order that of the row also has the instanton. |
+| =start_time_fraction=    | Share of $\beta\hbar$ on the product where the contour starts.                            |
+| =hop_bohr=               | Mean geometry of the change of the state.                                                |
+| =refusal=                | Null, or why no contour gives a rate. The row then has no error bar.                     |
+
+The instantons stay in =paths= for comparison, and the row has no =action= and no =product_time_fraction= of its own.
 
 ** The exact rate
 With one coordinate, a reactant that is bound on both sides and a product that is open on one side the row has the exact rate

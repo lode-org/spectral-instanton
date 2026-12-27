@@ -226,9 +226,10 @@ fn a_well_without_a_path_adds_nothing_unless_it_is_the_only_one() {
 }
 
 /// The wall of the product bends the hop as the barrier does. The leading rate is 4.6 times
-/// too small for the first product.
+/// too small for the first product. That reactant has two wells and so no integral over real
+/// time.
 #[test]
-fn an_inverted_crossing_with_a_steep_wall_stays_refused() {
+fn an_inverted_crossing_with_a_steep_wall_has_no_narrow_error_bar() {
     let from = |x0: f64, parts: [f64; 4]| {
         // `parts` are the coefficients in powers of `x - x0`.
         let [a, b, c, d] = parts;
@@ -247,15 +248,18 @@ fn an_inverted_crossing_with_a_steep_wall_stays_refused() {
     well.reactant = vec![term(0.05, "x", 2)];
     well.minima = json!([[0.0]]);
     well.crossings = json!([[0.3]]);
-    for (name, model, beta) in [
-        ("wall-barrier", barrier, 450.0),
-        ("wall-well", well, 1000.0),
-    ] {
-        let report = model.run(name, &[BARRIER_MASS], &[temperature(beta)]);
-        let row = &report["results"][0];
-        assert_eq!(row["status"], "refused", "{row}");
-        assert_eq!(row["refusal"]["kind"], "numerical-refusal", "{row}");
-    }
+    let two_wells = barrier.run("wall-barrier", &[BARRIER_MASS], &[temperature(450.0)]);
+    let row = &two_wells["results"][0];
+    assert_eq!(row["status"], "refused", "{row}");
+    assert_eq!(row["refusal"]["kind"], "numerical-refusal", "{row}");
+    let one_well = well.run("wall-well", &[BARRIER_MASS], &[temperature(1000.0)]);
+    let row = &one_well["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert_eq!(row["target_met"], false, "{row}");
+    assert!(row["ln_rate_error"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("there is no instanton"), "{warning}");
+    assert!(number(row, "rate_per_s") > 0.0, "{row}");
 }
 
 const WAVENUMBER: f64 = 4.556_335e-6;
@@ -631,7 +635,7 @@ fn a_soft_well_in_the_inverted_regime_has_a_rate_close_to_the_exact_one() {
 
 /// The next order in `hbar` is large in this well, and the more so the hotter it is.
 #[test]
-fn a_large_next_order_refuses_an_inverted_rate() {
+fn a_large_next_order_makes_the_error_bar_hold_the_instanton() {
     let model = Model {
         reactant: vec![
             term(0.115_991_266_008_474_97, "x", 2),
@@ -653,17 +657,18 @@ fn a_large_next_order_refuses_an_inverted_rate() {
     };
     let report = model.run("large-order", &[2.014_101_78], &[1000.0, 300.0]);
     let row = |k: usize| &report["results"][k];
-    assert_eq!(row(0)["status"], "refused");
-    assert!(row(0)["rate_per_s"].is_null());
-    for refusal in [&row(0)["refusal"], &row(0)["time_integral"]["refusal"]] {
-        let reason = refusal["reason"].as_str().unwrap();
-        assert!(
-            reason.contains("no contour where the next order"),
-            "{reason}"
-        );
+    assert_eq!(row(0)["status"], "approximate");
+    assert_eq!(row(0)["target_met"], false);
+    let warning = row(0)["warning"].as_str().unwrap();
+    assert!(warning.contains("the next order in hbar"), "{warning}");
+    let instanton = number(&row(0)["paths"][0], "rate_per_s");
+    let integral = number(&row(0)["time_integral"], "rate_per_s");
+    let exact = number(row(0), "exact_rate_per_s");
+    for held in [exact, instanton, integral] {
+        assert!(holds(row(0), held), "{}", row(0));
     }
-    assert!(number(&row(0)["paths"][0], "rate_per_s") > 0.0);
     assert_eq!(row(1)["status"], "ok", "{}", row(1));
+    assert_eq!(row(1)["target_met"], true);
     assert!(
         holds(row(1), number(row(1), "exact_rate_per_s")),
         "{}",
@@ -674,7 +679,7 @@ fn a_large_next_order_refuses_an_inverted_rate() {
 /// A line has a small next order here and gives 4.8 times the exact rate. On it the correlation
 /// function is larger than at the start of the line, which is not possible.
 #[test]
-fn a_line_that_breaks_the_bound_of_the_correlation_function_gives_no_rate() {
+fn a_line_that_breaks_the_bound_of_the_correlation_function_leaves_no_error_bar() {
     let model = Model {
         reactant: vec![
             term(0.232_186_629_121_300_25, "x", 2),
@@ -699,7 +704,17 @@ fn a_line_that_breaks_the_bound_of_the_correlation_function_gives_no_rate() {
     };
     let report = model.run("impossible-line", &[2.014_101_78], &[300.0]);
     let row = &report["results"][0];
-    assert_eq!(row["status"], "refused", "{row}");
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert_eq!(row["target_met"], false, "{row}");
+    assert!(row["ln_rate_error"].is_null(), "{row}");
+    let instanton = number(&row["paths"][0], "rate_per_s");
+    assert!(
+        (number(row, "rate_per_s") / instanton - 1.0).abs() < 1e-12,
+        "{row}"
+    );
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("has no error bar"), "{warning}");
+    assert!(!row["time_integral"]["refusal"].is_null(), "{row}");
 }
 
 /// Two groups of contours differ by a factor of 4 here, and neither is clearly the right one.

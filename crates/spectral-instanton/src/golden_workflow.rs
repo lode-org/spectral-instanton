@@ -647,6 +647,9 @@ pub struct GoldenRecord {
     /// a bend it has the error of the sum over its steps. With an integral over real time the
     /// estimated distance to the exact rate is part of it.
     pub ln_rate_error: Option<f64>,
+    /// Whether `ln_rate_error` is at most a factor of 2, for a row with an integral over real time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_met: Option<bool>,
     /// Part of `ln_rate_error` that the noise of the forces of an engine sets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub noise_bar: Option<f64>,
@@ -933,6 +936,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         channels: None,
         paths: None,
         time_integral: None,
+        target_met: None,
         reach: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }

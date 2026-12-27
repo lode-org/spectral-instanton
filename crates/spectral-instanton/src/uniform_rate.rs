@@ -25,11 +25,14 @@
 
 use crate::cbe::saddle_modes;
 use crate::chirp::ChirpMap;
-use crate::cold::{found_or_on_the_surface, system_motion, ColdMap, ColdOptions, ColdRate, ColdSystem};
+use crate::cold::{
+    found_or_on_the_surface, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
+    ColdSystem,
+};
 use crate::error::SiError;
 use crate::goswami_factor::orbit_moments;
 use crate::pes::{Pes, Phase};
-use crate::sector_det::SectorOptions;
+use crate::sector_det::{SectorOptions, PRODUCT_NOISE_LIMIT};
 use crate::soft_mode::ln_erfcx;
 use crate::step_error::Orbit;
 use crate::spectral::PI;
@@ -516,6 +519,35 @@ pub(crate) fn crossover_beta_of<P: Pes>(
     Ok(2.0 * PI / (-lowest).sqrt())
 }
 
+/// The rate of an orbit behind a fit. Where the noise of the products is above
+/// the limit of a single orbit, the search without interpolated Hessians ends on
+/// an orbit with other noise, and the one with the smaller bar counts.
+fn quieter_rate<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    mut options: ColdOptions<'_>,
+) -> Result<ColdRate, SiError> {
+    let behind_a_fit = SectorOptions {
+        behind_a_fit: true,
+        ..SectorOptions::default()
+    };
+    let mut find = |options: ColdOptions<'_>| {
+        found_or_on_the_surface(pes, system, beta, options, behind_a_fit, |_, _, _| Ok(()))
+    };
+    let interpolated = options.curvature == ColdCurvature::Interpolated;
+    let first = find(options.reborrow(true))?;
+    let noisy = first.bar - first.orbit_bar > PRODUCT_NOISE_LIMIT;
+    if !(noisy && interpolated && first.carried_fallback.is_none()) {
+        return Ok(first);
+    }
+    options.curvature = ColdCurvature::Surface;
+    Ok(match find(options) {
+        Ok(second) if second.bar < first.bar => second,
+        _ => first,
+    })
+}
+
 impl OwnOrbit {
     /// Read the orbit behind a returned plain rate. It needs a few products
     /// for the curvature along the path and no new orbit.
@@ -740,19 +772,8 @@ impl CrossoverFamily {
             }
             let beta = beta_c * (1.0 + delta);
             let mut solve = |options: ColdOptions<'_>| {
-                let behind_a_fit = SectorOptions {
-                    behind_a_fit: true,
-                    ..SectorOptions::default()
-                };
                 let tolerance = 0.5 * options.ln_kappa_target;
-                let rate = found_or_on_the_surface(
-                    pes,
-                    system,
-                    beta,
-                    options,
-                    behind_a_fit,
-                    |_, _, _| Ok(()),
-                )?;
+                let rate = quieter_rate(pes, system, beta, options)?;
                 let mut orbit = OwnOrbit::new(pes, system, beta, beta_c, &rate)?;
                 // Noise of the forces can leave the orbit further away.
                 orbit.tolerance = orbit.tolerance.min(tolerance);

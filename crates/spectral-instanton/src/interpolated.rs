@@ -33,7 +33,8 @@ use serde::{Deserialize, Serialize};
 use crate::bound::publish_cold_split;
 use crate::chirp::{cosine_series, ChirpMap};
 use crate::cold::{
-    ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem, CountedPes, FoundOrbit,
+    CarriedFallback, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem, CountedPes,
+    FoundOrbit,
 };
 use crate::counter::CallCounter;
 use crate::dct::cc_project;
@@ -144,9 +145,7 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
     let handed = orbit.hand_to(observe);
     let (mut found, abandoned) = found?;
     handed?;
-    if abandoned.is_some() {
-        found.rate.carried_fallback = abandoned;
-    }
+    found.rate.carried_fallback = CarriedFallback::both(abandoned, found.rate.carried_fallback);
     Ok(found)
 }
 

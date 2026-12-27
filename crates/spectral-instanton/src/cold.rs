@@ -934,9 +934,10 @@ struct SaddleBlocks {
     k_count: usize,
     d: usize,
     vectors: Vec<Vec<f64>>,
-    /// `P_i^{-1/2}`, `K × K` per saddle mode.
+    /// The columns of `P_i^{-1/2}`, `K × K` per saddle mode.
     roots: Vec<Vec<f64>>,
-    /// `K_{≥1}^{-1/2}`, `(K−1) × (K−1)`, when there is a rigid complement.
+    /// The columns of `K_{≥1}^{-1/2}`, `(K−1) × (K−1)`, when there is a rigid
+    /// complement.
     rigid_root: Option<Vec<f64>>,
 }
 
@@ -1078,6 +1079,21 @@ fn inverse_root(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
     Ok(spectral_sum(&vectors, &scales, n))
 }
 
+/// The columns of [`inverse_root`].
+fn inverse_root_columns(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
+    Ok(linalg::to_col(&inverse_root(a, n)?, n, n))
+}
+
+/// `Σ_l x_l c_l` over the `columns` `c_l`, as many as `x` has numbers and each
+/// as long as `x`.
+fn combined(columns: &[f64], x: &[f64]) -> Vec<f64> {
+    let mut sum = vec![0.0; x.len()];
+    for (column, x) in columns.chunks_exact(x.len().max(1)).zip(x) {
+        linalg::add_scaled(&mut sum, *x, column);
+    }
+    sum
+}
+
 /// `A⁻¹` of a symmetric positive definite `A`, by its eigenvalues.
 fn inverse_spd(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
     let (values, vectors) = linalg::eigh(a, n)?;
@@ -1122,13 +1138,17 @@ impl SaddleBlocks {
     /// `P^{1/2}` on the range of `P^{-1/2}`, the same blocks inverted. The
     /// constant rigid mode that `P^{-1/2}` drops stays dropped.
     fn pseudo_inverse(&self) -> Result<Self, SiError> {
+        let inverse = |root: &Vec<f64>, n: usize| -> Result<Vec<f64>, SiError> {
+            let inverse = inverse_spd(&linalg::to_col(root, n, n), n)?;
+            Ok(linalg::to_col(&inverse, n, n))
+        };
         let roots = self
             .roots
             .iter()
-            .map(|root| inverse_spd(root, self.k_count))
+            .map(|root| inverse(root, self.k_count))
             .collect::<Result<Vec<_>, _>>()?;
         let rigid_root = match &self.rigid_root {
-            Some(root) => Some(inverse_spd(root, self.k_count - 1)?),
+            Some(root) => Some(inverse(root, self.k_count - 1)?),
             None => None,
         };
         Ok(Self {
@@ -1156,7 +1176,7 @@ impl SaddleBlocks {
                 .zip(&pot)
                 .map(|(k, m)| k + curvature * m)
                 .collect();
-            roots.push(inverse_root(&block, k_count)?);
+            roots.push(inverse_root_columns(&block, k_count)?);
         }
         let rigid = spectral::rigid_modes(motion, spectral::frame_atoms(motion, d)?).count() > 0;
         let rigid_root = if rigid {
@@ -1167,7 +1187,7 @@ impl SaddleBlocks {
                     block[r * n + c] = kin[(r + 1) * k_count + c + 1];
                 }
             }
-            Some(inverse_root(&block, n)?)
+            Some(inverse_root_columns(&block, n)?)
         } else {
             None
         };
@@ -1200,41 +1220,34 @@ impl SaddleBlocks {
                 block[r * n + c] = kin[(r + 1) * k_count + c + 1];
             }
         }
-        self.rigid_root = Some(inverse_root(&block, n)?);
+        self.rigid_root = Some(inverse_root_columns(&block, n)?);
         Ok(())
     }
 
     fn apply(&self, v: &[f64]) -> Vec<f64> {
         let (kc, d) = (self.k_count, self.d);
-        let mut out = vec![0.0; kc * d];
-        let mut rest = v.to_vec();
+        // The cosine coefficients of one coordinate after the other.
+        let v = linalg::to_col(v, kc, d);
+        let mut rest = v.clone();
+        let mut out = vec![0.0; d * kc];
         for (u, root) in self.vectors.iter().zip(&self.roots) {
-            let mut a = vec![0.0; kc];
-            for k in 0..kc {
-                a[k] = (0..d).map(|i| v[k * d + i] * u[i]).sum();
-                for i in 0..d {
-                    rest[k * d + i] -= a[k] * u[i];
-                }
+            let mut along = vec![0.0; kc];
+            for (row, u) in v.chunks_exact(kc).zip(u) {
+                linalg::add_scaled(&mut along, *u, row);
             }
-            for k in 0..kc {
-                let b: f64 = (0..kc).map(|l| root[k * kc + l] * a[l]).sum();
-                for i in 0..d {
-                    out[k * d + i] += b * u[i];
-                }
+            let image = combined(root, &along);
+            let rows = rest.chunks_exact_mut(kc).zip(out.chunks_exact_mut(kc));
+            for ((rest, out), u) in rows.zip(u) {
+                linalg::add_scaled(rest, -u, &along);
+                linalg::add_scaled(out, *u, &image);
             }
         }
         if let Some(root) = &self.rigid_root {
-            let n = kc - 1;
-            for i in 0..d {
-                for k in 0..n {
-                    let b: f64 = (0..n)
-                        .map(|l| root[k * n + l] * rest[(l + 1) * d + i])
-                        .sum();
-                    out[(k + 1) * d + i] += b;
-                }
+            for (rest, out) in rest.chunks_exact(kc).zip(out.chunks_exact_mut(kc)) {
+                linalg::add_scaled(&mut out[1..], 1.0, &combined(root, &rest[1..]));
             }
         }
-        out
+        linalg::to_col(&out, d, kc)
     }
 }
 
@@ -24185,6 +24198,65 @@ pub(crate) mod tests {
         }
         assert!(saw_product);
         Ok(())
+    }
+
+    #[test]
+    fn the_saddle_preconditioner_keeps_every_bit_of_its_sums() {
+        // Neither the vectors nor the roots have a structure here, so a change
+        // of the order of a sum or of rows for columns shows.
+        let numbers = |seed: usize, count: usize| -> Vec<f64> {
+            (1..=count)
+                .map(|i| ((i * i + 7 * seed + 3) as f64 * 0.754_877_666_246_693).fract() - 0.5)
+                .collect()
+        };
+        let d = 6;
+        for k_count in [1usize, 2, 7, 24] {
+            let n = k_count - 1;
+            for rigid_root in [None, Some(numbers(9, n * n))] {
+                let blocks = SaddleBlocks {
+                    k_count,
+                    d,
+                    vectors: (0..4).map(|mode| numbers(mode, d)).collect(),
+                    roots: (4..8)
+                        .map(|mode| numbers(mode, k_count * k_count))
+                        .collect(),
+                    rigid_root,
+                };
+                let v = numbers(10, k_count * d);
+                let mut rest = v.clone();
+                let mut expected = vec![0.0; k_count * d];
+                for (u, root) in blocks.vectors.iter().zip(&blocks.roots) {
+                    let along: Vec<f64> = (v.chunks_exact(d))
+                        .map(|row| row.iter().zip(u).map(|(v, u)| v * u).sum())
+                        .collect();
+                    for k in 0..k_count {
+                        let terms = along.iter().enumerate();
+                        let image: f64 = terms.map(|(l, a)| root[l * k_count + k] * a).sum();
+                        for i in 0..d {
+                            rest[k * d + i] -= along[k] * u[i];
+                            expected[k * d + i] += image * u[i];
+                        }
+                    }
+                }
+                if let Some(root) = &blocks.rigid_root {
+                    for k in 0..n {
+                        for i in 0..d {
+                            let terms = (0..n).map(|l| root[l * n + k] * rest[(l + 1) * d + i]);
+                            expected[(k + 1) * d + i] += terms.sum::<f64>();
+                        }
+                    }
+                }
+                let found = blocks.apply(&v);
+                assert_eq!(found.len(), expected.len());
+                for (at, (found, expected)) in found.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        found.to_bits(),
+                        expected.to_bits(),
+                        "{k_count} cosines, {at}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

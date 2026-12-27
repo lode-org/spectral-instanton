@@ -25,6 +25,7 @@ use rgsafemath_core::dot2;
 
 use crate::carried::{invariant_hessian, rigid_basis, rigid_columns, NodalCurvature};
 use crate::error::SiError;
+use crate::linalg;
 use crate::pes::{
     dense_hessian, whole_hessian, BernsteinOrbit, DirectionalProduct, Pes, PesDeriv, Phase,
 };
@@ -163,6 +164,7 @@ fn noise_along(course: &[(f64, &[f64])], half: f64, d: usize, products: usize) -
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut least = f64::INFINITY;
     let mut weights = Vec::with_capacity(highest + 1);
+    let mut differences = vec![0.0; d * d];
     for order in 1..=highest {
         let mut squares = 0.0;
         for window in points.windows(order + 1) {
@@ -174,14 +176,14 @@ fn noise_along(course: &[(f64, &[f64])], half: f64, d: usize, products: usize) -
                 1.0 / apart.product::<f64>()
             }));
             let norm = weights.iter().map(|w| w * w).sum::<f64>().sqrt();
-            for ab in 0..d * d {
-                let difference: f64 = window
-                    .iter()
-                    .zip(&weights)
-                    .map(|((_, h), w)| h[ab] * w)
-                    .sum();
-                squares += (difference / norm).powi(2);
+            differences.fill(0.0);
+            for ((_, h), w) in window.iter().zip(&weights) {
+                linalg::add_scaled(&mut differences, *w, h);
             }
+            for difference in &mut differences {
+                *difference = (*difference / norm).powi(2);
+            }
+            squares = differences.iter().fold(squares, |sum, square| sum + square);
         }
         least = least.min(squares / (points.len() - order) as f64);
     }
@@ -801,6 +803,67 @@ mod tests {
 
     /// One oscillation of a sharp jump, once with points that resolve it and
     /// once with too few of them.
+    #[test]
+    fn the_noise_keeps_every_bit_of_its_sums() {
+        let d = 3;
+        let mut state = 11;
+        let times: Vec<f64> = (0..=40).map(|i| (f64::from(i) / 40.0).powi(2)).collect();
+        let hessians: Vec<Vec<f64>> = times
+            .iter()
+            .map(|time| {
+                (0..d * d)
+                    .map(|ab| (ab as f64 * time).cos() + random_sign(&mut state, 1e-6))
+                    .collect()
+            })
+            .collect();
+        let course: Vec<(f64, &[f64])> = times
+            .iter()
+            .copied()
+            .zip(hessians.iter().map(Vec::as_slice))
+            .collect();
+        // The course ends at 1. That is half a period of 2 and not of 3, and only
+        // there it goes on as its mirror image.
+        for half in [1.0, 1.5] {
+            let mut points: Vec<(f64, &[f64])> = course[1..=DIFFERENCES]
+                .iter()
+                .map(|(time, h)| (-time, *h))
+                .rev()
+                .collect();
+            points.extend(&course);
+            if half == 1.0 {
+                let after = course[40 - DIFFERENCES..40].iter().rev();
+                points.extend(after.map(|(time, h)| (2.0 * half - time, *h)));
+            }
+            let mut least = f64::INFINITY;
+            for order in 1..=DIFFERENCES {
+                let mut squares = 0.0;
+                for window in points.windows(order + 1) {
+                    let length = window[order].0 - window[0].0;
+                    let weights: Vec<f64> = (0..=order)
+                        .map(|i| {
+                            let others = (0..=order).filter(|j| *j != i);
+                            let apart = others.map(|j| 4.0 * (window[i].0 - window[j].0) / length);
+                            1.0 / apart.product::<f64>()
+                        })
+                        .collect();
+                    let norm = weights.iter().map(|w| w * w).sum::<f64>().sqrt();
+                    for ab in 0..d * d {
+                        let terms = window.iter().zip(&weights).map(|((_, h), w)| h[ab] * w);
+                        squares += (terms.sum::<f64>() / norm).powi(2);
+                    }
+                }
+                least = least.min(squares / (points.len() - order) as f64);
+            }
+            let expected = (least / (0.5 * (4 * (d + 1)) as f64)).sqrt();
+            let found = noise_along(&course, half, d, 4);
+            assert_eq!(
+                found.to_bits(),
+                expected.to_bits(),
+                "{found:e} for {expected:e}"
+            );
+        }
+    }
+
     #[test]
     fn a_coarse_course_is_not_called_noise() {
         let mut state = 5;

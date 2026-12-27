@@ -1916,38 +1916,36 @@ where
 
     /// The displacement `M^{-1/2} E y` of every column of `ys`.
     fn directions(&self, ys: &[Vec<f64>]) -> Vec<Vec<f64>> {
-        let (dim, e) = (self.problem.dim, self.problem.basis);
+        let masses = self.problem.masses;
+        let d = masses.len();
+        let columns = linalg::to_col(self.problem.basis, d, self.problem.dim);
         let along = |y: &Vec<f64>| -> Vec<f64> {
-            let rows = self.problem.masses.iter().enumerate();
-            rows.map(|(a, mass)| {
-                let mut s = 0.0;
-                for i in 0..dim {
-                    s += e[a * dim + i] * y[i];
-                }
-                s / mass.sqrt()
-            })
-            .collect()
+            let mut v = vec![0.0; d];
+            for (column, y) in columns.chunks_exact(d).zip(y) {
+                linalg::add_scaled(&mut v, *y, column);
+            }
+            for (v, mass) in v.iter_mut().zip(masses) {
+                *v /= mass.sqrt();
+            }
+            v
         };
         ys.iter().map(along).collect()
     }
 
     /// `Eᵀ M^{-1/2} H(x) M^{-1/2} E y` for every column of `ys`.
     fn curvature(&mut self, x: &[f64], ys: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, SiError> {
-        let d = self.problem.masses.len();
-        let dim = self.problem.dim;
-        let e = self.problem.basis;
+        let (dim, e) = (self.problem.dim, self.problem.basis);
+        let roots: Vec<f64> = self.problem.masses.iter().map(|mass| mass.sqrt()).collect();
         let mut out = Vec::with_capacity(ys.len());
         let directions = self.directions(ys);
         self.expect(x, directions.iter());
         for v in &directions {
             let hv = self.product(x, v)?;
             let mut w = vec![0.0; dim];
-            for i in 0..dim {
-                let mut s = 0.0;
-                for a in 0..d {
-                    s += e[a * dim + i] * hv[a] / self.problem.masses[a].sqrt();
+            for ((row, value), root) in e.chunks_exact(dim.max(1)).zip(&hv).zip(&roots) {
+                for (slot, e) in w.iter_mut().zip(row) {
+                    *slot += e * value / root;
                 }
-                w[i] = s;
             }
             out.push(w);
         }
@@ -10672,6 +10670,49 @@ mod tests {
     ) -> Propagator<'p, 'static, fn(f64) -> Result<Vec<f64>, SiError>, P> {
         open_propagator(problem, pes, SectorOptions::default(), None)
             .expect("a two-dimensional column payload fits the default budget")
+    }
+
+    #[test]
+    fn a_projected_product_keeps_every_bit_of_its_sums() {
+        let masses = [1.0, 2.5, 7.0];
+        let basis = [0.3, -0.7, 0.9, 0.2, -0.4, 0.6];
+        let mut surface = MatrixHarmonic {
+            w: vec![1.1, -0.3, 0.7, -0.3, 2.3, 0.1, 0.7, 0.1, -0.9],
+            dim: 3,
+        };
+        let problem = SectorProblem {
+            masses: &masses,
+            basis: &basis,
+            ..pair_problem(false)
+        };
+        let columns = vec![vec![0.6, -1.3], vec![1.7, 0.1], vec![-0.2, 0.8]];
+        let mut expected = Vec::new();
+        for y in &columns {
+            let direction: Vec<f64> = (0..3)
+                .map(|a| {
+                    let terms = (0..2).map(|i| basis[a * 2 + i] * y[i]);
+                    terms.sum::<f64>() / masses[a].sqrt()
+                })
+                .collect();
+            let image = surface.directional(&[0.0; 3], &direction).unwrap().value;
+            let along = |i: usize| -> f64 {
+                (0..3)
+                    .map(|a| basis[a * 2 + i] * image[a] / masses[a].sqrt())
+                    .sum()
+            };
+            expected.push(vec![along(0), along(1)]);
+        }
+        let mut prop = open_propagator(&problem, &mut surface, SectorOptions::default(), None)
+            .expect("three coordinates fit the default budget");
+        let found = prop.curvature(&[0.0; 3], &columns).unwrap();
+        assert_eq!(found.len(), columns.len());
+        for (found, expected) in found.iter().flatten().zip(expected.iter().flatten()) {
+            assert_eq!(
+                found.to_bits(),
+                expected.to_bits(),
+                "{found} for {expected}"
+            );
+        }
     }
 
     fn blank_deriv(n: usize) -> crate::pes::PesDeriv {

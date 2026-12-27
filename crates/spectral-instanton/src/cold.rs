@@ -13248,8 +13248,10 @@ fn finish_with_hill<P: Pes>(
     }) {
         let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
         if let Some(orbit) = moved {
+            // The wrapper above is rebuilt on the surface underneath, so a
+            // corrected orbit does not nest another NodeHessians.
             return finish_with_hill(
-                pes,
+                &mut *pes.surface,
                 FinishParams {
                     orbit: &orbit,
                     ..params

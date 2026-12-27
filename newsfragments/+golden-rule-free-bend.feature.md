@@ -1,0 +1,1 @@
+The `golden-rule` command integrates over the softest bend of a linear crossing between two states of a potlibc surface, along the floor of its valley and with the coupling at each place. `reach.bend` in a row has what this does to the rate, which had the harmonic bend before. For the surface `mch-wl` the rate at 300 K is 4.5 times lower with it.

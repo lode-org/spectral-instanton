@@ -1,0 +1,1 @@
+The any-coupling solver finds two closed wells also when the guesses of a model lie closer to the crossing than its minima. It looked for the walls of the wells at the distance between the guesses behind the minima. This could be too close, and a rate whose correlation function does not decay was then not refused. The wells of the `any-coupling` command are not affected.

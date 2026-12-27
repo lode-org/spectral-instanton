@@ -33,14 +33,16 @@ use rgsafemath_core::{blue_norm2, dot2, Neumaier};
 use serde::{Deserialize, Serialize};
 
 use crate::bound::publish_cold_split;
-use crate::carried::{invariant_hessian, rigid_columns};
 use crate::chirp::ChirpMap;
-use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
+use crate::cold::{
+    orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem, CountedPes,
+};
+use crate::counter::CallCounter;
 use crate::dct::cc_project;
 use crate::error::SiError;
-use crate::linalg;
-use crate::orbit_hessians;
-use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::node_hessians::{measured_at, rigid_motions_are_free, NodeHessians};
+use crate::orbit_hessians::{self, LastOrbit};
+use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
@@ -56,20 +58,6 @@ const MISSING_MARGIN: f64 = 3.0;
 /// A refusal on fewer points may come from the interpolation. From this level
 /// on it is returned when the level before refused as well.
 const TRUSTED_REFUSAL: usize = 65;
-
-/// Largest error of the Hessian along a rigid motion, as a part of its largest
-/// entry, in a molecule that moves freely.
-const RIGID_MISFIT: f64 = 1.0e-4;
-
-/// The same for products with noise, by what one of them changes when other
-/// evaluations of the surface give it. With half the step, a differenced product
-/// has twice the noise and at most a quarter of the step error.
-const RIGID_NOISE: f64 = 2.0;
-
-/// Shortest rotation, as a part of the longest one, along which the gradient
-/// gives the Hessian. In a molecule close to a line one rotation hardly moves
-/// the atoms, and the error of the gradient is divided by its length.
-const SHORT_ROTATION: f64 = 0.1;
 
 /// Samples of the path that measure its length.
 const LENGTH_SAMPLES: usize = 20_000;
@@ -143,10 +131,16 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
     if !orbit_hessians::can_retry(&options) {
         return converged(pes, system, beta, &mut options, &mut observe);
     }
-    let (mut found, abandoned) =
-        orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
-            converged(pes, system, beta, options, &mut observe)
-        })?;
+    let mut orbit = LastOrbit::default();
+    let found = orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
+        orbit.forget();
+        converged(pes, system, beta, options, |coeff, k_count, map| {
+            orbit.keep(coeff, k_count, map)
+        })
+    });
+    let handed = orbit.hand_to(observe);
+    let (mut found, abandoned) = found?;
+    handed?;
     if abandoned.is_some() {
         found.rate.carried_fallback = abandoned;
     }
@@ -196,9 +190,8 @@ fn converged<P: Pes>(
                     // Where the points before added nothing and these miss
                     // nothing, the product is no number and `max` takes the change.
                     let change = change.max(MISSING_MARGIN * missed);
-                    rate.forces += session.fit.gradients;
-                    let products = session.determinant_products;
-                    match settled(rate, nodes, change, products, limit) {
+                    rate.forces += session.asked.gradient;
+                    match settled(rate, nodes, change, session.asked.hessian, limit) {
                         Ok(found) => return Ok(found),
                         Err(error) => above = Some(error),
                     }
@@ -462,8 +455,6 @@ struct HessianFit {
     /// Whether the gradient gives the Hessian along the rigid motions. `None`
     /// in a molecule until its first point is measured.
     free: Option<bool>,
-    /// Gradients that the points took.
-    gradients: u64,
 }
 
 impl HessianFit {
@@ -474,34 +465,37 @@ impl HessianFit {
         }
     }
 
-    /// The Hessian at `x`, from the surface's own [`Pes::whole_hessian`] or from
-    /// a product along every coordinate. Where that shows that the gradient gives
-    /// the Hessian along the rigid motions, the points after it take products
-    /// along the other directions only.
+    /// The Hessian at each of `points`, see [`measured_at`]. The first point of a
+    /// molecule shows whether its rigid motions are free. Where they are not, it
+    /// is measured again with a product along every coordinate.
     fn measure<P: Pes>(
         &mut self,
         surface: &mut P,
-        x: &[f64],
-        products: &mut u64,
-    ) -> Result<Vec<f64>, SiError> {
-        let turns = self.free != Some(false) && every_rotation_is_long(x)?;
-        if turns && self.free == Some(true) {
-            let gradient = self.gradient(surface, x)?;
-            return invariant_hessian(surface, x, &gradient, products);
-        }
-        let (hessian, asked) = measured_hessian(surface, x)?;
-        *products += asked;
-        if turns && asked > 0 {
-            let gradient = self.gradient(surface, x)?;
-            let free = rigid_motions_are_free(surface, x, &gradient, &hessian, products)?;
+        roots: &[f64],
+        points: &[Vec<f64>],
+        asked: &mut CallCounter,
+    ) -> Result<Vec<Vec<f64>>, SiError> {
+        let mut hessians = Vec::with_capacity(points.len());
+        if self.free.is_none() {
+            let first = measured_at(surface, &points[..1], true, asked)?;
+            let free = !first.whole && {
+                let masses: Vec<f64> = roots.iter().map(|root| root * root).collect();
+                let entries = weighted(&first.hessians[0], roots);
+                let stiffest = entries.fold(0.0_f64, |most, h| most.max(h.abs()));
+                let mut counted = CountedPes::new(surface);
+                let (x, gradient) = (&points[0], &first.gradients);
+                let free = rigid_motions_are_free(&mut counted, &masses, x, gradient, stiffest)?;
+                asked.hessian += counted.counter.hessian;
+                free
+            };
+            if first.whole || free {
+                hessians = first.hessians;
+            }
             self.free = Some(free);
         }
-        Ok(hessian)
-    }
-
-    fn gradient<P: Pes>(&mut self, surface: &mut P, x: &[f64]) -> Result<Vec<f64>, SiError> {
-        self.gradients += 1;
-        Ok(surface.settled(x)?.1)
+        let left = &points[hessians.len()..];
+        hessians.extend(measured_at(surface, left, self.free == Some(true), asked)?.hessians);
+        Ok(hessians)
     }
 
     fn refine<P: Pes>(
@@ -509,28 +503,24 @@ impl HessianFit {
         surface: &mut P,
         path: &Path,
         count: usize,
-        products: &mut u64,
+        asked: &mut CallCounter,
     ) -> Result<(), SiError> {
         let nodes = chebyshev_lobatto(count);
         let nested = 2 * self.measured.len() == count + 1;
-        let mut kept = std::mem::take(&mut self.measured).into_iter();
-        for (j, &node) in nodes.iter().enumerate() {
-            let known = if nested && j % 2 == 0 {
-                kept.next()
-            } else {
-                None
-            };
-            let hessian = match known {
-                Some(hessian) => hessian,
-                None => self.measure(surface, &path.position(node), products)?,
-            };
-            self.measured.push(hessian);
-        }
+        let known = |j: usize| nested && j % 2 == 0;
+        let fresh = nodes.iter().enumerate().filter(|(j, _)| !known(*j));
+        let fresh: Vec<Vec<f64>> = fresh.map(|(_, &node)| path.position(node)).collect();
+        let kept = std::mem::take(&mut self.measured);
+        let fresh = self.measure(surface, &path.roots, &fresh, asked)?;
+        let (mut kept, mut fresh) = (kept.into_iter(), fresh.into_iter());
+        self.measured = (0..count)
+            .filter_map(|j| if known(j) { kept.next() } else { fresh.next() })
+            .collect();
         let noise = match self.noise {
             Some(noise) => noise,
             // An engine that makes whole Hessians is asked for no product.
-            None if *products == 0 => 0.0,
-            None => self.noise_of_products(surface, path, products)?,
+            None if asked.hessian == 0 => 0.0,
+            None => self.noise_of_products(surface, path, asked)?,
         };
         self.noise = Some(noise);
         let measured: Vec<&[f64]> = self.measured.iter().map(Vec::as_slice).collect();
@@ -551,18 +541,19 @@ impl HessianFit {
         &self,
         surface: &mut P,
         path: &Path,
-        products: &mut u64,
+        asked: &mut CallCounter,
     ) -> Result<f64, SiError> {
         let mut axis = vec![0.0; path.roots.len()];
         axis[0] = 1.0;
         let Some(other) = surface.independent_product(&path.position(1.0), &axis)? else {
             return Ok(0.0);
         };
-        *products += 1;
+        asked.add_products(1);
         if other.len() != axis.len() {
             return Err(SiError::value("directional product length"));
         }
-        let noise = apart(&self.measured[0][..axis.len()], &other) / (axis.len() as f64).sqrt();
+        let gaps = self.measured[0].iter().zip(&other).map(|(a, b)| a - b);
+        let noise = blue_norm2(&gaps.collect::<Vec<_>>()) / (axis.len() as f64).sqrt();
         if !noise.is_finite() {
             return Err(SiError::runtime("a repeated product is not finite"));
         }
@@ -587,6 +578,12 @@ impl HessianFit {
     }
 }
 
+/// The entries of `hessian` in mass-weighted coordinates.
+fn weighted<'a>(hessian: &'a [f64], roots: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
+    let rows = hessian.chunks_exact(roots.len()).zip(roots);
+    rows.flat_map(move |(row, a)| row.iter().zip(roots).map(move |(h, b)| h / (a * b)))
+}
+
 /// Sizes of two parts of the mass-weighted Hessian between the points, each a sum
 /// of the norms of its Chebyshev coefficients: the part that half as many points
 /// could not hold, and the part that these points still miss.
@@ -595,13 +592,12 @@ impl HessianFit {
 /// coefficients, and it is at most as large as the last quarter.
 fn added_and_missing(measured: &[&[f64]], roots: &[f64]) -> Result<(f64, f64), SiError> {
     let (panels, d) = (measured.len() - 1, roots.len());
-    let weighted: Vec<f64> = measured
+    let entries: Vec<f64> = measured
         .iter()
-        .flat_map(|hessian| hessian.iter().enumerate())
-        .map(|(entry, h)| h / (roots[entry / d] * roots[entry % d]))
+        .flat_map(|hessian| weighted(hessian, roots))
         .collect();
     // A period of 2 gives the projection the scale of Chebyshev coefficients.
-    let coefficients = cc_project(&weighted, panels, panels + 1, d * d, 2.0)?;
+    let coefficients = cc_project(&entries, panels, panels + 1, d * d, 2.0)?;
     let norms: Vec<f64> = coefficients.chunks_exact(d * d).map(blue_norm2).collect();
     let (upper, last) = (panels / 2 + 1, 3 * panels / 4 + 1);
     let near: f64 = norms[upper..last].iter().sum();
@@ -612,64 +608,6 @@ fn added_and_missing(measured: &[&[f64]], roots: &[f64]) -> Result<(f64, f64), S
         far
     };
     Ok((near + far, missing))
-}
-
-/// Whether each rotation about the centre of `x` moves the atoms by at least
-/// [`SHORT_ROTATION`] of what the longest one does.
-fn every_rotation_is_long(x: &[f64]) -> Result<bool, SiError> {
-    let atoms = (x.len() / 3) as f64;
-    let centre = [0, 1, 2].map(|axis| x.iter().skip(axis).step_by(3).sum::<f64>() / atoms);
-    let mut squares = [0.0; 9];
-    for atom in x.chunks_exact(3) {
-        let arm = [0, 1, 2].map(|axis| atom[axis] - centre[axis]);
-        let square: f64 = arm.iter().map(|r| r * r).sum();
-        for (cell, sum) in squares.iter_mut().enumerate() {
-            let (i, j) = (cell / 3, cell % 3);
-            let diagonal = if i == j { square } else { 0.0 };
-            *sum += diagonal - arm[i] * arm[j];
-        }
-    }
-    let lengths = linalg::eigvalsh(&squares, 3)?;
-    Ok(lengths[0] > SHORT_ROTATION.powi(2) * lengths[2])
-}
-
-fn apart(a: &[f64], b: &[f64]) -> f64 {
-    let gaps: Vec<f64> = a.iter().zip(b).map(|(a, b)| a - b).collect();
-    blue_norm2(&gaps)
-}
-
-/// Whether `hessian` gives every rigid motion what the gradient says, see
-/// [`rigid_columns`]. In an outer field it does not.
-fn rigid_motions_are_free<P: Pes>(
-    surface: &mut P,
-    x: &[f64],
-    gradient: &[f64],
-    hessian: &[f64],
-    products: &mut u64,
-) -> Result<bool, SiError> {
-    let largest = hessian.iter().fold(0.0_f64, |most, h| most.max(h.abs()));
-    for (motion, image) in rigid_columns(x, gradient)? {
-        let change: Vec<f64> = hessian
-            .chunks_exact(x.len())
-            .map(|row| dot2(row, &motion))
-            .collect();
-        let misfit = apart(&change, &image);
-        if misfit <= RIGID_MISFIT * largest * blue_norm2(&motion) {
-            continue;
-        }
-        // Differences of an engine's forces have noise. Others show how much.
-        let Some(other) = surface.independent_product(x, &motion)? else {
-            return Ok(false);
-        };
-        *products += 1;
-        if other.len() != x.len() {
-            return Err(SiError::value("directional product length"));
-        }
-        if !(misfit <= RIGID_NOISE * apart(&change, &other)) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// One surface answer.
@@ -693,22 +631,24 @@ struct Session<'p, P> {
     fit: HessianFit,
     /// The orbit of this pass is found and its determinant is next.
     on_orbit: bool,
-    determinant_products: u64,
+    /// Gradients and products since the orbit was found.
+    asked: CallCounter,
     /// The surface refused a question about the determinant.
     surface_refused: bool,
 }
 
 impl<'p, P: Pes> Session<'p, P> {
     fn new(surface: &'p mut P, system: &ColdSystem<'_>) -> Self {
+        let molecule = NodeHessians::turns_freely(&*surface, system.molecule);
         Self {
             surface,
             roots: system.masses.iter().map(|mass| mass.sqrt()).collect(),
             record: Vec::new(),
             next: 0,
             path: None,
-            fit: HessianFit::new(system.molecule && !system.periodic),
+            fit: HessianFit::new(molecule),
             on_orbit: false,
-            determinant_products: 0,
+            asked: CallCounter::default(),
             surface_refused: false,
         }
     }
@@ -738,12 +678,7 @@ impl<'p, P: Pes> Session<'p, P> {
         if let Some(path) = &self.path {
             self.surface.set_phase(Phase::Hill);
             self.fit
-                .refine(
-                    &mut *self.surface,
-                    path,
-                    nodes,
-                    &mut self.determinant_products,
-                )
+                .refine(&mut *self.surface, path, nodes, &mut self.asked)
                 .inspect_err(|_| self.surface_refused = true)?;
         }
         self.on_orbit = true;
@@ -762,7 +697,7 @@ impl<'p, P: Pes> Session<'p, P> {
         }
         let answer = ask(&mut *self.surface);
         if self.on_orbit {
-            self.determinant_products += u64::from(matches!(
+            self.asked.hessian += u64::from(matches!(
                 answer,
                 Answer::Product(_) | Answer::Directional(_)
             ));
@@ -839,6 +774,24 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         }
     }
 
+    /// Nothing while the answers come from the fit or from the record.
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        let session = &mut *self.0.borrow_mut();
+        !session.on_orbit
+            && session.next == session.record.len()
+            && session.surface.expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        let session = &mut *self.0.borrow_mut();
+        !session.on_orbit
+            && session.next == session.record.len()
+            && session.surface.expect_independent_products(pairs)
+    }
+
     /// The orbit search only: on the orbit the products of the fit are cheaper.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let session = &mut *self.0.borrow_mut();
@@ -870,7 +823,12 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
     }
 
     fn curvature_without_surface_calls(&self) -> bool {
-        self.0.borrow().surface.curvature_without_surface_calls()
+        let session = self.0.borrow();
+        session.on_orbit || session.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.0.borrow().surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {
@@ -906,7 +864,7 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cold::{cold_ln_kappa_with_options, CertifyOptions, CountedPes};
+    use crate::cold::{cold_ln_kappa_with_options, CertifyOptions};
     use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
     use crate::{coupled_masses, dense_hessian, directional_force, CoupledWell, Dual, KB_DEFAULT};
 
@@ -1068,14 +1026,17 @@ mod tests {
     }
 
     impl Pes for Trimer {
-        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
-            unreachable!("a Hessian rests on this gradient alone")
-        }
-
-        fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
-            self.gradients += 1;
-            let x: Vec<Dual> = x.iter().map(|&v| Dual::real(v)).collect();
-            Ok((0.0, self.gradient(&x).iter().map(|g| g.re).collect()))
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, _: u8) -> PesDeriv {
+            self.gradients += n_geom as u64;
+            let gradients = xs.chunks_exact(n_dof).flat_map(|x| {
+                let x: Vec<Dual> = x.iter().map(|&v| Dual::real(v)).collect();
+                self.gradient(&x)
+            });
+            PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: Some(gradients.map(|g| g.re).collect()),
+                hessian: None,
+            }
         }
 
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
@@ -1110,43 +1071,54 @@ mod tests {
     fn the_gradient_gives_the_hessian_along_free_rigid_motions() {
         // On a line one rotation moves no atom.
         let line = [0.3, -0.2, 0.5, 1.7, -0.2, 0.5, 3.4, -0.2, 0.5];
-        for (molecule, field, asked, gradients) in [
-            (true, 0.0, [9, 3, 9], 2),
-            (true, 0.05, [9, 9, 9], 1),
-            (false, 0.0, [9, 9, 9], 0),
+        // One more product at the first point shows whether the motions are free.
+        for (molecule, field, products, gradients) in [
+            (true, 0.0, [3 + 1, 3, 4], [1, 1, 1]),
+            (true, 0.05, [3 + 1 + 9, 9, 9], [1, 0, 0]),
+            (false, 0.0, [9, 9, 9], [0, 0, 0]),
         ] {
             let mut surface = Trimer::new(field, 0.0);
-            let mut counted = CountedPes::new(&mut surface);
             let mut fit = HessianFit::new(molecule);
-            for (x, asked) in [BENT, MOVED, line].iter().zip(asked) {
-                let mut products = 0;
-                let before = counted.inner.products;
-                let hessian = fit
-                    .measure(&mut counted, x, &mut products)
-                    .expect("measured Hessian");
-                assert_eq!((products, counted.inner.products - before), (asked, asked));
+            let points = [BENT, MOVED, line].into_iter();
+            for (x, expected) in points.zip(products.into_iter().zip(gradients)) {
+                let (hessian, asked) = measured_alone(&mut fit, &mut surface, x);
+                assert_eq!((asked.hessian, asked.gradient), expected);
                 let expected =
-                    dense_hessian(&mut Trimer::new(field, 0.0), x).expect("whole Hessian");
+                    dense_hessian(&mut Trimer::new(field, 0.0), &x).expect("whole Hessian");
                 for (entry, expected) in hessian.iter().zip(&expected) {
                     assert!((entry - expected).abs() < 1e-14, "{entry} {expected}");
                 }
             }
-            let counts = [fit.gradients, counted.counter.gradient, surface.gradients];
-            assert_eq!(counts, [gradients; 3]);
         }
     }
 
-    /// The noise is far above [`RIGID_MISFIT`], and the field far above the noise.
+    /// The Hessian at `x` for atoms of mass 1, and what it took.
+    fn measured_alone(
+        fit: &mut HessianFit,
+        surface: &mut Trimer,
+        x: [f64; 9],
+    ) -> (Vec<f64>, CallCounter) {
+        let before = (surface.products, surface.gradients);
+        let mut asked = CallCounter::default();
+        let mut hessians = fit
+            .measure(surface, &[1.0; 9], &[x.to_vec()], &mut asked)
+            .expect("measured Hessian");
+        let made = (surface.products - before.0, surface.gradients - before.1);
+        assert_eq!((asked.hessian, asked.gradient), made);
+        assert_eq!(hessians.len(), 1);
+        (hessians.remove(0), asked)
+    }
+
+    /// The noise is far above the misfit that exact products may have, and the
+    /// field far above the noise.
     #[test]
     fn the_noise_of_an_engine_does_not_pass_for_an_outer_field() {
-        for (field, first, second) in [(0.0, 9 + 6, 3), (0.05, 9 + 1, 9)] {
+        for (field, first, second) in [(0.0, 3 + 2, 3), (0.05, 3 + 2 + 9, 9)] {
             let mut surface = Trimer::new(field, 2e-4);
             let mut fit = HessianFit::new(true);
-            for (x, asked) in [(BENT, first), (MOVED, second)] {
-                let (mut products, before) = (0, surface.products);
-                fit.measure(&mut surface, &x, &mut products)
-                    .expect("measured Hessian");
-                assert_eq!((products, surface.products - before), (asked, asked));
+            for (x, products) in [(BENT, first), (MOVED, second)] {
+                let (_, asked) = measured_alone(&mut fit, &mut surface, x);
+                assert_eq!(asked.hessian, products, "{field}");
             }
         }
     }
@@ -1163,13 +1135,13 @@ mod tests {
         let parts = |noise: f64| {
             let mut surface = Trimer::new(0.0, noise);
             let mut fit = HessianFit::new(false);
-            let mut products = 0;
+            let mut asked = CallCounter::default();
             [5, 9, 17].map(|count| {
-                fit.refine(&mut surface, &path, count, &mut products)
+                fit.refine(&mut surface, &path, count, &mut asked)
                     .expect("measured Hessians");
                 let repeated = u64::from(noise > 0.0);
-                assert_eq!(products, 9 * count as u64 + repeated);
-                assert_eq!(products, surface.products);
+                assert_eq!(asked.hessian, 9 * count as u64 + repeated);
+                assert_eq!(asked.hessian, surface.products);
                 (fit.added, fit.missing)
             })
         };
@@ -1184,11 +1156,11 @@ mod tests {
     fn a_product_that_is_not_finite_ends_the_measurement() {
         let mut surface = Trimer::new(0.0, 2e-4);
         let mut fit = HessianFit::new(true);
-        let mut products = 0;
-        fit.measure(&mut surface, &BENT, &mut products)
-            .expect("measured Hessian");
+        measured_alone(&mut fit, &mut surface, BENT);
         surface.noise = f64::NAN;
-        assert!(fit.measure(&mut surface, &MOVED, &mut products).is_err());
+        let mut asked = CallCounter::default();
+        let refused = fit.measure(&mut surface, &[1.0; 9], &[MOVED.to_vec()], &mut asked);
+        assert!(refused.is_err());
     }
 
     #[test]

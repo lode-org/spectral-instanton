@@ -114,7 +114,8 @@ const USELESS: f64 = 5.0;
 /// The same up to which the error of an instanton still has to hold the contour.
 const FARTHEST: f64 = 100.0;
 /// Factor that holds the instanton rate in 99.5 % of 3468 rows of models with an inverted crossing.
-const INSTANTON: f64 = 5.0;/// The same above which the instanton has the better rate.
+const INSTANTON: f64 = 5.0;
+/// The same above which the instanton has the better rate.
 const RIVAL: f64 = 1.5;
 /// Green's function between two nodes, relative to the largest one, below which it is left out.
 /// It counts with its third power.
@@ -419,7 +420,8 @@ impl Chosen {
         let unsure = |reason: String, own: &TimeIntegral| Unsure {
             reason: SiError::runtime(reason),
             best: Some([own.log_rate_times_z(), own.size]).filter(|[own, _]| own.is_finite()),
-            near: Vec::new(),        };
+            near: Vec::new(),
+        };
         let least = |straight: bool, value: fn(&TimeIntegral) -> f64| {
             let own = known
                 .iter()
@@ -512,7 +514,8 @@ impl TimeIntegral {
             difference: (of_line - of_curve).abs(),
             share: Some(share),
             large: None,
-            skip: line.skip,        }
+            skip: line.skip,
+        }
     }
 
     /// About zero on a curve whose next order is negative everywhere and on which nothing cancels.
@@ -938,7 +941,8 @@ impl<'a> RealTime<'a> {
                 near: near.clone(),
                 ..unsure
             })?;
-            let Some(chosen) = chosen else {                return failure.map_or(Ok(None), |error| Err(error.into()));
+            let Some(chosen) = chosen else {
+                return failure.map_or(Ok(None), |error| Err(error.into()));
             };
             let mut counted = chosen.counted.iter();
             let worse = counted.find_map(|(contour, own)| {
@@ -954,7 +958,8 @@ impl<'a> RealTime<'a> {
             last = Some(Unsure {
                 reason,
                 best: Some([own.log_rate_times_z(), own.size]).filter(|[own, _]| own.is_finite()),
-                near: Vec::new(),            });
+                near: Vec::new(),
+            });
         }
     }
 
@@ -973,7 +978,8 @@ impl<'a> RealTime<'a> {
                 Failure::Other(error) => error,
             })?;
         let same = finer.iter().filter(|finer| finer.skip == own.skip);
-        let changes = same.map(|finer| (own.log - finer.log).abs());        let change = changes.fold(f64::INFINITY, f64::min);
+        let changes = same.map(|finer| (own.log - finer.log).abs());
+        let change = changes.fold(f64::INFINITY, f64::min);
         if change < SAME {
             return Ok(());
         }

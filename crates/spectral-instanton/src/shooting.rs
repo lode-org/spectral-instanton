@@ -1782,8 +1782,8 @@ fn multiple_shooting_log_abs(
     let mut log_abs = linalg::lu_logabs(&matrix, width)?;
     if n_remove == 1 {
         log_abs += phase_log_factor(coeff, k_count, beta, masses, section_tau)?;
-    } else if !border.is_empty() {
-        log_abs -= border.len() as f64 * period.ln();
+    } else if n_remove > 1 {
+        log_abs += border_log_factor(coeff, k_count, beta, masses, n_remove, section_tau)?;
     }
     if !log_abs.is_finite() {
         return Err(SiError::runtime(
@@ -1893,6 +1893,83 @@ fn phase_log_factor(
         ));
     }
     Ok(kinetic_norm2.ln() - section_norm2.ln() - 2.0 * beta.ln())
+}
+
+/// Scale of a determinant bordered with the rigid motions and the phase mode.
+///
+/// The border is orthonormal at the section. The primed determinant leaves out modes that
+/// are orthonormal over the period. The two differ by the Gram determinant of the modes over
+/// the period, divided by that of their states at the section. Only a translation has the
+/// same length everywhere: a rotation and the phase mode change theirs along the orbit.
+fn border_log_factor(
+    coeff: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    n_remove: usize,
+    section_tau: f64,
+) -> Result<f64, SiError> {
+    let d = masses.len();
+    let atoms = crate::spectral::cartesian_atoms(d)
+        .ok_or_else(|| SiError::value("rigid monodromy modes require Cartesian atoms"))?;
+    let motion = crate::hill::hill_border_motion(d, n_remove)?;
+    let modes = crate::spectral::rigid_modes(motion, atoms);
+    // The axes stay those of the section: a null mode is one rotation along the whole orbit.
+    let start = orbit_point(coeff, k_count, d, beta, section_tau, None)?;
+    let axes = crate::spectral::rotation_axes(&start, masses, modes.rotations)?;
+    let states = |tau: f64| -> Result<Vec<Vec<f64>>, SiError> {
+        let geometry = orbit_point(coeff, k_count, d, beta, tau, None)?;
+        let velocity = orbit_velocity(coeff, k_count, d, beta, tau, None)?;
+        let mut states =
+            rigid_states_about(&geometry, &velocity, masses, modes.translations, &axes)?;
+        states.truncate(n_remove - 1);
+        states.push(phase_mode(coeff, k_count, beta, masses, tau));
+        Ok(states)
+    };
+    let gram = |states: &[Vec<f64>], width: usize| -> Vec<f64> {
+        states
+            .iter()
+            .flat_map(|left| {
+                states
+                    .iter()
+                    .map(move |right| dot(&left[..width], &right[..width]))
+            })
+            .collect()
+    };
+    let section = gram(&states(section_tau)?, 2 * d);
+    // The products hold cosines up to 2 (k_count - 1), which this many nodes integrate exactly.
+    let nodes = 2 * k_count;
+    let weight = beta / nodes as f64;
+    let mut period = vec![0.0; n_remove * n_remove];
+    for node in 0..nodes {
+        saxpy(
+            &mut period,
+            weight,
+            &gram(&states(node as f64 * weight)?, d),
+        );
+    }
+    // A cold orbit hardly accelerates at its ends, so its phase mode is short there: each mode
+    // is brought to unit length before the elimination.
+    let log_det = |gram: &[f64]| -> Result<f64, SiError> {
+        let lengths: Vec<f64> = (0..n_remove)
+            .map(|mode| gram[mode * n_remove + mode].sqrt())
+            .collect();
+        if lengths.iter().any(|length| !(*length > 0.0)) {
+            return Err(SiError::runtime("the border normalization vanished"));
+        }
+        let unit: Vec<f64> = gram
+            .iter()
+            .enumerate()
+            .map(|(at, value)| value / lengths[at / n_remove] / lengths[at % n_remove])
+            .collect();
+        let scale: f64 = lengths.iter().map(|length| 2.0 * length.ln()).sum();
+        Ok(scale + linalg::lu_logabs(&unit, n_remove)?)
+    };
+    let factor = log_det(&period)? - log_det(&section)? - 2.0 * n_remove as f64 * beta.ln();
+    if !factor.is_finite() {
+        return Err(SiError::runtime("the border normalization vanished"));
+    }
+    Ok(factor)
 }
 
 fn retained_growth(m: usize) -> f64 {
@@ -2399,6 +2476,27 @@ mod tests {
     }
 
     #[test]
+    fn a_translation_is_scaled_by_the_period_beside_a_phase_mode_that_hardly_accelerates() {
+        // Two atoms move against each other, so no mode overlaps with another one. The two
+        // cosines almost cancel in the acceleration at the turning point, as on a cold orbit.
+        let masses = [1.0, 1.0, 1.0, 4.0, 4.0, 4.0];
+        let beta = 700.0;
+        let second = -0.25 * (1.0 - 1.0e-9);
+        let mut coeff = vec![0.0; 3 * masses.len()];
+        for (k, amplitude) in [(1, 0.8), (2, 0.8 * second)] {
+            coeff[k * masses.len()] = amplitude;
+            coeff[k * masses.len() + 3] = -0.25 * amplitude;
+        }
+        let phase = phase_log_factor(&coeff, 3, beta, &masses, 0.0).expect("phase factor");
+        let all = border_log_factor(&coeff, 3, beta, &masses, 4, 0.0).expect("border factor");
+        let translations = 3.0 * (beta.ln() - 2.0 * beta.ln());
+        assert!(
+            (all - phase - translations).abs() < 1.0e-12 * (all.abs() + phase.abs()),
+            "{all} against {phase} and {translations}"
+        );
+    }
+
+    #[test]
     fn a_non_finite_directional_roundoff_is_refused() {
         let beta = 4.0;
         let (coeff, times, geom) = constant_samples(beta, 8);
@@ -2543,6 +2641,8 @@ mod tests {
         let (log_abs, blocks) =
             multiple_shooting_log_abs(&samples, n, &border, &[], 0, beta, &[], 0, 0.0)
                 .expect("explicitly bordered shooting determinant");
+        // A constant unit mode is as long over the period as at the section.
+        let log_abs = log_abs - border.len() as f64 * beta.ln();
         let log_det = -0.5 * log_abs;
         let rounding = (samples.len() * 4 * n * n + blocks * 2 * n) as f64
             * f64::EPSILON

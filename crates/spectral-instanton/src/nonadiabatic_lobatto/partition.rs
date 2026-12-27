@@ -333,6 +333,21 @@ pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Re
     )))
 }
 
+/// The gradient `g` in the span of `basis`, and `W^-1 g`, the way from the harmonic minimum
+/// there. `vibrations` is `W` between the columns of `basis`.
+fn way_from_minimum(
+    gradient: &[f64],
+    basis: &Array2<f64>,
+    vibrations: &Array2<f64>,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let force: Vec<f64> = basis
+        .axis_iter(Axis(1))
+        .map(|direction| exact_dot_f64(&direction.to_vec(), gradient))
+        .collect();
+    let shift = linalg::solve(&row_major(vibrations), force.len(), &force)?;
+    Ok((force, shift))
+}
+
 /// `beta / 2 g^T W^-1 g` in the span of `basis`, the energy of a geometry above the
 /// harmonic minimum over `k_B T`, and the norm of `g` in that span. `vibrations` is
 /// `W` between the columns of `basis`.
@@ -342,11 +357,7 @@ fn height_above_minimum(
     vibrations: &Array2<f64>,
     beta: f64,
 ) -> Result<(f64, f64), SiError> {
-    let force: Vec<f64> = basis
-        .axis_iter(Axis(1))
-        .map(|direction| exact_dot_f64(&direction.to_vec(), gradient))
-        .collect();
-    let shift = linalg::solve(&row_major(vibrations), force.len(), &force)?;
+    let (force, shift) = way_from_minimum(gradient, basis, vibrations)?;
     Ok((
         0.5 * beta * exact_dot_f64(&force, &shift),
         blue_norm2(&force),
@@ -371,6 +382,25 @@ pub(crate) fn height_of_minimum(
     let weighted = per_root_mass(gradient, masses);
     let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
     height_above_minimum(&weighted, &split.internal, &vibrations, 1.0)
+}
+
+/// Minimum of the harmonic surface about a geometry `x` of a free molecule, without a
+/// translation or a rotation between the two.
+pub(crate) fn harmonic_minimum(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let split = RigidSplit::new(x, masses, true)?;
+    let weighted = per_root_mass(gradient, masses);
+    let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
+    let (_, shift) = way_from_minimum(&weighted, &split.internal, &vibrations)?;
+    let step = split.internal.dot(&Array1::from(shift));
+    let moved = x.iter().zip(&step).zip(masses);
+    Ok(moved
+        .map(|((x, step), mass)| x - step / mass.sqrt())
+        .collect())
 }
 
 /// Energy of a reactant geometry above the harmonic minimum over `k_B T`, or the

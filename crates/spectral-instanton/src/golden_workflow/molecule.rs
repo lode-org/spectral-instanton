@@ -37,7 +37,7 @@ use crate::golden::DiabaticPair;
 use crate::laplace_inversion::AtEnergy;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{
-    height_of_minimum, largest_component, lobatto_golden_rule_rate,
+    harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_rate,
     lobatto_golden_rule_sparse_rate, log_rigid_factor, mass_weighted, minimum_offset,
     na_tst_and_wc_rate, per_root_mass, raised_by_noise, reactant_partition, rigid_part, row_major,
     CrossingPoint, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate,
@@ -1168,7 +1168,14 @@ impl Molecule {
             state.energy -= reactant.energy;
         }
         reactant.energy = 0.0;
-        let well = (&minimum[..], &reactant.hessian[..]);
+        let masses = coordinate_masses(masses_amu);
+        // A structure that is not quite optimized has less symmetry than its minimum. That of an
+        // engine is already relaxed.
+        let bottom = match engines {
+            Some(_) => minimum.clone(),
+            None => harmonic_minimum(&minimum, &reactant.gradient, &reactant.hessian, &masses)?,
+        };
+        let well = (&bottom[..], &reactant.hessian[..]);
         let crossings = equivalent_crossings(&elements, masses_amu, well, &crossing)?;
         let mut molecule = Self {
             elements,
@@ -1185,7 +1192,6 @@ impl Molecule {
             source: None,
         };
         // The frequencies do not depend on the temperature.
-        let masses = coordinate_masses(masses_amu);
         let (partition, _) = reactant_partition(&molecule.well(), &masses, 1.0, 1.0, true)?;
         molecule.frequencies = partition.frequencies;
         let State {
@@ -3993,6 +3999,36 @@ mod tests {
         assert!(warning.contains("an image of the minimum is"), "{warning}");
         assert!(warning.contains("up to 3 times too large"), "{warning}");
         assert_eq!(row(0.1), (1, None));
+    }
+
+    /// The structure is on the harmonic surface of the symmetric minimum, 0.8 kcal/mol above it.
+    #[test]
+    fn a_structure_beside_a_symmetric_minimum_keeps_all_crossings() {
+        let mut minimum = shipped("minimum");
+        let mut step = vec![0.0; 12];
+        step[3] = 0.088;
+        let rows = minimum.hessian_hartree_bohr2.chunks_exact(12);
+        minimum.gradient_hartree_bohr = rows.map(|row| exact_dot_f64(row, &step)).collect();
+        let energy = 0.5 * exact_dot_f64(&minimum.gradient_hartree_bohr, &step);
+        assert!((0.8..1.0).contains(&(energy / KCAL_MOL)), "{energy}");
+        minimum.coordinates_bohr[3] += step[3];
+        let [reactant, product] = ["reactant", "product"].map(shipped);
+        let at_minimum = (
+            minimum.elements.clone(),
+            minimum.coordinates_bohr.clone(),
+            State::of_point(minimum),
+        );
+        let at_crossing = (
+            reactant.elements.clone(),
+            reactant.coordinates_bohr.clone(),
+            [reactant, product].map(State::of_point),
+        );
+        let masses = [14.003_074, LIGHT, LIGHT, LIGHT];
+        let crossings = Molecule::new(&masses, at_minimum, at_crossing, None)
+            .unwrap()
+            .crossings;
+        assert_eq!(crossings.kinds[0].count, 3);
+        assert_eq!(crossings.undecided_minimum, None);
     }
 
     /// The return is that of one kind of crossing, and the missing integral that of the other.

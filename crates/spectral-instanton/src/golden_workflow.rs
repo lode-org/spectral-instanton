@@ -11,6 +11,7 @@
 //! instanton.
 
 pub mod any_coupling;
+mod bend_grid;
 mod bound_to_free;
 mod correlation;
 mod crossing_point;
@@ -53,7 +54,7 @@ use diabatic::Diabatic;
 pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
 use fixed_energy::FixedEnergy;
-pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
+pub use molecule::{AllPassesRecord, ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 
@@ -626,6 +627,11 @@ pub struct GoldenRecord {
     /// straight lines, for a crossing next to a barrier of the reactant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integral_over_leading: Option<f64>,
+    /// The rate with every later pass, for a molecule from engines whose product is held although
+    /// it curves down at the crossing. `rate_per_s` has the first pass only, and `ln_rate_error`
+    /// holds the later ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_passes: Option<AllPassesRecord>,
     /// [`SpinBoson::correlation_return`]. For a molecule it is that of the quadratic surfaces of
     /// its crossing point.
     pub correlation_return: Option<f64>,
@@ -903,6 +909,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
             Some(_) => "approximate",
         },
         integral_over_leading: None,
+        all_passes: None,
         correlation_return: returned,
         harmonic_ratio_to_exact: None,
         ratio_to_classical: log_rate.map(ratio),
@@ -1043,7 +1050,7 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
 const REPORT_COLUMNS: [&str; 4] = ["system", "command", "model", "modes"];
 const LAST_COLUMN: &str = "git_sha";
 
-const CSV_COLUMNS: [&str; 21] = [
+const CSV_COLUMNS: [&str; 24] = [
     "temperature_k",
     "status",
     "correlation_return",
@@ -1065,12 +1072,16 @@ const CSV_COLUMNS: [&str; 21] = [
     "exact_refusal_reason",
     "warning",
     "engine_calls",
+    "all_passes_rate_per_s",
+    "all_passes_factor_of_row_rate",
+    "all_passes_ln_error",
 ];
 
 fn csv_cells(row: &GoldenRecord) -> Vec<String> {
     let count = |value: Option<usize>| value.map(|n| n.to_string()).unwrap_or_default();
     let refusal = row.refusal.as_ref();
     let exact = row.exact_refusal.as_ref();
+    let all = row.all_passes.as_ref();
     let cells: [String; CSV_COLUMNS.len()] = [
         row.temperature_k.to_string(),
         row.status.to_string(),
@@ -1093,6 +1104,9 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
         row.warning.clone().unwrap_or_default(),
         row.engine_calls.map(|n| n.to_string()).unwrap_or_default(),
+        optional(all.and_then(|all| all.rate_per_s)),
+        optional(all.and_then(|all| all.factor_of_row_rate)),
+        optional(all.and_then(|all| all.ln_error)),
     ];
     cells.into()
 }

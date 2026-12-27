@@ -7,6 +7,7 @@
 
 use super::super::correlation::{Behaviour, Correlation, FreeRotation};
 use super::super::hop_time::{hop_time, reached, Lifted, Polynomial};
+use super::later_passes::AllPasses;
 use super::*;
 
 /// Hessians of an engine along a path at another time. It needs no more digits than the
@@ -113,7 +114,7 @@ struct Estimate {
 
 impl Channel<'_> {
     /// The function of the quadratic surfaces that do not turn, and the time of their path.
-    fn fixed_correlation(&self, beta: f64) -> Option<(Correlation, f64)> {
+    pub(super) fn fixed_correlation(&self, beta: f64) -> Option<(Correlation, f64)> {
         // An inverted path has a negative time on one surface and no closed form.
         let time = match closed_path(&self.internal, beta) {
             Some(path) => beta * (1.0 - path.share),
@@ -158,12 +159,16 @@ impl Channel<'_> {
 
     /// The rate beyond the instanton. A refusal says that the molecule has no rate, because it
     /// comes back to the crossing and the integral over the time does not settle.
+    ///
+    /// `all` has the later passes on engines, see [`Channel::all_passes`]. The rate stays that of
+    /// the first pass, and its error holds them. It is not known where they have no number.
     pub(super) fn beyond(
         &self,
         path: &LobattoGoldenRate,
         check: &Check,
         beta: f64,
         coupling: f64,
+        all: Option<&Result<AllPasses, NoResult>>,
         cost: &mut Cost,
     ) -> Result<Beyond, NoResult> {
         let log_coupling = ln_certified(coupling.abs());
@@ -262,10 +267,10 @@ impl Channel<'_> {
                 && self.molecule.engines.as_ref().is_some_and(|engines| {
                     engines.product_falls_apart(&self.molecule.crossing, &self.masses, cost)
                 });
-            let later = if check.returns() && !apart {
-                harmonic()
-            } else {
-                Some(0.0)
+            let later = match all {
+                Some(all) => all.as_ref().ok().map(|all| all.log.abs() + all.error),
+                _ if check.returns() && !apart => harmonic(),
+                _ => Some(0.0),
             };
             return Ok(Beyond {
                 log,
@@ -335,7 +340,7 @@ impl Channel<'_> {
 
     /// The rotation with each state at the bottom of its bound vibrations.
     fn free_rotation(&self) -> Option<FreeRotation> {
-        let tensors = self.internal.each_ref().map(|surface| {
+        let bottoms = self.internal.each_ref().map(|surface| {
             let state = Principal::new(surface).ok()?;
             let mut bottom = vec![0.0; surface.gradient.len()];
             let modes = state.curvatures.iter().zip(&state.slopes);
@@ -346,11 +351,16 @@ impl Channel<'_> {
                     }
                 }
             }
-            Some(inertia_tensor(&self.geometry(&bottom), &self.masses))
+            Some(bottom)
         });
-        let [Some(reactant), Some(product)] = tensors else {
-            return None;
-        };
+        let [reactant, product] = bottoms;
+        self.rotation_between([reactant?, product?])
+    }
+
+    /// The rotation with the states at these places.
+    pub(super) fn rotation_between(&self, places: [Vec<f64>; 2]) -> Option<FreeRotation> {
+        let [reactant, product] =
+            places.map(|place| inertia_tensor(&self.geometry(&place), &self.masses));
         if self.split.modes == 5 {
             let [reactant, product] = [reactant, product].map(|tensor| {
                 let moments = linalg::eigvalsh_values(&tensor, 3).ok()?;

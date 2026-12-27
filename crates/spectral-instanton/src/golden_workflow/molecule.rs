@@ -61,8 +61,11 @@ use crate::workflow::{
 };
 
 mod beyond;
+mod later_passes;
 
 use beyond::Beyond;
+use later_passes::AllPasses;
+pub use later_passes::AllPassesRecord;
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
 const GRADIENT_ERROR: f64 = 3e-6;
@@ -627,6 +630,8 @@ struct Solved {
     excess: Excess,
     /// What the rate has beyond the instanton, for a row at a temperature.
     beyond: Option<Beyond>,
+    /// See [`Channel::all_passes`].
+    all_passes: Option<Result<AllPasses, NoResult>>,
 }
 
 /// The part of a rate from energies where the reactant has no states.
@@ -1536,7 +1541,9 @@ impl Molecule {
                     let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
                     let check = channel.check(&path, beta, coupling, &mut cost);
-                    let beyond = channel.beyond(&path, &check, beta, coupling, &mut cost)?;
+                    let all = channel.all_passes(beta, &mut cost);
+                    let beyond =
+                        channel.beyond(&path, &check, beta, coupling, all.as_ref(), &mut cost)?;
                     cost.gradients += beyond.calls.gradients;
                     cost.hessians += beyond.calls.hessians;
                     let error = path.error.total().zip(beyond.error);
@@ -1553,6 +1560,7 @@ impl Molecule {
                         log_time_factor: None,
                         check,
                         excess,
+                        all_passes: all,
                         beyond: Some(beyond),
                         path,
                     })
@@ -1595,6 +1603,7 @@ impl Molecule {
                 Some(_) => "ok",
             },
             integral_over_leading: found.and_then(|_| self.over_instanton(&solved)),
+            all_passes: found.and_then(|_| self.every_pass(&solved)),
             correlation_return: found.and_then(|_| largest_return(&solved)),
             harmonic_ratio_to_exact: found.and_then(|_| self.ratio_to_exact(&solved)),
             ratio_to_classical: rate
@@ -1729,6 +1738,7 @@ impl Molecule {
                     check: channel.check(&flux.path, flux.at.beta, coupling, &mut cost),
                     excess,
                     beyond: None,
+                    all_passes: None,
                     path: flux.path,
                 })
             };
@@ -1954,6 +1964,13 @@ impl Molecule {
                 if whole {
                     "The rate has all later passes, for harmonic vibrations and a rigid molecule \
                      that turns"
+                } else if factors().all(|one| matches!(one.all_passes, Some(Ok(all)) if all.settled)) {
+                    "rate_per_s has the first pass only. all_passes.rate_per_s has the later ones \
+                     too, and its factor multiplies rate_per_s, not the instanton"
+                } else if factors().all(|one| matches!(one.all_passes, Some(Ok(_)))) {
+                    "It never leaves the reactant for good, so it has a rate only with a bath or \
+                     with a second way out of the product. rate_per_s is the first pass, and \
+                     all_passes.rate_per_s what is left after the time all_passes.window_fs"
                 } else {
                     "The rate has the first pass only. The later ones can make the true rate \
                      larger or smaller, and by how much is not known here"
@@ -4397,6 +4414,7 @@ mod tests {
                 check: channel.check(&path, beta, 1e-4, &mut Cost::default()),
                 excess: Excess::Small(0.0),
                 beyond: None,
+                all_passes: None,
                 path,
             })
         };

@@ -20,6 +20,8 @@ use crate::linalg;
 const PERIODS: usize = 12;
 /// Most times at which the function is taken to see whether it comes back.
 const MOST_TIMES: usize = 60_000;
+/// Most times of an integral with every later pass.
+const MOST_WINDOW_TIMES: usize = 200_000;
 /// Modulus over its value at the start where the first decay ends.
 const DECAYED: f64 = 1e-6;
 /// Most times of the search for the end of the first decay.
@@ -46,7 +48,7 @@ const SMALLEST: usize = 60;
 /// own period. The lines of a rotation that is not classical come together later.
 const LONGEST_WINDOW: f64 = 20_670.7;
 /// Error of the logarithm of the integral up to which it has settled.
-const SETTLED: f64 = 0.2;
+pub(super) const SETTLED: f64 = 0.2;
 /// Largest exponent of a level of the rotation.
 const LARGEST_EXPONENT: f64 = 40.0;
 /// Most angular momenta for the rotation of one molecule.
@@ -225,6 +227,16 @@ pub(super) struct Settled {
     pub log: f64,
     /// Largest change of `log` with the window and with the levels of the rotation.
     pub spread: f64,
+}
+
+/// The integral over the time with windows of some lengths.
+pub(super) struct Windows {
+    /// `None` for a window that gives no value above zero.
+    pub logs: Vec<Option<f64>>,
+    /// Change of the last one with the levels of the rotation of a round body.
+    pub levels: Option<f64>,
+    /// Inverse width of the first pass.
+    pub width: f64,
 }
 
 /// The start of a line `s + i t`.
@@ -438,12 +450,17 @@ impl Correlation {
         energy(1, &turned) - energy(0, &|k| point[k])
     }
 
+    /// Second derivative of `log` at the time `s`.
+    pub fn bend(&self, s: f64, log: impl Fn(f64) -> Option<f64>) -> Option<f64> {
+        let step = 1e-3 * self.beta;
+        let [before, after] = [log(s - step)?, log(s + step)?];
+        Some((before + after - 2.0 * log(s)?) / (step * step))
+    }
+
     /// `None` as for [`Self::log_start`], or where the function does not fall along the line.
     fn start(&self, s: f64) -> Option<Start> {
         let log = self.log_start(s)?;
-        let step = 1e-3 * self.beta;
-        let [before, after] = [self.log_start(s - step)?, self.log_start(s + step)?];
-        let curvature = (before + after - 2.0 * log) / (step * step);
+        let curvature = self.bend(s, |s| self.log_start(s))?;
         let frequencies = self.states.iter().flat_map(|state| &state.frequencies);
         let slowest = frequencies
             .map(|w| w.re + w.im)
@@ -514,53 +531,85 @@ impl Correlation {
     /// distribution, show whether the integral has settled, and so does a round body of the same
     /// size with its levels.
     pub fn log_settled(&self, s: f64, rotation: &FreeRotation) -> Option<Settled> {
-        let start = self.start(s)?;
-        let longest = LONGEST_WINDOW.max(2.0 * start.half);
+        let longest = LONGEST_WINDOW.max(2.0 * self.start(s)?.half);
         let windows = [0.25 * longest, 0.5 * longest, longest];
-        let step = 0.25 / start.width;
-        let count = (3.0 * longest / step).ceil();
-        if count > MOST_TIMES as f64 {
+        let found = self.log_windows(s, rotation, &windows, &|_| c64::new(1.0, 0.0))?;
+        let logs: Vec<f64> = found.logs.into_iter().collect::<Option<_>>()?;
+        let changes = [logs[0] - logs[2], logs[1] - logs[2], found.levels?];
+        let spread = changes.iter().fold(0.0, |most: f64, change| most.max(change.abs()));
+        (spread < SETTLED).then_some(Settled {
+            log: logs[2],
+            spread,
+        })
+    }
+
+    /// Logarithms of the integral as in [`Self::log_settled`] for windows of these lengths, with
+    /// the longest one at the end.
+    ///
+    /// `beside` is the trace of coordinates that these surfaces do not have, for the times on the
+    /// reactant and on the product. The function is multiplied by it.
+    pub fn log_windows(
+        &self,
+        s: f64,
+        rotation: &FreeRotation,
+        windows: &[f64],
+        beside: &dyn Fn([c64; 2]) -> c64,
+    ) -> Option<Windows> {
+        let own = self.start(s)?;
+        let times = |s: f64, t: f64| [c64::new(self.beta - s, -t), c64::new(s, t)];
+        let first_beside = beside(times(s, 0.0));
+        let wider = self.bend(s, |s| Some(ln_certified(beside(times(s, 0.0)).re)))?;
+        let width = (own.width * own.width + wider).sqrt();
+        let log = own.log + ln_certified(first_beside.re);
+        if !(width > 0.0 && log.is_finite()) {
             return None;
         }
-        let times = |t: f64| [c64::new(self.beta - s, -t), c64::new(s, t)];
+        let longest = *windows.last()?;
+        let step = 0.25 / width;
+        let count = (3.0 * longest / step).ceil();
+        if count > MOST_WINDOW_TIMES as f64 {
+            return None;
+        }
         let ratio = rotation.mean_ratio();
         let round = vec![ratio; rotation.ratios.len()];
-        let classical = FreeRotation::log_classical(&rotation.ratios, times(0.0));
-        let smooth = FreeRotation::log_classical(&round, times(0.0));
-        let levels = rotation.quantum(ratio, times(0.0)).re;
+        let classical = FreeRotation::log_classical(&rotation.ratios, times(s, 0.0));
+        let smooth = FreeRotation::log_classical(&round, times(s, 0.0));
+        let levels = rotation.quantum(ratio, times(s, 0.0)).re;
         let first = self.log(s, 0.0);
         let mut phase = 0.0;
-        let mut sums: [Vec<f64>; 5] = Default::default();
+        let mut sums = vec![Vec::new(); windows.len()];
+        let mut turning: [Vec<f64>; 2] = Default::default();
         for k in 0..=count as usize {
             let t = k as f64 * step;
             let log = self.log(s, t);
             let turn = log.log_determinant.im - phase;
             phase += turn - 2.0 * PI * (turn / (2.0 * PI)).round();
-            let size = exp_certified(log.log_modulus() - start.log);
+            let size = exp_certified(log.log_modulus() - own.log);
             let angle = log.analytic.im - first.analytic.im - 0.5 * phase;
             let share = if k == 0 { 0.5 } else { 1.0 };
             let vibrations = c64::new(angle.cos(), angle.sin()) * (share * size);
+            let vibrations = vibrations * beside(times(s, t)) / first_beside;
             let window = |length: f64| exp_certified(-0.5 * (t / length).powi(2));
-            let turned = (FreeRotation::log_classical(&rotation.ratios, times(t)) - classical).exp();
+            let turned = FreeRotation::log_classical(&rotation.ratios, times(s, t)) - classical;
+            let turned = (vibrations * turned.exp()).re;
             for (sum, length) in sums.iter_mut().zip(windows) {
-                sum.push((vibrations * turned).re * window(length));
+                sum.push(turned * window(*length));
             }
-            let smooth = (FreeRotation::log_classical(&round, times(t)) - smooth).exp();
-            let levels = rotation.quantum(ratio, times(t)) / levels;
-            for (sum, turned) in sums[3..].iter_mut().zip([smooth, levels]) {
+            let smooth = (FreeRotation::log_classical(&round, times(s, t)) - smooth).exp();
+            let levels = rotation.quantum(ratio, times(s, t)) / levels;
+            for (sum, turned) in turning.iter_mut().zip([smooth, levels]) {
                 sum.push((vibrations * turned).re * window(longest));
             }
         }
-        let found = sums.map(|values| 2.0 * step * exact_sum_f64(&values));
-        if !found.iter().all(|value| *value > 0.0) {
-            return None;
-        }
-        let logs = found.map(ln_certified);
-        let changes = [logs[0] - logs[2], logs[1] - logs[2], logs[4] - logs[3]];
-        let spread = changes.iter().fold(0.0, |most: f64, change| most.max(change.abs()));
-        (spread < SETTLED).then_some(Settled {
-            log: start.log + logs[2],
-            spread,
+        let total = |values: &Vec<f64>| {
+            let sum = 2.0 * step * exact_sum_f64(values);
+            (sum > 0.0).then(|| log + ln_certified(sum))
+        };
+        let [smooth, levels] = turning.each_ref().map(total);
+        Some(Windows {
+            logs: sums.iter().map(total).collect(),
+            levels: levels.zip(smooth).map(|(levels, smooth)| levels - smooth),
+            width,
         })
     }
 
@@ -758,7 +807,19 @@ fn bisect(mut from: f64, mut to: f64, holds: impl Fn(f64) -> bool) -> f64 {
 /// coordinates.
 pub(super) type Surface = (f64, Vec<f64>, Vec<f64>);
 
-/// Both surfaces without the downward vibrations of the product, or `None` when these stay.
+/// Both surfaces without the downward vibrations of the product, or `None` when these stay. See
+/// [`free_bends`].
+pub(super) fn without_free_bends(
+    surfaces: [(f64, &[f64], &[f64]); 2],
+    asked: bool,
+) -> Result<Option<[Surface; 2]>, SiError> {
+    let (_, gradient, hessian) = surfaces[1];
+    let found = free_bends(gradient, hessian, asked)?;
+    Ok(found.map(|[_, kept]| surfaces.map(|surface| along(surface, &kept))))
+}
+
+/// The downward vibrations of the product and all others, or `None` when the downward ones stay
+/// with the others.
 ///
 /// On a harmonic surface such a vibration takes the molecule away for good, and nothing comes
 /// back. Where the molecule has a force along one of them, it does fall apart that way, and all
@@ -768,11 +829,11 @@ pub(super) type Surface = (f64, Vec<f64>, Vec<f64>);
 ///
 /// `asked` says that the product itself is asked whether it holds the molecule. Where it cannot
 /// be, a product that has most of its force along the downward vibrations falls apart too.
-pub(super) fn without_free_bends(
-    surfaces: [(f64, &[f64], &[f64]); 2],
+pub(super) fn free_bends(
+    gradient: &[f64],
+    hessian: &[f64],
     asked: bool,
-) -> Result<Option<[Surface; 2]>, SiError> {
-    let (_, gradient, hessian) = surfaces[1];
+) -> Result<Option<[Vec<Vec<f64>>; 2]>, SiError> {
     let n = gradient.len();
     let (curvatures, directions) = linalg::eigh(hessian, n)?;
     let mode = |k: usize| -> Vec<f64> { (0..n).map(|i| directions[i * n + k]).collect() };
@@ -781,21 +842,26 @@ pub(super) fn without_free_bends(
     let (downward, kept): (Vec<usize>, Vec<usize>) = (0..n).partition(|k| curvatures[*k] < 0.0);
     let along: f64 = downward.iter().map(|k| force(*k)).sum();
     let falls = !asked && along > 0.5 * exact_dot_f64(gradient, gradient);
-    if downward.is_empty() || kept.is_empty() || falls || downward.into_iter().any(has_force) {
+    if downward.is_empty() || kept.is_empty() || falls || downward.iter().any(|k| has_force(*k)) {
         return Ok(None);
     }
-    let kept: Vec<Vec<f64>> = kept.into_iter().map(mode).collect();
-    Ok(Some(surfaces.map(|(energy, gradient, hessian)| {
-        let rows: Vec<&[f64]> = hessian.chunks_exact(n).collect();
-        let bent = |b: &[f64]| -> Vec<f64> { rows.iter().map(|r| exact_dot_f64(r, b)).collect() };
-        let bent: Vec<Vec<f64>> = kept.iter().map(|b| bent(b)).collect();
-        let slopes = kept.iter().map(|a| exact_dot_f64(a, gradient)).collect();
-        let within = kept
-            .iter()
-            .flat_map(|a| bent.iter().map(|b| exact_dot_f64(a, b)))
-            .collect();
-        (energy, slopes, within)
-    })))
+    Ok(Some([downward, kept].map(|modes| modes.into_iter().map(mode).collect())))
+}
+
+/// A surface in these directions only.
+pub(super) fn along(
+    (energy, gradient, hessian): (f64, &[f64], &[f64]),
+    directions: &[Vec<f64>],
+) -> Surface {
+    let rows: Vec<&[f64]> = hessian.chunks_exact(gradient.len()).collect();
+    let bent = |b: &[f64]| -> Vec<f64> { rows.iter().map(|r| exact_dot_f64(r, b)).collect() };
+    let bent: Vec<Vec<f64>> = directions.iter().map(|b| bent(b)).collect();
+    let slopes = directions.iter().map(|a| exact_dot_f64(a, gradient)).collect();
+    let within = directions
+        .iter()
+        .flat_map(|a| bent.iter().map(|b| exact_dot_f64(a, b)))
+        .collect();
+    (energy, slopes, within)
 }
 
 /// Logarithm of the determinant of a complex symmetric matrix, whose lower part `a` has, and

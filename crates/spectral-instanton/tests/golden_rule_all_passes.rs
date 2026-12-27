@@ -1,0 +1,172 @@
+//! `golden-rule` with rgpot engines gives the rate with every later pass for a product that bends
+//! down at the crossing and is held further out.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use serde_json::Value;
+
+const HYDROGEN: f64 = 1.007_825_03;
+const NITROGEN: f64 = 14.003_074;
+
+/// A molecule with its geometries in angstrom and the terms of both engines.
+struct Molecule {
+    name: &'static str,
+    atoms: usize,
+    minimum: &'static str,
+    crossing: &'static str,
+    reactant: &'static str,
+    product: &'static str,
+}
+
+/// The model pyramid of `testdata`, with the wall that holds its bend.
+const PYRAMID: Molecule = Molecule {
+    name: "pyramid",
+    atoms: 4,
+    minimum: "N 0 0 0.337458538222
+H 0.947113876009 0 0
+H -0.473556938004 0.8202246769 0
+H -0.473556938004 -0.8202246769 0",
+    crossing: "N -0.147596018804 0 0.481543266701
+H 0.947113876009 0 0
+H -0.473556938004 0.8202246769 0
+H -0.473556938004 -0.8202246769 0",
+    reactant: "spring 0 1 0.3 1.9
+spring 0 2 0.3 1.9
+spring 0 3 0.3 1.9
+spring 1 2 0.05 3.1
+spring 1 3 0.05 3.1
+spring 2 3 0.05 3.1",
+    product: "energy 0.01944
+spring 0 1 0.3 2.26
+spring 0 2 0.3 1.9
+spring 0 3 0.3 1.9
+spring 1 2 0.05 3.1
+spring 1 3 0.05 3.1
+spring 2 3 0.05 3.1
+pull 0 1 0.3 2.26
+bend 0 2 3 -0.08 0 0.05",
+};
+
+/// A bent molecule of three atoms whose other vibrations are far from harmonic.
+const BENT: Molecule = Molecule {
+    name: "bent",
+    atoms: 3,
+    minimum: "N 0 0 0
+H 0.793765816355 0 0.617121372123
+H -0.793765816355 0 0.617121372123",
+    crossing: "N 0 0 0
+H 0.785996152043 0 0.575832993978
+H -0.785996152043 0 0.575832993978",
+    reactant: "spring 0 1 0.3 1.9
+spring 0 2 0.3 1.9
+spring 1 2 0.12 3.0",
+    product: "energy -0.02
+spring 0 1 0.3 2.1
+spring 0 2 0.3 2.1
+spring 1 2 0.12 3.1
+bend 0 1 2 -0.1 0 0.08",
+};
+
+fn directory() -> PathBuf {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("all-passes");
+    std::fs::create_dir_all(&directory).expect("create the directory");
+    directory
+}
+
+fn engine() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let library = directory().join("springs.so");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_springs.c");
+        let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+            .args(["-shared", "-fPIC", "-O2", "-o"])
+            .arg(&library)
+            .arg(&source)
+            .arg("-lm")
+            .status()
+            .expect("run the C compiler");
+        assert!(built.success());
+        library
+    })
+}
+
+/// The row of a molecule at 1000 K.
+fn row(molecule: &Molecule) -> Value {
+    let place = directory().join(molecule.name);
+    std::fs::create_dir_all(&place).expect("create the directory of the case");
+    let write = |file: &str, text: &str| std::fs::write(place.join(file), text).expect("write");
+    let atoms = molecule.atoms;
+    write("minimum.xyz", &format!("{atoms}\n\n{}\n", molecule.minimum));
+    write("crossing.xyz", &format!("{atoms}\n\n{}\n", molecule.crossing));
+    write("reactant.txt", molecule.reactant);
+    write("product.txt", molecule.product);
+    let masses: Vec<f64> = (0..atoms).map(|k| if k == 0 { NITROGEN } else { HYDROGEN }).collect();
+    let engine = engine().display();
+    let config = format!(
+        r#"
+            schema_version = 1
+            temperatures = [1000.0]
+            [system]
+            name = "{}"
+            [model]
+            kind = "molecule"
+            masses_amu = {masses:?}
+            coupling_cm1 = 10.0
+            [model.surfaces]
+            kind = "rgpot"
+            minimum = "minimum.xyz"
+            crossing = "crossing.xyz"
+            reactant = {{ engine = "{engine}", config = "reactant.txt" }}
+            product = {{ engine = "{engine}", config = "product.txt" }}
+        "#,
+        molecule.name
+    );
+    write("config.toml", &config);
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("golden-rule")
+        .arg(place.join("config.toml"))
+        .output()
+        .expect("run the command");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!("no report: {}", String::from_utf8_lossy(&output.stderr));
+    });
+    report["results"][0].clone()
+}
+
+fn number(row: &Value, field: &str) -> f64 {
+    row[field].as_f64().unwrap_or_else(|| panic!("no {field}: {row}"))
+}
+
+/// A separate program with the same bends on a grid of its own has 0.906.
+#[test]
+fn the_factor_of_all_passes_belongs_to_the_rate_of_the_row() {
+    let row = row(&PYRAMID);
+    let all = &row["all_passes"];
+    let factor = number(all, "factor_of_row_rate");
+    assert!((factor - 0.906).abs() < 0.02, "{factor}");
+    let ratio = number(all, "rate_per_s") / number(&row, "rate_per_s");
+    assert!((ratio / factor - 1.0).abs() < 1e-12, "{ratio}");
+    assert_eq!(all["settled"], true);
+    assert_eq!(row["status"], "approximate");
+    assert!(number(&row, "ln_rate_error") > number(all, "ln_error"));
+    assert!(row["warning"].as_str().unwrap().contains("not the instanton"));
+}
+
+/// The exact rate with all rotational levels is 1.2e9 to 0.6e9 per second between 62 fs and 2 ps.
+#[test]
+fn the_error_of_a_molecule_that_never_settles_holds_its_exact_rate() {
+    let row = row(&BENT);
+    let all = &row["all_passes"];
+    assert_eq!(all["settled"], false);
+    assert_eq!(row["status"], "approximate");
+    for exact in [1.2e9_f64, 0.6e9] {
+        for part in [(&row, "ln_rate_error"), (all, "ln_error")] {
+            let off = (number(part.0, "rate_per_s") / exact).ln().abs();
+            assert!(off < number(part.0, part.1), "{off}: {row}");
+        }
+    }
+    assert!(number(all, "first_pass_fs") < 5.0);
+    assert!(row["warning"].as_str().unwrap().contains("second way out"));
+}

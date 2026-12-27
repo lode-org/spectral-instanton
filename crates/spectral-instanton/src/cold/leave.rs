@@ -39,7 +39,7 @@ use super::{
     native_cosines, norm, finish, null_direction, opening_map, project_symmetric, sector_det,
     system_motion, system_rotor_for, BorderedSolver, ColdCurvature, ColdGridMap, ColdOptions,
     ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear, Local, Machine, Point,
-    QuarterSymmetry, SEEDED_RETRIES,
+    QuarterSymmetry, DEPENDENT_GENERATORS, SEEDED_RETRIES,
 };
 use crate::bend::is_pair;
 use crate::carried::NodalCurvature;
@@ -138,14 +138,16 @@ pub(crate) struct NearOrbit {
 }
 
 /// Whether the refusal of an orbit search leaves open that an orbit of index one
-/// exists: the search ended on a path with further negative modes, or did not
-/// come to the temperature.
+/// exists: the search ended on a path with further negative modes, did not come
+/// to the temperature, fell back to the saddle, or stopped on a path that is all
+/// but straight.
 pub(crate) fn may_have_missed(error: &SiError) -> bool {
     match error {
         SiError::Index {
             expected: 1, found, ..
         } => *found > 1,
         SiError::ColdContinuation(_) | SiError::Continuation(_) => true,
+        SiError::Runtime(reason) => reason == DEPENDENT_GENERATORS || reason == chirp::PATH_AT_REST,
         _ => false,
     }
 }

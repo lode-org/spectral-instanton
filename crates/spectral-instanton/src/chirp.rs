@@ -23,6 +23,10 @@ use crate::error::SiError;
 use crate::pes::{rows, Pes};
 use crate::spectral::PI;
 
+/// Refusal of a path that does not move.
+pub(crate) const PATH_AT_REST: &str =
+    "the orbit has no kinetic density to place the chirp";
+
 pub use gauss_jacobi_quad::MapPoint;
 
 /// How an orbit-derived amplitude profile enters the cold basis.
@@ -795,7 +799,7 @@ pub fn kink_moments(
     }
     if !(zeroth > 0.0 && second > 0.0) {
         return Err(SiError::runtime(
-            "the orbit has no kinetic density to place the chirp",
+            PATH_AT_REST,
         ));
     }
     Ok((first / zeroth, zeroth * zeroth / second))

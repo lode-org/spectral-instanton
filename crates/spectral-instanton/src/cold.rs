@@ -76,6 +76,10 @@ pub use checkpoint::{read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, 
 pub use jacobi::{cold_ln_kappa_jacobi, jacobi_orbit, JacobiOrbit, JacobiRate, PeriodTransfer};
 use onset::Onset;
 
+/// Refusal of a path that is so nearly straight that rounding decides on its
+/// rotations.
+const DEPENDENT_GENERATORS: &str = "the orbit's rigid generators are not independent";
+
 /// The physical system: masses, the saddle, and the external frame.
 ///
 /// `molecule` is a free molecule. Its linear or nonlinear rank is the Eckart
@@ -1745,7 +1749,7 @@ fn rigid_basis(
             || norm.partial_cmp(&dependence_bar) != Some(std::cmp::Ordering::Greater)
         {
             return Err(SiError::runtime(
-                "the orbit's rigid generators are not independent",
+                DEPENDENT_GENERATORS,
             ));
         }
         for value in &mut candidate {
@@ -1842,7 +1846,7 @@ fn rigid_basis_laboratory(
             != Some(std::cmp::Ordering::Greater)
         {
             return Err(SiError::runtime(
-                "the orbit's rigid generators are not independent",
+                DEPENDENT_GENERATORS,
             ));
         }
         for t in 0..n {
@@ -2342,7 +2346,7 @@ fn orthonormal_generators(gens: &mut [Vec<f64>], n: usize) -> Result<(), SiError
         let norm = dot(&gens[j], &gens[j]).sqrt();
         if !(norm > (n as f64) * f64::EPSILON * scale) {
             return Err(SiError::runtime(
-                "the orbit's rigid generators are not independent",
+                DEPENDENT_GENERATORS,
             ));
         }
         for t in 0..n {

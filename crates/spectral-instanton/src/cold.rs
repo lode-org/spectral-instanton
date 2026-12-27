@@ -711,6 +711,16 @@ pub struct CarriedFallback {
     pub hvps: u64,
 }
 
+/// One crossing of a crease of the surface, where the force jumps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForceKick {
+    /// Mapped angle of the crossing, `0..π`.
+    pub phi: f64,
+    /// Jump of the gradient, of the side the orbit enters less that of the side
+    /// it leaves as `phi` grows. It lies along the normal of the crease.
+    pub jump: Vec<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColdRate {
     pub log_kappa: f64,
@@ -736,6 +746,11 @@ pub struct ColdRate {
     /// leaves open. It is no part of `bar`. `None` where it was not measured,
     /// and on a rate read from a checkpoint.
     pub product_change: Option<f64>,
+    /// Jumps of the force that `log_det` holds as kicks of the linearized
+    /// motion, in the first half of the period. The second half has the same
+    /// ones, mirrored. `None` for a rate from a checkpoint, which does not
+    /// store them.
+    pub kicks: Option<Vec<ForceKick>>,
     /// Error that the distance of the point from the orbit leaves in `ln κ`,
     /// or the tolerance where that is larger. It is measured with the last
     /// correction of the fixed-β corrector, unless the distance is too small to
@@ -13516,6 +13531,7 @@ fn finish_with_hill<P: Pes>(
         det_bar: split.det_bar,
         continuum_estimate,
         product_change,
+        kicks: Some(Vec::new()),
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -14805,6 +14821,7 @@ fn read_rate(
         det_bar,
         continuum_estimate: None,
         product_change: None,
+        kicks: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -20662,6 +20679,7 @@ pub(crate) mod tests {
             det_bar: 1e-8,
             continuum_estimate: None,
             product_change: None,
+            kicks: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -24162,6 +24180,7 @@ pub(crate) mod tests {
             det_bar: 0.0,
             continuum_estimate: None,
             product_change: None,
+            kicks: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -27330,6 +27349,7 @@ pub(crate) mod tests {
                 det_bar,
                 continuum_estimate,
                 product_change,
+                kicks,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -27403,6 +27423,7 @@ pub(crate) mod tests {
                 assert_finite(value, field);
             }
             assert_eq!(*product_change, None);
+            assert_eq!(*kicks, Some(Vec::new()));
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
             assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {
@@ -31081,6 +31102,7 @@ pub(crate) mod tests {
             det_bar: 0.0,
             continuum_estimate: None,
             product_change: None,
+            kicks: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,

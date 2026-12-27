@@ -104,7 +104,7 @@ pub use cold::{
     ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdSystem,
     EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry, StepPairRate,
 };
-pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
+pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, ForceKick, UniformSeed};
 mod trace;
 pub use trace::{SolverEvent, SolverTraceSink};
 /// The forcing rule of [`Forcing::EisenstatWalker`].

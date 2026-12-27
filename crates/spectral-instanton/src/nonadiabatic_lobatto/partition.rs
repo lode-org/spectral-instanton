@@ -16,7 +16,8 @@ use crate::error::{Gamma2Refusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
 use crate::pes::Pes;
-use crate::ward::ward_rigid_basis;
+use crate::rigid::cartesian_rigid_symmetry;
+use crate::ward::{ward_project_hessian, ward_rigid_basis};
 
 const PI: f64 = std::f64::consts::PI;
 const LN_2: f64 = std::f64::consts::LN_2;
@@ -38,7 +39,7 @@ const CROSSING_OFFSET: f64 = 0.05;
 /// The integration grid of an electronic-structure method leaves a net torque. At four
 /// crossing points with 13 and 22 atoms and B3LYP the rigid part is 0.00007 to 0.0013 of
 /// the largest component.
-const RIGID_FORCE: f64 = 0.01;
+pub(crate) const RIGID_FORCE: f64 = 0.01;
 
 /// Rigid and internal directions of one geometry in mass-weighted coordinates.
 pub(crate) struct RigidSplit {
@@ -247,6 +248,30 @@ pub(crate) fn reactant_partition(
     Ok((partition, split.modes))
 }
 
+/// The Hessian of a free molecule with every curvature raised by the noise that the Hessian
+/// shows itself.
+///
+/// The gradient fixes the rigid rows and columns, so what is wrong in them is the noise of
+/// the elements.
+pub(crate) fn raised_by_noise(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = masses.len();
+    let exact = ward_project_hessian(x, gradient, masses, hessian)?;
+    let wrong: Vec<f64> = hessian.iter().zip(&exact).map(|(a, b)| a - b).collect();
+    let internal = d - 3 - cartesian_rigid_symmetry(x, masses, 3)?.rotations;
+    let noise = blue_norm2(&wrong) / ((d * d - internal * internal) as f64).sqrt();
+    let mut raised = hessian.to_vec();
+    raised
+        .iter_mut()
+        .step_by(d + 1)
+        .for_each(|value| *value += noise);
+    Ok(raised)
+}
+
 /// `M^-1/2 g`, the gradient by mass-weighted coordinates.
 pub(crate) fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
     gradient
@@ -256,31 +281,48 @@ pub(crate) fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Largest component of the rigid part of the gradients of a free molecule over the
-/// largest component of the gradients, or the refusal of one above [`RIGID_FORCE`].
+/// Largest component of the rigid part of the gradients of a free molecule, one row of
+/// `points` and `gradients` per point.
 ///
-/// `surfaces` has the points and the gradients of both surfaces, one row per point. With
-/// the orthonormal rigid motions `U` of a point in mass-weighted coordinates, the rigid
+/// With the orthonormal rigid motions `U` of a point in mass-weighted coordinates, the rigid
 /// part of its gradient is `M^1/2 U U^T M^-1/2 g`. It is what the net force and the net
 /// torque leave.
-pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Result<f64, SiError> {
+pub(crate) fn rigid_part(
+    points: &[f64],
+    gradients: &[f64],
+    masses: &[f64],
+) -> Result<f64, SiError> {
     let d = masses.len();
-    let (mut rigid, mut largest) = (0.0_f64, 0.0_f64);
-    for (points, gradients) in surfaces {
-        for (x, gradient) in points.chunks_exact(d).zip(gradients.chunks_exact(d)) {
-            let mut motions = path_rigid_generators(x, masses, &[(0, true)], d)?;
-            for (mut row, mass) in motions.rows_mut().into_iter().zip(masses) {
-                row *= mass.sqrt();
-            }
-            let motions = orthonormal_columns(&motions)?;
-            let force = Array1::from(per_root_mass(gradient, masses));
-            let part = motions.dot(&motions.t().dot(&force));
-            for ((part, mass), value) in part.iter().zip(masses).zip(gradient) {
-                rigid = rigid.max((part * mass.sqrt()).abs());
-                largest = largest.max(value.abs());
-            }
+    let mut rigid = 0.0_f64;
+    for (x, gradient) in points.chunks_exact(d).zip(gradients.chunks_exact(d)) {
+        let mut motions = path_rigid_generators(x, masses, &[(0, true)], d)?;
+        for (mut row, mass) in motions.rows_mut().into_iter().zip(masses) {
+            row *= mass.sqrt();
         }
+        let motions = orthonormal_columns(&motions)?;
+        let force = Array1::from(per_root_mass(gradient, masses));
+        let part = motions.dot(&motions.t().dot(&force));
+        rigid = part.iter().zip(masses).fold(rigid, |most, (part, mass)| {
+            most.max((part * mass.sqrt()).abs())
+        });
     }
+    Ok(rigid)
+}
+
+/// Largest component of the gradients.
+pub(crate) fn largest_component<'a>(gradients: impl IntoIterator<Item = &'a [f64]>) -> f64 {
+    let components = gradients.into_iter().flatten();
+    components.fold(0.0, |most, value| most.max(value.abs()))
+}
+
+/// [`rigid_part`] of both surfaces over the largest component of their gradients, or the refusal
+/// of one above [`RIGID_FORCE`].
+pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Result<f64, SiError> {
+    let mut rigid = 0.0_f64;
+    for (points, gradients) in surfaces {
+        rigid = rigid.max(rigid_part(points, gradients, masses)?);
+    }
+    let largest = largest_component(surfaces.map(|(_, gradients)| gradients));
     let fraction = if rigid > 0.0 { rigid / largest } else { 0.0 };
     if fraction <= RIGID_FORCE {
         return Ok(fraction);
@@ -289,6 +331,21 @@ pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Re
         "the surfaces of a free molecule have no net force and no torque, but the rigid part of these \
          gradients is {fraction:.3e} of their largest component, and at most {RIGID_FORCE} is accepted"
     )))
+}
+
+/// The gradient `g` in the span of `basis`, and `W^-1 g`, the way from the harmonic minimum
+/// there. `vibrations` is `W` between the columns of `basis`.
+fn way_from_minimum(
+    gradient: &[f64],
+    basis: &Array2<f64>,
+    vibrations: &Array2<f64>,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let force: Vec<f64> = basis
+        .axis_iter(Axis(1))
+        .map(|direction| exact_dot_f64(&direction.to_vec(), gradient))
+        .collect();
+    let shift = linalg::solve(&row_major(vibrations), force.len(), &force)?;
+    Ok((force, shift))
 }
 
 /// `beta / 2 g^T W^-1 g` in the span of `basis`, the energy of a geometry above the
@@ -300,11 +357,7 @@ fn height_above_minimum(
     vibrations: &Array2<f64>,
     beta: f64,
 ) -> Result<(f64, f64), SiError> {
-    let force: Vec<f64> = basis
-        .axis_iter(Axis(1))
-        .map(|direction| exact_dot_f64(&direction.to_vec(), gradient))
-        .collect();
-    let shift = linalg::solve(&row_major(vibrations), force.len(), &force)?;
+    let (force, shift) = way_from_minimum(gradient, basis, vibrations)?;
     Ok((
         0.5 * beta * exact_dot_f64(&force, &shift),
         blue_norm2(&force),
@@ -329,6 +382,25 @@ pub(crate) fn height_of_minimum(
     let weighted = per_root_mass(gradient, masses);
     let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
     height_above_minimum(&weighted, &split.internal, &vibrations, 1.0)
+}
+
+/// Minimum of the harmonic surface about a geometry `x` of a free molecule, without a
+/// translation or a rotation between the two.
+pub(crate) fn harmonic_minimum(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let split = RigidSplit::new(x, masses, true)?;
+    let weighted = per_root_mass(gradient, masses);
+    let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
+    let (_, shift) = way_from_minimum(&weighted, &split.internal, &vibrations)?;
+    let step = split.internal.dot(&Array1::from(shift));
+    let moved = x.iter().zip(&step).zip(masses);
+    Ok(moved
+        .map(|((x, step), mass)| x - step / mass.sqrt())
+        .collect())
 }
 
 /// Energy of a reactant geometry above the harmonic minimum over `k_B T`, or the
@@ -388,6 +460,8 @@ pub(super) struct ReactantFactor {
     pub modes: Option<usize>,
     /// Energy of the geometry above the minimum over `k_B T`, where it is checked.
     pub offset: Option<f64>,
+    /// Change of `ln Z_R` by the noise of the Hessian of a free molecule.
+    pub noise: f64,
 }
 
 impl ReactantFactor {
@@ -411,6 +485,7 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
             rounding: 0.0,
             modes: None,
             offset: Some(0.0),
+            noise: 0.0,
         });
     }
     let d = pair.masses.len();
@@ -456,6 +531,19 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
     };
     let (partition, modes) = reactant_partition(&well, &pair.masses, pair.period, pair.hbar, free)?;
     let beta = pair.period / pair.hbar;
+    let noise = match &gradient {
+        Some(gradient) if free => {
+            let raised = raised_by_noise(x, gradient, &hessian, &pair.masses)?;
+            let raised = ReactantWell {
+                hessian: &raised,
+                ..well
+            };
+            let (other, _) =
+                reactant_partition(&raised, &pair.masses, pair.period, pair.hbar, free)?;
+            (other.log - partition.log).abs()
+        }
+        _ => 0.0,
+    };
     let offset = gradient
         .map(|gradient| minimum_offset(x, &gradient, &hessian, &pair.masses, beta, free))
         .transpose()?;
@@ -464,6 +552,7 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
         rounding: partition.rounding,
         modes: Some(modes),
         offset,
+        noise,
     })
 }
 
@@ -481,7 +570,7 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
     Ok(exact_sum_f64(&[
         0.5 * (2.0 * PI * pair.hbar).ln(),
         2.0 * (coupling.abs() / pair.hbar).ln(),
-        -0.5 * (-tau_curvature).ln(),
+        -0.5 * tau_curvature.abs().ln(),
         log_fluctuation,
         -action / pair.hbar,
     ]))

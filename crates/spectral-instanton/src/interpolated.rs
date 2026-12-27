@@ -28,17 +28,17 @@ use crate::bound::publish_cold_split;
 use crate::chirp::ChirpMap;
 use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
-use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
-use crate::orbit_hessians;
-use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::orbit_hessians::{self, LastOrbit};
+use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
 /// Nested point counts. The even points of a level are the level before.
 const LEVELS: [usize; 6] = [9, 17, 33, 65, 129, 257];
 
-/// Largest accepted change of `ln κ` at a doubling, a tenth of the largest bar.
-const SETTLED: f64 = 0.1 * LN_KAPPA_CERTIFICATION_BAR;
+/// Largest accepted change of `ln κ` at a doubling, as a part of the largest
+/// bar.
+const SETTLED: f64 = 0.1;
 
 /// A refusal on fewer points may come from the interpolation. From this level
 /// on it is returned when the level before refused as well.
@@ -111,13 +111,19 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
              without strict certification or the Jacobi flow",
         ));
     }
-    if options.curvature != ColdCurvature::Interpolated {
+    if !orbit_hessians::can_retry(&options) {
         return converged(pes, system, beta, &mut options, &mut observe);
     }
-    let (mut found, abandoned) =
-        orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
-            converged(pes, system, beta, options, &mut observe)
-        })?;
+    let mut orbit = LastOrbit::default();
+    let found = orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
+        orbit.forget();
+        converged(pes, system, beta, options, |coeff, k_count, map| {
+            orbit.keep(coeff, k_count, map)
+        })
+    });
+    let handed = orbit.hand_to(observe);
+    let (mut found, abandoned) = found?;
+    handed?;
     if abandoned.is_some() {
         found.rate.carried_fallback = abandoned;
     }
@@ -135,6 +141,7 @@ fn converged<P: Pes>(
     let mut previous: Option<f64> = None;
     let mut refusal: Option<SiError> = None;
     let mut searched = options.curvature;
+    let limit = options.ln_kappa_target;
     for (level, &nodes) in LEVELS.iter().enumerate() {
         session.borrow_mut().rewind();
         let mut pass = options.reborrow(level == 0);
@@ -152,9 +159,9 @@ fn converged<P: Pes>(
         match attempt {
             Ok(rate) => {
                 let change = previous.map(|value| (rate.log_kappa - value).abs());
-                if let Some(change) = change.filter(|change| *change <= SETTLED) {
+                if let Some(change) = change.filter(|change| *change <= SETTLED * limit) {
                     let products = session.borrow().determinant_products;
-                    return settled(rate, nodes, change, products);
+                    return settled(rate, nodes, change, products, limit);
                 }
                 previous = Some(rate.log_kappa);
                 refusal = None;
@@ -188,6 +195,7 @@ fn settled(
     nodes: usize,
     change: f64,
     products: u64,
+    limit: f64,
 ) -> Result<InterpolatedRate, SiError> {
     let split = publish_cold_split(
         rate.det_bar + change,
@@ -195,9 +203,9 @@ fn settled(
         rate.roundoff_bar,
         rate.symmetry_bar,
     );
-    if !split.total.is_finite() || split.total > LN_KAPPA_CERTIFICATION_BAR {
+    if !split.total.is_finite() || split.total > limit {
         return Err(SiError::runtime(format!(
-            "cold ln kappa bar {:.6e} exceeds certification bar {LN_KAPPA_CERTIFICATION_BAR:.6e}",
+            "cold ln kappa bar {:.6e} exceeds certification bar {limit:.6e}",
             split.total
         )));
     }
@@ -417,23 +425,16 @@ impl HessianFit {
     ) -> Result<(), SiError> {
         let nodes = chebyshev_lobatto(count);
         let nested = 2 * self.measured.len() == count + 1;
-        let mut kept = std::mem::take(&mut self.measured).into_iter();
-        for (j, &node) in nodes.iter().enumerate() {
-            let known = if nested && j % 2 == 0 {
-                kept.next()
-            } else {
-                None
-            };
-            self.measured.push(match known {
-                Some(hessian) => hessian,
-                None => {
-                    let x = path.position(node);
-                    let (hessian, asked) = measured_hessian(surface, &x)?;
-                    *products += asked;
-                    hessian
-                }
-            });
-        }
+        let known = |j: usize| nested && j % 2 == 0;
+        let missing = nodes.iter().enumerate().filter(|(j, _)| !known(*j));
+        let missing: Vec<Vec<f64>> = missing.map(|(_, &node)| path.position(node)).collect();
+        let kept = std::mem::take(&mut self.measured);
+        let (fresh, asked) = measured_hessians(surface, &missing)?;
+        *products += asked;
+        let (mut kept, mut fresh) = (kept.into_iter(), fresh.into_iter());
+        self.measured = (0..count)
+            .filter_map(|j| if known(j) { kept.next() } else { fresh.next() })
+            .collect();
         let measured: Vec<&[f64]> = self.measured.iter().map(Vec::as_slice).collect();
         self.table = HessianTable::new(nodes, &measured)?;
         self.at.clear();
@@ -625,6 +626,24 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         }
     }
 
+    /// Nothing while the answers come from the fit or from the record.
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        let session = &mut *self.0.borrow_mut();
+        !session.on_orbit
+            && session.next == session.record.len()
+            && session.surface.expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        let session = &mut *self.0.borrow_mut();
+        !session.on_orbit
+            && session.next == session.record.len()
+            && session.surface.expect_independent_products(pairs)
+    }
+
     /// The orbit search only: on the orbit the products of the fit are cheaper.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let session = &mut *self.0.borrow_mut();
@@ -656,7 +675,12 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
     }
 
     fn curvature_without_surface_calls(&self) -> bool {
-        self.0.borrow().surface.curvature_without_surface_calls()
+        let session = self.0.borrow();
+        session.on_orbit || session.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.0.borrow().surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {
@@ -693,6 +717,7 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
 mod tests {
     use super::*;
     use crate::cold::{cold_ln_kappa_with_options, CertifyOptions};
+    use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
     use crate::{coupled_masses, dense_hessian, CoupledWell, KB_DEFAULT};
 
     /// [`CoupledWell`] with a count of every call.
@@ -851,8 +876,10 @@ mod tests {
             let (_, expected) = run(false, ColdCurvature::Interpolated);
             let (direct, _) = run(true, ColdCurvature::Surface);
             let (surface, rate) = run(true, ColdCurvature::Interpolated);
+            // The two searches stop at different points inside the target of the
+            // orbit. From 60 to 240 K that moves the rate by up to 3.5e-7.
             let miss = (rate.log_kappa - expected.log_kappa).abs();
-            assert!(miss < 1e-8, "{miss:.3e}");
+            assert!(miss < 0.01 * rate.bar, "{miss:.3e}");
             assert!(expected.orbit_hvps > 0);
             assert_eq!((rate.orbit_hvps, rate.det_hvps), (0, 0));
             assert_eq!(surface.products, rate.hvps);
@@ -908,9 +935,9 @@ mod tests {
             .expect("interpolated rate")
             .rate;
             let room = LN_KAPPA_CERTIFICATION_BAR - rate.bar;
-            assert!(settled(rate.clone(), 9, 0.5 * room, 0).is_ok());
-            assert!(settled(rate.clone(), 9, 2.0 * room, 0).is_err());
-            assert!(settled(rate, 9, f64::NAN, 0).is_err());
+            assert!(settled(rate.clone(), 9, 0.5 * room, 0, LN_KAPPA_CERTIFICATION_BAR).is_ok());
+            assert!(settled(rate.clone(), 9, 2.0 * room, 0, LN_KAPPA_CERTIFICATION_BAR).is_err());
+            assert!(settled(rate, 9, f64::NAN, 0, LN_KAPPA_CERTIFICATION_BAR).is_err());
         });
     }
 

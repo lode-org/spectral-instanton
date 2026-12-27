@@ -1,0 +1,20 @@
+# The two-mode model of singlet oxygen of Ansari et al., Nat. Commun. 15, 4335 (2024),
+# doi:10.1038/s41467-024-48463-2, with 480 cm^-1 for the second mode of the ground state.
+schema_version = 1
+temperatures = [300.0]
+
+[system]
+name = "two modes behind a branch point"
+
+[model]
+kind = "diabatic"
+masses_amu = [8.0, 8.0]
+
+[model.states]
+kind = "polynomial"
+file = "../../testdata/model_branch_point.json"
+reactant = "excited"
+product = "ground"
+
+[output]
+format = "json"

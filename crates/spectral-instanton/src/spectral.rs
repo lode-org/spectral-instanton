@@ -3,7 +3,7 @@
 use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::linalg::{self, orthonormal_span};
-use crate::pes::Pes;
+use crate::pes::{axes_along, Pes};
 
 pub const PI: f64 = std::f64::consts::PI;
 
@@ -1373,6 +1373,7 @@ pub fn fluctuation_samples_at<P: Pes>(
     refuse_non_finite(&x, "a cosine path")?;
     let n = tau.len();
     let mut cartesian = vec![0.0; n * d * d];
+    pes.expect_products(&mut axes_along(&x, d));
     for column in 0..d {
         let mut direction = vec![0.0; d];
         direction[column] = 1.0;
@@ -1463,6 +1464,7 @@ pub fn hessians_at_nodes<P: Pes>(
     let uniq = cosine_path(coeff, k_count, d, beta, &tau);
     let n_u = tau.len();
     let mut h_u = vec![0.0; n_u * d * d];
+    pes.expect_products(&mut axes_along(&uniq, d));
     for column in 0..d {
         for bead in 0..n_u {
             let geometry = &uniq[bead * d..(bead + 1) * d];

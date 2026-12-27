@@ -166,6 +166,7 @@ fn controls(options: &ColdOptions<'_>) -> ColdOptions<'static> {
         map: options.map,
         amplitude: options.amplitude,
         amplitude_coefficient: options.amplitude_coefficient,
+        ln_kappa_target: options.ln_kappa_target,
     }
 }
 

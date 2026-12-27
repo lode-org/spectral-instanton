@@ -25,6 +25,7 @@
 
 mod acc1x;
 mod action;
+mod anharmonic;
 mod bend;
 mod rotation;
 mod bound;
@@ -38,6 +39,7 @@ mod climb;
 mod forcegate;
 mod index;
 mod interpolated;
+mod node_hessians;
 mod orbit_hessians;
 mod jet;
 mod kink_nufft;
@@ -212,11 +214,11 @@ pub use nonadiabatic_lobatto::{
     dtn_scaling_stability_probe, lobatto_golden_rule_broken_orbit, lobatto_golden_rule_orbit,
     lobatto_golden_rule_path_rate, lobatto_golden_rule_prefactor, lobatto_golden_rule_rate,
     lobatto_golden_rule_surrogate_orbit, lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate,
-    rpi_golden_rule_rate, CrossingPoint, Curvature, CurvatureLevel, CurvatureSample,
-    DtnStabilityRow, DtnTwoPanelResult, HessianSource, LobattoGoldenOptions, LobattoGoldenOrbit,
-    LobattoGoldenRate, LobattoGoldenSeed, LobattoSurrogateOptions, LogRateError, NaTstWcRate,
-    OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
-    ReactantCheck, ReactantWell, RpiGoldenRate, SurfaceCalls,
+    rpi_golden_rule_rate, BranchCrossing, BranchPart, CrossingPoint, Curvature, CurvatureLevel,
+    CurvatureSample, DtnStabilityRow, DtnTwoPanelResult, HessianSource, LobattoGoldenOptions,
+    LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed, LobattoSurrogateOptions,
+    LogRateError, NaTstWcRate, OrbitCurvature, PathCurvatureOptions, PathCurvatureRate,
+    PathHessians, PathPoint, ReactantCheck, ReactantWell, RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
     bo_instanton_1d, bo_instanton_1d_rate_zr, exact_two_channel_flux_side_rate,
@@ -248,6 +250,7 @@ mod hill_band;
 mod prefactor_cert;
 mod inertia;
 mod linalg;
+mod memory;
 pub use linalg::solve as dense_solve;
 mod log_domain;
 mod two_word;
@@ -256,6 +259,7 @@ mod metrics;
 mod net_saddle;
 mod odd_wkb;
 mod orbit;
+mod orbit_energy;
 mod orbit_file;
 pub use orbit_file::{write_orbit_file, OrbitFile};
 mod orbit_response;
@@ -282,12 +286,16 @@ mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
 mod potlibc;
-pub use potlibc::{PotlibcConfig, SurfaceCharge};
+pub use potlibc::{PotlibcConfig, PotlibcStatesConfig, SurfaceCharge};
 pub mod workflow;
 pub mod any_coupling_workflow;
 pub mod golden_workflow;
+mod fast_modes;
+mod lower_adiabatic;
+mod mean_field;
 pub mod spin_boson;
 pub mod crossed_lines;
+mod state_count;
 pub mod laplace_inversion;
 pub mod rearrangements;
 #[cfg(feature = "conf")]

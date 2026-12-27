@@ -4,7 +4,7 @@
 use std::fmt::Write;
 
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
-use super::{crossover, Formula, RateFormula, RateRecord, WorkflowReport};
+use super::{above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport};
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
                       calculation, not a bound. Where they are missing, nothing here estimates \
@@ -61,7 +61,12 @@ pub(super) fn render(report: &WorkflowReport) -> String {
             Some(best) => {
                 let error = best.bar.map(|bar| format!(" ± {bar:.2}"));
                 cells.push(format!("{:.6}{}", best.ln_kappa, error.unwrap_or_default()));
-                let numerical = best.numerical.map(|bar| format!("{bar:.1e}"));
+                let above = best
+                    .numerical
+                    .and_then(|bar| missed_target(row, report.target, bar));
+                let mark = above.as_ref().map_or("", |_| " (above the target)");
+                let numerical = best.numerical.map(|bar| format!("{bar:.1e}{mark}"));
+                notes.extend(above.map(|text| format!("{} K: {text}", row.temperature_k)));
                 cells.push(numerical.unwrap_or("-".to_string()));
             }
             None => {
@@ -82,21 +87,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         }
         table.push(cells);
     }
-    let widths: Vec<usize> = (0..table[0].len())
-        .map(|column| {
-            (table.iter().map(|cells| cells[column].chars().count()))
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    for cells in &table {
-        let padded: Vec<String> = cells
-            .iter()
-            .zip(&widths)
-            .map(|(cell, width)| format!("{cell:<width$}"))
-            .collect();
-        line(&mut out, padded.join("   ").trim_end());
-    }
+    aligned(&mut out, &table);
     for note in &notes {
         line(&mut out, note);
     }
@@ -106,6 +97,18 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         .any(|row| crossover::best(row).is_some())
     {
         line(&mut out, ERRORS);
+    }
+    first_order(&mut out, report);
+
+    if let Some(saddle) = &report.saddle {
+        line(&mut out, "");
+        line(
+            &mut out,
+            &format!(
+                "The saddle is {:.1e} angstrom from the geometry of the file",
+                saddle.moved_angstrom
+            ),
+        );
     }
 
     let Some(constants) = constants else {
@@ -133,6 +136,103 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     out
 }
 
+/// The terms of the corrected `ln κ`, and why a row has none.
+fn first_order(out: &mut String, report: &WorkflowReport) {
+    let rows = || {
+        (report.results.iter())
+            .filter_map(|row| row.anharmonic.as_ref().map(|own| (row.temperature_k, own)))
+    };
+    if rows().next().is_none() {
+        return;
+    }
+    line(out, "");
+    line(
+        out,
+        "First-order anharmonic correction of ln kappa, which no rate above contains:",
+    );
+    let heads = [
+        "T (K)",
+        "formula",
+        "ln kappa of it",
+        "mode integrated",
+        "correction",
+        "numerical error",
+        "estimate of the next order",
+        "corrected ln kappa",
+    ];
+    let mut table = vec![heads.map(str::to_string).to_vec()];
+    let mut parts = vec![
+        ["T (K)", "path", "integrated mode", "reactants", "crossover"]
+            .map(str::to_string)
+            .to_vec(),
+    ];
+    let mut notes = Vec::new();
+    let signed = |value: Option<f64>| value.map_or("-".to_string(), |value| format!("{value:+.4}"));
+    let size = |value: Option<f64>| value.map_or("-".to_string(), |value| format!("{value:.4}"));
+    for (temperature, own) in rows() {
+        if let Some(reason) = own.refusal.as_ref().or(own.warning.as_ref()) {
+            notes.push(format!("{temperature} K: {reason}"));
+        }
+        if own.correction.is_none() {
+            continue;
+        }
+        table.push(vec![
+            temperature.to_string(),
+            own.formula.unwrap_or("-").to_string(),
+            signed(own.formula_ln_kappa),
+            own.integrates.map_or("-".to_string(), |mode| {
+                format!("{} ({mode})", signed(own.integrated_mode))
+            }),
+            signed(own.correction),
+            size(own.bar.numerical),
+            size(own.bar.next_order),
+            (own.ln_kappa).map_or("-".to_string(), |value| format!("{value:+.4}")),
+        ]);
+        let apart: f64 = own.reactants.iter().map(|term| term.value).sum();
+        parts.push(vec![
+            temperature.to_string(),
+            signed(own.path),
+            signed(own.path_of_integrated_mode.map(|value| -value)),
+            signed(Some(-apart)),
+            signed(own.saddle.and(own.correction).map(|all| {
+                let mode = own.path_of_integrated_mode.unwrap_or(0.0);
+                all - (own.path.unwrap_or(0.0) - mode - apart)
+            })),
+        ]);
+    }
+    if table.len() > 1 {
+        aligned(out, &table);
+        line(
+            out,
+            "The estimate of the next order is the size of the largest part of the first one, not a \
+             bound.",
+        );
+        line(out, "The correction is the sum of:");
+        aligned(out, &parts);
+    }
+    for note in &notes {
+        line(out, note);
+    }
+}
+
+fn aligned(out: &mut String, table: &[Vec<String>]) {
+    let widths: Vec<usize> = (0..table[0].len())
+        .map(|column| {
+            (table.iter().map(|cells| cells[column].chars().count()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    for cells in table {
+        let padded: Vec<String> = cells
+            .iter()
+            .zip(&widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        line(out, padded.join("   ").trim_end());
+    }
+}
+
 fn line(out: &mut String, text: &str) {
     let _ = writeln!(out, "{text}");
 }
@@ -154,6 +254,21 @@ fn formula(row: &RateRecord) -> Option<&'static str> {
         Some(best) if best.formula != Formula::Plain => Some(best.formula.name()),
         _ => row.formula.map(RateFormula::name),
     }
+}
+
+/// Why `bar`, that of the rate in the table, is above the target.
+fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
+    let formula = match row.recommended.as_ref().map(|best| best.formula) {
+        Some(Formula::Uniform) => None,
+        Some(Formula::BendIntegrated | Formula::UniformBendIntegrated) => {
+            Some(RateFormula::BendIntegrated)
+        }
+        Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => {
+            Some(RateFormula::RotationIntegrated)
+        }
+        Some(Formula::Plain) | None => row.formula,
+    };
+    above_target(target, bar, formula, row.stopping_bar.products)
 }
 
 /// A bar of `ln k` is not small, so the range is given and not a `±`.

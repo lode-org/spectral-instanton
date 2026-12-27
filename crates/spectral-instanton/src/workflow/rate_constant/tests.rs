@@ -5,11 +5,29 @@ use super::*;
 /// products from central differences of the exact gradient.
 struct Distances {
     leps: bool,
+    /// Energy between the first and the last atom at a distance of 1 bohr, for
+    /// two charges the product of them.
+    charges: f64,
+    /// The same between the first atom and the second one.
+    nearer: f64,
+    /// Power of the inverse distance that they fall off with.
+    power: i32,
 }
 
 impl Distances {
     /// Energy and its slope along each distance.
     fn value(&self, r: &[f64]) -> (f64, Vec<f64>) {
+        let (energy, mut slopes) = self.neutral(r);
+        let mut total = energy;
+        for (pair, charges) in [(r.len().min(2) - 1, self.charges), (0, self.nearer)] {
+            let tail = charges / r[pair].powi(self.power);
+            slopes[pair] -= f64::from(self.power) * tail / r[pair];
+            total += tail;
+        }
+        (total, slopes)
+    }
+
+    fn neutral(&self, r: &[f64]) -> (f64, Vec<f64>) {
         if !self.leps {
             let (depth, size) = (0.01, 3.0_f64);
             let mut energy = 0.0;
@@ -165,6 +183,9 @@ const ATOM_AND_DIATOMIC: &str = r#"
 "#;
 const SADDLE_NUMBERS: &str = "saddle_symmetry_number = 1\n saddle_electronic_degeneracy = 2";
 
+/// 1e-4 of `kT` at 200 K.
+const ACCURACY: f64 = 6.3e-8;
+
 fn close(found: f64, reference: f64, bar: f64) {
     assert!(
         (found - reference).abs() <= 2.0e-8 + bar,
@@ -178,9 +199,14 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
     let settings = config.rate_constant.as_ref().unwrap();
     settings.validate(&config, Some(&geometry)).unwrap();
-    let mut pes = Distances { leps: true };
+    let mut pes = Distances {
+        leps: true,
+        charges: 0.0,
+        nearer: 0.0,
+        power: 1,
+    };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
-    let reaction = Reaction::solve(settings, &geometry, energy, &mut pes).unwrap();
+    let reaction = Reaction::solve(settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
     for (temperature, reference) in LEPS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
         let kappa = |ln_kappa, bar| {
@@ -191,7 +217,7 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
             })
         };
         let kappas = [kappa(1.5, Some(0.3)), kappa(2.0, None)];
-        let k = reaction.rate_constants("cm3/s", beta, kappas).unwrap();
+        let k = reaction.rate_constants("cm3/s", beta, 0.0, kappas).unwrap();
         let tst = k.harmonic_tst;
         close(tst.ln_value, reference, tst.numerical_bar);
         assert_eq!((tst.bar, tst.lower, tst.upper), (None, None, None));
@@ -211,6 +237,185 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     assert!(summary.assumed.is_empty());
     assert!(summary.left_out.contains(&UNREPORTED_PRODUCTS.to_string()));
     assert_eq!(summary.reactants[1].frequencies_cm1.len(), 1);
+}
+
+/// The two reactants with a tail between them, in a cubic box of this width.
+fn with_tail(charges: f64, power: i32, accuracy: f64, width: f64) -> Reaction {
+    with_tails([charges, 0.0], power, accuracy, width)
+}
+
+fn with_tails([charges, nearer]: [f64; 2], power: i32, accuracy: f64, width: f64) -> Reaction {
+    let mut geometry = leps_geometry();
+    for axis in 0..3 {
+        geometry.cell_angstrom[4 * axis] = width;
+    }
+    let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
+    let settings = config.rate_constant.as_ref().unwrap();
+    let mut pes = Distances {
+        leps: true,
+        charges,
+        nearer,
+        power,
+    };
+    let energy = pes.gradient(&geometry.coordinates_bohr).0;
+    let mut reaction =
+        Reaction::solve(settings, &geometry, energy, accuracy, &mut pes).expect("two reactants");
+    // The tails raise the saddle by this much, and nothing at infinity.
+    for (charges, z) in [(charges, 8), (nearer, 5)] {
+        reaction.summary.barrier_hartree -= charges / geometry.coordinates_bohr[z].powi(power);
+    }
+    reaction
+}
+
+/// Error of the barrier.
+fn error(reaction: &Reaction) -> f64 {
+    let neutral = with_tail(0.0, 1, ACCURACY, 0.0).summary.barrier_hartree;
+    (reaction.summary.barrier_hartree - neutral).abs()
+}
+
+/// An accuracy that no energy between two reactants misses.
+const NO_MATTER: f64 = f64::INFINITY;
+
+#[test]
+fn the_energy_between_two_charged_reactants_is_taken_away() {
+    for charges in [0.03, 0.01, 0.001, -0.001, -0.01] {
+        let left = with_tail(charges, 1, NO_MATTER, 0.0);
+        let (found, bar) = (error(&left), left.interaction);
+        assert!(
+            found <= bar && bar < 1.1 * found,
+            "{charges}: error {found:.3e}, bar {bar:.3e}"
+        );
+        assert_eq!(left.summary.extrapolated_hartree, None);
+
+        let gone = with_tail(charges, 1, ACCURACY, 0.0);
+        let (small, tight) = (error(&gone), gone.interaction);
+        assert!(
+            small <= tight && tight < 0.1 * bar,
+            "{charges}: error {small:.3e}, bar {tight:.3e}, before {bar:.3e}"
+        );
+        assert_eq!(gone.summary.forces, left.summary.forces + 1);
+        let taken = gone.summary.extrapolated_hartree.expect("a charged pair");
+        assert!((taken.abs() - found).abs() <= small + 1.0e-15);
+        assert!(taken * charges > 0.0);
+    }
+}
+
+#[test]
+fn charges_of_both_signs_in_one_molecule_stay_within_the_bar() {
+    // An ion like OH⁻, with its centre of charge outside of the molecule.
+    for total in [0.01, -0.01] {
+        let charges = [1.8 * total, -0.8 * total];
+        for accuracy in [NO_MATTER, ACCURACY] {
+            let reaction = with_tails(charges, 1, accuracy, 0.0);
+            let (found, bar) = (error(&reaction), reaction.interaction);
+            assert!(
+                found <= bar,
+                "{total}, {accuracy:.1e}: error {found:.4e}, bar {bar:.4e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_bar_holds_what_a_charge_does_to_the_vibration_and_the_rotation_of_the_other() {
+    let beta = 1.0 / (KB_DEFAULT * 200.0);
+    let partition = |reaction: &Reaction| {
+        let body = &reaction.reactants[1];
+        let vibration = spectral::log_two_sinh(0.5 * beta * body.curvatures[0].sqrt()).unwrap();
+        body.log_rotation(beta).unwrap() - vibration
+    };
+    let neutral = partition(&with_tail(0.0, 1, ACCURACY, 0.0));
+    for charges in [[0.03, 0.0], [-0.01, 0.0], [0.018, -0.008], [-0.018, 0.008]] {
+        let reaction = with_tails(charges, 1, ACCURACY, 0.0);
+        let change = (partition(&reaction) - neutral).abs();
+        let bar = reaction.reactants[1].stretch_bar(beta, reaction.moved[1]);
+        assert!(
+            change <= bar && bar < 5.0 * change,
+            "{charges:?}: change {change:.3e}, bar {bar:.3e}"
+        );
+        assert_eq!(reaction.moved[0], 0.0);
+    }
+}
+
+#[test]
+fn reactants_without_a_charge_each_keep_their_barrier_and_their_calls() {
+    // Nothing, an ion with a dipole, two dipoles, and an ion with a molecule
+    // that it polarises.
+    for (charges, power) in [
+        (0.0, 1),
+        (0.1, 2),
+        (-0.1, 2),
+        (0.2, 3),
+        (-0.3, 4),
+        (-1.0, 4),
+    ] {
+        let before = with_tail(charges, power, NO_MATTER, 0.0);
+        let after = with_tail(charges, power, ACCURACY, 0.0);
+        assert!(power == 1 || before.interaction > ACCURACY);
+        assert!(error(&after) <= after.interaction + 1.0e-15);
+        assert_eq!(after.interaction, before.interaction, "{charges}/r^{power}");
+        assert_eq!(after.summary.forces, before.summary.forces);
+        assert_eq!(after.summary.extrapolated_hartree, None);
+        assert_eq!(
+            after.summary.barrier_hartree,
+            before.summary.barrier_hartree
+        );
+    }
+}
+
+#[test]
+fn a_box_without_room_for_the_farthest_point_keeps_the_large_bar() {
+    let free = with_tail(0.01, 1, ACCURACY, 0.0);
+    // The reactants are 20.5 angstrom apart. Three times that are needed to
+    // go on at all, and five times to extrapolate.
+    for (width, extrapolated) in [(70.0, false), (101.0, false), (104.0, true)] {
+        let boxed = with_tail(0.01, 1, ACCURACY, width);
+        assert_eq!(
+            boxed.summary.extrapolated_hartree.is_some(),
+            extrapolated,
+            "{width}"
+        );
+        assert!(error(&boxed) <= boxed.interaction);
+        assert!(extrapolated == (boxed.interaction == free.interaction));
+    }
+}
+
+/// Seen only far apart: another electronic state, or a poor convergence.
+#[test]
+fn a_jump_at_the_farthest_point_keeps_the_large_bar() {
+    struct Jump(Distances);
+    impl Pes for Jump {
+        fn evaluate(&mut self, xs: &[f64], beads: usize, n_dof: usize, order: u8) -> PesDeriv {
+            let mut found = self.0.evaluate(xs, beads, n_dof, order);
+            for (energy, x) in found.energy.iter_mut().zip(xs.chunks(n_dof)) {
+                if (x[5] - x[2]).abs() > 120.0 {
+                    *energy += 0.01;
+                }
+            }
+            found
+        }
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.0.product(x, v)
+        }
+    }
+    let geometry = leps_geometry();
+    let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
+    let mut pes = Jump(Distances {
+        leps: true,
+        charges: 0.01,
+        nearer: 0.0,
+        power: 1,
+    });
+    let energy = pes.0.gradient(&geometry.coordinates_bohr).0;
+    let settings = config.rate_constant.as_ref().unwrap();
+    let reaction = Reaction::solve(settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
+    let before = with_tail(0.01, 1, NO_MATTER, 0.0);
+    assert_eq!(reaction.summary.extrapolated_hartree, None);
+    assert_eq!(reaction.interaction, before.interaction);
+    assert_eq!(reaction.summary.forces, before.summary.forces + 1);
 }
 
 #[test]
@@ -255,12 +460,19 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
         }],
     };
     assert_eq!(settings.unit(), "1/s");
-    let mut pes = Distances { leps: false };
+    let mut pes = Distances {
+        leps: false,
+        charges: 0.0,
+        nearer: 0.0,
+        power: 1,
+    };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
-    let reaction = Reaction::solve(&settings, &geometry, energy, &mut pes).unwrap();
+    let reaction = Reaction::solve(&settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
     for (temperature, reference) in FOUR_ATOMS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
-        let k = reaction.rate_constants("1/s", beta, [None; 2]).unwrap();
+        let k = reaction
+            .rate_constants("1/s", beta, 0.0, [None; 2])
+            .unwrap();
         let tst = k.harmonic_tst;
         close(tst.ln_value, reference, tst.numerical_bar);
         assert!(k.recommended.is_none() && k.plain_instanton.is_none());
@@ -271,7 +483,7 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
     let at_saddle = [a, 0.0, 0.0, -a, 0.0, 0.0, 0.0, b, 0.0, 0.0, -b, 0.0];
     let at_saddle = at_saddle.map(|value| value * BOHR_TO_ANGSTROM);
     settings.reactants[0].geometry = Some(write("saddle.xyz", at_saddle));
-    let error = Reaction::solve(&settings, &geometry, energy, &mut pes)
+    let error = Reaction::solve(&settings, &geometry, energy, ACCURACY, &mut pes)
         .err()
         .expect("the saddle is no reactant")
         .to_string();
@@ -285,11 +497,13 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         command: WorkflowCommand::Rate,
         system: config.system.name.clone(),
         strictness: config.strictness,
+        target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
         kb_convention: config.kb_convention,
         pes: "test".to_string(),
         hvp: None,
         geometry: None,
         charge: None,
+        saddle: None,
         provenance: super::super::Provenance {
             git_sha: String::new(),
             crate_version: String::new(),
@@ -313,7 +527,12 @@ fn run_at(
     fail: bool,
     geometry: Geometry,
 ) -> WorkflowReport {
-    let mut pes = Distances { leps: true };
+    let mut pes = Distances {
+        leps: true,
+        charges: 0.0,
+        nearer: 0.0,
+        power: 1,
+    };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let mut report = empty_report(config);
     let mut calls = 0;
@@ -326,10 +545,11 @@ fn run_at(
         &mut report,
         |_| {
             calls += 1;
-            // One call before the rows, and two for each: after its rate and
-            // after the estimate of the step error.
+            // Two calls around the search for the saddle, one before the rows,
+            // and two for each: after its rate and after the estimate of the
+            // step error.
             SurfaceSnapshot {
-                failure: (fail && calls > 5).then(|| "the engine stopped".to_string()),
+                failure: (fail && calls > 7).then(|| "the engine stopped".to_string()),
                 ..SurfaceSnapshot::default()
             }
         },
@@ -582,11 +802,16 @@ fn reactants_that_do_not_fit_in_the_box_are_refused() {
     let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
     let settings = config.rate_constant.as_ref().unwrap();
     let mut geometry = leps_geometry();
-    let mut pes = Distances { leps: true };
+    let mut pes = Distances {
+        leps: true,
+        charges: 0.0,
+        nearer: 0.0,
+        power: 1,
+    };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let mut refusal = |cell: [f64; 9]| {
         geometry.cell_angstrom = cell;
-        Reaction::solve(settings, &geometry, energy, &mut pes)
+        Reaction::solve(settings, &geometry, energy, ACCURACY, &mut pes)
             .err()
             .map(|error| error.to_string())
     };
@@ -631,6 +856,51 @@ fn a_box_that_the_surface_does_not_see_is_no_obstacle() {
         library: PathBuf::from("libcbe.so"),
     };
     assert_eq!(refusal(&config), None);
+}
+
+/// The decimals of a file, and a molecule that lies along no axis.
+#[test]
+fn a_rounded_geometry_has_the_rate_of_the_saddle() {
+    let mut config = leps_config("", ATOM_AND_DIATOMIC);
+    config.rate_constant = None;
+    let on_the_axis = run_at(&config, WorkflowCommand::Rate, false, leps_geometry());
+    let along = [0.36, -0.48, 0.8];
+    let mut turned = leps_geometry();
+    for atom in turned.coordinates_bohr.chunks_mut(3) {
+        let z = atom[2];
+        atom.copy_from_slice(&along.map(|cosine| 0.3 + cosine * z));
+    }
+    for decimals in [10, 6, 3] {
+        let mut geometry = turned.clone();
+        let unit = 10.0_f64.powi(-decimals);
+        for value in &mut geometry.coordinates_bohr {
+            *value = (*value * BOHR_TO_ANGSTROM / unit).round() * unit / BOHR_TO_ANGSTROM;
+        }
+        let report = run_at(&config, WorkflowCommand::Rate, false, geometry);
+        let saddle = report.saddle.expect("the file misses the saddle");
+        assert!(saddle.moved_angstrom < unit, "{}", saddle.moved_angstrom);
+        for (row, exact) in report.results.iter().zip(&on_the_axis.results) {
+            let refusal = &row.refusal;
+            let ln_kappa = row.ln_kappa.unwrap_or_else(|| panic!("{refusal:?}"));
+            close(ln_kappa, exact.ln_kappa.unwrap(), 1.0e-6);
+        }
+    }
+}
+
+#[test]
+fn a_geometry_far_from_the_saddle_is_refused() {
+    let mut config = leps_config("", ATOM_AND_DIATOMIC);
+    config.rate_constant = None;
+    let mut geometry = leps_geometry();
+    // The symmetric stretch of 0.45 angstrom, still with one unstable mode.
+    geometry.coordinates_bohr[2] -= 0.85;
+    geometry.coordinates_bohr[8] += 0.85;
+    let report = run_at(&config, WorkflowCommand::Rate, false, geometry);
+    for row in &report.results {
+        let refusal = row.refusal.as_ref().expect("no saddle");
+        assert_eq!(refusal.kind, "invalid-input");
+        assert!(refusal.reason.contains("Optimise"), "{}", refusal.reason);
+    }
 }
 
 #[test]

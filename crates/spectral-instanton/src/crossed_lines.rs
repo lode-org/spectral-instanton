@@ -13,18 +13,31 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, gamma, ln_certified};
+use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, gamma, ln_certified};
 
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
 use crate::nonadiabatic_lobatto::LobattoGoldenSeed;
 use crate::pes::{Pes, PesDeriv};
+use crate::quad::gauss_legendre_rule;
 
 /// Relative change of the Airy integral between two step widths that is accepted.
 const CONVERGED: f64 = 1e-12;
 const MAX_HALVINGS: usize = 12;
 /// `sigma s^2` where the Airy integral ends.
 const DECAYED_EXPONENT: f64 = 40.0;
+/// `-z` from which `Ai(z)` is its asymptotic series. The integral is `exp(-sqrt(-z))` times as
+/// large as `Ai` and loses that part of its digits, and the smallest term of the series is
+/// `exp(-4/3 (-z)^(3/2))` of the first.
+const OSCILLATING: f64 = 16.0;
+/// Largest error of the phase of `Ai` in radians.
+const MAX_PHASE_ERROR: f64 = 1e-3;
+
+/// Widths from the crossing where the middle of an interval has the mean of the probability of
+/// Landau and Zener to 1e-4.
+const FAR: f64 = 20.0;
+/// Points for the mean closer to the crossing.
+const ROOT_POINTS: usize = 16;
 
 /// The logarithm of an exact quantity.
 #[derive(Clone, Copy, Debug)]
@@ -36,9 +49,9 @@ pub struct ExactLog {
 
 /// `Ai(z) = exp(log_scale) value`.
 #[derive(Clone, Copy, Debug)]
-struct ScaledAiry {
-    log_scale: f64,
-    value: f64,
+pub(crate) struct ScaledAiry {
+    pub log_scale: f64,
+    pub value: f64,
     /// Estimated error of `value`.
     error: f64,
 }
@@ -50,7 +63,51 @@ struct ScaledAiry {
 /// ```
 /// `sigma = sqrt(z)` is the saddle, where the exponential is all of the decay of `Ai`. The
 /// integrand is even and analytic, so the trapezoidal rule converges exponentially.
-fn airy(z: f64) -> Result<ScaledAiry, SiError> {
+///
+/// Far below zero this is a large factor times a small integral, and there [`oscillating_airy`]
+/// is used.
+pub(crate) fn airy(z: f64) -> Result<ScaledAiry, SiError> {
+    if z <= -OSCILLATING {
+        oscillating_airy(-z)
+    } else {
+        airy_integral(z)
+    }
+}
+
+/// `Ai(-x)` for a large `x` by its asymptotic series, DLMF 9.7.9,
+/// ```text
+/// Ai(-x) = (cos(zeta - pi/4) P + sin(zeta - pi/4) Q) / (sqrt(pi) x^(1/4)),    zeta = 2/3 x^(3/2),
+/// ```
+/// with the even terms `u_k / zeta^k` in `P` and the odd ones in `Q`, each with alternating signs.
+fn oscillating_airy(x: f64) -> Result<ScaledAiry, SiError> {
+    let zeta = 2.0 / 3.0 * x * x.sqrt();
+    let phase_error = gamma(4) * zeta;
+    if phase_error.is_nan() || phase_error > MAX_PHASE_ERROR {
+        return Err(SiError::coarse(
+            "the golden-rule probability oscillates so fast this far above the crossing that \
+             rounding hides its phase",
+        ));
+    }
+    let mut parts = [vec![1.0], vec![]];
+    let (mut term, mut k) = (1.0_f64, 1_usize);
+    while term > 0.1 * f64::EPSILON {
+        let order = k as f64;
+        term *= (6.0 * order - 5.0) * (6.0 * order - 3.0) * (6.0 * order - 1.0)
+            / (216.0 * order * (2.0 * order - 1.0) * zeta);
+        parts[k % 2].push(if k % 4 < 2 { term } else { -term });
+        k += 1;
+    }
+    let [even, odd] = parts.map(|terms| exact_sum_f64(&terms));
+    let (sin, cos) = (zeta - 0.25 * PI).sin_cos();
+    let amplitude = 1.0 / (PI.sqrt() * x.sqrt().sqrt());
+    Ok(ScaledAiry {
+        log_scale: 0.0,
+        value: amplitude * (cos * even + sin * odd),
+        error: amplitude * (phase_error + gamma(16)),
+    })
+}
+
+fn airy_integral(z: f64) -> Result<ScaledAiry, SiError> {
     let sigma = if z > 1.0 {
         z.sqrt()
     } else {
@@ -87,6 +144,13 @@ fn airy(z: f64) -> Result<ScaledAiry, SiError> {
     Err(SiError::coarse("the integral of Ai did not converge"))
 }
 
+/// `ln Ai^2(z)`, and NaN where the integral does not converge.
+pub(crate) fn ln_airy_square(z: f64) -> f64 {
+    airy(z).map_or(f64::NAN, |airy| {
+        2.0 * (airy.log_scale + ln_certified(airy.value.abs()))
+    })
+}
+
 /// A potential that is a straight line through the origin.
 #[derive(Clone, Copy, Debug)]
 pub struct Line {
@@ -100,6 +164,121 @@ impl Pes for Line {
             gradient: (deriv >= 1).then(|| vec![self.slope; n_geom * n_dof]),
             hessian: (deriv >= 2).then(|| vec![0.0; n_geom * n_dof * n_dof]),
         }
+    }
+}
+
+/// The mass and the slopes at a crossing of two lines, as the probabilities contain them. The
+/// slopes can have the same sign or opposite ones.
+#[derive(Clone, Copy, Debug)]
+pub struct LinearCrossing {
+    mass: f64,
+    /// `F = sqrt(|F_0 F_1|)`.
+    mean: f64,
+    /// `dF = |F_0 - F_1|`.
+    difference: f64,
+}
+
+impl LinearCrossing {
+    /// A crossing with the geometric mean and the difference of the slopes.
+    pub fn new(mass: f64, mean: f64, difference: f64) -> Result<Self, SiError> {
+        if ![mass, mean, difference]
+            .iter()
+            .all(|value| value.is_finite() && *value > 0.0)
+        {
+            return Err(SiError::value(
+                "the mass, the mean and the difference of the slopes have to be positive",
+            ));
+        }
+        Ok(Self {
+            mass,
+            mean,
+            difference,
+        })
+    }
+
+    /// `(F^4 / (2 m dF^2))^(1/3)`, the energy that the argument of the Airy function counts in.
+    pub fn energy_unit(&self) -> f64 {
+        let ratio = self.mean * self.mean / self.difference;
+        (ratio * ratio / (2.0 * self.mass)).cbrt()
+    }
+
+    /// Logarithm of `4 pi^2 Delta^2 (2 m / (F dF))^(2/3)`.
+    fn log_scale(&self, coupling: f64) -> f64 {
+        2.0 * ln_certified(2.0 * PI * coupling.abs())
+            + 2.0 / 3.0 * ln_certified(2.0 * self.mass / (self.mean * self.difference))
+    }
+
+    /// Probability of the golden rule at `energy` from the crossing, for both passages
+    /// together. It is that of [`CrossedLines::log_exact_probability`], and zero where the
+    /// Airy function is.
+    pub fn weak_coupling_probability(&self, energy: f64, coupling: f64) -> Result<f64, SiError> {
+        let airy = airy(-energy / self.energy_unit())?;
+        let scale = exp_certified(self.log_scale(coupling) + 2.0 * airy.log_scale);
+        Ok(scale * airy.value * airy.value)
+    }
+
+    /// Probability of Landau and Zener for the two passages of the crossing,
+    /// ```text
+    /// 1 - exp(-4 pi Delta^2 / (dF v)),    v = sqrt(2 E / m),
+    /// ```
+    /// at any coupling. It is zero at and below the crossing.
+    pub fn landau_zener_probability(&self, energy: f64, coupling: f64) -> f64 {
+        if energy <= 0.0 {
+            return 0.0;
+        }
+        let velocity = (2.0 * energy / self.mass).sqrt();
+        -expm1_certified(-4.0 * PI * coupling * coupling / (self.difference * velocity))
+    }
+
+    /// Mean of [`Self::landau_zener_probability`] over `width` around `energy`. At a weak
+    /// coupling the probability is an inverse root of the energy close to the crossing, and the
+    /// value in the middle of an interval there is not its mean.
+    pub fn mean_landau_zener_probability(
+        &self,
+        energy: f64,
+        width: f64,
+        coupling: f64,
+    ) -> Result<f64, SiError> {
+        if energy > FAR * width {
+            return Ok(self.landau_zener_probability(energy, coupling));
+        }
+        let [low, high] = [-0.5, 0.5].map(|side| (energy + side * width).max(0.0).sqrt());
+        let half = 0.5 * (high - low);
+        if half == 0.0 {
+            return Ok(0.0);
+        }
+        // The root of the energy is the variable.
+        let rule = gauss_legendre_rule(ROOT_POINTS)?;
+        let terms: Vec<f64> = rule
+            .nodes
+            .iter()
+            .zip(&rule.weights)
+            .map(|(node, weight)| {
+                let root = low + half * (1.0 + node);
+                2.0 * half * weight * root * self.landau_zener_probability(root * root, coupling)
+            })
+            .collect();
+        Ok(exact_sum_f64(&terms) / width)
+    }
+
+    /// Logarithm of `k Z = int N(E) exp(-beta E) dE / 2 pi` with the probability of the golden
+    /// rule. The action of two lines is exact, so this is the thermal instanton.
+    pub fn log_thermal_flux(&self, beta: f64, coupling: f64) -> f64 {
+        let unit = self.energy_unit();
+        let reduced = beta * unit;
+        exact_sum_f64(&[
+            self.log_scale(coupling),
+            ln_certified(unit / (4.0 * PI)),
+            -0.5 * ln_certified(PI * reduced),
+            reduced.powi(3) / 12.0,
+        ])
+    }
+
+    /// Mean energy from the crossing of the flux at `beta`, which is that of the thermal
+    /// instanton. It falls without end with the temperature.
+    pub fn thermal_energy(&self, beta: f64) -> f64 {
+        let unit = self.energy_unit();
+        0.5 / beta - 0.25 * unit * (unit * beta).powi(2)
     }
 }
 
@@ -124,12 +303,18 @@ impl CrossedLines {
         Ok(Self { mass, slopes })
     }
 
-    /// `(F^4 / (2 m dF^2))^(1/3)` with `F^2 = |F_0 F_1|` and `dF = |F_0 - F_1|`, the energy
-    /// that the argument of the Airy function counts in.
-    fn energy_unit(&self) -> f64 {
+    fn crossing(&self) -> LinearCrossing {
         let [reactant, product] = self.slopes;
-        let ratio = reactant * product / (reactant - product);
-        (ratio * ratio / (2.0 * self.mass)).cbrt()
+        LinearCrossing {
+            mass: self.mass,
+            mean: (reactant * product).abs().sqrt(),
+            difference: (reactant - product).abs(),
+        }
+    }
+
+    /// [`LinearCrossing::energy_unit`].
+    fn energy_unit(&self) -> f64 {
+        self.crossing().energy_unit()
     }
 
     /// Both lines with a constant coupling.
@@ -177,9 +362,12 @@ impl CrossedLines {
                 "the exact probability is zero to rounding at this energy",
             ));
         }
-        let [reactant, product] = self.slopes;
-        let mean = (reactant * product).abs().sqrt();
-        let scale = 2.0 * self.mass / (mean * (reactant - product).abs());
+        let LinearCrossing {
+            mass,
+            mean,
+            difference,
+        } = self.crossing();
+        let scale = 2.0 * mass / (mean * difference);
         let terms = [
             2.0 * ln_certified(2.0 * PI * coupling.abs()),
             2.0 / 3.0 * ln_certified(scale),
@@ -210,6 +398,21 @@ mod tests {
         (-5.0, 0.350_761_009_024_114_3),
     ];
 
+    /// `mpmath.airyai` in 40 digits, on both sides of the start of the asymptotic series. The last
+    /// one is next to a zero.
+    const OSCILLATING_AIRY: [(f64, f64); 10] = [
+        (-10.0, 0.040_241_238_486_443_19),
+        (-15.9, -0.226_693_950_298_588_13),
+        (-16.0, -0.143_057_931_669_099_7),
+        (-16.1, -0.036_852_200_363_437_863),
+        (-30.0, -0.087_968_188_456_842_16),
+        (-100.0, 0.176_753_393_239_552_9),
+        (-1032.5, 0.095_104_142_378_151),
+        (-2e4, -0.018_490_642_668_563_353),
+        (-1e6, -0.002_191_261_141_343_057_4),
+        (-1_028.527_182_637_553_3, 3.501_468_959_784_996e-13),
+    ];
+
     #[test]
     fn the_airy_function_has_its_known_values() {
         for (z, expected) in AIRY {
@@ -221,6 +424,16 @@ mod tests {
             );
             assert!(got.error < 1e-12 * got.value.abs(), "{z}: {:e}", got.error);
         }
+        for (z, expected) in OSCILLATING_AIRY {
+            let got = airy(z).unwrap();
+            let [value, error] = [got.value, got.error].map(|own| got.log_scale.exp() * own);
+            assert!(
+                (value - expected).abs() < error,
+                "Ai({z}) = {value}, not {expected}"
+            );
+            assert!(error < 1e-6 * z.abs().powf(-0.25), "{z}: {error:e}");
+        }
+        assert!(airy(-1e12).is_err());
         let far = airy(400.0).unwrap();
         let log = far.log_scale + far.value.ln();
         // The first two terms of the asymptotic series.
@@ -230,20 +443,23 @@ mod tests {
         assert!((log - expected).abs() < 1e-7, "{log} {expected}");
     }
 
-    fn lines() -> CrossedLines {
-        CrossedLines::new(1836.0, [0.03, -0.05]).unwrap()
+    /// There is no step where the series takes over from the integral.
+    #[test]
+    fn both_forms_of_the_airy_function_agree() {
+        for j in 0..=80 {
+            let x = OSCILLATING - 4.0 + 0.1 * f64::from(j);
+            let integral = airy_integral(-x).unwrap();
+            let integral = integral.log_scale.exp() * integral.value;
+            let series = oscillating_airy(x).unwrap().value;
+            assert!(
+                (series - integral).abs() < 1e-13,
+                "{x}: {series} {integral}"
+            );
+        }
     }
 
-    /// `k Z = int N(E) exp(-beta E) dE / 2 pi` in closed form.
-    fn log_thermal_flux(lines: &CrossedLines, beta: f64, coupling: f64) -> f64 {
-        let unit = lines.energy_unit();
-        let [reactant, product] = lines.slopes;
-        let mean = (reactant * product).abs().sqrt();
-        let scale = 2.0 * lines.mass / (mean * (reactant - product).abs());
-        let reduced = beta * unit;
-        (2.0 * PI * coupling * coupling * unit).ln() + 2.0 / 3.0 * scale.ln()
-            - (2.0 * (PI * reduced).sqrt()).ln()
-            + reduced.powi(3) / 12.0
+    fn lines() -> CrossedLines {
+        CrossedLines::new(1836.0, [0.03, -0.05]).unwrap()
     }
 
     /// The transform of the exact probability is a check of its scale.
@@ -261,7 +477,7 @@ mod tests {
             })
             .collect();
         let sum = exact_sum_f64(&terms).ln();
-        let expected = log_thermal_flux(&lines, beta, coupling);
+        let expected = lines.crossing().log_thermal_flux(beta, coupling);
         assert!((sum - expected).abs() < 1e-6, "{sum} {expected}");
     }
 
@@ -282,7 +498,7 @@ mod tests {
                 (seed.hop[0], seed.tau) = (hop, time * seed.tau);
                 let mut pair = lines.pair(beta, 1e-4).unwrap();
                 let got = lobatto_golden_rule_rate(&mut pair, &seed, &options).unwrap();
-                let expected = log_thermal_flux(&lines, beta, 1e-4);
+                let expected = lines.crossing().log_thermal_flux(beta, 1e-4);
                 assert!(
                     (got.log_rate - expected).abs() < 1e-8,
                     "{reduced} {hop}: {} {expected}",
@@ -298,5 +514,53 @@ mod tests {
         assert!(CrossedLines::new(1.0, [0.1, 0.2]).is_err());
         assert!(CrossedLines::new(1.0, [0.1, 0.0]).is_err());
         assert!(CrossedLines::new(-1.0, [0.1, -0.2]).is_err());
+    }
+
+    /// The flux of the thermal instanton has its mean energy as the slope by `beta`.
+    #[test]
+    fn the_flux_has_its_mean_energy_as_its_slope() {
+        let crossing = lines().crossing();
+        let beta = 2.0 / crossing.energy_unit();
+        let step = 1e-4 * beta;
+        let [low, high] = [-step, step].map(|step| crossing.log_thermal_flux(beta + step, 1e-4));
+        let energy = crossing.thermal_energy(beta);
+        let slope = (low - high) / (2.0 * step);
+        assert!((slope / energy - 1.0).abs() < 1e-6, "{slope} {energy}");
+    }
+
+    /// High above the crossing the golden rule oscillates around the weak limit of Landau and
+    /// Zener, for slopes of either sign.
+    #[test]
+    fn the_mean_of_the_golden_rule_is_the_weak_limit_of_landau_and_zener() {
+        for difference in [0.08, 0.02] {
+            let mean = 0.0015_f64.sqrt();
+            let crossing = LinearCrossing::new(1836.0, mean, difference).unwrap();
+            let unit = crossing.energy_unit();
+            let energies = (0..20_000).map(|j| (40.0 + 0.002 * j as f64) * unit);
+            let (mut golden, mut classical) = (0.0, 0.0);
+            for energy in energies {
+                golden += crossing.weak_coupling_probability(energy, 1e-6).unwrap();
+                classical += crossing.landau_zener_probability(energy, 1e-6);
+            }
+            let ratio = golden / classical;
+            assert!((ratio - 1.0).abs() < 2e-3, "{difference}: {ratio}");
+        }
+        let crossing = lines().crossing();
+        let [wide, fine] = [1usize, 1000].map(|parts| {
+            let width = 1e-3 / parts as f64;
+            let means = (0..parts).map(|j| {
+                let middle = (j as f64 + 0.5) * width;
+                crossing
+                    .mean_landau_zener_probability(middle, width, 1e-4)
+                    .unwrap()
+            });
+            means.sum::<f64>() / parts as f64
+        });
+        assert!((wide / fine - 1.0).abs() < 1e-3, "{wide} {fine}");
+        assert_eq!(crossing.landau_zener_probability(0.0, 1e-4), 0.0);
+        let log = lines().log_exact_probability(-0.002, 1e-4).unwrap().log;
+        let linear = crossing.weak_coupling_probability(-0.002, 1e-4).unwrap();
+        assert!((linear.ln() - log).abs() < 1e-11);
+        assert!(LinearCrossing::new(1.0, 0.0, 1.0).is_err());
     }
 }

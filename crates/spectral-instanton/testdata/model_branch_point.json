@@ -1,0 +1,29 @@
+{
+  "coordinates": ["x", "y"],
+  "states": [
+    {
+      "name": "excited",
+      "energy_hartree": [
+        {"coefficient": 0.15137403529948415, "powers": {"x": 2}},
+        {"coefficient": 0.008719144433250286, "powers": {"y": 2}}
+      ],
+      "minima_bohr": [[0.0, 0.0]]
+    },
+    {
+      "name": "ground",
+      "energy_hartree": [
+        {"coefficient": -0.03104037453470019},
+        {"coefficient": 0.04576887445884105, "powers": {"x": 1}},
+        {"coefficient": 0.15137403529948415, "powers": {"x": 2}},
+        {"coefficient": 0.034876577733001145, "powers": {"y": 2}}
+      ]
+    }
+  ],
+  "couplings": [
+    {
+      "between": ["excited", "ground"],
+      "energy_hartree": [{"coefficient": 1e-5}],
+      "crossings_bohr": [[0.6781983367892108, 0]]
+    }
+  ]
+}

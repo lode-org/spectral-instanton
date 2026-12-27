@@ -331,6 +331,18 @@ impl ActionSum {
         sum
     }
 
+    /// Adds a part whose action is within `width` of `action`.
+    pub fn and(mut self, action: f64, b_int: f64, width: f64) -> Self {
+        self.action += action;
+        self.b_int += b_int;
+        self.real = self.real.plus(Span {
+            hi: action,
+            lo: 0.0,
+            error: width,
+        });
+        self
+    }
+
     /// Absolute error of reporting [`Self::action`].
     pub fn width(&self) -> Result<f64, SiError> {
         let (lo, hi) = self.real.bounds()?;

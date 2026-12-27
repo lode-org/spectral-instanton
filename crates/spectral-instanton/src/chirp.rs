@@ -375,6 +375,16 @@ impl ChirpGrid {
     pub fn nodes(&self) -> usize {
         self.m + 1
     }
+
+    /// Whether every second node is one of `coarse` and has half of its weight.
+    pub(crate) fn refines(&self, coarse: &Self) -> bool {
+        let halves = coarse.weights.iter().map(|weight| 0.5 * weight);
+        self.m == 2 * coarse.m
+            && self.beta == coarse.beta
+            && self.phi.iter().step_by(2).eq(&coarse.phi)
+            && self.rate.iter().step_by(2).eq(&coarse.rate)
+            && self.weights.iter().step_by(2).copied().eq(halves)
+    }
 }
 
 fn identity_grid(map: ChirpMap, beta: f64, m: usize) -> Result<ChirpGrid, SiError> {
@@ -670,6 +680,70 @@ pub fn evaluate<P: Pes>(
     evaluated(coeff, k_count, masses, grid, e_ts, path, got)
 }
 
+/// [`evaluate`] of a path whose evaluation on half as many panels is `coarse`.
+///
+/// The grid [refines](ChirpGrid::refines) the one of `coarse`, so the surface
+/// is asked at the new nodes only, `grid.m / 2` of them. A trapezoidal sum on
+/// the finer grid is half of the coarser one and the part of the new nodes.
+pub(crate) fn evaluate_between<P: Pes>(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    grid: &ChirpGrid,
+    e_ts: f64,
+    coarse: &ChirpEval,
+    pes: &mut P,
+) -> Result<ChirpEval, SiError> {
+    let d = masses.len();
+    let mut path = on_grid(coeff, k_count, d, grid, 0)?;
+    let slope = on_grid(coeff, k_count, d, grid, 1)?;
+    let new_of = |rows: &[f64], width: usize| -> Vec<f64> {
+        let new = rows.chunks_exact(width).skip(1).step_by(2);
+        new.flatten().copied().collect()
+    };
+    let nodes = grid.m / 2;
+    let got = pes.evaluate(&new_of(&path, d), nodes, d, 1);
+    let (energy, between) = batch(got, nodes, d)?;
+    let sum = ActionSum::new(
+        masses,
+        &new_of(&slope, d),
+        &energy,
+        e_ts,
+        &new_of(&grid.weights, 1),
+        &new_of(&grid.rate, 1),
+    )
+    .and(
+        0.5 * coarse.action,
+        0.5 * coarse.b_int,
+        0.5 * coarse.action_width,
+    );
+    let mut gradient = Vec::with_capacity(path.len());
+    for (t, x) in path.chunks_exact_mut(d).enumerate() {
+        let of_half = t / 2 * d..(t / 2 + 1) * d;
+        if t % 2 == 0 {
+            // The longer transform rounds this place in another way.
+            x.copy_from_slice(&coarse.path[of_half.clone()]);
+            gradient.extend_from_slice(&coarse.gradient[of_half]);
+        } else {
+            gradient.extend_from_slice(&between[of_half]);
+        }
+    }
+    assembled(coeff, k_count, masses, grid, sum, path, gradient)
+}
+
+/// The energies and the gradient of a batch of `nodes` geometries.
+fn batch(got: PesDeriv, nodes: usize, d: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let gradient = got
+        .gradient
+        .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
+    if got.energy.len() != nodes || gradient.len() != nodes * d {
+        return Err(SiError::value(
+            "the surface batch does not match the chirp grid",
+        ));
+    }
+    Ok((got.energy, gradient))
+}
+
 /// [`evaluate`] of a `path` for which the surface has answered `got`.
 pub(crate) fn evaluated(
     coeff: &[f64],
@@ -681,19 +755,24 @@ pub(crate) fn evaluated(
     got: PesDeriv,
 ) -> Result<ChirpEval, SiError> {
     let d = masses.len();
-    let nodes = grid.nodes();
-    let gradient = got
-        .gradient
-        .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
-    if got.energy.len() != nodes || gradient.len() != nodes * d {
-        return Err(SiError::value(
-            "the surface batch does not match the chirp grid",
-        ));
-    }
-    let pot = potential_projection(&gradient, k_count, d, grid)?;
+    let (energy, gradient) = batch(got, grid.nodes(), d)?;
+    let slope = on_grid(coeff, k_count, d, grid, 1)?;
+    let sum = ActionSum::new(masses, &slope, &energy, e_ts, &grid.weights, &grid.rate);
+    assembled(coeff, k_count, masses, grid, sum, path, gradient)
+}
+
+/// The residuals of a path beside its action.
+fn assembled(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    grid: &ChirpGrid,
+    sum: ActionSum,
+    path: Vec<f64>,
+    gradient: Vec<f64>,
+) -> Result<ChirpEval, SiError> {
+    let pot = potential_projection(&gradient, k_count, masses.len(), grid)?;
     let kin = kinetic_gradient(coeff, k_count, masses, grid)?;
-    let xphi = on_grid(coeff, k_count, d, grid, 1)?;
-    let sum = ActionSum::new(masses, &xphi, &got.energy, e_ts, &grid.weights, &grid.rate);
     if !sum.action.is_finite() || !sum.b_int.is_finite() {
         return Err(SiError::runtime("the chirped action is not finite"));
     }
@@ -1897,6 +1976,96 @@ mod tests {
                 1.0,
             ))
         }
+    }
+
+    #[test]
+    fn a_known_part_of_an_action_brings_its_width() -> Result<(), SiError> {
+        let sum = ActionSum::new(&[], &[], &[], 0.0, &[], &[]);
+        let sum = sum.and(1.0, 2.0, 0.25).and(2.0, 1.0, 0.0);
+        assert_eq!((sum.action, sum.b_int), (3.0, 3.0));
+        let width = sum.width()?;
+        assert!((0.25..0.25 + 1e-12).contains(&width), "{width}");
+        Ok(())
+    }
+
+    /// A grid with twice the panels holds every node of the other. From the
+    /// evaluation there and the nodes between them come the residuals and the
+    /// action of all nodes.
+    #[test]
+    fn an_evaluation_between_known_nodes_is_one_of_all_nodes() -> Result<(), SiError> {
+        struct Places(Quadratic, Vec<f64>);
+        impl Pes for Places {
+            fn evaluate(
+                &mut self,
+                xs: &[f64],
+                n_geom: usize,
+                n_dof: usize,
+                deriv: u8,
+            ) -> crate::pes::PesDeriv {
+                self.1.extend_from_slice(xs);
+                self.0.evaluate(xs, n_geom, n_dof, deriv)
+            }
+        }
+        let masses = [3.0, 0.5];
+        let (d, k_count, e_ts) = (2usize, 8usize, 0.1);
+        let coeff: Vec<f64> = (0..k_count * d)
+            .map(|i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.5)
+            .collect();
+        let mut lifted = coeff.clone();
+        lifted.resize(2 * k_count * d, 0.0);
+        let plain = ChirpMap::plain(0.5 * PI)?;
+        let envelope = plain.with_amplitude(AmplitudeMode::Envelope, 0.5)?;
+        for map in maps().into_iter().chain([plain, envelope]) {
+            let half = ChirpGrid::new(map, 7.0, 2 * k_count)?;
+            let grid = ChirpGrid::new(map, 7.0, 4 * k_count)?;
+            assert!(grid.refines(&half), "{map:?}");
+            assert!(!grid.refines(&grid) && !half.refines(&grid), "{map:?}");
+            assert!(!grid.refines(&ChirpGrid::new(map, 7.5, 2 * k_count)?));
+
+            let quadratic = Quadratic {
+                a: vec![-0.4, 0.1, 0.1, 0.9],
+                d,
+            };
+            let mut pes = Places(quadratic, Vec::new());
+            let mut counter = CallCounter::default();
+            let mut on = |coeff: &[f64], k_count: usize, grid: &ChirpGrid| {
+                evaluate(coeff, k_count, &masses, grid, e_ts, &mut pes, &mut counter)
+            };
+            let coarse = on(&coeff, k_count, &half)?;
+            let all = on(&lifted, 2 * k_count, &grid)?;
+            pes.1.clear();
+            let got = evaluate_between(
+                &lifted,
+                2 * k_count,
+                &masses,
+                &grid,
+                e_ts,
+                &coarse,
+                &mut pes,
+            )?;
+
+            let rows = |path: &[f64], from: usize| -> Vec<f64> {
+                let nodes = path.chunks_exact(d).skip(from).step_by(2);
+                nodes.flatten().copied().collect()
+            };
+            assert_eq!(pes.1, rows(&all.path, 1), "{map:?}");
+            assert_eq!(rows(&got.path, 1), pes.1, "{map:?}");
+            assert_eq!(rows(&got.path, 0), coarse.path, "{map:?}");
+            assert_eq!(rows(&got.gradient, 0), coarse.gradient, "{map:?}");
+            let rounding = (grid.nodes() * 2 * k_count) as f64 * f64::EPSILON;
+            for (got, all) in [
+                (&got.residual[..], &all.residual[..]),
+                (&got.residual_log_beta, &all.residual_log_beta),
+                (&[got.action, got.b_int], &[all.action, all.b_int]),
+            ] {
+                let size = all.iter().fold(0.0_f64, |size, x| size.max(x.abs()));
+                for (got, all) in got.iter().zip(all) {
+                    assert!((got - all).abs() <= rounding * size, "{map:?} {got} {all}");
+                }
+            }
+            assert!(got.action_width <= rounding * got.b_int, "{map:?}");
+        }
+        Ok(())
     }
 
     #[test]

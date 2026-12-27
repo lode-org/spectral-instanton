@@ -166,15 +166,16 @@ impl FreeMotion {
                     continue;
                 }
                 if length < NEAR_A_LINE * longest {
-                    // Both are a curvature times `length`: the force across the line.
+                    // Both are a curvature times the square of `length`.
                     let across = |vector: &Array1<f64>| combined(&turned(vector), column);
-                    let turning = norm(&across(&gradient(x)?));
+                    let turning = norm(&across(&gradient(x)?)) * length;
                     let share = (LEAST_BEND * longest / length).max(0.5);
                     let off = -across(&across(&centred));
-                    let bent = |scale: f64| bent_line(x, off.view(), scale, dimension);
-                    let ahead = gradient(bent(1.0 + share).view())?;
-                    let behind = gradient(bent(1.0 - share).view())?;
-                    let bending = norm(&across(&(ahead - behind))) / (2.0 * share);
+                    let slope = |scale: f64| -> Result<f64, SaddleError> {
+                        let (bent, along) = bent_line(x, off.view(), scale, dimension);
+                        Ok(gradient(bent.view())?.dot(&along))
+                    };
+                    let bending = (slope(1.0 + share)? - slope(1.0 - share)?).abs() / (2.0 * share);
                     if turning > FREE * bending {
                         continue;
                     }
@@ -200,16 +201,17 @@ impl From<ExternalMotion> for FreeMotion {
     }
 }
 
-/// Atoms at `x` close to a line, with their distances `off` it times `scale`.
-/// Neighbours along the line keep their distance, so that no stiff bond hides
-/// the force of a soft bend.
+/// Atoms at `x` close to a line, with their distances `off` it times `scale`,
+/// and the derivative of that by `scale`. Neighbours along the line keep their
+/// distance, so that no stiff bond hides the force of a soft bend.
 fn bent_line(
     x: ArrayView1<f64>,
     off: ArrayView1<f64>,
     scale: f64,
     dimension: usize,
-) -> Array1<f64> {
+) -> (Array1<f64>, Array1<f64>) {
     let mut bent = &x + &(&off * (scale - 1.0));
+    let mut slope = off.to_owned();
     let along = &x - &off;
     let square = |vector: &[f64]| vector.iter().map(|v| v * v).sum::<f64>();
     let between = |vector: ArrayView1<f64>, a: usize, b: usize| -> Vec<f64> {
@@ -223,12 +225,12 @@ fn bent_line(
         (0..atoms).max_by(|a, b| apart(a).total_cmp(&apart(b)))
     };
     let Some(end) = far(0) else {
-        return bent;
+        return (bent, slope);
     };
     let place = |atom: usize| square(&between(along.view(), end, atom)).sqrt();
     let mut order: Vec<usize> = (0..atoms).collect();
     order.sort_by(|&a, &b| place(a).total_cmp(&place(b)));
-    let mut shift = vec![0.0; dimension];
+    let mut shift = vec![(0.0, 0.0); dimension];
     for pair in order.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         let gap = between(along.view(), a, b);
@@ -236,16 +238,18 @@ fn bent_line(
         let left = long + wide * (1.0 - scale * scale);
         // Atoms side by side are no part of the chain.
         if wide < long && left > 0.0 {
-            let stretch = (left / long).sqrt() - 1.0;
-            for (shift, gap) in shift.iter_mut().zip(&gap) {
-                *shift += stretch * gap;
+            let stretch = (left / long).sqrt();
+            for ((shift, change), gap) in shift.iter_mut().zip(&gap) {
+                *shift += (stretch - 1.0) * gap;
+                *change -= scale * wide / (long * stretch) * gap;
             }
         }
-        for (axis, shift) in shift.iter().enumerate() {
+        for (axis, (shift, change)) in shift.iter().enumerate() {
             bent[dimension * b + axis] += shift;
+            slope[dimension * b + axis] += change;
         }
     }
-    bent
+    (bent, slope)
 }
 
 /// A surface that names its free motions, which an index check leaves out.
@@ -1020,6 +1024,90 @@ mod tests {
     }
 
     #[test]
+    fn the_distance_of_the_outer_atoms_can_hold_a_bend() -> Result<(), SiError> {
+        // A saddle with 175 degrees at the atom in the middle. The energy depends
+        // on the three distances, and none of its forces bends the atoms.
+        let half = 0.5 * 175f64.to_radians();
+        let (far, rest) = (2.7 * half.sin(), 1.35 * half.cos());
+        for miss in [-1e-3, -1e-4, 0.0, 1e-4, 1e-3] {
+            for noise in [0.0, 5e-7] {
+                let gate = two_bonds(noise, move |r, s, cosine| {
+                    let (sum, difference) = (r + s - 2.7, r - s);
+                    let apart = (r * r + s * s - 2.0 * r * s * cosine).sqrt();
+                    let pull = 20.0 * (apart - far) / apart;
+                    let energy = 12.5 * sum.powi(2) - 2.0 * difference.powi(2)
+                        + 10.0 * (apart - far).powi(2);
+                    let slopes = [
+                        25.0 * sum - 4.0 * difference + pull * (r - s * cosine),
+                        25.0 * sum + 4.0 * difference + pull * (s - r * cosine),
+                        -pull * r * s,
+                    ];
+                    (energy, slopes)
+                });
+                let x = [0.0, 0.0, 0.0, 0.5 * far, rest + miss, 0.0, far, 0.0, 0.0];
+                let (_, report) = saddle_index(gate.with_layout(Some(3), false), &x)?;
+                assert!(
+                    report.is_first_order() && report.values.len() == 3,
+                    "{miss}, {noise}: {:?}",
+                    report.values
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_hydrogen_between_two_carbons_has_index_one() -> Result<(), SiError> {
+        // A barrier for the hydrogen between two equal places, and springs for the
+        // sum of its bonds and for the distance of the carbons.
+        for degrees in [116.8f64, 160.0, 175.0, 178.0] {
+            let half = 0.5 * degrees.to_radians();
+            let far = 2.7 * half.sin();
+            for miss in [-1e-4, 0.0, 1e-4] {
+                let gate = two_bonds(0.0, move |r, s, cosine| {
+                    let (height, width, bonds, carbons, lean) = (0.4, 0.25, 25.0, 20.0, 0.5);
+                    let shift = 0.5 * (r - s);
+                    let slope = (shift / width).tanh();
+                    let bell = 1.0 - slope * slope;
+                    let apart = (r * r + s * s - 2.0 * r * s * cosine).sqrt();
+                    let sum = r + s - 2.7 - lean * shift * shift * bell;
+                    let energy = height * bell
+                        + 0.5 * bonds * sum * sum
+                        + 0.5 * carbons * (apart - far).powi(2);
+                    let by_sum = bonds * sum;
+                    let by_shift = -2.0 * height * bell * slope / width
+                        - 2.0 * by_sum * lean * shift * bell * (1.0 - shift * slope / width);
+                    let pull = carbons * (apart - far) / apart;
+                    let slopes = [
+                        by_sum + 0.5 * by_shift + pull * (r - s * cosine),
+                        by_sum - 0.5 * by_shift + pull * (s - r * cosine),
+                        -pull * r * s,
+                    ];
+                    (energy, slopes)
+                });
+                let x = [
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.5 * far,
+                    1.35 * half.cos() + miss,
+                    0.0,
+                    far,
+                    0.0,
+                    0.0,
+                ];
+                let (_, report) = saddle_index(gate.with_layout(Some(3), false), &x)?;
+                assert!(
+                    report.is_first_order() && report.values.len() == 3,
+                    "{degrees}, {miss}: {:?}",
+                    report.values
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_bent_line_keeps_the_distances_of_its_neighbours() {
         let x = [
             0.0, 0.1, 0.0, 2.6, -0.2, 0.0, 1.2, 0.05, 0.0, 3.9, 0.05, 0.0,
@@ -1030,7 +1118,10 @@ mod tests {
             (0..3).map(square).sum::<f64>().sqrt()
         };
         for scale in [-1.0, 0.0, 0.5, 1.5, 3.0] {
-            let bent = bent_line(ArrayView1::from(&x), off.view(), scale, 3);
+            let at = |scale: f64| bent_line(ArrayView1::from(&x), off.view(), scale, 3);
+            let (bent, slope) = at(scale);
+            let change = (at(scale + 1e-5).0 - at(scale - 1e-5).0) / 2e-5;
+            assert!((change - slope).iter().all(|away| away.abs() < 1e-9));
             for (a, b) in [(0, 2), (2, 1), (1, 3)] {
                 let kept = distance(ArrayView1::from(&x), a, b);
                 assert!((distance(bent.view(), a, b) - kept).abs() < 1e-12);

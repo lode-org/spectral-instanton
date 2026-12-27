@@ -10,7 +10,10 @@
 //! doi:10.1137/S0036144502417715).
 //!
 //! The change of `ln κ` at the last doubling of the points joins the bar, and
-//! the points double until that bar meets the target. The change is an estimate
+//! the points double until that bar meets the target. Two sets of points can
+//! agree by chance. The change therefore counts at least as much as the part of
+//! the Hessian that the points still miss, by the fall of its Chebyshev
+//! coefficients and by what the part before it did to `ln κ`. This is an estimate
 //! and not a bound: a feature of the curvature that is narrower than the
 //! spacing of the points is not seen.
 //!
@@ -32,6 +35,7 @@ use crate::bound::publish_cold_split;
 use crate::carried::{invariant_hessian, rigid_columns};
 use crate::chirp::ChirpMap;
 use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
+use crate::dct::cc_project;
 use crate::error::SiError;
 use crate::linalg;
 use crate::orbit_hessians;
@@ -39,8 +43,14 @@ use crate::pes::{measured_hessian, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
-/// Nested point counts. The even points of a level are the level before.
-const LEVELS: [usize; 6] = [9, 17, 33, 65, 129, 257];
+/// Nested point counts. The even points of a level are the level before. The
+/// third level is the first that can end the doubling, because the check of a
+/// level reads the change of `ln κ` at the one before.
+const LEVELS: [usize; 7] = [5, 9, 17, 33, 65, 129, 257];
+
+/// The part of the Hessian that the points miss counts this many times, because
+/// its size is extrapolated.
+const MISSING_MARGIN: f64 = 3.0;
 
 /// A refusal on fewer points may come from the interpolation. From this level
 /// on it is returned when the level before refused as well.
@@ -87,7 +97,8 @@ pub struct InterpolatedRate {
     pub rate: ColdRate,
     /// Points on the path where the Hessian was measured.
     pub nodes: usize,
-    /// `|Δ ln κ|` between the last two sets of points.
+    /// `|Δ ln κ|` between the last two sets of points, or the estimate of what
+    /// the last one still misses if that is larger.
     pub change: f64,
 }
 
@@ -98,8 +109,8 @@ pub struct InterpolatedRate {
 /// answers of the orbit search are used again. The strict route, the Jacobi
 /// flow, carried curvature and the Dirichlet-to-Neumann determinant are
 /// refused: they need the surface's own curvature or were not tested here. The
-/// route is refused with [`SiError::Coarse`] when `ln κ` still changes at 257
-/// points.
+/// route is refused with [`SiError::Coarse`] when the bar with the last change
+/// of `ln κ` is still above the target at 257 points.
 pub fn cold_ln_kappa_interpolated<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -150,10 +161,15 @@ fn converged<P: Pes>(
 ) -> Result<InterpolatedRate, SiError> {
     let session = RefCell::new(Session::new(pes, system));
     let mut previous: Option<f64> = None;
+    // The change of `ln κ` for a unit of the part of the Hessian that the
+    // points before added.
+    let mut response: Option<f64> = None;
     let mut refusal: Option<SiError> = None;
+    let mut above: Option<SiError> = None;
     let mut searched = options.curvature;
     let limit = options.ln_kappa_target;
     for (level, &nodes) in LEVELS.iter().enumerate() {
+        above = None;
         session.borrow_mut().rewind();
         let mut pass = options.reborrow(level == 0);
         let attempt = orbit_rate(
@@ -169,16 +185,23 @@ fn converged<P: Pes>(
         searched = pass.curvature;
         match attempt {
             Ok(mut rate) => {
-                if let Some(before) = previous.replace(rate.log_kappa) {
-                    let session = session.borrow();
+                let session = session.borrow();
+                let change = previous.map(|before| (rate.log_kappa - before).abs());
+                let missed = response.map(|response| response * session.fit.missing);
+                previous = Some(rate.log_kappa);
+                response = change.map(|change| change / session.fit.added);
+                refusal = None;
+                if let (Some(change), Some(missed)) = (change, missed) {
+                    // Where the points before added nothing and these miss
+                    // nothing, the product is no number and `max` takes the change.
+                    let change = change.max(MISSING_MARGIN * missed);
                     rate.forces += session.fit.gradients;
-                    let change = (rate.log_kappa - before).abs();
                     let products = session.determinant_products;
-                    if let Ok(found) = settled(rate, nodes, change, products, limit) {
-                        return Ok(found);
+                    match settled(rate, nodes, change, products, limit) {
+                        Ok(found) => return Ok(found),
+                        Err(error) => above = Some(error),
                     }
                 }
-                refusal = None;
             }
             Err(error) => {
                 let final_refusal = {
@@ -190,17 +213,17 @@ fn converged<P: Pes>(
                     return Err(error);
                 }
                 previous = None;
+                response = None;
                 refusal = Some(error);
             }
         }
     }
     options.curvature = searched;
-    Err(refusal.unwrap_or_else(|| {
-        SiError::coarse(format!(
-            "ln kappa still changes with the Hessians interpolated between {} points of the \
-             orbit; use the direct determinant",
-            LEVELS[LEVELS.len() - 1]
-        ))
+    Err(refusal.or(above).unwrap_or_else(|| {
+        SiError::coarse(
+            "one of the last three sets of points on the orbit gave no rate, so the error of \
+             the interpolation is not known; use the direct determinant",
+        )
     }))
 }
 
@@ -218,8 +241,10 @@ fn settled(
         rate.symmetry_bar,
     );
     if !split.total.is_finite() || split.total > limit {
-        return Err(SiError::runtime(format!(
-            "cold ln kappa bar {:.6e} exceeds certification bar {limit:.6e}",
+        return Err(SiError::coarse(format!(
+            "the Hessians between {nodes} points of the orbit leave an error of about \
+             {change:.3e} in ln kappa, and the bar {:.6e} with it exceeds {limit:.6e}; use the \
+             direct determinant",
             split.total
         )));
     }
@@ -424,6 +449,9 @@ struct HessianFit {
     /// One symmetric `d × d` Hessian for each point.
     measured: Vec<Vec<f64>>,
     table: HessianTable,
+    /// See [`added_and_missing`].
+    added: f64,
+    missing: f64,
     /// The geometry whose Hessian is in `hessian`.
     at: Vec<f64>,
     hessian: Vec<f64>,
@@ -495,6 +523,7 @@ impl HessianFit {
             self.measured.push(hessian);
         }
         let measured: Vec<&[f64]> = self.measured.iter().map(Vec::as_slice).collect();
+        (self.added, self.missing) = added_and_missing(&measured, &path.roots)?;
         self.table = HessianTable::new(nodes, &measured)?;
         self.at.clear();
         Ok(())
@@ -516,6 +545,34 @@ impl HessianFit {
                 .collect(),
         ))
     }
+}
+
+/// Sizes of two parts of the mass-weighted Hessian between the points, each a sum
+/// of the norms of its Chebyshev coefficients: the part that half as many points
+/// could not hold, and the part that these points still miss.
+///
+/// The second one goes on with the fall between the last two quarters of the
+/// coefficients. The noise of an engine does not fall, so it is at most as large
+/// as the last quarter.
+fn added_and_missing(measured: &[&[f64]], roots: &[f64]) -> Result<(f64, f64), SiError> {
+    let (panels, d) = (measured.len() - 1, roots.len());
+    let weighted: Vec<f64> = measured
+        .iter()
+        .flat_map(|hessian| hessian.iter().enumerate())
+        .map(|(entry, h)| h / (roots[entry / d] * roots[entry % d]))
+        .collect();
+    // A period of 2 gives the projection the scale of Chebyshev coefficients.
+    let coefficients = cc_project(&weighted, panels, panels + 1, d * d, 2.0)?;
+    let norms: Vec<f64> = coefficients.chunks_exact(d * d).map(blue_norm2).collect();
+    let (upper, last) = (panels / 2 + 1, 3 * panels / 4 + 1);
+    let near: f64 = norms[upper..last].iter().sum();
+    let far: f64 = norms[last..].iter().sum();
+    let missing = if 2.0 * far < near {
+        far * far / (near - far)
+    } else {
+        far
+    };
+    Ok((near + far, missing))
 }
 
 /// Whether each rotation about the centre of `x` moves the atoms by at least
@@ -1183,6 +1240,132 @@ mod tests {
             assert_eq!(nodes, 33);
             assert!(finer < 1.0e-2 * change, "{finer:.3e} after {change:.3e}");
         });
+    }
+
+    const PROTONS: [f64; 2] = [1837.15; 2];
+    const BARRIER: f64 = 0.015;
+
+    /// An Eckart barrier along `x` and a vibration along `y`, which is softer in
+    /// a place beside the top of the barrier.
+    struct SoftPlace {
+        frequency: f64,
+        width: f64,
+    }
+
+    impl SoftPlace {
+        /// The energy, its gradient, and its second derivatives `xx`, `xy`, `yy`.
+        fn local(&self, x: f64, y: f64) -> (f64, [f64; 2], [f64; 3]) {
+            let bell = |place: f64, width: f64| {
+                let t = (place / width).tanh();
+                let s = 1.0 - t * t;
+                [
+                    s,
+                    -2.0 * s * t / width,
+                    (4.0 * s * t * t - 2.0 * s * s) / (width * width),
+                ]
+            };
+            let top = bell(x, 0.6);
+            let soft = bell(x - 0.1, self.width).map(|part| -0.6 * part);
+            let spring = PROTONS[1] * self.frequency.powi(2);
+            let stretch = 0.5 * spring * y * y;
+            (
+                BARRIER * top[0] + stretch * (1.0 + soft[0]),
+                [
+                    BARRIER * top[1] + stretch * soft[1],
+                    spring * y * (1.0 + soft[0]),
+                ],
+                [
+                    BARRIER * top[2] + stretch * soft[2],
+                    spring * y * soft[1],
+                    spring * (1.0 + soft[0]),
+                ],
+            )
+        }
+    }
+
+    impl Pes for SoftPlace {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
+            let local: Vec<_> = xs
+                .chunks_exact(2)
+                .map(|at| self.local(at[0], at[1]))
+                .collect();
+            PesDeriv {
+                energy: local.iter().map(|point| point.0).collect(),
+                gradient: (deriv > 0).then(|| local.iter().flat_map(|point| point.1).collect()),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let [xx, xy, yy] = self.local(x[0], x[1]).2;
+            Ok(vec![xx * v[0] + xy * v[1], xy * v[0] + yy * v[1]])
+        }
+    }
+
+    /// The soft place is so narrow that 9 and 17 points give `ln κ` almost the
+    /// same error. A bar from their agreement is more than four times too small.
+    #[test]
+    fn points_that_agree_by_chance_do_not_end_the_doubling() {
+        let system = ColdSystem {
+            masses: &PROTONS,
+            x_ts: &[0.0, 0.0],
+            e_ts: BARRIER,
+            molecule: false,
+            periodic: false,
+        };
+        for (wavenumber, width, temperature, target) in [
+            (1500.0, 0.25, 93.4, LN_KAPPA_CERTIFICATION_BAR),
+            (3000.0, 0.12, 114.0, 1.0e-2),
+        ] {
+            let beta = 1.0 / (KB_DEFAULT * temperature);
+            let mut surface = SoftPlace {
+                frequency: wavenumber / 219_474.631_363_2,
+                width,
+            };
+            let direct =
+                cold_ln_kappa_with_options(&mut surface, &system, beta, ColdOptions::default())
+                    .expect("direct rate");
+            let options = ColdOptions {
+                ln_kappa_target: target,
+                ..ColdOptions::default()
+            };
+            let found = cold_ln_kappa_interpolated(&mut surface, &system, beta, options)
+                .expect("interpolated rate");
+            let miss = (found.rate.log_kappa - direct.log_kappa).abs();
+            assert!(
+                miss <= found.rate.bar,
+                "{} points: {miss:.3e} beside the bar {:.3e}",
+                found.nodes,
+                found.rate.bar
+            );
+        }
+    }
+
+    /// The coefficients of `1 / (5/4 - u)` halve from one to the next, so what
+    /// the points miss is known. Entries that do not fall miss their last quarter.
+    #[test]
+    fn the_fall_of_the_coefficients_shows_what_the_points_miss() {
+        let roots = [1.0, 2.0];
+        let parts = |hessian: &dyn Fn(f64) -> [f64; 4]| {
+            let measured: Vec<[f64; 4]> = chebyshev_lobatto(17).into_iter().map(hessian).collect();
+            let measured: Vec<&[f64]> = measured.iter().map(|h| h.as_slice()).collect();
+            added_and_missing(&measured, &roots).expect("coefficients")
+        };
+        let (added, missing) = parts(&|u| [1.0, 0.0, 0.0, 4.0].map(|size| size / (1.25 - u)));
+        // Both diagonal entries are the same after the division by the masses.
+        let after = |order: i32| 2.0_f64.sqrt() * (8.0 / 3.0) * 0.5_f64.powi(order);
+        assert!((added / after(8) - 1.0).abs() < 0.01, "{added:.3e}");
+        assert!((1.0..1.5).contains(&(missing / after(16))), "{missing:.3e}");
+
+        let (added, missing) = parts(&|u| [(16.0 * u.acos()).cos(), 0.0, 0.0, 0.0]);
+        assert!((added - 2.0).abs() < 1.0e-12, "{added}");
+        assert!((missing - 2.0).abs() < 1.0e-12, "{missing}");
+
+        let (added, missing) = parts(&|u| [u * u, u, u, 3.0]);
+        assert!(
+            added < 1.0e-14 && missing < 1.0e-14,
+            "{added:.1e} {missing:.1e}"
+        );
     }
 
     #[test]

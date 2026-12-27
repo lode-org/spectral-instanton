@@ -20,6 +20,7 @@ mod harmonic_orders;
 mod input_range;
 mod line_integral;
 mod line_paths;
+mod lowest_levels;
 mod molecule;
 mod noise;
 mod reach;
@@ -51,6 +52,7 @@ use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
 use diabatic::Diabatic;
 pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
+pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
@@ -984,11 +986,9 @@ fn energy_rows(
                 .map(|(energy, _)| fixed_energy::row(lines, energy, coupling))
                 .collect(),
         ),
-        Model::Molecule(molecule) => GoldenResults::Energies(
-            energies
-                .map(|(energy, momentum)| molecule.energy_row(energy, momentum, coupling))
-                .collect(),
-        ),
+        Model::Molecule(molecule) => {
+            GoldenResults::Energies(molecule.energy_rows(energies, coupling))
+        }
         Model::Diabatic(_) => return Err(SiError::value(DIABATIC_ENERGIES)),
     })
 }

@@ -10,6 +10,9 @@ use serde_json::Value;
 /// Bond of the reactant at its minimum and at the crossing, in angstrom.
 const MINIMUM: f64 = 1.83 * 0.529_177_210_903;
 const CROSSING: f64 = 2.2 * 0.529_177_210_903;
+/// Masses of the two hydrogen isotopes in amu.
+const LIGHT: f64 = 1.007_825_03;
+const HEAVY: f64 = 2.014_101_78;
 
 fn directory() -> PathBuf {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("two-curves");
@@ -42,7 +45,17 @@ fn command(name: &str, off: f64, wrong: i64, rows: &str) -> Output {
 }
 
 /// The command with the two engines set by the numbers of their configuration.
-fn command_engines(name: &str, off: f64, [reactant, product]: [String; 2], rows: &str) -> Output {
+fn command_engines(name: &str, off: f64, engines: [String; 2], rows: &str) -> Output {
+    command_masses(name, off, engines, LIGHT, rows)
+}
+
+fn command_masses(
+    name: &str,
+    off: f64,
+    [reactant, product]: [String; 2],
+    hydrogen: f64,
+    rows: &str,
+) -> Output {
     let place = directory().join(name);
     std::fs::create_dir_all(&place).expect("create the directory of the case");
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
@@ -63,7 +76,7 @@ fn command_engines(name: &str, off: f64, [reactant, product]: [String; 2], rows:
                 name = "two curves"
                 [model]
                 kind = "molecule"
-                masses_amu = [15.99491462, 1.00782503]
+                masses_amu = [15.99491462, {hydrogen}]
                 coupling_cm1 = 10.0
                 [model.surfaces]
                 kind = "rgpot"
@@ -197,6 +210,47 @@ fn a_file_without_a_minimum_near_it_is_refused_with_the_reason() {
         "angstrom away from it",
     ] {
         assert!(reason.contains(part), "{reason}");
+    }
+}
+
+/// The lowest level has nearly the whole rate of a single bond at these temperatures.
+///
+/// It must not be asked for more than about 0.75 of the thermal rate. The rows have the energy of
+/// the vibration only, and the level has one weight from the coldest paths. The thermal rate also
+/// has the rotation of the path, whose bond is longer than the one of the minimum, and it rises with
+/// the temperature for that reason. This rise is missing in the sum, although no level is lost.
+#[test]
+fn the_lowest_level_of_a_single_bond_has_most_of_the_thermal_rate() {
+    const LARGEST_DEMAND: f64 = 0.75;
+    for (name, hydrogen) in [("light", LIGHT), ("heavy", HEAVY)] {
+        let run = |kind: &str, rows: &str| {
+            let engines = [String::new(), String::new()];
+            let name = format!("level-{name}-{kind}");
+            report(command_masses(&name, 0.0, engines, hydrogen, rows)).expect("a report")
+        };
+        let thermal = run("thermal", "temperatures = [100.0, 200.0]");
+        let row = run("energy", "energies_kcal_mol = [5.0]")["results"][0].clone();
+        let levels = row["lowest_levels"].as_array().expect("levels");
+        assert!(
+            number(&levels[0], "energy_kcal_mol").abs() < 0.01,
+            "{row:#}"
+        );
+        for hot in thermal["results"].as_array().expect("rows") {
+            let kelvin = number(hot, "temperature_k");
+            let per_kcal_mol = 1.0 / (3.166_811_563e-6 * 627.509_474_063_1 * kelvin);
+            let of_level = |level: &Value| {
+                number(level, "weight_kcal_mol") / 627.509_474_063_1
+                    * (-per_kcal_mol * number(level, "energy_kcal_mol")).exp()
+            };
+            // The vibration has one state at these temperatures.
+            let rate = levels.iter().map(of_level).sum::<f64>()
+                / (2.0 * std::f64::consts::PI * 2.418_884_326_585_7e-17);
+            let part = rate / number(hot, "rate_per_s");
+            assert!(
+                (LARGEST_DEMAND..1.02).contains(&part),
+                "{name} at {kelvin} K: {part}"
+            );
+        }
     }
 }
 

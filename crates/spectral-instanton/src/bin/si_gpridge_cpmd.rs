@@ -1063,7 +1063,12 @@ fn shared_cbe_climb(
     });
     let (gate, mode, _) = lowest_mode(gate, &x_ts)?;
     let (mut gate, index) = saddle_index(gate, &x_ts)?;
-    if !index.is_first_order() {
+    if index.unresolved > 0 {
+        eprintln!(
+            "warning: the saddle has {} negative modes and {} modes whose sign the noise of the forces leaves open",
+            index.negative, index.unresolved
+        );
+    } else if !index.is_first_order() {
         eprintln!(
             "warning: the saddle has {} negative modes, not 1",
             index.negative

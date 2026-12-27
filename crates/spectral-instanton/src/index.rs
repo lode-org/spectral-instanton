@@ -8,7 +8,7 @@
 
 use std::sync::Mutex;
 
-use ndarray::{Array1, Array2, ArrayView1};
+use ndarray::{s, Array1, Array2, ArrayView1, ArrayView2};
 use rgsaddle::{
     index_at, IndexCheck, IndexReport, MinModeConfig, MinModeKind, MinModeSession, PointSurface,
     SaddleError,
@@ -224,13 +224,76 @@ impl<S: PointSurface> PointSurface for Loose<'_, S> {
     }
 }
 
-/// [`index_at`] with a count that is certain. The modes of `motion` are left
-/// out before the count: their curvature is zero, so noise in the gradient
-/// alone would decide their sign. A report with modes whose sign
-/// is open is [`SiError::UnresolvedMorse`], since its count is a lower bound
-/// only: a second-order point can look like a first-order saddle there. The
-/// error names the listed mode that is the hardest to place.
-pub(crate) fn settled_index<S: PointSurface>(
+/// Steps of the differences that a noisy gradient gets after the first one, by
+/// that one. The error that noise leaves in a curvature falls with the step.
+const LONGER_STEPS: [f64; 2] = [10.0, 100.0];
+
+/// Error of a curvature by the root mean square error that noise gives it. Six
+/// modes without curvature spread over 3.5 of the latter.
+const NOISE_BAR: f64 = 5.0;
+
+/// `H v` for each column `v` of `modes`, from the gradients `step` away.
+fn products<S: PointSurface>(
+    surface: &S,
+    x: ArrayView1<f64>,
+    modes: ArrayView2<f64>,
+    step: f64,
+) -> Result<Array2<f64>, SiError> {
+    let mut products = Array2::zeros(modes.raw_dim());
+    for (mode, mut product) in modes.columns().into_iter().zip(products.columns_mut()) {
+        let shift = &mode * step;
+        let ahead = surface.eval((&x + &shift).view()).map_err(failed)?.1;
+        let behind = surface.eval((&x - &shift).view()).map_err(failed)?.1;
+        product.assign(&((ahead - behind) / (2.0 * step)));
+    }
+    if products.iter().any(|value| !value.is_finite()) {
+        return Err(failed(SaddleError::NonFinite("index-check gradient")));
+    }
+    Ok(products)
+}
+
+/// Root mean square error that noise in the gradient gives an element of a
+/// product with `step`, and the evaluations that this took. The products of one
+/// mode with different steps differ by that noise. `twice` are those of `modes`
+/// with twice the step.
+fn product_noise<S: PointSurface>(
+    surface: &S,
+    x: ArrayView1<f64>,
+    modes: ArrayView2<f64>,
+    step: f64,
+    twice: &Array2<f64>,
+) -> Result<(f64, usize), SiError> {
+    const FEWEST_DIFFERENCES: usize = 8;
+    if modes.is_empty() {
+        return Ok((0.0, 0));
+    }
+    let differences = FEWEST_DIFFERENCES.div_ceil(modes.len());
+    // The error of a product falls with its step, so its weight is the square.
+    let mut mean = twice.clone();
+    let (mut weights, mut squares) = (4.0, 0.0);
+    for multiple in 3..differences + 3 {
+        let multiple = multiple as f64;
+        let away = products(surface, x, modes, multiple * step)? - &mean;
+        let weight = multiple * multiple;
+        squares += weight * weights / (weight + weights) * away.map(|away| away * away).sum();
+        weights += weight;
+        mean.scaled_add(weight / weights, &away);
+    }
+    let noise = (squares / (differences * modes.len()) as f64).sqrt();
+    Ok((noise, 2 * modes.ncols() * differences))
+}
+
+/// [`index_at`] with the modes of `motion` left out before the count: their
+/// curvature is zero, so noise in the gradient alone would decide their sign.
+///
+/// The residuals of the report become error bars. They hold the noise of the
+/// gradient, which is measured, and the change of the curvature with twice the
+/// step. A mode whose bar contains the cutoff is measured again with longer
+/// steps. One that is still open then stays in [`IndexReport::unresolved`].
+///
+/// A search that ran out of Hessian products can have missed a mode that it
+/// does not list. It is [`SiError::UnresolvedMorse`].
+pub(crate) fn counted_index<S: PointSurface>(
     surface: &S,
     x: ArrayView1<f64>,
     check: IndexCheck,
@@ -244,16 +307,83 @@ pub(crate) fn settled_index<S: PointSurface>(
             )));
         }
     }
-    let surface = Loose {
-        surface,
-        motion,
-        step: check.step,
-    };
-    let report = index_at(&surface, x, check)
-        .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
-    if report.unresolved == 0 {
-        return Ok(report);
+    let mut best: Option<IndexReport> = None;
+    let mut least = (true, usize::MAX, f64::INFINITY);
+    let (mut noise, mut evaluations) = (0.0, 0);
+    for factor in std::iter::once(1.0).chain(LONGER_STEPS) {
+        let step = factor * check.step;
+        let loose = Loose {
+            surface,
+            motion,
+            step,
+        };
+        let mut report = index_at(&loose, x, check.with_step(step)).map_err(failed)?;
+        let ran_out = report.evaluations > 2 * check.max_actions;
+        evaluations += report.evaluations;
+        // The first step takes only the modes that decide the count.
+        let listed = report.values.len();
+        let below = (report.values).partition_point(|&value| value < check.negative);
+        let probed = if best.is_none() {
+            listed.min(below + 1)
+        } else {
+            listed
+        };
+        let modes = report.vectors.slice(s![.., ..probed]);
+        let twice = products(surface, x, modes, 2.0 * step)?;
+        evaluations += 2 * probed;
+        if best.is_none() {
+            let (measured, calls) = product_noise(surface, x, modes, step, &twice)?;
+            noise = measured;
+            evaluations += calls;
+        }
+        let changes = twice.columns().into_iter().zip(modes.columns());
+        let changes: Vec<f64> = changes
+            .zip(&report.values)
+            .map(|((product, mode), value)| (mode.dot(&product) - value).abs())
+            .chain(std::iter::repeat(0.0))
+            .take(listed)
+            .collect();
+        let mut widest = 0.0f64;
+        (report.negative, report.unresolved) = (0, 0);
+        for ((bar, change), value) in (report.residuals.iter_mut().zip(changes)).zip(&report.values)
+        {
+            *bar = bar.max(NOISE_BAR * noise / factor) + change;
+            if value + *bar < check.negative {
+                report.negative += 1;
+            } else if value - *bar < check.negative {
+                report.unresolved += 1;
+                widest = widest.max(*bar);
+            }
+        }
+        if ran_out {
+            report.unresolved = report.unresolved.max(1);
+        }
+        let settled = report.unresolved == 0;
+        let open = (ran_out, report.unresolved, widest);
+        if best.is_none() || open < least {
+            (best, least) = (Some(report), open);
+        }
+        if settled {
+            break;
+        }
     }
+    let Some(mut report) = best else {
+        return Err(SiError::runtime("an index check without a step"));
+    };
+    report.evaluations = evaluations;
+    if least.0 && report.unresolved > 0 {
+        return Err(open_index(&report, check));
+    }
+    Ok(report)
+}
+
+fn failed(err: SaddleError) -> SiError {
+    SiError::runtime(format!("rgsaddle index: {err}"))
+}
+
+/// The refusal of a report with open modes. It names the listed mode that is the
+/// hardest to place.
+fn open_index(report: &IndexReport, check: IndexCheck) -> SiError {
     let overlap = |&(value, residual): &(f64, f64)| residual - (value - check.negative).abs();
     let (value, residual) = report
         .values
@@ -262,16 +392,34 @@ pub(crate) fn settled_index<S: PointSurface>(
         .zip(report.residuals.iter().copied())
         .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
         .unwrap_or((f64::NAN, f64::NAN));
-    Err(SiError::unresolved_morse(
-        report.negative,
-        report.unresolved,
-        residual,
-        value.abs(),
-    ))
+    SiError::unresolved_morse(report.negative, report.unresolved, residual, value.abs())
 }
 
-/// Projected index at `x`, using [`IndexCheck::first_order`]. An index that
-/// stays open within its limit of Hessian products is refused with
+/// [`counted_index`] with a count that is certain. A report with modes whose
+/// sign is open is [`SiError::UnresolvedMorse`], since its count is a lower
+/// bound only: a second-order point can look like a first-order saddle there.
+pub(crate) fn settled_index<S: PointSurface>(
+    surface: &S,
+    x: ArrayView1<f64>,
+    check: IndexCheck,
+    motion: FreeMotion,
+) -> Result<IndexReport, SiError> {
+    let report = counted_index(surface, x, check, motion)?;
+    if report.unresolved > 0 {
+        return Err(open_index(&report, check));
+    }
+    Ok(report)
+}
+
+/// Projected index at `x`, using [`IndexCheck::first_order`].
+///
+/// Noise in the forces can hide the sign of a soft mode. Such a mode is
+/// measured again with longer steps. If its sign is still open, the report has
+/// it in [`IndexReport::unresolved`], and [`IndexReport::negative`] counts the
+/// other modes only: read both, or [`IndexReport::is_first_order`]. The
+/// `residuals` of the report are the error bars of its `values`, and a mode is
+/// open when `value - bar < -1e-4 <= value + bar`. An index that stays open
+/// because the limit of Hessian products is spent is refused with
 /// [`SiError::UnresolvedMorse`].
 ///
 /// Declare a free molecule or a periodic cell with
@@ -289,7 +437,7 @@ where
     let surface = GateSurface {
         gate: Mutex::new(gate),
     };
-    let report = settled_index(
+    let report = counted_index(
         &surface,
         ArrayView1::from(x),
         IndexCheck::first_order(),
@@ -651,10 +799,9 @@ mod tests {
             assert_eq!(report.values.len(), 3, "{noise}: {:?}", report.values);
         }
         let (gate, x) = noisy_triangle(5e-7);
-        assert!(matches!(
-            saddle_index(gate, &x),
-            Err(SiError::UnresolvedMorse { .. })
-        ));
+        let (_, report) = saddle_index(gate, &x)?;
+        assert!(report.negative == 1 && report.unresolved > 0);
+        assert!(!report.is_first_order(), "{:?}", report.values);
         Ok(())
     }
 
@@ -731,6 +878,73 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// The report of a declared molecule with a curvature of -0.8 and one of
+    /// about `soft`, in units of the bend, whose forces have errors of `noise`.
+    fn soft_bend(soft: f64, noise: f64, draw: usize) -> Result<IndexReport, SiError> {
+        let gate = two_bonds(noise, move |r, s, cosine| {
+            let (sum, difference) = (r + s - 2.7, r - s);
+            let energy = 5.0 * sum.powi(2) - 0.2 * difference.powi(2) + 0.5 * soft * cosine.powi(2);
+            let slopes = [
+                10.0 * sum - 0.4 * difference,
+                10.0 * sum + 0.4 * difference,
+                soft * cosine,
+            ];
+            (energy, slopes)
+        });
+        // The geometry decides the errors, so each draw is another place.
+        let place = 1e-3 * draw as f64;
+        let x = [1.35 + place, 0.0, 0.0, place, 0.0, 0.0, place, 1.35, 0.0];
+        Ok(saddle_index(gate.with_layout(Some(3), false), &x)?.1)
+    }
+
+    #[test]
+    fn noise_never_gives_a_soft_mode_the_wrong_sign() -> Result<(), SiError> {
+        for soft in [0.05, -0.05] {
+            let exact = soft_bend(soft, 0.0, 0)?;
+            let index = 1 + usize::from(soft < 0.0);
+            assert_eq!((exact.negative, exact.unresolved), (index, 0));
+            for noise in [1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2] {
+                for draw in 0..50 {
+                    let report = soft_bend(soft, noise, draw)?;
+                    let known = (report.negative, report.unresolved);
+                    assert!(
+                        known.0 <= index && index <= known.0 + known.1,
+                        "{soft}, {noise}, {draw}: {known:?}, {:?}",
+                        report.values
+                    );
+                    assert!(noise > 1e-4 || known.1 == 0, "{soft}, {noise}, {draw}");
+                    for ((value, bar), exact) in
+                        (report.values.iter().zip(&report.residuals)).zip(&exact.values)
+                    {
+                        assert!((value - exact).abs() <= *bar, "{value} +- {bar}, {exact}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_mode_within_the_noise_comes_with_its_bar() -> Result<(), SiError> {
+        let report = soft_bend(0.05, 1e-2, 0)?;
+        assert_eq!(report.negative, 0, "{:?}", report.values);
+        assert!(report.unresolved > 0 && !report.is_first_order());
+        let open = (report.values.iter().zip(&report.residuals))
+            .filter(|&(value, bar)| value - bar < -1e-4 && -1e-4 <= value + bar);
+        assert_eq!(open.count(), report.unresolved);
+        Ok(())
+    }
+
+    #[test]
+    fn a_gradient_that_is_not_finite_further_away_is_refused() {
+        let gate = RgpotGate::new(|x: &[f64]| {
+            let far = x[0].abs().max(x[1].abs()) > 1.5e-4;
+            let slope = if far { f64::NAN } else { x[1] };
+            Ok((0.0, vec![-x[0], slope]))
+        });
+        assert!(saddle_index(gate, &[0.0; 2]).is_err());
     }
 
     #[test]

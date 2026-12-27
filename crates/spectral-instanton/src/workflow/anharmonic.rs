@@ -99,6 +99,9 @@ pub struct AnharmonicSummary {
     pub refusal: Option<String>,
     #[serde(skip)]
     parts: Parts,
+    /// `β/β_c` of the row. [`finish`] takes `parts`, and the warning comes after it.
+    #[serde(skip)]
+    ratio: Option<f64>,
 }
 
 /// Sums of which those of the reactants are not taken off.
@@ -305,7 +308,10 @@ pub(super) fn of_path<P: Pes>(
     let mut sum = || -> Result<AnharmonicSummary, SiError> {
         let angle = turn.map(|turn| Turn::new(turn, pes, system)).transpose()?;
         let rigid = Rigid::of(pes, system)?;
-        let mut summary = AnharmonicSummary::default();
+        let mut summary = AnharmonicSummary {
+            ratio: Some(beta / rigid.beta_c),
+            ..AnharmonicSummary::default()
+        };
         let held = match (&angle, bend) {
             (Some(angle), _) => Some(Held::Turn(angle)),
             (None, true) => Some(Held::Bend),
@@ -657,10 +663,11 @@ type Reactants = Result<Vec<(String, PathSum)>, String>;
 /// reliable. No size of the row shows this, so the value stays.
 pub(super) fn warn_in_the_cold(results: &mut [RateRecord]) {
     for row in results {
-        let Some(ratio) = row.uniform.as_ref().map(|own| own.temperature_ratio) else {
+        let Some(own) = &mut row.anharmonic else {
             continue;
         };
-        let Some(own) = &mut row.anharmonic else {
+        // The uniform rate has this ratio too, but a run can leave that rate out.
+        let Some(ratio) = own.ratio.map(|ratio| 1.0 / ratio) else {
             continue;
         };
         if own.correction.is_none() || ratio >= COLDEST_RATIO {
@@ -1022,7 +1029,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workflow::{crossover::UniformSummary, execute, run_generic_monitored, SurfaceSnapshot};
+    use crate::workflow::{execute, run_generic_monitored, SurfaceSnapshot};
     use crate::AsymmetricEckart;
     use std::f64::consts::PI;
 
@@ -1032,12 +1039,9 @@ mod tests {
     fn a_correction_far_below_the_crossover_keeps_its_value_and_has_a_warning() {
         let settled = |ratio, correction, warning: Option<&str>| {
             let mut row = RateRecord {
-                uniform: Some(UniformSummary {
-                    temperature_ratio: ratio,
-                    ..UniformSummary::default()
-                }),
                 anharmonic: Some(AnharmonicSummary {
                     correction,
+                    ratio: Some(1.0 / ratio),
                     ln_kappa: correction,
                     warning: warning.map(str::to_string),
                     ..AnharmonicSummary::default()
@@ -1214,6 +1218,17 @@ mod tests {
                 last = Some(error);
             }
         }
+    }
+
+    #[test]
+    fn a_finished_row_still_knows_how_far_below_the_crossover_it_is() {
+        let mut rows = Asymmetric::new(12.0, -1.0).rows(&[1.6, 2.0]);
+        warn_in_the_cold(&mut rows);
+        let own = rows.into_iter().map(|row| row.anharmonic.unwrap());
+        let warnings: Vec<_> = own.map(|own| own.warning).collect();
+        assert_eq!(warnings[0], None);
+        let cold = warnings[1].as_ref().expect("a warning");
+        assert!(cold.contains("not reliable at 0.50"), "{cold}");
     }
 
     /// A surface can fail after any of its calls, also between the orbit of a row

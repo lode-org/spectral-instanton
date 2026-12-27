@@ -626,11 +626,21 @@ fn eliminate(
     })
 }
 
-/// Reduces the links, outer end first, onto the inner vertex of each in turn.
-pub(crate) fn sweep(links: &[Link]) -> Result<Chain, SiError> {
-    let first = links
-        .first()
-        .ok_or_else(|| SiError::value("a panel needs at least one element"))?;
+/// What one link adds to a sweep.
+struct Step {
+    state: ChainState,
+    /// `None` at the first link.
+    transfer: Option<Transfer>,
+    /// `ln |det P|`. The first Dirichlet value is zero.
+    pivot_logs: Ends<f64>,
+    /// `ln |det K_oi|`.
+    coupling_log: f64,
+    /// First-order roundoff bound of what the link adds to `ln |det Δ|`.
+    log_error: f64,
+}
+
+/// The step at the outer end, and [`Chain::outer_error`].
+fn first_step(first: &Link) -> Result<(Step, f64), SiError> {
     let n = first.oo.nrows();
     let clean = Array2::<f64>::zeros((n, n));
     let end = resolve(&first.oo, DtnStage::Pivot)?;
@@ -640,41 +650,36 @@ pub(crate) fn sweep(links: &[Link]) -> Result<Chain, SiError> {
     let outer_error = (neumann.transfer_error * frobenius(&first.oi) + first.roundoff * reach)
         / delta.log_scale.exp()
         + gamma(n + 2) * frobenius(&first.oi) * reach / delta.log_scale.exp();
-    let mut chain = Chain {
-        states: Vec::with_capacity(links.len()),
-        transfers: Vec::with_capacity(links.len() - 1),
+    let step = Step {
+        state: ChainState {
+            lambda: symmetrized(&first.ii),
+            delta,
+            majorant: Ends {
+                dirichlet: shifted(clean, first.roundoff),
+                neumann: neumann.majorant,
+            },
+            negative: Ends {
+                dirichlet: 0,
+                neumann: end.negative,
+            },
+            stretch: 0.0,
+        },
+        transfer: None,
         pivot_logs: Ends {
-            dirichlet: vec![0.0],
-            neumann: vec![end.log_abs],
+            dirichlet: 0.0,
+            neumann: end.log_abs,
         },
-        coupling_logs: vec![first.coupling_log],
-        log_errors: vec![2.0 * first.coupling_error + neumann.log_error],
-        outer_error,
+        coupling_log: first.coupling_log,
+        log_error: 2.0 * first.coupling_error + neumann.log_error,
     };
-    chain.states.push(ChainState {
-        lambda: symmetrized(&first.ii),
-        delta,
-        majorant: Ends {
-            dirichlet: shifted(clean, first.roundoff),
-            neumann: neumann.majorant,
-        },
-        negative: Ends {
-            dirichlet: 0,
-            neumann: end.negative,
-        },
-        stretch: 0.0,
-    });
-    for link in &links[1..] {
-        chain.push(link)?;
-    }
-    Ok(chain)
+    Ok((step, outer_error))
 }
 
-impl Chain {
-    fn push(&mut self, link: &Link) -> Result<(), SiError> {
-        let previous = &self.states[self.states.len() - 1];
-        let difference = previous.delta.value();
-        let p_d = &previous.lambda + &symmetrized(&link.oo);
+impl ChainState {
+    /// The step from this state over the next link inwards.
+    fn step(&self, link: &Link) -> Result<Step, SiError> {
+        let difference = self.delta.value();
+        let p_d = &self.lambda + &symmetrized(&link.oo);
         let p_n = symmetrized(&(&p_d + &difference));
         let pivot_d = resolve(&p_d, DtnStage::Pivot)?;
         // Once Δ drops below the last bit of P_D the two ends share a pivot.
@@ -684,43 +689,124 @@ impl Chain {
             Some(resolve(&p_n, DtnStage::Pivot)?)
         };
         let pivot_n = own.as_ref().unwrap_or(&pivot_d);
-        let d = eliminate(&pivot_d, row_sum(&p_d), link, &previous.majorant.dirichlet)?;
-        let n = eliminate(pivot_n, row_sum(&p_n), link, &previous.majorant.neumann)?;
-        let delta = n.transfer.t().dot(&previous.delta.unit).dot(&d.transfer);
+        let d = eliminate(&pivot_d, row_sum(&p_d), link, &self.majorant.dirichlet)?;
+        let n = eliminate(pivot_n, row_sum(&p_n), link, &self.majorant.neumann)?;
+        let delta = n.transfer.t().dot(&self.delta.unit).dot(&d.transfer);
         // With `M = −Δ`, `|F_N y|²_M` exceeds the length of `y` in the next
         // metric by at most the largest eigenvalue of `P_N⁻¹ P_D = I + P_N⁻¹ M`.
         let excess = match &own {
             Some(pivot) => -pivot.solve(&difference)?.diag().sum(),
             None => 0.0,
         };
-        let state = ChainState {
-            lambda: symmetrized(&(&link.ii - &d.schur)),
-            delta: Difference::new(&symmetrized(&delta), previous.delta.log_scale)?,
-            majorant: Ends {
-                dirichlet: d.majorant,
-                neumann: n.majorant,
+        Ok(Step {
+            state: Self {
+                lambda: symmetrized(&(&link.ii - &d.schur)),
+                delta: Difference::new(&symmetrized(&delta), self.delta.log_scale)?,
+                majorant: Ends {
+                    dirichlet: d.majorant,
+                    neumann: n.majorant,
+                },
+                negative: Ends {
+                    dirichlet: self.negative.dirichlet + pivot_d.negative,
+                    neumann: self.negative.neumann + pivot_n.negative,
+                },
+                stretch: self.stretch + excess.max(0.0).ln_1p(),
             },
-            negative: Ends {
-                dirichlet: previous.negative.dirichlet + pivot_d.negative,
-                neumann: previous.negative.neumann + pivot_n.negative,
+            pivot_logs: Ends {
+                dirichlet: pivot_d.log_abs,
+                neumann: pivot_n.log_abs,
             },
-            stretch: previous.stretch + excess.max(0.0).ln_1p(),
+            coupling_log: link.coupling_log,
+            log_error: 2.0 * link.coupling_error + d.log_error + n.log_error,
+            transfer: Some(Transfer {
+                dirichlet: d.transfer,
+                neumann: own.is_some().then_some(n.transfer),
+                error: Ends {
+                    dirichlet: d.transfer_error,
+                    neumann: n.transfer_error,
+                },
+            }),
+        })
+    }
+}
+
+/// The logarithms of one link in `|det(−Δ)| = Π (det K_oi)² / Π |det P_N det P_D|`.
+fn link_factors(coupling: f64, dirichlet: f64, neumann: f64) -> [f64; 4] {
+    [coupling, coupling, -dirichlet, -neumann]
+}
+
+/// Sum of the logarithms of [`link_factors`], and a first-order bound of its roundoff
+/// with that of the links.
+fn log_sum(factors: &[f64], link_errors: &[f64]) -> (f64, f64) {
+    let rounding = linalg::EPS * factors.iter().map(|term| term.abs()).sum::<f64>();
+    (
+        exact_sum_f64(factors),
+        exact_sum_f64(link_errors) + rounding,
+    )
+}
+
+/// Reduces the links, outer end first, onto the inner vertex of each in turn.
+pub(crate) fn sweep(links: &[Link]) -> Result<Chain, SiError> {
+    let first = links
+        .first()
+        .ok_or_else(|| SiError::value("a panel needs at least one element"))?;
+    let (step, outer_error) = first_step(first)?;
+    let mut chain = Chain {
+        states: Vec::with_capacity(links.len()),
+        transfers: Vec::with_capacity(links.len() - 1),
+        pivot_logs: Ends::default(),
+        coupling_logs: Vec::with_capacity(links.len()),
+        log_errors: Vec::with_capacity(links.len()),
+        outer_error,
+    };
+    chain.push(step);
+    for link in &links[1..] {
+        chain.push(chain.states[chain.states.len() - 1].step(link)?);
+    }
+    Ok(chain)
+}
+
+/// A [`sweep`] that keeps the state at its last link only.
+///
+/// A chain of `n` elements in `dim` coordinates has about `10 n dim²` numbers, and with many
+/// elements and coordinates they are most of the memory of a determinant.
+pub(crate) struct ChainEnd {
+    pub state: ChainState,
+    log_factors: Vec<f64>,
+    log_errors: Vec<f64>,
+}
+
+impl ChainEnd {
+    /// The sweep up to `link`, which follows `before`. The first one has nothing before it.
+    pub fn after(before: Option<Self>, link: &Link) -> Result<Self, SiError> {
+        let (step, mut log_factors, mut log_errors) = match before {
+            None => (first_step(link)?.0, Vec::new(), Vec::new()),
+            Some(end) => (end.state.step(link)?, end.log_factors, end.log_errors),
         };
-        self.pivot_logs.dirichlet.push(pivot_d.log_abs);
-        self.pivot_logs.neumann.push(pivot_n.log_abs);
-        self.coupling_logs.push(link.coupling_log);
-        self.log_errors
-            .push(2.0 * link.coupling_error + d.log_error + n.log_error);
-        self.transfers.push(Transfer {
-            dirichlet: d.transfer,
-            neumann: own.is_some().then_some(n.transfer),
-            error: Ends {
-                dirichlet: d.transfer_error,
-                neumann: n.transfer_error,
-            },
-        });
-        self.states.push(state);
-        Ok(())
+        let Ends { dirichlet, neumann } = step.pivot_logs;
+        log_factors.extend(link_factors(step.coupling_log, dirichlet, neumann));
+        log_errors.push(step.log_error);
+        Ok(Self {
+            state: step.state,
+            log_factors,
+            log_errors,
+        })
+    }
+
+    /// [`Chain::log_abs_det_delta`] after the last link.
+    pub fn log_abs_det_delta(&self) -> (f64, f64) {
+        log_sum(&self.log_factors, &self.log_errors)
+    }
+}
+
+impl Chain {
+    fn push(&mut self, step: Step) {
+        self.pivot_logs.dirichlet.push(step.pivot_logs.dirichlet);
+        self.pivot_logs.neumann.push(step.pivot_logs.neumann);
+        self.coupling_logs.push(step.coupling_log);
+        self.log_errors.push(step.log_error);
+        self.transfers.extend(step.transfer);
+        self.states.push(step.state);
     }
 
     /// The logarithms of the factors of
@@ -728,19 +814,13 @@ impl Chain {
     pub fn log_factors(&self, last: usize) -> Vec<f64> {
         let Ends { dirichlet, neumann } = &self.pivot_logs;
         (0..=last)
-            .flat_map(|link| {
-                let coupling = self.coupling_logs[link];
-                [coupling, coupling, -dirichlet[link], -neumann[link]]
-            })
+            .flat_map(|link| link_factors(self.coupling_logs[link], dirichlet[link], neumann[link]))
             .collect()
     }
 
     /// `ln |det(−Δ)|` after link `last`, and a first-order bound of its roundoff.
     pub fn log_abs_det_delta(&self, last: usize) -> (f64, f64) {
-        let terms = self.log_factors(last);
-        let rounding = linalg::EPS * terms.iter().map(|term| term.abs()).sum::<f64>();
-        let error = exact_sum_f64(&self.log_errors[..=last]);
-        (exact_sum_f64(&terms), error + rounding)
+        log_sum(&self.log_factors(last), &self.log_errors[..=last])
     }
 
     /// The panel's part of `V_Dᵀ Δ V_N` after link `last`.

@@ -1,7 +1,8 @@
-//! `golden-rule` with rgpot engines takes the minimum of the reactant from the surface.
+//! `golden-rule` with rgpot engines takes the minimum of the reactant from the surface, and the
+//! noise of their forces into the error.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -34,9 +35,14 @@ fn engine() -> &'static Path {
     })
 }
 
-/// The report for a file whose bond is longer than that of the minimum by `off` angstrom, or
-/// what the command says instead. `wrong` is the call of the reactant from another state.
-fn run(name: &str, off: f64, wrong: i64, rows: &str) -> Result<Value, String> {
+/// The command for a file whose bond is longer than that of the minimum by `off` angstrom.
+/// `wrong` is the call of the reactant from another state.
+fn command(name: &str, off: f64, wrong: i64, rows: &str) -> Output {
+    command_engines(name, off, [format!("{wrong}"), String::new()], rows)
+}
+
+/// The command with the two engines set by the numbers of their configuration.
+fn command_engines(name: &str, off: f64, [reactant, product]: [String; 2], rows: &str) -> Output {
     let place = directory().join(name);
     std::fs::create_dir_all(&place).expect("create the directory of the case");
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
@@ -44,8 +50,8 @@ fn run(name: &str, off: f64, wrong: i64, rows: &str) -> Result<Value, String> {
         let [x, y, z] = [0.48, 0.6, 0.64].map(|part| part * bond);
         write(file, format!("2\n\nO 0 0 0\nH {x} {y} {z}\n"));
     }
-    write("reactant.txt", format!("reactant {wrong}"));
-    write("product.txt", "product".into());
+    write("reactant.txt", format!("reactant {reactant}"));
+    write("product.txt", format!("product {product}"));
     let engine = engine().display();
     write(
         "config.toml",
@@ -68,11 +74,24 @@ fn run(name: &str, off: f64, wrong: i64, rows: &str) -> Result<Value, String> {
             "#
         ),
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+    Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("golden-rule")
         .arg(place.join("config.toml"))
         .output()
-        .expect("run spectral-instanton");
+        .expect("run spectral-instanton")
+}
+
+/// The report of [`command`], or what it says instead.
+fn run(name: &str, off: f64, wrong: i64, rows: &str) -> Result<Value, String> {
+    report(command(name, off, wrong, rows))
+}
+
+/// The report with the two engines set by the numbers of their configuration.
+fn run_engines(name: &str, off: f64, engines: [String; 2], rows: &str) -> Result<Value, String> {
+    report(command_engines(name, off, engines, rows))
+}
+
+fn report(output: Output) -> Result<Value, String> {
     serde_json::from_slice(&output.stdout)
         .map_err(|_| String::from_utf8_lossy(&output.stderr).into_owned())
 }
@@ -132,6 +151,26 @@ fn a_rate_does_not_depend_on_the_distance_of_the_file_from_the_minimum() {
     }
 }
 
+#[test]
+fn the_report_has_every_call_that_the_engines_count() {
+    for (name, off) in [("at", 0.0), ("off", 0.02)] {
+        let rows = "temperatures = [200.0, 600.0]";
+        let output = command(&format!("calls-{name}"), off, -1, rows);
+        let counted: u64 = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter_map(|line| line.strip_prefix("engine calls: ")?.parse::<u64>().ok())
+            .sum();
+        let report: Value = serde_json::from_slice(&output.stdout).expect("a report");
+        let rows = report["results"].as_array().expect("rows");
+        let named: u64 = std::iter::once(&report["molecule"])
+            .chain(rows)
+            .map(|part| part["engine_calls"].as_u64().expect("a count"))
+            .sum();
+        assert!(counted > 0);
+        assert_eq!(named, counted, "{name}: {report:#}");
+    }
+}
+
 /// One wrong call at every position of the search for the minimum.
 #[test]
 fn a_call_of_another_state_does_not_move_the_minimum() {
@@ -158,5 +197,50 @@ fn a_file_without_a_minimum_near_it_is_refused_with_the_reason() {
         "angstrom away from it",
     ] {
         assert!(reason.contains(part), "{reason}");
+    }
+}
+
+/// The error holds what the noise of the forces does, and without noise it is as narrow as
+/// that of the path.
+#[test]
+fn the_error_holds_the_noise_of_the_forces() {
+    for (kind, rows, log, error, noise, seeds) in [
+        (
+            "thermal",
+            "temperatures = [200.0]",
+            "ln_rate",
+            "ln_rate_error",
+            1e-5,
+            12,
+        ),
+        (
+            "energy",
+            "energies_kcal_mol = [5.0]",
+            "ln_cumulative_probability",
+            "ln_error",
+            1e-6,
+            3,
+        ),
+    ] {
+        let row = |level: f64, seed: u64| {
+            let name = format!("noise-{kind}-{level:e}-{seed}");
+            let engines = [(); 2].map(|()| format!("-1 {level} {seed}"));
+            let report = run_engines(&name, 0.0, engines, rows).expect("a report");
+            let row = &report["results"][0];
+            [log, error, "noise_bar"].map(|field| number(row, field))
+        };
+        let [exact, narrow, rounding] = row(0.0, 0);
+        assert!(rounding < 1e-2 * narrow, "{kind}: {rounding:e} {narrow:e}");
+        let found: Vec<[f64; 3]> = (1..=seeds).map(|seed| row(noise, seed)).collect();
+        for [log, error, bar] in &found {
+            assert!((log - exact).abs() <= *error, "{kind}: {log} {error:e}");
+            assert!(bar < error, "{kind}: {bar:e} {error:e}");
+        }
+        let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {
+            (found.iter().map(|row| values(row).powi(2)).sum::<f64>() / seeds as f64).sqrt()
+        };
+        // The bar is three times the standard deviation.
+        let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
+        assert!((1.5..8.0).contains(&ratio), "{kind}: {ratio}");
     }
 }

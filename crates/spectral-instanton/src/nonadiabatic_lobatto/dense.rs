@@ -9,6 +9,17 @@ pub(super) fn symmetrize(a: &Array2<f64>) -> Array2<f64> {
     (a + &a.t()) * 0.5
 }
 
+/// [`symmetrize`] without a second matrix.
+pub(super) fn symmetrize_in_place(a: &mut Array2<f64>) {
+    for i in 0..a.nrows() {
+        a[[i, i]] = (a[[i, i]] + a[[i, i]]) * 0.5;
+        for j in 0..i {
+            let mean = (a[[i, j]] + a[[j, i]]) * 0.5;
+            (a[[i, j]], a[[j, i]]) = (mean, mean);
+        }
+    }
+}
+
 pub(crate) fn row_major(a: &Array2<f64>) -> Vec<f64> {
     a.iter().copied().collect()
 }

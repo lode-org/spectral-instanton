@@ -70,15 +70,9 @@ fn main() {
         if jobs_done(&out) {
             continue;
         }
-        let frame = match cpmd::read_con(&geom) {
-            Ok(frame) => frame,
-            Err(error) => {
-                eprintln!("CON error: {error}");
-                std::process::exit(2);
-            }
-        };
+        let frame = con_or_exit(cpmd::read_con(&geom));
         let t0 = Instant::now();
-        let (energy, forces) = eng.force(&frame);
+        let (energy, forces) = con_or_exit(eng.force(&frame));
         if rank0 {
             cpmd::write_point_result(&out, energy, &forces);
             let fmax = forces.iter().fold(0.0f64, |m, v| m.max(v.abs()));
@@ -89,6 +83,13 @@ fn main() {
             );
         }
     }
+}
+
+fn con_or_exit<T>(result: Result<T, cpmd::ConError>) -> T {
+    result.unwrap_or_else(|error| {
+        eprintln!("CON error: {error}");
+        std::process::exit(2);
+    })
 }
 
 /// A result file that exists and is not empty.

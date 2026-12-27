@@ -6487,6 +6487,13 @@ where
     }
     let step = half / nodes as f64;
     let mut prop = open_propagator(problem, pes, options, None)?;
+    prop.pes.expect_hessians(
+        &mut (1..nodes).map(|node| {
+            let tau = step * node as f64;
+            (tau, (problem.orbit_at)(tau))
+        }),
+        half,
+    )?;
     let axes = identity_columns(problem.dim, 1.0);
     let mut curvature = |tau: f64| -> Result<Vec<f64>, SiError> {
         let x = (problem.orbit_at)(tau)?;

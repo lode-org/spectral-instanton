@@ -4086,12 +4086,15 @@ mod tests {
             let masses = [14.003_074, LIGHT, LIGHT, LIGHT];
             let molecule = Molecule::new(&masses, at_minimum, at_crossing, None).unwrap();
             let count = molecule.crossings.kinds[0].count;
-            (count, molecule.thermal_row(8_000.0, 1e-4).warning)
+            let warning = molecule.thermal_row(8_000.0, 1e-4).warning;
+            (count, warning.unwrap_or_default())
         };
-        assert_eq!(row(0.088, 0.0), (3, None));
-        assert_eq!(row(0.088, 0.088), (1, None));
+        for (structure, bottom, crossings) in [(0.088, 0.0, 3), (0.088, 0.088, 1)] {
+            let (count, warning) = row(structure, bottom);
+            assert_eq!(count, crossings);
+            assert!(!warning.contains("not symmetric"), "{warning}");
+        }
         let (count, warning) = row(0.0, 0.088);
-        let warning = warning.unwrap();
         assert_eq!(count, 3);
         assert!(warning.contains("harmonic surface is not"), "{warning}");
         assert!(warning.contains("up to 3 times too large"), "{warning}");

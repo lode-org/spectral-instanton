@@ -134,7 +134,14 @@ pub(super) fn cut<P: Pes>(
         let kelvin = super::effective_temperature(config, row.temperature_k);
         let energies = match (known(level, kelvin), own) {
             (Err(reason), _) => Err(reason),
-            (Ok(()), None) => Err("this temperature has no orbit of its own".to_string()),
+            (Ok(()), None) => match whole_rate(row) {
+                Ok(()) => {
+                    summary.refusal = Some("this temperature has no orbit of its own".to_string());
+                    row.reactant_level = Some(summary);
+                    continue;
+                }
+                Err(reason) => Err(reason.to_string()),
+            },
             (Ok(()), Some(own)) => {
                 let whole = whole_rate(row);
                 let (energies, calls) = counted(pes, &mut monitor, |pes| {

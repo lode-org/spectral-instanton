@@ -113,7 +113,8 @@ impl Energies {
     }
 }
 
-/// `ln A` and `h` of some orbits as polynomials in `ln β`.
+/// `ln A` and `h` of some orbits as polynomials in `β_c/β`. Both go to a constant
+/// in the cold, where a polynomial in `ln β` swings between and beyond orbits.
 struct Band {
     middle: f64,
     half: f64,
@@ -123,12 +124,12 @@ struct Band {
 
 impl Band {
     fn through(orbits: &[OwnOrbit]) -> Result<Self, SiError> {
-        let ends = (orbits[0].ratio.ln(), orbits[orbits.len() - 1].ratio.ln());
+        let ends = (1.0 / orbits[0].ratio, 1.0 / orbits[orbits.len() - 1].ratio);
         let (middle, half) = (0.5 * (ends.0 + ends.1), 0.5 * (ends.1 - ends.0));
         let at = |read: &dyn Fn(&OwnOrbit) -> f64| -> Vec<(f64, f64)> {
             orbits
                 .iter()
-                .map(|orbit| ((orbit.ratio.ln() - middle) / half, read(orbit)))
+                .map(|orbit| ((1.0 / orbit.ratio - middle) / half, read(orbit)))
                 .collect()
         };
         Ok(Self {
@@ -137,7 +138,7 @@ impl Band {
             ln_a: fit_polynomial(
                 orbits.len(),
                 &at(&|orbit| orbit.ln_a),
-                &at(&|orbit| orbit.slope * orbit.ratio * half),
+                &at(&|orbit| -orbit.slope * orbit.ratio * orbit.ratio * half),
             )?,
             h: fit_polynomial(orbits.len() - 1, &at(&|orbit| orbit.h), &[])?,
         })
@@ -145,16 +146,16 @@ impl Band {
 
     fn alone(orbit: &OwnOrbit) -> Self {
         Self {
-            middle: orbit.ratio.ln(),
+            middle: 1.0 / orbit.ratio,
             half: 1.0,
-            ln_a: vec![orbit.ln_a, orbit.slope * orbit.ratio],
+            ln_a: vec![orbit.ln_a, -orbit.slope * orbit.ratio * orbit.ratio],
             h: vec![orbit.h],
         }
     }
 
     /// The action gap, and `ln κ` without it.
     fn parts(&self, ratio: f64) -> [f64; 2] {
-        let x = (ratio.ln() - self.middle) / self.half;
+        let x = (1.0 / ratio - self.middle) / self.half;
         let (ln_a, delta) = (horner(&self.ln_a, x), ratio - 1.0);
         [
             ln_a.exp() * delta * delta / ratio,

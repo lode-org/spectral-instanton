@@ -36,8 +36,18 @@ pub enum GeneralizedNaRefusal {
         path: f64,
         minimum: f64,
     },
+    /// Both wells are closed, and the correlation function still has the fraction `remaining`
+    /// of its size when they have moved for half a period `half_period`. It then comes back
+    /// before it is gone, so its integral over time has no value and there is no rate.
+    NoDecay { remaining: f64, half_period: f64 },
     /// The next order of the integral over time is `next_order` times the rate.
     TimeIntegral { next_order: f64 },
+    /// These branches have no value at the position `x_alpha` of the dividing surface, so
+    /// their part of the rate is unknown.
+    Unresolved {
+        x_alpha: f64,
+        refused: Vec<RefusedBranch>,
+    },
     /// The contributions of the branches cancel.
     Cancelled { x_alpha: f64 },
     /// The rate still changes by the fraction `change` when the elements of a panel are
@@ -51,9 +61,14 @@ impl fmt::Display for GeneralizedNaRefusal {
             Self::Invalid(error) => write!(f, "{error}"),
             Self::NoRate { x_alpha, refused } => {
                 write!(f, "no branch has a rate at x_alpha = {x_alpha:.6e}")?;
-                refused
-                    .iter()
-                    .try_for_each(|r| write!(f, "; {}: {}", r.branch, r.reason))
+                write_branches(f, refused)
+            }
+            Self::Unresolved { x_alpha, refused } => {
+                write!(
+                    f,
+                    "the rate would miss branches without a value at x_alpha = {x_alpha:.6e}"
+                )?;
+                write_branches(f, refused)
             }
             Self::NoMaximum {
                 branches,
@@ -87,6 +102,16 @@ impl fmt::Display for GeneralizedNaRefusal {
                  {:+.0} %",
                 100.0 * change
             ),
+            Self::NoDecay {
+                remaining,
+                half_period,
+            } => write!(
+                f,
+                "the correlation function does not decay: it still has {:.0} % of its size after \
+                 half a period of the wells, at t = {half_period:.6e}, and then comes back, so a \
+                 rate is not defined",
+                100.0 * remaining
+            ),
             Self::TimeIntegral { next_order } => write!(
                 f,
                 "the next order of the integral over time is {next_order:+.1} times the rate, so \
@@ -102,6 +127,12 @@ impl fmt::Display for GeneralizedNaRefusal {
             ),
         }
     }
+}
+
+fn write_branches(f: &mut fmt::Formatter<'_>, refused: &[RefusedBranch]) -> fmt::Result {
+    refused
+        .iter()
+        .try_for_each(|r| write!(f, "; {}: {}", r.branch, r.reason))
 }
 
 impl std::error::Error for GeneralizedNaRefusal {
@@ -153,6 +184,9 @@ pub enum Refusal {
     NoAmplitude,
     /// The action has no minimum near the path.
     Unstable,
+    /// The action does not change in one direction of the path, as for the moment of a hop at
+    /// low temperature, so the path has no Gaussian fluctuations.
+    Free,
     /// The Newton iteration stopped with this decrement, in units of the square root of
     /// `hbar`.
     NotConverged { decrement: f64 },
@@ -167,6 +201,7 @@ impl fmt::Display for Refusal {
         match self {
             Self::NoAmplitude => f.write_str("the electronic amplitude vanishes on the path"),
             Self::Unstable => f.write_str("the action has no minimum near the path"),
+            Self::Free => f.write_str("the action does not change in one direction of the path"),
             Self::NotConverged { decrement } => {
                 write!(
                     f,

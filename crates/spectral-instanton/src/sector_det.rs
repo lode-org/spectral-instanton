@@ -121,8 +121,8 @@ use crate::error::{GoldenRefusal, SectorRefusal, SiError};
 use crate::linalg;
 use crate::pes::Pes;
 use crate::two_word::{
-    complement, determinant, extrapolate, logarithm, orthonormalise, precise, quotient, FrameStep,
-    Product,
+    add_scaled, complement, determinant, divide, extrapolate, logarithm, orthonormalise, precise,
+    quotient, FrameStep, Product,
 };
 use std::collections::{HashMap, VecDeque};
 use twofloat::TwoFloat;
@@ -1093,9 +1093,7 @@ fn absorb_inverse_axpy(
     let (done, rest) = aux.split_at_mut(j);
     let (source, target) = (&done[i], &mut rest[0]);
     if aux_log[i] == 0.0 && aux_log[j] == 0.0 {
-        for (slot, term) in target.iter_mut().zip(source) {
-            *slot -= coefficient * *term;
-        }
+        add_scaled(target, -coefficient, source);
         return Ok(());
     }
     let delta = aux_log[i] - aux_log[j];
@@ -1159,9 +1157,7 @@ fn absorb_inverse_norm(
     }
     let predicted = max_abs / norm_f;
     if aux_log[j] == 0.0 && (1.0e-200..=1.0e200).contains(&predicted) {
-        for value in &mut aux[j] {
-            *value = quotient(*value, norm);
-        }
+        divide(&mut aux[j], norm);
         return Ok(());
     }
     let shift = if aux_log[j] == 0.0 {
@@ -2115,24 +2111,18 @@ where
             for (a_coeff, b_coeff) in a_coeffs.iter().zip(b_coeffs) {
                 let da = TwoFloat::from(*a_coeff * h);
                 for (y_col, p_col) in y.iter_mut().zip(&p) {
-                    for i in 0..dim {
-                        y_col[i] += da * p_col[i];
-                    }
+                    add_scaled(y_col, da, p_col);
                 }
                 tau += *a_coeff * h;
                 let f = self.curvature_frame(tau, &y)?;
                 let db = TwoFloat::from(*b_coeff * h);
                 for (p_col, f_col) in p.iter_mut().zip(&f) {
-                    for i in 0..dim {
-                        p_col[i] += db * f_col[i];
-                    }
+                    add_scaled(p_col, db, f_col);
                 }
             }
             let da_last = TwoFloat::from(a_coeffs[b_coeffs.len()] * h);
             for (y_col, p_col) in y.iter_mut().zip(&p) {
-                for i in 0..dim {
-                    y_col[i] += da_last * p_col[i];
-                }
+                add_scaled(y_col, da_last, p_col);
             }
             det *= orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
         }
@@ -2166,16 +2156,12 @@ where
         if dirichlet {
             let wp = self.curvature_frame(start, &p)?;
             for (p_col, wp_col) in p.iter_mut().zip(&wp) {
-                for i in 0..dim {
-                    p_col[i] += scale * wp_col[i];
-                }
+                add_scaled(p_col, scale, wp_col);
             }
         } else {
             let wy = self.curvature_frame(start, &y)?;
             for (y_col, wy_col) in y.iter_mut().zip(&wy) {
-                for i in 0..dim {
-                    y_col[i] -= scale * wy_col[i];
-                }
+                add_scaled(y_col, -scale, wy_col);
             }
         }
         let mut det = orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
@@ -2184,24 +2170,18 @@ where
             for stage in 0..3 {
                 let da = TwoFloat::from(a_coeffs[stage] * h);
                 for (y_col, p_col) in y.iter_mut().zip(&p) {
-                    for i in 0..dim {
-                        y_col[i] += da * p_col[i];
-                    }
+                    add_scaled(y_col, da, p_col);
                 }
                 tau += a_coeffs[stage] * h;
                 let f = self.curvature_frame(tau, &y)?;
                 let db = TwoFloat::from(b_coeffs[stage] * h);
                 for (p_col, f_col) in p.iter_mut().zip(&f) {
-                    for i in 0..dim {
-                        p_col[i] += db * f_col[i];
-                    }
+                    add_scaled(p_col, db, f_col);
                 }
             }
             let da_last = TwoFloat::from(a_coeffs[3] * h);
             for (y_col, p_col) in y.iter_mut().zip(&p) {
-                for i in 0..dim {
-                    y_col[i] += da_last * p_col[i];
-                }
+                add_scaled(y_col, da_last, p_col);
             }
             det *= orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
         }
@@ -2211,10 +2191,8 @@ where
         for ((y_col, p_col), (wy_col, wp_col)) in
             y.iter_mut().zip(&mut p).zip(wy_end.iter().zip(&wp_end))
         {
-            for i in 0..dim {
-                y_col[i] += scale * wy_col[i];
-                p_col[i] -= scale * wp_col[i];
-            }
+            add_scaled(y_col, scale, wy_col);
+            add_scaled(p_col, -scale, wp_col);
         }
         det *= orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
         Ok((y, p, det.ln(), r_inv, r_log))
@@ -2261,33 +2239,25 @@ where
             let mut tau = start + h * step as f64;
             let db0 = TwoFloat::from(b_coeffs[0] * h);
             for (p_col, f_col) in p.iter_mut().zip(&f) {
-                for i in 0..dim {
-                    p_col[i] += db0 * f_col[i];
-                }
+                add_scaled(p_col, db0, f_col);
             }
             for stage in 0..a_coeffs.len() {
                 let da = TwoFloat::from(a_coeffs[stage] * h);
                 for (y_col, p_col) in y.iter_mut().zip(&p) {
-                    for i in 0..dim {
-                        y_col[i] += da * p_col[i];
-                    }
+                    add_scaled(y_col, da, p_col);
                 }
                 tau += a_coeffs[stage] * h;
                 f = self.curvature_frame(tau, &y)?;
                 if stage + 1 < a_coeffs.len() {
                     let db = TwoFloat::from(b_coeffs[stage + 1] * h);
                     for (p_col, f_col) in p.iter_mut().zip(&f) {
-                        for i in 0..dim {
-                            p_col[i] += db * f_col[i];
-                        }
+                        add_scaled(p_col, db, f_col);
                     }
                 }
             }
             let db_last = TwoFloat::from(b_coeffs[6] * h);
             for (p_col, f_col) in p.iter_mut().zip(&f) {
-                for i in 0..dim {
-                    p_col[i] += db_last * f_col[i];
-                }
+                add_scaled(p_col, db_last, f_col);
             }
             det *= orthonormalise_quad(&mut y, &mut p, &mut f, &mut r_inv, &mut r_log)?;
         }
@@ -2564,13 +2534,11 @@ where
             }
             let curvature = std::mem::take(&mut next);
             next = Vec::with_capacity(curvature.len());
-            for (j, curvature_column) in curvature.iter().enumerate() {
-                let mut col = vec![TwoFloat::from(0.0); dim];
-                for i in 0..dim {
-                    col[i] = TwoFloat::from(2.0) * block.cur[j][i] - block.prev[j][i]
-                        + TwoFloat::from(h * h) * curvature_column[i];
-                }
-                next.push(col);
+            for ((cur, prev), curvature) in block.cur.iter().zip(&block.prev).zip(&curvature) {
+                let mut column: Vec<TwoFloat> = prev.iter().map(|value| -*value).collect();
+                add_scaled(&mut column, TwoFloat::from(2.0), cur);
+                add_scaled(&mut column, TwoFloat::from(h * h), curvature);
+                next.push(column);
             }
             if n < steps {
                 block.prev = std::mem::take(&mut block.cur);
@@ -2891,10 +2859,8 @@ fn matmul_precise(
     let mut out = vec![TwoFloat::from(0.0); rows * cols];
     for r in 0..rows {
         for k in 0..inner {
-            let l = left[r * inner + k];
-            for c in 0..cols {
-                out[r * cols + c] += l * right[k * cols + c];
-            }
+            let row = &right[k * cols..][..cols];
+            add_scaled(&mut out[r * cols..][..cols], left[r * inner + k], row);
         }
     }
     out

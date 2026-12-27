@@ -5,8 +5,13 @@
 //! good to `2⁻⁵³` only. The logarithm corrects a one-word start through
 //! `exp(−x)`, whose argument reduction leaves the range of the polynomial for
 //! a negative argument: above `√2` the error reaches `1.6e-11`.
+//!
+//! Whole columns go to the vector kernels of `rgsafemath`. The operators of
+//! `twofloat` work on one number at a time, and call a function for each fused
+//! multiply-add in a build for any x86-64 processor.
 
 use crate::error::SiError;
+use rgsafemath_core::{dd_axpy, dd_divide, dd_dot};
 use std::ops::MulAssign;
 use twofloat::consts::LN_2;
 use twofloat::TwoFloat;
@@ -14,6 +19,40 @@ use twofloat::TwoFloat;
 /// A two-word number as one word.
 pub(crate) fn precise(value: TwoFloat) -> f64 {
     value.hi() + value.lo()
+}
+
+const _: () = assert!(
+    size_of::<TwoFloat>() == size_of::<[f64; 2]>()
+        && align_of::<TwoFloat>() == align_of::<[f64; 2]>()
+);
+
+/// The two words of every number of a column, the higher one first.
+fn words(column: &[TwoFloat]) -> &[[f64; 2]] {
+    // SAFETY: `TwoFloat` is `repr(C)` with the fields `hi` and `lo`, both
+    // `f64`, which is the layout of `[f64; 2]`.
+    unsafe { std::slice::from_raw_parts(column.as_ptr().cast(), column.len()) }
+}
+
+/// [`words`] of a column that changes.
+fn words_mut(column: &mut [TwoFloat]) -> &mut [[f64; 2]] {
+    // SAFETY: as in `words`, and any two `f64` make a `TwoFloat`.
+    unsafe { std::slice::from_raw_parts_mut(column.as_mut_ptr().cast(), column.len()) }
+}
+
+/// `y += a x` for two columns.
+pub(crate) fn add_scaled(y: &mut [TwoFloat], a: TwoFloat, x: &[TwoFloat]) {
+    dd_axpy([a.hi(), a.lo()], words(x), words_mut(y));
+}
+
+/// `y /= a` for a column.
+pub(crate) fn divide(y: &mut [TwoFloat], a: TwoFloat) {
+    dd_divide(words_mut(y), [a.hi(), a.lo()]);
+}
+
+/// `x · y`.
+pub(crate) fn dot(x: &[TwoFloat], y: &[TwoFloat]) -> TwoFloat {
+    let [hi, lo] = dd_dot(words(x), words(y));
+    TwoFloat::new_add(hi, lo)
 }
 
 /// `a / b` to about `16 u²`, `u = 2⁻⁵³`: algorithm 17 of Joldes, Muller and
@@ -125,12 +164,11 @@ pub(crate) fn determinant(mut a: Vec<TwoFloat>, n: usize) -> Option<Product> {
         }
         let diagonal = a[column * n + column];
         det *= diagonal;
-        for row in (column + 1)..n {
-            let factor = quotient(a[row * n + column], diagonal);
-            for entry in (column + 1)..n {
-                let above = a[column * n + entry];
-                a[row * n + entry] -= factor * above;
-            }
+        let (above, below) = a.split_at_mut((column + 1) * n);
+        let pivot_row = &above[column * n + column + 1..];
+        for row in below.chunks_exact_mut(n) {
+            let factor = quotient(row[column], diagonal);
+            add_scaled(&mut row[column + 1..], -factor, pivot_row);
         }
     }
     Some(det)
@@ -155,15 +193,9 @@ impl FrameStep {
         match self {
             Self::Subtract { j, i, factor } => {
                 let (done, rest) = other.split_at_mut(j);
-                for (value, term) in rest[0].iter_mut().zip(&done[i]) {
-                    *value -= factor * *term;
-                }
+                add_scaled(&mut rest[0], -factor, &done[i]);
             }
-            Self::Divide { j, norm } => {
-                for value in &mut other[j] {
-                    *value = quotient(*value, norm);
-                }
-            }
+            Self::Divide { j, norm } => divide(&mut other[j], norm),
         }
     }
 }
@@ -176,27 +208,18 @@ pub(crate) fn orthonormalise(
     bottom: &mut [Vec<TwoFloat>],
     mut follow: impl FnMut(FrameStep) -> Result<(), SiError>,
 ) -> Result<Product, SiError> {
-    let zero = TwoFloat::from(0.0);
     let mut det = Product::one();
     for j in 0..top.len() {
         for _pass in 0..2 {
             for i in 0..j {
-                let left = top[i].iter().zip(&bottom[i]);
-                let right = top[j].iter().zip(&bottom[j]);
-                let factor = left
-                    .zip(right)
-                    .fold(zero, |sum, ((a, b), (c, d))| sum + *a * *c + *b * *d);
+                let factor = dot(&top[i], &top[j]) + dot(&bottom[i], &bottom[j]);
                 let step = FrameStep::Subtract { j, i, factor };
                 step.apply(top);
                 step.apply(bottom);
                 follow(step)?;
             }
         }
-        let norm = top[j]
-            .iter()
-            .zip(&bottom[j])
-            .fold(zero, |sum, (a, b)| sum + *a * *a + *b * *b)
-            .sqrt();
+        let norm = (dot(&top[j], &top[j]) + dot(&bottom[j], &bottom[j])).sqrt();
         let length = precise(norm);
         if !(length > 0.0 && length.is_finite()) {
             return Err(SiError::runtime(
@@ -215,47 +238,45 @@ pub(crate) fn orthonormalise(
 /// An orthonormal basis of the complement of the orthonormal columns `q` in
 /// `dim` dimensions, row-major with one basis vector in each column.
 pub(crate) fn complement(q: &[Vec<TwoFloat>], dim: usize) -> Result<Vec<TwoFloat>, SiError> {
-    let zero = TwoFloat::from(0.0);
     let kept = dim
         .checked_sub(q.len())
         .ok_or_else(|| SiError::value("more zero modes than propagated directions"))?;
     let mut basis = q.to_vec();
+    // The squared length of the part of each coordinate axis outside the span.
+    let mut outside = vec![TwoFloat::from(1.0); dim];
+    let take_out = |outside: &mut [TwoFloat], column: &[TwoFloat]| {
+        for (rest, value) in outside.iter_mut().zip(column) {
+            *rest -= *value * *value;
+        }
+    };
+    for column in &basis {
+        take_out(&mut outside, column);
+    }
     for _ in 0..kept {
         // The coordinate axis that keeps most of its length.
-        let mut best: Option<(f64, TwoFloat, Vec<TwoFloat>)> = None;
-        for axis in 0..dim {
-            let mut candidate = vec![zero; dim];
-            candidate[axis] = TwoFloat::from(1.0);
-            for _pass in 0..2 {
-                for vector in &basis {
-                    let projection = vector
-                        .iter()
-                        .zip(&candidate)
-                        .fold(zero, |sum, (a, b)| sum + *a * *b);
-                    for (value, term) in candidate.iter_mut().zip(vector) {
-                        *value -= projection * *term;
-                    }
-                }
-            }
-            let square = candidate
-                .iter()
-                .fold(zero, |sum, value| sum + *value * *value);
-            let length = precise(square);
-            if best.as_ref().is_none_or(|(old, _, _)| length > *old) {
-                best = Some((length, square, candidate));
+        let mut best = 0;
+        for axis in 1..dim {
+            if precise(outside[axis]) > precise(outside[best]) {
+                best = axis;
             }
         }
-        let (length, square, mut column) =
-            best.ok_or_else(|| SiError::runtime("the complement has no coordinate candidate"))?;
+        let mut column = vec![TwoFloat::from(0.0); dim];
+        column[best] = TwoFloat::from(1.0);
+        for _pass in 0..2 {
+            for vector in &basis {
+                let projection = dot(vector, &column);
+                add_scaled(&mut column, -projection, vector);
+            }
+        }
+        let square = dot(&column, &column);
+        let length = precise(square);
         if !(length > 0.0 && length.is_finite()) {
             return Err(SiError::runtime(
                 "the complement lost its independent direction",
             ));
         }
-        let norm = square.sqrt();
-        for value in &mut column {
-            *value = quotient(*value, norm);
-        }
+        divide(&mut column, square.sqrt());
+        take_out(&mut outside, &column);
         basis.push(column);
     }
     let columns = &basis[q.len()..];
@@ -287,6 +308,40 @@ mod tests {
     use super::*;
     use rgsafemath_core::exact_dot_f64;
     use twofloat::consts::LN_10;
+
+    #[test]
+    fn a_column_goes_to_the_kernels_with_the_higher_word_first() {
+        let tiny = 2.0_f64.powi(-60);
+        let mut column = vec![TwoFloat::new_add(1.0, tiny), TwoFloat::new_add(-3.0, tiny)];
+        assert_eq!(words(&column), [[1.0, tiny], [-3.0, tiny]]);
+        words_mut(&mut column)[1] = [5.0, -tiny];
+        assert_eq!((column[1].hi(), column[1].lo()), (5.0, -tiny));
+    }
+
+    #[test]
+    fn a_column_gets_the_bits_that_its_numbers_get_one_by_one() {
+        let bits = |column: &[TwoFloat]| -> Vec<_> {
+            let words = |x: &TwoFloat| (x.hi().to_bits(), x.lo().to_bits());
+            column.iter().map(words).collect()
+        };
+        let number = |k: usize| TwoFloat::from(2.0 + 0.37 * k as f64).sqrt();
+        for n in 0..20 {
+            let x: Vec<_> = (0..n).map(number).collect();
+            let y: Vec<_> = (0..n).map(|k| -number(3 * k + 1)).collect();
+            let a = number(n + 7);
+            let mut sum = y.clone();
+            add_scaled(&mut sum, a, &x);
+            let want: Vec<_> = x.iter().zip(&y).map(|(x, y)| *y + a * *x).collect();
+            assert_eq!(bits(&sum), bits(&want), "{n} sums");
+            let mut ratio = y.clone();
+            divide(&mut ratio, a);
+            let want: Vec<_> = y.iter().map(|y| quotient(*y, a)).collect();
+            assert_eq!(bits(&ratio), bits(&want), "{n} ratios");
+            let want = x.iter().zip(&y).map(|(x, y)| *x * *y);
+            let error = want.fold(dot(&x, &y), |rest, product| rest - product);
+            assert!(error.hi().abs() < 1e-29, "{n} products: {:e}", error.hi());
+        }
+    }
 
     #[test]
     fn a_quotient_keeps_the_second_word() {

@@ -1904,7 +1904,7 @@ dependencies = [
 [[package]]
 name = "rgsafemath-core"
 version = "0.14.1"
-source = "git+https://github.com/OmniPotentRPC/rgsafemath?rev=e98eb974bcff7d5313d741712b4d30a78e419d67#e98eb974bcff7d5313d741712b4d30a78e419d67"
+source = "git+https://github.com/OmniPotentRPC/rgsafemath?rev=ab0b8b59e19b5efe22e6ee5eaf34caa7dbfb2ba7#ab0b8b59e19b5efe22e6ee5eaf34caa7dbfb2ba7"
 dependencies = [
  "ndarray",
 ]

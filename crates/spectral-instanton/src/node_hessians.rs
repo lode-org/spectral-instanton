@@ -355,6 +355,16 @@ impl<P: Pes> Pes for SecondWay<'_, P> {
         self.0.evaluate(xs, n_geom, n_dof, deriv)
     }
 
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        self.0.try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.0
             .independent_product(x, v)?
@@ -974,6 +984,62 @@ mod tests {
         nodes.measure_again();
         assert!(matches!(nodes.independent_product(&BENT, &v), Ok(None)));
         assert_eq!((nodes.products, nodes.gradients), (3, 1));
+    }
+
+    /// Springs that refuse every gradient after the first one.
+    struct OneGradient(TwoWays, bool);
+
+    impl Pes for OneGradient {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            self.0.evaluate(xs, n, d, deriv)
+        }
+
+        fn try_evaluate(
+            &mut self,
+            xs: &[f64],
+            n: usize,
+            d: usize,
+            deriv: u8,
+        ) -> Result<PesDeriv, SiError> {
+            if std::mem::replace(&mut self.1, true) {
+                return Err(SiError::runtime("no gradient here"));
+            }
+            Ok(self.0.evaluate(xs, n, d, deriv))
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.0.product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.0.independent_product(x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_refused_gradient_refuses_the_second_hessian() {
+        let springs = Springs {
+            generation: 0,
+            stiffness: 0.3,
+        };
+        let mut surface = OneGradient(TwoWays(springs, Some(1e-3)), false);
+        let mut nodes = NodeHessians::new(&mut surface, true, true);
+        let v = [0.1, 0.9, 0.0, -0.1, -0.9, 0.0, 0.0, 0.0, 0.0];
+        nodes.product(&BENT, &v).expect("product");
+        nodes.measure_again();
+        let refused = nodes.independent_product(&BENT, &v).expect_err("a refusal");
+        assert!(
+            refused.to_string().contains("no gradient here"),
+            "{refused}"
+        );
     }
 
     /// The coupled well with noise in each product, the same one for a repeated

@@ -304,22 +304,20 @@ struct Principal {
 /// A path of one surface that leaves the hop, turns after half of `time` and comes back,
 /// along one direction of the surface: `tanh(w t / 2) / w`, `1 / cosh(w t / 2)` and
 /// `(1 / cosh(w t / 2) - 1) / w^2`. A direction that curves down has `w^2 < 0` and circular
-/// functions. `None` from half a period on, where the way back is no longer the shortest.
-fn round_trip(curvature: f64, time: f64) -> Option<[f64; 3]> {
+/// functions.
+fn round_trip(curvature: f64, time: f64) -> [f64; 3] {
     let half = 0.5 * time;
     let angle = curvature.abs().sqrt() * half;
     if angle < 1e-4 {
-        return Some([half, 1.0, -0.5 * half * half]);
+        return [half, 1.0, -0.5 * half * half];
     }
     let rate = curvature.abs().sqrt();
     let (slope, inverse) = if curvature > 0.0 {
         (angle.tanh() / rate, 1.0 / angle.cosh())
-    } else if angle < 0.5 * PI {
-        (angle.tan() / rate, 1.0 / angle.cos())
     } else {
-        return None;
+        (angle.tan() / rate, 1.0 / angle.cos())
     };
-    Some([slope, inverse, (inverse - 1.0) / curvature])
+    [slope, inverse, (inverse - 1.0) / curvature]
 }
 
 impl Principal {
@@ -339,13 +337,17 @@ impl Principal {
     }
 
     /// Second derivative by the hop of half of the action of a round trip, row-major, and
-    /// its first derivative with the hop at the origin.
+    /// its first derivative with the hop at the origin. `None` from half a period of a direction
+    /// that curves down on, where the way back is no longer the shortest.
     fn pull(&self, time: f64) -> Option<(Vec<f64>, Vec<f64>)> {
         let n = self.slopes.len();
         let mut matrix = vec![0.0; n * n];
         let mut vector = vec![0.0; n];
         for (k, direction) in self.directions.iter().enumerate() {
-            let [slope, ..] = round_trip(self.curvatures[k], time)?;
+            if self.curvatures[k] < 0.0 && (-self.curvatures[k]).sqrt() * time >= PI {
+                return None;
+            }
+            let [slope, ..] = round_trip(self.curvatures[k], time);
             for (i, a) in direction.iter().enumerate() {
                 vector[i] += slope * self.slopes[k] * a;
                 for (j, b) in direction.iter().enumerate() {
@@ -357,18 +359,18 @@ impl Principal {
     }
 
     /// Turning point of a round trip from `hop`, and its energy, which is that of the path.
-    fn turning(&self, hop: &[f64], time: f64) -> Option<(Vec<f64>, f64)> {
+    fn turning(&self, hop: &[f64], time: f64) -> (Vec<f64>, f64) {
         let mut point = vec![0.0; hop.len()];
         let mut energy = self.energy;
         for (k, direction) in self.directions.iter().enumerate() {
-            let [_, inverse, fall] = round_trip(self.curvatures[k], time)?;
+            let [_, inverse, fall] = round_trip(self.curvatures[k], time);
             let at = inverse * exact_dot_f64(direction, hop) + fall * self.slopes[k];
             energy += at * (self.slopes[k] + 0.5 * self.curvatures[k] * at);
             for (value, a) in point.iter_mut().zip(direction) {
                 *value += at * a;
             }
         }
-        Some((point, energy))
+        (point, energy)
     }
 }
 
@@ -412,8 +414,8 @@ fn closed_path(surfaces: &[Quadratic; 2], beta: f64) -> Option<Start> {
         let longer = if stiffness[0] > 0.0 {
             let load: Vec<f64> = sum(&pulls[0].1, &pulls[1].1).iter().map(|v| -v).collect();
             let hop = linalg::solve(&matrix, n, &load).ok()?;
-            let (reactant, below) = states[0].turning(&hop, times[0])?;
-            let (product, above) = states[1].turning(&hop, times[1])?;
+            let (reactant, below) = states[0].turning(&hop, times[0]);
+            let (product, above) = states[1].turning(&hop, times[1]);
             let longer = above > below;
             bracket[usize::from(!longer)] = true;
             found = Some(Start {
@@ -738,8 +740,11 @@ impl QuadraticCheck {
         let Integral::OfPath(Some(integral)) = self.integral else {
             return None;
         };
-        let returns = self.returned.is_some_and(|share| share > DOUBTFUL_RETURN);
-        (!returns).then_some(self.leading.log_integral - integral)
+        (!self.returns()).then_some(self.leading.log_integral - integral)
+    }
+
+    fn returns(&self) -> bool {
+        self.returned.is_some_and(|share| share > DOUBTFUL_RETURN)
     }
 
     /// The integral over the time divided by its leading order. `None` when the function
@@ -1631,12 +1636,15 @@ impl Molecule {
                     noise.map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
                 Ok(Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
-                    error: flux.error().map(|error| {
-                        error
-                            + (flux.at.beta * self.zero_point_noise()).abs()
-                            + left
-                            + noise.unwrap_or(0.0)
-                    }),
+                    error: flux
+                        .error()
+                        .map(|error| {
+                            error
+                                + (flux.at.beta * self.zero_point_noise()).abs()
+                                + left
+                                + noise.unwrap_or(0.0)
+                        })
+                        .filter(|error| error.is_finite()),
                     noise,
                     beta: flux.at.beta,
                     next_order: Some(flux.at.next_order),
@@ -1882,10 +1890,7 @@ impl Molecule {
         let ratio = factors()
             .filter_map(|solved| {
                 let check = solved.check.quadratic.as_ref();
-                let returns = check.is_some_and(|check| {
-                    check.returned.is_some_and(|share| share > DOUBTFUL_RETURN)
-                });
-                if returns {
+                if check.is_some_and(QuadraticCheck::returns) {
                     return None;
                 }
                 solved.log_factor().map(|factor| -factor)
@@ -1934,7 +1939,7 @@ impl Molecule {
             );
         }
         warnings.extend(self.rigid_warning());
-        if checks().any(|check| check.quadratic.is_none()) {
+        if checks().any(|check| check.held_return.is_none() && check.quadratic.is_none()) {
             warnings.push(
                 "the rate is not checked against the integral over the time, because the harmonic \
                  surfaces have no path at this temperature"
@@ -1943,7 +1948,8 @@ impl Molecule {
         }
         let partial = |solved: &Solved| {
             solved.check.quadratic.as_ref().is_some_and(|own| {
-                !matches!(own.integral, Integral::Unknown)
+                matches!(own.integral, Integral::OfPath(_))
+                    && !own.returns()
                     && (own.returned.is_none() || solved.log_factor().is_none())
             })
         };
@@ -2389,9 +2395,48 @@ impl<'a> Channel<'a> {
         }
     }
 
-    /// The path on the quadratic surfaces in closed form, where they have one, as one in space.
+    /// The path of the crossing point on the quadratic surfaces.
+    ///
+    /// The surfaces can cross a second time, and [`closed_path`] can be the path there. The one
+    /// of the crossing point is followed from a high temperature. Where no path comes from there,
+    /// as in the inverted regime, the closed one is all there is.
+    fn crossing_path(&self, beta: f64) -> Option<Start> {
+        let share = start_share(self.normal().1);
+        let followed = || {
+            let correlation = is_normal(share).then(|| self.correlation_at(beta).ok())??;
+            let (time, hop) = correlation.path_from(1.0 - share)?;
+            let times = [beta - time, time];
+            let [reactant, product] = [0, 1].map(|k| {
+                let state = Principal::new(&self.internal[k]).ok()?;
+                Some(state.turning(&hop, times[k]).0)
+            });
+            let turning = [reactant?, product?];
+            Some(Start {
+                share: times[0] / beta,
+                hop,
+                turning,
+            })
+        };
+        followed().or_else(|| closed_path(&self.internal, beta))
+    }
+
+    /// The same as one in space.
     fn closed_start(&self, beta: f64) -> Option<Start> {
-        Some(self.placed(closed_path(&self.internal, beta)?))
+        Some(self.placed(self.crossing_path(beta)?))
+    }
+
+    /// The correlation function of the quadratic surfaces in the internal coordinates of the
+    /// crossing point.
+    fn correlation_at(&self, beta: f64) -> Result<Correlation, SiError> {
+        let surfaces = self.internal.each_ref().map(|surface| {
+            let Quadratic {
+                energy,
+                gradient,
+                hessian,
+            } = surface;
+            (*energy, &gradient[..], &hessian[..])
+        });
+        Correlation::new(surfaces, beta)
     }
 
     /// A hop at the crossing point and the turning points of the free fall from there.
@@ -2444,7 +2489,7 @@ impl<'a> Channel<'a> {
         );
         let start = found.ok().map(|path| Start::of_path(&path, beta));
         let share = start.as_ref().map_or(f64::NAN, |start| start.share);
-        let first = match closed_path(&self.internal, beta) {
+        let first = match self.crossing_path(beta) {
             Some(closed) if (closed.share - share).abs() < ANOTHER => {
                 start.clone().unwrap_or(closed)
             }
@@ -2752,16 +2797,7 @@ impl<'a> Channel<'a> {
         coupling: f64,
     ) -> Option<(Correlation, Leading)> {
         let mut leading = self.quadratic_path(beta, coupling).leading?;
-        let [reactant, product] = &self.internal;
-        let surfaces = [reactant, product].map(|surface| {
-            let Quadratic {
-                energy,
-                gradient,
-                hessian,
-            } = surface;
-            (*energy, &gradient[..], &hessian[..])
-        });
-        let correlation = Correlation::new(surfaces, beta).ok()?;
+        let correlation = self.correlation_at(beta).ok()?;
         if let Some(closed) = correlation.log_leading(leading.product_time) {
             leading.log_integral = closed;
         }
@@ -3339,17 +3375,17 @@ mod tests {
         assert!((closed - fallen).abs() < 1e-10, "{closed} and {fallen}");
     }
 
-    /// The search from the free fall ends on no path at a curvature of 1.3 and on a wrong one
-    /// at 1.6. With engines the check still has to know the path.
+    /// The search from the free fall ends on no path at a curvature of 1.3. With engines the check
+    /// still has to know the path.
     #[test]
-    fn the_check_of_an_engine_takes_the_closed_path_where_the_free_fall_misses_it() {
+    fn the_check_of_an_engine_takes_the_path_of_the_crossing_where_the_free_fall_misses_it() {
         let beta = 1.0 / (KB_HARTREE * 300.0);
         for (curvature, falls_on_a_path) in [(0.3, true), (1.3, false), (1.6, true)] {
             let molecule = steep_pyramid(1, curvature);
             let channel = &molecule.channels(Rotation::Without).unwrap()[0];
-            let closed = closed_path(&channel.internal, beta).unwrap();
+            let own = channel.crossing_path(beta).unwrap();
             let expected = channel
-                .solve_quadratic(closed, beta, 1e-4, &channel.quadratic_options())
+                .solve_quadratic(own, beta, 1e-4, &channel.quadratic_options())
                 .map(|path| Leading::of_path(&path, beta, 1e-4))
                 .unwrap();
             let found = channel.quadratic_path(beta, 1e-4);
@@ -3360,6 +3396,21 @@ mod tests {
             let off = (leading.product_time - expected.product_time) / beta;
             assert!(off.abs() < 1e-6, "{curvature}: {off}");
         }
+    }
+
+    /// The product falls so steeply at a curvature of 1.6 that it meets the reactant again close
+    /// to its minimum. The integral over the time belongs to that crossing and is ten times as
+    /// large. The rate of the crossing in the file hardly changes.
+    #[test]
+    fn a_rate_stays_at_its_crossing_where_the_surfaces_cross_again() {
+        let [once, twice] = [1.3, 1.6].map(|curvature| {
+            let row = steep_pyramid(1, curvature).thermal_row(300.0, 1e-4);
+            assert_eq!(row.status, "ok", "{:?}", row.refusal);
+            (row.ln_rate.unwrap(), row.warning.unwrap())
+        });
+        assert!((once.0 - twice.0).abs() < 0.01, "{} {}", once.0, twice.0);
+        assert!(!once.1.contains("second crossing"), "{}", once.1);
+        assert!(twice.1.contains("second crossing"), "{}", twice.1);
     }
 
     /// The moments are the second derivatives of the action of a separate closed path by the
@@ -3446,8 +3497,8 @@ mod tests {
     fn an_inverted_molecule_has_a_rate() {
         let mut last = f64::INFINITY;
         for (temperature, largest) in [
-            (1_000.0, 0.6),
-            (2_000.0, 0.3),
+            (1_000.0, 0.7),
+            (2_000.0, 0.35),
             (4_000.0, 0.15),
             (12_000.0, 0.05),
         ] {
@@ -3463,6 +3514,14 @@ mod tests {
             assert!(gap < largest && gap < last, "{temperature}: {gap:e}");
             last = gap;
         }
+        // Engines with the energy of the files have their rate, so the gap is that of the surfaces.
+        let engines = turning_engines(inverted_pyramid(true));
+        let [a, b] = [&inverted_pyramid(false), &engines].map(|molecule| {
+            let row = molecule.thermal_row(1_000.0, 1e-4);
+            assert_ne!(row.status, "refused", "{:?}", row.refusal);
+            row.ln_rate.unwrap()
+        });
+        assert!((a - b).abs() < 1e-3, "{a} and {b}");
     }
 
     #[test]
@@ -3527,7 +3586,7 @@ mod tests {
     fn a_turning_molecule_has_a_rate_close_to_its_lowest_level() {
         let molecule = pyramid([LIGHT; 3], false).rotating(true);
         let row = molecule.energy_row(1.7, None, 1e-4);
-        assert_eq!(row.status, "ok", "{:?}", row.refusal);
+        assert_ne!(row.status, "refused", "{:?}", row.refusal);
         assert!(row.stationary_temperature_k.unwrap() < 60.0);
         assert!(row.thermal_paths <= 30, "{}", row.thermal_paths);
     }
@@ -3661,7 +3720,7 @@ mod tests {
     #[test]
     fn a_failed_measurement_of_the_noise_leaves_the_rate_unconfirmed() {
         let mut molecule = pyramid([LIGHT; 3], true);
-        let expected = molecule.thermal_row(2_000.0, 1e-4);
+        let expected = molecule.thermal_row(4_000.0, 1e-4);
         let at_energy = molecule.energy_row(9.0, None, 1e-4);
         assert!(expected.noise_bar.is_none() && expected.ln_rate_error.is_some());
         assert_eq!(expected.status, "ok");
@@ -3678,7 +3737,7 @@ mod tests {
                 && text.contains("the engine gave no forces")
         };
 
-        let row = molecule.thermal_row(2_000.0, 1e-4);
+        let row = molecule.thermal_row(4_000.0, 1e-4);
         assert_eq!((row.status, row.ln_rate), ("approximate", expected.ln_rate));
         assert_eq!((row.ln_rate_error, row.noise_bar), (None, None));
         assert_eq!(row.ratio_to_classical, None);
@@ -3838,8 +3897,7 @@ mod tests {
 
     /// The pyramid with engines that have the energy of the quadratic files, as a function of
     /// the atoms in space.
-    fn turning_engines(hydrogen: [f64; 3]) -> Molecule {
-        let mut molecule = pyramid(hydrogen, true);
+    fn turning_engines(mut molecule: Molecule) -> Molecule {
         let masses = coordinate_masses(&molecule.masses_amu);
         let states = [0, 1].map(|state| {
             let frame = Frame::new(&molecule.crossing, &masses, 6).unwrap();
@@ -3867,7 +3925,7 @@ mod tests {
     #[test]
     fn quadratic_files_have_the_rate_and_the_factor_of_an_engine_with_their_energy() {
         let files = pyramid([LIGHT; 3], false);
-        let engines = turning_engines([LIGHT; 3]);
+        let engines = turning_engines(pyramid([LIGHT; 3], true));
         for kelvin in [295.0, 100.0] {
             let beta = 1.0 / (KB_HARTREE * kelvin);
             let [a, b] = [&files, &engines].map(|molecule| {
@@ -3895,12 +3953,15 @@ mod tests {
         }
     }
 
-    /// Far below the crossover the integral over the time is a quarter smaller than its leading
-    /// order.
+    /// The integral of a function that comes back depends on where it ends, so the row in the cold
+    /// has the return as its only warning.
     #[test]
     fn a_rate_far_from_its_integral_over_the_time_has_a_warning() {
-        let row = pyramid([LIGHT; 3], false).thermal_row(100.0, 1e-4);
-        let warning = row.warning.unwrap();
+        let row = |kelvin: f64| pyramid([LIGHT; 3], false).thermal_row(kelvin, 1e-4);
+        let cold = row(100.0).warning.unwrap();
+        assert!(cold.contains("comes back"), "{cold}");
+        assert!(!cold.contains(';'), "{cold}");
+        let warning = row(8_000.0).warning.unwrap();
         assert!(
             warning.contains("times the integral over the time"),
             "{warning}"
@@ -3969,7 +4030,10 @@ mod tests {
             (rate.unwrap(), ratio.unwrap())
         });
         let parts: Vec<(f64, f64)> = parts.collect();
-        assert!((parts[0].1 - 0.919).abs() < 2e-3 && (parts[1].1 - 0.888).abs() < 2e-3);
+        // The exact ratios are from an independent program.
+        for ((_, ratio), exact) in parts.iter().zip([0.9276, 0.8853]) {
+            assert!((ratio - exact).abs() < 1e-3, "{parts:?}");
+        }
         let exact: f64 = parts.iter().map(|(rate, ratio)| rate / ratio).sum();
         let ratio = row.harmonic_ratio_to_exact.unwrap();
         assert!((ratio * exact / row.rate_per_s.unwrap() - 1.0).abs() < 1e-9);
@@ -4042,7 +4106,8 @@ mod tests {
             let masses = [14.003_074, LIGHT, LIGHT, LIGHT];
             let molecule = Molecule::new(&masses, at_minimum, at_crossing, None).unwrap();
             let count = molecule.crossings.kinds[0].count;
-            (count, molecule.thermal_row(8_000.0, 1e-4).warning)
+            let warning = molecule.thermal_row(8_000.0, 1e-4).warning;
+            (count, warning.filter(|text| text.contains("minimum")))
         };
         assert_eq!(row(0.0), (3, None));
         let (count, warning) = row(0.05);

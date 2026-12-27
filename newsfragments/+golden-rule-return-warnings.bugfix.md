@@ -1,0 +1,1 @@
+A golden-rule row of a molecule that comes back to the crossing point no longer also says that the integral over the time is not known in full, or that its harmonic surfaces have no path when only the return without a bend was measured. `ln_error` of a row at a fixed energy is null when the noise leaves no minimum.

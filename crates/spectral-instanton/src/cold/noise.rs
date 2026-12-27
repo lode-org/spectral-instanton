@@ -29,9 +29,10 @@ const NOISE_LEFT: f64 = 0.7;
 /// leaves less.
 const UNRESOLVED_LEFT: f64 = 0.4;
 
-/// Most that a finer grid shows of noise. More of it is a narrow part of the
-/// surface that the coarse grid had missed.
-const NOISE_SHOWN: f64 = 2.0;
+/// Most that a finer grid shows of noise. NWChem ends some of its geometries
+/// much closer than others, and showed up to 3.9 with H + H2. A narrow part of
+/// the surface that the coarse grid had missed shows 27 and more.
+const NOISE_SHOWN: f64 = 5.0;
 
 /// Largest residual, in units of what [`path_noise`] leaves in one, that noise
 /// is asked about. The error of a self-consistent field is alike at neighbouring

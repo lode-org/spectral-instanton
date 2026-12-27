@@ -681,10 +681,10 @@ impl Excess {
 
 /// What the quadratic surfaces and the images of a path say about its rate.
 struct Check {
-    /// Return of the correlation function without the bends that a product holds, where it is
-    /// above [`DOUBTFUL_RETURN`]. A second crossing or a singularity then comes from such a
-    /// bend, and `quadratic` is `None`.
-    held_return: Option<f64>,
+    /// Set when the molecule can come back from a product that bends down at the crossing point.
+    /// A second crossing or a singularity then comes from such a bend, and `quadratic` is
+    /// `None`.
+    held: Option<Held>,
     /// `None` where the quadratic surfaces have no path.
     quadratic: Option<QuadraticCheck>,
     /// Distance of the path from its farthest image, in bohr.
@@ -692,6 +692,13 @@ struct Check {
     /// Largest distance of an atom from the crossing point at the hop, in bohr, when no path leads
     /// from there to this temperature.
     elsewhere: Option<f64>,
+}
+
+/// A product that holds the molecule although it bends down at the crossing point.
+struct Held {
+    /// Return of the correlation function without the vibrations that bend down. It is above
+    /// [`DOUBTFUL_RETURN`], or `None` where the other vibrations have none.
+    returned: Option<f64>,
 }
 
 struct QuadraticCheck {
@@ -1900,8 +1907,7 @@ impl Molecule {
                 None => UNKNOWN_ERROR.to_string(),
             });
         }
-        let returned = largest_return(solved).filter(|share| *share > DOUBTFUL_RETURN);
-        if returned.is_some() {
+        if comes_back(solved) {
             warnings.push(
                 "the molecule vibrates in the product and comes back to the crossing point. The rate \
                  has the first pass only. The later ones can make the true rate larger or smaller, \
@@ -1986,7 +1992,7 @@ impl Molecule {
             );
         }
         warnings.extend(self.rigid_warning());
-        if checks().any(|check| check.held_return.is_none() && check.quadratic.is_none()) {
+        if checks().any(|check| check.held.is_none() && check.quadratic.is_none()) {
             warnings.push(
                 "the rate is not checked against the integral over the time, because the harmonic \
                  surfaces have no path at this temperature"
@@ -2125,16 +2131,19 @@ fn largest_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> O
     checks
         .filter_map(|solved| {
             let check = &solved.check;
-            check
-                .held_return
-                .or_else(|| check.quadratic.as_ref()?.returned)
+            match &check.held {
+                Some(held) => held.returned,
+                None => check.quadratic.as_ref()?.returned,
+            }
         })
         .max_by(f64::total_cmp)
 }
 
 /// Whether so much comes back that the first pass is no rate.
 fn comes_back(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
-    largest_return(solved).is_some_and(|share| share > DOUBTFUL_RETURN)
+    let mut checks = solved.iter().flatten().flatten();
+    checks.any(|solved| solved.check.held.is_some())
+        || largest_return(solved).is_some_and(|share| share > DOUBTFUL_RETURN)
 }
 
 fn no_exact_result() -> NoResult {
@@ -2916,15 +2925,16 @@ impl<'a> Channel<'a> {
         Ok(!(same_sign && last.abs() > 0.5 * quadratic))
     }
 
-    /// Return of the correlation function without the downward vibrations of the product that
-    /// have no force along them. `None` without such a vibration, or when the product of the
-    /// engines falls apart.
-    fn return_without_free_bends(
+    /// Whether the molecule can come back from a product that bends down at the crossing point.
+    /// Its quadratic surface takes the molecule away for good along such a vibration, so only
+    /// the other vibrations can show a return. `None` when nothing bends down, when the product
+    /// falls apart, or when the other vibrations keep the molecule away.
+    fn held(
         &self,
         surfaces: [(f64, &[f64], &[f64]); 2],
         beta: f64,
         cost: &mut Cost,
-    ) -> Option<f64> {
+    ) -> Option<Held> {
         let held = without_free_bends(surfaces, self.molecule.engines.is_some()).ok()??;
         if let Some(engines) = &self.molecule.engines {
             let masses = coordinate_masses(&self.molecule.masses_amu);
@@ -2932,8 +2942,19 @@ impl<'a> Channel<'a> {
                 return None;
             }
         }
+        if held[0].1.is_empty() {
+            return Some(Held { returned: None });
+        }
         let held = held.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
-        Correlation::new(held, beta).ok()?.returned_without_path()
+        let returned = Correlation::new(held, beta)
+            .ok()
+            .and_then(|correlation| correlation.returned_without_path());
+        match returned {
+            Some(share) if share <= DOUBTFUL_RETURN => None,
+            // A file does not say whether it holds the molecule.
+            None if self.molecule.engines.is_none() => None,
+            _ => Some(Held { returned }),
+        }
     }
 
     /// The leading order of the path at `beta` on the quadratic surfaces in the internal
@@ -3057,12 +3078,10 @@ impl<'a> Channel<'a> {
             } = surface;
             (*energy, &gradient[..], &hessian[..])
         });
-        let held_return = self
-            .return_without_free_bends(surfaces, beta, cost)
-            .filter(|share| *share > DOUBTFUL_RETURN);
-        if held_return.is_some() {
+        let held = self.held(surfaces, beta, cost);
+        if held.is_some() {
             return Check {
-                held_return,
+                held,
                 quadratic: None,
                 image: self.farthest_image(path),
                 elsewhere: self.elsewhere(path, beta),
@@ -3070,7 +3089,7 @@ impl<'a> Channel<'a> {
         }
         let quadratic = self.correlation(path, beta, coupling);
         Check {
-            held_return: None,
+            held: None,
             quadratic: quadratic.map(|(correlation, leading)| {
                 let time = leading.product_time;
                 let behaviour = correlation.behaviour(time);
@@ -3551,7 +3570,10 @@ mod tests {
     fn a_product_that_flattens_soon_costs_few_calls_of_its_engine() {
         let molecule = flattening_pyramid(1.3, 0.1);
         let row = molecule.thermal_row(800.0, 1e-4);
-        assert_eq!(row.status, "ok", "{:?}", row.refusal);
+        assert!(row.refusal.is_none(), "{:?}", row.refusal);
+        // The spring of the bond holds the molecule behind the place where it bends down.
+        assert_eq!(row.status, "approximate");
+        assert!(row.warning.unwrap().contains("comes back"));
         // A search from the closed path of the quadratic surfaces takes 263 000 calls.
         assert!(
             molecule.engine_calls().unwrap() < 40_000,
@@ -4144,7 +4166,7 @@ mod tests {
             assert_eq!(row.status, "approximate");
             assert!(row.correlation_return.unwrap() > 0.9);
             let warning = row.warning.as_ref().unwrap();
-            assert!(warning.contains("99 % of the correlation"), "{warning}");
+            assert!(warning.contains("comes back"), "{warning}");
         }
         let energy = pyramid([LIGHT; 3], false).energy_row(4.0, None, 1e-4);
         assert_eq!(energy.status, "approximate");
@@ -4257,6 +4279,26 @@ mod tests {
             .correlation_return
             .is_none_or(|share| share < DOUBTFUL_RETURN));
         assert!(!open.warning.unwrap_or_default().contains("comes back"));
+    }
+
+    /// The bond that breaks bends down and has most of the force. A wall further out sends the
+    /// molecule back, and without it nothing comes back.
+    #[test]
+    fn a_wall_brings_back_a_molecule_that_a_force_takes_away() {
+        let held: Bond = |step| {
+            let (energy, slope) = pulled(step, -0.3, -0.12);
+            (energy + 0.3 * step.powi(4), slope + 1.2 * step.powi(3))
+        };
+        let falling: Bond = |step| pulled(step, -0.3, -0.12);
+        let row = |bond, engines| pyramid_with([LIGHT; 3], bond, engines).thermal_row(1e3, 1e-4);
+        let warned = row(held, true);
+        assert_eq!(warned.status, "approximate", "{:?}", warned.refusal);
+        assert!(warned.warning.unwrap().contains("comes back"));
+        for (bond, engines) in [(held, false), (falling, false), (falling, true)] {
+            let row = row(bond, engines);
+            assert_eq!(row.status, "ok", "{:?} {:?}", row.refusal, row.warning);
+            assert!(!row.warning.unwrap_or_default().contains("comes back"));
+        }
     }
 
     /// The path of an inverted molecule has a negative time on the product, so the correlation

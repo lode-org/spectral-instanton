@@ -427,13 +427,14 @@ pub(super) fn add_uniform<P: Pes>(
             // The errors of the products and of the saddle, together where the
             // row has an orbit.
             let products = row.stopping_bar.products;
+            let jump = row.stopping_bar.force_jump.unwrap_or(0.0);
             let of_family = |family: &CrossoverFamily, bounded: bool| {
                 let mut rate = if bounded {
                     family.bounded(beta)?
                 } else {
                     family.uniform(beta)?
                 };
-                rate.bar.numerical += products.map_or_else(|| left.error(beta), Ok)?;
+                rate.bar.numerical += products.map_or_else(|| left.error(beta), Ok)? + jump;
                 Ok::<_, SiError>(rate)
             };
             let mut rate = match &family {
@@ -446,11 +447,11 @@ pub(super) fn add_uniform<P: Pes>(
                 )),
             };
             if has_orbit && (ratio >= CrossoverFamily::OWN_ORBIT_FROM || rate.is_err()) {
-                let products = products.unwrap_or(0.0);
+                let added = row.stopping_bar.added_after_the_check();
                 let (alone, spent) = counted(pes, monitor, |pes| {
                     let orbit = match orbit {
                         Some(mut orbit) => {
-                            orbit.bar += products;
+                            orbit.bar += added;
                             orbit
                         }
                         None => cold_ln_kappa_with_options(pes, system, beta, options())?,

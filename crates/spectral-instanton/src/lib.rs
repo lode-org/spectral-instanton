@@ -36,6 +36,7 @@ pub mod cbe_ring;
 pub mod flags;
 mod certified_math;
 mod climb;
+mod force_jump;
 mod forcegate;
 mod index;
 mod interpolated;

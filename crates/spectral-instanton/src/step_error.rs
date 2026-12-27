@@ -63,10 +63,15 @@ impl Orbit {
 
     /// Cartesian coordinates at the mapped angle `phi`.
     pub fn at_mapped(&self, phi: f64) -> Vec<f64> {
+        self.derivative_mapped(phi, 0)
+    }
+
+    /// Derivative of the order `order`, at most two, by the mapped coordinate.
+    pub fn derivative_mapped(&self, phi: f64, order: u32) -> Vec<f64> {
         let d = self.coeff.len() / self.k_count;
         let mut x = vec![0.0; d];
         for (k, row) in self.coeff.chunks_exact(d).enumerate() {
-            let basis = self.map.basis(k, phi, 0);
+            let basis = self.map.basis(k, phi, order);
             for (x, c) in x.iter_mut().zip(row) {
                 *x += basis * c;
             }
@@ -202,6 +207,102 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
+/// Internal modes of the saddle with the mass-weighted Hessian `hessian`:
+/// squared frequency and unit vector of each. That of the unstable one is
+/// negative.
+pub(crate) fn saddle_modes(
+    system: &ColdSystem<'_>,
+    motion: ExternalMotion,
+    hessian: &[f64],
+) -> Result<Vec<(f64, Vec<f64>)>, SiError> {
+    let d = system.masses.len();
+    let (rigid, count) = rigid_motions(system.x_ts, system.masses, motion)?;
+    let mut projected = hessian.to_vec();
+    project_symmetric(&rigid, d, count, &mut projected);
+    let (values, vectors) = linalg::eigh(&projected, d)?;
+    let modes = values.iter().enumerate().map(|(mode, value)| {
+        let v: Vec<f64> = (0..d).map(|a| vectors[a * d + mode]).collect();
+        (*value, v)
+    });
+    Ok(modes
+        .filter(|(_, v)| overlap(&rigid, count, v) <= 0.5)
+        .collect())
+}
+
+/// Variance of the fluctuations about the orbit along each mass-weighted
+/// direction at the angles `places`. The Hessians are those at the middles of
+/// equal parts of the mapped half period.
+///
+/// The fluctuation along the velocity is held at zero at the angle `star`, where
+/// the determinant matches its two halves. That fixes the time of the crossing,
+/// which is no fluctuation, and leaves no unstable mode of a cold orbit.
+pub(crate) fn variances(
+    system: &ColdSystem<'_>,
+    beta: f64,
+    orbit: &Orbit,
+    hessians: &[Vec<f64>],
+    star: f64,
+    directions: &[Vec<f64>],
+    places: &[f64],
+) -> Result<Vec<Vec<f64>>, SiError> {
+    let d = system.masses.len();
+    let hessians: Vec<&[f64]> = hessians.iter().map(Vec::as_slice).collect();
+    let motion = system_motion(system)?;
+    let field = Field::new(orbit, d, &hessians)?;
+    let size = field.waves * d;
+    let velocity: Vec<f64> = orbit
+        .derivative_mapped(orbit.map.forward(star)?, 1)
+        .iter()
+        .zip(system.masses)
+        .map(|(v, m)| v * m.sqrt())
+        .collect();
+    let speed = dot(&velocity, &velocity).sqrt();
+    // The waves that are left out have a stiffness of about `(2πk/β)²` each.
+    let rest = beta / (2.0 * PI * PI * field.waves as f64);
+    let mut out: Vec<Vec<f64>> = directions
+        .iter()
+        .map(|direction| vec![rest * dot(direction, direction); places.len()])
+        .collect();
+    for parity in [Parity::Even, Parity::Odd] {
+        let mut a = fluctuations(parity, beta, d, field.waves, &field.harmonics);
+        let stiffest = (0..size)
+            .map(|i| a[i * (size + 1)].abs())
+            .fold(0.0, f64::max);
+        let held: Vec<f64> = (0..size)
+            .map(|i| parity.at(i / d, star) * velocity[i % d] / speed)
+            .collect();
+        for (row, left) in a.chunks_exact_mut(size).zip(&held) {
+            for (a, right) in row.iter_mut().zip(&held) {
+                *a += 1e3 * stiffest * left * right;
+            }
+        }
+        let rigid = match parity {
+            Parity::Even => {
+                zero_modes(parity, system, motion, &field.x, &field.theta, field.waves)?
+            }
+            Parity::Odd => (Vec::new(), 0),
+        };
+        project_symmetric(&rigid.0, size, rigid.1, &mut a);
+        let (values, vectors) = linalg::eigh(&a, size)?;
+        for (mode, value) in values.iter().enumerate() {
+            let v: Vec<f64> = (0..size).map(|i| vectors[i * size + mode]).collect();
+            if overlap(&rigid.0, rigid.1, &v) > 0.5 {
+                continue;
+            }
+            for (direction, out) in directions.iter().zip(&mut out) {
+                let along: Vec<f64> = v.chunks_exact(d).map(|row| dot(row, direction)).collect();
+                for (theta, out) in places.iter().zip(out) {
+                    let u: f64 = (along.iter().enumerate())
+                        .map(|(k, along)| along * parity.at(k, *theta))
+                        .sum();
+                    *out += u * u / (value * beta);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Derivative of `Σ ln 2 sinh(β ω / 2)` over the vibrations of the saddle by
 /// its mass-weighted Hessian.
 fn saddle_response(
@@ -211,14 +312,9 @@ fn saddle_response(
     hessian: &[f64],
 ) -> Result<Vec<f64>, SiError> {
     let d = system.masses.len();
-    let (rigid, count) = rigid_motions(system.x_ts, system.masses, motion)?;
-    let mut projected = hessian.to_vec();
-    project_symmetric(&rigid, d, count, &mut projected);
-    let (values, vectors) = linalg::eigh(&projected, d)?;
     let mut out = vec![0.0; d * d];
-    for (mode, value) in values.iter().enumerate() {
-        let v: Vec<f64> = (0..d).map(|a| vectors[a * d + mode]).collect();
-        if *value <= 0.0 || overlap(&rigid, count, &v) > 0.5 {
+    for (value, v) in saddle_modes(system, motion, hessian)? {
+        if value <= 0.0 {
             continue;
         }
         let omega = value.sqrt();
@@ -236,6 +332,62 @@ fn saddle_response(
 struct Mode {
     value: f64,
     along: Vec<f64>,
+}
+
+/// The orbit and the Hessian along it, in the angle of the period.
+struct Field {
+    /// Number of cosines, and of sines, of the fluctuations.
+    waves: usize,
+    /// Nodes of the half period.
+    theta: Vec<f64>,
+    /// The orbit at them.
+    x: Vec<f64>,
+    /// Share of each given Hessian in that at each node.
+    weights: Vec<f64>,
+    /// Mean of `H cos(mθ)` over the period, for each `m`.
+    harmonics: Vec<f64>,
+}
+
+impl Field {
+    fn new(orbit: &Orbit, d: usize, hessians: &[&[f64]]) -> Result<Self, SiError> {
+        let points = hessians.len();
+        let waves = orbit.k_count.min(WAVES).min(ORDER / d).max(8);
+        let n = 4 * waves;
+        let theta: Vec<f64> = (0..n).map(|j| PI * (j as f64 + 0.5) / n as f64).collect();
+        let mut x = Vec::with_capacity(n * d);
+        // Hessian at each node of `theta` from the measured ones.
+        let mut weights = vec![0.0; n * points];
+        for (theta, row) in theta.iter().zip(weights.chunks_exact_mut(points)) {
+            let phi = orbit.map.forward(*theta)?;
+            x.extend(orbit.at_mapped(phi));
+            for (i, w) in row.iter_mut().enumerate() {
+                let at = PI * (i as f64 + 0.5) / points as f64;
+                let series: f64 = (1..points)
+                    .map(|k| 2.0 * (k as f64 * at).cos() * (k as f64 * phi).cos())
+                    .sum();
+                *w = (1.0 + series) / points as f64;
+            }
+        }
+        let mut harmonics = vec![0.0; 2 * waves * d * d];
+        for (m, harmonic) in harmonics.chunks_exact_mut(d * d).enumerate() {
+            for (i, hessian) in hessians.iter().enumerate() {
+                let c = (0..n)
+                    .map(|j| (m as f64 * theta[j]).cos() * weights[j * points + i])
+                    .sum::<f64>()
+                    / n as f64;
+                for (h, v) in harmonic.iter_mut().zip(*hessian) {
+                    *h += c * v;
+                }
+            }
+        }
+        Ok(Self {
+            waves,
+            theta,
+            x,
+            weights,
+            harmonics,
+        })
+    }
 }
 
 /// Inverse `G` of the fluctuations `A = −∂²_τ + H` about the orbit.
@@ -286,36 +438,15 @@ impl Response {
         along: &[Measured],
     ) -> Result<Self, SiError> {
         let (d, points) = (system.masses.len(), along.len());
-        let waves = orbit.k_count.min(WAVES).min(ORDER / d).max(8);
-        let n = 4 * waves;
-        let theta: Vec<f64> = (0..n).map(|j| PI * (j as f64 + 0.5) / n as f64).collect();
-        let mut x = Vec::with_capacity(n * d);
-        // Hessian at each node of `theta` from the measured ones.
-        let mut weights = vec![0.0; n * points];
-        for (theta, row) in theta.iter().zip(weights.chunks_exact_mut(points)) {
-            let phi = orbit.map.forward(*theta)?;
-            x.extend(orbit.at_mapped(phi));
-            for (i, w) in row.iter_mut().enumerate() {
-                let at = PI * (i as f64 + 0.5) / points as f64;
-                let series: f64 = (1..points)
-                    .map(|k| 2.0 * (k as f64 * at).cos() * (k as f64 * phi).cos())
-                    .sum();
-                *w = (1.0 + series) / points as f64;
-            }
-        }
-        // Mean of `H cos(mθ)` over the period.
-        let mut harmonics = vec![0.0; 2 * waves * d * d];
-        for (m, harmonic) in harmonics.chunks_exact_mut(d * d).enumerate() {
-            for (i, point) in along.iter().enumerate() {
-                let c = (0..n)
-                    .map(|j| (m as f64 * theta[j]).cos() * weights[j * points + i])
-                    .sum::<f64>()
-                    / n as f64;
-                for (h, v) in harmonic.iter_mut().zip(&point.hessian) {
-                    *h += c * v;
-                }
-            }
-        }
+        let hessians: Vec<&[f64]> = along.iter().map(|point| &point.hessian[..]).collect();
+        let Field {
+            waves,
+            theta,
+            x,
+            weights,
+            harmonics,
+        } = Field::new(orbit, d, &hessians)?;
+        let n = theta.len();
         let measured: Vec<f64> = (0..points)
             .map(|i| {
                 let phi = PI * (i as f64 + 0.5) / points as f64;

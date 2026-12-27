@@ -3426,6 +3426,29 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         Ok(())
     }
 
+    /// Whether an orbit whose doubled basis is `fine` is converged although the
+    /// residual moves by `shift`, more than its target. `coarse` is the lifted
+    /// residual of the orbit and `before` the shift of the doubling before.
+    /// The orbit may move by `limit`, see [`doubling_moves_orbit`]. The residual
+    /// of a smooth surface falls too fast for this: see
+    /// [`doubling_falls_slowly`].
+    fn rough_doubling_holds(
+        &mut self,
+        fine: &Local,
+        coarse: &[f64],
+        shift: f64,
+        before: f64,
+        limit: f64,
+    ) -> Result<bool, SiError> {
+        let k_new = coarse.len() / self.d();
+        if !doubling_falls_slowly(shift, before, k_new) {
+            return Ok(false);
+        }
+        let added: Vec<f64> = fine.rq.iter().zip(coarse).map(|(a, b)| a - b).collect();
+        let pre = self.precond(fine, k_new)?;
+        Ok(doubling_moves_orbit(&pre, &added) <= limit)
+    }
+
     fn precond(&mut self, local: &Local, k_count: usize) -> Result<Precond, SiError> {
         match self.preconditioner {
             ColdPreconditioner::Saddle => self.saddle_precond(local, k_count),
@@ -8419,12 +8442,8 @@ fn correct_seeded_orbit<P: Pes>(
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, strict)?;
             break;
         }
-        if !strict && doubling_falls_slowly(shift, shift_before, k_new) {
-            let added: Vec<f64> = fine.rq.iter().zip(&coarse).map(|(a, b)| a - b).collect();
-            let pre = machine.precond(&fine, k_new)?;
-            if doubling_moves_orbit(&pre, &added) <= tol {
-                break;
-            }
+        if !strict && machine.rough_doubling_holds(&fine, &coarse, shift, shift_before, tol)? {
+            break;
         }
         shift_before = shift;
         doublings += 1;
@@ -8507,6 +8526,17 @@ fn doubling_falls_slowly(shift: f64, before: f64, k_new: usize) -> bool {
 /// stiffness grows as `k²`, and hardly move the orbit.
 fn doubling_moves_orbit(pre: &Precond, added: &[f64]) -> f64 {
     norm(&pre.apply(added))
+}
+
+/// Largest [`doubling_moves_orbit`] on the routes that make a rate, with the
+/// target `tol` of `ln κ`.
+///
+/// The step is of first order in what the basis leaves out and falls as `1 / k`
+/// only, but `ln κ` is stationary in the orbit and changes at second order. On
+/// a bent barrier with a jump of the force of 2 to 8 % of its largest gradient
+/// `ln κ` stayed within `1.1e-5` at this limit for a `tol` of `5e-5`.
+fn rough_step_limit(tol: f64) -> f64 {
+    (0.1 * tol).sqrt()
 }
 
 /// Doublings a beta-tangent step may accept on the cosine gate before one
@@ -9929,6 +9959,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
     let mut radius = RtrRadius::new(delta_lam);
     let mut target = tol / (corrected.point.coeff.len() as f64).sqrt();
     let mut doublings = 0usize;
+    let mut shift_before = f64::INFINITY;
     loop {
         let k_old = corrected.point.k_count;
         let k_new = k_old
@@ -9954,6 +9985,16 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, false)?;
             break;
         }
+        if machine.rough_doubling_holds(
+            &fine,
+            &coarse,
+            shift,
+            shift_before,
+            rough_step_limit(tol),
+        )? {
+            break;
+        }
+        shift_before = shift;
         doublings = doublings
             .checked_add(1)
             .ok_or_else(|| SiError::runtime("asymptotic cosine doubling count overflowed"))?;
@@ -10223,6 +10264,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         // Set once the second doubling has passed the gate, so that pass is
         // not the one that accepts the orbit.
         let mut extra_checked = false;
+        let mut shift_before = f64::INFINITY;
         let corrected = loop {
             let corrected = match machine.correct_jump(
                 start,
@@ -10273,7 +10315,18 @@ fn cold_ln_kappa_tangent<P: Pes>(
             }
             if shift <= target {
                 extra_checked = true;
+            } else if !options.certify.strict
+                && machine.rough_doubling_holds(
+                    &fine,
+                    &coarse,
+                    shift,
+                    shift_before,
+                    rough_step_limit(tol),
+                )?
+            {
+                break Some(corrected);
             }
+            shift_before = shift;
             doublings += 1;
             start = lifted;
             carried_diagnostic = None;
@@ -10799,6 +10852,7 @@ fn march_to<P: Pes>(
         let mut resume = false;
         let mut carried_diagnostic: Option<f64> = None;
         let mut stalled = false;
+        let mut shift_before = f64::INFINITY;
         let corrected =
             loop {
                 let constraint = if terminal {
@@ -10926,6 +10980,20 @@ fn march_to<P: Pes>(
                         c
                     });
                 }
+                let share = if terminal { last_tol } else { tol };
+                if !strict
+                    && shift > target
+                    && machine.rough_doubling_holds(
+                        &fine,
+                        &coarse,
+                        shift,
+                        shift_before,
+                        rough_step_limit(share),
+                    )?
+                {
+                    break Some(c);
+                }
+                shift_before = shift;
                 refuse_basis_without_comparison(k_new)?;
                 point.coeff = lift(&point.coeff, point.k_count, d, k_new);
                 tangent.q = lift(&tangent.q, point.k_count, d, k_new);
@@ -33728,6 +33796,65 @@ pub(crate) mod tests {
         assert!(fine.k_count > orbit.k_count);
         assert!((orbit.action - plain.action).abs() > 0.1);
         assert!((orbit.action - fine.action).abs() < 5.0e-6);
+        Ok(())
+    }
+
+    /// Every route to a rate keeps the residual's target, which a jump of the
+    /// force would meet only past the limit of the basis.
+    #[test]
+    fn every_route_makes_a_rate_where_the_force_jumps() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts: CoupledWell::new(1.0).evaluate(&[0.0, 0.0], 1, 2, 0).energy[0],
+            molecule: false,
+            periodic: false,
+        };
+        let surface = |jump: f64| JumpingForce {
+            well: CoupledWell::new(1.0),
+            jump,
+        };
+        let betas = [beta_at_pre_codata(150.0), beta_at_pre_codata(140.0)];
+        let ladder = |jump: f64, route: ColdLadderRoute, minimum_cosines: usize| {
+            let options = ColdOptions {
+                minimum_cosines,
+                ..ColdOptions::default()
+            };
+            cold_ladder_with_options(&mut surface(jump), &system, &betas, route, options)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let plain = ladder(0.0, ColdLadderRoute::Independent, 3)?;
+        let independent = ladder(1.0e-4, ColdLadderRoute::Independent, 3)?;
+        let fine = ladder(1.0e-4, ColdLadderRoute::Independent, 384)?;
+        let tangent = ladder(1.0e-4, ColdLadderRoute::BetaTangent, 3)?;
+        let asymptotic = cold_asymptotic_ladder(&mut surface(1.0e-4), &system, &betas)?;
+        for (row, fine) in fine.iter().enumerate() {
+            assert!((plain[row].log_kappa - fine.log_kappa).abs() > 0.1);
+            for (route, rate) in [
+                ("independent", &independent[row]),
+                ("tangent", &tangent[row]),
+                ("asymptotic", &asymptotic[row]),
+            ] {
+                assert!(
+                    rate.k_count <= 384,
+                    "{route} {row}: {} cosines",
+                    rate.k_count
+                );
+                let off = (rate.log_kappa - fine.log_kappa).abs();
+                assert!(off < 5.0e-5, "{route} {row}: {off:.2e}");
+            }
+        }
+        let jacobi = cold_ln_kappa_jacobi(
+            &mut surface(1.0e-4),
+            &system,
+            betas[0],
+            ColdOptions::default(),
+        )?;
+        assert!(jacobi.at_orbit.k_count <= 384);
+        let off = (jacobi.transfer.log_kappa - fine[0].log_kappa).abs();
+        assert!(off < 5.0e-5, "fixed energy: {off:.2e}");
         Ok(())
     }
 

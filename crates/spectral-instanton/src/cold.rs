@@ -3386,10 +3386,20 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// The evaluation of `lifted`, a path on twice the cosines of the one behind
     /// `coarse`, and by how much its residual differs from the one there. The
     /// nodes of `coarse` are among the new ones and are not asked again.
-    fn doubled(&mut self, lifted: &Point, coarse: &Local) -> Result<(Local, f64), SiError> {
+    ///
+    /// A strict search takes all nodes in one evaluation. Its last corrections
+    /// are as small as the rounding of the residual, and the rounding of a sum in
+    /// two parts is another one.
+    fn doubled(
+        &mut self,
+        lifted: &Point,
+        coarse: &Local,
+        strict: bool,
+    ) -> Result<(Local, f64), SiError> {
         let grid = ChirpGrid::new(lifted.map, lifted.beta(), dealias_m(lifted.k_count))?;
         // A surface that answers from a fit of its own may have another one by now.
-        let fine = if grid.refines(&coarse.grid) && !self.pes.values_without_surface_calls() {
+        let known = !strict && !self.pes.values_without_surface_calls();
+        let fine = if known && grid.refines(&coarse.grid) {
             let eval = chirp::evaluate_between(
                 &lifted.coeff,
                 lifted.k_count,
@@ -7573,17 +7583,51 @@ impl FoundOrbit {
     }
 
     /// The rate of [`cold_ln_kappa_with_options`] on this orbit, with the
-    /// Hessians of `pes`.
-    pub(crate) fn rate_with_options<P: Pes>(
+    /// Hessians of `pes`, which takes no calls for them. The Morse index is
+    /// taken to be one: [`Self::test_index`] has to follow.
+    pub(crate) fn rate_of_index_one<P: Pes>(
         &self,
         pes: &mut P,
         system: &ColdSystem<'_>,
         beta: f64,
         options: &ColdOptions<'_>,
     ) -> Result<ColdRate, SiError> {
-        let (controls, hill) = (RateControls::default(), HillHessian::SectorProducts);
-        self.rate(pes, system, beta, options, &controls, hill)
-            .map(|(rate, _)| rate)
+        let params = self.params(system, beta, options, &RateControls::default())?;
+        let hill = HillHessian::SectorProducts;
+        let (mut rate, _) = rate_on(pes, params, hill, IndexTest::Later)?;
+        rate.carried_fallback.clone_from(&self.abandoned);
+        Ok(rate)
+    }
+
+    /// Refuses a Morse index other than one of the path `coeff`, which is that of
+    /// this orbit or of a rate that moved it. Returns the condition number of the
+    /// second variation and the Schur complement of the kink, and leaves `pes` in
+    /// the phase of the determinant.
+    pub(crate) fn test_index<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        options: &ColdOptions<'_>,
+        coeff: &[f64],
+    ) -> Result<(f64, f64), SiError> {
+        let params = self.params(system, beta, options, &RateControls::default())?;
+        let orbit = &self.orbit;
+        let index = if coeff == orbit.point.coeff {
+            orbit_index(pes, &params, &orbit.point, &orbit.local)?
+        } else {
+            let point = Point {
+                coeff: coeff.to_vec(),
+                ..orbit.point.clone()
+            };
+            let (rotor, axes) = (orbit.rotor.as_ref(), options.principal_axes);
+            let mut asked = CallCounter::default();
+            let local = local_at(pes, &mut asked, system, rotor, axes, &point)?;
+            orbit_index(pes, &params, &point, &local)?
+        };
+        pes.set_phase(Phase::Hill);
+        let (_, _, hessian_cond, kink_schur) = index.shooting.unwrap_or_default();
+        Ok((hessian_cond, kink_schur))
     }
 
     fn rate<P: Pes>(
@@ -7595,11 +7639,24 @@ impl FoundOrbit {
         controls: &RateControls<'_>,
         hill: HillHessian,
     ) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
+        let params = self.params(system, beta, options, controls)?;
+        let (mut rate, certificate) = finish_with_hill(pes, params, hill)?;
+        rate.carried_fallback.clone_from(&self.abandoned);
+        Ok((rate, certificate))
+    }
+
+    fn params<'a, 's>(
+        &'a self,
+        system: &'a ColdSystem<'s>,
+        beta: f64,
+        options: &ColdOptions<'_>,
+        controls: &RateControls<'_>,
+    ) -> Result<FinishParams<'a, 's>, SiError> {
         let mut sector_options = controls.sector_options;
         if options.estimate.fairgrieve_jepson {
             sector_options.fairgrieve_jepson = true;
         }
-        let params = FinishParams {
+        Ok(FinishParams {
             system,
             orbit: &self.orbit,
             beta,
@@ -7613,10 +7670,7 @@ impl FoundOrbit {
             fluctuation: options.fluctuation,
             curvature: options.curvature,
             flow_gate: options.certify.jacobi_flow,
-        };
-        let (mut rate, certificate) = finish_with_hill(pes, params, hill)?;
-        rate.carried_fallback.clone_from(&self.abandoned);
-        Ok((rate, certificate))
+        })
     }
 }
 
@@ -8627,7 +8681,7 @@ fn correct_seeded_orbit<P: Pes>(
             map: corrected.point.map,
             beta_exact: None,
         };
-        let (fine, shift) = machine.doubled(&lifted, &corrected.local)?;
+        let (fine, shift) = machine.doubled(&lifted, &corrected.local, strict)?;
         if shift <= target {
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, strict)?;
             break;
@@ -10153,7 +10207,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
             map: corrected.point.map,
             beta_exact: corrected.point.beta_exact,
         };
-        let (fine, shift) = machine.doubled(&lifted, &corrected.local)?;
+        let (fine, shift) = machine.doubled(&lifted, &corrected.local, false)?;
         let within_target = shift <= target;
         if asymptotic_cosine_gate(within_target, doublings, shift, target, tol)? {
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, false)?;
@@ -10463,16 +10517,10 @@ fn cold_ln_kappa_tangent<P: Pes>(
                 map: corrected.point.map,
                 beta_exact: None,
             };
-            let (fine, shift) = machine.doubled(&lifted, &corrected.local)?;
+            let strict = options.certify.strict;
+            let (fine, shift) = machine.doubled(&lifted, &corrected.local, strict)?;
             if tangent_cosine_gate_accepts(shift <= target, doublings, extra_checked) {
-                break Some(machine.take_tail(
-                    corrected,
-                    lifted,
-                    fine,
-                    shift,
-                    tol,
-                    options.certify.strict,
-                )?);
+                break Some(machine.take_tail(corrected, lifted, fine, shift, tol, strict)?);
             }
             if shift <= target {
                 extra_checked = true;
@@ -11103,11 +11151,12 @@ fn march_to<P: Pes>(
                     beta_exact: None,
                 };
                 // The terminal rung evaluates the lifted orbit, which covers
-                // truncation and quadrature together. The orbit of an earlier
-                // rung only starts the next step. The gradient at its nodes
-                // has its residual on the added cosines, with no further call.
-                let (fine, shift) = if terminal {
-                    let (mut fine, shift) = machine.doubled(&lifted, &c.local)?;
+                // truncation and quadrature together, and a certified search
+                // does it on every rung. The orbit of another rung only starts
+                // the next step. The gradient at its nodes has its residual on
+                // the added cosines, with no further call.
+                let (fine, shift) = if terminal || strict {
+                    let (mut fine, shift) = machine.doubled(&lifted, &c.local, strict)?;
                     // Carried Hessians steer the steps. The test that accepts
                     // an orbit asks the surface.
                     if machine.carry {
@@ -11143,7 +11192,7 @@ fn march_to<P: Pes>(
                     false
                 };
                 if residual_rung_holds(shift, target, slope_raise) {
-                    let Some(fine) = fine else {
+                    let Some(fine) = fine.filter(|_| terminal) else {
                         break Some(c);
                     };
                     let found = machine.take_tail(c, lifted, fine, shift, last_tol, strict)?;
@@ -11159,7 +11208,7 @@ fn march_to<P: Pes>(
                 // the fine Jacobian. It is never reused.
                 carried_diagnostic = None;
                 resume = true;
-                if let Some(fine) = &fine {
+                if let Some(fine) = fine.as_ref().filter(|_| terminal) {
                     target = (last_tol / (lifted.coeff.len() as f64).sqrt()).min(residual_cap);
                     let lifted_residual = inf_norm(&fine.rq)?;
                     if lifted_residual <= target && !strict && machine.interpolation.is_none() {
@@ -12544,67 +12593,73 @@ fn finish_with_hill<P: Pes>(
     params: FinishParams<'_, '_>,
     hill: HillHessian,
 ) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
-    if params.determinant == ColdDeterminant::ChirpLogDomain
-        && params.sector_options.fairgrieve_jepson
-    {
-        return Err(SiError::value(
-            "Fairgrieve-Jepson deflation is not defined for the chirp log-domain determinant",
-        ));
+    rate_on(pes, params, hill, IndexTest::First)
+}
+
+/// When a rate tests the Morse index of its orbit.
+#[derive(Clone, Copy)]
+enum IndexTest {
+    First,
+    /// The caller tests the index of a rate that it accepts.
+    Later,
+}
+
+/// The Morse index of an orbit, and what the determinant takes over from the
+/// test of it.
+struct OrbitIndex {
+    /// The index, its products, the condition number of the second variation and
+    /// the Schur complement of the kink. The panels of the determinant count the
+    /// index themselves.
+    shooting: Option<(usize, u64, f64, f64)>,
+    /// Hessians at the nodes with the bounds of their errors.
+    nodal: Option<(NodalCurvature, Vec<f64>)>,
+    margin: Option<(f64, f64)>,
+    spectrum_bar: f64,
+    flow_index: Option<usize>,
+    flow_hvps: Option<u64>,
+    /// The determinant reads the Hessians at the nodes.
+    reads_nodes: bool,
+    turns_freely: bool,
+    at_nodes: Option<NodalCurvature>,
+}
+
+impl OrbitIndex {
+    /// An index of one without a test, for Hessians that take no calls.
+    fn assumed() -> Self {
+        Self {
+            shooting: Some((1, 0, 0.0, 0.0)),
+            nodal: None,
+            margin: None,
+            spectrum_bar: 0.0,
+            flow_index: None,
+            flow_hvps: None,
+            reads_nodes: false,
+            turns_freely: false,
+            at_nodes: None,
+        }
     }
-    let FinishParams {
+}
+
+/// Tests that the orbit at `point` with the evaluation `local` has the Morse
+/// index one.
+fn orbit_index<P: Pes>(
+    pes: &mut P,
+    params: &FinishParams<'_, '_>,
+    point: &Point,
+    local: &Local,
+) -> Result<OrbitIndex, SiError> {
+    let &FinishParams {
         system,
-        orbit,
         beta,
-        tol,
         strict,
-        limit,
-        principal_axes,
         sector_options,
-        symmetry,
         determinant,
         fluctuation,
         curvature,
         flow_gate,
+        ..
     } = params;
-    let ColdOrbit {
-        saddle,
-        rotor,
-        point,
-        local,
-        residual_norm,
-        contraction_diagnostic,
-        forces: orbit_forces,
-        hvps: orbit_hvps,
-        rungs,
-        rejected,
-        doublings,
-        tangent_rejected,
-        newton_steps,
-        newton,
-        rung_lams: _,
-    } = orbit;
-    let (
-        orbit_forces,
-        orbit_hvps,
-        rungs,
-        rejected,
-        doublings,
-        tangent_rejected,
-        newton_steps,
-        residual_norm,
-        contraction_diagnostic,
-    ) = (
-        *orbit_forces,
-        *orbit_hvps,
-        *rungs,
-        *rejected,
-        *doublings,
-        *tangent_rejected,
-        *newton_steps,
-        *residual_norm,
-        *contraction_diagnostic,
-    );
-    let newton = newton.clone();
+    let saddle = &params.orbit.saddle;
     let masses = system.masses;
     pes.set_phase(Phase::Orbit);
     let mut nodal: Option<(NodalCurvature, Vec<f64>)> = None;
@@ -12808,6 +12863,102 @@ fn finish_with_hill<P: Pes>(
             None
         }
     };
+    Ok(OrbitIndex {
+        shooting: shooting_index,
+        nodal,
+        margin: index_margin,
+        spectrum_bar,
+        flow_index,
+        flow_hvps,
+        reads_nodes,
+        turns_freely,
+        at_nodes,
+    })
+}
+
+/// The rate on an accepted orbit.
+fn rate_on<P: Pes>(
+    pes: &mut P,
+    params: FinishParams<'_, '_>,
+    hill: HillHessian,
+    test: IndexTest,
+) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
+    if params.determinant == ColdDeterminant::ChirpLogDomain
+        && params.sector_options.fairgrieve_jepson
+    {
+        return Err(SiError::value(
+            "Fairgrieve-Jepson deflation is not defined for the chirp log-domain determinant",
+        ));
+    }
+    let OrbitIndex {
+        shooting: shooting_index,
+        nodal,
+        margin: index_margin,
+        spectrum_bar,
+        flow_index,
+        flow_hvps,
+        reads_nodes,
+        turns_freely,
+        at_nodes,
+    } = match test {
+        IndexTest::First => orbit_index(pes, &params, &params.orbit.point, &params.orbit.local)?,
+        IndexTest::Later => OrbitIndex::assumed(),
+    };
+    let FinishParams {
+        system,
+        orbit,
+        beta,
+        tol,
+        strict,
+        limit,
+        principal_axes,
+        sector_options,
+        symmetry,
+        determinant,
+        fluctuation: _,
+        curvature: _,
+        flow_gate,
+    } = params;
+    let ColdOrbit {
+        saddle,
+        rotor,
+        point,
+        local,
+        residual_norm,
+        contraction_diagnostic,
+        forces: orbit_forces,
+        hvps: orbit_hvps,
+        rungs,
+        rejected,
+        doublings,
+        tangent_rejected,
+        newton_steps,
+        newton,
+        rung_lams: _,
+    } = orbit;
+    let (
+        orbit_forces,
+        orbit_hvps,
+        rungs,
+        rejected,
+        doublings,
+        tangent_rejected,
+        newton_steps,
+        residual_norm,
+        contraction_diagnostic,
+    ) = (
+        *orbit_forces,
+        *orbit_hvps,
+        *rungs,
+        *rejected,
+        *doublings,
+        *tangent_rejected,
+        *newton_steps,
+        *residual_norm,
+        *contraction_diagnostic,
+    );
+    let newton = newton.clone();
+    let masses = system.masses;
     onset::refuse_collapsed(system, orbit, beta)?;
     let d = masses.len();
     let grid = &local.grid;
@@ -13487,14 +13638,11 @@ fn finish_with_hill<P: Pes>(
         if let Some(orbit) = moved {
             // The wrapper above is rebuilt on the surface underneath, so a
             // corrected orbit does not nest another NodeHessians.
-            return finish_with_hill(
-                &mut *pes.surface,
-                FinishParams {
-                    orbit: &orbit,
-                    ..params
-                },
-                hill,
-            );
+            let params = FinishParams {
+                orbit: &orbit,
+                ..params
+            };
+            return rate_on(&mut *pes.surface, params, hill, test);
         }
     }
     let log_kappa = det_raw + phase + log_rot.value + log_2sinh - action;
@@ -25962,10 +26110,12 @@ pub(crate) mod tests {
                     ..short
                 };
                 let before = machine.counter.gradient;
-                let (fine, shift) = machine.doubled(&lifted, &coarse)?;
+                let (fine, shift) = machine.doubled(&lifted, &coarse, false)?;
                 assert_eq!(machine.counter.gradient - before, coarse.grid.m as u64);
 
-                let all = machine.local(&lifted)?;
+                let before = machine.counter.gradient;
+                let (all, _) = machine.doubled(&lifted, &coarse, true)?;
+                assert_eq!(machine.counter.gradient - before, all.grid.nodes() as u64);
                 let coarse = lift(&coarse.rq, k_count, 2, 2 * k_count);
                 let rounding = 1e-13 * inf_norm(&all.rq_lam)?;
                 assert!(sup_abs_diff(&fine.rq, &all.rq)? <= rounding);
@@ -26214,10 +26364,13 @@ pub(crate) mod tests {
         let system = pes.system();
         let (options, preconditioner) = (ColdOptions::default(), ColdPreconditioner::Saddle);
         let orbit = cold_orbit(&mut pes, &system, beta, options, preconditioner)?;
+        // The direct determinant moves the orbit once.
+        let direct = cold_ln_kappa(&mut pes, &system, beta)?;
+        assert!(direct.forces > orbit.forces);
         let mut calls = crate::pes::CallTally::new(&mut pes);
         let options = ColdOptions::default();
         let rate = crate::cold_ln_kappa_interpolated(&mut calls, &system, beta, options)?.rate;
-        assert!(rate.forces > orbit.forces);
+        assert_eq!(rate.forces, direct.forces);
         assert_eq!(calls.gradients, rate.forces);
         assert_eq!(calls.products, rate.hvps);
         let error = (rate.log_kappa - 7.064_836_795).abs();

@@ -26,7 +26,8 @@
 use crate::cbe::saddle_modes;
 use crate::chirp::ChirpMap;
 use crate::cold::{
-    cold_ln_kappa_with_options, system_motion, ColdMap, ColdOptions, ColdRate, ColdSystem,
+    cold_ln_kappa_with_options, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
+    ColdSystem,
 };
 use crate::error::SiError;
 use crate::goswami_factor::orbit_moments;
@@ -774,8 +775,11 @@ impl CrossoverFamily {
                         strict: true,
                         jacobi_flow: false,
                     },
+                    // The interpolated one cannot be certified.
+                    curvature: ColdCurvature::Surface,
                     ..options()
                 })
+                .map_err(|_| error)
             });
             match orbit {
                 Ok(orbit) => orbits.push(orbit),

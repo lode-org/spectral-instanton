@@ -1,9 +1,9 @@
 //! The rate that holds through the crossover, against exact scattering.
 
 use spectral_instanton::{
-    cold_ln_kappa, converged_1d_scattering, exact_eckart_rate, ColdCurvature, ColdOptions,
-    ColdSystem, CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes, PesDeriv, SiError,
-    KB_DEFAULT,
+    cold_ln_kappa, cold_ln_kappa_with_options, converged_1d_scattering, exact_eckart_rate,
+    ColdCurvature, ColdOptions, ColdSystem, CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes,
+    PesDeriv, SiError, KB_DEFAULT,
 };
 
 const PI: f64 = std::f64::consts::PI;
@@ -829,4 +829,31 @@ fn an_orbit_whose_determinant_stalls_is_not_solved_again() {
     .expect_err("the curvature has corners between the time steps");
     assert!(refusal.to_string().contains("stalled"), "{refusal}");
     assert_eq!(solves.get(), 4, "{refusal}");
+}
+
+/// The curvature of a `production` run cannot be certified, so the second try
+/// takes that of the surface. Its refusal does not replace the first one.
+#[test]
+fn an_orbit_that_is_solved_twice_is_refused_for_its_first_reason() {
+    let parabola: Profile = |x| [1.0 - 0.5 * x * x, -x, -1.0];
+    let case = Case::new(parabola, 0.0, 0.0, 12.0);
+    let options = || ColdOptions {
+        curvature: ColdCurvature::Interpolated,
+        ..ColdOptions::default()
+    };
+    let mut barrier = Barrier::line(parabola);
+    let refusal = CrossoverFamily::new(&mut barrier, &case.system(), case.beta_c, options)
+        .expect_err("a parabola has no orbit")
+        .to_string();
+    for ratio in [1.22, 1.36, 1.6, 2.0] {
+        let beta = ratio * case.beta_c;
+        let first = cold_ln_kappa_with_options(&mut barrier, &case.system(), beta, options())
+            .expect_err("a parabola has no orbit")
+            .to_string();
+        assert!(
+            refusal.contains(&first),
+            "{ratio}: {first} not in {refusal}"
+        );
+    }
+    assert!(!refusal.contains("strict"), "{refusal}");
 }

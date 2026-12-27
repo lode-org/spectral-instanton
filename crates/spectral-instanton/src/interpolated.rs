@@ -683,6 +683,7 @@ impl<'p, P: Pes> Session<'p, P> {
         self.next = 0;
         self.on_orbit = false;
         self.priced = priced;
+        self.fit.redrawn = None;
     }
 
     /// Whether the Hessians have noise to charge. While their course does not
@@ -850,13 +851,13 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
             && session.surface.expect_independent_products(pairs)
     }
 
+    /// `None` until [`Self::redraw_noise`] is asked, which happens on an accepted
+    /// table. A table that stalls then goes on to a finer grid as in the pass
+    /// without noise, and its time steps are not charged as noise.
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let session = &mut *self.0.borrow_mut();
         if !(session.on_orbit && session.priced) {
             return Ok(None);
-        }
-        if session.fit.redrawn.is_none() {
-            session.fit.redraw(1)?;
         }
         match (&mut session.fit.redrawn, &session.path) {
             (Some(redrawn), Some(path)) => redrawn.product(path, x, v),
@@ -1180,6 +1181,44 @@ mod tests {
                 assert!(outside_without >= beyond, "{size:e}: {outside_without}");
             }
         });
+    }
+
+    /// A second way to a product from the start would let a table that only
+    /// stalls pass for a noisy one.
+    #[test]
+    fn other_noise_answers_only_once_it_is_drawn() {
+        let mut surface = Noisy {
+            well: CoupledWell::new(1.0),
+            size: 1.0e-5,
+            seed: 1,
+        };
+        let coeff = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let map = ChirpMap::plain(0.5 * PI).expect("map");
+        let session = RefCell::new(Session::new(&mut surface, &[1.0, 1.0]));
+        session
+            .borrow_mut()
+            .measure(&coeff, 3, map, 17)
+            .expect("points");
+        session.borrow_mut().fit.noise = Some(Noise {
+            size: 1.0e-5,
+            open: false,
+        });
+        session.borrow_mut().rewind(true);
+        session.borrow_mut().on_orbit = true;
+        let place = [0.3, 0.0];
+        let product = || {
+            Interpolating(&session)
+                .independent_product(&place, &[1.0, 0.0])
+                .expect("a product")
+        };
+        assert_eq!(product(), None);
+        assert!(Interpolating(&session).redraw_noise(1));
+        let first = product().expect("other noise");
+        assert!(Interpolating(&session).redraw_noise(2));
+        assert_ne!(product().expect("other noise"), first);
+        session.borrow_mut().rewind(false);
+        session.borrow_mut().on_orbit = true;
+        assert!(!Interpolating(&session).redraw_noise(1));
     }
 
     #[test]

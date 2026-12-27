@@ -688,6 +688,14 @@ fn report(
     if !(rate > 0.0 && positive) {
         return Err(GeneralizedNaRefusal::Cancelled { x_alpha });
     }
+    let before = problem.evaluations();
+    let expansion_change = expansion_change(problem, rules, &surface, rate)?;
+    let next_order = next_order(problem, &surface, rate);
+    let crossover = surface.action_margin() < CLEAR_OF_CROSSOVER;
+    let too_large = |size: f64| size.abs() > LARGEST_NEXT_ORDER && !(crossover && size < 0.0);
+    if let Some(size) = next_order.filter(|&size| too_large(size)) {
+        return Err(GeneralizedNaRefusal::TimeIntegral { next_order: size });
+    }
     if let Some(frequency) = system.closed_frequency() {
         // One vibration gives `exp(-K (1 - cos(w t)) / w^2)` with the second derivative `K`.
         let remaining = (-2.0 * surface.width() / frequency.powi(2)).exp();
@@ -697,14 +705,6 @@ fn report(
                 half_period: PI / frequency * system.time,
             });
         }
-    }
-    let before = problem.evaluations();
-    let expansion_change = expansion_change(problem, rules, &surface, rate)?;
-    let next_order = next_order(problem, &surface, rate);
-    let crossover = surface.action_margin() < CLEAR_OF_CROSSOVER;
-    let too_large = |size: f64| size.abs() > LARGEST_NEXT_ORDER && !(crossover && size < 0.0);
-    if let Some(size) = next_order.filter(|&size| too_large(size)) {
-        return Err(GeneralizedNaRefusal::TimeIntegral { next_order: size });
     }
     let evaluations = evaluations + problem.evaluations() - before;
 

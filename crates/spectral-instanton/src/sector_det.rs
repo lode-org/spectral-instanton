@@ -1047,7 +1047,8 @@ type LegFrameWithInverse = (
 );
 
 /// The columns `y` and `p` of a propagated frame and the inverse of its growth,
-/// `mantissa · exp(log scale)` for every column.
+/// `mantissa · exp(log scale)` for every column. The removal form leaves the
+/// inverse out.
 type LegFrame = (
     Vec<Vec<TwoFloat>>,
     Vec<Vec<TwoFloat>>,
@@ -1066,14 +1067,15 @@ fn frame(leg: &LegFrame) -> Frame<'_> {
 /// their number `r`. Both matrices are `dim × r` and row-major.
 type Functions<'a> = (&'a [f64], &'a [f64], usize);
 
-/// [`orthonormalise`], with the inverse of the triangular factor in `aux`.
+/// [`orthonormalise`], with the inverse of the triangular factor in `aux`. An
+/// empty `aux` leaves it out.
 fn orthonormalise_triple(
     top: &mut [Vec<TwoFloat>],
     bottom: &mut [Vec<TwoFloat>],
     aux: &mut [Vec<TwoFloat>],
     aux_log: &mut [f64],
 ) -> Result<Product, SiError> {
-    if aux_log.len() != top.len() {
+    if !aux.is_empty() && aux_log.len() != top.len() {
         return Err(SiError::value(
             "the inverse-growth scale does not match the frame",
         ));
@@ -1081,13 +1083,14 @@ fn orthonormalise_triple(
     orthonormalise(top, bottom, |step| absorb_inverse(aux, aux_log, step))
 }
 
-/// Do a step of the frame to the inverse-growth columns.
+/// Do a step of the frame to the inverse-growth columns, where there are any.
 fn absorb_inverse(
     aux: &mut [Vec<TwoFloat>],
     aux_log: &mut [f64],
     step: FrameStep,
 ) -> Result<(), SiError> {
     match step {
+        _ if aux.is_empty() => Ok(()),
         FrameStep::Subtract { j, i, factor } => absorb_inverse_axpy(aux, aux_log, j, i, factor),
         FrameStep::Divide { j, norm } => absorb_inverse_norm(aux, aux_log, j, norm),
     }
@@ -1266,7 +1269,7 @@ fn orthonormalise_quad(
     aux2: &mut [Vec<TwoFloat>],
     aux2_log: &mut [f64],
 ) -> Result<Product, SiError> {
-    if aux2_log.len() != top.len() {
+    if !aux2.is_empty() && aux2_log.len() != top.len() {
         return Err(SiError::value(
             "the inverse-growth scale does not match the frame",
         ));
@@ -2122,7 +2125,7 @@ where
             .into_iter()
             .map(|column| column.into_iter().map(TwoFloat::from).collect())
             .collect();
-        let (mut r_inv, mut r_log) = inverse_frame(dim);
+        let (mut r_inv, mut r_log) = self.inverse_frame();
         let mut det = Product::one();
         for step in 0..steps {
             let mut tau = start + h * step as f64;
@@ -2169,7 +2172,7 @@ where
             .into_iter()
             .map(|column| column.into_iter().map(TwoFloat::from).collect())
             .collect();
-        let (mut r_inv, mut r_log) = inverse_frame(dim);
+        let (mut r_inv, mut r_log) = self.inverse_frame();
         let scale = TwoFloat::from(alpha * h * h);
         if dirichlet {
             let wp = self.curvature_frame(start, &p)?;
@@ -2246,7 +2249,7 @@ where
             .into_iter()
             .map(|column| column.into_iter().map(TwoFloat::from).collect())
             .collect();
-        let (mut r_inv, mut r_log) = inverse_frame(dim);
+        let (mut r_inv, mut r_log) = self.inverse_frame();
         let mut f = if dirichlet {
             vec![vec![TwoFloat::from(0.0); dim]; y.len()]
         } else {
@@ -2315,7 +2318,7 @@ where
             .into_iter()
             .map(|column| column.into_iter().map(TwoFloat::from).collect())
             .collect();
-        let (mut r_inv, mut r_log) = inverse_frame(dim);
+        let (mut r_inv, mut r_log) = self.inverse_frame();
         let mut det = Product::one();
         for step in 0..steps {
             let tau0 = start + h * step as f64;
@@ -2425,11 +2428,21 @@ where
         self.pes.expect_hessians(&mut points, half)
     }
 
+    /// The columns that follow the inverse of the growth of a frame. Only the
+    /// Fairgrieve–Jepson form reads them.
+    fn inverse_frame(&self) -> (Vec<Vec<TwoFloat>>, Vec<f64>) {
+        inverse_frame(if self.options.fairgrieve_jepson {
+            self.problem.dim
+        } else {
+            0
+        })
+    }
+
     /// Propagate `(Y, P)` from `start` over `steps` steps of signed size `h`
-    /// and return the orthonormal frame `(Y, P)`, `ln |det R|`, and the
-    /// inverse-growth columns. `dirichlet` marks `Y(start) = 0`, whose first
-    /// curvature product is zero without a call. Each inverse column is
-    /// `mantissa * exp(log_scale)`.
+    /// and return the orthonormal frame `(Y, P)`, `ln |det R|`, and for the
+    /// Fairgrieve–Jepson form the inverse-growth columns. `dirichlet` marks
+    /// `Y(start) = 0`, whose first curvature product is zero without a call.
+    /// Each inverse column is `mantissa * exp(log_scale)`.
     fn run_with_inverse(
         &mut self,
         start: f64,
@@ -2461,7 +2474,7 @@ where
             }
         }
         let dim = self.problem.dim;
-        let (mut r_inv, mut r_log) = inverse_frame(dim);
+        let (mut r_inv, mut r_log) = self.inverse_frame();
         let f0 = if dirichlet {
             vec![vec![0.0; dim]; y0.len()]
         } else {
@@ -3294,12 +3307,16 @@ where
                     }
                 }
             }
+            if !grown.is_empty() {
+                grown = mirrored(&grown, sign);
+            }
+            let scales = vec![0.0; grown.len()];
             (
                 mirrored(&yf, sign),
                 mirrored(&pf, -sign),
                 ln_f,
-                mirrored(&grown, sign),
-                vec![0.0; dim],
+                grown,
+                scales,
             )
         }
         None => prop.run_with_inverse(half, -h_b, n_b, yb, pb, dirichlet)?,
@@ -10755,6 +10772,45 @@ mod tests {
             "second charge {} did not add to {once}",
             prop.cache_bar
         );
+    }
+
+    #[test]
+    fn the_inverse_growth_changes_no_bit_of_the_frame_it_follows() {
+        let problem = pair_problem(false);
+        let integrators = [
+            SymplecticIntegrator::StormerTwoStep,
+            SymplecticIntegrator::StormerVerlet,
+            SymplecticIntegrator::ProcessedP3S4,
+            SymplecticIntegrator::BlanesCasasMuruaSrkn6b,
+            SymplecticIntegrator::GaussLegendre4,
+        ];
+        for integrator in integrators {
+            let leg = |fairgrieve_jepson: bool| {
+                let mut pes = IdentityScale;
+                let mut prop = open_pair(&problem, &mut pes);
+                prop.options.integrator = integrator;
+                prop.options.fairgrieve_jepson = fairgrieve_jepson;
+                let (y0, p0) = (identity_columns(2, 1.0), vec![vec![0.0; 2]; 2]);
+                prop.run_with_inverse(0.0, 0.1, 3, y0, p0, false).unwrap()
+            };
+            let words = |columns: &[Vec<TwoFloat>]| -> Vec<(u64, u64)> {
+                let values = columns.iter().flatten();
+                values
+                    .map(|v| (v.hi().to_bits(), v.lo().to_bits()))
+                    .collect()
+            };
+            let (y, p, growth, inverse, scales) = leg(false);
+            let (y_kept, p_kept, growth_kept, inverse_kept, scales_kept) = leg(true);
+            assert_eq!(words(&y), words(&y_kept), "{integrator:?}");
+            assert_eq!(words(&p), words(&p_kept), "{integrator:?}");
+            assert_eq!(growth, growth_kept, "{integrator:?}");
+            assert_eq!((inverse.len(), scales.len()), (0, 0), "{integrator:?}");
+            assert_eq!(
+                (inverse_kept.len(), scales_kept.len()),
+                (2, 2),
+                "{integrator:?}"
+            );
+        }
     }
 
     /// Dimension two reads the shared columns on the opening sample. The

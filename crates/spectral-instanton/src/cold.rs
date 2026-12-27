@@ -26203,9 +26203,9 @@ pub(crate) mod tests {
 
     /// The coupled well, with a rounding error of the products along a path that
     /// leaves every index open. The saddle keeps its own.
-    struct RoughWell(CoupledWell);
+    struct LooselyBoundWell(CoupledWell);
 
-    impl Pes for RoughWell {
+    impl Pes for LooselyBoundWell {
         fn evaluate(
             &mut self,
             xs: &[f64],
@@ -26238,7 +26238,7 @@ pub(crate) mod tests {
     #[test]
     fn a_moved_orbit_keeps_the_record_of_its_open_index() -> Result<(), SiError> {
         let masses = coupled_masses();
-        let mut well = RoughWell(CoupledWell::new(1.0));
+        let mut well = LooselyBoundWell(CoupledWell::new(1.0));
         let e_ts = well.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
         let system = ColdSystem {
             masses: &masses,
@@ -26256,7 +26256,7 @@ pub(crate) mod tests {
         let mut found = FoundOrbit::search(&mut well, &system, beta, &mut options, &mut controls)?;
         assert!(found.abandoned.is_none());
         found.orbit.local.correction = None;
-        let rate_of = |found: &FoundOrbit, well: &mut RoughWell| {
+        let rate_of = |found: &FoundOrbit, well: &mut LooselyBoundWell| {
             let hill = HillHessian::SectorProducts;
             found.rate(well, &system, beta, &options, &controls, hill)
         };

@@ -162,6 +162,14 @@ struct Announced {
     left: usize,
 }
 
+impl Announced {
+    /// The place of the direction `v` among those at this geometry.
+    fn find(&self, v: &[f64]) -> Option<usize> {
+        let mut directions = self.directions.chunks_exact(v.len());
+        directions.position(|direction| same_bits(direction, v))
+    }
+}
+
 fn bits(values: &[f64]) -> Vec<u64> {
     values.iter().map(|value| value.to_bits()).collect()
 }
@@ -494,15 +502,12 @@ impl CbePes {
 
     /// The product along `v` at `x` if it was announced.
     fn announced_product(&mut self, x: &[f64], v: &[f64]) -> Option<Vec<f64>> {
-        if self.announced.is_empty() {
+        if self.announced.is_empty() || x.len() != v.len() {
             return None;
         }
         let place = bits(x);
         let found = self.announced.get_mut(&place)?;
-        let index = found
-            .directions
-            .chunks_exact(x.len())
-            .position(|direction| same_bits(direction, v))?;
+        let index = found.find(v)?;
         let value = found.products.values[index * x.len()..][..x.len()].to_vec();
         self.ops.set(found.products.ops);
         self.scale.set(found.products.scales[index]);
@@ -564,8 +569,8 @@ impl Pes for CbePes {
 
     /// The directions at one geometry go through the potential together. The
     /// answers wait for their [`Pes::product`] calls until the next
-    /// announcement. One that repeats a part of the last, as that of a single
-    /// geometry among many does, keeps them.
+    /// announcement. One that asks for a part of them, as that of a single
+    /// geometry among many does, keeps them all.
     fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
         if self.products.is_none() {
             return false;
@@ -577,9 +582,10 @@ impl Pes for CbePes {
         }
         wanted.retain(|_, (x, directions)| directions.len() >= SHARED_DIRECTIONS * x.len());
         let shares = !wanted.is_empty();
-        let repeats = wanted.iter().all(|(place, (_, directions))| {
+        let repeats = wanted.iter().all(|(place, (x, directions))| {
             let known = self.announced.get(place);
-            known.is_some_and(|known| known.directions == *directions)
+            let mut directions = directions.chunks_exact(x.len());
+            known.is_some_and(|known| directions.all(|v| known.find(v).is_some()))
         });
         if !repeats {
             let worked_out = wanted
@@ -3713,7 +3719,7 @@ mod tests {
             let kept = if shares { 3 } else { 0 };
             assert_eq!(pes.expect_products(&mut pairs.iter().cloned()), shares);
             assert_eq!(pes.announced.len(), kept);
-            let of_one_geometry = pairs.iter().skip(1).step_by(3).cloned();
+            let of_one_geometry = pairs.iter().skip(1).step_by(3).rev().cloned();
             assert_eq!(pes.expect_products(&mut { of_one_geometry }), shares);
             assert_eq!(pes.announced.len(), kept);
             for (x, v) in &pairs {

@@ -28,6 +28,7 @@ use std::f64::consts::{PI, SQRT_2};
 
 use crate::cold::system_motion;
 use crate::error::SiError;
+use crate::pes::{measured_hessian, measured_hessians};
 use crate::step_error::{saddle_modes, variances, Orbit};
 use crate::{ColdSystem, Pes};
 
@@ -387,36 +388,23 @@ impl<'a, P: Pes> Surface<'a, P> {
         masses: &[f64],
         points: usize,
     ) -> Result<Vec<Vec<f64>>, SiError> {
-        (0..points)
-            .map(|i| {
-                let x = orbit.at_mapped(PI * (i as f64 + 0.5) / points as f64);
-                self.hessian(&x, masses)
-            })
-            .collect()
+        let places: Vec<Vec<f64>> = (0..points)
+            .map(|i| orbit.at_mapped(PI * (i as f64 + 0.5) / points as f64))
+            .collect();
+        let (mut hessians, products) = measured_hessians(self.pes, &places)?;
+        self.calls.products += products;
+        for hessian in &mut hessians {
+            weigh(hessian, masses);
+        }
+        Ok(hessians)
     }
 
     /// Mass-weighted Hessian.
     pub(crate) fn hessian(&mut self, x: &[f64], masses: &[f64]) -> Result<Vec<f64>, SiError> {
-        let d = x.len();
-        let mut out = vec![0.0; d * d];
-        let mut add = |a: usize, row: &[f64]| {
-            for b in 0..d {
-                let half = 0.5 * row[b] / (masses[a] * masses[b]).sqrt();
-                out[a * d + b] += half;
-                out[b * d + a] += half;
-            }
-        };
-        if let Some(whole) = self.pes.whole_hessian(x)? {
-            self.calls.products += d as u64;
-            (whole.chunks_exact(d).enumerate()).for_each(|(a, row)| add(a, row));
-            return Ok(out);
-        }
-        for a in 0..d {
-            let mut unit = vec![0.0; d];
-            unit[a] = 1.0;
-            add(a, &self.product(x, &unit)?);
-        }
-        Ok(out)
+        let (mut hessian, products) = measured_hessian(self.pes, x)?;
+        self.calls.products += products;
+        weigh(&mut hessian, masses);
+        Ok(hessian)
     }
 
     /// The work of [`crossings`].
@@ -993,6 +981,15 @@ fn beside_a_jump<'a>(
             }
         }
         value
+    }
+}
+
+/// Mass weights of a Hessian.
+fn weigh(hessian: &mut [f64], masses: &[f64]) {
+    for (row, a) in hessian.chunks_exact_mut(masses.len()).zip(masses) {
+        for (h, b) in row.iter_mut().zip(masses) {
+            *h /= (a * b).sqrt();
+        }
     }
 }
 

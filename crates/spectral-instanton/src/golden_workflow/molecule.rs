@@ -2485,7 +2485,9 @@ impl<'a> Channel<'a> {
     /// end on another path, so an engine starts from the free fall.
     fn first_start(&self, beta: f64) -> Start {
         if self.molecule.engines.is_none() {
-            return self.placed(self.crossing_start(beta));
+            return self
+                .closed_start(beta)
+                .unwrap_or_else(|| self.placed(self.free_fall(beta)));
         }
         self.quadratic_start(beta, 1.0)
             .unwrap_or_else(|| self.placed(self.free_fall(beta)))
@@ -2499,7 +2501,10 @@ impl<'a> Channel<'a> {
         }
         let paths = [before, beta].map(|beta| {
             if self.molecule.engines.is_none() {
-                Some(self.placed(self.crossing_start(beta)))
+                Some(
+                    self.closed_start(beta)
+                        .unwrap_or_else(|| self.placed(self.free_fall(beta))),
+                )
             } else {
                 self.quadratic_start(beta, 1.0)
             }
@@ -3342,7 +3347,7 @@ mod tests {
         for (curvature, falls_on_a_path) in [(0.3, true), (1.3, false), (1.6, true)] {
             let molecule = steep_pyramid(1, curvature);
             let channel = &molecule.channels(Rotation::Without).unwrap()[0];
-            let closed = channel.crossing_start(beta);
+            let closed = closed_path(&channel.internal, beta).unwrap();
             let expected = channel
                 .solve_quadratic(closed, beta, 1e-4, &channel.quadratic_options())
                 .map(|path| Leading::of_path(&path, beta, 1e-4))

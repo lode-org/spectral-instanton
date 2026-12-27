@@ -709,7 +709,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
 /// What the orbits leave open in a uniform rate. The rest of its bar is about the barrier along
 /// the path, and the distance to the other formula stands for it here.
 fn open_in(bar: &CrossoverBar) -> f64 {
-    bar.continuation.hypot(bar.zero_point_push)
+    hypot_certified(bar.continuation, bar.zero_point_push)
 }
 
 /// `ln` of the transmission of a parabolic barrier.

@@ -19,7 +19,10 @@
 //! `W = int ds sqrt(2 (V - E))`. It is at most one, so a path that turns back with a larger decay
 //! on the product carries no rate. Such paths go over a barrier of the product.
 
-use rgsafemath_core::{blue_norm2, exp_certified, expm1_certified, repro_dot};
+use rgsafemath_core::{
+    asinh_certified, blue_norm2, exp_certified, expm1_certified, repro_dot, sinh_certified,
+    sinhcosh_certified,
+};
 
 use crate::diabatic_states::Polynomial;
 use crate::pes::{Pes, PesDeriv};
@@ -173,18 +176,19 @@ impl<'a> Line<'a> {
             decay: 0.0,
             b,
         };
-        let stretch = b.recip().asinh();
+        let stretch = asinh_certified(b.recip());
         // Time and decay by `w`.
         let rates = |i: usize| {
             let w = i as f64 / POINTS as f64;
-            let y = b * (w * stretch).sinh();
+            let (sinh, cosh) = sinhcosh_certified(w * stretch);
+            let y = b * sinh;
             let height = self.energy(turning * (1.0 - y * y)) - energy;
             let slowness = if i == 0 {
                 (2.0 * slope * turning).sqrt().recip()
             } else {
                 y / (2.0 * height).sqrt()
             };
-            let time = 2.0 * turning * slowness * b * stretch * (w * stretch).cosh();
+            let time = 2.0 * turning * slowness * b * stretch * cosh;
             [time, if i == 0 { 0.0 } else { 2.0 * height * time }]
         };
         let mut before = rates(0);
@@ -211,7 +215,7 @@ impl Leg {
         let next = next.clamp(1, POINTS);
         let (low, high) = (self.times[next - 1], self.times[next]);
         let w = (next as f64 - 1.0 + (time - low) / (high - low)) / POINTS as f64;
-        let y = self.b * (w.min(1.0) * self.b.recip().asinh()).sinh();
+        let y = self.b * sinh_certified(w.min(1.0) * asinh_certified(self.b.recip()));
         self.turning * (1.0 - y * y).max(0.0)
     }
 }

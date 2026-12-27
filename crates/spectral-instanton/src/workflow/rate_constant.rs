@@ -502,7 +502,7 @@ impl Body {
     fn stretch_bar(&self, beta: f64, moved: f64) -> f64 {
         let slopes: f64 = (self.curvatures.iter().filter(|value| **value > 0.0))
             .map(|curvature| 0.5 * beta * curvature.sqrt())
-            .map(|x| x / x.tanh())
+            .map(|x| x / tanh_certified(x))
             .sum();
         STRETCH * moved * (slopes + 1.0)
     }

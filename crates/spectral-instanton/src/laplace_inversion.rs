@@ -25,6 +25,7 @@ use std::f64::consts::PI;
 
 use rgsafemath_core::{
     blue_norm2, comp_clenshaw, cospi_certified, exp_certified, ln_certified, repro_sum,
+    sinh_certified,
 };
 
 use crate::error::SiError;
@@ -159,7 +160,7 @@ impl Interpolant {
     fn new(centre: f64, energy: f64, values: &[f64], degree: usize) -> Self {
         let n = values.len() - 1;
         // The second difference of `beta` itself, so a shift of the energies is only a shift.
-        let bend = 4.0 * (0.5 * HALF_WIDTH).sinh().powi(2) * exp_certified(centre);
+        let bend = 4.0 * sinh_certified(0.5 * HALF_WIDTH).powi(2) * exp_certified(centre);
         let lowest = (2.0 * values[n / 2] - values[0] - values[n]) / bend;
         let values: Vec<f64> = (values.iter().enumerate())
             .map(|(j, value)| value + lowest * place(centre, j * (INTERVALS / n)))

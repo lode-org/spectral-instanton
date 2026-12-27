@@ -29,7 +29,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
+use rgsafemath_core::{exp_certified, hypot_certified, ln1p_certified, ln_certified};
 
 use super::dtn::{path_fluctuations, DtnTwoPanelResult, Fluctuations, SurfacePart, SweepMesh};
 use super::path_hessian::only_diagonal;
@@ -147,7 +147,7 @@ fn real_time_average(delta: f64) -> Result<f64, SiError> {
     const END: f64 = 3.1;
     let rule = gauss_legendre_rule(16)?;
     let value = |x: f64| {
-        let size = 1.0_f64.hypot(delta * x * x);
+        let size = hypot_certified(1.0, delta * x * x);
         x * (0.5 * (size + 1.0)).sqrt() / size * exp_certified(-0.5 * x.powi(4))
     };
     let (mut from, mut width) = (0.0, (0.5 / delta.sqrt()).min(0.25));

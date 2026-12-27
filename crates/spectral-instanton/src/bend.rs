@@ -64,7 +64,7 @@ use crate::step_error::Orbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 use rgsafemath_core::{
     acos_certified, atan2_certified, cospi_certified, exp_certified, ln_certified,
-    log_sinh_positive, sin_certified, sincos_certified, sincospi_certified,
+    log_sinh_positive, pow_certified, sin_certified, sincos_certified, sincospi_certified,
 };
 
 /// Start of every refusal of an integral over a soft mode next to the
@@ -729,7 +729,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             } else if *value > 0.0 {
                 ln_certified(angle) - log_sinh_positive(angle)
             } else if angle < PI {
-                ln_certified(angle / angle.sin())
+                ln_certified(angle / sin_certified(angle))
             } else {
                 return Err(SiError::runtime(
                     "a second mode at the saddle is unstable at a fixed bend",
@@ -1428,7 +1428,7 @@ pub(crate) fn first_order_at_rest<P: Pes>(
         let axes = (0..half).map(|i| {
             let ([ahead, up], [behind, down]) = (rises[i][which], rises[i + half][which]);
             let quartic = (0.5 * (ahead + behind) / u - 1.0) / u;
-            let cubic = 0.5 * (ahead - behind) / u.powf(1.5);
+            let cubic = 0.5 * (ahead - behind) / pow_certified(u, 1.5);
             0.5 * (up + down) / u - 2.0 * quartic + 3.0 * cubic * cubic
         });
         axes.sum::<f64>() / half as f64

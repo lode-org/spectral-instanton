@@ -11,8 +11,12 @@
 use std::f64::consts::{LN_2, PI, SQRT_2};
 
 use faer::c64;
-use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, repro_dot, repro_sum};
+use rgsafemath_core::{
+    cos_certified, cospi_certified, exp_certified, ln_certified, pow_certified, repro_dot,
+    repro_sum,
+};
 
+use crate::complex_special::{self, modulus};
 use crate::error::SiError;
 use crate::linalg;
 
@@ -67,7 +71,7 @@ impl Propagator {
         let flip = (frequency * time).re < 0.0;
         let w = if flip { -frequency } else { frequency };
         let y = w * time;
-        if y.norm() < SLOW {
+        if modulus(y) < SLOW {
             let z = y * y * 0.25;
             let series = |terms: [f64; 5]| {
                 let sum = |sum: c64, term: &f64| sum * z + *term;
@@ -94,11 +98,11 @@ impl Propagator {
                 coth: one / (half * tanh),
                 pull: half * tanh,
                 gain: time * time * time * gain,
-                sinh: time.ln() + sinh - y,
+                sinh: complex_special::ln(time) + sinh - y,
                 turn: y,
             };
         }
-        let small = (-y).exp();
+        let small = complex_special::exp(-y);
         let (tanh, square) = ((one - small) / (one + small), w * w);
         let pull = tanh / w;
         Self {
@@ -106,7 +110,7 @@ impl Propagator {
             coth: w / tanh,
             pull,
             gain: (half - pull) / square,
-            sinh: (one - small * small).ln() - LN_2 - w.ln(),
+            sinh: complex_special::ln(one - small * small) - LN_2 - complex_special::ln(w),
             turn: y,
         }
     }
@@ -553,7 +557,10 @@ impl Correlation {
                         cospi_certified(part - 0.5).powi(2)
                     };
                     let share = if k == 0 || k == intervals { 0.5 } else { 1.0 };
-                    share * fade * exp_certified(log.log_modulus() - start.log) * angle.cos()
+                    share
+                        * fade
+                        * exp_certified(log.log_modulus() - start.log)
+                        * cos_certified(angle)
                 })
                 .collect();
             2.0 * repro_sum(&values) * end / intervals as f64
@@ -608,7 +615,7 @@ pub(super) fn without_free_bends(
     let (curvatures, directions) = linalg::eigh(hessian, n)?;
     let mode = |k: usize| -> Vec<f64> { (0..n).map(|i| directions[i * n + k]).collect() };
     let force = |k: usize| repro_dot(&mode(k), gradient).powi(2);
-    let has_force = |k: usize| force(k) > (-curvatures[k]).powf(1.5);
+    let has_force = |k: usize| force(k) > pow_certified(-curvatures[k], 1.5);
     let (downward, kept): (Vec<usize>, Vec<usize>) = (0..n).partition(|k| curvatures[*k] < 0.0);
     let along: f64 = downward.iter().map(|k| force(*k)).sum();
     let falls = !asked && along > 0.5 * repro_dot(gradient, gradient);
@@ -640,7 +647,7 @@ fn eliminate(a: &mut [c64], b: &mut [c64]) -> (c64, c64, usize, f64) {
     let mut column = vec![zero; n];
     for k in 0..n {
         let pivot = a[k * n + k];
-        let factor = pivot.ln();
+        let factor = complex_special::ln(pivot);
         log += factor;
         negative += usize::from(pivot.re < 0.0);
         turned += factor.im.abs();

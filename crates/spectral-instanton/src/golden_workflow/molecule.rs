@@ -11,7 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use rgsafemath_core::{blue_norm2, exp_certified, ln_certified, repro_dot, repro_sum};
+use rgsafemath_core::{
+    blue_norm2, cos_certified, cosh_certified, exp_certified, ln_certified, repro_dot, repro_sum,
+    tan_certified, tanh_certified,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::spin_boson::log_vibrational_partition;
@@ -313,9 +316,9 @@ fn round_trip(curvature: f64, time: f64) -> Option<[f64; 3]> {
     }
     let rate = curvature.abs().sqrt();
     let (slope, inverse) = if curvature > 0.0 {
-        (angle.tanh() / rate, 1.0 / angle.cosh())
+        (tanh_certified(angle) / rate, 1.0 / cosh_certified(angle))
     } else if angle < 0.5 * PI {
-        (angle.tan() / rate, 1.0 / angle.cos())
+        (tan_certified(angle) / rate, 1.0 / cos_certified(angle))
     } else {
         return None;
     };

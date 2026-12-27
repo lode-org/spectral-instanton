@@ -9,7 +9,7 @@ mod free_bend;
 
 pub use free_bend::FreeBend;
 use ndarray::Array2;
-use rgsafemath_core::{blue_norm2, repro_dot, repro_sum};
+use rgsafemath_core::{blue_norm2, repro_dot, repro_sum, tanh_certified};
 use serde::Serialize;
 
 use super::molecule::State;
@@ -418,7 +418,7 @@ impl<'a> Vibrations<'a> {
 
 /// Mean square of a harmonic vibration with the mass 1.
 fn mean_square(frequency: f64, beta: f64) -> f64 {
-    0.5 / (frequency * (0.5 * beta * frequency).tanh())
+    0.5 / (frequency * tanh_certified(0.5 * beta * frequency))
 }
 
 #[cfg(test)]

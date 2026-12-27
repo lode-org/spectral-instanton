@@ -15,6 +15,7 @@ use std::f64::consts::PI;
 
 use rgsafemath_core::{
     cbrt_certified, cos_certified, exp_certified, expm1_certified, gamma, ln_certified, repro_sum,
+    sincos_certified,
 };
 
 use crate::error::SiError;
@@ -100,7 +101,7 @@ fn oscillating_airy(x: f64) -> Result<ScaledAiry, SiError> {
         k += 1;
     }
     let [even, odd] = parts.map(|terms| repro_sum(&terms));
-    let (sin, cos) = (zeta - 0.25 * PI).sin_cos();
+    let (sin, cos) = sincos_certified(zeta - 0.25 * PI);
     let amplitude = 1.0 / (PI.sqrt() * x.sqrt().sqrt());
     Ok(ScaledAiry {
         log_scale: 0.0,

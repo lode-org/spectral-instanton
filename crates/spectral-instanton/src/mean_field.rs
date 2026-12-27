@@ -19,8 +19,8 @@ use std::f64::consts::LN_2;
 use std::ops::AddAssign;
 
 use rgsafemath_core::{
-    cospi_certified, exp_certified, expm1_certified, ln_certified, log_sinh_positive, repro_dot,
-    repro_sum,
+    asinh_certified, cospi_certified, exp_certified, expm1_certified, ln_certified,
+    log_sinh_positive, repro_dot, repro_sum,
 };
 
 use crate::error::SiError;
@@ -498,7 +498,8 @@ impl<S: TwoStates> MeanField<'_, S> {
         let own = beta * self.factor * self.states.coupling(start.hop).energy.abs();
         let partition = |beads: usize| {
             let step = beta / beads as f64;
-            let part = |w: &f64| log_sinh_positive(beads as f64 * (0.5 * step * w).asinh()) + LN_2;
+            let part =
+                |w: &f64| log_sinh_positive(beads as f64 * asinh_certified(0.5 * step * w)) + LN_2;
             repro_sum(&frequencies.iter().map(part).collect::<Vec<_>>())
         };
         let mut ring = self.search(&self.golden(start, beads, beta), beta, own)?;

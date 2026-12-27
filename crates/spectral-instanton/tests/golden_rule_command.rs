@@ -943,17 +943,20 @@ fn a_fixed_energy_can_contain_the_rotation() {
 
 #[test]
 fn an_energy_just_above_the_lowest_level_is_too_low_for_a_path() {
-    // The quadratic surface of the reactant has its lowest level at 1.575 kcal/mol.
-    for (name, energies, model) in [
+    // The quadratic surface of the reactant has its lowest level at 1.622 kcal/mol,
+    // with the frequencies that it has at its minimum in space.
+    for (name, energies, model, above) in [
         (
             "low-energy",
-            "energies_kcal_mol = [1.6]",
+            "energies_kcal_mol = [1.65]",
             "coupling_cm1 = 10.0",
+            "0.028",
         ),
         (
             "low-rotation",
-            "energies_kcal_mol = [1.59]",
+            "energies_kcal_mol = [1.63]",
             "coupling_cm1 = 10.0\nrotation = true",
+            "0.008",
         ),
     ] {
         let change = [
@@ -965,7 +968,8 @@ fn an_energy_just_above_the_lowest_level_is_too_low_for_a_path() {
         let row = &report(&output)["results"][0];
         assert_eq!(row["refusal"]["kind"], "no-rate", "{row}");
         let reason = row["refusal"]["reason"].as_str().unwrap();
-        assert!(reason.contains("too low for a path"), "{reason}");
+        let place = format!("too low for a path: it is {above} kcal/mol above");
+        assert!(reason.contains(&place), "{reason}");
         assert_eq!(row["thermal_paths"], 0);
     }
 }

@@ -260,7 +260,7 @@ impl Channel<'_> {
             // The harmonic surface of a product that only pushes can still hold the molecule.
             let apart = check.returns()
                 && self.molecule.engines.as_ref().is_some_and(|engines| {
-                    engines.product_falls_apart(self.molecule, self.split.modes == 5, cost)
+                    engines.product_falls_apart(&self.molecule.crossing, &self.masses, cost)
                 });
             let later = if check.returns() && !apart {
                 harmonic()

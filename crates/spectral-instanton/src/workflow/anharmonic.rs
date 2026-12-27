@@ -1014,6 +1014,20 @@ mod tests {
         assert_eq!(Base::of(&row).unwrap().ln_kappa, 2.0);
     }
 
+    /// Without an error bar the integral over the soft mode still belongs to the
+    /// corrected rate.
+    #[test]
+    fn an_unknown_bar_keeps_the_integral_over_the_soft_mode() {
+        let mut row = crossover::tests::row(1.0, 0.8);
+        let bar = &mut row.bend.as_mut().unwrap().integrated.bar;
+        (bar.total, bar.gaussian) = (Some(0.03), Some(0.01));
+        let (shift, bar) = Base::of(&row).unwrap().integral.unwrap();
+        assert!((bar.unwrap() - 0.02).abs() < 1.0e-15);
+        row.stopping_bar.products_failure = Some("no answer".to_string());
+        row.forget_bars();
+        assert_eq!(Base::of(&row).unwrap().integral, Some((shift, None)));
+    }
+
     /// The barrier `y/(1+y) V∞ + 4 V0 y/(1+y)²` with the given `V1/kTc` and
     /// `V∞/V1`, in atomic units.
     struct Asymmetric {

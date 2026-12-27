@@ -1083,9 +1083,10 @@ mod tests {
             let place = [(at - 1e-6, at + 1e-6)];
             assert!(noise(&[], 0.0).is_some_and(|noise| noise.size > 1e-5));
             assert!(noise(&place, 0.0).is_none_or(|noise| noise.size < 1e-12));
+            // So few points give the size of the noise to a factor of two.
             let seen = noise(&place, 1e-6).expect("noise");
             assert!(
-                !seen.open && (seen.size / 1e-6 - 1.0).abs() < 0.3,
+                !seen.open && 0.5e-6 < seen.size && seen.size < 2e-6,
                 "{at}: {seen:?}"
             );
         }

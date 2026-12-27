@@ -13,6 +13,16 @@
 //! and not a bound: a feature of the curvature that is narrower than the
 //! spacing of the points is not seen.
 //!
+//! Every set of points has the Hessians of the one before, and so their noise,
+//! which the change therefore shows only in part. The noise is what is not
+//! smooth in the course of the Hessians over the points. While the points are
+//! too far apart to tell, Hessians close to a few of them do. The determinant
+//! is then formed again with other noise of that size, as for stored Hessians
+//! (`node_hessians`), and what that does to `ln κ` is in the bar in place of a
+//! smaller change. More points do not make the noise much smaller, so a change
+//! that the noise explains ends the doubling. The saddle is measured with the
+//! same noise, and only once: its share is the larger one at most temperatures.
+//!
 //! The orbit search is the one of the caller's [`ColdCurvature`]. Its surface
 //! answers are kept and replayed when the determinant is formed again on more
 //! points, so the search is paid once.
@@ -28,6 +38,7 @@ use crate::bound::publish_cold_split;
 use crate::chirp::ChirpMap;
 use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
+use crate::node_hessians::{noise_in, with_noise, Noise, EXACT};
 use crate::orbit_hessians::{self, LastOrbit};
 use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
@@ -39,6 +50,21 @@ const LEVELS: [usize; 6] = [9, 17, 33, 65, 129, 257];
 /// Largest accepted change of `ln κ` at a doubling, as a part of the largest
 /// bar.
 const SETTLED: f64 = 0.1;
+
+/// Noise that adds less than this part of the largest bar is not charged. The
+/// probes of an exact surface leave up to that much.
+const NEGLIGIBLE_NOISE: f64 = 0.01;
+
+/// Independent matrix entries that measure the noise at least.
+const PROBED_ENTRIES: usize = 12;
+
+/// Rounding of a probe, in that of a measured Hessian. The probe is compared
+/// with the fit, which has more.
+const PROBE_ROUNDING: f64 = 16.0;
+
+/// Distance of a probe from its point, in spacings of the points. The error of
+/// the fit is a thousandth there of what it is half a spacing away.
+const PROBE_STEP: f64 = 1.0 / 64.0;
 
 /// A refusal on fewer points may come from the interpolation. From this level
 /// on it is returned when the level before refused as well.
@@ -64,14 +90,18 @@ pub enum DeterminantRoute {
 /// The rate of [`cold_ln_kappa_interpolated`].
 #[derive(Clone, Debug)]
 pub struct InterpolatedRate {
-    /// `det_bar` and `bar` contain [`Self::change`]. `det_hvps` counts the
-    /// products that the surface answered after the orbit was found. A
-    /// [`Pes::whole_hessian`] is not among them.
+    /// `det_bar` and `bar` contain the larger one of [`Self::change`] and
+    /// [`Self::noise`]. `det_hvps` counts the products that the surface
+    /// answered after the orbit was found. A [`Pes::whole_hessian`] is not
+    /// among them.
     pub rate: ColdRate,
     /// Points on the path where the Hessian was measured.
     pub nodes: usize,
     /// `|Δ ln κ|` between the last two sets of points.
     pub change: f64,
+    /// Estimated error of `ln κ` from noise in the Hessians of the orbit and
+    /// the saddle, at most 0.01. Zero where none was found.
+    pub noise: f64,
 }
 
 /// [`cold_ln_kappa_with_options`](crate::cold_ln_kappa_with_options) with the
@@ -82,7 +112,9 @@ pub struct InterpolatedRate {
 /// flow, carried curvature and the Dirichlet-to-Neumann determinant are
 /// refused: they need the surface's own curvature or were not tested here. The
 /// route is refused with [`SiError::Coarse`] when `ln κ` still changes at 257
-/// points.
+/// points and noise in the Hessians does not explain it, and with
+/// [`SectorRefusal::ProductNoise`](crate::SectorRefusal::ProductNoise) when
+/// noise leaves more than one per cent of the rate open.
 pub fn cold_ln_kappa_interpolated<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -143,7 +175,7 @@ fn converged<P: Pes>(
     let mut searched = options.curvature;
     let limit = options.ln_kappa_target;
     for (level, &nodes) in LEVELS.iter().enumerate() {
-        session.borrow_mut().rewind();
+        session.borrow_mut().rewind(false);
         let mut pass = options.reborrow(level == 0);
         let attempt = orbit_rate(
             &mut Interpolating(&session),
@@ -159,8 +191,18 @@ fn converged<P: Pes>(
         match attempt {
             Ok(rate) => {
                 let change = previous.map(|value| (rate.log_kappa - value).abs());
-                if let Some(change) = change.filter(|change| *change <= SETTLED * limit) {
+                let settles = change.is_some_and(|change| change <= SETTLED * limit);
+                let charged = match change {
+                    Some(_) => charged_noise(&session, system, beta, options, &rate, settles),
+                    None => Ok(0.0),
+                };
+                if charged.is_err() {
+                    options.curvature = searched;
+                }
+                let noise = charged?;
+                if let Some(change) = change.filter(|change| settles || *change <= noise) {
                     let products = session.borrow().determinant_products;
+                    let change = Change { change, noise };
                     return settled(rate, nodes, change, products, limit);
                 }
                 previous = Some(rate.log_kappa);
@@ -190,20 +232,61 @@ fn converged<P: Pes>(
     }))
 }
 
+/// What the noise of the Hessians may do to `ln κ`, from another pass over the
+/// points of `rate`. Zero where there is none or next to none.
+fn charged_noise<P: Pes>(
+    session: &RefCell<Session<'_, P>>,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &mut ColdOptions<'_>,
+    rate: &ColdRate,
+    settles: bool,
+) -> Result<f64, SiError> {
+    if !session.borrow_mut().finds_noise(settles)? {
+        return Ok(0.0);
+    }
+    session.borrow_mut().rewind(true);
+    let priced = orbit_rate(
+        &mut Interpolating(session),
+        system,
+        beta,
+        &mut options.reborrow(false),
+        |_, _, _| {
+            session.borrow_mut().on_orbit = true;
+            Ok(())
+        },
+    )?;
+    let noise = priced.det_bar - rate.det_bar;
+    let counts = noise > NEGLIGIBLE_NOISE * options.ln_kappa_target;
+    Ok(if counts { noise } else { 0.0 })
+}
+
+/// What the interpolation leaves open in `ln κ`.
+#[derive(Clone, Copy)]
+struct Change {
+    /// The change at the last doubling. The noise is in it.
+    change: f64,
+    /// The part that the noise of the Hessians may have in the error.
+    noise: f64,
+}
+
 fn settled(
     mut rate: ColdRate,
     nodes: usize,
-    change: f64,
+    Change { change, noise }: Change,
     products: u64,
     limit: f64,
 ) -> Result<InterpolatedRate, SiError> {
+    let explained = noise >= change;
     let split = publish_cold_split(
-        rate.det_bar + change,
+        rate.det_bar + if explained { noise } else { change },
         rate.orbit_bar,
         rate.roundoff_bar,
         rate.symmetry_bar,
     );
-    if !split.total.is_finite() || split.total > limit {
+    // The noise has a limit of its own, which its pass has checked.
+    let exempt = if explained { noise } else { 0.0 };
+    if !split.total.is_finite() || split.total - exempt > limit {
         return Err(SiError::runtime(format!(
             "cold ln kappa bar {:.6e} exceeds certification bar {limit:.6e}",
             split.total
@@ -221,6 +304,7 @@ fn settled(
         rate,
         nodes,
         change,
+        noise,
     })
 }
 
@@ -409,10 +493,47 @@ impl HessianTable {
 struct HessianFit {
     /// One symmetric `d × d` Hessian for each point.
     measured: Vec<Vec<f64>>,
+    fit: Course,
+    /// Noise in `measured`.
+    noise: Option<Noise>,
+    /// The fit of the same Hessians with other noise of that size.
+    redrawn: Option<Course>,
+}
+
+/// A table of Hessians and the one that was read last.
+#[derive(Default)]
+struct Course {
     table: HessianTable,
     /// The geometry whose Hessian is in `hessian`.
     at: Vec<f64>,
     hessian: Vec<f64>,
+}
+
+impl Course {
+    fn new(nodes: Vec<f64>, measured: &[Vec<f64>]) -> Result<Self, SiError> {
+        let measured: Vec<&[f64]> = measured.iter().map(Vec::as_slice).collect();
+        Ok(Self {
+            table: HessianTable::new(nodes, &measured)?,
+            ..Self::default()
+        })
+    }
+
+    /// `H(x) v`, or `None` for a geometry off the path.
+    fn product(&mut self, path: &Path, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        if self.at != x {
+            let Some(place) = path.locate(x) else {
+                return Ok(None);
+            };
+            self.hessian = self.table.at(place)?;
+            self.at = x.to_vec();
+        }
+        Ok(Some(
+            self.hessian
+                .chunks_exact(v.len())
+                .map(|row| dot2(row, v))
+                .collect(),
+        ))
+    }
 }
 
 impl HessianFit {
@@ -435,27 +556,80 @@ impl HessianFit {
         self.measured = (0..count)
             .filter_map(|j| if known(j) { kept.next() } else { fresh.next() })
             .collect();
-        let measured: Vec<&[f64]> = self.measured.iter().map(Vec::as_slice).collect();
-        self.table = HessianTable::new(nodes, &measured)?;
-        self.at.clear();
+        self.fit = Course::new(nodes, &self.measured)?;
+        self.redrawn = None;
+        self.noise = self.measured_noise();
         Ok(())
     }
 
-    /// `H(x) v`, or `None` for a geometry off the path.
-    fn product(&mut self, path: &Path, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-        if self.at != x {
-            let Some(place) = path.locate(x) else {
-                return Ok(None);
-            };
-            self.hessian = self.table.at(place)?;
-            self.at = x.to_vec();
+    /// The noise in the course of the Hessians along the path. In the angle of
+    /// the Chebyshev points the course turns at both ends, as it does in time.
+    fn measured_noise(&self) -> Option<Noise> {
+        let course: Vec<(f64, &[f64])> = (self.measured.iter().enumerate())
+            .map(|(j, hessian)| (j as f64, hessian.as_slice()))
+            .collect();
+        let d = self.measured.first()?.len().isqrt();
+        noise_in(&course, (course.len() - 1) as f64, d, d)
+    }
+
+    /// The noise of a product from Hessians close to the points on both sides.
+    /// `None` where it is their rounding.
+    /// The mean of the two is off the fit by their noise and by that of the
+    /// point: the error of the fit has a node there and nearly cancels. The
+    /// geometries are interpolated like the Hessians, because those of the
+    /// points are off the orbit by the width of its cells.
+    fn probed_noise<P: Pes>(
+        &self,
+        surface: &mut P,
+        path: &Path,
+        products: &mut u64,
+    ) -> Result<Option<f64>, SiError> {
+        let count = self.measured.len();
+        let d = self.measured.first().map_or(0, |h| h.len().isqrt());
+        let probes = PROBED_ENTRIES
+            .div_ceil((d * (d + 1) / 2).max(1))
+            .min(count - 2);
+        let nodes = &self.fit.table.nodes;
+        let geometries: Vec<Vec<f64>> = nodes.iter().map(|&node| path.position(node)).collect();
+        let geometries = Course::new(nodes.clone(), &geometries)?.table;
+        let places: Vec<f64> = (1..=probes)
+            .map(|probe| ((probe * (count - 1)) / (probes + 1)) as f64)
+            .flat_map(|node| [node - PROBE_STEP, node + PROBE_STEP])
+            .map(|at| (PI * at / (count - 1) as f64).cos())
+            .collect();
+        let points: Result<Vec<_>, _> = places.iter().map(|&at| geometries.at(at)).collect();
+        let (hessians, asked) = measured_hessians(surface, &points?)?;
+        *products += asked;
+        let mut squares = 0.0;
+        for (places, hessians) in places.chunks_exact(2).zip(hessians.chunks_exact(2)) {
+            let mut off = vec![0.0; d * d];
+            for (&place, hessian) in places.iter().zip(hessians) {
+                for ((off, h), fit) in off.iter_mut().zip(hessian).zip(self.fit.table.at(place)?) {
+                    *off += 0.5 * (h - fit);
+                }
+            }
+            squares += off.iter().map(|off| off * off).sum::<f64>();
         }
-        Ok(Some(
-            self.hessian
-                .chunks_exact(v.len())
-                .map(|row| dot2(row, v))
-                .collect(),
-        ))
+        // A symmetrized entry has half of the variance beside the diagonal, and
+        // the mean of the two and the point have 3/2 of that of one.
+        let expected = 1.5 * 0.5 * (d * (d + 1) * probes) as f64;
+        let size = (squares / expected).sqrt();
+        let entries = self.measured.iter().flatten();
+        let largest = entries.fold(0.0_f64, |most, h| most.max(h.abs()));
+        Ok((size > PROBE_ROUNDING * EXACT * largest).then_some(size))
+    }
+
+    fn redraw(&mut self, draw: u64) -> Result<bool, SiError> {
+        let Some(Noise { size, .. }) = self.noise else {
+            return Ok(false);
+        };
+        let d = self.measured.first().map_or(0, |h| h.len().isqrt());
+        let place = vec![0.0; d];
+        let measured = (self.measured.iter().zip(0_u64..))
+            .map(|(hessian, j)| with_noise(hessian, &place, false, size, (draw << 32) ^ j))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.redrawn = Some(Course::new(chebyshev_lobatto(measured.len()), &measured)?);
+        Ok(true)
     }
 }
 
@@ -481,6 +655,8 @@ struct Session<'p, P> {
     /// The orbit of this pass is found and its determinant is next.
     on_orbit: bool,
     determinant_products: u64,
+    /// Whether this pass charges the noise of the Hessians.
+    priced: bool,
     /// The surface refused a question about the determinant.
     surface_refused: bool,
 }
@@ -496,13 +672,42 @@ impl<'p, P: Pes> Session<'p, P> {
             fit: HessianFit::default(),
             on_orbit: false,
             determinant_products: 0,
+            priced: false,
             surface_refused: false,
         }
     }
 
-    fn rewind(&mut self) {
+    /// Starts another pass. With `priced` it charges the noise of the Hessians.
+    fn rewind(&mut self, priced: bool) {
         self.next = 0;
         self.on_orbit = false;
+        self.priced = priced;
+    }
+
+    /// Whether the Hessians have noise to charge. While their course does not
+    /// tell, a `settled` rate asks the surface.
+    fn finds_noise(&mut self, settled: bool) -> Result<bool, SiError> {
+        let Some(noise) = self.fit.noise else {
+            return Ok(false);
+        };
+        if noise.open {
+            if !settled || self.surface.curvature_without_surface_calls() {
+                return Ok(false);
+            }
+            let Some(path) = &self.path else {
+                return Ok(false);
+            };
+            self.surface.set_phase(Phase::Hill);
+            let size = self
+                .fit
+                .probed_noise(&mut *self.surface, path, &mut self.determinant_products)
+                .inspect_err(|_| self.surface_refused = true)?;
+            self.fit.noise = size.map(|size| Noise {
+                size: size.min(noise.size),
+                open: false,
+            });
+        }
+        Ok(self.fit.noise.is_some())
     }
 
     fn measure(
@@ -614,7 +819,7 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         let session = &mut *self.0.borrow_mut();
         if let (true, Some(path)) = (session.on_orbit, &session.path) {
-            if let Some(product) = session.fit.product(path, x, v)? {
+            if let Some(product) = session.fit.fit.product(path, x, v)? {
                 return Ok(product);
             }
         }
@@ -642,6 +847,31 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         !session.on_orbit
             && session.next == session.record.len()
             && session.surface.expect_independent_products(pairs)
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let session = &mut *self.0.borrow_mut();
+        if !(session.on_orbit && session.priced) {
+            return Ok(None);
+        }
+        if session.fit.redrawn.is_none() {
+            session.fit.redraw(1)?;
+        }
+        match (&mut session.fit.redrawn, &session.path) {
+            (Some(redrawn), Some(path)) => redrawn.product(path, x, v),
+            _ => Ok(None),
+        }
+    }
+
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        let session = &mut *self.0.borrow_mut();
+        session.on_orbit && session.priced && session.fit.redraw(draw).unwrap_or(false)
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        let session = self.0.borrow();
+        let noise = session.fit.noise.filter(|_| session.priced)?;
+        Some(noise.size)
     }
 
     /// The orbit search only: on the orbit the products of the fit are cheaper.
@@ -819,7 +1049,9 @@ mod tests {
 
             assert_eq!(surface.gradients, gradients);
             assert_eq!(surface.products, rate.hvps);
-            assert_eq!(rate.det_hvps, 2 * found.nodes as u64);
+            // Two products at each point, and at two places beside four of them.
+            assert_eq!(rate.det_hvps, 2 * (found.nodes as u64 + 8));
+            assert_eq!(found.noise, 0.0);
             assert_eq!(
                 rate.hvps,
                 rate.saddle_hvps + rate.orbit_hvps + rate.det_hvps
@@ -887,6 +1119,83 @@ mod tests {
         });
     }
 
+    /// [`CoupledWell`] with a symmetric noise matrix for each geometry, the same
+    /// one for a repeated question.
+    struct Noisy {
+        well: CoupledWell,
+        size: f64,
+        seed: u64,
+    }
+
+    impl Pes for Noisy {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            self.well.evaluate(xs, n_geom, n_dof, deriv)
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            self.well.directional(x, v)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut product = self.well.product(x, v)?;
+            let state = question(0, [0, 0], [x, &[]]).wrapping_add(self.seed);
+            let noise = with_noise(&[0.0; 4], x, false, self.size, state)?;
+            for (value, row) in product.iter_mut().zip(noise.chunks_exact(2)) {
+                *value += dot2(row, v);
+            }
+            Ok(product)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_bar_holds_the_noise_of_the_hessians() {
+        proton(|system, beta| {
+            let run = |size, seed| {
+                let mut surface = Noisy {
+                    well: CoupledWell::new(1.0),
+                    size,
+                    seed,
+                };
+                cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default())
+                    .expect("interpolated rate")
+            };
+            let exact = run(0.0, 0);
+            assert_eq!(exact.noise, 0.0);
+            for (size, beyond) in [(1.0e-6, 0), (1.0e-5, 4)] {
+                let mut outside_without = 0;
+                for seed in 1..=8 {
+                    let found = run(size, seed);
+                    let miss = (found.rate.log_kappa - exact.rate.log_kappa).abs();
+                    let bar = found.rate.bar;
+                    assert!(miss <= bar, "{size:e}, {seed}: {miss:.3e} beside {bar:.3e}");
+                    assert!(found.noise > 0.0 && found.nodes <= 65);
+                    let without = bar - found.noise.max(found.change) + found.change;
+                    outside_without += u32::from(miss > without);
+                }
+                assert!(outside_without >= beyond, "{size:e}: {outside_without}");
+            }
+        });
+    }
+
+    #[test]
+    fn noise_above_its_limit_is_refused() {
+        proton(|system, beta| {
+            let mut surface = Noisy {
+                well: CoupledWell::new(1.0),
+                size: 1.0e-3,
+                seed: 1,
+            };
+            let refused =
+                cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default());
+            let refused = refused.expect_err("too much noise").to_string();
+            assert!(refused.contains("product_noise"), "{refused}");
+        });
+    }
+
     #[test]
     fn a_surface_refusal_ends_the_run() {
         proton(|system, beta| {
@@ -935,9 +1244,40 @@ mod tests {
             .expect("interpolated rate")
             .rate;
             let room = LN_KAPPA_CERTIFICATION_BAR - rate.bar;
-            assert!(settled(rate.clone(), 9, 0.5 * room, 0, LN_KAPPA_CERTIFICATION_BAR).is_ok());
-            assert!(settled(rate.clone(), 9, 2.0 * room, 0, LN_KAPPA_CERTIFICATION_BAR).is_err());
-            assert!(settled(rate, 9, f64::NAN, 0, LN_KAPPA_CERTIFICATION_BAR).is_err());
+            let change = |change| Change { change, noise: 0.0 };
+            assert!(settled(
+                rate.clone(),
+                9,
+                change(0.5 * room),
+                0,
+                LN_KAPPA_CERTIFICATION_BAR
+            )
+            .is_ok());
+            assert!(settled(
+                rate.clone(),
+                9,
+                change(2.0 * room),
+                0,
+                LN_KAPPA_CERTIFICATION_BAR
+            )
+            .is_err());
+            assert!(settled(
+                rate.clone(),
+                9,
+                change(f64::NAN),
+                0,
+                LN_KAPPA_CERTIFICATION_BAR
+            )
+            .is_err());
+            // Noise may take the bar above the limit, and the larger one counts.
+            let noisy = Change {
+                change: 0.5 * room,
+                noise: 2.0 * room,
+            };
+            let found = settled(rate.clone(), 9, noisy, 0, LN_KAPPA_CERTIFICATION_BAR)
+                .expect("a noisy rate");
+            assert!(found.rate.bar > LN_KAPPA_CERTIFICATION_BAR);
+            assert!((found.rate.det_bar - rate.det_bar - noisy.noise).abs() < 1e-12);
         });
     }
 
@@ -988,7 +1328,8 @@ mod tests {
             let miss = (found.rate.log_kappa - referee).abs();
             assert!(miss <= found.rate.bar, "{temperature} K: {miss:.3e}");
             assert!(found.nodes <= 65, "{temperature} K: {}", found.nodes);
-            assert_eq!(found.rate.det_hvps, 18 * found.nodes as u64);
+            assert_eq!(found.rate.det_hvps, 18 * (found.nodes as u64 + 2));
+            assert_eq!(found.noise, 0.0);
         }
     }
 }

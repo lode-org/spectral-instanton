@@ -335,6 +335,13 @@ pub trait Pes {
         false
     }
 
+    /// Noise of one component of [`Self::product`] along a unit vector, where
+    /// the surface has measured it and the saddle spectrum is to be charged with
+    /// it.
+    fn product_noise(&self) -> Option<f64> {
+        None
+    }
+
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
     ///
     /// A surface implements this by evaluating its force on dual numbers.

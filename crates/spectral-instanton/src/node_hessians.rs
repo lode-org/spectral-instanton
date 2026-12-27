@@ -118,7 +118,7 @@ impl Known {
 
 /// Below this part of the largest entry, what a Hessian keeps of its products
 /// is their rounding.
-const EXACT: f64 = 64.0 * f64::EPSILON;
+pub(crate) const EXACT: f64 = 64.0 * f64::EPSILON;
 
 /// Highest order of the divided differences in [`noise_along`].
 const DIFFERENCES: usize = 16;
@@ -130,10 +130,10 @@ const HALF_COURSE: f64 = 3.0;
 
 /// Noise in the products behind stored Hessians.
 #[derive(Clone, Copy, Debug)]
-struct Noise {
-    size: f64,
+pub(crate) struct Noise {
+    pub(crate) size: f64,
     /// Whether the course of the Hessians may be all there is.
-    open: bool,
+    pub(crate) open: bool,
 }
 
 /// Size `σ` of the noise in `course`, Hessians in `d` coordinates by their time
@@ -190,7 +190,12 @@ fn noise_along(course: &[(f64, &[f64])], half: f64, d: usize, products: usize) -
 
 /// The noise in `course` as in [`noise_along`]. `None` where the Hessians are
 /// exact.
-fn noise_in(course: &[(f64, &[f64])], half: f64, d: usize, products: usize) -> Option<Noise> {
+pub(crate) fn noise_in(
+    course: &[(f64, &[f64])],
+    half: f64,
+    d: usize,
+    products: usize,
+) -> Option<Noise> {
     let entries = course.iter().flat_map(|(_, h)| h.iter());
     let largest = entries.fold(0.0_f64, |most, h| most.max(h.abs()));
     let size = noise_along(course, half, d, products);
@@ -228,7 +233,7 @@ fn random_sign(state: &mut u64, size: f64) -> f64 {
 
 /// `hessian` at `x` plus noise as a measurement with products of noise `size`
 /// leaves it. A `molecule` has none along its rigid motions.
-fn with_noise(
+pub(crate) fn with_noise(
     hessian: &[f64],
     x: &[f64],
     molecule: bool,
@@ -469,7 +474,10 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
     }
 
     fn redraw_noise(&mut self, draw: u64) -> bool {
-        let noisy = self.active && self.noise.is_some();
+        if !self.active {
+            return self.surface.redraw_noise(draw);
+        }
+        let noisy = self.noise.is_some();
         if noisy {
             self.redrawn = Redrawn {
                 draw,
@@ -524,6 +532,10 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
 
     fn noise_is_open(&self) -> bool {
         self.active && self.noise.is_some_and(|noise| noise.open)
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        self.surface.product_noise()
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

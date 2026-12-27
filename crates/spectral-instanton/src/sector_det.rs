@@ -58,7 +58,11 @@
 //! and does not add a column term.
 //! A gap under the floor
 //! is refined one more level and certified only when that next gap keeps a
-//! ratio below one and the same tail fits. An open segment may return a
+//! ratio below one and the same tail fits. Gaps can be small by chance twice in
+//! a row, and their ratios are then no measure of the next gap. The bar is
+//! never below the gap that the largest of the last three coefficients of the
+//! error series would give at the next level, and a table where that does not
+//! fit goes on ([`DiagonalGaps::next_gap`]). An open segment may return a
 //! level-2 or level-3 extrapolant once three later gaps are in hand. Its
 //! bar is every gap observed after the held value plus the geometric tail
 //! beyond the newest gap, not half the held gap plus one observed step.
@@ -86,7 +90,23 @@
 //! a rise far inside the tolerance: over two levels it still falls at least as
 //! `h²` does, and the table is certified there when the small gap and the rise
 //! fit the tolerance together, both charged at the contraction of the
-//! second-order rule without extrapolation, `((k − 1)/k)²`.
+//! second-order rule without extrapolation, `((k − 1)/k)²`. Any other gap
+//! inside the tolerance that follows a small one and did not fall at least by
+//! that contraction starts the three further levels again.
+//!
+//! Products from differences of forces carry the noise of those forces, which
+//! the extrapolation amplifies by the same `Λ`. Their gaps stop falling far
+//! above `2F`. Such a table is measured before it is refused: the first levels
+//! are propagated again with [`Pes::independent_product`]. What
+//! `ln D_B + ln D_C` changes by at all of them is an offset, which no gap shows
+//! and the extrapolation keeps. What the changes differ by is the scatter `σ`
+//! of one level. Where `Λσ` explains the gaps, the level with the smallest bar
+//! is returned, with the offset and `Λσ` in the place of `F` ([`noisy_level`]).
+//!
+//! A surface that stores its Hessians gives every level the same noise. The
+//! gaps then hardly show it, also in a table that converges. The levels are
+//! propagated again with noise of the measured size, several times, and the
+//! bar gets [`NOISE_ROOM`] times what this changes the extrapolant by.
 //!
 //! The grid breaks the time translation of the kink, so the Dirichlet
 //! zero mode `Ψ` has `S = Q_fᵀ Ω Q_b` of order `h²` instead of zero. The
@@ -308,6 +328,10 @@ pub struct SectorDet {
     /// contractions already seen. The rest of the bar is the rounding floor
     /// above this part and the column term.
     pub continuum_estimate: f64,
+    /// Part of [`SectorDet::bar`] that the noise of the products sets, at most
+    /// [`PRODUCT_NOISE_LIMIT`]. Zero where the table converged without it and
+    /// no stored Hessian carries it.
+    pub noise: f64,
     pub products: u64,
     pub levels: usize,
     pub coarse_steps: usize,
@@ -329,6 +353,60 @@ pub struct SectorDet {
     ///
     /// Absent on the chirp log-domain determinant.
     pub kink_schur_abs: Option<f64>,
+    /// What [`Pes::independent_product`] does to [`SectorDet::raw`]. `None`
+    /// for a surface without it, on the chirp log-domain determinant, and
+    /// where [`SectorDet::noise`] holds that change.
+    pub product_change: Option<ProductChange>,
+}
+
+/// Change of a determinant when its products come from other evaluations, such
+/// as differences of forces with half the step.
+///
+/// The first levels of the table are propagated again, with the same points
+/// and the same extrapolation. The errors of the time steps nearly cancel in
+/// the change, and every product counts along the column that it is taken for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProductChange {
+    /// Change of [`SectorDet::raw`] with its sign.
+    pub change: f64,
+    /// How far `change` may still move at the levels that were not repeated.
+    pub spread: f64,
+}
+
+/// Share of the tolerance below which the first level alone is enough.
+const FIRST_LEVEL_SHARE: f64 = 0.01;
+/// Spread of the change of the first level alone, over its size.
+const FIRST_LEVEL_SPREAD: f64 = 10.0;
+/// Margin of [`ProductChange::size`]. With it the error was above the size in 5
+/// of 927 separable models at tight tolerance, all below 4e-7 and by at most
+/// 1.5 times.
+const PRODUCT_CHANGE_MARGIN: f64 = 1.25;
+
+impl ProductChange {
+    /// `changes` are those of `ln D_B + ln D_C` on the first levels.
+    fn of(changes: &[f64]) -> Option<Self> {
+        let [first, rest @ ..] = changes else {
+            return None;
+        };
+        let first = -0.5 * first;
+        let (change, spread) = match rest {
+            [] => (first, FIRST_LEVEL_SPREAD * first.abs()),
+            // The extrapolation of the levels `h` and `h / 2`.
+            [second, ..] => {
+                let second = -0.5 * second;
+                let change = second + (second - first) / 3.0;
+                (change, 2.0 * (change - first).abs())
+            }
+        };
+        Some(Self { change, spread })
+    }
+
+    /// Size of the change of `ln κ`, where `saddle` is that of the part of the
+    /// saddle. The saddle often cancels most of the determinant, so the two are
+    /// added before the size is taken.
+    pub(crate) fn size(self, saddle: f64) -> f64 {
+        PRODUCT_CHANGE_MARGIN * ((self.change + saddle).abs() + self.spread)
+    }
 }
 
 #[derive(Clone)]
@@ -994,6 +1072,8 @@ struct Propagator<'p, 'a, X, P> {
     problem: &'p SectorProblem<'a, X>,
     pes: &'p mut P,
     products: u64,
+    /// Take the products from [`Pes::independent_product`].
+    independent: bool,
     options: SectorOptions,
     quarter_reflection: Option<&'p [f64]>,
     /// [`Pes::generation`] the stored columns were built at.
@@ -1789,6 +1869,7 @@ where
         problem,
         pes,
         products: 0,
+        independent: false,
         options,
         quarter_reflection,
         generation,
@@ -1808,26 +1889,58 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
+    /// Announce the next products along `directions`.
+    fn expect<'v>(&mut self, x: &[f64], directions: impl Iterator<Item = &'v Vec<f64>>) {
+        let mut pairs = directions.map(|v| (x.to_vec(), v.clone()));
+        if self.independent {
+            self.pes.expect_independent_products(&mut pairs);
+        } else {
+            self.pes.expect_products(&mut pairs);
+        }
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.products += 1;
+        let product = if self.independent {
+            self.pes.independent_product(x, v)?.ok_or_else(|| {
+                SiError::runtime("the surface returned no independent Hessian product")
+            })?
+        } else {
+            self.pes.product(x, v)?
+        };
+        if product.len() != self.problem.masses.len() {
+            return Err(SiError::value("directional product length"));
+        }
+        Ok(product)
+    }
+
+    /// The displacement `M^{-1/2} E y` of every column of `ys`.
+    fn directions(&self, ys: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let (dim, e) = (self.problem.dim, self.problem.basis);
+        let along = |y: &Vec<f64>| -> Vec<f64> {
+            let rows = self.problem.masses.iter().enumerate();
+            rows.map(|(a, mass)| {
+                let mut s = 0.0;
+                for i in 0..dim {
+                    s += e[a * dim + i] * y[i];
+                }
+                s / mass.sqrt()
+            })
+            .collect()
+        };
+        ys.iter().map(along).collect()
+    }
+
     /// `Eᵀ M^{-1/2} H(x) M^{-1/2} E y` for every column of `ys`.
     fn curvature(&mut self, x: &[f64], ys: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, SiError> {
         let d = self.problem.masses.len();
         let dim = self.problem.dim;
         let e = self.problem.basis;
         let mut out = Vec::with_capacity(ys.len());
-        for y in ys {
-            let mut v = vec![0.0; d];
-            for a in 0..d {
-                let mut s = 0.0;
-                for i in 0..dim {
-                    s += e[a * dim + i] * y[i];
-                }
-                v[a] = s / self.problem.masses[a].sqrt();
-            }
-            let hv = self.pes.product(x, &v)?;
-            if hv.len() != d {
-                return Err(SiError::value("directional product length"));
-            }
-            self.products += 1;
+        let directions = self.directions(ys);
+        self.expect(x, directions.iter());
+        for v in &directions {
+            let hv = self.product(x, v)?;
             let mut w = vec![0.0; dim];
             for i in 0..dim {
                 let mut s = 0.0;
@@ -1974,8 +2087,7 @@ where
         let d = self.problem.masses.len();
         let dim = self.problem.dim;
         let basis = self.problem.basis;
-        let mut out = Vec::with_capacity(ys.len());
-        for y in ys {
+        let split = |y: &Vec<TwoFloat>| {
             let mut high = vec![0.0; d];
             let mut low = vec![0.0; d];
             for a in 0..d {
@@ -1985,12 +2097,14 @@ where
                 high[a] = precise(projected);
                 low[a] = precise(projected - TwoFloat::from(high[a]));
             }
-            let hv_high = self.pes.product(x, &high)?;
-            let hv_low = self.pes.product(x, &low)?;
-            if hv_high.len() != d || hv_low.len() != d {
-                return Err(SiError::value("directional product length"));
-            }
-            self.products += 2;
+            [high, low]
+        };
+        let words: Vec<[Vec<f64>; 2]> = ys.iter().map(split).collect();
+        self.expect(x, words.iter().flatten());
+        let mut out = Vec::with_capacity(ys.len());
+        for [high, low] in &words {
+            let hv_high = self.product(x, high)?;
+            let hv_low = self.product(x, low)?;
             let mut image = vec![TwoFloat::from(0.0); dim];
             for (i, image_i) in image.iter_mut().enumerate() {
                 for a in 0..d {
@@ -2430,6 +2544,26 @@ where
             log_det += orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
         }
         Ok((y, p, log_det, r_inv, r_log))
+    }
+
+    /// Announces the geometries of both legs of [`sector_log_det`]. The times
+    /// are formed as [`Self::run_with_inverse`] forms them.
+    fn expect_level(&mut self, mesh: LegMesh) -> Result<(), SiError> {
+        if self.options.integrator != SymplecticIntegrator::StormerTwoStep {
+            return Ok(());
+        }
+        let half = 0.5 * self.problem.beta;
+        let (hf, nf) = mesh.forward;
+        let (hb, nb) = mesh.backward;
+        let backward = match self.quarter_reflection {
+            Some(_) => 0..0,
+            None => 0..nb + 1,
+        };
+        let times = (0..=nf)
+            .map(|n| hf * n as f64)
+            .chain(backward.map(|n| half + -hb * n as f64));
+        let mut points = times.map(|tau| (tau, (self.problem.orbit_at)(tau)));
+        self.pes.expect_hessians(&mut points, half)
     }
 
     /// Propagate `(Y, P)` from `start` over `steps` steps of signed size `h`
@@ -2980,14 +3114,54 @@ fn block_amplification(cond: f64, smallest: f64, omega_max: f64) -> f64 {
     cond.max(omega_max.min(1.0) / smallest)
 }
 
-/// `ln D` of one sector at `n_steps` panels with the match at panel `n_star`.
+/// Panels of the half period on both sides of the matching time.
+///
+/// Each leg has one step length. The two lengths are equal when `τ*` is a node
+/// of the uniform mesh, and differ when `τ*` is given and the panels follow.
+#[derive(Clone, Copy, Debug)]
+struct LegMesh {
+    forward: (f64, usize),
+    backward: (f64, usize),
+}
+
+impl LegMesh {
+    fn uniform(half: f64, n_steps: usize, n_star: usize) -> Self {
+        let h = half / n_steps as f64;
+        Self {
+            forward: (h, n_star),
+            backward: (h, n_steps - n_star),
+        }
+    }
+
+    /// The same legs with `finer` times as many panels.
+    fn refined(self, finer: usize) -> Self {
+        let leg = |(h, steps): (f64, usize)| (h / finer as f64, steps * finer);
+        Self {
+            forward: leg(self.forward),
+            backward: leg(self.backward),
+        }
+    }
+
+    /// `level` times the panels `coarse` on the two sides of `tau`.
+    fn split(half: f64, tau: f64, coarse: (usize, usize), level: usize) -> Self {
+        let leg = |span: f64, panels: usize| {
+            let steps = panels * level;
+            (span / steps as f64, steps)
+        };
+        Self {
+            forward: leg(tau, coarse.0),
+            backward: leg(half - tau, coarse.1),
+        }
+    }
+}
+
+/// `ln D` of one sector on `mesh`, matched where its two legs meet.
 ///
 /// The Dirichlet call returns the kink-frame state, including the grid shift
 /// `S`. The Neumann call subtracts that shift.
 fn sector_log_det<X, P>(
     prop: &mut Propagator<'_, '_, X, P>,
-    n_steps: usize,
-    n_star: usize,
+    mesh: LegMesh,
     dirichlet_state: Option<&DirichletState>,
 ) -> Result<SectorLogDet, SiError>
 where
@@ -2998,7 +3172,7 @@ where
     let dirichlet = dirichlet_state.is_none();
     let dim = problem.dim;
     let half = 0.5 * problem.beta;
-    let h = half / n_steps as f64;
+    let ((h_f, n_f), (h_b, n_b)) = (mesh.forward, mesh.backward);
     prop.leg_sensitivity = 0.0;
     let zero = vec![vec![0.0; dim]; dim];
     let (y0, p0, yb, pb) = if dirichlet {
@@ -3017,10 +3191,10 @@ where
         )
     };
     let (yf, pf, ln_f, r_inv_f, r_log_f) =
-        prop.run_with_inverse(0.0, h, n_star, y0, p0, dirichlet)?;
+        prop.run_with_inverse(0.0, h_f, n_f, y0, p0, dirichlet)?;
     let (yb, pb, ln_b, r_inv_b, r_log_b) = match prop.quarter_reflection {
         Some(r_mat) => {
-            if r_mat.len() != dim * dim || 2 * n_star != n_steps {
+            if r_mat.len() != dim * dim || n_f != n_b {
                 return Err(SiError::value(
                     "quarter reflection requires a dim × dim matrix and the midpoint matching panel",
                 ));
@@ -3055,7 +3229,7 @@ where
             }
             (yb_ref, pb_ref, ln_f, r_inv_b_ref, vec![0.0; dim])
         }
-        None => prop.run_with_inverse(half, -h, n_steps - n_star, yb, pb, dirichlet)?,
+        None => prop.run_with_inverse(half, -h_b, n_b, yb, pb, dirichlet)?,
     };
     if prop.options.fairgrieve_jepson && prop.leg_sensitivity != 0.0 {
         if !(prop.leg_sensitivity.is_finite() && prop.leg_sensitivity > 0.0) {
@@ -4009,6 +4183,7 @@ where
                 raw,
                 bar: 0.5 * gap,
                 continuum_estimate: 0.5 * gap,
+                noise: 0.0,
                 products: prop.products,
                 levels: level,
                 coarse_steps: coarse,
@@ -4016,6 +4191,7 @@ where
                 dirichlet_cond: None,
                 neumann_cond: None,
                 kink_schur_abs: None,
+                product_change: None,
             });
         }
         if previous.is_some() && gap.partial_cmp(&last_gap) != Some(std::cmp::Ordering::Less) {
@@ -5307,13 +5483,8 @@ impl DiagonalGaps {
         }
         if self.confirming {
             if 0.5 * gap <= tol {
-                if let Some(tail) = self.tail_of_newest(gap) {
-                    if tail <= tol {
-                        return DiagonalStep::Certify {
-                            bar: advertised_gap_bar(tail, gap),
-                            level,
-                        };
-                    }
+                if let Some(tail) = self.tail_of_newest(gap).filter(|tail| *tail <= tol) {
+                    return self.certify(tail, gap, tol, level);
                 }
             }
             return DiagonalStep::Unbounded { floor: self.last };
@@ -5339,10 +5510,7 @@ impl DiagonalGaps {
                 }
                 Some(_) => {
                     return match self.tail_of_newest(gap) {
-                        Some(tail) if tail <= tol => DiagonalStep::Certify {
-                            bar: advertised_gap_bar(tail, gap),
-                            level,
-                        },
+                        Some(tail) if tail <= tol => self.certify(tail, gap, tol, level),
                         _ => DiagonalStep::Unbounded { floor: self.last },
                     };
                 }
@@ -5354,6 +5522,51 @@ impl DiagonalGaps {
         self.last = gap;
         self.previous.push(gap);
         DiagonalStep::Continue
+    }
+
+    /// Certify the extrapolant whose `tail` fits `tol`, or go on where
+    /// [`DiagonalGaps::next_gap`] does not.
+    fn certify(&mut self, tail: f64, gap: f64, tol: f64, level: usize) -> DiagonalStep {
+        let next = self.next_gap(gap);
+        if next > tol {
+            self.confirming = false;
+            self.last = gap;
+            self.previous.push(gap);
+            return DiagonalStep::Continue;
+        }
+        DiagonalStep::Certify {
+            bar: advertised_gap_bar(tail.max(next), gap),
+            level,
+        }
+    }
+
+    /// Bound of the gap at the next level, from how large the coefficients of
+    /// the error series were and not from how fast the gaps fell.
+    ///
+    /// With the step `h_L = h_1 / L` the gap at level `k` is
+    ///
+    /// ```text
+    /// a_{k−1} / ((k − 1)!)²,   a_m = |f[h_1², …, h_{m+1}²]| h_1^{2m},
+    /// ```
+    ///
+    /// with the divided difference `f[…]` of the values, the `m`-th coefficient
+    /// of the series. The parts of a coefficient that come from the vibrations
+    /// and from the barrier can cancel, for two levels in a row as well. Both
+    /// gaps are then small, and their ratios with them, while the next gap has
+    /// its full size. The coefficients shrink on the whole, so the next one is
+    /// taken as no larger than the largest of the last [`CERTIFYING_RATIOS`].
+    fn next_gap(&self, gap: f64) -> f64 {
+        let level = self.previous.len() + 2;
+        let mut factor = 1.0;
+        std::iter::once(&gap)
+            .chain(self.previous.iter().rev())
+            .take(CERTIFYING_RATIOS)
+            .enumerate()
+            .map(|(back, gap)| {
+                factor /= ((level - back) as f64).powi(2);
+                gap * factor
+            })
+            .fold(0.0, f64::max)
     }
 
     /// [`geometric_tail_of_newest`], and never less than `gap` once the table
@@ -5459,12 +5672,14 @@ impl DiagonalGaps {
     /// table had converged.
     ///
     /// A gap is `|E_k − E_{k−1}|` and passes through zero where the truncation
-    /// `E` turns around between two levels. The next gap is then larger
-    /// although the table converges. Over the two levels together it still
-    /// falls by at least `((k − 2)/k)²`, the contraction of the second-order
-    /// rule without any extrapolation. A gap that grew and fell less than that
-    /// is a table that does not converge, as on an orbit at the temperature
-    /// where one of its modes turns unstable.
+    /// `E` turns around between two levels. The next gap is then larger, or
+    /// smaller by less than `((k − 1)/k)²`, the contraction of the second-order
+    /// rule without any extrapolation, although the table converges. Over the
+    /// two levels together it still falls by at least `((k − 2)/k)²`, as that
+    /// rule does. A gap that fell less is a table that does not converge, as on
+    /// an orbit at the temperature where one of its modes turns unstable. Both
+    /// conditions never hold at two levels in a row, so a table that contracts
+    /// slowly at every level has no dip.
     fn dip_below(&self, gap: f64) -> Option<f64> {
         if self.previous.len() < CERTIFYING_RATIOS {
             return None;
@@ -5473,8 +5688,9 @@ impl DiagonalGaps {
             return None;
         };
         let level = (self.previous.len() + 2) as f64;
+        let slow = gap >= dip * ((level - 1.0) / level).powi(2);
         let fell = gap <= before * ((level - 2.0) / level).powi(2);
-        (dip > 0.0 && gap >= dip && fell).then_some(dip)
+        (dip > 0.0 && slow && fell).then_some(dip)
     }
 
     /// The bar of the extrapolant whose `gap` rose from a chance dip, if there
@@ -5486,16 +5702,17 @@ impl DiagonalGaps {
     /// [`DiagonalGaps::beside_rounding`], are both charged at `((k − 1)/k)²`,
     /// the contraction of the second-order rule without any extrapolation.
     ///
-    /// Where that does not fit, [`DiagonalGaps::refine_past`] has to move the
-    /// rise out of the window of a certificate. It gets all its levels for
-    /// that, however many went to earlier gaps, if the rise is inside `tol`. A
-    /// rise outside is a grid too coarse for the series.
+    /// Where that does not fit, or where the gap after the dip did not rise,
+    /// [`DiagonalGaps::refine_past`] has to move the dip out of the window of a
+    /// certificate. It gets all its levels for that, however many went to
+    /// earlier gaps, if the gap is inside `tol`. A gap outside is a grid too
+    /// coarse for the series.
     fn bar_of_rise(&mut self, gap: f64, roundoff: f64, tol: f64) -> Option<(f64, f64)> {
         let dip = self.dip_below(gap)?;
         let level = (self.previous.len() + 2) as f64;
         let q = ((level - 1.0) / level).powi(2);
         let truncation = (dip + gap + 2.0 * roundoff) * q / (1.0 - q);
-        if truncation <= tol {
+        if gap >= dip && truncation <= tol {
             return Some((truncation.max(roundoff), truncation));
         }
         if 0.5 * gap <= tol {
@@ -5671,17 +5888,308 @@ fn held_contraction_ratio(previous: &[f64], held: usize, latest: f64) -> Option<
 /// of the value, amplified by the Lebesgue constant `Σ|ℓᵢ(0)|` of the
 /// polynomial extrapolation in `h²` through `nodes`.
 fn extrapolation_roundoff_floor(nodes: &[f64], amplification: f64, value: f64) -> f64 {
-    let mut lebesgue = 0.0;
-    for (i, &hi) in nodes.iter().enumerate() {
+    f64::EPSILON * lebesgue_constant(nodes) * (amplification.max(1.0) + value.abs())
+}
+
+/// `ℓᵢ(0)` of the polynomial extrapolation in `h²` through `nodes`.
+fn extrapolation_weights(nodes: &[f64]) -> impl Iterator<Item = f64> + '_ {
+    nodes.iter().enumerate().map(|(i, &hi)| {
         let mut weight = 1.0_f64;
         for (j, &hj) in nodes.iter().enumerate() {
             if i != j {
                 weight *= hj / (hj - hi);
             }
         }
-        lebesgue += weight.abs();
+        weight
+    })
+}
+
+/// `Σ|ℓᵢ(0)|` of the polynomial extrapolation in `h²` through `nodes`.
+fn lebesgue_constant(nodes: &[f64]) -> f64 {
+    extrapolation_weights(nodes).map(f64::abs).sum()
+}
+
+/// Largest error of `ln κ` that the noise of the products may leave, one per
+/// cent of the rate. It is a limit of its own: [`LN_KAPPA_CERTIFICATION_BAR`]
+/// holds what a calculation can lower by itself, and only the engine can lower
+/// this.
+///
+/// [`LN_KAPPA_CERTIFICATION_BAR`]: crate::hill::LN_KAPPA_CERTIFICATION_BAR
+pub const PRODUCT_NOISE_LIMIT: f64 = 1.0e-2;
+
+/// Levels that are propagated a second time to measure the noise.
+const NOISE_LEVELS: usize = 4;
+
+/// How many times the scatter measured on [`NOISE_LEVELS`] levels the newest
+/// gap of a table may show and still count as the same noise.
+const SCATTER_ROOM: f64 = 3.0;
+
+/// Draws of the noise in stored Hessians that price what every level shares.
+const NOISE_DRAWS: u64 = 8;
+
+/// The noise charged for them, in root mean squares of the draws. A Student
+/// variable with eight degrees of freedom is above it once in 250 times.
+const NOISE_ROOM: f64 = 4.0;
+
+/// Two first draws below this part of the bar need no others. One alone can be
+/// small by chance.
+const NEGLIGIBLE_NOISE: f64 = 5.0e-4;
+
+/// Grids, in panels of the newest level, whose Hessians are measured as well
+/// while the noise is open ([`Pes::noise_is_open`]) and more than `tol` allows.
+const FINER_COURSE: [usize; 2] = [2, 4];
+
+/// One level of a Neville table.
+struct TableLevel {
+    mesh: LegMesh,
+    /// `ln D_B + ln D_C` on `mesh`.
+    value: TwoFloat,
+    /// Newest diagonal extrapolant.
+    extrapolant: f64,
+    /// Its distance to the one before. Infinite at the first level.
+    gap: f64,
+    /// Lebesgue constant of the extrapolation.
+    lebesgue: f64,
+    roundoff: f64,
+    column_bar: f64,
+    conditions: [f64; 3],
+}
+
+/// What noise in the products does to `ln D_B + ln D_C`.
+#[derive(Clone, Copy, Debug)]
+struct ProductNoise {
+    /// Change that all levels share.
+    offset: f64,
+    /// Largest distance of the change of one level from that.
+    scatter: f64,
+}
+
+impl ProductNoise {
+    /// Root mean square of several measurements.
+    fn mean_square(draws: &[Self]) -> Self {
+        let mean = |of: fn(&Self) -> f64| {
+            let squares: f64 = draws.iter().map(|draw| of(draw).powi(2)).sum();
+            (squares / draws.len().max(1) as f64).sqrt()
+        };
+        Self {
+            offset: mean(|draw| draw.offset),
+            scatter: mean(|draw| draw.scatter),
+        }
     }
-    f64::EPSILON * lebesgue * (amplification.max(1.0) + value.abs())
+
+    fn of(changes: &[f64]) -> Self {
+        let mean = changes.iter().sum::<f64>() / changes.len().max(1) as f64;
+        Self {
+            offset: mean.abs(),
+            scatter: changes
+                .iter()
+                .fold(0.0, |most, change| (change - mean).abs().max(most)),
+        }
+    }
+}
+
+/// The level of a table to return where noise in the products ended its
+/// convergence, as `(index, bar, truncation)`.
+///
+/// The extrapolants of level `k` scatter by `F_k = Λ_k σ`, and never less than
+/// the rounding error. Each level is priced as in
+/// [`DiagonalGaps::beside_rounding`]: with `(gap + 2F_k) q / (1 − q)` for the
+/// truncation, or with the offset and `F_k` where that is larger. `Λ` grows
+/// with the level and the truncation falls, so one level has the smallest bar.
+///
+/// The newest gap shows the scatter too, since it is at most `F_{n−1} + F_n`.
+/// It raises `σ` where it needs up to [`SCATTER_ROOM`] times the measured one,
+/// which four levels leave possible.
+///
+/// `None` unless the noise explains what the table shows: the newest gap needs
+/// no more than that, every later extrapolant agrees with the one returned to
+/// within both errors, and what the gap shows of the truncation above the noise
+/// meets `tol`.
+fn noisy_level(
+    levels: &[TableLevel],
+    product: ProductNoise,
+    tol: f64,
+) -> Option<(usize, f64, f64)> {
+    let [.., before, newest] = levels else {
+        return None;
+    };
+    let shown = newest.gap / (before.lebesgue + newest.lebesgue);
+    if !(shown <= SCATTER_ROOM * product.scatter) {
+        return None;
+    }
+    let scatter = shown.max(product.scatter);
+    let noise = |level: &TableLevel| (level.lebesgue * scatter).max(level.roundoff);
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (at, level) in levels.iter().enumerate().skip(2) {
+        let twice = 2.0 * noise(level);
+        let contractions: Vec<f64> = levels[1..=at]
+            .windows(2)
+            .rev()
+            .filter(|pair| pair[0].gap > twice)
+            .take(CERTIFYING_RATIOS)
+            .map(|pair| pair[1].gap / pair[0].gap)
+            .collect();
+        let slowest = if contractions.len() < CERTIFYING_RATIOS {
+            (at as f64 / (at + 1) as f64).powi(2)
+        } else {
+            0.0
+        };
+        let q = contractions.into_iter().fold(slowest, f64::max);
+        if !(q < 1.0) || (level.gap > twice && level.gap * q / (1.0 - q) > tol) {
+            continue;
+        }
+        let truncation = (level.gap + twice) * q / (1.0 - q);
+        let bar = truncation.max(product.offset + noise(level));
+        let agrees = levels[at + 1..].iter().all(|later| {
+            let apart = (later.extrapolant - level.extrapolant).abs();
+            apart <= truncation.max(noise(level)) + noise(later)
+        });
+        if agrees && best.is_none_or(|(_, least, _)| bar < least) {
+            best = Some((at, bar, truncation));
+        }
+    }
+    best
+}
+
+impl<X, P> Propagator<'_, '_, X, P>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    /// Change of `ln D_B + ln D_C` on the first levels of a table when the
+    /// products come from other evaluations. `None` for a surface that has no
+    /// second way to a product, and where that way fails: the table then keeps
+    /// the refusal that it has without the noise.
+    fn product_noise(&mut self, levels: &[TableLevel]) -> Option<ProductNoise> {
+        let changes = self.independent_changes(levels, |changes| changes.len() == NOISE_LEVELS)?;
+        Some(ProductNoise::of(&changes))
+    }
+
+    /// The same change for an accepted table, extrapolated to no time step.
+    fn product_change(&mut self, levels: &[TableLevel], tol: f64) -> Option<ProductChange> {
+        let small = FIRST_LEVEL_SHARE * tol;
+        let changes = self.independent_changes(levels, |changes| match changes {
+            [first] => 0.5 * first.abs() <= small,
+            _ => true,
+        })?;
+        ProductChange::of(&changes)
+    }
+
+    /// Changes on the first levels, until there are `enough`.
+    fn independent_changes(
+        &mut self,
+        levels: &[TableLevel],
+        enough: impl Fn(&[f64]) -> bool,
+    ) -> Option<Vec<f64>> {
+        let changes = self.measure_independent_changes(levels, enough);
+        if self.independent {
+            self.independent = false;
+            self.drop_columns(self.generation);
+        }
+        changes.unwrap_or_else(|error| {
+            eprintln!("sector determinant: the error of the products was not measured: {error}");
+            None
+        })
+    }
+
+    fn measure_independent_changes(
+        &mut self,
+        levels: &[TableLevel],
+        enough: impl Fn(&[f64]) -> bool,
+    ) -> Result<Option<Vec<f64>>, SiError> {
+        let x = (self.problem.orbit_at)(0.0)?;
+        let mut unit = vec![0.0; x.len()];
+        unit[0] = 1.0;
+        if self.pes.independent_product(&x, &unit)?.is_none() {
+            return Ok(None);
+        }
+        self.products += 1;
+        if !self.pes.redraw_noise(1) {
+            return Ok(Some(self.changes(levels, &enough)?));
+        }
+        let mut draws: Vec<Vec<f64>> = Vec::with_capacity(NOISE_DRAWS as usize);
+        for draw in 1..=NOISE_DRAWS {
+            self.pes.redraw_noise(draw);
+            draws.push(self.changes(levels, &enough)?);
+        }
+        let count = draws.iter().map(Vec::len).min().unwrap_or(0);
+        let mut combined = Vec::with_capacity(count);
+        for level in 0..count {
+            let squares: f64 = draws.iter().map(|draw| draw[level].powi(2)).sum();
+            let size = (squares / draws.len().max(1) as f64).sqrt();
+            combined.push(size.copysign(draws[0][level]));
+        }
+        Ok(Some(combined))
+    }
+
+    /// Change of `ln D_B + ln D_C` at each of `levels` with the independent
+    /// products, until there are `enough`.
+    fn changes(
+        &mut self,
+        levels: &[TableLevel],
+        enough: &impl Fn(&[f64]) -> bool,
+    ) -> Result<Vec<f64>, SiError> {
+        self.drop_columns(self.generation);
+        self.independent = true;
+        let mut changes = Vec::with_capacity(NOISE_LEVELS);
+        for level in levels {
+            let odd = sector_log_det(self, level.mesh, None)?;
+            let even = sector_log_det(self, level.mesh, odd.state.as_ref())?;
+            let change = precise(odd.value + even.value - level.value);
+            if !change.is_finite() {
+                return Err(SiError::runtime("a sector determinant was not finite"));
+            }
+            changes.push(change);
+            if enough(&changes) {
+                break;
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Error of `ln κ` from noise in stored Hessians, which the levels share
+    /// and their gaps do not show. `levels` are those of the extrapolant that is
+    /// returned, and `bar` is its bar without this. Zero for any other surface.
+    fn shared_noise(&mut self, levels: &[TableLevel], bar: f64) -> Result<f64, SiError> {
+        let half = 0.5 * self.problem.beta;
+        let nodes: Vec<f64> = levels
+            .iter()
+            .map(|level| {
+                let steps = level.mesh.forward.1 + level.mesh.backward.1;
+                (half / steps as f64).powi(2)
+            })
+            .collect();
+        let weights: Vec<f64> = extrapolation_weights(&nodes).collect();
+        let mut squares = 0.0;
+        for draw in 1..=NOISE_DRAWS {
+            if !self.pes.redraw_noise(draw) {
+                return Ok(0.0);
+            }
+            let changes = self.changes(levels, &|_| false);
+            self.independent = false;
+            self.drop_columns(self.generation);
+            let change: f64 = changes?.iter().zip(&weights).map(|(c, w)| c * w).sum();
+            squares += change * change;
+            if draw == 2 && squares.sqrt() <= NEGLIGIBLE_NOISE * bar {
+                return Ok(0.0);
+            }
+        }
+        // `ln κ` has half of `ln D_B + ln D_C`.
+        let noise = 0.5 * NOISE_ROOM * (squares / NOISE_DRAWS as f64).sqrt();
+        eprintln!("sector determinant: noise that every level shares adds {noise:.3e} to the bar");
+        Ok(noise)
+    }
+}
+
+fn within_noise_limit(level: usize, bar: f64) -> Result<(), SiError> {
+    if bar <= PRODUCT_NOISE_LIMIT {
+        return Ok(());
+    }
+    Err(SiError::sector(SectorRefusal::ProductNoise {
+        level,
+        bar,
+        limit: PRODUCT_NOISE_LIMIT,
+    }))
 }
 
 /// Bar stored on a certified gap.
@@ -5729,7 +6237,7 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, None)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node)
 }
 
 pub(crate) fn sector_ratio_with_verified_reflection<X, P>(
@@ -5743,7 +6251,228 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, Some(&reflection.matrix))
+    let place = SectorMatch::Reflection(&reflection.matrix);
+    sector_ratio_impl(problem, pes, tol, options, place)
+}
+
+/// The Hill ratio on a mesh that has a node at `τ*` on every level, wherever
+/// `τ*` is.
+///
+/// The error of the propagation is a series in `h²` only between two times at
+/// which the curvature is smooth. With `τ*` at a [`curvature_corner`] both legs
+/// see one smooth piece each.
+pub(crate) fn sector_ratio_at_corner<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    tol: f64,
+    options: SectorOptions,
+) -> Result<SectorDet, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner)
+}
+
+/// Panels of the corner search per panel of the coarse mesh. `ω h ≤ 1/8` there,
+/// so the fourth difference of a smooth curvature is about `8⁻⁴` of its size,
+/// and that of a corner `1/8`.
+const CORNER_SCAN: usize = 8;
+
+/// Movement of the corner, in coarse panels, that ends its search. The error
+/// left is of a higher order in the movement.
+const CORNER_SHIFT: f64 = 1e-4;
+
+/// The time in `(0, T)` at which the slope of the propagated curvature jumps.
+///
+/// A surface that is written with an odd power of `|q|` has such a corner where
+/// the orbit crosses `q = 0`. The search starts at the largest fourth
+/// difference on a uniform mesh. It then continues the curvature from both
+/// sides with cubics and moves to the time at which the two meet, on a window
+/// that shrinks fourfold. The jump of the slope stays at a corner and falls
+/// 64-fold per round where the curvature is smooth, which gives `None`.
+pub(crate) fn curvature_corner<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    options: SectorOptions,
+) -> Result<Option<f64>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    const ROUNDS: usize = 6;
+    const FOURTH: [f64; 5] = [1.0, -4.0, 6.0, -4.0, 1.0];
+    /// Distances of the four samples of one side, in half-windows.
+    const SAMPLES: [f64; 4] = [1.0, 1.5, 2.0, 2.5];
+    let half = 0.5 * problem.beta;
+    let coarse = (problem.omega_max * half).ceil();
+    let nodes = coarse as usize * CORNER_SCAN;
+    if !(coarse.is_finite() && nodes > 2 * CORNER_SCAN) {
+        return Ok(None);
+    }
+    let step = half / nodes as f64;
+    let mut prop = open_propagator(problem, pes, options, None)?;
+    let axes = identity_columns(problem.dim, 1.0);
+    let mut curvature = |tau: f64| -> Result<Vec<f64>, SiError> {
+        let x = (problem.orbit_at)(tau)?;
+        Ok(prop.curvature_shared(&x, &axes)?.concat())
+    };
+
+    let mut window: VecDeque<Vec<f64>> = VecDeque::new();
+    let mut largest = (0.0, 0);
+    for node in 1..nodes {
+        window.push_back(curvature(step * node as f64)?);
+        if window.len() < FOURTH.len() {
+            continue;
+        }
+        let size: f64 = (0..window[0].len())
+            .map(|i| {
+                let difference: f64 = FOURTH.iter().zip(&window).map(|(c, w)| c * w[i]).sum();
+                difference * difference
+            })
+            .sum();
+        if size > largest.0 {
+            largest = (size, node - FOURTH.len() / 2);
+        }
+        window.pop_front();
+    }
+
+    let mut corner = step * largest.1 as f64;
+    let mut width = 3.0 * step;
+    let mut before: Option<f64> = None;
+    for _ in 0..ROUNDS {
+        let reach = SAMPLES[SAMPLES.len() - 1] * width;
+        if !(corner - reach > 0.0 && corner + reach < half) {
+            return Ok(None);
+        }
+        // Right less left: the value and the slope of the cubics at `corner`.
+        let (mut value, mut slope) = (vec![], vec![]);
+        for side in [1.0, -1.0] {
+            for (k, at) in SAMPLES.iter().enumerate() {
+                let others = || SAMPLES.iter().enumerate().filter(move |(j, _)| *j != k);
+                let weight: f64 = others().map(|(_, b)| b / (b - at)).product();
+                let rate = -weight * others().map(|(_, b)| 1.0 / b).sum::<f64>();
+                let sample = curvature(corner + side * at * width)?;
+                value.resize(sample.len(), 0.0);
+                slope.resize(sample.len(), 0.0);
+                for (i, w) in sample.iter().enumerate() {
+                    value[i] += side * weight * w;
+                    slope[i] += rate * w / width;
+                }
+            }
+        }
+        let jump = crate::bend::dot(&slope, &slope);
+        if !(jump.is_finite() && jump > 0.0) {
+            return Ok(None);
+        }
+        let shift = -crate::bend::dot(&slope, &value) / jump;
+        if shift.abs() > width {
+            return Ok(None);
+        }
+        corner += shift;
+        // The first windows are as wide as the orbit's own changes and may
+        // not show the jump yet.
+        let jump = jump.sqrt();
+        let steady = before.is_some_and(|before| 0.5 * before <= jump && jump <= 2.0 * before);
+        if steady && shift.abs() <= CORNER_SHIFT * half / coarse {
+            return Ok(Some(corner));
+        }
+        before = Some(jump);
+        width *= 0.25;
+    }
+    Ok(None)
+}
+
+/// Where the two legs of the propagation meet.
+#[derive(Clone, Copy)]
+enum SectorMatch<'r> {
+    /// At `τ*`, which is a node of the uniform mesh.
+    Node,
+    /// At the middle, where the second leg is the reflected first one.
+    Reflection(&'r [f64]),
+    /// At `τ*`, with a step length of its own on each side.
+    Corner,
+}
+
+/// Change of [`SectorDet::raw`] from `from` to `to`, two paths of one orbit
+/// that lie close together, and the products spent.
+///
+/// Both are taken on one grid of `panels` steps a half period, without
+/// extrapolation: the error of the step is almost the same for the two and
+/// cancels from the difference. Where the common `τ*` of the two is no node of
+/// it, each side of `τ*` has a step length of its own, as in
+/// [`sector_ratio_at_corner`].
+pub(crate) fn sector_ratio_change<X, Y, P>(
+    from: &SectorProblem<'_, X>,
+    to: &SectorProblem<'_, Y>,
+    pes: &mut P,
+    panels: usize,
+    options: SectorOptions,
+) -> Result<(f64, u64), SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    Y: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let mut products = 0;
+    let mut change = |options| -> Result<f64, SiError> {
+        let there = log_det_on_one_grid(to, pes, panels, options, &mut products)?;
+        let here = log_det_on_one_grid(from, pes, panels, options, &mut products)?;
+        Ok(-0.5 * precise(there - here))
+    };
+    let change = match change(options) {
+        Err(_) if !options.fairgrieve_jepson => change(options.with_fairgrieve_jepson(true))?,
+        first => first?,
+    };
+    Ok((change, products))
+}
+
+/// `ln(D_B D_C)` on one grid of `panels` steps a half period, with the error
+/// of that step.
+fn log_det_on_one_grid<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    panels: usize,
+    options: SectorOptions,
+    products: &mut u64,
+) -> Result<TwoFloat, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let half = 0.5 * problem.beta;
+    let at = problem.tau_star / half * panels as f64;
+    let star = at.round() as usize;
+    let on_node = (at - star as f64).abs() <= 4.0 * f64::EPSILON * at;
+    let inside = if on_node {
+        star > 0 && star < panels
+    } else {
+        problem.tau_star > 0.0 && problem.tau_star < half
+    };
+    if !inside {
+        return Err(SiError::value(format!(
+            "the kink time {:.6e} does not fall inside the {panels}-panel half period",
+            problem.tau_star
+        )));
+    }
+    let mesh = if on_node {
+        LegMesh::uniform(half, panels, star)
+    } else {
+        let sides = (at.ceil() as usize, (panels as f64 - at).ceil() as usize);
+        LegMesh::split(half, problem.tau_star, sides, 1)
+    };
+    let mut prop = open_propagator(problem, pes, options, None)?;
+    let odd = sector_log_det(&mut prop, mesh, None);
+    let both = odd.and_then(|odd| {
+        let even = sector_log_det(&mut prop, mesh, odd.state.as_ref())?;
+        Ok(odd.value + even.value)
+    });
+    *products += prop.products;
+    let both = both?;
+    if !precise(both).is_finite() {
+        return Err(SiError::runtime("a sector determinant was not finite"));
+    }
+    Ok(both)
 }
 
 fn sector_ratio_impl<X, P>(
@@ -5751,7 +6480,7 @@ fn sector_ratio_impl<X, P>(
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
-    quarter_reflection: Option<&[f64]>,
+    place: SectorMatch<'_>,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
@@ -5768,6 +6497,10 @@ where
             "the determinant needs a positive frequency and tolerance",
         ));
     }
+    let quarter_reflection = match place {
+        SectorMatch::Reflection(matrix) => Some(matrix),
+        SectorMatch::Node | SectorMatch::Corner => None,
+    };
     let half = 0.5 * problem.beta;
     let mut base_coarse = (problem.omega_max * half).ceil() as usize;
     if (quarter_reflection.is_some() || options.integrator != SymplecticIntegrator::StormerTwoStep)
@@ -5793,13 +6526,17 @@ where
         let coarse = base_coarse
             .checked_mul(scale)
             .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
-        let place = problem.tau_star / half * coarse as f64;
-        let n_star = if quarter_reflection.is_some() {
-            coarse / 2
-        } else {
-            place.round() as usize
+        let at = problem.tau_star / half * coarse as f64;
+        let n_star = match place {
+            SectorMatch::Node => at.round() as usize,
+            SectorMatch::Reflection(_) => coarse / 2,
+            SectorMatch::Corner => at.ceil() as usize,
         };
-        if n_star == 0 || n_star >= coarse {
+        let inside = match place {
+            SectorMatch::Corner => problem.tau_star > 0.0 && problem.tau_star < half,
+            SectorMatch::Node | SectorMatch::Reflection(_) => n_star > 0 && n_star < coarse,
+        };
+        if !inside {
             return Err(SiError::value(format!(
                 "the kink time {:.6e} does not fall inside the {coarse}-panel half period",
                 problem.tau_star
@@ -5807,9 +6544,12 @@ where
         }
         // The zero modes are given at `τ*`. Every level matches at the same
         // time, so an offset between the two is an error that no gap shows.
-        // A caller's node and `place` are four roundings apart at most.
+        // A caller's node and `at` are four roundings apart at most.
         let modes = problem.dirichlet.count + problem.neumann.count;
-        if modes > 0 && (place - n_star as f64).abs() > 4.0 * f64::EPSILON * place {
+        if !matches!(place, SectorMatch::Corner)
+            && modes > 0
+            && (at - n_star as f64).abs() > 4.0 * f64::EPSILON * at
+        {
             return Err(SiError::value(format!(
                 "the zero modes are given at {:.6e}, which is no node of the {coarse}-panel half period",
                 problem.tau_star
@@ -5818,16 +6558,27 @@ where
         let mut h2: Vec<TwoFloat> = Vec::new();
         let mut table: Vec<TwoFloat> = Vec::new();
         let mut gaps = DiagonalGaps::new();
+        let mut levels: Vec<TableLevel> = Vec::new();
         let mut level = 0usize;
         let refusal = 'levels: loop {
             level += 1;
             // The diagonal gap bounds the coarser rows. The column term added
             // to it is only the matched pair at this level.
             prop.ln_bar = 0.0;
-            let n_steps = coarse * level;
-            let star = n_star * level;
-            let odd = sector_log_det(&mut prop, n_steps, star, None)?;
-            let even = sector_log_det(&mut prop, n_steps, star, odd.state.as_ref())?;
+            let mesh = match place {
+                SectorMatch::Node | SectorMatch::Reflection(_) => {
+                    LegMesh::uniform(half, coarse * level, n_star * level)
+                }
+                SectorMatch::Corner => {
+                    // `ω h ≤ 1` on both sides takes one panel more at most.
+                    let behind = (coarse as f64 - at).ceil() as usize;
+                    LegMesh::split(half, problem.tau_star, (n_star, behind), level)
+                }
+            };
+            let n_steps = mesh.forward.1 + mesh.backward.1;
+            prop.expect_level(mesh)?;
+            let odd = sector_log_det(&mut prop, mesh, None)?;
+            let even = sector_log_det(&mut prop, mesh, odd.state.as_ref())?;
             let value = odd.value + even.value;
             if !precise(value).is_finite() {
                 return Err(SiError::runtime("a sector determinant was not finite"));
@@ -5842,6 +6593,22 @@ where
                 let correction = (table[i + 1] - table[i]) * h2[top];
                 table[i] = table[i + 1] + quotient(correction, h2[i] - h2[top]);
             }
+            let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
+            let roundoff = extrapolation_roundoff_floor(
+                &nodes,
+                odd.amplification.max(even.amplification),
+                precise(table[0]),
+            );
+            levels.push(TableLevel {
+                mesh,
+                value,
+                extrapolant: precise(table[0]),
+                gap: previous.map_or(f64::INFINITY, |old| precise((table[0] - old).abs())),
+                lebesgue: lebesgue_constant(&nodes),
+                roundoff,
+                column_bar: prop.ln_bar,
+                conditions: [odd.cond, even.cond, even.kink_schur_abs],
+            });
             if let Some(previous) = previous {
                 // The gap between successive diagonal extrapolants is the error
                 // of the earlier one, which bounds the later one's once the
@@ -5850,12 +6617,6 @@ where
                 // coarse levels sit outside the asymptotic range, ω h near the
                 // radius of Störmer's series, and both carry the same error.
                 let gap = precise((table[0] - previous).abs());
-                let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
-                let roundoff = extrapolation_roundoff_floor(
-                    &nodes,
-                    odd.amplification.max(even.amplification),
-                    precise(table[0]),
-                );
                 eprintln!(
                     "sector determinant level {level}: {n_steps} panels, extrapolant {:.12e}, gap {gap:.3e}, rounding {roundoff:.3e}, cond {:.3e}/{:.3e}",
                     precise(table[0]),
@@ -5900,17 +6661,30 @@ where
                 // as long as a rate may carry it.
                 let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
                 if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
+                    let column_bar = prop.ln_bar;
+                    let mut noise = prop.shared_noise(&levels, bar)?;
+                    for finer in FINER_COURSE {
+                        if !prop.pes.noise_is_open() || bar + noise <= tol {
+                            break;
+                        }
+                        prop.expect_level(mesh.refined(finer))?;
+                        noise = prop.shared_noise(&levels, bar)?;
+                    }
+                    within_noise_limit(level, noise)?;
+                    let product_change = prop.product_change(&levels, tol);
                     return Ok(SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
-                        bar: summed_sector_bar(bar, prop.ln_bar)?,
+                        bar: summed_sector_bar(bar, column_bar + noise)?,
                         continuum_estimate: truncation,
+                        noise,
                         products: prop.products,
                         levels: level,
                         coarse_steps: coarse,
                         dirichlet_cond: Some(odd.cond),
                         neumann_cond: Some(even.cond),
                         kink_schur_abs: Some(even.kink_schur_abs),
+                        product_change,
                     });
                 }
                 // More levels do not lower the rounding, and a diagnostic
@@ -5935,6 +6709,58 @@ where
                 };
             }
         };
+        // A strict determinant charges no estimate.
+        let diagnosed = levels.iter().all(|level| {
+            level.roundoff.is_finite() && level.conditions.iter().all(|value| value.is_finite())
+        });
+        // Rounding above `tol` changes with every product and would pass for
+        // their noise. The expanded form of the determinant does not have it.
+        let rounded = !options.fairgrieve_jepson && levels.iter().any(|level| level.roundoff > tol);
+        let explains = !problem.precise && diagnosed && !rounded;
+        if let Some(newest) = levels.last().filter(|_| explains) {
+            for finer in FINER_COURSE {
+                if prop.pes.noise_is_open() {
+                    prop.expect_level(newest.mesh.refined(finer))?;
+                }
+            }
+        }
+        if explains && !prop.pes.noise_is_open() {
+            if let Some(noise) = prop.product_noise(&levels) {
+                let found = noisy_level(&levels, noise, tol);
+                eprintln!(
+                    "sector determinant: the noise of the products shifts every level by {:.3e} and each by {:.3e}, {}",
+                    noise.offset,
+                    noise.scatter,
+                    found.map_or_else(
+                        || "which does not explain the gaps".to_owned(),
+                        |(at, bar, _)| format!("bar {bar:.3e} at level {}", at + 1)
+                    )
+                );
+                if let Some((at, bar, truncation)) = found {
+                    let bar = match prop.shared_noise(&levels[..=at], bar)? {
+                        0.0 => bar,
+                        noise => truncation + noise,
+                    };
+                    within_noise_limit(at + 1, bar)?;
+                    let level = &levels[at];
+                    let [dirichlet, neumann, kink] = level.conditions;
+                    return Ok(SectorDet {
+                        raw: -0.5 * (d as f64 * 4.0_f64.ln() + level.extrapolant)
+                            + problem.removed as f64 * problem.beta.ln(),
+                        bar: summed_sector_bar(bar, level.column_bar)?,
+                        continuum_estimate: truncation,
+                        noise: bar,
+                        products: prop.products,
+                        levels: at + 1,
+                        coarse_steps: coarse,
+                        dirichlet_cond: Some(dirichlet),
+                        neumann_cond: Some(neumann),
+                        kink_schur_abs: Some(kink),
+                        product_change: None,
+                    });
+                }
+            }
+        }
         if doubling >= options.unbounded_grid_doublings {
             return Err(SiError::sector(refusal));
         }
@@ -6162,12 +6988,14 @@ fn stormer_monodromy<P: Pes>(
             return Err(SiError::golden(GoldenRefusal::NonFiniteOrbit));
         }
         let mut out = vec![0.0; y.len()];
+        let direction = |col: usize| -> Vec<f64> {
+            (0..dim)
+                .map(|row| y[row * cols + col] / masses[row].sqrt())
+                .collect()
+        };
+        pes.expect_products(&mut (0..cols).map(|col| (x.clone(), direction(col))));
         for col in 0..cols {
-            let mut cart = vec![0.0; dim];
-            for row in 0..dim {
-                cart[row] = y[row * cols + col] / masses[row].sqrt();
-            }
-            let hv = pes.product(&x, &cart)?;
+            let hv = pes.product(&x, &direction(col))?;
             if hv.len() != dim {
                 return Err(SiError::value("directional product length"));
             }
@@ -6307,6 +7135,17 @@ mod tests {
         let ratio = largest_ratio(gaps);
         let latest = *gaps.last().expect("a gap");
         latest * ratio / (1.0 - ratio)
+    }
+
+    /// Independent copy of [`DiagonalGaps::next_gap`], from the coefficients.
+    fn next_from_coefficients(gaps: &[f64]) -> f64 {
+        let factorial = |n: usize| (1..=n).map(|i| i as f64).product::<f64>();
+        let largest = (0..gaps.len())
+            .rev()
+            .take(3)
+            .map(|i| gaps[i] * factorial(i + 1).powi(2))
+            .fold(0.0, f64::max);
+        largest / factorial(gaps.len() + 1).powi(2)
     }
 
     /// Everything the extrapolant at gap `held` moved since, plus the tail
@@ -6722,6 +7561,49 @@ mod tests {
         assert_eq!(bar_past_chance(chance, 5e-5), Some((8, 1e-7)));
     }
 
+    /// Two gaps in a row are small by chance, and the third would be larger.
+    /// The first table is of a barrier with nine coordinates at 0.70 of its
+    /// crossover temperature, off by 3.0e-7 in the logarithm at level 5.
+    #[test]
+    fn two_gaps_that_are_small_by_chance_do_not_certify() {
+        let measured = [3.614e-1, 1.426e-2, 2.447e-5, 5.380e-8];
+        assert!(newest_tail(&measured) < 5.0e-8);
+        assert!(matches!(drive(&measured, 5.0e-8), DiagonalStep::Continue));
+        // The largest of the last three coefficients is charged where it fits.
+        let DiagonalStep::Certify { bar, level: 5 } = drive(&measured, 5.0e-5) else {
+            panic!("the loose tolerance has room for it");
+        };
+        assert!((bar * 3600.0 / 1.426e-2 - 1.0).abs() < 1.0e-12);
+
+        // Series with coefficients that cancel at the third and fourth order.
+        for (third, fourth) in [(1e-2, 1e-2), (1e-2, 1e-4), (1e-4, 1e-4), (-1e-3, 1e-5)] {
+            let series = [0.4, 0.06, third * 0.06, fourth * 0.06, 5e-3, 1e-3, 1e-4];
+            let value = |step: f64| -> f64 {
+                let x = step * step;
+                series.iter().rev().fold(0.0, |sum, a| (sum + a) * x)
+            };
+            let mut nodes = Vec::new();
+            let mut table: Vec<f64> = Vec::new();
+            let mut diagonal = Vec::new();
+            for level in 1..=12 {
+                let x = 1.0 / f64::from(level * level);
+                nodes.push(x);
+                table.push(value(x.sqrt()));
+                for i in (0..table.len() - 1).rev() {
+                    table[i] = table[i + 1] + (table[i + 1] - table[i]) * x / (nodes[i] - x);
+                }
+                diagonal.push(table[0]);
+            }
+            let gaps = diagonal.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+            let (level, bar) = bar_past_chance(gaps, 5.0e-8).expect("a table that converges");
+            let error = 0.5 * diagonal[level - 1].abs();
+            assert!(
+                error <= bar,
+                "{third:e} {fourth:e}: {error:e} at {level}, {bar:e}"
+            );
+        }
+    }
+
     #[test]
     fn gaps_that_do_not_shrink_are_refused_after_the_spare_levels() {
         for (name, gap) in [
@@ -6898,6 +7780,29 @@ mod tests {
             2.896e-6,
         ];
         assert_eq!(decide(&coarse, 1.515e-10, 5e-5), None);
+    }
+
+    /// The gaps of `exp(−x² − 2x⁴)` at opacity 3 and 108 K for a crossover at
+    /// 300 K. The sixth gap is small by chance and the seventh is 0.92 of it,
+    /// after two spare levels were taken.
+    #[test]
+    fn a_chance_dip_without_a_rise_has_all_spare_levels_again() {
+        let tol = 5e-5;
+        let gaps = [
+            1.112, 2.331e-1, 6.615e-3, 8.008e-3, 1.583e-3, 3.636e-5, 3.337e-5, 5.690e-6, 7.502e-8,
+        ];
+        let (level, bar) = decide(&gaps, 1.422e-11, tol).expect("a certificate");
+        assert_eq!(level, 10);
+        // The ratio next to the dip is still charged to the tail.
+        let slowest = gaps[6] / gaps[5];
+        assert!(
+            bar >= gaps[8] * slowest / (1.0 - slowest) && bar <= tol,
+            "{bar:e}"
+        );
+        // A table that contracts slowly at every level has no dip and ends
+        // with its spare levels.
+        let slow: Vec<f64> = (0..12).map(|i| 9e-5 * 0.9_f64.powi(i)).collect();
+        assert_eq!(decide(&slow, 1e-12, tol), None);
     }
 
     /// The gaps of H + CH4 on the CBE surface at 57.52 K, next to the
@@ -7186,8 +8091,12 @@ mod tests {
                 DiagonalStep::Certify { bar, .. } => {
                     let tail = newest_tail(gaps);
                     let certified = *gaps.last().expect("a gap");
-                    assert_eq!(bar.to_bits(), advertised(tail, certified).to_bits());
-                    assert!(tail <= 5.0e-5);
+                    let next = next_from_coefficients(gaps);
+                    assert_eq!(
+                        bar.to_bits(),
+                        advertised(tail.max(next), certified).to_bits()
+                    );
+                    assert!(tail.max(next) <= 5.0e-5);
                 }
                 other => panic!("honest gaps must certify at the same gap, got {other:?}"),
             }
@@ -10798,7 +11707,7 @@ mod tests {
         let mut pes = IdentityScale;
         let mut prop = open_pair(&problem, &mut pes);
         prop.options.fairgrieve_jepson = true;
-        let error = match sector_log_det(&mut prop, 2, 1, None) {
+        let error = match sector_log_det(&mut prop, LegMesh::uniform(0.5, 2, 1), None) {
             Err(error) => error,
             Ok(_) => panic!("a positive column defect was priced on the fairgrieve route"),
         };
@@ -10845,7 +11754,7 @@ mod tests {
             let mut prop =
                 open_propagator(&problem, &mut pes, SectorOptions::default(), reflection)?;
             prop.column_slots = 1;
-            let _ = sector_log_det(&mut prop, 2, 1, None)?;
+            let _ = sector_log_det(&mut prop, LegMesh::uniform(0.5, 2, 1), None)?;
             Ok((prop.leg_sensitivity, prop.ln_bar))
         };
         let (forward, doubled) = measure(Some(&mirror))?;
@@ -10868,5 +11777,371 @@ mod tests {
             "unreflected ln bar {plain} sensitivity {both}"
         );
         Ok(())
+    }
+
+    /// Two channels whose curvature changes along the path. The products carry
+    /// noise that depends on the geometry and the direction and repeats there,
+    /// and the independent ones carry other noise of the same size.
+    struct NoisyPair {
+        seed: u64,
+        /// Largest noise of one component, relative to the length of `v`.
+        noise: f64,
+        /// What the products and the independent ones differ by everywhere.
+        shift: f64,
+        independent: bool,
+        /// Independent products before the first one that fails.
+        working: usize,
+        /// Products of the first way.
+        products: usize,
+    }
+
+    impl NoisyPair {
+        fn quiet() -> Self {
+            Self {
+                seed: 0,
+                noise: 0.0,
+                shift: 0.0,
+                independent: false,
+                working: usize::MAX,
+                products: 0,
+            }
+        }
+
+        fn differenced(&self, x: &[f64], v: &[f64], salt: u64) -> Vec<f64> {
+            let curvature = [16.0 + 6.0 * (3.0 * x[0]).sin(), 9.0 - 5.0 * x[0]];
+            let length = v.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let mut state = self.seed ^ salt;
+            for value in x.iter().chain(v) {
+                state = (state ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                state ^= state >> 29;
+            }
+            (0..2)
+                .map(|row| {
+                    state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    state ^= state >> 32;
+                    let unit = (state >> 11) as f64 / (1_u64 << 52) as f64 - 1.0;
+                    curvature[row] * v[row] + self.noise * unit * length
+                })
+                .collect()
+        }
+    }
+
+    impl Pes for NoisyPair {
+        fn evaluate(&mut self, _: &[f64], n: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            blank_deriv(n)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.products += 1;
+            Ok(self.differenced(x, v, 0x51))
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            if self.working == 0 {
+                return Err(SiError::runtime("the engine gave no forces"));
+            }
+            self.working -= 1;
+            let mut product = self.differenced(x, v, 0xa7);
+            for (value, v) in product.iter_mut().zip(v) {
+                *value += self.shift * v;
+            }
+            Ok(self.independent.then_some(product))
+        }
+    }
+
+    fn noisy_problem(
+        precise: bool,
+    ) -> SectorProblem<'static, fn(f64) -> Result<Vec<f64>, SiError>> {
+        SectorProblem {
+            orbit_at: |tau| Ok(vec![tau, 0.0]),
+            ..pair_problem(precise)
+        }
+    }
+
+    /// The table is refused without a second way to the products, and holds
+    /// the quiet value inside its bar with one.
+    #[test]
+    fn a_noisy_table_is_certified_with_the_noise_in_its_bar() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let exact = sector_ratio(&problem, &mut NoisyPair::quiet(), 5.0e-5)?;
+        assert_eq!(exact.noise, 0.0);
+        let (mut certified, mut priced, mut missed) = (0, 0, 0);
+        for seed in 0..400 {
+            let mut noisy = NoisyPair {
+                seed,
+                noise: 3.0e-3,
+                ..NoisyPair::quiet()
+            };
+            let plain = sector_ratio(&problem, &mut noisy, 5.0e-5);
+            noisy.independent = true;
+            let measured = sector_ratio(&problem, &mut noisy, 5.0e-5);
+            match (plain, measured) {
+                (Ok(plain), Ok(measured)) => {
+                    assert_eq!(plain.raw.to_bits(), measured.raw.to_bits());
+                    assert_eq!(measured.noise, 0.0);
+                    certified += 1;
+                }
+                (Err(SiError::Sector(_)), Ok(measured)) => {
+                    assert!(measured.noise > 0.0 && measured.noise <= measured.bar);
+                    assert!(measured.bar <= PRODUCT_NOISE_LIMIT + 1.0e-9);
+                    priced += 1;
+                    if (measured.raw - exact.raw).abs() > measured.bar {
+                        missed += 1;
+                    }
+                }
+                (Err(_), Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))) => {}
+                (Err(plain), Err(measured)) => {
+                    assert_eq!(plain.to_string(), measured.to_string());
+                }
+                (Ok(_), Err(error)) => return Err(error),
+                (Err(error), Ok(_)) => return Err(error),
+            }
+        }
+        println!("certified {certified}, priced {priced}, missed {missed}");
+        assert!(priced > 300, "priced {priced}, certified {certified}");
+        assert_eq!(missed, 0);
+        Ok(())
+    }
+
+    /// The second way to the products of a [`NoisyPair`] as the only one.
+    struct SecondWay(NoisyPair);
+
+    impl Pes for SecondWay {
+        fn evaluate(&mut self, _: &[f64], n: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            blank_deriv(n)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let product = self.0.independent_product(x, v)?;
+            Ok(product.expect("a second way"))
+        }
+    }
+
+    /// The first levels tell what all of them would give with the products of
+    /// the second way, and an accepted table is not changed by that.
+    #[test]
+    fn an_accepted_table_knows_what_its_second_products_change() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let tol = 5.0e-5;
+        let pair = |shift: f64| NoisyPair {
+            shift,
+            independent: true,
+            ..NoisyPair::quiet()
+        };
+        let mut quiet = NoisyPair::quiet();
+        let alone = sector_ratio(&problem, &mut quiet, tol)?;
+        assert_eq!(alone.product_change, None);
+        let mut again = Vec::new();
+        for shift in [1.0e-7, 1.0e-2, -1.0e-2] {
+            let measured = sector_ratio(&problem, &mut pair(shift), tol)?;
+            assert_eq!(measured.raw.to_bits(), alone.raw.to_bits());
+            assert_eq!(measured.bar.to_bits(), alone.bar.to_bits());
+            let found = measured.product_change.expect("a second way");
+            let second = sector_ratio(&problem, &mut SecondWay(pair(shift)), tol)?;
+            let change = second.raw - alone.raw;
+            assert!(change * shift < 0.0, "{shift}: {change:.3e}");
+            assert!(
+                (found.change - change).abs() <= found.spread + 1.0e-12,
+                "{shift}: {found:?}, {change:.3e}"
+            );
+            assert!(found.spread < 11.0 * change.abs(), "{shift}: {found:?}");
+            assert!(found.size(0.0) >= change.abs());
+            again.push(measured.products - alone.products);
+        }
+        // A small change is measured on the first level alone.
+        assert!(again[0] < again[1], "{again:?}");
+        assert!(again[1] < alone.products / 4, "{again:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_shift_of_every_level_is_in_the_bar() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let mut noisy = NoisyPair {
+            seed: 3,
+            noise: 3.0e-3,
+            shift: 1.0e-2,
+            independent: true,
+            ..NoisyPair::quiet()
+        };
+        let shifted = sector_ratio(&problem, &mut noisy, 5.0e-5)?;
+        noisy.shift = 0.0;
+        let plain = sector_ratio(&problem, &mut noisy, 5.0e-5)?;
+        assert!(shifted.bar > plain.bar, "{} {}", shifted.bar, plain.bar);
+        Ok(())
+    }
+
+    /// Counts the independent products that were not announced as the next.
+    struct Announced {
+        surface: NoisyPair,
+        next: std::collections::VecDeque<(Vec<f64>, Vec<f64>)>,
+        asked: usize,
+        alone: usize,
+    }
+
+    impl Pes for Announced {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::pes::PesDeriv {
+            self.surface.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.surface.product(x, v)
+        }
+
+        fn expect_independent_products(
+            &mut self,
+            pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+        ) -> bool {
+            assert!(self.next.is_empty(), "announced and not asked for");
+            self.next.extend(pairs);
+            true
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.asked += 1;
+            match self.next.pop_front() {
+                Some((at, along)) => assert!(at == x && along == v, "not the next one"),
+                None => self.alone += 1,
+            }
+            self.surface.independent_product(x, v)
+        }
+    }
+
+    #[test]
+    fn the_products_that_measure_the_noise_are_announced() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let noisy = || NoisyPair {
+            seed: 3,
+            noise: 3.0e-3,
+            independent: true,
+            ..NoisyPair::quiet()
+        };
+        let plain = sector_ratio(&problem, &mut noisy(), 5.0e-5)?;
+        let mut announced = Announced {
+            surface: noisy(),
+            next: std::collections::VecDeque::new(),
+            asked: 0,
+            alone: 0,
+        };
+        let same = sector_ratio(&problem, &mut announced, 5.0e-5)?;
+        assert!(same.noise > 0.0);
+        assert_eq!(same.raw.to_bits(), plain.raw.to_bits());
+        assert_eq!(same.bar.to_bits(), plain.bar.to_bits());
+        // The one that finds out whether the surface has a second way.
+        assert_eq!(announced.alone, 1);
+        assert!(announced.asked > 20, "{}", announced.asked);
+        assert!(announced.next.is_empty());
+        Ok(())
+    }
+
+    /// A second way that fails, at once or part of the way, changes neither the
+    /// refusal nor the finer grid that is tried before it.
+    #[test]
+    fn a_measurement_of_the_noise_that_fails_leaves_the_result_as_it_was() {
+        let problem = noisy_problem(false);
+        let options = SectorOptions {
+            unbounded_grid_doublings: 1,
+            ..SectorOptions::default()
+        };
+        let run = |seed: u64, working: Option<usize>| {
+            let mut noisy = NoisyPair {
+                seed,
+                noise: 3.0e-3,
+                independent: working.is_some(),
+                working: working.unwrap_or(usize::MAX),
+                ..NoisyPair::quiet()
+            };
+            let found = sector_ratio_with_options(&problem, &mut noisy, 5.0e-5, options);
+            let found = found.map(|ratio| (ratio.raw.to_bits(), ratio.bar.to_bits()));
+            (found.map_err(|error| error.to_string()), noisy.products)
+        };
+        let mut refused = 0;
+        for seed in 0..20 {
+            let plain = run(seed, None);
+            refused += usize::from(plain.0.is_err());
+            for working in [0, 1, 40] {
+                assert_eq!(run(seed, Some(working)), plain, "{seed} {working}");
+            }
+        }
+        assert!(refused > 0);
+    }
+
+    #[test]
+    fn noise_above_its_limit_is_refused_with_the_setting_to_change() {
+        let problem = noisy_problem(false);
+        let mut noisy = NoisyPair {
+            seed: 3,
+            noise: 1.0,
+            independent: true,
+            ..NoisyPair::quiet()
+        };
+        let error = sector_ratio(&problem, &mut noisy, 5.0e-5).expect_err("a noisy table");
+        assert!(
+            matches!(
+                error,
+                SiError::Sector(SectorRefusal::ProductNoise { bar, .. }) if bar > PRODUCT_NOISE_LIMIT
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_strict_determinant_takes_no_noise_bar() {
+        let problem = noisy_problem(true);
+        let mut noisy = NoisyPair {
+            seed: 3,
+            noise: 1.0e-2,
+            independent: true,
+            ..NoisyPair::quiet()
+        };
+        let error = sector_ratio(&problem, &mut noisy, 5.0e-5).expect_err("a noisy table");
+        assert!(
+            matches!(
+                error,
+                SiError::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
+            ),
+            "{error}"
+        );
+    }
+
+    /// Gaps that noise of the measured size does not make are no noise.
+    #[test]
+    fn a_table_that_stalls_for_another_reason_is_not_noise() {
+        let level = |at: usize, extrapolant: f64, gap: f64| TableLevel {
+            mesh: LegMesh::uniform(0.5, 2 * (at + 1), at + 1),
+            value: TwoFloat::from(extrapolant),
+            extrapolant,
+            gap,
+            lebesgue: 2.0_f64.powi(at as i32),
+            roundoff: 1.0e-14,
+            column_bar: 0.0,
+            conditions: [1.0; 3],
+        };
+        let table = |gaps: &[f64]| -> Vec<TableLevel> {
+            let mut value = 1.0;
+            let mut out = vec![level(0, value, f64::INFINITY)];
+            for (at, gap) in gaps.iter().enumerate() {
+                value += gap;
+                out.push(level(at + 1, value, *gap));
+            }
+            out
+        };
+        let noise = ProductNoise {
+            offset: 0.0,
+            scatter: 1.0e-5,
+        };
+        let noisy = table(&[1.0e-1, 1.0e-3, 5.0e-5, 1.0e-4, 3.0e-4]);
+        assert!(noisy_level(&noisy, noise, 5.0e-5).is_some());
+        // The newest gap is ten times what the noise makes of two levels.
+        let stalled = table(&[1.0e-1, 1.0e-3, 5.0e-5, 1.0e-4, 5.0e-3]);
+        assert!(noisy_level(&stalled, noise, 5.0e-5).is_none());
     }
 }

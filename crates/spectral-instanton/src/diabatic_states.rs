@@ -1,4 +1,5 @@
 //! Two diabatic states and their coupling from a file, for every command that takes them.
+//! Those of a potlibc surface come from [`crate::potlibc::states`].
 //!
 //! One file has the states as polynomials in named coordinates, the minima of each state, and
 //! the couplings between them with the crossings where the state can change. The configuration
@@ -15,6 +16,7 @@ use crate::error::SiError;
 use crate::linalg;
 use crate::lower_adiabatic::Local;
 use crate::pes::{Pes, PesDeriv};
+use crate::potlibc::PotlibcStatesConfig;
 use crate::rearrangements::distance;
 use crate::workflow::resolve_path;
 
@@ -36,13 +38,18 @@ pub enum StatesConfig {
         /// Name of the state that is made.
         product: String,
     },
+    /// Two diabatic states of a surface in potlibc, for a molecule that is free to move and
+    /// turn. The masses are those of its atoms.
+    Potlibc(PotlibcStatesConfig),
 }
 
 impl StatesConfig {
     /// Takes the relative paths from the directory `base`.
     pub(crate) fn resolve(&mut self, base: &Path) {
-        let Self::Polynomial { file, .. } = self;
-        resolve_path(base, file);
+        match self {
+            Self::Polynomial { file, .. } => resolve_path(base, file),
+            Self::Potlibc(config) => config.resolve(base),
+        }
     }
 }
 
@@ -60,7 +67,7 @@ struct StatesFile {
 struct StateEntry {
     name: String,
     energy_hartree: Vec<TermEntry>,
-    /// Points near the minima. The first one is that of the reactant.
+    /// Points near the minima. Those of the reactant count.
     #[serde(default)]
     minima_bohr: Vec<Vec<f64>>,
 }
@@ -244,8 +251,10 @@ pub(crate) struct DiabaticStates {
     /// The reactant and the product, with the energies from the minimum of the reactant.
     pub states: [Polynomial; 2],
     pub coupling: Polynomial,
-    /// Minimum of the reactant.
+    /// Minimum of the reactant, the first one of the file.
     pub minimum: Vec<f64>,
+    /// The other minima of the reactant that the file has.
+    pub other_minima: Vec<Vec<f64>>,
     /// Lowest crossings of the two states.
     pub crossings: Vec<Vec<f64>>,
 }
@@ -257,7 +266,12 @@ impl DiabaticStates {
             file,
             reactant,
             product,
-        } = states;
+        } = states
+        else {
+            return Err(SiError::value(
+                "only polynomial states have coordinates of their own",
+            ));
+        };
         let text = fs::read_to_string(file)
             .map_err(|error| SiError::runtime(format!("read {}: {error}", file.display())))?;
         let parsed: StatesFile = serde_json::from_str(&text)
@@ -321,12 +335,12 @@ impl DiabaticStates {
         };
         let (own, mut reactant) = state(names[0])?;
         let (_, mut product) = state(names[1])?;
-        let [near] = own.minima_bohr.as_slice() else {
+        if own.minima_bohr.is_empty() {
             return Err(SiError::value(format!(
-                "the state `{}` reacts and needs one entry in `minima_bohr`",
+                "the state `{}` reacts and needs an entry in `minima_bohr`",
                 names[0]
             )));
-        };
+        }
         let mut couplings = file.couplings.iter().filter(|entry| {
             let [a, b] = &entry.between;
             [a, b] == names || [b, a] == names
@@ -343,7 +357,13 @@ impl DiabaticStates {
         }
         let coupling = Polynomial::read(&entry.energy_hartree, coordinates, "the coupling")?;
 
-        let minimum = refined_minimum(&reactant, near)?;
+        let minima = own.minima_bohr.iter();
+        let mut minima = minima
+            .map(|near| refined_minimum(&reactant, near))
+            .collect::<Result<Vec<_>, _>>()?;
+        require_different(&minima, "`minima_bohr` lead to the one minimum")?;
+        let other_minima = minima.split_off(1);
+        let minimum = minima.remove(0);
         let zero = reactant.energy(&minimum);
         for state in [&mut reactant, &mut product] {
             state.terms.push(Term {
@@ -363,16 +383,7 @@ impl DiabaticStates {
                 "the coupling needs an entry in `crossings_bohr`",
             ));
         }
-        for (i, one) in crossings.iter().enumerate() {
-            if crossings[..i]
-                .iter()
-                .any(|other| distance(one, other) < SAME_POINT)
-            {
-                return Err(SiError::value(format!(
-                    "two entries of `crossings_bohr` lead to the one crossing at {one:?} bohr"
-                )));
-            }
-        }
+        require_different(&crossings, "`crossings_bohr` lead to the one crossing")?;
         Ok(Self {
             coordinates: coordinates.clone(),
             masses_amu: masses_amu.to_vec(),
@@ -381,9 +392,22 @@ impl DiabaticStates {
             states: [reactant, product],
             coupling,
             minimum,
+            other_minima,
             crossings,
         })
     }
+}
+
+fn require_different(points: &[Vec<f64>], what: &str) -> Result<(), SiError> {
+    for (i, one) in points.iter().enumerate() {
+        let same = |other: &Vec<f64>| distance(one, other) < SAME_POINT;
+        if points[..i].iter().any(same) {
+            return Err(SiError::value(format!(
+                "two entries of {what} at {one:?} bohr"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Minimum that Newton steps reach from `near`.

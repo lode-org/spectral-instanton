@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const BATH: &str = include_str!("../examples/config/golden-rule-bath.toml");
 const LINES: &str = include_str!("../examples/config/golden-rule-lines.toml");
@@ -375,6 +375,28 @@ fn the_exit_status_is_three_when_every_row_is_refused() {
     assert_eq!(report(&output)["results"][0]["status"], "refused");
 }
 
+/// The limit of the address space stands in for a computer with too little memory.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_bath_that_needs_too_much_memory_is_refused_with_the_size() {
+    let config = bath("memory", &[("modes = 12", "modes = 3000")]);
+    let output = Command::new("sh")
+        .args(["-c", "ulimit -v 2000000 && exec \"$0\" golden-rule \"$1\""])
+        .arg(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg(&config)
+        .output()
+        .expect("run spectral-instanton");
+    assert_eq!(output.status.code(), Some(3));
+    let row = &report(&output)["results"][0];
+    assert_eq!(row["ln_rate"], Value::Null);
+    assert_eq!(row["refusal"]["kind"], "insufficient-memory");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("a path in 3000 coordinates") && reason.contains(" GB of memory, and "),
+        "{reason}"
+    );
+}
+
 #[test]
 fn a_configuration_that_cannot_be_used_exits_two_without_a_report() {
     for (name, old, new) in [
@@ -557,6 +579,25 @@ fn two_lines_say_where_the_method_ends() {
     assert_eq!(output.status.code(), Some(3));
 }
 
+/// No probability is above 1, so one of the golden rule that is has no place in the report.
+#[test]
+fn two_lines_with_a_strong_coupling_are_refused() {
+    let changes = [
+        (DEPTHS, "[-0.5, 3.0]"),
+        ("coupling_cm1 = 10.0", "coupling_cm1 = 3000.0"),
+    ];
+    let output = golden_rule(&lines("strong", &changes), &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let rows = &report(&output)["results"];
+    assert_eq!(rows[0]["refusal"]["kind"], "strong-coupling");
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["exact_refusal"]["kind"], "strong-coupling", "{row}");
+        for key in ["cumulative_probability", "exact_cumulative_probability"] {
+            assert!(row[key].is_null(), "{row}");
+        }
+    }
+}
+
 #[test]
 fn two_lines_without_a_vibration_have_a_probability_and_no_rate() {
     let change = [("attempt_frequency_cm1 = 3000.0\n", "")];
@@ -690,7 +731,7 @@ fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
     assert_eq!(frequencies.len(), 6);
 
     let row = &report["results"][0];
-    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["status"], "approximate", "{row}");
     assert_eq!(row["exact_refusal"]["kind"], "no-exact-result");
     let channels = row["channels"].as_array().unwrap();
     assert_eq!(channels.len(), 1);
@@ -714,7 +755,7 @@ fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
 fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
     let config = molecule("returns", &[]);
     let row = &report(&golden_rule(&config, &[]))["results"][0];
-    assert_eq!(row["status"], "ok");
+    assert_eq!(row["status"], "approximate");
     assert!(number(row, "correlation_return") > 0.9);
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("comes back"), "{warning}");
@@ -725,6 +766,36 @@ fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
     let place = header.iter().position(|item| item == "warning").unwrap();
     let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
     assert_eq!(&rows[0][place], warning);
+}
+
+/// The function of the cold molecule returns, so the integral over the time says nothing there.
+#[test]
+fn a_molecule_has_its_ratio_to_the_exact_rate_of_the_harmonic_surfaces() {
+    let config = molecule("ratio", &[("[600.0]", "[8000.0, 600.0]")]);
+    let rows = &report(&golden_rule(&config, &[]))["results"];
+    let ratio = number(&rows[0], "harmonic_ratio_to_exact");
+    assert!((ratio - 1.0).abs() < 0.15, "{ratio}");
+    let channel = &rows[0]["channels"][0];
+    assert_close(
+        "channel",
+        number(channel, "harmonic_ratio_to_exact"),
+        ratio,
+        1e-12,
+    );
+    assert!(rows[1]["harmonic_ratio_to_exact"].is_null());
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let mut reader = csv::Reader::from_reader(&output.stdout[..]);
+    let mut header = reader.headers().unwrap().iter();
+    let place = header
+        .position(|item| item == "harmonic_ratio_to_exact")
+        .unwrap();
+    let cells: Vec<_> = reader
+        .records()
+        .map(|row| row.unwrap()[place].to_string())
+        .collect();
+    assert_close("csv", cells[0].parse().unwrap(), ratio, 1e-9);
+    assert_eq!(cells[1], "");
 }
 
 /// The classical limit counts the crossings, the rigid motions and the vibrations of both
@@ -804,6 +875,15 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
     assert!(factor > 0.5 && factor < 2.0, "{row}");
     assert!(number(row, "ln_error") > factor.ln().abs(), "{row}");
     assert!(number(row, "ln_error") < 0.5, "{row}");
+    // Four atoms have few levels at this energy.
+    let scatter = number(row, "level_scatter");
+    let warning = row["warning"].as_str().unwrap_or_default();
+    assert!(scatter > 0.0 && scatter < 1.0, "{row}");
+    assert_eq!(
+        warning.contains("separate levels at this"),
+        scatter > 0.05,
+        "{row}"
+    );
     let channels = row["channels"].as_array().unwrap();
     let sum: f64 = channels.iter().map(|one| number(one, "rate_per_s")).sum();
     assert_close("sum", sum, number(row, "rate_per_s"), 1e-12);
@@ -862,12 +942,151 @@ fn a_fixed_energy_can_contain_the_rotation() {
 }
 
 #[test]
+fn an_energy_just_above_the_lowest_level_is_too_low_for_a_path() {
+    // The quadratic surface of the reactant has its lowest level at 1.575 kcal/mol.
+    for (name, energies, model) in [
+        (
+            "low-energy",
+            "energies_kcal_mol = [1.6]",
+            "coupling_cm1 = 10.0",
+        ),
+        (
+            "low-rotation",
+            "energies_kcal_mol = [1.59]",
+            "coupling_cm1 = 10.0\nrotation = true",
+        ),
+    ] {
+        let change = [
+            ("temperatures = [600.0]", energies),
+            ("coupling_cm1 = 10.0", model),
+        ];
+        let output = golden_rule(&molecule(name, &change), &[]);
+        assert_eq!(output.status.code(), Some(3), "{name}");
+        let row = &report(&output)["results"][0];
+        assert_eq!(row["refusal"]["kind"], "no-rate", "{row}");
+        let reason = row["refusal"]["reason"].as_str().unwrap();
+        assert!(reason.contains("too low for a path"), "{reason}");
+        assert_eq!(row["thermal_paths"], 0);
+    }
+}
+
+#[test]
 fn the_height_of_the_crossing_can_come_from_another_method() {
     let height = "kind = \"quadratic\"\ncrossing_height_kcal_mol = 9.0";
     let config = molecule("height", &[("kind = \"quadratic\"", height)]);
     let report = report(&golden_rule(&config, &[]));
     let used = number(&report["molecule"], "crossing_height_kcal_mol");
     assert_close("height", used, 9.0, 1e-9);
+}
+
+#[test]
+fn a_crossing_that_is_not_above_the_minimum_is_an_error_that_names_the_key() {
+    for height in ["0.0", "-5.0", "nan", "inf", "1e300"] {
+        let lines = format!("kind = \"quadratic\"\ncrossing_height_kcal_mol = {height}");
+        let config = molecule("low", &[("kind = \"quadratic\"", &lines)]);
+        let output = golden_rule(&config, &[]);
+        assert_eq!(output.status.code(), Some(2), "{height}");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let value = height.to_lowercase().replace("nan", "NaN");
+        let named = format!("model.surfaces.crossing_height_kcal_mol is {value} kcal/mol");
+        assert!(errors.contains(&named), "{errors}");
+    }
+    let high = changed_point("minimum", "high", |point| {
+        let energy = point["energy_hartree"].as_f64().unwrap();
+        point["energy_hartree"] = json!(energy + 0.05);
+    });
+    let config = molecule(
+        "high",
+        &[("../../testdata/model_pyramid_minimum.json", &high)],
+    );
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("is -19.18 kcal/mol above"));
+}
+
+/// The rate leaves out what moves or turns the whole molecule.
+#[test]
+fn a_molecule_with_a_net_force_has_a_warning_that_states_its_size() {
+    let warning = |state: &str, name: &str, push: [f64; 12]| {
+        let file = changed_point(state, name, |point| {
+            for (value, push) in point["gradient_hartree_bohr"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(push)
+            {
+                *value = json!(value.as_f64().unwrap() + push);
+            }
+        });
+        let shipped = format!("../../testdata/model_pyramid_{state}.json");
+        let report = report(&golden_rule(&molecule(name, &[(&shipped, &file)]), &[]));
+        let row = &report["results"][0];
+        assert_eq!(row["status"], "ok", "{row}");
+        row["warning"].as_str().unwrap().to_string()
+    };
+    let force = |size: f64| std::array::from_fn(|i| if i % 3 == 0 { 0.25 * size } else { 0.0 });
+    for (state, place) in [
+        ("minimum", "the reactant at its minimum"),
+        ("reactant", "the reactant at the crossing point"),
+        ("product", "the product at the crossing point"),
+    ] {
+        let text = warning(state, &format!("pushed-{state}"), force(0.01));
+        let named = format!("{place} has a net force of 1.0e-2 hartree/bohr");
+        assert!(text.contains(&named), "{text}");
+        let text = warning(state, &format!("touched-{state}"), force(1e-4));
+        assert!(!text.contains("net force"), "{text}");
+    }
+    let mut turn = [0.0; 12];
+    (turn[4], turn[7]) = (0.02, -0.02);
+    let text = warning("product", "turned", turn);
+    assert!(text.contains("a net torque of 5.4e-2 hartree"), "{text}");
+}
+
+/// The product has the larger torque, and the minimum has the larger rigid part of the gradient,
+/// which is what the limit is for.
+#[test]
+fn the_warning_of_a_net_force_names_the_gradient_that_is_furthest_above_the_limit() {
+    let minimum = pushed("minimum", "furthest-minimum", 0, 0.01);
+    let product = pushed("product", "furthest-product", 4, 0.006);
+    let changes = [
+        ("../../testdata/model_pyramid_minimum.json", &minimum[..]),
+        ("../../testdata/model_pyramid_product.json", &product[..]),
+    ];
+    let report = report(&golden_rule(&molecule("furthest", &changes), &[]));
+    let text = report["results"][0]["warning"].as_str().unwrap();
+    let named = "the reactant at its minimum has a net force of 1.0e-2 hartree/bohr";
+    assert!(text.contains(named), "{text}");
+}
+
+/// The rigid part of this gradient is below the limit with the masses in the order of the
+/// configuration, and above it with those of the crossing where the light atom is elsewhere.
+#[test]
+fn the_warning_of_a_net_force_takes_the_masses_of_every_crossing() {
+    let reactant = pushed("reactant", "isotope-reactant", 3, 0.0021);
+    let shipped = "../../testdata/model_pyramid_reactant.json";
+    let config = molecule("isotope-push", &[(LIGHT, MIXED), (shipped, &reactant)]);
+    let report = report(&golden_rule(&config, &[]));
+    let text = report["results"][0]["warning"].as_str().unwrap();
+    assert!(text.contains("a net force of 2.1e-3"), "{text}");
+}
+
+/// A shipped file with one component of its gradient changed.
+fn pushed(state: &str, name: &str, component: usize, push: f64) -> String {
+    changed_point(state, name, |point| {
+        let value = &mut point["gradient_hartree_bohr"][component];
+        *value = json!(value.as_f64().unwrap() + push);
+    })
+}
+
+/// A copy of a shipped file with a change, and its path.
+fn changed_point(state: &str, name: &str, change: impl Fn(&mut Value)) -> String {
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
+    let text = std::fs::read_to_string(format!("{files}model_pyramid_{state}.json")).unwrap();
+    let mut point = serde_json::from_str(&text).unwrap();
+    change(&mut point);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-rule-{name}.json"));
+    std::fs::write(&path, point.to_string()).unwrap();
+    path.to_str().unwrap().to_string()
 }
 
 #[test]
@@ -897,6 +1116,17 @@ fn a_molecule_that_cannot_be_used_exits_two() {
     }
 }
 
+/// The time integral of one state with itself has no maximum, and rounding decided on a rate.
+#[test]
+fn one_state_twice_exits_two() {
+    let config = molecule("one-state", &[("pyramid_product", "pyramid_reactant")]);
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("one state"), "{error}");
+}
+
 /// Without an engine the shipped files still have to be complete.
 #[test]
 fn the_methoxy_examples_differ_in_their_masses_only() {
@@ -906,6 +1136,60 @@ fn the_methoxy_examples_differ_in_their_masses_only() {
     ];
     assert_ne!(light, mixed);
     assert_eq!(light.replace(LIGHT, MIXED), mixed);
+}
+
+/// The shipped file of one state with its Hessian changed.
+fn with_hessian(state: &str, name: &str, change: impl Fn(usize, usize, f64) -> f64) -> PathBuf {
+    let files = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
+    let text = std::fs::read_to_string(format!("{files}model_pyramid_{state}.json")).unwrap();
+    let mut point: Value = serde_json::from_str(&text).unwrap();
+    let entries = point["hessian_hartree_bohr2"].as_array_mut().unwrap();
+    let d = entries.len().isqrt();
+    for (i, entry) in entries.iter_mut().enumerate() {
+        *entry = change(i / d, i % d, entry.as_f64().unwrap()).into();
+    }
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-rule-{name}.json"));
+    std::fs::write(&path, point.to_string()).unwrap();
+    path
+}
+
+/// The energy has the symmetric part of the matrix only, so one triangle is another surface.
+#[test]
+fn a_hessian_with_one_triangle_exits_two() {
+    let upper = |row, column, h| if row <= column { h } else { 0.0 };
+    let lower = |row, column, h| if row >= column { h } else { 0.0 };
+    for state in ["minimum", "reactant", "product"] {
+        let files = [
+            with_hessian(state, &format!("{state}-upper"), upper),
+            with_hessian(state, &format!("{state}-lower"), lower),
+        ];
+        for file in files {
+            let shipped = format!("../../testdata/model_pyramid_{state}.json");
+            let name = file.file_stem().unwrap().to_str().unwrap();
+            let config = molecule(name, &[(&shipped, file.to_str().unwrap())]);
+            let output = golden_rule(&config, &[]);
+            assert_eq!(output.status.code(), Some(2), "{name}");
+            assert!(output.stdout.is_empty(), "{name}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("one triangle only"), "{name}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_small_asymmetry_of_a_hessian_does_not_change_the_rate() {
+    let rate = |changes: &[(&str, &str)], name| {
+        let output = golden_rule(&molecule(name, changes), &[]);
+        number(&report(&output)["results"][0], "ln_rate")
+    };
+    let noisy = |row: usize, column: usize, h| h + 1e-3 * f64::from(row.cmp(&column) as i8);
+    let file = with_hessian("reactant", "reactant-noisy", noisy);
+    let shipped = "../../testdata/model_pyramid_reactant.json";
+    let (exact, noisy) = (
+        rate(&[], "symmetric"),
+        rate(&[(shipped, file.to_str().unwrap())], "noisy"),
+    );
+    assert!((noisy - exact).abs() < 1e-9, "{noisy} and {exact}");
 }
 
 const CROSSING: &str = include_str!("../examples/config/golden-rule-crossing-point.toml");
@@ -970,8 +1254,23 @@ fn the_gradients_give_the_mass_of_the_shipped_crossing_point() {
 }
 
 #[test]
+fn a_cold_crossing_point_has_no_average_over_a_continuous_energy() {
+    let change = ("temperatures = [295.0]", "temperatures = [295.0, 1.0]");
+    let report = report(&golden_rule(&crossing("cold", &[change]), &[]));
+    let averages = report["averages"].as_array().unwrap();
+    assert!(averages[0]["refusal"].is_null());
+    let cold = &averages[1];
+    assert_eq!(cold["refusal"]["kind"], "no-rate", "{cold}");
+    let reason = cold["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("temperature is too low"), "{reason}");
+    assert!(cold["weak_coupling_rate_per_s"].is_null());
+    assert!(cold["landau_zener_rate_per_s"].is_null());
+}
+
+#[test]
 fn a_mass_that_does_not_belong_to_the_gradients_has_a_warning() {
-    let output = golden_rule(&crossing("other-mass", &[OTHER_MASS]), &[]);
+    let warmer = ("temperatures = [295.0]", "temperatures = [400.0]");
+    let output = golden_rule(&crossing("other-mass", &[OTHER_MASS, warmer]), &[]);
     assert_eq!(output.status.code(), Some(0));
     let report = report(&output);
     let point = &report["crossing_point"];
@@ -979,9 +1278,9 @@ fn a_mass_that_does_not_belong_to_the_gradients_has_a_warning() {
     let warning = point["mass_warning"].as_str().unwrap();
     assert!(warning.contains("2.5 amu") && warning.contains("4.2028 amu"));
     assert!(stderr(&output).contains(warning));
-    // A lighter coordinate tunnels more.
+    // A lighter coordinate tunnels more than the shipped one with its 4.6e5.
     let weak = number(&report["averages"][0], "weak_coupling_rate_per_s");
-    assert!(weak > 1.2e5, "{weak}");
+    assert!(weak > 1.5e6, "{weak}");
 }
 
 /// The lengths of the gradients have the same rates, but nothing to compare the mass with.

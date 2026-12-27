@@ -92,14 +92,17 @@ impl Onset {
         let curvature = saddle.values[at];
         let step = EXPANSION_STEP / (-curvature).sqrt().sqrt();
         let direction: Vec<f64> = mode.iter().zip(masses).map(|(v, m)| v / m.sqrt()).collect();
+        let at = |sign: f64| -> Vec<f64> {
+            let pairs = system.x_ts.iter().zip(&direction);
+            pairs.map(|(x, v)| x + sign * step * v).collect()
+        };
+        pes.expect_products(
+            &mut [1.0, -1.0]
+                .map(|sign| (at(sign), direction.clone()))
+                .into_iter(),
+        );
         let mut side = |sign: f64| -> Result<Vec<f64>, SiError> {
-            let x: Vec<f64> = system
-                .x_ts
-                .iter()
-                .zip(&direction)
-                .map(|(x, v)| x + sign * step * v)
-                .collect();
-            let image = pes.product(&x, &direction)?;
+            let image = pes.product(&at(sign), &direction)?;
             if image.len() != masses.len() {
                 return Err(SiError::value("directional product length"));
             }

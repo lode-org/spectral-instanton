@@ -516,9 +516,15 @@ impl<'a> Reaction<'a, Diabatic> {
                 states.crossings.len()
             )));
         };
+        if !states.other_minima.is_empty() {
+            return Err(SiError::value(format!(
+                "the reactant has {} wells, and any-coupling joins the limits of one",
+                states.other_minima.len() + 1
+            )));
+        }
         let golden = || {
             let path = instanton(&Crossing::new(states, crossing), beta, 1.0)?;
-            states.require_even_coupling(path.orbit.hop(), beta)?;
+            states.require_even_coupling(0, path.orbit.hop(), beta)?;
             let log_rate = path.log_rate_times_zr - states.log_partition(beta)?;
             if let Ok(exact) = states.exact(beta) {
                 return golden_of(path, log_rate, Some((exact.log_rate, 0.0)));
@@ -533,7 +539,7 @@ impl<'a> Reaction<'a, Diabatic> {
             unit: 1.0,
             minimum: states.minimum.clone(),
             crossing: crossing.clone(),
-            frequencies: states.frequencies.clone(),
+            frequencies: states.frequencies[0].clone(),
             golden: golden(),
         })
     }

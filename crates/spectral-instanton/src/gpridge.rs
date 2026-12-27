@@ -2757,6 +2757,20 @@ mod tests {
         }
     }
 
+    /// The cold search asks a surface that answers from a fit at every node of a
+    /// doubled basis, and the local fit reads its orbit from that batch.
+    #[test]
+    fn the_views_of_a_local_fit_say_who_answers() {
+        use crate::gp_local::{SurrogateView, TrueView};
+        let mut pes = variance_stub_configured(stub_batch_checked, stub_variance, Vec::new());
+        let mut view = SurrogateView::new(&mut pes, 1);
+        for phase in [Phase::Orbit, Phase::Hill] {
+            view.set_phase(phase);
+            assert!(view.values_without_surface_calls(), "{phase:?}");
+        }
+        assert!(!TrueView::new(&mut pes, 1).values_without_surface_calls());
+    }
+
     #[test]
     fn a_determinant_of_the_fit_reads_no_hessian_of_the_search_on_the_surface() {
         for policy in [HillPolicy::Gp, HillPolicy::True] {

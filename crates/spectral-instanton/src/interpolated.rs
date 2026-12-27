@@ -155,6 +155,8 @@ fn converged<P: Pes>(
     mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
     let session = RefCell::new(Session::new(pes, system));
+    // `ln κ` at the last points that gave a rate. A change since then spans more
+    // than one doubling where points in between gave none.
     let mut previous: Option<f64> = None;
     // The change of `ln κ` for a unit of the part of the Hessian that the
     // points before added.
@@ -206,8 +208,6 @@ fn converged<P: Pes>(
                     options.curvature = searched;
                     return Err(error);
                 }
-                previous = None;
-                response = None;
                 refusal = Some(error);
             }
         }
@@ -215,8 +215,8 @@ fn converged<P: Pes>(
     options.curvature = searched;
     Err(refusal.or(above).unwrap_or_else(|| {
         SiError::coarse(
-            "one of the last three sets of points on the orbit gave no rate, so the error of \
-             the interpolation is not known; use the direct determinant",
+            "fewer than three sets of points on the orbit gave a rate, so the error of the \
+             interpolation is not known; use the direct determinant",
         )
     }))
 }
@@ -1341,10 +1341,9 @@ mod tests {
         }
     }
 
-    /// The soft place is so narrow that 9 and 17 points give `ln κ` almost the
-    /// same error. A bar from their agreement is more than four times too small.
-    #[test]
-    fn points_that_agree_by_chance_do_not_end_the_doubling() {
+    /// Asserts that the interpolated rate over the barrier with a soft place has
+    /// the direct one inside its bar.
+    fn meets_the_direct_rate(wavenumber: f64, width: f64, temperature: f64, target: f64) {
         let system = ColdSystem {
             masses: &PROTONS,
             x_ts: &[0.0, 0.0],
@@ -1352,32 +1351,42 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        for (wavenumber, width, temperature, target) in [
-            (1500.0, 0.25, 93.4, LN_KAPPA_CERTIFICATION_BAR),
-            (3000.0, 0.12, 114.0, 1.0e-2),
-        ] {
-            let beta = 1.0 / (KB_DEFAULT * temperature);
-            let mut surface = SoftPlace {
-                frequency: wavenumber / 219_474.631_363_2,
-                width,
-            };
-            let direct =
-                cold_ln_kappa_with_options(&mut surface, &system, beta, ColdOptions::default())
-                    .expect("direct rate");
-            let options = ColdOptions {
-                ln_kappa_target: target,
-                ..ColdOptions::default()
-            };
-            let found = cold_ln_kappa_interpolated(&mut surface, &system, beta, options)
-                .expect("interpolated rate");
-            let miss = (found.rate.log_kappa - direct.log_kappa).abs();
-            assert!(
-                miss <= found.rate.bar,
-                "{} points: {miss:.3e} beside the bar {:.3e}",
-                found.nodes,
-                found.rate.bar
-            );
-        }
+        let beta = 1.0 / (KB_DEFAULT * temperature);
+        let mut surface = SoftPlace {
+            frequency: wavenumber / 219_474.631_363_2,
+            width,
+        };
+        let direct =
+            cold_ln_kappa_with_options(&mut surface, &system, beta, ColdOptions::default())
+                .expect("direct rate");
+        let options = ColdOptions {
+            ln_kappa_target: target,
+            ..ColdOptions::default()
+        };
+        let found = cold_ln_kappa_interpolated(&mut surface, &system, beta, options)
+            .expect("interpolated rate");
+        let miss = (found.rate.log_kappa - direct.log_kappa).abs();
+        assert!(
+            miss <= found.rate.bar,
+            "{} points: {miss:.3e} beside the bar {:.3e}",
+            found.nodes,
+            found.rate.bar
+        );
+    }
+
+    /// The soft place is so narrow that 9 and 17 points give `ln κ` almost the
+    /// same error. A bar from their agreement is more than four times too small.
+    #[test]
+    fn points_that_agree_by_chance_do_not_end_the_doubling() {
+        meets_the_direct_rate(1500.0, 0.25, 93.4, LN_KAPPA_CERTIFICATION_BAR);
+        meets_the_direct_rate(3000.0, 0.12, 114.0, 1.0e-2);
+    }
+
+    /// The table of time steps with the Hessians from 65 points stalls here, and
+    /// those before and after it do not.
+    #[test]
+    fn points_without_a_rate_do_not_hide_the_change_across_them() {
+        meets_the_direct_rate(1500.0, 0.25, 93.0, LN_KAPPA_CERTIFICATION_BAR);
     }
 
     /// The coefficients of `1 / (5/4 - u)` halve from one to the next, so what

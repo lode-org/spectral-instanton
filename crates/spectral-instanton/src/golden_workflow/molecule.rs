@@ -6,7 +6,7 @@
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
 use std::cell::{OnceCell, RefCell};
-use std::f64::consts::PI;
+use std::f64::consts::{LN_2, PI};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -53,6 +53,7 @@ use crate::rearrangements::{
 };
 use crate::potlibc::states::{Part, PotlibcStates, SecondOrder, StatesReader};
 use crate::potlibc::{PotlibcStatesConfig, SurfaceCharge};
+use crate::soft_mode::ln_erfcx;
 use crate::spectral::ExternalMotion;
 use crate::state_count::{Rotation, Rotor};
 use crate::units::KB_HARTREE;
@@ -2826,8 +2827,14 @@ impl<'a> Channel<'a> {
         if above < 0.0 && depth > ln_certified(LARGEST_EXCESS) {
             return Excess::BelowLevel(-above / beta);
         }
-        let part_above = 0.5 * libm::erfc(-above / (2.0 * curvature.max(0.0)).sqrt());
-        Excess::Small(depth.min(-ln_certified(part_above.max(f64::MIN_POSITIVE))))
+        // Minus the logarithm of `erfc(z) / 2`, the part of the energies above the level.
+        let z = -above / (2.0 * curvature.max(0.0)).sqrt();
+        let excess = match ln_erfcx(z) {
+            Ok(scaled) => LN_2 + z * z - scaled,
+            Err(_) if z < 0.0 => 0.0,
+            Err(_) => f64::INFINITY,
+        };
+        Excess::Small(depth.min(excess))
     }
 
     /// [`Self::excess`] at a fixed energy. This one is above the lowest level, so quadratic

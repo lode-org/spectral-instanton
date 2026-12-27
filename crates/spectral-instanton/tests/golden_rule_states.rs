@@ -604,7 +604,7 @@ fn soft_well(coordinates: &[&str]) -> Model {
 
 #[test]
 fn a_soft_well_in_the_inverted_regime_has_a_rate_close_to_the_exact_one() {
-    let temperatures = [600.0, 300.0, 200.0].map(temperature);
+    let temperatures = [1000.0, 600.0, 300.0].map(temperature);
     let line = soft_well(&["x"]).run("soft-one", &[BARRIER_MASS], &temperatures);
     let plane = soft_well(&["x", "y"]).run("soft-two", &[BARRIER_MASS; 2], &temperatures);
     let rows = |report: &Value| report["results"].as_array().unwrap().clone();

@@ -173,6 +173,7 @@ struct Range<'a> {
     end: f64,
     /// Whether the wall stands in a potential that has no end.
     open: bool,
+    /// Of the reactant and of the product of this direction.
     half_gaps: [f64; 2],
     fastest: f64,
 }
@@ -198,7 +199,9 @@ impl<'a> Range<'a> {
         let closed = value(1, right + (right - left)) > crossing;
         let well = stiffness > 0.0 && slope.abs() < 1e-6 * stiffness * system.span();
         let uphill = well && closed && value(1, right) > value(0, left);
+        let mut half_gaps = half_gaps(system);
         let (side, place, quantum) = if uphill {
+            half_gaps.reverse();
             (-1.0, -right, stiffness.sqrt())
         } else {
             let well = system.reactant_well()?;
@@ -214,7 +217,7 @@ impl<'a> Range<'a> {
             last: 0.0,
             end: f64::INFINITY,
             open: false,
-            half_gaps: half_gaps(system),
+            half_gaps,
             fastest: 0.0,
         };
         let step = 0.05 * length;

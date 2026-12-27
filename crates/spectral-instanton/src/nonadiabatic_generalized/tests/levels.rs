@@ -1,5 +1,8 @@
 //! Rates of cold reactants from their levels, against the exact ones.
 
+use super::super::growth::graded;
+use super::super::levels::{level_sum, LevelSum};
+use super::super::model::Reduced;
 use super::super::*;
 use super::predissociation::{hydride, DEUTERIUM, KELVIN, WAVENUMBER};
 
@@ -85,4 +88,100 @@ fn a_given_surface_keeps_its_own_rate() {
     let alone = lobatto_generalized_na_rate(&model, beta, coupling, &options).unwrap();
     assert_eq!(found.rate_zr, alone.rate_zr);
     assert_eq!(found.way(), RateWay::Surface);
+}
+
+/// A harmonic well and a higher one that levels off above the crossing, but below the highest
+/// level that counts, so that it is open.
+struct LevelsOff {
+    higher_reacts: bool,
+}
+
+type Jet = (f64, f64, f64);
+
+impl LevelsOff {
+    fn low(x: f64) -> Jet {
+        let d = x + 3.0;
+        (0.5 * d * d, d, 1.0)
+    }
+
+    fn high(x: f64) -> Jet {
+        let (depth, steepness) = (9.0, 0.3);
+        let e = (-steepness * (x - 2.5)).exp();
+        let slope = 2.0 * depth * steepness * e;
+        (
+            1.0 + depth * (1.0 - e).powi(2),
+            slope * (1.0 - e),
+            slope * steepness * (2.0 * e - 1.0),
+        )
+    }
+
+    fn mirrored(jet: fn(f64) -> Jet, x: f64) -> Jet {
+        let (value, slope, curvature) = jet(-x);
+        (value, -slope, curvature)
+    }
+}
+
+impl GeneralizedNaModel for LevelsOff {
+    fn v0_jet(&self, x: f64) -> Jet {
+        if self.higher_reacts {
+            Self::mirrored(Self::high, x)
+        } else {
+            Self::low(x)
+        }
+    }
+
+    fn v1_jet(&self, x: f64) -> Jet {
+        if self.higher_reacts {
+            Self::mirrored(Self::low, x)
+        } else {
+            Self::high(x)
+        }
+    }
+
+    fn mass(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn x_reactant_guess(&self) -> f64 {
+        if self.higher_reacts {
+            -2.5
+        } else {
+            -3.0
+        }
+    }
+
+    fn x_product_guess(&self) -> f64 {
+        -Self {
+            higher_reacts: !self.higher_reacts,
+        }
+        .x_reactant_guess()
+    }
+}
+
+/// Both directions have the same rate, and the one from the lower well is computed backwards.
+#[test]
+fn an_open_well_has_its_own_gap_in_both_directions() {
+    let (beta, rule) = (5.0, graded().unwrap());
+    for coupling in [0.5, 2.0] {
+        let [forward, backward] = [true, false].map(|higher_reacts| {
+            let model = LevelsOff { higher_reacts };
+            level_sum(&Reduced::new(&model, beta, coupling).unwrap(), &rule).unwrap()
+        });
+        assert!(forward.lowering_error > 0.0, "{forward:?}");
+        for value in [
+            |sum: &LevelSum| sum.ln_rate.exp(),
+            |sum: &LevelSum| sum.growth,
+            |sum: &LevelSum| sum.lowering_error,
+        ] {
+            let ratio = value(&backward) / value(&forward);
+            assert!(
+                (ratio - 1.0).abs() < 1e-6,
+                "{ratio}: {forward:?} {backward:?}"
+            );
+        }
+    }
 }

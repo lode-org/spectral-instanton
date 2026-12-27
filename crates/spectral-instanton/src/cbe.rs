@@ -462,8 +462,8 @@ impl CbePes {
     }
 
     /// [`Self::product`] along each of `directions`, with the same bits. One
-    /// evaluation of the potential takes 18 of them, which share its values, its
-    /// divisions and its elementary functions.
+    /// evaluation of the potential takes 18 of them, which share its values and
+    /// its elementary functions.
     pub(crate) fn products_along(
         &self,
         x: &[f64],

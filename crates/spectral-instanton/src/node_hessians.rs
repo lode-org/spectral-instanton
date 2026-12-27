@@ -252,7 +252,7 @@ fn with_noise(
         .collect())
 }
 
-pub(crate) struct NodeHessians<'p, P> {
+pub(crate) struct NodeHessians<'p, P: ?Sized> {
     pub(crate) surface: &'p mut P,
     molecule: bool,
     active: bool,
@@ -271,7 +271,7 @@ pub(crate) struct NodeHessians<'p, P> {
     pub(crate) products: u64,
 }
 
-impl<'p, P: Pes> NodeHessians<'p, P> {
+impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
     /// With `active` false every call goes to the surface.
     pub(crate) fn new(surface: &'p mut P, molecule: bool, active: bool) -> Self {
         Self {
@@ -413,7 +413,7 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
     }
 }
 
-impl<P: Pes> Pes for NodeHessians<'_, P> {
+impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }

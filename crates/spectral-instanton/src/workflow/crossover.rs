@@ -231,7 +231,7 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
 pub(super) fn counted<P: Pes, T>(
     pes: &mut P,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-    work: impl FnOnce(&mut CountedPes<'_, P>) -> Result<T, SiError>,
+    work: impl FnOnce(&mut CountedPes<'_>) -> Result<T, SiError>,
 ) -> (Result<T, SiError>, UniformCalls) {
     let before = monitor(pes);
     let mut surface = CountedPes::new(pes);

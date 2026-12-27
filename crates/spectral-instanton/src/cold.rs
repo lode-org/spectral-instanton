@@ -12491,17 +12491,7 @@ fn modes_of<P: Pes>(
 }
 
 fn finish_with_hill(
-    mut pes: &mut dyn Pes,
-    params: FinishParams<'_, '_>,
-    hill: HillHessian,
-) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
-    rate_stage(&mut pes, params, hill)
-}
-
-/// The rate on an accepted orbit. It is long, so [`finish_with_hill`] has it
-/// compiled for `&mut dyn Pes` only.
-fn rate_stage<P: Pes>(
-    pes: &mut P,
+    pes: &mut dyn Pes,
     params: FinishParams<'_, '_>,
     hill: HillHessian,
 ) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
@@ -12557,7 +12547,17 @@ impl OrbitIndex {
 
 /// Tests that the orbit at `point` with the evaluation `local` has the Morse
 /// index one.
-fn orbit_index<P: Pes>(
+fn orbit_index(
+    mut pes: &mut dyn Pes,
+    params: &FinishParams<'_, '_>,
+    point: &Point,
+    local: &Local,
+) -> Result<OrbitIndex, SiError> {
+    index_stage(&mut pes, params, point, local)
+}
+
+/// The body of [`orbit_index`], compiled for `&mut dyn Pes` only.
+fn index_stage<P: Pes>(
     pes: &mut P,
     params: &FinishParams<'_, '_>,
     point: &Point,
@@ -12810,7 +12810,17 @@ fn orbit_index<P: Pes>(
 }
 
 /// The rate on an accepted orbit.
-fn rate_on<P: Pes>(
+fn rate_on(
+    mut pes: &mut dyn Pes,
+    params: FinishParams<'_, '_>,
+    hill: HillHessian,
+    test: IndexTest,
+) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
+    rate_stage(&mut pes, params, hill, test)
+}
+
+/// The body of [`rate_on`], compiled for `&mut dyn Pes` only.
+fn rate_stage<P: Pes>(
     pes: &mut P,
     params: FinishParams<'_, '_>,
     hill: HillHessian,

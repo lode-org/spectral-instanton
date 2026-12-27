@@ -471,7 +471,7 @@ fn an_extreme_value_is_an_error_that_names_it() {
         );
         assert_named(config, "coupling_cm1", value);
     }
-    let cold = molecule("extreme-cold", &[("[600.0]", "[1e-3]")]);
+    let cold = molecule("extreme-cold", &[("[1000.0]", "[1e-3]")]);
     assert_named(cold, "temperatures", "1e-3");
     let damped = "oscillator_cm1 = 800.0\nfriction_cm1 = 300.0";
     for (key, old, value) in [
@@ -750,13 +750,17 @@ fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
     );
 }
 
-/// The six vibrations of the shipped molecule bring its correlation function back.
+/// The six vibrations of the shipped molecule bring its correlation function back. In the cold
+/// the later passes have no sum.
 #[test]
 fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
-    let config = molecule("returns", &[]);
-    let row = &report(&golden_rule(&config, &[]))["results"][0];
+    let config = molecule("returns", &[("[1000.0]", "[1000.0, 300.0]")]);
+    let results = &report(&golden_rule(&config, &[]))["results"];
+    assert_eq!(results[1]["refusal"]["kind"], "no-rate");
+    let row = &results[0];
     assert_eq!(row["status"], "approximate");
-    assert!(number(row, "correlation_return") > 0.9);
+    assert!(number(row, "correlation_return") > 0.6);
+    assert!(number(row, "ln_rate_error") < 0.5);
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("comes back"), "{warning}");
 
@@ -771,7 +775,7 @@ fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
 /// The function of the cold molecule returns, so the integral over the time says nothing there.
 #[test]
 fn a_molecule_has_its_ratio_to_the_exact_rate_of_the_harmonic_surfaces() {
-    let config = molecule("ratio", &[("[600.0]", "[8000.0, 600.0]")]);
+    let config = molecule("ratio", &[("[1000.0]", "[8000.0, 600.0]")]);
     let rows = &report(&golden_rule(&config, &[]))["results"];
     let ratio = number(&rows[0], "harmonic_ratio_to_exact");
     assert!((ratio - 1.0).abs() < 0.15, "{ratio}");
@@ -808,7 +812,7 @@ fn a_hot_molecule_has_the_classical_rate() {
         ("hotter", "[8000.0]", 0.01),
         ("hottest", "[32000.0]", 0.002),
     ] {
-        let config = molecule(name, &[("[600.0]", temperature), (LIGHT, MIXED)]);
+        let config = molecule(name, &[("[1000.0]", temperature), (LIGHT, MIXED)]);
         let row = &report(&golden_rule(&config, &[]))["results"][0];
         let above = (number(row, "ratio_to_classical") - 1.0).abs();
         assert!(above < largest && above < last, "{row}");
@@ -857,7 +861,7 @@ fn isotopes_split_the_crossings_and_the_rate_is_their_sum() {
 fn a_molecule_has_a_rate_at_a_fixed_energy() {
     let change = [
         (
-            "temperatures = [600.0]",
+            "temperatures = [1000.0]",
             "energies_kcal_mol = [8.0, -1.0, 0.5]",
         ),
         (LIGHT, MIXED),
@@ -901,8 +905,8 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
 #[test]
 fn energies_and_temperatures_together_give_rows_and_averages() {
     let change = [(
-        "temperatures = [600.0]",
-        "temperatures = [600.0]\nenergies_kcal_mol = [8.0]\nangular_momenta = [0, 10]",
+        "temperatures = [1000.0]",
+        "temperatures = [1000.0]\nenergies_kcal_mol = [8.0]\nangular_momenta = [0, 10]",
     )];
     let config = molecule("both-scales", &change);
     let both = report(&golden_rule(&config, &[]));
@@ -927,7 +931,7 @@ fn energies_and_temperatures_together_give_rows_and_averages() {
 /// states as at the minimum.
 #[test]
 fn a_fixed_energy_can_contain_the_rotation() {
-    let energy = ("temperatures = [600.0]", "energies_kcal_mol = [8.0]");
+    let energy = ("temperatures = [1000.0]", "energies_kcal_mol = [8.0]");
     let turning = (
         "coupling_cm1 = 10.0",
         "coupling_cm1 = 10.0\nrotation = true",
@@ -957,7 +961,7 @@ fn an_energy_just_above_the_lowest_level_is_too_low_for_a_path() {
         ),
     ] {
         let change = [
-            ("temperatures = [600.0]", energies),
+            ("temperatures = [1000.0]", energies),
             ("coupling_cm1 = 10.0", model),
         ];
         let output = golden_rule(&molecule(name, &change), &[]);

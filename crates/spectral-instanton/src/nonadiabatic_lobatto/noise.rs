@@ -29,6 +29,23 @@ pub(super) struct TakenHessians {
 }
 
 impl LobattoGoldenRate {
+    /// `S''` with the whole path relaxed. [`Self::tau_curvature`] is another number where the
+    /// hop is held, and the determinant has the rest.
+    pub(crate) fn relaxed_time_curvature(&self) -> Result<f64, SiError> {
+        let (orbit, taken) = (&self.orbit, &self.hessians);
+        let time = path_time_curvature(
+            &orbit.masses,
+            orbit.period,
+            &orbit.mesh,
+            &orbit.dofs,
+            &orbit.samples,
+            &taken.path,
+            taken.free,
+            false,
+        )?;
+        Ok(time.value)
+    }
+
     /// Changes of `ln(k Z_R)` for `draws` times new noise on every Hessian along the path.
     /// `noise` draws that of one Cartesian Hessian on the reactant, `0`, or the product. It
     /// has to be small enough for a change of first order.

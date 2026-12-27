@@ -31,6 +31,28 @@ pub(crate) enum Rotation {
     Momentum(u32),
 }
 
+/// Row-major tensor of inertia of atoms at `x` with a mass for every coordinate.
+pub(crate) fn inertia_tensor(x: &[f64], masses: &[f64]) -> [f64; 9] {
+    let mass = |atom: usize| masses[3 * atom];
+    let atoms = x.len() / 3;
+    let sum =
+        |term: &dyn Fn(usize) -> f64| exact_sum_f64(&(0..atoms).map(term).collect::<Vec<_>>());
+    let total = sum(&mass);
+    let centre = [0, 1, 2].map(|k| sum(&|atom| mass(atom) * x[3 * atom + k]) / total);
+    let at = |atom: usize, k: usize| x[3 * atom + k] - centre[k];
+    let mut tensor = [0.0; 9];
+    for k in 0..3 {
+        for l in 0..3 {
+            tensor[3 * k + l] = sum(&|atom| {
+                let square: f64 = (0..3).map(|m| at(atom, m).powi(2)).sum();
+                let own = if k == l { square } else { 0.0 };
+                mass(atom) * (own - at(atom, k) * at(atom, l))
+            });
+        }
+    }
+    tensor
+}
+
 /// A rigid body with its principal moments of inertia from the smallest one.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rotor {
@@ -50,24 +72,7 @@ impl Rotor {
 
     /// The body of atoms at `x` with a mass for every coordinate.
     pub fn of_atoms(x: &[f64], masses: &[f64]) -> Result<Self, SiError> {
-        let mass = |atom: usize| masses[3 * atom];
-        let atoms = x.len() / 3;
-        let sum =
-            |term: &dyn Fn(usize) -> f64| exact_sum_f64(&(0..atoms).map(term).collect::<Vec<_>>());
-        let total = sum(&mass);
-        let centre = [0, 1, 2].map(|k| sum(&|atom| mass(atom) * x[3 * atom + k]) / total);
-        let at = |atom: usize, k: usize| x[3 * atom + k] - centre[k];
-        let mut tensor = [0.0; 9];
-        for k in 0..3 {
-            for l in 0..3 {
-                tensor[3 * k + l] = sum(&|atom| {
-                    let square: f64 = (0..3).map(|m| at(atom, m).powi(2)).sum();
-                    let own = if k == l { square } else { 0.0 };
-                    mass(atom) * (own - at(atom, k) * at(atom, l))
-                });
-            }
-        }
-        Self::of_inertia(&tensor)
+        Self::of_inertia(&inertia_tensor(x, masses))
     }
 
     /// The body with a row-major tensor of inertia.

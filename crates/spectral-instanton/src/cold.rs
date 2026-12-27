@@ -13241,7 +13241,9 @@ fn finish_with_hill<P: Pes>(
     // apart, and moving the orbit would only draw the noise again.
     let products_error = match &product_change {
         Some(Ok(change)) => noise_bar.max(*change),
-        _ => noise_bar,
+        // With their error unknown the orbit stays where it is.
+        Some(Err(_)) => f64::INFINITY,
+        None => noise_bar,
     };
     // A path with a verified reflection stays. The linear solve for the
     // correction stops before it resolves the shift of the kink, which is an
@@ -25674,11 +25676,16 @@ pub(crate) mod tests {
     /// A steep barrier with a second way to its products.
     struct TwiceMeasuredBarrier {
         barrier: SteepGaussian,
-        /// Relative difference of the two ways.
-        apart: f64,
+        /// Relative difference of the two ways. `None` where the second one fails.
+        apart: Option<f64>,
     }
 
     impl Pes for TwiceMeasuredBarrier {
+        // So that the determinant asks for the second way itself.
+        fn linear_product(&self) -> bool {
+            true
+        }
+
         fn evaluate(&mut self, xs: &[f64], n: usize, dof: usize, deriv: u8) -> PesDeriv {
             self.barrier.evaluate(xs, n, dof, deriv)
         }
@@ -25696,10 +25703,11 @@ pub(crate) mod tests {
             x: &[f64],
             v: &[f64],
         ) -> Result<Option<Vec<f64>>, SiError> {
+            let Some(apart) = self.apart else {
+                return Err(SiError::runtime("no answer"));
+            };
             let mut product = self.barrier.product(x, v)?;
-            product
-                .iter_mut()
-                .for_each(|value| *value *= 1.0 + self.apart);
+            product.iter_mut().for_each(|value| *value *= 1.0 + apart);
             Ok(Some(product))
         }
     }
@@ -25714,6 +25722,7 @@ pub(crate) mod tests {
         for (apart, moves) in [(0.0, true), (1.0e-2, false)] {
             let (barrier, beta) = steep_barrier_at(59.6, 2.0);
             let system = barrier.system();
+            let apart = Some(apart);
             let mut pes = TwiceMeasuredBarrier { barrier, apart };
             let orbit = cold_orbit(
                 &mut pes,
@@ -25724,10 +25733,61 @@ pub(crate) mod tests {
             )?;
             let rate = cold_ln_kappa(&mut pes, &system, beta)?;
             let error = (rate.log_kappa - 7.064_836_795).abs();
-            assert_eq!(rate.forces > orbit.forces, moves, "{apart}");
-            assert_eq!(error < 1.0e-5, moves, "{apart}: {error:e}");
-            assert!(error <= rate.bar, "{apart}: {error:e}");
+            assert_eq!(rate.forces > orbit.forces, moves, "{apart:?}");
+            assert_eq!(error < 1.0e-5, moves, "{apart:?}: {error:e}");
+            assert!(error <= rate.bar, "{apart:?}: {error:e}");
         }
+        Ok(())
+    }
+
+    /// An orbit takes its last correction, but not where the second way to the
+    /// products failed.
+    #[test]
+    fn products_of_unknown_error_do_not_move_the_orbit() -> Result<(), SiError> {
+        let rate = |apart: Option<f64>| {
+            let (barrier, beta) = steep_barrier_at(59.6, 2.0);
+            let system = barrier.system();
+            let mut pes = TwiceMeasuredBarrier { barrier, apart };
+            let orbit = cold_orbit(
+                &mut pes,
+                &system,
+                beta,
+                ColdOptions::default(),
+                ColdPreconditioner::Saddle,
+            )?;
+            finish(
+                &mut pes,
+                FinishParams {
+                    system: &system,
+                    orbit: &orbit,
+                    beta,
+                    tol: 0.5 * cold_budget_half(),
+                    strict: false,
+                    limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+                    principal_axes: false,
+                    sector_options: sector_det::SectorOptions::default(),
+                    symmetry: QuarterSymmetry::HalfPeriod,
+                    determinant: ColdDeterminant::UniformStormer,
+                    fluctuation: ColdFluctuation::Shooting,
+                    curvature: ColdCurvature::Surface,
+                    flow_gate: false,
+                },
+            )
+        };
+        let (moved, stays) = (rate(Some(0.0))?, rate(None)?);
+        let error = |rate: &ColdRate| (rate.log_kappa - 7.064_836_795).abs();
+        let both = format!(
+            "{:e} {:e} {} and {:e} {:e} {}",
+            error(&moved),
+            moved.bar,
+            moved.forces,
+            error(&stays),
+            stays.bar,
+            stays.forces
+        );
+        assert!(stays.forces < moved.forces, "{both}");
+        assert!(error(&stays) > error(&moved), "{both}");
+        assert!(error(&stays) <= stays.bar, "{both}");
         Ok(())
     }
 

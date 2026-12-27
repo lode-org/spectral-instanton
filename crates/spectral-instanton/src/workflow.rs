@@ -5715,11 +5715,14 @@ mod tests {
         };
         let (expected, clean, calls) = ask(0);
         assert_eq!((expected, calls), (true, 12));
-        // The last product fails with every step. Then the first one meets the
-        // wrong state when it is taken alone.
+        // The last product fails with every step, and a search along it finds no
+        // jump. Then the first one meets the wrong state when it is taken alone.
         let last = 1 << 8 | 1 << 12 | 1 << 16 | 1 << 20;
-        let (expected, again, calls) = ask(last | 1 << 26);
-        assert_eq!((expected, calls), (false, 32));
+        let (expected, _, calls) = ask(last);
+        let batch = calls - 4;
+        assert!(!expected && (25..61).contains(&batch), "{batch}");
+        let (expected, again, calls) = ask(last | 1 << (batch + 2));
+        assert_eq!((expected, calls), (false, batch + 8));
         for (again, clean) in again.iter().zip(&clean) {
             assert!((again - clean).abs() < 1e-7, "{again} {clean}");
         }

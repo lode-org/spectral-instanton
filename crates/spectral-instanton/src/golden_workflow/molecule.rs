@@ -3503,8 +3503,10 @@ mod tests {
     fn a_product_that_flattens_soon_costs_few_calls_of_its_engine() {
         let molecule = flattening_pyramid(1.3, 0.1);
         let row = molecule.thermal_row(800.0, 1e-4);
-        let why = (&row.refusal, &row.warning, row.ln_rate_error);
-        assert_eq!(row.status, "ok", "{why:?}");
+        // The springs hold the product, so it comes back, but the time of the hop is found.
+        assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+        assert!(row.warning.unwrap().contains("comes back"));
+        assert_ne!(row.integral_over_leading, Some(1.0));
         // A search from the closed path of the quadratic surfaces takes 263 000 calls.
         assert!(
             molecule.engine_calls().unwrap() < 40_000,

@@ -239,8 +239,7 @@ impl Channel<'_> {
             let wanted = match next {
                 Some(next) => {
                     let small = (next.log - first.log).abs() < SMALL && change < SMALL;
-                    let near = own.is_some() || reached(&points, next.time);
-                    if near && (small || points.len() > 2) {
+                    if reached(&points, next.time) && (small || points.len() > 2) {
                         break;
                     }
                     next.lift
@@ -249,9 +248,16 @@ impl Channel<'_> {
             };
             lift = another(&points, wanted / unit) * unit;
         }
-        let Some(found) = found.filter(|found| {
-            points.len() > 1 && (own.is_some() || reached(&points, found.time))
-        }) else {
+        let mut points = &points[..];
+        let mut found = found.filter(|found| points.len() > 1 && reached(points, found.time));
+        if own.is_some() && found.is_none() {
+            // Far from the paths their polynomial means nothing. The first path has what the
+            // turning adds at its own time.
+            points = &points[..1];
+            found = estimate(points);
+            change = found.map_or(f64::INFINITY, |found| (found.log - first.log).abs());
+        }
+        let Some(found) = found else {
             return Ok(Beyond::unknown(calls));
         };
         let numerical = found.error + change + left;
@@ -281,11 +287,11 @@ impl Channel<'_> {
                 returned: None,
                 settled: false,
                 apart,
-                deviation: deviation_by_paths(&points, drawn),
+                deviation: deviation_by_paths(points, drawn),
                 calls,
             });
         }
-        let (Some(carried), Some((correlation, time))) = (carried(&points), own) else {
+        let (Some(carried), Some((correlation, time))) = (carried(points), own) else {
             return Ok(Beyond::unknown(calls));
         };
         // The files do not say how the second order turns, so the difference is a part of the

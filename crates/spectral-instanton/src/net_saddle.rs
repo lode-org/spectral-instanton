@@ -2552,8 +2552,8 @@ fn gaussian_strip_enclosure(
         8,
         "the Gaussian strip level Lipschitz bound",
     )?;
-    // Complex-angle sin/cos are evaluated by the pinned libm formulas in
-    // `ellipse_sample`; their magnitudes grow like cosh(half_width), already
+    // `ellipse_sample` takes the sine and cosine of a complex angle from
+    // `complex_special`. Their magnitudes grow like cosh(half_width), already
     // carried by `value_upper`. `roundoff_of` charges every operation at the
     // documented elementary-function rate, including the f64 pre-sums.
     let evaluation_bar = roundoff_of(128, value_upper + energy.abs())?;

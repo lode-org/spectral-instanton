@@ -554,6 +554,72 @@ mod tests {
         (report, [pes.geometries, pes.products])
     }
 
+    /// [`SoftBend`] with lengths and energies in other units. The harmonic saddle
+    /// stays, and every order of the anharmonicity takes a factor `SCALE²`.
+    struct Shrunk<const TENTHS: u32>;
+
+    impl<const TENTHS: u32> Shrunk<TENTHS> {
+        const SCALE: f64 = TENTHS as f64 / 10.0;
+    }
+
+    impl<const TENTHS: u32> Pes for Shrunk<TENTHS> {
+        fn evaluate(&mut self, xs: &[f64], n: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let xs: Vec<f64> = xs.iter().map(|x| Self::SCALE * x).collect();
+            let mut out = SoftBend.evaluate(&xs, n, n_dof, deriv);
+            (out.energy.iter_mut()).for_each(|energy| *energy /= Self::SCALE.powi(2));
+            for value in out.gradient.iter_mut().flatten() {
+                *value /= Self::SCALE;
+            }
+            out
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let x: Vec<f64> = x.iter().map(|x| Self::SCALE * x).collect();
+            SoftBend.product(&x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_first_order_of_the_bend_at_the_saddle_is_that_of_its_integral() {
+        fn at<const TENTHS: u32>(beta: f64) -> [f64; 2] {
+            let mut pes = Shrunk::<TENTHS>;
+            let geometry = SoftBend::geometry();
+            let scale = Shrunk::<TENTHS>::SCALE;
+            let x: Vec<f64> = (geometry.coordinates_bohr.iter())
+                .map(|x| x / scale)
+                .collect();
+            let system = ColdSystem {
+                masses: &geometry.masses_au,
+                x_ts: &x,
+                e_ts: pes.evaluate(&x, 1, 18, 0).energy[0],
+                molecule: true,
+                periodic: false,
+            };
+            let (shift, _) = crate::bend::shift_at_rest(&mut pes, &system, beta).expect("shift");
+            let (first, bar, _) =
+                crate::bend::first_order_at_rest(&mut pes, &system, beta).expect("first order");
+            assert!(bar < 0.02 * first.abs(), "{first} {bar}");
+            [shift, first].map(|value| value / scale.powi(2))
+        }
+        for temperature in [300.0, 400.0] {
+            let beta = 1.0 / (KB_DEFAULT * temperature);
+            let [_, whole] = at::<10>(beta);
+            let [half, half_first] = at::<4>(beta);
+            let [small, small_first] = at::<2>(beta);
+            for first in [half_first, small_first] {
+                assert!((first / whole - 1.0).abs() < 0.02, "{first} {whole}");
+            }
+            // What is left of the integral is of the next order, four times smaller.
+            let [far, near] = [half, small].map(|value| value - whole);
+            assert!(near.abs() < 0.1 * whole.abs(), "{small} {whole}");
+            assert!((far / near - 4.0).abs() < 1.0, "{far} {near}");
+        }
+    }
+
     /// The bend is integrated next to the orbit with `bend_integral = true`, and
     /// after the uniform rates of all rows without it.
     #[test]
@@ -590,8 +656,7 @@ mod tests {
         }
     }
 
-    /// The plain rate is recommended at 160 K and the uniform one at 200 K. The
-    /// bend is soft at both temperatures.
+    /// The integral corrects the plain rate at 160 K and the uniform one at 200 K.
     #[test]
     fn the_bend_is_integrated_where_the_recommended_rate_uses_it() {
         let temperatures = [160.0, 200.0, 300.0];
@@ -603,18 +668,39 @@ mod tests {
         };
         for (row, full) in used.results.iter().zip(&full.results) {
             assert_eq!(value(row), value(full), "{} K", row.temperature_k);
-            assert!(full.bend_estimate.is_none());
+            // An orbit that is integrated in any case needs no estimate.
+            assert_eq!(full.bend_estimate.is_some(), row.temperature_k > 250.0);
         }
         let [soft, uniform, hot] = &used.results[..] else {
             panic!("three rows");
         };
         assert_eq!(value(soft).0, Formula::BendIntegrated);
         assert!(soft.bend.is_some() && soft.warning.is_none());
-        assert_eq!(value(uniform).0, Formula::Uniform);
-        assert!(uniform.bend.is_none());
-        let warning = uniform.warning.as_ref().expect("a soft bend");
+        assert_eq!(value(uniform).0, Formula::UniformBendIntegrated);
+        assert!(uniform.warning.is_none());
+        let own = uniform.uniform.as_ref().and_then(|rate| rate.ln_kappa);
+        let bend = &uniform.bend.as_ref().expect("bend").integrated;
+        let moved = own.zip(bend.ln_kappa).zip(uniform.ln_kappa);
+        let moved = moved.map(|((own, integrated), plain)| own + (integrated - plain));
+        assert_eq!(Some(value(uniform).1), moved);
+
+        // Without the integral the row says that it is missing.
+        let (off, _) = soft_bend_report(&temperatures[1..2], "bend_integral = false");
+        assert_eq!(value(&off.results[0]).0, Formula::Uniform);
+        let warning = off.results[0].warning.as_ref().expect("no integral");
         assert!(warning.contains("bend_integral = true"), "{warning}");
-        assert!(hot.bend_estimate.is_none() && hot.warning.is_none());
+        // Above the crossover the saddle takes the place of the orbit. A separate
+        // program gave -0.5782 for the shift.
+        assert_eq!(value(hot).0, Formula::UniformBendIntegrated);
+        assert!(hot.warning.is_none());
+        let bend = hot.bend_estimate.as_ref().expect("an estimate");
+        let (shift, error) = bend.shift.zip(bend.bar).expect("a shift");
+        assert!(
+            (shift + 0.5782).abs() < 5.0e-4 && error < 1.0e-3,
+            "{shift} {error}"
+        );
+        let own = hot.uniform.as_ref().and_then(|rate| rate.ln_kappa);
+        assert_eq!(Some(value(hot).1), own.map(|own| own + shift));
 
         let shared = used.crossover.expect("crossover").evaluations;
         let totals = used.results.iter().filter_map(|row| row.total_evaluations);

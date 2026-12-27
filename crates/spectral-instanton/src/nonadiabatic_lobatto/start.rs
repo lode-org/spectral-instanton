@@ -29,7 +29,9 @@
 //!
 //! In the inverted regime a stiff mode grows as `exp(omega |T|)` with the negative
 //! duration `T` and a start that is too long is lost in its rounding error. The search
-//! begins at the stop there, where every mode is well conditioned.
+//! begins at the stop there, where every mode is well conditioned. On an anharmonic surface
+//! it can come to another path on the long way from the stop, so a start that is known to be
+//! close is taken as it is.
 //!
 //! # A split without a path
 //!
@@ -49,6 +51,7 @@ use super::mesh::total_time_derivatives;
 use super::newton::{
     find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions, LARGEST_TOLERANCE,
 };
+use super::path_hessian::PathHessian;
 use crate::error::{GoldenRefusal, SiError};
 
 /// Largest step of `tau / (beta hbar)`.
@@ -91,13 +94,9 @@ impl<A: DiscreteAction> DiscreteAction for FixedSplit<'_, A> {
         state
     }
 
-    fn hessian(&mut self, z: &[f64], samples: &A::Samples) -> Result<Array2<f64>, SiError> {
+    fn hessian(&mut self, z: &[f64], samples: &A::Samples) -> Result<PathHessian, SiError> {
         let mut hessian = self.0.hessian(z, samples)?;
-        let last = hessian.nrows() - 1;
-        let own = hessian[[0, 0]].abs() / self.0.period().powi(2);
-        hessian.row_mut(last).fill(0.0);
-        hessian.column_mut(last).fill(0.0);
-        hessian[[last, last]] = own;
+        hessian.hold_time(self.0.period());
         Ok(hessian)
     }
 
@@ -123,12 +122,12 @@ struct Stops {
 
 impl Stops {
     /// `x` moved out of the intervals around the stops. In the inverted regime it is moved
-    /// to the interval too.
-    fn start(self, x: f64) -> f64 {
+    /// to the interval too, unless the path is `near` it.
+    fn start(self, x: f64, near: bool) -> f64 {
         if x < 0.0 {
-            -self.width
+            (-self.width).min(if near { x } else { 0.0 })
         } else if x > 1.0 {
-            1.0 + self.width
+            (1.0 + self.width).max(if near { x } else { 1.0 })
         } else {
             x.clamp(self.width, 1.0 - self.width)
         }
@@ -221,10 +220,12 @@ pub(super) struct SplitSearch {
     pub iterations: usize,
 }
 
-/// Move the path `z` close to the stationary one, from the split that it has.
+/// Move the path `z` close to the stationary one, from the split that it has. `near` is that
+/// of [`LobattoGoldenOptions::near_seed`](super::LobattoGoldenOptions::near_seed).
 pub(super) fn search_split<A: DiscreteAction>(
     action: &mut A,
     z: &mut [f64],
+    near: bool,
     options: &NewtonOptions,
 ) -> Result<SplitSearch, SiError> {
     let period = action.period();
@@ -232,7 +233,7 @@ pub(super) fn search_split<A: DiscreteAction>(
         width: options.min_split + 4.0 * f64::EPSILON,
     };
     let last = z.len() - 1;
-    let mut x = stops.start(z[last] / period);
+    let mut x = stops.start(z[last] / period, near);
     let mut bracket = Bracket {
         low: f64::NEG_INFINITY,
         high: f64::INFINITY,

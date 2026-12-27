@@ -191,18 +191,41 @@ pub fn eigh(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
     if a.len() != cells {
         return Err(SiError::value("symmetric eigenvalue length"));
     }
-    if a.iter().any(|v| !v.is_finite()) {
-        return Err(SiError::value("symmetric eigenvalue input is not finite"));
-    }
     let mat = ndarray::Array2::from_shape_vec((n, n), a.to_vec())
         .map_err(|_| SiError::value("symmetric eigenvalue length"))?;
+    eigh_of(mat)
+}
+
+/// The entries of `a` by rows, without a copy when it has them in this order.
+pub(crate) fn into_row_major(a: ndarray::Array2<f64>) -> Vec<f64> {
+    if a.is_standard_layout() {
+        let cells = a.len();
+        let (mut values, start) = a.into_raw_vec_and_offset();
+        values.truncate(start.unwrap_or(0) + cells);
+        values.drain(..start.unwrap_or(0));
+        values
+    } else {
+        a.iter().copied().collect()
+    }
+}
+
+/// [`eigh`] of a square matrix that the caller no longer needs.
+pub(crate) fn eigh_of(mat: ndarray::Array2<f64>) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let n = mat.nrows();
+    if n == 0 {
+        return Ok((vec![], vec![]));
+    }
+    if mat.iter().any(|v| !v.is_finite()) {
+        return Err(SiError::value("symmetric eigenvalue input is not finite"));
+    }
     let (w, vecs) = rgsaddle::eigensolve::faer_eigh(&mat)
         .map_err(|err| SiError::runtime(format!("faer_eigh: {err}")))?;
+    drop(mat);
     #[cfg(not(test))]
-    let v: Vec<f64> = vecs.iter().copied().collect();
+    let v = into_row_major(vecs);
     #[cfg(test)]
     let v = {
-        let mut v: Vec<f64> = vecs.iter().copied().collect();
+        let mut v = into_row_major(vecs);
         let orientation = TEST_EIGH_ORIENTATION.with(|cell| cell.get());
         if orientation != EigenvectorOrientation::Raw {
             for col in 0..n {

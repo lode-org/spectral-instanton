@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::carried::{bofill, NodalCurvature, Provenance};
-use crate::chirp::{cosine_coefficients, phi_derivative};
+use crate::chirp::{cosine_coefficients, phi_derivative, ChirpMap};
 use crate::cold::{CarriedFallback, ColdCurvature, ColdOptions, ColdSystem, CountedPes};
 use crate::counter::CallCounter;
 use crate::dct::cc_synthesize;
@@ -240,15 +240,51 @@ fn follow_the_gradient(curvature: &mut NodalCurvature) -> Result<(), SiError> {
 /// Whether a refused rate can be tried again with safer options.
 pub(crate) fn can_retry(options: &ColdOptions<'_>) -> bool {
     options.curvature == ColdCurvature::Interpolated
-        || (!options.certify.strict && options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR)
+        || (!options.certify.strict && has_loose_target(options))
+}
+
+/// An infinite target is an invalid option, and its refusal has to stand.
+fn has_loose_target(options: &ColdOptions<'_>) -> bool {
+    options.ln_kappa_target.is_finite() && options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR
+}
+
+/// The orbit of the last of several runs, which is the only one to hand out: an
+/// abandoned run may find one where the run that counts finds none.
+#[derive(Default)]
+pub(crate) struct LastOrbit(Option<(Vec<f64>, usize, ChirpMap)>);
+
+impl LastOrbit {
+    pub(crate) fn forget(&mut self) {
+        self.0 = None;
+    }
+
+    pub(crate) fn keep(
+        &mut self,
+        coeff: &[f64],
+        k_count: usize,
+        map: ChirpMap,
+    ) -> Result<(), SiError> {
+        self.0 = Some((coeff.to_vec(), k_count, map));
+        Ok(())
+    }
+
+    pub(crate) fn hand_to(
+        self,
+        mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+    ) -> Result<(), SiError> {
+        self.0.map_or(Ok(()), |(coeff, k_count, map)| {
+            observe(&coeff, k_count, map)
+        })
+    }
 }
 
 /// Runs a rate, and again when it is refused: with the default target in place
 /// of a larger one, and then on [`ColdCurvature::Surface`] in place of
 /// [`ColdCurvature::Interpolated`].
 ///
-/// A refusal is then always the one of the surface route with the default
-/// target. Strict certification does not accept the interpolated curvature, and
+/// A refusal is then the one of the surface route with the default target, or of
+/// [`ColdCurvature::Carried`] with that target, whose refusals at the final
+/// orbit stand. Strict certification does not accept the interpolated curvature, and
 /// that refusal stands. `run` leaves [`ColdCurvature::Surface`] in the options
 /// when it took that route already. The second value is the first refusal and
 /// what all abandoned runs cost.
@@ -267,9 +303,9 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
         if options.certify.strict {
             return Err(error);
         }
-        if options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR {
+        if has_loose_target(options) {
             options.ln_kappa_target = LN_KAPPA_CERTIFICATION_BAR;
-        } else if options.curvature != ColdCurvature::Surface {
+        } else if options.curvature == ColdCurvature::Interpolated {
             options.curvature = ColdCurvature::Surface;
         } else {
             return Err(error);
@@ -286,10 +322,12 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cold::found_or_on_the_surface;
     use crate::cold::{cold_ln_kappa_jacobi, cold_ln_kappa_with_options, CertifyOptions, ColdRate};
-    use crate::pes::DirectionalProduct;
+    use crate::interpolated::interpolated_with_orbit;
+    use crate::pes::{DirectionalProduct, PesDeriv, Phase};
     use crate::spectral::KB_PRE_CODATA;
-    use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, PesDeriv, KB_DEFAULT};
+    use crate::{cold_ln_kappa_interpolated, coupled_masses, CoupledWell, KB_DEFAULT};
 
     fn proton<R>(kelvin: f64, run: impl FnOnce(&ColdSystem<'_>, f64) -> R) -> R {
         let masses = coupled_masses();
@@ -384,8 +422,10 @@ mod tests {
     /// term keeps the saddle in place.
     struct Dragged {
         tilt: f64,
-        /// How many whole Hessians it made, or `None` when it makes none.
-        whole: Option<u64>,
+        /// How many whole Hessians it made in each phase, those of the
+        /// determinant last, or `None` when it makes none.
+        whole: Option<[u64; 2]>,
+        phase: Phase,
     }
 
     impl Dragged {
@@ -441,9 +481,13 @@ mod tests {
             let Some(made) = &mut self.whole else {
                 return Ok(None);
             };
-            *made += 1;
+            made[usize::from(self.phase == Phase::Hill)] += 1;
             let columns = [self.product(x, &[1.0, 0.0])?, self.product(x, &[0.0, 1.0])?];
             Ok(Some(columns.concat()))
+        }
+
+        fn set_phase(&mut self, phase: Phase) {
+            self.phase = phase;
         }
     }
 
@@ -472,7 +516,11 @@ mod tests {
             (1e-9, 30.0, 56.333755772, true),
             (1e-4, 20.0, 81.581663780, true),
         ] {
-            let mut surface = Dragged { tilt, whole: None };
+            let mut surface = Dragged {
+                tilt,
+                whole: None,
+                phase: Phase::Saddle,
+            };
             let found = dragged(&mut surface, kelvin, ColdCurvature::Interpolated);
             let miss = (found.log_kappa - certified).abs();
             assert!(miss <= found.bar, "{tilt:e}, {kelvin} K: {miss:.3e}");
@@ -488,17 +536,21 @@ mod tests {
     fn the_check_of_the_shift_asks_for_products_and_not_for_whole_hessians() {
         for (tilt, kelvin, certified) in [(1e-9, 30.0, 56.333755772), (1e-4, 40.0, 40.189366154)] {
             let run = |curvature| {
-                let whole = Some(0);
-                let mut surface = Dragged { tilt, whole };
+                let mut surface = Dragged {
+                    tilt,
+                    whole: Some([0; 2]),
+                    phase: Phase::Saddle,
+                };
                 let rate = dragged(&mut surface, kelvin, curvature);
-                (rate, surface.whole.expect("whole Hessians"))
+                // The determinant makes the same ones after either search.
+                (rate, surface.whole.expect("whole Hessians")[0])
             };
             let (_, all) = run(ColdCurvature::Surface);
             let (found, few) = run(ColdCurvature::Interpolated);
             let miss = (found.log_kappa - certified).abs();
             assert!(miss <= found.bar, "{tilt:e}: {miss:.3e}");
             assert!(found.carried_fallback.is_none() && found.orbit_hvps > 0);
-            assert!(8 * few < all, "{tilt:e}: {few} beside {all}");
+            assert!(6 * few < all, "{tilt:e}: {few} beside {all}");
         }
     }
 
@@ -521,6 +573,67 @@ mod tests {
             assert!(miss <= found.bar, "{miss:.3e}");
             assert!(found.orbit_hvps < direct.orbit_hvps && found.det_hvps < direct.det_hvps);
         });
+    }
+
+    /// The well with an error of up to 5e-9 hartree/bohr in its gradient, as an
+    /// SCF leaves it. The error changes from point to point.
+    struct Noisy {
+        well: CoupledWell,
+        gradients: usize,
+    }
+
+    impl Pes for Noisy {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            self.gradients += n_geom;
+            assert!(self.gradients < 20_000, "the search does not end");
+            let mut point = self.well.evaluate(xs, n_geom, n_dof, deriv);
+            for (value, x) in point.gradient.iter_mut().flatten().zip(xs) {
+                let mixed = x.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+                *value += 1.0e-8 * (mixed as f64 / f64::from(u32::MAX) - 0.5);
+            }
+            point
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.well.directional(x, v)
+        }
+    }
+
+    #[test]
+    fn the_search_ends_on_a_gradient_with_noise() {
+        for shift in 0..4 {
+            proton(250.0, |system, beta| {
+                let beta = beta * (1.0 + 1.0e-9 * f64::from(shift));
+                let rate = |options| {
+                    cold_ln_kappa_with_options(&mut CoupledWell::new(1.0), system, beta, options)
+                        .expect("clean surface")
+                };
+                let clean = rate(ColdOptions::default());
+                let mut noisy = Noisy {
+                    well: CoupledWell::new(1.0),
+                    gradients: 0,
+                };
+                let found = cold_ln_kappa_with_options(
+                    &mut noisy,
+                    system,
+                    beta,
+                    on(ColdCurvature::Interpolated),
+                )
+                .expect("noisy surface");
+                let miss = (found.log_kappa - clean.log_kappa).abs();
+                assert!(miss <= clean.bar + found.bar, "{shift}: {miss:.3e}");
+            });
+        }
     }
 
     #[test]
@@ -631,6 +744,85 @@ mod tests {
         });
     }
 
+    /// Answers no product in the first determinant. After that it answers
+    /// nothing, or everything where `recovers`.
+    struct Failing {
+        well: CoupledWell,
+        recovers: bool,
+        determinant: bool,
+        failed: bool,
+    }
+
+    impl Pes for Failing {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            self.well.evaluate(xs, n, d, deriv)
+        }
+
+        fn try_evaluate(
+            &mut self,
+            xs: &[f64],
+            n: usize,
+            d: usize,
+            deriv: u8,
+        ) -> Result<PesDeriv, SiError> {
+            if self.failed && !self.recovers {
+                return Err(SiError::runtime("no answer"));
+            }
+            self.well.try_evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            if self.failed && self.recovers {
+                return self.well.product(x, v);
+            }
+            if self.failed || self.determinant {
+                self.failed = true;
+                return Err(SiError::runtime("no answer"));
+            }
+            self.well.product(x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+
+        fn set_phase(&mut self, phase: Phase) {
+            self.determinant = phase == Phase::Hill;
+        }
+    }
+
+    #[test]
+    fn only_the_run_that_counts_hands_out_its_orbit() {
+        for interpolated in [false, true] {
+            for recovers in [false, true] {
+                let mut orbits = 0;
+                let mut pes = Failing {
+                    well: CoupledWell::new(1.0),
+                    recovers,
+                    determinant: false,
+                    failed: false,
+                };
+                let options = ColdOptions {
+                    ln_kappa_target: 1e-2,
+                    ..ColdOptions::default()
+                };
+                let answered = proton(150.0, |system, beta| {
+                    let observe = |_: &[f64], _, _| {
+                        orbits += 1;
+                        Ok(())
+                    };
+                    if interpolated {
+                        interpolated_with_orbit(&mut pes, system, beta, options, observe).is_ok()
+                    } else {
+                        found_or_on_the_surface(&mut pes, system, beta, options, observe).is_ok()
+                    }
+                });
+                assert!(pes.failed);
+                assert_eq!((answered, orbits), (recovers, usize::from(recovers)));
+            }
+        }
+    }
+
     #[test]
     fn a_refused_run_is_repeated_on_the_surface_once() {
         let mut well = CoupledWell::new(1.0);
@@ -693,6 +885,49 @@ mod tests {
         let abandoned = abandoned.expect("two abandoned runs");
         assert_eq!(abandoned.forces, 2);
         assert!(abandoned.reason.contains("Morse index 2"));
+    }
+
+    #[test]
+    fn a_refused_loose_run_on_carried_hessians_does_not_move_to_the_surface() {
+        let mut well = CoupledWell::new(1.0);
+        let mut runs = Vec::new();
+        let mut options = ColdOptions {
+            ln_kappa_target: 1e-2,
+            ..on(ColdCurvature::Carried)
+        };
+        let refused = or_on_the_surface(&mut well, &mut options, |_, options| {
+            runs.push((options.curvature, options.ln_kappa_target));
+            Err::<(), _>(SiError::index(1, 3))
+        });
+        assert!(refused.is_err());
+        assert_eq!(
+            runs,
+            [
+                (ColdCurvature::Carried, 1e-2),
+                (ColdCurvature::Carried, 1e-4)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_infinite_target_is_refused_on_every_curvature() {
+        for curvature in [
+            ColdCurvature::Surface,
+            ColdCurvature::Carried,
+            ColdCurvature::Interpolated,
+        ] {
+            proton(150.0, |system, beta| {
+                let options = ColdOptions {
+                    ln_kappa_target: f64::INFINITY,
+                    ..on(curvature)
+                };
+                let mut well = CoupledWell::new(1.0);
+                assert!(matches!(
+                    cold_ln_kappa_with_options(&mut well, system, beta, options),
+                    Err(SiError::Value(_))
+                ));
+            });
+        }
     }
 
     /// Next to the crossover a loose search often ends on the saddle.

@@ -20,7 +20,7 @@
 use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
-use crate::pes::Pes;
+use crate::pes::{rows, Pes};
 use crate::spectral::PI;
 
 pub use gauss_jacobi_quad::MapPoint;
@@ -620,6 +620,7 @@ pub fn jacobian_matvec<P: Pes>(
     let nodes = grid.nodes();
     let dx = on_grid(v, k_count, d, grid, 0)?;
     let mut hv = vec![0.0; nodes * d];
+    pes.expect_products(&mut rows(path, &dx, d));
     for t in 0..nodes {
         let product = pes.product(&path[t * d..(t + 1) * d], &dx[t * d..(t + 1) * d])?;
         if product.len() != d {

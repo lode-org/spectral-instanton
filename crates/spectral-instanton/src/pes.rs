@@ -1068,39 +1068,6 @@ pub(crate) fn unit_directions(x: &[f64]) -> impl Iterator<Item = (Vec<f64>, Vec<
     })
 }
 
-/// The symmetric Hessian at `x` and the number of products it took: none from a
-/// surface with a [`Pes::whole_hessian`], and one for each coordinate with
-/// [`dense_hessian`].
-pub(crate) fn measured_hessian<P: Pes + ?Sized>(
-    pes: &mut P,
-    x: &[f64],
-) -> Result<(Vec<f64>, u64), SiError> {
-    match whole_hessian(pes, x)? {
-        Some(h) => Ok((h, 0)),
-        None => Ok((dense_hessian(pes, x)?, x.len() as u64)),
-    }
-}
-
-/// [`measured_hessian`] at each of `points`, and the products of all.
-pub(crate) fn measured_hessians<P: Pes + ?Sized>(
-    pes: &mut P,
-    points: &[Vec<f64>],
-) -> Result<(Vec<Vec<f64>>, u64), SiError> {
-    let mut hessians = Vec::with_capacity(points.len());
-    let mut products = 0;
-    for (index, x) in points.iter().enumerate() {
-        // The first point tells whether the surface has whole Hessians.
-        if index == 1 && products > 0 && !pes.has_directional_second_derivative() {
-            let left = points[index..].iter();
-            pes.expect_products(&mut left.flat_map(|x| unit_directions(x)));
-        }
-        let (hessian, asked) = measured_hessian(pes, x)?;
-        products += asked;
-        hessians.push(hessian);
-    }
-    Ok((hessians, products))
-}
-
 /// The checked and symmetrized [`Pes::whole_hessian`].
 pub(crate) fn whole_hessian<P: Pes + ?Sized>(
     pes: &mut P,

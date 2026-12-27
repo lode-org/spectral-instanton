@@ -80,7 +80,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "determinant_hvps": 619,
         "engine_calls": null,
         "exact_hvps": null,
-        "forces": 1393,
+        "forces": 913,
         "gpridge": null,
         "hessians": null,
         "hvps": 3869,
@@ -122,8 +122,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "temperature_k": 150.0,
       "total_evaluations": {
-        "forces": 2818,
-        "gradient_equivalents": 18358,
+        "forces": 1858,
+        "gradient_equivalents": 17398,
         "hessians": null,
         "hvps": 7770
       },
@@ -137,7 +137,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
           "zero_point_push": 1.7763568394002505e-15
         },
         "evaluations": {
-          "forces": 1425,
+          "forces": 945,
           "hessians": null,
           "hvps": 3901
         },
@@ -163,7 +163,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "determinant_hvps": 1113,
         "engine_calls": null,
         "exact_hvps": null,
-        "forces": 2431,
+        "forces": 1686,
         "gpridge": null,
         "hessians": null,
         "hvps": 7909,
@@ -205,8 +205,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "temperature_k": 100.0,
       "total_evaluations": {
-        "forces": 4894,
-        "gradient_equivalents": 36594,
+        "forces": 3404,
+        "gradient_equivalents": 35104,
         "hessians": null,
         "hvps": 15850
       },
@@ -220,7 +220,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
           "zero_point_push": 0.0
         },
         "evaluations": {
-          "forces": 2463,
+          "forces": 1718,
           "hessians": null,
           "hvps": 7941
         },

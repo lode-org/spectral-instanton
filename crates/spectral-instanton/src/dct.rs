@@ -5,7 +5,8 @@
 //! a DCT-I. The even extension of the samples has length `2m`, and one
 //! unnormalized FFT evaluates every retained mode. Synthesis is the matching
 //! unnormalized inverse FFT. Modes `k > m` alias with `2m - k` and are not
-//! requested: the dealias rule keeps `k < m/2`.
+//! requested. The dealias rule keeps `k < m/2` of a path, and the test of its
+//! basis reads the projection of its gradient up to `k < m`.
 
 use gauss_jacobi_quad::SpectralError;
 use rustfft::num_complex::Complex;

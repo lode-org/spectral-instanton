@@ -22,7 +22,7 @@ use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
 use crate::harmonics::{self, half_turns};
-use crate::pes::{rows, Pes};
+use crate::pes::{rows, Pes, PesDeriv};
 use crate::spectral::PI;
 use rgsafemath_core::{
     acos_certified, atan2_certified, cospi_certified, exp_certified, ln1p_certified, ln_certified,
@@ -612,6 +612,26 @@ pub(crate) fn potential_projection(
     dct::cc_project(&scaled, grid.m, k_count, d, 2.0 * PI)
 }
 
+/// The residual of a path on twice its cosines, from the `gradient` at the
+/// nodes of `grid`. No call of the surface is needed.
+pub(crate) fn residual_on_doubled_basis(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    grid: &ChirpGrid,
+    gradient: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = masses.len();
+    let mut lifted = coeff.to_vec();
+    lifted.resize(2 * k_count * d, 0.0);
+    let mut residual = potential_projection(gradient, 2 * k_count, d, grid)?;
+    let kinetic = kinetic_gradient(&lifted, 2 * k_count, masses, grid)?;
+    for (slot, value) in residual.iter_mut().zip(kinetic) {
+        *slot += value;
+    }
+    Ok(residual)
+}
+
 /// One evaluation of the chirped action and its gradient.
 #[derive(Debug, Clone)]
 pub struct ChirpEval {
@@ -642,11 +662,25 @@ pub fn evaluate<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
 ) -> Result<ChirpEval, SiError> {
+    let nodes = grid.nodes();
+    let path = on_grid(coeff, k_count, masses.len(), grid, 0)?;
+    let got = pes.evaluate(&path, nodes, masses.len(), 1);
+    counter.add(nodes, 1);
+    evaluated(coeff, k_count, masses, grid, e_ts, path, got)
+}
+
+/// [`evaluate`] of a `path` for which the surface has answered `got`.
+pub(crate) fn evaluated(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    grid: &ChirpGrid,
+    e_ts: f64,
+    path: Vec<f64>,
+    got: PesDeriv,
+) -> Result<ChirpEval, SiError> {
     let d = masses.len();
     let nodes = grid.nodes();
-    let path = on_grid(coeff, k_count, d, grid, 0)?;
-    let got = pes.evaluate(&path, nodes, d, 1);
-    counter.add(nodes, 1);
     let gradient = got
         .gradient
         .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;

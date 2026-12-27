@@ -1,0 +1,1 @@
+The library option `ColdCurvature::Carried` steers a strict search with Hessians that it updates along the way. When the basis grew on the last step, such a search could accept its orbit on those Hessians. The test that accepts an orbit now always asks the surface.

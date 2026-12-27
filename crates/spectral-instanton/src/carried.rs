@@ -745,6 +745,11 @@ pub(crate) fn invariant_hessian<P: Pes>(
             }
         }
     }
+    if hessian.iter().any(|entry| !entry.is_finite()) {
+        return Err(SiError::runtime(
+            "a product or the gradient behind a Hessian is not finite",
+        ));
+    }
     symmetrize(&mut hessian, d);
     Ok(hessian)
 }

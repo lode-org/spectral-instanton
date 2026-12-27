@@ -2150,7 +2150,7 @@ impl fmt::Display for SectorRefusal {
                 tol,
             } => write!(
                 f,
-                "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}",
+                "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}: the determinant does not converge with the time step. A corner in the curvature along the orbit can do that, and noise of the forces can hide one from the search. If the products are differences of forces, converge the forces more tightly or make hvp_step_bohr larger",
                 fmt_optional_tolerance(*roundoff)
             ),
             SectorRefusal::ProductNoise { level, bar, limit } => write!(
@@ -3094,14 +3094,17 @@ mod tests {
             })
             .to_string()
         };
-        assert_eq!(
-            stalled(Some(2.5e-9)),
-            "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=2.50000000e-9:tol=5.000000e-5"
-        );
-        assert_eq!(
-            stalled(None),
-            "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=absent:tol=5.000000e-5"
-        );
+        for (roundoff, printed) in [(Some(2.5e-9), "2.50000000e-9"), (None, "absent")] {
+            let text = stalled(roundoff);
+            let key = format!(
+                "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff={printed}:tol=5.000000e-5: "
+            );
+            assert!(text.starts_with(&key), "{text}");
+            assert!(
+                text.contains("corner") && text.contains("hvp_step_bohr"),
+                "{text}"
+            );
+        }
         let noise = SiError::sector(SectorRefusal::ProductNoise {
             level: 4,
             bar: 0.025,

@@ -65,6 +65,11 @@ const LENGTH_SAMPLES: usize = 20_000;
 /// Cells of equal length that locate a geometry on the path.
 const PATH_CELLS: usize = 4_000;
 
+/// Largest distance from the path, in cells, where a search from the last place
+/// ends. A geometry of the orbit is closer unless the path bends within ten
+/// cells, and then every cell is looked at.
+const NEXT_TO_PATH: f64 = 0.05;
+
 /// How the cold rate gets the Hessians of its fluctuation determinant.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -362,9 +367,10 @@ impl Path {
             .collect()
     }
 
-    /// The inverse of [`Self::position`]. `None` for a geometry farther from
-    /// the path than one cell.
-    fn locate(&self, x: &[f64]) -> Option<f64> {
+    /// The inverse of [`Self::position`], and the cell end next to `x`. `None`
+    /// for a geometry farther from the path than one cell. The search starts at
+    /// the end `near`: a determinant goes along the path.
+    fn locate(&self, x: &[f64], near: usize) -> Option<(f64, usize)> {
         let point: Vec<f64> = x
             .iter()
             .zip(&self.roots)
@@ -378,25 +384,38 @@ impl Path {
                 .sum()
         };
         let cells = self.cells();
-        let (nearest, squared) = (0..=cells)
-            .map(|index| (index, gap(index)))
-            .min_by(|a, b| a.1.total_cmp(&b.1))?;
-        let (low, high) = (nearest.saturating_sub(1), (nearest + 1).min(cells));
-        let (mut along, mut chord) = (0.0, 0.0);
-        for ((at, end), (a, b)) in point
-            .iter()
-            .zip(self.end(nearest))
-            .zip(self.end(low).iter().zip(self.end(high)))
-        {
-            along += (at - end) * (b - a);
-            chord += (b - a) * (b - a);
+        // The place next to an end, if the path is at most `off` cells away there.
+        let place_at = |(nearest, squared): (usize, f64), off: f64| -> Option<(f64, usize)> {
+            let (low, high) = (nearest.saturating_sub(1), (nearest + 1).min(cells));
+            let (mut along, mut chord) = (0.0, 0.0);
+            for ((at, end), (a, b)) in point
+                .iter()
+                .zip(self.end(nearest))
+                .zip(self.end(low).iter().zip(self.end(high)))
+            {
+                along += (at - end) * (b - a);
+                chord += (b - a) * (b - a);
+            }
+            let across = squared - along * along / chord;
+            let square = self.cell * self.cell;
+            let place = nearest as f64 + (high - low) as f64 * along / chord;
+            (across <= off * off * square && squared <= 4.0 * square)
+                .then(|| ((2.0 * place / cells as f64 - 1.0).clamp(-1.0, 1.0), nearest))
+        };
+        let mut nearest = near.min(cells);
+        let mut squared = gap(nearest);
+        let ahead = |from: usize| (from < cells).then(|| gap(from + 1));
+        while let Some(next) = ahead(nearest).filter(|next| *next < squared) {
+            (nearest, squared) = (nearest + 1, next);
         }
-        let across = squared - along * along / chord;
-        if !(across <= self.cell * self.cell && squared <= 4.0 * self.cell * self.cell) {
-            return None;
+        let behind = |from: usize| (from > 0).then(|| gap(from - 1));
+        while let Some(next) = behind(nearest).filter(|next| *next <= squared) {
+            (nearest, squared) = (nearest - 1, next);
         }
-        let place = nearest as f64 + (high - low) as f64 * along / chord;
-        Some((2.0 * place / cells as f64 - 1.0).clamp(-1.0, 1.0))
+        place_at((nearest, squared), NEXT_TO_PATH).or_else(|| {
+            let ends = (0..=cells).map(|index| (index, gap(index)));
+            place_at(ends.min_by(|a, b| a.1.total_cmp(&b.1))?, 1.0)
+        })
     }
 }
 
@@ -449,8 +468,9 @@ struct HessianFit {
     /// See [`HessianFit::noise_of_products`]. `None` until the first points are
     /// measured.
     noise: Option<f64>,
-    /// The geometry whose Hessian is in `hessian`.
+    /// The geometry whose Hessian is in `hessian`, and the cell end next to it.
     at: Vec<f64>,
+    near: usize,
     hessian: Vec<f64>,
     /// Whether the gradient gives the Hessian along the rigid motions. `None`
     /// in a molecule until its first point is measured.
@@ -563,9 +583,10 @@ impl HessianFit {
     /// `H(x) v`, or `None` for a geometry off the path.
     fn product(&mut self, path: &Path, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         if self.at != x {
-            let Some(place) = path.locate(x) else {
+            let Some((place, near)) = path.locate(x, self.near) else {
                 return Ok(None);
             };
+            self.near = near;
             self.hessian = self.table.at(place)?;
             self.at = x.to_vec();
         }
@@ -1449,12 +1470,35 @@ mod tests {
         for u in [-1.0, -0.999, -0.3, 0.0, 0.41, 0.9, 1.0] {
             let x = path.position(u);
             assert!((x[1] - (2.0 * x[0] * x[0] - 1.0)).abs() < 1e-4, "{x:?}");
-            let place = path.locate(&x).expect("on the path");
+            let (place, _) = path.locate(&x, 0).expect("on the path");
             assert!((place - u).abs() < 1e-5, "{u}: {place}");
         }
-        assert_eq!(path.locate(&[0.0, 0.0]), None);
-        assert_eq!(path.locate(&[f64::NAN, 0.0]), None);
+        assert_eq!(path.locate(&[0.0, 0.0], 0), None);
+        assert_eq!(path.locate(&[f64::NAN, 0.0], 0), None);
         assert!(Path::new(&[1.0, 1.0], &coeff[..2], 1, map, 100, 10).is_err());
+    }
+
+    /// The path crosses itself, and its bends come next to geometries of another
+    /// part of it. A search that ends in such a bend looks at every cell.
+    #[test]
+    fn a_geometry_is_found_from_every_end_of_the_path() {
+        // x = cos 2φ, y = cos 3φ.
+        let coeff = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+        let map = ChirpMap::plain(0.5 * PI).expect("map");
+        let path = Path::new(&[1.0, 1.0], &coeff, 4, map, 4_000, 400).expect("path");
+        for step in 0..=60 {
+            let x = path.position(f64::from(step) / 30.0 - 1.0);
+            for start in 0..=400 {
+                let (place, end) = path.locate(&x, start).expect("on the path");
+                let back = path.position(place);
+                let miss = blue_norm2(&[back[0] - x[0], back[1] - x[1]]);
+                assert!(
+                    miss < NEXT_TO_PATH * path.cell,
+                    "{x:?} from {start}: {miss:.3e}"
+                );
+                assert_eq!(path.locate(&x, end), Some((place, end)));
+            }
+        }
     }
 
     /// The filter `hill` of the job with the H + CH4 surface selects this test.

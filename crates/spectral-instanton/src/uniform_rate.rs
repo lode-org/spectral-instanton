@@ -409,6 +409,18 @@ impl Shape {
         0.25 * across * across * (-self.at(ratio - 1.0).0[0]).exp()
     }
 
+    /// Least part of the bar for the push where a mode stiffens along the orbit.
+    /// The colder it is, the nearer the formula is to the plain rate, which
+    /// leaves all of the push out. The formula and [`Shape::pushed`] can cross
+    /// all the same, and their distance then says nothing.
+    fn least_push(&self, ratio: f64) -> f64 {
+        if self.across(ratio) < 0.0 {
+            self.push(ratio) * (2.0 * (ratio - CrossoverFamily::REPEATED_FROM)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
     /// `h` without what the changing shape of the barrier puts into it.
     fn across(&self, ratio: f64) -> f64 {
         let ([_, slope, _], h) = self.at(ratio - 1.0);
@@ -687,13 +699,7 @@ impl OwnOrbit {
         if kept < 1.0 && !deep {
             change += (1.0 - kept) * (pushed - steady.pushed(self.ratio)?.0).abs();
         }
-        // The colder it is, the nearer the formula is to the plain rate, which
-        // leaves all of the push out. The two rates can cross all the same.
-        let least = if stiffens {
-            push * (2.0 * (self.ratio - CrossoverFamily::REPEATED_FROM)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let least = shape.least_push(self.ratio);
         let open = kept * (value - pushed).abs().max(least) + (1.0 - kept) * push;
         Ok(CrossoverRate {
             ln_kappa: if kept == 1.0 {
@@ -921,6 +927,7 @@ impl CrossoverFamily {
         let push = if ratio > 1.0 {
             (self.fit.pushed(ratio))
                 .map_or(self.fit.push(ratio), |(other, _)| (other - ln_kappa).abs())
+                .max(self.fit.least_push(ratio))
         } else {
             0.0
         };

@@ -718,6 +718,29 @@ fn the_bar_covers_a_stiffer_mode_where_an_orbit_runs_three_times() {
     }
 }
 
+/// Where the orbit of the temperature is refused, the four orbits stand in for
+/// it. Two forms of the rate cross here, and the push must stay in the bar.
+#[test]
+fn the_bar_of_the_usual_orbits_keeps_the_push_where_an_orbit_runs_three_times() {
+    let (beta_c, far, drop) = (12.0, 30.0, 10.0);
+    let [usual, _] = Stiffer::new(beta_c, far, drop).families(beta_c);
+    for ratio in [1.65, 1.75, 1.85] {
+        let family = usual.uniform(ratio * beta_c).expect("uniform");
+        let alone = Stiffer::new(beta_c, far, drop).alone(beta_c, ratio);
+        let [push, own] = [&family, &alone].map(|rate| rate.bar.zero_point_push);
+        assert!(
+            (family.ln_kappa - alone.ln_kappa).abs() < 1e-3,
+            "β/βc {ratio}: {} against {}",
+            family.ln_kappa,
+            alone.ln_kappa
+        );
+        assert!(
+            (push - own).abs() < 1e-3,
+            "β/βc {ratio}: {push} against {own}"
+        );
+    }
+}
+
 /// The term is not zero where it starts. What it changes there is small against
 /// the bar.
 #[test]

@@ -1129,6 +1129,74 @@ mod tests {
         }
     }
 
+    /// Springs between all pairs of three atoms, away from their rest lengths.
+    struct Springs;
+
+    impl Springs {
+        /// Gradient at `x` and what the Hessian there makes of `v`.
+        fn at(x: &[f64], v: &[f64]) -> (Vec<f64>, Vec<f64>) {
+            let (mut gradient, mut image) = (vec![0.0; 9], vec![0.0; 9]);
+            for (i, j, stiffness, rest) in [(0, 1, 0.3, 1.6), (1, 2, 0.2, 1.9), (0, 2, 0.1, 3.0)] {
+                let apart = |w: &[f64]| [0, 1, 2].map(|c| w[3 * i + c] - w[3 * j + c]);
+                let (r, w) = (apart(x), apart(v));
+                let length = dot(&r, &r).sqrt();
+                let across = stiffness * (1.0 - rest / length);
+                let along = (stiffness - across) * dot(&r, &w) / (length * length);
+                for c in 0..3 {
+                    let (force, bent) = (across * r[c], across * w[c] + along * r[c]);
+                    gradient[3 * i + c] += force;
+                    gradient[3 * j + c] -= force;
+                    image[3 * i + c] += bent;
+                    image[3 * j + c] -= bent;
+                }
+            }
+            (gradient, image)
+        }
+    }
+
+    impl Pes for Springs {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> crate::PesDeriv {
+            unreachable!("only products are asked for")
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(Self::at(x, v).1)
+        }
+    }
+
+    /// Rounding puts a turned line of atoms off its axis. Taken for a rotation,
+    /// that would divide the error of the gradient by almost nothing.
+    #[test]
+    fn a_line_of_atoms_is_straight_in_every_direction() -> Result<(), SiError> {
+        for turned in [
+            0.0, 1.0e-16, 1.0e-15, 1.0e-14, 1.0e-12, 1.0e-10, 1.0e-6, 1.0e-3, 0.5,
+        ] {
+            for off in [0.0, 1.0e-15, 1.0e-9, 1.0e-4] {
+                let (sine, cosine) = f64::sin_cos(turned);
+                let x: Vec<f64> = [(-1.7, off), (0.1, -off), (1.8, off)]
+                    .iter()
+                    .flat_map(|(s, off)| [s * cosine, s * sine + off, 0.0])
+                    .collect();
+                let (mut gradient, _) = Springs::at(&x, &x);
+                for (i, value) in gradient.iter_mut().enumerate() {
+                    *value += 1.0e-6 * (((5 * i + 1) % 7) as f64 / 3.0 - 1.0);
+                }
+                let mut products = 0;
+                let hessian = invariant_hessian(&mut Springs, &x, &gradient, &mut products)?;
+                assert_eq!(products, 4, "turned by {turned:e}, off by {off:e}");
+                for b in 0..9 {
+                    let mut one = vec![0.0; 9];
+                    one[b] = 1.0;
+                    for (a, exact) in Springs::at(&x, &one).1.iter().enumerate() {
+                        let error = hessian[9 * a + b] - exact;
+                        assert!(error.abs() < 1.0e-5, "{turned:e} {off:e}: {error:e}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn enclosed_refuses_a_directional_product_of_the_wrong_length() {
         for value in [Vec::new(), vec![2.0, 2.0]] {

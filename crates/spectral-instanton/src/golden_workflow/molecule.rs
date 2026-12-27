@@ -51,7 +51,7 @@ use crate::rearrangements::{
 use crate::potlibc::states::{Part, PotlibcStates, SecondOrder, StatesReader};
 use crate::potlibc::{PotlibcStatesConfig, SurfaceCharge};
 use crate::spectral::ExternalMotion;
-use crate::state_count::{Rotation, Rotor};
+use crate::state_count::{log_smooth_density, Rotation, Rotor};
 use crate::units::KB_HARTREE;
 use crate::RgpotGate;
 use crate::workflow::saddle::{self, Target};
@@ -1599,19 +1599,28 @@ impl Molecule {
                         .map_err(NoResult::closed),
                 );
             }
-            Ok((open, density, noise))
+            let states = match log_smooth_density(&self.frequencies, (&rotor, rotation), energy)? {
+                Some((log, error)) => Density {
+                    log,
+                    error: error + noise,
+                    next_order: None,
+                    remainder: (log - density.log).abs(),
+                },
+                None => Density {
+                    log: density.log,
+                    error: density.total_error() + noise,
+                    next_order: Some(density.next_order),
+                    remainder: density.remainder,
+                },
+            };
+            Ok((open, states, density.beta))
         };
         let prepared = prepare();
         let mut density = None;
         let mut filled = None;
-        let solved = prepared.map(|(channels, states, noise)| {
-            density = Some(Density {
-                log: states.log,
-                error: states.total_error() + noise,
-                next_order: Some(states.next_order),
-                remainder: states.remainder,
-            });
-            filled = Some(states.beta);
+        let solved = prepared.map(|(channels, states, beta)| {
+            density = Some(states);
+            filled = Some(beta);
             type Open<'a> = Result<(Channel<'a>, f64, f64), NoResult>;
             let mut solve = |open: Open<'_>| -> Result<Solved, NoResult> {
                 let (channel, above, coldest) = &open?;

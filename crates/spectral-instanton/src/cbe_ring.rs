@@ -137,6 +137,10 @@ impl Sector {
     }
 
     /// Bead-by-bead elimination with the last bead factored with the border.
+    ///
+    /// The bead is a curvature and the corner of the border the inverse of one.
+    /// The eigenvalues of both together are off by the rounding of the larger
+    /// one, so the columns of the border get the unit in which the two are alike.
     pub(crate) fn factor(&self) -> Result<Factor, SiError> {
         let (m, d, k) = (self.m, self.d, self.k);
         let mut sinv = Vec::with_capacity(m);
@@ -182,6 +186,12 @@ impl Sector {
             s = next;
             w = wn;
         }
+        let largest = |v: &[f64]| v.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        let unit = match (largest(&s), largest(&corner), largest(&w)) {
+            (bead, corner, _) if bead > 0.0 && corner > 0.0 => (bead / corner).sqrt(),
+            (bead, _, border) if bead > 0.0 && border > 0.0 => bead / border,
+            _ => 1.0,
+        };
         let n = d + k;
         let mut last = vec![0.0; n * n];
         for i in 0..d {
@@ -189,22 +199,30 @@ impl Sector {
                 last[i * n + j] = 0.5 * (s[i * d + j] + s[j * d + i]);
             }
             for c in 0..k {
-                last[i * n + d + c] = w[i * k + c];
-                last[(d + c) * n + i] = w[i * k + c];
+                last[i * n + d + c] = unit * w[i * k + c];
+                last[(d + c) * n + i] = unit * w[i * k + c];
             }
         }
         for a in 0..k {
             for b in 0..k {
-                last[(d + a) * n + d + b] = 0.5 * (corner[a * k + b] + corner[b * k + a]);
+                last[(d + a) * n + d + b] =
+                    0.5 * unit * (corner[a * k + b] + corner[b * k + a]) * unit;
             }
         }
-        let (lastinv, l, neg) = inverse(&last, n)?;
+        let (mut lastinv, l, neg) = inverse(&last, n)?;
+        for (cell, value) in lastinv.iter_mut().enumerate() {
+            for index in [cell / n, cell % n] {
+                if index >= d {
+                    *value *= unit;
+                }
+            }
+        }
         what.push(w);
         Ok(Factor {
             sinv,
             what,
             last: lastinv,
-            logabs: logabs + l,
+            logabs: logabs + l - 2.0 * k as f64 * unit.ln(),
             negative: negative + neg,
         })
     }

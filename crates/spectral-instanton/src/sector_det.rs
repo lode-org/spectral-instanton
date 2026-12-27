@@ -206,16 +206,6 @@ impl SectorOptions {
     }
 }
 
-/// A reflection admitted only after the cold path has detected it from the
-/// orbit and verified it against the surface. It is deliberately not public:
-/// low-level callers cannot bypass those checks with a matrix of their own.
-pub(crate) struct VerifiedReflection {
-    pub(crate) matrix: Vec<f64>,
-    pub(crate) products: u64,
-    /// Gradient evaluations spent proving the reflection on the orbit nodes.
-    pub(crate) forces: u64,
-}
-
 /// Zero modes of one sector, in the propagated coordinates.
 #[derive(Debug, Clone)]
 pub struct SectorModes {
@@ -6297,9 +6287,8 @@ where
 
 /// The Hill ratio with an explicit [`SymplecticIntegrator`].
 ///
-/// Quarter-period reflection is intentionally available only through the
-/// cold path, which detects and verifies the symmetry before calling the
-/// private reflected propagator.
+/// Quarter-period reflection is available only through the cold path, which
+/// finds the reflection and takes the half period where its error is too large.
 pub fn sector_ratio_with_options<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
@@ -6313,18 +6302,37 @@ where
     sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node)
 }
 
-pub(crate) fn sector_ratio_with_verified_reflection<X, P>(
+/// The Hill ratio with both legs propagated on the nodes that
+/// [`sector_ratio_with_reflection`] takes, for a problem with `τ*` at the
+/// middle of the half period.
+pub(crate) fn sector_ratio_at_middle<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
-    reflection: &VerifiedReflection,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    let place = SectorMatch::Reflection(&reflection.matrix);
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Middle)
+}
+
+/// [`sector_ratio_at_middle`] with the second leg taken as the image of the
+/// first one under `reflection`, `dim × dim`. What that leaves in the result is
+/// [`SectorDet::reflection_error`].
+pub(crate) fn sector_ratio_with_reflection<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    tol: f64,
+    options: SectorOptions,
+    reflection: &[f64],
+) -> Result<SectorDet, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let place = SectorMatch::Reflection(reflection);
     sector_ratio_impl(problem, pes, tol, options, place)
 }
 
@@ -6468,6 +6476,9 @@ where
 enum SectorMatch<'r> {
     /// At `τ*`, which is a node of the uniform mesh.
     Node,
+    /// At the middle, which is `τ*`. Every level has the nodes of the same
+    /// level with [`Self::Reflection`].
+    Middle,
     /// At the middle, where the second leg is the reflected first one.
     Reflection(&'r [f64]),
     /// At `τ*`, with a step length of its own on each side.
@@ -6579,11 +6590,12 @@ where
     }
     let quarter_reflection = match place {
         SectorMatch::Reflection(matrix) => Some(matrix),
-        SectorMatch::Node | SectorMatch::Corner => None,
+        SectorMatch::Node | SectorMatch::Middle | SectorMatch::Corner => None,
     };
     let half = 0.5 * problem.beta;
     let mut base_coarse = (problem.omega_max * half).ceil() as usize;
-    if (quarter_reflection.is_some() || options.integrator != SymplecticIntegrator::StormerTwoStep)
+    let at_middle = matches!(place, SectorMatch::Middle | SectorMatch::Reflection(_));
+    if (at_middle || options.integrator != SymplecticIntegrator::StormerTwoStep)
         && base_coarse % 2 == 1
     {
         base_coarse = base_coarse
@@ -6609,12 +6621,14 @@ where
         let at = problem.tau_star / half * coarse as f64;
         let n_star = match place {
             SectorMatch::Node => at.round() as usize,
-            SectorMatch::Reflection(_) => coarse / 2,
+            SectorMatch::Middle | SectorMatch::Reflection(_) => coarse / 2,
             SectorMatch::Corner => at.ceil() as usize,
         };
         let inside = match place {
             SectorMatch::Corner => problem.tau_star > 0.0 && problem.tau_star < half,
-            SectorMatch::Node | SectorMatch::Reflection(_) => n_star > 0 && n_star < coarse,
+            SectorMatch::Node | SectorMatch::Middle | SectorMatch::Reflection(_) => {
+                n_star > 0 && n_star < coarse
+            }
         };
         if !inside {
             return Err(SiError::value(format!(
@@ -6647,7 +6661,7 @@ where
             // to it is only the matched pair at this level.
             prop.ln_bar = 0.0;
             let mesh = match place {
-                SectorMatch::Node | SectorMatch::Reflection(_) => {
+                SectorMatch::Node | SectorMatch::Middle | SectorMatch::Reflection(_) => {
                     LegMesh::uniform(half, coarse * level, n_star * level)
                 }
                 SectorMatch::Corner => {

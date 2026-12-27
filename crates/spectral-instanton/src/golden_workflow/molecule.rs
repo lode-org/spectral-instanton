@@ -1177,7 +1177,7 @@ impl Molecule {
             Some(_) => minimum.clone(),
             None => harmonic_minimum(&minimum, &reactant.gradient, &reactant.hessian, &masses)?,
         };
-        let well = (&bottom[..], &reactant.hessian[..]);
+        let well = (&minimum[..], &bottom[..], &reactant.hessian[..]);
         let crossings = equivalent_crossings(&elements, masses_amu, well, &crossing)?;
         let mut molecule = Self {
             elements,
@@ -1970,11 +1970,19 @@ impl Molecule {
             }
         }
         if let Some(minimum) = self.crossings.undecided_minimum {
+            let doubt = if minimum.energy.is_finite() {
+                format!(
+                    "an image of the minimum is {:.1} kcal/mol higher on its harmonic surface and \
+                     counts as the same one",
+                    minimum.energy / KCAL_MOL
+                )
+            } else {
+                "the structure in the file of the minimum is symmetric and counts as such, but the \
+                 minimum of its harmonic surface is not"
+                    .to_string()
+            };
             warnings.push(format!(
-                "an image of the minimum is {:.1} kcal/mol higher on its harmonic surface and \
-                 counts as the same one: if the minimum is not symmetric, the rate is up to {:.0} \
-                 times too large",
-                minimum.energy / KCAL_MOL,
+                "{doubt}: if the minimum is not symmetric, the rate is up to {:.0} times too large",
                 minimum.excess.ceil()
             ));
         }
@@ -4195,34 +4203,43 @@ mod tests {
         assert_eq!(row(0.1), (1, None));
     }
 
-    /// The structure is on the harmonic surface of the symmetric minimum, 0.8 kcal/mol above it.
+    /// One bond is stretched in the structure of the file, in the minimum of its harmonic surface
+    /// 0.8 kcal/mol below it, or in both.
     #[test]
-    fn a_structure_beside_a_symmetric_minimum_keeps_all_crossings() {
-        let mut minimum = shipped("minimum");
-        let mut step = vec![0.0; 12];
-        step[3] = 0.088;
-        let rows = minimum.hessian_hartree_bohr2.chunks_exact(12);
-        minimum.gradient_hartree_bohr = rows.map(|row| exact_dot_f64(row, &step)).collect();
-        let energy = 0.5 * exact_dot_f64(&minimum.gradient_hartree_bohr, &step);
-        assert!((0.8..1.0).contains(&(energy / KCAL_MOL)), "{energy}");
-        minimum.coordinates_bohr[3] += step[3];
-        let [reactant, product] = ["reactant", "product"].map(shipped);
-        let at_minimum = (
-            minimum.elements.clone(),
-            minimum.coordinates_bohr.clone(),
-            State::of_point(minimum),
-        );
-        let at_crossing = (
-            reactant.elements.clone(),
-            reactant.coordinates_bohr.clone(),
-            [reactant, product].map(State::of_point),
-        );
-        let masses = [14.003_074, LIGHT, LIGHT, LIGHT];
-        let crossings = Molecule::new(&masses, at_minimum, at_crossing, None)
-            .unwrap()
-            .crossings;
-        assert_eq!(crossings.kinds[0].count, 3);
-        assert_eq!(crossings.undecided_minimum, None);
+    fn a_structure_beside_its_minimum_has_the_crossings_of_the_more_symmetric_one() {
+        let row = |structure: f64, bottom: f64| {
+            let mut minimum = shipped("minimum");
+            let mut step = vec![0.0; 12];
+            step[3] = structure - bottom;
+            let rows = minimum.hessian_hartree_bohr2.chunks_exact(12);
+            minimum.gradient_hartree_bohr = rows.map(|row| exact_dot_f64(row, &step)).collect();
+            minimum.coordinates_bohr[3] += structure;
+            let [reactant, product] = ["reactant", "product"].map(shipped);
+            let at_minimum = (
+                minimum.elements.clone(),
+                minimum.coordinates_bohr.clone(),
+                State::of_point(minimum),
+            );
+            let at_crossing = (
+                reactant.elements.clone(),
+                reactant.coordinates_bohr.clone(),
+                [reactant, product].map(State::of_point),
+            );
+            let masses = [14.003_074, LIGHT, LIGHT, LIGHT];
+            let molecule = Molecule::new(&masses, at_minimum, at_crossing, None).unwrap();
+            let count = molecule.crossings.kinds[0].count;
+            let warning = molecule.thermal_row(8_000.0, 1e-4).warning;
+            (count, warning.unwrap_or_default())
+        };
+        for (structure, bottom, crossings) in [(0.088, 0.0, 3), (0.088, 0.088, 1)] {
+            let (count, warning) = row(structure, bottom);
+            assert_eq!(count, crossings);
+            assert!(!warning.contains("not symmetric"), "{warning}");
+        }
+        let (count, warning) = row(0.0, 0.088);
+        assert_eq!(count, 3);
+        assert!(warning.contains("harmonic surface is not"), "{warning}");
+        assert!(warning.contains("up to 3 times too large"), "{warning}");
     }
 
     /// The return is that of one kind of crossing, and the missing integral that of the other.

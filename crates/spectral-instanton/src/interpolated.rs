@@ -21,13 +21,10 @@
 //! In a molecule that moves freely the gradient gives the Hessian along the
 //! rigid motions, so a point takes six products fewer than coordinates.
 //!
-//! The orbit search is the one of the caller's [`ColdCurvature`]. Its surface
-//! answers are kept and replayed when the determinant is formed again on more
-//! points, so the search is paid once.
+//! The orbit search is the one of the caller's [`ColdCurvature`]. It runs once,
+//! and every set of points takes the determinant on its orbit.
 
-use std::cell::RefCell;
 use std::f64::consts::PI;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use rgsafemath_core::{blue_norm2, dot2, Neumaier};
 use serde::{Deserialize, Serialize};
@@ -35,14 +32,14 @@ use serde::{Deserialize, Serialize};
 use crate::bound::publish_cold_split;
 use crate::chirp::ChirpMap;
 use crate::cold::{
-    orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem, CountedPes,
+    ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem, CountedPes, FoundOrbit,
 };
 use crate::counter::CallCounter;
 use crate::dct::cc_project;
 use crate::error::SiError;
 use crate::node_hessians::{measured_at, rigid_motions_are_free, NodeHessians};
 use crate::orbit_hessians::{self, LastOrbit};
-use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
@@ -99,12 +96,11 @@ pub struct InterpolatedRate {
 /// [`cold_ln_kappa_with_options`](crate::cold_ln_kappa_with_options) with the
 /// Hessians of the determinant interpolated along the orbit.
 ///
-/// The surface has to give the same answer to the same question, because the
-/// answers of the orbit search are used again. The strict route, the Jacobi
-/// flow, carried curvature and the Dirichlet-to-Neumann determinant are
-/// refused: they need the surface's own curvature or were not tested here. The
-/// route is refused with [`SiError::Coarse`] when the bar with the last change
-/// of `ln κ` is still above the target at 257 points.
+/// The strict route, the Jacobi flow, carried curvature and the
+/// Dirichlet-to-Neumann determinant are refused: they need the surface's own
+/// curvature or were not tested here. The route is refused with
+/// [`SiError::Coarse`] when the bar with the last change of `ln κ` is still
+/// above the target at 257 points.
 pub fn cold_ln_kappa_interpolated<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -114,7 +110,7 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
     interpolated_with_orbit(pes, system, beta, options, |_, _, _| Ok(()))
 }
 
-/// [`cold_ln_kappa_interpolated`] that hands out the orbit before each
+/// [`cold_ln_kappa_interpolated`] that hands out the orbit before its
 /// determinant, so also when its Morse index is refused.
 pub(crate) fn interpolated_with_orbit<P: Pes>(
     pes: &mut P,
@@ -157,9 +153,12 @@ fn converged<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
-    mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
-    let session = RefCell::new(Session::new(pes, system));
+    let orbit = FoundOrbit::with_options(pes, system, beta, options)?;
+    let (coeff, k_count, map) = orbit.path();
+    observe(coeff, k_count, map)?;
+    let mut fitted = Fitted::new(pes, system, &orbit)?;
     // `ln κ` at the last points that gave a rate. A change since then spans more
     // than one doubling where points in between gave none.
     let mut previous: Option<f64> = None;
@@ -168,56 +167,41 @@ fn converged<P: Pes>(
     let mut response: Option<f64> = None;
     let mut refusal: Option<SiError> = None;
     let mut above: Option<SiError> = None;
-    let mut searched = options.curvature;
-    let limit = options.ln_kappa_target;
-    for (level, &nodes) in LEVELS.iter().enumerate() {
+    for &nodes in &LEVELS {
         above = None;
-        session.borrow_mut().rewind();
-        let mut pass = options.reborrow(level == 0);
-        let attempt = orbit_rate(
-            &mut Interpolating(&session),
-            system,
-            beta,
-            &mut pass,
-            |coeff, k_count, map| {
-                observe(coeff, k_count, map)?;
-                session.borrow_mut().measure(coeff, k_count, map, nodes)
-            },
-        );
-        searched = pass.curvature;
-        match attempt {
+        fitted.measure(nodes)?;
+        match orbit.rate_with_options(&mut fitted, system, beta, options) {
             Ok(mut rate) => {
-                let session = session.borrow();
                 let change = previous.map(|before| (rate.log_kappa - before).abs());
-                let missed = response.map(|response| response * session.fit.missing);
+                let missed = response.map(|response| response * fitted.fit.missing);
                 previous = Some(rate.log_kappa);
-                response = change.map(|change| change / session.fit.added);
+                response = change.map(|change| change / fitted.fit.added);
                 refusal = None;
                 if let (Some(change), Some(missed)) = (change, missed) {
                     // Where the points before added nothing and these miss
                     // nothing, the product is no number and `max` takes the change.
                     let change = change.max(MISSING_MARGIN * missed);
-                    rate.forces += session.asked.gradient;
-                    match settled(rate, nodes, change, session.asked.hessian, limit) {
+                    rate.forces += fitted.asked.gradient;
+                    match settled(
+                        rate,
+                        nodes,
+                        change,
+                        fitted.asked.hessian,
+                        options.ln_kappa_target,
+                    ) {
                         Ok(found) => return Ok(found),
                         Err(error) => above = Some(error),
                     }
                 }
             }
             Err(error) => {
-                let final_refusal = {
-                    let session = session.borrow();
-                    session.path.is_none() || session.surface_refused
-                } || (nodes >= TRUSTED_REFUSAL && refusal.is_some());
-                if final_refusal {
-                    options.curvature = searched;
+                if fitted.surface_refused || (nodes >= TRUSTED_REFUSAL && refusal.is_some()) {
                     return Err(error);
                 }
                 refusal = Some(error);
             }
         }
     }
-    options.curvature = searched;
     Err(refusal.or(above).unwrap_or_else(|| {
         SiError::coarse(
             "fewer than three sets of points on the orbit gave a rate, so the error of the \
@@ -631,136 +615,45 @@ fn added_and_missing(measured: &[&[f64]], roots: &[f64]) -> Result<(f64, f64), S
     Ok((near + far, missing))
 }
 
-/// One surface answer.
-#[derive(Clone)]
-enum Answer {
-    Hessian(Result<Option<Vec<f64>>, SiError>),
-    Values(Result<PesDeriv, SiError>),
-    Product(Result<Vec<f64>, SiError>),
-    Directional(Result<DirectionalProduct, SiError>),
-}
-
-/// The surface, its recorded answers and the Hessians along the orbit.
-struct Session<'p, P> {
+/// The surface along its orbit, with the products answered from the Hessians at
+/// a few points of the path.
+struct Fitted<'p, P> {
     surface: &'p mut P,
-    roots: Vec<f64>,
-    /// Every answer of a pass in its order, with the hash of its question.
-    record: Vec<(u64, Answer)>,
-    next: usize,
-    /// Set by the first pass that converges an orbit.
-    path: Option<Path>,
+    path: Path,
     fit: HessianFit,
-    /// The orbit of this pass is found and its determinant is next.
-    on_orbit: bool,
-    /// Gradients and products since the orbit was found.
+    /// Gradients and products that the determinant took.
     asked: CallCounter,
     /// The surface refused a question about the determinant.
     surface_refused: bool,
 }
 
-impl<'p, P: Pes> Session<'p, P> {
-    fn new(surface: &'p mut P, system: &ColdSystem<'_>) -> Self {
-        let molecule = NodeHessians::turns_freely(&*surface, system.molecule);
-        Self {
+impl<'p, P: Pes> Fitted<'p, P> {
+    fn new(
+        surface: &'p mut P,
+        system: &ColdSystem<'_>,
+        orbit: &FoundOrbit,
+    ) -> Result<Self, SiError> {
+        let roots: Vec<f64> = system.masses.iter().map(|mass| mass.sqrt()).collect();
+        let (coeff, k_count, map) = orbit.path();
+        Ok(Self {
+            path: Path::new(&roots, coeff, k_count, map, LENGTH_SAMPLES, PATH_CELLS)?,
+            fit: HessianFit::new(NodeHessians::turns_freely(&*surface, system.molecule)),
             surface,
-            roots: system.masses.iter().map(|mass| mass.sqrt()).collect(),
-            record: Vec::new(),
-            next: 0,
-            path: None,
-            fit: HessianFit::new(molecule),
-            on_orbit: false,
             asked: CallCounter::default(),
             surface_refused: false,
-        }
+        })
     }
 
-    fn rewind(&mut self) {
-        self.next = 0;
-        self.on_orbit = false;
-    }
-
-    fn measure(
-        &mut self,
-        coeff: &[f64],
-        k_count: usize,
-        map: ChirpMap,
-        nodes: usize,
-    ) -> Result<(), SiError> {
-        if self.path.is_none() {
-            self.path = Some(Path::new(
-                &self.roots,
-                coeff,
-                k_count,
-                map,
-                LENGTH_SAMPLES,
-                PATH_CELLS,
-            )?);
-        }
-        if let Some(path) = &self.path {
-            self.surface.set_phase(Phase::Hill);
-            self.fit
-                .refine(&mut *self.surface, path, nodes, &mut self.asked)
-                .inspect_err(|_| self.surface_refused = true)?;
-        }
-        self.on_orbit = true;
-        Ok(())
-    }
-
-    /// The recorded answer to the same question at the same place of the pass,
-    /// or a new one from the surface. A pass that leaves the record drops the
-    /// rest of it.
-    fn answer(&mut self, question: u64, ask: impl FnOnce(&mut P) -> Answer) -> Answer {
-        if let Some((known, answer)) = self.record.get(self.next) {
-            if *known == question {
-                self.next += 1;
-                return answer.clone();
-            }
-        }
-        let answer = ask(&mut *self.surface);
-        if self.on_orbit {
-            self.asked.hessian += u64::from(matches!(
-                answer,
-                Answer::Product(_) | Answer::Directional(_)
-            ));
-            self.surface_refused |= matches!(
-                answer,
-                Answer::Values(Err(_)) | Answer::Product(Err(_)) | Answer::Directional(Err(_))
-            );
-        }
-        self.record.truncate(self.next);
-        self.record.push((question, answer.clone()));
-        self.next += 1;
-        answer
+    fn measure(&mut self, nodes: usize) -> Result<(), SiError> {
+        self.surface.set_phase(Phase::Hill);
+        self.fit
+            .refine(&mut *self.surface, &self.path, nodes, &mut self.asked)
     }
 }
 
-fn question(kind: u8, shape: [usize; 2], arrays: [&[f64]; 2]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    (kind, shape).hash(&mut hasher);
-    for value in arrays.into_iter().flatten() {
-        value.to_bits().hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-/// The surface that the cold solver sees: the recorded one, with the products
-/// on the orbit answered from the fit once the orbit is found.
-struct Interpolating<'s, 'p, P>(&'s RefCell<Session<'p, P>>);
-
-impl<P: Pes> Pes for Interpolating<'_, '_, P> {
+impl<P: Pes> Pes for Fitted<'_, P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
-        let asked = question(deriv, [n_geom, n_dof], [xs, &[]]);
-        let answer = self.0.borrow_mut().answer(asked, |surface| {
-            Answer::Values(Ok(surface.evaluate(xs, n_geom, n_dof, deriv)))
-        });
-        match answer {
-            Answer::Values(Ok(values)) => values,
-            _ => PesDeriv {
-                energy: vec![f64::NAN; n_geom],
-                gradient: None,
-                hessian: None,
-            },
-        }
+        self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }
 
     fn try_evaluate(
@@ -770,115 +663,56 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         n_dof: usize,
         deriv: u8,
     ) -> Result<PesDeriv, SiError> {
-        let asked = question(0x10 | deriv, [n_geom, n_dof], [xs, &[]]);
-        let answer = self.0.borrow_mut().answer(asked, |surface| {
-            Answer::Values(surface.try_evaluate(xs, n_geom, n_dof, deriv))
-        });
-        match answer {
-            Answer::Values(values) => values,
-            _ => Err(SiError::runtime("a replayed answer has another kind")),
-        }
+        self.surface
+            .try_evaluate(xs, n_geom, n_dof, deriv)
+            .inspect_err(|_| self.surface_refused = true)
     }
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-        let session = &mut *self.0.borrow_mut();
-        if let (true, Some(path)) = (session.on_orbit, &session.path) {
-            if let Some(product) = session.fit.product(path, x, v)? {
-                return Ok(product);
-            }
+        if let Some(product) = self.fit.product(&self.path, x, v)? {
+            return Ok(product);
         }
-        match session.answer(question(0x20, [x.len(), v.len()], [x, v]), |surface| {
-            Answer::Product(surface.product(x, v))
-        }) {
-            Answer::Product(product) => product,
-            _ => Err(SiError::runtime("a replayed answer has another kind")),
-        }
-    }
-
-    /// Nothing while the answers come from the fit or from the record.
-    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
-        let session = &mut *self.0.borrow_mut();
-        !session.on_orbit
-            && session.next == session.record.len()
-            && session.surface.expect_products(pairs)
-    }
-
-    fn expect_independent_products(
-        &mut self,
-        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
-    ) -> bool {
-        let session = &mut *self.0.borrow_mut();
-        !session.on_orbit
-            && session.next == session.record.len()
-            && session.surface.expect_independent_products(pairs)
-    }
-
-    /// The orbit search only: on the orbit the products of the fit are cheaper.
-    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-        let session = &mut *self.0.borrow_mut();
-        if session.on_orbit {
-            return Ok(None);
-        }
-        match session.answer(question(0x22, [x.len(), 0], [x, &[]]), |surface| {
-            Answer::Hessian(surface.whole_hessian(x))
-        }) {
-            Answer::Hessian(hessian) => hessian,
-            _ => Err(SiError::runtime("a replayed answer has another kind")),
-        }
-    }
-
-    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
-        let asked = question(0x21, [x.len(), v.len()], [x, v]);
-        match self.0.borrow_mut().answer(asked, |surface| {
-            Answer::Directional(surface.directional(x, v))
-        }) {
-            Answer::Directional(product) => product,
-            _ => Err(SiError::runtime("a replayed answer has another kind")),
-        }
+        self.asked.add_products(1);
+        self.surface
+            .product(x, v)
+            .inspect_err(|_| self.surface_refused = true)
     }
 
     /// The fit has no jet, so the determinant reads [`Self::product`].
     fn has_directional_second_derivative(&self) -> bool {
-        let session = self.0.borrow();
-        !session.on_orbit && session.surface.has_directional_second_derivative()
+        false
     }
 
     fn curvature_without_surface_calls(&self) -> bool {
-        let session = self.0.borrow();
-        session.on_orbit || session.surface.curvature_without_surface_calls()
+        true
     }
 
     fn curvature_depends_on_phase(&self) -> bool {
-        self.0.borrow().surface.curvature_depends_on_phase()
+        self.surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {
-        self.0.borrow().surface.values_without_surface_calls()
+        self.surface.values_without_surface_calls()
     }
 
     fn set_phase(&mut self, phase: Phase) {
-        self.0.borrow_mut().surface.set_phase(phase);
+        self.surface.set_phase(phase);
     }
 
     fn generation(&self) -> u64 {
-        self.0.borrow().surface.generation()
-    }
-
-    fn linear_product(&self) -> bool {
-        let session = self.0.borrow();
-        !session.on_orbit && session.surface.linear_product()
+        self.surface.generation()
     }
 
     fn spatial_dimension(&self) -> Option<usize> {
-        self.0.borrow().surface.spatial_dimension()
+        self.surface.spatial_dimension()
     }
 
     fn periodic(&self) -> bool {
-        self.0.borrow().surface.periodic()
+        self.surface.periodic()
     }
 
     fn rigid_symmetry(&self, x: &[f64], masses: &[f64]) -> Result<RigidSymmetry, SiError> {
-        self.0.borrow().surface.rigid_symmetry(x, masses)
+        self.surface.rigid_symmetry(x, masses)
     }
 }
 
@@ -887,6 +721,7 @@ mod tests {
     use super::*;
     use crate::cold::{cold_ln_kappa_with_options, CertifyOptions};
     use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+    use crate::pes::DirectionalProduct;
     use crate::{coupled_masses, dense_hessian, directional_force, CoupledWell, Dual, KB_DEFAULT};
 
     /// [`CoupledWell`] with a count of every call.

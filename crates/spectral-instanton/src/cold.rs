@@ -7157,28 +7157,15 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
 
 /// [`cold_ln_kappa_with_orbit`], which leaves [`ColdCurvature::Surface`] in the
 /// options when the search fell back to it.
-pub(crate) fn orbit_rate<P: Pes>(
+fn orbit_rate<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    observed_rate(
-        pes,
-        system,
-        beta,
-        options,
-        RateControls {
-            sector_options: sector_det::SectorOptions::default(),
-            symmetry: QuarterSymmetry::HalfPeriod,
-            preconditioner: ColdPreconditioner::Saddle,
-            solver: BorderedSolver::default(),
-        },
-        HillHessian::SectorProducts,
-        observe,
-    )
-    .map(|(rate, _)| rate)
+    let (controls, hill) = (RateControls::default(), HillHessian::SectorProducts);
+    observed_rate(pes, system, beta, options, controls, hill, observe).map(|(rate, _)| rate)
 }
 
 /// Forwards every call to `inner` and counts gradients and Hessian-vector
@@ -7417,7 +7404,9 @@ pub fn cold_ln_kappa_with_preconditioner<P: Pes>(
     .map(|(rate, _)| rate)
 }
 
-/// The controls of a rate that are not part of [`ColdOptions`].
+/// The controls of a rate that are not part of [`ColdOptions`]. [`Default`] is
+/// what [`cold_ln_kappa_with_options`] uses.
+#[derive(Default)]
 struct RateControls<'s> {
     sector_options: sector_det::SectorOptions,
     symmetry: QuarterSymmetry,
@@ -7425,155 +7414,187 @@ struct RateControls<'s> {
     solver: BorderedSolver<'s>,
 }
 
+impl RateControls<'_> {
+    /// Refuses what has no meaning together, before the surface is called.
+    fn check(&self, options: &ColdOptions<'_>) -> Result<(), SiError> {
+        let (sector_options, symmetry) = (self.sector_options, self.symmetry);
+        if options.fluctuation == ColdFluctuation::DtnPanels {
+            if options.certify.strict {
+                return Err(SiError::dtn(DtnRefusal::StrictCertification));
+            }
+            if symmetry != QuarterSymmetry::HalfPeriod
+                || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep
+                || options.determinant != ColdDeterminant::UniformStormer
+                || options.certify.jacobi_flow
+            {
+                return Err(SiError::dtn(DtnRefusal::ShootingControls));
+            }
+        }
+        if options.determinant == ColdDeterminant::ChirpLogDomain
+            && (options.estimate.fairgrieve_jepson || sector_options.fairgrieve_jepson)
+        {
+            return Err(SiError::value(
+                "the chirp log-domain determinant does not accept Fairgrieve-Jepson deflation",
+            ));
+        }
+        if options.determinant == ColdDeterminant::ChirpLogDomain
+            && (symmetry != QuarterSymmetry::HalfPeriod
+                || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep)
+        {
+            return Err(SiError::value(
+                "the chirp log-domain determinant requires half-period symmetry and default sector options",
+            ));
+        }
+        if options.curvature == ColdCurvature::Interpolated && options.certify.strict {
+            return Err(SiError::value(
+                "strict certification needs an orbit search with surface or carried curvature",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// An accepted orbit, on which the rate can be taken with more than one set of
+/// Hessians.
+pub(crate) struct FoundOrbit {
+    orbit: ColdOrbit,
+    /// The search with modelled Hessians that was given up for this one.
+    abandoned: Option<CarriedFallback>,
+}
+
+impl FoundOrbit {
+    /// The orbit of [`cold_ln_kappa_with_options`]. A search with modelled
+    /// Hessians that is refused is repeated with those of the surface, and
+    /// [`ColdCurvature::Surface`] is then left in the options.
+    pub(crate) fn with_options<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        options: &mut ColdOptions<'_>,
+    ) -> Result<Self, SiError> {
+        Self::search(pes, system, beta, options, &mut RateControls::default())
+    }
+
+    fn search<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        options: &mut ColdOptions<'_>,
+        controls: &mut RateControls<'_>,
+    ) -> Result<Self, SiError> {
+        controls.check(options)?;
+        let preconditioner = controls.preconditioner;
+        let mut solver = std::mem::take(&mut controls.solver);
+        let mut abandoned = None;
+        if options.curvature != ColdCurvature::Surface {
+            let mut counted = CountedPes::new(&mut *pes);
+            let linear = Linear {
+                solver,
+                ..Linear::default()
+            };
+            let refused = match cold_orbit_with_linear(
+                &mut counted,
+                system,
+                beta,
+                options,
+                preconditioner,
+                linear,
+            ) {
+                Ok(orbit) => {
+                    return Ok(Self {
+                        orbit,
+                        abandoned: None,
+                    })
+                }
+                Err(refused) => *refused,
+            };
+            options.curvature = ColdCurvature::Surface;
+            abandoned = Some(CarriedFallback {
+                reason: refused.error.to_string(),
+                forces: counted.counter.gradient,
+                hvps: counted.counter.hessian,
+            });
+            // The refusal returns the bordered solver, so the search on the
+            // surface keeps its configuration.
+            solver = refused.linear.solver;
+        }
+        let linear = Linear {
+            solver,
+            ..Linear::default()
+        };
+        let orbit = cold_orbit_with_linear(pes, system, beta, options, preconditioner, linear)
+            .map_err(|refused| refused.error)?;
+        Ok(Self { orbit, abandoned })
+    }
+
+    /// The coefficients of the path, how many cosines they have for each
+    /// coordinate, and the map of its time.
+    pub(crate) fn path(&self) -> (&[f64], usize, ChirpMap) {
+        let point = &self.orbit.point;
+        (&point.coeff, point.k_count, point.map)
+    }
+
+    /// The rate of [`cold_ln_kappa_with_options`] on this orbit, with the
+    /// Hessians of `pes`.
+    pub(crate) fn rate_with_options<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        options: &ColdOptions<'_>,
+    ) -> Result<ColdRate, SiError> {
+        let (controls, hill) = (RateControls::default(), HillHessian::SectorProducts);
+        self.rate(pes, system, beta, options, &controls, hill)
+            .map(|(rate, _)| rate)
+    }
+
+    fn rate<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        options: &ColdOptions<'_>,
+        controls: &RateControls<'_>,
+        hill: HillHessian,
+    ) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
+        let mut sector_options = controls.sector_options;
+        if options.estimate.fairgrieve_jepson {
+            sector_options.fairgrieve_jepson = true;
+        }
+        let params = FinishParams {
+            system,
+            orbit: &self.orbit,
+            beta,
+            tol: options.accuracy()?.share(),
+            strict: options.certify.strict,
+            limit: options.ln_kappa_target,
+            principal_axes: options.principal_axes,
+            sector_options,
+            symmetry: controls.symmetry,
+            determinant: options.determinant,
+            fluctuation: options.fluctuation,
+            curvature: options.curvature,
+            flow_gate: options.certify.jacobi_flow,
+        };
+        let (mut rate, certificate) = finish_with_hill(pes, params, hill)?;
+        rate.carried_fallback.clone_from(&self.abandoned);
+        Ok((rate, certificate))
+    }
+}
+
 fn observed_rate<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
-    controls: RateControls<'_>,
+    mut controls: RateControls<'_>,
     hill: HillHessian,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
-    let RateControls {
-        sector_options,
-        symmetry,
-        preconditioner,
-        solver,
-    } = controls;
-    if options.fluctuation == ColdFluctuation::DtnPanels {
-        if options.certify.strict {
-            return Err(SiError::dtn(DtnRefusal::StrictCertification));
-        }
-        if symmetry != QuarterSymmetry::HalfPeriod
-            || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep
-            || options.determinant != ColdDeterminant::UniformStormer
-            || options.certify.jacobi_flow
-        {
-            return Err(SiError::dtn(DtnRefusal::ShootingControls));
-        }
-    }
-    if options.determinant == ColdDeterminant::ChirpLogDomain
-        && (options.estimate.fairgrieve_jepson || sector_options.fairgrieve_jepson)
-    {
-        return Err(SiError::value(
-            "the chirp log-domain determinant does not accept Fairgrieve-Jepson deflation",
-        ));
-    }
-    if options.determinant == ColdDeterminant::ChirpLogDomain
-        && (symmetry != QuarterSymmetry::HalfPeriod
-            || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep)
-    {
-        return Err(SiError::value(
-            "the chirp log-domain determinant requires half-period symmetry and default sector options",
-        ));
-    }
-    let curvature = options.curvature;
-    if curvature == ColdCurvature::Interpolated && options.certify.strict {
-        return Err(SiError::value(
-            "strict certification needs an orbit search with surface or carried curvature",
-        ));
-    }
-    let orbit = match curvature {
-        ColdCurvature::Surface => cold_orbit_with_linear(
-            pes,
-            system,
-            beta,
-            options,
-            preconditioner,
-            Linear {
-                solver,
-                run: 0,
-                correctors: 0,
-                corrector: 0,
-                step: 0,
-                solves: 0,
-                resumed: None,
-                mirror: None,
-                #[cfg(test)]
-                shadows: Vec::new(),
-            },
-        )
-        .map_err(|refused| refused.error)?,
-        ColdCurvature::Carried | ColdCurvature::Interpolated => {
-            // `counted` borrows `pes`. Ending the block drops that borrow
-            // before the surface fallback, and the refusal returns the
-            // bordered solver so the fallback keeps its configuration.
-            let (attempt, abandoned) = {
-                let mut counted = CountedPes::new(&mut *pes);
-                let attempt = cold_orbit_with_linear(
-                    &mut counted,
-                    system,
-                    beta,
-                    options,
-                    preconditioner,
-                    Linear {
-                        solver,
-                        run: 0,
-                        correctors: 0,
-                        corrector: 0,
-                        step: 0,
-                        solves: 0,
-                        resumed: None,
-                        mirror: None,
-                        #[cfg(test)]
-                        shadows: Vec::new(),
-                    },
-                );
-                (attempt, counted.counter)
-            };
-            match attempt {
-                Ok(orbit) => orbit,
-                Err(refused) => {
-                    options.curvature = ColdCurvature::Surface;
-                    let (mut rate, certificate) = observed_rate(
-                        pes,
-                        system,
-                        beta,
-                        options,
-                        RateControls {
-                            sector_options,
-                            symmetry,
-                            preconditioner,
-                            solver: refused.linear.solver,
-                        },
-                        hill,
-                        observe,
-                    )?;
-                    rate.carried_fallback = Some(CarriedFallback {
-                        reason: refused.error.to_string(),
-                        forces: abandoned.gradient,
-                        hvps: abandoned.hessian,
-                    });
-                    return Ok((rate, certificate));
-                }
-            }
-        }
-    };
-    observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
-    let tol = options.accuracy()?.share();
-    let mut sector_options = sector_options;
-    if options.estimate.fairgrieve_jepson {
-        sector_options.fairgrieve_jepson = true;
-    }
-    finish_with_hill(
-        pes,
-        FinishParams {
-            system,
-            orbit: &orbit,
-            beta,
-            tol,
-            strict: options.certify.strict,
-            limit: options.ln_kappa_target,
-            principal_axes: options.principal_axes,
-            sector_options,
-            symmetry,
-            determinant: options.determinant,
-            fluctuation: options.fluctuation,
-            curvature: options.curvature,
-            flow_gate: options.certify.jacobi_flow,
-        },
-        hill,
-    )
+    let found = FoundOrbit::search(pes, system, beta, options, &mut controls)?;
+    let (coeff, k_count, map) = found.path();
+    observe(coeff, k_count, map)?;
+    found.rate(pes, system, beta, options, &controls, hill)
 }
 
 /// [`cold_ln_kappa_with_options`] with the bordered corrector's linear

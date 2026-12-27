@@ -333,6 +333,10 @@ impl<P: Pes> Pes for ChartedPes<'_, P> {
         self.inner.has_directional_second_derivative()
     }
 
+    fn values_without_surface_calls(&self) -> bool {
+        self.inner.values_without_surface_calls()
+    }
+
     fn set_phase(&mut self, phase: Phase) {
         self.inner.set_phase(phase);
     }
@@ -569,6 +573,10 @@ impl<O: Pes> Pes for SurrogateView<'_, O> {
         self.gp.has_directional_second_derivative()
     }
 
+    fn values_without_surface_calls(&self) -> bool {
+        self.gp.values_without_surface_calls()
+    }
+
     fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
     }
@@ -598,15 +606,28 @@ struct TrueBatch {
     gradient: Vec<f64>,
 }
 
+/// The first orbit batch of a pass and its last two. The engine tests its last
+/// orbit only between the nodes, so the nodes are in the batch before.
+#[derive(Default)]
+struct OrbitBatches(Vec<TrueBatch>);
+
+impl OrbitBatches {
+    fn keep(&mut self, batch: TrueBatch) {
+        if self.0.len() == 3 {
+            self.0.remove(1);
+        }
+        self.0.push(batch);
+    }
+}
+
 /// The true surface, for one validation pass: every call the engine makes is
-/// answered by the oracle and counted, and the first and last orbit batches
-/// are kept so a failed pass can add its true points to the fit.
+/// answered by the oracle and counted, and the first orbit batch and the last
+/// two are kept so a failed pass can add its true points to the fit.
 pub struct TrueView<'a, O: Pes> {
     gp: &'a mut GpCurvaturePes<O>,
     phase: Phase,
     failure: Option<SiError>,
-    first: Option<TrueBatch>,
-    last: Option<TrueBatch>,
+    batches: OrbitBatches,
     pub forces: u64,
     pub products: u64,
     calls: u64,
@@ -620,8 +641,7 @@ impl<'a, O: Pes> TrueView<'a, O> {
             gp,
             phase: Phase::Saddle,
             failure: None,
-            first: None,
-            last: None,
+            batches: OrbitBatches::default(),
             forces: 0,
             products: 0,
             calls: 0,
@@ -664,21 +684,12 @@ impl<O: Pes> Pes for TrueView<'_, O> {
             self.latch("value");
         } else if self.phase == Phase::Orbit && deriv >= 1 {
             if let Some(gradient) = &got.gradient {
-                let batch = TrueBatch {
+                self.batches.keep(TrueBatch {
                     xs: xs.to_vec(),
                     n: n_geom,
                     energy: got.energy.clone(),
                     gradient: gradient.clone(),
-                };
-                if self.first.is_none() {
-                    self.first = Some(TrueBatch {
-                        xs: batch.xs.clone(),
-                        n: batch.n,
-                        energy: batch.energy.clone(),
-                        gradient: batch.gradient.clone(),
-                    });
-                }
-                self.last = Some(batch);
+                });
             }
         }
         got
@@ -1327,7 +1338,7 @@ fn validation_pass<O: Pes>(
     };
     let failure = view.failure.take();
     let (true_forces, true_products) = (view.forces, view.products);
-    let (first, last) = (view.first.take(), view.last.take());
+    let batches = std::mem::take(&mut view.batches);
     drop(view);
     if let Some(failure) = failure {
         return Err(failure);
@@ -1347,7 +1358,7 @@ fn validation_pass<O: Pes>(
     let mut added = 0;
     if !passed {
         let before = gp.stats.observations;
-        for batch in [first, last].into_iter().flatten() {
+        for batch in batches.0 {
             gp.learn_points(&batch.xs, batch.n, &batch.energy, &batch.gradient);
         }
         added = (gp.stats.observations - before) as usize;
@@ -1416,6 +1427,23 @@ mod tests {
         good[0] = 1.0;
         good[3] = 1.0;
         assert!(LinearChart::new(origin, good, 2).is_err());
+    }
+
+    #[test]
+    fn a_pass_keeps_its_first_orbit_batch_and_its_last_two() {
+        let mut batches = OrbitBatches::default();
+        let mut kept = Vec::new();
+        for n in 1..=5 {
+            batches.keep(TrueBatch {
+                xs: vec![0.0; n],
+                n,
+                energy: vec![0.0; n],
+                gradient: vec![0.0; n],
+            });
+            kept.push(batches.0.iter().map(|batch| batch.n).collect::<Vec<_>>());
+        }
+        let expected: [&[usize]; 5] = [&[1], &[1, 2], &[1, 2, 3], &[1, 3, 4], &[1, 4, 5]];
+        assert_eq!(kept, expected);
     }
 
     #[test]

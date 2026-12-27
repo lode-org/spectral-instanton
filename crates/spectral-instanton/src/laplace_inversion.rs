@@ -94,7 +94,7 @@ pub struct AtEnergy {
 
 /// `beta` of the sample `j` in the interval around `centre`.
 fn place(centre: f64, j: usize) -> f64 {
-    exp_certified(centre + HALF_WIDTH * (j as f64 * PI / INTERVALS as f64).cos())
+    exp_certified(centre + HALF_WIDTH * cospi_certified(j as f64 / INTERVALS as f64))
 }
 
 impl AtEnergy {

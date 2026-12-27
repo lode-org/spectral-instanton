@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ndarray::Array2;
 use readcon_core::helpers::symbol_to_atomic_number;
-use rgsafemath_core::{blue_norm2, exact_dot_f64};
+use rgsafemath_core::{blue_norm2, repro_dot};
 use serde::Deserialize;
 
 use super::{
@@ -195,7 +195,7 @@ impl PotlibcStates {
         Ok((
             local.energy,
             columns
-                .map(|column| exact_dot_f64(&column.to_vec(), &slope))
+                .map(|column| repro_dot(&column.to_vec(), &slope))
                 .collect(),
             split.reduce(&mass_weighted(&local.hessian, &self.masses)?),
         ))
@@ -218,7 +218,7 @@ impl PotlibcStates {
             let mut step = vec![0.0; n];
             for (k, curvature) in curvatures.iter().enumerate() {
                 let mode: Vec<f64> = modes.iter().skip(k).step_by(n).copied().collect();
-                let length = exact_dot_f64(&mode, &gradient) / curvature.abs();
+                let length = repro_dot(&mode, &gradient) / curvature.abs();
                 step.iter_mut()
                     .zip(&mode)
                     .for_each(|(s, m)| *s += length * m);
@@ -246,7 +246,7 @@ impl PotlibcStates {
             let n = slope.len();
             let normal: Vec<f64> = other_slope.iter().zip(&slope).map(|(p, r)| p - r).collect();
             // The multiplier that makes the gradient along the seam smallest.
-            let share = -exact_dot_f64(&slope, &normal) / exact_dot_f64(&normal, &normal);
+            let share = -repro_dot(&slope, &normal) / repro_dot(&normal, &normal);
             let mut matrix = vec![0.0; (n + 1) * (n + 1)];
             let mut force = vec![0.0; n + 1];
             for i in 0..n {
@@ -279,7 +279,7 @@ impl PotlibcStates {
             let rows = split.internal.rows().into_iter();
             let change: Vec<f64> = rows
                 .zip(&self.masses)
-                .map(|(row, mass)| exact_dot_f64(&row.to_vec(), &internal) / mass.sqrt())
+                .map(|(row, mass)| repro_dot(&row.to_vec(), &internal) / mass.sqrt())
                 .collect();
             let size = blue_norm2(&change);
             if !size.is_finite() {

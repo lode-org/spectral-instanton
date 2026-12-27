@@ -700,7 +700,13 @@ pub(super) fn path_fluctuations(
         let own = row_major(&twisted(&panels, &hop.rigid, beta)?);
         let logs: Vec<f64> = linalg::eigvalsh_values(&own, hop.modes)?
             .iter()
-            .map(|value| if *value > 0.0 { value.ln() } else { f64::NAN })
+            .map(|value| {
+                if *value > 0.0 {
+                    ln_certified(*value)
+                } else {
+                    f64::NAN
+                }
+            })
             .collect();
         log_det_g_rigid_path += repro_sum(&logs);
         let inertia = row_major(&twisted(&panels, &turns(place, masses)?, beta)?);

@@ -9,7 +9,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exp_certified, ln_certified, repro_sum};
+use rgsafemath_core::{atan2_certified, exp_certified, ln_certified, repro_sum};
 
 use crate::error::SiError;
 use crate::linalg;
@@ -182,7 +182,10 @@ impl Rotor {
                 repro_sum(&terms)
             };
             let (real, imaginary) = (part(f64::cos), -part(f64::sin));
-            (real.hypot(imaginary) / sum, imaginary.atan2(real))
+            (
+                real.hypot(imaginary) / sum,
+                atan2_certified(imaginary, real),
+            )
         })
     }
 

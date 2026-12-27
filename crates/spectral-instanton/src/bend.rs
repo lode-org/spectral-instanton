@@ -64,7 +64,7 @@ use crate::step_error::Orbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 use rgsafemath_core::{
     acos_certified, atan2_certified, cospi_certified, exp_certified, ln_certified,
-    sincospi_certified,
+    log_sinh_positive, sincospi_certified,
 };
 
 /// Start of every refusal of an integral over a soft mode next to the
@@ -721,16 +721,15 @@ impl<'p, P: Pes> Ring<'p, P> {
         let mut log_prefactor =
             linalg::lu_logabs(&gram(&frame.rigid, RIGID, &generators, RIGID), RIGID)?
                 - 0.5 * factor.logabs
-                + 0.5 * values[0].abs().ln();
+                + 0.5 * ln_certified(values[0].abs());
         for value in &values[1..d - RIGID] {
             let angle = self.step * value.abs().sqrt();
             log_prefactor += if angle < 1e-6 {
                 0.0
             } else if *value > 0.0 {
-                // `ln(sinh(x)/x)` without overflow.
-                -(angle + (-(-2.0 * angle).exp()).ln_1p() - (2.0 * angle).ln())
+                ln_certified(angle) - log_sinh_positive(angle)
             } else if angle < PI {
-                (angle / angle.sin()).ln()
+                ln_certified(angle / angle.sin())
             } else {
                 return Err(SiError::runtime(
                     "a second mode at the saddle is unstable at a fixed bend",
@@ -1372,13 +1371,13 @@ pub(crate) fn shift_at_rest<P: Pes>(
         };
         let end = ray.end(REST_FALL)?;
         let [first, second] = ray.integrate(end.radius, REST_ORDERS)?;
-        coarse += first.exp();
-        sum += second.exp();
-        beyond += end.beyond.exp();
+        coarse += exp_certified(first);
+        sum += exp_certified(second);
+        beyond += exp_certified(end.beyond);
     }
     // A harmonic bend gives `1/curvature` on every ray.
-    let shift = (curvature * sum / REST_RAYS.len() as f64).ln();
-    let error = (coarse / sum).ln().abs() + beyond / sum;
+    let shift = ln_certified(curvature * sum / REST_RAYS.len() as f64);
+    let error = ln_certified(coarse / sum).abs() + beyond / sum;
     if !(shift + error).is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),

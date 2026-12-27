@@ -23,7 +23,7 @@
 //! enclosure, and none covers the truncation of the series in `ħ`.
 
 use crate::cbe::saddle_modes;
-use crate::chirp::ChirpMap;
+use crate::chirp::{cosine_series, ChirpMap};
 use crate::cold::{cold_path, ColdSystem};
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
@@ -32,7 +32,9 @@ use crate::log_domain::softplus;
 use crate::pes::{CallTally, Pes};
 use crate::spectral::PI;
 use rgmin::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
-use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, log_sum_exp_certified};
+use rgsafemath_core::{
+    cospi_certified, exp_certified, ln_certified, log_sum_exp_certified, sincospi_certified,
+};
 
 /// Zero-parameter conformal/drift Padé-[1/1] second quantum period
 /// `W_2^dyn(E) = W_2(E) / [1 + max(0, W_{2,‡} - W_2(E))]`.
@@ -170,13 +172,11 @@ pub(crate) fn raised_curvature(
     // `dφ/dτ` and the squared speed above that of the higher motion.
     let motion = |phi: f64| -> Result<(f64, f64), SiError> {
         let rate = omega / map.inverse(phi)?.g;
-        let mut speed2 = 0.0;
-        for (a, mass) in masses.iter().enumerate() {
-            let slope: f64 = (1..k_count)
-                .map(|k| k as f64 * coeff[k * d + a] * (k as f64 * phi).sin())
-                .sum();
-            speed2 += mass * (slope * rate).powi(2);
-        }
+        let slopes = cosine_series(coeff, k_count, d, map, phi, 1);
+        let parts = slopes.iter().zip(masses);
+        let speed2: f64 = parts
+            .map(|(slope, mass)| mass * (slope * rate).powi(2))
+            .sum();
         Ok((rate, speed2 - 2.0 * rise))
     };
     let mut ends = vec![];
@@ -212,12 +212,12 @@ pub(crate) fn raised_curvature(
     let mut sum = 0.0;
     for (at, weight) in quad.phi.iter().zip(&quad.weight) {
         // The inverse square roots at both ends go into the sine.
-        let angle = PI * (at - 0.5);
-        let phi = 0.5 * (from + to) + 0.5 * (to - from) * angle.sin();
+        let (sine, cosine) = sincospi_certified(at - 0.5);
+        let phi = 0.5 * (from + to) + 0.5 * (to - from) * sine;
         let (rate, left) = motion(phi)?;
         if left > 0.0 {
             let slowed = ((left + 2.0 * rise) / left).sqrt();
-            sum += weight * PI * angle.cos() * (to - from) / rate * vss(phi) * slowed;
+            sum += weight * PI * cosine * (to - from) / rate * vss(phi) * slowed;
         }
     }
     finite(sum, "the curvature moment of a higher path").map(Some)

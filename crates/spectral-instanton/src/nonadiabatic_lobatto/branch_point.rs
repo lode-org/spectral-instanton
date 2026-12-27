@@ -29,6 +29,8 @@
 
 use std::f64::consts::PI;
 
+use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
+
 use super::dtn::{path_fluctuations, DtnTwoPanelResult, Fluctuations, SurfacePart, SweepMesh};
 use super::path_hessian::only_diagonal;
 use super::noise::TakenHessians;
@@ -146,7 +148,7 @@ fn real_time_average(delta: f64) -> Result<f64, SiError> {
     let rule = gauss_legendre_rule(16)?;
     let value = |x: f64| {
         let size = 1.0_f64.hypot(delta * x * x);
-        x * (0.5 * (size + 1.0)).sqrt() / size * (-0.5 * x.powi(4)).exp()
+        x * (0.5 * (size + 1.0)).sqrt() / size * exp_certified(-0.5 * x.powi(4))
     };
     let (mut from, mut width) = (0.0, (0.5 / delta.sqrt()).min(0.25));
     let mut sum = 0.0;
@@ -496,7 +498,8 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
                 )));
             }
             let log = |derivatives: &[f64; 5]| {
-                derivatives[0] - 0.5 * derivatives[2].ln() + next_order_of(derivatives).ln_1p()
+                derivatives[0] - 0.5 * ln_certified(derivatives[2])
+                    + ln1p_certified(next_order_of(derivatives))
             };
             let hbar = self.pair.hbar;
             let time = path.time + place * spacing;
@@ -509,7 +512,7 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
             return Ok(Minimum {
                 tau,
                 hop,
-                log_rate_times_zr: leading + next_order.ln_1p(),
+                log_rate_times_zr: leading + ln1p_certified(next_order),
                 next_order,
                 error: (log(&derivatives) - log(&fewer)).abs(),
                 determinant: there.determinant,
@@ -618,9 +621,9 @@ fn rate_in_front<R: Pes, P: Pes>(
     let log_rate = log_rate_times_zr - reactant.log_partition;
     Ok(LobattoGoldenRate {
         orbit: orbit.clone(),
-        rate: log_rate.exp(),
+        rate: exp_certified(log_rate),
         log_rate,
-        rate_times_zr: log_rate_times_zr.exp(),
+        rate_times_zr: exp_certified(log_rate_times_zr),
         log_rate_times_zr,
         tau_curvature: found.curvature,
         log_partition: reactant.log_partition,

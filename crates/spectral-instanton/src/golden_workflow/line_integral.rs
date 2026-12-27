@@ -25,7 +25,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
 
 use super::diabatic::log_sum;
 use super::line_paths::{CrossingLines, LinePath};
@@ -54,7 +54,7 @@ fn ln_uniform(z: f64) -> f64 {
         return 0.0;
     }
     if z < OSCILLATES {
-        return 2.0_f64.ln();
+        return ln_certified(2.0);
     }
     let decay = 4.0 / 3.0 * z.max(0.0).powf(1.5);
     let size = z.abs().max(1e-12);
@@ -129,7 +129,7 @@ impl<'a> Integral<'a> {
                     .sum()
             })
             .sum();
-        transmission.ln_1p()
+        ln1p_certified(transmission)
     }
 
     /// `ln` of the rate of a path by steepest descent.

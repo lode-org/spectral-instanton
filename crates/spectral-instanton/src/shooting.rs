@@ -1964,10 +1964,14 @@ fn border_log_factor(
             .enumerate()
             .map(|(at, value)| value / lengths[at / n_remove] / lengths[at % n_remove])
             .collect();
-        let scale: f64 = lengths.iter().map(|length| 2.0 * length.ln()).sum();
+        let scale: f64 = lengths
+            .iter()
+            .map(|length| 2.0 * ln_certified(*length))
+            .sum();
         Ok(scale + linalg::lu_logabs(&unit, n_remove)?)
     };
-    let factor = log_det(&period)? - log_det(&section)? - 2.0 * n_remove as f64 * beta.ln();
+    let factor =
+        log_det(&period)? - log_det(&section)? - 2.0 * n_remove as f64 * ln_certified(beta);
     if !factor.is_finite() {
         return Err(SiError::runtime("the border normalization vanished"));
     }

@@ -699,7 +699,7 @@ fn report(
     }
     if let Some(frequency) = system.closed_frequency() {
         // One vibration gives `exp(-K (1 - cos(w t)) / w^2)` with the second derivative `K`.
-        let remaining = (-2.0 * surface.width() / frequency.powi(2)).exp();
+        let remaining = exp_certified(-2.0 * surface.width() / frequency.powi(2));
         if remaining > LARGEST_RETURN {
             return Err(GeneralizedNaRefusal::NoDecay {
                 remaining,

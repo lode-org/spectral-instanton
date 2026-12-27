@@ -2961,7 +2961,7 @@ mod tests {
     use super::super::fixed_energy::thermal_density;
     use super::super::{csv_cells, fixed_energy, input_range::require_warm, instanton, Model};
     use super::*;
-    use rgsafemath_core::exact_sum_f64;
+    use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
     use crate::spin_boson::log_vibrational_partition;
     use crate::workflow::EngineEval;
 

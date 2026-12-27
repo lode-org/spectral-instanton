@@ -4,6 +4,7 @@
 //! the reactants once every row is known. `ln_kappa` and `recommended` stay as
 //! they are: no measure is known that tells where the first order is enough.
 
+use rgsafemath_core::ln_certified;
 use serde::{Deserialize, Serialize};
 
 use super::rate_constant::{relaxed_reactants, Fragments, RateConstantConfig, ReactantConfig};
@@ -789,7 +790,9 @@ pub(super) fn finish(
         summary.bar.orbits = Some(through.bar + change.fold(0.0, f64::max));
         (whole, leading) = (with - base.ln_kappa, without - base.ln_kappa);
         resummation = with - linear;
-        summary.path = Some((through.terms.orbits_whole / through.terms.orbits).ln());
+        summary.path = Some(ln_certified(
+            through.terms.orbits_whole / through.terms.orbits,
+        ));
         summary.saddle = Some(through.terms.top_first);
         summary.crossover_shape = Some(leading);
     } else {

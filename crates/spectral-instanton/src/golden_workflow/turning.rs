@@ -17,7 +17,7 @@
 
 use std::cell::Cell;
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
+use rgsafemath_core::{repro_dot, repro_sum};
 
 use crate::error::SiError;
 use crate::linalg;
@@ -168,7 +168,7 @@ impl Frame {
     pub fn new(crossing: &[f64], masses: &[f64], rigid_modes: usize) -> Result<Self, SiError> {
         let masses: Vec<f64> = masses.iter().step_by(3).copied().collect();
         let mut frame = Self {
-            total: exact_sum_f64(&masses),
+            total: repro_sum(&masses),
             masses,
             reference: Vec::new(),
             shape: Shape::Body(0.0),
@@ -188,7 +188,7 @@ impl Frame {
     fn centred(&self, x: &[f64]) -> Vec<Vector> {
         let centre = [0, 1, 2].map(|k| {
             let along: Vec<f64> = x.iter().skip(k).step_by(3).copied().collect();
-            exact_dot_f64(&along, &self.masses) / self.total
+            repro_dot(&along, &self.masses) / self.total
         });
         atoms(x)
             .map(|atom| [0, 1, 2].map(|k| atom[k] - centre[k]))
@@ -264,11 +264,11 @@ impl Turning<'_> {
             .flat_map(|(u, r)| [0, 1, 2].map(|k| u[k] - r[k]))
             .collect();
         let rows = self.hessian.chunks_exact(d);
-        let pull: Vec<f64> = rows.map(|row| exact_dot_f64(row, &moved)).collect();
-        let energy = exact_sum_f64(&[
+        let pull: Vec<f64> = rows.map(|row| repro_dot(row, &moved)).collect();
+        let energy = repro_sum(&[
             self.energy,
-            exact_dot_f64(self.gradient, &moved),
-            0.5 * exact_dot_f64(&pull, &moved),
+            repro_dot(self.gradient, &moved),
+            0.5 * repro_dot(&pull, &moved),
         ]);
         // The derivative in the frame without the turn of the atoms, and then with it.
         let straight: Vec<Vector> = atoms(&pull)
@@ -440,6 +440,7 @@ impl Pes for Turning<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgsafemath_core::exact_dot_f64;
 
     /// Any quadratic form, with the forces and torques that a free molecule does not have.
     fn form(d: usize) -> (Vec<f64>, Vec<f64>) {

@@ -329,7 +329,7 @@ impl Shape {
                 "the uniform rate is not positive with these orbits",
             ));
         }
-        Ok(lead + sum.ln())
+        Ok(lead + ln_certified(sum))
     }
 
     /// That sum over `e^lead`, and `lead`.

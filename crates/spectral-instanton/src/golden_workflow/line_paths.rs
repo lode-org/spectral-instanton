@@ -19,7 +19,7 @@
 //! `W = int ds sqrt(2 (V - E))`. It is at most one, so a path that turns back with a larger decay
 //! on the product carries no rate. Such paths go over a barrier of the product.
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified};
+use rgsafemath_core::{blue_norm2, exp_certified, expm1_certified, repro_dot};
 
 use crate::diabatic_states::Polynomial;
 use crate::pes::{Pes, PesDeriv};
@@ -116,7 +116,7 @@ impl<'a> Line<'a> {
         if self.stretch == 0.0 {
             return self.length * part;
         }
-        self.length * (self.stretch * part).exp_m1() / self.stretch.exp_m1()
+        self.length * expm1_certified(self.stretch * part) / expm1_certified(self.stretch)
     }
 
     fn place(&self, s: f64) -> Vec<f64> {
@@ -135,12 +135,9 @@ impl<'a> Line<'a> {
             .state
             .hessian(&x)
             .chunks_exact(e.len())
-            .map(|row| exact_dot_f64(row, e))
+            .map(|row| repro_dot(row, e))
             .collect();
-        [
-            exact_dot_f64(&self.state.gradient(&x), e),
-            exact_dot_f64(&bend, e),
-        ]
+        [repro_dot(&self.state.gradient(&x), e), repro_dot(&bend, e)]
     }
 
     /// Where a path of `energy` turns. With `to_the_end` the state has to stay below this
@@ -308,7 +305,7 @@ impl<'a> CrossingLines<'a> {
         let slope: Vec<f64> = (gradient.iter().zip(masses))
             .map(|(g, mass)| -g / mass.sqrt())
             .collect();
-        let onward = -exact_dot_f64(&away, &slope).signum();
+        let onward = -repro_dot(&away, &slope).signum();
         let product = |sign: f64| {
             let slope: Vec<f64> = slope.iter().map(|g| sign * g).collect();
             let line = Line::new(
@@ -368,7 +365,7 @@ impl<'a> CrossingLines<'a> {
     /// The path of one energy along the product with this place in the list. `level` is
     /// `ln((E - V_min) / (V_crossing - E))`.
     pub(super) fn path(&'a self, product: usize, level: f64) -> Option<LinePath<'a>> {
-        let energy = self.bottom + (self.top - self.bottom) / (1.0 + (-level).exp());
+        let energy = self.bottom + (self.top - self.bottom) / (1.0 + exp_certified(-level));
         self.path_of(product, energy)
     }
 

@@ -3,7 +3,7 @@
 //! Atoms of one element trade places, and the structure may be reflected as well. The masses
 //! do not count, so the isotopes of an element are equal here.
 
-use rgsafemath_core::exact_dot_f64;
+use rgsafemath_core::repro_dot;
 
 use crate::error::SiError;
 
@@ -110,8 +110,8 @@ fn rearrangements_of_well(
     let energy = |image: Vec<f64>| {
         let step: Vec<f64> = image.iter().zip(minimum).map(|(a, b)| a - b).collect();
         let rows = hessian.chunks_exact(step.len());
-        let force: Vec<f64> = rows.map(|row| exact_dot_f64(row, &step)).collect();
-        0.5 * exact_dot_f64(&force, &step)
+        let force: Vec<f64> = rows.map(|row| repro_dot(row, &step)).collect();
+        0.5 * repro_dot(&force, &step)
     };
     rearrangements_within(NEAR_PLACE, elements, None, minimum)
         .into_iter()

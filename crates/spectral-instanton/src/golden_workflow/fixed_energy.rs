@@ -4,7 +4,9 @@ use std::cell::Cell;
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{
+    atan2_certified, atan_certified, exp_certified, expm1_certified, ln_certified, repro_sum,
+};
 use serde::Serialize;
 
 use super::{
@@ -270,7 +272,7 @@ pub(super) fn level_scatter(
             let empty = -expm1_certified(-beta * omega);
             let turn = omega * time;
             size *= empty / empty.hypot(2.0 * filled.sqrt() * (0.5 * turn).sin());
-            phase -= (filled * turn.sin()).atan2(1.0 - filled * turn.cos());
+            phase -= atan2_certified(filled * turn.sin(), 1.0 - filled * turn.cos());
         }
         (size, phase)
     };
@@ -292,11 +294,11 @@ pub(super) fn level_scatter(
             let share = if k == 0 { 0.5 } else { 1.0 };
             let window = exp_certified(-0.5 * (time * width).powi(2));
             let classical = (beta / beta.hypot(time)).powf(power);
-            let angle = phase - power * (time / beta).atan();
+            let angle = phase - power * atan_certified(time / beta);
             let angle = angle + time * (energy + beta * width * width);
             share * size * classical * window * turn(angle)
         });
-        exact_sum_f64(&terms.collect::<Vec<_>>())
+        repro_sum(&terms.collect::<Vec<_>>())
     };
     let smooth = sum(0..end, f64::cos);
     let levels = sum(end..count + 1, f64::cos).hypot(sum(end..count + 1, f64::sin));

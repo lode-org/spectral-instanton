@@ -9,7 +9,7 @@ mod free_bend;
 
 pub use free_bend::FreeBend;
 use ndarray::Array2;
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64};
+use rgsafemath_core::{blue_norm2, repro_dot, repro_sum};
 use serde::Serialize;
 
 use super::molecule::State;
@@ -185,7 +185,7 @@ impl Local {
         let mut gap = None;
         if let ([_, slope], [first, second]) = (slopes.as_slice(), states.as_slice()) {
             let normal: Vec<f64> = slope.iter().zip(&gradient).map(|(p, r)| p - r).collect();
-            let share = -exact_dot_f64(&gradient, &normal) / exact_dot_f64(&normal, &normal);
+            let share = -repro_dot(&gradient, &normal) / repro_dot(&normal, &normal);
             let other = split.reduce(&mass_weighted(&second.hessian, masses)?);
             hessian = &hessian * (1.0 - share) + &other * share;
             add(&mut gradient, share, &normal);
@@ -216,9 +216,9 @@ impl Local {
         let mut step = vec![0.0; n];
         if let Some((slope, value)) = &self.gap {
             let mut normal = slope.clone();
-            let share = exact_dot_f64(slope, &along) / exact_dot_f64(&along, &along);
+            let share = repro_dot(slope, &along) / repro_dot(&along, &along);
             add(&mut normal, -share, &along);
-            add(&mut step, -value / exact_dot_f64(&normal, slope), &normal);
+            add(&mut step, -value / repro_dot(&normal, slope), &normal);
             leave_out(&normal);
         }
         let matrix = across.dot(&self.hessian).dot(&across);
@@ -226,14 +226,12 @@ impl Local {
         for (k, curvature) in curvatures.iter().enumerate() {
             if *curvature > softest {
                 let mode: Vec<f64> = modes.iter().skip(k).step_by(n).copied().collect();
-                let length = exact_dot_f64(&mode, &self.gradient) / curvature;
+                let length = repro_dot(&mode, &self.gradient) / curvature;
                 add(&mut step, -length, &mode);
             }
         }
         let rows = self.split.internal.rows().into_iter();
-        Ok(rows
-            .map(|row| exact_dot_f64(&row.to_vec(), &step))
-            .collect())
+        Ok(rows.map(|row| repro_dot(&row.to_vec(), &step)).collect())
     }
 }
 
@@ -241,7 +239,7 @@ impl Local {
 fn inside(split: &RigidSplit, direction: &[f64]) -> Vec<f64> {
     let columns = split.internal.columns().into_iter();
     columns
-        .map(|column| exact_dot_f64(&column.to_vec(), direction))
+        .map(|column| repro_dot(&column.to_vec(), direction))
         .collect()
 }
 
@@ -272,8 +270,8 @@ impl<'a> Vibrations<'a> {
         });
         if let Some(unit) = &normal {
             let rows = matrix.rows().into_iter();
-            let along: Vec<f64> = rows.map(|row| exact_dot_f64(&row.to_vec(), unit)).collect();
-            let both = exact_dot_f64(&along, unit);
+            let along: Vec<f64> = rows.map(|row| repro_dot(&row.to_vec(), unit)).collect();
+            let both = repro_dot(&along, unit);
             for ((i, j), value) in matrix.indexed_iter_mut() {
                 *value += both * unit[i] * unit[j] - along[i] * unit[j] - unit[i] * along[j];
             }
@@ -283,7 +281,7 @@ impl<'a> Vibrations<'a> {
         for (k, curvature) in curvatures.iter().enumerate() {
             let mode: Vec<f64> = vectors.iter().skip(k).step_by(n).copied().collect();
             // The vibrations are at right angles to the normal.
-            let is_normal = |unit: &Vec<f64>| exact_dot_f64(unit, &mode).powi(2) > 0.5;
+            let is_normal = |unit: &Vec<f64>| repro_dot(unit, &mode).powi(2) > 0.5;
             if normal.as_ref().is_some_and(is_normal) {
                 continue;
             }
@@ -291,7 +289,7 @@ impl<'a> Vibrations<'a> {
                 return Err(SiError::value("the energy curves down along a vibration"));
             }
             let rows = split.internal.rows().into_iter();
-            let direction = rows.map(|row| exact_dot_f64(&row.to_vec(), &mode));
+            let direction = rows.map(|row| repro_dot(&row.to_vec(), &mode));
             modes.push((curvature.sqrt(), direction.collect()));
         }
         Ok(Self {
@@ -378,7 +376,7 @@ impl<'a> Vibrations<'a> {
             let excess = match ends.as_slice() {
                 [(_, one), (_, two)] => {
                     let harmonic = 0.5 * frequency.powi(2) * square;
-                    Some(beta * exact_sum_f64(&[0.5 * one, 0.5 * two, -self.rest, -harmonic]))
+                    Some(beta * repro_sum(&[0.5 * one, 0.5 * two, -self.rest, -harmonic]))
                 }
                 _ => None,
             };
@@ -414,7 +412,7 @@ impl<'a> Vibrations<'a> {
     /// Energy of the lowest level: that at the center with half a quantum of each vibration.
     pub fn lowest_level(&self) -> f64 {
         let halves = self.modes.iter().map(|(frequency, _)| 0.5 * frequency);
-        exact_sum_f64(&std::iter::once(self.rest).chain(halves).collect::<Vec<_>>())
+        repro_sum(&std::iter::once(self.rest).chain(halves).collect::<Vec<_>>())
     }
 }
 
@@ -426,6 +424,7 @@ fn mean_square(frequency: f64, beta: f64) -> f64 {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use rgsafemath_core::exact_dot_f64;
 
     /// An energy with its derivatives as differences.
     pub(in crate::golden_workflow) fn state(energy: &dyn Fn(&[f64]) -> f64, x: &[f64]) -> State {

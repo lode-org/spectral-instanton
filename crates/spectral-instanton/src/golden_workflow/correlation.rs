@@ -11,7 +11,7 @@
 use std::f64::consts::{LN_2, PI, SQRT_2};
 
 use faer::c64;
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{cospi_certified, exp_certified, ln_certified, repro_dot, repro_sum};
 
 use crate::error::SiError;
 use crate::linalg;
@@ -181,7 +181,7 @@ impl Correlation {
             let slopes: Vec<f64> = (0..n)
                 .map(|mode| {
                     let direction: Vec<f64> = (0..n).map(|i| directions[i * n + mode]).collect();
-                    exact_dot_f64(&direction, gradient)
+                    repro_dot(&direction, gradient)
                 })
                 .collect();
             let frequency = |k: &f64| match k.abs().sqrt() {
@@ -312,7 +312,7 @@ impl Correlation {
         let time = bisect(low, high, before);
         let hop = self.hop(time).ok()?;
         let n = hop.len();
-        let row = |k: usize| exact_dot_f64(&self.directions[k * n..(k + 1) * n], &hop);
+        let row = |k: usize| repro_dot(&self.directions[k * n..(k + 1) * n], &hop);
         Some((time, (0..n).map(row).collect()))
     }
 
@@ -426,7 +426,7 @@ impl Correlation {
         let weights: Vec<f64> = (0..2 * PERIODS)
             .map(|part| {
                 let values = (0..count).map(|k| modulus(place(part * count + k)));
-                exact_sum_f64(&values.collect::<Vec<_>>())
+                repro_sum(&values.collect::<Vec<_>>())
             })
             .collect();
         let periods = weights[1..].windows(2);
@@ -497,7 +497,7 @@ impl Correlation {
                 let pull = pulls[state][k];
                 let first = 0.5 * (1.0 - square * pull * pull);
                 let second = -square * pull * first;
-                let place = exact_sum_f64(
+                let place = repro_sum(
                     &(0..n)
                         .map(|i| direction(state, i, k) * hop[i])
                         .collect::<Vec<_>>(),
@@ -511,8 +511,8 @@ impl Correlation {
             }
         }
         let answer = linalg::solve(&stiffness, n, &change).ok()?;
-        terms.push(exact_dot_f64(&change, &answer));
-        Some(exact_sum_f64(&terms)).filter(|curvature| curvature.is_finite())
+        terms.push(repro_dot(&change, &answer));
+        Some(repro_sum(&terms)).filter(|curvature| curvature.is_finite())
     }
 
     /// Logarithm of the integral of `C(s + i t)` over `t`, to the end of the first decay.
@@ -550,13 +550,13 @@ impl Correlation {
                     let fade = if decayed || part <= 0.5 {
                         1.0
                     } else {
-                        (PI * (part - 0.5)).cos().powi(2)
+                        cospi_certified(part - 0.5).powi(2)
                     };
                     let share = if k == 0 || k == intervals { 0.5 } else { 1.0 };
                     share * fade * exp_certified(log.log_modulus() - start.log) * angle.cos()
                 })
                 .collect();
-            2.0 * exact_sum_f64(&values) * end / intervals as f64
+            2.0 * repro_sum(&values) * end / intervals as f64
         };
         let [mut intervals, most] = INTERVALS;
         let mut last = sum(intervals);
@@ -607,23 +607,23 @@ pub(super) fn without_free_bends(
     let n = gradient.len();
     let (curvatures, directions) = linalg::eigh(hessian, n)?;
     let mode = |k: usize| -> Vec<f64> { (0..n).map(|i| directions[i * n + k]).collect() };
-    let force = |k: usize| exact_dot_f64(&mode(k), gradient).powi(2);
+    let force = |k: usize| repro_dot(&mode(k), gradient).powi(2);
     let has_force = |k: usize| force(k) > (-curvatures[k]).powf(1.5);
     let (downward, kept): (Vec<usize>, Vec<usize>) = (0..n).partition(|k| curvatures[*k] < 0.0);
     let along: f64 = downward.iter().map(|k| force(*k)).sum();
-    let falls = !asked && along > 0.5 * exact_dot_f64(gradient, gradient);
+    let falls = !asked && along > 0.5 * repro_dot(gradient, gradient);
     if downward.is_empty() || kept.is_empty() || falls || downward.into_iter().any(has_force) {
         return Ok(None);
     }
     let kept: Vec<Vec<f64>> = kept.into_iter().map(mode).collect();
     Ok(Some(surfaces.map(|(energy, gradient, hessian)| {
         let rows: Vec<&[f64]> = hessian.chunks_exact(n).collect();
-        let bent = |b: &[f64]| -> Vec<f64> { rows.iter().map(|r| exact_dot_f64(r, b)).collect() };
+        let bent = |b: &[f64]| -> Vec<f64> { rows.iter().map(|r| repro_dot(r, b)).collect() };
         let bent: Vec<Vec<f64>> = kept.iter().map(|b| bent(b)).collect();
-        let slopes = kept.iter().map(|a| exact_dot_f64(a, gradient)).collect();
+        let slopes = kept.iter().map(|a| repro_dot(a, gradient)).collect();
         let within = kept
             .iter()
-            .flat_map(|a| bent.iter().map(|b| exact_dot_f64(a, b)))
+            .flat_map(|a| bent.iter().map(|b| repro_dot(a, b)))
             .collect();
         (energy, slopes, within)
     })))

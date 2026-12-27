@@ -986,6 +986,7 @@ pub(super) fn thermal_cells(row: &CrossingThermalRecord) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::crossed_lines::airy;
+    use rgsafemath_core::exact_sum_f64;
 
     const REACTANT: [f64; 9] = [
         848.04, 853.84, 1121.78, 1122.13, 1229.91, 1238.5, 2676.06, 2683.03, 2685.26,

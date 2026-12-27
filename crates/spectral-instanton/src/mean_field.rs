@@ -15,9 +15,13 @@
 //! The path goes there and back, so the Hessian splits in an even and an odd half. The even
 //! one has the unstable mode, and the odd one that of the shift in imaginary time.
 
+use std::f64::consts::LN_2;
 use std::ops::AddAssign;
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, ln_certified};
+use rgsafemath_core::{
+    cospi_certified, exp_certified, expm1_certified, ln_certified, log_sinh_positive, repro_dot,
+    repro_sum,
+};
 
 use crate::error::SiError;
 use crate::linalg;
@@ -109,7 +113,8 @@ fn bead(a: f64, d: f64) -> [Matrix; 6] {
     let mut out = [[0.0; 16]; 6];
     for (state, sign) in [1.0, -1.0].into_iter().enumerate() {
         let b = sign * a;
-        let single = [(-b).exp(), -sign * (-b).exp(), 0.0, (-b).exp(), 0.0, 0.0];
+        let alone = exp_certified(-b);
+        let single = [alone, -sign * alone, 0.0, alone, 0.0, 0.0];
         let hops = [
             change[0] - b * change[1],
             sign * (b * change[1] - change[1] - b * b * change[2]),
@@ -159,7 +164,7 @@ fn trace(a: &Matrix, b: &Matrix) -> f64 {
 fn normalized(mut matrix: Matrix, size: &mut f64) -> Matrix {
     let largest = matrix.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
     matrix.iter_mut().for_each(|v| *v /= largest);
-    size.add_assign(largest.ln());
+    size.add_assign(ln_certified(largest));
     matrix
 }
 
@@ -193,12 +198,12 @@ fn electronic(a: &[f64], d: &[f64], rows: usize) -> Trace {
         after.push((next, size));
     }
     after.reverse();
-    let ln = trace(&before[n].0, &one).ln() + before[n].1;
+    let ln = ln_certified(trace(&before[n].0, &one)) + before[n].1;
     let mut slopes = Vec::with_capacity(n);
     let mut bends = vec![[[0.0; 2]; 2]; rows * n];
     for i in 0..n {
         let around = times(&after[i + 1].0, &before[i].0);
-        let size = (after[i + 1].1 + before[i].1 - ln).exp();
+        let size = exp_certified(after[i + 1].1 + before[i].1 - ln);
         let of = |k: usize| size * trace(&beads[i][k], &around);
         slopes.push([of(1), of(2)]);
         if i >= rows {
@@ -210,7 +215,7 @@ fn electronic(a: &[f64], d: &[f64], rows: usize) -> Trace {
             let mut chain = normalized(times(&before[i].0, &beads[i][p + 1]), &mut size);
             for j in i + 1..n {
                 let closed = times(&after[j + 1].0, &chain);
-                let scale = (size + after[j + 1].1).exp();
+                let scale = exp_certified(size + after[j + 1].1);
                 for q in 0..2 {
                     let value = scale * trace(&beads[j][q + 1], &closed);
                     bends[i * n + j][p][q] = value;
@@ -320,7 +325,7 @@ impl<S: TwoStates> MeanField<'_, S> {
             for k in 0..dim {
                 let back = at(i, k) - at(last, k);
                 energies.push(0.5 * spring * back * back);
-                gradient[i * dim + k] = exact_sum_f64(&[
+                gradient[i * dim + k] = repro_sum(&[
                     spring * back,
                     spring * (at(i, k) - at(next, k)),
                     step * point.mean.gradient[k],
@@ -357,7 +362,7 @@ impl<S: TwoStates> MeanField<'_, S> {
             }
         }
         Ok(Ring {
-            action: exact_sum_f64(&energies),
+            action: repro_sum(&energies),
             gradient,
             blocks,
         })
@@ -399,7 +404,7 @@ impl<S: TwoStates> MeanField<'_, S> {
             }
             let step: Vec<f64> = modes
                 .chunks_exact(size)
-                .map(|row| exact_dot_f64(row, &forces))
+                .map(|row| repro_dot(row, &forces))
                 .collect();
             let square = |values: &[f64]| values.iter().map(|v| v * v).sum::<f64>();
             let extent = (0..dim).map(|k| {
@@ -420,7 +425,7 @@ impl<S: TwoStates> MeanField<'_, S> {
             }
             let (odd, _) = linalg::eigh(&sector(-1.0), size)?;
             let jumps = (0..n * dim).map(|i| y[i] - y[(i + n * dim - dim) % (n * dim)]);
-            let jumps = exact_sum_f64(&jumps.map(|jump| jump * jump).collect::<Vec<_>>());
+            let jumps = repro_sum(&jumps.map(|jump| jump * jump).collect::<Vec<_>>());
             let shift = odd
                 .iter()
                 .enumerate()
@@ -444,7 +449,7 @@ impl<S: TwoStates> MeanField<'_, S> {
             ]);
             return Ok(Stationary {
                 half,
-                ln_rate: exact_sum_f64(&parts),
+                ln_rate: repro_sum(&parts),
             });
         }
         Err(SiError::value(
@@ -493,11 +498,8 @@ impl<S: TwoStates> MeanField<'_, S> {
         let own = beta * self.factor * self.states.coupling(start.hop).energy.abs();
         let partition = |beads: usize| {
             let step = beta / beads as f64;
-            let part = |w: &f64| {
-                let half = beads as f64 * (0.5 * step * w).asinh();
-                half + (-(-2.0 * half).exp()).ln_1p()
-            };
-            exact_sum_f64(&frequencies.iter().map(part).collect::<Vec<_>>())
+            let part = |w: &f64| log_sinh_positive(beads as f64 * (0.5 * step * w).asinh()) + LN_2;
+            repro_sum(&frequencies.iter().map(part).collect::<Vec<_>>())
         };
         let mut ring = self.search(&self.golden(start, beads, beta), beta, own)?;
         let mut coarse = ring.ln_rate + partition(beads);
@@ -516,7 +518,7 @@ impl<S: TwoStates> MeanField<'_, S> {
             if too_large(2 * beads) {
                 return Err(SiError::value(format!(
                     "the mean-field rate still changes by {:.0} % at {beads} beads",
-                    100.0 * change.exp_m1().abs()
+                    100.0 * expm1_certified(change).abs()
                 )));
             }
             coarse = fine;
@@ -595,11 +597,11 @@ impl<S: TwoStates> MeanField<'_, S> {
         for _ in 0..STEPS {
             let ring = self.ring(&y.repeat(RESTING), beta, 1)?;
             let wave = |order: usize| -> Vec<f64> {
-                let phase = |j: usize| (2.0 * PI * (order * j) as f64 / RESTING as f64).cos();
+                let phase = |j: usize| cospi_certified((2 * order * j) as f64 / RESTING as f64);
                 let cell = |row: usize, column: usize| {
                     let all = (0..RESTING)
                         .map(|j| phase(j) * ring.blocks[row * RESTING * dim + j * dim + column]);
-                    exact_sum_f64(&all.collect::<Vec<_>>())
+                    repro_sum(&all.collect::<Vec<_>>())
                 };
                 (0..dim * dim).map(|k| cell(k / dim, k % dim)).collect()
             };
@@ -607,7 +609,7 @@ impl<S: TwoStates> MeanField<'_, S> {
             let mut distance = 0.0;
             for (k, curvature) in curvatures.iter().enumerate() {
                 let mode: Vec<f64> = modes.iter().skip(k).step_by(dim).copied().collect();
-                let force = -exact_dot_f64(&mode, &ring.gradient[..dim]);
+                let force = -repro_dot(&mode, &ring.gradient[..dim]);
                 let up = if k == 0 { -1.0 } else { 1.0 };
                 let length = up * force / curvature.abs();
                 distance += RESTING as f64 * (force * length).abs();

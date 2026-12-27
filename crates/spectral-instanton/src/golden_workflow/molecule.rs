@@ -40,9 +40,9 @@ use crate::nonadiabatic_lobatto::{
     harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_rate,
     lobatto_golden_rule_sparse_rate, log_rigid_factor, mass_weighted, minimum_offset,
     na_tst_and_wc_rate, per_root_mass, raised_by_noise, reactant_partition, rigid_part, row_major,
-    CrossingPoint, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate,
-    NearbyHessians, PathCurvatureOptions, PlacedHessian, ReactantCheck, ReactantWell, RigidSplit,
-    RIGID_FORCE,
+    CrossingPoint, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
+    NaTstWcRate, NearbyHessians, PathCurvatureOptions, PlacedHessian, ReactantCheck, ReactantWell,
+    RigidSplit, RIGID_FORCE,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
@@ -1457,10 +1457,7 @@ impl Molecule {
                     let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
                     Ok(Solved {
-                        log: channel.log_internal_flux(&path, beta)
-                            + channel.log_rigid(&path, beta)
-                            - partition.log
-                            - per_second,
+                        log: path.log_rate_times_zr - partition.log - per_second,
                         error: path
                             .error
                             .total()
@@ -2392,15 +2389,9 @@ impl<'a> Channel<'a> {
         }
     }
 
-    /// The path on the quadratic surfaces in closed form, where they have one.
+    /// The path on the quadratic surfaces in closed form, where they have one, as one in space.
     fn closed_start(&self, beta: f64) -> Option<Start> {
-        closed_path(&self.internal, beta)
-    }
-
-    /// The path on the quadratic surfaces, or a free fall where they have none.
-    fn crossing_start(&self, beta: f64) -> Start {
-        self.closed_start(beta)
-            .unwrap_or_else(|| self.free_fall(beta))
+        Some(self.placed(closed_path(&self.internal, beta)?))
     }
 
     /// A hop at the crossing point and the turning points of the free fall from there.
@@ -2592,8 +2583,9 @@ impl<'a> Channel<'a> {
                 found.map_err(|error| {
                     if self.frame.was_lost() {
                         SiError::runtime(format!(
-                            "{error}. On the way the atoms came close to a line, where the quadratic \
-                             surfaces of a bent molecule cannot be turned onto the crossing point"
+                            "{error}. The search for the path came to atoms close to a line, where the \
+                             quadratic surfaces of a bent molecule cannot be turned onto the \
+                             crossing point"
                         ))
                     } else {
                         error
@@ -2618,18 +2610,19 @@ impl<'a> Channel<'a> {
         Ok(found)
     }
 
-    /// `ln` of the factor of the rigid motions that a partition function has for the hop.
+    /// `ln` of the factor of the rigid motions that the flux of a path has. The molecule turns
+    /// as the whole path, whose two ends can differ by a rotation.
     fn log_rigid(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {
-        log_rigid_factor(path.dtn.rigid_modes, path.dtn.log_det_g_rigid_hop, beta)
+        log_rigid_factor(path.dtn.rigid_modes, path.dtn.log_det_g_rigid_path, beta)
     }
 
     /// `ln` of the part of the rotation that the energy contains, for a molecule that turns as
-    /// the hop. Not a number where the hop is no molecule.
+    /// the whole path. Not a number where the path is no molecule.
     fn log_rotation(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {
         if self.rotation == Rotation::Without {
             return 0.0;
         }
-        Rotor::of_atoms(path.orbit.hop(), &self.masses)
+        Rotor::of_inertia(&path.dtn.inertia_path)
             .and_then(|rotor| rotor.log_partition(self.rotation))
             .map_or(f64::NAN, |turning| turning(beta))
     }
@@ -2788,17 +2781,27 @@ impl<'a> Channel<'a> {
         if depth == 0.0 {
             return Excess::Small(0.0);
         }
+        // The differences need the elements of `path`, which can be finer than the first ones.
+        let options = LobattoGoldenOptions {
+            element_shares: Some(ElementLengths::of_path(&path.orbit).shares()),
+            keep_coarse: true,
+            ..self.options(beta)
+        };
+        // The inertia of the whole path is not a number on some paths, that at the hop always is.
+        let internal = |path: &LobattoGoldenRate, beta: f64| {
+            let gram = path.dtn.log_det_g_rigid_hop;
+            path.log_rate_times_zr - log_rigid_factor(path.dtn.rigid_modes, gram, beta)
+        };
         let start = Start::of_path(path, beta);
         let log = |step: f64| {
             let beta = beta * (1.0 + step);
             // The path at `beta` is a start too, but not a good one where it changes fast.
-            let start = self
-                .closed_start(beta)
-                .map_or_else(|| start.clone(), |closed| self.placed(closed));
-            self.search(start, beta, coupling, &self.options(beta))
-                .map(|path| self.log_internal_flux(&path, beta))
+            let mut starts = self.closed_start(beta).into_iter().chain([start.clone()]);
+            let path =
+                starts.find_map(|start| self.search(start, beta, coupling, &options).ok())?;
+            Some(internal(&path, beta))
         };
-        let (Ok(colder), Ok(hotter)) = (log(MEAN_ENERGY_STEP), log(-MEAN_ENERGY_STEP)) else {
+        let (Some(colder), Some(hotter)) = (log(MEAN_ENERGY_STEP), log(-MEAN_ENERGY_STEP)) else {
             return if depth.min(beta * below) > ln_certified(LARGEST_EXCESS) {
                 Excess::PathBelowMinimum(below)
             } else if depth.is_finite() {
@@ -2808,7 +2811,7 @@ impl<'a> Channel<'a> {
             };
         };
         let slope = (colder - hotter) / (2.0 * MEAN_ENERGY_STEP);
-        let middle = self.log_internal_flux(path, beta);
+        let middle = internal(path, beta);
         let curvature = exact_sum_f64(&[colder, hotter, -2.0 * middle]) / MEAN_ENERGY_STEP.powi(2);
         // In units of `k_B T`.
         let above = -slope - beta * lowest;
@@ -3154,6 +3157,22 @@ mod tests {
         assert_eq!(row.status, "ok", "{:?}", row.refusal);
     }
 
+    /// The first elements are too long for a path at this temperature, so the two paths of the
+    /// mean energy need those of the rate.
+    #[test]
+    fn a_cold_rate_has_a_mean_energy_on_its_own_elements() {
+        let molecule = steep_pyramid(0, 0.1);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 15.0);
+        let path = instanton(channel, beta, 1e-4).unwrap();
+        let first = ElementLengths::of(&channel.options(beta)).count();
+        assert!(ElementLengths::of_path(&path.orbit).count() > first);
+        assert!(matches!(
+            channel.excess(&path, beta, 1e-4),
+            Excess::BelowLevel(_)
+        ));
+    }
+
     /// Close to the lowest temperature with a path, its energy falls without end, and there is
     /// no mean energy because the next path is missing.
     #[test]
@@ -3172,7 +3191,7 @@ mod tests {
             let beta = 1.0 / (KB_HARTREE * temperature);
             channel.closed_start(beta).is_some_and(|start| {
                 channel
-                    .search(channel.placed(start), beta, 1e-4, &channel.options(beta))
+                    .search(start, beta, 1e-4, &channel.options(beta))
                     .is_ok()
             })
         };
@@ -3198,7 +3217,7 @@ mod tests {
     fn shifted_pyramid(depth: f64) -> Molecule {
         let mut molecule = pyramid([LIGHT; 3], false);
         let channel = &molecule.channels(Rotation::Without).unwrap()[0];
-        let (_, level) = channel.internal[0].bottom().unwrap();
+        let level = channel.lowest_levels(&mut Cost::default()).0.unwrap();
         let shift = level + depth - 0.5 * exact_sum_f64(&molecule.frequencies);
         for state in &mut molecule.crossed {
             state.energy -= shift;
@@ -3336,6 +3355,32 @@ mod tests {
             let off = (leading.product_time - expected.product_time) / beta;
             assert!(off.abs() < 1e-6, "{curvature}: {off}");
         }
+    }
+
+    /// The moments are the second derivatives of the action of a separate closed path by the
+    /// turn between its two ends, in the units of the masses and in bohr. Those of the hop are
+    /// up to 8 % larger.
+    #[test]
+    fn a_path_turns_with_the_moment_of_inertia_of_all_of_it() {
+        let molecule = pyramid([LIGHT; 3], false);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 295.0);
+        let path = instanton(channel, beta, 1e-4).unwrap();
+        let moments = linalg::eigvalsh_values(&path.dtn.inertia_path, 3).unwrap();
+        for (moment, expected) in moments.iter().zip([6.4781, 6.5282, 9.5911]) {
+            let moment = moment / AMU_TO_AU;
+            assert!((moment - expected).abs() < 2e-3, "{moment} {expected}");
+        }
+        let off = path.dtn.log_det_g_rigid_path - path.dtn.log_det_g_rigid_hop;
+        assert!((0.5 * off + 0.085).abs() < 1e-3, "{off}");
+        // The mass of the path is that of the hop, so only the turns differ.
+        let turning = |rotor: Rotor| rotor.log_partition(Rotation::Whole).unwrap()(beta);
+        let whole = turning(Rotor::of_inertia(&path.dtn.inertia_path).unwrap());
+        let hop = turning(Rotor::of_atoms(path.orbit.hop(), &channel.masses).unwrap());
+        assert!(
+            (0.5 * off - (whole - hop)).abs() < 1e-9,
+            "{off} {whole} {hop}"
+        );
     }
 
     /// Two elements on each surface do not resolve the path of the quadratic surfaces in the
@@ -3575,11 +3620,13 @@ mod tests {
                 level < 5,
                 "{warning}"
             );
+            // The moment of inertia is that of the whole path. With that of the hop, where the
+            // bond is longest, 0.006 to 0.033 are left.
             // Far enough from the lowest level and the crossing, the integral over the time is
             // most of the distance.
             if (2..5).contains(&level) {
                 let left = distance - row.time_integral_factor.unwrap().ln();
-                assert!(distance > 7e-3 && left.abs() < 4e-3, "{level}: {left}");
+                assert!(left.abs() < 4e-3, "{level}: {left}");
             }
         }
     }

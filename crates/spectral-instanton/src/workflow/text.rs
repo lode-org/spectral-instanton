@@ -275,7 +275,7 @@ fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
         }
         Some(Formula::Plain) | None => row.formula,
     };
-    above_target(target, bar, formula, row.stopping_bar.products)
+    above_target(target, bar, formula, &row.stopping_bar)
 }
 
 /// A bar of `ln k` is not small, so the range is given and not a `±`.

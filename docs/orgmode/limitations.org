@@ -114,6 +114,16 @@ The cosine series of an orbit converges fast only on a surface whose higher deri
 
 With =strictness = "certified"= the search can then need more cosines than its limit of 4096. The temperature is refused with the kind =insufficient-resolution= and a reason that starts with =cosine_limit=. This happens for collinear H + H_{2} on the LSTH surface at 80 % of the crossover temperature. The refusal says nothing against the surface or the geometry. =strictness = "production"= has a wider tolerance for the orbit and needs far fewer cosines, but its determinant has a tolerance of its own, which such a surface can also miss.
 
+* An orbit is as exact as the forces
+An engine ends its self-consistent field at a limit, and what is left of the error changes from one geometry to the next. The orbit is where a weighted sum of forces is zero, so it is known only up to the same sum of their errors. More cosines do not help: they let in as much noise as they average out. The search recognises this when it no longer comes closer. It then takes the smallest target that the noise allows and finishes with that one.
+
+- *The rate has a larger bar, and says so.* =stopping_bar.target_met= is false, =force_noise= is the size of the noise and =above_target= says how much smaller it has to be. A converged field is the better way: in NWChem set =thresh 1e-7=.
+- *It was tested on H + H_{2}.* With NWChem at =thresh 1e-4=, its default, and at =thresh 3e-5=, both searches gave a rate at 200, 300 and 400 K. The error of =ln κ= was 0.002 to 0.005 and the bar 0.004 to 0.026. Random errors of 3e-7 to 1e-5 hartree/bohr were tested at 150, 200 and 300 K, and with H + CH_{4} errors of 2e-8 to 2e-6 at 150 and 300 K. No rate was outside its bar.
+- *A large bar is still a rate.* With Hessians from differences of such forces the bar can exceed 1, a factor of 3 in the rate. Read it before you use the number.
+- *An error that is alike along the whole path is not seen.* It looks like the surface itself, and the bar does not hold it.
+- *A target above 0.1 is not taken.* Where the noise asks for more, the temperature is refused with the kind =force-noise=.
+- =strictness = "certified"= has no larger target. The row is then calculated with ="production"=, and its =status= is =noise-limited=.
+
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
 

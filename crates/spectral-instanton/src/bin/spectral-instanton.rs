@@ -168,8 +168,9 @@ fn destination<'a>(
     (format, path)
 }
 
-/// Run one command and write its report. `Ok(false)` means every row was
-/// refused, so no temperature produced a rate.
+/// Run one command and write its report. `Ok(false)` means that no temperature has the
+/// rate that was asked for: each was refused, or is less accurate than
+/// `strictness = "certified"`.
 fn run(
     command: WorkflowCommand,
     mut arguments: Arguments,

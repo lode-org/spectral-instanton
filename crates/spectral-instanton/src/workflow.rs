@@ -22,14 +22,15 @@ use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::pes::unit_directions;
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
 use crate::step_error::{
-    extrapolation, ln_kappa_step_error, saddle_step_error, step_error_products, Orbit, Row,
+    extrapolation, ln_kappa_step_error, product_noise, saddle_step_error, step_error_products,
+    Orbit, Row,
 };
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, BendRate, BendSettings, CbePes, CertifyOptions, ColdCurvature,
-    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, GaussianOrbit, OrbitRoute,
-    Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError, AMU,
-    KB_DEFAULT,
+    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, ForceNoise, GaussianOrbit,
+    OrbitRoute, Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError,
+    AMU, KB_DEFAULT,
 };
 use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
 use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile};
@@ -468,26 +469,49 @@ pub struct RateRecord {
 /// `certified` that was asked for.
 const NOISE_LIMITED: &str = "noise-limited";
 
-/// Noise of the forces that keeps a determinant from `certified`.
+/// Noise of the forces that keeps an orbit or its determinant from `certified`.
 #[derive(Clone)]
 struct NoisyForces {
     /// What it leaves uncertain in `ln κ`.
     ln_kappa_error: f64,
     /// Typical error of one component in hartree/bohr, where that was measured.
     force: Option<f64>,
+    /// Target of `ln κ` that the row is calculated with instead.
+    target: f64,
 }
 
 impl NoisyForces {
-    /// The settings that the noise leaves room for. A gap of the determinant
-    /// may show three times the noise, and half of the target is for the orbit.
-    /// Twice the target of `certified` keeps the bar of the row above that.
-    fn loosen(&self, config: &WorkflowConfig) -> WorkflowConfig {
+    /// The target is the smallest that the noise leaves room for. A gap of the
+    /// determinant may show three times the noise, and half of the target is for
+    /// the orbit. Twice the target of `certified` keeps the bar of the row above
+    /// that.
+    fn new(ln_kappa_error: f64, force: Option<f64>) -> Self {
         let least = 2.0 * crate::hill::ln_kappa_target();
-        let target =
-            (6.0 * self.ln_kappa_error).clamp(least, crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        Self {
+            ln_kappa_error,
+            force,
+            target: (6.0 * ln_kappa_error).clamp(least, crate::hill::LN_KAPPA_CERTIFICATION_BAR),
+        }
+    }
+
+    /// Noise that an orbit search met. Half of its target is for the orbit.
+    fn on_the_orbit(noise: ForceNoise) -> Self {
+        Self::new(0.5 * noise.target, Some(noise.size))
+    }
+
+    /// Take over what the search with [`Self::loosen`] met, where that is worse.
+    fn worsen(&mut self, met: ForceNoise) {
+        let met = Self::on_the_orbit(met);
+        if met.ln_kappa_error > self.ln_kappa_error {
+            self.ln_kappa_error = met.ln_kappa_error;
+            self.force = met.force;
+        }
+    }
+
+    fn loosen(&self, config: &WorkflowConfig) -> WorkflowConfig {
         WorkflowConfig {
             strictness: Strictness::Production,
-            target: Some(target),
+            target: Some(self.target),
             ..config.clone()
         }
     }
@@ -504,13 +528,13 @@ impl NoisyForces {
                 let times = self.ln_kappa_error / crate::hill::action_tolerance();
                 format!(
                     "the forces carry an error that jumps from one geometry to the next. The \
-                     determinant needs one that is {times:.0} times smaller"
+                     accuracy needs one that is {times:.0} times smaller"
                 )
             },
             |(force, allowed)| {
                 format!(
                     "the forces carry an error of about {force:.0e} hartree/bohr that jumps from \
-                     one geometry to the next. The determinant needs {allowed:.0e} or less"
+                     one geometry to the next. The accuracy needs {allowed:.0e} or less"
                 )
             },
         );
@@ -521,11 +545,11 @@ impl NoisyForces {
     }
 
     /// Mark a row that was calculated with [`Self::loosen`].
-    fn mark(&self, asked: &WorkflowConfig, row: &mut RateRecord) {
+    fn mark(&self, row: &mut RateRecord) {
         let total = row.stopping_bar.total.or(numerical_of_uniform(row));
         let how = format!(
             "The row was calculated with strictness = \"production\" and target = {:.1e} instead",
-            target(&self.loosen(asked))
+            self.target
         );
         self.mark_with(row, total, &how);
     }
@@ -559,16 +583,40 @@ fn numerical_of_uniform(row: &RateRecord) -> Option<f64> {
     row.uniform.as_ref()?.bar.numerical
 }
 
+/// What noise of the forces keeps from the accuracy `asked`, and the way out.
+fn too_noisy(size: f64, allowed: f64, asked: &str) -> String {
+    // To one digit, on the side that is certain to be enough.
+    let digit = |value: f64, round: fn(f64) -> f64| {
+        let power = 10.0_f64.powf(value.log10().floor());
+        round(value / power) * power
+    };
+    format!(
+        "the forces carry an error of about {size:.0e} hartree/bohr that jumps from one geometry \
+         to the next. The {asked} needs {:.0e} or less: make the SCF limit of the engine at least \
+         {:.0} times smaller, in NWChem to thresh 1e-7",
+        digit(allowed, f64::floor),
+        digit(size / allowed, f64::ceil),
+    )
+}
+
 /// Why the bar of an accepted rate is above the target. `None` when it is not.
 fn above_target(
     target: f64,
     bar: f64,
     formula: Option<RateFormula>,
-    products: Option<f64>,
+    parts: &StoppingBar,
 ) -> Option<String> {
+    let noise = parts.force_noise.zip(parts.force_noise_allowed);
     if bar <= target {
         return None;
     }
+    if let Some((size, allowed)) = noise {
+        return Some(format!(
+            "the bar {bar:.1e} is above the target {target:.1e}: {}",
+            too_noisy(size, allowed, "target")
+        ));
+    }
+    let products = parts.products;
     // A rate is refused above the target, except for what the noise of the
     // products adds to the determinant.
     let noisy = bar - products.unwrap_or(0.0) > target;
@@ -869,11 +917,11 @@ pub struct StoppingBar {
     pub target_met: Option<bool>,
     /// Why `total` is above the target.
     pub above_target: Option<String>,
-    /// Typical error of one force component in hartree/bohr that jumps from one
-    /// geometry to the next. `None` when no limit was lifted for it.
+    /// Typical error of one component of a force, in hartree/bohr, where it
+    /// kept the orbit from the target. The orbit then has the smallest target that
+    /// this noise allows.
     pub force_noise: Option<f64>,
-    /// The `force_noise` at which the accuracy that was asked for can be
-    /// reached.
+    /// The `force_noise` with which the target can be reached.
     pub force_noise_allowed: Option<f64>,
 }
 
@@ -888,7 +936,7 @@ impl StoppingBar {
             return;
         };
         self.target_met = Some(total <= target);
-        self.above_target = above_target(target, total, formula, self.products);
+        self.above_target = above_target(target, total, formula, self);
     }
 }
 
@@ -2103,10 +2151,8 @@ fn run_rows<P: Pes>(
         };
         let mut noisy = noise.as_ref().and_then(|noise| {
             let error = noise.above(beta, crate::hill::action_tolerance())?;
-            Some(NoisyForces {
-                ln_kappa_error: error,
-                force: source.and_then(|source| Some(noise.product / source.noise_per_force()?)),
-            })
+            let force = source.and_then(|source| Some(noise.product / source.noise_per_force()?));
+            Some(NoisyForces::new(error, force))
         });
         let mut loosened = noisy.as_ref().map(announce);
         let mut solved = None;
@@ -2190,19 +2236,21 @@ fn run_rows<P: Pes>(
                     })
                 }
             };
-            match &result {
-                Err(SiError::Sector(crate::SectorRefusal::ProductNoise { bar, .. }))
-                    if config.strictness == Strictness::Certified =>
-                {
-                    let found = noisy.insert(NoisyForces {
-                        ln_kappa_error: *bar,
-                        force: None,
-                    });
-                    loosened = Some(announce(found));
+            let met = match &result {
+                Err(_) if config.strictness == Strictness::Production => None,
+                Err(SiError::Sector(crate::SectorRefusal::ProductNoise { bar, .. })) => {
+                    Some(NoisyForces::new(*bar, None))
                 }
-                _ => break result,
-            }
+                Err(error) => ForceNoise::of(error).map(NoisyForces::on_the_orbit),
+                Ok(_) => None,
+            };
+            let Some(met) = met else { break result };
+            loosened = Some(announce(noisy.insert(met)));
         };
+        let on_the_orbit = solved.as_ref().and_then(|rate: &ColdRate| rate.force_noise);
+        if let (Some(noisy), Some(met)) = (&mut noisy, on_the_orbit) {
+            noisy.worsen(met);
+        }
         let config = loosened.as_ref().unwrap_or(config);
         let lost = noisy.is_some() && result.as_ref().is_err_and(SiError::can_be_noise);
         lost_to_noise.push(lost);
@@ -2214,7 +2262,9 @@ fn run_rows<P: Pes>(
                 // The interpolated determinant takes whole Hessians where the
                 // surface makes them. The integrals below never do.
                 let differenced = if current.hessians > previous.hessians {
-                    Differenced::Saddle
+                    Differenced::Saddle {
+                        noise: solved.as_ref().and_then(|rate| rate.force_noise),
+                    }
                 } else {
                     Differenced::of(solved.as_ref(), orbit)
                 };
@@ -2410,7 +2460,6 @@ fn run_rows<P: Pes>(
         strictness: Strictness::Production,
         ..config.clone()
     };
-    let asked = config;
     let worst = (limited.iter().flatten())
         .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
         .cloned();
@@ -2476,7 +2525,7 @@ fn run_rows<P: Pes>(
         }
         crossover::settle(config, row);
         match (noisy, &worst) {
-            (Some(noisy), _) => noisy.mark(asked, row),
+            (Some(noisy), _) => noisy.mark(row),
             (None, Some(worst)) if crossover::shares_orbits(row) => worst.mark_shared(row),
             _ => {}
         }
@@ -2702,6 +2751,9 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
             record.formula = Some(RateFormula::BendIntegrated);
             record.ln_kappa = Some(rate.log_kappa);
             record.stopping_bar.total = Some(rate.bar.total());
+            record.stopping_bar.force_noise = gaussian.force_noise.map(|noise| noise.size);
+            record.stopping_bar.force_noise_allowed =
+                gaussian.force_noise.map(|noise| noise.allowed);
             record.evaluations = Evaluations {
                 forces: gaussian.forces,
                 hvps: gaussian.hvps,
@@ -2754,6 +2806,8 @@ fn apply_rotation(record: &mut RateRecord, rate: Result<RotationRate, SiError>) 
             ln_kappa: Some(rate.log_kappa),
             stopping_bar: StoppingBar {
                 total: Some(rate.bar.total()),
+                force_noise: turned.stopping_bar.force_noise,
+                force_noise_allowed: turned.stopping_bar.force_noise_allowed,
                 ..StoppingBar::default()
             },
             components: RateComponents::default(),
@@ -2863,6 +2917,8 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
+            force_noise: rate.force_noise.map(|noise| noise.size),
+            force_noise_allowed: rate.force_noise.map(|noise| noise.allowed),
             ..StoppingBar::default()
         },
         evaluations: Evaluations {
@@ -2945,9 +3001,21 @@ fn refusal_reason(error: &SiError) -> String {
             "{error}: the orbit does not reach the tolerance with the largest basis that can be checked; the limit is {} cosines",
             crate::orbit::COSINE_LIMIT
         ),
+        SiError::ForceNoise {
+            noise,
+            allowed,
+            target,
+        } => format!(
+            "{error}: {}. With this noise no target below {target:.0e} can be reached",
+            too_noisy(*noise, *allowed, "accuracy that was asked for")
+        ),
         _ => error.to_string(),
     }
 }
+
+/// The kind of a refusal that no other temperature of the run can avoid,
+/// because all have the same forces.
+const FORCE_NOISE: &str = "force-noise";
 
 pub(crate) fn refusal_kind(error: &SiError) -> &'static str {
     match error {
@@ -2962,6 +3030,7 @@ pub(crate) fn refusal_kind(error: &SiError) -> &'static str {
         SiError::Coarse(_) | SiError::CosineLimit { .. } => "insufficient-resolution",
         SiError::RouteUnavailable { .. } => "route-unavailable",
         SiError::Memory { .. } => "insufficient-memory",
+        SiError::ForceNoise { .. } => FORCE_NOISE,
         _ => "numerical-refusal",
     }
 }
@@ -4417,15 +4486,26 @@ enum Differenced<'a> {
         /// What half the step changes, where the rate measured it:
         /// [`ColdRate::product_change`].
         change: Option<f64>,
+        noise: Option<ForceNoise>,
     },
     /// At the saddle only. The determinant had whole Hessians.
-    Saddle,
+    Saddle { noise: Option<ForceNoise> },
 }
 
 impl<'a> Differenced<'a> {
     fn of(rate: Option<&ColdRate>, orbit: &'a Orbit) -> Self {
         let change = rate.and_then(|rate| rate.product_change);
-        Self::Along { orbit, change }
+        Self::Along {
+            orbit,
+            change,
+            noise: rate.and_then(|rate| rate.force_noise),
+        }
+    }
+
+    /// Error of one component of a force, where it kept the orbit from the target.
+    fn noise(self) -> f64 {
+        let (Self::Along { noise, .. } | Self::Saddle { noise }) = self;
+        noise.map_or(0.0, |noise| noise.size)
     }
 }
 
@@ -4460,8 +4540,9 @@ fn engine_step_error(
         let kept = |(run, half): &Row| (free.gradient(run), free.gradient(half));
         Ok(products.iter().map(kept).collect())
     };
-    let Differenced::Along { orbit, change } = products else {
-        return saddle_step_error(system, beta, order, pairs);
+    let noise = products.noise() * product_noise(order) / step;
+    let Differenced::Along { orbit, change, .. } = products else {
+        return saddle_step_error(system, beta, order, noise, pairs);
     };
     lock_engine(handle)?.check_orbit(&|angle| {
         let x = orbit.at_mapped(angle);
@@ -4472,7 +4553,7 @@ fn engine_step_error(
         .rev()
         .find(|points| step_error_products(system.masses.len(), *points) <= budget)
         .unwrap_or(*STEP_ERROR_POINTS.start());
-    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, pairs)?;
+    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, noise, pairs)?;
     // The samples miss how errors add up along the propagated columns, and the
     // first grids of the determinant can cancel by accident. Neither has been
     // seen where the other failed.
@@ -4775,6 +4856,7 @@ fn blas_provenance() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cold::noise::tests::NoisyForces as ForcesWithNoise;
 
     /// The wrapper of the gpridge route hands on both ways to a product.
     #[cfg(feature = "gpridge")]
@@ -5576,7 +5658,7 @@ mod tests {
                 source,
                 &system,
                 1000.0,
-                Differenced::Saddle,
+                Differenced::Saddle { noise: None },
                 1_000_000,
                 None,
             )
@@ -5611,6 +5693,7 @@ mod tests {
             let along = Differenced::Along {
                 orbit: &orbit,
                 change,
+                noise: None,
             };
             engine_step_error(&handle, source, &system, 1000.0, along, 1000, None)
                 .expect("step error")
@@ -6269,6 +6352,18 @@ mod tests {
             reason: "bad geometry".to_string(),
         };
         assert_eq!(invalid.kind, "invalid-input");
+        let noise = SiError::ForceNoise {
+            noise: 3.1e-4,
+            allowed: 2.4e-7,
+            target: 0.13,
+        };
+        let noisy = refused(200.0, noise, Instant::now())
+            .refusal
+            .expect("refusal");
+        assert_eq!(noisy.kind, "force-noise");
+        for part in ["about 3e-4 hartree/bohr", "thresh 1e-7", "below 1e-1"] {
+            assert!(noisy.reason.contains(part), "{}", noisy.reason);
+        }
         let truncated = refused(200.0, SiError::cosine_limit(6144), Instant::now());
         let truncated = truncated.refusal.expect("typed refusal");
         assert_eq!(truncated.kind, "insufficient-resolution");
@@ -7743,10 +7838,7 @@ mod tests {
     /// row made the run search for as `production`.
     #[test]
     fn a_rate_from_orbits_of_a_noisier_row_is_not_certified_either() {
-        let noisy = NoisyForces {
-            ln_kappa_error: 1.0e-6,
-            force: Some(2.0e-9),
-        };
+        let noisy = NoisyForces::new(1.0e-6, Some(2.0e-9));
         let mut row = measurement_row("ok", None);
         assert!(!crossover::shares_orbits(&row));
         row.uniform = Some(crossover::UniformSummary {
@@ -7833,6 +7925,88 @@ mod tests {
             reason.expect("a reason").contains("noise of the forces"),
             "{reason:?}"
         );
+    }
+
+    fn noisy_report(settings: &str, size: f64) -> WorkflowReport {
+        let config = proton(settings);
+        let masses_au = crate::coupled_masses();
+        let geometry = Geometry {
+            symbols: vec!["H".to_string()],
+            coordinates_bohr: vec![0.0, 0.0],
+            masses_au,
+            cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            fixed: vec![false; 2],
+        };
+        let mut pes = ForcesWithNoise::new(size, 1);
+        let energy = pes.evaluate(&geometry.coordinates_bohr, 1, 2, 0).energy[0];
+        let mut report = report_of(measurement_row("ok", None));
+        report.results.clear();
+        report.strictness = config.strictness;
+        let command = WorkflowCommand::Rate;
+        run_generic(&config, command, &geometry, energy, &mut pes, &mut report);
+        for row in &mut report.results {
+            if row.status != NOISE_LIMITED {
+                row.stopping_bar.compare(1e-4, row.formula);
+            }
+        }
+        report
+    }
+
+    #[test]
+    fn forces_that_are_too_noisy_for_the_target_are_named_in_the_row() {
+        let clean = noisy_report("", 0.0);
+        assert_eq!(clean.results[0].stopping_bar.force_noise, None);
+        let exact = clean.results[0].ln_kappa.expect("rate");
+        for strictness in ["production", "certified"] {
+            let report = noisy_report(&format!("strictness = \"{strictness}\""), 1.0e-6);
+            let certified = strictness == "certified";
+            let row = &report.results[0];
+            let bar = &row.stopping_bar;
+            let total = bar.total.expect("bar");
+            assert!((row.ln_kappa.expect("rate") - exact).abs() <= total);
+            assert_eq!(row.status, if certified { "noise-limited" } else { "ok" });
+            assert_eq!(bar.target_met, Some(false));
+            assert!(bar.force_noise > bar.force_noise_allowed);
+            assert!(bar.force_noise_allowed.is_some());
+            let reason = bar.above_target.as_ref().expect("a reason");
+            assert!(reason.contains("jumps from one geometry"), "{reason}");
+            assert!(reason.contains("SCF limit"), "{reason}");
+            assert_eq!(
+                reason.contains("strictness = \"production\" and target"),
+                certified
+            );
+
+            let text = render(&report, OutputFormat::Text).expect("text");
+            let mark = if certified {
+                "(noise-limited)"
+            } else {
+                "(above the target)"
+            };
+            assert!(text.contains(mark), "{text}");
+            assert!(text.contains(reason), "{text}");
+            let csv = render(&report, OutputFormat::Csv).expect("csv");
+            let line = csv.lines().nth(1).expect("row");
+            assert!(line.starts_with("toy,rate,production,"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_target_missed_for_noise_names_the_noise_and_the_way_out() {
+        let mut bar = StoppingBar {
+            total: Some(5e-5),
+            force_noise: Some(4.2e-10),
+            force_noise_allowed: Some(1.3e-13),
+            ..StoppingBar::default()
+        };
+        bar.compare(1e-5, Some(RateFormula::Gaussian));
+        assert_eq!(bar.target_met, Some(false));
+        let reason = bar.above_target.clone().expect("a reason");
+        assert!(reason.contains("about 4e-10 hartree/bohr"), "{reason}");
+        assert!(reason.contains("needs 1e-13 or less"), "{reason}");
+        assert!(reason.contains("at least 4000 times smaller"), "{reason}");
+        bar.compare(1e-4, Some(RateFormula::Gaussian));
+        assert_eq!((bar.target_met, bar.above_target), (Some(true), None));
     }
 
     #[test]

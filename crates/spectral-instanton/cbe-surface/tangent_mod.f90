@@ -2,9 +2,9 @@
 !
 ! A value carries the function and its derivative along each of `width`
 ! directions. The derivatives use the expressions of d1 in dual_mod, so a
-! direction has the bits of d1 there. All directions share the values, the
-! divisions and the calls of the mathematical library. `width` is the number of
-! coordinates of the molecule: one evaluation gives a whole Hessian.
+! direction has the bits of d1 there. All directions share the values and the
+! calls of the mathematical library. `width` is the number of coordinates of the
+! molecule: one evaluation gives a whole Hessian.
 module tangent_mod
   use iso_c_binding, only: c_int64_t, c_double
   implicit none

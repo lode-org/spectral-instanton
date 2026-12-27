@@ -650,6 +650,10 @@ fn saddle_modes_locked<P: Pes>(
     let mut product_error = 0.0_f64;
     let mut coupling = 0.0_f64;
     let mut blocks = 0.0_f64;
+    // Largest curvature along a direction so far. What is left of an image is
+    // rounding only against this: a curvature has a unit, so no fixed number
+    // can tell. A soft or heavy molecule has couplings of 1e-15 atomic units.
+    let mut size = 0.0_f64;
     while locked.len() < target {
         let start = vibrational_start(&locked, &eckart, rank, d)?;
         let mut basis = vec![start];
@@ -677,6 +681,7 @@ fn saddle_modes_locked<P: Pes>(
             }
             project_out(&mut image, &eckart, rank);
             images.push(image.clone());
+            size = size.max(dot(&image, &image).sqrt());
             let alpha = dot(&basis[j], &image);
             for (slot, value) in image.iter_mut().zip(&basis[j]) {
                 *slot -= alpha * value;
@@ -689,11 +694,25 @@ fn saddle_modes_locked<P: Pes>(
             }
             let mut against = locked.clone();
             against.extend(basis.iter().cloned());
-            crate::galerkin::reorthogonalize(&mut image, &against, &[])?;
-            project_out(&mut image, &eckart, rank);
-            let norm = dot(&image, &image).sqrt();
-            let roundoff = (d as f64) * f64::EPSILON * (1.0 + alpha.abs());
-            if !(norm > roundoff) || basis.len() == remaining {
+            let roundoff = (d as f64) * f64::EPSILON * size;
+            let mut norm = dot(&image, &image).sqrt();
+            let mut left = norm;
+            // The projections have a rounding bar for a unit vector. The second
+            // pass is for what the first one uncovers in a vector that was
+            // almost inside their span.
+            for _ in 0..2 {
+                if !(left > roundoff) {
+                    break;
+                }
+                for value in &mut image {
+                    *value /= norm;
+                }
+                crate::galerkin::reorthogonalize(&mut image, &against, &[])?;
+                project_out(&mut image, &eckart, rank);
+                norm = dot(&image, &image).sqrt();
+                left *= norm;
+            }
+            if !(left > roundoff) || basis.len() == remaining {
                 break;
             }
             for value in &mut image {
@@ -3609,6 +3628,43 @@ mod tests {
             (sum - closed).abs() <= sum_bar,
             "stable sum {sum} closed {closed} bar {sum_bar}"
         );
+    }
+
+    /// Heavier atoms and a flatter surface change the unit of the curvatures
+    /// and nothing else. No coupling between them may count as rounding for that.
+    #[test]
+    fn the_unit_of_the_curvatures_does_not_change_them() {
+        let d = 6;
+        let mirror: Vec<f64> = (0..d).map(|i| 1.0 + 0.3 * i as f64).collect();
+        let square = dot(&mirror, &mirror);
+        let axes: Vec<Vec<f64>> = (0..d)
+            .map(|i| {
+                let column = mirror.iter().map(|m| -2.0 * mirror[i] * m / square);
+                let mut axis: Vec<f64> = column.collect();
+                axis[i] += 1.0;
+                axis
+            })
+            .collect();
+        let exact = [-3.0e-5, 7.0e-8, 9.0e-8, 4.0e-7, 1.5e-6, 1.6e-4];
+        for scale in [1.0e6, 1.0, 1.0e-3, 1.0e-6, 1.0e-9, 1.0e-20] {
+            let mut pes = Complement {
+                axes: axes.clone(),
+                curvatures: exact.iter().map(|value| value * scale).collect(),
+            };
+            let (_mode, mut found, products) = unstable_direction(
+                &mut pes,
+                &vec![0.0; d],
+                &vec![1.0; d],
+                spectral::ExternalMotion::None,
+            )
+            .expect("spectrum");
+            assert_eq!(products, d as u64);
+            found.sort_by(f64::total_cmp);
+            for (got, exact) in found.iter().zip(exact) {
+                let off = (got / scale - exact).abs();
+                assert!(off < 1.0e-18, "{scale:e}: {got:e} is not {exact:e}");
+            }
+        }
     }
 
     /// Eckart removal is a projection. A degenerate vibration in the

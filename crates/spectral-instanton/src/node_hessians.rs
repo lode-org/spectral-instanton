@@ -332,7 +332,7 @@ fn with_noise(
 }
 
 pub(crate) struct NodeHessians<'p, P> {
-    surface: &'p mut P,
+    pub(crate) surface: &'p mut P,
     molecule: bool,
     active: bool,
     generation: u64,

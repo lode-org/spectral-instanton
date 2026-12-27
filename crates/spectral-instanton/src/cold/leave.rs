@@ -1210,15 +1210,19 @@ mod tests {
             let geometries = || xs[..n * n_dof].chunks_exact(n_dof);
             let points: Vec<_> = geometries().map(|r| self.at(r)).collect();
             let hessian = (deriv >= 2).then(|| {
-                let mut rows = Vec::with_capacity(n * n_dof * n_dof);
+                let mut all = Vec::with_capacity(n * n_dof * n_dof);
                 for r in geometries() {
+                    let mut rows = Vec::with_capacity(n_dof);
                     for row in 0..n_dof {
                         let mut unit = vec![0.0; n_dof];
                         unit[row] = 1.0;
-                        rows.extend(self.along(r, &unit).value);
+                        rows.push(self.along(r, &unit).value);
+                    }
+                    for row in 0..n_dof {
+                        all.extend((0..n_dof).map(|col| 0.5 * (rows[row][col] + rows[col][row])));
                     }
                 }
-                rows
+                all
             });
             PesDeriv {
                 energy: points.iter().map(|point| point.0).collect(),
@@ -1242,8 +1246,8 @@ mod tests {
     fn a_symmetric_path_is_left_for_an_orbit_of_index_one() {
         for (surface, ratio, orbits) in [
             (Softening::ONE, 1.3838, &[-3.8809][..]),
-            (Softening::ONE, 2.0296, &[-16.4475, -15.2508]),
-            (Softening::TWO, 1.9149, &[-23.6718, -22.3464, -20.9373]),
+            (Softening::ONE, 2.0296, &[-16.4474, -15.2507]),
+            (Softening::TWO, 1.9149, &[-23.6697, -22.3445, -20.9356]),
         ] {
             let refused = surface
                 .rate(ratio, Missed::Refused)
@@ -1254,7 +1258,7 @@ mod tests {
             assert!(
                 orbits
                     .iter()
-                    .any(|action| (rate.action - action).abs() < 2e-3),
+                    .any(|action| (rate.action - action).abs() < 3e-4),
                 "{ratio}: {}",
                 rate.action
             );

@@ -1748,9 +1748,7 @@ fn rigid_basis(
         if !dependence_bar.is_finite()
             || norm.partial_cmp(&dependence_bar) != Some(std::cmp::Ordering::Greater)
         {
-            return Err(SiError::runtime(
-                DEPENDENT_GENERATORS,
-            ));
+            return Err(SiError::runtime(DEPENDENT_GENERATORS));
         }
         for value in &mut candidate {
             *value /= norm;
@@ -1845,9 +1843,7 @@ fn rigid_basis_laboratory(
         if norm.partial_cmp(&((n as f64) * f64::EPSILON * scale))
             != Some(std::cmp::Ordering::Greater)
         {
-            return Err(SiError::runtime(
-                DEPENDENT_GENERATORS,
-            ));
+            return Err(SiError::runtime(DEPENDENT_GENERATORS));
         }
         for t in 0..n {
             gens[j][t] /= norm;
@@ -2345,9 +2341,7 @@ fn orthonormal_generators(gens: &mut [Vec<f64>], n: usize) -> Result<(), SiError
         }
         let norm = dot(&gens[j], &gens[j]).sqrt();
         if !(norm > (n as f64) * f64::EPSILON * scale) {
-            return Err(SiError::runtime(
-                DEPENDENT_GENERATORS,
-            ));
+            return Err(SiError::runtime(DEPENDENT_GENERATORS));
         }
         for t in 0..n {
             gens[j][t] /= norm;

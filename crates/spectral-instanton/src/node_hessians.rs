@@ -538,6 +538,10 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
         self.surface.product_noise()
     }
 
+    fn charge_noise(&mut self, noise: f64) {
+        self.surface.charge_noise(noise);
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.surface.whole_hessian(x)
     }

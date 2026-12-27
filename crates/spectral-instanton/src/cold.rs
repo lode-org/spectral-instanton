@@ -29997,12 +29997,7 @@ pub(crate) mod tests {
     #[test]
     fn a_rate_knows_what_its_second_products_change() -> Result<(), SiError> {
         let (masses, x_ts) = (coupled_masses(), [0.0, 0.0]);
-        let apart = 1.0e-4;
-        let mut pes = TwiceMeasured {
-            well: CoupledWell::new(1.0),
-            apart,
-        };
-        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let e_ts = CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];
         let system = ColdSystem {
             masses: &masses,
             x_ts: &x_ts,
@@ -30011,7 +30006,12 @@ pub(crate) mod tests {
             periodic: false,
         };
         let beta = beta_at_pre_codata(200.0);
-        for strict in [true, false] {
+        // The bar of a rate that is not strict has its target for the orbit in it.
+        for (strict, apart) in [(true, 1.0e-4), (false, 2.0e-4)] {
+            let mut pes = TwiceMeasured {
+                well: CoupledWell::new(1.0),
+                apart,
+            };
             let options = || {
                 let mut options = ColdOptions::default();
                 options.certify.strict = strict;

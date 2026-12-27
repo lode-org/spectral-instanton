@@ -932,6 +932,10 @@ mod tests {
             let product = self.0.product(x, v)?;
             Ok(Some(product.iter().map(|p| p * (1.0 + part)).collect()))
         }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
     }
 
     #[test]

@@ -2160,7 +2160,6 @@ where
         if steps == 0 {
             return Err(SiError::value("a sector leg needs at least one step"));
         }
-        let dim = self.problem.dim;
         let (alpha, a_coeffs, b_coeffs) = p3s4_parameters();
         let mut y: Vec<Vec<TwoFloat>> = y0
             .into_iter()

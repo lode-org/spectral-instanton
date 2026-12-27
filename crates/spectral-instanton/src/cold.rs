@@ -380,10 +380,12 @@ pub struct ColdOptions<'trace> {
     /// None mode leaves `a` unread in the basis. A nonzero `a` still selects
     /// ladder version 10.
     pub amplitude_coefficient: f64,
-    /// Largest bar of `ln κ`: a rate with a larger one is refused. Only the
-    /// noise of the products may put it above, in the determinant by up to 0.01
-    /// and in the measured error of the orbit. Half of it is the allowance of
-    /// the orbit and the other half that of the determinant, except with
+    /// Largest bar of `ln κ`: a rate with a larger one is refused. Only two
+    /// errors may put it above. One is the noise of the products, in the
+    /// determinant by up to 0.01 and in the measured error of the orbit. The
+    /// other is what the cosine series leaves out of an orbit that started from
+    /// a finished one and whose force jumps. Half of it is the allowance of the
+    /// orbit and the other half that of the determinant, except with
     /// [`CertifyOptions::strict`], which has tighter ones of its
     /// own. A rate that is refused with a larger target than the default is
     /// computed again with the default. A ladder checkpoint does not store the
@@ -2541,6 +2543,10 @@ struct LastCorrection {
     size: f64,
     /// Estimated distance of the point from the orbit, in lengths of `step`.
     left: f64,
+    /// What the basis leaves out of the orbit, in lengths of `step`.
+    beyond: f64,
+    /// Whether the point holds this correction and must not take it again.
+    taken: bool,
 }
 
 impl LastCorrection {
@@ -2551,12 +2557,20 @@ impl LastCorrection {
             step,
             size,
             left: 1.0 / (1.0 - theta) + rel,
+            beyond: 0.0,
+            taken: false,
         }
+    }
+
+    /// Distance of the point from the orbit without a cut in the basis, in
+    /// lengths of `step`.
+    fn distance(&self) -> f64 {
+        self.left + self.beyond
     }
 
     /// Whether the orbit is so close that its error is not worth measuring.
     fn negligible(&self, tol: f64) -> bool {
-        self.left * self.size * LARGEST_ORBIT_FACTOR <= ORBIT_ERROR_SHARE * tol
+        self.distance() * self.size * LARGEST_ORBIT_FACTOR <= ORBIT_ERROR_SHARE * tol
     }
 }
 
@@ -4456,12 +4470,17 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     ///
     /// The interpolated search has no surface Jacobian for that measurement. It
     /// takes the correction or keeps its basis.
+    ///
+    /// The correction does not show the modes beyond the doubled basis. They
+    /// are `beyond` times as large: nothing where the series falls fast, and
+    /// [`TAIL_BEHIND_A_JUMP`] where the force jumps.
     fn take_tail(
         &mut self,
         corrected: Corrected,
         lifted: Point,
         fine: Local,
         shift: f64,
+        beyond: f64,
         tol: f64,
         strict: bool,
     ) -> Result<Corrected, SiError> {
@@ -4483,15 +4502,17 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let point = self.moved(&lifted, &tail);
         let local = self.local(&point)?;
         let contraction = inf_norm(&local.rq)? / inf_norm(&fine.rq)?;
-        let (point, mut local, last) = if contraction <= HALVING {
+        let (point, mut local, mut last) = if contraction <= HALVING {
             let mut last = LastCorrection::untaken(step, size, contraction, rel);
             last.left -= 1.0;
+            last.taken = true;
             (point, local, last)
         } else if self.interpolation.is_some() {
             return Ok(corrected);
         } else {
             (lifted, fine, LastCorrection::untaken(step, size, 0.0, rel))
         };
+        last.beyond = beyond;
         let residual_norm = inf_norm(&self.scaled(&local.eval.residual, k_count))?;
         let contraction_diagnostic = Some(last.left * last.size);
         local.correction = self.interpolation.is_none().then_some(last);
@@ -4586,6 +4607,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         step: self.scaled(&last, k_count),
                         size,
                         left: diagnostic / size,
+                        beyond: 0.0,
+                        taken: diagnostic < size,
                     });
                     return Ok(TerminalStage::Settled {
                         point: trial,
@@ -7839,6 +7862,8 @@ impl ColdOrbit {
             step: last.step.clone(),
             size: last.size,
             left,
+            beyond: last.beyond,
+            taken: left < 1.0,
         });
         let total = |a: u64, b: u64| {
             a.checked_add(b)
@@ -8416,13 +8441,16 @@ fn correct_seeded_orbit<P: Pes>(
         let coarse = lift(&corrected.local.rq, corrected.point.k_count, d, k_new);
         let shift = sup_abs_diff(&fine.rq, &coarse)?;
         if shift <= target {
-            corrected = machine.take_tail(corrected, lifted, fine, shift, tol, strict)?;
+            corrected = machine.take_tail(corrected, lifted, fine, shift, 0.0, tol, strict)?;
             break;
         }
         if !strict && doubling_falls_slowly(shift, shift_before, k_new) {
             let added: Vec<f64> = fine.rq.iter().zip(&coarse).map(|(a, b)| a - b).collect();
             let pre = machine.precond(&fine, k_new)?;
             if doubling_moves_orbit(&pre, &added) <= tol {
+                let beyond = TAIL_BEHIND_A_JUMP;
+                corrected =
+                    machine.take_tail(corrected, lifted, fine, shift, beyond, tol, strict)?;
                 break;
             }
         }
@@ -8487,6 +8515,11 @@ fn correct_seeded_orbit<P: Pes>(
 /// out, at least, when the force has no jump along the orbit. A jump leaves a
 /// tail in `1 / k`, which a doubling only halves.
 const SMOOTH_FALL: f64 = 0.25;
+
+/// What the modes beyond a doubled basis move an orbit whose force jumps, in
+/// units of what the doubling moved it. A doubling halves the residual that is
+/// left out, so all later ones add as much as the last.
+const TAIL_BEHIND_A_JUMP: f64 = 1.0;
 
 /// Whether the residual that the doubling to `k_new` cosines adds, `shift`,
 /// falls too slowly against `before`, that of the doubling before, for a force
@@ -9951,7 +9984,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         let shift = sup_abs_diff(&fine.rq, &coarse)?;
         let within_target = shift <= target;
         if asymptotic_cosine_gate(within_target, doublings, shift, target, tol)? {
-            corrected = machine.take_tail(corrected, lifted, fine, shift, tol, false)?;
+            corrected = machine.take_tail(corrected, lifted, fine, shift, 0.0, tol, false)?;
             break;
         }
         doublings = doublings
@@ -10267,6 +10300,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
                     lifted,
                     fine,
                     shift,
+                    0.0,
                     tol,
                     options.certify.strict,
                 )?);
@@ -10921,7 +10955,7 @@ fn march_to<P: Pes>(
                 };
                 if residual_rung_holds(shift, target, slope_raise) {
                     break Some(if terminal {
-                        machine.take_tail(c, lifted, fine, shift, last_tol, strict)?
+                        machine.take_tail(c, lifted, fine, shift, 0.0, last_tol, strict)?
                     } else {
                         c
                     });
@@ -13227,7 +13261,7 @@ fn finish_with_hill<P: Pes>(
                 let here = matched_at(match_at)?;
                 sector_det::sector_ratio_change(&here, &other, pes, panels, sector_options)?
             };
-            (orbit_error(change + rest, correction.left)?, products)
+            (orbit_error(change + rest, correction.distance())?, products)
         }
     };
     let det_hvps = det_hvps
@@ -13243,7 +13277,7 @@ fn finish_with_hill<P: Pes>(
     // falls with the correction while the asymmetry does not.
     if let Some(correction) = measured.filter(|correction| {
         reflection.is_none()
-            && correction.left >= 1.0
+            && !correction.taken
             && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
     }) {
         let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
@@ -13285,7 +13319,10 @@ fn finish_with_hill<P: Pes>(
     // shows, so a smaller measured error does not lower the bar.
     let orbit_bar = tol.max(orbit_error);
     // The products can be all of it then, and their noise refuses no rate here.
-    let noise_bar = if orbit_error <= products_error {
+    // Nor does the slow series of an orbit whose force jumps, which more cosines
+    // hardly shorten.
+    let behind_a_jump = measured.is_some_and(|correction| correction.beyond > 0.0);
+    let noise_bar = if orbit_error <= products_error || behind_a_jump {
         noise_bar + (orbit_bar - tol)
     } else {
         noise_bar
@@ -13313,7 +13350,8 @@ fn finish_with_hill<P: Pes>(
         saddle_roundoff,
     ]);
     let exceeds_share = strict && orbit_bar.max(det_bar) > 0.5 * limit;
-    // The noise of the products has a limit of its own.
+    // The noise of the products has a limit of its own, and `noise_bar` also
+    // holds what a jump of the force leaves out of the orbit.
     let refuse_total = |total: f64| -> Result<(), SiError> {
         if !total.is_finite() || exceeds_share || total - noise_bar > limit {
             Err(SiError::runtime(format!(
@@ -25529,6 +25567,7 @@ pub(crate) mod tests {
     /// The quartic term of `V` is `(1/2 − q) u⁴`. At `q = 0.45` the top is
     /// almost a parabola, so β stays near the crossover while the orbit grows
     /// and then rises within one arclength step. At `q = 2` β falls first.
+    #[derive(Clone)]
     struct SteepGaussian {
         height: f64,
         width: f64,
@@ -25816,6 +25855,83 @@ pub(crate) mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// A Gaussian barrier whose force jumps by `jump` where `x = past`, while
+    /// its product does not see the jump, as on the CBE surface.
+    #[derive(Clone)]
+    struct JumpingBarrier {
+        barrier: SteepGaussian,
+        past: f64,
+        jump: f64,
+    }
+
+    impl Pes for JumpingBarrier {
+        fn evaluate(&mut self, xs: &[f64], n: usize, dof: usize, deriv: u8) -> PesDeriv {
+            let mut out = self.barrier.evaluate(xs, n, dof, deriv);
+            for (at, beyond) in xs.iter().map(|x| self.past - x).enumerate() {
+                if beyond > 0.0 {
+                    out.energy[at] -= self.jump * beyond;
+                    if let Some(gradient) = &mut out.gradient {
+                        gradient[at] += self.jump;
+                    }
+                }
+            }
+            out
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.barrier.directional(x, v)
+        }
+    }
+
+    /// The second rate of a ladder starts from the orbit of the first. Behind a
+    /// jump of the force its search stops while the cosine series still falls
+    /// slowly. It left out the correction for the added cosines and was off by
+    /// 1e-4 with a bar of 5.0e-5. What the later cosines add is in the bar
+    /// now, and a bar above the target refuses no rate here.
+    #[test]
+    fn a_ladder_rate_behind_a_jump_of_the_force_is_inside_its_bar() -> Result<(), SiError> {
+        let (opacity, crossover, kelvin) = (1.5345, 1182.201, 1116.4035);
+        let thermal = crate::units::KB_HARTREE * crossover;
+        let barrier = SteepGaussian::new(opacity * thermal, 0.0, opacity);
+        let surface = JumpingBarrier {
+            past: -0.3088 * barrier.width,
+            jump: 0.012324 * barrier.height / barrier.width,
+            barrier,
+        };
+        let system = surface.barrier.system();
+        let betas =
+            [0.5 * (kelvin + crossover), kelvin].map(|t| 1.0 / (crate::units::KB_HARTREE * t));
+        let last = |minimum_cosines: usize| {
+            cold_ladder_with_options(
+                &mut surface.clone(),
+                &system,
+                &betas,
+                ColdLadderRoute::BetaRecycled,
+                ColdOptions {
+                    minimum_cosines,
+                    ..ColdOptions::default()
+                },
+            )
+            .pop()
+            .expect("a row for each temperature")
+        };
+        let rate = last(3)?;
+        let fine = last(192)?;
+        let error = (rate.log_kappa - fine.log_kappa).abs();
+        assert!(rate.k_count < fine.k_count);
+        assert!(error < 5e-5, "{error:e}");
+        assert!(
+            rate.bar > ColdOptions::default().ln_kappa_target && rate.bar < 5e-4,
+            "{:e}",
+            rate.bar
+        );
         Ok(())
     }
 

@@ -644,3 +644,56 @@ pub fn even_power_bracket(log_kappa: &[f64]) -> Result<(f64, f64, f64), SiError>
     let b = log_kappa[n - 1] + tail(ratio);
     Ok((a.min(b), a.max(b), ratio))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Six beads with an unstable, a stiff and a free coordinate. The free one
+    /// is bordered. All curvatures have the factor `unit`.
+    fn ring(unit: f64) -> Sector {
+        let (m, d) = (6, 3);
+        let bead = |j: usize| {
+            let spring = if j == 0 || j == m - 1 { 1.0 } else { 2.0 };
+            let block = [
+                [spring - 0.03, 0.02, 0.0],
+                [0.02, spring + 5.0, 0.0],
+                [0.0, 0.0, spring],
+            ];
+            block.concat().iter().map(|value| unit * value).collect()
+        };
+        Sector {
+            m,
+            d,
+            diag: (0..m).map(bead).collect(),
+            off: vec![-unit; m - 1],
+            border: [0.0, 0.0, 1.0].repeat(m),
+            k: 1,
+        }
+    }
+
+    /// The vibrations of heavy atoms on a soft surface are the same ring in
+    /// another unit. At 1e-9 the corner of the border is 1e18 times the bead.
+    #[test]
+    fn a_softer_ring_has_the_same_factor_in_its_unit() {
+        let right: Vec<f64> = (0..18).map(|i| 0.3 + 0.1 * f64::from(i % 7)).collect();
+        let stiff = ring(1.0);
+        let known = stiff.factor().expect("a factor");
+        assert_eq!(known.negative, 2);
+        let (moved, held) = stiff.solve(&known, &right, &[0.2]);
+        for unit in [1.0e-3, 1.0e-9, 1.0e-15] {
+            let soft = ring(unit);
+            let factor = soft.factor().expect("a factor");
+            assert_eq!(factor.negative, known.negative, "{unit:e}");
+            // The determinant has 18 curvatures and loses one to the border.
+            let log = factor.logabs - 17.0 * unit.ln();
+            assert!((log - known.logabs).abs() < 1.0e-10, "{unit:e}: {log}");
+            let load: Vec<f64> = right.iter().map(|value| unit * value).collect();
+            let (now, force) = soft.solve(&factor, &load, &[0.2]);
+            for (now, then) in now.iter().zip(&moved) {
+                assert!((now - then).abs() < 1.0e-10, "{unit:e}: {now} {then}");
+            }
+            assert!((force[0] / unit - held[0]).abs() < 1.0e-10, "{unit:e}");
+        }
+    }
+}

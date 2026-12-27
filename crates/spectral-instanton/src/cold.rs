@@ -5880,56 +5880,6 @@ fn morse_tolerance(matrix: &[f64], n: usize) -> Result<f64, SiError> {
     Ok(8.0 * gamma * norm_inf)
 }
 
-/// `P A P`, with `P = I − BBᵀ` for orthonormal `B`, then symmetrized.
-fn project_symmetric(matrix: &[f64], n: usize, basis: &[Vec<f64>]) -> Vec<f64> {
-    if basis.is_empty() {
-        return matrix.to_vec();
-    }
-    let rank = basis.len();
-    let mut image = vec![0.0; n * rank];
-    for (column, direction) in basis.iter().enumerate() {
-        for row in 0..n {
-            let mut sum = 0.0;
-            for k in 0..n {
-                sum += matrix[row * n + k] * direction[k];
-            }
-            image[column * n + row] = sum;
-        }
-    }
-    let mut gram = vec![0.0; rank * rank];
-    for left in 0..rank {
-        for right in 0..rank {
-            let mut sum = 0.0;
-            for k in 0..n {
-                sum += basis[left][k] * image[right * n + k];
-            }
-            gram[left * rank + right] = sum;
-        }
-    }
-    let mut projected = matrix.to_vec();
-    for row in 0..n {
-        for column in 0..n {
-            let mut value = projected[row * n + column];
-            for left in 0..rank {
-                value -= basis[left][row] * image[left * n + column];
-                value -= image[left * n + row] * basis[left][column];
-                for right in 0..rank {
-                    value += basis[left][row] * gram[left * rank + right] * basis[right][column];
-                }
-            }
-            projected[row * n + column] = value;
-        }
-    }
-    for row in 0..n {
-        for column in (row + 1)..n {
-            let mean = 0.5 * (projected[row * n + column] + projected[column * n + row]);
-            projected[row * n + column] = mean;
-            projected[column * n + row] = mean;
-        }
-    }
-    projected
-}
-
 fn principal_submatrix(matrix: &[f64], width: usize, sub_width: usize) -> Vec<f64> {
     let mut out = vec![0.0; sub_width * sub_width];
     for row in 0..sub_width {
@@ -6279,7 +6229,7 @@ fn projected_morse_index<P: Pes>(
             ));
         }
     }
-    let mut projected = project_symmetric(&weighted, n, &local.rigid);
+    let mut projected = linalg::compress_symmetric(&weighted, n, &local.rigid);
     let mut scale = 0.0_f64;
     for i in 0..n {
         scale = scale.max(projected[i * n + i].abs());
@@ -6350,7 +6300,7 @@ fn projected_morse_index<P: Pes>(
             }
             let mut basis_with_kink = local.rigid.clone();
             basis_with_kink.push(vkink.clone());
-            let mut trans = project_symmetric(&weighted, n, &basis_with_kink);
+            let mut trans = linalg::compress_symmetric(&weighted, n, &basis_with_kink);
             for direction in &basis_with_kink {
                 for row in 0..n {
                     let left = scale * direction[row];
@@ -6677,7 +6627,7 @@ fn enclosed_morse_index(
     }
     let raw_values = linalg::eigvalsh_values(&weighted, n)?;
     let raw = count_strictly_negative(&raw_values)?;
-    let mut projected = project_symmetric(&weighted, n, &local.rigid);
+    let mut projected = linalg::compress_symmetric(&weighted, n, &local.rigid);
     let scale = finite_max_abs((0..n).map(|i| &projected[i * n + i]));
     let scale = match scale {
         Some(scale) if scale > 0.0 => scale,

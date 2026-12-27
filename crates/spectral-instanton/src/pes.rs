@@ -196,6 +196,11 @@ pub trait Pes {
         false
     }
 
+    /// Takes the next answers of [`Self::independent_product`] from evaluations,
+    /// also where [`Self::redraw_noise`] made them from known ones. They then
+    /// show the error of a difference step, which redrawn noise does not.
+    fn measure_again(&mut self) {}
+
     /// Refuse an orbit on which the energy or the gradient jumps.
     ///
     /// `at(φ)` is the geometry at the mapped angle `φ` of the orbit, which goes

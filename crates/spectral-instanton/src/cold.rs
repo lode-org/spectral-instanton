@@ -29992,7 +29992,8 @@ pub(crate) mod tests {
 
     /// The change that the rate reports is that of its determinant and of its
     /// saddle together. They have opposite signs, and either one alone is much
-    /// larger.
+    /// larger. A strict rate asks the surface for each product, the other one
+    /// reads stored Hessians.
     #[test]
     fn a_rate_knows_what_its_second_products_change() -> Result<(), SiError> {
         let (masses, x_ts) = (coupled_masses(), [0.0, 0.0]);
@@ -30009,23 +30010,25 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
-        let strict = || {
-            let mut options = ColdOptions::default();
-            options.certify.strict = true;
-            options
-        };
         let beta = beta_at_pre_codata(200.0);
-        let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
-        let second =
-            cold_ln_kappa_with_options(&mut IndependentPes(&mut pes), &system, beta, strict())?;
-        assert_eq!(second.product_change, None);
-        let change = (second.log_kappa - rate.log_kappa).abs();
-        let found = rate.product_change.expect("a second way");
-        assert!(
-            change > 10.0 * rate.bar && change <= found && found < 3.0 * change,
-            "{change:.3e} {found:.3e} {:.3e}",
-            rate.bar
-        );
+        for strict in [true, false] {
+            let options = || {
+                let mut options = ColdOptions::default();
+                options.certify.strict = strict;
+                options
+            };
+            let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, options())?;
+            let mut other = IndependentPes(&mut pes);
+            let second = cold_ln_kappa_with_options(&mut other, &system, beta, options())?;
+            assert_eq!(second.product_change, None);
+            let change = (second.log_kappa - rate.log_kappa).abs();
+            let found = rate.product_change.expect("a second way");
+            assert!(
+                change > 10.0 * rate.bar && change <= found && found < 3.0 * change,
+                "strict {strict}: {change:.3e} {found:.3e} {:.3e}",
+                rate.bar
+            );
+        }
         Ok(())
     }
 

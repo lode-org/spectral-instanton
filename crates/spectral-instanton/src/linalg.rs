@@ -2,32 +2,40 @@
 //! Reference BLAS is the serial paper path. Set a threaded BLAS to one thread
 //! before a timed run if the process is not linked to the reference library.
 
-use rgmin::vecops::dot_slice;
-
 use crate::error::{SiError, SpdRefusal};
 use crate::outward::{div_up, neg_ln_one_minus_up};
-use rgmin::vecops;
-use rgsafemath_core::ln_certified;
+use rgsafemath_core::{dot2, ln_certified};
 
 pub const EPS: f64 = f64::EPSILON;
 
 /// Dot product of two vectors. A longer vector is cut to the length of the
 /// shorter one.
 ///
-/// The sum is compensated. [`rgmin::vecops::dot_slice`] splits each product
+/// The sum is compensated. [`rgsafemath_core::dot2`] splits each product
 /// exactly with a fused multiply-add and collects the rounding errors of the
 /// additions in a second word, so the result is the plain sum evaluated as if
 /// in twice the working precision. The same bits come out on every CPU.
 #[inline]
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
-    vecops::dot_slice(&a[..n], &b[..n])
+    dot2(&a[..n], &b[..n])
 }
 
 /// Euclidean norm of a vector, the square root of the compensated [`dot`].
 #[inline]
 pub fn norm2(a: &[f64]) -> f64 {
-    vecops::nrm2_slice(a)
+    dot(a, a).sqrt()
+}
+
+/// Take the part of `v` along each vector of the orthonormal `basis` out of it,
+/// one after another.
+pub fn project(v: &mut [f64], basis: &[Vec<f64>]) {
+    for q in basis {
+        let c = dot(q, v);
+        for (slot, value) in v.iter_mut().zip(q) {
+            *slot -= c * value;
+        }
+    }
 }
 
 pub fn to_col(a: &[f64], nrows: usize, ncols: usize) -> Vec<f64> {
@@ -920,14 +928,14 @@ pub(crate) fn compress_symmetric(a: &[f64], n: usize, basis: &[Vec<f64>]) -> Vec
     }
     let images: Vec<Vec<f64>> = basis
         .iter()
-        .map(|q| a.chunks_exact(n).map(|row| dot_slice(row, q)).collect())
+        .map(|q| a.chunks_exact(n).map(|row| dot(row, q)).collect())
         .collect();
     let halves: Vec<Vec<f64>> = images
         .iter()
         .map(|image| {
             let mut half = image.clone();
             for q in basis {
-                let share = 0.5 * dot_slice(q, image);
+                let share = 0.5 * dot(q, image);
                 for (slot, value) in half.iter_mut().zip(q) {
                     *slot -= share * value;
                 }

@@ -273,7 +273,8 @@ pub(super) fn integrated_formula(row: &RateRecord) -> Option<Formula> {
 }
 
 /// `ln κ` integrated over the soft mode of the row, with its formula and bar.
-fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, f64)> {
+/// The bar is `None` where a part of it is unknown.
+fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, Option<f64>)> {
     let bend = row.bend.as_ref().map(|bend| {
         let rate = &bend.integrated;
         (Formula::BendIntegrated, rate.ln_kappa, rate.bar.total)
@@ -283,7 +284,7 @@ fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, f64)> {
         (Formula::RotationIntegrated, rate.ln_kappa, rate.bar.total)
     });
     let (formula, ln_kappa, bar) = bend.or(turn)?;
-    Some((formula, ln_kappa?, bar?))
+    Some((formula, ln_kappa?, bar))
 }
 
 /// One `ln κ` of a row with its two errors.
@@ -310,14 +311,17 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
             Some(uniform),
             soft,
         ) => {
-            let (_, bar) = shift_at_rest(row).or(soft.map(|(_, _, bar)| (0.0, bar)))?;
+            let bar = match shift_at_rest(row) {
+                Some((_, bar)) => Some(bar),
+                None => soft?.2,
+            };
             (
                 row.recommended.as_ref()?.ln_kappa,
-                uniform.bar.numerical.map(|own| own + bar),
+                uniform.bar.numerical.zip(bar).map(|(own, bar)| own + bar),
             )
         }
         (Some(formula), _, Some((integrated, ln_kappa, bar))) if formula == integrated => {
-            (ln_kappa, Some(bar))
+            (ln_kappa, bar)
         }
         _ => (row.ln_kappa?, row.stopping_bar.total),
     };
@@ -574,6 +578,26 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
         row.recommended = Some(best);
     }
     row.warning = soft_mode_warning(config, row);
+    forget_bars(row);
+}
+
+/// Without the size of one error there is no bar.
+fn forget_bars(row: &mut RateRecord) {
+    row.forget_bars();
+    let Some(reason) = &row.stopping_bar.products_failure else {
+        return;
+    };
+    if let Some(best) = &mut row.recommended {
+        best.bar = None;
+    }
+    let unknown = format!(
+        "the rate has no error bar, because the noise and the error of the Hessian-vector \
+         products are unknown: {reason}"
+    );
+    row.warning = Some(match row.warning.take() {
+        Some(other) => format!("{unknown}. {other}"),
+        None => unknown,
+    });
 }
 
 /// How far the integral over the soft mode of the row moves its plain rate.
@@ -600,7 +624,7 @@ fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
     if gap <= allowed(Some(&best)) {
         return best;
     }
-    let bar = best.bar.map(|bar| bar + own);
+    let bar = best.bar.zip(own).map(|(bar, own)| bar + own);
     let zero_point_push = best.zero_point_push;
     let pushed = (row.uniform.as_ref())
         .and_then(|uniform| uniform.zero_point_push)

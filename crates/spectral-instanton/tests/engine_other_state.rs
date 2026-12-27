@@ -1,4 +1,5 @@
-//! `kind = "rgpot"` with an engine that settles on another electronic state at some calls.
+//! `kind = "rgpot"` with an engine that settles on another electronic state at some calls,
+//! or fails at one.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -151,4 +152,38 @@ fn a_state_that_keeps_changing_is_refused_with_the_reason() {
     assert_eq!(row["status"], "refused");
     let reason = row["refusal"]["reason"].as_str().expect("reason");
     assert!(reason.contains("another electronic state"), "{reason}");
+}
+
+/// The second measurement of the products gives only their error. When the engine fails there,
+/// the row keeps its rate, says what failed and has no error bar.
+#[test]
+fn a_failure_while_the_error_is_measured_leaves_the_rate() {
+    let clean = row("measured", "", "chirped", "");
+    let calls = number(&clean["evaluations"], "forces") as i64;
+    assert!(number(&clean["stopping_bar"], "total") > 0.0);
+    let mut places = Vec::new();
+    for at in (0..calls).rev() {
+        let failed = row("fails", &format!("-1 0 {at}"), "chirped", "");
+        if failed["ln_kappa"].is_null() {
+            break;
+        }
+        assert_eq!(failed["status"], "ok", "{at}");
+        assert_eq!(failed["ln_kappa"], clean["ln_kappa"], "{at}");
+        let bar = &failed["stopping_bar"];
+        assert!(bar["total"].is_null() && bar["products"].is_null(), "{bar}");
+        assert!(bar["target_met"].is_null(), "{bar}");
+        assert_eq!(bar["determinant"], clean["stopping_bar"]["determinant"]);
+        assert!(failed["recommended"]["bar"].is_null(), "{failed}");
+        let reason = bar["products_failure"].as_str().expect("reason");
+        assert!(reason.contains("rgpot force"), "{reason}");
+        let warning = failed["warning"].as_str().expect("warning");
+        assert!(warning.contains(reason), "{warning}");
+        let known = ["half the step", "of the saddle", "of the determinant"];
+        let place = known.iter().position(|place| reason.contains(place));
+        if places.last() != Some(&place) {
+            places.push(place);
+        }
+    }
+    // From the last call to the first one of them.
+    assert_eq!(places, [Some(0), Some(1), Some(2)]);
 }

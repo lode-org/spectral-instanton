@@ -355,8 +355,9 @@ pub struct SectorDet {
     pub kink_schur_abs: Option<f64>,
     /// What [`Pes::independent_product`] does to [`SectorDet::raw`]. `None`
     /// for a surface without it, on the chirp log-domain determinant, and
-    /// where [`SectorDet::noise`] holds that change.
-    pub product_change: Option<ProductChange>,
+    /// where [`SectorDet::noise`] holds that change. The error says why the
+    /// measurement failed.
+    pub product_change: Option<Result<ProductChange, String>>,
 }
 
 /// Change of a determinant when its products come from other evaluations, such
@@ -6061,18 +6062,34 @@ where
     /// second way to a product, and where that way fails: the table then keeps
     /// the refusal that it has without the noise.
     fn product_noise(&mut self, levels: &[TableLevel]) -> Option<ProductNoise> {
-        let changes = self.independent_changes(levels, |changes| changes.len() == NOISE_LEVELS)?;
-        Some(ProductNoise::of(&changes))
+        match self.independent_changes(levels, |changes| changes.len() == NOISE_LEVELS) {
+            Ok(changes) => changes.map(|changes| ProductNoise::of(&changes)),
+            Err(error) => {
+                eprintln!(
+                    "sector determinant: the noise of the products was not measured: {error}"
+                );
+                None
+            }
+        }
     }
 
     /// The same change for an accepted table, extrapolated to no time step.
-    fn product_change(&mut self, levels: &[TableLevel], tol: f64) -> Option<ProductChange> {
+    fn product_change(
+        &mut self,
+        levels: &[TableLevel],
+        tol: f64,
+    ) -> Option<Result<ProductChange, String>> {
         let small = FIRST_LEVEL_SHARE * tol;
         let changes = self.independent_changes(levels, |changes| match changes {
             [first] => 0.5 * first.abs() <= small,
             _ => true,
-        })?;
-        ProductChange::of(&changes)
+        });
+        match changes {
+            Ok(changes) => ProductChange::of(&changes?).map(Ok),
+            Err(error) => Some(Err(format!(
+                "the second measurement of the determinant failed: {error}"
+            ))),
+        }
     }
 
     /// Changes on the first levels, until there are `enough`.
@@ -6080,16 +6097,13 @@ where
         &mut self,
         levels: &[TableLevel],
         enough: impl Fn(&[f64]) -> bool,
-    ) -> Option<Vec<f64>> {
+    ) -> Result<Option<Vec<f64>>, SiError> {
         let changes = self.measure_independent_changes(levels, enough);
         if self.independent {
             self.independent = false;
             self.drop_columns(self.generation);
         }
-        changes.unwrap_or_else(|error| {
-            eprintln!("sector determinant: the error of the products was not measured: {error}");
-            None
-        })
+        changes
     }
 
     fn measure_independent_changes(
@@ -11941,6 +11955,7 @@ mod tests {
             assert_eq!(measured.raw.to_bits(), alone.raw.to_bits());
             assert_eq!(measured.bar.to_bits(), alone.bar.to_bits());
             let found = measured.product_change.expect("a second way");
+            let found = found.expect("no product fails");
             let second = sector_ratio(&problem, &mut SecondWay(pair(shift)), tol)?;
             let change = second.raw - alone.raw;
             assert!(change * shift < 0.0, "{shift}: {change:.3e}");

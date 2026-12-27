@@ -15,7 +15,7 @@ use rgsaddle::SaddleError;
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 
-use crate::logdet::{dense_logabs, jacobi_sym};
+use crate::logdet::{dense_logabs, jacobi_sym, tally, Spectrum};
 use crate::GenericPesError;
 
 thread_local! {
@@ -68,6 +68,52 @@ pub fn logdet_auto(
     }
 }
 
+/// The spectrum of the Hessian of one bead in a constant ring.
+///
+/// The Fourier symbol of mode `j` is that Hessian with `4 spring sin^2(pi j / P)`
+/// added to its diagonal. So every symbol has the same eigenvectors, and one
+/// diagonalization serves the ring.
+struct ConstantRing {
+    bead: Spectrum,
+    n: usize,
+    spring: f64,
+    beads: usize,
+}
+
+impl ConstantRing {
+    /// `mean` as in [`logdet_constant_ring`].
+    fn new(mean: &[f64], n: usize, spring: f64, beads: usize) -> Result<Self, GenericPesError> {
+        let mut hessian = mean.to_vec();
+        for a in 0..n {
+            hessian[a * n + a] -= 2.0 * spring;
+        }
+        Ok(Self {
+            bead: jacobi_sym(&hessian, n)?,
+            n,
+            spring,
+            beads,
+        })
+    }
+
+    /// The eigenvalues of the symbol of mode `j`.
+    fn symbol(&self, j: usize) -> impl Iterator<Item = f64> + Clone + '_ {
+        let sine = (std::f64::consts::PI * j as f64 / self.beads as f64).sin();
+        let shift = 4.0 * self.spring * sine * sine;
+        self.bead.eigenvalues.iter().map(move |lam| lam + shift)
+    }
+
+    fn logdet(&self) -> (f64, usize) {
+        let mut log_abs = 0.0;
+        let mut n_neg = 0usize;
+        for j in 0..self.beads {
+            let (log, negative, _) = tally(self.symbol(j), self.n);
+            log_abs += log;
+            n_neg += negative;
+        }
+        (log_abs, n_neg)
+    }
+}
+
 /// Log-absolute-determinant and inertia of a constant-coefficient bead ring.
 ///
 /// `mean` is one bead block already carrying the `2 spring` diagonal shift
@@ -79,20 +125,7 @@ pub fn logdet_constant_ring(
     spring: f64,
     beads: usize,
 ) -> Result<(f64, usize), GenericPesError> {
-    let mut log_abs = 0.0;
-    let mut n_neg = 0usize;
-    for j in 0..beads {
-        let theta = 2.0 * std::f64::consts::PI * j as f64 / beads as f64;
-        let mut block = mean.to_vec();
-        let shift = -2.0 * spring * theta.cos();
-        for a in 0..n {
-            block[a * n + a] += shift;
-        }
-        let spec = jacobi_sym(&block, n)?;
-        log_abs += spec.log_abs_det;
-        n_neg += spec.n_negative;
-    }
-    Ok((log_abs, n_neg))
+    Ok(ConstantRing::new(mean, n, spring, beads)?.logdet())
 }
 
 /// `log|det(C + U diag(s) U^T)|` for a scalar circulant plus diagonal spikes.
@@ -177,7 +210,8 @@ pub fn logdet_ring_plus_spikes(
     u: &[f64],
     spikes: &[(usize, f64)],
 ) -> Result<f64, GenericPesError> {
-    let (log_c, _) = logdet_constant_ring(mean, n, spring, beads)?;
+    let ring = ConstantRing::new(mean, n, spring, beads)?;
+    let (log_c, _) = ring.logdet();
     let r = spikes.len();
     let mut gram = vec![0.0; r * r];
     for a in 0..r {
@@ -187,7 +221,7 @@ pub fn logdet_ring_plus_spikes(
         for c in 0..n {
             rhs[bead * n + c] = u[c];
         }
-        let column = solve_constant_ring(mean, n, spring, &rhs)?;
+        let column = solve_constant_ring(&ring, &rhs);
         for b in 0..r {
             let mut g = 0.0;
             let bead_b = spikes[b].0;
@@ -200,13 +234,8 @@ pub fn logdet_ring_plus_spikes(
     Ok(log_c + dense_logabs(&gram, r)?)
 }
 
-fn solve_constant_ring(
-    mean: &[f64],
-    n: usize,
-    spring: f64,
-    rhs: &[f64],
-) -> Result<Vec<f64>, GenericPesError> {
-    let beads = rhs.len() / n;
+fn solve_constant_ring(ring: &ConstantRing, rhs: &[f64]) -> Vec<f64> {
+    let (n, beads) = (ring.n, ring.beads);
     // DFT across beads for each component, solve the symbol, inverse DFT.
     let mut hat = vec![(0.0, 0.0); beads * n];
     for c in 0..n {
@@ -221,20 +250,14 @@ fn solve_constant_ring(
     }
     let mut solved = vec![(0.0, 0.0); beads * n];
     for j in 0..beads {
-        let theta = 2.0 * std::f64::consts::PI * j as f64 / beads as f64;
-        let mut block = mean.to_vec();
-        let shift = -2.0 * spring * theta.cos();
-        for a in 0..n {
-            block[a * n + a] += shift;
-        }
-        let spec = jacobi_sym(&block, n)?;
+        let symbol: Vec<f64> = ring.symbol(j).collect();
         let mut rhs_re = vec![0.0; n];
         let mut rhs_im = vec![0.0; n];
         for c in 0..n {
             rhs_re[c] = hat[j * n + c].0;
             rhs_im[c] = hat[j * n + c].1;
         }
-        let (re, im) = apply_inverse(&spec.eigenvalues, &spec.vectors, n, &rhs_re, &rhs_im);
+        let (re, im) = apply_inverse(&symbol, &ring.bead.vectors, n, &rhs_re, &rhs_im);
         for c in 0..n {
             solved[j * n + c] = (re[c], im[c]);
         }
@@ -250,7 +273,7 @@ fn solve_constant_ring(
             out[bead * n + c] = column[bead];
         }
     }
-    Ok(out)
+    out
 }
 
 fn apply_inverse(
@@ -294,7 +317,7 @@ mod tests {
     use super::*;
     use crate::harmonic_bead_log_q;
     use crate::harmonic_exact_log_q;
-    use crate::logdet::{assemble_cyclic, logdet_cyclic_blocks};
+    use crate::logdet::{assemble_cyclic, block_work, logdet_cyclic_blocks, reset_block_work};
 
     #[test]
     fn constant_ring_matches_the_block_thomas_logdet() {
@@ -335,6 +358,23 @@ mod tests {
         let full = assemble_cyclic(&diag, n, spring);
         let slow = dense_logabs(&full, beads * n).unwrap();
         assert!((fast - slow).abs() < 1e-7, "{fast} vs {slow}");
+    }
+
+    #[test]
+    fn a_constant_ring_diagonalizes_one_bead() {
+        let (n, beads, spring) = (3usize, 12usize, 0.7);
+        let mut mean = vec![0.1; n * n];
+        for i in 0..n {
+            mean[i * n + i] = 1.0 + i as f64 + 2.0 * spring;
+        }
+        reset_block_work();
+        logdet_constant_ring(&mean, n, spring, beads).unwrap();
+        assert_eq!(block_work().eigenproblems, 1);
+
+        let spikes = [(1usize, 0.4), (4usize, -0.25), (7usize, 0.1)];
+        reset_block_work();
+        logdet_ring_plus_spikes(&mean, n, spring, beads, &[0.8, 0.0, 0.6], &spikes).unwrap();
+        assert_eq!(block_work().eigenproblems, 1);
     }
 
     #[test]

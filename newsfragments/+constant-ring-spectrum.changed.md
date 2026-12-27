@@ -1,0 +1,1 @@
+`logdet_constant_ring`, `logdet_auto` and `logdet_ring_plus_spikes` of `generic-pes-rate` diagonalize one bead block for the whole ring. They took one diagonalization for every bead, and as many again for every spike.

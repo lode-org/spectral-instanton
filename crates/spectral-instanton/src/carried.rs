@@ -8,7 +8,8 @@
 //! Newton, whose every test reads the true residual. The Morse index and the
 //! Störmer frequency bound read [`Provenance::Enclosed`] Hessians, one
 //! directional product per mass-weighted column at every node, each with the
-//! surface's reported roundoff.
+//! surface's reported roundoff. Where that roundoff leaves the index open, both
+//! are those of [`crate::cold::ColdCurvature::Surface`] on the same orbit.
 
 use crate::cbe::{rounding_gamma, SaddleModes};
 use crate::chirp::cosine_coefficients;

@@ -711,6 +711,21 @@ pub struct CarriedFallback {
     pub hvps: u64,
 }
 
+impl CarriedFallback {
+    /// One record of two attempts that were abandoned one after the other, with
+    /// both errors and what both cost.
+    pub(crate) fn both(first: Option<Self>, later: Option<Self>) -> Option<Self> {
+        match (first, later) {
+            (Some(first), Some(later)) => Some(Self {
+                reason: format!("{}; {}", first.reason, later.reason),
+                forces: first.forces.saturating_add(later.forces),
+                hvps: first.hvps.saturating_add(later.hvps),
+            }),
+            (first, later) => first.or(later),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColdRate {
     pub log_kappa: f64,
@@ -786,7 +801,9 @@ pub struct ColdRate {
     /// On [`ColdCurvature::Surface`] this is the projected Morse count.
     /// On [`ColdCurvature::Carried`] it is the enclosed Hessian products,
     /// the same count as [`Self::index_hvps`]. The carried-only field stays
-    /// zero on the surface route.
+    /// zero on the surface route, and where the enclosure left the index open:
+    /// this is then the count of the surface's test, and
+    /// [`Self::carried_fallback`] has the products of the enclosure.
     pub index_products: u64,
     /// Half-period Jacobi spectral flow.
     ///
@@ -815,7 +832,8 @@ pub struct ColdRate {
     pub index_hvps: u64,
     /// [`ColdCurvature::Carried`] only: the smallest eigenvalue magnitude of
     /// the projected second variation and the Weyl radius of its numerical
-    /// error. The index is returned only when the first exceeds the second.
+    /// error. The first exceeds the second. `None` where it does not and the
+    /// test of the surface gave the index, as [`Self::carried_fallback`] says.
     pub index_margin: Option<(f64, f64)>,
     /// [`ColdCurvature::Carried`] only: the first-order change of
     /// `ln 2 sinh(β√λ/2)` over the saddle spectrum's enclosure. Part of
@@ -827,7 +845,8 @@ pub struct ColdRate {
     /// then that Surface route's, bit for bit; `forces` and `hvps` exclude
     /// the abandoned attempt, which is counted here. An attempt that failed in
     /// the test of the index only has no `forces` here, and the rate is the
-    /// one on its orbit.
+    /// one on its orbit. Several attempts make one record, with all errors and
+    /// the sums of the calls.
     pub carried_fallback: Option<CarriedFallback>,
     /// Mass-weighted derivative energy in the last quarter of cosine modes.
     pub cosine_tail_fraction: f64,
@@ -7152,9 +7171,7 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
     let handed = orbit.hand_to(observe);
     let (mut rate, abandoned) = found?;
     handed?;
-    if abandoned.is_some() {
-        rate.carried_fallback = abandoned;
-    }
+    rate.carried_fallback = CarriedFallback::both(abandoned, rate.carried_fallback);
     Ok(rate)
 }
 
@@ -12774,6 +12791,16 @@ fn orbit_index<P: Pes>(
                             return Err(SiError::runtime("the index Hessians carry no error bound"))
                         }
                     };
+                    let saddle_bar = || {
+                        let enclosure = saddle.enclosure.ok_or(SiError::RouteUnavailable {
+                            surface: std::borrow::Cow::Borrowed("cold"),
+                            detail: std::borrow::Cow::Borrowed(
+                                "the carried route needs a saddle spectrum with a rounding \
+                                 enclosure",
+                            ),
+                        })?;
+                        saddle_spectrum_bar(&saddle.values, enclosure, beta)
+                    };
                     let counted =
                         enclosed_morse_index(masses, point, local, &enclosed.hessians, &errors);
                     // The eigenvalue of the kink's shift falls as `e^{−ωβ/2}`,
@@ -12790,18 +12817,13 @@ fn orbit_index<P: Pes>(
                             forces: 0,
                             hvps: products,
                         });
+                        index.spectrum_bar = saddle_bar()?;
                         return Ok(index);
                     }
                     let (count, gap, radius) = counted?;
                     index_margin = Some((gap, radius));
                     nodal = Some((enclosed, errors));
-                    let enclosure = saddle.enclosure.ok_or(SiError::RouteUnavailable {
-                        surface: std::borrow::Cow::Borrowed("cold"),
-                        detail: std::borrow::Cow::Borrowed(
-                            "the carried route needs a saddle spectrum with a rounding enclosure",
-                        ),
-                    })?;
-                    spectrum_bar = saddle_spectrum_bar(&saddle.values, enclosure, beta)?;
+                    spectrum_bar = saddle_bar()?;
                     (count, 0.0, Ok(0.0), products, 0.0, 0.0)
                 }
             };
@@ -13649,7 +13671,10 @@ fn rate_on<P: Pes>(
                 orbit: &orbit,
                 ..params
             };
-            return rate_on(&mut *pes.surface, params, hill, test);
+            let (mut rate, certificate) = rate_on(&mut *pes.surface, params, hill, test)?;
+            // The index was tested on both orbits.
+            rate.carried_fallback = CarriedFallback::both(unsettled, rate.carried_fallback);
+            return Ok((rate, certificate));
         }
     }
     let log_kappa = det_raw + phase + log_rot.value + log_2sinh - action;
@@ -26255,8 +26280,115 @@ pub(crate) mod tests {
         );
         assert_eq!(unsettled.forces, 0);
         assert!(unsettled.hvps > 0);
-        assert!(carried.index_margin.is_none() && carried.spectrum_bar == 0.0);
+        assert!(carried.index_margin.is_none() && carried.spectrum_bar > 0.0);
         Ok(())
+    }
+
+    /// The coupled well, with a rounding error of the products along a path that
+    /// leaves every index open. The saddle keeps its own.
+    struct RoughWell(CoupledWell);
+
+    impl Pes for RoughWell {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            self.0.evaluate(xs, n_geom, n_dof, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.0.product(x, v)
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let mut product = self.0.directional(x, v)?;
+            if x != [0.0, 0.0] {
+                product.scale *= 1e10;
+            }
+            Ok(product)
+        }
+    }
+
+    /// A rate that takes the last correction into its orbit tests the index
+    /// again. The record has the calls of both enclosures that left it open.
+    #[test]
+    fn a_moved_orbit_keeps_the_record_of_its_open_index() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut well = RoughWell(CoupledWell::new(1.0));
+        let e_ts = well.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (spectral::KB_DEFAULT * 150.0);
+        let mut options = ColdOptions {
+            curvature: ColdCurvature::Carried,
+            ..ColdOptions::default()
+        };
+        let mut controls = RateControls::default();
+        let mut found = FoundOrbit::search(&mut well, &system, beta, &mut options, &mut controls)?;
+        assert!(found.abandoned.is_none());
+        found.orbit.local.correction = None;
+        let rate_of = |found: &FoundOrbit, well: &mut RoughWell| {
+            let hill = HillHessian::SectorProducts;
+            found.rate(well, &system, beta, &options, &controls, hill)
+        };
+        let (still, _) = rate_of(&found, &mut well)?;
+        // The same path a hundred-thousandth smaller, and the step to it.
+        let point = &mut found.orbit.point;
+        let step: Vec<f64> = point.coeff.iter().map(|c| 1e-5 * c).collect();
+        for (c, missing) in point.coeff.iter_mut().zip(&step) {
+            *c -= missing;
+        }
+        let mut asked = CallCounter::default();
+        let mut local = local_at(&mut well, &mut asked, &system, None, false, point)?;
+        local.correction = Some(LastCorrection {
+            size: inf_norm(&step)?,
+            step,
+            left: 1.0,
+        });
+        found.orbit.local = local;
+        let (moved, _) = rate_of(&found, &mut well)?;
+        assert!(moved.forces > still.forces, "the orbit was not moved");
+        let gap = (moved.log_kappa - still.log_kappa).abs();
+        assert!(gap <= still.bar.min(moved.bar), "gap {gap:.3e}");
+        let [once, twice] = [still, moved].map(|rate| {
+            assert!(rate.index_margin.is_none() && rate.spectrum_bar > 0.0);
+            rate.carried_fallback.expect("a record of the open index")
+        });
+        assert!(
+            once.hvps > 0 && twice.hvps == 2 * once.hvps,
+            "{once:?} {twice:?}"
+        );
+        assert_eq!(twice.reason.matches("cold Morse index").count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn two_abandoned_attempts_make_one_record() {
+        let attempt = |reason: &str, calls: u64| {
+            Some(CarriedFallback {
+                reason: reason.into(),
+                forces: calls,
+                hvps: 2 * calls,
+            })
+        };
+        let (first, later) = (attempt("first", 3), attempt("later", 4));
+        let both = CarriedFallback::both(first.clone(), later.clone());
+        assert_eq!(both, attempt("first; later", 7));
+        assert_eq!(CarriedFallback::both(first.clone(), None), first);
+        assert_eq!(CarriedFallback::both(None, later.clone()), later);
+        assert_eq!(CarriedFallback::both(None, None), None);
     }
 
     /// On a branch that is a parabola the jump is exact, from a point on the

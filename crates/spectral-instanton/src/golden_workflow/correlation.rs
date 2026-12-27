@@ -16,6 +16,8 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified}
 use crate::error::SiError;
 use crate::linalg;
 
+mod paths;
+
 /// Periods of the slowest vibration over which the function can come back, as for a bath.
 const PERIODS: usize = 12;
 /// Most times at which the function is taken to see whether it comes back.
@@ -314,58 +316,7 @@ impl Correlation {
         // The logarithm of `C` is convex at every scale of the action, so the gap has one zero.
         let before = |s: f64| self.hop(s).is_ok_and(|hop| self.gap(&hop) > 0.0);
         let time = bisect(low, high, before);
-        let hop = self.hop(time).ok()?;
-        let n = hop.len();
-        let row = |k: usize| exact_dot_f64(&self.directions[k * n..(k + 1) * n], &hop);
-        Some((time, (0..n).map(row).collect()))
-    }
-
-    /// The point where the path at the product time `s` changes from one surface to the other,
-    /// in the vibrations of the reactant.
-    fn hop(&self, s: f64) -> Result<Vec<f64>, SiError> {
-        let n = self.states[0].slopes.len();
-        let mut sums = vec![0.0; n * n];
-        let mut force = vec![0.0; n];
-        for (state, (vibrations, time)) in self.states.iter().zip([self.beta - s, s]).enumerate() {
-            let modes = vibrations.frequencies.iter().zip(&vibrations.slopes);
-            for (k, (w, slope)) in modes.enumerate() {
-                let mode = Propagator::new(*w, c64::new(time, 0.0));
-                let pull = (*w * *w * mode.pull).re;
-                let shift = -(mode.pull * *slope).re;
-                let share = |i: usize| match state {
-                    0 => f64::from(u8::from(i == k)),
-                    _ => self.turn[i * n + k],
-                };
-                for i in 0..n {
-                    force[i] += shift * share(i);
-                    for j in 0..n {
-                        sums[i * n + j] += pull * share(i) * share(j);
-                    }
-                }
-            }
-        }
-        linalg::solve(&sums, n, &force)
-    }
-
-    /// Energy of the product minus that of the reactant at a point in the vibrations of the
-    /// reactant.
-    fn gap(&self, point: &[f64]) -> f64 {
-        let n = point.len();
-        let energy = |state: usize, place: &dyn Fn(usize) -> f64| {
-            let Vibrations {
-                frequencies,
-                slopes,
-                energy,
-            } = &self.states[state];
-            let modes = frequencies.iter().zip(slopes).enumerate();
-            let parts = modes.map(|(k, (w, g))| {
-                let at = place(k);
-                0.5 * (*w * *w).re * at * at + g * at
-            });
-            energy + parts.sum::<f64>()
-        };
-        let turned = |k: usize| (0..n).map(|i| self.turn[i * n + k] * point[i]).sum();
-        energy(1, &turned) - energy(0, &|k| point[k])
+        Some((time, self.place(&self.hop(time).ok()?)))
     }
 
     /// `None` as for [`Self::log_start`], or where the function does not fall along the line.

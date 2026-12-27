@@ -425,27 +425,6 @@ pub fn moment_floor(moments: &[f64], laboratory: f64, radius: f64) -> Result<f64
     Ok(floor)
 }
 
-/// One principal moment is only roundoff next to the others. A non-finite
-/// moment is a refusal, not a linear classification.
-///
-/// A bare moment list has no laboratory coordinate, so the cancellation is
-/// the centred one: the Frobenius scale stands in for both the laboratory
-/// offset and the molecular radius, and their ratio is one. A shifted frame
-/// is classified by [`molecule_is_linear`].
-pub fn inertia_is_linear(moments: &[f64]) -> Result<bool, SiError> {
-    let mut square = 0.0;
-    for moment in moments {
-        if !moment.is_finite() {
-            return Err(SiError::value("a principal moment is not finite"));
-        }
-        square += moment * moment;
-    }
-    let scale = square.sqrt();
-    let floor = moment_floor(moments, scale, scale)?;
-    let present = moments.iter().filter(|moment| **moment > floor).count();
-    Ok(present < 3)
-}
-
 pub struct PrincipalInertia {
     pub moments: Vec<f64>,
     pub axes: Vec<[f64; 3]>,
@@ -1739,9 +1718,9 @@ mod zero_mode_phase {
 #[cfg(test)]
 mod rigid_count {
     use super::{
-        cartesian_atoms, cell_motion, eckart_basis, inertia_is_linear, molecule_is_linear,
-        moment_floor, present_moments, principal_axes, principal_inertia, projection_basis,
-        rigid_modes, rotation_axes, ExternalMotion, PrincipalInertia,
+        cartesian_atoms, cell_motion, eckart_basis, molecule_is_linear, moment_floor,
+        present_moments, principal_axes, principal_inertia, projection_basis, rigid_modes,
+        rotation_axes, ExternalMotion, PrincipalInertia,
     };
     use crate::error::SiError;
 
@@ -1801,17 +1780,6 @@ mod rigid_count {
         assert!(refused(principal_inertia(&x, &[0.0; 9]), moment));
     }
 
-    /// The linear floor of a bare moment list is `2·3·ε·‖I‖`; a small moment
-    /// a fifth above it is present and a fifth below it is not.
-    #[test]
-    fn the_moment_list_floor_is_the_centred_one() {
-        let floor = 6.0 * f64::EPSILON * 2.0_f64.sqrt();
-        assert!(!inertia_is_linear(&[1.2 * floor, 1.0, 1.0]).expect("above the floor"));
-        assert!(inertia_is_linear(&[0.8 * floor, 1.0, 1.0]).expect("below the floor"));
-        assert!(inertia_is_linear(&[floor, 1.0, 1.0]).expect("at the floor"));
-        assert_eq!(inertia_is_linear(&[-3.0, 1.0, 1.0]).ok(), Some(true));
-    }
-
     #[test]
     fn a_linear_molecule_has_no_rotation_about_its_line() {
         let at_floor = PrincipalInertia {
@@ -1864,18 +1832,6 @@ mod rigid_count {
         let rank = q.len() / x.len();
         let expected = rigid_modes(ExternalMotion::Molecule { linear: true }, 3).count();
         assert_eq!(rank, expected);
-    }
-
-    #[test]
-    fn a_non_finite_moment_is_refused() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut moments = [1.0, 2.0, 3.0];
-            moments[1] = bad;
-            assert!(
-                inertia_is_linear(&moments).is_err(),
-                "moment {bad} must not be classified"
-            );
-        }
     }
 
     /// The linear flag is the Eckart rank, so the two cannot disagree.
@@ -2127,10 +2083,6 @@ mod rigid_count {
         let f_shifted = moment_floor(&[3.0, 4.0], 6.0, 2.0).expect("shifted");
         let expected_shifted = expected_spectral + expected_spectral * (6.0 / 2.0);
         assert_eq!(f_shifted.to_bits(), expected_shifted.to_bits());
-
-        // inertia_is_linear with small moments < 1 where m*m != m+m
-        assert!(!inertia_is_linear(&[0.2, 0.3, 0.4]).expect("nonlinear small moments"));
-        assert!(inertia_is_linear(&[0.0, 0.3, 0.3]).expect("linear small moments"));
 
         // principal_inertia input validation and laboratory/radius tracking
         assert!(principal_inertia(&[0.0; 6], &[1.0; 3]).is_err());

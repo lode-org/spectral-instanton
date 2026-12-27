@@ -45,6 +45,9 @@ pub(super) struct Beyond {
     pub settled: bool,
     /// Whether the product of the engines falls apart, so that nothing comes back.
     pub apart: bool,
+    /// Standard deviation of the logarithm of the rate by the noise of all paths. `None` for
+    /// the instanton alone and without noise.
+    pub deviation: Option<f64>,
     pub calls: SurfaceCalls,
 }
 
@@ -57,6 +60,7 @@ impl Beyond {
             returned: None,
             settled: false,
             apart: false,
+            deviation: None,
             calls,
         }
     }
@@ -203,6 +207,7 @@ impl Channel<'_> {
         };
         let unit = first.curvature.sqrt();
         let mut points = vec![first];
+        let mut drawn = vec![self.molecule.changes_by_noise(path, 0)];
         let mut found = estimate(&points);
         let mut change = f64::INFINITY;
         let mut left = 0.0_f64;
@@ -216,13 +221,15 @@ impl Channel<'_> {
             let point = path.and_then(|path| {
                 calls += path.calls;
                 left = left.max(path.error.total()?);
-                Lifted::of_path(&path, lift, beta, log_coupling)
+                let point = Lifted::of_path(&path, lift, beta, log_coupling)?;
+                Some((point, self.molecule.changes_by_noise(&path, points.len())))
             });
-            let Some(point) = point else {
-                lift *= 0.5;
+            let Some((point, noise)) = point else {
+                lift = another(&points, 0.5 * lift / unit) * unit;
                 continue;
             };
             points.push(point);
+            drawn.push(noise);
             let next = estimate(&points);
             change = match (found, next) {
                 (Some(before), Some(after)) => (after.log - before.log).abs(),
@@ -238,7 +245,7 @@ impl Channel<'_> {
                     }
                     next.lift
                 }
-                None => 2.0 * lift,
+                None => downhill(&points),
             };
             lift = another(&points, wanted / unit) * unit;
         }
@@ -273,6 +280,7 @@ impl Channel<'_> {
                 returned: None,
                 settled: false,
                 apart,
+                deviation: deviation_by_paths(&points, drawn),
                 calls,
             });
         }
@@ -297,6 +305,7 @@ impl Channel<'_> {
             returned,
             settled: false,
             apart: false,
+            deviation: None,
             calls,
         };
         let much = check.returns() || returned.is_some_and(|share| share > DOUBTFUL_RETURN);
@@ -374,6 +383,44 @@ impl Channel<'_> {
             ratios,
             constant: 0.5 / own.iter().product::<f64>().cbrt(),
         })
+    }
+}
+
+/// Standard deviation of the rate by the noise of all its paths. That of one path alone is
+/// smaller, because the time and the width of the integrand come from their differences.
+fn deviation_by_paths(points: &[Lifted], drawn: Vec<Option<DrawnChanges>>) -> Option<f64> {
+    let drawn: Vec<DrawnChanges> = drawn.into_iter().collect::<Option<_>>()?;
+    let scale = drawn.iter().fold(1.0, |least: f64, one| least.min(one.scale));
+    let expected = hop_time(points)?.log;
+    let changes: Result<Vec<Vec<HessianChange>>, SiError> =
+        drawn.into_iter().map(|one| one.changes).collect();
+    let changes = changes.and_then(|changes| {
+        let change = |draw: usize| {
+            let paths = points.iter().zip(&changes);
+            let noisy: Vec<Lifted> = paths.map(|(point, all)| point.changed(&all[draw])).collect();
+            let found = hop_time(&noisy).ok_or_else(|| {
+                SiError::value("the integral over the time has no saddle with this noise")
+            })?;
+            Ok(found.log - expected)
+        };
+        (0..DRAWS).map(change).collect()
+    });
+    Some(deviation_of(changes, scale))
+}
+
+/// The lift of a path beyond the one with the smallest integrand, for paths without a minimum
+/// between them.
+fn downhill(points: &[Lifted]) -> f64 {
+    let value = |point: &&Lifted| point.log_integrand();
+    let by_value = |a: &&Lifted, b: &&Lifted| value(a).total_cmp(&value(b));
+    let lowest = points.iter().min_by(by_value).map_or(0.0, |point| point.lift);
+    let step = FIRST_LIFT * points[0].curvature.sqrt();
+    if points.iter().all(|point| point.lift <= lowest) {
+        lowest + step
+    } else if points.iter().all(|point| point.lift >= lowest) {
+        lowest - step
+    } else {
+        lowest
     }
 }
 

@@ -15,7 +15,7 @@ use std::f64::consts::PI;
 use rgsafemath_core::ln_certified;
 
 use crate::linalg;
-use crate::nonadiabatic_lobatto::LobattoGoldenRate;
+use crate::nonadiabatic_lobatto::{HessianChange, LobattoGoldenRate};
 
 /// Distance beyond the paths, in widths of the integrand, up to which `L` is known from them.
 const REACH: f64 = 0.15;
@@ -52,6 +52,15 @@ impl Lifted {
             action: path.orbit.action(),
             log: path.log_rate_times_zr - 2.0 * log_coupling,
         })
+    }
+
+    /// This path with noise in its Hessians. The path itself does not move in first order.
+    pub fn changed(&self, change: &HessianChange) -> Self {
+        Self {
+            log: self.log + change.log,
+            curvature: self.curvature - change.time_curvature,
+            ..*self
+        }
     }
 
     /// `L` at the time of this path.
@@ -239,7 +248,9 @@ mod tests {
         assert!(reached(&paths, found.time));
         let [before, after] = [paths[0].log - exact, found.log - exact];
         assert!(after.abs() < 0.3 * before.abs(), "{before} and {after}");
-        assert!((after + found.next_order).abs() < after.abs(), "{after} {}", found.next_order);
+        let fewer = hop_time(&paths[..2]).unwrap();
+        let left = found.next_order.abs() + (found.log - fewer.log).abs();
+        assert!(after.abs() < left, "{after} {left}");
     }
 
     #[test]

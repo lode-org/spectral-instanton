@@ -10722,6 +10722,13 @@ fn march_to<P: Pes>(
         if tangent.lam > 0.0 {
             radius.radius_max = (lam_target - point.lam) / tangent.lam;
         }
+        // EXPERIMENT, not for a merge: read from the environment on every rung.
+        if let Ok(cap) = std::env::var("SI_CAP") {
+            radius.radius = radius.radius.min(cap.parse::<f64>().unwrap());
+        }
+        if std::env::var("SI_LOG").is_ok() {
+            eprintln!("rung {rungs} rejected {rejected} lam {:.4} of {:.4} tangent {:.3} radius {:.4} k {}", point.lam - lam_c, lam_target - lam_c, tangent.lam, radius.radius, point.k_count);
+        }
         let lam_pred = point.lam + radius.radius * tangent.lam;
         // An energy stop never jumps to the target: λ is not prescribed.
         let by_energy = matches!(stop, MarchStop::Energy { .. });

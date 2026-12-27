@@ -647,6 +647,13 @@ impl<'trace> ColdOptions<'trace> {
     }
 }
 
+/// Largest tolerance of an orbit that another step of the search starts from,
+/// see [`Accuracy::on_the_way`].
+///
+/// With 1.5e-2 to 5e-2 the search for H + CH4 ended early in 13 of 90 runs
+/// between 330 K and 70 K. With 5e-3 it did in none, and took fewer calls.
+const ROUGHEST_START: f64 = 5e-3;
+
 /// The part of [`ColdOptions`] that sets every tolerance of a solve.
 #[derive(Clone, Copy, Debug)]
 struct Accuracy {
@@ -678,6 +685,18 @@ impl Accuracy {
     fn search(self) -> f64 {
         let share = self.share();
         share.min((0.5 * share).max(Self::PRODUCTION.share()))
+    }
+
+    /// Tolerance of an orbit on the way to the wanted temperature, in a search
+    /// that is not strict.
+    ///
+    /// The next step starts from this orbit and also corrects what it leaves.
+    /// A kink moves along the period at almost no cost, so a small residual can
+    /// stand for a long way. This part of the correction stays as long when the
+    /// step gets shorter. Where it raises the residual, every step is rejected,
+    /// and the search ends.
+    fn on_the_way(self) -> f64 {
+        self.share().min(ROUGHEST_START)
     }
 }
 
@@ -10959,7 +10978,7 @@ fn march_to<P: Pes>(
                 _ => tol,
             }
         } else {
-            tol
+            accuracy.on_the_way()
         }
     };
     // The residual to which `point` is converged. A seed is converged to the
@@ -11030,8 +11049,8 @@ fn march_to<P: Pes>(
                 },
             ));
         }
-        // While `strict` is false, `tol` is `5e-5`, half of the `1e-4`
-        // certification bar.
+        // While `strict` is false, `tol` is half of the ln κ target, `5e-5` at
+        // the default `1e-4`.
         // While `strict` is true, `tol` is half of the ln κ target in force,
         // `5e-8` at the default `1e-7`.
         // `tol` is not derived from d(ln κ)/dz.
@@ -30696,6 +30715,77 @@ pub(crate) mod tests {
         }
         let by_count = tol / (coefficients as f64);
         assert_ne!(bar.to_bits(), by_count.to_bits(), "n {coefficients}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_loose_target_solves_every_start_of_a_step() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let beta = 1.0 / (spectral::KB_DEFAULT * 150.0);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        for (target, start) in [(1e-4, 5e-5), (1e-2, 5e-3), (1e-1, 5e-3)] {
+            let mut tolerances = Vec::new();
+            let mut sink = |event: &SolverEvent| {
+                if let SolverEvent::NonlinearResidual { tolerance, .. } = *event {
+                    tolerances.push(tolerance);
+                }
+            };
+            let options = ColdOptions {
+                ln_kappa_target: target,
+                trace: Some(&mut sink),
+                ..ColdOptions::default()
+            };
+            cold_orbit(&mut pes, &system, beta, options, ColdPreconditioner::Saddle)?;
+            // The last orbit has a tolerance of its own.
+            let accuracy = Accuracy {
+                strict: false,
+                target,
+            };
+            let last: Vec<f64> = (0..8)
+                .map(|doublings| accuracy.search() / f64::from(6_u32 << doublings).sqrt())
+                .collect();
+            assert!(tolerances.contains(&start), "no start at {target}");
+            for tolerance in &tolerances {
+                assert!(
+                    *tolerance == start || last.contains(tolerance),
+                    "{tolerance:.3e} at {target}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// With a start as rough as the target every step from 7.68 to 7.76 in
+    /// `ln β` was rejected at 135 K.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn a_loose_target_reaches_a_cold_orbit_in_one_search() -> Result<(), SiError> {
+        let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
+        for (temperature, target) in [(135.0, 5e-2), (120.0, 1e-1)] {
+            let options = ColdOptions {
+                ln_kappa_target: target,
+                ..ColdOptions::default()
+            };
+            let rate = cbe_rate_with(temperature, options, ColdPreconditioner::Saddle)?;
+            assert!(rate.bar <= target, "{temperature} K: bar {}", rate.bar);
+            assert!(
+                rate.carried_fallback.is_none(),
+                "{temperature} K: {:?}",
+                rate.carried_fallback
+            );
+        }
         Ok(())
     }
 

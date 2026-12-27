@@ -2031,8 +2031,8 @@ mod tests {
             let rounding = (grid.nodes() * 2 * k_count) as f64 * f64::EPSILON;
             for (got, all) in [
                 (&got.residual[..], &all.residual[..]),
-                (&got.residual_log_beta, &all.residual_log_beta),
-                (&[got.action, got.b_int], &[all.action, all.b_int]),
+                (&got.residual_log_beta[..], &all.residual_log_beta[..]),
+                (&[got.action, got.b_int][..], &[all.action, all.b_int][..]),
             ] {
                 let size = all.iter().fold(0.0_f64, |size, x| size.max(x.abs()));
                 for (got, all) in got.iter().zip(all) {

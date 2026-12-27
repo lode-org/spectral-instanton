@@ -540,3 +540,6 @@ impl Threshold {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

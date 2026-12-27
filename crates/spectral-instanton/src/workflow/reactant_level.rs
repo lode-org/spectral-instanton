@@ -268,3 +268,6 @@ fn apply(row: &mut RateRecord, summary: &mut LevelSummary, energies: Energies) {
         });
     }
 }
+
+#[cfg(test)]
+mod tests;

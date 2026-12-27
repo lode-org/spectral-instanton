@@ -461,3 +461,50 @@ in cm³/s:
 On the same surface D + D\(_2\), H + DH and H + HD \(\to\) H\(_2\) + D were
 compared at ten temperatures each from 200 K to 1000 K. Every exact value lies
 inside the bar, and the largest difference in \(\ln\kappa\) is 0.22.
+
+## Energies from the reactant level up
+
+A thermal rate is \(\beta\int N(E)\,e^{-\beta E}\,\mathrm dE\), and the plain rate is
+that integral by steepest descent over all \(E\). Two free reactants have no total
+energy below their lowest level \(E_0\). A barrier with a well on both sides has orbits
+below \(E_0\), and in the cold the plain rate is made of them.
+
+Let \(E\) be the total energy above \(E_0\) and write the plain rate as
+\(\sqrt{2\pi}\,s(b)\,e^{G(b)}\), with \(s^2=\mathrm d^2\Delta S/\mathrm db^2\). Then
+
+\[
+E(b)=-G'(b),\qquad \sigma^2(b)=G''(b),\qquad
+N(E)\,e^{-bE}=\frac{s}{\sigma}\,e^{G(b)} .
+\]
+
+Without modes across the path \(s=\sigma\) and \(N=e^{-W(E)}\). With
+\(\mathrm dE=-\sigma^2\,\mathrm db\) the rate from the level up is
+
+\[
+\kappa_{E>0}=\int^{b_0} e^{G(b)+(b-\beta)E(b)}\,s(b)\,\sigma(b)\,\mathrm db,
+\qquad E(b_0)=0 .
+\]
+
+\(G\) comes from the orbit of the temperature and from orbits at
+\(\beta/\beta_c=1.06\times1.25^j\), through polynomials for \(\ln A\) and \(h\) in
+\(\ln\beta\). The energies beyond the warmest orbit are bounded by their tangent. Those
+between the coldest one and the level are a Gaussian with the curvature there, and
+the bar has the difference to the tangent.
+
+\(E/\sigma\) at the temperature itself decides. From 3 on nothing changes, and below 2
+the integral replaces the steepest descent.
+
+**Next to the level** the wave outside the barrier is not semiclassical, and no orbit
+shows that. For the energy \(\varepsilon\) above the level each side gives \(N\) a
+factor. It is small where slow particles are reflected and large where the well is about
+to get a level or just has one. With \(Q=\hbar^2\omega_c^2/4V\), for a
+\(\operatorname{sech}^2\) barrier of width \(a\) and particle mass \(m\) equal to
+\(\hbar^2/2ma^2\), it lies between about \((1+Q/\varepsilon)^{-1/2}\) and
+\((1+Q/\varepsilon)^{1/2}\). The bar therefore gets
+
+\[
+2\ln\bigl\langle\sqrt{1+Q/\varepsilon}\,\bigr\rangle
+\]
+
+for the two sides, as a mean over the energies of the rate. This is an estimate, not a
+bound. The value itself takes the factor as one.

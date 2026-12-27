@@ -72,7 +72,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =temperature_k= | The crossover temperature of the saddle.                                                                                               |
 | =orbits_at=     | =β/β_c= of the orbits below the crossover that give the uniform rate at, above and just below it: 1.22, 1.36, 1.6 and 2. Where these do not fix it, 1.06 and 1.12 as well. Empty when no row needed them. |
 | =failed_orbits= | The orbits among them that were refused, each with =at= and =reason=. Three are enough.                                                |
-| =evaluations=   | Gradients (=forces=), Hessian-vector products (=hvps=) and whole Hessians (=hessians=, null without an rgpot engine) for the saddle and these orbits. The rows do not count them. |
+| =evaluations=   | Gradients (=forces=), Hessian-vector products (=hvps=) and whole Hessians (=hessians=, null without an rgpot engine) for the saddle and these orbits, and for those of =reactant_level=. The rows do not count them. |
 | =wall_seconds=  | Time for all uniform rates of the report.                                                                                              |
 | =refusal=       | Why there is no crossover temperature, or why these orbits gave no uniform rate. Otherwise null.                                       |
 
@@ -98,6 +98,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
 | =rate_constant= | object         | The rate constants of this row. See below.      |
+| =reactant_level= | object        | The energies of the rate against the lowest level of the reactants. See below. |
 
 ** =formula=
 | Value             | =ln_kappa= is                                                                                                                        |
@@ -179,7 +180,7 @@ At and above the crossover the path rests at the saddle. The shift is then the i
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =formula=  | =uniform=, =plain=, =bend-integrated=, =rotation-integrated=, =uniform-bend-integrated= or =uniform-rotation-integrated=. |
+| =formula=  | =uniform=, =plain=, =bend-integrated=, =rotation-integrated=, =uniform-bend-integrated=, =uniform-rotation-integrated= or =from-reactant-level=. |
 | =ln_kappa= | The value of that formula.                                                                                                                                                             |
 | =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the plain one then.         |
 | =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |
@@ -196,12 +197,32 @@ Towards the crossover the integrated rate fails with the plain one that it is bu
 
 This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the sum of both. The integral lets the path follow the mode and so has =uniform.zero_point_push= for it. That share is therefore taken off the uniform rate and added to the bar. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, and the =shift= of =bend_estimate= from the saddle takes the place of the bracket. The two approximations meet at the crossover to within 0.1 in the models that were tested. Where the plain rate does not follow the orbits farther below the crossover, the uniform one is kept and =warning= names the shift that it leaves out.
 
+=from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below.
+
 ** =warning=
 Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
 
 At and above the crossover the warning is set where the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.
 
 Just above the temperature where the orbit splits, two counts of its negative modes can disagree. The integral is then refused with both routes, and the rate that is left diverges; the warning says so. Below that temperature only =route = "chirped"= integrates over an internal rotation.
+
+Two warnings belong to =reactant_level=. One says that orbits lie below the lowest level of the reactants. The other says that more than half of the bar is its part =reactant_level.bar.threshold=.
+
+** =reactant_level=
+Present where the lowest level of two separate reactants is known, from =[rate_constant]= or from =reactant_level_hartree=. Energies are in hartree and are total energies: the orbit, the vibrations across it and the rotation.
+
+| Field                   | Meaning                                                                                   |
+|-------------------------+-------------------------------------------------------------------------------------------|
+| =level_hartree=         | The level, on the scale of the surface.                                                   |
+| =mean_energy_hartree=   | Mean energy of the plain rate above the level. Negative where there is a well on both sides and it is cold. |
+| =spread_hartree=        | Standard deviation of the energies.                                                       |
+| =shift=                 | What =recommended.ln_kappa= has for the energies from the level up alone.                 |
+| =bar.threshold=         | Part of =recommended.bar=: what a level of a well close to the reactant level, or the reflection of slow reactants, can change. |
+| =bar.orbits=            | Part of =recommended.bar=: what one orbit less changes, and the energies beyond the orbits. |
+| =orbits_at=             | =β/β_c= of the further orbits behind =shift=.                                             |
+| =refusal=               | Why the integral over the energies was not made, or null.                                 |
+
+The rate stays as it is where the mean energy lies three or more spreads above the level. From two spreads on the bar grows, and below two the rate is an integral over the energies from the level up. Up to about seven more orbits are solved for it, and the rows share them. Where the integral is refused, =shift= and the bar are those of a normal distribution of the energies. Rates integrated over a bend or an internal rotation are left as they are, and =refusal= says so.
 
 ** =uniform=
 | Field               | Meaning                                                                                                                                    |
@@ -408,7 +429,11 @@ uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
 uniform_bar_zero_point_push, uniform_zero_point_push,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
 bend_estimate_shift, bend_estimate_refusal, total_forces,
-total_hvps, total_hessians, total_gradient_equivalents, warning, charge, charge_note
+total_hvps, total_hessians, total_gradient_equivalents, warning,
+reactant_level_hartree, reactant_level_mean_energy_hartree,
+reactant_level_spread_hartree, reactant_level_shift,
+reactant_level_bar_threshold, reactant_level_bar_orbits,
+reactant_level_refusal, charge, charge_note
 #+end_src
 
 With =[rate_constant]= these follow:

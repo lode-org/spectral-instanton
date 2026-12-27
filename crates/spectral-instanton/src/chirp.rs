@@ -607,11 +607,26 @@ pub(crate) fn evaluate_between<P: Pes>(
     let d = masses.len();
     let mut path = on_grid(coeff, k_count, d, grid, 0)?;
     let slope = on_grid(coeff, k_count, d, grid, 1)?;
-    let new = path.chunks_exact(d).skip(1).step_by(2);
-    let new: Vec<f64> = new.flatten().copied().collect();
-    let got = pes.evaluate(&new, grid.m / 2, d, 1);
-    let (energy, between) = batch(got, grid.m / 2, d)?;
-    let mut sums = ActionSums::half_of(coarse)?;
+    let new_of = |rows: &[f64], width: usize| -> Vec<f64> {
+        let new = rows.chunks_exact(width).skip(1).step_by(2);
+        new.flatten().copied().collect()
+    };
+    let nodes = grid.m / 2;
+    let got = pes.evaluate(&new_of(&path, d), nodes, d, 1);
+    let (energy, between) = batch(got, nodes, d)?;
+    let sum = ActionSum::new(
+        masses,
+        &new_of(&slope, d),
+        &energy,
+        e_ts,
+        &new_of(&grid.weights, 1),
+        &new_of(&grid.rate, 1),
+    )
+    .and(
+        0.5 * coarse.action,
+        0.5 * coarse.b_int,
+        0.5 * coarse.action_width,
+    )?;
     let mut gradient = Vec::with_capacity(path.len());
     for (t, x) in path.chunks_exact_mut(d).enumerate() {
         let of_half = t / 2 * d..(t / 2 + 1) * d;
@@ -621,11 +636,9 @@ pub(crate) fn evaluate_between<P: Pes>(
             gradient.extend_from_slice(&coarse.gradient[of_half]);
         } else {
             gradient.extend_from_slice(&between[of_half]);
-            let at = (grid.weights[t], grid.rate[t]);
-            sums.include(masses, &slope[t * d..(t + 1) * d], at, energy[t / 2], e_ts);
         }
     }
-    assembled(coeff, k_count, masses, grid, sums, path, gradient)
+    assembled(coeff, k_count, masses, grid, sum, path, gradient)
 }
 
 /// The energies and the gradient of a batch of `nodes` geometries.
@@ -641,51 +654,56 @@ fn batch(got: PesDeriv, nodes: usize, d: usize) -> Result<(Vec<f64>, Vec<f64>), 
     Ok((got.energy, gradient))
 }
 
-/// The trapezoidal sums of an action over nodes of its grid.
-struct ActionSums {
+/// The chirped action over nodes of a grid, with an enclosure of its real value.
+struct ActionSum {
     action: f64,
     b_int: f64,
-    priced: crate::bound::ActionBound,
+    real: crate::bound::ActionBound,
 }
 
-impl ActionSums {
-    fn new() -> Self {
-        Self {
+impl ActionSum {
+    /// Sum over the nodes `t`. `derivative` is `x_φ` with the coordinates of a
+    /// node next to each other.
+    fn new(
+        masses: &[f64],
+        derivative: &[f64],
+        energy: &[f64],
+        barrier: f64,
+        weights: &[f64],
+        rate: &[f64],
+    ) -> Self {
+        let mut sum = Self {
             action: 0.0,
             b_int: 0.0,
-            priced: crate::bound::ActionBound::new(),
+            real: crate::bound::ActionBound::new(),
+        };
+        let d = masses.len();
+        for t in 0..energy.len() {
+            let (energy, weight, rate) = (energy[t], 2.0 * weights[t], rate[t]);
+            let mut density = 0.0;
+            let mut real_density = crate::bound::Density::zero();
+            for (&mass, &x) in masses.iter().zip(&derivative[t * d..(t + 1) * d]) {
+                density += mass * x * x;
+                let _ = real_density.include(mass, x);
+            }
+            sum.b_int += weight * density * rate;
+            sum.action += weight * (0.5 * density * rate + (energy - barrier) / rate);
+            let _ = (sum.real).include_node(&real_density, energy, barrier, weight, rate);
         }
+        sum
     }
 
-    /// The part of the nodes of `coarse` on a grid with twice as many panels.
-    fn half_of(coarse: &ChirpEval) -> Result<Self, SiError> {
-        let action = 0.5 * coarse.action;
-        Ok(Self {
-            action,
-            b_int: 0.5 * coarse.b_int,
-            priced: crate::bound::ActionBound::around(action, 0.5 * coarse.action_width)?,
-        })
+    /// Adds a part whose action is within `width` of `action`.
+    fn and(mut self, action: f64, b_int: f64, width: f64) -> Result<Self, SiError> {
+        self.action += action;
+        self.b_int += b_int;
+        self.real.include_part(action, width)?;
+        Ok(self)
     }
 
-    /// Adds a node with `x_φ` in `slope`.
-    fn include(
-        &mut self,
-        masses: &[f64],
-        slope: &[f64],
-        (weight, rate): (f64, f64),
-        energy: f64,
-        e_ts: f64,
-    ) {
-        let mut density = 0.0;
-        let mut wide_density = crate::bound::Density::zero();
-        for (&mass, &sample) in masses.iter().zip(slope) {
-            density += mass * sample * sample;
-            let _ = wide_density.include(mass, sample);
-        }
-        let w = 2.0 * weight;
-        self.b_int += w * density * rate;
-        self.action += w * (0.5 * density * rate + (energy - e_ts) / rate);
-        let _ = (self.priced).include_node(&wide_density, energy, e_ts, w, rate);
+    /// Absolute error of reporting [`Self::action`].
+    fn width(&self) -> Result<f64, SiError> {
+        self.real.error(self.action)
     }
 }
 
@@ -702,35 +720,26 @@ pub(crate) fn evaluated(
     let d = masses.len();
     let (energy, gradient) = batch(got, grid.nodes(), d)?;
     let slope = on_grid(coeff, k_count, d, grid, 1)?;
-    let mut sums = ActionSums::new();
-    for (t, energy) in energy.into_iter().enumerate() {
-        let at = (grid.weights[t], grid.rate[t]);
-        sums.include(masses, &slope[t * d..(t + 1) * d], at, energy, e_ts);
-    }
-    assembled(coeff, k_count, masses, grid, sums, path, gradient)
+    let sum = ActionSum::new(masses, &slope, &energy, e_ts, &grid.weights, &grid.rate);
+    assembled(coeff, k_count, masses, grid, sum, path, gradient)
 }
 
-/// The residuals of a path beside the sums of its action.
+/// The residuals of a path beside its action.
 fn assembled(
     coeff: &[f64],
     k_count: usize,
     masses: &[f64],
     grid: &ChirpGrid,
-    sums: ActionSums,
+    sum: ActionSum,
     path: Vec<f64>,
     gradient: Vec<f64>,
 ) -> Result<ChirpEval, SiError> {
     let pot = potential_projection(&gradient, k_count, masses.len(), grid)?;
     let kin = kinetic_gradient(coeff, k_count, masses, grid)?;
-    let ActionSums {
-        action,
-        b_int,
-        priced,
-    } = sums;
-    if !action.is_finite() || !b_int.is_finite() {
+    if !sum.action.is_finite() || !sum.b_int.is_finite() {
         return Err(SiError::runtime("the chirped action is not finite"));
     }
-    let action_width = priced.error(action)?;
+    let action_width = sum.width()?;
     let mut residual = pot.clone();
     let mut residual_log_beta = pot;
     for i in 0..residual.len() {
@@ -740,8 +749,8 @@ fn assembled(
     Ok(ChirpEval {
         residual,
         residual_log_beta,
-        action,
-        b_int,
+        action: sum.action,
+        b_int: sum.b_int,
         path,
         gradient,
         action_width,
@@ -1943,6 +1952,16 @@ mod tests {
                 1.0,
             ))
         }
+    }
+
+    #[test]
+    fn a_known_part_of_an_action_brings_its_width() -> Result<(), SiError> {
+        let sum = ActionSum::new(&[], &[], &[], 0.0, &[], &[]);
+        let sum = sum.and(1.0, 2.0, 0.25)?.and(2.0, 1.0, 0.0)?;
+        assert_eq!((sum.action, sum.b_int), (3.0, 3.0));
+        let width = sum.width()?;
+        assert!((0.25..0.25 + 1e-12).contains(&width), "{width}");
+        Ok(())
     }
 
     /// A grid with twice the panels holds every node of the other. From the

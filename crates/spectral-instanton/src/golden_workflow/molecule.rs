@@ -3642,12 +3642,16 @@ mod tests {
     fn no_noise_on_the_hessians_changes_nothing() {
         let molecule = pyramid([LIGHT; 3], true);
         let beta = 1.0 / (KB_HARTREE * 600.0);
-        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
-        let options = LobattoGoldenOptions {
-            keep_hessians: true,
-            ..channel.options(beta)
+        // A channel starts the next path from the last one, so each path has a channel of its own.
+        let solved = |keep_hessians: bool| {
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let options = LobattoGoldenOptions {
+                keep_hessians,
+                ..channel.options(beta)
+            };
+            channel.path(beta, 1e-4, &options).unwrap()
         };
-        let path = channel.path(beta, 1e-4, &options).unwrap();
+        let path = solved(true);
         let changes = |size: f64| {
             let mut signs = Signs::new(1);
             let mut noise = |_| (0..144).map(|_| size * signs.next()).collect();
@@ -3657,15 +3661,10 @@ mod tests {
         let ratio = changes(2e-6) / changes(1e-6);
         assert!((ratio - 2.0).abs() < 1e-3, "{ratio}");
 
-        let options = LobattoGoldenOptions {
-            keep_hessians: false,
-            ..options
-        };
-        let light = channel.path(beta, 1e-4, &options).unwrap();
+        let light = solved(false);
         assert_eq!(light.log_rate, path.log_rate);
-        assert!(light
-            .changes_by_hessian_noise(1, &mut |_| vec![0.0; 144])
-            .is_err());
+        let mut none = |_| vec![0.0; 144];
+        assert!(light.changes_by_hessian_noise(1, &mut none).is_err());
     }
 
     /// Only the measurement of the noise asks for these products.

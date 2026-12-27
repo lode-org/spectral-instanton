@@ -508,7 +508,6 @@ impl Sparse<'_> {
 /// `nearby` are Hessians close to the path, and those along the path replace them. `noise`
 /// is the error of a component of a gradient of the surfaces. With `short` there is only one
 /// search, with at most this number of gradients at every node.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     seed: &LobattoGoldenSeed,

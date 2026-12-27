@@ -3282,7 +3282,7 @@ mod tests {
             let beta = 1.0 / (KB_HARTREE * temperature);
             channel.closed_start(beta).is_some_and(|start| {
                 channel
-                    .search(start, beta, 1e-4, &channel.options(beta))
+                    .search(start, beta, 1e-4, &channel.options(beta), None)
                     .is_ok()
             })
         };

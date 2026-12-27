@@ -1968,9 +1968,8 @@ impl Molecule {
             .max_by(f64::total_cmp)
         {
             warnings.push(format!(
-                "no path leads from the crossing point to this temperature. This one is the path of \
-                 the integral over the time, and an atom is {far:.2} bohr away from the crossing \
-                 point at the hop"
+                "no path leads from the crossing point to this temperature. This one changes the \
+                 surface at another place, where an atom is {far:.2} bohr away"
             ));
         }
         let path = checks().map(|check| check.image).fold(0.0, f64::max);

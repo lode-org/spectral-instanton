@@ -224,7 +224,7 @@ pub use nonadiabatic_generalized::{
     golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
     rpi_generalized_na_rate, ExactFluxSideOptions, ExactFluxSideRate, ExactScatteringOptions,
     GeneralizedLobattoOptions, GeneralizedNaModel, GeneralizedNaRate, GeneralizedNaRefusal,
-    ZarotiadisDoubleHarmonic,
+    RateWay, ZarotiadisDoubleHarmonic,
 };
 pub use quad::{
     gauss_jacobi_rule, gauss_legendre_rule, gauss_lobatto_rule, legendre_p_and_deriv,

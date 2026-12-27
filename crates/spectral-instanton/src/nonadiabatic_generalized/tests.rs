@@ -6,6 +6,7 @@ mod decay;
 mod distant;
 mod error;
 mod flux_side;
+mod levels;
 mod limits;
 mod paths;
 mod predissociation;

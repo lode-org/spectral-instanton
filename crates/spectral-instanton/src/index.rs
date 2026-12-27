@@ -95,19 +95,20 @@ impl FreeMotion {
     /// easily in every plane, while one that is bent for good turns freely and
     /// resists only a change of its angle. Such a rotation is therefore one of
     /// these motions only when its curvature is small against that of the bend
-    /// in the plane of the atoms. `step` is the displacement of the difference
-    /// of gradients for the latter.
+    /// in the plane of the atoms.
     fn directions(
         self,
         x: ArrayView1<f64>,
-        step: f64,
         gradient: impl Fn(ArrayView1<f64>) -> Result<Array1<f64>, SaddleError>,
     ) -> Result<Array2<f64>, SaddleError> {
         // Shortest and longest motion of an orthonormal rotation, as a ratio.
         const NEAR_A_LINE: f64 = 0.05;
         const ON_A_LINE: f64 = 1e-5;
-        // Curvature of a free rotation against that of the bend.
-        const FREE: f64 = 0.1;
+        // Curvature of a free rotation against that of the bend. The ratio is 1
+        // next to a linear saddle.
+        const FREE: f64 = 0.5;
+        // Shortest bend by the longest rotation, for errors in the gradient.
+        const LEAST_BEND: f64 = 0.01;
         let n = x.len();
         let (dimension, turns) = match self {
             Self::Held => return Ok(Array2::zeros((0, n))),
@@ -165,14 +166,15 @@ impl FreeMotion {
                     continue;
                 }
                 if length < NEAR_A_LINE * longest {
-                    // The Hessian takes the rotation to the turned gradient.
-                    let turning = norm(&combined(&turned(&gradient(x)?), column)) / length;
-                    // The rotation, turned once more, moves the atoms to the line.
-                    let motion = combined(&moved, column);
-                    let bend = combined(&turned(&motion), column) * (step / length);
-                    let ahead = gradient((&x + &bend).view())?;
-                    let behind = gradient((&x - &bend).view())?;
-                    let bending = norm(&(ahead - behind)) / (2.0 * step);
+                    // Both are a curvature times `length`: the force across the line.
+                    let across = |vector: &Array1<f64>| combined(&turned(vector), column);
+                    let turning = norm(&across(&gradient(x)?));
+                    let share = (LEAST_BEND * longest / length).max(0.5);
+                    let off = -across(&across(&centred));
+                    let bent = |scale: f64| bent_line(x, off.view(), scale, dimension);
+                    let ahead = gradient(bent(1.0 + share).view())?;
+                    let behind = gradient(bent(1.0 - share).view())?;
+                    let bending = norm(&across(&(ahead - behind))) / (2.0 * share);
                     if turning > FREE * bending {
                         continue;
                     }
@@ -198,12 +200,58 @@ impl From<ExternalMotion> for FreeMotion {
     }
 }
 
+/// Atoms at `x` close to a line, with their distances `off` it times `scale`.
+/// Neighbours along the line keep their distance, so that no stiff bond hides
+/// the force of a soft bend.
+fn bent_line(
+    x: ArrayView1<f64>,
+    off: ArrayView1<f64>,
+    scale: f64,
+    dimension: usize,
+) -> Array1<f64> {
+    let mut bent = &x + &(&off * (scale - 1.0));
+    let along = &x - &off;
+    let square = |vector: &[f64]| vector.iter().map(|v| v * v).sum::<f64>();
+    let between = |vector: ArrayView1<f64>, a: usize, b: usize| -> Vec<f64> {
+        (0..dimension)
+            .map(|axis| vector[dimension * b + axis] - vector[dimension * a + axis])
+            .collect()
+    };
+    let atoms = x.len() / dimension;
+    let far = |from: usize| {
+        let apart = |atom: &usize| square(&between(along.view(), from, *atom));
+        (0..atoms).max_by(|a, b| apart(a).total_cmp(&apart(b)))
+    };
+    let Some(end) = far(0) else {
+        return bent;
+    };
+    let place = |atom: usize| square(&between(along.view(), end, atom)).sqrt();
+    let mut order: Vec<usize> = (0..atoms).collect();
+    order.sort_by(|&a, &b| place(a).total_cmp(&place(b)));
+    let mut shift = vec![0.0; dimension];
+    for pair in order.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let gap = between(along.view(), a, b);
+        let (long, wide) = (square(&gap), square(&between(off, a, b)));
+        let left = long + wide * (1.0 - scale * scale);
+        // Atoms side by side are no part of the chain.
+        if wide < long && left > 0.0 {
+            let stretch = (left / long).sqrt() - 1.0;
+            for (shift, gap) in shift.iter_mut().zip(&gap) {
+                *shift += stretch * gap;
+            }
+        }
+        for (axis, shift) in shift.iter().enumerate() {
+            bent[dimension * b + axis] += shift;
+        }
+    }
+    bent
+}
+
 /// A surface that names its free motions, which an index check leaves out.
 struct Loose<'a, S> {
     surface: &'a S,
     motion: FreeMotion,
-    /// Displacement for a difference of gradients.
-    step: f64,
 }
 
 impl<S: PointSurface> PointSurface for Loose<'_, S> {
@@ -220,7 +268,7 @@ impl<S: PointSurface> PointSurface for Loose<'_, S> {
     }
 
     fn excluded_modes(&self, x: ArrayView1<f64>) -> Result<Array2<f64>, SaddleError> {
-        (self.motion).directions(x, self.step, |x| Ok(self.surface.eval(x)?.1))
+        (self.motion).directions(x, |x| Ok(self.surface.eval(x)?.1))
     }
 }
 
@@ -244,11 +292,7 @@ pub(crate) fn settled_index<S: PointSurface>(
             )));
         }
     }
-    let surface = Loose {
-        surface,
-        motion,
-        step: check.step,
-    };
+    let surface = Loose { surface, motion };
     let report = index_at(&surface, x, check)
         .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
     if report.unresolved == 0 {
@@ -707,6 +751,34 @@ mod tests {
     }
 
     #[test]
+    fn stiff_bonds_do_not_hide_a_falling_bend() -> Result<(), SiError> {
+        // A linear molecule whose bend falls slowly, a few degrees off its line.
+        for (stiff, falls) in [(5.0, 0.05), (50.0, 0.05), (50.0, 0.3)] {
+            for (off, noise) in [1e-4, 1e-3, 0.01, 0.03, 0.08]
+                .into_iter()
+                .flat_map(|off| [(off, 0.0), (off, 5e-7)])
+            {
+                let gate = two_bonds(noise, move |r, s, cosine| {
+                    let (first, last) = (r - 1.0, s - 1.2);
+                    let energy =
+                        0.5 * stiff * (first * first + 0.6 * last * last) - falls * (1.0 + cosine);
+                    (energy, [stiff * first, 0.6 * stiff * last, -falls])
+                });
+                // Bonds of the right length, with the atom in the middle off the line.
+                let along = |bond: f64| (bond * bond - off * off).sqrt();
+                let x = [-along(1.0), 0.0, 0.0, 0.0, off, 0.0, along(1.2), 0.0, 0.0];
+                let (_, report) = saddle_index(gate.with_layout(Some(3), false), &x)?;
+                assert_eq!(
+                    report.negative, 2,
+                    "{stiff}, {falls}, {off}, {noise}: {:?}",
+                    report.values
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_molecule_bent_by_a_few_degrees_turns_about_its_long_axis() -> Result<(), SiError> {
         // A saddle with 175 degrees between its bonds, and geometries that miss
         // it by what an optimizer leaves.
@@ -734,12 +806,34 @@ mod tests {
     }
 
     #[test]
+    fn a_bent_line_keeps_the_distances_of_its_neighbours() {
+        let x = [
+            0.0, 0.1, 0.0, 2.6, -0.2, 0.0, 1.2, 0.05, 0.0, 3.9, 0.05, 0.0,
+        ];
+        let off = Array1::from_shape_fn(12, |dof| if dof % 3 == 1 { x[dof] } else { 0.0 });
+        let distance = |x: ArrayView1<f64>, a: usize, b: usize| -> f64 {
+            let square = |k: usize| (x[3 * b + k] - x[3 * a + k]).powi(2);
+            (0..3).map(square).sum::<f64>().sqrt()
+        };
+        for scale in [-1.0, 0.0, 0.5, 1.5, 3.0] {
+            let bent = bent_line(ArrayView1::from(&x), off.view(), scale, 3);
+            for (a, b) in [(0, 2), (2, 1), (1, 3)] {
+                let kept = distance(ArrayView1::from(&x), a, b);
+                assert!((distance(bent.view(), a, b) - kept).abs() < 1e-12);
+            }
+            for atom in 0..4 {
+                assert!((bent[3 * atom + 1] - scale * x[3 * atom + 1]).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
     fn a_layout_has_its_free_motions() -> Result<(), SiError> {
         let bent = [0.0, 0.0, 0.0, 1.0, 0.9, 0.0, 2.1, 0.0, 0.0, 0.3, 0.2, 1.0];
         let line = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0];
         let count = |motion: FreeMotion, x: &[f64]| -> Result<usize, SaddleError> {
             let still = |x: ArrayView1<f64>| Ok(Array1::zeros(x.len()));
-            let rows = motion.directions(ArrayView1::from(x), 1e-4, still)?;
+            let rows = motion.directions(ArrayView1::from(x), still)?;
             for (i, one) in rows.rows().into_iter().enumerate() {
                 for (j, other) in rows.rows().into_iter().enumerate() {
                     let expected = f64::from(u8::from(i == j));

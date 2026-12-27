@@ -74,8 +74,10 @@ impl<P: Pes + Send> Gradient<f64> for PesObjective<P> {
 
 impl<P: Pes + Send> DifferentiableObjective<f64> for PesObjective<P> {}
 
-struct BorrowedPesObjective<'a, P> {
-    pes: Mutex<&'a mut P>,
+/// A surface behind a pointer, so the minimizer is compiled once for all of
+/// them.
+struct BorrowedPesObjective<'a> {
+    pes: Mutex<&'a mut (dyn Pes + Send)>,
     n_dof: usize,
     bounds: Bounds<f64>,
 }
@@ -83,8 +85,8 @@ struct BorrowedPesObjective<'a, P> {
 #[derive(Debug)]
 struct MissingReactantGradient;
 
-impl<'a, P> BorrowedPesObjective<'a, P> {
-    fn new(pes: &'a mut P, n_dof: usize) -> Self {
+impl<'a> BorrowedPesObjective<'a> {
+    fn new(pes: &'a mut (dyn Pes + Send), n_dof: usize) -> Self {
         let span = f64::MAX.sqrt();
         Self {
             pes: Mutex::new(pes),
@@ -98,7 +100,7 @@ impl<'a, P> BorrowedPesObjective<'a, P> {
     }
 }
 
-impl<P: Pes + Send> Objective<f64> for BorrowedPesObjective<'_, P> {
+impl Objective<f64> for BorrowedPesObjective<'_> {
     fn dim(&self) -> usize {
         self.n_dof
     }
@@ -119,7 +121,7 @@ impl<P: Pes + Send> Objective<f64> for BorrowedPesObjective<'_, P> {
     }
 }
 
-impl<P: Pes + Send> Gradient<f64> for BorrowedPesObjective<'_, P> {
+impl Gradient<f64> for BorrowedPesObjective<'_> {
     fn grad(&self, x: ArrayView1<f64>) -> Array1<f64> {
         let mut pes = self.pes.lock().unwrap_or_else(|err| err.into_inner());
         let state = pes.evaluate(
@@ -139,10 +141,10 @@ impl<P: Pes + Send> Gradient<f64> for BorrowedPesObjective<'_, P> {
     }
 }
 
-impl<P: Pes + Send> DifferentiableObjective<f64> for BorrowedPesObjective<'_, P> {}
+impl DifferentiableObjective<f64> for BorrowedPesObjective<'_> {}
 
-pub(crate) fn canonical_minimum<P: Pes + Send>(
-    pes: &mut P,
+pub(crate) fn canonical_minimum(
+    pes: &mut (dyn Pes + Send),
     seed: &[f64],
     tolerance: f64,
 ) -> Result<Report, SiError> {

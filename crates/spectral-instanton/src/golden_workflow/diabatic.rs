@@ -523,7 +523,10 @@ impl Diabatic {
     /// Its next order has the change of the coupling around the hop. `None` when the correlation
     /// function does not decay.
     fn time_integral(&self, beta: f64) -> Result<Option<TimeIntegral>, Unsure> {
-        let points = std::iter::once(&self.minimum).chain(&self.crossings);
+        // A crossing behind an inverted one changes nothing, so it takes no finer elements either.
+        let crossings = self.crossings.iter().zip(self.behind());
+        let crossings = crossings.filter_map(|(point, behind)| (!behind).then_some(point));
+        let points = std::iter::once(&self.minimum).chain(crossings);
         let mut largest = 0.0_f64;
         for (point, state) in points.flat_map(|x| self.states.iter().map(move |s| (x, s))) {
             let hessian = row_major(&mass_weighted(&state.hessian(point), &self.masses)?);
@@ -551,6 +554,21 @@ impl Diabatic {
             .collect()
     }
 
+    /// The crossings behind an inverted one, where the product is again below the reactant and the
+    /// time on the reactant is negative. Such a path has the rate of the one through the inverted
+    /// crossing once more.
+    fn behind(&self) -> Vec<bool> {
+        let shares = self.crossings.iter();
+        let shares: Vec<f64> = shares
+            .map(|point| Crossing::new(self, point).share)
+            .collect();
+        let inverted = shares.iter().any(|share| *share > 1.0);
+        shares
+            .iter()
+            .map(|share| inverted && *share < 0.0)
+            .collect()
+    }
+
     pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -569,7 +587,7 @@ impl Diabatic {
         };
         // With a product that is bound the paths keep their rate.
         if time_integral.is_none() {
-            inverted.fill(false);
+            inverted = self.behind();
         }
         let path = log_of_paths(&paths, &inverted);
         let failed = paths
@@ -592,7 +610,11 @@ impl Diabatic {
             .and_then(|found| found.as_ref().err())
             .map(|unsure| &unsure.reason);
         if useless.is_some() && taken.is_none() {
-            inverted.fill(false);
+            inverted = self.behind();
+        }
+        // The correlation function of the one well has all of its crossings.
+        if taken.is_some() {
+            inverted.fill(true);
         }
         let any_inverted = taken.is_some();
         let total = match &partitions {

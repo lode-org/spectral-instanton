@@ -754,6 +754,43 @@ fn contours_that_disagree_make_an_inverted_rate_approximate() {
     assert!(holds(row, number(row, "exact_rate_per_s")), "{row}");
 }
 
+/// A line falls through the well at two places. The second one gives no second rate.
+#[test]
+fn a_crossing_behind_an_inverted_one_does_not_count_again() {
+    let model = |crossings: Value| Model {
+        reactant: vec![
+            term(0.389_269_394_489_447_2, "x", 2),
+            term(-0.683_653_660_399_093_6, "x", 3),
+            term(0.710_572_360_198_231_8, "x", 4),
+            term(-0.439_558_965_097_994_36, "x", 5),
+            term(0.350_283_438_103_792_7, "x", 6),
+        ],
+        product: vec![
+            constant(-0.108_611_265_743_674_32),
+            term(0.343_069_958_085_117_75, "x", 1),
+        ],
+        coupling: vec![constant(0.000_4)],
+        minima: json!([[0.0]]),
+        crossings,
+        ..Model::shipped()
+    };
+    let rows = |name: &str, crossings: Value| {
+        let report = model(crossings).run(name, &[2.014_101_78], &[1000.0, 300.0]);
+        report["results"].as_array().unwrap().clone()
+    };
+    let one = rows("one-crossing", json!([[0.423_982_782]]));
+    let both = rows("crossing-behind", json!([[0.423_982_782], [0.881_853_611]]));
+    for (one, both) in one.iter().zip(&both) {
+        // The second crossing only changes the elements.
+        for (key, change) in [("ln_rate", 0.02), ("ln_rate_error", 0.05)] {
+            let own = number(one, key) - number(both, key);
+            assert!(own.abs() < change, "{both}");
+        }
+        assert!(holds(both, number(both, "exact_rate_per_s")), "{both}");
+        assert_eq!(both["paths"].as_array().unwrap().len(), 2, "{both}");
+    }
+}
+
 /// The correlation function comes back in the real time, so its integral has no end.
 #[test]
 fn an_inverted_crossing_to_a_bound_product_keeps_the_rate_of_its_path() {

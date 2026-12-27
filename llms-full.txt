@@ -1663,7 +1663,7 @@ product = "repulsive"
 | =couplings=      | The coupling of the two states in =between=, in either order.                                        |
 | =crossings_bohr= | A point near each lowest crossing of the two states.                                                 |
 
-The command moves each point to the minimum or to the lowest crossing next to it, and =states= in the report has where it ends, with the frequencies of the reactant and the height and the coupling of each crossing. The rate is the sum over the wells and the crossings that the file has. A well or a crossing that is not in the file is not in the rate.
+The command moves each point to the minimum or to the lowest crossing next to it, and =states= in the report has where it ends, with the frequencies of the reactant and the height and the coupling of each crossing. The rate is the sum over the wells and the crossings that the file has. A well or a crossing that is not in the file is not in the rate. A crossing behind an inverted one, where the product is again below the reactant, is not added: its path has the rate of the inverted one once more.
 
 A normal mode with the wavenumber $\tilde\nu$ in units of $\sqrt{\mathrm{u}}\,\mathrm{bohr}$ is a coordinate with the mass 1 and the coefficient $\frac{1}{2} \cdot 1822.888 \cdot (4.55634 \times 10^{-6}\, \tilde\nu)^2$.
 
@@ -1742,6 +1742,7 @@ with the flux correlation function $C$ and a time $z_0$ on the product. In the i
 
 So a row with an inverted crossing between states from a file has the integral itself. It needs one well in =minima_bohr= and a correlation function that decays, as for a product that falls without end. For a bound product $C$ comes back, and the row has the rates of its [[*Paths][paths]], unless $C$ has decayed before.
 
+- *Crossings.* $C$ has every crossing of the well. So the integral is the whole rate, and no other path is added.
 - *Contours.* The integral has the same value on every contour, until the contour crosses a pair of branch points. The command follows $\ln C$ on the real axis from time zero. At each minimum starts a curve on which $C$ falls and keeps its phase. Three straight lines start between zero and the first minimum. A line on which $C$ gets larger than twice its value at the start has no result, because the exact $C$ cannot do that.
 - *Next order.* $C$ has the leading order in $\hbar$, and the next order $q$ with two loops is calculated along the same contour. It has the anharmonic parts of both states and the change of the coupling. The rate is the integral times $1 + q$, or divided by $1 - q$ when $q$ is negative.
 - *Choice.* The contour where the integral of $|C q|$ is smallest is taken, with a small weight for what cancels on the contour.
@@ -1763,12 +1764,13 @@ For the well above this gives, relative to the exact rates:
 - 274 rows are =approximate=. 28 of these are off by more than a factor of 2, the worst by a factor of 5.7 with a bar of a factor of 3.2.
 - The error bar holds the exact rate in 1366 of the 1380 rows that have one. The other 14 are from four wells with one coordinate. In the worst =ok= row the rate is 1.30 times the exact one with a bar of 0.13.
 - In steep wells the straight lines and the curve can disagree, and then the command can take the wrong one of them. In one model with two coordinates the rate is 2.2 to 2.3 times the exact one for this reason, where the instanton has 1.6 to 1.8 times. The row is =approximate=, and its bar holds the exact rate.
+- *Not reliable:* a product that falls slowly along one coordinate and vibrates along another. $C$ then comes back after each vibration. The straight lines have these parts, but the curve does not, and the command often takes the curve. In 33 such models the rate can be far too large with a small bar, in the worst row 265 times the exact one, where the instantons have about 500 times.
 
 =time_integral= in a row has these fields:
 
 | Field                    | Meaning                                                                                  |
 |--------------------------+------------------------------------------------------------------------------------------|
-| =rate_per_s=             | The rate of the integral, without the paths through other crossings.                      |
+| =rate_per_s=             | The rate of the integral.                                                                 |
 | =leading_rate_per_s=     | The same without the next order.                                                         |
 | =next_order=             | $q$, the next order over the leading one.                                                |
 | =next_order_size=        | The integral of $\vert C q \vert$ over that of $C$.                                      |

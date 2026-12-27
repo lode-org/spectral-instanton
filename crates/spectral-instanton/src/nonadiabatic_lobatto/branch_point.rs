@@ -28,10 +28,11 @@
 //! only this zero makes is no minimum of the correlation function.
 
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 use super::dtn::{path_fluctuations, DtnTwoPanelResult, Fluctuations, SurfacePart, SweepMesh};
 use super::path_hessian::only_diagonal;
-use super::noise::TakenHessians;
+use super::noise::{SweptHessians, TakenHessians};
 use super::mesh::{LobattoAction, PanelMesh, SurfaceCalls};
 use super::newton::{find_stationary_path, DiscreteAction, NewtonOptions};
 use super::partition::{log_unnormalized_rate, reactant_factor};
@@ -88,7 +89,7 @@ struct HeldPath {
     slope: f64,
     determinant: DtnTwoPanelResult,
     stable: bool,
-    hessians: TakenHessians,
+    hessians: Option<Arc<TakenHessians>>,
 }
 
 impl HeldPath {
@@ -124,7 +125,7 @@ struct Minimum {
     determinant: DtnTwoPanelResult,
     /// `S''` of the whole `c`.
     curvature: f64,
-    hessians: TakenHessians,
+    hessians: Option<Arc<TakenHessians>>,
 }
 
 /// Paths of one pair at fixed times.
@@ -282,8 +283,7 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
             mesh.layout.degree,
             options,
         )?;
-        let mut swept = [Vec::new(), Vec::new()];
-        let mut swept_nodes: [Vec<(usize, f64)>; 2] = [Vec::new(), Vec::new()];
+        let mut swept = SweptHessians::default();
         let Fluctuations {
             determinant,
             even,
@@ -304,11 +304,8 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
                         &mut *pair, mesh, &z, &samples, alpha, nodes, surfaces, free, calls,
                     )?,
                 };
-                for (&node, hessian) in nodes.iter().zip(&found) {
-                    if !swept_nodes[alpha].contains(&node) {
-                        swept_nodes[alpha].push(node);
-                        swept[alpha].push(hessian.clone());
-                    }
+                if options.keep_hessians {
+                    swept.add(alpha, nodes, &found);
                 }
                 match part {
                     SurfacePart::Whole => Ok(found),
@@ -330,14 +327,15 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
             z,
             determinant,
             stable: even + odd == 0,
-            hessians: TakenHessians {
-                path: hessians,
-                swept,
-                swept_nodes,
-                sweep,
-                free,
-                hop_held: options.hop_held,
-            },
+            hessians: options.keep_hessians.then(|| {
+                Arc::new(TakenHessians {
+                    path: hessians,
+                    swept,
+                    sweep,
+                    free,
+                    hop_held: options.hop_held,
+                })
+            }),
         })
     }
 

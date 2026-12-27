@@ -121,8 +121,8 @@ use crate::error::{GoldenRefusal, SectorRefusal, SiError};
 use crate::linalg;
 use crate::pes::Pes;
 use crate::two_word::{
-    add_scaled, complement, determinant, divide, extrapolate, logarithm, orthonormalise, precise,
-    quotient, FrameStep, Product,
+    add_scaled, complement, determinant, divide, dot, extrapolate, logarithm, orthonormalise,
+    precise, quotient, FrameStep, Product,
 };
 use std::collections::{HashMap, VecDeque};
 use twofloat::TwoFloat;
@@ -246,6 +246,10 @@ impl SectorModes {
             norm: vec![],
             count: 0,
         }
+    }
+
+    fn where_legs_meet(&self) -> Functions<'_> {
+        (&self.psi, &self.psi_dot, self.count)
     }
 
     pub(crate) fn log_ratio(&self, dim: usize) -> Result<f64, SiError> {
@@ -1041,12 +1045,26 @@ type LegFrameWithInverse = (
     Vec<Vec<TwoFloat>>,
     Vec<f64>,
 );
-type GridLeg = (
+
+/// The columns `y` and `p` of a propagated frame and the inverse of its growth,
+/// `mantissa · exp(log scale)` for every column.
+type LegFrame = (
     Vec<Vec<TwoFloat>>,
     Vec<Vec<TwoFloat>>,
     Vec<Vec<TwoFloat>>,
     Vec<f64>,
 );
+
+/// The columns of a propagated frame, each as its two halves.
+type Frame<'a> = (&'a [Vec<TwoFloat>], &'a [Vec<TwoFloat>]);
+
+fn frame(leg: &LegFrame) -> Frame<'_> {
+    (&leg.0, &leg.1)
+}
+
+/// The values and the derivatives of some functions where the legs meet, and
+/// their number `r`. Both matrices are `dim × r` and row-major.
+type Functions<'a> = (&'a [f64], &'a [f64], usize);
 
 /// [`orthonormalise`], with the inverse of the triangular factor in `aux`.
 fn orthonormalise_triple(
@@ -2607,6 +2625,8 @@ fn analytic_transfer(
         .checked_add(usize::from(required == 0.0))
         .ok_or_else(|| SiError::coarse("the analytic sector chunk count overflowed"))?;
     let h = duration / chunks as f64;
+    let vectors: Vec<_> = vectors.iter().copied().map(TwoFloat::from).collect();
+    let modes = transposed(&vectors, dim);
     let mut det = Product::one();
     for _ in 0..chunks {
         let scale = values
@@ -2616,18 +2636,9 @@ fn analytic_transfer(
                 current.max(h.abs() * value.sqrt())
             });
         let decay = exp_certified(-scale);
-        let mut next_y = vec![vec![TwoFloat::from(0.0); dim]; dim];
-        let mut next_p = vec![vec![TwoFloat::from(0.0); dim]; dim];
-        for column in 0..dim {
-            let mut modal_y = vec![TwoFloat::from(0.0); dim];
-            let mut modal_p = vec![TwoFloat::from(0.0); dim];
-            for mode in 0..dim {
-                for row in 0..dim {
-                    let coefficient = TwoFloat::from(vectors[row * dim + mode]);
-                    modal_y[mode] += coefficient * y[column][row];
-                    modal_p[mode] += coefficient * p[column][row];
-                }
-            }
+        for (y, p) in y.iter_mut().zip(p.iter_mut()) {
+            let mut modal_y = matmul_precise(y, &vectors, 1, dim, dim);
+            let mut modal_p = matmul_precise(p, &vectors, 1, dim, dim);
             for mode in 0..dim {
                 let lambda = values[mode];
                 let (c, s, lower) = if lambda > 0.0 {
@@ -2650,17 +2661,13 @@ fn analytic_transfer(
                     TwoFloat::from(c) * modal_y[mode] + TwoFloat::from(s) * modal_p[mode];
                 let transformed_p =
                     TwoFloat::from(lower) * modal_y[mode] + TwoFloat::from(c) * modal_p[mode];
-                for row in 0..dim {
-                    let coefficient = TwoFloat::from(vectors[row * dim + mode]);
-                    next_y[column][row] += coefficient * transformed_y;
-                    next_p[column][row] += coefficient * transformed_p;
-                }
+                (modal_y[mode], modal_p[mode]) = (transformed_y, transformed_p);
             }
+            *y = matmul_precise(&modal_y, &modes, 1, dim, dim);
+            *p = matmul_precise(&modal_p, &modes, 1, dim, dim);
         }
         *volume += TwoFloat::from(dim as f64 * scale);
-        det *= orthonormalise(&mut next_y, &mut next_p, |_| Ok(()))?;
-        y.clone_from_slice(&next_y);
-        p.clone_from_slice(&next_p);
+        det *= orthonormalise(y, p, |_| Ok(()))?;
     }
     Ok(det)
 }
@@ -2685,49 +2692,27 @@ fn identity_columns(dim: usize, sign: f64) -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// The coordinates of functions in an orthonormal frame, orthonormalised.
 fn frame_coordinates_precise(
-    y: &[Vec<TwoFloat>],
-    p: &[Vec<TwoFloat>],
-    psi: &[f64],
-    psi_dot: &[f64],
-    r: usize,
+    (y, p): Frame<'_>,
+    (psi, psi_dot, r): Functions<'_>,
 ) -> Result<Vec<Vec<TwoFloat>>, SiError> {
-    let dim = y.len();
+    let function = |matrix: &[f64], m: usize| -> Vec<TwoFloat> {
+        let values = matrix.iter().skip(m).step_by(r);
+        values.copied().map(TwoFloat::from).collect()
+    };
     let mut cols: Vec<Vec<TwoFloat>> = (0..r)
         .map(|m| {
-            (0..dim)
-                .map(|i| {
-                    (0..dim).fold(TwoFloat::from(0.0), |sum, a| {
-                        sum + y[i][a] * TwoFloat::from(psi[a * r + m])
-                            + p[i][a] * TwoFloat::from(psi_dot[a * r + m])
-                    })
-                })
+            let (psi, psi_dot) = (function(psi, m), function(psi_dot, m));
+            let columns = y.iter().zip(p);
+            columns
+                .map(|(y, p)| dot(y, &psi) + dot(p, &psi_dot))
                 .collect()
         })
         .collect();
-    let mut zeros = vec![vec![TwoFloat::from(0.0); dim]; r];
-    orthonormalise(&mut cols, &mut zeros, |_| Ok(()))?;
+    let mut no_second_half = vec![Vec::new(); r];
+    orthonormalise(&mut cols, &mut no_second_half, |_| Ok(()))?;
     Ok(cols)
-}
-
-struct DirichletState {
-    shift: Vec<TwoFloat>,
-    s_fj: Vec<TwoFloat>,
-    yf: Vec<Vec<TwoFloat>>,
-    pf: Vec<Vec<TwoFloat>>,
-    r_inv_f: Vec<Vec<TwoFloat>>,
-    r_log_f: Vec<f64>,
-    yb: Vec<Vec<TwoFloat>>,
-    pb: Vec<Vec<TwoFloat>>,
-    r_inv_b: Vec<Vec<TwoFloat>>,
-    r_log_b: Vec<f64>,
-    qf_orig: Vec<Vec<TwoFloat>>,
-    qb_orig: Vec<Vec<TwoFloat>>,
-    qf: Vec<Vec<TwoFloat>>,
-    qb: Vec<Vec<TwoFloat>>,
-    uc: Vec<TwoFloat>,
-    vc: Vec<TwoFloat>,
-    a_d: Vec<TwoFloat>,
 }
 
 fn block_condition_number(a: &[TwoFloat], n: usize) -> Result<(f64, f64), SiError> {
@@ -2803,14 +2788,13 @@ fn solve_precise(
                     "the Dirichlet-Neumann solve produced a non-finite value",
                 ));
             }
-            for entry in (column + 1)..n {
-                let updated = a[row * n + entry] - factor * a[column * n + entry];
-                if !precise(updated).is_finite() {
-                    return Err(SiError::runtime(
-                        "the Dirichlet-Neumann solve produced a non-finite value",
-                    ));
-                }
-                a[row * n + entry] = updated;
+            let (above, below) = a.split_at_mut(row * n);
+            let updated = &mut below[column + 1..n];
+            add_scaled(updated, -factor, &above[column * n..][column + 1..n]);
+            if updated.iter().any(|value| !precise(*value).is_finite()) {
+                return Err(SiError::runtime(
+                    "the Dirichlet-Neumann solve produced a non-finite value",
+                ));
             }
             let updated_b = b[row] - factor * b[column];
             if !precise(updated_b).is_finite() {
@@ -2842,6 +2826,7 @@ fn solve_precise(
     Ok(x)
 }
 
+/// `A B` for a `rows × inner` and an `inner × cols` matrix, row-major.
 fn matmul_precise(
     left: &[TwoFloat],
     right: &[TwoFloat],
@@ -2857,6 +2842,326 @@ fn matmul_precise(
         }
     }
     out
+}
+
+/// The transpose of a row-major matrix with `cols` columns.
+fn transposed(matrix: &[TwoFloat], cols: usize) -> Vec<TwoFloat> {
+    let column = |col| matrix.iter().copied().skip(col).step_by(cols);
+    (0..cols).flat_map(column).collect()
+}
+
+/// `M v` for a row-major matrix `M`.
+fn image(matrix: &[TwoFloat], v: &[TwoFloat]) -> Vec<TwoFloat> {
+    let rows = matrix.chunks_exact(v.len());
+    rows.map(|row| dot(row, v)).collect()
+}
+
+/// `uᵢᵀ M vⱼ` for every vector of `u` and of `v`, row-major.
+fn forms(u: &[Vec<TwoFloat>], matrix: &[TwoFloat], v: &[Vec<TwoFloat>]) -> Vec<TwoFloat> {
+    let images: Vec<_> = v.iter().map(|v| image(matrix, v)).collect();
+    u.iter()
+        .flat_map(|u| images.iter().map(move |image| dot(u, image)))
+        .collect()
+}
+
+/// `Lᵀ M R` for a square matrix `M` with `dim` rows and two matrices with as
+/// many, all row-major.
+fn between(
+    left: &[TwoFloat],
+    matrix: &[TwoFloat],
+    right: &[TwoFloat],
+    dim: usize,
+) -> Vec<TwoFloat> {
+    let (rows, cols) = (left.len() / dim, right.len() / dim);
+    let half = matmul_precise(&transposed(left, rows), matrix, rows, dim, dim);
+    matmul_precise(&half, right, rows, dim, cols)
+}
+
+/// `yᵢ · vⱼ + pᵢ · qⱼ` for every column `(y, p)` of one frame and `(v, q)` of
+/// another, row-major.
+fn overlaps((y, p): Frame<'_>, (v, q): Frame<'_>) -> Vec<TwoFloat> {
+    y.iter()
+        .zip(p)
+        .flat_map(|(y, p)| v.iter().zip(q).map(move |(v, q)| dot(y, v) + dot(p, q)))
+        .collect()
+}
+
+/// `yᵢ · qⱼ − pᵢ · vⱼ`, the Wronskians of the same columns.
+fn wronskians((y, p): Frame<'_>, (v, q): Frame<'_>) -> Vec<TwoFloat> {
+    y.iter()
+        .zip(p)
+        .flat_map(|(y, p)| v.iter().zip(q).map(move |(v, q)| dot(y, q) - dot(p, v)))
+        .collect()
+}
+
+/// `Bᵀ c` for every vector `c`, orthonormalised. `B` is row-major with `kept`
+/// columns.
+fn coordinates_in(
+    basis: &[TwoFloat],
+    vectors: &[Vec<TwoFloat>],
+    kept: usize,
+) -> Result<Vec<Vec<TwoFloat>>, SiError> {
+    let mut out: Vec<_> = vectors
+        .iter()
+        .map(|c| matmul_precise(c, basis, 1, c.len(), kept))
+        .collect();
+    let mut no_second_half = vec![Vec::new(); out.len()];
+    orthonormalise(&mut out, &mut no_second_half, |_| Ok(()))?;
+    Ok(out)
+}
+
+/// Two legs where they meet.
+struct Matching {
+    /// The Wronskian of every forward with every backward column.
+    omega: Vec<TwoFloat>,
+    /// The zero modes in the coordinates of the forward and of the backward
+    /// frame.
+    qf: Vec<Vec<TwoFloat>>,
+    qb: Vec<Vec<TwoFloat>>,
+    /// Bases of their complements, `dim × kept`.
+    uc: Vec<TwoFloat>,
+    vc: Vec<TwoFloat>,
+    /// The Wronskians between the complements, `kept × kept`.
+    block: Vec<TwoFloat>,
+}
+
+impl Matching {
+    fn new(
+        forward: Frame<'_>,
+        backward: Frame<'_>,
+        zero_modes: Functions<'_>,
+    ) -> Result<Self, SiError> {
+        let dim = forward.0.len();
+        let omega = wronskians(forward, backward);
+        let qf = frame_coordinates_precise(forward, zero_modes)?;
+        let qb = frame_coordinates_precise(backward, zero_modes)?;
+        let uc = complement(&qf, dim)?;
+        let vc = complement(&qb, dim)?;
+        let block = between(&uc, &omega, &vc, dim);
+        Ok(Self {
+            omega,
+            qf,
+            qb,
+            uc,
+            vc,
+            block,
+        })
+    }
+
+    /// Take the kinks out of the block of a Neumann sector. `shift` has their
+    /// Wronskians from the Dirichlet sector.
+    fn take_out(
+        &mut self,
+        forward: Frame<'_>,
+        backward: Frame<'_>,
+        kinks: Functions<'_>,
+        shift: &[TwoFloat],
+    ) -> Result<(), SiError> {
+        let kept = self.uc.len() / forward.0.len();
+        let kf = frame_coordinates_precise(forward, kinks)?;
+        let kf = coordinates_in(&self.uc, &kf, kept)?;
+        let kb = frame_coordinates_precise(backward, kinks)?;
+        let kb = coordinates_in(&self.vc, &kb, kept)?;
+        for (left, shift) in kf.iter().zip(shift.chunks_exact(kb.len().max(1))) {
+            for (right, shift) in kb.iter().zip(shift) {
+                for (row, left) in self.block.chunks_exact_mut(kept).zip(left) {
+                    add_scaled(row, -(*left * *shift), right);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The Dirichlet sector as its Neumann partner needs it.
+struct DirichletState {
+    /// The Wronskians between the kinks, `rk × rk`.
+    shift: Vec<TwoFloat>,
+    /// The same without the coupling of the kinks to the rest.
+    s_fj: Vec<TwoFloat>,
+    yf: Vec<Vec<TwoFloat>>,
+    pf: Vec<Vec<TwoFloat>>,
+    r_inv_f: Vec<Vec<TwoFloat>>,
+    r_log_f: Vec<f64>,
+    yb: Vec<Vec<TwoFloat>>,
+    pb: Vec<Vec<TwoFloat>>,
+    r_inv_b: Vec<Vec<TwoFloat>>,
+    r_log_b: Vec<f64>,
+    qf_orig: Vec<Vec<TwoFloat>>,
+    qb_orig: Vec<Vec<TwoFloat>>,
+    qf: Vec<Vec<TwoFloat>>,
+    qb: Vec<Vec<TwoFloat>>,
+    uc: Vec<TwoFloat>,
+    vc: Vec<TwoFloat>,
+    a_d: Vec<TwoFloat>,
+}
+
+impl DirichletState {
+    /// The sector whose zero modes are the `rk` kinks. With `decoupled`, the
+    /// kinks lose their coupling to the block of the rest.
+    fn new(
+        forward: LegFrame,
+        backward: LegFrame,
+        kinks: Functions<'_>,
+        decoupled: bool,
+    ) -> Result<Self, SiError> {
+        let matching = Matching::new(frame(&forward), frame(&backward), kinks)?;
+        let (yf, pf, r_inv_f, r_log_f) = forward;
+        let (yb, pb, r_inv_b, r_log_b) = backward;
+        let (omega, a_d) = (matching.omega, matching.block);
+        let (qf_orig, qb_orig) = (matching.qf, matching.qb);
+        let (dim, rk) = (yf.len(), kinks.2);
+        let kept = dim - rk;
+        let shift = forms(&qf_orig, &omega, &qb_orig);
+        let mut s_fj = shift.clone();
+        let (mut qf, mut qb) = (qf_orig.clone(), qb_orig.clone());
+        let (mut uc, mut vc) = (matching.uc.clone(), matching.vc.clone());
+        if decoupled && kept > 0 {
+            let a_t = transposed(&a_d, kept);
+            let mut rows = Vec::with_capacity(rk);
+            let mut solutions = Vec::with_capacity(rk);
+            for m in 0..rk {
+                let (left, right) = (&qf_orig[m], &qb_orig[m]);
+                // The borders of the block: `Ucᵀ Ω q_b` and `q_fᵀ Ω Vc`.
+                let column = matmul_precise(&image(&omega, right), &matching.uc, 1, dim, kept);
+                let row = matmul_precise(left, &omega, 1, dim, dim);
+                let row = matmul_precise(&row, &matching.vc, 1, dim, kept);
+                let xr = solve_precise(a_d.clone(), kept, column)?;
+                let xl = solve_precise(a_t.clone(), kept, row.clone())?;
+                for k in 0..dim {
+                    let at = k * kept..(k + 1) * kept;
+                    qf[m][k] -= dot(&matching.uc[at.clone()], &xl);
+                    qb[m][k] -= dot(&matching.vc[at.clone()], &xr);
+                    add_scaled(&mut uc[at.clone()], left[k], &xl);
+                    add_scaled(&mut vc[at], right[k], &xr);
+                }
+                rows.push(row);
+                solutions.push(xr);
+            }
+            for (m, row) in rows.iter().enumerate() {
+                for (n, solution) in solutions.iter().enumerate() {
+                    s_fj[m * rk + n] -= dot(row, solution);
+                }
+            }
+        }
+        Ok(Self {
+            shift,
+            s_fj,
+            yf,
+            pf,
+            r_inv_f,
+            r_log_f,
+            yb,
+            pb,
+            r_inv_b,
+            r_log_b,
+            qf_orig,
+            qb_orig,
+            qf,
+            qb,
+            uc,
+            vc,
+            a_d,
+        })
+    }
+}
+
+/// The Neumann block of the Fairgrieve-Jepson form without the rotations. Its
+/// last rows and columns belong to the kinks.
+struct NeumannBlock {
+    /// `kept × kept`, row-major.
+    matrix: Vec<TwoFloat>,
+    /// The kinks of the forward and of the backward leg in the bases of the
+    /// block.
+    kf: Vec<Vec<TwoFloat>>,
+    kb: Vec<Vec<TwoFloat>>,
+}
+
+impl NeumannBlock {
+    /// `uc` and `vc` are bases of what the rotations leave of the forward and
+    /// of the backward frame, `dim × kept`.
+    fn new(
+        state: &DirichletState,
+        forward: &LegFrame,
+        backward: &LegFrame,
+        (uc, vc): (&[TwoFloat], &[TwoFloat]),
+        kinks: Functions<'_>,
+    ) -> Result<Self, SiError> {
+        let (dim, rk) = (forward.0.len(), kinks.2);
+        let (kept, kept_d) = (uc.len() / dim, dim - rk);
+        let n_perp = kept - rk;
+        let c_f = overlaps((&state.yf, &state.pf), frame(forward));
+        let c_b = overlaps((&state.yb, &state.pb), frame(backward));
+        let g_d = overlaps((&state.yf, &state.pf), (&state.yb, &state.pb));
+        let (r_inv_f, r_log_f) = (&forward.2, &forward.3);
+        let (r_inv_b, r_log_b) = (&backward.2, &backward.3);
+        let e_f = inverse_growth_block(&state.r_inv_f, &state.r_log_f, r_inv_f, r_log_f, -1.0)?;
+        let e_b = inverse_growth_block(&state.r_inv_b, &state.r_log_b, r_inv_b, r_log_b, 1.0)?;
+        let omega_d = matmul_precise(&state.uc, &state.a_d, dim, kept_d, kept_d);
+        let omega_d = matmul_precise(&omega_d, &transposed(&state.vc, kept_d), dim, kept_d, dim);
+        let mut delta = between(&c_f, &g_d, &e_b, dim);
+        let one = TwoFloat::from(1.0);
+        add_scaled(&mut delta, -one, &between(&e_f, &g_d, &c_b, dim));
+        add_scaled(&mut delta, one, &between(&e_f, &omega_d, &e_b, dim));
+        let delta = between(uc, &delta, vc, dim);
+        let mut b0 = between(uc, &between(&c_f, &omega_d, &c_b, dim), vc, dim);
+
+        let solved = |matrix: &[TwoFloat], kinks: &[Vec<TwoFloat>]| {
+            let kinks = kinks.iter().cloned();
+            kinks
+                .map(|kink| solve_precise(matrix.to_vec(), dim, kink))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let kf = coordinates_in(uc, &solved(&c_f, &state.qf)?, kept)?;
+        let kb = coordinates_in(vc, &solved(&c_b, &state.qb)?, kept)?;
+        let (u_perp, v_perp) = (complement(&kf, kept)?, complement(&kb, kept)?);
+        let with_kinks = |rest: &[TwoFloat], kinks: &[Vec<TwoFloat>]| -> Vec<TwoFloat> {
+            (0..kept)
+                .flat_map(|row| {
+                    let rest = rest[row * n_perp..][..n_perp].iter();
+                    rest.copied().chain(kinks.iter().map(move |kink| kink[row]))
+                })
+                .collect()
+        };
+        let (q_l, q_r) = (with_kinks(&u_perp, &kf), with_kinks(&v_perp, &kb));
+        let mut matrix = between(&q_l, &delta, &q_r, kept);
+        if kept == dim {
+            if n_perp > 0 {
+                let part = between(&u_perp, &b0, &v_perp, kept);
+                for (row, part) in matrix.chunks_exact_mut(kept).zip(part.chunks_exact(n_perp)) {
+                    add_scaled(&mut row[..n_perp], one, part);
+                }
+            }
+        } else {
+            let ends_f = frame_coordinates_precise(frame(forward), kinks)?;
+            let ends_f = coordinates_in(uc, &ends_f, kept)?;
+            let ends_b = frame_coordinates_precise(frame(backward), kinks)?;
+            let ends_b = coordinates_in(vc, &ends_b, kept)?;
+            let from_dirichlet = |kinks: &[Vec<TwoFloat>], c: &[TwoFloat], basis: &[TwoFloat]| {
+                let kinks = kinks.iter().map(|q| matmul_precise(q, c, 1, dim, dim));
+                kinks
+                    .map(|q| matmul_precise(&q, basis, 1, dim, kept))
+                    .collect::<Vec<_>>()
+            };
+            let starts_f = from_dirichlet(&state.qf_orig, &c_f, uc);
+            let starts_b = from_dirichlet(&state.qb_orig, &c_b, vc);
+            for i in 0..kept {
+                for j in 0..kept {
+                    let mut corr = TwoFloat::from(0.0);
+                    for m in 0..rk {
+                        for n in 0..rk {
+                            let sfj = state.s_fj[m * rk + n];
+                            corr += (ends_f[m][i] - starts_f[m][i]) * sfj * ends_b[n][j]
+                                + starts_f[m][i] * sfj * (ends_b[n][j] - starts_b[n][j]);
+                        }
+                    }
+                    b0[i * kept + j] -= corr;
+                }
+            }
+            add_scaled(&mut matrix, one, &between(&q_l, &b0, &q_r, kept));
+        }
+        Ok(Self { matrix, kf, kb })
+    }
 }
 
 /// `ln D` of one sector on one grid.
@@ -2973,35 +3278,36 @@ where
                     "quarter reflection requires a dim × dim matrix and the midpoint matching panel",
                 ));
             }
-            let sign_y = TwoFloat::from(if dirichlet { -1.0 } else { 1.0 });
-            let sign_p = TwoFloat::from(if dirichlet { 1.0 } else { -1.0 });
-            let mut yb_ref = vec![vec![TwoFloat::from(0.0); dim]; dim];
-            let mut pb_ref = vec![vec![TwoFloat::from(0.0); dim]; dim];
-            let mut r_inv_b_ref = vec![vec![TwoFloat::from(0.0); dim]; dim];
-            for output_col in 0..dim {
-                for row in 0..dim {
-                    for input_col in 0..dim {
-                        for component in 0..dim {
-                            let left = TwoFloat::from(r_mat[row * dim + component]);
-                            let right = TwoFloat::from(r_mat[input_col * dim + output_col]);
-                            yb_ref[output_col][row] +=
-                                sign_y * left * yf[input_col][component] * right;
-                            pb_ref[output_col][row] +=
-                                sign_p * left * pf[input_col][component] * right;
-                            let grown = if r_log_f[input_col] == 0.0 {
-                                r_inv_f[input_col][component]
-                            } else {
-                                materialize_inverse(
-                                    r_inv_f[input_col][component],
-                                    r_log_f[input_col],
-                                )?
-                            };
-                            r_inv_b_ref[output_col][row] += sign_y * left * grown * right;
-                        }
+            let sign = if dirichlet { -1.0 } else { 1.0 };
+            let reflection: Vec<_> = r_mat.iter().copied().map(TwoFloat::from).collect();
+            // `± R F R` for the matrix `F` with the given columns.
+            let mirrored = |columns: &[Vec<TwoFloat>], sign: f64| -> Vec<Vec<TwoFloat>> {
+                let images: Vec<_> = columns.iter().map(|c| image(&reflection, c)).collect();
+                let column = |output: usize| {
+                    let mut column = vec![TwoFloat::from(0.0); dim];
+                    for (input, image) in images.iter().enumerate() {
+                        let factor = TwoFloat::from(sign * r_mat[input * dim + output]);
+                        add_scaled(&mut column, factor, image);
+                    }
+                    column
+                };
+                (0..dim).map(column).collect()
+            };
+            let mut grown = r_inv_f.clone();
+            for (column, &log_scale) in grown.iter_mut().zip(&r_log_f) {
+                if log_scale != 0.0 {
+                    for value in column {
+                        *value = materialize_inverse(*value, log_scale)?;
                     }
                 }
             }
-            (yb_ref, pb_ref, ln_f, r_inv_b_ref, vec![0.0; dim])
+            (
+                mirrored(&yf, sign),
+                mirrored(&pf, -sign),
+                ln_f,
+                mirrored(&grown, sign),
+                vec![0.0; dim],
+            )
         }
         None => prop.run_with_inverse(half, -h_b, n_b, yb, pb, dirichlet)?,
     };
@@ -3015,16 +3321,8 @@ where
             route: "fairgrieve-jepson",
         });
     }
-    let mut omega = vec![TwoFloat::from(0.0); dim * dim];
-    for i in 0..dim {
-        for j in 0..dim {
-            let mut s = TwoFloat::from(0.0);
-            for a in 0..dim {
-                s += yf[i][a] * pb[j][a] - pf[i][a] * yb[j][a];
-            }
-            omega[i * dim + j] = s;
-        }
-    }
+    let forward: LegFrame = (yf, pf, r_inv_f, r_log_f);
+    let backward: LegFrame = (yb, pb, r_inv_b, r_log_b);
     let modes = if dirichlet {
         &problem.dirichlet
     } else {
@@ -3034,123 +3332,22 @@ where
     let kept = dim
         .checked_sub(r)
         .ok_or_else(|| SiError::value("more zero modes than propagated directions"))?;
-    let qf = frame_coordinates_precise(&yf, &pf, &modes.psi, &modes.psi_dot, r)?;
-    let qb = frame_coordinates_precise(&yb, &pb, &modes.psi, &modes.psi_dot, r)?;
-    let uc = complement(&qf, dim)?;
-    let vc = complement(&qb, dim)?;
-    let mut a = vec![TwoFloat::from(0.0); kept * kept];
-    for i in 0..kept {
-        for j in 0..kept {
-            let mut s = TwoFloat::from(0.0);
-            for k in 0..dim {
-                for l in 0..dim {
-                    s += uc[k * kept + i] * omega[k * dim + l] * vc[l * kept + j];
-                }
-            }
-            a[i * kept + j] = s;
-        }
-    }
-    let kink = &problem.dirichlet;
-    let rk = kink.count;
+    let kinks = problem.dirichlet.where_legs_meet();
+    let rk = kinks.2;
     let use_fj = prop.options.fairgrieve_jepson;
     let mut fj_ln_sigma: Option<TwoFloat> = None;
     // `smallest` belongs to the block whose condition number is recorded. The
     // Fairgrieve–Jepson Schur complement is a sum without cancellation.
-    let (cond, kink_schur_abs, smallest);
+    let (a, cond, kink_schur_abs, smallest);
     let state_out = match dirichlet_state {
         None => {
-            let mut s = vec![TwoFloat::from(0.0); rk * rk];
-            for i in 0..rk {
-                for j in 0..rk {
-                    for k in 0..dim {
-                        for l in 0..dim {
-                            s[i * rk + j] += qf[i][k] * omega[k * dim + l] * qb[j][l];
-                        }
-                    }
-                }
-            }
-            let mut s_fj = s.clone();
-            let mut u_tilde = uc.clone();
-            let mut v_tilde = vc.clone();
-            let mut vl = qf.clone();
-            let mut vr = qb.clone();
-            if use_fj && rk > 0 && kept > 0 {
-                let mut a_t = vec![TwoFloat::from(0.0); kept * kept];
-                for i in 0..kept {
-                    for j in 0..kept {
-                        a_t[i * kept + j] = a[j * kept + i];
-                    }
-                }
-                let mut b10_rows = Vec::with_capacity(rk);
-                let mut xr_cols = Vec::with_capacity(rk);
-                for m in 0..rk {
-                    let mut b01_m = vec![TwoFloat::from(0.0); kept];
-                    let mut b10_m = vec![TwoFloat::from(0.0); kept];
-                    for i in 0..kept {
-                        let mut s01 = TwoFloat::from(0.0);
-                        let mut s10 = TwoFloat::from(0.0);
-                        for k in 0..dim {
-                            for l in 0..dim {
-                                s01 += uc[k * kept + i] * omega[k * dim + l] * qb[m][l];
-                                s10 += qf[m][k] * omega[k * dim + l] * vc[l * kept + i];
-                            }
-                        }
-                        b01_m[i] = s01;
-                        b10_m[i] = s10;
-                    }
-                    let xr_m = solve_precise(a.clone(), kept, b01_m)?;
-                    let xl_m = solve_precise(a_t.clone(), kept, b10_m.clone())?;
-                    for k in 0..dim {
-                        let mut corr_l = TwoFloat::from(0.0);
-                        let mut corr_r = TwoFloat::from(0.0);
-                        for i in 0..kept {
-                            u_tilde[k * kept + i] += qf[m][k] * xl_m[i];
-                            v_tilde[k * kept + i] += qb[m][k] * xr_m[i];
-                            corr_l += uc[k * kept + i] * xl_m[i];
-                            corr_r += vc[k * kept + i] * xr_m[i];
-                        }
-                        vl[m][k] -= corr_l;
-                        vr[m][k] -= corr_r;
-                    }
-                    b10_rows.push(b10_m);
-                    xr_cols.push(xr_m);
-                }
-                for m in 0..rk {
-                    for n in 0..rk {
-                        let mut corr = TwoFloat::from(0.0);
-                        for i in 0..kept {
-                            corr += b10_rows[m][i] * xr_cols[n][i];
-                        }
-                        s_fj[m * rk + n] -= corr;
-                    }
-                }
-            }
-            let (cond_d, smallest_d) = block_condition_number(&a, kept)?;
-            let schur_d = if use_fj {
-                s_fj.first().map(|v| precise(v.abs())).unwrap_or(0.0)
-            } else {
-                s.first().map(|v| precise(v.abs())).unwrap_or(0.0)
-            };
+            let state = DirichletState::new(forward, backward, kinks, use_fj)?;
+            let (cond_d, smallest_d) = block_condition_number(&state.a_d, kept)?;
+            let schur = if use_fj { &state.s_fj } else { &state.shift };
+            let schur_d = schur.first().map(|v| precise(v.abs())).unwrap_or(0.0);
             (cond, kink_schur_abs, smallest) = (cond_d, schur_d, smallest_d);
-            Some(DirichletState {
-                shift: s,
-                s_fj,
-                yf,
-                pf,
-                r_inv_f,
-                r_log_f,
-                yb,
-                pb,
-                r_inv_b,
-                r_log_b,
-                qf_orig: qf,
-                qb_orig: qb,
-                qf: vl,
-                qb: vr,
-                uc: u_tilde,
-                vc: v_tilde,
-                a_d: a.clone(),
-            })
+            a = state.a_d.clone();
+            Some(state)
         }
         Some(d_state) => {
             let shift = &d_state.shift;
@@ -3159,194 +3356,12 @@ where
                     "the kink shift does not match the Dirichlet zero modes",
                 ));
             }
-            let into = |cols: Vec<Vec<TwoFloat>>,
-                        basis: &[TwoFloat]|
-             -> Result<Vec<Vec<TwoFloat>>, SiError> {
-                let mut out: Vec<Vec<TwoFloat>> = cols
-                    .iter()
-                    .map(|c| {
-                        (0..kept)
-                            .map(|i| {
-                                (0..dim).fold(TwoFloat::from(0.0), |sum, k| {
-                                    sum + basis[k * kept + i] * c[k]
-                                })
-                            })
-                            .collect()
-                    })
-                    .collect();
-                let mut zeros = vec![vec![TwoFloat::from(0.0); kept]; out.len()];
-                orthonormalise(&mut out, &mut zeros, |_| Ok(()))?;
-                Ok(out)
-            };
+            let legs = (frame(&forward), frame(&backward));
+            let mut matching = Matching::new(legs.0, legs.1, modes.where_legs_meet())?;
             if use_fj && rk > 0 && kept >= rk {
-                let kept_d = dim - rk;
-                let mut c_f = vec![TwoFloat::from(0.0); dim * dim];
-                let mut c_b = vec![TwoFloat::from(0.0); dim * dim];
-                let mut g_d = vec![TwoFloat::from(0.0); dim * dim];
-                for i in 0..dim {
-                    for j in 0..dim {
-                        let mut sf = TwoFloat::from(0.0);
-                        let mut sb = TwoFloat::from(0.0);
-                        let mut sg = TwoFloat::from(0.0);
-                        for comp in 0..dim {
-                            sf += d_state.yf[i][comp] * yf[j][comp]
-                                + d_state.pf[i][comp] * pf[j][comp];
-                            sb += d_state.yb[i][comp] * yb[j][comp]
-                                + d_state.pb[i][comp] * pb[j][comp];
-                            sg += d_state.yf[i][comp] * d_state.yb[j][comp]
-                                + d_state.pf[i][comp] * d_state.pb[j][comp];
-                        }
-                        c_f[i * dim + j] = sf;
-                        c_b[i * dim + j] = sb;
-                        g_d[i * dim + j] = sg;
-                    }
-                }
-                let e_f = inverse_growth_block(
-                    &d_state.r_inv_f,
-                    &d_state.r_log_f,
-                    &r_inv_f,
-                    &r_log_f,
-                    -1.0,
-                )?;
-                let e_b = inverse_growth_block(
-                    &d_state.r_inv_b,
-                    &d_state.r_log_b,
-                    &r_inv_b,
-                    &r_log_b,
-                    1.0,
-                )?;
-                let mut c_f_t = vec![TwoFloat::from(0.0); dim * dim];
-                let mut e_f_t = vec![TwoFloat::from(0.0); dim * dim];
-                let mut vc_d_t = vec![TwoFloat::from(0.0); kept_d * dim];
-                let mut uc_n_t = vec![TwoFloat::from(0.0); kept * dim];
-                for i in 0..dim {
-                    for j in 0..dim {
-                        c_f_t[i * dim + j] = c_f[j * dim + i];
-                        e_f_t[i * dim + j] = e_f[j * dim + i];
-                    }
-                    for p in 0..kept_d {
-                        vc_d_t[p * dim + i] = d_state.vc[i * kept_d + p];
-                    }
-                    for p in 0..kept {
-                        uc_n_t[p * dim + i] = uc[i * kept + p];
-                    }
-                }
-                let u_a_d = matmul_precise(&d_state.uc, &d_state.a_d, dim, kept_d, kept_d);
-                let omega_d_fj = matmul_precise(&u_a_d, &vc_d_t, dim, kept_d, dim);
-                let cf_gd = matmul_precise(&c_f_t, &g_d, dim, dim, dim);
-                let term1 = matmul_precise(&cf_gd, &e_b, dim, dim, dim);
-                let ef_gd = matmul_precise(&e_f_t, &g_d, dim, dim, dim);
-                let term2 = matmul_precise(&ef_gd, &c_b, dim, dim, dim);
-                let ef_om = matmul_precise(&e_f_t, &omega_d_fj, dim, dim, dim);
-                let term3 = matmul_precise(&ef_om, &e_b, dim, dim, dim);
-                let mut delta_symp = vec![TwoFloat::from(0.0); dim * dim];
-                for idx in 0..(dim * dim) {
-                    delta_symp[idx] = term1[idx] - term2[idx] + term3[idx];
-                }
-                let u_delta = matmul_precise(&uc_n_t, &delta_symp, kept, dim, dim);
-                let delta_kept = matmul_precise(&u_delta, &vc, kept, dim, kept);
-
-                let cf_om = matmul_precise(&c_f_t, &omega_d_fj, dim, dim, dim);
-                let b0_full = matmul_precise(&cf_om, &c_b, dim, dim, dim);
-                let u_b0 = matmul_precise(&uc_n_t, &b0_full, kept, dim, dim);
-                let b0 = matmul_precise(&u_b0, &vc, kept, dim, kept);
-
-                let mut wf_cols = Vec::with_capacity(rk);
-                let mut wb_cols = Vec::with_capacity(rk);
-                for m in 0..rk {
-                    wf_cols.push(solve_precise(c_f.clone(), dim, d_state.qf[m].clone())?);
-                    wb_cols.push(solve_precise(c_b.clone(), dim, d_state.qb[m].clone())?);
-                }
-                let kf_tilde = into(wf_cols, &uc)?;
-                let kb_tilde = into(wb_cols, &vc)?;
-                let n_perp = kept - rk;
-                let u_perp = complement(&kf_tilde, kept)?;
-                let v_perp = complement(&kb_tilde, kept)?;
-                let mut q_l = vec![TwoFloat::from(0.0); kept * kept];
-                let mut q_r = vec![TwoFloat::from(0.0); kept * kept];
-                let mut q_l_t = vec![TwoFloat::from(0.0); kept * kept];
-                for row in 0..kept {
-                    for col in 0..n_perp {
-                        q_l[row * kept + col] = u_perp[row * n_perp + col];
-                        q_r[row * kept + col] = v_perp[row * n_perp + col];
-                    }
-                    for col in 0..rk {
-                        q_l[row * kept + (n_perp + col)] = kf_tilde[col][row];
-                        q_r[row * kept + (n_perp + col)] = kb_tilde[col][row];
-                    }
-                }
-                for row in 0..kept {
-                    for col in 0..kept {
-                        q_l_t[row * kept + col] = q_l[col * kept + row];
-                    }
-                }
-                let ql_delta = matmul_precise(&q_l_t, &delta_kept, kept, kept, kept);
-                let mut m_n = matmul_precise(&ql_delta, &q_r, kept, kept, kept);
-                if r == 0 {
-                    if n_perp > 0 {
-                        let mut u_perp_t = vec![TwoFloat::from(0.0); n_perp * kept];
-                        for row in 0..kept {
-                            for col in 0..n_perp {
-                                u_perp_t[col * kept + row] = u_perp[row * n_perp + col];
-                            }
-                        }
-                        let up_b0 = matmul_precise(&u_perp_t, &b0, n_perp, kept, kept);
-                        let b_perp = matmul_precise(&up_b0, &v_perp, n_perp, kept, n_perp);
-                        for row in 0..n_perp {
-                            for col in 0..n_perp {
-                                m_n[row * kept + col] += b_perp[row * n_perp + col];
-                            }
-                        }
-                    }
-                } else {
-                    let kf = into(
-                        frame_coordinates_precise(&yf, &pf, &kink.psi, &kink.psi_dot, rk)?,
-                        &uc,
-                    )?;
-                    let kb = into(
-                        frame_coordinates_precise(&yb, &pb, &kink.psi, &kink.psi_dot, rk)?,
-                        &vc,
-                    )?;
-                    let mut uk_cols = vec![vec![TwoFloat::from(0.0); kept]; rk];
-                    let mut vk_cols = vec![vec![TwoFloat::from(0.0); kept]; rk];
-                    for m in 0..rk {
-                        for i in 0..kept {
-                            let mut su = TwoFloat::from(0.0);
-                            let mut sv = TwoFloat::from(0.0);
-                            for k in 0..dim {
-                                let mut cf_q = TwoFloat::from(0.0);
-                                let mut cb_q = TwoFloat::from(0.0);
-                                for l in 0..dim {
-                                    cf_q += c_f[l * dim + k] * d_state.qf_orig[m][l];
-                                    cb_q += c_b[l * dim + k] * d_state.qb_orig[m][l];
-                                }
-                                su += uc[k * kept + i] * cf_q;
-                                sv += vc[k * kept + i] * cb_q;
-                            }
-                            uk_cols[m][i] = su;
-                            vk_cols[m][i] = sv;
-                        }
-                    }
-                    let mut b_full_kept = vec![TwoFloat::from(0.0); kept * kept];
-                    for i in 0..kept {
-                        for j in 0..kept {
-                            let mut corr = TwoFloat::from(0.0);
-                            for m in 0..rk {
-                                for n in 0..rk {
-                                    let sfj = d_state.s_fj[m * rk + n];
-                                    corr += (kf[m][i] - uk_cols[m][i]) * sfj * kb[n][j]
-                                        + uk_cols[m][i] * sfj * (kb[n][j] - vk_cols[n][j]);
-                                }
-                            }
-                            b_full_kept[i * kept + j] = b0[i * kept + j] - corr;
-                        }
-                    }
-                    let ql_b0 = matmul_precise(&q_l_t, &b_full_kept, kept, kept, kept);
-                    let b_rot = matmul_precise(&ql_b0, &q_r, kept, kept, kept);
-                    for idx in 0..(kept * kept) {
-                        m_n[idx] += b_rot[idx];
-                    }
-                }
+                let bases = (&matching.uc[..], &matching.vc[..]);
+                let block = NeumannBlock::new(d_state, &forward, &backward, bases, kinks)?;
+                let (m_n, n_perp) = (block.matrix, kept - rk);
                 if n_perp == 0 {
                     let (_, schur_abs) = block_condition_number(&m_n, rk)?;
                     (cond, kink_schur_abs, smallest) = (1.0, schur_abs, f64::INFINITY);
@@ -3390,28 +3405,11 @@ where
                     fj_ln_sigma = Some(ln_det_00 + ln_det_schur);
                 }
             } else {
-                let kf = into(
-                    frame_coordinates_precise(&yf, &pf, &kink.psi, &kink.psi_dot, rk)?,
-                    &uc,
-                )?;
-                let kb = into(
-                    frame_coordinates_precise(&yb, &pb, &kink.psi, &kink.psi_dot, rk)?,
-                    &vc,
-                )?;
-                for i in 0..kept {
-                    for j in 0..kept {
-                        let mut s = TwoFloat::from(0.0);
-                        for m in 0..rk {
-                            for n in 0..rk {
-                                s += kf[m][i] * shift[m * rk + n] * kb[n][j];
-                            }
-                        }
-                        a[i * kept + j] -= s;
-                    }
-                }
-                let (cond_n, smallest_n) = block_condition_number(&a, kept)?;
+                matching.take_out(legs.0, legs.1, kinks, shift)?;
+                let (cond_n, smallest_n) = block_condition_number(&matching.block, kept)?;
                 (cond, kink_schur_abs, smallest) = (cond_n, smallest_n, smallest_n);
             }
+            a = matching.block;
             None
         }
     };
@@ -3490,16 +3488,6 @@ where
     } = backward;
     let dim = problem.dim;
     let half = 0.5 * problem.beta;
-    let mut omega = vec![TwoFloat::from(0.0); dim * dim];
-    for i in 0..dim {
-        for j in 0..dim {
-            let mut s = TwoFloat::from(0.0);
-            for a in 0..dim {
-                s = s + yf[i][a] * pb[j][a] - pf[i][a] * yb[j][a];
-            }
-            omega[i * dim + j] = s;
-        }
-    }
     let modes = if dirichlet {
         &problem.dirichlet
     } else {
@@ -3509,85 +3497,22 @@ where
     let kept = dim
         .checked_sub(r)
         .ok_or_else(|| SiError::value("more zero modes than propagated directions"))?;
-    let qf = frame_coordinates_precise(&yf, &pf, &modes.psi, &modes.psi_dot, r)?;
-    let qb = frame_coordinates_precise(&yb, &pb, &modes.psi, &modes.psi_dot, r)?;
-    let uc = complement(&qf, dim)?;
-    let vc = complement(&qb, dim)?;
-    let mut a = vec![TwoFloat::from(0.0); kept * kept];
-    for i in 0..kept {
-        for j in 0..kept {
-            let mut s = TwoFloat::from(0.0);
-            for k in 0..dim {
-                for l in 0..dim {
-                    s = s + uc[k * kept + i] * omega[k * dim + l] * vc[l * kept + j];
-                }
-            }
-            a[i * kept + j] = s;
-        }
-    }
-    let kink = &problem.dirichlet;
-    let rk = kink.count;
+    let (forward, backward): (Frame<'_>, Frame<'_>) = ((&yf, &pf), (&yb, &pb));
+    let mut matching = Matching::new(forward, backward, modes.where_legs_meet())?;
     let lattice = match shift {
-        None => {
-            let mut s = vec![TwoFloat::from(0.0); rk * rk];
-            for i in 0..rk {
-                for j in 0..rk {
-                    for k in 0..dim {
-                        for l in 0..dim {
-                            s[i * rk + j] += qf[i][k] * omega[k * dim + l] * qb[j][l];
-                        }
-                    }
-                }
-            }
-            s
-        }
+        None => forms(&matching.qf, &matching.omega, &matching.qb),
         Some(shift) => {
-            if shift.len() != rk * rk {
+            let kinks = problem.dirichlet.where_legs_meet();
+            if shift.len() != kinks.2 * kinks.2 {
                 return Err(SiError::value(
                     "the kink shift does not match the Dirichlet zero modes",
                 ));
             }
-            let into = |cols: Vec<Vec<TwoFloat>>,
-                        basis: &[TwoFloat]|
-             -> Result<Vec<Vec<TwoFloat>>, SiError> {
-                let mut out: Vec<Vec<TwoFloat>> = cols
-                    .iter()
-                    .map(|c| {
-                        (0..kept)
-                            .map(|i| {
-                                (0..dim).fold(TwoFloat::from(0.0), |sum, k| {
-                                    sum + basis[k * kept + i] * c[k]
-                                })
-                            })
-                            .collect()
-                    })
-                    .collect();
-                let mut zeros = vec![vec![TwoFloat::from(0.0); kept]; out.len()];
-                orthonormalise(&mut out, &mut zeros, |_| Ok(()))?;
-                Ok(out)
-            };
-            let kf = into(
-                frame_coordinates_precise(&yf, &pf, &kink.psi, &kink.psi_dot, rk)?,
-                &uc,
-            )?;
-            let kb = into(
-                frame_coordinates_precise(&yb, &pb, &kink.psi, &kink.psi_dot, rk)?,
-                &vc,
-            )?;
-            for i in 0..kept {
-                for j in 0..kept {
-                    let mut s = TwoFloat::from(0.0);
-                    for m in 0..rk {
-                        for n in 0..rk {
-                            s += kf[m][i] * shift[m * rk + n] * kb[n][j];
-                        }
-                    }
-                    a[i * kept + j] -= s;
-                }
-            }
+            matching.take_out(forward, backward, kinks, shift)?;
             Vec::new()
         }
     };
+    let a = matching.block;
     /// Empty-product identity for r == dim; the d = 1 Dirichlet sector needs it.
     const EMPTY_LOG_DETERMINANT: f64 = 0.0;
     let ln_sigma = if kept == 0 {
@@ -4442,20 +4367,20 @@ fn inverse_growth_block(
     let mut block = vec![TwoFloat::from(0.0); dim * dim];
     for i in 0..dim {
         for j in 0..dim {
-            let mut acc = TwoFloat::from(0.0);
-            for a in 0..dim {
-                if log_d[i] == 0.0 && log_n[j] == 0.0 {
-                    let product = r_d[i][a] * r_n[j][a];
-                    if sign < 0.0 {
-                        acc -= product;
-                    } else {
-                        acc += product;
-                    }
+            block[i * dim + j] = if log_d[i] == 0.0 && log_n[j] == 0.0 {
+                let product = dot(&r_d[i], &r_n[j]);
+                if sign < 0.0 {
+                    -product
                 } else {
+                    product
+                }
+            } else {
+                let mut acc = TwoFloat::from(0.0);
+                for a in 0..dim {
                     acc += inverse_pair(r_d[i][a], log_d[i], r_n[j][a], log_n[j], sign)?;
                 }
-            }
-            block[i * dim + j] = acc;
+                acc
+            };
         }
     }
     Ok(block)
@@ -4691,7 +4616,7 @@ pub(crate) fn fj_grid_kink_schur(
             "non-finite curvature in Fairgrieve-Jepson kink Schur complement",
         ));
     }
-    let step_leg = |indices: &[usize], sign: f64, dirichlet: bool| -> Result<GridLeg, SiError> {
+    let step_leg = |indices: &[usize], sign: f64, dirichlet: bool| -> Result<LegFrame, SiError> {
         let (y0, p0) = if dirichlet {
             (vec![vec![0.0; dim]; dim], identity_columns(dim, sign))
         } else {
@@ -4709,25 +4634,13 @@ pub(crate) fn fj_grid_kink_schur(
         {
             let mut advance = |h: f64, w: &[f64]| -> Result<(), SiError> {
                 let half_h = TwoFloat::from(0.5 * h);
-                let h_tf = TwoFloat::from(h);
-                for col in 0..dim {
-                    for i in 0..dim {
-                        y[col][i] += half_h * p[col][i];
-                    }
-                }
-                for col in 0..dim {
-                    for i in 0..dim {
-                        let mut wy = TwoFloat::from(0.0);
-                        for b in 0..dim {
-                            wy += TwoFloat::from(w[i * dim + b]) * y[col][b];
-                        }
-                        p[col][i] += h_tf * wy;
-                    }
-                }
-                for col in 0..dim {
-                    for i in 0..dim {
-                        y[col][i] += half_h * p[col][i];
-                    }
+                let w: Vec<_> = w.iter().copied().map(TwoFloat::from).collect();
+                let columns = transposed(&w, dim);
+                for (y, p) in y.iter_mut().zip(&mut p) {
+                    add_scaled(y, half_h, p);
+                    let force = matmul_precise(y, &columns, 1, dim, dim);
+                    add_scaled(p, TwoFloat::from(h), &force);
+                    add_scaled(y, half_h, p);
                 }
                 orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
                 Ok(())
@@ -4745,288 +4658,42 @@ pub(crate) fn fj_grid_kink_schur(
     };
     let forward_indices: Vec<usize> = (0..t_star).collect();
     let backward_indices: Vec<usize> = ((t_star + 1)..nodes).rev().collect();
-    let (yf_d, pf_d, r_inv_f_d, r_log_f_d) = step_leg(&forward_indices, 1.0, true)?;
-    let (yb_d, pb_d, r_inv_b_d, r_log_b_d) = step_leg(&backward_indices, -1.0, true)?;
-    let (yf_n, pf_n, r_inv_f_n, r_log_f_n) = step_leg(&forward_indices, 1.0, false)?;
-    let (yb_n, pb_n, r_inv_b_n, r_log_b_n) = step_leg(&backward_indices, -1.0, false)?;
-
-    let mut omega_d = vec![TwoFloat::from(0.0); dim * dim];
-    let mut g_d = vec![TwoFloat::from(0.0); dim * dim];
-    let mut g_n = vec![TwoFloat::from(0.0); dim * dim];
-    let mut c_f = vec![TwoFloat::from(0.0); dim * dim];
-    let mut c_b = vec![TwoFloat::from(0.0); dim * dim];
-    for i in 0..dim {
-        for j in 0..dim {
-            let mut od = TwoFloat::from(0.0);
-            let mut gd = TwoFloat::from(0.0);
-            let mut gn = TwoFloat::from(0.0);
-            let mut cf = TwoFloat::from(0.0);
-            let mut cb = TwoFloat::from(0.0);
-            for a in 0..dim {
-                od += yf_d[i][a] * pb_d[j][a] - pf_d[i][a] * yb_d[j][a];
-                gd += yf_d[i][a] * yb_d[j][a] + pf_d[i][a] * pb_d[j][a];
-                gn += yf_n[i][a] * yb_n[j][a] + pf_n[i][a] * pb_n[j][a];
-                cf += yf_d[i][a] * yf_n[j][a] + pf_d[i][a] * pf_n[j][a];
-                cb += yb_d[i][a] * yb_n[j][a] + pb_d[i][a] * pb_n[j][a];
-            }
-            omega_d[i * dim + j] = od;
-            g_d[i * dim + j] = gd;
-            g_n[i * dim + j] = gn;
-            c_f[i * dim + j] = cf;
-            c_b[i * dim + j] = cb;
-        }
-    }
-    let e_f = inverse_growth_block(&r_inv_f_d, &r_log_f_d, &r_inv_f_n, &r_log_f_n, -1.0)?;
-    let e_b = inverse_growth_block(&r_inv_b_d, &r_log_b_d, &r_inv_b_n, &r_log_b_n, 1.0)?;
-    let qf_orig = frame_coordinates_precise(&yf_d, &pf_d, psi_star, psi_dot_star, 1)?;
-    let qb_orig = frame_coordinates_precise(&yb_d, &pb_d, psi_star, psi_dot_star, 1)?;
-    let mut s_fj = TwoFloat::from(0.0);
-    for k in 0..dim {
-        for l in 0..dim {
-            s_fj += qf_orig[0][k] * omega_d[k * dim + l] * qb_orig[0][l];
-        }
-    }
-    let uc_d = complement(&qf_orig, dim)?;
-    let vc_d = complement(&qb_orig, dim)?;
-    let kept_d = dim - 1;
-    let mut a_d = vec![TwoFloat::from(0.0); kept_d * kept_d];
-    for i in 0..kept_d {
-        for j in 0..kept_d {
-            let mut s = TwoFloat::from(0.0);
-            for k in 0..dim {
-                for l in 0..dim {
-                    s += uc_d[k * kept_d + i] * omega_d[k * dim + l] * vc_d[l * kept_d + j];
-                }
-            }
-            a_d[i * kept_d + j] = s;
-        }
-    }
-    let mut u_tilde = uc_d.clone();
-    let mut v_tilde = vc_d.clone();
-    let mut vl = qf_orig.clone();
-    let mut vr = qb_orig.clone();
-    if kept_d > 0 {
-        let mut a_d_t = vec![TwoFloat::from(0.0); kept_d * kept_d];
-        for i in 0..kept_d {
-            for j in 0..kept_d {
-                a_d_t[i * kept_d + j] = a_d[j * kept_d + i];
-            }
-        }
-        let mut b01 = vec![TwoFloat::from(0.0); kept_d];
-        let mut b10 = vec![TwoFloat::from(0.0); kept_d];
-        for i in 0..kept_d {
-            let mut s01 = TwoFloat::from(0.0);
-            let mut s10 = TwoFloat::from(0.0);
-            for k in 0..dim {
-                for l in 0..dim {
-                    s01 += uc_d[k * kept_d + i] * omega_d[k * dim + l] * qb_orig[0][l];
-                    s10 += qf_orig[0][k] * omega_d[k * dim + l] * vc_d[l * kept_d + i];
-                }
-            }
-            b01[i] = s01;
-            b10[i] = s10;
-        }
-        let xr = solve_precise(a_d.clone(), kept_d, b01)?;
-        let xl = solve_precise(a_d_t, kept_d, b10.clone())?;
-        for i in 0..kept_d {
-            s_fj -= b10[i] * xr[i];
-        }
-        for k in 0..dim {
-            let mut ul = TwoFloat::from(0.0);
-            let mut vr_val = TwoFloat::from(0.0);
-            for i in 0..kept_d {
-                ul += uc_d[k * kept_d + i] * xl[i];
-                vr_val += vc_d[k * kept_d + i] * xr[i];
-                u_tilde[k * kept_d + i] += qf_orig[0][k] * xl[i];
-                v_tilde[k * kept_d + i] += qb_orig[0][k] * xr[i];
-            }
-            vl[0][k] = qf_orig[0][k] - ul;
-            vr[0][k] = qb_orig[0][k] - vr_val;
-        }
-    }
-    let (uc_n, vc_n, kept, r_rot) = match rot {
-        Some((rot_psi, rot_psi_dot, r)) if r > 0 => {
-            if r + 1 > dim {
-                return Err(SiError::value(
-                    "invalid rotational modes for Fairgrieve-Jepson kink Schur complement",
-                ));
-            }
-            if rot_psi.len() != dim * r {
-                return Err(SiError::value(
-                    "invalid rotational modes for Fairgrieve-Jepson kink Schur complement",
-                ));
-            }
-            if rot_psi_dot.len() != dim * r {
-                return Err(SiError::value(
-                    "invalid rotational modes for Fairgrieve-Jepson kink Schur complement",
-                ));
-            }
-            if rot_psi
-                .iter()
-                .chain(rot_psi_dot.iter())
-                .any(|v| !v.is_finite())
+    let kinks = (psi_star, psi_dot_star, 1);
+    let rotations: Functions<'_> = match rot {
+        Some(rotations @ (rot_psi, rot_psi_dot, r)) if r > 0 => {
+            if r + 1 > dim
+                || rot_psi.len() != dim * r
+                || rot_psi_dot.len() != dim * r
+                || rot_psi.iter().chain(rot_psi_dot).any(|v| !v.is_finite())
             {
                 return Err(SiError::value(
                     "invalid rotational modes for Fairgrieve-Jepson kink Schur complement",
                 ));
             }
-            let qf_rot = frame_coordinates_precise(&yf_n, &pf_n, rot_psi, rot_psi_dot, r)?;
-            let qb_rot = frame_coordinates_precise(&yb_n, &pb_n, rot_psi, rot_psi_dot, r)?;
-            let uc = complement(&qf_rot, dim)?;
-            let vc = complement(&qb_rot, dim)?;
-            (uc, vc, dim - r, r)
+            rotations
         }
-        _ => {
-            let mut ident = vec![TwoFloat::from(0.0); dim * dim];
-            for i in 0..dim {
-                ident[i * dim + i] = TwoFloat::from(1.0);
-            }
-            (ident.clone(), ident, dim, 0usize)
-        }
+        _ => (&[], &[], 0),
     };
-    let into =
-        |cols: Vec<Vec<TwoFloat>>, basis: &[TwoFloat]| -> Result<Vec<Vec<TwoFloat>>, SiError> {
-            let mut out: Vec<Vec<TwoFloat>> = cols
-                .iter()
-                .map(|c| {
-                    (0..kept)
-                        .map(|i| {
-                            (0..dim).fold(TwoFloat::from(0.0), |sum, k| {
-                                sum + basis[k * kept + i] * c[k]
-                            })
-                        })
-                        .collect()
-                })
-                .collect();
-            let mut zeros = vec![vec![TwoFloat::from(0.0); kept]; out.len()];
-            orthonormalise(&mut out, &mut zeros, |_| Ok(()))?;
-            Ok(out)
-        };
-    let mut vc_d_t = vec![TwoFloat::from(0.0); kept_d * dim];
-    let mut uc_n_t = vec![TwoFloat::from(0.0); kept * dim];
-    let mut c_f_t = vec![TwoFloat::from(0.0); dim * dim];
-    let mut e_f_t = vec![TwoFloat::from(0.0); dim * dim];
-    for i in 0..dim {
-        for j in 0..dim {
-            c_f_t[i * dim + j] = c_f[j * dim + i];
-            e_f_t[i * dim + j] = e_f[j * dim + i];
-        }
-        for p in 0..kept_d {
-            vc_d_t[p * dim + i] = v_tilde[i * kept_d + p];
-        }
-        for p in 0..kept {
-            uc_n_t[p * dim + i] = uc_n[i * kept + p];
-        }
-    }
-    let u_a_d = matmul_precise(&u_tilde, &a_d, dim, kept_d, kept_d);
-    let omega_d_fj = matmul_precise(&u_a_d, &vc_d_t, dim, kept_d, dim);
-    let cf_gd = matmul_precise(&c_f_t, &g_d, dim, dim, dim);
-    let term1 = matmul_precise(&cf_gd, &e_b, dim, dim, dim);
-    let ef_gd = matmul_precise(&e_f_t, &g_d, dim, dim, dim);
-    let term2 = matmul_precise(&ef_gd, &c_b, dim, dim, dim);
-    let ef_om = matmul_precise(&e_f_t, &omega_d_fj, dim, dim, dim);
-    let term3 = matmul_precise(&ef_om, &e_b, dim, dim, dim);
-    let mut delta_symp = vec![TwoFloat::from(0.0); dim * dim];
-    for idx in 0..(dim * dim) {
-        delta_symp[idx] = term1[idx] - term2[idx] + term3[idx];
-    }
-    let u_delta = matmul_precise(&uc_n_t, &delta_symp, kept, dim, dim);
-    let delta_kept = matmul_precise(&u_delta, &vc_n, kept, dim, kept);
-    let cf_om = matmul_precise(&c_f_t, &omega_d_fj, dim, dim, dim);
-    let b0_full = matmul_precise(&cf_om, &c_b, dim, dim, dim);
-    let u_b0 = matmul_precise(&uc_n_t, &b0_full, kept, dim, dim);
-    let b0 = matmul_precise(&u_b0, &vc_n, kept, dim, kept);
-    let u_gn = matmul_precise(&uc_n_t, &g_n, kept, dim, dim);
-    let gn_kept = matmul_precise(&u_gn, &vc_n, kept, dim, kept);
-
-    let wf_cols = vec![solve_precise(c_f.clone(), dim, vl[0].clone())?];
-    let wb_cols = vec![solve_precise(c_b.clone(), dim, vr[0].clone())?];
-    let kf_tilde = into(wf_cols, &uc_n)?;
-    let kb_tilde = into(wb_cols, &vc_n)?;
+    let state = DirichletState::new(
+        step_leg(&forward_indices, 1.0, true)?,
+        step_leg(&backward_indices, -1.0, true)?,
+        kinks,
+        true,
+    )?;
+    let forward = step_leg(&forward_indices, 1.0, false)?;
+    let backward = step_leg(&backward_indices, -1.0, false)?;
+    let uc = complement(&frame_coordinates_precise(frame(&forward), rotations)?, dim)?;
+    let vc = complement(
+        &frame_coordinates_precise(frame(&backward), rotations)?,
+        dim,
+    )?;
+    let r_rot = rotations.2;
+    let kept = dim - r_rot;
     let n_perp = kept - 1;
-    let u_perp = complement(&kf_tilde, kept)?;
-    let v_perp = complement(&kb_tilde, kept)?;
-    let mut q_l = vec![TwoFloat::from(0.0); kept * kept];
-    let mut q_r = vec![TwoFloat::from(0.0); kept * kept];
-    let mut q_l_t = vec![TwoFloat::from(0.0); kept * kept];
-    for row in 0..kept {
-        for col in 0..n_perp {
-            q_l[row * kept + col] = u_perp[row * n_perp + col];
-            q_r[row * kept + col] = v_perp[row * n_perp + col];
-        }
-        q_l[row * kept + n_perp] = kf_tilde[0][row];
-        q_r[row * kept + n_perp] = kb_tilde[0][row];
-    }
-    for row in 0..kept {
-        for col in 0..kept {
-            q_l_t[row * kept + col] = q_l[col * kept + row];
-        }
-    }
-    let ql_delta = matmul_precise(&q_l_t, &delta_kept, kept, kept, kept);
-    let mut m_n = matmul_precise(&ql_delta, &q_r, kept, kept, kept);
-    if r_rot == 0 {
-        if n_perp > 0 {
-            let mut u_perp_t = vec![TwoFloat::from(0.0); n_perp * kept];
-            for row in 0..kept {
-                for col in 0..n_perp {
-                    u_perp_t[col * kept + row] = u_perp[row * n_perp + col];
-                }
-            }
-            let up_b0 = matmul_precise(&u_perp_t, &b0, n_perp, kept, kept);
-            let b_perp = matmul_precise(&up_b0, &v_perp, n_perp, kept, n_perp);
-            for row in 0..n_perp {
-                for col in 0..n_perp {
-                    m_n[row * kept + col] += b_perp[row * n_perp + col];
-                }
-            }
-        }
-    } else {
-        let kf = into(
-            frame_coordinates_precise(&yf_n, &pf_n, psi_star, psi_dot_star, 1)?,
-            &uc_n,
-        )?;
-        let kb = into(
-            frame_coordinates_precise(&yb_n, &pb_n, psi_star, psi_dot_star, 1)?,
-            &vc_n,
-        )?;
-        let mut uk_col = vec![TwoFloat::from(0.0); kept];
-        let mut vk_col = vec![TwoFloat::from(0.0); kept];
-        for i in 0..kept {
-            let mut su = TwoFloat::from(0.0);
-            let mut sv = TwoFloat::from(0.0);
-            for k in 0..dim {
-                let mut cf_q = TwoFloat::from(0.0);
-                let mut cb_q = TwoFloat::from(0.0);
-                for l in 0..dim {
-                    cf_q += c_f[l * dim + k] * qf_orig[0][l];
-                    cb_q += c_b[l * dim + k] * qb_orig[0][l];
-                }
-                su += uc_n[k * kept + i] * cf_q;
-                sv += vc_n[k * kept + i] * cb_q;
-            }
-            uk_col[i] = su;
-            vk_col[i] = sv;
-        }
-        let mut b_full_kept = vec![TwoFloat::from(0.0); kept * kept];
-        for i in 0..kept {
-            for j in 0..kept {
-                let corr = (kf[0][i] - uk_col[i]) * s_fj * kb[0][j]
-                    + uk_col[i] * s_fj * (kb[0][j] - vk_col[j]);
-                b_full_kept[i * kept + j] = b0[i * kept + j] - corr;
-            }
-        }
-        let ql_b0 = matmul_precise(&q_l_t, &b_full_kept, kept, kept, kept);
-        let b_rot = matmul_precise(&ql_b0, &q_r, kept, kept, kept);
-        for idx in 0..(kept * kept) {
-            m_n[idx] += b_rot[idx];
-        }
-    }
-    let mut g_match = TwoFloat::from(0.0);
-    for i in 0..kept {
-        for j in 0..kept {
-            g_match += kf_tilde[0][i] * gn_kept[i * kept + j] * kb_tilde[0][j];
-        }
-    }
+    let NeumannBlock { matrix, kf, kb } =
+        NeumannBlock::new(&state, &forward, &backward, (&uc, &vc), kinks)?;
+    let overlap = overlaps(frame(&forward), frame(&backward));
+    let g_match = forms(&kf, &between(&uc, &overlap, &vc, dim), &kb)[0];
     let g_match_f64 = precise(g_match);
     if !g_match_f64.is_finite() {
         return Err(SiError::runtime(
@@ -5039,28 +4706,50 @@ pub(crate) fn fj_grid_kink_schur(
         ));
     }
     let bare_log = vec![0.0; dim];
+    let (yf, pf, r_inv_f, r_log_f) = &forward;
+    let (yb, pb, r_inv_b, r_log_b) = &backward;
     let propagated = propagation_abs_estimate(
         &[
-            &yf_d, &pf_d, &yb_d, &pb_d, &yf_n, &pf_n, &yb_n, &pb_n, &r_inv_f_d, &r_inv_f_n,
-            &r_inv_b_d, &r_inv_b_n,
+            &state.yf,
+            &state.pf,
+            &state.yb,
+            &state.pb,
+            yf,
+            pf,
+            yb,
+            pb,
+            &state.r_inv_f,
+            r_inv_f,
+            &state.r_inv_b,
+            r_inv_b,
         ],
         &[
-            &bare_log, &bare_log, &bare_log, &bare_log, &bare_log, &bare_log, &bare_log, &bare_log,
-            &r_log_f_d, &r_log_f_n, &r_log_b_d, &r_log_b_n,
+            &bare_log,
+            &bare_log,
+            &bare_log,
+            &bare_log,
+            &bare_log,
+            &bare_log,
+            &bare_log,
+            &bare_log,
+            &state.r_log_f,
+            r_log_f,
+            &state.r_log_b,
+            r_log_b,
         ],
         nodes,
         dim,
     )?;
     let inverse_error = widened_nonnegative_sum(
-        inverse_growth_abs_error(&r_inv_f_d, &r_log_f_d, &r_inv_f_n, &r_log_f_n)?,
-        inverse_growth_abs_error(&r_inv_b_d, &r_log_b_d, &r_inv_b_n, &r_log_b_n)?,
+        inverse_growth_abs_error(&state.r_inv_f, &state.r_log_f, r_inv_f, r_log_f)?,
+        inverse_growth_abs_error(&state.r_inv_b, &state.r_log_b, r_inv_b, r_log_b)?,
     );
     // Both legs now stop on the node, so the cell-boundary defect is zero
     // rather than a half-cell of `durations[t_star]`.
     let matching_gap = 0.0;
     let propagated = widened_nonnegative_sum(propagated, inverse_error);
     let propagated = widened_nonnegative_sum(propagated, matching_gap);
-    let (sigma_fj, border_error) = bordered_schur(&m_n, kept, n_perp)?;
+    let (sigma_fj, border_error) = bordered_schur(&matrix, kept, n_perp)?;
     if r_rot > 0 {
         return schur_estimate(sigma_fj, g_match, propagated, border_error);
     }
@@ -5068,8 +4757,8 @@ pub(crate) fn fj_grid_kink_schur(
     // other entry of `M` is a sum of terms with one factor `E`. A frame error
     // reaches `σ` through that factor.
     let growth = widened_nonnegative_sum(
-        inverse_growth_size(&r_inv_f_d, &r_log_f_d, &r_inv_f_n, &r_log_f_n)?,
-        inverse_growth_size(&r_inv_b_d, &r_log_b_d, &r_inv_b_n, &r_log_b_n)?,
+        inverse_growth_size(&state.r_inv_f, &state.r_log_f, r_inv_f, r_log_f)?,
+        inverse_growth_size(&state.r_inv_b, &state.r_log_b, r_inv_b, r_log_b)?,
     );
     let carried = outward_mul(outward_mul(E_FACTORS, propagated), growth);
     let extra = widened_nonnegative_sum(border_error, inverse_error);

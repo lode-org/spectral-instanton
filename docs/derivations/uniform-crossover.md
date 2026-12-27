@@ -487,7 +487,7 @@ Without modes across the path \(s=\sigma\) and \(N=e^{-W(E)}\). With
 
 \(G\) comes from the orbit of the temperature and from orbits at
 \(\beta/\beta_c=1.06\times1.25^j\), through polynomials for \(\ln A\) and \(h\) in
-\(\ln\beta\). The energies beyond the warmest orbit are bounded by their tangent. Those
+\(1/\beta\). Both go to a constant in the cold. The energies beyond the warmest orbit are bounded by their tangent. Those
 between the coldest one and the level are a Gaussian with the curvature there, and
 the bar has the difference to the tangent.
 

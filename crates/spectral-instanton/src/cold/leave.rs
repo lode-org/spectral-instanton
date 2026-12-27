@@ -207,7 +207,7 @@ impl Variation {
 
     /// The same with no change along `direction`.
     fn held(&self, direction: &[f64]) -> Self {
-        let held = std::slice::from_ref(&direction.to_vec()).to_vec();
+        let held = [direction.to_vec()];
         let mut matrix = project_symmetric(&self.matrix, self.n, &held);
         raise(&mut matrix, &held);
         Self { n: self.n, matrix }

@@ -26179,14 +26179,11 @@ pub(crate) mod tests {
             },
             ..ColdOptions::default()
         };
-        let mut middle = f64::NAN;
-        found_or_on_the_surface(&mut well, &system, beta, options, |coeff, k_count, map| {
-            let omega = 2.0 * PI / beta;
-            let (place, ..) = orbit_motion(coeff, k_count, 2, map, omega, 0.25 * beta)?;
-            middle = place[0];
-            Ok(())
-        })?;
-        assert!(middle.abs() < 1e-8, "x = {middle:.3e} bohr");
+        let preconditioner = ColdPreconditioner::Saddle;
+        let point = cold_orbit(&mut well, &system, beta, options, preconditioner)?.point;
+        let (omega, quarter) = (2.0 * PI / beta, 0.25 * beta);
+        let (middle, ..) = orbit_motion(&point.coeff, point.k_count, 2, point.map, omega, quarter)?;
+        assert!(middle[0].abs() < 1e-8, "x = {:.3e} bohr", middle[0]);
         Ok(())
     }
 

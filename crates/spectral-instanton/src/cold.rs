@@ -25923,10 +25923,11 @@ pub(crate) mod tests {
     /// jump of the force its search stops while the cosine series still falls
     /// slowly. It left out the correction for the added cosines and was off by
     /// 7.5e-5 with a bar of 5.1e-5. What the later cosines add is in the bar
-    /// now, and a bar above the target refuses no rate here. The product belongs
-    /// to no potential, so the reference is the same ladder from 384 cosines.
+    /// now, and a bar above the target refuses no rate here. The reference is
+    /// the same ladder from 384 cosines. It lacks the jump in the determinant as
+    /// this rate does: the quadrature of the periodic orbit gives 1.593306.
     #[test]
-    fn a_ladder_rate_behind_a_jump_of_the_force_is_inside_its_bar() -> Result<(), SiError> {
+    fn a_ladder_rate_behind_a_jump_holds_what_its_cosines_leave() -> Result<(), SiError> {
         let (opacity, crossover, kelvin) = (1.5345, 1182.201, 1116.4035);
         let thermal = crate::units::KB_HARTREE * crossover;
         let barrier = SteepGaussian::new(opacity * thermal, 0.0, opacity);

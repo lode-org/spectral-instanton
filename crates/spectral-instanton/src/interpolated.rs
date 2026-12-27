@@ -193,7 +193,7 @@ fn converged<P: Pes>(
                 let change = previous.map(|value| (rate.log_kappa - value).abs());
                 let settles = change.is_some_and(|change| change <= SETTLED * limit);
                 let charged = match change {
-                    Some(_) => charged_noise(&session, system, beta, options, &rate, settles),
+                    Some(_) => charged_noise(&session, system, beta, options, settles),
                     None => Ok(0.0),
                 };
                 if charged.is_err() {
@@ -233,13 +233,12 @@ fn converged<P: Pes>(
 }
 
 /// What the noise of the Hessians may do to `ln κ`, from another pass over the
-/// points of `rate`. Zero where there is none or next to none.
+/// same points. Zero where there is none or next to none.
 fn charged_noise<P: Pes>(
     session: &RefCell<Session<'_, P>>,
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
-    rate: &ColdRate,
     settles: bool,
 ) -> Result<f64, SiError> {
     if !session.borrow_mut().finds_noise(settles)? {
@@ -256,7 +255,9 @@ fn charged_noise<P: Pes>(
             Ok(())
         },
     )?;
-    let noise = priced.det_bar - rate.det_bar;
+    // The noise can keep this pass from the last correction of the orbit, and
+    // the other parts of its bar are then those of another orbit.
+    let noise = priced.det_noise.unwrap_or(0.0);
     let counts = noise > NEGLIGIBLE_NOISE * options.ln_kappa_target;
     Ok(if counts { noise } else { 0.0 })
 }

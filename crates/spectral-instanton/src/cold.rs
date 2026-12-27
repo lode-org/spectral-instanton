@@ -729,6 +729,10 @@ pub struct ColdRate {
     /// `None` on the Dirichlet-to-Neumann route, which itemises its estimate
     /// in `dtn`, and on a rate read from a checkpoint older than the field.
     pub continuum_estimate: Option<f64>,
+    /// Part of `det_bar` charged for noise in the products of the determinant
+    /// and the saddle, zero where none was found. `None` on the
+    /// Dirichlet-to-Neumann route and on a rate read from a checkpoint.
+    pub det_noise: Option<f64>,
     /// Size of the change of `ln κ` when its products come from
     /// [`Pes::independent_product`], with a margin for what a part of them
     /// leaves open. It is no part of `bar`. `None` where it was not measured,
@@ -13175,6 +13179,7 @@ fn finish_with_hill<P: Pes>(
         }
         None => (det_bar, noise_bar),
     };
+    let det_noise = noise_bar;
     let mut saddle_again = 0;
     let product_change = match product_change {
         None => None,
@@ -13427,6 +13432,7 @@ fn finish_with_hill<P: Pes>(
         bar,
         det_bar: split.det_bar,
         continuum_estimate,
+        det_noise: Some(det_noise),
         product_change,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
@@ -14716,6 +14722,7 @@ fn read_rate(
         bar,
         det_bar,
         continuum_estimate: None,
+        det_noise: None,
         product_change: None,
         orbit_bar,
         roundoff_bar,
@@ -20573,6 +20580,7 @@ pub(crate) mod tests {
             bar: 1e-6,
             det_bar: 1e-8,
             continuum_estimate: None,
+            det_noise: None,
             product_change: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
@@ -24073,6 +24081,7 @@ pub(crate) mod tests {
             bar: 0.0,
             det_bar: 0.0,
             continuum_estimate: None,
+            det_noise: None,
             product_change: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
@@ -27177,6 +27186,7 @@ pub(crate) mod tests {
                 bar,
                 det_bar,
                 continuum_estimate,
+                det_noise,
                 product_change,
                 orbit_bar,
                 roundoff_bar,
@@ -27250,6 +27260,7 @@ pub(crate) mod tests {
             ] {
                 assert_finite(value, field);
             }
+            assert_eq!(*det_noise, Some(0.0));
             assert_eq!(*product_change, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
             assert!(continuum > 0.0 && continuum <= *det_bar);
@@ -30928,6 +30939,7 @@ pub(crate) mod tests {
             bar: 0.0,
             det_bar: 0.0,
             continuum_estimate: None,
+            det_noise: None,
             product_change: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,

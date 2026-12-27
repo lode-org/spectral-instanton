@@ -246,6 +246,12 @@ trait ThermalPaths {
         path.log_rate_times_zr
     }
 
+    /// Standard deviation of `ln(k Z)` by the noise of the forces along a path. `None` without
+    /// noise.
+    fn noise(&self, _path: &LobattoGoldenRate) -> Option<f64> {
+        None
+    }
+
     /// Logarithm of the integral over the time of the hop, divided by its leading order that a
     /// path has. `None` where it is not known.
     fn log_time_factor(

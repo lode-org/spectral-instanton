@@ -617,8 +617,10 @@ pub(crate) fn saddle_modes_for_symmetry<P: Pes>(
     saddle_modes_locked(pes, x, masses, eckart, rank)
 }
 
-fn saddle_modes_locked<P: Pes>(
-    pes: &mut P,
+/// The spectrum of the Eckart complement. The surface is a trait object, so one
+/// compiled copy serves all surfaces.
+fn saddle_modes_locked(
+    pes: &mut dyn Pes,
     x: &[f64],
     masses: &[f64],
     eckart: Vec<f64>,

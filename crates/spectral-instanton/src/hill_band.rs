@@ -115,7 +115,7 @@ use std::f64::consts::{LN_2, PI, SQRT_2};
 
 use ndarray::{Array1, ArrayView1};
 use rgmin::banded::{elimination_flops, BandedOptions, BandedSymmetric};
-use rgmin::vecops::{axpy, dot_slice, nrm2_slice, Acc};
+use rgmin::vecops::{axpy, Acc};
 use rgmin::{block_inverse_bounds, log_det_change, partitioned_inverse_bounds, CertificateError};
 use rustfft::num_complex::Complex;
 
@@ -918,7 +918,7 @@ impl<'a> Sector<'a> {
         let mut gram = vec![0.0; self.rank * self.rank];
         for (a, left) in self.border.chunks_exact(rows).enumerate() {
             for (b, right) in self.border.chunks_exact(rows).enumerate() {
-                gram[a * self.rank + b] = dot_slice(left, right);
+                gram[a * self.rank + b] = linalg::dot(left, right);
             }
         }
         linalg::lu_logabs(&gram, self.rank)
@@ -1292,7 +1292,7 @@ impl<'a> Sector<'a> {
         }
         for vector in self.border.chunks_exact(self.rows()) {
             let source: Vec<f64> = above()
-                .map(|mode| nrm2_slice(&vector[self.start(mode)..self.end(mode)]))
+                .map(|mode| linalg::norm2(&vector[self.start(mode)..self.end(mode)]))
                 .collect();
             solved.extend(linalg::solve_positive_definite(&norms, &source)?);
         }
@@ -1306,7 +1306,9 @@ impl<'a> Sector<'a> {
         {
             let (modes, border) = vector.split_at(self.rows() - offset);
             let low: Vec<f64> = below()
-                .map(|mode| nrm2_slice(&modes[self.start(mode) - offset..self.end(mode) - offset]))
+                .map(|mode| {
+                    linalg::norm2(&modes[self.start(mode) - offset..self.end(mode) - offset])
+                })
                 .collect();
             let mut top = Array1::zeros(high);
             let sizes = low.iter().copied().chain(border.iter().map(|v| v.abs()));

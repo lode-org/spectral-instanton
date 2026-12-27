@@ -45,6 +45,7 @@ mod branch_point;
 mod broken;
 mod dense;
 mod dtn;
+mod element_hessian;
 mod guided;
 mod mesh;
 mod newton;

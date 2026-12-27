@@ -69,7 +69,7 @@ use mesh::{
     equal_shares, path_time_curvature, split_allowed, surface, surface_gradients, LobattoAction,
     OrbitSamples, PanelMesh, Shares, TimeCurvature,
 };
-use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
+use newton::{find_stationary_path, improve, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
 use noise::TakenHessians;
 use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFactor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
@@ -119,6 +119,10 @@ pub struct LobattoGoldenOptions {
     /// it is smaller. Neither is accepted above 0.1, where the energies of the
     /// surfaces differ by a tenth of `k_B T` at the hop.
     pub newton_tolerance: f64,
+    /// Smaller residual to which [`lobatto_golden_rule_orbit`] goes on from a path that meets
+    /// `newton_tolerance`. It stops where the noise of the surfaces keeps the residual from
+    /// falling, and does not refuse the path there.
+    pub newton_goal: Option<f64>,
     pub max_iterations: usize,
     /// The coordinates are Cartesian and the surfaces do not change under
     /// translations and rotations. Surfaces that do are refused, see
@@ -170,6 +174,7 @@ impl Default for LobattoGoldenOptions {
             degree: 8,
             extra_quad_nodes: 3,
             newton_tolerance: 1e-11,
+            newton_goal: None,
             max_iterations: 60,
             free_cartesian: false,
             spin_degeneracy_reactant: 1.0,
@@ -192,7 +197,10 @@ fn positive(value: f64) -> bool {
 
 impl LobattoGoldenOptions {
     fn validate(&self) -> Result<(), SiError> {
-        if !(positive(self.newton_tolerance) && self.newton_tolerance <= LARGEST_TOLERANCE) {
+        let goal = self.newton_goal.unwrap_or(self.newton_tolerance);
+        if !(positive(self.newton_tolerance) && self.newton_tolerance <= LARGEST_TOLERANCE)
+            || !positive(goal)
+        {
             return Err(SiError::golden(GoldenRefusal::NewtonTolerance));
         }
         if !(positive(self.min_split) && self.min_split < 0.5 && positive(self.dtn_max_phase)) {
@@ -699,6 +707,8 @@ pub fn lobatto_golden_rule_orbit<R: Pes, P: Pes>(
     path.iterations += search.iterations;
     if let Some(resolution) = search.at_stop {
         path.tolerance = path.tolerance.max(resolution).min(LARGEST_TOLERANCE);
+    } else if let Some(goal) = options.newton_goal {
+        path = improve(&mut action, &mut z, path, goal, options.min_split);
     }
     let calls = action.calls;
     let mut orbit = LobattoGoldenOrbit::new(pair, mesh, z, path, calls, options.free_cartesian)?;

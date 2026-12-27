@@ -26,6 +26,9 @@ const MOLECULE_STEP: f64 = 0.75;
 const SPLIT_STEP: f64 = 0.45;
 const SMALLEST_RADIUS: f64 = 1e-12;
 const RADIUS_TRIES: usize = 20;
+/// Largest part of the residual that a step of [`improve`] leaves. A Newton step close to the
+/// path leaves far less, unless the noise of the surfaces is as large as the residual.
+const IMPROVED: f64 = 0.5;
 /// The largest residual of a path that counts as stationary. The component by
 /// `tau / (beta hbar)` is the mismatch of the energies at the hop over `k_B T`.
 pub(super) const LARGEST_TOLERANCE: f64 = 0.1;
@@ -594,4 +597,81 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
         tolerance,
         iterations,
     })
+}
+
+/// Newton steps from a converged `path` at `z` to a residual of `goal`.
+///
+/// They end where the noise of the gradient keeps the residual from falling. A step that
+/// cannot be taken leaves the path as it is, so no converged path is refused here.
+pub(super) fn improve<A: DiscreteAction>(
+    action: &mut A,
+    z: &mut [f64],
+    mut path: StationaryPath<A::Samples>,
+    goal: f64,
+    min_split: f64,
+) -> StationaryPath<A::Samples> {
+    while path.converged() && path.residual > goal {
+        let Ok(Some((trial, next))) = newton_step(action, z, &path, min_split) else {
+            break;
+        };
+        let improved = next.residual <= IMPROVED * path.residual;
+        if next.residual < path.residual {
+            z.copy_from_slice(&trial);
+            path = next;
+        }
+        if !improved {
+            break;
+        }
+    }
+    path
+}
+
+/// The path one whole Newton step from `path`. `None` where the residual is one of rounding,
+/// and where the step is too long for a path that is close to the stationary one.
+fn newton_step<A: DiscreteAction>(
+    action: &mut A,
+    z: &[f64],
+    path: &StationaryPath<A::Samples>,
+    min_split: f64,
+) -> Result<Option<(Vec<f64>, StationaryPath<A::Samples>)>, SiError> {
+    let (n, period) = (z.len(), action.period());
+    let units = Units {
+        period,
+        hbar: action.hbar(),
+    };
+    let gauge = action.rigid_basis(z)?;
+    let state = action.gradient(z, &path.samples);
+    let scaled = units.gradient(&state.gradient, gauge.as_ref());
+    let hessian = action.hessian(z, &path.samples)?;
+    if scaled.residual <= units.rounding(&hessian, z, &state) {
+        return Ok(None);
+    }
+    let spectrum = Spectrum::new(
+        units.hessian(hessian, gauge.as_ref()),
+        &scaled.values,
+        gauge.as_ref(),
+    )?;
+    let mut change = spectrum.step(f64::MAX).values;
+    remove_rigid(gauge.as_ref(), &mut change[..n - 1]);
+    let split_change = change[n - 1];
+    change[n - 1] *= period;
+    let trial: Vec<f64> = z.iter().zip(&change).map(|(a, b)| a + b).collect();
+    let near = change[..n - 1].iter().all(|v| v.abs() <= MOLECULE_STEP)
+        && split_change.abs() <= SPLIT_STEP
+        && split_allowed(trial[n - 1], period, min_split);
+    if !near {
+        return Ok(None);
+    }
+    let samples = action.sample(&trial)?;
+    let state = action.gradient(&trial, &samples);
+    let scaled = units.gradient(&state.gradient, action.rigid_basis(&trial)?.as_ref());
+    let next = StationaryPath {
+        samples,
+        action: state.action,
+        residual: scaled.residual,
+        at_tau: scaled.largest + 1 == n,
+        tolerance: path.tolerance,
+        iterations: path.iterations + 1,
+    };
+    Ok(Some((trial, next)))
 }

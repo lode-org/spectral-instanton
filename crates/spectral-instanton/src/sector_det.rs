@@ -2807,16 +2807,8 @@ fn solve_precise(
     }
     let mut x = vec![TwoFloat::from(0.0); n];
     for row in (0..n).rev() {
-        let mut s = b[row];
-        for col in (row + 1)..n {
-            s -= a[row * n + col] * x[col];
-            if !precise(s).is_finite() {
-                return Err(SiError::runtime(
-                    "the Dirichlet-Neumann solve produced a non-finite value",
-                ));
-            }
-        }
-        x[row] = quotient(s, a[row * n + row]);
+        let solved = dot(&a[row * n..][row + 1..n], &x[row + 1..]);
+        x[row] = quotient(b[row] - solved, a[row * n + row]);
         if !precise(x[row]).is_finite() {
             return Err(SiError::runtime(
                 "the Dirichlet-Neumann solve produced a non-finite value",
@@ -3146,17 +3138,15 @@ impl NeumannBlock {
             };
             let starts_f = from_dirichlet(&state.qf_orig, &c_f, uc);
             let starts_b = from_dirichlet(&state.qb_orig, &c_b, vc);
-            for i in 0..kept {
-                for j in 0..kept {
-                    let mut corr = TwoFloat::from(0.0);
-                    for m in 0..rk {
-                        for n in 0..rk {
-                            let sfj = state.s_fj[m * rk + n];
-                            corr += (ends_f[m][i] - starts_f[m][i]) * sfj * ends_b[n][j]
-                                + starts_f[m][i] * sfj * (ends_b[n][j] - starts_b[n][j]);
-                        }
+            for (n, (end, start)) in ends_b.iter().zip(&starts_b).enumerate() {
+                let mut change = end.clone();
+                add_scaled(&mut change, -one, start);
+                for (m, (end_f, start_f)) in ends_f.iter().zip(&starts_f).enumerate() {
+                    let sfj = state.s_fj[m * rk + n];
+                    for (row, (e, s)) in b0.chunks_exact_mut(kept).zip(end_f.iter().zip(start_f)) {
+                        add_scaled(row, -((*e - *s) * sfj), end);
+                        add_scaled(row, -(*s * sfj), &change);
                     }
-                    b0[i * kept + j] -= corr;
                 }
             }
             add_scaled(&mut matrix, one, &between(&q_l, &b0, &q_r, kept));

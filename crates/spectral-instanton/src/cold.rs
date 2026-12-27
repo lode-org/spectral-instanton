@@ -3304,6 +3304,24 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         q
     }
 
+    /// Largest entry of the residual of `n` coefficients that an orbit may keep
+    /// for a tolerance `tol` of `ln κ`.
+    fn residual_limit(&self, tol: f64, n: usize) -> f64 {
+        tightened_seed_target(self.residual_unit() * tol, n)
+    }
+
+    /// Unit in which a residual says how far `ln κ` is off, relative to its value
+    /// for a crossover at [`REFERENCE_CROSSOVER`].
+    ///
+    /// The residual is a derivative of the action by a mass-weighted length, and
+    /// `ln κ` moves over the width `ω_b^(-1/2)` of the fluctuations. A fixed
+    /// limit of the residual is therefore looser by `ω_b^(-1/2)` for a colder
+    /// crossover. Above the reference the limit stays as it is.
+    fn residual_unit(&self) -> f64 {
+        let reference = 2.0 * PI * crate::spectral::KB_DEFAULT * REFERENCE_CROSSOVER;
+        (self.omega_b / reference).sqrt().min(1.0)
+    }
+
     fn local(&mut self, point: &Point) -> Result<Local, SiError> {
         let mut local = local_at(
             self.pes,
@@ -4465,7 +4483,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         tol: f64,
         strict: bool,
     ) -> Result<Corrected, SiError> {
-        let moved = cosine_tail_in_ln_kappa(shift, corrected.point.coeff.len());
+        let moved =
+            cosine_tail_in_ln_kappa(shift / self.residual_unit(), corrected.point.coeff.len());
         if strict || moved <= COSINE_TAIL_SHARE * tol {
             return Ok(corrected);
         }
@@ -5681,6 +5700,10 @@ fn contraction_diagnostic(step: f64, simplified: f64) -> Result<Option<f64>, SiE
 /// Largest relative residual of the linear solve for the last correction of
 /// an orbit, by which the orbit's error is measured.
 const LAST_CORRECTION_FORCING: f64 = 0.1;
+
+/// Lowest crossover temperature in kelvin at which the plain limit of the
+/// residual keeps the error of an orbit well inside its bar.
+const REFERENCE_CROSSOVER: f64 = 3.0;
 
 /// Part of the tolerance of `ln κ` that the cosines left out of an orbit may
 /// move it by.
@@ -8348,7 +8371,7 @@ fn correct_seeded_orbit<P: Pes>(
         map,
         beta_exact: None,
     };
-    let target = tol / (point.coeff.len() as f64).sqrt();
+    let target = machine.residual_limit(tol, point.coeff.len());
     let delta_lam = beta.ln() - point.lam;
     if delta_lam != 0.0 {
         let local = machine.local(&point)?;
@@ -8428,7 +8451,7 @@ fn correct_seeded_orbit<P: Pes>(
         }
         shift_before = shift;
         doublings += 1;
-        target = tightened_seed_target(tol, lifted.coeff.len());
+        target = machine.residual_limit(tol, lifted.coeff.len());
         corrected = seeded_correct(
             &mut machine,
             &lifted,
@@ -9842,7 +9865,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
     for stage in 1..=stages {
         let local = machine.local(&point)?;
         let pre = machine.precond(&local, point.k_count)?;
-        let target = tol / (point.coeff.len() as f64).sqrt();
+        let target = machine.residual_limit(tol, point.coeff.len());
         let mut rhs = local.rq_lam.clone();
         for value in &mut rhs {
             *value = -*value;
@@ -9927,7 +9950,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
     let mut corrected = corrected
         .ok_or_else(|| SiError::runtime("the asymptotic predictor produced no corrected orbit"))?;
     let mut radius = RtrRadius::new(delta_lam);
-    let mut target = tol / (corrected.point.coeff.len() as f64).sqrt();
+    let mut target = machine.residual_limit(tol, corrected.point.coeff.len());
     let mut doublings = 0usize;
     loop {
         let k_old = corrected.point.k_count;
@@ -9962,7 +9985,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
             tangent_seed = Some(lifted_guess.clone());
             machine.solve_guess = Some(lifted_guess);
         }
-        target = tol / (lifted.coeff.len() as f64).sqrt();
+        target = machine.residual_limit(tol, lifted.coeff.len());
         corrected = match machine.correct(
             lifted,
             CorrectParams {
@@ -10172,7 +10195,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         };
         let local = machine.local(&point)?;
         let pre = machine.precond(&local, point.k_count)?;
-        let seed_target = tol / (point.coeff.len() as f64).sqrt();
+        let seed_target = machine.residual_limit(tol, point.coeff.len());
         let mut target = seed_target;
         let mut rhs = local.rq_lam.clone();
         for value in &mut rhs {
@@ -10278,7 +10301,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
             start = lifted;
             carried_diagnostic = None;
             resume = true;
-            target = tol / (start.coeff.len() as f64).sqrt();
+            target = machine.residual_limit(tol, start.coeff.len());
             let lifted_residual = inf_norm(&fine.rq)?;
             if fine_residual_in_bar(lifted_residual, target) && machine.interpolation.is_none() {
                 match fine_basis_contraction(
@@ -10700,19 +10723,14 @@ fn march_to<P: Pes>(
     // to √(tol/C) is one step from the final tolerance.
     // Below C tol = 1 the estimate promises no contraction from tol, and
     // the rung is converged to tol itself.
-    let rung_target = |q: Option<f64>| {
-        if strict {
-            match q {
-                Some(c) if c * tol < 1.0 => (tol / c).sqrt(),
-                _ => tol,
-            }
-        } else {
-            tol
-        }
+    let rung_limit = machine.residual_limit(tol, 1);
+    let rung_target = |q: Option<f64>| match q {
+        Some(c) if strict && c * rung_limit < 1.0 => (rung_limit / c).sqrt(),
+        _ => rung_limit,
     };
     // The residual to which `point` is converged. A seed is converged to the
     // terminal target.
-    let mut branch_target = tol / (point.coeff.len() as f64).sqrt();
+    let mut branch_target = machine.residual_limit(tol, point.coeff.len());
     let mut overshot = false;
     let mut rung_lams: Vec<f64> = Vec::new();
     let mut last_energy = stop;
@@ -10787,7 +10805,7 @@ fn march_to<P: Pes>(
         // scaling with the coefficient count, not a proved map from the path
         // metric into ln κ.
         let mut target = if terminal {
-            last_tol / (pred.coeff.len() as f64).sqrt()
+            machine.residual_limit(last_tol, pred.coeff.len())
         } else {
             rung_target(quadratic)
         }
@@ -10938,7 +10956,9 @@ fn march_to<P: Pes>(
                 carried_diagnostic = None;
                 resume = true;
                 if terminal {
-                    target = (last_tol / (start.coeff.len() as f64).sqrt()).min(residual_cap);
+                    target = machine
+                        .residual_limit(last_tol, start.coeff.len())
+                        .min(residual_cap);
                     let lifted_residual = inf_norm(&fine.rq)?;
                     if lifted_residual <= target && !strict && machine.interpolation.is_none() {
                         match machine.contraction_at(&start, &fine, quadratic, target, strict)? {
@@ -11408,8 +11428,8 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         // interpolated curvature only needs the forces.
         if curvature != ColdCurvature::Surface && !options.certify.strict {
             let tol = accuracy.search();
-            let target = CARRIED_DETERMINANT_RESIDUAL_FRACTION * tol
-                / (marched.point.coeff.len() as f64).sqrt();
+            let target = CARRIED_DETERMINANT_RESIDUAL_FRACTION
+                * machine.residual_limit(tol, marched.point.coeff.len());
             if marched.residual_norm > target {
                 let (gradient, hessian, steps) = (
                     machine.counter.gradient,
@@ -24354,6 +24374,81 @@ pub(crate) mod tests {
                 .map(|value| self.scale * value)
                 .collect())
         }
+    }
+
+    /// A surface with every energy divided by `softer`.
+    struct SofterWell {
+        inner: CoupledWell,
+        softer: f64,
+    }
+
+    impl Pes for SofterWell {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            let mut found = self.inner.evaluate(xs, n_geom, n_dof, deriv);
+            let values = found.energy.iter_mut();
+            for value in values.chain(found.gradient.iter_mut().flatten()) {
+                *value /= self.softer;
+            }
+            found
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let product = self.inner.product(x, v)?;
+            Ok(product.iter().map(|value| value / self.softer).collect())
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::DirectionalProduct, SiError> {
+            let mut found = self.inner.directional(x, v)?;
+            for part in [&mut found.value, &mut found.cubic, &mut found.quartic] {
+                part.iter_mut().for_each(|value| *value /= self.softer);
+            }
+            found.scale /= self.softer;
+            Ok(found)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            self.inner.has_directional_second_derivative()
+        }
+    }
+
+    /// Energies and temperatures divided by one number and masses multiplied by it
+    /// leave `ln κ` as it is. A colder crossover must not have a worse orbit: with
+    /// one limit of the residual for all of them the last two were off by 8e-7.
+    #[test]
+    fn a_colder_crossover_has_the_same_rate() -> Result<(), SiError> {
+        let at = |softer: f64| {
+            let masses: Vec<f64> = coupled_masses().iter().map(|mass| mass * softer).collect();
+            let mut pes = SofterWell {
+                inner: CoupledWell::new(1.0),
+                softer,
+            };
+            let x_ts = vec![0.0, 0.0];
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts: pes.evaluate(&x_ts, 1, 2, 0).energy[0],
+                molecule: false,
+                periodic: false,
+            };
+            cold_ln_kappa(&mut pes, &system, softer / (spectral::KB_DEFAULT * 150.0))
+        };
+        let warm = at(1.0)?;
+        for softer in [1.0e3, 1.0e4, 1.0e5, 1.0e6] {
+            let cold = at(softer)?;
+            let off = (cold.log_kappa - warm.log_kappa).abs();
+            assert!(off < 3.0e-7, "{softer:e}: {off:e}");
+        }
+        Ok(())
     }
 
     /// One fixed-β corrector call from `start`: the outcome, the trust radius

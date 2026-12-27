@@ -58,6 +58,9 @@ const CUTS: [usize; 2] = [8, 16];
 /// size has to stay.
 const HALVINGS: usize = 14;
 const SETTLED: usize = 3;
+/// Halvings after these where the orbit crosses a crease. They cost a gradient
+/// each and leave the place to a thousandth of the step between two nodes.
+const SHARPER: usize = 7;
 /// Times of the half period at which a crease is followed, and how far from the
 /// expected place it is looked for, in widths of the fluctuations.
 const FOLLOWED: usize = 8;
@@ -172,6 +175,44 @@ impl Crease {
         let apart = (self.distance(&other.at).abs()).max(other.distance(&self.at).abs());
         cosine.abs() > 0.9 && apart < width
     }
+}
+
+/// A place where the orbit goes across a crease.
+///
+/// With the time `τ₀` of the place, the Hessian along the orbit has the part
+/// `jump jumpᵀ / (jump · velocity) δ(τ − τ₀)` there, which no Hessian on
+/// either side shows. The way back of the orbit crosses the same place once more.
+#[derive(Clone, Debug)]
+pub(crate) struct Crossing {
+    /// Mapped coordinate of the orbit.
+    pub phi: f64,
+    pub at: Vec<f64>,
+    /// The gradient behind the crease less that before it, for a growing `phi`.
+    pub jump: Vec<f64>,
+    /// Derivative of the orbit by the imaginary time, for a growing `phi`.
+    pub velocity: Vec<f64>,
+}
+
+/// Where the force jumps along the half period, the largest jump first, and the
+/// calls that it took to find out.
+///
+/// A smooth orbit costs no call unless its sixth difference is large. `small`
+/// says of a coordinate and a jump of the gradient there whether it is too
+/// small to matter. It also sees estimates of a jump, and most of them are of a
+/// smooth force.
+pub(crate) fn crossings<P: Pes>(
+    pes: &mut P,
+    orbit: &Orbit,
+    beta: f64,
+    masses: &[f64],
+    small: impl Fn(f64, &[f64]) -> bool,
+) -> (Result<Vec<Crossing>, SiError>, Calls) {
+    let mut surface = Surface {
+        pes,
+        calls: Calls::default(),
+    };
+    let found = surface.crossings(orbit, beta, masses, small);
+    (found, surface.calls)
 }
 
 /// `e(s, σ)` of the module text.
@@ -311,6 +352,43 @@ impl<P: Pes> Surface<'_, P> {
         Ok(out)
     }
 
+    /// The work of [`crossings`].
+    fn crossings(
+        &mut self,
+        orbit: &Orbit,
+        beta: f64,
+        masses: &[f64],
+        small: impl Fn(f64, &[f64]) -> bool,
+    ) -> Result<Vec<Crossing>, SiError> {
+        let mut found = Vec::new();
+        for (phi, half, estimate) in suspects(orbit, beta, masses)? {
+            if found.len() == CROSSINGS {
+                break;
+            }
+            if small(phi, &estimate) {
+                continue;
+            }
+            let ends = [(phi - half).max(0.0), (phi + half).min(PI)];
+            let curve = |phi: f64| (orbit.at_mapped(phi), orbit.derivative_mapped(phi, 1));
+            let known = [
+                (ends[0], self.gradient(&curve(ends[0]).0)?),
+                (ends[1], self.gradient(&curve(ends[1]).0)?),
+            ];
+            let jump = self.jump_between(curve, known, |jump| small(phi, jump), SHARPER)?;
+            if let Some((phi, jump)) = jump {
+                let (at, slope) = curve(phi);
+                let rate = 2.0 * PI / (beta * orbit.map.inverse(phi)?.g);
+                found.push(Crossing {
+                    phi,
+                    at,
+                    jump,
+                    velocity: slope.iter().map(|s| rate * s).collect(),
+                });
+            }
+        }
+        Ok(found)
+    }
+
     /// The jump of the gradient on `line` between -1 and 1, where `centre` is the
     /// gradient at 0.
     ///
@@ -370,7 +448,7 @@ impl<P: Pes> Surface<'_, P> {
                     let (a, b) = (smooth(a), smooth(b));
                     b.iter().zip(&a).map(|(b, a)| b - a).collect()
                 };
-                if let Some(jump) = self.jump(|t| line(t).0, ends, change, &small)? {
+                if let Some(jump) = self.jump(|t| line(t).0, ends, change, &small, 0)? {
                     return Ok(Some(jump));
                 }
             }
@@ -385,6 +463,7 @@ impl<P: Pes> Surface<'_, P> {
         curve: impl Fn(f64) -> (Vec<f64>, Vec<f64>),
         known: [(f64, Vec<f64>); 2],
         small: impl Fn(&[f64]) -> bool,
+        sharper: usize,
     ) -> Result<Option<(f64, Vec<f64>)>, SiError> {
         let [low, high] = [known[0].0, known[1].0];
         let mut slopes = Vec::with_capacity(2);
@@ -398,7 +477,7 @@ impl<P: Pes> Surface<'_, P> {
                 .map(|(first, last)| (b - a) * (first + middle * (last - first)))
                 .collect()
         };
-        self.jump(|t| curve(t).0, known.to_vec(), change, small)
+        self.jump(|t| curve(t).0, known.to_vec(), change, small, sharper)
     }
 
     /// The jump of the gradient on `curve` between the first and the last of
@@ -408,13 +487,15 @@ impl<P: Pes> Surface<'_, P> {
     ///
     /// The change of the gradient that `smooth` predicts is taken off. Halving
     /// the interval halves the rest of a smooth force, or of one whose slope
-    /// jumps, and leaves a jump as it is.
+    /// jumps, and leaves a jump as it is. `sharper` more halvings follow once
+    /// the jump is known.
     fn jump(
         &mut self,
         curve: impl Fn(f64) -> Vec<f64>,
         mut known: Vec<(f64, Vec<f64>)>,
         smooth: impl Fn(f64, f64) -> Vec<f64>,
         small: impl Fn(&[f64]) -> bool,
+        sharper: usize,
     ) -> Result<Option<(f64, Vec<f64>)>, SiError> {
         let (Some(first), Some(last)) = (known.first(), known.last()) else {
             return Ok(None);
@@ -462,7 +543,18 @@ impl<P: Pes> Surface<'_, P> {
                 let change: Vec<f64> = (rest(&below, &above).iter().zip(&found))
                     .map(|(a, b)| a - b)
                     .collect();
-                return Ok((norm(&change) < 0.2 * norm(&found)).then_some((middle, found)));
+                if norm(&change) > 0.2 * norm(&found) {
+                    return Ok(None);
+                }
+                let mut ends = [known[at].clone(), known[at + 1].clone()];
+                for _ in 0..sharper {
+                    let middle = 0.5 * (ends[0].0 + ends[1].0);
+                    let new = (middle, self.gradient(&curve(middle))?);
+                    let behind = norm(&rest(&new, &ends[1])) > norm(&rest(&ends[0], &new));
+                    ends[usize::from(!behind)] = new;
+                }
+                let middle = 0.5 * (ends[0].0 + ends[1].0);
+                return Ok(Some((middle, rest(&ends[0], &ends[1]))));
             }
             let gradient = self.gradient(&curve(middle))?;
             known = vec![known[at].clone(), (middle, gradient), known[at + 1].clone()];
@@ -580,7 +672,7 @@ impl Follow<'_> {
         ];
         let small = |jump: &[f64]| norm(jump) < 0.02 * crease.jump;
         Ok(surface
-            .jump_between(line, known, small)?
+            .jump_between(line, known, small, 0)?
             .map(|(t, jump)| (line(t).0, jump)))
     }
 }
@@ -643,25 +735,9 @@ fn part_of_the_jumps<P: Pes>(
         path.part(&[here], |_, _| width) < SMALLEST_PART
     };
 
-    let mut creases: Vec<Crease> = Vec::new();
-    for (phi, half, estimate) in suspects(orbit, beta, masses)? {
-        if creases.len() == CROSSINGS {
-            break;
-        }
-        if small(phi, &estimate) {
-            continue;
-        }
-        let ends = [(phi - half).max(0.0), (phi + half).min(PI)];
-        let curve = |phi: f64| (orbit.at_mapped(phi), orbit.derivative_mapped(phi, 1));
-        let known = [
-            (ends[0], surface.gradient(&curve(ends[0]).0)?),
-            (ends[1], surface.gradient(&curve(ends[1]).0)?),
-        ];
-        if let Some((at, jump)) = surface.jump_between(curve, known, |jump| small(phi, jump))? {
-            let (place, along) = curve(at);
-            creases.push(Crease::new(at, place, &jump, &along, masses));
-        }
-    }
+    let mut creases: Vec<Crease> = (surface.crossings(orbit, beta, masses, small)?.into_iter())
+        .map(|found| Crease::new(found.phi, found.at, &found.jump, &found.velocity, masses))
+        .collect();
 
     let modes = vibrations.all().count();
     let rays = (products as usize / RAY_COST)
@@ -973,6 +1049,16 @@ mod tests {
             }
             r
         }
+
+        fn system<'a>(&self, saddle: &'a [f64; 3]) -> ColdSystem<'a> {
+            ColdSystem {
+                masses: &MASSES,
+                x_ts: saddle,
+                e_ts: self.energy_and_gradient(saddle).0,
+                molecule: false,
+                periodic: false,
+            }
+        }
     }
 
     impl Pes for BentBarrier {
@@ -1000,31 +1086,35 @@ mod tests {
         }
     }
 
-    /// `ln κ` and its bar at 26 K, half of the crossover temperature, and the
-    /// part of a jump with the calls that it took.
-    fn rate(pes: &mut BentBarrier) -> Result<(f64, f64, f64, Calls), SiError> {
-        let beta = 1.0 / (crate::spectral::KB_DEFAULT * 26.0);
+    const MASSES: [f64; 3] = [20.0 * 1822.888486; 3];
+    /// `β` of 26 K, half of the crossover temperature.
+    const BETA: f64 = 1.0 / (crate::spectral::KB_DEFAULT * 26.0);
+
+    /// The rate at 26 K and its orbit.
+    fn found(pes: &mut BentBarrier) -> Result<(crate::ColdRate, Orbit), SiError> {
         let start = pes.saddle();
-        let system = ColdSystem {
-            masses: &[20.0 * 1822.888486; 3],
-            x_ts: &start,
-            e_ts: pes.energy_and_gradient(&start).0,
-            molecule: false,
-            periodic: false,
-        };
+        let system = pes.system(&start);
         let mut orbit = None;
         let rate = crate::cold::found_or_on_the_surface(
             pes,
             &system,
-            beta,
+            BETA,
             ColdOptions::default(),
             &mut |coeff: &[f64], k_count: usize, map| {
                 orbit = Some(Orbit::new(coeff, k_count, map));
                 Ok(())
             },
         )?;
-        let orbit = orbit.expect("an orbit");
-        let (part, calls) = ln_kappa_force_jump(pes, &system, beta, &orbit, 1000, &mut None);
+        Ok((rate, orbit.expect("an orbit")))
+    }
+
+    /// `ln κ` and its bar at 26 K, and the part of a jump with the calls that it
+    /// took.
+    fn rate(pes: &mut BentBarrier) -> Result<(f64, f64, f64, Calls), SiError> {
+        let (rate, orbit) = found(pes)?;
+        let start = pes.saddle();
+        let system = pes.system(&start);
+        let (part, calls) = ln_kappa_force_jump(pes, &system, BETA, &orbit, 1000, &mut None);
         Ok((rate.log_kappa, rate.bar, part?, calls))
     }
 
@@ -1038,6 +1128,42 @@ mod tests {
         assert_eq!(part, 0.0);
         assert!((SMOOTH - value).abs() < 0.03, "{value}");
         assert!(calls.forces <= 70 && calls.products <= 15, "{calls:?}");
+        Ok(())
+    }
+
+    /// The path is bent, so the orbit goes twice across the first crease in its
+    /// half period. It stays on one side of the second.
+    #[test]
+    fn a_crossing_has_its_place_and_its_jump() -> Result<(), SiError> {
+        let small = |_: f64, jump: &[f64]| norm(jump) < 5.0e-5;
+        for (jump, at, count) in [
+            (1.2e-3, [0.7, 0.16], 2),
+            (-1.2e-3, [0.7, 0.16], 2),
+            (1.2e-3, [1.345, 0.02], 0),
+            (0.0, [0.7, 0.16], 0),
+        ] {
+            let mut barrier = BentBarrier::new(jump, at, [0.0, 1.0]);
+            let (_, orbit) = found(&mut barrier)?;
+            let (crossings, calls) = crossings(&mut barrier, &orbit, BETA, &MASSES, small);
+            let crossings = crossings?;
+            assert_eq!(crossings.len(), count, "{jump} at {at:?}: {crossings:?}");
+            assert!(
+                calls.forces <= 20 * count as u64,
+                "{jump} at {at:?}: {calls:?}"
+            );
+            for found in crossings {
+                assert!((found.at[1] - at[1]).abs() < 1.0e-4, "{found:?}");
+                let energy: f64 = (found.velocity.iter().zip(&MASSES))
+                    .map(|(v, m)| 0.5 * m * v * v)
+                    .sum();
+                let lost = barrier.energy_and_gradient(&found.at).0
+                    - barrier.energy_and_gradient(&orbit.at_mapped(0.0)).0;
+                assert!((energy - lost).abs() < 1.0e-3 * energy, "{energy} {lost}");
+                let across = found.jump[1] * found.velocity[1].signum();
+                assert!((across - jump).abs() < 5.0e-3 * jump.abs(), "{found:?}");
+                assert!(found.jump[0].abs() < 5.0e-3 * jump.abs(), "{found:?}");
+            }
+        }
         Ok(())
     }
 
@@ -1176,7 +1302,7 @@ mod tests {
         };
         let small = |g: &[f64]| g[0].abs() < 1.0e-5;
         surface
-            .jump_between(|t| (vec![t], vec![1.0]), known, small)
+            .jump_between(|t| (vec![t], vec![1.0]), known, small, 0)
             .expect("a search")
     }
 

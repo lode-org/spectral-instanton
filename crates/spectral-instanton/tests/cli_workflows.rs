@@ -238,6 +238,7 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "gp_fits",
             "gp_observations",
             "bar_products",
+            "bar_force_jump",
         ] {
             let index = header.iter().position(|name| *name == key).expect(key);
             assert!(cells[index].is_empty(), "{key} printed {}", cells[index]);

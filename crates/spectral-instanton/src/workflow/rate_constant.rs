@@ -379,30 +379,26 @@ fn all_or_none(key: &str, values: &[(&str, Option<f64>)]) -> Result<bool, SiErro
     )))
 }
 
-/// Put the rate constants of `[rate_constant]` into the report.
+/// Relax the reactants of `[rate_constant]`. `None` where no row has a rate for
+/// them.
 ///
 /// `failure` names a failed surface call, which some surfaces answer with
 /// zeros.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn attach<P: Pes + Send>(
+pub(super) fn solve<P: Pes + Send>(
     config: &WorkflowConfig,
     command: WorkflowCommand,
     geometry: &Geometry,
     saddle_energy: f64,
-    left: &Left,
     pes: &mut P,
-    report: &mut WorkflowReport,
+    report: &WorkflowReport,
     failure: impl FnOnce(&mut P) -> Option<String>,
-) {
-    let Some(settings) = config.rate_constant.as_ref() else {
-        return;
-    };
+) -> Option<Result<Reaction, SiError>> {
+    let settings = config.rate_constant.as_ref()?;
     if command == WorkflowCommand::Orbit
         || !(report.results.iter()).any(|row| crossover::best(row).is_some())
     {
-        return;
+        return None;
     }
-    let unit = settings.unit();
     let mut geometry = geometry.clone();
     if config.pes.kind() == "cbe" {
         // This surface never sees the box of a `.con` file.
@@ -413,10 +409,24 @@ pub(super) fn attach<P: Pes + Send>(
         .map(|row| effective_temperature(config, row.temperature_k))
         .fold(f64::INFINITY, f64::min);
     let accuracy = report.target * KB_DEFAULT * coldest;
-    let mut solved = Reaction::solve(settings, &geometry, saddle_energy, accuracy, pes);
-    if let Some(reason) = failure(pes) {
-        solved = Err(SiError::runtime(reason));
-    }
+    let solved = Reaction::solve(settings, &geometry, saddle_energy, accuracy, pes);
+    Some(match failure(pes) {
+        Some(reason) => Err(SiError::runtime(reason)),
+        None => solved,
+    })
+}
+
+/// Put the rate constants of the solved reactants in every row.
+pub(super) fn attach(
+    config: &WorkflowConfig,
+    left: &Left,
+    solved: Result<Reaction, SiError>,
+    report: &mut WorkflowReport,
+) {
+    let Some(settings) = config.rate_constant.as_ref() else {
+        return;
+    };
+    let unit = settings.unit();
     let constants = solved.and_then(|reaction| {
         let rows = report
             .results
@@ -568,7 +578,7 @@ impl Body {
     }
 }
 
-struct Reaction {
+pub(super) struct Reaction {
     summary: ReactionSummary,
     saddle: Body,
     reactants: Vec<Body>,
@@ -675,6 +685,16 @@ impl Reaction {
             // An extrapolated energy has twice one of them and once another.
             energy_scale: saddle_energy.abs()
                 + if apart.extrapolated { 3.0 } else { 1.0 } * energy.abs(),
+        })
+    }
+
+    /// Energy of the lowest level of two separate reactants. One reactant is
+    /// bound, and its levels are not the energies from one of them up.
+    pub(super) fn lowest_level(&self, saddle_energy: f64) -> Option<f64> {
+        (self.reactants.len() == 2).then(|| {
+            let vibrations = self.reactants.iter().flat_map(|body| &body.curvatures);
+            let zero_point: f64 = vibrations.map(|curvature| 0.5 * curvature.sqrt()).sum();
+            saddle_energy - self.summary.barrier_hartree + zero_point
         })
     }
 

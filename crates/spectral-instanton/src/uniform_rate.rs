@@ -38,6 +38,9 @@ use crate::uniform_crossover::{erfcx_gap, regular_csc, UniformRefusal};
 use crate::CertifyOptions;
 use rgsafemath_core::exact_sum_f64;
 
+mod energies;
+pub(crate) use energies::{Energies, Threshold};
+
 /// Distances `β/β_c - 1` of the orbits behind the values next to the
 /// crossover. Orbits closer in have an action gap below one: they see only the
 /// tip of the barrier, and the particle is spread over more than that. On a

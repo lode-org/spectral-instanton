@@ -47,6 +47,7 @@ const LARGEST_STEP_CHANGE: f64 = 0.05;
 mod anharmonic;
 mod crossover;
 mod rate_constant;
+mod reactant_level;
 pub(crate) mod saddle;
 mod text;
 mod uniform;
@@ -62,6 +63,7 @@ pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
     RowRateConstants, SpeciesSummary,
 };
+pub use reactant_level::{LevelBar, LevelSummary};
 pub use saddle::StationaryPoint;
 use saddle::Target;
 pub use uniform::RateRoute;
@@ -163,6 +165,11 @@ pub struct WorkflowConfig {
     /// Reactants of an absolute rate constant.
     #[serde(default)]
     pub rate_constant: Option<RateConstantConfig>,
+    /// Energy of the lowest level of the separate reactants, zero-point energy
+    /// included, on the scale of the surface. With `rate_constant` the command
+    /// finds it.
+    #[serde(default)]
+    pub reactant_level_hartree: Option<f64>,
     /// Give the first-order anharmonic correction beside `ln_kappa`.
     #[serde(default)]
     pub anharmonic: Option<AnharmonicConfig>,
@@ -447,6 +454,10 @@ pub struct RateRecord {
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_constant: Option<RowRateConstants>,
+    /// The energies of the rate against the lowest level of the reactants.
+    /// `None` where that level is not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reactant_level: Option<LevelSummary>,
 }
 
 /// Why the bar of an accepted rate is above the target. `None` when it is not.
@@ -1107,6 +1118,7 @@ fn run_surface(
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
+                        reactant_level: None,
                     },
                     Err(error) => refused(temperature, error, started),
                 };
@@ -1474,6 +1486,7 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     if let Some(settings) = &config.rate_constant {
         settings.validate(config, geometry)?;
     }
+    reactant_level::validate(config)?;
     validate_target(config)?;
     anharmonic::validate(config, geometry)?;
     validate_interpolation(config)?;
@@ -1817,22 +1830,59 @@ fn run_generic_monitored<P: Pes + Send>(
         monitor(pes).failure
     });
     let mut step = monitor(pes).shorter_step;
-    loop {
-        rate_constant::attach(
+    let reaction = loop {
+        let reaction = rate_constant::solve(
             config,
             command,
             geometry,
             saddle_energy,
-            &left,
             pes,
             report,
             |pes| monitor(pes).failure,
         );
         let shorter_step = monitor(pes).shorter_step;
         if shorter_step == step {
-            break;
+            break reaction;
         }
         step = shorter_step;
+    };
+    let found = reaction.as_ref().and_then(|solved| solved.as_ref().ok());
+    let level = (config.reactant_level_hartree)
+        .or_else(|| found.and_then(|reaction| reaction.lowest_level(saddle_energy)));
+    if let Some(level) = level {
+        let system = cold_system(config, geometry, free.as_ref(), saddle_energy);
+        match &free {
+            None => reactant_level::cut(config, pes, &system, level, report, &mut monitor),
+            Some(free) => reactant_level::cut(
+                config,
+                &mut FreeSurface { surface: pes, free },
+                &system,
+                level,
+                report,
+                |pes| monitor(pes.surface),
+            ),
+        }
+    }
+    if let Some(reaction) = reaction {
+        rate_constant::attach(config, &left, reaction, report);
+    }
+}
+
+/// The translations that fixed coordinates leave free are taken out of the free
+/// ones already, and no rotation is left.
+fn cold_system<'a>(
+    config: &WorkflowConfig,
+    geometry: &'a Geometry,
+    free: Option<&'a FreeCoordinates>,
+    saddle_energy: f64,
+) -> ColdSystem<'a> {
+    let moves = |flag: bool| flag && free.is_none();
+    ColdSystem {
+        masses: free.map_or(&geometry.masses_au, |free| free.masses()),
+        x_ts: free.map_or(&geometry.coordinates_bohr, |free| free.start()),
+        e_ts: saddle_energy,
+        molecule: moves(config.system.molecule),
+        periodic: moves(config.system.periodic),
     }
 }
 
@@ -1935,16 +1985,7 @@ fn run_rows<P: Pes>(
         }
         return;
     }
-    // The translations that fixed coordinates leave free are taken out of the
-    // free ones already, and no rotation is left.
-    let moves = |flag: bool| flag && free.is_none();
-    let system = ColdSystem {
-        masses: free.map_or(&geometry.masses_au, |free| free.masses()),
-        x_ts: free.map_or(&geometry.coordinates_bohr, |free| free.start()),
-        e_ts: saddle_energy,
-        molecule: moves(config.system.molecule),
-        periodic: moves(config.system.periodic),
-    };
+    let system = cold_system(config, geometry, free, saddle_energy);
     let mut orbits = Vec::new();
     let mut straight = Vec::new();
     // `execute` asked for the energy at the saddle before this loop. The first
@@ -2707,6 +2748,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
+        reactant_level: None,
     }
 }
 
@@ -2735,6 +2777,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         }),
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
+        reactant_level: None,
     }
 }
 
@@ -5989,6 +6032,7 @@ mod tests {
             plain_refusal: None,
             wall_seconds: 0.0,
             rate_constant: None,
+            reactant_level: None,
         };
         apply_surface_delta(&mut ok, &before, &after);
         assert_eq!(ok.evaluations.forces, 8);
@@ -6341,6 +6385,7 @@ mod tests {
             plain_refusal: None,
             wall_seconds: 0.0,
             rate_constant: None,
+            reactant_level: None,
         }
     }
 

@@ -259,7 +259,7 @@ fn formula(row: &RateRecord) -> Option<&'static str> {
 /// Why `bar`, that of the rate in the table, is above the target.
 fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
     let formula = match row.recommended.as_ref().map(|best| best.formula) {
-        Some(Formula::Uniform) => None,
+        Some(Formula::Uniform | Formula::FromReactantLevel) => None,
         Some(Formula::BendIntegrated | Formula::UniformBendIntegrated) => {
             Some(RateFormula::BendIntegrated)
         }

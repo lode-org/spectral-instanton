@@ -7,9 +7,9 @@ use serde::Serialize;
 
 use super::saddle::Left;
 use super::{
-    effective_temperature, integrates_bend, optional, row_is_refused, surface_takes_bend,
-    BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand,
-    WorkflowConfig, WorkflowReport, REFUSED_TOO,
+    effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
+    surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
+    WorkflowCommand, WorkflowConfig, WorkflowReport, REFUSED_TOO,
 };
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
@@ -49,7 +49,7 @@ pub struct CrossoverSummary {
 }
 
 impl CrossoverSummary {
-    fn count(&mut self, calls: UniformCalls) {
+    pub(super) fn count(&mut self, calls: UniformCalls) {
         self.evaluations.forces += calls.forces;
         self.evaluations.hvps += calls.hvps;
         let hessians = self.evaluations.hessians.zip(calls.hessians);
@@ -103,6 +103,9 @@ pub struct UniformSummary {
     /// crossover.
     #[serde(skip)]
     pub plain_is_wrong: bool,
+    /// The orbit of the row, where it has one.
+    #[serde(skip)]
+    pub own: Option<OwnOrbit>,
 }
 
 /// An estimate, not a bound. Of the anharmonicity of the modes across the path
@@ -127,6 +130,9 @@ pub enum Formula {
     /// The uniform rate with the shift that the integral over the bend gives.
     UniformBendIntegrated,
     UniformRotationIntegrated,
+    /// The plain or the uniform rate without the energies below the lowest
+    /// level of the reactants.
+    FromReactantLevel,
 }
 
 impl Formula {
@@ -138,6 +144,7 @@ impl Formula {
             Self::RotationIntegrated => "rotation-integrated",
             Self::UniformBendIntegrated => "uniform-bend-integrated",
             Self::UniformRotationIntegrated => "uniform-rotation-integrated",
+            Self::FromReactantLevel => "from-reactant-level",
         }
     }
 }
@@ -184,7 +191,8 @@ const CSV_COLUMNS: [&str; 23] = [
 
 /// The CSV header with the columns of this module after the `plain` ones.
 pub(super) fn header(plain: impl IntoIterator<Item = &'static str>) -> Vec<&'static str> {
-    plain.into_iter().chain(CSV_COLUMNS).collect()
+    let own = CSV_COLUMNS.into_iter().chain(reactant_level::CSV_COLUMNS);
+    plain.into_iter().chain(own).collect()
 }
 
 /// The cells of one row, in the order of [`header`].
@@ -223,6 +231,7 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
         count(calls.and_then(|calls| calls.gradient_equivalents)),
         row.warning.clone().unwrap_or_default(),
     ];
+    let own = own.into_iter().chain(reactant_level::cells(row));
     plain.into_iter().chain(own).collect()
 }
 
@@ -257,7 +266,7 @@ pub(super) fn counted<P: Pes, T>(
 
 /// The uniform route returns no orbit that this rate could use, so each row
 /// would solve the chirped one as well.
-fn is_asked(config: &WorkflowConfig) -> bool {
+pub(super) fn is_asked(config: &WorkflowConfig) -> bool {
     config.uniform.unwrap_or(config.route == RateRoute::Chirped)
 }
 
@@ -305,6 +314,9 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
     let formula = row.recommended.as_ref().map(|best| best.formula);
     let (ln_kappa, numerical) = match (formula, &row.uniform, over_soft_mode(row)) {
         (Some(Formula::Uniform), Some(uniform), _) => (uniform.ln_kappa?, uniform.bar.numerical),
+        (Some(Formula::FromReactantLevel), Some(uniform), _) => {
+            (row.recommended.as_ref()?.ln_kappa, uniform.bar.numerical)
+        }
         (
             Some(Formula::UniformBendIntegrated | Formula::UniformRotationIntegrated),
             Some(uniform),
@@ -417,6 +429,7 @@ pub(super) fn add_uniform<P: Pes>(
             hessians: summary.evaluations.hessians.map(|_| 0),
             ..UniformCalls::default()
         };
+        let mut own = None;
         let rate = if integrated_formula(row).is_some() {
             Err(
                 "the plain orbit is unstable against the integrated mode at this temperature"
@@ -455,7 +468,8 @@ pub(super) fn add_uniform<P: Pes>(
                         }
                         None => cold_ln_kappa_with_options(pes, system, beta, options())?,
                     };
-                    OwnOrbit::new(pes, system, beta, beta_c, &orbit)?.uniform()
+                    own.insert(OwnOrbit::new(pes, system, beta, beta_c, &orbit)?)
+                        .uniform()
                 });
                 calls = spent;
                 rate = alone.map_err(|error| error.to_string());
@@ -493,6 +507,9 @@ pub(super) fn add_uniform<P: Pes>(
             rate
         };
         apply(row, rate, ratio, calls);
+        if let Some(uniform) = &mut row.uniform {
+            uniform.own = own;
+        }
     }
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);

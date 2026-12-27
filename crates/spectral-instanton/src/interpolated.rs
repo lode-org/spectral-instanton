@@ -13,7 +13,8 @@
 //! the points double until that bar meets the target. Two sets of points can
 //! agree by chance. The change therefore counts at least as much as the part of
 //! the Hessian that the points still miss, by the fall of its Chebyshev
-//! coefficients and by what the part before it did to `ln κ`. This is an estimate
+//! coefficients and by what the part before it did to `ln κ`. The noise of an
+//! engine does not fall, and it is taken out of that part. This is an estimate
 //! and not a bound: a feature of the curvature that is narrower than the
 //! spacing of the points is not seen.
 //!
@@ -449,9 +450,12 @@ struct HessianFit {
     /// One symmetric `d × d` Hessian for each point.
     measured: Vec<Vec<f64>>,
     table: HessianTable,
-    /// See [`added_and_missing`].
+    /// See [`added_and_missing`]. `missing` is without the noise of the products.
     added: f64,
     missing: f64,
+    /// See [`HessianFit::noise_of_products`]. `None` until the first points are
+    /// measured.
+    noise: Option<f64>,
     /// The geometry whose Hessian is in `hessian`.
     at: Vec<f64>,
     hessian: Vec<f64>,
@@ -522,11 +526,47 @@ impl HessianFit {
             };
             self.measured.push(hessian);
         }
+        let noise = match self.noise {
+            Some(noise) => noise,
+            // An engine that makes whole Hessians is asked for no product.
+            None if *products == 0 => 0.0,
+            None => self.noise_of_products(surface, path, products)?,
+        };
+        self.noise = Some(noise);
         let measured: Vec<&[f64]> = self.measured.iter().map(Vec::as_slice).collect();
-        (self.added, self.missing) = added_and_missing(&measured, &path.roots)?;
+        let (added, missing) = added_and_missing(&measured, &path.roots)?;
+        self.added = added;
+        // A quarter of the coefficients has `(count - 1) / 4` of them, and in
+        // each one the noise is smaller by `√(2 / (count - 1))` than in a Hessian.
+        self.missing = (missing - ((count - 1) as f64 / 8.0).sqrt() * noise).max(0.0);
         self.table = HessianTable::new(nodes, &measured)?;
         self.at.clear();
         Ok(())
+    }
+
+    /// The norm of the noise in a mass-weighted Hessian, by a product from other
+    /// evaluations of the surface along one coordinate of the first point. That
+    /// one has more noise than a measured one, so the result is rather too large.
+    fn noise_of_products<P: Pes>(
+        &self,
+        surface: &mut P,
+        path: &Path,
+        products: &mut u64,
+    ) -> Result<f64, SiError> {
+        let mut axis = vec![0.0; path.roots.len()];
+        axis[0] = 1.0;
+        let Some(other) = surface.independent_product(&path.position(1.0), &axis)? else {
+            return Ok(0.0);
+        };
+        *products += 1;
+        if other.len() != axis.len() {
+            return Err(SiError::value("directional product length"));
+        }
+        let noise = apart(&self.measured[0][..axis.len()], &other) / (axis.len() as f64).sqrt();
+        if !noise.is_finite() {
+            return Err(SiError::runtime("a repeated product is not finite"));
+        }
+        Ok(path.roots.iter().map(|root| noise / (root * root)).sum())
     }
 
     /// `H(x) v`, or `None` for a geometry off the path.
@@ -552,8 +592,7 @@ impl HessianFit {
 /// could not hold, and the part that these points still miss.
 ///
 /// The second one goes on with the fall between the last two quarters of the
-/// coefficients. The noise of an engine does not fall, so it is at most as large
-/// as the last quarter.
+/// coefficients, and it is at most as large as the last quarter.
 fn added_and_missing(measured: &[&[f64]], roots: &[f64]) -> Result<(f64, f64), SiError> {
     let (panels, d) = (measured.len() - 1, roots.len());
     let weighted: Vec<f64> = measured
@@ -594,6 +633,11 @@ fn every_rotation_is_long(x: &[f64]) -> Result<bool, SiError> {
     Ok(lengths[0] > SHORT_ROTATION.powi(2) * lengths[2])
 }
 
+fn apart(a: &[f64], b: &[f64]) -> f64 {
+    let gaps: Vec<f64> = a.iter().zip(b).map(|(a, b)| a - b).collect();
+    blue_norm2(&gaps)
+}
+
 /// Whether `hessian` gives every rigid motion what the gradient says, see
 /// [`rigid_columns`]. In an outer field it does not.
 fn rigid_motions_are_free<P: Pes>(
@@ -603,10 +647,6 @@ fn rigid_motions_are_free<P: Pes>(
     hessian: &[f64],
     products: &mut u64,
 ) -> Result<bool, SiError> {
-    let apart = |a: &[f64], b: &[f64]| {
-        let gaps: Vec<f64> = a.iter().zip(b).map(|(a, b)| a - b).collect();
-        blue_norm2(&gaps)
-    };
     let largest = hessian.iter().fold(0.0_f64, |most, h| most.max(h.abs()));
     for (motion, image) in rigid_columns(x, gradient)? {
         let change: Vec<f64> = hessian
@@ -1111,6 +1151,35 @@ mod tests {
         }
     }
 
+    /// Five points miss more of the Hessian than the noise. Of 17 points only the
+    /// noise is left in the upper half of the coefficients.
+    #[test]
+    fn the_noise_of_an_engine_is_no_missing_part() {
+        let path = Path {
+            roots: vec![1.0; 9],
+            ends: [BENT, MOVED].concat(),
+            cell: 1.0,
+        };
+        let parts = |noise: f64| {
+            let mut surface = Trimer::new(0.0, noise);
+            let mut fit = HessianFit::new(false);
+            let mut products = 0;
+            [5, 9, 17].map(|count| {
+                fit.refine(&mut surface, &path, count, &mut products)
+                    .expect("measured Hessians");
+                let repeated = u64::from(noise > 0.0);
+                assert_eq!(products, 9 * count as u64 + repeated);
+                assert_eq!(products, surface.products);
+                (fit.added, fit.missing)
+            })
+        };
+        let (exact, noisy) = (parts(0.0), parts(1.0e-7));
+        let kept = noisy[0].1 / exact[0].1;
+        assert!((0.8..1.0).contains(&kept), "{kept}");
+        assert!(noisy[2].0 > 1.0e3 * exact[2].0);
+        assert_eq!(noisy[2].1, 0.0);
+    }
+
     #[test]
     fn a_product_that_is_not_finite_ends_the_measurement() {
         let mut surface = Trimer::new(0.0, 2e-4);
@@ -1299,6 +1368,10 @@ mod tests {
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
             let [xx, xy, yy] = self.local(x[0], x[1]).2;
             Ok(vec![xx * v[0] + xy * v[1], xy * v[0] + yy * v[1]])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
         }
     }
 

@@ -451,6 +451,66 @@ fn ridge<const TENTHS: i32>(x: f64) -> [f64; 3] {
     ]
 }
 
+/// A barrier whose Hessian at a geometry cannot stand for the products there
+/// where `by_phase` is set.
+struct Asked {
+    barrier: Barrier,
+    by_phase: bool,
+}
+
+impl Pes for Asked {
+    fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
+        self.barrier.evaluate(points, count, width, order)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.by_phase
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.barrier.product(x, v)
+    }
+}
+
+#[test]
+fn one_hessian_a_geometry_serves_the_mesh_that_is_split_at_a_corner() {
+    for (profile, ratio) in [
+        (ridge::<1> as Profile, 1.3),
+        (ridge::<10>, 1.3),
+        (ridge::<1>, 2.0),
+    ] {
+        let mut case = Case::new(profile, 0.0, 0.0, 12.0);
+        case.masses = vec![case.masses[0]; 2];
+        case.top = vec![0.0; 2];
+        let [alone, kept] = [true, false].map(|by_phase| {
+            let mut asked = Asked {
+                barrier: Barrier {
+                    profile,
+                    direction: vec![0.8, 0.6],
+                    side: 3.0,
+                },
+                by_phase,
+            };
+            cold_ln_kappa(&mut asked, &case.system(), ratio * case.beta_c)
+                .unwrap_or_else(|error| panic!("{ratio} {by_phase}: {error}"))
+        });
+        let apart = (alone.log_kappa - kept.log_kappa).abs();
+        assert!(apart < 1e-9, "{ratio}: {apart:.3e} apart");
+        assert!(
+            kept.bar <= 1.01 * alone.bar,
+            "{ratio}: {} {}",
+            kept.bar,
+            alone.bar
+        );
+        let (once, every) = (kept.det_hvps, alone.det_hvps);
+        assert!(5 * once < 4 * every, "{ratio}: {once} against {every}");
+    }
+}
+
 #[test]
 fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
     for profile in [ridge::<1> as Profile, ridge::<6>, ridge::<10>] {

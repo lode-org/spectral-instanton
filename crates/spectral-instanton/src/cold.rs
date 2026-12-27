@@ -652,6 +652,13 @@ impl<'trace> ColdOptions<'trace> {
     }
 }
 
+/// Largest tolerance of an orbit that another step of the search starts from,
+/// see [`Accuracy::on_the_way`].
+///
+/// With 1.5e-2 to 5e-2 the search for H + CH4 ended early in 13 of 90 runs
+/// between 330 K and 70 K. With 5e-3 it did in none, and took fewer calls.
+const ROUGHEST_START: f64 = 5e-3;
+
 /// The part of [`ColdOptions`] that sets every tolerance of a solve.
 #[derive(Clone, Copy, Debug)]
 struct Accuracy {
@@ -684,6 +691,18 @@ impl Accuracy {
         let share = self.share();
         share.min((0.5 * share).max(Self::PRODUCTION.share()))
     }
+
+    /// Tolerance of an orbit on the way to the wanted temperature, in a search
+    /// that is not strict.
+    ///
+    /// The next step starts from this orbit and also corrects what it leaves.
+    /// A kink moves along the period at almost no cost, so a small residual can
+    /// stand for a long way. This part of the correction stays as long when the
+    /// step gets shorter. Where it raises the residual, every step is rejected,
+    /// and the search ends.
+    fn on_the_way(self) -> f64 {
+        self.share().min(ROUGHEST_START)
+    }
 }
 
 /// How an ordered set of cold rates is solved.
@@ -705,7 +724,10 @@ pub enum ColdLadderRoute {
 }
 
 /// An attempt with carried or interpolated Hessians, or with a target above the
-/// default, that was abandoned for the Surface route or the default target.
+/// default, that was abandoned for the Surface route or the default target. On
+/// an orbit found with carried Hessians it can also be the test of the index
+/// alone. Its enclosure stayed open, and the test of the Surface route gave the
+/// index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarriedFallback {
     /// The error that ended the attempt.
@@ -2717,6 +2739,9 @@ struct Linear<'s> {
     step: usize,
     /// Bordered Krylov runs finished.
     solves: usize,
+    /// The last correction was the first one of an arclength step and longer
+    /// than the step.
+    far: bool,
     /// The coordinates that change sign under the reflection in whose class
     /// a fixed-β solve runs. `None` solves on every path.
     mirror: Option<Vec<bool>>,
@@ -4872,6 +4897,74 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         outcome
     }
 
+    /// The start of a step corrected once more by itself, and the direction of
+    /// the branch there. `behind` is the orbit before it. `None` where the
+    /// corrector rejects this too.
+    ///
+    /// The first correction of a step also has the way from the start to its own
+    /// orbit in it. That part stays as long when the step gets shorter. Where it
+    /// is longer than the step and raises the residual, no shorter step helps.
+    fn solved_again(
+        &mut self,
+        start: &Point,
+        tangent: &Tangent,
+        behind: Option<&Point>,
+        target: f64,
+        mut radius: RtrRadius,
+    ) -> Option<(Corrected, Tangent)> {
+        let solved = self.correct(
+            start.clone(),
+            CorrectParams {
+                constraint: Constraint::Arclength {
+                    from: start,
+                    tangent,
+                    h: 0.0,
+                },
+                target,
+                radius: &mut radius,
+                step_length: 0.0,
+                quadratic: None,
+                carried_diagnostic: None,
+                resume: false,
+                strict: false,
+            },
+        );
+        // A surface that has failed fails the next step as well.
+        let Ok(Outcome::Accepted(orbit)) = solved else {
+            return None;
+        };
+        let along = match behind {
+            Some(behind) => self.secant(&orbit.point, behind, tangent).0,
+            None => tangent.clone(),
+        };
+        Some((orbit, along))
+    }
+
+    /// The secant from the branch point `behind` to `point`, a unit vector of the
+    /// arclength metric along `old`, and its length, negative where it runs from
+    /// `point` to `behind`. Both points are on one grid.
+    ///
+    /// Its angle to the tangent is half the branch curvature times the step, so
+    /// the predictor error stays of second order in the step (Allgower and Georg
+    /// 1990, §5.2), and it carries no error from an inexact solve.
+    fn secant(&self, point: &Point, behind: &Point, old: &Tangent) -> (Tangent, f64) {
+        let mut q = self.weighted(&point.coeff, point.k_count);
+        let from = self.weighted(&behind.coeff, behind.k_count);
+        for (to, from) in q.iter_mut().zip(from) {
+            *to -= from;
+        }
+        let lam = point.lam - behind.lam;
+        let mut length = self.correction_norm(&q, lam, point.k_count);
+        if self.metric_dot(&q, &old.q, point.k_count) + lam * old.lam < 0.0 {
+            length = -length;
+        }
+        let unit = Tangent {
+            q: q.iter().map(|v| v / length).collect(),
+            lam: lam / length,
+        };
+        (unit, length)
+    }
+
     /// A strict fixed-β corrector that was refused, run again on the paths
     /// that a reflection of the surface maps onto themselves.
     ///
@@ -5210,6 +5303,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 }
             };
             let dz = self.correction_norm(&dq, dlam, point.k_count);
+            self.linear.far = first && !fixed && dz > step_length;
             if let Some(away) = excursion.take_if(|away| !(dz <= HALVING * away.step)) {
                 (point, local, *radius) = (away.point, away.local, away.radius);
                 uncorrected = away.first;
@@ -10868,12 +10962,17 @@ fn march_to<P: Pes>(
                 _ => tol,
             }
         } else {
-            tol
+            accuracy.on_the_way()
         }
     };
     // The residual to which `point` is converged. A seed is converged to the
     // terminal target.
     let mut branch_target = tol / (point.coeff.len() as f64).sqrt();
+    // The orbit before `point`, the trust radius of the first step from
+    // `point`, and whether `point` was solved again after a rejected one.
+    let mut behind: Option<Point> = None;
+    let mut full = radius;
+    let mut again = false;
     let mut overshot = false;
     let mut rung_lams: Vec<f64> = Vec::new();
     let mut last_energy = stop;
@@ -10939,8 +11038,8 @@ fn march_to<P: Pes>(
                 },
             ));
         }
-        // While `strict` is false, `tol` is `5e-5`, half of the `1e-4`
-        // certification bar.
+        // While `strict` is false, `tol` is half of the ln κ target, `5e-5` at
+        // the default `1e-4`.
         // While `strict` is true, `tol` is half of the ln κ target in force,
         // `5e-8` at the default `1e-7`.
         // `tol` is not derived from d(ln κ)/dz.
@@ -10960,6 +11059,7 @@ fn march_to<P: Pes>(
         let mut resume = false;
         let mut carried_diagnostic: Option<f64> = None;
         let mut stalled = false;
+        let mut far = false;
         let corrected =
             loop {
                 let constraint = if terminal {
@@ -10992,6 +11092,7 @@ fn march_to<P: Pes>(
                         // longer reduces it, the next proposal is the same
                         // stored step and the loop cannot advance.
                         stalled = rejection_stalled(radius_before, radius.radius);
+                        far = machine.linear.far;
                         break None;
                     }
                     Outcome::Accepted(c) => c,
@@ -11146,6 +11247,18 @@ fn march_to<P: Pes>(
             };
         let Some(corrected) = corrected else {
             rejected += 1;
+            if far && !again && !strict {
+                again = true;
+                if let Some((orbit, along)) =
+                    machine.solved_again(&point, &tangent, behind.as_ref(), target, full)
+                {
+                    if let MarchStop::Energy { previous, .. } = &mut last_energy {
+                        *previous = jacobi::orbit_energy(&orbit.local, orbit.point.beta())?;
+                    }
+                    (point, tangent, radius) = (orbit.point, along, full);
+                    continue;
+                }
+            }
             if stalled {
                 return Err(SiError::continuation(
                     "the continuation step no longer changes the iterate",
@@ -11154,6 +11267,7 @@ fn march_to<P: Pes>(
             continue;
         };
         rungs += 1;
+        (full, again) = (radius, false);
         rung_lams.push(corrected.point.lam);
         quadratic = corrected.quadratic;
         branch_target = target;
@@ -11222,30 +11336,24 @@ fn march_to<P: Pes>(
                 contraction_diagnostic,
             );
         }
-        // The secant through the last two branch points, normalised in
-        // the arclength metric and oriented along the old tangent. Its
-        // angle to the tangent is half the branch curvature times the
-        // step, so the predictor error stays of second order in the step
-        // (Allgower and Georg 1990, §5.2), and it carries no error from an
-        // inexact solve.
-        let mut tq = machine.weighted(&next.coeff, next.k_count);
-        let back = machine.weighted(&previous, next.k_count);
-        for i in 0..tq.len() {
-            tq[i] -= back[i];
-        }
-        let tl = next.lam - point.lam;
-        let old_q = machine.weighted(&old_tangent, next.k_count);
-        let scale = (machine.metric_dot(&tq, &tq, next.k_count) + tl * tl).sqrt();
-        let orient = machine.metric_dot(&tq, &old_q, next.k_count) + tl * tangent.lam;
-        let sign = if orient < 0.0 { -1.0 } else { 1.0 };
+        let before = Point {
+            coeff: previous,
+            k_count: next.k_count,
+            lam: point.lam,
+            map: next.map,
+            beta_exact: None,
+        };
+        let old = Tangent {
+            q: machine.weighted(&old_tangent, next.k_count),
+            lam: tangent.lam,
+        };
+        let (along, length) = machine.secant(&next, &before, &old);
         let prior = match last_energy {
-            MarchStop::Energy { .. } => Some((point.clone(), tangent.clone())),
+            MarchStop::Energy { .. } => Some((point, tangent)),
             _ => None,
         };
-        tangent = Tangent {
-            q: tq.iter().map(|v| sign * v / scale).collect(),
-            lam: sign * tl / scale,
-        };
+        tangent = along;
+        behind = Some(before);
         point = next;
         if let MarchStop::Energy {
             energy,
@@ -11255,8 +11363,8 @@ fn march_to<P: Pes>(
             let reached = jacobi::orbit_energy(&local, point.beta())?;
             if reached <= *energy {
                 // Along the oriented secant the previous branch point sits at
-                // arclength `-sign * scale` and this one at zero.
-                let step = (*energy - reached) * sign * scale / (reached - *before);
+                // arclength `-length` and this one at zero.
+                let step = (*energy - reached) * length / (reached - *before);
                 if !step.is_finite() {
                     return Err(SiError::runtime(
                         "the energy secant between branch points is not finite",
@@ -30679,6 +30787,79 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_loose_target_solves_every_start_of_a_step() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let beta = 1.0 / (spectral::KB_DEFAULT * 150.0);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        for (target, start) in [(1e-4, 5e-5), (1e-2, 5e-3), (1e-1, 5e-3)] {
+            let mut tolerances = Vec::new();
+            let mut sink = |event: &SolverEvent| {
+                if let SolverEvent::NonlinearResidual { tolerance, .. } = *event {
+                    tolerances.push(tolerance);
+                }
+            };
+            let options = ColdOptions {
+                ln_kappa_target: target,
+                trace: Some(&mut sink),
+                ..ColdOptions::default()
+            };
+            cold_orbit(&mut pes, &system, beta, options, ColdPreconditioner::Saddle)?;
+            // The last orbit has a tolerance of its own.
+            let accuracy = Accuracy {
+                strict: false,
+                target,
+            };
+            let last: Vec<f64> = (0..8)
+                .map(|doublings| accuracy.search() / f64::from(6_u32 << doublings).sqrt())
+                .collect();
+            assert!(tolerances.contains(&start), "no start at {target}");
+            for tolerance in &tolerances {
+                assert!(
+                    *tolerance == start || last.contains(tolerance),
+                    "{tolerance:.3e} at {target}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// With starts as rough as the target every step from 7.68 to 7.76 in
+    /// `ln β` was rejected at 135 K. At 60 K one start with the tolerance 5e-3
+    /// was still so far from its orbit that no step from it held.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn a_loose_target_reaches_a_cold_orbit_in_one_search() -> Result<(), SiError> {
+        let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
+        for (temperature, target) in [(135.0, 5e-2), (120.0, 1e-1), (60.0, 1e-2)] {
+            let options = ColdOptions {
+                ln_kappa_target: target,
+                ..ColdOptions::default()
+            };
+            let kelvin = spectral::pre_codata_kelvin(temperature);
+            let rate = cbe_rate_with(kelvin, options, ColdPreconditioner::Saddle)?;
+            assert!(rate.bar <= target, "{temperature} K: bar {}", rate.bar);
+            assert!(
+                rate.carried_fallback.is_none(),
+                "{temperature} K: {:?}",
+                rate.carried_fallback
+            );
+        }
+        Ok(())
+    }
+
     fn assert_referee(rate: &ColdRate, referee: f64, index: usize) {
         let distance = (rate.log_kappa - referee).abs();
         assert!(
@@ -37871,6 +38052,115 @@ pub(crate) mod tests {
         let steps: Vec<bool> = machine.newton.iter().map(|step| step.accepted).collect();
         assert_eq!(steps, [true, true]);
         assert_ne!(found.point.coeff, point.coeff);
+        Ok(())
+    }
+
+    /// Two orbits of the branch, and a start that is off the second one.
+    #[test]
+    fn a_start_is_solved_again_by_itself() -> Result<(), SiError> {
+        let NullBranch {
+            masses,
+            x_ts,
+            e_ts,
+            saddle,
+            omega_b,
+            point,
+            tangent,
+            dc,
+        } = reflected_null_branch()?;
+        let k = point.k_count;
+        let mut well = CoupledWell::new(1.0);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let mut machine = Machine {
+            preconditioner: ColdPreconditioner::Saddle,
+            rotor: None,
+            system: &system,
+            saddle: &saddle,
+            pes: &mut well,
+            counter: CallCounter::default(),
+            omega_b,
+            newton_steps: 0,
+            border_guess: None,
+            newton: Vec::new(),
+            last_krylov: KrylovTrace::exact_zero(),
+            last_system_norm: 0.0,
+            last_krylov_solver: None,
+            solve_guess: None,
+            linear: Linear::default(),
+            principal_axes: false,
+            carry: false,
+            reference: None,
+            stale: false,
+            interpolation: None,
+            shorten_overshoot: false,
+            trace: None,
+        };
+        let target = 1.0e-8;
+        let mut orbit = |step: f64| -> Result<Point, SiError> {
+            let mut start = point.clone();
+            for (slot, delta) in start.coeff.iter_mut().zip(&dc) {
+                *slot += step * delta;
+            }
+            let outcome = machine.correct(
+                start,
+                CorrectParams {
+                    constraint: Constraint::Arclength {
+                        from: &point,
+                        tangent: &tangent,
+                        h: step,
+                    },
+                    target,
+                    radius: &mut RtrRadius::new(10.0),
+                    step_length: step,
+                    quadratic: None,
+                    carried_diagnostic: None,
+                    resume: false,
+                    strict: false,
+                },
+            )?;
+            match outcome {
+                Outcome::Accepted(found) => Ok(found.point),
+                Outcome::Rejected => Err(SiError::runtime("the branch was lost")),
+            }
+        };
+        let (first, second) = (orbit(0.2)?, orbit(0.4)?);
+
+        let (along, length) = machine.secant(&second, &first, &tangent);
+        assert!((machine.correction_norm(&along.q, along.lam, k) - 1.0).abs() < 1.0e-14);
+        assert!(length > 0.0);
+        let back = Tangent {
+            q: tangent.q.iter().map(|v| -v).collect(),
+            lam: -tangent.lam,
+        };
+        let (against, negative) = machine.secant(&second, &first, &back);
+        assert_eq!(negative, -length);
+        assert!(against.q.iter().zip(&along.q).all(|(a, b)| *a == -b));
+
+        let mut start = second.clone();
+        for (slot, delta) in start.coeff.iter_mut().zip(&dc) {
+            *slot -= 1.0e-2 * delta;
+        }
+        start.coeff[1] += 1.0e-3;
+        let away = inf_norm(&machine.local(&start)?.rq)?;
+        let radius = RtrRadius::new(10.0);
+        let Some((found, direction)) =
+            machine.solved_again(&start, &along, Some(&first), target, radius)
+        else {
+            return Err(SiError::runtime("the start was not solved again"));
+        };
+        let left = inf_norm(&machine.local(&found.point)?.rq)?;
+        assert!(away > target && left <= target, "{away:.1e} {left:.1e}");
+        // The step of length zero keeps to the plane through the start.
+        let moved = machine.arclength_offset(&found.point, &start, &along, 0.0);
+        assert!(moved.abs() < 1.0e-9, "{moved:.1e}");
+        let (secant, _) = machine.secant(&found.point, &first, &along);
+        assert_eq!((direction.q, direction.lam), (secant.q, secant.lam));
         Ok(())
     }
 

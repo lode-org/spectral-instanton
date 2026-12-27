@@ -889,7 +889,7 @@ pub(super) fn point_behind(
         return Ok(None);
     }
     let internal = &place.split.internal;
-    let moved_states = model.cartesian(&found, internal, &there, (x, states))?;
+    let moved_states = model.cartesian(&found, internal, &there, (start, bare))?;
     // The same with the Hessians of the structure.
     for (local, state) in there.iter_mut().zip(states) {
         local.curvature = place.split.reduce(&mass_weighted(&state.hessian, masses)?);
@@ -1189,22 +1189,35 @@ mod tests {
             bond([0, 1]) + bond([1, 2]) + 0.17 * bend
         };
         let line = [-2.2, 0.0, 0.0, 0.0, 0.0, 0.0, 2.2, 0.0, 0.0];
-        let bent = [-2.198, 0.01, 0.0, 0.0, -0.01, 0.0, 2.203, 0.012, 0.0];
-        let found = behind(&elements("OCO"), &bent, derivatives(energy, &bent), &masses).unwrap();
         let (_, hessian) = derivatives(energy, &line);
         let expected = vibrations(&line, &hessian, &masses);
         assert_eq!(expected.len(), 4);
-        assert_eq!(found.vibrations.omegas.len(), 4);
-        for (found, expected) in found.vibrations.omegas.iter().zip(&expected) {
-            assert!((found / expected - 1.0).abs() < 0.01, "{found} {expected}");
+        for bend in [1.0, 1e-4, 1e-6] {
+            let bent = [
+                -2.198,
+                0.01 * bend,
+                0.0,
+                0.0,
+                -0.01 * bend,
+                0.0,
+                2.203,
+                0.012 * bend,
+                0.0,
+            ];
+            let found =
+                behind(&elements("OCO"), &bent, derivatives(energy, &bent), &masses).unwrap();
+            assert_eq!(found.vibrations.omegas.len(), 4);
+            for (found, expected) in found.vibrations.omegas.iter().zip(&expected) {
+                assert!((found / expected - 1.0).abs() < 0.01, "{found} {expected}");
+            }
+            // The structure turns about its axis, and that is one of the two bends.
+            let state = &found.states[0];
+            let given = vibrations(&found.coordinates, &state.hessian, &masses);
+            for (given, expected) in given.iter().zip(&found.vibrations.omegas) {
+                assert!((given / expected - 1.0).abs() < 1e-3, "{given} {expected}");
+            }
+            assert!((given[1] / given[0] - 1.0).abs() < 1e-10, "{given:?}");
         }
-        // The structure turns about its axis, and that is one of the two bends.
-        let state = &found.states[0];
-        let given = vibrations(&found.coordinates, &state.hessian, &masses);
-        for (given, expected) in given.iter().zip(&found.vibrations.omegas) {
-            assert!((given / expected - 1.0).abs() < 1e-3, "{given} {expected}");
-        }
-        assert!((given[1] / given[0] - 1.0).abs() < 1e-10, "{given:?}");
     }
 
     /// The length of the bond of the oxygen atoms at the crossing of the surface with a product that

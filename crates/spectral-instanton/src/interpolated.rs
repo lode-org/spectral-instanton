@@ -55,7 +55,7 @@ const MISSING_MARGIN: f64 = 3.0;
 
 /// A refusal on fewer points may come from the interpolation. From this level
 /// on it is returned when the level before refused as well, and one of the Morse
-/// index at once.
+/// index at once ([`wrong_index_is_final`]).
 const TRUSTED_REFUSAL: usize = 65;
 
 /// Samples of the path that measure its length.
@@ -199,12 +199,18 @@ fn converged<P: Pes>(
         // the points on whose refusal is trusted.
         if let Some(mut found) = found {
             let path = &found.rate.coeff;
-            let (hessian_cond, kink_schur) =
-                orbit.test_index(&mut fitted, system, beta, options, path)?;
-            found.rate.morse_hessian_cond = hessian_cond;
-            found.rate.morse_kink_schur = kink_schur;
-            count(&mut found.rate, &orbit, &fitted.asked);
-            return Ok(found);
+            match orbit.test_index(&mut fitted, system, beta, options, path) {
+                Ok((hessian_cond, kink_schur)) => {
+                    found.rate.morse_hessian_cond = hessian_cond;
+                    found.rate.morse_kink_schur = kink_schur;
+                    count(&mut found.rate, &orbit, &fitted.asked);
+                    return Ok(found);
+                }
+                Err(error) if fitted.surface_refused || wrong_index_is_final(&error, nodes) => {
+                    return Err(error)
+                }
+                Err(error) => refusal = Some(error),
+            }
         }
         if nodes >= TRUSTED_REFUSAL {
             orbit.test_index(&mut fitted, system, beta, options, coeff)?;
@@ -219,6 +225,16 @@ fn converged<P: Pes>(
              interpolation is not known; use the direct determinant",
         )
     }))
+}
+
+/// Whether a wrong index of a rate that meets its target ends the doubling.
+///
+/// The rate holds the size of every eigenvalue, so a second negative one is on
+/// the surface as well. The lowest is an exception. In a cold double well it is
+/// as small as an error of the interpolation, and the determinant takes that
+/// error out. Where it is missing, more points decide.
+fn wrong_index_is_final(refusal: &SiError, nodes: usize) -> bool {
+    nodes >= TRUSTED_REFUSAL || matches!(refusal, SiError::Index { found, .. } if *found > 1)
 }
 
 fn settled(
@@ -1348,6 +1364,19 @@ mod tests {
                 ),
                 "{refused:?}"
             );
+        }
+    }
+
+    #[test]
+    fn few_points_do_not_refuse_an_index_of_zero() {
+        for (refusal, few) in [
+            (SiError::index(1, 3), true),
+            (SiError::index(1, 2), true),
+            (SiError::index(1, 0), false),
+            (SiError::unresolved_morse(0, 1, 1.0e-12, 1.0e-14), false),
+        ] {
+            assert_eq!(wrong_index_is_final(&refusal, 33), few, "{refusal:?}");
+            assert!(wrong_index_is_final(&refusal, 65), "{refusal:?}");
         }
     }
 

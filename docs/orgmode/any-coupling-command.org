@@ -30,6 +30,7 @@ coupling_cm1 = 208.51044
 |--------------------+------------------+------------------------------------------------------------------------------------------------|
 | =temperatures=     | list             | Temperatures in kelvin.                                                                        |
 | =coupling_factors= | list             | Factors of the coupling of the model, 1 by default. The report has one row for each with each temperature. |
+| =keep_fast_modes=  | true or false    | Keeps all vibrations in the rates on the lower surface, false by default. See [[*Keeping the fast modes][below]]. |
 | =[model]=          | table            | The model =spin-boson= or =diabatic= of the [[file:golden-rule-command.org][golden-rule command]], with the same keys. |
 
 The exact rates of this bath are those of J. E. Lawrence, T. Fletcher, L. P. Lindoy and D. E. Manolopoulos, J. Chem. Phys. 151, 114119 (2019), doi:10.1063/1.5116800. All rates are $\log_{10}(k \beta \hbar)$:
@@ -94,6 +95,20 @@ $2\Delta'$ is the gap between the adiabatic states and $v$ the thermal speed of 
 
 Both rates of the lower surface are multiplied by the ratio of the golden rules of all modes and of the slow ones. So the rate at a weak coupling is the golden rule of the whole bath. Without a mode above the line nothing changes. For states from a file the modes are those of the mean of both states at the crossing.
 
+=fast_modes_left_out_cm1= has the frequencies of the modes above the line. Such a mode leaves the surface with the share $F_k$, so one just above the line stays there for the most part.
+
+*** Keeping the fast modes
+With =keep_fast_modes = true= at the top of the file, before =[system]=, the lower surface has all vibrations and the whole coupling. This is for comparisons with other rates on that surface, such as those of ring-polymer dynamics. It is not the better rate.
+
+These are the rates $\log_{10}(k \beta \hbar)$ on the lower surface for bath S3 of the [[*Test with other baths][table below]]:
+
+| Coupling over $k_B T$ | Fast modes left out | All modes |
+|-----------------------+---------------------+-----------|
+|                   1.3 |              -1.923 |    -1.083 |
+|                   4.2 |              -1.031 |    -0.301 |
+
+The error then has the whole change of the rate against that without the fast modes, in =fast_modes=. More rows are refused for it: with all modes neither row of this table has a joined rate. A refused row still has =log10_lower_surface= where that is known. For the baths of the two sections below, 3 of 254 exact rates are outside the error bars with this key, and none without it. The rate is up to 2.8 times too large with it, and up to 2.1 times without.
+
 ** The error
 =log10_error= is an estimate of the whole error, and no bound. =errors= has its parts, which add up in squares:
 
@@ -101,7 +116,7 @@ Both rates of the lower surface are multiplied by the ratio of the golden rules 
 - =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
 - =reactant=: the anharmonicity of the reactant.
 - =growth=: the formula lets the golden rule grow with the coupling as much as the lower surface. This is the change of the rate when it does not.
-- =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the second set did not change it.
+- =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the second set did not change it. With =keep_fast_modes= it is the change when the fast modes are left out.
 
 The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.182, which is a factor of 1.5, and the largest one is 0.29. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
 
@@ -195,7 +210,7 @@ A row has no rate when one of the limits is missing or the error is too large. =
 - The barrier on the lower adiabatic surface is less than 2 $k_B T$, or the surface has no saddle or no minimum on the side of the reactant. A lower temperature or a smaller coupling helps. Otherwise the reactant is no state of its own, and the populations have to be followed in time.
 - The reaction is in the inverted regime. The golden-rule path has no real hop there.
 - The golden rule has no rate. The [[file:golden-rule-command.org][golden-rule command]] has the reasons.
-- One of the two other lines between fast and slow modes leaves no rate. This happens for a fast bath with a driving force and a low barrier. A lower temperature or a smaller coupling helps here too.
+- One of the two other lines between fast and slow modes leaves no rate. This happens for a fast bath with a driving force and a low barrier. A lower temperature or a smaller coupling helps here too. With =keep_fast_modes= it is the rate without the fast modes that is missing.
 - The estimated error is above 0.5, a factor of three. The reason names its largest part. A smaller coupling usually has a smaller error, and an exact method for the bath has none of these.
 
 In the second set above 10 of the 65 rows have no rate, all at couplings from 1.3 $k_B T$ on. Four of them had one without the fast modes, and the exact rate was outside all four error bars.
@@ -226,13 +241,14 @@ The exit status and the first fields are those of the other models below, and =s
 | =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth= and =fast_modes=. |
 | =barrier_kcal_mol=                           | Barrier on the lower adiabatic surface.                                                        |
 | =crossover_ratio=                            | Crossover temperature of this barrier over the temperature.                                    |
-| =fast_modes_from_cm1=                        | The line $\omega_c$ between slow and fast modes.                                               |
+| =fast_modes_from_cm1=                        | The line $\omega_c$ between slow and fast modes. Null with =keep_fast_modes=.                  |
+| =fast_modes_left_out_cm1=                    | Frequencies of the modes above it, which leave the lower surface. Empty when none does. In CSV they are in one column with spaces between them. |
 | =fast_mode_share=                            | Share of the reorganization energy that is fast.                                               |
 | =fast_mode_factor=                           | $\Delta' / \Delta$.                                                                            |
 | =warning=                                    | Null, or why the golden rule is less certain than =status= says.                               |
 | =refusal=, =wall_seconds=                    | Null or the reason of a missing rate, and the wall time.                                       |
 
-CSV has one line for each row, after =system=, =command=, =model= and =modes=. The parts of the error are the columns that begin with =error_=. A row takes a few seconds, and up to two minutes with a very strong friction. The three lines between fast and slow modes run in parallel, on =RAYON_NUM_THREADS= threads.
+The report also has =keep_fast_modes= of the configuration. CSV has one line for each row, after =system=, =command=, =model= and =modes=. The parts of the error are the columns that begin with =error_=. A row takes a few seconds, and up to two minutes with a very strong friction. The three lines between fast and slow modes run in parallel, on =RAYON_NUM_THREADS= threads.
 
 * Where the rate holds
 There are three models with one coordinate: a double well, a double well with a bias, and a bond that breaks where a bound state crosses a repulsive one. The biased wells have no exact rate.

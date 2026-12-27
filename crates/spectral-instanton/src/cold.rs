@@ -12325,12 +12325,12 @@ fn finish_with_hill(
     params: FinishParams<'_, '_>,
     hill: HillHessian,
 ) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
-    rate_on(&mut pes, params, hill)
+    rate_stage(&mut pes, params, hill)
 }
 
 /// The rate on an accepted orbit. It is long, so [`finish_with_hill`] has it
 /// compiled for `&mut dyn Pes` only.
-fn rate_on<P: Pes>(
+fn rate_stage<P: Pes>(
     pes: &mut P,
     params: FinishParams<'_, '_>,
     hill: HillHessian,

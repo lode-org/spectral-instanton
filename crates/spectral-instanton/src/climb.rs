@@ -3075,7 +3075,12 @@ mod orbit_tests {
                     .zip(&rhs)
                     .map(|(product, rhs)| rhs - product)
                     .collect();
-                assert!(l2(&left) <= eta * l2(&rhs), "{} {}", l2(&left), l2(&rhs));
+                assert!(
+                    norm2(&left) <= eta * norm2(&rhs),
+                    "{} {}",
+                    norm2(&left),
+                    norm2(&rhs)
+                );
             }
         }
         Ok(())

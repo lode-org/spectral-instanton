@@ -34,9 +34,10 @@
 
 use rgsafemath_core::{tan_certified, tanh_certified, Neumaier};
 
-use crate::bend::{beside, combine, dot, gram, is_pair, orthonormal, softest, Ring};
+use crate::bend::{beside, combine, gram, is_pair, orthonormal, softest, Ring};
 use crate::cbe_ring::{Factor, Sector};
 use crate::error::SiError;
+use crate::linalg::dot;
 use crate::pes::Pes;
 use crate::rotation::Turn;
 use crate::spectral::{self, ExternalMotion};

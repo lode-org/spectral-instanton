@@ -11391,7 +11391,20 @@ pub(crate) fn cold_orbit<P: Pes>(
     .map_err(|refused| refused.error)
 }
 
-fn cold_orbit_with_linear<'s, P: Pes>(
+fn cold_orbit_with_linear<'s>(
+    mut pes: &mut dyn Pes,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &mut ColdOptions<'_>,
+    preconditioner: ColdPreconditioner,
+    linear: Linear<'s>,
+) -> Result<ColdOrbit, Box<RefusedOrbit<'s>>> {
+    orbit_on(&mut pes, system, beta, options, preconditioner, linear)
+}
+
+/// The search for the orbit. It is long, so [`cold_orbit_with_linear`] has it
+/// compiled for `&mut dyn Pes` only.
+fn orbit_on<'s, P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
@@ -12471,7 +12484,17 @@ fn modes_of<P: Pes>(
     }
 }
 
-fn finish_with_hill<P: Pes>(
+fn finish_with_hill(
+    mut pes: &mut dyn Pes,
+    params: FinishParams<'_, '_>,
+    hill: HillHessian,
+) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
+    rate_stage(&mut pes, params, hill)
+}
+
+/// The rate on an accepted orbit. It is long, so [`finish_with_hill`] has it
+/// compiled for `&mut dyn Pes` only.
+fn rate_stage<P: Pes>(
     pes: &mut P,
     params: FinishParams<'_, '_>,
     hill: HillHessian,

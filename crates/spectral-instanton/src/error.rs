@@ -1382,6 +1382,15 @@ pub enum SiError {
     CosineLimit {
         count: usize,
     },
+    /// The forces carry an error of about `noise` hartree/bohr that jumps from
+    /// one geometry to the next. The smallest target of `ln κ` that it allows is
+    /// `target`, and that is not acceptable. With `allowed` or less the target
+    /// that was asked for can be reached.
+    ForceNoise {
+        noise: f64,
+        allowed: f64,
+        target: f64,
+    },
     /// A kink-tail reactant is not a minimum.
     ///
     /// `eigenvalue` is a curvature of `M^{-1/2} H M^{-1/2}` that is not
@@ -1622,9 +1631,13 @@ impl SiError {
     }
 
     /// Whether a tighter orbit is refused for the same cause. It has the same
-    /// curvature and the same products.
+    /// curvature, the same forces and the same products.
     pub(crate) fn stays_on_a_tighter_orbit(&self) -> bool {
-        self.has_no_series() || matches!(self, Self::Sector(SectorRefusal::ProductNoise { .. }))
+        self.has_no_series()
+            || matches!(
+                self,
+                Self::ForceNoise { .. } | Self::Sector(SectorRefusal::ProductNoise { .. })
+            )
     }
 
     pub fn value(msg: impl Into<String>) -> Self {
@@ -2690,6 +2703,14 @@ impl fmt::Display for SiError {
                 "kink_tail:overlap={overlap:.8e}:runner_up={runner_up:.8e}:eigenvalue={eigenvalue:.8e}"
             ),
             SiError::CosineLimit { count } => write!(f, "cosine_limit:count={count}"),
+            SiError::ForceNoise {
+                noise,
+                allowed,
+                target,
+            } => write!(
+                f,
+                "force_noise:noise={noise:.1e}:allowed={allowed:.1e}:target={target:.1e}"
+            ),
             SiError::UnstableReactant { eigenvalue, cutoff } => write!(
                 f,
                 "unstable_reactant:eigenvalue={eigenvalue:.8e}:cutoff={cutoff:.8e}"
@@ -3431,6 +3452,19 @@ mod tests {
         assert_eq!(
             sigma.to_string(),
             format!("acc1x_refusal:non_finite_sigma:sigma={:.8e}", 0.25)
+        );
+    }
+
+    #[test]
+    fn force_noise_displays_every_field() {
+        let error = SiError::ForceNoise {
+            noise: 3.1e-4,
+            allowed: 2.4e-7,
+            target: 0.13,
+        };
+        assert_eq!(
+            error.to_string(),
+            "force_noise:noise=3.1e-4:allowed=2.4e-7:target=1.3e-1"
         );
     }
 

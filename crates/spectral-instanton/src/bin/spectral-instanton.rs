@@ -112,7 +112,7 @@ impl From<Format> for OutputFormat {
     }
 }
 
-/// Exit status when the report was written but every row in it is a refusal.
+/// Exit status when the report was written but no row in it has the rate that was asked for.
 const EVERY_ROW_REFUSED: i32 = 3;
 
 /// Whether two paths name one file, which may not exist yet.
@@ -168,8 +168,9 @@ fn destination<'a>(
     (format, path)
 }
 
-/// Run one command and write its report. `Ok(false)` means every row was
-/// refused, so no temperature produced a rate.
+/// Run one command and write its report. `Ok(false)` means that no temperature has the
+/// rate that was asked for: each was refused, or is less accurate than
+/// `strictness = "certified"`.
 fn run(
     command: WorkflowCommand,
     mut arguments: Arguments,
@@ -197,7 +198,7 @@ fn run(
         different_files()?;
         spectral_instanton::write_orbit_file(&config, command, &report)?;
     }
-    Ok(accepted)
+    Ok(report.results.iter().any(|row| row.status == "ok"))
 }
 
 /// Before the calculation, for a command whose report has no text form.
@@ -261,7 +262,7 @@ fn main() {
     match result {
         Ok(true) => {}
         Ok(false) => {
-            eprintln!("spectral-instanton: every configured temperature or energy was refused");
+            eprintln!("spectral-instanton: every configured temperature or energy was refused or is noise-limited");
             std::process::exit(EVERY_ROW_REFUSED);
         }
         Err(error) => {

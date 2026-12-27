@@ -3,6 +3,7 @@ use std::fmt;
 use maryada::IntervalOps;
 
 use crate::error::{MissingBound, ShapeContext, ShapeRefusal, SiError, Uncertified};
+use crate::forcegate::LARGEST_ASYMMETRY;
 
 /// Chirped cosine orbit on a Bernstein ellipse, as binary64 coefficients.
 ///
@@ -187,6 +188,24 @@ pub trait Pes {
         Ok(None)
     }
 
+    /// Gives the next answers of [`Self::independent_product`] other noise, a
+    /// repeatable one for each `draw`. `false` from a surface that takes them
+    /// from calls, and from one without noise.
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        let _ = draw;
+        false
+    }
+
+    /// Refuse an orbit on which the energy or the gradient jumps.
+    ///
+    /// `at(φ)` is the geometry at the mapped angle `φ` of the orbit, which goes
+    /// from one turning point to the other in `[0, π]`. Only a surface whose
+    /// products can miss a jump overrides this.
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        let _ = at;
+        Ok(())
+    }
+
     /// The whole Hessian at `x`, row-major, from a surface that makes one for
     /// less than its products along every coordinate. `None` from any other.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -198,8 +217,7 @@ pub trait Pes {
     ///
     /// `points` is `(n_points, n_dof)` and `directions` is
     /// `(n_directions, n_points, n_dof)`, both row-major. The default calls
-    /// [`Self::product`] once for each point of each direction. A surface that
-    /// shares work between the directions at one point overrides it. A point, a
+    /// [`Self::product`] once for each point of each direction. A point, a
     /// direction, or a returned entry that is not finite is refused.
     fn products(
         &mut self,
@@ -209,7 +227,112 @@ pub trait Pes {
         n_dof: usize,
         n_directions: usize,
     ) -> Result<Vec<f64>, SiError> {
-        products_one_by_one(self, points, directions, n_points, n_dof, n_directions)
+        let Some(point_cells) = n_points.checked_mul(n_dof) else {
+            return Err(SiError::Shape(ShapeRefusal::Overflow {
+                context: ShapeContext::BatchedHvpPoints,
+            }));
+        };
+        let Some(direction_cells) = n_directions.checked_mul(point_cells) else {
+            return Err(SiError::Shape(ShapeRefusal::Overflow {
+                context: ShapeContext::BatchedHvpDirections,
+            }));
+        };
+        if points.len() != point_cells {
+            return Err(SiError::Shape(ShapeRefusal::Mismatch {
+                context: ShapeContext::BatchedHvpPoints,
+                expected: point_cells,
+                found: points.len(),
+            }));
+        }
+        if directions.len() != direction_cells {
+            return Err(SiError::Shape(ShapeRefusal::Mismatch {
+                context: ShapeContext::BatchedHvpDirections,
+                expected: direction_cells,
+                found: directions.len(),
+            }));
+        }
+        if points.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::Shape(ShapeRefusal::NonFinite {
+                context: ShapeContext::BatchedHvpPoints,
+            }));
+        }
+        if directions.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::Shape(ShapeRefusal::NonFinite {
+                context: ShapeContext::BatchedHvpDirections,
+            }));
+        }
+        self.expect_products(&mut directions.chunks_exact(n_dof.max(1)).enumerate().map(
+            |(pair, direction)| {
+                let begin = pair % n_points * n_dof;
+                (points[begin..begin + n_dof].to_vec(), direction.to_vec())
+            },
+        ));
+        let mut products = vec![0.0; direction_cells];
+        for direction in 0..n_directions {
+            for point in 0..n_points {
+                let point_begin = point * n_dof;
+                let direction_begin = direction * point_cells + point_begin;
+                let product = self.product(
+                    &points[point_begin..point_begin + n_dof],
+                    &directions[direction_begin..direction_begin + n_dof],
+                )?;
+                if product.len() != n_dof {
+                    return Err(SiError::Shape(ShapeRefusal::Mismatch {
+                        context: ShapeContext::BatchedHvpProduct,
+                        expected: n_dof,
+                        found: product.len(),
+                    }));
+                }
+                if product.iter().any(|value| !value.is_finite()) {
+                    return Err(SiError::Shape(ShapeRefusal::NonFinite {
+                        context: ShapeContext::BatchedHvpProduct,
+                    }));
+                }
+                products[direction_begin..direction_begin + n_dof].copy_from_slice(&product);
+            }
+        }
+        Ok(products)
+    }
+
+    /// The geometries at which the next [`Self::product`] calls need every
+    /// column of the Hessian. A store of Hessians measures them here together.
+    /// Each point comes with its time on the orbit, which turns at `0` and at
+    /// `half`. The default leaves `points` unread, and the products are asked
+    /// for either way.
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        let _ = (points, half);
+        Ok(())
+    }
+
+    /// The geometries and directions of the next [`Self::product`] calls, in
+    /// their order. None of them depends on the answer to another.
+    ///
+    /// A surface that answers many geometries at once can work them out here.
+    /// It then returns `true`. The default leaves `pairs` unread. The products
+    /// are asked for either way.
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        let _ = pairs;
+        false
+    }
+
+    /// The same for the next [`Self::independent_product`] calls.
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        let _ = pairs;
+        false
+    }
+
+    /// Whether what [`Self::redraw_noise`] draws may be the course of the
+    /// Hessians along the orbit and no noise, because the points of
+    /// [`Self::expect_hessians`] are too far apart to tell.
+    fn noise_is_open(&self) -> bool {
+        false
     }
 
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
@@ -227,6 +350,13 @@ pub trait Pes {
     /// surrogate has just learnt the new gradients, instead of reusing one
     /// factor per cosine count.
     fn curvature_without_surface_calls(&self) -> bool {
+        false
+    }
+
+    /// Whether a Hessian product at one geometry changes with [`Self::set_phase`].
+    /// The determinant of such a surface reads no Hessian that the search for
+    /// the orbit measured.
+    fn curvature_depends_on_phase(&self) -> bool {
         false
     }
 
@@ -281,7 +411,8 @@ pub trait Pes {
 
     /// Which part of the calculation the next calls serve. A surface that
     /// answers Hessians differently for the Newton Jacobian and for the Hill
-    /// determinant reads this; the default ignores it.
+    /// determinant reads this, and says so in
+    /// [`Self::curvature_depends_on_phase`]. The default ignores it.
     fn set_phase(&mut self, _phase: Phase) {}
 
     /// Token for the curvature this surface currently answers.
@@ -403,8 +534,8 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }
 
-    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
-        self.surface.settled(x)
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.surface.check_orbit(at)
     }
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
@@ -415,16 +546,15 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.independent_product(x, v)
     }
 
-    fn products(
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        self.surface.expect_products(pairs)
+    }
+
+    fn expect_independent_products(
         &mut self,
-        points: &[f64],
-        directions: &[f64],
-        n_points: usize,
-        n_dof: usize,
-        n_directions: usize,
-    ) -> Result<Vec<f64>, SiError> {
-        self.surface
-            .products(points, directions, n_points, n_dof, n_directions)
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.surface.expect_independent_products(pairs)
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -437,6 +567,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {
@@ -550,6 +684,10 @@ impl<P: Pes> Pes for CallTally<'_, P> {
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }
 
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.surface.check_orbit(at)
+    }
+
     fn try_evaluate(
         &mut self,
         xs: &[f64],
@@ -572,8 +710,11 @@ impl<P: Pes> Pes for CallTally<'_, P> {
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-        self.products += 1;
-        self.surface.independent_product(x, v)
+        let product = self.surface.independent_product(x, v);
+        if !matches!(product, Ok(None)) {
+            self.products += 1;
+        }
+        product
     }
 
     fn products(
@@ -589,6 +730,17 @@ impl<P: Pes> Pes for CallTally<'_, P> {
             .products(points, directions, n_points, n_dof, n_directions)
     }
 
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        self.surface.expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.surface.expect_independent_products(pairs)
+    }
+
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         self.products += 1;
         self.surface.directional(x, v)
@@ -596,6 +748,10 @@ impl<P: Pes> Pes for CallTally<'_, P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {
@@ -742,6 +898,43 @@ pub(crate) fn symmetric_mean(a: f64, b: f64) -> Result<f64, SiError> {
     }
 }
 
+/// The symmetric part of a `d` by `d` Hessian that came from a file or a caller.
+///
+/// An energy has the symmetric part only, so a matrix with one triangle left at zero loses half
+/// of every coupling. That is an error at any size of the couplings. So is a larger asymmetry
+/// than differences of gradients leave.
+pub(crate) fn symmetric_hessian(hessian: &[f64], d: usize) -> Result<Vec<f64>, SiError> {
+    let largest = hessian.iter().fold(0.0_f64, |most, h| most.max(h.abs()));
+    let mut mean = hessian.to_vec();
+    let (mut apart, mut zero_above, mut zero_below) = (0.0_f64, true, true);
+    for row in 0..d {
+        for column in 0..row {
+            let (below, above) = (hessian[row * d + column], hessian[column * d + row]);
+            zero_below &= below == 0.0;
+            zero_above &= above == 0.0;
+            apart = apart.max((below - above).abs());
+            mean[row * d + column] = symmetric_mean(below, above)?;
+            mean[column * d + row] = mean[row * d + column];
+        }
+    }
+    if zero_above != zero_below {
+        let side = if zero_above { "above" } else { "below" };
+        return Err(SiError::value(format!(
+            "the Hessian has one triangle only: every entry {side} its diagonal is zero. It needs \
+             both triangles"
+        )));
+    }
+    if apart > LARGEST_ASYMMETRY * largest {
+        return Err(SiError::value(format!(
+            "the Hessian differs from its transpose by {:.0} % of its largest entry, and at most \
+             {:.0} % is accepted",
+            100.0 * apart / largest,
+            100.0 * LARGEST_ASYMMETRY
+        )));
+    }
+    Ok(mean)
+}
+
 /// The symmetric dense Hessian at `x`, row-major `x.len()` squared, from
 /// `x.len()` products `H(x) e_j` of the surface itself.
 ///
@@ -775,6 +968,9 @@ pub fn dense_hessian<P: Pes + ?Sized>(pes: &mut P, x: &[f64]) -> Result<Vec<f64>
     let mut h = vec![0.0; d * d];
     let mut bounds: Vec<f64> = Vec::with_capacity(d);
     let mut unit = vec![0.0; d];
+    if !measured {
+        pes.expect_products(&mut unit_directions(x));
+    }
     for j in 0..d {
         unit[j] = 1.0;
         let answer = if measured {
@@ -839,132 +1035,37 @@ pub fn dense_hessian<P: Pes + ?Sized>(pes: &mut P, x: &[f64]) -> Result<Vec<f64>
     Ok(h)
 }
 
-/// The number of entries of `directions` in a batch for [`Pes::products`], after
-/// the checks of the shapes and of every entry that it promises.
-pub(crate) fn check_product_batch(
+/// Each row of `points` with the same row of `directions`.
+pub(crate) fn rows<'a>(
+    points: &'a [f64],
+    directions: &'a [f64],
+    d: usize,
+) -> impl Iterator<Item = (Vec<f64>, Vec<f64>)> + 'a {
+    let pairs = points.chunks_exact(d).zip(directions.chunks_exact(d));
+    pairs.map(|(x, v)| (x.to_vec(), v.to_vec()))
+}
+
+/// The unit vector of each coordinate in turn at every row of `points`.
+pub(crate) fn axes_along(
     points: &[f64],
-    directions: &[f64],
-    n_points: usize,
-    n_dof: usize,
-    n_directions: usize,
-) -> Result<usize, SiError> {
-    let Some(point_cells) = n_points.checked_mul(n_dof) else {
-        return Err(SiError::Shape(ShapeRefusal::Overflow {
-            context: ShapeContext::BatchedHvpPoints,
-        }));
-    };
-    let Some(direction_cells) = n_directions.checked_mul(point_cells) else {
-        return Err(SiError::Shape(ShapeRefusal::Overflow {
-            context: ShapeContext::BatchedHvpDirections,
-        }));
-    };
-    for (values, expected, context) in [
-        (points, point_cells, ShapeContext::BatchedHvpPoints),
-        (
-            directions,
-            direction_cells,
-            ShapeContext::BatchedHvpDirections,
-        ),
-    ] {
-        if values.len() != expected {
-            return Err(SiError::Shape(ShapeRefusal::Mismatch {
-                context,
-                expected,
-                found: values.len(),
-            }));
-        }
-    }
-    for (values, context) in [
-        (points, ShapeContext::BatchedHvpPoints),
-        (directions, ShapeContext::BatchedHvpDirections),
-    ] {
-        check_finite_batch(values, context)?;
-    }
-    Ok(direction_cells)
+    d: usize,
+) -> impl Iterator<Item = (Vec<f64>, Vec<f64>)> + '_ {
+    (0..d).flat_map(move |column| {
+        points.chunks_exact(d).map(move |x| {
+            let mut unit = vec![0.0; d];
+            unit[column] = 1.0;
+            (x.to_vec(), unit)
+        })
+    })
 }
 
-/// Refuses a batch of [`Pes::products`] with an entry that is not finite.
-pub(crate) fn check_finite_batch(values: &[f64], context: ShapeContext) -> Result<(), SiError> {
-    if values.iter().any(|value| !value.is_finite()) {
-        return Err(SiError::Shape(ShapeRefusal::NonFinite { context }));
-    }
-    Ok(())
-}
-
-/// [`Pes::products`] with one call of [`Pes::product`] for each of them.
-pub(crate) fn products_one_by_one<P: Pes + ?Sized>(
-    pes: &mut P,
-    points: &[f64],
-    directions: &[f64],
-    n_points: usize,
-    n_dof: usize,
-    n_directions: usize,
-) -> Result<Vec<f64>, SiError> {
-    let cells = check_product_batch(points, directions, n_points, n_dof, n_directions)?;
-    let mut products = vec![0.0; cells];
-    for direction in 0..n_directions {
-        for point in 0..n_points {
-            let point_begin = point * n_dof;
-            let direction_begin = direction * points.len() + point_begin;
-            let product = pes.product(
-                &points[point_begin..point_begin + n_dof],
-                &directions[direction_begin..direction_begin + n_dof],
-            )?;
-            if product.len() != n_dof {
-                return Err(SiError::Shape(ShapeRefusal::Mismatch {
-                    context: ShapeContext::BatchedHvpProduct,
-                    expected: n_dof,
-                    found: product.len(),
-                }));
-            }
-            check_finite_batch(&product, ShapeContext::BatchedHvpProduct)?;
-            products[direction_begin..direction_begin + n_dof].copy_from_slice(&product);
-        }
-    }
-    Ok(products)
-}
-
-/// `H(x) S` for the diagonal matrix `S` of `scale`, row-major, from one batch of
-/// [`Pes::products`]. A scale of ones gives the Hessian. Column `j` is the
-/// product along coordinate `j`, and nothing is symmetrized.
-pub(crate) fn hessian_columns<P: Pes + ?Sized>(
-    pes: &mut P,
-    x: &[f64],
-    scale: &[f64],
-) -> Result<Vec<f64>, SiError> {
-    let d = x.len();
-    let mut directions = vec![0.0; d * d];
-    for (diagonal, value) in directions.iter_mut().step_by(d + 1).zip(scale) {
-        *diagonal = *value;
-    }
-    let products = pes.products(x, &directions, 1, d, d)?;
-    if products.len() != d * d {
-        return Err(SiError::Shape(ShapeRefusal::Mismatch {
-            context: ShapeContext::BatchedHvpProduct,
-            expected: d * d,
-            found: products.len(),
-        }));
-    }
-    let mut hessian = vec![0.0; d * d];
-    for (j, column) in products.chunks_exact(d.max(1)).enumerate() {
-        for (i, value) in column.iter().enumerate() {
-            hessian[i * d + j] = *value;
-        }
-    }
-    Ok(hessian)
-}
-
-/// The symmetric Hessian at `x` and the number of products it took: none from a
-/// surface with a [`Pes::whole_hessian`], and one for each coordinate with
-/// [`dense_hessian`].
-pub(crate) fn measured_hessian<P: Pes + ?Sized>(
-    pes: &mut P,
-    x: &[f64],
-) -> Result<(Vec<f64>, u64), SiError> {
-    match whole_hessian(pes, x)? {
-        Some(h) => Ok((h, 0)),
-        None => Ok((dense_hessian(pes, x)?, x.len() as u64)),
-    }
+/// `x` with the unit vector of each coordinate.
+pub(crate) fn unit_directions(x: &[f64]) -> impl Iterator<Item = (Vec<f64>, Vec<f64>)> + '_ {
+    (0..x.len()).map(|column| {
+        let mut unit = vec![0.0; x.len()];
+        unit[column] = 1.0;
+        (x.to_vec(), unit)
+    })
 }
 
 /// The checked and symmetrized [`Pes::whole_hessian`].
@@ -1131,6 +1232,38 @@ mod tests {
             gradient: None,
             hessian: None,
         }
+    }
+
+    /// One triangle is an error also where its entries are below the limit of the asymmetry.
+    #[test]
+    fn a_hessian_with_one_triangle_is_refused_at_any_size_of_its_entries() {
+        for coupling in [0.5, 0.01] {
+            let full = [1.0, coupling, coupling, 2.0];
+            assert_eq!(symmetric_hessian(&full, 2).unwrap(), full);
+            for (one, side) in [
+                ([1.0, coupling, 0.0, 2.0], "below"),
+                ([1.0, 0.0, coupling, 2.0], "above"),
+            ] {
+                let error = symmetric_hessian(&one, 2).unwrap_err().to_string();
+                assert!(error.contains("one triangle only"), "{error}");
+                assert!(error.contains(side), "{error}");
+            }
+        }
+        assert_eq!(
+            symmetric_hessian(&[1.0, 0.0, 0.0, 2.0], 2).unwrap(),
+            [1.0, 0.0, 0.0, 2.0]
+        );
+        assert_eq!(
+            symmetric_hessian(&[1.0, 0.5, 0.52, 2.0], 2).unwrap(),
+            [1.0, 0.51, 0.51, 2.0]
+        );
+        let error = symmetric_hessian(&[1.0, 0.5, 0.7, 2.0], 2)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("differs from its transpose by 10 %"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1350,42 +1483,6 @@ mod tests {
                 context: ShapeContext::BatchedHvpPoints,
             }))
         ));
-    }
-
-    /// The product of a matrix that is not symmetric.
-    struct Skewed;
-
-    impl Pes for Skewed {
-        fn evaluate(&mut self, xs: &[f64], n_geom: usize, _n_dof: usize, _deriv: u8) -> PesDeriv {
-            PesDeriv {
-                energy: vec![0.0; n_geom],
-                gradient: Some(vec![0.0; xs.len()]),
-                hessian: None,
-            }
-        }
-
-        fn product(&mut self, _x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-            Ok(vec![v[0] + 2.0 * v[1], 3.0 * v[0] + 4.0 * v[1]])
-        }
-    }
-
-    #[test]
-    fn the_columns_of_a_hessian_are_the_products_along_the_coordinates() -> Result<(), SiError> {
-        let hessian = hessian_columns(&mut Skewed, &[0.0, 0.0], &[1.0, 1.0])?;
-        assert_eq!(hessian, [1.0, 2.0, 3.0, 4.0]);
-        let scaled = hessian_columns(&mut Skewed, &[0.0, 0.0], &[1.0, 0.5])?;
-        assert_eq!(scaled, [1.0, 1.0, 3.0, 2.0]);
-        let mut wrapped = FreeCartesian {
-            surface: Skewed,
-            spatial_dimension: 1,
-        };
-        let mut tally = CallTally::new(&mut wrapped);
-        assert_eq!(
-            hessian_columns(&mut tally, &[0.0, 0.0], &[1.0, 1.0])?,
-            hessian
-        );
-        assert_eq!(tally.products, 2);
-        Ok(())
     }
 
     struct NanEngine;

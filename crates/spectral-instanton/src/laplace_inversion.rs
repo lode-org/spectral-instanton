@@ -15,6 +15,10 @@
 //! `c` is left out: the orders after it are then as large and of the opposite sign, as for
 //! two lines near their crossing.
 //!
+//! What is left after `c` is estimated from `c` itself: a positive one, its square, and its
+//! change over the width of the energy in `F`. The last one is what is left where `c` changes
+//! its sign.
+//!
 //! `ln F` is sampled at a few temperatures and interpolated as a polynomial in `ln beta`.
 
 use std::f64::consts::PI;
@@ -24,6 +28,7 @@ use rgsafemath_core::{
 };
 
 use crate::error::SiError;
+use crate::units::KB_HARTREE;
 
 /// Half of the interval in `ln beta` that the samples cover.
 const HALF_WIDTH: f64 = 0.15;
@@ -34,11 +39,16 @@ const INTERVALS: usize = 8;
 /// would mostly add the errors of the samples: the last Chebyshev polynomial of the finest
 /// interpolation has a fourth derivative 20 times that of the one of degree four.
 const SMOOTH_DEGREE: usize = 5;
+/// Half of the distance between the two next orders that give its slope, as a part of
+/// [`HALF_WIDTH`].
+const SLOPE_STEP: f64 = 0.4;
 /// Part of the interval in which the minimum has to be.
 const CENTRE: f64 = 0.6;
 /// Largest change of `ln beta` from one interval to the next.
 const LARGEST_MOVE: f64 = 0.5;
 const MAX_MOVES: usize = 10;
+/// Change of a sample for the derivative of the result by it.
+const SAMPLE_STEP: f64 = 1e-5;
 const BISECTIONS: usize = 60;
 
 /// `ln F` at one temperature.
@@ -61,19 +71,35 @@ pub struct AtEnergy {
     pub error: f64,
     /// Where `W` has its minimum.
     pub beta: f64,
+    /// Width of `F(E) exp(-beta E)` around the energy, the root of `W''`.
+    pub spread: f64,
     /// The next order `c` of steepest descent. `log` contains a negative one.
     pub next_order: f64,
     /// Estimated error of `next_order`: its change with a polynomial of one degree more, and
     /// two standard errors from the errors of the samples that jump from one temperature to
     /// the next. More accurate samples make it smaller only where their errors jump.
     pub next_order_error: f64,
+    /// Estimated size of what steepest descent leaves out of `log` after its next order.
+    pub remainder: f64,
+    /// Standard errors of `log` without and with the next order, when each sample has an
+    /// independent error with the standard deviation one. See [`Self::noise`].
+    by_sample_noise: [f64; 2],
     /// Number of temperatures at which `F` was evaluated.
     pub samples: usize,
+    energy: f64,
+    centre: f64,
+    /// The samples of `ln F` at the points of [`place`].
+    values: [f64; INTERVALS + 1],
+}
+
+/// `beta` of the sample `j` in the interval around `centre`.
+fn place(centre: f64, j: usize) -> f64 {
+    exp_certified(centre + HALF_WIDTH * cospi_certified(j as f64 / INTERVALS as f64))
 }
 
 impl AtEnergy {
-    /// Estimated error of `log`. What steepest descent leaves after its next order is not in
-    /// it.
+    /// Estimated numerical error of `log`. What steepest descent leaves after its next order is
+    /// not in it, see [`Self::remainder`].
     pub fn total_error(&self) -> f64 {
         if self.next_order < 0.0 {
             self.error + self.next_order_error
@@ -81,21 +107,63 @@ impl AtEnergy {
             self.error
         }
     }
+
+    /// Where `F` was sampled in the last interval.
+    pub fn betas(&self) -> [f64; INTERVALS + 1] {
+        std::array::from_fn(|j| place(self.centre, j))
+    }
+
+    /// `ln f(E)` with `F` multiplied by a factor that changes little over the interval.
+    /// `log_factors` are its logarithms at [`Self::betas`].
+    pub fn log_with(&self, log_factors: [f64; INTERVALS + 1]) -> Option<f64> {
+        let values: Vec<f64> = (self.values.iter().zip(log_factors))
+            .map(|(value, factor)| value + factor)
+            .collect();
+        let fine = Interpolant::new(self.centre, self.energy, &values, INTERVALS);
+        let minimum = fine.minimum(1.0)?;
+        let smooth = Interpolant::new(self.centre, self.energy, &values, SMOOTH_DEGREE);
+        let next_order = smooth.next_order(minimum).min(0.0);
+        let log = fine.leading(minimum).ok()? + next_order;
+        log.is_finite().then_some(log)
+    }
+
+    /// Standard error of `log` when each sample has an independent error with the standard
+    /// deviation `sample`. It is not a part of [`Self::total_error`]. The next order has the
+    /// most of it, and counts here where the noise decides whether `log` contains it.
+    pub fn noise(&self, sample: f64) -> f64 {
+        let [leading, whole] = self.by_sample_noise.map(|noise| noise * sample);
+        if self.next_order < 2.0 * whole {
+            leading.max(whole)
+        } else {
+            leading
+        }
+    }
 }
 
-/// `W` over an interval in `u = ln beta`, with the Chebyshev series of `ln F` and of its
+/// `W` over an interval in `u = ln beta`, with the Chebyshev series of `ln F + beta E_0` and of its
 /// first four derivatives by `u`.
+///
+/// In the cold `ln F` is almost `-beta E_0` with the lowest energy `E_0`, which is large on the scale
+/// of the surfaces and no polynomial in `u`. The bend of the samples gives `E_0`: the rest of `ln F`
+/// is close to a power of `beta`.
 struct Interpolant {
     centre: f64,
-    energy: f64,
+    /// `E - E_0`.
+    above: f64,
     series: [Vec<f64>; 5],
 }
 
 impl Interpolant {
-    /// From the values at the points `centre + HALF_WIDTH cos(j pi / n)`. A `degree` below
+    /// From the values of `ln F` at the points `centre + HALF_WIDTH cos(j pi / n)`. A `degree` below
     /// `n` gives the polynomial of this degree that is nearest to them.
     fn new(centre: f64, energy: f64, values: &[f64], degree: usize) -> Self {
         let n = values.len() - 1;
+        // The second difference of `beta` itself, so a shift of the energies is only a shift.
+        let bend = 4.0 * (0.5 * HALF_WIDTH).sinh().powi(2) * exp_certified(centre);
+        let lowest = (2.0 * values[n / 2] - values[0] - values[n]) / bend;
+        let values: Vec<f64> = (values.iter().enumerate())
+            .map(|(j, value)| value + lowest * place(centre, j * (INTERVALS / n)))
+            .collect();
         let end = |j: usize| if j == 0 || j == n { 0.5 } else { 1.0 };
         let coefficient = |k: usize| {
             let terms: Vec<f64> = (0..=n)
@@ -119,12 +187,12 @@ impl Interpolant {
         let fourth = derivative(&third);
         Self {
             centre,
-            energy,
+            above: energy - lowest,
             series: [value, first, second, third, fourth],
         }
     }
 
-    /// `ln F` and its derivatives by `u` at `centre + HALF_WIDTH t`.
+    /// `ln F + beta E_0` and its derivatives by `u` at `centre + HALF_WIDTH t`.
     fn at(&self, t: f64) -> [f64; 5] {
         [0, 1, 2, 3, 4].map(|order| comp_clenshaw(&self.series[order], t).0)
     }
@@ -135,7 +203,7 @@ impl Interpolant {
 
     /// `dW / du` and `d^2 W / du^2`.
     fn slopes(&self, t: f64) -> [f64; 2] {
-        let ([_, first, second, ..], linear) = (self.at(t), self.beta(t) * self.energy);
+        let ([_, first, second, ..], linear) = (self.at(t), self.beta(t) * self.above);
         [first + linear, second + linear]
     }
 
@@ -183,7 +251,20 @@ impl Interpolant {
                 "ln(k Z) + beta E has no minimum near beta = {beta:.6e}, so no temperature belongs to this energy"
             )));
         }
-        Ok(value + beta * self.energy + ln_certified(beta) - 0.5 * ln_certified(2.0 * PI * second))
+        Ok(value + beta * self.above + ln_certified(beta) - 0.5 * ln_certified(2.0 * PI * second))
+    }
+
+    /// Root of the second derivative of `W` by `beta` at the minimum `t`.
+    fn spread(&self, t: f64) -> f64 {
+        let [_, d1, d2, ..] = self.at(t);
+        (d2 - d1).max(0.0).sqrt() / self.beta(t)
+    }
+
+    /// Change of the next order over the width of the energy in `F`, at the minimum `t`.
+    fn next_order_change(&self, t: f64) -> f64 {
+        let [_, d1, d2, ..] = self.at(t);
+        let [low, high] = [-1.0, 1.0].map(|side| self.next_order(t + side * SLOPE_STEP));
+        (high - low).abs() / (2.0 * SLOPE_STEP * HALF_WIDTH * (d2 - d1).sqrt())
     }
 
     /// The next order at the minimum `t`.
@@ -220,6 +301,39 @@ fn next_order_scatter(centre: f64, energy: f64, values: &[f64], t: f64) -> f64 {
     blue_norm2(&changes)
 }
 
+/// [`AtEnergy::by_sample_noise`]: the root of the sum of the squares of the derivatives by the
+/// samples.
+fn by_sample_noise(centre: f64, energy: f64, values: &[f64]) -> Result<[f64; 2], SiError> {
+    let logs = |values: &[f64]| -> Result<[f64; 2], SiError> {
+        let [fine, smooth] = [INTERVALS, SMOOTH_DEGREE]
+            .map(|degree| Interpolant::new(centre, energy, values, degree));
+        // Without a minimum the noise is not known.
+        fine.minimum(1.0).map_or(Ok([f64::NAN; 2]), |t| {
+            let leading = fine.leading(t)?;
+            Ok([leading, leading + smooth.next_order(t)])
+        })
+    };
+    let slopes = (0..values.len())
+        .map(|j| {
+            let moved = |by: f64| {
+                let mut moved = values.to_vec();
+                moved[j] += by;
+                logs(&moved)
+            };
+            let (up, down) = (moved(SAMPLE_STEP)?, moved(-SAMPLE_STEP)?);
+            Ok([0, 1].map(|k| (up[k] - down[k]) / (2.0 * SAMPLE_STEP)))
+        })
+        .collect::<Result<Vec<_>, SiError>>()?;
+    Ok([0, 1].map(|k| {
+        let noise = blue_norm2(&slopes.iter().map(|slope| slope[k]).collect::<Vec<_>>());
+        if noise.is_finite() {
+            noise
+        } else {
+            f64::INFINITY
+        }
+    }))
+}
+
 /// The inverse Laplace transform of `F` at `energy`, from `ln F` at a few temperatures near
 /// the one of steepest descent. The search for it starts at `start`, a value of `beta`.
 ///
@@ -237,9 +351,8 @@ pub fn inverse_laplace_at(
     }
     let mut samples = 0;
     let mut sample = |centre: f64, j: usize| -> Result<ThermalLog, SiError> {
-        let node = cospi_certified(j as f64 / INTERVALS as f64);
         samples += 1;
-        let found = thermal(exp_certified(centre + HALF_WIDTH * node))?;
+        let found = thermal(place(centre, j))?;
         if found.log.is_finite() {
             Ok(found)
         } else {
@@ -285,31 +398,47 @@ pub fn inverse_laplace_at(
             ));
         };
         let leading = fine.leading(minimum)?;
-        let change = (coarse.leading(coarse_minimum)? - leading).abs();
+        let refined = (coarse.leading(coarse_minimum)? - leading).abs();
         let values = found.map(|one| one.log);
-        let [next_order, higher] = [SMOOTH_DEGREE, SMOOTH_DEGREE + 1]
-            .map(|degree| Interpolant::new(centre, energy, &values, degree))
-            .map(|smooth| smooth.next_order(minimum));
+        let [smooth, higher] = [SMOOTH_DEGREE, SMOOTH_DEGREE + 1]
+            .map(|degree| Interpolant::new(centre, energy, &values, degree));
+        // The slope of the next order needs one degree more than its value.
+        let change = higher.next_order_change(minimum);
+        let [next_order, higher] = [&smooth, &higher].map(|fit| fit.next_order(minimum));
         let scatter = 2.0 * next_order_scatter(centre, energy, &values, minimum);
         let samples_error = found.iter().map(|one| one.error).fold(0.0, f64::max);
         return Ok(AtEnergy {
             log: leading + next_order.min(0.0),
-            error: change + samples_error,
+            error: refined + samples_error,
             beta: fine.beta(minimum),
+            spread: fine.spread(minimum),
             next_order,
             next_order_error: (higher - next_order).abs() + scatter,
+            remainder: next_order.max(0.0)
+                + next_order * next_order
+                + 0.5 * change * (1.0 + change),
+            by_sample_noise: by_sample_noise(centre, energy, &values)?,
             samples,
+            energy,
+            centre,
+            values,
         });
     }
+    let kelvin = 1.0 / (KB_HARTREE * exp_certified(centre));
+    let (low, still) = if centre > ln_certified(start) {
+        ("low", "colder")
+    } else {
+        ("high", "hotter")
+    };
     Err(SiError::runtime(format!(
-        "no stationary temperature after {MAX_MOVES} intervals, the last one at beta = {:.6e}; the energy may be at or below the lowest level of a state",
-        exp_certified(centre)
+        "the energy is too {low} for a path: after {MAX_MOVES} steps its temperature is still {still} than {kelvin:.0} K"
     )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crossed_lines::LinearCrossing;
 
     /// `ln F = a ln beta + b beta^3 - c beta` has all derivatives in closed form.
     #[test]
@@ -367,6 +496,27 @@ mod tests {
         assert!(got.error >= 1e-4);
     }
 
+    /// A molecule has the zero-point energy in both, and at low temperature it is most of `ln F`.
+    #[test]
+    fn the_zero_of_the_energy_does_not_change_the_search() {
+        let transform = |zero: f64| {
+            let mut samples = 0;
+            let got = inverse_laplace_at(0.5 + zero, 4.0, &mut |beta| {
+                samples += 1;
+                Ok(ThermalLog {
+                    log: -1.5 * beta.ln() - (-(-2.0 * beta).exp()).ln_1p() - beta * zero,
+                    error: 0.0,
+                })
+            });
+            (got.unwrap(), samples)
+        };
+        let (own, few) = transform(0.0);
+        let (moved, more) = transform(200.0);
+        assert_eq!(few, more);
+        assert!((own.log - moved.log).abs() < 1e-8);
+        assert!((own.next_order - moved.next_order).abs() < 1e-6);
+    }
+
     /// The next order takes a fourth derivative, so errors of the samples that jump from one
     /// temperature to the next change it far more than the result without it.
     #[test]
@@ -392,6 +542,77 @@ mod tests {
             .filter(|got| (got.next_order - clean.next_order).abs() <= got.next_order_error)
             .count();
         assert!(covered >= 180, "{covered} of 200");
+    }
+
+    /// Two crossed lines have `N(E) = Ai^2(-E)` in natural units, and below the crossing
+    /// steepest descent changes the sign of its error there.
+    #[test]
+    fn the_remainder_covers_the_lines_below_their_crossing() {
+        let lines = LinearCrossing::new(1.0, 1.0, 2.0).unwrap();
+        let (unit, coupling) = (lines.energy_unit(), 1e-3);
+        for step in 0..60 {
+            let energy = -0.05 * step as f64;
+            let got = inverse_laplace_at(energy * unit, 2.0 / unit, &mut |beta| {
+                Ok(ThermalLog {
+                    log: lines.log_thermal_flux(beta, coupling),
+                    error: 0.0,
+                })
+            })
+            .unwrap();
+            let exact = lines
+                .weak_coupling_probability(energy * unit, coupling)
+                .unwrap();
+            let distance = ((exact / (2.0 * PI)).ln() - got.log).abs();
+            let covered = got.total_error() + got.remainder;
+            // An estimate: at one of these energies the distance is 1.16 times as large.
+            assert!(distance <= 1.2 * covered, "{energy}: {distance} {covered}");
+            assert!(energy > -2.0 || covered < 0.03, "{energy}: {covered}");
+        }
+    }
+
+    /// `beta^-6` times `beta^-1`, whose logarithm is linear in that of `beta`.
+    #[test]
+    fn a_factor_of_the_transform_gives_the_transform_of_the_product() {
+        let got = inverse_laplace_at(2.0, 3.2, &mut |beta| {
+            Ok(ThermalLog {
+                log: -6.0 * beta.ln(),
+                error: 0.0,
+            })
+        })
+        .unwrap();
+        let log = got.log_with(got.betas().map(|beta| -beta.ln())).unwrap();
+        assert!((log - (64.0_f64 / 720.0).ln()).abs() < 1e-3, "{log}");
+        assert!((got.log_with([0.0; INTERVALS + 1]).unwrap() - got.log).abs() < 1e-12);
+    }
+
+    /// Independent errors of the samples scatter the result as [`AtEnergy::noise`] says.
+    #[test]
+    fn the_noise_of_the_samples_is_that_of_the_result() {
+        // Small enough to leave the sign of the next order.
+        let sample = 1e-6;
+        let mut state = 1_u64;
+        let mut transform = |level: f64| {
+            inverse_laplace_at(2.0, 1.0, &mut |beta| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let uniform = (state >> 11) as f64 / (1_u64 << 53) as f64;
+                Ok(ThermalLog {
+                    log: -6.0 * beta.ln() + level * 12.0_f64.sqrt() * (uniform - 0.5),
+                    error: 0.0,
+                })
+            })
+            .unwrap()
+        };
+        let clean = transform(0.0);
+        let changes: Vec<f64> = (0..400)
+            .map(|_| transform(sample).log - clean.log)
+            .collect();
+        let scatter = blue_norm2(&changes) / 20.0;
+        let ratio = clean.noise(sample) / scatter;
+        assert!((ratio - 1.0).abs() < 0.15, "{ratio}");
+        // The next order has most of it.
+        assert!(clean.noise(sample) > 5.0 * clean.by_sample_noise[0] * sample);
     }
 
     /// The first step from the left is too long, because `W` is steeper on the right.
@@ -421,6 +642,7 @@ mod tests {
                 error: 0.0,
             })
         });
-        assert!(refused.is_err());
+        let reason = refused.unwrap_err().to_string();
+        assert!(reason.contains("too low"), "{reason}");
     }
 }

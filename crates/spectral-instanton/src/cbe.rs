@@ -11,20 +11,19 @@
 //! from a fresh image.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use readcon_core::helpers::symbol_to_atomic_number;
 
 use crate::counter::CallCounter;
 use crate::linalg::dot;
-use crate::error::{ShapeContext, SiError};
+use crate::error::SiError;
 use crate::hill;
 use crate::newton::NewtonIterate;
 use crate::orbit::{self, Instanton};
 use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse, SIGN_OPEN};
-use crate::pes::{
-    check_finite_batch, check_product_batch, CallTally, DirectionalProduct, Pes, PesDeriv, Phase,
-};
+use crate::pes::{CallTally, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::spectral::{self, KB_DEFAULT};
 use rgsafemath_core::exp_certified;
 
@@ -143,10 +142,35 @@ type CbeJet = unsafe extern "C" fn(
 type CbeProducts =
     unsafe extern "C" fn(i32, i32, *const f64, *const f64, *mut f64, *mut i64, *mut f64);
 
-/// Fewest directions that [`CbePes::products`] sends through one evaluation of
-/// the potential. An evaluation has room for 18 and costs as much with fewer,
-/// about two single products.
+/// Fewest directions at a geometry that share an evaluation of the potential. It
+/// has room for 18 and costs as much with fewer, about two single products.
 const SHARED_DIRECTIONS: usize = 3;
+
+/// Products along several directions at one place, one after another.
+#[derive(Default)]
+pub(crate) struct Products {
+    pub(crate) values: Vec<f64>,
+    /// Operations behind each of them.
+    ops: u64,
+    /// The scale of each one's roundoff bar.
+    scales: Vec<f64>,
+}
+
+/// Products at one geometry that [`Pes::expect_products`] announced.
+struct Announced {
+    directions: Vec<f64>,
+    products: Products,
+    /// How many of them were not asked for yet.
+    left: usize,
+}
+
+fn bits(values: &[f64]) -> Vec<u64> {
+    values.iter().map(|value| value.to_bits()).collect()
+}
+
+fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+}
 
 static LIVE: AtomicBool = AtomicBool::new(false);
 
@@ -240,6 +264,8 @@ pub struct CbePes {
     jet: Option<CbeJet>,
     /// `None` for a library that was built before the symbol existed.
     products: Option<CbeProducts>,
+    /// Announced products by the bits of their geometry.
+    announced: HashMap<Vec<u64>, Announced>,
     ops: Cell<u64>,
     scale: Cell<f64>,
     _lib: libloading::Library,
@@ -334,6 +360,7 @@ impl CbePes {
             hvp,
             jet,
             products,
+            announced: HashMap::new(),
             ops: Cell::new(0),
             scale: Cell::new(0.0),
             _lib: lib,
@@ -426,57 +453,66 @@ impl CbePes {
         Ok(value)
     }
 
-    /// The products of [`Pes::products`], with the bits of [`Self::product`].
-    /// The directions at one geometry go through the gradient together, so they
-    /// share the values, the divisions and the elementary functions of the
-    /// potential. [`Self::roundoff`] then covers every product of the batch.
-    pub fn products(
+    /// [`Self::product`] along each of `directions`, with the same bits. One
+    /// evaluation of the potential takes 18 of them, which share its values, its
+    /// divisions and its elementary functions.
+    pub(crate) fn products_along(
         &self,
-        points: &[f64],
+        x: &[f64],
         directions: &[f64],
-        n_points: usize,
-        n_dof: usize,
-        n_directions: usize,
-    ) -> Result<Vec<f64>, SiError> {
-        let cells = check_product_batch(points, directions, n_points, n_dof, n_directions)?;
-        Self::batch_shape(points, n_points, n_dof)?;
-        let mut values = Vec::with_capacity(cells);
-        let shared = self.products.filter(|_| n_directions >= SHARED_DIRECTIONS);
-        let Some(products) = shared else {
-            let (mut ops, mut scale) = (0, 0.0_f64);
-            for along in directions.chunks_exact(points.len().max(1)) {
-                values.extend(self.product(points, along)?);
-                ops += self.ops.get();
-                scale = scale.max(self.scale.get());
+    ) -> Result<Products, SiError> {
+        let width = 6 * 3;
+        if x.is_empty() || x.len() % width != 0 || directions.len() % x.len() != 0 {
+            return Err(SiError::value("CBE product length"));
+        }
+        let count = directions.len() / x.len();
+        let mut found = Products::default();
+        let Some(products) = self.products.filter(|_| count >= SHARED_DIRECTIONS) else {
+            for v in directions.chunks_exact(x.len()) {
+                found.values.extend(self.product(x, v)?);
+                found.ops = self.ops.get();
+                found.scales.push(self.scale.get());
             }
-            self.ops.set(ops);
-            self.scale.set(scale);
-            check_finite_batch(&values, ShapeContext::BatchedHvpProduct)?;
-            return Ok(values);
+            return Ok(found);
         };
-        values.resize(cells, 0.0);
-        let count = i32::try_from(n_directions)
-            .map_err(|_| SiError::value("CBE products along too many directions"))?;
+        found.values.resize(directions.len(), 0.0);
+        found.scales.resize(count, 0.0);
         let mut ops = 0i64;
-        let mut scale = 0.0;
         unsafe {
             products(
-                n_points as i32,
-                count,
-                points.as_ptr(),
+                (x.len() / width) as i32,
+                count as i32,
+                x.as_ptr(),
                 directions.as_ptr(),
-                values.as_mut_ptr(),
+                found.values.as_mut_ptr(),
                 &mut ops,
-                &mut scale,
+                found.scales.as_mut_ptr(),
             );
         }
-        if ops < 0 {
-            return Err(SiError::runtime("CBE product operation count wrapped"));
+        found.ops = u64::try_from(ops)
+            .map_err(|_| SiError::runtime("CBE product operation count wrapped"))?;
+        Ok(found)
+    }
+
+    /// The product along `v` at `x` if it was announced.
+    fn announced_product(&mut self, x: &[f64], v: &[f64]) -> Option<Vec<f64>> {
+        if self.announced.is_empty() {
+            return None;
         }
-        self.ops.set(ops as u64);
-        self.scale.set(scale);
-        check_finite_batch(&values, ShapeContext::BatchedHvpProduct)?;
-        Ok(values)
+        let place = bits(x);
+        let found = self.announced.get_mut(&place)?;
+        let index = found
+            .directions
+            .chunks_exact(x.len())
+            .position(|direction| same_bits(direction, v))?;
+        let value = found.products.values[index * x.len()..][..x.len()].to_vec();
+        self.ops.set(found.products.ops);
+        self.scale.set(found.products.scales[index]);
+        found.left -= 1;
+        if found.left == 0 {
+            self.announced.remove(&place);
+        }
+        Some(value)
     }
 
     pub fn roundoff(&self) -> f64 {
@@ -522,18 +558,49 @@ impl Pes for CbePes {
     }
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-        CbePes::product(self, x, v)
+        match self.announced_product(x, v) {
+            Some(value) => Ok(value),
+            None => CbePes::product(self, x, v),
+        }
     }
 
-    fn products(
-        &mut self,
-        points: &[f64],
-        directions: &[f64],
-        n_points: usize,
-        n_dof: usize,
-        n_directions: usize,
-    ) -> Result<Vec<f64>, SiError> {
-        CbePes::products(self, points, directions, n_points, n_dof, n_directions)
+    /// The directions at one geometry go through the potential together. The
+    /// answers wait for their [`Pes::product`] calls until the next
+    /// announcement. One that repeats a part of the last, as that of a single
+    /// geometry among many does, keeps them.
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        if self.products.is_none() {
+            return false;
+        }
+        let mut wanted: HashMap<Vec<u64>, (Vec<f64>, Vec<f64>)> = HashMap::new();
+        for (x, v) in pairs.filter(|(x, v)| x.len() == v.len()) {
+            let place = wanted.entry(bits(&x)).or_insert((x, Vec::new()));
+            place.1.extend(v);
+        }
+        wanted.retain(|_, (x, directions)| directions.len() >= SHARED_DIRECTIONS * x.len());
+        let shares = !wanted.is_empty();
+        let repeats = wanted.iter().all(|(place, (_, directions))| {
+            let known = self.announced.get(place);
+            known.is_some_and(|known| known.directions == *directions)
+        });
+        if !repeats {
+            let worked_out = wanted
+                .into_iter()
+                .filter_map(|(place, (x, directions))| {
+                    // A refused one is left for `product` to refuse.
+                    let products = self.products_along(&x, &directions).ok()?;
+                    let left = products.scales.len();
+                    let announced = Announced {
+                        directions,
+                        products,
+                        left,
+                    };
+                    Some((place, announced))
+                })
+                .collect();
+            self.announced = worked_out;
+        }
+        shares
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
@@ -2156,6 +2223,7 @@ fn score_at<P: Pes>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::carried::{expect_invariant_hessians, invariant_hessian};
     use crate::hill::action_tolerance;
     use crate::pes::Pes;
 
@@ -3603,54 +3671,99 @@ mod tests {
         assert!(column.ops > 0, "the jet counted no operations");
     }
 
+    /// The saddle and two geometries with every atom away from its place there.
+    fn around_the_saddle(saddle: &[f64]) -> Vec<Vec<f64>> {
+        let away = |k: usize| {
+            let steps = saddle.iter().enumerate();
+            let step = move |i: usize| 0.03 * k as f64 * (1.0 + 2.3 * (18 * k + i) as f64).sin();
+            steps.map(|(i, place)| place + step(i)).collect()
+        };
+        (0..3).map(away).collect()
+    }
+
+    /// The directions are the unit vectors and then some without a zero. They
+    /// come one after another for all geometries, as for the columns of the
+    /// Hessians on a grid.
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
-    fn a_batch_of_cbe_products_has_the_bits_of_single_products() {
+    fn announced_cbe_products_have_the_bits_of_single_products() {
         let _serial = cbe_test_guard();
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let pes = CbePes::open_located().expect("libcbe");
-        let bytes = std::fs::read(root.join("testdata/cbe_saddle_x.f64")).expect("saddle");
-        let saddle: Vec<f64> = bytes
-            .chunks_exact(8)
-            .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("f64")))
-            .collect();
-        let d = saddle.len();
-        // The saddle, and two geometries with every atom away from its place.
-        let points: Vec<f64> = (0..3 * d)
-            .map(|i| saddle[i % d] + 0.03 * (i / d) as f64 * (1.0 + 2.3 * i as f64).sin())
-            .collect();
-        for (n, m) in [(1, d), (3, d + 2), (3, SHARED_DIRECTIONS), (2, 1)] {
-            let points = &points[..n * d];
-            let directions: Vec<f64> = (0..m * n * d)
-                .map(|i| {
-                    let (column, row) = (i / (n * d), i % d);
-                    let unit = if column % d == row { 1.0 } else { 0.0 };
-                    if column < d {
-                        unit
-                    } else {
-                        (0.7 + 1.9 * i as f64).cos()
-                    }
-                })
-                .collect();
-            let batch = pes.products(points, &directions, n, d, m).expect("batch");
-            let bar = pes.roundoff();
-            let (mut ops, mut scale) = (0, 0.0_f64);
-            let mut single = Vec::with_capacity(batch.len());
-            for along in directions.chunks_exact(n * d) {
-                single.extend(pes.product(points, along).expect("product"));
-                ops += pes.ops.get();
-                scale = scale.max(pes.scale.get());
+        let (mut pes, saddle, _) = physical_cbe();
+        let (points, d) = (around_the_saddle(&saddle), saddle.len());
+        let entry = |column: usize, i: usize| {
+            if column < d {
+                f64::from(u8::from(i % d == column))
+            } else {
+                (0.7 + 1.9 * (3 * d * column + i) as f64).cos()
             }
-            let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-            assert_eq!(
-                bits(&batch),
-                bits(&single),
-                "{n} geometries, {m} directions"
-            );
-            assert_eq!(bar.to_bits(), (ops as f64 * f64::EPSILON * scale).to_bits());
+        };
+        for count in [d + 2, SHARED_DIRECTIONS, SHARED_DIRECTIONS - 1] {
+            let directions: Vec<f64> = (0..count)
+                .flat_map(|column| (0..3 * d).map(move |i| entry(column, i)))
+                .collect();
+            let places = points.iter().cycle();
+            let pairs = places.zip(directions.chunks_exact(d));
+            let mut pairs: Vec<_> = pairs.map(|(x, v)| (x.clone(), v.to_vec())).collect();
+            let shares = count >= SHARED_DIRECTIONS;
+            let kept = if shares { 3 } else { 0 };
+            assert_eq!(pes.expect_products(&mut pairs.iter().cloned()), shares);
+            assert_eq!(pes.announced.len(), kept);
+            let of_one_geometry = pairs.iter().skip(1).step_by(3).cloned();
+            assert_eq!(pes.expect_products(&mut { of_one_geometry }), shares);
+            assert_eq!(pes.announced.len(), kept);
+            for (x, v) in &pairs {
+                let announced = Pes::product(&mut pes, x, v).expect("product");
+                let bar = pes.roundoff();
+                let single = pes.product(x, v).expect("product");
+                assert!(same_bits(&announced, &single), "{count} directions");
+                assert_eq!(bar.to_bits(), pes.roundoff().to_bits());
+            }
+            assert!(pes.announced.is_empty());
+
+            let shared = pes.products;
+            for library in [shared, None] {
+                pes.products = library;
+                let x = points.concat();
+                let found = pes.products_along(&x, &directions).expect("products");
+                let answers = found.values.chunks_exact(3 * d).zip(found.scales);
+                for (v, (value, scale)) in directions.chunks_exact(3 * d).zip(answers) {
+                    let single = pes.product(&x, v).expect("product");
+                    assert!(same_bits(value, &single), "{count} directions");
+                    let bar = (found.ops, scale);
+                    assert_eq!(bar, (pes.ops.get(), pes.scale.get()));
+                }
+            }
+            assert!(!pes.expect_products(&mut pairs.drain(..)));
+            pes.products = shared;
+        }
+    }
+
+    /// The Hessians at some geometries are announced together, and then each one
+    /// again before its products.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn a_hessian_that_was_announced_among_others_is_worked_out_once() {
+        let _serial = cbe_test_guard();
+        let (mut pes, saddle, _) = physical_cbe();
+        let (points, d) = (around_the_saddle(&saddle), saddle.len());
+        let gradients = pes.evaluate(&points.concat(), 3, d, 1).gradient;
+        let gradients = gradients.expect("gradients");
+        let nodes = || {
+            points
+                .iter()
+                .map(Vec::as_slice)
+                .zip(gradients.chunks_exact(d))
+        };
+        assert!(expect_invariant_hessians(&mut pes, &mut nodes()));
+        for (left, (x, gradient)) in (0..3).rev().zip(nodes()) {
+            invariant_hessian(&mut pes, x, gradient, &mut 0).expect("Hessian");
+            assert_eq!(pes.announced.len(), left);
         }
     }
 
@@ -4152,7 +4265,7 @@ mod tests {
         let mono = crate::shooting::jacobi_monodromy(&samples, n)?;
         let sturm = crate::shooting::sturm_oscillations(&samples, n, beta)
             .map_err(crate::shooting::ConjugateError::into_si)?;
-        let flow = crate::shooting::periodic_morse_index(&samples, n)
+        let flow = crate::shooting::periodic_morse_index(&samples, n, &Default::default())
             .map_err(crate::shooting::ConjugateError::into_si)?;
         if flow != mono.unstable {
             return Err(SiError::runtime(
@@ -4537,7 +4650,9 @@ mod tests {
     /// H + CH4 as an engine that makes whole Hessians.
     struct WholeCbe {
         surface: CbePes,
+        /// Those of the determinant are not counted.
         hessians: u64,
+        phase: Phase,
     }
 
     impl Pes for WholeCbe {
@@ -4554,8 +4669,13 @@ mod tests {
         }
 
         fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-            self.hessians += 1;
+            self.hessians += u64::from(self.phase != Phase::Hill);
             crate::dense_hessian(&mut self.surface, x).map(Some)
+        }
+
+        fn set_phase(&mut self, phase: Phase) {
+            self.phase = phase;
+            self.surface.set_phase(phase);
         }
     }
 
@@ -4579,6 +4699,7 @@ mod tests {
         let mut surface = WholeCbe {
             surface,
             hessians: 0,
+            phase: Phase::Saddle,
         };
         let beta = 1.0 / (KB_DEFAULT * 100.0);
         let mut run = |curvature| {

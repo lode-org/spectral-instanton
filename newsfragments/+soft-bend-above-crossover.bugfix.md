@@ -1,0 +1,1 @@
+At and above the crossover temperature a soft bend is no longer taken as harmonic. `rate` integrates over the potential of the bend at the saddle and adds what that changes to the uniform rate where it is more than the bar, under the formula `uniform-bend-integrated`. Until now `ln κ` was too high there by up to 0.8 in the models that were tested.

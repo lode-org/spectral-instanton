@@ -330,9 +330,23 @@ fn the_model_surface_has_consistent_derivatives() {
     }
 }
 
+/// A surface with a count of its gradients.
+struct Tallied(Top, u64);
+
+impl Pes for Tallied {
+    fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+        self.1 += n as u64;
+        self.0.evaluate(xs, n, d, deriv)
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        self.0.directional(x, v)
+    }
+}
+
 /// The gradient gives the Hessian of a free molecule along its six rigid
 /// motions, so a point of the interpolated determinant takes twelve products
-/// for six atoms. The first one takes all eighteen, which show it.
+/// for six atoms. One more shows that they are free.
 #[test]
 fn the_interpolated_determinant_asks_no_product_for_a_rigid_motion() {
     let mut top = Top::new(0.2, 0.0);
@@ -348,11 +362,11 @@ fn the_interpolated_determinant_asks_no_product_for_a_rigid_motion() {
     };
     let beta = 1.0 / (KB_DEFAULT * 170.0);
     let direct = cold_ln_kappa(&mut top, &system, beta).expect("direct rate");
+    let mut top = Tallied(top, 0);
     let found = cold_ln_kappa_interpolated(&mut top, &system, beta, ColdOptions::default())
         .expect("interpolated rate");
-    let points = found.nodes as u64;
-    assert_eq!(found.rate.det_hvps, 12 * points + 6);
-    assert_eq!(found.rate.forces, direct.forces + points);
+    assert_eq!(found.rate.det_hvps, 12 * found.nodes as u64 + 1);
+    assert_eq!(found.rate.forces, top.1);
     let miss = (found.rate.log_kappa - direct.log_kappa).abs();
     assert!(
         miss <= found.rate.bar,

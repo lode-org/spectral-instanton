@@ -23,7 +23,7 @@
 //! enclosure, and none covers the truncation of the series in `ħ`.
 
 use crate::cbe::saddle_modes;
-use crate::chirp::ChirpMap;
+use crate::chirp::{cosine_series, ChirpMap};
 use crate::cold::{cold_path, ColdSystem};
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
@@ -34,6 +34,7 @@ use crate::spectral::PI;
 use rgmin::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
 use rgsafemath_core::{
     cospi_certified, exp_certified, ln_certified, log_sum_exp_certified, pow_certified,
+    sincospi_certified,
 };
 
 /// Zero-parameter conformal/drift Padé-[1/1] second quantum period
@@ -150,6 +151,77 @@ pub(crate) struct Moments {
     f: f64,
     pub h: f64,
     spread: f64,
+    /// Phase in the half period and `V_ss` there, in ascending order.
+    along: Vec<(f64, f64)>,
+}
+
+/// Phases at which the end points of a higher path are looked for.
+const RAISED_SCAN: usize = 256;
+
+/// `∮ V_ss dτ` of the motion along the path of the orbit at an energy higher
+/// by `rise`, from the `V_ss` that `moments` holds and without a call to the
+/// surface. `None` where the path does not have one stretch above that energy.
+pub(crate) fn raised_curvature(
+    moments: &Moments,
+    masses: &[f64],
+    (coeff, k_count, map): (&[f64], usize, ChirpMap),
+    beta: f64,
+    rise: f64,
+) -> Result<Option<f64>, SiError> {
+    let d = masses.len();
+    let omega = 2.0 * PI / beta;
+    // `dφ/dτ` and the squared speed above that of the higher motion.
+    let motion = |phi: f64| -> Result<(f64, f64), SiError> {
+        let rate = omega / map.inverse(phi)?.g;
+        let slopes = cosine_series(coeff, k_count, d, map, phi, 1);
+        let parts = slopes.iter().zip(masses);
+        let speed2: f64 = parts
+            .map(|(slope, mass)| mass * (slope * rate).powi(2))
+            .sum();
+        Ok((rate, speed2 - 2.0 * rise))
+    };
+    let mut ends = vec![];
+    let step = PI / RAISED_SCAN as f64;
+    let mut above = false;
+    for i in 1..=RAISED_SCAN {
+        let (mut low, mut high) = (step * (i - 1) as f64, step * i as f64);
+        let now = i < RAISED_SCAN && motion(high)?.1 > 0.0;
+        if now == above {
+            continue;
+        }
+        for _ in 0..60 {
+            let middle = 0.5 * (low + high);
+            if (motion(middle)?.1 > 0.0) == above {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        ends.push(if now { high } else { low });
+        above = now;
+    }
+    let &[from, to] = ends.as_slice() else {
+        return Ok(None);
+    };
+    let vss = |phi: f64| {
+        let after = moments.along.partition_point(|(at, _)| *at < phi);
+        let after = after.clamp(1, moments.along.len() - 1);
+        let ((x0, y0), (x1, y1)) = (moments.along[after - 1], moments.along[after]);
+        y0 + (y1 - y0) * (phi - x0) / (x1 - x0)
+    };
+    let quad = gauss_legendre(moments.along.len())?;
+    let mut sum = 0.0;
+    for (at, weight) in quad.phi.iter().zip(&quad.weight) {
+        // The inverse square roots at both ends go into the sine.
+        let (sine, cosine) = sincospi_certified(at - 0.5);
+        let phi = 0.5 * (from + to) + 0.5 * (to - from) * sine;
+        let (rate, left) = motion(phi)?;
+        if left > 0.0 {
+            let slowed = ((left + 2.0 * rise) / left).sqrt();
+            sum += weight * PI * cosine * (to - from) / rate * vss(phi) * slowed;
+        }
+    }
+    finite(sum, "the curvature moment of a higher path").map(Some)
 }
 
 fn finite(value: f64, what: &str) -> Result<f64, SiError> {
@@ -215,22 +287,35 @@ pub(crate) fn orbit_moments<P: Pes>(
         ));
     }
     let directional = pes.has_directional_second_derivative();
+    let tangent = |i: usize, speed: f64| -> Vec<f64> {
+        let v = &qd[i * d..(i + 1) * d];
+        v.iter().map(|x| x / speed).collect()
+    };
+    let displacement = |t: &[f64]| -> Vec<f64> { (0..d).map(|a| t[a] / root[a]).collect() };
+    let speed2 = |i: usize| -> f64 { qd[i * d..(i + 1) * d].iter().map(|x| x * x).sum() };
+    if !directional {
+        // A speed that is zero is refused below.
+        pes.expect_products(&mut (0..nodes).map(|i| {
+            let t = tangent(i, speed2(i).sqrt());
+            (xs[i * d..(i + 1) * d].to_vec(), displacement(&t))
+        }));
+    }
     let mut f = 0.0;
     let mut h = 0.0;
     let mut energies = Vec::with_capacity(nodes);
+    let mut along_path = Vec::with_capacity(nodes);
     for i in 0..nodes {
-        let v = &qd[i * d..(i + 1) * d];
-        let speed2: f64 = v.iter().map(|x| x * x).sum();
+        let speed2 = speed2(i);
         if !(speed2 > 0.0 && speed2.is_finite()) {
             return Err(SiError::runtime(
                 "the orbit speed vanishes inside the half period",
             ));
         }
         let speed = speed2.sqrt();
-        let t: Vec<f64> = v.iter().map(|x| x / speed).collect();
+        let t = tangent(i, speed);
         let grad_q: Vec<f64> = (0..d).map(|a| gradient[i * d + a] / root[a]).collect();
         let vs: f64 = (0..d).map(|a| grad_q[a] * t[a]).sum();
-        let direction: Vec<f64> = (0..d).map(|a| t[a] / root[a]).collect();
+        let direction = displacement(&t);
         let x = &xs[i * d..(i + 1) * d];
         let hv = if directional {
             pes.directional(x, &direction)?.value
@@ -251,6 +336,7 @@ pub(crate) fn orbit_moments<P: Pes>(
         let vss = tht + bend;
         f += dtau[i] * vs * vs;
         h += dtau[i] * vss;
+        along_path.push((PI * quad.phi[i], vss));
         energies.push(got.energy[i] - e_ts - 0.5 * speed2);
     }
     let mean = energies.iter().sum::<f64>() / nodes as f64;
@@ -261,6 +347,7 @@ pub(crate) fn orbit_moments<P: Pes>(
         f: finite(f, "the orbit slope moment")?,
         h: finite(h, "the orbit curvature moment")?,
         spread,
+        along: along_path,
     })
 }
 

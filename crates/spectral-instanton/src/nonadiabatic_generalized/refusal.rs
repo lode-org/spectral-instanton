@@ -38,6 +38,10 @@ pub enum GeneralizedNaRefusal {
     },
     /// The next order of the integral over time is `next_order` times the rate.
     TimeIntegral { next_order: f64 },
+    /// Both wells are closed, and the correlation function still has the fraction `remaining`
+    /// of its size when they have moved for half a period `half_period`. It then comes back
+    /// before it is gone, so its integral over time has no value and there is no rate.
+    NoDecay { remaining: f64, half_period: f64 },
     /// The contributions of the branches cancel.
     Cancelled { x_alpha: f64 },
     /// The rate still changes by the fraction `change` when the elements of a panel are
@@ -91,6 +95,16 @@ impl fmt::Display for GeneralizedNaRefusal {
                 f,
                 "the next order of the integral over time is {next_order:+.1} times the rate, so \
                  the expansion around the path does not give the rate"
+            ),
+            Self::NoDecay {
+                remaining,
+                half_period,
+            } => write!(
+                f,
+                "the correlation function does not decay: it still has {:.0} % of its size after \
+                 half a period of the wells, at t = {half_period:.6e}, and then comes back, so a \
+                 rate is not defined",
+                100.0 * remaining
             ),
             Self::Cancelled { x_alpha } => write!(
                 f,

@@ -31,6 +31,11 @@ impl ElementLengths {
         Self(options.shares())
     }
 
+    /// The elements that `path` is on.
+    pub fn of_path(path: &LobattoGoldenOrbit) -> Self {
+        Self(path.mesh.shares.clone())
+    }
+
     /// Value of [`LobattoGoldenOptions::element_shares`].
     pub fn shares(&self) -> [Shares; 2] {
         self.0.clone()

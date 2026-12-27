@@ -71,9 +71,9 @@ The exact rates of this bath are those of J. E. Lawrence, T. Fletcher, L. P. Lin
 | Coupling over $k_B T$ | Golden rule | Lower surface | Joined rate      | Exact |
 |-----------------------+-------------+---------------+------------------+-------|
 |                   0.1 |       -8.00 |         -4.69 | -8.00 $\pm$ 0.01 | -8.00 |
-|                     1 |       -6.00 |         -4.67 | -5.99 $\pm$ 0.16 | -5.98 |
-|                  2.51 |       -5.20 |         -4.49 | -5.11 $\pm$ 0.22 | -5.10 |
-|                  3.16 |       -5.00 |         -4.37 | -4.85 $\pm$ 0.25 | -4.84 |
+|                     1 |       -6.00 |         -4.67 | -5.99 $\pm$ 0.30 | -5.98 |
+|                  2.51 |       -5.20 |         -4.49 | -5.11 $\pm$ 0.24 | -5.10 |
+|                  3.16 |       -5.00 |         -4.37 | -4.85 $\pm$ 0.26 | -4.84 |
 
 ** The formula
 The rate is that of the same paper:
@@ -151,15 +151,15 @@ The error then has the whole change of the rate against that without the fast mo
 - =growth=: the formula lets the golden rule grow with the coupling as much as the lower surface. This is the change of the rate when it does not.
 - =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the second set did not change it. With =keep_fast_modes= it is the change when the fast modes are left out.
 
-The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.182, which is a factor of 1.5, and the largest one is 0.29. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
+The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.190, which is a factor of 1.5, and the largest one is 0.32. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
 
 | $\beta \epsilon$ | $\beta \hbar \Omega$ | $\gamma / \Omega$ | Error bars   | Largest distance |
 |------------------+-----------------------+-------------------+--------------+------------------|
-|                0 |                     4 |                 1 | 0.01 to 0.29 |             0.02 |
+|                0 |                     4 |                 1 | 0.01 to 0.32 |             0.02 |
 |                0 |                   0.5 |                 1 | 0.04 to 0.20 |             0.05 |
 |                0 |                     4 |                32 | 0.02 to 0.27 |             0.08 |
 |                0 |                   0.5 |                32 | 0.09 to 0.27 |             0.17 |
-|               15 |                     4 |                 1 | 0.01 to 0.27 |             0.04 |
+|               15 |                     4 |                 1 | 0.01 to 0.32 |             0.04 |
 |               15 |                   0.5 |                 1 | 0.04 to 0.20 |             0.05 |
 |               15 |                     4 |                32 | 0.02 to 0.26 |             0.11 |
 |               15 |                   0.5 |                32 | 0.10 to 0.25 |             0.16 |
@@ -184,11 +184,11 @@ The second set is the test of the result. It has 13 baths at five couplings each
 
 | Baths | Density | Rates | Error bars | Largest distance | Factor |
 |-------+---------+-------+------------+------------------+--------|
-| S1 to S5 | Debye | 19 | 0.02 to 0.43 | 0.28 | 1.9 |
+| S1 to S5 | Debye | 19 | 0.02 to 0.48 | 0.28 | 1.9 |
 | T1 to T5 | damped oscillator, friction 3 to 7 times the frequency | 21 | 0.03 to 0.33 | 0.23 | 1.7 |
 | U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.26 | 0.08 | 1.2 |
 
-Half of these bars are below 0.20, and the largest distance is 0.87 of its bar.
+Half of these bars are below 0.21, and the largest distance is 0.87 of its bar.
 
 *The rate is mostly too large.* This is so for 50 of the 55 rates, by up to 1.9 times. In the first set it is up to 2.1 times. The five rates that are too small are off by 1.2 times at most. The error bar is the same on both sides, so above the rate it is wider than it has to be.
 

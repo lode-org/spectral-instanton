@@ -567,7 +567,7 @@ frame = [2, 3, 4]
 The symmetry number of the turn is found, not given: it follows from the atoms of each group that a turn exchanges, and each exchange is tested on the surface. See [[file:method.org][the method page]].
 
 ** =uniform=
-With =true= the =rate= and =scan= commands print a second rate beside the plain one of the single orbit. It holds just below, at and above the crossover temperature, and the report says which of the two to use. A temperature at least 22 % in =β= below the crossover costs 32 more gradients and 32 more products. The =eckart= surface solves the orbit a second time instead. Every other temperature is read from four orbits below the crossover, which are solved once per run. On H + CH4 they took 4358 gradients and 6980 products. Set =uniform = false= to leave this out when a surface is expensive. The plain rate does not change.
+With =true= the =rate= and =scan= commands print a second rate beside the plain one of the single orbit. It holds just below, at and above the crossover temperature, and the report says which of the two to use. A temperature at least 22 % in =β= below the crossover costs 32 more gradients and 32 more products. The =eckart= surface solves the orbit a second time instead. Every other temperature is read from four orbits below the crossover, which are solved once per run. On H + CH4 they took 6499 gradients and 11312 products. Set =uniform = false= to leave this out when a surface is expensive. The plain rate does not change.
 
 The default is =true= with =route = "chirped"= and =false= with =route = "uniform"=. The two names are not related: =route= places the time steps of one orbit, and this key adds a second formula. The formula reads orbits of the chirped route, so with =route = "uniform"= every row solves its orbit a second time.
 
@@ -579,15 +579,15 @@ A row whose =ln_kappa= is integrated over a soft bend or an internal rotation ha
 ** =route=
 ="chirped"= places the time steps near the fast part of the orbit.
 
-="uniform"= spaces them evenly and takes the determinant from the Hill matrix of the orbit, with Hessians interpolated between nested grids. It asks the surface for fewer Hessian-vector products. It can ask for more forces. Compare the two when one kind of call dominates the cost of your surface. The table shows H + CH4 on the =cbe= surface, with one run for each temperature. The columns ="chirped"= were counted with =orbit = "direct"=. The default search of that route, below, needs fewer calls.
+="uniform"= spaces them evenly and takes the determinant from the Hill matrix of the orbit, with Hessians interpolated between nested grids. Against ="chirped"= with =orbit = "direct"= it asks the surface for fewer Hessian-vector products at most temperatures, and it can ask for more forces. The table shows this for H + CH4 on the =cbe= surface, with one run for each temperature. The default search of ="chirped"=, below, needs fewer products than both: 1 574 at 300 K, 4 168 at 150 K and 8 819 at 100 K, with 968, 2 624 and 4 878 force calls.
 
 | Temperature | Products, ="chirped"= | Products, ="uniform"= | Force calls, ="chirped"= | Force calls, ="uniform"= |
 |-------------+-----------------------+-----------------------+--------------------------+--------------------------|
-| 300 K       | 5 997                 | 1 940                 | 827                      | 564                      |
-| 150 K       | 20 086                | 12 488                | 2 065                    | 3 241                    |
-| 100 K       | 45 065                | 14 252                | 3 947                    | 6 120                    |
-| 80 K        | 66 439                | 35 060                | 5 250                    | 13 414                   |
-| 60 K        | 168 828               | 24 026                | 16 585                   | 5 704                    |
+| 300 K       | 4 674                 | 1 940                 | 980                      | 564                      |
+| 150 K       | 12 413                | 12 488                | 2 276                    | 3 241                    |
+| 100 K       | 33 186                | 14 252                | 4 268                    | 6 120                    |
+| 80 K        | 48 339                | 35 060                | 6 116                    | 13 414                   |
+| 60 K        | 148 879               | 24 026                | 17 117                   | 5 704                    |
 
 The route aims at half of =target= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =target= is refused.
 
@@ -613,12 +613,12 @@ It is the default for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =
 
 | Temperature | Gradients, ="direct"= | Gradients, ="interpolated"= |
 |-------------+-----------------------+-----------------------------|
-| 300 K       | 4 474                 | 990                         |
-| 150 K       | 19 473                | 3 234                       |
-| 100 K       | 57 957                | 10 390                      |
-| 70 K        | 154 755               | 8 803                       |
+| 300 K       | 5 111                 | 939                         |
+| 150 K       | 19 473                | 3 331                       |
+| 100 K       | 57 957                | 9 808                       |
+| 70 K        | 155 910               | 11 853                      |
 
-With =determinant = "interpolated"= as well, the whole rate at 100 K takes 13 163 gradients instead of 70 615.
+With =determinant = "interpolated"= as well, the whole rate at 100 K takes 12 172 gradients instead of 70 640.
 
 ** =target=
 The largest printed error of =ln κ= that you accept, as an absolute number. A temperature whose error comes out larger is refused, with the exceptions below. A larger target costs less, by a little or by a lot (see the table). Half of it is the tolerance of the orbit and half that of the determinant, and =determinant = "interpolated"= adds points until =ln κ= changes by less than a tenth of it.
@@ -630,14 +630,14 @@ The largest printed error of =ln κ= that you accept, as an absolute number. A t
   - The integrals over a soft bend and over an internal rotation have errors of their own.
 - *A refused temperature is repeated with the default target.* Close to the crossover temperature the orbit is short, and a search with a loose tolerance can end on the saddle point or miss the orbit. The row then has =evaluations.orbit_fallback= with the reason, and the calls of both runs are counted. A loose target therefore refuses nothing that the default accepts.
 - *The part of the orbit is an allowance and not a bound.* The search stops at a residual, and half of =target= stands for what the rest does to =ln κ=. With =orbit = "direct"= that error is measured, and one above the allowance widens the bar. What the finite cosine series of the orbit leaves out is estimated from the residual that twice the cosines show. Above a tenth of the allowance the orbit takes one correction with twice the cosines. Close to the crossover of a low barrier this matters: for the Eckart barrier with =opacity = 2= and a crossover temperature of 100 K the error at 88.1 K is 2e-6 beside a bar of 5.1e-5, and 5.8e-5 without the correction. A target above the default is searched with half of the allowance to leave a margin.
-- *What it saves depends on* =determinant=. The table shows H + CH4 on the =cbe= surface in gradients, with two gradients for a Hessian-vector product. The real error of every rate in it is below =2e-5=.
+- *What it saves depends on* =determinant=. The table shows H + CH4 on the =cbe= surface in gradients, with two gradients for a Hessian-vector product. The real error of every rate in it is below =5e-6=.
 
 | Temperature | ="direct"=, =1e-4= | ="direct"=, =1e-2= | ="interpolated"=, =1e-4= | ="interpolated"=, =1e-2= |
 |-------------+--------------------+--------------------+--------------------------+--------------------------|
-| 300 K       | 3 591              | 3 166              | 1 626                    | 1 201                    |
-| 200 K       | 8 828              | 6 777              | 3 661                    | 2 812                    |
-| 150 K       | 10 863             | 8 395              | 4 446                    | 3 155                    |
-| 100 K       | 23 482             | 17 138             | 13 163                   | 8 021                    |
+| 300 K       | 4 116              | 3 166              | 1 575                    | 1 201                    |
+| 200 K       | 8 778              | 6 777              | 3 661                    | 2 787                    |
+| 150 K       | 10 960             | 9 835              | 4 543                    | 3 443                    |
+| 100 K       | 22 516             | 19 436             | 12 172                   | 7 965                    |
 
 The target must be above zero and at most =0.1=. It cannot be combined with =strictness = "certified"=, which has tighter tolerances of its own. A temperature is refused before the orbit search when the rounding of the action on the first basis is already above the target.
 
@@ -648,22 +648,22 @@ The table shows what this saves for H + CH4 on the =cbe= surface in gradients of
 
 | Temperature | A product for each use | A Hessian for each geometry |
 |-------------+------------------------+-----------------------------|
-| 300 K       | 9 462                  | 3 591                       |
-| 200 K       | 20 713                 | 8 828                       |
-| 150 K       | 25 998                 | 10 863                      |
-| 100 K       | 46 510                 | 23 482                      |
+| 300 K       | 10 277                 | 4 116                       |
+| 200 K       | 20 715                 | 8 778                       |
+| 150 K       | 26 097                 | 10 960                      |
+| 100 K       | 45 930                 | 22 516                      |
 
 ="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until =ln κ= changes by at most a tenth of =target=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
 
 - *The accuracy check is an estimate, not a bound.* The change of =ln κ= at the last doubling is added to the bar and reported as =stopping_bar.interpolation=. A feature of the curvature that is narrower than the spacing of the points can escape it.
 - *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls, with =orbit = "direct"=.
-- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points, and the search for the orbit is repeated from its stored answers. In the runs of the table this took 0.1 s more at 300 K, 1 s more at 150 K and 7 s more at 100 K, on a surface that answers in about ten microseconds. A surface whose force call takes a millisecond gains at each of these temperatures.
+- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points, and the search for the orbit is repeated from its stored answers. In the runs of the table this took no more time at 300 K, 1.5 s more at 150 K and 12 s more at 100 K, on a surface that answers in about ten microseconds. A surface whose force call takes a millisecond gains at each of these temperatures.
 
 | Temperature | Force calls, ="direct"= | Force calls, ="interpolated"= | Points |
 |-------------+-------------------------+-------------------------------+--------|
-| 300 K       | 24 676                  | 9 004                         | 17     |
-| 150 K       | 82 149                  | 39 045                        | 33     |
-| 100 K       | 185 273                 | 117 761                       | 65     |
+| 300 K       | 16 806                  | 10 922                        | 17     |
+| 150 K       | 53 215                  | 40 113                        | 33     |
+| 100 K       | 142 194                 | 121 229                       | 65     |
 
 *Whole Hessians.* Where the =rgpot= engine reports an exact Hessian-vector product, this route builds whole Hessians from exact products along all coordinates, whatever =hvp= says about the other products. It takes one at each point of the determinant, and one at each node of the orbit where the search needs a Hessian: every node in every Newton step with =orbit = "direct"=, and with =orbit = "interpolated"= the few measured nodes, or every node in a step that asks the surface. The check of the shift needs no whole Hessian: it takes one product of the kind =hvp= at each node of the path. An engine that keeps the Hessian of its last geometry, such as that of NWChem, calculates it once for each matrix. Any other engine answers one product per coordinate. They are counted in =evaluations.hessians=, and not in =hvps=, =exact_hvps= or =forces=. The saddle keeps the products that =hvp= selects. An engine without exact products forms them from differences of forces, as in the table.
 
@@ -731,7 +731,7 @@ Any potential served by an rgpot engine shared library.
 
 Needs =system.geometry=.
 
-*Many geometries in one call.* Where the engine reports that it answers batches, the command sends every group of geometries that do not depend on each other as one call: the points of the orbit in a Newton step, the displaced points of all products along the orbit, and those of one time step of the determinant. For H + CH4 at 300 K, with the orbits for the crossover, this makes 910 calls one after the other out of 58 780, with the same numbers. The gain is in time only where the engine works on a batch in parallel, as a model on a graphics card or a pool of servers does. A batch that fails is halved until it gets through, so one that is too large for the memory of the device costs a few calls more. An engine that stops the program in place of returning an error needs =batch=. A geometry of a batch that comes back from another electronic state is taken again, as described below, and the others are not. Exact products are sent together where the engine also has the derivative batch =rgpot_engine_taylor_jet=. An engine without batches gets one geometry at a time, as before. The report counts the calls in =evaluations.engine_calls=.
+*Many geometries in one call.* Where the engine reports that it answers batches, the command sends every group of geometries that do not depend on each other as one call: the points of the orbit in a Newton step, the displaced points of all products along the orbit, and those of one time step of the determinant. For H + CH4 at 300 K the rate itself makes 138 calls one after the other out of 7 640, and with the orbits for the crossover it makes 910 out of 58 780, with the same numbers. The gain is in time only where the engine works on a batch in parallel, as a model on a graphics card or a pool of servers does. A batch that fails is halved until it gets through, so one that is too large for the memory of the device costs a few calls more. An engine that stops the program in place of returning an error needs =batch=. A geometry of a batch that comes back from another electronic state is taken again, as described below, and the others are not. Exact products are sent together where the engine also has the derivative batch =rgpot_engine_taylor_jet=. An engine without batches gets one geometry at a time, as before. The report counts the calls in =evaluations.engine_calls=.
 
 Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp_step_bohr= a run takes the engine's exact product when the engine reports one, and differences of four force calls when it does not. With =hvp_step_bohr= alone the products are the four-call differences of that step. The report names the products used in =hvp= and counts the exact ones in =exact_hvps=, apart from the force calls. An exact product can take longer than four force calls where forces are cheap, as on the analytic H + CH4 surface below.
 
@@ -769,7 +769,7 @@ Noise in the forces enters a product divided by the step. The forces of an elect
 
 *Noise that stops the determinant.* The determinant is extrapolated from grids with more and more points, and noise in the Hessians ends that after a few of them. Such a row gets the rate of the grid with the smallest bar, and the noise is in that bar. The noise is estimated from the Hessians along the orbit: they change smoothly from one point to the next, and the part that does not is noise. The points of all grids are used for that. If they are too far apart to tell the two from each other, and it matters for the target, further Hessians are measured in between. Otherwise this takes no further calls. The determinant is then computed eight more times with random noise of that size added, and four times the root mean square of what =ln κ= changes by goes into the bar. The grids share their Hessians and so their noise, and the difference between two grids alone would not show it. A row that converges in spite of the noise gets the same addition.
 
-The noise is in =determinant= and =continuum_estimate= of =stopping_bar=, and it may take up to 0.01 of =ln κ=. The bar is an estimate and no bound. On the =proton= model with random noise of up to 10^{-5} hartree/bohr^2 in the Hessians, the error was inside the bar in all of 1 680 runs at 80 and 150 K. For H + CH4 on the =cbe= surface at 300 K with every force component rounded to 10^{-6} eV/Å, =ln κ= is 2.27360 with a bar of 0.0032, against 2.27341 without rounding. It takes 25 706 force calls instead of 6 541, because more grids are tried before the noise stops them. =determinant = "interpolated"= does not estimate the noise.
+The noise is in =determinant= and =continuum_estimate= of =stopping_bar=, and it may take up to 0.01 of =ln κ=. The bar is an estimate and no bound. On the =proton= model with random noise of up to 10^{-5} hartree/bohr^2 in the Hessians, the error was inside the bar in all of 1 680 runs at 80 and 150 K. For H + CH4 on the =cbe= surface at 300 K with every force component rounded to 10^{-6} eV/Å, =ln κ= is 2.27328 with a bar of 0.0063, against 2.27341 without rounding. It takes 30 503 force calls instead of 7 640, because more grids are tried before the noise stops them and the orbit search is repeated with =orbit = "direct"=. =determinant = "interpolated"= does not estimate the noise.
 
 More noise than that is refused with =product_noise=, and the message names two settings. A tighter self-consistent field in the settings of the engine lowers the noise of the forces. A longer =hvp_step_bohr= divides it by the step: for HCOH, 0.02 in place of 0.005 made the products about nine times quieter, at the price of a larger error of the step, which =stopping_bar.products= shows. With =strictness = "certified"= noise gets no such bar and the row stays refused.
 

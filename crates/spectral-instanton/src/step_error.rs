@@ -74,6 +74,31 @@ impl Orbit {
         x
     }
 
+    /// `∮ p dq` over the period `beta`. The angle of a mapped orbit is not
+    /// uniform in time, and the integral over it takes the square of the
+    /// velocity times the time.
+    pub fn reduced_action(&self, masses: &[f64], beta: f64) -> Result<f64, SiError> {
+        let points = 4 * self.k_count.max(16);
+        let mut sum = 0.0;
+        for i in 0..points {
+            let phi = PI * (i as f64 + 0.5) / points as f64;
+            // `dθ/dφ`
+            let stretch = self.map.inverse(phi)?.g;
+            let d = masses.len();
+            let mut velocity = vec![0.0; d];
+            for (k, row) in self.coeff.chunks_exact(d).enumerate() {
+                let slope = self.map.basis(k, phi, 1);
+                for (v, c) in velocity.iter_mut().zip(row) {
+                    *v += slope * c;
+                }
+            }
+            let square: f64 = velocity.iter().zip(masses).map(|(v, m)| m * v * v).sum();
+            sum += square / stretch;
+        }
+        // `q' dφ/dθ` squared over `dθ = g dφ`, twice the half period.
+        Ok(sum * 2.0 * PI / points as f64 * 2.0 * PI / beta)
+    }
+
     /// Cartesian coordinates at the angle `2 π τ / β`.
     pub fn at(&self, theta: f64) -> Result<Vec<f64>, SiError> {
         Ok(self.at_mapped(self.map.forward(theta)?))

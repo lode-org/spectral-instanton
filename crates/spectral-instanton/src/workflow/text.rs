@@ -260,9 +260,11 @@ fn formula(row: &RateRecord) -> Option<&'static str> {
 fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
     let formula = match row.recommended.as_ref().map(|best| best.formula) {
         Some(Formula::Uniform | Formula::FromReactantLevel) => None,
-        Some(Formula::BendIntegrated | Formula::UniformBendIntegrated) => {
-            Some(RateFormula::BendIntegrated)
-        }
+        Some(
+            Formula::BendIntegrated
+            | Formula::UniformBendIntegrated
+            | Formula::BendIntegratedFromReactantLevel,
+        ) => Some(RateFormula::BendIntegrated),
         Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => {
             Some(RateFormula::RotationIntegrated)
         }

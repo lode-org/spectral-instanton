@@ -39,7 +39,7 @@ use crate::CertifyOptions;
 use rgsafemath_core::exact_sum_f64;
 
 mod energies;
-pub(crate) use energies::{Energies, Threshold, UNTOUCHED};
+pub(crate) use energies::{Energies, Reach, Threshold, UNTOUCHED};
 
 /// Distances `β/β_c - 1` of the orbits behind the values next to the
 /// crossover. Orbits closer in have an action gap below one: they see only the
@@ -512,6 +512,9 @@ pub(crate) fn crossover_beta_of<P: Pes>(
 }
 
 impl OwnOrbit {
+    /// Hessian products that [`OwnOrbit::with_rate`] takes.
+    pub(crate) const PRODUCTS: u64 = CURVATURE_NODES as u64;
+
     /// Read the orbit behind a returned plain rate. It needs a few products
     /// for the curvature along the path and no new orbit.
     pub fn new<P: Pes>(
@@ -521,16 +524,6 @@ impl OwnOrbit {
         beta_c: f64,
         rate: &ColdRate,
     ) -> Result<Self, SiError> {
-        let ratio = beta / beta_c;
-        let delta = ratio - 1.0;
-        let action_gap = -rate.action;
-        let depth = (rate.b_int - rate.action) / beta;
-        if !(delta > 0.0 && action_gap > 0.0 && depth > 0.0) {
-            return Err(SiError::runtime(
-                "the orbit does not lie below the barrier on the cold side of the crossover",
-            ));
-        }
-        let ln_a = action_gap.ln() + ratio.ln() - 2.0 * delta.ln();
         let map = ChirpMap::from_parts(
             rate.map == ColdMap::Plain,
             rate.theta_star,
@@ -539,10 +532,64 @@ impl OwnOrbit {
             rate.amplitude,
         )?;
         let orbit = Orbit::new(&rate.coeff, rate.k_count, map);
+        let path = [-rate.action, (rate.b_int - rate.action) / beta];
+        Self::read(
+            pes,
+            system,
+            [beta, beta_c],
+            &orbit,
+            path,
+            [rate.log_kappa, rate.bar],
+        )
+    }
+
+    /// `orbit` with a rate `ln_kappa` that is not its own Gaussian one, such as
+    /// that integrated over a soft mode. The orbit may have any Morse index.
+    pub(crate) fn with_rate<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        [beta, beta_c]: [f64; 2],
+        orbit: &Orbit,
+        [ln_kappa, bar]: [f64; 2],
+    ) -> Result<Self, SiError> {
+        // The orbit rests where it turns, so its energy is the potential there.
+        let turn = orbit.at_mapped(0.0);
+        let got = pes.evaluate(&turn, 1, turn.len(), 0);
+        let depth = system.e_ts
+            - got.energy.first().copied().ok_or_else(|| {
+                SiError::runtime("the surface returned no energy where the orbit turns")
+            })?;
+        let gap = beta * depth - orbit.reduced_action(system.masses, beta)?;
+        Self::read(
+            pes,
+            system,
+            [beta, beta_c],
+            orbit,
+            [gap, depth],
+            [ln_kappa, bar],
+        )
+    }
+
+    fn read<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        [beta, beta_c]: [f64; 2],
+        orbit: &Orbit,
+        [action_gap, depth]: [f64; 2],
+        [ln_kappa, bar]: [f64; 2],
+    ) -> Result<Self, SiError> {
+        let ratio = beta / beta_c;
+        let delta = ratio - 1.0;
+        if !(delta > 0.0 && action_gap > 0.0 && depth > 0.0) {
+            return Err(SiError::runtime(
+                "the orbit does not lie below the barrier on the cold side of the crossover",
+            ));
+        }
+        let ln_a = action_gap.ln() + ratio.ln() - 2.0 * delta.ln();
         pes.check_orbit(&|angle| orbit.at_mapped(angle))?;
         let mut products = 0;
         pes.set_phase(Phase::Orbit);
-        let path = (rate.coeff.as_slice(), rate.k_count, map);
+        let path = (orbit.coeff.as_slice(), orbit.k_count, orbit.map);
         let moments = orbit_moments(
             pes,
             system.masses,
@@ -567,12 +614,12 @@ impl OwnOrbit {
         });
         let own = Self {
             ratio,
-            ln_kappa: rate.log_kappa,
-            bar: rate.bar,
+            ln_kappa,
+            bar,
             action_gap,
             ln_a,
             slope: beta_c * depth / action_gap - (1.0 + ratio) / (ratio * delta),
-            h: (rate.log_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
+            h: (ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
         };

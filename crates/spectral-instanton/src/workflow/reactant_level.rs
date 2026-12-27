@@ -10,10 +10,11 @@ use super::rate_constant::HARTREE_TO_WAVENUMBER;
 use super::{
     cold_options, Formula, RateFormula, RateRecord, SurfaceSnapshot, WorkflowConfig, WorkflowReport,
 };
+use crate::bend::{straight_orbit_over_bend, BendSettings};
 use crate::cbe::saddle_modes;
 use crate::cold::system_motion;
 use crate::spectral::PI;
-use crate::uniform_rate::{Energies, Threshold, UNTOUCHED};
+use crate::uniform_rate::{Energies, Reach, Threshold, UNTOUCHED};
 use crate::{cold_ln_kappa_with_options, ColdSystem, OwnOrbit, Pes, SiError};
 
 /// Smallest change of `ln κ` that is worth a sentence.
@@ -120,7 +121,7 @@ pub(super) fn cut<P: Pes>(
     }
     let started = Instant::now();
     let mut threshold: Option<Result<Threshold, String>> = None;
-    let mut solved: Vec<(f64, Result<OwnOrbit, String>)> = Vec::new();
+    let mut solved: Vec<((Reach, f64), Result<OwnOrbit, String>)> = Vec::new();
     for row in &mut report.results {
         if row.recommended.is_none() {
             continue;
@@ -130,12 +131,12 @@ pub(super) fn cut<P: Pes>(
             level_bar_hartree: level.bar,
             ..LevelSummary::default()
         };
-        let own = row.uniform.as_ref().and_then(|uniform| uniform.own);
         let kelvin = super::effective_temperature(config, row.temperature_k);
+        let (own, whole) = orbit_of(row);
         let energies = match (known(level, kelvin), own) {
             (Err(reason), _) => Err(reason),
-            (Ok(()), None) => match whole_rate(row) {
-                Ok(()) => {
+            (Ok(()), None) => match whole {
+                Ok(_) => {
                     summary.refusal = Some("this temperature has no orbit of its own".to_string());
                     row.reactant_level = Some(summary);
                     continue;
@@ -143,7 +144,6 @@ pub(super) fn cut<P: Pes>(
                 Err(reason) => Err(reason.to_string()),
             },
             (Ok(()), Some(own)) => {
-                let whole = whole_rate(row);
                 let (energies, calls) = counted(pes, &mut monitor, |pes| {
                     let threshold = threshold.get_or_insert_with(|| {
                         against(pes, system, level.energy, &own, row.temperature_k, config)
@@ -152,18 +152,22 @@ pub(super) fn cut<P: Pes>(
                     let threshold = threshold
                         .as_ref()
                         .map_err(|reason| SiError::runtime(reason.clone()))?;
-                    if let Err(reason) = whole {
-                        let plain = threshold.of_one_orbit(&own)?;
-                        return Ok(Found::Plain(plain, reason));
-                    }
-                    let energies = threshold.energies(&own, |ratio| {
-                        let known = solved.iter().find(|(at, _)| *at == ratio);
+                    let reach = match whole {
+                        Ok(reach) => reach,
+                        Err(reason) => {
+                            let plain = threshold.of_one_orbit(&own)?;
+                            return Ok(Found::Plain(plain, reason));
+                        }
+                    };
+                    let energies = threshold.energies(&own, reach, |ratio| {
+                        let known = solved.iter().find(|(at, _)| *at == (reach, ratio));
                         let orbit = match known {
                             Some((_, orbit)) => orbit.clone(),
                             None => {
-                                let orbit = orbit_at(config, pes, system, threshold.beta_c, ratio)
+                                let beta_c = threshold.beta_c;
+                                let orbit = orbit_at(config, pes, system, reach, [beta_c, ratio])
                                     .map_err(|error| error.to_string());
-                                solved.push((ratio, orbit.clone()));
+                                solved.push(((reach, ratio), orbit.clone()));
                                 orbit
                             }
                         };
@@ -211,27 +215,42 @@ fn known(level: Level, kelvin: f64) -> Result<(), String> {
     ))
 }
 
-/// Whether the recommended rate is the one whose energies the orbit has.
-fn whole_rate(row: &RateRecord) -> Result<(), &'static str> {
+/// The orbit with the energies of the recommended rate, or the plain orbit of the
+/// row and why the energies of the recommended rate are not known.
+fn orbit_of(row: &RateRecord) -> (Option<OwnOrbit>, Result<Reach, &'static str>) {
+    let formula = row.recommended.as_ref().map(|best| best.formula);
+    let bent = matches!(
+        formula,
+        Some(Formula::BendIntegrated | Formula::UniformBendIntegrated)
+    );
+    let own = row.bend.as_ref().and_then(|bend| bend.own);
+    if bent && own.is_some() {
+        return (own, Ok(Reach::SoftMode));
+    }
+    let own = row.uniform.as_ref().and_then(|uniform| uniform.own);
     let gaussian = row.formula == Some(RateFormula::Gaussian);
-    match row.recommended.as_ref().map(|best| best.formula) {
-        Some(Formula::Plain | Formula::Uniform) if gaussian => Ok(()),
+    let whole = match formula {
+        Some(Formula::Plain | Formula::Uniform) if gaussian => Ok(Reach::Gaussian),
         Some(Formula::Plain | Formula::Uniform) => Err("the plain rate was refused"),
         _ => Err(
             "the rate is integrated over a mode across the orbit, and the energies of the \
              harmonic mode are not those of that rate",
         ),
-    }
+    };
+    (own, whole)
 }
 
 fn orbit_at<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
     system: &ColdSystem<'_>,
-    beta_c: f64,
-    ratio: f64,
+    reach: Reach,
+    [beta_c, ratio]: [f64; 2],
 ) -> Result<OwnOrbit, SiError> {
     let beta = beta_c * ratio;
+    if reach == Reach::SoftMode {
+        return straight_orbit_over_bend(pes, system, beta, &BendSettings::default());
+    }
     let rate = cold_ln_kappa_with_options(pes, system, beta, cold_options(config))?;
     OwnOrbit::new(pes, system, beta, beta_c, &rate)
 }
@@ -334,7 +353,12 @@ fn apply(row: &mut RateRecord, summary: &mut LevelSummary, energies: Energies, m
                 best.reason
             );
         }
-        best.formula = Formula::FromReactantLevel;
+        best.formula = match best.formula {
+            Formula::BendIntegrated | Formula::UniformBendIntegrated => {
+                Formula::BendIntegratedFromReactantLevel
+            }
+            _ => Formula::FromReactantLevel,
+        };
     }
     let part = energies.rest.threshold;
     let warning = if energies.below {

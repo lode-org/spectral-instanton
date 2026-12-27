@@ -1,4 +1,5 @@
-use super::{Energies, OwnOrbit, Threshold};
+use super::{Energies, OwnOrbit, Reach, Threshold};
+use super::super::{ChirpMap, ColdMap, Orbit};
 use crate::spectral::PI;
 use crate::{cold_ln_kappa, ColdSystem, Pes, PesDeriv, SiError, KB_DEFAULT};
 
@@ -41,6 +42,10 @@ impl Wells {
     }
 
     fn rate(&mut self, kelvin: f64) -> Result<(OwnOrbit, Energies), SiError> {
+        self.rate_for(Reach::Gaussian, kelvin)
+    }
+
+    fn rate_for(&mut self, reach: Reach, kelvin: f64) -> Result<(OwnOrbit, Energies), SiError> {
         let [top, _, curvature] = self.at(0.0);
         let beta_c = 2.0 * PI / (-curvature).sqrt();
         let system = ColdSystem {
@@ -62,7 +67,7 @@ impl Wells {
             frequencies: vec![],
             half_rotations: 0.0,
         };
-        let energies = threshold.energies(&own, solve)?;
+        let energies = threshold.energies(&own, reach, solve)?;
         Ok((own, energies))
     }
 }
@@ -126,4 +131,51 @@ fn a_warm_rate_is_left_alone() {
     assert!(energies.mean > super::UNTOUCHED * energies.spread);
     assert_eq!((energies.shift, energies.rest.total()), (0.0, 0.0));
     assert!(energies.orbits_at.is_empty() && !energies.below);
+}
+
+#[test]
+fn an_integral_over_a_soft_mode_is_cut_from_farther_above_the_level() {
+    let mut wells = Wells::new(0.0);
+    let kelvin = 145.0;
+    let (_, energies) = wells.rate(kelvin).expect("rate");
+    let above = energies.mean / energies.spread;
+    assert!(above > super::INTEGRATED, "{above}");
+    assert!(energies.orbits_at.is_empty());
+    let (_, energies) = wells.rate_for(Reach::SoftMode, kelvin).expect("rate");
+    assert!(!energies.orbits_at.is_empty(), "{energies:?}");
+}
+
+/// The gap and the depth from the path alone, on both kinds of angle.
+#[test]
+fn an_orbit_with_its_own_rate_put_on_it_is_the_same_orbit() {
+    for kelvin in [250.0, 60.0] {
+        let mut wells = Wells::new(100.0);
+        let [top, _, curvature] = wells.at(0.0);
+        let (beta, beta_c) = (1.0 / (KB_DEFAULT * kelvin), 2.0 * PI / (-curvature).sqrt());
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: top,
+            molecule: false,
+            periodic: false,
+        };
+        let rate = cold_ln_kappa(&mut wells, &system, beta).expect("rate");
+        let own = OwnOrbit::new(&mut wells, &system, beta, beta_c, &rate).expect("orbit");
+        let map = ChirpMap::from_parts(
+            rate.map == ColdMap::Plain,
+            rate.theta_star,
+            rate.sigma,
+            rate.amplitude_mode,
+            rate.amplitude,
+        )
+        .expect("map");
+        let orbit = Orbit::new(&rate.coeff, rate.k_count, map);
+        let value = [rate.log_kappa, rate.bar];
+        let again =
+            OwnOrbit::with_rate(&mut wells, &system, [beta, beta_c], &orbit, value).expect("orbit");
+        assert!((again.action_gap / own.action_gap - 1.0).abs() < 1.0e-7);
+        assert!((again.slope - own.slope).abs() < 1.0e-6);
+        assert!((again.h - own.h).abs() < 1.0e-6);
+        assert_eq!(again.ln_kappa, own.ln_kappa);
+    }
 }

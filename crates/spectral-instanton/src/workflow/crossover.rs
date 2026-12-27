@@ -133,6 +133,8 @@ pub enum Formula {
     /// The plain or the uniform rate without the energies below the lowest
     /// level of the reactants.
     FromReactantLevel,
+    /// The same of a rate that is integrated over the bend.
+    BendIntegratedFromReactantLevel,
 }
 
 impl Formula {
@@ -145,6 +147,7 @@ impl Formula {
             Self::UniformBendIntegrated => "uniform-bend-integrated",
             Self::UniformRotationIntegrated => "uniform-rotation-integrated",
             Self::FromReactantLevel => "from-reactant-level",
+            Self::BendIntegratedFromReactantLevel => "bend-integrated-from-reactant-level",
         }
     }
 }
@@ -316,6 +319,9 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         (Some(Formula::Uniform), Some(uniform), _) => (uniform.ln_kappa?, uniform.bar.numerical),
         (Some(Formula::FromReactantLevel), Some(uniform), _) => {
             (row.recommended.as_ref()?.ln_kappa, uniform.bar.numerical)
+        }
+        (Some(Formula::BendIntegratedFromReactantLevel), _, Some((_, _, bar))) => {
+            (row.recommended.as_ref()?.ln_kappa, Some(bar))
         }
         (
             Some(Formula::UniformBendIntegrated | Formula::UniformRotationIntegrated),

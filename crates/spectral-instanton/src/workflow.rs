@@ -531,6 +531,9 @@ pub struct BendSummary {
     pub evaluations: IntegralEvaluations,
     /// Why there is no integrated rate next to a Gaussian one.
     pub refusal: Option<String>,
+    /// The straight orbit with the integrated rate on it.
+    #[serde(skip)]
+    pub(crate) own: Option<crate::OwnOrbit>,
 }
 
 /// How far the bend would move the rate: the plain one, from a small part of the
@@ -634,6 +637,7 @@ impl BendSummary {
                 hessians: None,
             },
             refusal: None,
+            own: rate.own.clone().ok(),
         }
     }
 }
@@ -4728,6 +4732,7 @@ mod tests {
             beads: [256, 512],
             forces: 1000,
             hvps: 5000,
+            own: Err(SiError::runtime("no orbit")),
         }
     }
 

@@ -25,6 +25,9 @@ use crate::spectral::{log_two_sinh, PI};
 pub const UNTOUCHED: f64 = 3.0;
 /// Distance below which the energies are integrated.
 const INTEGRATED: f64 = 2.0;
+/// Spreads by which one orbit can miss the mean energy of a rate that is
+/// integrated over a soft mode.
+const SOFT_MARGIN: f64 = 1.0;
 /// Orbits for the integral lie at `β/β_c` of `FIRST STEP^j`, so that several
 /// temperatures share them.
 const FIRST: f64 = 1.06;
@@ -61,6 +64,18 @@ pub struct Threshold {
     pub frequencies: Vec<f64>,
     /// Half the number of rotations of the saddle.
     pub half_rotations: f64,
+}
+
+/// What the prefactor of the orbits holds. It decides how close to the level the
+/// mean energy that one orbit shows has to be for the integral.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Reach {
+    /// The Gaussian fluctuations.
+    Gaussian,
+    /// An integral over a soft mode. It changes fast with the temperature,
+    /// which one orbit does not show, so the integral also runs
+    /// [`SOFT_MARGIN`] further out.
+    SoftMode,
 }
 
 /// What the integral leaves open. None is a bound.
@@ -319,6 +334,7 @@ impl Threshold {
     pub fn energies(
         &self,
         orbit: &OwnOrbit,
+        reach: Reach,
         solve: impl FnMut(f64) -> Result<OwnOrbit, SiError>,
     ) -> Result<Energies, SiError> {
         let [mean, spread] = self.of_one_orbit(orbit)?;
@@ -336,10 +352,14 @@ impl Threshold {
             orbits_at: Vec::new(),
             refusal: None,
         };
-        if known && z >= UNTOUCHED {
+        let (untouched, integrated) = match reach {
+            Reach::Gaussian => (UNTOUCHED, INTEGRATED),
+            Reach::SoftMode => (UNTOUCHED + SOFT_MARGIN, UNTOUCHED + SOFT_MARGIN),
+        };
+        if known && z >= untouched {
             return Ok(energies);
         }
-        if !known || z < INTEGRATED {
+        if !known || z < integrated {
             match self.integrate(orbit, solve, &mut energies) {
                 Ok(()) => return Ok(energies),
                 Err(error) if known => energies.refusal = Some(error.to_string()),

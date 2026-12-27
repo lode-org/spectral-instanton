@@ -62,6 +62,7 @@ use crate::trace::{SolverEvent, SolverTraceSink};
 
 mod checkpoint;
 mod jacobi;
+mod kick;
 mod onset;
 
 use checkpoint::{
@@ -727,8 +728,8 @@ pub struct ColdRate {
     /// Estimate combining determinant extrapolation (`det_bar`, excluding
     /// determinant-leg roundoff), the share of the orbit (`orbit_bar`),
     /// nominal floating-point roundoff and the rotational backward-error
-    /// estimate on `log_rot` (`roundoff_bar`), and any verified reflection
-    /// tolerance (`symmetry_bar`); this is not an enclosure of every numerical
+    /// estimate on `log_rot` (`roundoff_bar`), any verified reflection
+    /// tolerance (`symmetry_bar`), and all of `kicks_left_out`; this is not an enclosure of every numerical
     /// error.
     pub bar: f64,
     /// A-posteriori Romberg extrapolation step estimate in `ln det`, excluding
@@ -751,6 +752,13 @@ pub struct ColdRate {
     /// ones, mirrored. `None` for a rate from a checkpoint, which does not
     /// store them.
     pub kicks: Option<Vec<ForceKick>>,
+    /// Change of `ln κ` by the kicks that `log_det` does not hold, because the
+    /// orbit turns round so close to the crease that the harmonic fluctuations
+    /// do not describe them, or because the determinant of this route takes none.
+    /// The change is measured where the route can take them, and an upper
+    /// estimate of it otherwise. `bar` holds all of it. `None` where no kick is left out, and
+    /// for a rate from a checkpoint.
+    pub kicks_left_out: Option<f64>,
     /// Error that the distance of the point from the orbit leaves in `ln κ`,
     /// or the tolerance where that is larger. It is measured with the last
     /// correction of the fixed-β corrector, unless the distance is too small to
@@ -3385,6 +3393,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             point,
             local,
             None,
+            &kick::Kicks::default(),
             MorseResolution::Nested,
         )?;
         self.counter.hessian = self
@@ -6323,6 +6332,7 @@ fn projected_morse_index<P: Pes>(
     point: &Point,
     local: &Local,
     measured: Option<&NodalCurvature>,
+    kicks: &kick::Kicks,
     resolution: MorseResolution,
 ) -> Result<ProjectedMorse, SiError> {
     let d = masses.len();
@@ -6366,6 +6376,7 @@ fn projected_morse_index<P: Pes>(
             weighted[column * n + row] = mean;
         }
     }
+    kicks.add_to_variation(&mut weighted, k_count, local.grid.map, masses);
     let raw_values = linalg::eigvalsh_values(&weighted, n)?;
     let mut projected = project_symmetric(&weighted, n, &rigid);
     let mut scale = 0.0_f64;
@@ -7653,6 +7664,7 @@ pub(crate) fn cold_path<P: Pes>(
         &orbit.point,
         &orbit.local,
         None,
+        &kick::Kicks::default(),
         MorseResolution::Discrete,
     )?;
     if index_one_count != 1 {
@@ -12534,6 +12546,22 @@ fn finish_with_hill<P: Pes>(
         && determinant == ColdDeterminant::UniformStormer
         && curvature != ColdCurvature::Carried
         && NodeHessians::pays(pes);
+    // Only the Störmer rule takes a kick at a node of its own.
+    let kicked = fluctuation == ColdFluctuation::Shooting
+        && determinant == ColdDeterminant::UniformStormer
+        && sector_options.integrator == sector_det::SymplecticIntegrator::StormerTwoStep;
+    pes.set_phase(Phase::Hill);
+    let mut kicks = kick::Kicks::find(
+        pes,
+        system,
+        &crate::step_error::Orbit::new(&point.coeff, point.k_count, local.grid.map),
+        beta,
+        tol,
+    );
+    if !kicked {
+        kicks.take_none();
+    }
+    pes.set_phase(Phase::Orbit);
     let mut turns_freely = NodeHessians::<P>::turns_freely(pes, system.molecule);
     let mut at_nodes: Option<NodalCurvature> = None;
     let shooting_index = match fluctuation {
@@ -12583,6 +12611,7 @@ fn finish_with_hill<P: Pes>(
                         point,
                         local,
                         at_nodes.as_ref(),
+                        &kicks,
                         resolution,
                     );
                     if let (true, Ok(index)) = (reads_nodes, &mut assembled) {
@@ -12606,6 +12635,7 @@ fn finish_with_hill<P: Pes>(
                             point,
                             local,
                             at_nodes.as_ref(),
+                            &kicks,
                             resolution,
                         ) {
                             Ok(mut index) => {
@@ -12935,11 +12965,31 @@ fn finish_with_hill<P: Pes>(
     } else {
         map.theta_star / omega
     };
-    let n_star = if quarter {
+    let mut n_star = if quarter {
         (coarse / 2) as f64
     } else {
         (tau_kink / half * coarse as f64).round()
     };
+    // The cosines give the acceleration of the orbit beside a jump of the force
+    // badly, so the two halves do not meet there.
+    let crossed = kicks.times(map, omega)?;
+    // A reflection matches in the middle, and is not used with a kick.
+    if !crossed.is_empty() && (!quarter || kicks.any(true)) {
+        let clear = |n: f64| {
+            (crossed.iter())
+                .map(|tau| (tau / half * coarse as f64 - n).abs())
+                .fold(f64::INFINITY, f64::min)
+        };
+        let nearest = n_star;
+        n_star = (1..coarse)
+            .map(|n| n as f64)
+            .min_by(|a, b| {
+                let cost = |n: f64| ((1.0 - clear(n)).max(0.0), (n - nearest).abs());
+                let (a, b) = (cost(*a), cost(*b));
+                a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+            })
+            .unwrap_or(nearest);
+    }
     let tau_star = n_star * half / coarse as f64;
     let to_basis = |v: &[f64]| -> Vec<f64> {
         (0..dim)
@@ -13096,6 +13146,10 @@ fn finish_with_hill<P: Pes>(
             precise: strict,
         })
     };
+    let kicks_on =
+        |coeff: &[f64], all: bool| kicks.on(coeff, k_count, map, omega, masses, all, to_basis);
+    let kicks_here = kicks_on(coeff, false)?;
+    let mut kicks_left_out = None;
     // A corner of the curvature at which the determinant was matched.
     let mut corner = None;
     let panel_determinant = |pes: &mut NodeHessians<'_, P>,
@@ -13178,6 +13232,15 @@ fn finish_with_hill<P: Pes>(
                         sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
                     };
                     let mut ratio = |options| {
+                        if !kicks_here.is_empty() {
+                            return sector_det::sector_ratio_with_kicks(
+                                &problem,
+                                &mut *pes,
+                                tol,
+                                options,
+                                &kicks_here,
+                            );
+                        }
                         if let Some(tau) = corner {
                             return at_corner(&mut *pes, options, tau);
                         }
@@ -13223,6 +13286,21 @@ fn finish_with_hill<P: Pes>(
                     } else {
                         removed?
                     };
+                    if kicks.any(false) {
+                        let other = kicks_on(coeff, true).and_then(|all| {
+                            sector_det::sector_ratio_with_kicks(
+                                &problem,
+                                &mut *pes,
+                                tol,
+                                sector_options,
+                                &all,
+                            )
+                        });
+                        kicks_left_out = Some(match other {
+                            Ok(other) => (other.raw - det.raw).abs(),
+                            Err(_) => kicks.most_left_out(masses, beta),
+                        });
+                    }
                     det.products = pes.products - asked;
                     product_change = det.product_change;
                     det
@@ -13312,7 +13390,7 @@ fn finish_with_hill<P: Pes>(
         index_hvps + pes.products
     } else {
         det_hvps
-    };
+    } + kicks.calls.products;
     let node_gradients = pes.gradients;
     let measured = local
         .correction
@@ -13378,7 +13456,7 @@ fn finish_with_hill<P: Pes>(
                     pes,
                     panels,
                     sector_options,
-                    [&[], &[]],
+                    [&kicks_here, &kicks_on(&before, false)?],
                 )?
             };
             (orbit_error(change + rest, correction.distance())?, products)
@@ -13401,7 +13479,8 @@ fn finish_with_hill<P: Pes>(
             && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
     }) {
         let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
-        if let Some(orbit) = moved {
+        if let Some(mut orbit) = moved {
+            orbit.forces += kicks.calls.forces;
             // The wrapper above is rebuilt on the surface underneath, so a
             // corrected orbit does not nest another NodeHessians.
             return finish_with_hill(
@@ -13515,6 +13594,11 @@ fn finish_with_hill<P: Pes>(
         }
         Err(error) => return Err(error),
     };
+    // The value steps by this much where the orbit starts to take the kick, and
+    // the bars on both sides of the step have to meet. It refuses no rate.
+    let kicks_left_out =
+        kicks_left_out.or_else(|| (kicks.any(false)).then(|| kicks.most_left_out(masses, beta)));
+    let bar = bar + kicks_left_out.unwrap_or(0.0);
     let hvps = saddle
         .products
         .checked_add(orbit_hvps)
@@ -13531,14 +13615,16 @@ fn finish_with_hill<P: Pes>(
             .checked_add(verified.forces)
             .ok_or_else(|| SiError::runtime("the symmetry verification force count overflowed"))?,
         None => orbit_forces,
-    } + node_gradients;
+    } + node_gradients
+        + kicks.calls.forces;
     let rate = ColdRate {
         log_kappa,
         bar,
         det_bar: split.det_bar,
         continuum_estimate,
         product_change,
-        kicks: Some(Vec::new()),
+        kicks: Some(kicks.taken()),
+        kicks_left_out,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -14829,6 +14915,7 @@ fn read_rate(
         continuum_estimate: None,
         product_change: None,
         kicks: None,
+        kicks_left_out: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -20687,6 +20774,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             kicks: None,
+            kicks_left_out: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -24188,6 +24276,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             kicks: None,
+            kicks_left_out: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -26016,9 +26105,11 @@ pub(crate) mod tests {
     /// jump of the force its search stops while the cosine series still falls
     /// slowly. It left out the correction for the added cosines and was off by
     /// 7.5e-5 with a bar of 5.1e-5. What the later cosines add is in the bar
-    /// now, and a bar above the target refuses no rate here. The reference is
-    /// the same ladder from 384 cosines. It lacks the jump in the determinant as
-    /// this rate does: the quadrature of the periodic orbit gives 1.593306.
+    /// now, and a bar above the target refuses no rate here. The orbit turns
+    /// round next to the jump, so the determinant leaves it out: the same ladder
+    /// from 384 cosines gives 1.568403, and the quadrature of the periodic orbit
+    /// 1.593306. The bar holds that difference, and beside it what the cosines
+    /// leave.
     #[test]
     fn a_ladder_rate_behind_a_jump_holds_what_its_cosines_leave() -> Result<(), SiError> {
         let (opacity, crossover, kelvin) = (1.5345, 1182.201, 1116.4035);
@@ -26035,13 +26126,144 @@ pub(crate) mod tests {
         let rate = cold_ladder(&mut surface, &system, &betas, ColdLadderRoute::BetaRecycled)
             .pop()
             .expect("a row for each temperature")?;
+        let left_out = rate.kicks_left_out.expect("a jump beside a turning point");
+        let rest = rate.bar - left_out;
         let error = (rate.log_kappa - 1.568_403).abs();
-        assert!(error <= rate.bar, "{error:e} against {:e}", rate.bar);
+        assert!(error <= rest, "{error:e} against {rest:e}");
         assert!(
-            rate.bar > ColdOptions::default().ln_kappa_target && rate.bar < 5e-4,
-            "{:e}",
+            rest > ColdOptions::default().ln_kappa_target && rest < 5e-4,
+            "{rest:e}"
+        );
+        let error = (rate.log_kappa - 1.593_306).abs();
+        assert!(error <= rate.bar, "{error:e} against {:e}", rate.bar);
+        Ok(())
+    }
+
+    /// As the temperature falls, the orbit goes further past the jump of the
+    /// force, and from one width of the fluctuations on the determinant takes
+    /// the kick. The value steps there by the size of the kick, and what it
+    /// steps by is in the bar of the rows before. So no row contradicts the
+    /// quadrature of the periodic orbit with the jump, nor two rows beside the
+    /// step each other.
+    #[test]
+    fn a_scan_across_the_limit_of_the_kick_does_not_contradict_itself() -> Result<(), SiError> {
+        let opacity = 6.0;
+        let barrier = SteepGaussian::new(1.0, 0.0, opacity);
+        let mut surface = JumpingBarrier {
+            past: -0.2 * barrier.width,
+            jump: 0.0123 * barrier.height / barrier.width,
+            barrier,
+        };
+        let system = surface.barrier.system();
+        let mut last: Option<(bool, f64, f64)> = None;
+        let mut steps = 0;
+        for (ratio, exact, kicks) in [
+            (1.2, 2.423_435_2, 0),
+            (1.33, 2.709_843_8, 0),
+            (1.345, 2.750_179_7, 1),
+            (1.5, 3.235_324_7, 1),
+            (1.7, 3.999_927_0, 1),
+        ] {
+            let rate = cold_ln_kappa(&mut surface, &system, ratio * opacity)?;
+            let error = rate.log_kappa - exact;
+            assert!(error.abs() <= rate.bar, "{ratio}: {error:e} {:e}", rate.bar);
+            assert_eq!(rate.kicks.as_ref().map(Vec::len), Some(kicks), "{ratio}");
+            let taken = kicks > 0;
+            assert_eq!(rate.kicks_left_out.is_some(), !taken, "{ratio}");
+            assert!(rate.bar >= rate.kicks_left_out.unwrap_or(0.0));
+            if let Some((_, before, bar)) = last.filter(|(before, ..)| *before != taken) {
+                steps += 1;
+                let step = (error - before).abs();
+                assert!(step > 10.0 * rate.bar, "no step: {step:e}");
+                assert!(step <= bar + rate.bar, "{step:e} against {bar:e}");
+            }
+            last = Some((taken, error, rate.bar));
+        }
+        assert_eq!(steps, 1);
+        Ok(())
+    }
+
+    /// [`JumpingBarrier`] along a direction that is no axis, with a harmonic
+    /// vibration across it.
+    struct TurnedJump {
+        along: JumpingBarrier,
+        stiffness: f64,
+    }
+
+    impl TurnedJump {
+        const AXES: [[f64; 2]; 2] = [[0.8, 0.6], [-0.6, 0.8]];
+    }
+
+    impl Pes for TurnedJump {
+        fn evaluate(&mut self, xs: &[f64], n: usize, _dof: usize, deriv: u8) -> PesDeriv {
+            let [path, across] = Self::AXES
+                .map(|axis| -> Vec<f64> { xs.chunks(2).map(|x| dot(x, &axis)).collect() });
+            let mut out = self.along.evaluate(&path, n, 1, deriv);
+            for (energy, y) in out.energy.iter_mut().zip(&across) {
+                *energy += 0.5 * self.stiffness * y * y;
+            }
+            out.gradient = out.gradient.map(|slopes| {
+                (slopes.iter().zip(&across))
+                    .flat_map(|(slope, y)| {
+                        [0, 1].map(|i| {
+                            slope * Self::AXES[0][i] + self.stiffness * y * Self::AXES[1][i]
+                        })
+                    })
+                    .collect()
+            });
+            out
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let [path, across] = Self::AXES.map(|axis| dot(v, &axis));
+            let mut out = self.along.directional(&[dot(x, &Self::AXES[0])], &[path])?;
+            let turned = |along: f64, across: f64| {
+                [0, 1]
+                    .map(|i| along * Self::AXES[0][i] + across * Self::AXES[1][i])
+                    .to_vec()
+            };
+            out.value = turned(out.value[0], self.stiffness * across);
+            out.cubic = turned(out.cubic[0], 0.0);
+            out.quartic = turned(out.quartic[0], 0.0);
+            out.scale = out.scale.max(self.stiffness * across.abs());
+            Ok(out)
+        }
+    }
+
+    /// A vibration that the barrier does not couple to leaves the rate as it is,
+    /// also where the jump of the force lies along no coordinate.
+    #[test]
+    fn a_kick_across_no_axis_gives_the_rate_of_one_dimension() -> Result<(), SiError> {
+        let opacity = 6.0;
+        let barrier = SteepGaussian::new(1.0, 0.0, opacity);
+        let system = ColdSystem {
+            masses: &[1.0, 1.0],
+            x_ts: &[0.0, 0.0],
+            ..barrier.system()
+        };
+        let mut surface = TurnedJump {
+            along: JumpingBarrier {
+                past: -0.2 * barrier.width,
+                jump: 0.0123 * barrier.height / barrier.width,
+                barrier,
+            },
+            stiffness: 4.0,
+        };
+        let rate = cold_ln_kappa(&mut surface, &system, 1.5 * opacity)?;
+        let error = (rate.log_kappa - 3.235_324_7).abs();
+        assert!(
+            error <= rate.bar && rate.bar < 5e-4,
+            "{error:e} {:e}",
             rate.bar
         );
+        let kicks = rate.kicks.unwrap_or_default();
+        assert_eq!(kicks.len(), 1);
+        let across = dot(&kicks[0].jump, &TurnedJump::AXES[1]);
+        assert!(across.abs() < 1e-6 * dot(&kicks[0].jump, &TurnedJump::AXES[0]).abs());
         Ok(())
     }
 
@@ -27357,6 +27579,7 @@ pub(crate) mod tests {
                 continuum_estimate,
                 product_change,
                 kicks,
+                kicks_left_out,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -27431,6 +27654,7 @@ pub(crate) mod tests {
             }
             assert_eq!(*product_change, None);
             assert_eq!(*kicks, Some(Vec::new()));
+            assert_eq!(*kicks_left_out, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
             assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {
@@ -31110,6 +31334,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             kicks: None,
+            kicks_left_out: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -32822,6 +33047,7 @@ pub(crate) mod tests {
                 &orbit.point,
                 &orbit.local,
                 None,
+                &kick::Kicks::default(),
                 MorseResolution::Discrete,
             )?;
         assert_eq!(discrete_index, 1);
@@ -32835,6 +33061,7 @@ pub(crate) mod tests {
                 &orbit.point,
                 &orbit.local,
                 None,
+                &kick::Kicks::default(),
                 MorseResolution::Nested,
             )?;
         assert_eq!(nested_index, 1);
@@ -32892,6 +33119,7 @@ pub(crate) mod tests {
             &orbit.point,
             &orbit.local,
             None,
+            &kick::Kicks::default(),
             MorseResolution::Discrete,
         )?;
         assert_eq!(rigid_result.0, 0);
@@ -32926,6 +33154,7 @@ pub(crate) mod tests {
                 &orbit.point,
                 &orbit.local,
                 None,
+                &kick::Kicks::default(),
                 MorseResolution::Discrete,
             ) {
                 Err(SiError::Runtime(ref message)) => {
@@ -32945,6 +33174,7 @@ pub(crate) mod tests {
             &orbit.point,
             &orbit.local,
             None,
+            &kick::Kicks::default(),
             MorseResolution::Nested,
         )?;
         assert_ne!(wrong_index, 1);
@@ -33027,6 +33257,7 @@ pub(crate) mod tests {
             &point,
             &local,
             None,
+            &kick::Kicks::default(),
             MorseResolution::Discrete,
         ) {
             Err(SiError::UnresolvedMorse {

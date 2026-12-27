@@ -123,7 +123,17 @@ For each time-averaged curvature eigenvalue the analytic Matsubara product suppl
 
   The brackets are the mean over the period, $g(\tau)$ is the Green's function of $\Lambda$ without its kernel at equal times, and $\bar I$ is the mean inertia tensor. This is the residual weighted by the adjoint solution (Becker and Rannacher; Pierce and Giles). $\delta W$ is a difference of Hessians next to the orbit. A product of norms shows first whether the term can matter, and where it cannot no Hessian is measured. The uniform rates (=uniform_ln_kappa=, =cbe_ln_kappa=, =spectral_kappa_seeded=) add the size of the term to their bar and leave =ln κ= as it is; =orbit_response= holds its parts. At low temperature one eigenvalue, that of the distance between two kinks, is exponentially small. A first-order term $r$ then stands for $-\tfrac12\ln(1-2r)$, and the difference is part of the bar. From $|r|=\tfrac12$ on the residual leaves the sign of this eigenvalue open and the rate is refused.
 
-*Where the force jumps.* Some surfaces are put together from pieces that meet with the same energy and another gradient. The CBE surface has such a crease where the methyl group is planar. The orbit and its action come from the forces and are right there. The Hessians are smooth on both sides, so the determinant does not see the crease. With the jump $J$ of the gradient, the distance $s(\tau)$ of the orbit from the crease and the width $\sigma(\tau)$ of the fluctuations across it, the missing part is, at first order in $J$,
+*Where the force jumps.* Some surfaces are put together from pieces that meet with the same energy and another gradient. The CBE surface has such a crease where the methyl group is planar. The orbit and its action come from the forces and are right there. The Hessians are smooth on both sides and do not show the crease. The determinant takes it as a kick where the orbit goes across: in the time of the crossing the momentum $p$ of a fluctuation $y$ changes by
+
+\[
+\Delta p = \frac{J}{|n\cdot\dot x|}\, n\,(n\cdot y)
+\]
+
+in mass-weighted coordinates, with the unit normal $n$ of the crease and the velocity $\dot x$ of the orbit. The time steps of the determinant are divided at the crossing. The acceleration of the orbit jumps by the same amount, so its velocity stays an exact zero mode.
+
+The kick is right only where the fluctuations go straight across. Where the orbit turns round closer to the crease than their width $\sigma$, on either side, the determinant leaves the kick out, and the bar holds in full what it would have changed. On one-dimensional barriers with a crease the exact quantum rate was nearer to the rate with the kick in all 75 cases that went $1\sigma$ or more past the crease. Where the orbit turned within $0.05\sigma$ of it, that was so in 5 of 25. The value of a scan in temperature therefore steps where the orbit first reaches $1\sigma$, by an amount that the bars before the step hold.
+
+With the jump $J$ of the gradient, the distance $s(\tau)$ of the orbit from the crease and the width $\sigma(\tau)$ of the fluctuations across it, the whole effect of a crease on $\ln\kappa$ is, at first order in $J$,
 
 \[
 \Delta\ln\kappa = -\frac{J}{\hbar}\int_0^{\beta\hbar}\! d\tau\, \Big[\sigma\,\varphi(s/\sigma) - |s|\,\Phi(-|s|/\sigma)\Big] ,

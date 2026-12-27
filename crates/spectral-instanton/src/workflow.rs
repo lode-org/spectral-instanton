@@ -469,6 +469,15 @@ fn above_target(
              target"
                 .to_string()
         }
+        (Some(RateFormula::Gaussian), products)
+            if parts.kicks_left_out == Some(jump) && jump > products.unwrap_or(0.0) =>
+        {
+            format!(
+                "the orbit turns round next to a place where the force of the surface jumps. The \
+                 determinant leaves that jump out there, and it is worth {jump:.1e}, added after \
+                 the target was checked"
+            )
+        }
         (Some(RateFormula::Gaussian), products) if jump > products.unwrap_or(0.0) => format!(
             "the force of the surface jumps where the fluctuations of the orbit reach, which \
              leaves an estimated error of {jump:.1e}, added after the target was checked"
@@ -762,6 +771,11 @@ pub struct StoppingBar {
     /// found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_jump: Option<f64>,
+    /// Change of `ln κ` by the jumps on the orbit that the determinant leaves
+    /// out, because the orbit turns round closer to them than its fluctuations
+    /// are wide. `force_jump` is at least as large.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kicks_left_out: Option<f64>,
     /// Why the search for a jump of the force ended without an answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_jump_refusal: Option<String>,
@@ -780,9 +794,13 @@ impl StoppingBar {
         self.total = self.total.map(|total| total + error.unwrap_or(0.0));
     }
 
-    /// Add what [`jump_of_the_force`] found.
-    fn add_force_jump(&mut self, jump: Jump) {
-        self.total = self.total.map(|total| total + jump.part.unwrap_or(0.0));
+    /// Add what [`jump_of_the_force`] found. The bar of the rate already holds
+    /// the kicks that the determinant left out, and both are of one jump.
+    fn add_force_jump(&mut self, mut jump: Jump) {
+        let held = self.kicks_left_out.unwrap_or(0.0);
+        let part = jump.part.unwrap_or(0.0).max(held);
+        self.total = self.total.map(|total| total + (part - held));
+        jump.part = (part > 0.0).then_some(part);
         self.set_force_jump(jump);
     }
 
@@ -2807,6 +2825,8 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
+            force_jump: rate.kicks_left_out,
+            kicks_left_out: rate.kicks_left_out,
             ..StoppingBar::default()
         },
         evaluations: Evaluations {
@@ -6428,6 +6448,7 @@ mod tests {
                 symmetry: Some(1.25),
                 products: Some(0.0),
                 force_jump: None,
+                kicks_left_out: None,
                 force_jump_refusal: None,
                 interpolation: None,
                 target_met: Some(false),

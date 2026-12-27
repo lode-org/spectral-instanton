@@ -3391,10 +3391,20 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// The evaluation of `lifted`, a path on twice the cosines of the one behind
     /// `coarse`, and by how much its residual differs from the one there. The
     /// nodes of `coarse` are among the new ones and are not asked again.
-    fn doubled(&mut self, lifted: &Point, coarse: &Local) -> Result<(Local, f64), SiError> {
+    ///
+    /// A strict search takes all nodes in one evaluation. Its last corrections
+    /// are as small as the rounding of the residual, and the rounding of a sum in
+    /// two parts is another one.
+    fn doubled(
+        &mut self,
+        lifted: &Point,
+        coarse: &Local,
+        strict: bool,
+    ) -> Result<(Local, f64), SiError> {
         let grid = ChirpGrid::new(lifted.map, lifted.beta(), dealias_m(lifted.k_count))?;
         // A surface that answers from a fit of its own may have another one by now.
-        let fine = if grid.refines(&coarse.grid) && !self.pes.values_without_surface_calls() {
+        let known = !strict && !self.pes.values_without_surface_calls();
+        let fine = if known && grid.refines(&coarse.grid) {
             let eval = chirp::evaluate_between(
                 &lifted.coeff,
                 lifted.k_count,
@@ -8597,7 +8607,7 @@ fn correct_seeded_orbit<P: Pes>(
             map: corrected.point.map,
             beta_exact: None,
         };
-        let (fine, shift) = machine.doubled(&lifted, &corrected.local)?;
+        let (fine, shift) = machine.doubled(&lifted, &corrected.local, strict)?;
         if shift <= target {
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, strict)?;
             break;
@@ -10131,7 +10141,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
             map: corrected.point.map,
             beta_exact: corrected.point.beta_exact,
         };
-        let (fine, shift) = machine.doubled(&lifted, &corrected.local)?;
+        let (fine, shift) = machine.doubled(&lifted, &corrected.local, false)?;
         let within_target = shift <= target;
         if asymptotic_cosine_gate(within_target, doublings, shift, target, tol)? {
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, false)?;
@@ -10441,16 +10451,10 @@ fn cold_ln_kappa_tangent<P: Pes>(
                 map: corrected.point.map,
                 beta_exact: None,
             };
-            let (fine, shift) = machine.doubled(&lifted, &corrected.local)?;
+            let strict = options.certify.strict;
+            let (fine, shift) = machine.doubled(&lifted, &corrected.local, strict)?;
             if tangent_cosine_gate_accepts(shift <= target, doublings, extra_checked) {
-                break Some(machine.take_tail(
-                    corrected,
-                    lifted,
-                    fine,
-                    shift,
-                    tol,
-                    options.certify.strict,
-                )?);
+                break Some(machine.take_tail(corrected, lifted, fine, shift, tol, strict)?);
             }
             if shift <= target {
                 extra_checked = true;
@@ -11085,7 +11089,7 @@ fn march_to<P: Pes>(
                 // rung only starts the next step. The gradient at its nodes
                 // has its residual on the added cosines, with no further call.
                 let (fine, shift) = if terminal {
-                    let (mut fine, shift) = machine.doubled(&lifted, &c.local)?;
+                    let (mut fine, shift) = machine.doubled(&lifted, &c.local, strict)?;
                     // Carried Hessians steer the steps. The test that accepts
                     // an orbit asks the surface.
                     if machine.carry {
@@ -25961,10 +25965,12 @@ pub(crate) mod tests {
                     ..short
                 };
                 let before = machine.counter.gradient;
-                let (fine, shift) = machine.doubled(&lifted, &coarse)?;
+                let (fine, shift) = machine.doubled(&lifted, &coarse, false)?;
                 assert_eq!(machine.counter.gradient - before, coarse.grid.m as u64);
 
-                let all = machine.local(&lifted)?;
+                let before = machine.counter.gradient;
+                let (all, _) = machine.doubled(&lifted, &coarse, true)?;
+                assert_eq!(machine.counter.gradient - before, all.grid.nodes() as u64);
                 let coarse = lift(&coarse.rq, k_count, 2, 2 * k_count);
                 let rounding = 1e-13 * inf_norm(&all.rq_lam)?;
                 assert!(sup_abs_diff(&fine.rq, &all.rq)? <= rounding);

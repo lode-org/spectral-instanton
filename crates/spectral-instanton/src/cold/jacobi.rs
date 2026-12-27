@@ -474,7 +474,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 map: corrected.point.map,
                 beta_exact: corrected.point.beta_exact,
             };
-            let (fine, shift) = self.doubled(&lifted, &corrected.local)?;
+            let (fine, shift) = self.doubled(&lifted, &corrected.local, false)?;
             let gap_shift = (jacobi_gap(&fine, lifted.beta(), energy) - corrected.gap).abs();
             if !gap_shift.is_finite() {
                 return Err(SiError::runtime(

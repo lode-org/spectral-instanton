@@ -5,7 +5,7 @@
 //! Matsubara product and completed by the sinh tail of the mean curvature,
 //! is the same ratio `hill_log_ratio` returns in hill.py.
 
-use rgmin::vecops::{dot_slice, Acc};
+use rgmin::vecops::Acc;
 use rustfft::num_complex::Complex;
 
 use crate::error::{PrefactorRefusal, SiError};
@@ -1198,8 +1198,8 @@ impl PairFactors {
         fill(&mut self.a, cap, self.w_a);
         fill(&mut self.b, cap + n, self.w_b);
         let (a, b) = (&self.a, &self.b);
-        let above = dot_slice(&a[n..=cap], &b[..=cap - n]);
-        let below = dot_slice(&a[1..=cap], &b[n + 1..=cap + n]);
+        let above = linalg::dot(&a[n..=cap], &b[..=cap - n]);
+        let below = linalg::dot(&a[1..=cap], &b[n + 1..=cap + n]);
         let between: f64 = (0..n).map(|j| a[j] * b[n - j]).sum();
         above + below + between
     }

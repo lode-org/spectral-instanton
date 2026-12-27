@@ -4,28 +4,35 @@
 
 use crate::error::{SiError, SpdRefusal};
 use crate::outward::{div_up, neg_ln_one_minus_up};
-use rgmin::vecops;
-use rgsafemath_core::ln_certified;
+use rgsafemath_core::{dot2, dot_plain, ln_certified};
 
 pub const EPS: f64 = f64::EPSILON;
 
 /// Dot product of two vectors. A longer vector is cut to the length of the
 /// shorter one.
 ///
-/// The sum is compensated. [`rgmin::vecops::dot_slice`] splits each product
+/// The sum is compensated. [`rgsafemath_core::dot2`] splits each product
 /// exactly with a fused multiply-add and collects the rounding errors of the
 /// additions in a second word, so the result is the plain sum evaluated as if
-/// in twice the working precision. The same bits come out on every CPU.
+/// in twice the working precision. The same bits come out on every CPU. An
+/// overflow leaves the second word without a value, and the plain sum is the
+/// result.
 #[inline]
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
-    vecops::dot_slice(&a[..n], &b[..n])
+    let (a, b) = (&a[..n], &b[..n]);
+    let sum = dot2(a, b);
+    if sum.is_nan() {
+        dot_plain(a, b)
+    } else {
+        sum
+    }
 }
 
 /// Euclidean norm of a vector, the square root of the compensated [`dot`].
 #[inline]
 pub fn norm2(a: &[f64]) -> f64 {
-    vecops::nrm2_slice(a)
+    dot(a, a).sqrt()
 }
 
 pub fn to_col(a: &[f64], nrows: usize, ncols: usize) -> Vec<f64> {

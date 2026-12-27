@@ -243,14 +243,25 @@ fn apply(row: &mut RateRecord, summary: &mut LevelSummary, energies: Energies) {
         }
         best.formula = Formula::FromReactantLevel;
     }
-    if energies.below {
-        let warning = format!(
+    let part = energies.rest.threshold;
+    let warning = if energies.below {
+        Some(format!(
             "orbits lie below the lowest level of the reactants, so there is a well on both sides \
              of the barrier, or a mode across the orbit is soft. The energies below that level are \
              left out. A level of a well close to it can still raise or lower ln kappa by up to \
-             {:.2}, which the bar contains",
-            energies.rest.threshold
-        );
+             {part:.2}, which the bar contains"
+        ))
+    } else if best.bar.is_some_and(|bar| part > 0.5 * bar) {
+        Some(format!(
+            "much of this rate comes from energies close to the lowest level of the reactants. The \
+             orbits do not see the potential beside the barrier there. A level of a well close to \
+             that energy, or the reflection of slow reactants, can raise or lower ln kappa by up \
+             to {part:.2}, most of the bar"
+        ))
+    } else {
+        None
+    };
+    if let Some(warning) = warning {
         row.warning = Some(match row.warning.take() {
             Some(other) => format!("{other}. Also, {warning}"),
             None => warning,

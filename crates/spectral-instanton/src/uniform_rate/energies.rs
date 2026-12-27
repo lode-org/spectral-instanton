@@ -41,6 +41,8 @@ const LEAST_ORBITS: usize = 3;
 const POINTS: usize = 2000;
 /// Relative step in `β` of the derivatives.
 const DIFFERENCE: f64 = 1.0e-2;
+/// Largest energy, in spreads, at which the integral may end as if at the level.
+const AT_LEVEL: f64 = 1.0e-2;
 
 /// `N(E)` over the semiclassical one, for `energy` above the reactant level.
 /// The orbits do not see the potential outside the barrier. Next to the level
@@ -470,19 +472,34 @@ impl Threshold {
         let own = self.moments(&band, ratio)?;
         let unit = own.ln_rate();
         let ends = [range[0].ratio, range[range.len() - 1].ratio];
-        let [warmest, coldest] = ends.map(|end| self.moments(&band, end));
-        let (warmest, coldest) = (warmest?, coldest?);
+        let warmest = self.moments(&band, ends[0])?;
+        let last = self.rough(&range[range.len() - 1])?;
+        let mut coldest = self.moments(&band, ends[1]);
         let [warm, mut cold] = ends.map(f64::ln);
-        if coldest.mean < 0.0 {
+        // The polynomials can turn beyond the last energy that is needed.
+        let past = |here: &Result<Moments, SiError>| match here {
+            Ok(here) => here.mean < 0.0,
+            Err(_) => last.mean < 0.0,
+        };
+        let crosses = past(&coldest);
+        if crosses {
             let mut above = warm;
             for _ in 0..60 {
                 let middle = 0.5 * (above + cold);
-                if self.moments(&band, middle.exp())?.mean < 0.0 {
+                if past(&self.moments(&band, middle.exp())) {
                     cold = middle;
                 } else {
                     above = middle;
                 }
             }
+            cold = above;
+            coldest = self.moments(&band, cold.exp());
+        }
+        let coldest = coldest?;
+        if crosses && coldest.mean > AT_LEVEL * coldest.variance.sqrt() {
+            return Err(SiError::runtime(
+                "the energy of the orbits does not fall on cooling",
+            ));
         }
         let (quantum, width) = (self.quantum(), (cold - warm) / POINTS as f64);
         let mut sums = [0.0; 2];
@@ -502,9 +519,12 @@ impl Threshold {
         // Between nothing and this. The value takes the middle.
         let warmer = 0.5 * (warmest.ln_density(hot, beta) - unit).exp() / (beta - hot);
         let at_end = (coldest.ln_density(own_cold, beta) - unit).exp();
-        let [likely, most] = self
-            .colder(coldest, own_cold - beta)?
-            .map(|part| part * at_end);
+        let beyond = if crosses {
+            [0.0; 2]
+        } else {
+            self.colder(coldest, own_cold - beta)?
+        };
+        let [likely, most] = beyond.map(|part| part * at_end);
         let inside = sums[0] + likely + warmer;
         if !(sums[0] > 0.0 && inside.is_finite()) {
             return Err(SiError::runtime(
@@ -516,7 +536,7 @@ impl Threshold {
             threshold: 2.0 * (sums[1] / sums[0]).ln(),
             open: ((most - likely + warmer) / inside).ln_1p(),
             own,
-            below: coldest.mean < self.heat(own_cold) || own.mean < self.heat(beta),
+            below: last.mean < self.heat(own_cold) || own.mean < self.heat(beta),
         })
     }
 }

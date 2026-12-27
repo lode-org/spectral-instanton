@@ -729,6 +729,10 @@ pub struct ColdRate {
     /// `None` on the Dirichlet-to-Neumann route, which itemises its estimate
     /// in `dtn`, and on a rate read from a checkpoint older than the field.
     pub continuum_estimate: Option<f64>,
+    /// Part of `det_bar` charged for noise in the products of the determinant
+    /// and the saddle, zero where none was found. `None` on the
+    /// Dirichlet-to-Neumann route and on a rate read from a checkpoint.
+    pub det_noise: Option<f64>,
     /// Size of the change of `ln κ` when its products come from
     /// [`Pes::independent_product`], with a margin for what a part of them
     /// leaves open. It is no part of `bar`. `None` where it was not measured,
@@ -6829,6 +6833,44 @@ fn saddle_spectrum_bar(values: &[f64], enclosure: f64, beta: f64) -> Result<f64,
         return Err(SiError::runtime("the saddle spectrum bar is not finite"));
     }
     Ok(bar)
+}
+
+/// Standard deviation of `Σ ln 2 sinh(β√λ/2)` over the stable saddle
+/// eigenvalues for products with unit noise in each component.
+///
+/// To first order the sum changes by `Σ G_ij N_ij` with
+/// `G = Σ_k g_k u_k u_kᵀ`, `g_k` the slope in `λ_k` and `u_k = M^{-1/2} v_k`.
+/// The symmetrized noise `N` has the variance 1 on the diagonal and 1/2 beside
+/// it, so that change has the variance `‖G‖_F²`.
+fn saddle_spread(
+    values: &[f64],
+    vectors: &[Vec<f64>],
+    masses: &[f64],
+    beta: f64,
+) -> Result<f64, SiError> {
+    let modes: Vec<(f64, Vec<f64>)> = values
+        .iter()
+        .zip(vectors)
+        .filter(|(value, _)| **value > 0.0)
+        .map(|(value, vector)| {
+            let root = value.sqrt();
+            let slope = beta / (4.0 * root * (0.5 * beta * root).tanh());
+            let cartesian = vector.iter().zip(masses).map(|(v, m)| v / m.sqrt());
+            (slope, cartesian.collect())
+        })
+        .collect();
+    let mut variance = 0.0;
+    for (slope, mode) in &modes {
+        for (other_slope, other) in &modes {
+            variance += slope * other_slope * dot(mode, other).powi(2);
+        }
+    }
+    if !variance.is_finite() {
+        return Err(SiError::runtime(
+            "the spread of the saddle spectrum is not finite",
+        ));
+    }
+    Ok(variance.sqrt())
 }
 
 /// `cos θ ⊗ mode` expanded in the chirped basis of `map`.
@@ -13127,6 +13169,17 @@ fn finish_with_hill<P: Pes>(
             )
         }
     };
+    // The saddle is one more measurement with that noise.
+    let (det_bar, noise_bar) = match pes.product_noise() {
+        Some(size) => {
+            let spread = saddle_spread(&saddle.values, &saddle.vectors, masses, beta)?;
+            let noise = noise_bar.hypot(sector_det::NOISE_ROOM * size * spread);
+            sector_det::within_noise_limit(det_levels, noise)?;
+            (det_bar + (noise - noise_bar), noise)
+        }
+        None => (det_bar, noise_bar),
+    };
+    let det_noise = noise_bar;
     let mut saddle_again = 0;
     let product_change = match product_change {
         None => None,
@@ -13379,6 +13432,7 @@ fn finish_with_hill<P: Pes>(
         bar,
         det_bar: split.det_bar,
         continuum_estimate,
+        det_noise: Some(det_noise),
         product_change,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
@@ -14668,6 +14722,7 @@ fn read_rate(
         bar,
         det_bar,
         continuum_estimate: None,
+        det_noise: None,
         product_change: None,
         orbit_bar,
         roundoff_bar,
@@ -20542,6 +20597,7 @@ pub(crate) mod tests {
             bar: 1e-6,
             det_bar: 1e-8,
             continuum_estimate: None,
+            det_noise: None,
             product_change: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
@@ -24042,6 +24098,7 @@ pub(crate) mod tests {
             bar: 0.0,
             det_bar: 0.0,
             continuum_estimate: None,
+            det_noise: None,
             product_change: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
@@ -27146,6 +27203,7 @@ pub(crate) mod tests {
                 bar,
                 det_bar,
                 continuum_estimate,
+                det_noise,
                 product_change,
                 orbit_bar,
                 roundoff_bar,
@@ -27219,6 +27277,7 @@ pub(crate) mod tests {
             ] {
                 assert_finite(value, field);
             }
+            assert_eq!(*det_noise, Some(0.0));
             assert_eq!(*product_change, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
             assert!(continuum > 0.0 && continuum <= *det_bar);
@@ -30902,6 +30961,7 @@ pub(crate) mod tests {
             bar: 0.0,
             det_bar: 0.0,
             continuum_estimate: None,
+            det_noise: None,
             product_change: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
@@ -41651,6 +41711,44 @@ pub(crate) mod tests {
             .zip(&read)
             .fold(0.0_f64, |a, (x, y)| a.max((x - y).abs()));
         assert!(gap <= 1.0e-12 * scale, "gap {gap:.3e} scale {scale:.3e}");
+        Ok(())
+    }
+
+    /// Against differences of the sum along each independent entry of the noise.
+    #[test]
+    fn the_saddle_spread_is_what_noise_does_to_the_spectrum() -> Result<(), SiError> {
+        let masses = [1.0, 4.0, 2.0];
+        let hessian = [0.9, 0.2, 0.1, 0.2, 0.5, -0.3, 0.1, -0.3, -0.4];
+        let beta = 7.0;
+        let spectrum = |hessian: &[f64]| {
+            let weighted = ndarray::Array2::from_shape_fn((3, 3), |(a, b)| {
+                hessian[3 * a + b] / f64::sqrt(masses[a] * masses[b])
+            });
+            crate::chirped_hill::symmetric_eigh(weighted.view()).expect("a spectrum")
+        };
+        let sum = |hessian: &[f64]| -> Result<f64, SiError> {
+            let (values, _) = spectrum(hessian);
+            (values.iter().filter(|value| **value > 0.0))
+                .map(|value| spectral::log_two_sinh(0.5 * beta * value.sqrt()))
+                .sum()
+        };
+        let step = 1.0e-5;
+        let mut variance = 0.0;
+        for a in 0..3 {
+            for b in 0..=a {
+                let mut moved = [hessian; 2];
+                for (moved, step) in moved.iter_mut().zip([step, -step]) {
+                    moved[3 * a + b] += step;
+                    moved[3 * b + a] = moved[3 * a + b];
+                }
+                let slope = (sum(&moved[0])? - sum(&moved[1])?) / (2.0 * step);
+                variance += slope * slope * if a == b { 1.0 } else { 0.5 };
+            }
+        }
+        let (values, vectors) = spectrum(&hessian);
+        let vectors: Vec<Vec<f64>> = vectors.columns().into_iter().map(|v| v.to_vec()).collect();
+        let spread = saddle_spread(&values.to_vec(), &vectors, &masses, beta)?;
+        assert!((spread / variance.sqrt() - 1.0).abs() < 1e-7, "{spread}");
         Ok(())
     }
 

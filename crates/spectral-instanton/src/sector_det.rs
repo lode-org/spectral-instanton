@@ -6178,11 +6178,11 @@ where
                 }
             }
         }
-        let jump = crate::bend::dot(&slope, &slope);
+        let jump = linalg::dot(&slope, &slope);
         if !(jump.is_finite() && jump > 0.0) {
             return Ok(None);
         }
-        let shift = -crate::bend::dot(&slope, &value) / jump;
+        let shift = -linalg::dot(&slope, &value) / jump;
         if shift.abs() > width {
             return Ok(None);
         }

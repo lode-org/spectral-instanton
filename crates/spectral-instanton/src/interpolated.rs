@@ -26,7 +26,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{blue_norm2, dot2, Neumaier};
+use rgsafemath_core::{blue_norm2, gemv_dot2_colmajor, Neumaier};
 use serde::{Deserialize, Serialize};
 
 use crate::bound::publish_cold_split;
@@ -409,7 +409,7 @@ impl Path {
 pub(crate) struct HessianTable {
     nodes: Vec<f64>,
     weights: Vec<f64>,
-    /// The values of one matrix entry at all nodes side by side.
+    /// The Hessians one after another.
     entries: Vec<f64>,
 }
 
@@ -424,19 +424,22 @@ impl HessianTable {
         Ok(Self {
             weights: barycentric_weights(&nodes)?,
             nodes,
-            entries: (0..size)
-                .flat_map(|entry| measured.iter().map(move |hessian| hessian[entry]))
-                .collect(),
+            entries: measured.concat(),
         })
     }
 
     pub(crate) fn at(&self, place: f64) -> Result<Vec<f64>, SiError> {
         let cardinals = lagrange_cardinals(&self.nodes, &self.weights, place)?;
-        Ok(self
-            .entries
-            .chunks_exact(cardinals.len())
-            .map(|entry| dot2(entry, &cardinals))
-            .collect())
+        let nodes = cardinals.len();
+        let mut hessian = vec![0.0; self.entries.len() / nodes];
+        gemv_dot2_colmajor(
+            &self.entries,
+            hessian.len(),
+            nodes,
+            &cardinals,
+            &mut hessian,
+        );
+        Ok(hessian)
     }
 }
 
@@ -574,12 +577,12 @@ impl HessianFit {
             self.hessian = self.table.at(place)?;
             self.at = x.to_vec();
         }
-        Ok(Some(
-            self.hessian
-                .chunks_exact(v.len())
-                .map(|row| dot2(row, v))
-                .collect(),
-        ))
+        // The points have symmetric Hessians, so this one is symmetric to the last
+        // bit, and its columns are its rows.
+        let d = v.len();
+        let mut product = vec![0.0; d];
+        gemv_dot2_colmajor(&self.hessian, d, d, v, &mut product);
+        Ok(Some(product))
     }
 }
 

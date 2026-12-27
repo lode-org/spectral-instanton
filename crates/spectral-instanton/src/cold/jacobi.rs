@@ -448,6 +448,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         start_local: Local,
         energy: f64,
         tol: f64,
+        strict: bool,
     ) -> Result<EnergySolve, SiError> {
         let d = self.d();
         let mut target = tol / (start.coeff.len() as f64).sqrt();
@@ -474,7 +475,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 map: corrected.point.map,
                 beta_exact: corrected.point.beta_exact,
             };
-            let (fine, shift) = self.doubled(&lifted, &corrected.local, false)?;
+            let (fine, shift) = self.doubled(&lifted, &corrected.local, strict)?;
             let gap_shift = (jacobi_gap(&fine, lifted.beta(), energy) - corrected.gap).abs();
             if !gap_shift.is_finite() {
                 return Err(SiError::runtime(
@@ -844,7 +845,7 @@ pub fn jacobi_orbit<P: Pes>(
             )));
         }
         let (pred, local) = predict(&mut machine, &handoff, lam_max)?;
-        match machine.solve_energy(pred, local, energy, tol)? {
+        match machine.solve_energy(pred, local, energy, tol, options.certify.strict)? {
             EnergySolve::Solved(corrected, more) => {
                 doublings += more;
                 break *corrected;
@@ -1006,7 +1007,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             march_lams.extend_from_slice(&handoff.rung_lams);
             let energy = branch_energy(&mut machine, &handoff)?;
             let (pred, local) = predict(&mut machine, &handoff, lam_target)?;
-            match machine.solve_energy(pred, local, energy, tol)? {
+            match machine.solve_energy(pred, local, energy, tol, options.certify.strict)? {
                 EnergySolve::Solved(corrected, doublings) => {
                     doublings_total += doublings;
                     break *corrected;
@@ -1056,11 +1057,16 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             start.lam = lam_target;
             let start_local = machine.local(&start)?;
             let next_energy = curve.orbit.energy + delta_e;
-            let (corrected, doublings) =
-                match machine.solve_energy(start, start_local, next_energy, tol)? {
-                    EnergySolve::Solved(corrected, doublings) => (*corrected, doublings),
-                    EnergySolve::Rejected { .. } => break,
-                };
+            let (corrected, doublings) = match machine.solve_energy(
+                start,
+                start_local,
+                next_energy,
+                tol,
+                options.certify.strict,
+            )? {
+                EnergySolve::Solved(corrected, doublings) => (*corrected, doublings),
+                EnergySolve::Rejected { .. } => break,
+            };
             energy_updates += 1;
             let next_mismatch = (lam_target - corrected.point.lam).abs();
             if next_mismatch.partial_cmp(&mismatch.abs()) != Some(Ordering::Less) {

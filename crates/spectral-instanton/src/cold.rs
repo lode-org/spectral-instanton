@@ -11129,10 +11129,11 @@ fn march_to<P: Pes>(
                     beta_exact: None,
                 };
                 // The terminal rung evaluates the lifted orbit, which covers
-                // truncation and quadrature together. The orbit of an earlier
-                // rung only starts the next step. The gradient at its nodes
-                // has its residual on the added cosines, with no further call.
-                let (fine, shift) = if terminal {
+                // truncation and quadrature together, and a certified search
+                // does it on every rung. The orbit of another rung only starts
+                // the next step. The gradient at its nodes has its residual on
+                // the added cosines, with no further call.
+                let (fine, shift) = if terminal || strict {
                     let (mut fine, shift) = machine.doubled(&lifted, &c.local, strict)?;
                     // Carried Hessians steer the steps. The test that accepts
                     // an orbit asks the surface.
@@ -11169,7 +11170,7 @@ fn march_to<P: Pes>(
                     false
                 };
                 if residual_rung_holds(shift, target, slope_raise) {
-                    let Some(fine) = fine else {
+                    let Some(fine) = fine.filter(|_| terminal) else {
                         break Some(c);
                     };
                     let found = machine.take_tail(c, lifted, fine, shift, last_tol, strict)?;
@@ -11185,7 +11186,7 @@ fn march_to<P: Pes>(
                 // the fine Jacobian. It is never reused.
                 carried_diagnostic = None;
                 resume = true;
-                if let Some(fine) = &fine {
+                if let Some(fine) = fine.as_ref().filter(|_| terminal) {
                     target = (last_tol / (lifted.coeff.len() as f64).sqrt()).min(residual_cap);
                     let lifted_residual = inf_norm(&fine.rq)?;
                     if lifted_residual <= target && !strict && machine.interpolation.is_none() {

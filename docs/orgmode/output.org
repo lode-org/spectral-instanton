@@ -253,6 +253,8 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 ** =stopping_bar=
 All in units of =ln κ=. Each is null where the plain rate was refused. These are errors of the calculation. The error of the approximation is usually far larger, and only =recommended.bar= and =uniform.bar= estimate it.
 
+The command propagates the whole half period, so =symmetry= is zero in its rows. Only the library can reflect one half of the propagation in the place of the other (=QuarterSymmetry::Auto=). There it is the error that this leaves in the determinant, measured on the three coarsest grids by propagating both halves.
+
 | Field         | Meaning                                                                                                                                |
 |---------------+----------------------------------------------------------------------------------------------------------------------------------------|
 | =total= | An estimate that combines the six parts below. They add up to it. |

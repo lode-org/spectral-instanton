@@ -26,9 +26,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::bound::publish_cold_split;
 use crate::chirp::ChirpMap;
+use crate::cold::leave::{self, NearOrbit};
 use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
-use crate::orbit_hessians::{self, LastOrbit};
+use crate::orbit_hessians::{self, LastOrbit, Missed};
 use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
@@ -89,7 +90,9 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
     beta: f64,
     options: ColdOptions<'_>,
 ) -> Result<InterpolatedRate, SiError> {
-    interpolated_with_orbit(pes, system, beta, options, |_, _, _| Ok(()))
+    interpolated_with_orbit(pes, system, beta, options, Missed::Searched, |_, _, _| {
+        Ok(())
+    })
 }
 
 /// [`cold_ln_kappa_interpolated`] that hands out the orbit before each
@@ -99,7 +102,8 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     mut options: ColdOptions<'_>,
-    mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+    missed: Missed,
+    observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
     if options.certify.strict
         || options.certify.jacobi_flow
@@ -111,16 +115,19 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
              without strict certification or the Jacobi flow",
         ));
     }
-    if !orbit_hessians::can_retry(&options) {
-        return converged(pes, system, beta, &mut options, &mut observe);
-    }
     let mut orbit = LastOrbit::default();
-    let found = orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
-        orbit.forget();
-        converged(pes, system, beta, options, |coeff, k_count, map| {
-            orbit.keep(coeff, k_count, map)
-        })
-    });
+    let found = orbit_hessians::or_on_the_surface(
+        pes,
+        (system, beta),
+        &mut options,
+        missed,
+        |pes, options, start| {
+            orbit.forget();
+            converged(pes, system, beta, options, start, |coeff, k_count, map| {
+                orbit.keep(coeff, k_count, map)
+            })
+        },
+    );
     let handed = orbit.hand_to(observe);
     let (mut found, abandoned) = found?;
     handed?;
@@ -135,6 +142,7 @@ fn converged<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
+    start: Option<&NearOrbit>,
     mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
     let session = RefCell::new(Session::new(pes, system.masses));
@@ -145,16 +153,15 @@ fn converged<P: Pes>(
     for (level, &nodes) in LEVELS.iter().enumerate() {
         session.borrow_mut().rewind();
         let mut pass = options.reborrow(level == 0);
-        let attempt = orbit_rate(
-            &mut Interpolating(&session),
-            system,
-            beta,
-            &mut pass,
-            |coeff, k_count, map| {
-                observe(coeff, k_count, map)?;
-                session.borrow_mut().measure(coeff, k_count, map, nodes)
-            },
-        );
+        let surface = &mut Interpolating(&session);
+        let measure = |coeff: &[f64], k_count, map| {
+            observe(coeff, k_count, map)?;
+            session.borrow_mut().measure(coeff, k_count, map, nodes)
+        };
+        let attempt = match start {
+            Some(start) => leave::rate_from(surface, system, beta, &mut pass, start, measure),
+            None => orbit_rate(surface, system, beta, &mut pass, measure),
+        };
         searched = pass.curvature;
         match attempt {
             Ok(rate) => {

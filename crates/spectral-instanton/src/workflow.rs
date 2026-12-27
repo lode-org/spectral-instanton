@@ -32,6 +32,7 @@ use crate::{
     KB_DEFAULT,
 };
 use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
+use crate::orbit_hessians::Missed;
 use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile};
 
 pub(crate) const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
@@ -1970,6 +1971,11 @@ fn run_rows<P: Pes>(
             orbit = Some(Orbit::new(coeff, k_count, map));
             Ok(())
         };
+        let missed = if integrates_bend(config) || config.internal_rotation.is_some() {
+            Missed::Refused
+        } else {
+            Missed::Searched
+        };
         let mut interpolation = None;
         // The uniform route also asks for energies alone, and counts them in
         // `forces`.
@@ -2013,11 +2019,18 @@ fn run_rows<P: Pes>(
                 })
             }
             (RateRoute::Chirped, crate::DeterminantRoute::Direct) => {
-                crate::cold::found_or_on_the_surface(pes, &system, beta, options, &mut found_orbit)
-                    .and_then(|mut rate| {
-                        keep_orbit(pes, &mut rate)?;
-                        Ok(record_from_cold(temperature, rate, started))
-                    })
+                crate::cold::found_or_on_the_surface(
+                    pes,
+                    &system,
+                    beta,
+                    options,
+                    missed,
+                    &mut found_orbit,
+                )
+                .and_then(|mut rate| {
+                    keep_orbit(pes, &mut rate)?;
+                    Ok(record_from_cold(temperature, rate, started))
+                })
             }
             (RateRoute::Chirped, crate::DeterminantRoute::Interpolated) => {
                 crate::interpolated::interpolated_with_orbit(
@@ -2025,6 +2038,7 @@ fn run_rows<P: Pes>(
                     &system,
                     beta,
                     options,
+                    missed,
                     &mut found_orbit,
                 )
                 .and_then(|mut found| {

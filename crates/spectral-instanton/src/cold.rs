@@ -33,7 +33,7 @@ use rgmin::rtr::RtrRadius;
 use crate::bordered::{BorderedIteration, BorderedOperator, BorderedSolver};
 use crate::carried::{propagated_curvature, NodalCurvature, Provenance};
 use crate::node_hessians::{rigid_motions_are_free, NodeHessians};
-use crate::orbit_hessians::{self, LastOrbit, OrbitHessians};
+use crate::orbit_hessians::{self, LastOrbit, Missed, OrbitHessians};
 use crate::cbe::{rounding_gamma, saddle_log_2sinh, saddle_modes, SaddleModes};
 use crate::chirp::{self, ChirpEval, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
@@ -62,6 +62,7 @@ use crate::trace::{SolverEvent, SolverTraceSink};
 
 mod checkpoint;
 mod jacobi;
+pub(crate) mod leave;
 mod onset;
 
 use checkpoint::{
@@ -698,7 +699,9 @@ pub enum ColdLadderRoute {
 }
 
 /// An attempt with carried or interpolated Hessians, or with a target above the
-/// default, that was abandoned for the Surface route or the default target.
+/// default, that was abandoned for the Surface route or the default target, or
+/// one that ended without an orbit of index one and was abandoned for a search
+/// that found it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarriedFallback {
     /// The error that ended the attempt.
@@ -824,6 +827,10 @@ pub struct ColdRate {
     /// preconditioner, restart, forcing and observer. Every other field is
     /// then that Surface route's, bit for bit; `forces` and `hvps` exclude
     /// the abandoned attempt, which is counted here.
+    ///
+    /// On every curvature: a continuation that ended on a path of higher index,
+    /// or before the temperature. The orbit is then the one that a search at
+    /// fixed temperatures found, and the calls of that search are counted here.
     pub carried_fallback: Option<CarriedFallback>,
     /// Mass-weighted derivative energy in the last quarter of cosine modes.
     pub cosine_tail_fraction: f64,
@@ -6964,7 +6971,9 @@ pub fn cold_ln_kappa_with_options<P: Pes>(
     beta: f64,
     options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
-    found_or_on_the_surface(pes, system, beta, options, |_, _, _| Ok(()))
+    found_or_on_the_surface(pes, system, beta, options, Missed::Searched, |_, _, _| {
+        Ok(())
+    })
 }
 
 /// [`cold_ln_kappa_with_options`] that hands out the orbit before each
@@ -6974,18 +6983,24 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     mut options: ColdOptions<'_>,
+    missed: Missed,
     observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    if !orbit_hessians::can_retry(&options) {
-        return orbit_rate(pes, system, beta, &mut options, observe);
-    }
     let mut orbit = LastOrbit::default();
-    let found = orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
-        orbit.forget();
-        orbit_rate(pes, system, beta, options, |coeff, k_count, map| {
-            orbit.keep(coeff, k_count, map)
-        })
-    });
+    let found = orbit_hessians::or_on_the_surface(
+        pes,
+        (system, beta),
+        &mut options,
+        missed,
+        |pes, options, start| {
+            orbit.forget();
+            let keep = |coeff: &[f64], k_count, map| orbit.keep(coeff, k_count, map);
+            match start {
+                Some(start) => leave::rate_from(pes, system, beta, options, start, keep),
+                None => orbit_rate(pes, system, beta, options, keep),
+            }
+        },
+    );
     let handed = orbit.hand_to(observe);
     let (mut rate, abandoned) = found?;
     handed?;

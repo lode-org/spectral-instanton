@@ -365,7 +365,7 @@ impl Surface {
         };
         let (count, evaluate) = calls.map_err(|_| {
             SiError::runtime(
-                "this version of potlibc gives no diabatic states; it needs a later one",
+                "this version of potlibc gives no diabatic states; they need potlibc 0.3.0 or later",
             )
         })?;
         let mut states = 0;

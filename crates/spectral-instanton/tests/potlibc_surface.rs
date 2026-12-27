@@ -732,7 +732,7 @@ fn states_that_a_surface_does_not_have_are_refused() {
         "{text}"
     );
     let text = message(old, "three-states", pair, [1, 3]);
-    assert!(text.contains("needs a later one"), "{text}");
+    assert!(text.contains("need potlibc 0.3.0 or later"), "{text}");
     let text = message(new, "three-states", &["H", "M"], [1, 3]);
     assert!(text.contains("for the atoms M H in this order"), "{text}");
 }

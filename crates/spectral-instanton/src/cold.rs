@@ -21168,6 +21168,11 @@ fn encode_ladder(
     if options.certify.jacobi_flow {
         certify_bits |= 2;
     }
+    // Bit 2 selects the FEAST Hill window. A clear bit is the dense default,
+    // including every file sealed before the bit was stored.
+    if options.certify.feast_hill {
+        certify_bits |= 4;
+    }
     out.u8(certify_bits);
     out.u8(determinant_tag(options.determinant));
     out.u8(fluctuation_tag(options.fluctuation));
@@ -21239,20 +21244,20 @@ fn decode_ladder(
     let grid_map = grid_from_tag(inp.u8()?)?;
     // Version 3 is the restart-5 layout and has no strict flag.
     // Version 9 keeps that byte and stores the Jacobi-flow gate in bit 1.
-    // Versions 4 through 8 store only the strict flag and resume with the
-    // gate off.
-    let (strict, jacobi_flow) = if version >= 9 {
+    // Bit 2 is the FEAST Hill window. A clear bit, and versions 4 through 8,
+    // resume on the dense spectrum.
+    let (strict, jacobi_flow, feast_hill) = if version >= 9 {
         let bits = inp.u8()?;
-        if bits & !0b11 != 0 {
+        if bits & !0b111 != 0 {
             return Err(SiError::runtime(
                 "a cold checkpoint certify byte has an unknown bit",
             ));
         }
-        (bits & 1 != 0, bits & 2 != 0)
+        (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0)
     } else if version >= 4 {
-        (inp.flag()?, false)
+        (inp.flag()?, false, false)
     } else {
-        (false, false)
+        (false, false, false)
     };
     // Versions 3 and 4 do not store the propagator and resume on the
     // production uniform Störmer determinant.
@@ -21291,7 +21296,7 @@ fn decode_ladder(
         certify: CertifyOptions {
             strict,
             jacobi_flow,
-            feast_hill: false,
+            feast_hill,
         },
         fluctuation,
         estimate: EstimatorOptions { fairgrieve_jepson },
@@ -23131,6 +23136,134 @@ pub(crate) mod tests {
                 "a jacobi-flow file accepted a default resume, got {other:?}"
             ))),
         }
+    }
+
+    /// Bit 2 of the certify byte is the FEAST Hill window from version 9 on,
+    /// including version 16.
+    /// A resume that asks for the dense spectrum is a system mismatch.
+    /// The displayed refusal is the checkpoint system check.
+    #[test]
+    fn a_feast_hill_ladder_keeps_the_gate() -> Result<(), SiError> {
+        let masses = [1.0];
+        let x_ts = [0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let feast = ColdOptions {
+            certify: CertifyOptions {
+                strict: false,
+                jacobi_flow: false,
+                feast_hill: true,
+            },
+            ..ColdOptions::default()
+        };
+        let rate = blank_rate();
+        let betas = [1.0];
+        let sealed = seal_encoded(encode_ladder(
+            b"feast-hill",
+            &system,
+            &feast,
+            ColdLadderRoute::Independent,
+            &betas,
+            &[Ok(rate)],
+        )?);
+        match decode_ladder(
+            &sealed,
+            b"feast-hill",
+            &system,
+            &feast,
+            ColdLadderRoute::Independent,
+            &betas,
+        ) {
+            Ok(decoded) => match decoded.as_slice() {
+                [Ok(back)] if back.log_kappa.to_bits() == 1.25_f64.to_bits() => {}
+                other => {
+                    return Err(SiError::runtime(format!(
+                        "a feast_hill rate did not round-trip, got {other:?}"
+                    )))
+                }
+            },
+            Err(err) => {
+                return Err(SiError::runtime(format!(
+                    "a feast_hill ladder did not round-trip: {err}"
+                )))
+            }
+        }
+        match decode_ladder(
+            &sealed,
+            b"feast-hill",
+            &system,
+            &ColdOptions::default(),
+            ColdLadderRoute::Independent,
+            &betas,
+        ) {
+            Err(err @ SiError::Checkpoint(CheckpointRefusal::System))
+                if err.to_string() == "cold checkpoint is for a different system" => {}
+            other => {
+                return Err(SiError::runtime(format!(
+                    "a feast_hill ladder accepted a dense resume, got {other:?}"
+                )))
+            }
+        }
+        let mut bent = blank_rate();
+        bent.linear = Some(false);
+        let sealed_16 = seal_encoded(encode_ladder(
+            b"feast-hill-16",
+            &system,
+            &feast,
+            ColdLadderRoute::Independent,
+            &betas,
+            &[Ok(bent)],
+        )?);
+        let (version, _) = open_sealed(&sealed_16)?;
+        if version != 16 {
+            return Err(SiError::runtime(format!(
+                "a bent feast_hill ladder sealed version {version}, not 16"
+            )));
+        }
+        match decode_ladder(
+            &sealed_16,
+            b"feast-hill-16",
+            &system,
+            &feast,
+            ColdLadderRoute::Independent,
+            &betas,
+        ) {
+            Ok(decoded) => match decoded.as_slice() {
+                [Ok(back)] if back.linear == Some(false) => {}
+                other => {
+                    return Err(SiError::runtime(format!(
+                        "a version 16 feast_hill rate did not round-trip, got {other:?}"
+                    )))
+                }
+            },
+            Err(err) => {
+                return Err(SiError::runtime(format!(
+                    "a version 16 feast_hill ladder did not round-trip: {err}"
+                )))
+            }
+        }
+        match decode_ladder(
+            &sealed_16,
+            b"feast-hill-16",
+            &system,
+            &ColdOptions::default(),
+            ColdLadderRoute::Independent,
+            &betas,
+        ) {
+            Err(err @ SiError::Checkpoint(CheckpointRefusal::System))
+                if err.to_string() == "cold checkpoint is for a different system" => {}
+            other => {
+                return Err(SiError::runtime(format!(
+                    "a version 16 feast_hill ladder accepted a dense resume, got {other:?}"
+                )))
+            }
+        }
+        Ok(())
     }
 
     fn read_v3(bytes: &[u8]) -> Result<SiError, SiError> {

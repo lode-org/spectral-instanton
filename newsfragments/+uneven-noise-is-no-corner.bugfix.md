@@ -1,1 +1,1 @@
-The search for corners of the curvature no longer takes the worst pieces of uneven noise for corners. The rate of HCOH on PM7 at 350 K, with a loose convergence of the engine, was refused for it.
+The search for corners of the curvature no longer takes the worst pieces of uneven noise for corners: at a corner, jumps of the derivatives have to explain what a smooth course leaves of the Hessians. The rate of HCOH on PM7 at 350 K, with a loose convergence of the engine, was refused for it.

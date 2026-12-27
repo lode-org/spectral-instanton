@@ -3388,6 +3388,33 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         Ok(local)
     }
 
+    /// The evaluation of `lifted`, a path on twice the cosines of the one behind
+    /// `coarse`, and by how much its residual differs from the one there. The
+    /// nodes of `coarse` are among the new ones and are not asked again.
+    fn doubled(&mut self, lifted: &Point, coarse: &Local) -> Result<(Local, f64), SiError> {
+        let grid = ChirpGrid::new(lifted.map, lifted.beta(), dealias_m(lifted.k_count))?;
+        // A surface that answers from a fit of its own may have another one by now.
+        let fine = if grid.refines(&coarse.grid) && !self.pes.values_without_surface_calls() {
+            let eval = chirp::evaluate_between(
+                &lifted.coeff,
+                lifted.k_count,
+                self.system.masses,
+                &grid,
+                self.system.e_ts,
+                &coarse.eval,
+                self.pes,
+            )?;
+            self.counter.add(grid.m / 2, 1);
+            self.local_of(lifted, grid, eval)?
+        } else {
+            self.local(lifted)?
+        };
+        let d = self.d();
+        let before = lift(&coarse.rq, coarse.rq.len() / d, d, lifted.k_count);
+        let shift = sup_abs_diff(&fine.rq, &before)?;
+        Ok((fine, shift))
+    }
+
     /// Sets what `local` owes to the state of the search rather than to its
     /// path: the residual within the class of paths that the search keeps to,
     /// and the carried Hessians, which a search on the surface does not read.
@@ -8539,14 +8566,13 @@ fn correct_seeded_orbit<P: Pes>(
             map: corrected.point.map,
             beta_exact: None,
         };
-        let fine = machine.local(&lifted)?;
-        let coarse = lift(&corrected.local.rq, corrected.point.k_count, d, k_new);
-        let shift = sup_abs_diff(&fine.rq, &coarse)?;
+        let (fine, shift) = machine.doubled(&lifted, &corrected.local)?;
         if shift <= target {
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, strict)?;
             break;
         }
         if !strict && doubling_falls_slowly(shift, shift_before, k_new) {
+            let coarse = lift(&corrected.local.rq, corrected.point.k_count, d, k_new);
             let added: Vec<f64> = fine.rq.iter().zip(&coarse).map(|(a, b)| a - b).collect();
             let pre = machine.precond(&fine, k_new)?;
             if doubling_moves_orbit(&pre, &added) <= tol {
@@ -10074,9 +10100,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
             map: corrected.point.map,
             beta_exact: corrected.point.beta_exact,
         };
-        let fine = machine.local(&lifted)?;
-        let coarse = lift(&corrected.local.rq, k_old, d, k_new);
-        let shift = sup_abs_diff(&fine.rq, &coarse)?;
+        let (fine, shift) = machine.doubled(&lifted, &corrected.local)?;
         let within_target = shift <= target;
         if asymptotic_cosine_gate(within_target, doublings, shift, target, tol)? {
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, false)?;
@@ -10386,9 +10410,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
                 map: corrected.point.map,
                 beta_exact: None,
             };
-            let fine = machine.local(&lifted)?;
-            let coarse = lift(&corrected.local.rq, corrected.point.k_count, d, k_new);
-            let shift = sup_abs_diff(&fine.rq, &coarse)?;
+            let (fine, shift) = machine.doubled(&lifted, &corrected.local)?;
             if tangent_cosine_gate_accepts(shift <= target, doublings, extra_checked) {
                 break Some(machine.take_tail(
                     corrected,
@@ -11032,14 +11054,12 @@ fn march_to<P: Pes>(
                 // rung only starts the next step. The gradient at its nodes
                 // has its residual on the added cosines, with no further call.
                 let (fine, shift) = if terminal {
-                    let mut fine = machine.local(&lifted)?;
+                    let (mut fine, shift) = machine.doubled(&lifted, &c.local)?;
                     // Carried Hessians steer the steps. The test that accepts
                     // an orbit asks the surface.
                     if machine.carry {
                         fine.curvature = None;
                     }
-                    let coarse = lift(&c.local.rq, c.point.k_count, d, k_new);
-                    let shift = sup_abs_diff(&fine.rq, &coarse)?;
                     (Some(fine), shift)
                 } else {
                     let doubled = chirp::residual_on_doubled_basis(
@@ -25725,7 +25745,7 @@ pub(crate) mod tests {
 
     /// The surface is asked for each path once: the predictor of every step,
     /// the trial of every Newton step, the orbit of every doubled basis, and
-    /// the last orbit on twice its cosines, also after a correction there. The
+    /// the last orbit between its nodes, also after a correction there. The
     /// steps before the last judge their basis from the gradients at hand.
     /// Interpolated Hessians, which learn from every path, take one more on each
     /// refitted grid, and so does a search for an orbit of given energy. A
@@ -25796,16 +25816,14 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The correction of `well` at 149 K that starts from the orbit at 150 K:
-    /// its coefficients, its residual and its Hessian products. `known`
-    /// evaluates the start beforehand. The search steers with carried Hessians,
-    /// or with interpolated ones among the paths that `x → −x` maps onto
-    /// themselves.
-    fn corrected_from_a_warmer_orbit(
+    /// Calls `work` with the orbit of `well` at 150 K moved to 149 K, the step
+    /// in `ln β`, and a search that steers with carried Hessians, or with
+    /// interpolated ones among the paths that `x → −x` maps onto themselves.
+    fn from_a_warmer_orbit<T>(
         well: &mut Paths,
         carry: bool,
-        known: bool,
-    ) -> Result<(Vec<f64>, f64, u64), SiError> {
+        work: impl FnOnce(&mut Machine<'_, '_, '_, Paths>, Point, f64) -> Result<T, SiError>,
+    ) -> Result<T, SiError> {
         let masses = coupled_masses();
         let x_ts = vec![0.0, 0.0];
         let e_ts = CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];
@@ -25854,29 +25872,78 @@ pub(crate) mod tests {
             trace: None,
         };
         machine.linear.mirror = (!carry).then(|| vec![true, false]);
-        let local = known.then(|| machine.local(&point)).transpose()?;
-        let mut radius = RtrRadius::new(step);
-        let outcome = machine.correct(
-            Start { point, local },
-            CorrectParams {
-                constraint: Constraint::Fixed,
-                target: 1e-8,
-                radius: &mut radius,
-                step_length: step,
-                quadratic: None,
-                carried_diagnostic: None,
-                resume: false,
-                strict: carry,
-            },
-        )?;
-        let Outcome::Accepted(found) = outcome else {
-            return Err(SiError::runtime("the correction was rejected"));
-        };
-        Ok((
-            found.point.coeff,
-            found.residual_norm,
-            machine.counter.hessian,
-        ))
+        work(&mut machine, point, step)
+    }
+
+    /// The correction of the point of [`from_a_warmer_orbit`]: its coefficients,
+    /// its residual and its Hessian products. `known` evaluates the start
+    /// beforehand.
+    fn corrected_from_a_warmer_orbit(
+        well: &mut Paths,
+        carry: bool,
+        known: bool,
+    ) -> Result<(Vec<f64>, f64, u64), SiError> {
+        from_a_warmer_orbit(well, carry, |machine, point, step| {
+            let local = known.then(|| machine.local(&point)).transpose()?;
+            let mut radius = RtrRadius::new(step);
+            let outcome = machine.correct(
+                Start { point, local },
+                CorrectParams {
+                    constraint: Constraint::Fixed,
+                    target: 1e-8,
+                    radius: &mut radius,
+                    step_length: step,
+                    quadratic: None,
+                    carried_diagnostic: None,
+                    resume: false,
+                    strict: carry,
+                },
+            )?;
+            let Outcome::Accepted(found) = outcome else {
+                return Err(SiError::runtime("the correction was rejected"));
+            };
+            Ok((
+                found.point.coeff,
+                found.residual_norm,
+                machine.counter.hessian,
+            ))
+        })
+    }
+
+    /// The test of a basis asks the surface between the nodes of the orbit, and
+    /// finds what an evaluation of the path at all nodes finds. A quarter of the
+    /// cosines of an orbit leaves the doubled basis something to add.
+    #[test]
+    fn a_doubled_basis_is_judged_between_the_known_nodes() -> Result<(), SiError> {
+        for carry in [true, false] {
+            from_a_warmer_orbit(&mut Paths::new(1e-3), carry, |machine, point, _| {
+                let k_count = point.k_count / 4;
+                let short = Point {
+                    coeff: point.coeff[..2 * k_count].to_vec(),
+                    k_count,
+                    ..point
+                };
+                let coarse = machine.local(&short)?;
+                let lifted = Point {
+                    coeff: lift(&short.coeff, k_count, 2, 2 * k_count),
+                    k_count: 2 * k_count,
+                    ..short
+                };
+                let before = machine.counter.gradient;
+                let (fine, shift) = machine.doubled(&lifted, &coarse)?;
+                assert_eq!(machine.counter.gradient - before, coarse.grid.m as u64);
+
+                let all = machine.local(&lifted)?;
+                let coarse = lift(&coarse.rq, k_count, 2, 2 * k_count);
+                let rounding = 1e-13 * inf_norm(&all.rq_lam)?;
+                assert!(sup_abs_diff(&fine.rq, &all.rq)? <= rounding);
+                assert!(sup_abs_diff(&fine.rq_lam, &all.rq_lam)? <= rounding);
+                assert!((shift - sup_abs_diff(&all.rq, &coarse)?).abs() <= rounding);
+                assert!(shift > rounding, "carried Hessians: {carry}");
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// The caller of a correction may have evaluated its start already, while

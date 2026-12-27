@@ -474,9 +474,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 map: corrected.point.map,
                 beta_exact: corrected.point.beta_exact,
             };
-            let fine = self.local(&lifted)?;
-            let coarse = lift(&corrected.local.rq, k_count, d, k_new);
-            let shift = sup_abs_diff(&fine.rq, &coarse)?;
+            let (fine, shift) = self.doubled(&lifted, &corrected.local)?;
             let gap_shift = (jacobi_gap(&fine, lifted.beta(), energy) - corrected.gap).abs();
             if !gap_shift.is_finite() {
                 return Err(SiError::runtime(

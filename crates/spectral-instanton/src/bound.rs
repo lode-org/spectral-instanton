@@ -417,6 +417,15 @@ impl ActionBound {
         }
     }
 
+    /// Starts from a part of the action that is within `width` of `part`.
+    pub fn around(part: f64, width: f64) -> Result<Self, SiError> {
+        let (part, width) = (Span::from_f64(part)?, Span::from_f64(width)?);
+        Ok(Self {
+            total: union(part.sub(width)?, part.add(width)?)?,
+            failed: false,
+        })
+    }
+
     /// `weight * (0.5 * density * rate + (energy - barrier) / rate)`.
     ///
     /// `energy` and `barrier` enter as exact floating-point values. Their

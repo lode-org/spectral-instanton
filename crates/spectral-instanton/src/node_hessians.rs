@@ -242,8 +242,8 @@ fn squared_difference(window: &[(f64, &[f64])]) -> f64 {
         .sum()
 }
 
-/// The places between two points of `course` where it has corners, if that is
-/// what `differences` show in place of noise.
+/// The places between two points of `course` where it has corners beside those
+/// in `known`, if that is what `differences` show in place of noise.
 ///
 /// A surface with an odd power of an absolute value has corners. Its Hessians
 /// are exact there, and every grid steps over a corner in its own way, so the
@@ -256,16 +256,17 @@ fn squared_difference(window: &[(f64, &[f64])]) -> f64 {
 fn corners_in(
     course: &[(f64, &[f64])],
     differences: &Differences,
+    known: &[(f64, f64)],
     exact: f64,
 ) -> Option<Vec<(f64, f64)>> {
     let far = BESIDE_CORNERS * BESIDE_CORNERS;
-    let everywhere = differences.least(&[]);
+    let everywhere = differences.least(known);
     let mut corners = Vec::new();
     while corners.len() < MOST_CORNERS {
         let with = |place| [corners.as_slice(), &[place]].concat();
         let (beside, found) = (course.windows(2))
             .map(|pair| with((pair[0].0, pair[1].0)))
-            .map(|places| (differences.least(&places), places))
+            .map(|places| (differences.least(&[known, &places].concat()), places))
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
         corners = found;
         if far * beside >= everywhere {
@@ -273,9 +274,9 @@ fn corners_in(
         }
         let mut rest = course.to_vec();
         for _ in &corners {
-            rest = without_a_wrong_one(&rest, differences.half)?;
+            rest = without_a_wrong_one(&rest, differences.half, known)?;
         }
-        let left = Differences::new(&rest, differences.half).least(&[]);
+        let left = Differences::new(&rest, differences.half).least(known);
         return (left > far * beside.max(exact)).then_some(corners);
     }
     None
@@ -285,6 +286,7 @@ fn corners_in(
 fn without_a_wrong_one<'h>(
     course: &[(f64, &'h [f64])],
     half: f64,
+    known: &[(f64, f64)],
 ) -> Option<Vec<(f64, &'h [f64])>> {
     const POINTS: usize = 5;
     let around = (course.windows(POINTS))
@@ -295,32 +297,40 @@ fn without_a_wrong_one<'h>(
         .map(|(wrong, _)| {
             let rest = course.iter().copied().filter(|(time, _)| time != wrong);
             let rest: Vec<_> = rest.collect();
-            (Differences::new(&rest, half).least(&[]), rest)
+            (Differences::new(&rest, half).least(known), rest)
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, rest)| rest)
 }
 
 /// The noise in `course`, Hessians in `d` coordinates by their time on the
-/// orbit. `None` where the Hessians are exact.
+/// orbit. `None` where the Hessians are exact. No difference is taken across the
+/// `known` places of a jump or a corner.
 ///
 /// Its size `σ` is that of one component of a product along a unit vector. The
 /// Hessian is the symmetric part of `products` of them along orthonormal
 /// directions, and the sum of its squares then has `σ² products (d + 1)/2`.
-fn noise_in(course: &[(f64, &[f64])], half: f64, d: usize, products: usize) -> Option<Noise> {
+fn noise_in(
+    course: &[(f64, &[f64])],
+    known: &[(f64, f64)],
+    half: f64,
+    d: usize,
+    products: usize,
+) -> Option<Noise> {
     let entries = course.iter().flat_map(|(_, h)| h.iter());
     let largest = entries.fold(0.0_f64, |most, h| most.max(h.abs()));
     let of_products = 0.5 * (products * (d + 1)) as f64;
     let exact = (EXACT * largest).powi(2) * of_products;
     let differences = Differences::new(course, half);
-    let everywhere = differences.least(&[]);
+    let everywhere = differences.least(known);
     if !everywhere.is_finite() || everywhere <= exact {
         return None;
     }
-    let corners = corners_in(course, &differences, exact);
+    let corners = corners_in(course, &differences, known, exact);
     let short = course.len() < POINTS_FOR_CORNERS;
     let maybe_corners = short && corners.is_some();
-    let corners = corners.filter(|_| !short).unwrap_or_default();
+    let found = corners.filter(|_| !short).unwrap_or_default();
+    let corners = [known, &found].concat();
     let square = differences.least(&corners);
     if square <= exact {
         return None;
@@ -390,6 +400,8 @@ pub(crate) struct NodeHessians<'p, P> {
     known: Known,
     /// Times of all grids so far, each with the index of its Hessian.
     course: Vec<(f64, usize)>,
+    /// Times on both sides of each jump of the Hessians.
+    jumps: Vec<(f64, f64)>,
     /// Whether the surface makes whole Hessians.
     whole: bool,
     /// Noise of the products along `course`.
@@ -411,6 +423,7 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
             active,
             known: Known::default(),
             course: Vec::new(),
+            jumps: Vec::new(),
             whole: false,
             noise: None,
             redrawn: Redrawn::default(),
@@ -457,6 +470,7 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         if generation != self.generation {
             self.known = Known::default();
             self.course = Vec::new();
+            self.jumps = Vec::new();
             self.whole = false;
             self.noise = None;
             self.redrawn = Redrawn::default();
@@ -525,7 +539,7 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         } else {
             0
         };
-        self.noise = noise_in(&hessians, half, d, d - known);
+        self.noise = noise_in(&hessians, &self.jumps, half, d, d - known);
         Ok(())
     }
 
@@ -650,6 +664,10 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
         }
         self.course.sort_by(|a, b| a.0.total_cmp(&b.0));
         self.measure_noise(half)
+    }
+
+    fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
+        self.jumps = jumps.to_vec();
     }
 
     fn noise_is_open(&self) -> bool {
@@ -902,7 +920,7 @@ mod tests {
             let course: Vec<(f64, &[f64])> = (times.iter().copied())
                 .zip(hessians.iter().map(Vec::as_slice))
                 .collect();
-            noise_in(&course, 60.0, 2, 2)
+            noise_in(&course, &[], 60.0, 2, 2)
         };
         let shaken = |hessians: &[Vec<f64>], size: f64| -> Vec<Vec<f64>> {
             let mut state = 7;
@@ -1018,7 +1036,7 @@ mod tests {
                 .copied()
                 .zip(hessians.iter().map(|h| &h[..]))
                 .collect();
-            noise_in(&course, 1.0, 1, 1)
+            noise_in(&course, &[], 1.0, 1, 1)
         };
         let coarse = [20, 30, 40, 50];
         assert!(noise(&coarse, 0.0).is_some_and(|noise| noise.open));
@@ -1035,6 +1053,40 @@ mod tests {
             !seen.open && (seen.size / 1e-7 - 1.0).abs() < 0.3,
             "{seen:?}"
         );
+    }
+
+    /// A step in a smooth course is no noise once its place is known, also where
+    /// the points are too few to find it, and noise beside it keeps its size.
+    #[test]
+    fn a_jump_of_the_hessians_is_not_called_noise() {
+        let mut state = 5;
+        for at in [0.0312, 0.25, 0.4771, 0.9] {
+            let mut noise = |jumps: &[(f64, f64)], size: f64| {
+                let mut times: Vec<f64> = (0..=40).map(|i| f64::from(i) / 40.0).collect();
+                times.extend([at - 1e-6, at + 1e-6]);
+                times.sort_by(f64::total_cmp);
+                let hessians: Vec<[f64; 1]> = (times.iter())
+                    .map(|time| {
+                        let step = if *time < at { 0.0 } else { 0.01 };
+                        [(PI * time).cos() + step + random_sign(&mut state, size)]
+                    })
+                    .collect();
+                let course: Vec<(f64, &[f64])> = times
+                    .iter()
+                    .copied()
+                    .zip(hessians.iter().map(|h| &h[..]))
+                    .collect();
+                noise_in(&course, jumps, 1.0, 1, 1)
+            };
+            let place = [(at - 1e-6, at + 1e-6)];
+            assert!(noise(&[], 0.0).is_some_and(|noise| noise.size > 1e-5));
+            assert!(noise(&place, 0.0).is_none_or(|noise| noise.size < 1e-12));
+            let seen = noise(&place, 1e-6).expect("noise");
+            assert!(
+                !seen.open && (seen.size / 1e-6 - 1.0).abs() < 0.3,
+                "{at}: {seen:?}"
+            );
+        }
     }
 
     /// The Hessian from bent to straight, across the length at which the third

@@ -7726,6 +7726,11 @@ where
         let mut level = 0usize;
         // Every level has a node at a jump, and at a corner, where the legs meet.
         let divided = matches!(place, SectorMatch::Corner) || !jumps.is_empty();
+        let mut bounds: Vec<(f64, f64)> = jumps.iter().map(|j| (j.before, j.after)).collect();
+        if matches!(place, SectorMatch::Corner) {
+            bounds.push((problem.tau_star, problem.tau_star));
+        }
+        prop.pes.expect_jumps(&bounds);
         let refusal = 'levels: loop {
             level += 1;
             // The diagonal gap bounds the coarser rows. The column term added

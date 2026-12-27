@@ -63,6 +63,7 @@ use crate::trace::{SolverEvent, SolverTraceSink};
 mod checkpoint;
 mod jacobi;
 mod onset;
+mod second_variation;
 
 use checkpoint::{
     checkpoint_path_ready, curvature_tag, determinant_from_tag, determinant_tag, fluctuation_tag,
@@ -5726,14 +5727,13 @@ fn action_jacobian_with_curvatures<P: Pes>(
     retain_curvatures: bool,
 ) -> Result<ActionJacobianCurvatures, SiError> {
     let d = masses.len();
-    let n = k_count * d;
     let nodes = grid.nodes();
     if path.len() != nodes * d {
         return Err(SiError::value(
             "the Jacobian path does not match the chirp grid",
         ));
     }
-    let mut jac = vec![0.0; n * n];
+    let mut hessians = Vec::with_capacity(nodes);
     let mut curvatures = Vec::with_capacity(nodes);
     let mut products = 0u64;
     if nodal.is_none() {
@@ -5744,9 +5744,8 @@ fn action_jacobian_with_curvatures<P: Pes>(
         if !rate.is_finite() || rate <= 0.0 {
             return Err(SiError::runtime("the chirp grid rate is not positive"));
         }
-        let weight = 2.0 * grid.weights[t] / rate;
         let geometry = &path[t * d..(t + 1) * d];
-        let hessian = match nodal {
+        let hessian: Vec<f64> = match nodal {
             Some(nodal) => nodal.hessians[t]
                 .iter()
                 .enumerate()
@@ -5783,33 +5782,9 @@ fn action_jacobian_with_curvatures<P: Pes>(
             }
             curvatures.push(w_node);
         }
-        let phi = grid.phi[t];
-        for k in 0..k_count {
-            let ck = grid.map.basis(k, phi, 0);
-            for l in 0..k_count {
-                let factor = weight * ck * grid.map.basis(l, phi, 0);
-                for a in 0..d {
-                    let row = k * d + a;
-                    for b in 0..d {
-                        jac[row * n + l * d + b] += factor * hessian[a * d + b];
-                    }
-                }
-            }
-        }
+        hessians.push(hessian);
     }
-    for column in 0..n {
-        let mut probe = vec![0.0; n];
-        probe[column] = 1.0;
-        let kinetic = chirp::kinetic_gradient(&probe, k_count, masses, grid)?;
-        if kinetic.len() != n {
-            return Err(SiError::runtime(
-                "the kinetic Jacobian column has the wrong length",
-            ));
-        }
-        for (row, value) in kinetic.iter().enumerate() {
-            jac[row * n + column] += *value;
-        }
-    }
+    let jac = second_variation::jacobian(k_count, masses, grid, &hessians)?;
     Ok((jac, curvatures, products))
 }
 
@@ -6190,7 +6165,7 @@ fn projected_morse_index<P: Pes>(
         (None, Some(_)) => None,
         (None, None) => local.nodal(pes, masses)?,
     };
-    let (jac, curvatures, products) = action_jacobian_with_curvatures(
+    let (mut weighted, curvatures, products) = action_jacobian_with_curvatures(
         pes,
         masses,
         k_count,
@@ -6207,12 +6182,12 @@ fn projected_morse_index<P: Pes>(
         }
         mass_roots.push(root);
     }
-    let mut weighted = vec![0.0; n * n];
-    for row in 0..n {
+    for (row, line) in weighted.chunks_exact_mut(n).enumerate() {
         let row_mass = mass_roots[row % d];
-        for column in 0..n {
-            let column_mass = mass_roots[column % d];
-            weighted[row * n + column] = jac[row * n + column] / (row_mass * column_mass);
+        for block in line.chunks_exact_mut(d) {
+            for (slot, column_mass) in block.iter_mut().zip(&mass_roots) {
+                *slot /= row_mass * column_mass;
+            }
         }
     }
     for row in 0..n {

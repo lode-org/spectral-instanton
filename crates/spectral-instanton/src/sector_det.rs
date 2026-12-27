@@ -6082,7 +6082,7 @@ where
     fn limited_by_noise(
         &mut self,
         levels: &[TableLevel],
-        measured: &mut Option<Option<ProductNoise>>,
+        measured: &mut Option<ProductNoise>,
         tol: f64,
         coarse: usize,
     ) -> Option<Result<SectorDet, SiError>> {
@@ -6096,7 +6096,10 @@ where
         if !diagnosed || rounded || self.pes.noise_is_open() {
             return None;
         }
-        let noise = (*measured.get_or_insert_with(|| self.product_noise(levels)))?;
+        if measured.is_none() {
+            *measured = self.product_noise(levels);
+        }
+        let noise = (*measured)?;
         let found = noisy_level(levels, noise, tol);
         eprintln!(
             "sector determinant: the noise of the products shifts every level by {:.3e} and each by {:.3e}, {}",
@@ -6781,9 +6784,13 @@ where
                 // that is not finite stays so.
                 if bar.is_none() && roundoff.is_some() {
                     // The gap after a dip is large by chance and the next one
-                    // falls again. Noise grows with every level.
+                    // falls again. Noise grows with every level. In stored
+                    // Hessians a corner of the curvature passes for noise until
+                    // the levels have enough points.
                     let rises = levels[1..].windows(2).rev().take(2);
-                    if rises.filter(|pair| pair[1].gap > pair[0].gap).count() == 2 {
+                    if rises.filter(|pair| pair[1].gap > pair[0].gap).count() == 2
+                        && !prop.pes.redraw_noise(1)
+                    {
                         if let Some(found) = prop.limited_by_noise(&levels, &mut noise, tol, coarse)
                         {
                             return found;

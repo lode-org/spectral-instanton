@@ -1,7 +1,7 @@
 schema_version = 1
 temperatures = [100.0]
 # GFN2-xTB does not reach "certified": its forces are not precise enough for it.
-# The smallest error bar tried is 5.5e-6 with target = 1e-5.
+# With target = 1e-5 the error bar is 7.4e-6.
 strictness = "production"
 
 [system]

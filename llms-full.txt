@@ -3830,7 +3830,7 @@ cargo run --release --bin spectral-instanton -- \
   scan examples/config/malonaldehyde-xtb.toml
 #+end_src
 
-=malonaldehyde_xtb.capnp= sets the SCF limit =accuracy = 0.0001=. The products are differences of forces, so their error comes from this limit. With libxtb 6.6.1 behind the interface of rgpot, 100 K then takes about 93,000 force calls, and =ln κ= is 6.587957 with a numerical error of =5.8e-5=. With =target = 1e-5= it takes 149,000 calls and the error is =5.5e-6=.
+=malonaldehyde_xtb.capnp= sets the SCF limit =accuracy = 0.0001=. The products are differences of forces, so their error comes from this limit. With libxtb 6.6.1 behind the interface of rgpot, 100 K then takes about 44,000 force calls, and =ln κ= is 6.587957 with a numerical error of =8.4e-5=. With =target = 1e-5= it takes 61,000 calls and the error is =7.4e-6=.
 
 This engine does not reach =strictness = "certified"=. A larger =hvp_step_bohr= did not help. Asked for it, the program gives the rate with the error that it reaches and says that the noise of the forces is the reason.
 

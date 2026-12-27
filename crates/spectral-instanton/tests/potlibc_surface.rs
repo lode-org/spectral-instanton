@@ -459,7 +459,7 @@ fn the_report_gives_the_charge_or_why_it_is_not_known() {
         .expect("header")
         .contains(",charge,charge_note,"));
     for line in lines {
-        assert!(line.ends_with(&format!(",,{unknown}")), "{line}");
+        assert!(line.ends_with(&format!(",,{unknown},,")), "{line}");
     }
 }
 

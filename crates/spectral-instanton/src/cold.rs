@@ -7573,7 +7573,8 @@ impl FoundOrbit {
 
     /// Refuses a Morse index other than one of the path `coeff`, which is that of
     /// this orbit or of a rate that moved it. Returns the condition number of the
-    /// second variation and the Schur complement of the kink.
+    /// second variation and the Schur complement of the kink, and leaves `pes` in
+    /// the phase of the determinant.
     pub(crate) fn test_index<P: Pes>(
         &self,
         pes: &mut P,
@@ -7596,6 +7597,7 @@ impl FoundOrbit {
             let local = local_at(pes, &mut asked, system, rotor, axes, &point)?;
             orbit_index(pes, &params, &point, &local)?
         };
+        pes.set_phase(Phase::Hill);
         let (_, _, hessian_cond, kink_schur) = index.shooting.unwrap_or_default();
         Ok((hessian_cond, kink_schur))
     }

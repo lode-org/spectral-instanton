@@ -1350,7 +1350,14 @@ fn the_change_of_a_determinant_with_a_cusp_is_measured_at_the_cusp() -> Result<(
                     neumann: SectorModes::none(),
                     ..*here
                 };
-                sector_ratio_change(here, &there, pes, finer * panels, SectorOptions::default())
+                sector_ratio_change(
+                    here,
+                    &there,
+                    pes,
+                    finer * panels,
+                    SectorOptions::default(),
+                    [&[], &[]],
+                )
             })?;
             assert!(
                 (change - exact).abs() < share * exact.abs(),

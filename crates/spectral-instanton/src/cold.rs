@@ -13372,7 +13372,14 @@ fn finish_with_hill<P: Pes>(
                     .checked_mul(2 * coarse)
                     .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
                 let here = matched_at(match_at)?;
-                sector_det::sector_ratio_change(&here, &other, pes, panels, sector_options)?
+                sector_det::sector_ratio_change(
+                    &here,
+                    &other,
+                    pes,
+                    panels,
+                    sector_options,
+                    [&[], &[]],
+                )?
             };
             (orbit_error(change + rest, correction.distance())?, products)
         }

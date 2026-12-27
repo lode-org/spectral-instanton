@@ -1076,6 +1076,10 @@ struct Propagator<'p, 'a, X, P> {
     independent: bool,
     options: SectorOptions,
     quarter_reflection: Option<&'p [f64]>,
+    /// Kicks of the half period, in the order of their times.
+    kicks: &'p [Kick],
+    /// [`LegMesh::level`] of the mesh that is running.
+    level: usize,
     /// [`Pes::generation`] the stored columns were built at.
     generation: u64,
     /// Restarts allowed after a generation change inside one column build.
@@ -1101,6 +1105,40 @@ struct Propagator<'p, 'a, X, P> {
     projected: HashMap<Vec<u64>, Vec<Vec<f64>>>,
 }
 
+/// A jump of the force on the path, as the linearized motion sees it: the
+/// curvature has the part `weight v vᵀ δ(τ − τ₀)` with the vector `v` in the
+/// propagated basis. No Hessian on either side shows it.
+#[derive(Debug, Clone)]
+pub(crate) struct Kick {
+    pub tau: f64,
+    pub vector: Vec<f64>,
+    pub weight: f64,
+    /// Error of `tau`. The curvature on each side is read so far beside it.
+    pub beside: f64,
+}
+
+/// Equal steps `h` from `start` on, with the curvature of the first and the
+/// last node read at `ends`.
+#[derive(Debug, Clone, Copy)]
+struct Stretch {
+    start: f64,
+    h: f64,
+    steps: usize,
+    ends: [f64; 2],
+}
+
+impl Stretch {
+    /// Where the curvature of node `n` is read.
+    fn node(&self, n: usize) -> f64 {
+        match n {
+            0 => self.ends[0],
+            n if n == self.steps => self.ends[1],
+            n => self.start + self.h * n as f64,
+        }
+    }
+}
+
+type StretchFrame = (Vec<Vec<TwoFloat>>, Vec<Vec<TwoFloat>>, TwoFloat);
 type LegFrameWithInverse = (
     Vec<Vec<TwoFloat>>,
     Vec<Vec<TwoFloat>>,
@@ -1872,6 +1910,8 @@ where
         independent: false,
         options,
         quarter_reflection,
+        kicks: &[],
+        level: 1,
         generation,
         restart_limit: options.curvature.generation_restarts,
         column_slots: slots,
@@ -2559,11 +2599,58 @@ where
             Some(_) => 0..0,
             None => 0..nb + 1,
         };
-        let times = (0..=nf)
-            .map(|n| hf * n as f64)
-            .chain(backward.map(|n| half + -hb * n as f64));
+        let forward = self.stretches(0.0, hf, nf, mesh.level);
+        let back = match backward.is_empty() {
+            true => Vec::new(),
+            false => self.stretches(half, -hb, nb, mesh.level),
+        };
+        let times = forward
+            .iter()
+            .chain(&back)
+            .flat_map(|stretch| (0..=stretch.steps).map(|n| stretch.node(n)));
         let mut points = times.map(|tau| (tau, (self.problem.orbit_at)(tau)));
         self.pes.expect_hessians(&mut points, half)
+    }
+
+    /// `steps` steps `h` from `start` on, divided at the kicks inside. The steps
+    /// are those of a grid `level` times finer than the coarsest, and every
+    /// stretch keeps its share of them on all levels, so the error of the rule
+    /// stays a series in `h²`.
+    fn stretches(&self, start: f64, h: f64, steps: usize, level: usize) -> Vec<Stretch> {
+        let end = start + h * steps as f64;
+        let mut inside: Vec<&Kick> = (self.kicks.iter())
+            .filter(|kick| (kick.tau - start) * h > 0.0 && (end - kick.tau) * h > 0.0)
+            .collect();
+        if inside.is_empty() {
+            let ends = [start, end];
+            return vec![Stretch {
+                start,
+                h,
+                steps,
+                ends,
+            }];
+        }
+        if h < 0.0 {
+            inside.reverse();
+        }
+        let coarse = h.abs() * level as f64;
+        let (mut from, mut read) = (start, start);
+        let mut stretches = Vec::with_capacity(inside.len() + 1);
+        let stops = (inside.iter())
+            .map(|kick| (kick.tau, kick.beside.copysign(h)))
+            .chain(std::iter::once((end, 0.0)));
+        for (to, beside) in stops {
+            let panels = ((to - from).abs() / coarse * (1.0 - 1.0e-12)).ceil();
+            let steps = (panels as usize).max(1) * level;
+            stretches.push(Stretch {
+                start: from,
+                h: (to - from) / steps as f64,
+                steps,
+                ends: [read, to - beside],
+            });
+            (from, read) = (to, to + beside);
+        }
+        stretches
     }
 
     /// Propagate `(Y, P)` from `start` over `steps` steps of signed size `h`
@@ -2601,26 +2688,78 @@ where
                 return self.run_gauss_legendre4(start, h, steps, y0, p0);
             }
         }
+        if steps == 0 {
+            return Err(SiError::value("a sector leg needs at least one step"));
+        }
+        let (mut r_inv, mut r_log) = inverse_frame(self.problem.dim);
+        let words = |columns: Vec<Vec<f64>>| -> Vec<Vec<TwoFloat>> {
+            columns
+                .into_iter()
+                .map(|column| column.into_iter().map(TwoFloat::from).collect())
+                .collect()
+        };
+        let (mut y, mut p) = (words(y0), words(p0));
+        let mut log_det = TwoFloat::from(0.0);
+        for (index, stretch) in self
+            .stretches(start, h, steps, self.level)
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                self.kick(stretch.start, h.signum(), &y, &mut p);
+            }
+            let zero = dirichlet && index == 0;
+            let grown;
+            (y, p, grown) = self.run_stretch(stretch, y, p, zero, (&mut r_inv, &mut r_log))?;
+            log_det += grown;
+        }
+        Ok((y, p, log_det, r_inv, r_log))
+    }
+
+    /// The change of the momenta `p` by the kick at `tau`, passed in the
+    /// direction `sign` of the time.
+    fn kick(&self, tau: f64, sign: f64, y: &[Vec<TwoFloat>], p: &mut [Vec<TwoFloat>]) {
+        for kick in self.kicks.iter().filter(|kick| kick.tau == tau) {
+            for (y, p) in y.iter().zip(p.iter_mut()) {
+                let along = (y.iter().zip(&kick.vector))
+                    .fold(TwoFloat::from(0.0), |sum, (y, v)| {
+                        sum + *y * TwoFloat::from(*v)
+                    });
+                for (p, v) in p.iter_mut().zip(&kick.vector) {
+                    *p += along * TwoFloat::from(sign * kick.weight * v);
+                }
+            }
+        }
+    }
+
+    /// The two-step Störmer rule over one stretch. It starts and ends as the
+    /// velocity form does, so the frame at the end starts the next stretch.
+    /// `zero` says that the frame vanishes at the start.
+    fn run_stretch(
+        &mut self,
+        stretch: Stretch,
+        y0: Vec<Vec<TwoFloat>>,
+        p0: Vec<Vec<TwoFloat>>,
+        zero: bool,
+        (r_inv, r_log): (&mut [Vec<TwoFloat>], &mut [f64]),
+    ) -> Result<StretchFrame, SiError> {
+        let Stretch { h, steps, .. } = stretch;
+        self.step_h = h;
         let dim = self.problem.dim;
-        let (mut r_inv, mut r_log) = inverse_frame(dim);
-        let f0 = if dirichlet {
+        let f0 = if zero {
             vec![vec![0.0; dim]; y0.len()]
         } else {
-            let x = (self.problem.orbit_at)(start)?;
+            let x = (self.problem.orbit_at)(stretch.node(0))?;
+            let y0: Vec<Vec<f64>> = y0
+                .iter()
+                .map(|column| column.iter().copied().map(precise).collect())
+                .collect();
             if dim == 1 {
                 self.curvature(&x, &y0)?
             } else {
                 self.curvature_shared(&x, &y0)?
             }
         };
-        let y0: Vec<Vec<TwoFloat>> = y0
-            .into_iter()
-            .map(|column| column.into_iter().map(TwoFloat::from).collect())
-            .collect();
-        let p0: Vec<Vec<TwoFloat>> = p0
-            .into_iter()
-            .map(|column| column.into_iter().map(TwoFloat::from).collect())
-            .collect();
         let mut block = PreciseBlock {
             prev: y0.clone(),
             cur: y0,
@@ -2632,11 +2771,10 @@ where
                     block.cur[j][i] + hq * p0[j][i] + TwoFloat::from(0.5 * h * h * f0[j][i]);
             }
         }
-        let mut log_det =
-            orthonormalise_triple(&mut block.prev, &mut block.cur, &mut r_inv, &mut r_log)?;
+        let mut log_det = orthonormalise_triple(&mut block.prev, &mut block.cur, r_inv, r_log)?;
         let mut next = Vec::new();
         for n in 1..=steps {
-            let x = (self.problem.orbit_at)(start + h * n as f64)?;
+            let x = (self.problem.orbit_at)(stretch.node(n))?;
             // Keep the propagated state and final Wronskian in TwoFloat, but
             // make exactly one directional-product request per column. The
             // production force cache records that one-word request schedule;
@@ -2704,12 +2842,8 @@ where
             if n < steps {
                 block.prev = std::mem::take(&mut block.cur);
                 block.cur = std::mem::take(&mut next);
-                log_det +=
-                    orthonormalise_triple(&mut block.prev, &mut block.cur, &mut r_inv, &mut r_log)?;
+                log_det += orthonormalise_triple(&mut block.prev, &mut block.cur, r_inv, r_log)?;
             }
-        }
-        if steps == 0 {
-            return Err(SiError::value("a sector leg needs at least one step"));
         }
         let mut y = block.cur;
         let mut p = Vec::with_capacity(y.len());
@@ -2720,8 +2854,8 @@ where
             }
             p.push(col);
         }
-        log_det += orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
-        Ok((y, p, log_det, r_inv, r_log))
+        log_det += orthonormalise_triple(&mut y, &mut p, r_inv, r_log)?;
+        Ok((y, p, log_det))
     }
 }
 
@@ -3122,6 +3256,8 @@ fn block_amplification(cond: f64, smallest: f64, omega_max: f64) -> f64 {
 struct LegMesh {
     forward: (f64, usize),
     backward: (f64, usize),
+    /// How many times finer than the coarsest mesh of its table this one is.
+    level: usize,
 }
 
 impl LegMesh {
@@ -3130,7 +3266,12 @@ impl LegMesh {
         Self {
             forward: (h, n_star),
             backward: (h, n_steps - n_star),
+            level: 1,
         }
+    }
+
+    fn at_level(self, level: usize) -> Self {
+        Self { level, ..self }
     }
 
     /// The same legs with `finer` times as many panels.
@@ -3139,6 +3280,7 @@ impl LegMesh {
         Self {
             forward: leg(self.forward),
             backward: leg(self.backward),
+            level: self.level * finer,
         }
     }
 
@@ -3151,6 +3293,7 @@ impl LegMesh {
         Self {
             forward: leg(tau, coarse.0),
             backward: leg(half - tau, coarse.1),
+            level,
         }
     }
 }
@@ -3174,6 +3317,7 @@ where
     let half = 0.5 * problem.beta;
     let ((h_f, n_f), (h_b, n_b)) = (mesh.forward, mesh.backward);
     prop.leg_sensitivity = 0.0;
+    prop.level = mesh.level;
     let zero = vec![vec![0.0; dim]; dim];
     let (y0, p0, yb, pb) = if dirichlet {
         (
@@ -6237,7 +6381,26 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node, &[])
+}
+
+/// [`sector_ratio_with_options`] with the `kicks` that jumps of the force give
+/// the linearized motion, in the order of their times. None of them is at `τ*`.
+pub(crate) fn sector_ratio_with_kicks<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    tol: f64,
+    options: SectorOptions,
+    kicks: &[Kick],
+) -> Result<SectorDet, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    if !kicks.is_empty() && options.integrator != SymplecticIntegrator::StormerTwoStep {
+        return Err(SiError::value("only the Störmer rule takes kicks"));
+    }
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node, kicks)
 }
 
 pub(crate) fn sector_ratio_with_verified_reflection<X, P>(
@@ -6252,7 +6415,7 @@ where
     P: Pes,
 {
     let place = SectorMatch::Reflection(&reflection.matrix);
-    sector_ratio_impl(problem, pes, tol, options, place)
+    sector_ratio_impl(problem, pes, tol, options, place, &[])
 }
 
 /// The Hill ratio on a mesh that has a node at `τ*` on every level, wherever
@@ -6271,7 +6434,7 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner, &[])
 }
 
 /// Panels of the corner search per panel of the coarse mesh. `ω h ≤ 1/8` there,
@@ -6399,7 +6562,7 @@ enum SectorMatch<'r> {
 ///
 /// Both are taken on one grid of `panels` steps a half period, without
 /// extrapolation: the error of the step is almost the same for the two and
-/// cancels from the difference. Where the common `τ*` of the two is no node of
+/// cancels from the difference. `kicks` are those of `from` and of `to`. Where the common `τ*` of the two is no node of
 /// it, each side of `τ*` has a step length of its own, as in
 /// [`sector_ratio_at_corner`].
 pub(crate) fn sector_ratio_change<X, Y, P>(
@@ -6408,6 +6571,7 @@ pub(crate) fn sector_ratio_change<X, Y, P>(
     pes: &mut P,
     panels: usize,
     options: SectorOptions,
+    kicks: [&[Kick]; 2],
 ) -> Result<(f64, u64), SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
@@ -6416,8 +6580,8 @@ where
 {
     let mut products = 0;
     let mut change = |options| -> Result<f64, SiError> {
-        let there = log_det_on_one_grid(to, pes, panels, options, &mut products)?;
-        let here = log_det_on_one_grid(from, pes, panels, options, &mut products)?;
+        let there = log_det_on_one_grid(to, pes, (panels, kicks[1]), options, &mut products)?;
+        let here = log_det_on_one_grid(from, pes, (panels, kicks[0]), options, &mut products)?;
         Ok(-0.5 * precise(there - here))
     };
     let change = match change(options) {
@@ -6432,7 +6596,7 @@ where
 fn log_det_on_one_grid<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
-    panels: usize,
+    (panels, kicks): (usize, &[Kick]),
     options: SectorOptions,
     products: &mut u64,
 ) -> Result<TwoFloat, SiError>
@@ -6462,6 +6626,7 @@ where
         LegMesh::split(half, problem.tau_star, sides, 1)
     };
     let mut prop = open_propagator(problem, pes, options, None)?;
+    prop.kicks = kicks;
     let odd = sector_log_det(&mut prop, mesh, None);
     let both = odd.and_then(|odd| {
         let even = sector_log_det(&mut prop, mesh, odd.state.as_ref())?;
@@ -6481,6 +6646,7 @@ fn sector_ratio_impl<X, P>(
     tol: f64,
     options: SectorOptions,
     place: SectorMatch<'_>,
+    kicks: &[Kick],
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
@@ -6518,6 +6684,7 @@ where
         }
     }
     let mut prop = open_propagator(problem, pes, options, quarter_reflection)?;
+    prop.kicks = kicks;
     let mut doubling = 0u8;
     loop {
         let scale = 1usize
@@ -6567,7 +6734,7 @@ where
             prop.ln_bar = 0.0;
             let mesh = match place {
                 SectorMatch::Node | SectorMatch::Reflection(_) => {
-                    LegMesh::uniform(half, coarse * level, n_star * level)
+                    LegMesh::uniform(half, coarse * level, n_star * level).at_level(level)
                 }
                 SectorMatch::Corner => {
                     // `ω h ≤ 1` on both sides takes one panel more at most.
@@ -8297,6 +8464,145 @@ mod tests {
             got.raw,
             got.bar
         );
+    }
+
+    /// Two harmonic curvatures that take turns at the kicks, with a path that
+    /// tells the time.
+    struct TwoSided {
+        w: [Vec<f64>; 2],
+        between: [f64; 2],
+    }
+
+    impl Pes for TwoSided {
+        fn evaluate(
+            &mut self,
+            _xs: &[f64],
+            _n: usize,
+            _d: usize,
+            _deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            unreachable!("the determinant only asks for directional products")
+        }
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let inside = self.between[0] < x[0] && x[0] < self.between[1];
+            let w = &self.w[usize::from(inside)];
+            Ok(crate::pes::DirectionalProduct::quadratic(
+                v.iter().zip(w).map(|(a, b)| a * b).collect(),
+                v.len() as u64,
+                1.0,
+            ))
+        }
+    }
+
+    /// The reference is the monodromy matrix of the pieces with a constant
+    /// curvature and of the kicks between them, each kick once on the way out
+    /// and once on the way back.
+    #[test]
+    fn kicks_give_the_ratio_of_the_exact_monodromy() {
+        let beta = 4.0;
+        let curvatures = [vec![0.49, 9.0], vec![2.0, 0.25]];
+        let kicks: Vec<Kick> = [(0.37, 0.8), (1.531, -0.3)]
+            .map(|(tau, weight)| Kick {
+                tau,
+                vector: vec![0.6, 1.1],
+                weight,
+                beside: 1e-9,
+            })
+            .into();
+        let mut monodromy = [[0.0; 4]; 4];
+        for (i, row) in monodromy.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        let apply = |step: [[f64; 4]; 4], to: &mut [[f64; 4]; 4]| {
+            let old = *to;
+            for i in 0..4 {
+                for j in 0..4 {
+                    to[i][j] = (0..4).map(|k| step[i][k] * old[k][j]).sum();
+                }
+            }
+        };
+        let flow = |w: &[f64], t: f64| {
+            let mut step = [[0.0; 4]; 4];
+            for a in 0..2 {
+                let omega = w[a].sqrt();
+                let (s, c) = ((omega * t).sinh(), (omega * t).cosh());
+                step[a][a] = c;
+                step[a + 2][a + 2] = c;
+                step[a][a + 2] = s / omega;
+                step[a + 2][a] = s * omega;
+            }
+            step
+        };
+        let kicked = |kick: &Kick| {
+            let mut step = [[0.0; 4]; 4];
+            for (a, row) in step.iter_mut().enumerate() {
+                row[a] = 1.0;
+            }
+            for a in 0..2 {
+                for b in 0..2 {
+                    step[a + 2][b] = kick.weight * kick.vector[a] * kick.vector[b];
+                }
+            }
+            step
+        };
+        let (first, second) = (kicks[0].tau, kicks[1].tau);
+        let [outside, inside] = &curvatures;
+        for step in [
+            flow(outside, first),
+            kicked(&kicks[0]),
+            flow(inside, second - first),
+            kicked(&kicks[1]),
+            flow(outside, beta - 2.0 * second),
+            kicked(&kicks[1]),
+            flow(inside, second - first),
+            kicked(&kicks[0]),
+            flow(outside, first),
+        ] {
+            apply(step, &mut monodromy);
+        }
+        let shifted: Vec<f64> = (0..16)
+            .map(|at| monodromy[at / 4][at % 4] - f64::from(u8::from(at / 4 == at % 4)))
+            .collect();
+        let exact = -0.5 * crate::linalg::log_abs_det_qr(&shifted, 4).unwrap();
+
+        let masses = [1.0, 1.0];
+        let basis = [1.0, 0.0, 0.0, 1.0];
+        // Both kicks in one leg, and one in each.
+        for tau_star in [0.2, 1.0, 1.8] {
+            let problem = SectorProblem {
+                beta,
+                masses: &masses,
+                basis: &basis,
+                dim: 2,
+                free: 0,
+                orbit_at: |tau: f64| Ok(vec![tau, 0.0]),
+                tau_star,
+                omega_max: 3.0,
+                dirichlet: SectorModes::none(),
+                neumann: SectorModes::none(),
+                removed: 0,
+                precise: true,
+            };
+            let mut surface = TwoSided {
+                w: curvatures.clone(),
+                between: [first, second],
+            };
+            for tol in [1e-4, 1e-7] {
+                let options = SectorOptions::default();
+                let got =
+                    sector_ratio_with_kicks(&problem, &mut surface, tol, options, &kicks).unwrap();
+                assert!(
+                    (got.raw - exact).abs() <= got.bar && got.bar < 10.0 * tol,
+                    "{tau_star} {tol:e}: raw {} exact {exact} bar {:e}",
+                    got.raw,
+                    got.bar
+                );
+            }
+        }
     }
 
     /// The error of a coarse determinant against the closed form is its

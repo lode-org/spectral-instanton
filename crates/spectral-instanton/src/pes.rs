@@ -562,6 +562,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).redraw_noise(draw)
     }
 
+    fn measure_again(&mut self) {
+        (**self).measure_again()
+    }
+
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         (**self).check_orbit(at)
     }
@@ -602,6 +606,10 @@ impl Pes for &mut (dyn Pes + '_) {
 
     fn noise_is_open(&self) -> bool {
         (**self).noise_is_open()
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        (**self).product_noise()
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {

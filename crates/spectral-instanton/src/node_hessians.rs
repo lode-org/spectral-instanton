@@ -132,6 +132,13 @@ const HALF_COURSE: f64 = 3.0;
 /// to be corners.
 const BESIDE_CORNERS: f64 = 3.0;
 
+/// How far the largest difference across a corner stands out from the largest one
+/// beside it where the noise is not even.
+const ABOVE_UNEVEN_NOISE: f64 = 1000.0;
+
+/// How much larger than the median the largest difference of even noise may be.
+const EVEN: f64 = 10.0;
+
 /// Most corners that are looked for.
 const MOST_CORNERS: usize = 2;
 
@@ -215,6 +222,33 @@ impl Differences {
         }
         least
     }
+
+    /// Whether `corners` are more than the worst places of noise that is not even.
+    ///
+    /// The answers of an engine that iterates to a tolerance are much worse on some
+    /// pieces of an orbit than on the rest. Without the worst of them the noise is
+    /// smaller too, but what is left is as uneven as before.
+    fn stand_out(&self, corners: &[(f64, f64)]) -> bool {
+        (self.orders.iter())
+            .filter_map(|order| {
+                let (mut across, mut beside) = (0.0_f64, Vec::new());
+                for (first, last, square) in order {
+                    if self.crosses(*first, *last, corners) {
+                        across = across.max(*square);
+                    } else {
+                        beside.push(*square);
+                    }
+                }
+                beside.sort_by(f64::total_cmp);
+                let most = *beside.last()?;
+                let mean = beside.iter().sum::<f64>() / beside.len() as f64;
+                let even = most <= EVEN * EVEN * beside[beside.len() / 2];
+                let above = across > ABOVE_UNEVEN_NOISE * ABOVE_UNEVEN_NOISE * most;
+                (2 * beside.len() >= order.len()).then_some((mean, even || above))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .is_some_and(|(_, stands_out)| stands_out)
+    }
 }
 
 /// Sum of the squares of the divided difference over the whole `window`, with
@@ -248,7 +282,8 @@ fn squared_difference(window: &[(f64, &[f64])]) -> f64 {
 /// A surface with an odd power of an absolute value has corners. Its Hessians
 /// are exact there, and every grid steps over a corner in its own way, so the
 /// gaps between the grids show what it does. Noise is everywhere and a corner is
-/// at one place: without the differences across it the rest is much smaller.
+/// at one place: without the differences across it the rest is much smaller, and
+/// it is even, or the corner stands far above it ([`Differences::stand_out`]).
 ///
 /// A wrong Hessian is at one place too, and the grids may share it, so it stays
 /// noise. Without its own point the rest is as good as beside it, and a corner
@@ -268,7 +303,7 @@ fn corners_in(
             .map(|places| (differences.least(&places), places))
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
         corners = found;
-        if far * beside >= everywhere {
+        if far * beside >= everywhere || !differences.stand_out(&corners) {
             continue;
         }
         let mut rest = course.to_vec();
@@ -939,6 +974,37 @@ mod tests {
             hessians[wrong][0] += 1e-4;
             let noise = found(&hessians).expect("an error");
             assert!(noise.size > 2e-6, "{wrong}: {:.3e}", noise.size);
+        }
+    }
+
+    #[test]
+    fn the_worst_pieces_of_uneven_noise_are_no_corners() {
+        let mut times: Vec<f64> = [14, 21, 28, 35, 42]
+            .iter()
+            .flat_map(|panels| (0..=*panels).map(move |n| 60.0 * f64::from(n) / f64::from(*panels)))
+            .collect();
+        times.sort_by(f64::total_cmp);
+        times.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        // The errors of an engine that stops at a tolerance: small, and larger on three pieces.
+        let pieces = [(4.0, 6.0, 4e-6), (19.0, 21.0, 8e-6), (30.0, 32.0, 1e-6)];
+        for seed in 1..40 {
+            let mut state = seed;
+            let hessians: Vec<Vec<f64>> = (times.iter())
+                .map(|time| {
+                    let piece = pieces.iter().find(|(a, b, _)| a < time && time < b);
+                    let size = piece.map_or(3e-9, |piece| piece.2);
+                    let mut noise = || random_sign(&mut state, size);
+                    let along = (PI * time / 60.0).cos();
+                    let off = 0.3 * along + std::f64::consts::FRAC_1_SQRT_2 * noise();
+                    vec![along + noise(), off, off, noise()]
+                })
+                .collect();
+            let course: Vec<(f64, &[f64])> = (times.iter().copied())
+                .zip(hessians.iter().map(Vec::as_slice))
+                .collect();
+            let everywhere = Differences::new(&course, 60.0).least(&[]);
+            let noise = noise_in(&course, 60.0, 2, 2).expect("noise");
+            assert_eq!(noise.size, (everywhere / 3.0).sqrt(), "{seed}");
         }
     }
 

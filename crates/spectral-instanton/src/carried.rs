@@ -1164,32 +1164,46 @@ mod tests {
         }
     }
 
-    /// Rounding puts a turned line of atoms off its axis. Taken for a rotation,
-    /// that would divide the error of the gradient by almost nothing.
+    /// Rounding puts a turned line of atoms off its axis, the more the farther it is from the
+    /// origin. Taken for a rotation, that would divide the error of the gradient by almost
+    /// nothing. Every molecule that counts as linear needs the product, and so does one that is
+    /// almost linear.
     #[test]
-    fn a_line_of_atoms_is_straight_in_every_direction() -> Result<(), SiError> {
-        for turned in [
+    fn a_line_of_atoms_is_straight_in_every_direction_and_place() -> Result<(), SiError> {
+        let directions = [
             0.0, 1.0e-16, 1.0e-15, 1.0e-14, 1.0e-12, 1.0e-10, 1.0e-6, 1.0e-3, 0.5,
-        ] {
-            for off in [0.0, 1.0e-15, 1.0e-9, 1.0e-4] {
-                let (sine, cosine) = f64::sin_cos(turned);
-                let x: Vec<f64> = [(-1.7, off), (0.1, -off), (1.8, off)]
-                    .iter()
-                    .flat_map(|(s, off)| [s * cosine, s * sine + off, 0.0])
-                    .collect();
-                let (mut gradient, _) = Springs::at(&x, &x);
-                for (i, value) in gradient.iter_mut().enumerate() {
-                    *value += 1.0e-6 * (((5 * i + 1) % 7) as f64 / 3.0 - 1.0);
-                }
-                let mut products = 0;
-                let hessian = invariant_hessian(&mut Springs, &x, &gradient, &mut products)?;
-                assert_eq!(products, 4, "turned by {turned:e}, off by {off:e}");
-                for b in 0..9 {
-                    let mut one = vec![0.0; 9];
-                    one[b] = 1.0;
-                    for (a, exact) in Springs::at(&x, &one).1.iter().enumerate() {
-                        let error = hessian[9 * a + b] - exact;
-                        assert!(error.abs() < 1.0e-5, "{turned:e} {off:e}: {error:e}");
+        ];
+        for turned in directions {
+            for off in [0.0, 1.0e-15, 1.0e-9, 3.0e-6, 1.0e-4] {
+                for far in [0.0, 1.0, 2.0e2, 1.0e4] {
+                    let (sine, cosine) = f64::sin_cos(turned);
+                    let x: Vec<f64> = [(-1.7, off), (0.1, -off), (1.8, off)]
+                        .iter()
+                        .flat_map(|(s, off)| {
+                            [
+                                s * cosine + 0.3 * far,
+                                s * sine + off - 0.7 * far,
+                                0.6 * far,
+                            ]
+                        })
+                        .collect();
+                    let case = format!("turned by {turned:e}, off by {off:e}, {far:e} away");
+                    let linear = crate::spectral::molecule_is_linear(&x, &[1.0; 9])?;
+                    assert_eq!(linear, off < 1.0e-4, "{case}");
+                    let (mut gradient, _) = Springs::at(&x, &x);
+                    for (i, value) in gradient.iter_mut().enumerate() {
+                        *value += 1.0e-6 * (((5 * i + 1) % 7) as f64 / 3.0 - 1.0);
+                    }
+                    let mut products = 0;
+                    let hessian = invariant_hessian(&mut Springs, &x, &gradient, &mut products)?;
+                    assert_eq!(products, 4, "{case}");
+                    for b in 0..9 {
+                        let mut one = vec![0.0; 9];
+                        one[b] = 1.0;
+                        for (a, exact) in Springs::at(&x, &one).1.iter().enumerate() {
+                            let error = hessian[9 * a + b] - exact;
+                            assert!(error.abs() < 1.0e-5, "{case}: {error:e}");
+                        }
                     }
                 }
             }

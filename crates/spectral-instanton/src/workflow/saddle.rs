@@ -4,14 +4,14 @@
 //! geometry of the file. A distance `d` between that geometry and the saddle
 //! changes the vibrations in first order and the energy in second order, so a
 //! file with three decimals is off by far more than any error bar of the rate.
-//! A linear molecule off its axis by the last decimal also gets a third
-//! rotation. A golden-rule rate needs the minimum of the reactant in the same
+//! A golden-rule rate needs the minimum of the reactant in the same
 //! way.
 
 use serde::Serialize;
 
 use crate::cbe::{saddle_modes, SaddleModes};
 use crate::held::FreeCoordinates;
+use crate::line::straighten;
 use crate::surrogate::Point;
 use crate::spectral::{self, ExternalMotion};
 use crate::units::BOHR_TO_ANGSTROM;
@@ -45,9 +45,6 @@ const STEPS: usize = 100;
 const AT_REST: f64 = 3.0;
 /// Way of an atom in bohr along a mode, for the change of the curvatures.
 const ALONG: f64 = 0.05;
-/// A molecule with a smaller ratio of the principal moments is linear, and
-/// its atoms are put on the axis. The optimizer leaves them this close to it.
-const LINEAR_MOMENT_RATIO: f64 = 1.0e-6;
 
 /// What a search looks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,8 +82,8 @@ pub struct StationaryPoint {
     pub moved_angstrom: f64,
     /// Its energy minus that of the file.
     pub energy_change_hartree: f64,
-    /// Largest component of the gradient at the geometry of the file, with an
-    /// almost linear molecule put on its axis.
+    /// Largest component of the gradient at the geometry of the file, with a
+    /// linear molecule put on its axis.
     pub gradient_hartree_per_bohr: f64,
     pub coordinates_angstrom: Vec<[f64; 3]>,
     /// Surface calls of the search, which the rows do not count. The products
@@ -414,32 +411,6 @@ fn step_to(
     }
 }
 
-/// Put the atoms of an almost linear molecule on its axis, so that its bend
-/// is not taken for a rotation about that axis.
-pub(super) fn straighten(x: &mut [f64], masses: &[f64]) -> Result<(), SiError> {
-    let inertia = spectral::principal_inertia(x, masses)?;
-    let smallest = (0..3)
-        .min_by(|a, b| inertia.moments[*a].total_cmp(&inertia.moments[*b]))
-        .unwrap_or(0);
-    let largest = inertia.moments.iter().copied().fold(0.0, f64::max);
-    if x.len() < 9 || inertia.moments[smallest] > LINEAR_MOMENT_RATIO * largest {
-        return Ok(());
-    }
-    let axis = inertia.axes[smallest];
-    let total: f64 = masses.iter().step_by(3).sum();
-    let mut origin = [0.0; 3];
-    for (i, (value, mass)) in x.iter().zip(masses).enumerate() {
-        origin[i % 3] += value * mass / total;
-    }
-    for block in x.chunks_mut(3) {
-        let along: f64 = (0..3).map(|i| (block[i] - origin[i]) * axis[i]).sum();
-        for i in 0..3 {
-            block[i] = origin[i] + along * axis[i];
-        }
-    }
-    Ok(())
-}
-
 fn difference(x: &[f64], y: &[f64]) -> Vec<f64> {
     x.iter().zip(y).map(|(x, y)| x - y).collect()
 }
@@ -493,7 +464,7 @@ pub(crate) fn locate<P: Pes>(
         if !molecule || periodic {
             return Ok(spectral::external_motion(molecule, periodic, false));
         }
-        straighten(x, masses)?;
+        straighten(x)?;
         let linear = spectral::molecule_is_linear(x, masses)?;
         Ok(ExternalMotion::Molecule { linear })
     };
@@ -560,7 +531,10 @@ pub(crate) fn locate<P: Pes>(
     let mut converged = false;
     let mut at_rest = false;
     for _ in 0..STEPS {
-        if again || farthest(&x, &of_modes) > SAME_MODES {
+        // A step can put a molecule on its axis, and its bend is no rotation from there on.
+        let onto_axis = frame == ExternalMotion::Molecule { linear: false }
+            && spectral::molecule_is_linear(&x, masses)?;
+        if again || onto_axis || farthest(&x, &of_modes) > SAME_MODES {
             again = false;
             frame = motion(&mut x)?;
             modes = modes_at(pes, &x, &gradient, frame)?;
@@ -1202,17 +1176,18 @@ mod tests {
         }
     }
 
-    /// Off its axis it would have one unstable bend, and a rate.
+    /// Off its axis one of the two unstable bends counts as a rotation, and it would have a
+    /// rate as a bent saddle. The search goes to the axis and finds both.
     #[test]
-    fn a_linear_molecule_that_is_no_saddle_is_put_on_its_axis() {
-        let start = [-BOND, 0.0, 0.0, 0.0, 1.2e-3, 0.0, BOND, 0.0, 0.0];
+    fn an_almost_linear_molecule_with_two_unstable_bends_is_no_saddle() {
         let masses: Vec<f64> = [1.0, 12.0, 1.0]
             .iter()
             .flat_map(|mass| [mass * AMU; 3])
             .collect();
-        for target in [Target::Saddle, Target::Minimum] {
+        for off_axis in [1.0e-6, 1.0e-5, 1.0e-4, 1.2e-3, 9.0e-3] {
+            let start = [-BOND, 0.0, 0.0, 0.0, off_axis, 0.0, BOND, 0.0, 0.0];
             let found = locate(
-                target,
+                Target::Saddle,
                 &mut Buckling,
                 &start,
                 &masses,
@@ -1221,8 +1196,17 @@ mod tests {
                 None,
                 0.0,
             );
-            let x = found.expect("search").found.expect("another geometry").x;
-            assert!(spectral::molecule_is_linear(&x, &masses).expect("rank"));
+            let linear = |x: &[f64]| spectral::molecule_is_linear(x, &masses).expect("rank");
+            match found {
+                Err(refusal) => assert!(
+                    refusal.to_string().contains("curves down in 2 directions"),
+                    "{off_axis}: {refusal}"
+                ),
+                Ok(search) => {
+                    let x = search.found.map_or(start.to_vec(), |found| found.x);
+                    assert!(linear(&x), "{off_axis}: {x:?}");
+                }
+            }
         }
     }
 }

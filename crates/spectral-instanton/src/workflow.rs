@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bend::NEAR_SPLIT;
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
+use crate::line;
 use crate::pes::unit_directions;
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
 use crate::step_error::{
@@ -537,6 +538,17 @@ pub struct RateRecord {
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_constant: Option<RowRateConstants>,
+}
+
+impl RateRecord {
+    /// Adds a reason to the warning, unless it is there from an earlier pass.
+    fn warn(&mut self, text: &str) {
+        match &mut self.warning {
+            Some(before) if before.contains(text) => {}
+            Some(before) => *before += &format!("; {text}"),
+            None => self.warning = Some(text.to_string()),
+        }
+    }
 }
 
 /// Why the bar of an accepted rate is above the target. `None` when it is not.
@@ -2030,6 +2042,12 @@ fn run_generic_monitored<P: Pes + Send>(
             break;
         }
         step = shorter_step;
+    }
+    if config.system.molecule && !config.system.periodic && free.is_none() {
+        let saddle = [("the saddle", &geometry.coordinates_bohr[..])];
+        if let Some(text) = line::warning(&saddle) {
+            report.results.iter_mut().for_each(|row| row.warn(&text));
+        }
     }
 }
 

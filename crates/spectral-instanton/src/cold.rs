@@ -5833,6 +5833,7 @@ fn action_jacobian_with_curvatures<P: Pes>(
     let mut jac = vec![0.0; n * n];
     let mut curvatures = Vec::with_capacity(nodes);
     let mut products = 0u64;
+    let mut values = vec![0.0; k_count];
     if nodal.is_none() {
         pes.expect_products(&mut path.chunks_exact(d).flat_map(unit_directions));
     }
@@ -5881,10 +5882,12 @@ fn action_jacobian_with_curvatures<P: Pes>(
             curvatures.push(w_node);
         }
         let phi = grid.phi[t];
-        for k in 0..k_count {
-            let ck = grid.map.basis(k, phi, 0);
-            for l in 0..k_count {
-                let factor = weight * ck * grid.map.basis(l, phi, 0);
+        for (k, value) in values.iter_mut().enumerate() {
+            *value = grid.map.basis(k, phi, 0);
+        }
+        for (k, ck) in values.iter().enumerate() {
+            for (l, cl) in values.iter().enumerate() {
+                let factor = weight * ck * cl;
                 for a in 0..d {
                     let row = k * d + a;
                     for b in 0..d {

@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, expm1_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
-use super::diabatic::{Diabatic, StatesSummary};
+use super::diabatic::{unreliable, Diabatic, StatesSummary};
 use super::harmonic_orders::HarmonicOrders;
 use super::{
     input_range, instanton, refused, schema_version, GoldenSystem, Model, ModelConfig,
@@ -200,6 +200,7 @@ pub struct JoinedReport {
 pub struct JoinedRecord {
     pub temperature_k: f64,
     pub coupling_factor: f64,
+    /// `ok`, `approximate` where the paths next to a barrier of the reactant merge, or `refused`.
     pub status: &'static str,
     /// The coupling where the golden-rule path changes the state.
     pub coupling_cm1: Option<f64>,
@@ -389,6 +390,10 @@ struct Golden {
     /// See [`JoinedRecord::correlation_return`].
     returned: Option<f64>,
     warning: Option<String>,
+    /// Distance of `instanton` from the integral over the energy, where paths next to a barrier
+    /// merge and steepest descent does not hold. The limit of the lower surface has the same
+    /// error.
+    merging: Option<f64>,
 }
 
 impl Golden {
@@ -469,6 +474,7 @@ fn golden_of(
             path,
             returned: None,
             warning: None,
+            merging: None,
         },
         None => Golden {
             log_rate: instanton,
@@ -478,6 +484,7 @@ fn golden_of(
             path,
             returned: None,
             warning: None,
+            merging: None,
         },
     })
 }
@@ -524,11 +531,27 @@ impl<'a> Reaction<'a, Diabatic> {
             )));
         };
         let golden = || {
-            let path = states.only_path(beta)?;
+            let (path, merging) = states.only_path(beta)?;
             let [partition, _] = states.log_partitions(beta)?;
             let log_rate = path.log_rate_times_zr - partition;
-            if let Ok(exact) = states.exact(beta) {
-                return golden_of(path, log_rate, Some((exact.log_rate, 0.0)));
+            let exact = states.exact(beta).ok();
+            let exact = exact.map(|exact| (exact.log_rate, 0.0));
+            if let Some(ratio) = merging {
+                if exact.is_none() {
+                    return Err(SiError::value(unreliable(ratio)));
+                }
+                return Ok(Golden {
+                    warning: Some(format!(
+                        "{}. The golden rule of the row is the exact one, and the limit of the \
+                         lower surface is from the path",
+                        unreliable(ratio)
+                    )),
+                    merging: Some(ln_certified(ratio).abs()),
+                    ..golden_of(path, log_rate, exact)?
+                });
+            }
+            if exact.is_some() {
+                return golden_of(path, log_rate, exact);
             }
             let time = beta - path.orbit.tau();
             let orders = states.harmonic_orders(beta, time, path.orbit.hop())?;
@@ -615,6 +638,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         let beta = self.beta;
         let golden = self.golden.as_ref().map_err(SiError::clone)?;
         let ln_golden = golden.log_rate + 2.0 * ln_certified(factor);
+        let merging = golden.merging.unwrap_or(0.0);
         let ends = [&self.minimum[..], &self.crossing[..]];
         let factor = factor * self.unit;
         let Some(slow) = modes.slow(self.states, ends, line, beta)? else {
@@ -627,7 +651,8 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
             };
             let states = self.states;
             let mut surface = LowerSurface { states, factor };
-            let lower = surface.rate(ends[0], ends[1], &self.frequencies, beta, &cusp)?;
+            let mut lower = surface.rate(ends[0], ends[1], &self.frequencies, beta, &cusp)?;
+            lower.limit_error = lower.limit_error.hypot(merging);
             return Ok(join(ln_golden, golden.error, lower));
         };
         let path = instanton(&slow, beta, 1.0)?;
@@ -650,6 +675,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         )?;
         lower.ln_rate += ln_golden - ln_slow;
         lower.limit += ln_golden - ln_slow;
+        lower.limit_error = lower.limit_error.hypot(merging);
         Ok(join(ln_golden, golden.error.hypot(numerical), lower))
     }
 
@@ -664,7 +690,11 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         if let Err(error) = self.fill(&mut row, factor) {
             row.refusal = Some(refused(&error));
         } else {
-            row.status = "ok";
+            let merging = self
+                .golden
+                .as_ref()
+                .is_ok_and(|golden| golden.merging.is_some());
+            row.status = if merging { "approximate" } else { "ok" };
         }
         row.wall_seconds = started.elapsed().as_secs_f64();
         row

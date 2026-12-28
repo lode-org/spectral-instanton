@@ -562,9 +562,11 @@ impl Diabatic {
         each_integral_once(found, beta)
     }
 
-    /// The path of a model with one well and one crossing. It is refused where steepest descent
-    /// does not hold for it, because `any-coupling` has no other rate then.
-    pub(super) fn only_path(&self, beta: f64) -> Result<LobattoGoldenRate, SiError> {
+    /// The path of a model with one well and one crossing. Where steepest descent does not hold
+    /// for it, the integral over the energy, divided by its rate, comes with it. This is for one
+    /// coordinate, and with more of them the path is refused there, because the straight lines
+    /// are not the paths.
+    pub(super) fn only_path(&self, beta: f64) -> Result<(LobattoGoldenRate, Option<f64>), SiError> {
         let lines = [self.lines(0)];
         let mut found = Vec::new();
         for path in self.paths_through(0, &lines[0], beta) {
@@ -587,9 +589,12 @@ impl Diabatic {
         };
         match self.integral_over_leading(&lines, &[1.0], beta) {
             Ok(Some(ratio)) if !STEEPEST_DESCENT.contains(&ratio) => {
-                Err(SiError::value(unreliable(ratio)))
+                if self.masses.len() > 1 {
+                    return Err(SiError::value(unreliable(ratio)));
+                }
+                Ok((path, Some(ratio)))
             }
-            Ok(_) => Ok(path),
+            Ok(_) => Ok((path, None)),
             Err(unchecked) => Err(SiError::value(unchecked)),
         }
     }
@@ -751,7 +756,7 @@ fn merging_paths(ratio: f64, corrected: bool) -> String {
     format!("{}, and {rate}", unreliable(ratio))
 }
 
-fn unreliable(ratio: f64) -> String {
+pub(super) fn unreliable(ratio: f64) -> String {
     format!(
         "next to the barrier of the reactant paths merge and disappear close to this temperature, \
          and their rate by steepest descent is not reliable: the integral over the energy along \

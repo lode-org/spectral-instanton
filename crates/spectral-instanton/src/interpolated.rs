@@ -34,7 +34,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use rgsafemath_core::{blue_norm2, dot2, Neumaier};
 use serde::{Deserialize, Serialize};
 
-use crate::bound::publish_cold_split;
+use crate::bound::{add_bar, publish_cold_split, widen_bar, ColdBarSplit};
 use crate::chirp::ChirpMap;
 use crate::cold::leave::{self, NearOrbit};
 use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
@@ -217,10 +217,10 @@ fn converged<P: Pes>(
                         let left = trend.left(&session.borrow().fit.misses);
                         // More points lower this part of the bar. It alone is no
                         // reason to refuse the rate.
-                        let room = limit.max(rate.bar + last);
+                        let room = limit.max(limited_bar(&rate, last).total);
                         change = left
                             .map(|left| last.max(left))
-                            .filter(|change| rate.bar + change <= room);
+                            .filter(|change| limited_bar(&rate, *change).total <= room);
                     }
                 }
                 let settles = change.is_some_and(small);
@@ -390,6 +390,19 @@ struct Change {
     noise: f64,
 }
 
+/// The bar of `rate` with `left` more for its determinant, without the part of
+/// the energies, which the target does not limit.
+fn limited_bar(rate: &ColdRate, left: f64) -> ColdBarSplit {
+    let mut split = publish_cold_split(
+        rate.det_bar + left,
+        rate.orbit_bar,
+        rate.roundoff_bar,
+        rate.symmetry_bar,
+    );
+    split.total = add_bar(split.total, widen_bar(rate.spectrum_bar));
+    split
+}
+
 fn settled(
     mut rate: ColdRate,
     nodes: usize,
@@ -398,12 +411,7 @@ fn settled(
     limit: f64,
 ) -> Result<InterpolatedRate, SiError> {
     let explained = noise >= change;
-    let split = publish_cold_split(
-        rate.det_bar + if explained { noise } else { change },
-        rate.orbit_bar,
-        rate.roundoff_bar,
-        rate.symmetry_bar,
-    );
+    let split = limited_bar(&rate, if explained { noise } else { change });
     // The noise has a limit of its own, which its pass has checked.
     let exempt = if explained { noise } else { 0.0 };
     if !split.total.is_finite() || split.total - exempt > limit {
@@ -412,7 +420,9 @@ fn settled(
             split.total
         )));
     }
-    rate.bar = split.total;
+    rate.bar = rate
+        .energy_bar
+        .map_or(split.total, |energies| add_bar(split.total, energies));
     rate.det_bar = split.det_bar;
     rate.orbit_bar = split.orbit_bar;
     rate.roundoff_bar = split.roundoff_bar;

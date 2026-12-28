@@ -849,13 +849,13 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         }
         or_two_passes(row, or_straightened(row, best))
     });
-    row.warning = soft_mode_warning(config, row, counts);
-    if let Some(unknown) = unknown_second_pass(row) {
-        row.warning = Some(match row.warning.take() {
-            Some(other) => format!("{unknown}. {other}"),
-            None => unknown,
-        });
-    }
+    let warnings = [
+        unknown_second_pass(row),
+        determinant_warning(row),
+        soft_mode_warning(config, row, counts),
+    ];
+    let warnings: Vec<String> = warnings.into_iter().flatten().collect();
+    row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     charge_soft_modes(row);
     let uniform = row.uniform.as_ref();
     let products = uniform.map_or(0.0, |uniform| uniform.products + uniform.charged);
@@ -1245,6 +1245,16 @@ fn unknown_soft_modes(reason: &str) -> String {
         "the rate has no error bar, because nothing measures what the soft modes across the path do \
          to it: {reason}"
     )
+}
+
+/// The row has a rate of another determinant than the one that was asked for.
+fn determinant_warning(row: &RateRecord) -> Option<String> {
+    let reason = row.evaluations.determinant_fallback.as_ref()?;
+    Some(format!(
+        "the determinant was taken directly from the surface, because the interpolated one gave \
+         no rate ({reason}). The rate is that of determinant = \"direct\", and the points on the \
+         orbit came on top of its cost"
+    ))
 }
 
 /// What can make the rate of the row wrong by more than its bar. The plain and

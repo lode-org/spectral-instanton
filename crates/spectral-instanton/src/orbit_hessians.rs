@@ -670,6 +670,119 @@ mod tests {
         }
     }
 
+    /// A barrier without a reflection, `sech² u (1 + 0.3 tanh³ u)`. It keeps the
+    /// number of points of each evaluation.
+    #[derive(Default)]
+    struct Skewed {
+        /// Largest error of a force, in units of the height over the width.
+        noise: f64,
+        /// Jump of the second derivative at `u = 0.6`, in units of the height.
+        corner: f64,
+        batches: Vec<usize>,
+    }
+
+    impl Skewed {
+        const HEIGHT: f64 = 0.01;
+
+        /// The first two derivatives in units of the height.
+        fn derivatives(&self, u: f64) -> (f64, f64) {
+            let t = u.tanh();
+            let slope = -2.0 * t
+                + 2.0 * t.powi(3)
+                + 0.3 * (3.0 * t.powi(2) - 8.0 * t.powi(4) + 5.0 * t.powi(6));
+            let second =
+                -2.0 + 6.0 * t.powi(2) + 0.3 * (6.0 * t - 32.0 * t.powi(3) + 30.0 * t.powi(5));
+            let past = (u - 0.6).max(0.0);
+            let bend = if past > 0.0 { self.corner } else { 0.0 } * (-past).exp();
+            (
+                slope + bend * (past - 0.5 * past.powi(2)),
+                second * (1.0 - t * t) + bend * (1.0 - 2.0 * past + 0.5 * past.powi(2)),
+            )
+        }
+
+        /// The points of the evaluations around the trial of the correction.
+        fn around_the_trial(&self) -> [usize; 3] {
+            let tried = self.batches.windows(3).filter(|batch| batch[1] == 5);
+            tried.last().expect("a trial").try_into().expect("three")
+        }
+
+        /// The rate at `share` of the crossover, for a barrier of `opacity`.
+        fn rate(&mut self, opacity: f64, share: f64, curvature: ColdCurvature) -> ColdRate {
+            let beta = opacity / Self::HEIGHT;
+            let frequency = 2.0 * std::f64::consts::PI / beta;
+            let system = ColdSystem {
+                masses: &[2.0 * Self::HEIGHT / frequency.powi(2)],
+                x_ts: &[0.0],
+                e_ts: Self::HEIGHT,
+                molecule: false,
+                periodic: false,
+            };
+            cold_ln_kappa_with_options(self, &system, beta / share, on(curvature)).expect("a rate")
+        }
+    }
+
+    impl Pes for Skewed {
+        fn evaluate(&mut self, xs: &[f64], n: usize, _: usize, deriv: u8) -> PesDeriv {
+            self.batches.push(n);
+            let (mut energy, mut gradient) = (Vec::new(), Vec::new());
+            for x in xs {
+                let (t, past) = (x.tanh(), (x - 0.6).max(0.0));
+                let bend = 0.5 * self.corner * past.powi(2) * (-past).exp();
+                energy.push(Self::HEIGHT * ((1.0 - t * t) * (1.0 + 0.3 * t.powi(3)) + bend));
+                let mixed = x.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+                let error = self.noise * (2.0 * mixed as f64 / f64::from(u32::MAX) - 1.0);
+                gradient.push(Self::HEIGHT * (self.derivatives(*x).0 + error));
+            }
+            PesDeriv {
+                energy,
+                gradient: (deriv > 0).then_some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![Self::HEIGHT * self.derivatives(x[0]).1 * v[0]])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The last stage moves this orbit by a small step. The answer of the surface
+    /// before that step serves again after it.
+    #[test]
+    fn the_surface_answers_for_the_shift_once_at_each_number_of_cosines() {
+        let rate = Skewed::default().rate(2.7374, 0.58, ColdCurvature::Interpolated);
+        let direct = Skewed::default().rate(2.7374, 0.58, ColdCurvature::Surface);
+        let miss = (rate.log_kappa - direct.log_kappa).abs();
+        assert!(miss <= rate.bar, "{miss:.3e}");
+        assert!(rate.carried_fallback.is_none());
+        // With 12 cosines on 25 nodes and with 24 cosines on 49.
+        assert_eq!((rate.k_count, rate.orbit_hvps), (24, 25 + 49));
+    }
+
+    #[test]
+    fn noise_and_not_a_corner_ends_the_correction_with_the_missing_cosines() {
+        let clean = Skewed::default().rate(2.5, 0.8, ColdCurvature::Surface);
+        for (noise, corner, taken) in [(0.0, 0.0, true), (0.0, 1e-3, true), (1e-5, 0.0, false)] {
+            let mut surface = Skewed {
+                noise,
+                corner,
+                batches: Vec::new(),
+            };
+            let rate = surface.rate(2.5, 0.8, ColdCurvature::Interpolated);
+            let [whole, _, next] = surface.around_the_trial();
+            assert_eq!(next == whole, taken, "{noise:e} {corner:e}: {next}");
+            let mut reference = clean.log_kappa;
+            if corner > 0.0 {
+                reference = surface.rate(2.5, 0.8, ColdCurvature::Surface).log_kappa;
+            }
+            let miss = (rate.log_kappa - reference).abs();
+            assert!(miss <= rate.bar, "{noise:e} {corner:e}: {miss:.3e}");
+        }
+    }
+
     #[test]
     fn strict_certification_and_fixed_energies_refuse_the_model() {
         proton(150.0, |system, beta| {

@@ -5060,7 +5060,7 @@ fn energies_fit(differences: &[(Vec<f64>, f64)]) -> bool {
 
 /// Error of second order removed from two central differences, the second of
 /// twice the step.
-fn fourth_order(narrow: &[f64], wide: &[f64]) -> Vec<f64> {
+pub(crate) fn fourth_order(narrow: &[f64], wide: &[f64]) -> Vec<f64> {
     narrow
         .iter()
         .zip(wide)

@@ -121,6 +121,39 @@ impl Modes {
         self.frequencies.iter().copied().filter(move |w| *w > line)
     }
 
+    /// Mean square of the relative change of a coupling over the thermal widths of the
+    /// vibrations within the crossing, for its value and gradient there. Along the gap the
+    /// coupling counts at the crossing only.
+    pub fn spread(&self, coupling: &Local, masses: &[f64], beta: f64) -> f64 {
+        let slope = coupling.gradient.iter().zip(masses);
+        let slope: Vec<f64> = slope.map(|(g, mass)| g / mass.sqrt()).collect();
+        let slope: Vec<f64> = self
+            .vectors
+            .iter()
+            .map(|mode| exact_dot_f64(mode, &slope))
+            .collect();
+        let width = |w: &f64| {
+            // Without a force a closed path has the width of a free particle.
+            if *w > 0.0 {
+                squared_momentum(*w, beta) / (w * w)
+            } else {
+                beta / 12.0
+            }
+        };
+        let widths: Vec<f64> = self.frequencies.iter().map(width).collect();
+        let mean = |a: &[f64], b: &[f64]| {
+            let parts = widths.iter().zip(a.iter().zip(b));
+            exact_sum_f64(
+                &parts
+                    .map(|(square, (a, b))| square * a * b)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let along = mean(&slope, &self.gap);
+        let within = mean(&slope, &slope) - along * along / mean(&self.gap, &self.gap);
+        within.max(0.0) / coupling.energy.powi(2)
+    }
+
     pub fn highest_frequency(&self) -> f64 {
         self.frequencies.iter().fold(0.0, |most, w| most.max(*w))
     }
@@ -475,6 +508,28 @@ mod tests {
                 .is_none());
             assert_eq!((modes.fast(line), modes.dressing(line, BETA)), (0.0, 1.0));
         }
+    }
+
+    #[test]
+    fn the_coupling_spreads_within_the_crossing_only() {
+        let modes = Modes::at(&Oscillators, &crossing()).unwrap();
+        let gap = [0, 1, 2, 3].map(|k| MASSES[k] * W[k] * W[k] * SHIFT[k]);
+        let spread = |slope: [f64; 4]| {
+            let coupling = Local {
+                energy: 0.3,
+                gradient: slope.to_vec(),
+                hessian: vec![0.0; 16],
+            };
+            modes.spread(&coupling, &MASSES, BETA)
+        };
+        let mean = |a: [f64; 4], b: [f64; 4]| -> f64 {
+            let width = |k: usize| 0.5 / (MASSES[k] * W[k] * (0.5 * BETA * W[k]).tanh());
+            (0..4).map(|k| width(k) * a[k] * b[k]).sum()
+        };
+        assert!(spread(gap) < 1e-12 * mean(gap, gap));
+        let slope = [0.2, -0.1, 0.4, 0.5];
+        let within = mean(slope, slope) - mean(slope, gap).powi(2) / mean(gap, gap);
+        close(spread(slope), within / 0.09);
     }
 
     #[test]

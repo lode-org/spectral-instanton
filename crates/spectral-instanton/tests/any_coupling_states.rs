@@ -418,6 +418,48 @@ fn states_that_are_not_quadratic_keep_the_instanton() {
     assert!(cell("warning").contains("comes back"), "{table}");
 }
 
+/// The bath of 14 vibrations opens the gap, and one more with the frequency `k_B T` moves the
+/// coupling alone, by 0.4 of its value as the root of the mean square. The exact rates are from
+/// hierarchical equations of motion.
+#[test]
+fn a_vibration_that_moves_the_coupling_alone_is_in_the_error() {
+    let path = folder("moving-coupling").join("config.toml");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let file = file.join("testdata/bath_with_a_moving_coupling.json");
+    let masses = [1.0; 15];
+    let text = format!(
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            coupling_factors = [0.1, 1.0, 2.0, 3.0]
+            [system]
+            name = "bath with one more vibration that moves the coupling"
+            [model]
+            kind = "diabatic"
+            masses_amu = {masses:?}
+            [model.states]
+            kind = "polynomial"
+            file = {file:?}
+            reactant = "r"
+            product = "p"
+        "#
+    );
+    std::fs::write(&path, text).unwrap();
+    let report = report(&any_coupling(&path, &[]));
+    let rows = report["results"].as_array().unwrap();
+    let exact = [-5.548, -3.562, -2.914, -2.419];
+    assert_eq!(rows.len(), exact.len());
+    for (row, exact) in rows.iter().zip(exact) {
+        let off = number(row, "log10_reduced_rate") - exact;
+        assert!(off.abs() < number(row, "log10_error"), "{exact} {row}");
+    }
+    // The golden rule at the hop is too small by the mean square of the coupling.
+    let change = number(&rows[0]["errors"], "coupling_change");
+    assert!((change - 1.16_f64.log10()).abs() < 1e-3, "{change}");
+    let off = exact[0] - number(&rows[0], "log10_reduced_rate");
+    assert!(off > 0.5 * change, "{off} {change}");
+}
+
 #[test]
 fn the_sign_of_the_coupling_does_not_matter() {
     let factors = (FACTORS, "coupling_factors = [0.1, 1.0]");

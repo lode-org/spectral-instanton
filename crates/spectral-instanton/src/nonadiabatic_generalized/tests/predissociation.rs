@@ -6,8 +6,8 @@ use super::assert_close;
 pub(super) const BOHR: f64 = 0.529177210903;
 pub(super) const WAVENUMBER: f64 = 1.0 / 219474.6313632;
 pub(super) const KELVIN: f64 = 1.0 / 315775.02480407;
-const HYDROGEN: f64 = 1.00782503;
-const DEUTERIUM: f64 = 2.01410178;
+pub(super) const HYDROGEN: f64 = 1.00782503;
+pub(super) const DEUTERIUM: f64 = 2.01410178;
 
 fn curves() -> (BoundCurve, RepulsiveCurve) {
     (
@@ -36,7 +36,7 @@ pub(super) fn hydride(isotope: f64) -> Predissociation {
     Predissociation::new(mass, 1.0, bound, repulsive).unwrap()
 }
 
-fn instanton(
+pub(super) fn instanton(
     model: &Predissociation,
     kelvin: f64,
     coupling: f64,

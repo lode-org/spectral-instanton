@@ -758,9 +758,9 @@ impl PairOfBends {
     }
 }
 
-/// Change of the logarithm of the partition function of a pair of bends with the curvature
-/// `softest` when its energy has `quartic r^4` too. Infinite where it has no value.
-pub(super) fn log_change_by_fourth_order(softest: f64, quartic: f64, beta: f64) -> f64 {
+/// Logarithm of the partition function of a pair of bends with the curvature `softest` and the
+/// energy `quartic r^4`, over the one without this energy. Infinite where it has no value.
+pub(super) fn log_ratio_by_fourth_order(softest: f64, quartic: f64, beta: f64) -> f64 {
     let pair = PairOfBends {
         softest,
         inertia: f64::INFINITY,
@@ -768,7 +768,7 @@ pub(super) fn log_change_by_fourth_order(softest: f64, quartic: f64, beta: f64) 
     };
     let [with, without] = [quartic, 0.0].map(|quartic| pair.log_partition(quartic, beta));
     match (with, without) {
-        (Ok(with), Ok(without)) if (with - without).is_finite() => (with - without).abs(),
+        (Ok(with), Ok(without)) if (with - without).is_finite() => with - without,
         _ => f64::INFINITY,
     }
 }

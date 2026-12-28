@@ -35,6 +35,7 @@ use super::lowest_levels::{
 };
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
+use super::fourth_order::{self, FourthOrder, FourthOrders};
 use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
 use super::three_atoms::{StateSum, ThreeAtoms};
@@ -53,7 +54,7 @@ use crate::golden::DiabaticPair;
 use crate::hpc::BlasThreadScope;
 use crate::laplace_inversion::{AtEnergy, WithoutNoise, INTERVALS};
 use crate::linalg;
-use crate::line::{self, straighten};
+use crate::line::{self, straighten, MolecularLine};
 use crate::lower_adiabatic::Local;
 use crate::nonadiabatic_lobatto::{
     harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_guided_rate,
@@ -556,6 +557,10 @@ pub struct ChannelRecord {
     /// Which of the two structures of a linear molecule were a little off their line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_onto_line: Option<OntoLine>,
+    /// What the fourth orders of the bends of the linear structures change in `ln k`, which the
+    /// rate does not have.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fourth_order_of_bends: Option<FourthOrders>,
     pub refusal: Option<Refusal>,
 }
 
@@ -581,6 +586,8 @@ struct Solved {
     passages: Passages,
     /// The factor of the rate or of the density of states has it already, and `error` too.
     near_line: NearLine,
+    /// Only `error` has it.
+    fourth_orders: FourthOrders,
     path: LobattoGoldenRate,
     check: Check,
     excess: Excess,
@@ -1007,6 +1014,8 @@ pub(super) struct Molecule {
     found: [Found; 2],
     /// Those of them that a linear molecule had a little off its line.
     moved: [Option<Moved>; 2],
+    /// Of the bends of those of them that are linear.
+    fourth_orders: [Option<FourthOrder>; 2],
     /// The bends at the minimum of the reactant.
     bends: Option<BendPlane>,
 }
@@ -1070,18 +1079,37 @@ impl Engines {
         self.states.iter().map(|state| state.borrow().calls()).sum()
     }
 
-    /// The energy at a geometry with these shares of the states.
-    fn energy_of<'a>(
-        &'a self,
-        shares: &'a [f64],
-    ) -> impl FnMut(&[f64]) -> Result<f64, SiError> + 'a {
+    /// Energies and gradients of the first `count` states, `None` where one of them fails.
+    fn forces_of(&self, count: usize) -> impl FnMut(&[f64]) -> Option<Vec<(f64, Vec<f64>)>> + '_ {
         move |x| {
-            let mut parts = Vec::with_capacity(shares.len());
-            for (share, state) in shares.iter().zip(&self.states) {
-                parts.push(share * state.borrow_mut().one(x)?.0);
-            }
-            Ok(exact_sum_f64(&parts))
+            let states = self.states.iter().take(count);
+            states.map(|state| state.borrow_mut().one(x).ok()).collect()
         }
+    }
+
+    /// The fourth order of the bends of a linear structure, and [`FourthOrder::Unknown`] where
+    /// the engines fail. `was_moved` says that the energies of the states are not those of the
+    /// engines at `x`, because this structure or the one that has the energy zero was moved.
+    fn fourth_order(
+        &self,
+        x: &[f64],
+        states: &[State],
+        weights: &[f64],
+        masses: &[f64],
+        was_moved: bool,
+    ) -> Result<FourthOrder, SiError> {
+        let mut forces = self.forces_of(states.len());
+        let mut states = states.to_vec();
+        if was_moved {
+            let Some(found) = forces(x) else {
+                return Ok(FourthOrder::Unknown);
+            };
+            for (state, (energy, _)) in states.iter_mut().zip(found) {
+                state.energy = energy;
+            }
+        }
+        let found = FourthOrder::of_engines(x, &states, weights, masses, &mut forces)?;
+        Ok(found.unwrap_or(FourthOrder::Unknown))
     }
 
     /// Minimum that the product relaxes to from the crossing point. There is none when the
@@ -1565,28 +1593,41 @@ impl Molecule {
         }
         let masses = coordinate_masses(masses_amu);
         let plane = plane_of_minimum(&minimum, &reactant, &masses)?;
-        let at_minimum = (plane.and_then(|plane| plane.off_line()))
+        let off_line = [plane.and_then(|plane| plane.off_line()), None];
+        let at_minimum = off_line[0]
             .map(|pair| {
                 let states = std::slice::from_mut(&mut reactant);
-                let mut energy = engines.as_ref().map(|engines| engines.energy_of(&[1.0]));
-                let energy = energy.as_mut().map(|energy| energy as _);
-                Moved::onto_line(&mut minimum, states, &[1.0], &masses, pair, energy)
+                Moved::onto_line(&mut minimum, states, &[1.0], pair.curvatures)
             })
             .transpose()?;
         if let (Some(engines), Some(moved)) = (&mut engines, &at_minimum) {
             engines.zero += moved.energy;
         }
         let (plane, share) = plane_of_crossing(&crossing, &crossed, &masses)?;
-        let at_crossing = (plane.and_then(|plane| plane.off_line()))
-            .map(|pair| {
-                let shares = [share, 1.0 - share];
-                let mut energy = engines.as_ref().map(|engines| engines.energy_of(&shares));
-                let energy = energy.as_mut().map(|energy| energy as _);
-                Moved::onto_line(&mut crossing, &mut crossed, &shares, &masses, pair, energy)
-            })
+        let off_line = [off_line[0], plane.and_then(|plane| plane.off_line())];
+        let shares = [share, 1.0 - share];
+        let at_crossing = off_line[1]
+            .map(|pair| Moved::onto_line(&mut crossing, &mut crossed, &shares, pair.curvatures))
             .transpose()?;
-        if let (Some(engines), true) = (&mut engines, at_minimum.is_some() || at_crossing.is_some())
-        {
+        let fourth_order = |place: usize, x: &[f64], states: &[State], weights: &[f64]| {
+            if x.len() < 9 || !MolecularLine::through(x)?.is_linear() {
+                return Ok(None);
+            }
+            let pair = off_line[place];
+            match &engines {
+                Some(engines) => {
+                    let was_moved = off_line[..=place].iter().any(Option::is_some);
+                    engines.fourth_order(x, states, weights, &masses, was_moved)
+                }
+                None => Ok(FourthOrder::of_file(pair)),
+            }
+            .map(Some)
+        };
+        let fourth_orders = [
+            fourth_order(0, &minimum, std::slice::from_ref(&reactant), &[1.0])?,
+            fourth_order(1, &crossing, &crossed, &shares)?,
+        ];
+        if let (Some(engines), true) = (&mut engines, fourth_orders.iter().any(Option::is_some)) {
             engines.first_calls = engines.first_calls.max(engines.calls());
         }
         for state in &mut crossed {
@@ -1616,6 +1657,7 @@ impl Molecule {
             source: None,
             found: [Found::There, Found::There],
             moved: [at_minimum, at_crossing],
+            fourth_orders,
             bends: None,
         };
         molecule.bends = plane_of_minimum(&molecule.minimum, &molecule.reactant, &masses)?;
@@ -1727,8 +1769,9 @@ impl Molecule {
             .found
             .iter()
             .any(|found| matches!(found, Found::Hidden(_)));
-        let bends = |moved: &Moved| moved.is_doubtful(beta);
-        hidden || error > valence::LARGEST_ERROR || self.moved.iter().flatten().any(bends)
+        hidden
+            || error > valence::LARGEST_ERROR
+            || fourth_order::is_doubtful(&self.fourth_orders, beta)
     }
 
     /// Why the noise of the engines is not known.
@@ -2136,7 +2179,8 @@ impl Molecule {
                         log_time_factor: None,
                         passages: Passages::Averaged,
                         near_line,
-                        check: channel.check(&path, beta, &mut cost),
+                        fourth_orders: FourthOrders::default(),
+                        check: channel.check(&path, beta, coupling, &mut cost),
                         excess,
                         path,
                     })
@@ -2179,7 +2223,9 @@ impl Molecule {
                 None => (solved.near_line.crossing.unwrap_or_default().ln_factor, 0.0),
             };
             solved.log += factor;
-            let error = error + solved.near_line.ln_error();
+            solved.fourth_orders =
+                FourthOrders::new(&self.fourth_orders, &solved.near_line, beta, bend.is_some());
+            let error = error + solved.near_line.ln_error() + solved.fourth_orders.ln_error;
             solved.error = solved.error.map(|known| known + error);
             // The error of a rate whose molecule comes back stays unknown.
             if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
@@ -2225,7 +2271,7 @@ impl Molecule {
                 }
                 Some(_) if is_unconfirmed(&solved) => "approximate",
                 Some(_) if open_bends(&solved).is_some() => "approximate",
-                Some(_) if self.is_doubtful(1.0, beta) => "approximate",
+                Some(_) if self.is_doubtful(1.0, beta) || large_bends(&solved) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) => "ok",
             },
@@ -2503,6 +2549,8 @@ impl Molecule {
                 let near_line =
                     channel.near_line_at([beta, flux.at.beta], channel.needed, false)?;
                 let near_line = channel.along_path(near_line, &flux.path, flux.at.beta);
+                let fourth_orders =
+                    FourthOrders::new(&self.fourth_orders, &near_line, flux.at.beta, false);
                 // The vibrations of the minimum are in the density of states too, with at most the
                 // weight that they have here.
                 let left = 2.0 * self.minimum_error(flux.at.beta)?;
@@ -2523,7 +2571,9 @@ impl Molecule {
                     error: flux
                         .error()
                         .map(|error| {
-                            loose.iter().fold(error, |sum, part| sum + part) + near_line.ln_error()
+                            loose.iter().fold(error, |sum, part| sum + part)
+                                + near_line.ln_error()
+                                + fourth_orders.ln_error
                         })
                         .filter(|error| error.is_finite()),
                     // `flux.error` has the part of the width already.
@@ -2536,7 +2586,8 @@ impl Molecule {
                     log_time_factor: flux.log_time_factor(),
                     passages: Passages::Averaged,
                     near_line,
-                    check: channel.check(&flux.path, flux.at.beta, &mut cost),
+                    fourth_orders,
+                    check: channel.check(&flux.path, flux.at.beta, coupling, &mut cost),
                     excess,
                     path: flux.path,
                 };
@@ -2602,6 +2653,7 @@ impl Molecule {
                         && !comes_back(&solved)
                         && self.inverted_is_right(&solved)
                         && open_bends(&solved).is_none()
+                        && !large_bends(&solved)
                         && !rests_above(&solved)
                         && !is_unconfirmed(&solved)
                         && descends(reactant_next_order)
@@ -3067,9 +3119,10 @@ impl Molecule {
             "the lowest crossing",
             coldest,
         ));
-        let places = ["reactant", "crossing point"].into_iter().zip(&self.moved);
-        warnings
-            .extend(places.filter_map(|(place, moved)| moved.as_ref()?.warning(place, coldest)));
+        let largest = factors()
+            .map(|solved| solved.fourth_orders)
+            .max_by(|a, b| a.ln_error.total_cmp(&b.ln_error));
+        warnings.extend(fourth_order::warning(&self.fourth_orders, largest, coldest));
         if total.unknown_error {
             warnings.push(match self.unmeasured_noise() {
                 Some(error) => format!(
@@ -3351,6 +3404,9 @@ impl Molecule {
                     .map(|solved| solved.near_line)
                     .filter(|near_line| !near_line.is_empty()),
                 moved_onto_line: found.and_then(|found| OntoLine::at(&self.moved, found.beta)),
+                fourth_order_of_bends: found
+                    .map(|solved| solved.fourth_orders)
+                    .filter(|orders| !orders.is_empty()),
                 refusal: own
                     .and_then(|own| own.as_ref().err())
                     .map(NoResult::refusal),
@@ -3383,6 +3439,12 @@ fn open_bends(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Optio
     near_lines
         .filter(|near_line| near_line.ln_error() > ln_certified(DOUBTFUL_FACTOR))
         .max_by(|a, b| a.ln_error().total_cmp(&b.ln_error()))
+}
+
+/// Whether the fourth order of a bend can change the rate by more than a factor of 2.
+fn large_bends(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+    let mut solved = solved.iter().flatten().flatten();
+    solved.any(|own| own.fourth_orders.is_large())
 }
 
 /// Whether so much comes back in one of the channels that the first pass is no rate.
@@ -8472,7 +8534,8 @@ mod tests {
                 log_time_factor: None,
                 passages: Passages::Averaged,
                 near_line: NearLine::default(),
-                check: channel.check(&path, beta, &mut Cost::default()),
+                fourth_orders: FourthOrders::default(),
+                check: channel.check(&path, beta, 1e-4, &mut Cost::default()),
                 excess: Excess::Small(0.0),
                 path,
             })

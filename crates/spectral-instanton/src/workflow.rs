@@ -665,8 +665,7 @@ fn above_target(
         Some(RateFormula::Gaussian) if energies > products => format!(
             "the energies along the orbit do not quite fit its gradients, which leaves an \
              estimated error of {energies:.1e} and is added after the target was checked. \
-             Tighter convergence of the engine makes it smaller. On a fitted surface no setting \
-             does; the bar of this row holds the error"
+             The bar of this row holds the error, and a smaller target does not change it"
         ),
         Some(RateFormula::Gaussian) if products > 0.0 => format!(
             "products that are differences of forces, or noise of the forces at the saddle, leave \
@@ -8791,7 +8790,10 @@ mod tests {
         bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
         let reason = bar.above_target.expect("a reason");
         assert!(reason.contains("do not quite fit"), "{reason}");
-        assert!(reason.contains("Tighter convergence"), "{reason}");
+        assert!(
+            reason.contains("The bar of this row holds the error"),
+            "{reason}"
+        );
 
         let (bar, _) = shown(RateFormula::BendIntegrated, 3e-4);
         let reason = bar.above_target.expect("a reason");

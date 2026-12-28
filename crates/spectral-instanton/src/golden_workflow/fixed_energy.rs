@@ -7,13 +7,16 @@ use std::time::Instant;
 use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certified};
 use serde::Serialize;
 
+use super::lowest_levels::{SharpLevel, SmoothPart};
 use super::{
-    far_from_exact, joined, no_number, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths,
-    FINE_ENOUGH, KCAL_MOL,
+    far_from_exact, joined, no_number, on_a_fine_mesh, path_on, within, ChannelRecord, Lines,
+    ThermalPaths, FINE_ENOUGH, KCAL_MOL, WRONG,
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
-use crate::laplace_inversion::{inverse_laplace_at, inverse_laplace_with_noise, AtEnergy, ThermalLog};
+use crate::laplace_inversion::{
+    inverse_laplace_at, inverse_laplace_with_noise, AtEnergy, ThermalLog, WithoutNoise,
+};
 use crate::nonadiabatic_lobatto::{
     ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck,
 };
@@ -111,10 +114,43 @@ pub struct EnergyRecord {
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
+    /// Of a molecule, the levels that a smooth `N(E)` does not contain. The sum over them of
+    /// `weight exp(-beta energy)` and the integral of `N(E) exp(-beta E)` of
+    /// `without_lowest_levels` are together the thermal rate times `2 pi hbar Q`, when each of
+    /// them has its `time_integral_factor`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lowest_levels: Option<Vec<SharpLevel>>,
+    /// `N(E)` of all other levels. A refused row has it too, when the energy is above the lowest
+    /// level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub without_lowest_levels: Option<SmoothPart>,
+    /// Present where `N(E)` of a molecule of two atoms is that of the overlap of its wave
+    /// functions along the bond.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bond_overlap: Option<BondOverlap>,
     /// The crossing points of a molecule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<ChannelRecord>>,
     pub wall_seconds: f64,
+}
+
+/// How a row of a molecule of two atoms has its `N(E)`.
+#[derive(Clone, Debug, Serialize)]
+pub struct BondOverlap {
+    /// `ln N(E)` of the instanton, which above the crossing is the mean over the interference.
+    pub ln_instanton_probability: f64,
+    /// The two levels that `N(E)` is interpolated between. Absent at a level, and for a sum over
+    /// the angular momenta.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolated_between_levels: Option<[BondLevel; 2]>,
+}
+
+/// A level of the bond without rotation, or with the angular momentum of the row.
+#[derive(Clone, Debug, Serialize)]
+pub struct BondLevel {
+    pub vibrational_quantum_number: usize,
+    /// In the units and from the zero of the energy of the row.
+    pub energy_kcal_mol: f64,
 }
 
 impl EnergyRecord {
@@ -403,6 +439,19 @@ pub(super) fn too_low(above: f64) -> NoResult {
         format!(
             "the energy is too low for a path: it is {:.3} kcal/mol above the lowest level of the \
              reactant, and a path needs an average over many levels",
+            above / KCAL_MOL
+        ),
+    )
+}
+
+/// Refusal of an energy that only a path at a few kelvin has. The whole rotation then decides
+/// `N(E)`, and it is known without that path.
+pub(super) fn too_close_for_a_path(above: f64) -> NoResult {
+    NoResult::new(
+        "no-rate",
+        format!(
+            "the energy is only {:.3} kcal/mol above the lowest level that is open, too close for a \
+             path. N(E) is in without_lowest_levels",
             above / KCAL_MOL
         ),
     )
@@ -702,6 +751,32 @@ pub(super) fn settles(remainder: f64) -> bool {
     remainder < LARGEST_REMAINDER
 }
 
+/// Why steepest descent makes a rate approximate, for the inverse transform `of` this quantity.
+/// `certain` is what the noise of an engine cannot have made of its two measures.
+pub(super) fn descent_warning(
+    of: &str,
+    next_order: Option<f64>,
+    remainder: f64,
+    certain: Option<&WithoutNoise>,
+) -> Option<String> {
+    let order = next_order
+        .filter(|next| !descends(Some(*next)))
+        .map(|next| format!("its next order is {next:.2}"));
+    let left =
+        (!settles(remainder)).then(|| format!("it leaves up to {remainder:.2} of the logarithm"));
+    let reasons: Vec<String> = order.into_iter().chain(left).collect();
+    if reasons.is_empty() {
+        return None;
+    }
+    let noise = certain
+        .filter(|one| descends(Some(one.certain_next_order)) && settles(one.certain_remainder))
+        .map_or("", |_| ". Forces with less noise may show that it is less");
+    Some(format!(
+        "steepest descent for {of} makes the rate approximate: {}{noise}",
+        reasons.join(" and ")
+    ))
+}
+
 pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) -> EnergyRecord {
     let started = Instant::now();
     let energy = energy_kcal_mol * KCAL_MOL;
@@ -738,15 +813,20 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         |log_probability: f64, density: &Density| exp_certified(log_rate(log_probability, density));
     let log_probability = flux.map(|flux| flux.at.log + ln_certified(2.0 * PI));
     let at_energy = log_probability.zip(exact.as_ref().ok());
-    let at_energy =
-        at_energy.and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact));
+    let at_energy = at_energy.map(|(found, exact)| found - exact);
     let thermal = flux.and_then(|flux| {
         let exact = model.exact_thermal_flux(flux.at.beta, coupling)?;
         let kelvin = 1.0 / (KB_HARTREE * flux.at.beta);
         let rate = format!("the rate at {kelvin:.0} K that this one comes from");
         let found = model.log_internal_flux(&flux.path, flux.at.beta);
-        far_from_exact(&rate, found - exact)
+        Some((rate, found - exact))
     });
+    let close = [at_energy, thermal.as_ref().map(|(_, log_ratio)| *log_ratio)]
+        .into_iter()
+        .flatten()
+        .all(|log_ratio| within(WRONG, log_ratio));
+    let at_energy = at_energy.and_then(|ratio| far_from_exact("the instanton rate", ratio));
+    let thermal = thermal.and_then(|(rate, log_ratio)| far_from_exact(&rate, log_ratio));
     let near = flux.and_then(|flux| near_the_lowest_level(energy / flux.at.spread));
     let next_order = flux.map(|flux| flux.at.next_order);
     let reactant_next_order = density.and_then(|density| density.next_order);
@@ -760,7 +840,11 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         status: match found {
             None => "refused",
             Some(_)
-                if damped && settled && descends(next_order) && descends(reactant_next_order) =>
+                if damped
+                    && settled
+                    && close
+                    && descends(next_order)
+                    && descends(reactant_next_order) =>
             {
                 "ok"
             }
@@ -800,13 +884,16 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         warning: joined(at_energy.into_iter().chain(thermal).chain(near)),
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
+        lowest_levels: None,
+        without_lowest_levels: None,
+        bond_overlap: None,
         channels: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()
 }
 
-pub(super) const CSV_COLUMNS: [&str; 26] = [
+pub(super) const CSV_COLUMNS: [&str; 31] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -833,11 +920,22 @@ pub(super) const CSV_COLUMNS: [&str; 26] = [
     "exact_refusal_reason",
     "warning",
     "engine_calls",
+    "lowest_level_energies_kcal_mol",
+    "lowest_level_weights_kcal_mol",
+    "lowest_level_time_integral_factors",
+    "probability_without_lowest_levels",
+    "time_integral_factor_without_lowest_levels",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
     let refusal = row.refusal.as_ref();
     let exact = row.exact_refusal.as_ref();
+    let levels = |value: &dyn Fn(&SharpLevel) -> Option<f64>| {
+        let levels = row.lowest_levels.iter().flatten();
+        let values: Vec<String> = levels.map(|level| optional(value(level))).collect();
+        values.join(";")
+    };
+    let smooth = row.without_lowest_levels;
     let cells: [String; CSV_COLUMNS.len()] = [
         row.energy_kcal_mol.to_string(),
         row.status.to_string(),
@@ -865,6 +963,11 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
         row.warning.clone().unwrap_or_default(),
         row.engine_calls.map(|n| n.to_string()).unwrap_or_default(),
+        levels(&|level| Some(level.energy_kcal_mol)),
+        levels(&|level| Some(level.weight_kcal_mol)),
+        levels(&|level| level.time_integral_factor),
+        optional(smooth.map(|part| part.cumulative_probability)),
+        optional(smooth.and_then(|part| part.time_integral_factor)),
     ];
     cells.into()
 }
@@ -1086,6 +1189,35 @@ mod tests {
                 "{energy}: {warning}"
             );
         }
+    }
+
+    #[test]
+    fn steepest_descent_that_is_not_good_enough_is_said_in_words() {
+        let certain = |certain_next_order, certain_remainder| WithoutNoise {
+            remainder: 0.9,
+            certain_next_order,
+            certain_remainder,
+        };
+        let warning = |next, remainder, certain: Option<WithoutNoise>| {
+            descent_warning("N(E)", Some(next), remainder, certain.as_ref())
+        };
+        assert_eq!(warning(-0.1, 0.1, Some(certain(0.0, 0.0))), None);
+        let left = warning(-0.1, 0.9, None).unwrap();
+        assert!(
+            left.ends_with("it leaves up to 0.90 of the logarithm"),
+            "{left}"
+        );
+        assert_eq!(warning(-0.1, 0.9, Some(certain(-0.1, 0.5))).unwrap(), left);
+        let hidden = warning(-0.1, 0.9, Some(certain(0.0, 0.1))).unwrap();
+        assert!(
+            hidden.ends_with("less noise may show that it is less"),
+            "{hidden}"
+        );
+        let both = warning(-0.4, 0.9, None).unwrap();
+        assert!(
+            both.contains("its next order is -0.40 and it leaves"),
+            "{both}"
+        );
     }
 
     /// `N(E)` is 1.68 times that of the exact thermal rates, and the thermal rate at the

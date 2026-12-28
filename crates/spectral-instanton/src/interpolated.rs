@@ -733,7 +733,7 @@ impl HessianFit {
             .collect();
         let products = self.products_at(&path.position(1.0))?;
         let half = (course.len() - 1) as f64;
-        Ok(noise_in(&course, half, path.roots.len(), products))
+        Ok(noise_in(&course, &[], half, path.roots.len(), products))
     }
 
     /// The noise of a product from Hessians close to the points on both sides.
@@ -938,7 +938,18 @@ impl<'p, P: Pes> Fitted<'p, P> {
     }
 }
 
+/// It draws other noise for [`Pes::independent_product`] itself and asks the
+/// surface for none, so [`Pes::measure_again`], [`Pes::noise_is_open`],
+/// [`Pes::expect_hessians`] and [`Pes::expect_jumps`] keep their defaults.
 impl<P: Pes> Pes for Fitted<'_, P> {
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.surface.settled(x)
+    }
+
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.surface.check_orbit(at)
+    }
+
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         if let Some(answer) = self.known(xs, deriv) {
             return answer;

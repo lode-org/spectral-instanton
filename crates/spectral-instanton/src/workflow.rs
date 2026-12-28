@@ -2407,6 +2407,7 @@ fn run_rows<P: Pes>(
                         beta,
                         options,
                         missed,
+                        Default::default(),
                         &mut found_orbit,
                     )
                     .and_then(|mut rate| {

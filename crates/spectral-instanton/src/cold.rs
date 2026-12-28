@@ -7293,19 +7293,29 @@ pub fn cold_ln_kappa_with_options<P: Pes>(
     beta: f64,
     options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
-    found_or_on_the_surface(pes, system, beta, options, Missed::Searched, |_, _, _| {
-        Ok(())
-    })
+    let determinant = sector_det::SectorOptions::default();
+    let missed = Missed::Searched;
+    found_or_on_the_surface(
+        pes,
+        system,
+        beta,
+        options,
+        missed,
+        determinant,
+        |_, _, _| Ok(()),
+    )
 }
 
-/// [`cold_ln_kappa_with_options`] that hands out the orbit before each
-/// determinant, so also when its Morse index is refused.
+/// [`cold_ln_kappa_with_options`] with the options of its determinant. It hands
+/// out the orbit before each determinant, so also when its Morse index is
+/// refused.
 pub(crate) fn found_or_on_the_surface<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     mut options: ColdOptions<'_>,
     missed: Missed,
+    sector_options: sector_det::SectorOptions,
     observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     let mut orbit = LastOrbit::default();
@@ -7318,8 +7328,10 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
             orbit.forget();
             let keep = |coeff: &[f64], k_count, map| orbit.keep(coeff, k_count, map);
             match start {
-                Some(start) => leave::rate_from(pes, system, beta, options, start, keep),
-                None => orbit_rate(pes, system, beta, options, keep),
+                Some(start) => {
+                    leave::rate_from(pes, system, beta, options, start, sector_options, keep)
+                }
+                None => orbit_rate(pes, system, beta, options, sector_options, keep),
             }
         },
     );
@@ -7340,7 +7352,8 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
     mut options: ColdOptions<'_>,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    orbit_rate(pes, system, beta, &mut options, observe)
+    let sector_options = sector_det::SectorOptions::default();
+    orbit_rate(pes, system, beta, &mut options, sector_options, observe)
 }
 
 /// [`cold_ln_kappa_with_orbit`], which leaves [`ColdCurvature::Surface`] in the
@@ -7350,6 +7363,7 @@ pub(crate) fn orbit_rate<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
+    sector_options: sector_det::SectorOptions,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     // Atoms that change places say where the reflection is. A model has none.
@@ -7366,7 +7380,7 @@ pub(crate) fn orbit_rate<P: Pes>(
         beta,
         options,
         RateControls {
-            sector_options: sector_det::SectorOptions::default(),
+            sector_options,
             symmetry,
             preconditioner: ColdPreconditioner::Saddle,
             solver: BorderedSolver::default(),

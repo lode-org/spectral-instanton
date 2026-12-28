@@ -42,6 +42,7 @@ use crate::error::SiError;
 use crate::node_hessians::{noise_in, with_noise, Noise, EXACT};
 use crate::orbit_hessians::{self, LastOrbit, Missed};
 use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::sector_det::SectorOptions;
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
@@ -191,9 +192,18 @@ fn converged<P: Pes>(
             observe(coeff, k_count, map)?;
             session.borrow_mut().measure(coeff, k_count, map, nodes)
         };
+        let determinant = SectorOptions::default();
         let attempt = match start {
-            Some(start) => leave::rate_from(surface, system, beta, &mut pass, start, measure),
-            None => orbit_rate(surface, system, beta, &mut pass, measure),
+            Some(start) => leave::rate_from(
+                surface,
+                system,
+                beta,
+                &mut pass,
+                start,
+                determinant,
+                measure,
+            ),
+            None => orbit_rate(surface, system, beta, &mut pass, determinant, measure),
         };
         searched = pass.curvature;
         match attempt {
@@ -261,6 +271,7 @@ fn charged_noise<P: Pes>(
         system,
         beta,
         &mut options.reborrow(false),
+        SectorOptions::default(),
         |_, _, _| {
             session.borrow_mut().on_orbit = true;
             Ok(())

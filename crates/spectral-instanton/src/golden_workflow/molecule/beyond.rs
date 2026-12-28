@@ -251,13 +251,18 @@ impl Channel<'_> {
             lift = another(&points, wanted / unit) * unit;
         }
         let mut points = &points[..];
+        let far = found;
         let mut found = found.filter(|found| points.len() > 1 && reached(points, found.time));
         if own.is_some() && found.is_none() {
             // Far from the paths their polynomial means nothing. The first path has what the
             // turning adds at its own time.
             points = &points[..1];
             found = estimate(points);
-            change = found.map_or(f64::INFINITY, |found| (found.log - first.log).abs());
+            change = found.map_or(f64::INFINITY, |found| {
+                let others = far.filter(|_| change.is_finite());
+                let moved = (found.log - first.log).abs();
+                others.map_or(moved, |far| moved.min((far.log - found.log).abs()))
+            });
         }
         let Some(found) = found else {
             return Ok(Beyond::unknown(calls));

@@ -13,7 +13,9 @@ use super::{
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
-use crate::laplace_inversion::{inverse_laplace_at, inverse_laplace_with_noise, AtEnergy, ThermalLog};
+use crate::laplace_inversion::{
+    inverse_laplace_at, inverse_laplace_with_noise, AtEnergy, ThermalLog, WithoutNoise,
+};
 use crate::nonadiabatic_lobatto::{
     ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck,
 };
@@ -702,6 +704,32 @@ pub(super) fn settles(remainder: f64) -> bool {
     remainder < LARGEST_REMAINDER
 }
 
+/// Why steepest descent makes a rate approximate, for the inverse transform `of` this quantity.
+/// `certain` is what the noise of an engine cannot have made of its two measures.
+pub(super) fn descent_warning(
+    of: &str,
+    next_order: Option<f64>,
+    remainder: f64,
+    certain: Option<&WithoutNoise>,
+) -> Option<String> {
+    let order = next_order
+        .filter(|next| !descends(Some(*next)))
+        .map(|next| format!("its next order is {next:.2}"));
+    let left =
+        (!settles(remainder)).then(|| format!("it leaves up to {remainder:.2} of the logarithm"));
+    let reasons: Vec<String> = order.into_iter().chain(left).collect();
+    if reasons.is_empty() {
+        return None;
+    }
+    let noise = certain
+        .filter(|one| descends(Some(one.certain_next_order)) && settles(one.certain_remainder))
+        .map_or("", |_| ". Forces with less noise may show that it is less");
+    Some(format!(
+        "steepest descent for {of} makes the rate approximate: {}{noise}",
+        reasons.join(" and ")
+    ))
+}
+
 pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) -> EnergyRecord {
     let started = Instant::now();
     let energy = energy_kcal_mol * KCAL_MOL;
@@ -1086,6 +1114,35 @@ mod tests {
                 "{energy}: {warning}"
             );
         }
+    }
+
+    #[test]
+    fn steepest_descent_that_is_not_good_enough_is_said_in_words() {
+        let certain = |certain_next_order, certain_remainder| WithoutNoise {
+            remainder: 0.9,
+            certain_next_order,
+            certain_remainder,
+        };
+        let warning = |next, remainder, certain: Option<WithoutNoise>| {
+            descent_warning("N(E)", Some(next), remainder, certain.as_ref())
+        };
+        assert_eq!(warning(-0.1, 0.1, Some(certain(0.0, 0.0))), None);
+        let left = warning(-0.1, 0.9, None).unwrap();
+        assert!(
+            left.ends_with("it leaves up to 0.90 of the logarithm"),
+            "{left}"
+        );
+        assert_eq!(warning(-0.1, 0.9, Some(certain(-0.1, 0.5))).unwrap(), left);
+        let hidden = warning(-0.1, 0.9, Some(certain(0.0, 0.1))).unwrap();
+        assert!(
+            hidden.ends_with("less noise may show that it is less"),
+            "{hidden}"
+        );
+        let both = warning(-0.4, 0.9, None).unwrap();
+        assert!(
+            both.contains("its next order is -0.40 and it leaves"),
+            "{both}"
+        );
     }
 
     /// `N(E)` is 1.68 times that of the exact thermal rates, and the thermal rate at the

@@ -215,6 +215,10 @@ pub struct SectorOptions {
     /// shows, so a table may scatter by more before it is refused, and the noise
     /// may take more of `ln κ`. The bar holds what it shows.
     pub noisy_forces: bool,
+    /// The orbit is one of several behind a fit, such as
+    /// [`crate::CrossoverFamily`]. Noise of the products may then take up to 0.1
+    /// of `ln κ` and not 0.01, because the fit changes by more without the orbit.
+    pub behind_a_fit: bool,
 }
 
 impl SectorOptions {
@@ -222,6 +226,8 @@ impl SectorOptions {
     pub(crate) fn noise_limit(&self) -> f64 {
         if self.noisy_forces {
             NOISY_FORCES_LIMIT
+        } else if self.behind_a_fit {
+            FITTED_NOISE_LIMIT
         } else {
             PRODUCT_NOISE_LIMIT
         }
@@ -344,8 +350,8 @@ pub struct SectorDet {
     /// above this part and the column term.
     pub continuum_estimate: f64,
     /// Part of [`SectorDet::bar`] that the noise of the products sets, at most
-    /// [`PRODUCT_NOISE_LIMIT`]. Zero where the table converged without it and
-    /// no stored Hessian carries it.
+    /// [`PRODUCT_NOISE_LIMIT`] unless [`SectorOptions::behind_a_fit`]. Zero where
+    /// the table converged without it and no stored Hessian carries it.
     pub noise: f64,
     pub products: u64,
     pub levels: usize,
@@ -5405,6 +5411,8 @@ struct DiagonalGaps {
     moved: f64,
     /// Levels left for [`DiagonalGaps::refine_past`].
     spare_levels: usize,
+    /// How many gaps were stored when the last spare level was taken.
+    spared_at: usize,
     /// How much larger a coefficient of the error series can be than the one
     /// before, see [`DiagonalGaps::next_gap`].
     growth: f64,
@@ -5505,6 +5513,7 @@ impl DiagonalGaps {
             held_index: 0,
             moved: 0.0,
             spare_levels: CERTIFYING_RATIOS,
+            spared_at: 0,
             growth: 1.0,
             persistent: false,
         }
@@ -5718,10 +5727,14 @@ impl DiagonalGaps {
         if self.previous.len() + 2 >= LAST_LEVEL {
             return PastGap::LevelLimit;
         }
-        self.spare_levels = self.spare_levels.saturating_sub(1);
         self.confirming = false;
         self.last = gap;
         self.previous.push(gap);
+        // A persistent table goes on without a spare level.
+        if self.spare_levels > 0 {
+            self.spare_levels -= 1;
+            self.spared_at = self.previous.len();
+        }
         PastGap::Refine
     }
 
@@ -5847,8 +5860,8 @@ impl DiagonalGaps {
     /// Where that does not fit, or where the gap after the dip did not rise,
     /// [`DiagonalGaps::refine_past`] has to move the dip out of the window of a
     /// certificate. It gets all its levels for that, however many went to
-    /// earlier gaps, if the gap is inside `tol`. A gap outside is a grid too
-    /// coarse for the series.
+    /// earlier gaps, if the gap is inside `tol`. A gap outside could certify
+    /// nothing at any level, so neither it nor its dip takes a spare one.
     fn bar_of_rise(&mut self, gap: f64, roundoff: f64, tol: f64) -> Option<(f64, f64)> {
         let dip = self.dip_below(gap)?;
         let level = (self.previous.len() + 2) as f64;
@@ -5857,9 +5870,13 @@ impl DiagonalGaps {
         if gap >= dip && truncation <= tol {
             return Some((truncation.max(roundoff), truncation));
         }
-        if 0.5 * gap <= tol {
-            self.spare_levels = CERTIFYING_RATIOS;
-        }
+        self.spare_levels = if 0.5 * gap <= tol {
+            CERTIFYING_RATIOS
+        } else {
+            // The level of this gap, and that of the dip where it took one.
+            let taken = 1 + usize::from(self.spared_at == self.previous.len());
+            CERTIFYING_RATIOS.min(self.spare_levels + taken)
+        };
         None
     }
 }
@@ -6062,6 +6079,11 @@ pub const PRODUCT_NOISE_LIMIT: f64 = 1.0e-2;
 /// The same on forces whose noise has lifted the target of the orbit already. The
 /// error is propagated to first order, which says nothing beyond a factor `e`.
 const NOISY_FORCES_LIMIT: f64 = 1.0;
+
+/// The same for one of several orbits behind a fit. The rate of H + CH4 at 300 K
+/// moves by 0.005 without one of its four orbits. Without two it has only the
+/// orbit of the temperature itself, and moves by 0.04.
+const FITTED_NOISE_LIMIT: f64 = 1.0e-1;
 
 /// Levels that are propagated a second time to measure the noise.
 pub(crate) const NOISE_LEVELS: usize = 4;
@@ -6322,6 +6344,7 @@ where
         let mut noises = Vec::with_capacity(draws as usize);
         for draw in 1..=draws {
             self.pes.redraw_noise(draw);
+            self.missing = 0;
             match self.independent_changes(levels, |at| at.len() == NOISE_LEVELS) {
                 Ok(Some(changes)) => noises.push(ProductNoise::of(&changes)),
                 Ok(None) => return None,
@@ -6346,6 +6369,8 @@ where
     ) -> Option<Result<ProductChange, String>> {
         let small = FIRST_LEVEL_SHARE * tol;
         self.pes.measure_again();
+        // A product from the first way would hide its part of the change.
+        self.missing = MISSING_PRODUCTS;
         match self.independent_changes(levels, |changes| match changes {
             [first] => 0.5 * first.abs() <= small,
             _ => true,
@@ -6449,7 +6474,6 @@ where
     ) -> Result<Vec<f64>, SiError> {
         self.drop_columns(self.generation);
         self.independent = true;
-        self.missing = 0;
         let mut changes = Vec::with_capacity(NOISE_LEVELS);
         for level in levels {
             let odd = sector_log_det(self, level.mesh, None)?;
@@ -8222,12 +8246,43 @@ mod tests {
         let (level, bar) = decide(&gaps, 3.218e-12, 5e-5).expect("a certificate");
         assert_eq!(level, 10);
         assert!((gaps[8]..=5e-5).contains(&bar), "{bar:e}");
-        // A rise outside the tolerance is a grid too coarse for the series.
+        // A rise outside the tolerance takes no level of its own.
         let coarse = [
             7.331, 8.262e-2, 2.123e-1, 3.840e-2, 8.429e-3, 7.117e-5, 3.914e-4, 5.961e-5, 5.842e-6,
             2.896e-6,
         ];
-        assert_eq!(decide(&coarse, 1.515e-10, 5e-5), None);
+        let (level, bar) = decide(&coarse, 1.515e-10, 5e-5).expect("a certificate");
+        assert_eq!(level, 11);
+        assert!((coarse[9]..=5e-5).contains(&bar), "{bar:e}");
+    }
+
+    /// Two barriers with further modes, at 0.8 and at 0.45 of the crossover
+    /// temperature. The dip is just inside the tolerance and the rise after it
+    /// just outside. With a tolerance above the rise or below the dip the table
+    /// was certified, and between them refused.
+    #[test]
+    fn a_rise_out_of_the_tolerance_takes_no_spare_level() {
+        let hot = [
+            1.086e-1, 4.976e-4, 2.654e-4, 5.221e-7, 2.068e-6, 1.974e-7, 1.126e-8, 5.25e-10, 1e-11,
+        ];
+        let cold = [
+            4.773e-1, 3.503e-3, 5.245e-5, 5.681e-5, 1.642e-7, 3.954e-7, 4.275e-8, 4.332e-9,
+            5.045e-10,
+        ];
+        let cases = [
+            (hot, 2.5e-7, 9),
+            (hot, 4e-7, 9),
+            (hot, 5e-7, 9),
+            (cold, 2.5e-8, 10),
+            (cold, 7.5e-8, 10),
+            (cold, 1e-7, 10),
+            (cold, 1.52e-7, 10),
+        ];
+        for (gaps, tol, at) in cases {
+            let (level, bar) = decide(&gaps, 2.5e-11, tol).expect("a certificate");
+            assert_eq!(level, at, "{tol:e}");
+            assert!(bar >= gaps[level - 2] && bar <= tol, "{tol:e}: {bar:e}");
+        }
     }
 
     /// The gaps of `exp(−x² − 2x⁴)` at opacity 3 and 108 K for a crossover at
@@ -12721,5 +12776,17 @@ mod tests {
         assert!(within_noise_limit(3, 0.05, quiet.noise_limit()).is_err());
         assert!(within_noise_limit(3, 0.9, noisy.noise_limit()).is_ok());
         assert!(within_noise_limit(3, 1.1, noisy.noise_limit()).is_err());
+    }
+
+    #[test]
+    fn an_orbit_behind_a_fit_may_carry_more_noise() {
+        let alone = SectorOptions::default();
+        let fitted = SectorOptions {
+            behind_a_fit: true,
+            ..alone
+        };
+        assert!(within_noise_limit(3, 0.02, alone.noise_limit()).is_err());
+        assert!(within_noise_limit(3, 0.02, fitted.noise_limit()).is_ok());
+        assert!(within_noise_limit(3, 0.11, fitted.noise_limit()).is_err());
     }
 }

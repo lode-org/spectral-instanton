@@ -899,7 +899,7 @@ impl<'p, P: Pes> Ring<'p, P> {
 /// symmetry repel each other on cooling, so the pair that falls through zero
 /// stays the lowest one. The pair nearest zero can be another once the bend is
 /// well below zero.
-fn bend_of(sector: &Sector) -> Result<(f64, Vec<f64>), SiError> {
+pub(crate) fn bend_of(sector: &Sector) -> Result<(f64, Vec<f64>), SiError> {
     let factor = sector.factor()?;
     // One negative mode is the unstable motion of the orbit. More of them hold
     // a pair, which a narrow block can miss.

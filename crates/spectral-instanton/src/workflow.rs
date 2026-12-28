@@ -891,7 +891,8 @@ pub struct RotationBarSummary {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RotationGaussian {
-    /// `saddle`, or `half-period` for the orbit turned by half a period.
+    /// `saddle`, `half-period` for the orbit turned by half a period, or
+    /// `turned` for one turned by another angle.
     pub orbit: Option<&'static str>,
     pub ln_kappa: Option<f64>,
     pub bar: Option<f64>,
@@ -924,6 +925,7 @@ impl RotationSummary {
                 orbit: Some(match rate.gaussian_orbit {
                     RotationOrbit::Saddle => "saddle",
                     RotationOrbit::HalfPeriod => "half-period",
+                    RotationOrbit::Turned => "turned",
                 }),
                 ln_kappa: Some(rate.gaussian),
                 bar: Some(rate.gaussian_bar),
@@ -2415,7 +2417,6 @@ fn run_rows<P: Pes>(
         None
     });
     let source = report.hvp;
-    let mut certified_limit: Vec<Option<NoisyForces>> = Vec::new();
     let mut orbit_limit: Vec<Option<ForceNoise>> = Vec::new();
     let differences = source.is_some_and(|source| source.noise_per_force().is_some());
     let mut limited: Vec<Option<NoisyForces>> = Vec::new();
@@ -2429,6 +2430,8 @@ fn run_rows<P: Pes>(
     let temperatures = command_temperatures(config, command);
     // Start and calls before a row that starts again with a shorter step.
     let mut again: Option<(Instant, SurfaceSnapshot)> = None;
+    // Whether the row looks for another orbit than the one that no integral took.
+    let mut searches = false;
     while let Some(&temperature) = temperatures.get(report.results.len()) {
         let (started, first) = again
             .take()
@@ -2464,7 +2467,8 @@ fn run_rows<P: Pes>(
             orbit = Some(Orbit::new(coeff, k_count, map));
             Ok(())
         };
-        let missed = if integrates_bend(config) || config.internal_rotation.is_some() {
+        let integrates = integrates_bend(config) || config.internal_rotation.is_some();
+        let missed = if integrates && !searches {
             Missed::Refused
         } else {
             Missed::Searched
@@ -2518,7 +2522,13 @@ fn run_rows<P: Pes>(
                     let mut find = |pes: &mut P, options| {
                         let found = &mut found_orbit;
                         crate::cold::found_or_on_the_surface(
-                            pes, &system, beta, options, missed, found,
+                            pes,
+                            &system,
+                            beta,
+                            options,
+                            missed,
+                            Default::default(),
+                            found,
                         )
                     };
                     let strict = options.certify.strict;
@@ -2620,6 +2630,10 @@ fn run_rows<P: Pes>(
             }),
             (result, _) => result,
         };
+        let leaves_open = missed == Missed::Refused
+            && result
+                .as_ref()
+                .is_err_and(crate::cold::leave::may_have_missed);
         let surface_failure = current.failure.as_deref();
         let failed = surface_failure.is_some();
         let scattered = matches!(&result, Err(error) if error.stays_on_a_tighter_orbit());
@@ -2803,7 +2817,12 @@ fn run_rows<P: Pes>(
             record.wall_seconds = started.elapsed().as_secs_f64();
         }
         // The products before and after a change of the step do not belong to one rate.
-        if previous.shorter_step != shorter_step {
+        let stepped = previous.shorter_step != shorter_step;
+        // An integral over a soft mode comes first, also after a change of the step.
+        // Where it gives no rate either, there may still be an orbit of index one.
+        let search = leaves_open && !stepped && !failed && record.refusal.is_some();
+        if stepped || search {
+            searches = search;
             report.orbit_file = None;
             saddle_hessian = None;
             again = Some((started, first));
@@ -2831,12 +2850,13 @@ fn run_rows<P: Pes>(
         }
         // A row that a soft mode was integrated for has another orbit.
         orbits.push(solved.filter(|_| record.formula == Some(RateFormula::Gaussian)));
-        certified_limit.push(noisy);
+        limited.push(noisy);
         orbit_limit.push(too_noisy_for);
         report.results.push(record);
+        searches = false;
     }
     let any_limited =
-        certified_limit.iter().any(Option::is_some) || orbit_limit.iter().any(Option::is_some);
+        limited.iter().any(Option::is_some) || orbit_limit.iter().any(Option::is_some);
     // The orbits of the family belong to no single row.
     let loosened = WorkflowConfig {
         strictness: Strictness::Production,
@@ -2846,11 +2866,7 @@ fn run_rows<P: Pes>(
     let worst = (limited.iter().flatten())
         .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
         .cloned();
-    let config = if any_limited || limited.iter().any(Option::is_some) {
-        &loosened
-    } else {
-        config
-    };
+    let config = if any_limited { &loosened } else { config };
     crossover::add_uniform(
         config,
         pes,
@@ -2872,7 +2888,7 @@ fn run_rows<P: Pes>(
         .results
         .iter_mut()
         .zip(straight)
-        .zip(&certified_limit)
+        .zip(&limited)
         .zip(&orbit_limit)
     {
         if let Some(orbit) = orbit {

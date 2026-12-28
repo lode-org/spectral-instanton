@@ -616,6 +616,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).product_noise()
     }
 
+    fn charge_noise(&mut self, noise: f64) {
+        (**self).charge_noise(noise)
+    }
+
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         (**self).directional(x, v)
     }

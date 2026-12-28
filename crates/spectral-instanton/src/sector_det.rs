@@ -7270,13 +7270,17 @@ where
         tol: f64,
     ) -> Option<Result<ProductChange, String>> {
         let small = FIRST_LEVEL_SHARE * tol;
-        self.pes.measure_again();
-        // A product from the first way would hide its part of the change.
-        self.missing = MISSING_PRODUCTS;
-        match self.independent_changes(levels, &[], |changes| match changes {
-            [first] => 0.5 * first.abs() <= small,
-            _ => true,
-        }) {
+        let mut measure = || {
+            self.pes.measure_again();
+            // A product from the first way would hide its part of the change.
+            self.missing = MISSING_PRODUCTS;
+            self.independent_changes(levels, &[], |changes| match changes {
+                [first] => 0.5 * first.abs() <= small,
+                _ => true,
+            })
+        };
+        // One call of an engine can fail among thousands.
+        match measure().or_else(|_| measure()) {
             Ok(Some((changes, _))) => ProductChange::of(&changes).map(Ok),
             Ok(None) => None,
             Err(error) => Some(Err(format!(

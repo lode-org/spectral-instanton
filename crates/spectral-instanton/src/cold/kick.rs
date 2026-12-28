@@ -8,11 +8,11 @@
 //!
 //! The kick is the first order of a fluctuation that crosses the crease in a
 //! straight line. Where the orbit turns round closer to the crease than the
-//! fluctuations are wide, that is wrong. On 126 one-dimensional barriers the
-//! exact quantum rate was nearer to the one with the kick in every case where
-//! the orbit went more than 0.2 widths past the crease, and nearer to the one
-//! without it in most of the others. [`NEAREST_TURN`] keeps a distance from
-//! that.
+//! fluctuations are wide, that is wrong. On 108 one-dimensional barriers the
+//! exact quantum rate was nearer to the one with the kick in all 65 cases where
+//! the orbit went at least 0.2 widths past the crease on both sides, and in 4
+//! of the 26 where it went less than 0.05. [`NEAREST_TURN`] keeps a distance
+//! from that.
 
 use super::{cosine_series, ColdSystem, ForceKick, PI};
 use crate::chirp::ChirpMap;

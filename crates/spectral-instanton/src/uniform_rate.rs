@@ -33,7 +33,7 @@ use crate::error::SiError;
 use crate::goswami_factor::orbit_moments;
 use crate::orbit_hessians::Missed;
 use crate::pes::{Pes, Phase};
-use crate::sector_det::{SectorOptions, PRODUCT_NOISE_LIMIT};
+use crate::sector_det::SectorOptions;
 use crate::soft_mode::ln_erfcx;
 use crate::step_error::Orbit;
 use crate::spectral::PI;
@@ -574,9 +574,15 @@ pub(crate) fn crossover_beta_of<P: Pes>(
     Ok(2.0 * PI / (-lowest).sqrt())
 }
 
-/// The rate of an orbit behind a fit. Where the noise of the products is above
-/// the limit of a single orbit, the search without interpolated Hessians ends on
-/// an orbit with other noise, and the one with the smaller bar counts.
+/// Noise of an orbit behind a fit that is worth a second search. For H + CH4 with
+/// noise of 1e-5 hartree/bohr² in the Hessians most orbits have 0.01 to 0.02, and
+/// a second search takes 6 % off in the median. The few with more reach 0.07, and
+/// the fit makes 0.3 of that.
+const LARGE_NOISE: f64 = 3.0e-2;
+
+/// The rate of an orbit behind a fit. Where its noise is large, the search without
+/// interpolated Hessians ends on an orbit with other noise, and the one with the
+/// smaller bar counts.
 fn quieter_rate<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -594,7 +600,7 @@ fn quieter_rate<P: Pes>(
     };
     let interpolated = options.curvature == ColdCurvature::Interpolated;
     let first = find(options.reborrow(true))?;
-    let noisy = first.bar - first.orbit_bar > PRODUCT_NOISE_LIMIT;
+    let noisy = first.bar - first.orbit_bar > LARGE_NOISE;
     if !(noisy && interpolated && first.carried_fallback.is_none()) {
         return Ok(first);
     }

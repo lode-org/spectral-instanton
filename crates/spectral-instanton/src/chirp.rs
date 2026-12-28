@@ -657,6 +657,8 @@ pub struct ChirpEval {
     pub path: Vec<f64>,
     /// `∇V` at every node of `path`, `nodes × d`.
     pub gradient: Vec<f64>,
+    /// `V` at every node of `path`.
+    pub energy: Vec<f64>,
     /// Absolute error of reporting `action`, from the one chirp boundary.
     pub action_width: f64,
 }
@@ -718,18 +720,22 @@ pub(crate) fn evaluate_between<P: Pes>(
         0.5 * coarse.b_int,
         0.5 * coarse.action_width,
     );
+    let mut energies = Vec::with_capacity(grid.nodes());
     let mut gradient = Vec::with_capacity(path.len());
     for (t, x) in path.chunks_exact_mut(d).enumerate() {
         let of_half = t / 2 * d..(t / 2 + 1) * d;
         if t % 2 == 0 {
             // The longer transform rounds this place in another way.
             x.copy_from_slice(&coarse.path[of_half.clone()]);
+            energies.push(coarse.energy[t / 2]);
             gradient.extend_from_slice(&coarse.gradient[of_half]);
         } else {
+            energies.push(energy[t / 2]);
             gradient.extend_from_slice(&between[of_half]);
         }
     }
-    assembled(coeff, k_count, masses, grid, sum, path, gradient)
+    let at_nodes = (path, energies, gradient);
+    assembled(coeff, k_count, masses, grid, sum, at_nodes)
 }
 
 /// The energies and the gradient of a batch of `nodes` geometries.
@@ -759,18 +765,19 @@ pub(crate) fn evaluated(
     let (energy, gradient) = batch(got, grid.nodes(), d)?;
     let slope = on_grid(coeff, k_count, d, grid, 1)?;
     let sum = ActionSum::new(masses, &slope, &energy, e_ts, &grid.weights, &grid.rate);
-    assembled(coeff, k_count, masses, grid, sum, path, gradient)
+    let at_nodes = (path, energy, gradient);
+    assembled(coeff, k_count, masses, grid, sum, at_nodes)
 }
 
-/// The residuals of a path beside its action.
+/// The residuals of a path beside its action, from the geometries, the energies,
+/// and the gradients at the nodes.
 fn assembled(
     coeff: &[f64],
     k_count: usize,
     masses: &[f64],
     grid: &ChirpGrid,
     sum: ActionSum,
-    path: Vec<f64>,
-    gradient: Vec<f64>,
+    (path, energy, gradient): (Vec<f64>, Vec<f64>, Vec<f64>),
 ) -> Result<ChirpEval, SiError> {
     let pot = potential_projection(&gradient, k_count, masses.len(), grid)?;
     let kin = kinetic_gradient(coeff, k_count, masses, grid)?;
@@ -791,6 +798,7 @@ fn assembled(
         b_int: sum.b_int,
         path,
         gradient,
+        energy,
         action_width,
     })
 }

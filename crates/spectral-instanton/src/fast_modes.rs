@@ -118,6 +118,11 @@ impl Modes {
         self.sum(|w| fast_share(w, line)) / self.sum(|_| 1.0)
     }
 
+    /// Frequencies above `line`.
+    pub fn above(&self, line: f64) -> impl Iterator<Item = f64> + '_ {
+        self.frequencies.iter().copied().filter(move |w| *w > line)
+    }
+
     pub fn highest_frequency(&self) -> f64 {
         self.frequencies.iter().fold(0.0, |most, w| most.max(*w))
     }

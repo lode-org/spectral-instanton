@@ -295,8 +295,11 @@ pub struct CrossingEnergyRecord {
     /// That the weak-coupling rate depends on where the lines end, or that the instanton is far
     /// from it, and by which factor.
     pub warning: Option<String>,
+    /// Why the row has only the rate of the other passage.
+    pub weak_coupling_refusal: Option<Refusal>,
+    pub landau_zener_refusal: Option<Refusal>,
     pub instanton_refusal: Option<Refusal>,
-    /// Why the row has no rate at all.
+    /// Why the row has neither of the first two rates.
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
 }
@@ -313,17 +316,41 @@ pub struct CrossingThermalRecord {
     pub instanton_path_energy_kcal_mol: Option<f64>,
     /// As in [`CrossingEnergyRecord`].
     pub warning: Option<String>,
+    /// As in [`CrossingEnergyRecord`].
+    pub weak_coupling_refusal: Option<Refusal>,
+    pub landau_zener_refusal: Option<Refusal>,
     pub instanton_refusal: Option<Refusal>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
 }
 
+/// A value with weak coupling and one of Landau and Zener, or why there is none.
+type OfPassages = [Result<f64, NoResult>; 2];
+
+/// The refusal of a row without any of the two values, and those of the two values in a row with
+/// one of them.
+fn refusals(found: Result<&OfPassages, &NoResult>) -> (Option<Refusal>, [Option<Refusal>; 2]) {
+    match found {
+        Err(refused) | Ok([Err(refused), Err(_)]) => (Some(refused.refusal()), [None, None]),
+        Ok(both) => {
+            let own = both.each_ref().map(|one| one.as_ref().err());
+            (None, own.map(|refused| refused.map(NoResult::refusal)))
+        }
+    }
+}
+
+/// The refusal of a golden-rule probability above 1 for the instanton of the same row, which is of
+/// the same order in the coupling.
+fn require_second_order([weak_coupling, _]: &OfPassages) -> Result<(), NoResult> {
+    match weak_coupling {
+        Err(refused) if refused.is_strong_coupling() => Err(refused.clone()),
+        _ => Ok(()),
+    }
+}
+
 /// The counted sums at one energy.
 struct Counted {
-    weak_coupling: f64,
-    landau_zener: f64,
-    /// Largest probability of the golden rule for one state of the crossing point.
-    largest: f64,
+    sums: OfPassages,
     density: Density,
 }
 
@@ -357,7 +384,8 @@ struct Ends {
 }
 
 /// Status and warning of an instanton next to the counted states of the same model. They have
-/// the exact rate unless it depends on where the lines end.
+/// the exact rate unless it depends on where the lines end. Without it nothing shows how far the
+/// instanton is from it.
 fn against_the_count(
     instanton: Option<f64>,
     counted: Option<Ends>,
@@ -368,7 +396,7 @@ fn against_the_count(
         from_the_bottom,
     }) = counted
     else {
-        return ("refused", None);
+        return (instanton.map_or("refused", |_| "approximate"), None);
     };
     let more = from_the_bottom.map(|whole| whole / rate);
     let more = more.filter(|more| more.is_finite() && *more > FAR_FROM_EXACT);
@@ -557,12 +585,15 @@ impl StatisticalCrossing {
         } else {
             self.smooth_density(rotation, energy)?.0
         };
-        let [weak_coupling, largest] = sum(Passage::WeakCoupling)?;
-        let [landau_zener, _] = sum(Passage::LandauZener)?;
+        let sums = [Passage::WeakCoupling, Passage::LandauZener];
         Ok(Counted {
-            weak_coupling,
-            landau_zener,
-            largest,
+            sums: sums.map(|passage| {
+                let [sum, largest] = sum(passage)?;
+                if let Passage::WeakCoupling = passage {
+                    require_weak_coupling(largest)?;
+                }
+                Ok(sum)
+            }),
             density,
         })
     }
@@ -664,61 +695,65 @@ impl StatisticalCrossing {
                 .map_err(NoResult::from)
         });
         let instanton = counted.as_ref().ok().map(|counted| {
-            require_weak_coupling(counted.largest)?;
+            require_second_order(&counted.sums)?;
             self.instanton(rotation, energy, coupling)
         });
         let found = instanton.as_ref().and_then(|found| found.as_ref().ok());
-        let sums = counted.as_ref().ok();
-        let weak = sums.filter(|counted| require_weak_coupling(counted.largest).is_ok());
+        let density = counted.as_ref().ok().map(|counted| &counted.density);
+        let sums = counted.as_ref().map(|counted| &counted.sums);
+        let (refusal, [weak_coupling_refusal, landau_zener_refusal]) = refusals(sums);
+        let sum = |place: usize| sums.ok()?[place].as_ref().ok().copied();
+        let [weak_coupling, landau_zener] = [0, 1].map(sum);
         let rate = |log_probability: f64, density: &Density| {
             self.degeneracy * exp_certified(log_rate(log_probability, density))
         };
-        let of_count = |probability: f64, density: &Density| {
-            if probability > 0.0 {
-                rate(ln_certified(probability), density)
-            } else {
-                0.0
-            }
+        let of_count = |probability: Option<f64>| {
+            probability.zip(density).map(|(probability, density)| {
+                if probability > 0.0 {
+                    rate(ln_certified(probability), density)
+                } else {
+                    0.0
+                }
+            })
         };
-        let weak_coupling_rate =
-            weak.map(|counted| of_count(counted.weak_coupling, &counted.density));
+        let weak_coupling_rate = of_count(weak_coupling);
         let instanton_rate = found.map(|found| rate(found.log_probability, &found.density));
         let descends = found.is_some_and(|found| {
             descends(Some(found.next_order)) && descends(found.density.next_order)
         });
-        let ends = sums.and_then(|counted| {
+        let ends = weak_coupling_rate.zip(density).map(|(counted, density)| {
             let from_the_bottom = self.counted_from_the_bottom(rotation, energy, coupling);
-            Some(Ends {
-                rate: weak_coupling_rate?,
-                from_the_bottom: (from_the_bottom.ok())
-                    .map(|sum| rate(ln_certified(sum), &counted.density)),
-            })
+            Ends {
+                rate: counted,
+                from_the_bottom: (from_the_bottom.ok()).map(|sum| rate(ln_certified(sum), density)),
+            }
         });
         let (instanton_status, warning) = against_the_count(instanton_rate, ends, descends);
         CrossingEnergyRecord {
             energy_kcal_mol,
             angular_momentum: momentum,
             weak_coupling_rate_per_s: weak_coupling_rate,
-            landau_zener_rate_per_s: sums
-                .map(|counted| of_count(counted.landau_zener, &counted.density)),
+            landau_zener_rate_per_s: of_count(landau_zener),
             instanton_rate_per_s: instanton_rate,
-            weak_coupling_cumulative_probability: weak.map(|counted| counted.weak_coupling),
-            landau_zener_cumulative_probability: sums.map(|counted| counted.landau_zener),
+            weak_coupling_cumulative_probability: weak_coupling,
+            landau_zener_cumulative_probability: landau_zener,
             instanton_cumulative_probability: found
                 .map(|found| exp_certified(found.log_probability)),
-            reactant_states_per_kcal_mol: sums
-                .map(|counted| exp_certified(counted.density.log) * KCAL_MOL),
+            reactant_states_per_kcal_mol: density
+                .map(|density| exp_certified(density.log) * KCAL_MOL),
             instanton_status,
             next_order: found.map(|found| found.next_order),
             reactant_next_order: found.and_then(|found| found.density.next_order),
             stationary_temperature_k: found.map(|found| 1.0 / (KB_HARTREE * found.beta)),
             instanton_path_energy_kcal_mol: found.map(|found| found.path_energy / KCAL_MOL),
             warning,
+            weak_coupling_refusal,
+            landau_zener_refusal,
             instanton_refusal: instanton
                 .as_ref()
                 .and_then(|found| found.as_ref().err())
                 .map(NoResult::refusal),
-            refusal: counted.as_ref().err().map(NoResult::refusal),
+            refusal,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
     }
@@ -790,13 +825,18 @@ impl StatisticalCrossing {
         Err(SiError::coarse("the thermal average did not converge"))
     }
 
+    /// Distance of the levels of the reactant along the coordinate of the crossing, over `k_B T`.
+    fn quanta(&self, beta: f64) -> f64 {
+        beta * self.quantum
+    }
+
     /// Refusal of a temperature at which the levels of the reactant along the coordinate of the
     /// crossing are too far apart for an integral over its energy, whose logarithm `integral` is.
     ///
     /// The sum over the levels is no better rate there: far below the crossing the lines have
     /// several times the rate of the lowest level of a well.
     fn require_levels(&self, integral: f64, beta: f64, coupling: f64) -> Result<(), NoResult> {
-        let quanta = beta * self.quantum;
+        let quanta = self.quanta(beta);
         if quanta <= 1.0 {
             return Ok(());
         }
@@ -847,20 +887,24 @@ impl StatisticalCrossing {
         let flux = |passage: Passage, lowest: f64| {
             self.log_thermal_probability(passage, lowest, beta, coupling)
         };
-        let averages = || -> Result<[[f64; 2]; 2], NoResult> {
-            let [weak, mean] = flux(Passage::WeakCoupling, 0.0)?;
-            self.require_levels(weak, beta, coupling)?;
-            let [landau_zener, _] = flux(Passage::LandauZener, 0.0)?;
-            Ok([[average(weak)?, mean], [average(landau_zener)?, 0.0]])
+        let averages = || -> Result<OfPassages, NoResult> {
+            let weak = flux(Passage::WeakCoupling, 0.0);
+            let weak = match weak {
+                Ok([weak, mean]) => {
+                    self.require_levels(weak, beta, coupling)?;
+                    require_weak_coupling(mean).and_then(|()| Ok(average(weak)?))
+                }
+                // Without it nothing shows whether these levels are too far apart for an average.
+                Err(error) if self.quanta(beta) > 1.0 => return Err(error.into()),
+                Err(error) => Err(error.into()),
+            };
+            let landau_zener = flux(Passage::LandauZener, 0.0).and_then(|[flux, _]| average(flux));
+            Ok([weak, landau_zener.map_err(NoResult::from)])
         };
         let averages = averages();
-        let weak = averages
-            .as_ref()
-            .ok()
-            .map(|[[rate, mean], _]| require_weak_coupling(*mean).map(|()| *rate));
         let instanton = || -> Result<[f64; 2], NoResult> {
-            if let Some(Err(too_strong)) = &weak {
-                return Err(too_strong.clone());
+            if let Ok(rates) = &averages {
+                require_second_order(rates)?;
             }
             let energy = self.require_path_energy(beta)?;
             let flux = self.lines.log_thermal_flux(beta, coupling) - beta * self.level;
@@ -868,31 +912,35 @@ impl StatisticalCrossing {
         };
         let instanton = instanton();
         let found = instanton.as_ref().ok();
-        let weak_coupling_rate = weak.as_ref().and_then(|weak| weak.as_ref().ok().copied());
+        let (refusal, [weak_coupling_refusal, landau_zener_refusal]) = refusals(averages.as_ref());
+        let rate = |place: usize| averages.as_ref().ok()?[place].as_ref().ok().copied();
+        let [weak_coupling_rate, landau_zener_rate] = [0, 1].map(rate);
         let instanton_rate = found.map(|[rate, _]| *rate);
         let ends = weak_coupling_rate.map(|rate| Ends {
             rate,
             from_the_bottom: flux(Passage::WeakCoupling, -0.5 * self.quantum)
-                .and_then(|[bottom, _]| average(bottom))
+                .and_then(|[flux, _]| average(flux))
                 .ok(),
         });
         let (instanton_status, warning) = against_the_count(instanton_rate, ends, true);
         CrossingThermalRecord {
             temperature_k: temperature,
             weak_coupling_rate_per_s: weak_coupling_rate,
-            landau_zener_rate_per_s: averages.as_ref().ok().map(|[_, [rate, _]]| *rate),
+            landau_zener_rate_per_s: landau_zener_rate,
             instanton_rate_per_s: instanton_rate,
             instanton_status,
             instanton_path_energy_kcal_mol: found.map(|[_, energy]| *energy),
             warning,
+            weak_coupling_refusal,
+            landau_zener_refusal,
             instanton_refusal: instanton.as_ref().err().map(NoResult::refusal),
-            refusal: averages.as_ref().err().map(NoResult::refusal),
+            refusal,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
     }
 }
 
-pub(super) const ENERGY_COLUMNS: [&str; 19] = [
+pub(super) const ENERGY_COLUMNS: [&str; 23] = [
     "energy_kcal_mol",
     "angular_momentum",
     "weak_coupling_rate_per_s",
@@ -907,6 +955,10 @@ pub(super) const ENERGY_COLUMNS: [&str; 19] = [
     "reactant_next_order",
     "stationary_temperature_k",
     "instanton_path_energy_kcal_mol",
+    "weak_coupling_refusal_kind",
+    "weak_coupling_refusal_reason",
+    "landau_zener_refusal_kind",
+    "landau_zener_refusal_reason",
     "instanton_refusal_kind",
     "instanton_refusal_reason",
     "refusal_kind",
@@ -914,13 +966,17 @@ pub(super) const ENERGY_COLUMNS: [&str; 19] = [
     "warning",
 ];
 
-pub(super) const THERMAL_COLUMNS: [&str; 11] = [
+pub(super) const THERMAL_COLUMNS: [&str; 15] = [
     "temperature_k",
     "weak_coupling_rate_per_s",
     "landau_zener_rate_per_s",
     "instanton_rate_per_s",
     "instanton_status",
     "instanton_path_energy_kcal_mol",
+    "weak_coupling_refusal_kind",
+    "weak_coupling_refusal_reason",
+    "landau_zener_refusal_kind",
+    "landau_zener_refusal_reason",
     "instanton_refusal_kind",
     "instanton_refusal_reason",
     "refusal_kind",
@@ -937,6 +993,9 @@ fn refusal_cells(refusal: Option<&Refusal>) -> [String; 2] {
 
 pub(super) fn energy_cells(row: &CrossingEnergyRecord) -> Vec<String> {
     let momentum = row.angular_momentum.map(|j| j.to_string());
+    let [weak_coupling_kind, weak_coupling_reason] =
+        refusal_cells(row.weak_coupling_refusal.as_ref());
+    let [landau_zener_kind, landau_zener_reason] = refusal_cells(row.landau_zener_refusal.as_ref());
     let [instanton_kind, instanton_reason] = refusal_cells(row.instanton_refusal.as_ref());
     let [kind, reason] = refusal_cells(row.refusal.as_ref());
     let cells: [String; ENERGY_COLUMNS.len()] = [
@@ -954,6 +1013,10 @@ pub(super) fn energy_cells(row: &CrossingEnergyRecord) -> Vec<String> {
         optional(row.reactant_next_order),
         optional(row.stationary_temperature_k),
         optional(row.instanton_path_energy_kcal_mol),
+        weak_coupling_kind,
+        weak_coupling_reason,
+        landau_zener_kind,
+        landau_zener_reason,
         instanton_kind,
         instanton_reason,
         kind,
@@ -964,6 +1027,9 @@ pub(super) fn energy_cells(row: &CrossingEnergyRecord) -> Vec<String> {
 }
 
 pub(super) fn thermal_cells(row: &CrossingThermalRecord) -> Vec<String> {
+    let [weak_coupling_kind, weak_coupling_reason] =
+        refusal_cells(row.weak_coupling_refusal.as_ref());
+    let [landau_zener_kind, landau_zener_reason] = refusal_cells(row.landau_zener_refusal.as_ref());
     let [instanton_kind, instanton_reason] = refusal_cells(row.instanton_refusal.as_ref());
     let [kind, reason] = refusal_cells(row.refusal.as_ref());
     let cells: [String; THERMAL_COLUMNS.len()] = [
@@ -973,6 +1039,10 @@ pub(super) fn thermal_cells(row: &CrossingThermalRecord) -> Vec<String> {
         optional(row.instanton_rate_per_s),
         row.instanton_status.to_string(),
         optional(row.instanton_path_energy_kcal_mol),
+        weak_coupling_kind,
+        weak_coupling_reason,
+        landau_zener_kind,
+        landau_zener_reason,
         instanton_kind,
         instanton_reason,
         kind,
@@ -1083,8 +1153,9 @@ mod tests {
                 .counted(Rotation::Whole, energy, COUPLING, intervals)
                 .unwrap();
             let weight = (-beta * energy).exp();
-            sums[0] += weight * counted.weak_coupling;
-            sums[1] += weight * counted.landau_zener;
+            for (sum, own) in sums.iter_mut().zip(&counted.sums) {
+                *sum += weight * own.as_ref().ok().unwrap();
+            }
             sums[2] += weight * counted.density.log.exp();
         }
         let row = model.thermal_row(temperature, COUPLING);
@@ -1175,6 +1246,7 @@ mod tests {
         assert!(landau_zener > 0.5 && landau_zener <= 1.0, "{landau_zener}");
         let refusal = row.instanton_refusal.unwrap();
         assert_eq!(refusal.kind, "strong-coupling");
+        assert_eq!(row.weak_coupling_refusal.unwrap().reason, refusal.reason);
         assert!(refusal.reason.contains("above 1"), "{}", refusal.reason);
 
         let model = methoxy(true);
@@ -1186,6 +1258,69 @@ mod tests {
         assert!(row.weak_coupling_rate_per_s.is_none() && row.instanton_rate_per_s.is_none());
         assert!(row.landau_zener_rate_per_s.unwrap() > 0.0 && row.refusal.is_none());
         assert_eq!(row.instanton_refusal.unwrap().kind, "strong-coupling");
+        assert_eq!(row.weak_coupling_refusal.unwrap().kind, "strong-coupling");
+    }
+
+    /// Slopes so shallow that rounding hides the phase of the golden rule high above the crossing.
+    #[test]
+    fn a_row_without_a_weak_coupling_rate_keeps_that_of_landau_and_zener() {
+        let model = StatisticalCrossing::new(&CrossingData {
+            reduced_mass_amu: Some(56.0),
+            slopes: Slopes::Lengths {
+                mean: 1e-7,
+                difference: 0.05,
+            },
+            height_kcal_mol: 5.0,
+            frequencies: [&[150.0], &[]],
+            moments: [None, None],
+            symmetry: [1, 1, 1],
+        })
+        .unwrap();
+        let row = model.energy_row(25.0, None, INVERSE_CM);
+        assert!(row.weak_coupling_rate_per_s.is_none() && row.refusal.is_none());
+        assert!(row.landau_zener_rate_per_s.unwrap() > 0.0);
+        assert!(row.landau_zener_refusal.is_none());
+        let refused = row.weak_coupling_refusal.as_ref().unwrap();
+        assert!(refused.reason.contains("phase"), "{}", refused.reason);
+        let cells = energy_cells(&row);
+        let cell = |name: &str| {
+            let place = ENERGY_COLUMNS.iter().position(|column| *column == name);
+            cells[place.unwrap()].as_str()
+        };
+        assert_eq!(cell("weak_coupling_rate_per_s"), "");
+        assert_ne!(cell("landau_zener_rate_per_s"), "");
+        assert_eq!(cell("weak_coupling_refusal_reason"), refused.reason);
+        assert_eq!(cell("refusal_reason"), "");
+        let row = model.thermal_row(295.0, INVERSE_CM);
+        assert!(row.weak_coupling_refusal.is_some() && row.refusal.is_none());
+        assert!(row.landau_zener_rate_per_s.unwrap() > 0.0);
+    }
+
+    /// Either value can be the one that is missing. No input is known where only that of Landau
+    /// and Zener is.
+    #[test]
+    fn one_missing_value_does_not_refuse_the_row() {
+        let missing = |reason: &str| Err(NoResult::new("no-rate", reason));
+        let reasons = |found: Result<&OfPassages, &NoResult>| {
+            let (row, [weak_coupling, landau_zener]) = refusals(found);
+            [row, weak_coupling, landau_zener].map(|own| own.map(|own| own.reason))
+        };
+        let named = |name: &str| Some(name.to_string());
+        assert_eq!(reasons(Ok(&[Ok(1.0), Ok(2.0)])), [None, None, None]);
+        assert_eq!(
+            reasons(Ok(&[Ok(1.0), missing("second")])),
+            [None, None, named("second")]
+        );
+        assert_eq!(
+            reasons(Ok(&[missing("first"), Ok(2.0)])),
+            [None, named("first"), None]
+        );
+        assert_eq!(
+            reasons(Ok(&[missing("first"), missing("second")])),
+            [named("first"), None, None]
+        );
+        let whole = NoResult::new("no-rate", "whole");
+        assert_eq!(reasons(Err(&whole)), [named("whole"), None, None]);
     }
 
     /// The path of the lines is a good one where the energy is close to the crossing.
@@ -1211,7 +1346,8 @@ mod tests {
             "{warning}"
         );
         let cells = energy_cells(&far);
-        assert_eq!((ENERGY_COLUMNS[18], &cells[18]), ("warning", warning));
+        assert_eq!(ENERGY_COLUMNS.last(), Some(&"warning"));
+        assert_eq!(cells.last(), Some(warning));
         let cold = model.energy_row(1.0, None, COUPLING);
         assert_eq!(cold.instanton_refusal.unwrap().kind, "below-lowest-level");
         assert!(cold.weak_coupling_rate_per_s.unwrap() > 0.0 && cold.refusal.is_none());

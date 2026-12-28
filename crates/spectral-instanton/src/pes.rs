@@ -196,6 +196,11 @@ pub trait Pes {
         false
     }
 
+    /// Takes the next answers of [`Self::independent_product`] from evaluations,
+    /// also where [`Self::redraw_noise`] made them from known ones. They then
+    /// show the error of a difference step, which redrawn noise does not.
+    fn measure_again(&mut self) {}
+
     /// Refuse an orbit on which the energy or the gradient jumps.
     ///
     /// `at(φ)` is the geometry at the mapped angle `φ` of the orbit, which goes
@@ -333,6 +338,13 @@ pub trait Pes {
     /// [`Self::expect_hessians`] are too far apart to tell.
     fn noise_is_open(&self) -> bool {
         false
+    }
+
+    /// Noise of one component of [`Self::product`] along a unit vector, where
+    /// the surface has measured it and the saddle spectrum is to be charged with
+    /// it.
+    fn product_noise(&self) -> Option<f64> {
+        None
     }
 
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
@@ -550,6 +562,10 @@ impl<P: Pes + ?Sized> Pes for &mut P {
         (**self).redraw_noise(draw)
     }
 
+    fn measure_again(&mut self) {
+        (**self).measure_again()
+    }
+
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         (**self).check_orbit(at)
     }
@@ -590,6 +606,10 @@ impl<P: Pes + ?Sized> Pes for &mut P {
 
     fn noise_is_open(&self) -> bool {
         (**self).noise_is_open()
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        (**self).product_noise()
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
@@ -808,7 +828,7 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
 /// The calls that a surface receives, also from a calculation that ends in a
 /// refusal and returns no counts.
-pub(crate) struct CallTally<'a, P> {
+pub(crate) struct CallTally<'a, P: ?Sized> {
     surface: &'a mut P,
     /// Geometries at which an energy was asked for, alone or with derivatives.
     pub geometries: u64,
@@ -818,7 +838,7 @@ pub(crate) struct CallTally<'a, P> {
     pub products: u64,
 }
 
-impl<'a, P> CallTally<'a, P> {
+impl<'a, P: ?Sized> CallTally<'a, P> {
     pub fn new(surface: &'a mut P) -> Self {
         Self {
             surface,
@@ -836,7 +856,7 @@ impl<'a, P> CallTally<'a, P> {
     }
 }
 
-impl<P: Pes> Pes for CallTally<'_, P> {
+impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.count(n_geom, deriv);
         self.surface.evaluate(xs, n_geom, n_dof, deriv)

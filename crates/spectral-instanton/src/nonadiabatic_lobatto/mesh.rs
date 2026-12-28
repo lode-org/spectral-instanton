@@ -5,9 +5,10 @@ use ndarray::{s, Array2};
 use rgsafemath_core::{repro_dot, repro_sum};
 
 use super::dense::{combination, from_row_major, row_major};
+use super::element_hessian::ElementHessian;
 use super::newton::{ActionGradient, DiscreteAction};
 use super::path_curvature::{orbit_hessians, Curvature};
-use super::path_hessian::{self, Entries, PathHessian, SeparateHessian, Whole};
+use super::path_hessian::{self, Entries, PathHessian, SeparateHessian, ShapePair, Whole};
 use super::{set_phase, LobattoGoldenSeed};
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
@@ -517,8 +518,16 @@ pub(super) fn assemble_hessian(
             separate, masses, period, mesh, z, samples, curvatures,
         ));
     }
-    path_hessian::require_memory(d, n, mesh.layout.elements.iter().sum())?;
-    let whole = Whole::new(d, n);
+    let elements = mesh.layout.elements.iter().sum();
+    if large {
+        path_hessian::require_elements(d, (mesh.layout.degree - 1) * d, elements)?;
+        let blocks = ElementHessian::new(&mesh.layout);
+        return Ok(assemble(
+            blocks, masses, period, mesh, z, samples, curvatures,
+        ));
+    }
+    path_hessian::require_memory(d, n, elements)?;
+    let whole = Whole::new(n);
     Ok(assemble(
         whole, masses, period, mesh, z, samples, curvatures,
     ))
@@ -558,12 +567,12 @@ pub(super) fn assemble<E: Entries>(
                     for (j, &column) in offsets.iter().enumerate() {
                         let stiffness = 4.0 * w / h * slope * shape.derivatives[j];
                         let load = w * h * value * shape.values[j];
-                        for a in 0..d {
-                            hessian.add(row + a, column + a, stiffness * masses[a]);
-                            for b in hessian.coupled(a) {
-                                hessian.add(row + a, column + b, load * curvature[a * d + b]);
-                            }
-                        }
+                        let at = ShapePair {
+                            element: alpha * mesh.layout.elements[0] + e,
+                            shapes: [i, j],
+                            offsets: [row, column],
+                        };
+                        hessian.add_shapes(&at, stiffness, masses, load, curvature);
                     }
                 }
             }
@@ -669,6 +678,10 @@ fn time_relaxation(
             let (curvature, relaxation) = separate.relaxation()?;
             return Ok((maximum(curvature)?, relaxation));
         }
+        PathHessian::Elements(elements) => {
+            let (curvature, relaxation) = elements.relaxation(rigid)?;
+            return Ok((maximum(curvature)?, relaxation));
+        }
     };
     let n = hessian.nrows() - 1;
     let size = n + rigid.map_or(0, Array2::ncols);
@@ -733,6 +746,7 @@ impl TimeCurvature {
     pub(super) fn with_hop_held(hessian: &PathHessian, d: usize) -> Result<Self, SiError> {
         let (value, hop_coupling) = match hessian {
             PathHessian::Separate(separate) => separate.at_held_hop()?,
+            PathHessian::Elements(elements) => elements.at_held_hop()?,
             PathHessian::Whole(hessian) => {
                 let n = hessian.nrows() - 1;
                 let rest = hessian.slice(s![d..n, d..n]).to_owned();

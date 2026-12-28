@@ -1,6 +1,6 @@
 //! Rows of the `golden-rule` command at a fixed energy.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -16,7 +16,7 @@ use super::{
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
-use crate::laplace_inversion::{inverse_laplace_at, AtEnergy, ThermalLog};
+use crate::laplace_inversion::{inverse_laplace_at, inverse_laplace_with_noise, AtEnergy, ThermalLog};
 use crate::nonadiabatic_lobatto::{
     ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck,
 };
@@ -43,6 +43,11 @@ const NEAR: f64 = 1.3;
 /// Scatter of the levels from which on a row has a warning.
 const DOUBTFUL_SCATTER: f64 = 0.05;
 
+/// Residual of the thermal paths of an energy, where the noise of the forces allows it. What
+/// steepest descent leaves needs the fourth and fifth derivatives of `ln(k Z)` over a short
+/// range of temperatures, and those enlarge the scatter that the solver leaves from path to path.
+const PATH_GOAL: f64 = 1e-6;
+
 /// One energy. The numbers of the instanton are absent from a refused row, and those of the
 /// exact result stay.
 #[derive(Clone, Debug, Serialize)]
@@ -65,8 +70,10 @@ pub struct EnergyRecord {
     pub ln_cumulative_probability: Option<f64>,
     /// Estimated distance of `ln k(E)` from the exact golden-rule rate over smooth densities of
     /// states: the errors of the equations, the logarithm of `time_integral_factor`, and what
-    /// steepest descent leaves of `N(E)` and of the density of states. `None` when one of them is
-    /// not known. The separate levels of a small molecule are not in it, see `level_scatter`.
+    /// steepest descent leaves of `N(E)` and of the density of states. The smooth density of a
+    /// molecule is exact, and its distance from the one of steepest descent takes the place of
+    /// that. `None` when one of them is not known. The separate levels of a small molecule are not
+    /// in it, see `level_scatter`.
     pub ln_error: Option<f64>,
     /// Of a molecule, the [`level_scatter`] of the reactant for a window of `k_B T` at the
     /// stationary temperature, over which `N(E)` changes by a factor of e.
@@ -80,7 +87,8 @@ pub struct EnergyRecord {
     /// Next order of steepest descent in the logarithm of `N(E)`. A negative one is contained
     /// in `N(E)`, see [`crate::laplace_inversion`].
     pub next_order: Option<f64>,
-    /// The same for the density of states.
+    /// The same for the density of states. `None` for a molecule, unless it has so many vibrations
+    /// that the exact smooth density is lost in the rounding.
     pub reactant_next_order: Option<f64>,
     /// Temperature at which the thermal instanton has this energy.
     pub stationary_temperature_k: Option<f64>,
@@ -137,6 +145,9 @@ impl EnergyRecord {
     }
 }
 
+/// Kind of the refusal of a golden-rule probability above 1.
+const STRONG_COUPLING: &str = "strong-coupling";
+
 /// Why a row has no result, with the kind of the report.
 #[derive(Clone)]
 pub(super) struct NoResult {
@@ -162,6 +173,11 @@ impl NoResult {
             closed: true,
             ..self
         }
+    }
+
+    /// Whether this is the refusal of [`require_weak_coupling`].
+    pub fn is_strong_coupling(&self) -> bool {
+        self.kind == STRONG_COUPLING
     }
 
     pub fn refusal(&self) -> Refusal {
@@ -213,7 +229,7 @@ pub(super) struct Density {
     pub log: f64,
     pub error: f64,
     pub next_order: Option<f64>,
-    /// What steepest descent leaves of `log`.
+    /// What steepest descent leaves of `log`, or how far it is from the exact smooth density.
     pub remainder: f64,
 }
 
@@ -427,7 +443,7 @@ pub(super) fn require_weak_coupling(probability: f64) -> Result<(), NoResult> {
         return Ok(());
     }
     Err(NoResult::new(
-        "strong-coupling",
+        STRONG_COUPLING,
         format!(
             "the golden rule gives a probability of {probability:.3} to change the state, which is \
              above 1: the coupling is too strong for the golden rule here"
@@ -583,22 +599,23 @@ pub(super) fn flux(
 ) -> Result<Flux, SiError> {
     let coarsest = ElementLengths::of(&model.options(start));
     let mut start = start;
+    let mut has_rate = false;
     let solve = |elements: &ElementLengths, steps: usize| {
         let mut finer = elements.finer(None);
-        let mut no_path = false;
-        let mut paths: Vec<(f64, LobattoGoldenRate)> = Vec::new();
+        let no_value = Cell::new(false);
+        let paths: RefCell<Vec<(f64, LobattoGoldenRate)>> = RefCell::default();
         let of_hessians = Cell::new(0.0_f64);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
             let options = model.options(beta);
             let options = LobattoGoldenOptions {
                 reactant_check: ReactantCheck::NoReactant,
                 max_iterations: options.max_iterations.min(steps),
+                newton_goal: Some(PATH_GOAL),
                 ..options
             };
             let found;
             (found, finer) = path_on(model, beta, coupling, elements, options);
-            no_path |= found.is_err();
-            let found = found?;
+            let found = found.inspect_err(|_| no_value.set(true))?;
             let of_this = found.error.hessians.unwrap_or(f64::INFINITY);
             of_hessians.set(of_hessians.get().max(of_this));
             cost.paths += 1;
@@ -606,37 +623,55 @@ pub(super) fn flux(
             cost.hessians += found.calls.hessians;
             Ok(found)
         };
-        let found = inverse_laplace_at(surface_energy, start, &mut |beta| {
+        let mut sample = |beta: f64| {
             let found = path(beta)?;
             let sample = ThermalLog {
                 log: model.log_internal_flux(&found, beta),
-                error: found.error.total().unwrap_or(f64::INFINITY),
+                error: found.error.of_elements().unwrap_or(f64::INFINITY),
             };
-            paths.push((beta, found));
+            // The rotation of a coarse path need not have a value.
+            if !sample.log.is_finite() {
+                no_value.set(true);
+            }
+            paths.borrow_mut().push((beta, found));
             Ok(sample)
-        })
-        .and_then(|at| {
+        };
+        let noise = |beta: f64| model.noise(sampled(&paths.borrow(), beta)?);
+        let found = inverse_laplace_with_noise(surface_energy, start, &mut sample, &noise);
+        let found = found.and_then(|at| {
             let path = path(at.beta)?;
             Ok(Flux {
                 at,
                 path,
-                log_time_factor: log_time_factor(model, &at, &paths, coupling),
+                log_time_factor: log_time_factor(model, &at, &paths.borrow(), coupling),
                 of_hessians: of_hessians.get(),
             })
         });
         if let Ok(flux) = &found {
             start = flux.at.beta;
+            has_rate = true;
         }
-        // With a path at every temperature, a finer mesh does not find the one of the energy.
+        // With a flux at every temperature, a finer mesh does not find the one of the energy.
+        // The rate of a coarser mesh stays.
+        let another = has_rate || no_value.get();
         let found = match found {
-            Err(error) if no_path || matches!(error, SiError::Coarse(_)) => Err(error),
+            Err(error) if another || matches!(error, SiError::Coarse(_)) => Err(error),
             settled => Ok(settled),
         };
         (found, finer)
     };
     on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |found| {
-        found.as_ref().map_or(0.0, |flux| flux.at.error)
+        found
+            .as_ref()
+            .map_or(0.0, |flux| flux.at.error_by_samples())
     })?
+}
+
+/// The last path at one of the temperatures of the samples.
+fn sampled(paths: &[(f64, LobattoGoldenRate)], beta: f64) -> Option<&LobattoGoldenRate> {
+    let mut last = paths.iter().rev();
+    last.find(|(sample, _)| *sample == beta)
+        .map(|(_, path)| path)
 }
 
 /// The change of `ln N(E)` when each of its thermal instantons gets the whole integral over the
@@ -650,8 +685,7 @@ fn log_time_factor(
     let betas = at.betas();
     let mut factors = betas;
     for (factor, beta) in factors.iter_mut().zip(betas) {
-        let (_, path) = paths.iter().rev().find(|(sample, _)| *sample == beta)?;
-        *factor = model.log_time_factor(path, beta, coupling)?;
+        *factor = model.log_time_factor(sampled(paths, beta)?, beta, coupling)?;
     }
     Some(at.log_with(factors)? - at.log)
 }
@@ -1070,5 +1104,62 @@ mod tests {
         assert_eq!(warning(35.0), None);
         let expected = "the rate at 955 K that this one comes from is 1.70 times the exact golden-rule rate of this model";
         assert_eq!(warning(50.0).as_deref(), Some(expected));
+    }
+
+    /// A bath without a flux on the coarsest mesh, or with one of a large error there. A finer
+    /// mesh then has the same flux at every temperature, which is that of no energy.
+    struct WithoutSomeRates {
+        bath: SpinBoson,
+        start: f64,
+        coarsest: usize,
+        has_coarsest: bool,
+    }
+
+    impl ThermalPaths for WithoutSomeRates {
+        fn path(
+            &self,
+            beta: f64,
+            coupling: f64,
+            options: &LobattoGoldenOptions,
+        ) -> Result<LobattoGoldenRate, SiError> {
+            let elements: usize = options.element_shares.iter().flatten().map(Vec::len).sum();
+            let is_coarsest = elements == self.coarsest;
+            if self.has_coarsest && !is_coarsest {
+                return self.bath.path(self.start, coupling, options);
+            }
+            let mut found = self.bath.path(beta, coupling, options)?;
+            if self.has_coarsest {
+                found.error.path = 0.02;
+            } else if is_coarsest {
+                found.log_rate_times_zr = f64::NAN;
+            }
+            Ok(found)
+        }
+    }
+
+    #[test]
+    fn a_mesh_without_a_flux_leaves_the_rate_of_the_others() {
+        let bath = SpinBoson::debye(12, 40.0 * KCAL_MOL, 2.278e-3, 10.0 * KCAL_MOL).unwrap();
+        let energy = 10.0 * KCAL_MOL;
+        let start = bath.start(energy).unwrap();
+        let coarsest = ElementLengths::of(&bath.options(start)).count();
+        let at_energy = |model: &dyn ThermalPaths| {
+            let mut cost = Cost::default();
+            let found = flux(model, bath.surface_energy(energy), start, 5e-5, &mut cost);
+            (found.unwrap().at, cost.paths)
+        };
+        let without = |has_coarsest: bool| WithoutSomeRates {
+            bath: bath.clone(),
+            start,
+            coarsest,
+            has_coarsest,
+        };
+        let (whole, once) = at_energy(&bath);
+        let (kept, paths) = at_energy(&without(true));
+        assert!(kept.error > 0.01 && paths > once, "{paths} and {once}");
+        assert!((kept.log - whole.log).abs() < 1e-9);
+        let (finer, _) = at_energy(&without(false));
+        assert!(finer.error < 0.01, "{}", finer.error);
+        assert!((finer.log - whole.log).abs() < 0.01);
     }
 }

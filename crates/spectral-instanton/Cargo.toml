@@ -37,7 +37,7 @@ readcon-db = { version = "=0.4.0", default-features = false, optional = true }
 maryada = "=0.2.1"
 ndarray = "0.17"
 rgmin = { version = "2.2.1", default-features = false }
-rgsaddle = { version = "3.2", default-features = false, features = ["faer"] }
+rgsaddle = { version = "3.3", default-features = false, features = ["faer"] }
 # Fixed-energy line instanton, which rgsaddle does not carry.
 rginstanton = { version = "0.9", default-features = false }
 rgpot-core = { version = "3.8.0", default-features = false, features = ["engine"] }

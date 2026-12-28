@@ -1,4 +1,4 @@
-//! Second derivatives of the action of a path, in one matrix or in one for each coordinate.
+//! Second derivatives of the action of a path, in one matrix or in smaller ones.
 //!
 //! A path of `m` shapes in `d` coordinates has `n = d m` unknowns and `tau`, and the matrix
 //! of its second derivatives has `(n + 1)^2` numbers. This matrix and its eigenvectors are
@@ -22,16 +22,20 @@
 //! x = V (gamma - beta x_tau) / (lambda + i sqrt(mu)).
 //! ```
 //!
-//! Both forms solve the same equations, but not with the same rounding. The blocks are used
+//! Where the surfaces couple their coordinates, the elements of the path still have blocks of
+//! their own, see [`super::element_hessian`].
+//!
+//! All forms solve the same equations, but not with the same rounding. The blocks are used
 //! where one array of the whole matrix would be larger than [`LARGEST_ARRAY`], so the rates
-//! of smaller paths keep all their digits. They are also used for a long path whose determinant
-//! treats the coordinates one by one, see [`LARGEST_PANEL`].
+//! of smaller paths keep all their digits. Those of the coordinates are also used for a long
+//! path whose determinant treats the coordinates one by one, see [`LARGEST_PANEL`].
 
 use faer::c64;
 use ndarray::{s, Array2};
 use rgsafemath_core::{blue_norm2, repro_dot};
 
 use super::dense::{row_major, symmetrize_in_place};
+use super::element_hessian::ElementHessian;
 use crate::error::SiError;
 use crate::linalg;
 use crate::memory;
@@ -42,8 +46,8 @@ use crate::memory;
 pub(super) const LARGEST_PANEL: f64 = 1e9;
 /// Phase and nodes of an element of the determinant with the usual options.
 const ELEMENT: [f64; 2] = [2.5, 12.0];
-/// Bytes of the whole matrix from which coordinates that are not coupled are treated one by
-/// one. With [`ARRAYS_AT_ONCE`] this keeps a path of many modes near half a gigabyte.
+/// Bytes of the whole matrix from which the coordinates or the elements have blocks of their
+/// own. With [`ARRAYS_AT_ONCE`] this keeps a path of many modes near half a gigabyte.
 pub(super) const LARGEST_ARRAY: f64 = 4e7;
 /// Bytes of an array from which the system is asked whether it has enough memory. The work with
 /// a smaller one is about as short as the question.
@@ -137,10 +141,31 @@ pub(super) fn require_memory(d: usize, unknowns: usize, elements: usize) -> Resu
     })
 }
 
+/// Refuses a path of `d` coordinates on elements with `bubbles` unknowns each when the system
+/// has not enough memory for the blocks of its second derivatives.
+pub(super) fn require_elements(d: usize, bubbles: usize, elements: usize) -> Result<(), SiError> {
+    let one = bytes(bubbles);
+    if one <= ASKED_FROM {
+        return Ok(());
+    }
+    // The block, its eigenvectors, and the coupling to both vertices before and after them.
+    let each = 2.0 * one + 4.0 * (bubbles * d * NUMBER) as f64;
+    memory::require(
+        (elements as f64 * each + ARRAYS_AT_ONCE * one) as usize,
+        || {
+            format!(
+                "a path in {d} coupled coordinates on {elements} elements has {bubbles} unknowns \
+                 inside each of them, and the matrices of their second derivatives"
+            )
+        },
+    )
+}
+
 /// Second derivatives of an action by the path coordinates and by `tau`, the last variable.
 pub(super) enum PathHessian {
     Whole(Array2<f64>),
     Separate(SeparateHessian),
+    Elements(ElementHessian),
 }
 
 impl From<Array2<f64>> for PathHessian {
@@ -174,6 +199,7 @@ impl PathHessian {
                 sums[last] += size(&separate.time, &z[last]);
                 sums
             }
+            Self::Elements(elements) => elements.magnitudes(z),
         }
     }
 
@@ -192,6 +218,7 @@ impl PathHessian {
                 separate.coupling.fill(0.0);
                 separate.time = own(separate.blocks[0][[0, 0]]);
             }
+            Self::Elements(elements) => elements.hold_time(own),
         }
     }
 }
@@ -206,45 +233,69 @@ pub(super) struct SeparateHessian {
     time: f64,
 }
 
+/// Two shapes of one element, those of the rows and of the columns.
+pub(super) struct ShapePair {
+    /// Number of the element, with those of the product after those of the reactant.
+    pub element: usize,
+    /// In the order of [`super::mesh::PanelLayout::element_offsets`].
+    pub shapes: [usize; 2],
+    /// Their positions in the path.
+    pub offsets: [usize; 2],
+}
+
 /// Where the second derivatives of a path are added up.
 pub(super) trait Entries {
-    /// Adds to the derivative by two path coordinates.
-    fn add(&mut self, row: usize, column: usize, value: f64);
+    /// Adds `stiffness masses + load curvature` to the derivative by two shapes, with the
+    /// row-major `curvature` of the surface.
+    fn add_shapes(
+        &mut self,
+        at: &ShapePair,
+        stiffness: f64,
+        masses: &[f64],
+        load: f64,
+        curvature: &[f64],
+    );
     /// Adds to the derivative by a path coordinate and `tau`.
     fn add_time(&mut self, row: usize, value: f64);
-    /// Coordinates of the surface that are coupled to `a`.
-    fn coupled(&self, a: usize) -> std::ops::Range<usize>;
     /// The derivatives with the one by `tau` alone.
     fn finish(self, time: f64) -> PathHessian;
 }
 
-/// Entries of the whole matrix for `d` coordinates of the surface.
+/// Entries of the whole matrix.
 pub(super) struct Whole {
     matrix: Array2<f64>,
-    d: usize,
 }
 
 impl Whole {
-    pub fn new(d: usize, unknowns: usize) -> Self {
+    pub fn new(unknowns: usize) -> Self {
         Self {
             matrix: Array2::zeros((unknowns + 1, unknowns + 1)),
-            d,
         }
     }
 }
 
 impl Entries for Whole {
-    fn add(&mut self, row: usize, column: usize, value: f64) {
-        self.matrix[[row, column]] += value;
+    fn add_shapes(
+        &mut self,
+        at: &ShapePair,
+        stiffness: f64,
+        masses: &[f64],
+        load: f64,
+        curvature: &[f64],
+    ) {
+        let d = masses.len();
+        let [row, column] = at.offsets;
+        for (a, mass) in masses.iter().enumerate() {
+            self.matrix[[row + a, column + a]] += stiffness * mass;
+            for b in 0..d {
+                self.matrix[[row + a, column + b]] += load * curvature[a * d + b];
+            }
+        }
     }
 
     fn add_time(&mut self, row: usize, value: f64) {
         let last = self.matrix.nrows() - 1;
         self.matrix[[row, last]] += value;
-    }
-
-    fn coupled(&self, _: usize) -> std::ops::Range<usize> {
-        0..self.d
     }
 
     fn finish(mut self, time: f64) -> PathHessian {
@@ -320,18 +371,25 @@ impl SeparateHessian {
 }
 
 impl Entries for SeparateHessian {
-    fn add(&mut self, row: usize, column: usize, value: f64) {
+    fn add_shapes(
+        &mut self,
+        at: &ShapePair,
+        stiffness: f64,
+        masses: &[f64],
+        load: f64,
+        curvature: &[f64],
+    ) {
         let d = self.dim();
-        self.blocks[row % d][[row / d, column / d]] += value;
+        let [row, column] = at.offsets.map(|offset| offset / d);
+        for (a, (block, mass)) in self.blocks.iter_mut().zip(masses).enumerate() {
+            block[[row, column]] += stiffness * mass;
+            block[[row, column]] += load * curvature[a * (d + 1)];
+        }
     }
 
     fn add_time(&mut self, row: usize, value: f64) {
         let d = self.dim();
         self.coupling[[row % d, row / d]] += value;
-    }
-
-    fn coupled(&self, a: usize) -> std::ops::Range<usize> {
-        a..a + 1
     }
 
     fn finish(mut self, time: f64) -> PathHessian {
@@ -353,11 +411,11 @@ pub(super) struct SeparateSpectrum {
     time_gradient: f64,
 }
 
-/// A damped step in the basis of the eigenvectors, with that of `tau` last.
+/// A damped step, with that of `tau` last.
 pub(super) struct Response {
     pub step: Vec<f64>,
     /// What the linear model leaves of the gradient.
-    left: Vec<f64>,
+    pub left: Vec<f64>,
 }
 
 impl SeparateSpectrum {

@@ -104,6 +104,27 @@ impl MolecularLine {
             .collect()
     }
 
+    /// Averages second derivatives, row by row, over the turns about the line and the reflections
+    /// at it. Those of a molecule on the line stay as they are.
+    pub fn average_about(&self, hessian: &mut [f64]) {
+        let n = hessian.len().isqrt();
+        for i in (0..n).step_by(3) {
+            for j in (0..n).step_by(3) {
+                let block = |k: usize, l: usize| n * (i + k) + j + l;
+                let pairs = (0..3).flat_map(|k| (0..3).map(move |l| (k, l)));
+                let along: f64 = (pairs.clone())
+                    .map(|(k, l)| self.axis[k] * hessian[block(k, l)] * self.axis[l])
+                    .sum();
+                let all: f64 = (0..3).map(|k| hessian[block(k, k)]).sum();
+                let across = 0.5 * (all - along);
+                for (k, l) in pairs {
+                    let one = if k == l { across } else { 0.0 };
+                    hessian[block(k, l)] = one + (along - across) * self.axis[k] * self.axis[l];
+                }
+            }
+        }
+    }
+
     /// The point of the line next to an atom.
     fn foot(&self, atom: &[f64]) -> [f64; 3] {
         let along: f64 = (0..3)
@@ -305,6 +326,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_average_about_a_line_keeps_what_a_linear_molecule_has() {
+        let line = MolecularLine::through(&[0.0, 0.0, 0.0, 3.0, 4.0, 0.0]).unwrap();
+        // Two along the line and three across it, for every pair of atoms.
+        let block = [
+            [3.0 - 0.36, -0.48, 0.0],
+            [-0.48, 3.0 - 0.64, 0.0],
+            [0.0, 0.0, 3.0],
+        ];
+        let linear: Vec<f64> = (0..36).map(|k| block[k / 6 % 3][k % 6 % 3]).collect();
+        let mut found = linear.clone();
+        line.average_about(&mut found);
+        for (found, expected) in found.iter().zip(&linear) {
+            assert!((found - expected).abs() < 1e-14, "{found} {expected}");
+        }
+        // A difference of the two directions across it goes away, and so does what mixes them.
+        let mut bent = linear.clone();
+        bent[14] += 0.02;
+        bent[2] += 0.1;
+        line.average_about(&mut bent);
+        assert!((bent[14] - 3.01).abs() < 1e-14 && bent[2].abs() < 1e-14);
     }
 
     #[test]

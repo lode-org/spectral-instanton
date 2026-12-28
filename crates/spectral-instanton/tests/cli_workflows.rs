@@ -1,6 +1,10 @@
+mod h_ch4;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use h_ch4::h_ch4_cbe_example;
 
 const PROTON_150K_REFEREE: f64 = 1_114.397_094_521_986;
 /// 2.27340607912810677 on the surface with the rounded unit of its forces. The
@@ -880,19 +884,6 @@ fn the_uniform_route_is_refused_where_it_does_not_apply() {
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
-/// The shipped H + CH4 configuration, readable from any folder. It names
-/// `build/libcbe.so`, which is there only after a build by hand, so the library
-/// comes from the search that puts the one of `cbe-surface` first.
-fn h_ch4_cbe_example() -> String {
-    const SHIPPED_LIBRARY: &str = "\"../../../../build/libcbe.so\"";
-    let shipped = manifest().join("examples/config");
-    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml")).expect("read config");
-    assert!(text.contains(SHIPPED_LIBRARY), "{text}");
-    let library = spectral_instanton::locate_cbe_library().expect("libcbe");
-    text.replace(SHIPPED_LIBRARY, &format!("\"{}\"", library.display()))
-        .replace("\"../", &format!("\"{}/../", shipped.display()))
-}
-
 #[test]
 #[cfg_attr(
     not(feature = "cbe-surface"),
@@ -920,10 +911,11 @@ fn h_ch4_cbe_example_runs_end_to_end() {
     );
     assert_eq!(row["formula"], "gaussian");
     // The uniform rate is recommended, so nothing needs the bend. The strictness
-    // of this file takes more than the default, which needs 15,000.
+    // of this file takes more than the default, which needs 15,000. The check for a
+    // resonance of the bend takes 3,700 of them.
     assert!(row["bend"].is_null() && row["warning"].is_null());
     let total = &row["total_evaluations"]["gradient_equivalents"];
-    assert!(total.as_u64().expect("total") < 30_000, "{total}");
+    assert!(total.as_u64().expect("total") < 34_000, "{total}");
     let recommended = row["recommended"].clone();
 
     let asked = format!("bend_integral = true\n{}", h_ch4_cbe_example());
@@ -1051,22 +1043,15 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
 }
 
 #[test]
-#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+#[cfg_attr(
+    not(feature = "cbe-surface"),
+    ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+)]
 fn h_ch4_has_a_rate_at_and_above_the_crossover() {
     let directory = temporary_directory("spectral-instanton-cbe-crossover");
-    let examples = manifest().join("examples");
-    let text = std::fs::read_to_string(examples.join("config/h-ch4-cbe.toml"))
-        .expect("example")
+    let text = h_ch4_cbe_example()
         .replace("[300.0]", "[341.0, 300.0]")
-        .replace("\"certified\"", "\"production\"")
-        .replace(
-            "../geometries",
-            &examples.join("geometries").to_string_lossy(),
-        )
-        .replace(
-            "../../../../build",
-            &manifest().join("../../build").to_string_lossy(),
-        );
+        .replace("\"certified\"", "\"production\"");
     let config = directory.join("h-ch4.toml");
     std::fs::write(&config, text).expect("write config");
     let output = run("rate", &config, "json");

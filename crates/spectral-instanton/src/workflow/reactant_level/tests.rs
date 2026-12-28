@@ -12,6 +12,7 @@ fn row(bar: f64) -> RateRecord {
         bar: Some(bar),
         reason: "both agree".to_string(),
         zero_point_push: 0.0,
+        numerical: 0.0,
     });
     row
 }
@@ -161,7 +162,7 @@ fn a_rate_that_keeps_the_energies_below_the_level_says_so() {
 
 #[test]
 fn the_bar_of_the_level_goes_into_the_rate() {
-    let level = |bar| Level { energy: 0.0, bar };
+    let level = |bar| Level::of_reactants(0.0, bar);
     assert!(known(level(1.0e-4), 60.0).is_ok());
     let reason = known(level(0.08), 60.0).expect_err("17558 cm^-1");
     assert!(
@@ -236,5 +237,168 @@ fn a_soft_mode_names_no_part_of_a_bar_that_is_missing() {
     row.recommended.as_mut().expect("rate").bar = None;
     apply(&mut row, &mut LevelSummary::default(), open, 0.0, true);
     let warning = row.warning.expect("a soft mode");
-    assert!(warning.ends_with("so it can be too high"), "{warning}");
+    assert!(warning.ends_with("only a part of that"), "{warning}");
+}
+
+fn end(level_hartree: f64, free_rotations: f64) -> PathEnd {
+    PathEnd {
+        level_hartree,
+        level_bar_hartree: 1.0e-4,
+        free_rotations,
+        well: false,
+    }
+}
+
+fn checked(ends: Option<[PathEnd; 2]>, wave: Option<f64>) -> RateRecord {
+    let mut row = row(0.2);
+    row.uniform = Some(crate::workflow::crossover::UniformSummary {
+        temperature_ratio: 0.3,
+        ..Default::default()
+    });
+    row.resonance = Some(crate::workflow::ResonanceSummary {
+        ends,
+        wave,
+        ..Default::default()
+    });
+    row
+}
+
+fn molecule(top: &str) -> WorkflowConfig {
+    toml::from_str(&format!(
+        "temperatures = [60.0]\n{top}\n[system]\nname = \"level\"\nmolecule = true\n[pes]\n\
+         kind = \"cbe\"\nlibrary = \"libcbe.so\""
+    ))
+    .expect("config")
+}
+
+#[test]
+fn the_higher_side_is_the_level_unless_the_reactants_are_as_high() {
+    let ends = Some([end(0.010, 0.0), end(0.012, 1.5)]);
+    let found = |known: Option<f64>, ends| {
+        let known = known.map(|energy| Level::of_reactants(energy, 2.0e-4));
+        let level = highest(known, &[checked(ends, None)])?;
+        Some((level.energy, level.bar, level.free_rotations))
+    };
+    let of_path = Some((0.012, 1.0e-4, Some(1.5)));
+    assert_eq!(found(None, ends), of_path);
+    assert_eq!(found(Some(0.010), ends), of_path);
+    // Within what both are known to, and above.
+    for known in [0.0118, 0.013] {
+        assert_eq!(found(Some(known), ends), Some((known, 2.0e-4, None)));
+    }
+    assert_eq!(found(Some(0.010), None), Some((0.010, 2.0e-4, None)));
+    assert_eq!(found(None, None), None);
+}
+
+#[test]
+fn a_bound_reactant_keeps_its_rate_and_a_higher_product_does_not() {
+    let well = |level_hartree| PathEnd {
+        well: true,
+        ..end(level_hartree, 0.0)
+    };
+    let rows = [checked(Some([well(0.010), well(0.012)]), None)];
+    let found = |known: Option<(f64, bool)>| {
+        let known = known.map(|(energy, bound)| Level {
+            bound,
+            ..Level::of_reactants(energy, 0.0)
+        });
+        highest(known, &rows).map(|level| (level.energy, level.bound))
+    };
+    assert_eq!(found(None), Some((0.012, true)));
+    assert_eq!(found(Some((0.010, true))), Some((0.012, false)));
+    assert_eq!(found(Some((0.012, true))), None);
+    assert_eq!(found(Some((0.010, false))), Some((0.012, false)));
+    assert_eq!(found(Some((0.013, false))), Some((0.013, false)));
+}
+
+#[test]
+fn a_level_at_an_end_of_the_path_has_the_wave_there_in_the_bar() {
+    let cut = |shift: f64, wave: Option<f64>| {
+        let mut row = checked(None, wave);
+        let mut summary = LevelSummary {
+            from_path: true,
+            ..Default::default()
+        };
+        apply(
+            &mut row,
+            &mut summary,
+            energies(shift, 0.7, true),
+            0.0,
+            false,
+        );
+        let bar = row
+            .recommended
+            .as_ref()
+            .and_then(|best| best.bar)
+            .expect("bar");
+        let part = summary.bar.threshold.expect("part");
+        assert!((bar - 0.21 - part).abs() < 1.0e-15);
+        (part, row)
+    };
+    for (shift, wave, part) in [
+        (-2.0, Some(0.2), 0.45),
+        (-2.0, Some(-0.6), 0.6),
+        (-2.0, None, 0.7),
+        (-0.01, Some(0.2), 0.09),
+        (0.0, Some(0.2), 0.0),
+    ] {
+        let found = cut(shift, wave).0;
+        assert!((found - part).abs() < 1.0e-12, "{shift} {wave:?} {found}");
+    }
+    let warning = cut(-2.0, Some(0.2)).1.warning.expect("a sentence");
+    assert!(
+        warning.contains("higher side") && warning.contains("-2.00"),
+        "{warning}"
+    );
+    assert_eq!(cut(0.0, Some(0.2)).1.warning, None);
+}
+
+#[test]
+fn a_rate_that_keeps_energies_below_the_higher_side_has_them_in_the_bar() {
+    let mut row = checked(None, None);
+    let mut summary = LevelSummary {
+        from_path: true,
+        ..Default::default()
+    };
+    leave(
+        &mut row,
+        &mut summary,
+        Some([0.0, 1.0e-3]),
+        "it has no energies",
+    );
+    let best = row.recommended.expect("rate");
+    assert_eq!(best.ln_kappa, 80.0);
+    assert!((best.bar.expect("bar") - 0.2 - 2.0_f64.ln()).abs() < 1.0e-12);
+    let warning = row.warning.expect("a sentence");
+    assert!(warning.contains("the bar has 0.69"), "{warning}");
+}
+
+#[test]
+fn a_row_says_that_the_other_side_was_not_looked_at() {
+    let text = |top: &str, known: bool, row: RateRecord| {
+        let mut rows = [row];
+        name_unknown_side(&molecule(top), known, &mut rows);
+        rows[0].warning.take()
+    };
+    let mut plain = checked(None, None);
+    plain.resonance = None;
+    let found = text("bend_integral = false", false, plain.clone()).expect("a sentence");
+    assert!(
+        found.contains("one side lies higher") && found.contains("bend_integral = true follows"),
+        "{found}"
+    );
+    let found = text("bend_integral = true", true, plain.clone()).expect("a sentence");
+    assert!(
+        found.contains("products lie higher") && found.contains("from a saddle with a degenerate"),
+        "{found}"
+    );
+    let mut lost = checked(None, None);
+    lost.resonance.as_mut().expect("a check").refusal = Some("no end".to_string());
+    let found = text("bend_integral = true", false, lost).expect("a sentence");
+    assert!(found.contains("was refused: no end"), "{found}");
+
+    let known = checked(Some([end(0.0, 0.0), end(0.0, 0.0)]), None);
+    assert_eq!(text("bend_integral = true", false, known), None);
+    plain.uniform.as_mut().expect("a ratio").temperature_ratio = 1.1;
+    assert_eq!(text("", false, plain), None);
 }

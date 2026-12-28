@@ -11,7 +11,7 @@ fn libraries() -> &'static [PathBuf; 2] {
     BUILT.get_or_init(|| {
         let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-stand-in");
         std::fs::create_dir_all(&directory).expect("create the directory of the stand-in");
-        for name in ["barrier", "stops", "water", "h3plusuno"] {
+        for name in ["barrier", "stops", "water", "h3plusuno", "ripples"] {
             std::fs::write(directory.join(format!("libpotlibc-{name}.so")), "").expect("plugin");
         }
         let source =
@@ -200,6 +200,60 @@ fn every_option_of_the_rate_takes_a_named_surface() {
     }
 }
 
+/// `[pes]` of a named surface has no key for the products or for the forces.
+#[test]
+fn noise_in_the_products_names_no_setting_that_a_surface_does_not_have() {
+    for row in rows(&barrier("noisy")) {
+        let reason = row["plain_refusal"]["reason"].as_str().expect("reason");
+        assert!(reason.contains("product_noise"), "{reason}");
+        for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
+            assert!(!reason.contains(setting), "{reason}");
+        }
+    }
+}
+
+/// The Hessians on the points of an orbit do not settle on this surface.
+#[test]
+fn the_direct_determinant_follows_an_interpolated_one_that_gives_no_rate() {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-ripples");
+    std::fs::create_dir_all(&directory).expect("create the directory of the case");
+    std::fs::write(directory.join("saddle.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("write geometry");
+    let row = |determinant: &str| {
+        let config = directory.join(format!("{determinant}.toml"));
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                    temperatures = [220.0]
+                    determinant = "{determinant}"
+                    [system]
+                    name = "a mode across that ripples"
+                    geometry = "saddle.xyz"
+                    masses_amu = [1.0]
+                    [pes]
+                    kind = "potlibc"
+                    surface = "ripples"
+                    library = "{}"
+                "#,
+                libraries()[0].display()
+            ),
+        )
+        .expect("write config");
+        rows(&command(&config))[0].clone()
+    };
+    let (direct, found) = (row("direct"), row("interpolated"));
+    assert!(found["ln_kappa"].is_number(), "{found}");
+    assert_eq!(found["ln_kappa"], direct["ln_kappa"]);
+    assert!(direct["evaluations"].get("determinant_fallback").is_none());
+    let reason = (found["evaluations"]["determinant_fallback"].as_str()).expect("reason");
+    let warning = found["warning"].as_str().expect("warning");
+    assert!(warning.contains(reason), "{warning}");
+    assert!(
+        warning.contains("taken directly from the surface"),
+        "{warning}"
+    );
+}
+
 /// The integral has the first word on an orbit with a second negative mode.
 /// Where it gives no rate, the search for an orbit of index one follows.
 #[test]
@@ -274,6 +328,11 @@ fn turn_on(
 /// rate is in the bar of the integral once, over the orbit from the saddle and over
 /// the turned one. The recommended bar has the error of the orbit once as well, where
 /// the integral and the uniform rate both start from it.
+///
+/// The part of the uniform bar for the soft modes is nearly all for the turn here. The
+/// uniform rate has the turn harmonic. The integral has its potential, and the path
+/// relaxed at each angle, so that part is no error of it. What is left is that of the
+/// other soft modes, which are harmonic in both.
 #[test]
 fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
     let number = |value: &serde_json::Value| value.as_f64().unwrap_or(0.0);
@@ -306,9 +365,15 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
     assert_eq!(row["recommended"]["formula"], "rotation-integrated");
     let uniform = &row["uniform"]["bar"];
     let gap = number(&row["uniform"]["ln_kappa"]) - number(&row["ln_kappa"]);
+    let (every, others) = (
+        number(&uniform["soft_modes"]),
+        number(&row["internal_rotation"]["other_soft_modes"]),
+    );
+    assert!(others > 0.0 && others < 0.1 * every, "{others} of {every}");
     let once = number(&row["internal_rotation"]["integrated"]["bar"]["total"])
         + number(&uniform["total"])
         - number(&uniform["numerical"])
+        - (every - others)
         + gap.abs();
     let bar = number(&row["recommended"]["bar"]);
     assert!((bar - once).abs() < 1e-6, "{bar} and {once}");
@@ -632,7 +697,7 @@ fn an_unknown_name_lists_the_closest_ones() {
     let message = refusal(library, "Watter", "O H H", "");
     assert!(message.contains("no surface `Watter`"), "{message}");
     assert!(
-        message.contains("closest of its 4 names are water"),
+        message.contains("closest of its 5 names are water"),
         "{message}"
     );
     let library = refusal(Path::new("/no/libpotlibc.so"), "water", "O H H", "");

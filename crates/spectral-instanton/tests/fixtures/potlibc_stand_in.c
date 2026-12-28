@@ -66,6 +66,8 @@ static const surface surfaces[] = {
     {"softens", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
+    {"noisy", 1, {1}},
+    {"ripples", 1, {1}},
 };
 
 /* sech^2 barrier of mass 1 u with opacity 12 at its crossover of 300 K, and two
@@ -364,8 +366,19 @@ static void softens_product(const double *x, const double *v, double *product)
     product[2] = across * v[2];
 }
 
+/* The stiffness along y. In "ripples" it changes along x faster than the points on an orbit can
+ * follow. */
+static double stiffness(const surface *s, double x, double *slope, double *curvature)
+{
+    double wave = 38.0 / width(), high = is(s, "ripples") ? 0.1 * across : 0.0;
+    *slope = high * wave * cos(wave * x);
+    *curvature = -high * wave * wave * sin(wave * x);
+    return across + high * sin(wave * x);
+}
+
 int potlibc_evaluate(const surface *s, size_t count, const double *x, double *energy, double *force)
 {
+    double slope, bent, stiff_y = stiffness(s, x[0], &slope, &bent);
     double sech = 1.0 / cosh(x[0] / width());
     (void)count;
     if (turns(s)) {
@@ -399,12 +412,13 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
             return NONFINITE_RESULT;
         }
     }
-    *energy = height() * sech * sech + 0.5 * across * (x[1] * x[1] + x[2] * x[2]);
+    *energy = height() * sech * sech + 0.5 * (stiff_y * x[1] * x[1] + across * x[2] * x[2]);
     if (is(s, "no-energy")) {
         *energy = 0.0;
     }
-    force[0] = 2.0 * height() / width() * sech * sech * tanh(x[0] / width());
-    force[1] = -across * x[1];
+    force[0] = 2.0 * height() / width() * sech * sech * tanh(x[0] / width())
+               - 0.5 * slope * x[1] * x[1];
+    force[1] = -stiff_y * x[1];
     force[2] = -across * x[2];
     return SUCCESS;
 }
@@ -415,6 +429,7 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
     double sech = 1.0 / cosh(x[0] / width());
     double curvature =
         height() / (width() * width()) * sech * sech * (4.0 - 6.0 * sech * sech);
+    double slope, bent, stiff_y = stiffness(s, x[0], &slope, &bent);
     (void)count;
     if (turns(s)) {
         double at[12], ahead[12], behind[12], largest = 1e-300;
@@ -449,8 +464,12 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         product[0] = product[1] = product[2] = 0.0;
         return SUCCESS;
     }
-    product[0] = curvature * v[0];
-    product[1] = across * v[1];
+    if (is(s, "noisy")) {
+        /* An error of up to a hundredth that changes with the last digits of the place. */
+        curvature *= 1.0 + 1e-2 * sin(1e9 * x[0]);
+    }
+    product[0] = (curvature + 0.5 * bent * x[1] * x[1]) * v[0] + slope * x[1] * v[1];
+    product[1] = slope * x[1] * v[0] + stiff_y * v[1];
     product[2] = across * v[2];
     return SUCCESS;
 }

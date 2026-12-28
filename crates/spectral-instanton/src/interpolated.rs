@@ -203,18 +203,22 @@ fn converged<P: Pes>(
                 let small = |change: f64| change <= SETTLED * limit;
                 let mut change = previous.map(|value| (rate.log_kappa - value).abs());
                 if let (Some(last), Some(value)) = (change, previous) {
-                    trend.add(last, session.borrow().fit.misses[level]);
+                    // The two last passes gave a rate, so these are their misses.
+                    let misses = session.borrow().fit.misses.clone();
+                    let [.., miss_before, miss] = misses[..] else {
+                        return Err(SiError::runtime("a set of Hessians has no miss"));
+                    };
+                    trend.add(last, miss);
                     // Points that follow the surface down to its noise have
                     // nothing left between them.
                     if small(last) && !session.borrow().fit.reaches_the_noise() {
                         if trend.changes < 2 {
                             let coarser = coarser_rate(&session, system, beta, options, start);
                             if let Ok(coarser) = coarser {
-                                let before = session.borrow().fit.misses[level - 1];
-                                trend.add((value - coarser).abs(), before);
+                                trend.add((value - coarser).abs(), miss_before);
                             }
                         }
-                        let left = trend.left(&session.borrow().fit.misses);
+                        let left = trend.left(&misses);
                         // More points lower this part of the bar. It alone is no
                         // reason to refuse the rate.
                         let room = limit.max(limited_bar(&rate, last).total);
@@ -1594,6 +1598,47 @@ mod tests {
             found.rate.bar
         );
         assert!(found.nodes > 17, "{}", found.nodes);
+    }
+
+    /// The set of points after a refused one has nothing to compare with, and
+    /// the refused one has no miss.
+    #[test]
+    fn a_pass_that_is_refused_before_its_hessians_is_left_out() {
+        let height = 2.5906 * KB_DEFAULT * 1132.66;
+        let mut barrier = Lorentzian {
+            height,
+            width: (2.0 * height).sqrt() / (2.0 * PI * KB_DEFAULT * 1132.66),
+        };
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: height,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 336.24);
+        let mut run = |refused: usize| {
+            let mut pass = 0;
+            let mut options = ColdOptions::default();
+            converged(
+                &mut barrier,
+                &system,
+                beta,
+                &mut options,
+                None,
+                |_, _, _| {
+                    pass += 1;
+                    match pass == refused {
+                        true => Err(SiError::runtime("refused")),
+                        false => Ok(()),
+                    }
+                },
+            )
+            .expect("a rate")
+        };
+        let (whole, left_out) = (run(0), run(2));
+        let apart = (whole.rate.log_kappa - left_out.rate.log_kappa).abs();
+        assert!(apart <= left_out.rate.bar, "{apart:e}");
     }
 
     #[test]

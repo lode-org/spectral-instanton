@@ -7657,16 +7657,19 @@ where
     /// `levels` by the `defect`. Shorter steps do not lower it.
     ///
     /// While the noise is open, what passes for it may be the course of the
-    /// curvature. Its size is then the most that the noise can have.
+    /// curvature. Its size is then the most that the noise can have. `sums` are
+    /// the node sums as they were added up, and `periodic` those of
+    /// [`periodic_sums`].
     fn noise_moves_the_sums(
         &mut self,
         defect: f64,
         levels: &[TableLevel],
         sums: &[Vec<f64>],
+        periodic: &[Vec<f64>],
         measured: Option<ProductNoise>,
     ) -> Result<bool, SiError> {
         let noise = if self.pes.noise_is_open() {
-            let response = Response::to(sums, self.problem.dim, 0.5 * self.problem.beta)?;
+            let response = Response::to(periodic, self.problem.dim, 0.5 * self.problem.beta)?;
             self.product_noise(levels, sums, response.as_ref())
         } else {
             measured
@@ -8732,7 +8735,7 @@ where
             let periodic =
                 periodic_sums(&sums, newest.as_ref(), divided, quarter_reflection, problem)?;
             let noise = product_noise.flatten();
-            let noisy = prop.noise_moves_the_sums(least, &levels, &periodic, noise)?;
+            let noisy = prop.noise_moves_the_sums(least, &levels, &sums, &periodic, noise)?;
             if let Some(newest_level) = levels.last().filter(|_| !noisy) {
                 let known = match along_axes.take() {
                     Some(axes) => axes.known,

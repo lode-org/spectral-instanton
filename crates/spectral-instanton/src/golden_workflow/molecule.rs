@@ -7532,6 +7532,50 @@ mod tests {
         0.5 * (0.45 * (a - 2.1).powi(2) + 0.5 * (b - 2.3).powi(2))
     }
 
+    /// The bend has 1400 per centimetre in the reactant and 198 in the product. The misses are
+    /// those of the instanton of a model of the stretch and the plane of the bends, whose exact
+    /// rate is known from another program.
+    #[test]
+    fn the_error_of_very_unequal_bends_holds_the_exact_rate() {
+        const COSINE: f64 = -0.808_773_485_8;
+        let reactant: Bent = |[a, b, z]| {
+            0.169_929_863_3 * (a - 2.0).powi(2)
+                + 0.25 * (b - 2.6).powi(2)
+                + 1.019_350_061_3 * (z - COSINE).powi(2)
+        };
+        let product: Bent = |[a, b, z]| {
+            0.011_390_838_1 - 0.004_631_1 * (a - 2.258_906_519_3)
+                + 0.25 * (b - 2.6).powi(2)
+                + 0.020_387_001_2 * (z - COSINE).powi(2)
+        };
+        let (minimum, well) = three_atoms(reactant, [2.0, 2.6, COSINE]);
+        let crossing = [2.258_906_519_3, 2.6, COSINE];
+        let (x, first) = three_atoms(reactant, crossing);
+        let (_, second) = three_atoms(product, crossing);
+        let elements: Vec<String> = ["H", "C", "O"].map(String::from).into();
+        let molecule = Molecule::new(
+            &[3.0, 40.0, 40.0],
+            (elements.clone(), minimum, well),
+            (elements, x, [first, second]),
+            None,
+        )
+        .unwrap();
+        for (temperature, miss) in [
+            (1000.0, 0.678),
+            (500.0, 0.455),
+            (400.0, 0.264),
+            (350.0, 0.107),
+        ] {
+            let row = molecule.thermal_row(temperature, 1e-4);
+            let error = row.ln_rate_error.unwrap();
+            assert!(error > miss, "{temperature}: {error}");
+            assert_eq!(row.status == "ok", error <= valence::LARGEST_ERROR);
+        }
+        let cold = molecule.thermal_row(50.0, 1e-4);
+        assert_eq!(cold.refusal.unwrap().kind, "far-from-integral");
+        assert!(cold.rate_per_s.is_none());
+    }
+
     /// A linear reactant with a crossing at 150 degrees, or the other way round.
     fn one_is_linear(linear_reactant: bool) -> Molecule {
         let (energies, bottom, crossing): ([Bent; 2], f64, f64) = if linear_reactant {

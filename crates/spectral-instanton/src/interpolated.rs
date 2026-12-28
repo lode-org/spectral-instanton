@@ -202,6 +202,8 @@ fn converged<P: Pes>(
                     .map_or(options.ln_kappa_target, |noise| noise.target);
                 let small = |change: f64| change <= SETTLED * limit;
                 let mut change = previous.map(|value| (rate.log_kappa - value).abs());
+                // Whether the rate may settle on its change without the noise.
+                let mut fits = true;
                 if let (Some(last), Some(value)) = (change, previous) {
                     // The two last passes gave a rate, so these are their misses.
                     let misses = session.borrow().fit.misses.clone();
@@ -212,6 +214,13 @@ fn converged<P: Pes>(
                     // Points that follow the surface down to its noise have
                     // nothing left between them.
                     if small(last) && !session.borrow().fit.reaches_the_noise() {
+                        // More points do not lower a part below the noise, so
+                        // the noise has to be known before they are asked for.
+                        let asked = session.borrow_mut().finds_noise(true);
+                        if asked.is_err() {
+                            options.curvature = searched;
+                        }
+                        asked?;
                         if trend.changes < 2 {
                             let coarser = coarser_rate(&session, system, beta, options, start);
                             if let Ok(coarser) = coarser {
@@ -222,12 +231,11 @@ fn converged<P: Pes>(
                         // More points lower this part of the bar. It alone is no
                         // reason to refuse the rate.
                         let room = limit.max(limited_bar(&rate, last).total);
-                        change = left
-                            .map(|left| last.max(left))
-                            .filter(|change| limited_bar(&rate, *change).total <= room);
+                        change = left.map(|left| last.max(left));
+                        fits = change.is_some_and(|c| limited_bar(&rate, c).total <= room);
                     }
                 }
-                let settles = change.is_some_and(small);
+                let settles = fits && change.is_some_and(small);
                 let charged = match change {
                     Some(_) => charged_noise(&session, system, beta, options, settles),
                     None => Ok(0.0),
@@ -1349,13 +1357,13 @@ mod tests {
 
     /// [`CoupledWell`] with a symmetric noise matrix for each geometry, the same
     /// one for a repeated question.
-    struct Noisy {
-        well: CoupledWell,
+    struct Noisy<P> {
+        well: P,
         size: f64,
         seed: u64,
     }
 
-    impl Pes for Noisy {
+    impl<P: Pes> Pes for Noisy<P> {
         fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
             self.well.evaluate(xs, n_geom, n_dof, deriv)
         }
@@ -1367,8 +1375,8 @@ mod tests {
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
             let mut product = self.well.product(x, v)?;
             let state = question(0, [0, 0], [x, &[]]).wrapping_add(self.seed);
-            let noise = with_noise(&[0.0; 4], x, false, self.size, state)?;
-            for (value, row) in product.iter_mut().zip(noise.chunks_exact(2)) {
+            let noise = with_noise(&vec![0.0; x.len().pow(2)], x, false, self.size, state)?;
+            for (value, row) in product.iter_mut().zip(noise.chunks_exact(v.len())) {
                 *value += dot2(row, v);
             }
             Ok(product)
@@ -1695,16 +1703,23 @@ mod tests {
         assert!(Path::new(&[1.0, 1.0], &coeff[..2], 1, map, 100, 10).is_err());
     }
 
-    /// The barrier `V / (1 + (x / a)²)`.
+    /// The barrier `V / (1 + q + c q²)` with `q = (x / a)²`.
     struct Lorentzian {
         height: f64,
         width: f64,
+        quartic: f64,
     }
 
     impl Pes for Lorentzian {
         fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
-            let at = |x: &f64| 1.0 / (1.0 + (x / self.width).powi(2));
-            let slope = |x: &f64| -2.0 * self.height * x / self.width.powi(2) * at(x).powi(2);
+            let at = |x: &f64| {
+                let q = (x / self.width).powi(2);
+                1.0 / (1.0 + q + self.quartic * q * q)
+            };
+            let slope = |x: &f64| {
+                let steep = 1.0 + 2.0 * self.quartic * (x / self.width).powi(2);
+                -2.0 * self.height * x / self.width.powi(2) * steep * at(x).powi(2)
+            };
             PesDeriv {
                 energy: xs.iter().map(|x| self.height * at(x)).collect(),
                 gradient: (deriv > 0).then(|| xs.iter().map(slope).collect()),
@@ -1713,9 +1728,11 @@ mod tests {
         }
 
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-            let squared = (x[0] / self.width).powi(2);
-            let curvature = 2.0 * self.height * (3.0 * squared - 1.0)
-                / (self.width.powi(2) * (1.0 + squared).powi(3));
+            let q = (x[0] / self.width).powi(2);
+            let below = 1.0 + q + self.quartic * q * q;
+            let steep = 1.0 + 2.0 * self.quartic * q;
+            let curvature = 2.0 * self.height / (self.width * below).powi(2)
+                * (4.0 * q * steep * steep / below - steep - 4.0 * self.quartic * q);
             Ok(vec![curvature * v[0]])
         }
 
@@ -1733,6 +1750,7 @@ mod tests {
         let mut barrier = Lorentzian {
             height,
             width: (2.0 * height).sqrt() / (2.0 * PI * KB_DEFAULT * crossover),
+            quartic: 0.0,
         };
         let system = ColdSystem {
             masses: &[1.0],
@@ -1763,6 +1781,41 @@ mod tests {
         assert!(found.nodes > 17, "{}", found.nodes);
     }
 
+    /// Here the estimate of what 33 points leave out is below the noise. With
+    /// more points the time steps do not converge over the noise.
+    #[test]
+    fn noise_above_what_is_left_asks_for_no_more_points() {
+        let (opacity, crossover, kelvin) = (8.6741, 1366.712, 365.653686);
+        let height = opacity * KB_DEFAULT * crossover;
+        let width = (2.0 * height).sqrt() / (2.0 * PI * KB_DEFAULT * crossover);
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: height,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        let run = |size: f64| {
+            let mut surface = Noisy {
+                well: Lorentzian {
+                    height,
+                    width,
+                    quartic: 1.0,
+                },
+                size: size * height / width.powi(2),
+                seed: 6,
+            };
+            cold_ln_kappa_interpolated(&mut surface, &system, beta, ColdOptions::default())
+                .expect("a rate")
+        };
+        let (exact, found) = (run(0.0), run(1.0e-4));
+        assert_eq!(found.nodes, 33);
+        assert!(found.change <= found.noise);
+        let miss = (found.rate.log_kappa - exact.rate.log_kappa).abs();
+        assert!(miss <= found.rate.bar, "{miss:e}");
+    }
+
     /// The set of points after a refused one has nothing to compare with, and
     /// the refused one has no miss.
     #[test]
@@ -1771,6 +1824,7 @@ mod tests {
         let mut barrier = Lorentzian {
             height,
             width: (2.0 * height).sqrt() / (2.0 * PI * KB_DEFAULT * 1132.66),
+            quartic: 0.0,
         };
         let system = ColdSystem {
             masses: &[1.0],

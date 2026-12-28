@@ -1322,9 +1322,16 @@ mod tests {
     /// falls along this bond, and the slope of the difference.
     const CROSSED: (f64, f64) = (2.95, 0.05);
 
+    /// Half of what the bond bends up there. Without it the product is a slope, and no molecule
+    /// comes back.
+    const FLAT: f64 = 0.057;
+
     /// Reactant and product about `x`.
     fn crossed(x: &[f64]) -> [State; 2] {
-        let product = |x: &[f64]| energy(x) - CROSSED.1 * (length(x, [1, 2]) - CROSSED.0);
+        let product = |x: &[f64]| {
+            let longer = length(x, [1, 2]) - CROSSED.0;
+            energy(x) - longer * (CROSSED.1 + FLAT * longer)
+        };
         let state = |energy: &dyn Fn(&[f64]) -> f64| {
             let (gradient, hessian) = derivatives(energy, x);
             State {
@@ -1405,7 +1412,7 @@ mod tests {
             crossing_height_kcal_mol: None,
         };
         let molecule = Molecule::read(&[1.008, 15.999, 15.999, 1.008], &surfaces).unwrap();
-        let row = molecule.thermal_row(600.0, 1e-5);
+        let row = molecule.thermal_row(300.0, 1e-5);
         std::fs::remove_dir_all(&place).unwrap();
         row
     }
@@ -1416,7 +1423,8 @@ mod tests {
         let at = |oo: f64| peroxide([1.83, oo, 1.83], [1.75, 1.75], turn);
         let off = |oo: f64| peroxide([1.824, oo, 1.825], [1.753, 1.746], turn + 0.04);
         let tight = rate("tight", &at(2.74), &at(CROSSED.0));
-        assert!(tight.ln_rate_error.unwrap() < 0.01, "{tight:?}");
+        assert_eq!(tight.status, "ok", "{tight:?}");
+        assert!(tight.ln_rate_error.unwrap() < 0.1, "{tight:?}");
         for (name, minimum, crossing) in [
             ("minimum", off(2.735), at(CROSSED.0)),
             ("crossing", at(2.74), off(CROSSED.0)),

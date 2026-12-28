@@ -239,6 +239,13 @@ pub(super) struct Settled {
     pub spread: f64,
 }
 
+impl Settled {
+    /// Whether the integral does not depend on its end.
+    pub fn is_settled(&self) -> bool {
+        self.spread < SETTLED
+    }
+}
+
 /// The start of a line `s + i t`.
 #[derive(Clone, Copy)]
 struct Start {
@@ -486,7 +493,7 @@ impl Correlation {
     }
 
     /// Logarithm of the integral of `C(s + i t)` over all `t`, with a molecule that turns
-    /// freely. `None` where the integral depends on its end or has no value above zero.
+    /// freely. `None` where one of the integrals has no value above zero.
     ///
     /// The trace of the rotation falls with the time where the two states have different moments
     /// of inertia. Without it a molecule that both states hold has separate levels and no rate.
@@ -541,7 +548,7 @@ impl Correlation {
         let spread = changes
             .iter()
             .fold(0.0, |most: f64, change| most.max(change.abs()));
-        (spread < SETTLED).then_some(Settled {
+        Some(Settled {
             log: start.log + logs[2],
             spread,
         })
@@ -902,11 +909,12 @@ mod tests {
         let settled = |ratio: f64| {
             let constant = 2.0 * super::super::INVERSE_CM;
             let ratios = vec![ratio; 3];
-            correlation.log_settled(time, &FreeRotation { ratios, constant })
+            let all = correlation.log_settled(time, &FreeRotation { ratios, constant });
+            all.filter(Settled::is_settled)
         };
         assert!(settled(1.0).is_none());
         let all = settled(1.4).unwrap();
-        assert!(all.spread < SETTLED && all.log.is_finite(), "{all:?}");
+        assert!(all.log.is_finite(), "{all:?}");
     }
 
     /// Two coordinates with other frequencies and directions on each surface. The values are

@@ -537,6 +537,8 @@ pub(super) fn add_uniform<P: Pes>(
                     let orbit = match orbit {
                         Some(mut orbit) => {
                             orbit.bar += jump;
+                            // It moves ln κ and not the size of the orbit.
+                            orbit.orbit_bar += jump;
                             orbit
                         }
                         None => cold_ln_kappa_with_options(pes, system, beta, options())?,

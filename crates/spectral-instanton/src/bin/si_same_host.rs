@@ -464,6 +464,12 @@ fn one_sample(
         }
     };
     blank.index_negative = index.negative as i64;
+    if !index.is_first_order() {
+        eprintln!(
+            "warning: the saddle has {} negative modes, not 1",
+            index.negative
+        );
+    }
     let escape = rgsaddle_escape();
     let mut best_energy = f64::INFINITY;
     let mut best_x = x_ts.to_vec();

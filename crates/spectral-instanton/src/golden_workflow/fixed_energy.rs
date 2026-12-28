@@ -40,6 +40,11 @@ const NEAR: f64 = 1.3;
 /// Scatter of the levels from which on a row has a warning.
 const DOUBTFUL_SCATTER: f64 = 0.05;
 
+/// Residual of the thermal paths of an energy, where the noise of the forces allows it. What
+/// steepest descent leaves needs the fourth and fifth derivatives of `ln(k Z)` over a short
+/// range of temperatures, and those enlarge the scatter that the solver leaves from path to path.
+const PATH_GOAL: f64 = 1e-6;
+
 /// One energy. The numbers of the instanton are absent from a refused row, and those of the
 /// exact result stay.
 #[derive(Clone, Debug, Serialize)]
@@ -62,8 +67,10 @@ pub struct EnergyRecord {
     pub ln_cumulative_probability: Option<f64>,
     /// Estimated distance of `ln k(E)` from the exact golden-rule rate over smooth densities of
     /// states: the errors of the equations, the logarithm of `time_integral_factor`, and what
-    /// steepest descent leaves of `N(E)` and of the density of states. `None` when one of them is
-    /// not known. The separate levels of a small molecule are not in it, see `level_scatter`.
+    /// steepest descent leaves of `N(E)` and of the density of states. The smooth density of a
+    /// molecule is exact, and its distance from the one of steepest descent takes the place of
+    /// that. `None` when one of them is not known. The separate levels of a small molecule are not
+    /// in it, see `level_scatter`.
     pub ln_error: Option<f64>,
     /// Of a molecule, the [`level_scatter`] of the reactant for a window of `k_B T` at the
     /// stationary temperature, over which `N(E)` changes by a factor of e.
@@ -77,7 +84,8 @@ pub struct EnergyRecord {
     /// Next order of steepest descent in the logarithm of `N(E)`. A negative one is contained
     /// in `N(E)`, see [`crate::laplace_inversion`].
     pub next_order: Option<f64>,
-    /// The same for the density of states.
+    /// The same for the density of states. `None` for a molecule, unless it has so many vibrations
+    /// that the exact smooth density is lost in the rounding.
     pub reactant_next_order: Option<f64>,
     /// Temperature at which the thermal instanton has this energy.
     pub stationary_temperature_k: Option<f64>,
@@ -218,7 +226,7 @@ pub(super) struct Density {
     pub log: f64,
     pub error: f64,
     pub next_order: Option<f64>,
-    /// What steepest descent leaves of `log`.
+    /// What steepest descent leaves of `log`, or how far it is from the exact smooth density.
     pub remainder: f64,
 }
 
@@ -597,6 +605,7 @@ pub(super) fn flux(
             let options = LobattoGoldenOptions {
                 reactant_check: ReactantCheck::NoReactant,
                 max_iterations: options.max_iterations.min(steps),
+                newton_goal: Some(PATH_GOAL),
                 ..options
             };
             let found;

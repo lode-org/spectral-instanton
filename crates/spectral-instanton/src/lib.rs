@@ -82,6 +82,7 @@ pub use orbit_hessians::OrbitRoute;
 mod counter;
 mod dct;
 mod fft;
+mod saddle_noise;
 mod sector_det;
 mod transverse_gy;
 pub use bordered::{
@@ -267,6 +268,7 @@ mod orbit_energy;
 mod orbit_file;
 pub use orbit_file::{write_orbit_file, OrbitFile};
 mod orbit_response;
+mod path_derivatives;
 mod pbc;
 mod pes;
 mod preconditioner;

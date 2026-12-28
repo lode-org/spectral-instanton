@@ -75,6 +75,25 @@ fn a_cold_bond_has_its_exact_rate() {
     }
 }
 
+/// The strong coupling leaves a barrier that is lower than the zero-point energy of the well, so
+/// that a large part of the reaction goes over it.
+#[test]
+fn a_well_with_a_low_barrier_has_its_exact_rate() {
+    let (beta, coupling, projected) = (2.1397994437546313, 5.815636590785761, 7.7163e-6);
+    let model = ZarotiadisDoubleHarmonic {
+        x0: 4.535299400510056,
+        ..double_well(beta)
+    };
+    let found = rate(&model, beta, coupling);
+    let ratio = found.rate_zr / projected;
+    assert!((ratio - 1.0).abs() < 0.05, "{ratio}");
+    assert!(
+        (1.0 / ratio - 1.0).abs() < found.theory_error,
+        "{ratio}: {found:?}"
+    );
+    assert_eq!(found.way(), RateWay::Levels);
+}
+
 /// A given position of the surface asks for the rate of this surface.
 #[test]
 fn a_given_surface_keeps_its_own_rate() {

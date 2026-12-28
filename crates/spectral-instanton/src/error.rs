@@ -108,7 +108,10 @@ pub enum CoupledRefusal {
     },
 }
 
-/// Why a requested quarter-orbit reduction was not admitted.
+/// Why an earlier version did not admit a requested quarter-orbit reduction.
+///
+/// No rate is refused for this any more: without a reflection the whole half
+/// period is propagated. A checkpoint of an earlier version may hold one.
 #[derive(Debug, Clone)]
 pub enum SymmetryRefusal {
     KinkCentre {
@@ -266,6 +269,7 @@ pub enum GoldenRefusal {
     SeedLength { expected: usize, found: usize },
     /// `newton_tolerance` is not a positive finite number, or it is above 0.1 for
     /// a path on two Lobatto panels or on beads.
+    /// Or `newton_goal` is not a positive finite number.
     NewtonTolerance,
     /// An orbit sample is not a finite point, so the monodromy is not built.
     NonFiniteOrbit,
@@ -374,6 +378,12 @@ pub enum SectorRefusal {
     /// The Hessian-vector products carry noise that leaves the logarithm of
     /// the ratio uncertain by up to `bar`, more than a rate may carry.
     ProductNoise { level: usize, bar: f64, limit: f64 },
+    /// The gaps still ask for another level at `level`, the last one that is
+    /// taken.
+    ///
+    /// They fall too slowly to come inside `tol`, or one of them is small by
+    /// chance every few levels and has the levels after it judged anew.
+    LevelLimit { level: usize, gap: f64, tol: f64 },
     /// `dgesdd` did not certify a singular value strictly above the column defect.
     ///
     /// `lower` is the singular value after the backward-error allowance is
@@ -1615,7 +1625,11 @@ impl SiError {
     pub(crate) fn has_no_series(&self) -> bool {
         matches!(
             self,
-            Self::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
+            Self::Sector(
+                SectorRefusal::Stalled { .. }
+                    | SectorRefusal::UnboundedGap { .. }
+                    | SectorRefusal::LevelLimit { .. }
+            )
         )
     }
 
@@ -2159,6 +2173,10 @@ impl fmt::Display for SectorRefusal {
             SectorRefusal::ProductNoise { level, bar, limit } => write!(
                 f,
                 "sector_refusal:product_noise:level={level}:bar={bar:.6e}:limit={limit:.6e}: the noise of the forces in the Hessian-vector products leaves ln kappa uncertain by up to {bar:.1e}. Converge the self-consistent field of the engine more tightly, or make hvp_step_bohr larger, which divides the noise by the step"
+            ),
+            SectorRefusal::LevelLimit { level, gap, tol } => write!(
+                f,
+                "sector_refusal:level_limit:level={level}:gap={gap:.6e}:tol={tol:.6e}"
             ),
             SectorRefusal::Uncertified { injected, lower } => write!(
                 f,
@@ -3123,6 +3141,16 @@ mod tests {
             "sector_refusal:product_noise:level=4:bar=2.500000e-2:limit=1.000000e-2: "
         ));
         assert!(noise.contains("hvp_step_bohr"), "{noise}");
+        let limit = SiError::sector(SectorRefusal::LevelLimit {
+            level: 24,
+            gap: 2.5e-5,
+            tol: 5.0e-5,
+        });
+        assert!(limit.has_no_series() && limit.stays_on_a_tighter_orbit());
+        assert_eq!(
+            limit.to_string(),
+            "sector_refusal:level_limit:level=24:gap=2.500000e-5:tol=5.000000e-5"
+        );
         let uncertified = SiError::sector(SectorRefusal::Uncertified {
             injected: 1.25,
             lower: 0.5,

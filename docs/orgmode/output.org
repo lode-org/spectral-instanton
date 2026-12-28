@@ -7,7 +7,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 | Status | Meaning                                                                     |
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
-| 3      | The report was written and no row is =ok=: each is =refused= or =noise-limited=. |
+| 3      | The report was written and no row has =status= =ok=: each is =refused= or =noise-limited=. |
 | 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
@@ -18,7 +18,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =schema_version= | integer        | =1=.                                                                                          |
 | =command=        | string         | =rate=, =orbit= or =scan=.                                                                    |
 | =system=         | string         | =system.name= from the configuration.                                                         |
-| =strictness=     | string         | =production= or =certified=.                                                                  |
+| =strictness=     | string         | =production= or =certified=, as asked for.                                                    |
 | =target=         | number         | The largest accepted error of =ln κ=, see [[file:config.org][the configuration]].             |
 | =kb_convention=  | string         | =codata2018= or =pre_codata=.                                                                 |
 | =pes=            | string         | The surface kind.                                                                             |
@@ -81,7 +81,7 @@ Null for the =orbit= command and with =uniform = false=.
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
-| =status=        | string         | =ok= when the row has a rate, else =refused=. =noise-limited= when the row asked for =strictness = "certified"= and has the rate of ="production"=, because the forces are too noisy for more. |
+| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), else =refused=. |
 | =recommended=   | object or null | The value to use, and why.                      |
 | =warning=       | string or null | What can make the rate wrong by more than its bar. |
 | =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
@@ -147,7 +147,7 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =integrated.bar.angle=              | Estimate: the change when the angles are doubled.                                                                                                                     |
 | =integrated.bar.coordinate=         | Estimate: the change when the angle is averaged over the orbit with other weights. It shows part of what the Gaussian treatment of the other modes leaves out.        |
 | =integrated.bar.winding=            | Estimate: the share of the paths that turn once around the circle, for a free turn. The integral leaves them out.                                                     |
-| =gaussian.orbit=                    | =saddle=, or =half-period= for the orbit turned by half a period.                                                                                                     |
+| =gaussian.orbit=                    | =saddle=, =half-period= for the orbit turned by half a period, or =turned= for the stable orbit at another angle.                                                     |
 | =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that orbit. It is the returned =ln_kappa= of a =gaussian= row.                                                                                   |
 | =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                              |
 | =integrated_over_gaussian=          | The integrated =κ= divided by the Gaussian =κ=.                                                                                                                       |
@@ -159,7 +159,7 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out and =total_evaluations= has them. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                               |
 
-On a =rotation-integrated= row the =orbit= fields describe the orbit turned by half a period, =stopping_bar= has only its =total= and =products=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
+On a =rotation-integrated= row the =orbit= fields describe the orbit that =gaussian.orbit= names, =stopping_bar= has only its =total= and =products=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
 
 =stopping_bar=, =evaluations=, =components= and =orbit= belong to the plain rate. Where the plain rate was refused they are null, also when the row is =ok= because it has a uniform rate. Read =recommended.ln_kappa= to get one rate at every temperature.
 
@@ -247,6 +247,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | Field | Meaning |
 |-------+---------|
 | =numerical= | Numerical error of the correction, the sum of =beads=, =step= and =orbits=. |
+| =beads= | Change at the last doubling of the beads, and at the last doubling of the times along the path at which the surface is differentiated. |
 | =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction. |
 | =resummation= | Next to the crossover, what =e^g= differs from =1 + g=. |
 | =zero_point_push= | How much of the first order is the push of the zero-point energy across the path on the path. |
@@ -256,30 +257,32 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 ** =stopping_bar=
 All in units of =ln κ=. Each is null where the plain rate was refused. These are errors of the calculation. The error of the approximation is usually far larger, and only =recommended.bar= and =uniform.bar= estimate it.
 
-The command propagates the whole half period, so =symmetry= is zero in its rows. Only the library can reflect one half of the propagation in the place of the other (=QuarterSymmetry::Auto=). There it is the error that this leaves in the determinant, measured on the three coarsest grids by propagating both halves.
+In a symmetric exchange, such as H + H_2 or OH + H_2O, the orbit is its own mirror image: its two turning points are the same structure with equal atoms exchanged. The command finds this from the positions of the atoms, without a call of the surface. It then propagates one half of the half period and reflects it in the place of the other half, which takes fewer Hessian-vector products. =symmetry= is the error that this leaves in =ln κ=, measured on the three coarsest grids by propagating both halves. Above a twentieth of =target=, 5e-6 by default, the command propagates both halves on every grid, and =symmetry= is zero. It is also zero for every other molecule, for the =eckart= and =proton= models, and with =strictness = "certified"= or =determinant = "interpolated"=.
 
 | Field         | Meaning                                                                                                                                |
 |---------------+----------------------------------------------------------------------------------------------------------------------------------------|
 | =total= | An estimate that combines =continuum_estimate=, =determinant=, =orbit=, =roundoff=, =symmetry=, =products= and =energies= below. They add up to it. |
 | =continuum_estimate= | The continuum remainder of the fluctuation determinant: what its finite time steps leave of the limit of infinitely many. An estimate, not a bound. Null with =route = "uniform"=, where it is part of =determinant=. |
-| =determinant= | The rest of the determinant's error. With =determinant = "direct"= it is what the rounding error of the determinant exceeds =continuum_estimate= by, plus the rounding error of its matrix columns, and it is practically zero where the time steps decide the error. With =determinant = "interpolated"= it also contains =interpolation=. With =route = "uniform"= it is the whole error of the determinant. |
+| =determinant= | The rest of the determinant's error. With =determinant = "direct"= it is what the rounding error of the determinant exceeds =continuum_estimate= by, plus the rounding error of its matrix columns, and it is practically zero where the time steps decide the error. With =determinant = "interpolated"= it also contains =interpolation=, or what noise in the Hessians does to =ln κ= where that is larger. With =route = "uniform"= it is the whole error of the determinant. |
 | =orbit=       | The tolerance allocated to the orbit solve, or the error that the distance from the orbit leaves in =ln κ= where that is larger. With =orbit = "direct"= the error is measured with the last correction of the orbit, unless the orbit is so close that it cannot matter. Where the cosines that the search left out can move =ln κ= by more than a tenth of the tolerance, the orbit takes a correction with twice the cosines, and the error is what that correction leaves. It is an estimate, not a bound. With =orbit = "interpolated"= the field is the tolerance alone. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
 | =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
-| =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
-| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
+| =symmetry=    | What reflecting one half of the propagation in the place of the other does to =ln κ=, as described above. Zero where both halves are propagated. Null with =route = "uniform"=. |
+| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Noise in the Hessians is not in it but in =determinant=. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
-| =products_failure= | Why =products= is not known although the engine has a way to measure it. Only present then, see below. |
 | =energies= | Estimate: what energies along the orbit that do not quite fit its gradients do to the action, see [[file:config.org][another electronic state]]. Only present where it is more than one hundredth of the other parts. |
+| =products_failure= | Why =products= is not known although the engine has a way to measure it. Only present then, see below. |
 | =target_met= | Whether =total= is at most the =target= of the run. It can be false in a row with a rate for five reasons: =products=, =energies=, noise of the forces in the determinant, noise of the forces in the orbit, and the integral over a soft bend or an internal rotation. Always false in a =noise-limited= row. |
 | =above_target= | The reason when =target_met= is false, otherwise null. |
-| =force_noise= | Typical error of one component of a force, in hartree/bohr, that changes from one geometry to the next. Only where it kept the orbit from the target, otherwise null. =orbit= then belongs to the smallest target that this noise allows. |
-| =force_noise_allowed= | The =force_noise= with which the target can be reached, in hartree/bohr. Null with =force_noise=. |
+| =force_noise= | Typical error of one force component in hartree/bohr that jumps from one geometry to the next. Set where that noise kept the orbit from the target, and where a limit was lifted because =certified= was out of reach. Null where the noise showed only in the determinant. =orbit= then belongs to the smallest target that this noise allows. |
+| =force_noise_allowed= | The =force_noise= at which the accuracy that was asked for can be reached, in hartree/bohr. |
 
 *A measurement that failed.* =products= comes from a second measurement of the Hessian-vector products. When the engine fails in it, the row keeps its rate, which does not depend on it. The noise and the error of the products are then unknown. =products=, =total= and =target_met= are null, =products_failure= has the message of the engine, and =warning= says so. Every other bar that would contain the error is null as well: those of the integrals over a soft mode with their =gaussian= part, =uniform.bar.total= and =uniform.bar.numerical=, =recommended.bar=, and =numerical_bar= of the rate constants from these rates. The other parts of =stopping_bar= keep their values, and their sum is only a part of the error. Run the temperature again to get the whole one. A jump of the surface that the second measurement finds is no failed measurement: such a row is refused.
 
+*A row that misses* =certified=. With =strictness = "certified"= an engine that forms its products from differences of forces is measured at the saddle before the first orbit is searched for. Where the noise of its forces is too large, standard error says so at once, and the row is calculated with =strictness = "production"= and the smallest target that the noise leaves room for, at most =1e-4=. When the noise shows only in the determinant, the row is calculated again in the same way. It then has =status= =noise-limited=, =target_met= is false whatever =total= is, =above_target= has the reason, and the CSV gives its =strictness= as =production=. The rate and its bar are as good as those of a =production= run. A run in which no row is =ok= ends with exit status 3, so a script that needs =certified= stops.
+
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
 
-The determinant is computed on finer and finer time steps and extrapolated to steps of length zero. =continuum_estimate= is formed from the last change of the extrapolated value and from the rate at which the changes shrink. It assumes that the changes still to come shrink at least as fast as the last ones did. Two of them in a row can be small by chance, so the next one is also taken as large as the largest of the last three coefficients of the error series would make it. A proof would need a bound on the derivatives of the Hessian along the orbit, which this route does not have.
+The determinant is computed on finer and finer time steps and extrapolated to steps of length zero. =continuum_estimate= is formed from the last change of the extrapolated value and from the rate at which the changes shrink. It assumes that the changes still to come shrink at least as fast as the last ones did. Two of them in a row can be small by chance, so the next one is also taken as large as the largest of the last three coefficients of the error series would make it. With =strictness = "certified"= these coefficients may also grow by a factor of 25 from grid to grid. That factor was measured on random barriers and is no bound. A proof would need a bound on the derivatives of the Hessian along the orbit, which this route does not have.
 
 ** =evaluations=
 | Field                                           | Meaning                                                                                                                                                            |
@@ -292,7 +295,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 | =exact_hvps=                                    | How many of =hvps= an rgpot engine served as exact products: 0 when they are differences of forces, null on every other surface.                                   |
 | =hessians=                                      | Whole Hessians that an rgpot engine made from its exact products. They are not in =hvps= and =exact_hvps=. Always 0 with =determinant = "direct"= and null on every other surface. |
 | =hvp_step_bohr=                                 | Step in bohr of the differenced products, where the run had to make it shorter than the =step_bohr= of =hvp=. Absent otherwise.                                                    |
-| =interpolation_nodes=                           | Points on the orbit where the Hessian was measured. Only present with =determinant = "interpolated"=. Then =determinant_hvps= counts the products at these points, and is 0 when the engine made whole Hessians there. |
+| =interpolation_nodes=                           | Points on the orbit where the Hessian was measured. Only present with =determinant = "interpolated"=. Then =determinant_hvps= counts the products at these points and at the few beside them that measure the noise, and is 0 when the engine made whole Hessians there. |
 | =orbit_fallback= | Why the first run was given up: one with interpolated Hessians in the search, with a =target= above the default, or without an orbit of Morse index 1. A run with the default target, one with =orbit = "direct"= and a search that leaves the further negative modes can come after it, and the counts above include all of them. =orbit_hvps= holds every product of the runs that were given up, also those of its saddle point and determinant. Absent when that did not happen, see [[file:config.org][the configuration]]. |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 

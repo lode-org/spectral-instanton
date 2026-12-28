@@ -196,6 +196,11 @@ pub trait Pes {
         false
     }
 
+    /// Takes the next answers of [`Self::independent_product`] from evaluations,
+    /// also where [`Self::redraw_noise`] made them from known ones. They then
+    /// show the error of a difference step, which redrawn noise does not.
+    fn measure_again(&mut self) {}
+
     /// Refuse an orbit on which the energy or the gradient jumps.
     ///
     /// `at(φ)` is the geometry at the mapped angle `φ` of the orbit, which goes
@@ -333,6 +338,13 @@ pub trait Pes {
     /// [`Self::expect_hessians`] are too far apart to tell.
     fn noise_is_open(&self) -> bool {
         false
+    }
+
+    /// Noise of one component of [`Self::product`] along a unit vector, where
+    /// the surface has measured it and the saddle spectrum is to be charged with
+    /// it.
+    fn product_noise(&self) -> Option<f64> {
+        None
     }
 
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
@@ -550,6 +562,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).redraw_noise(draw)
     }
 
+    fn measure_again(&mut self) {
+        (**self).measure_again()
+    }
+
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         (**self).check_orbit(at)
     }
@@ -590,6 +606,10 @@ impl Pes for &mut (dyn Pes + '_) {
 
     fn noise_is_open(&self) -> bool {
         (**self).noise_is_open()
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        (**self).product_noise()
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {

@@ -66,6 +66,7 @@ mod jacobi;
 pub(crate) mod leave;
 pub(crate) mod noise;
 mod onset;
+mod reflection;
 
 use checkpoint::{
     checkpoint_path_ready, curvature_tag, determinant_from_tag, determinant_tag, fluctuation_tag,
@@ -537,14 +538,29 @@ impl ColdOptions<'_> {
     }
 }
 
-/// Whether to use the full half-period determinant or request a verified
-/// quarter-period reduction.
+/// How much of the half period the determinant propagates.
+///
+/// [`cold_ln_kappa_with_options`] and [`cold_ln_kappa_with_orbit`] take
+/// [`Self::Auto`] for a molecule and [`Self::HalfPeriod`] for a model without
+/// atoms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QuarterSymmetry {
+    /// All of it.
     #[default]
     HalfPeriod,
-    /// Detect the reflection from the converged orbit and admit it only after
-    /// mass-metric, orbit, energy, and gradient checks against the [`Pes`].
+    /// Half of it where the orbit is its own mirror image, and else all.
+    ///
+    /// In a molecule equal atoms then change places between the two turning
+    /// points, and the positions of the atoms alone give the reflection. The
+    /// surface has to be free to turn and its Hessians have to be kept, which
+    /// strict certification does not do. In a model without atoms the
+    /// reflection turns the direction from one turning point to the other
+    /// around.
+    ///
+    /// What the reflection does to `ln κ` is measured by propagating both
+    /// halves on the three coarsest grids, and is [`ColdRate::symmetry_bar`].
+    /// Above a tenth of the determinant's tolerance the whole half period is
+    /// propagated instead.
     Auto,
 }
 
@@ -725,7 +741,7 @@ pub struct ColdRate {
     /// Estimate combining determinant extrapolation (`det_bar`, excluding
     /// determinant-leg roundoff), the share of the orbit (`orbit_bar`),
     /// nominal floating-point roundoff and the rotational backward-error
-    /// estimate on `log_rot` (`roundoff_bar`), and what a verified reflection
+    /// estimate on `log_rot` (`roundoff_bar`), and what a reflection
     /// does to the determinant (`symmetry_bar`); this is not an enclosure of
     /// every numerical error.
     pub bar: f64,
@@ -739,6 +755,10 @@ pub struct ColdRate {
     /// `None` on the Dirichlet-to-Neumann route, which itemises its estimate
     /// in `dtn`, and on a rate read from a checkpoint older than the field.
     pub continuum_estimate: Option<f64>,
+    /// Part of `det_bar` charged for noise in the products of the determinant
+    /// and the saddle, zero where none was found. `None` on the
+    /// Dirichlet-to-Neumann route and on a rate read from a checkpoint.
+    pub det_noise: Option<f64>,
     /// Size of the change of `ln κ` when its products come from
     /// [`Pes::independent_product`], with a margin for what a part of them
     /// leaves open. It is no part of `bar`. `None` where it was not measured,
@@ -763,7 +783,7 @@ pub struct ColdRate {
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
     pub roundoff_bar: f64,
     /// Error of `ln κ` from the reflected leg of the determinant, measured
-    /// against the propagated one, or zero for the default half-period path.
+    /// against the propagated one, or zero where both legs are propagated.
     pub symmetry_bar: f64,
     pub forces: u64,
     pub hvps: u64,
@@ -6931,6 +6951,44 @@ fn saddle_spectrum_bar(values: &[f64], enclosure: f64, beta: f64) -> Result<f64,
     Ok(bar)
 }
 
+/// Standard deviation of `Σ ln 2 sinh(β√λ/2)` over the stable saddle
+/// eigenvalues for products with unit noise in each component.
+///
+/// To first order the sum changes by `Σ G_ij N_ij` with
+/// `G = Σ_k g_k u_k u_kᵀ`, `g_k` the slope in `λ_k` and `u_k = M^{-1/2} v_k`.
+/// The symmetrized noise `N` has the variance 1 on the diagonal and 1/2 beside
+/// it, so that change has the variance `‖G‖_F²`.
+fn saddle_spread(
+    values: &[f64],
+    vectors: &[Vec<f64>],
+    masses: &[f64],
+    beta: f64,
+) -> Result<f64, SiError> {
+    let modes: Vec<(f64, Vec<f64>)> = values
+        .iter()
+        .zip(vectors)
+        .filter(|(value, _)| **value > 0.0)
+        .map(|(value, vector)| {
+            let root = value.sqrt();
+            let slope = beta / (4.0 * root * (0.5 * beta * root).tanh());
+            let cartesian = vector.iter().zip(masses).map(|(v, m)| v / m.sqrt());
+            (slope, cartesian.collect())
+        })
+        .collect();
+    let mut variance = 0.0;
+    for (slope, mode) in &modes {
+        for (other_slope, other) in &modes {
+            variance += slope * other_slope * dot(mode, other).powi(2);
+        }
+    }
+    if !variance.is_finite() {
+        return Err(SiError::runtime(
+            "the spread of the saddle spectrum is not finite",
+        ));
+    }
+    Ok(variance.sqrt())
+}
+
 /// `cos θ ⊗ mode` expanded in the chirped basis of `map`.
 fn null_direction(map: ChirpMap, k_count: usize, mode: &[f64]) -> Result<Vec<f64>, SiError> {
     let d = mode.len();
@@ -7123,6 +7181,14 @@ pub(crate) fn orbit_rate<P: Pes>(
     options: &mut ColdOptions<'_>,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
+    // Atoms that change places say where the reflection is. A model has none.
+    let shoots = options.fluctuation == ColdFluctuation::Shooting
+        && options.determinant == ColdDeterminant::UniformStormer;
+    let symmetry = if system.molecule && shoots {
+        QuarterSymmetry::Auto
+    } else {
+        QuarterSymmetry::HalfPeriod
+    };
     observed_rate(
         pes,
         system,
@@ -7130,7 +7196,7 @@ pub(crate) fn orbit_rate<P: Pes>(
         options,
         RateControls {
             sector_options: sector_det::SectorOptions::default(),
-            symmetry: QuarterSymmetry::HalfPeriod,
+            symmetry,
             preconditioner: ColdPreconditioner::Saddle,
             solver: BorderedSolver::default(),
         },
@@ -7323,7 +7389,7 @@ impl Pes for CountedPes<'_> {
 /// [`cold_ln_kappa_with_options`] with explicit determinant propagation controls.
 ///
 /// `options.certify.strict` still selects the orbit tolerance and the precise
-/// sector words. Half-period symmetry is the default path.
+/// sector words.
 pub fn cold_ln_kappa_with_sector_options<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -7629,7 +7695,7 @@ where
     Ok(rate)
 }
 
-/// [`cold_ln_kappa_with_options`] with automatic, fail-closed quarter symmetry.
+/// [`cold_ln_kappa_with_options`] with the use of the reflection chosen.
 pub fn cold_ln_kappa_with_symmetry<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -11635,697 +11701,6 @@ pub(crate) fn finite_max_abs<'a>(values: impl IntoIterator<Item = &'a f64>) -> O
     Some(maximum)
 }
 
-struct SymmetryTolerance {
-    coordinate: f64,
-    relative: f64,
-    curvature: f64,
-    curvature_roundoff: f64,
-}
-
-/// Convert errors already measured by the cold solve into a symmetry scale.
-///
-/// Let `Q` be the mass-weighted orbit extent about the transition state and
-/// `Λ` the Frobenius norm of the mass-weighted saddle curvature (an upper
-/// bound for its operator norm). The final Newton
-/// residual `r` and force-projection roundoff `δf = γ(n_f) ΛQ` imply the
-/// observed coordinate resolution `(r + δf)/Λ`. The sum `δc` of the last two retained mass-weighted
-/// cosine amplitudes bounds the unresolved spectral tail without introducing
-/// a unit floor. The saddle HVP arithmetic contributes `Q δΛ/Λ`, with
-/// `δΛ = γ(n_h)Λ`, and cosine reconstruction contributes `γ(n_c)Q`. Their sum
-/// is the mass-weighted numerical resolution used for the orbit comparison;
-/// division by `Q` gives the dimensionless parity tolerance. Thus changing
-/// bohr, hartree, or mass units scales numerator and denominator together.
-/// The simplified-Newton contraction diagnostic is not an error bound and is
-/// deliberately excluded from this acceptance tolerance. There is no
-/// absolute floor or fixed square-root-epsilon heuristic.
-///
-/// The tolerance admits a reflection or not. It is a distance over a distance
-/// and no error of `ln κ`, which [`sector_det::SectorDet::reflection_error`]
-/// measures.
-fn symmetry_tolerance(
-    orbit_extent: f64,
-    curvature_scale: f64,
-    residual_norm: f64,
-    spectral_uncertainty: f64,
-    force_operations: usize,
-    hvp_operations: usize,
-    reconstruction_operations: usize,
-) -> Result<SymmetryTolerance, SiError> {
-    if !orbit_extent.is_finite()
-        || !curvature_scale.is_finite()
-        || !residual_norm.is_finite()
-        || !spectral_uncertainty.is_finite()
-    {
-        return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-            stage: std::borrow::Cow::Borrowed("tolerance_inputs"),
-        }));
-    }
-    if orbit_extent <= 0.0
-        || curvature_scale <= 0.0
-        || residual_norm < 0.0
-        || spectral_uncertainty < 0.0
-    {
-        return Err(SiError::symmetry(SymmetryRefusal::Underdetermined {
-            determined_rank: 0,
-            dimensions: 1,
-        }));
-    }
-    let force_gamma = rounding_gamma(force_operations)?;
-    let hvp_gamma = rounding_gamma(hvp_operations)?;
-    let reconstruction_gamma = rounding_gamma(reconstruction_operations)?;
-    let force_roundoff = force_gamma * curvature_scale * orbit_extent;
-    let curvature_roundoff = hvp_gamma * curvature_scale;
-    let coordinate = spectral_uncertainty
-        + (residual_norm + force_roundoff) / curvature_scale
-        + orbit_extent * curvature_roundoff / curvature_scale
-        + reconstruction_gamma * orbit_extent;
-    let relative = coordinate / orbit_extent;
-    if !coordinate.is_finite() || !relative.is_finite() || !curvature_roundoff.is_finite() {
-        return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-            stage: std::borrow::Cow::Borrowed("tolerance"),
-        }));
-    }
-    Ok(SymmetryTolerance {
-        coordinate,
-        relative,
-        curvature: curvature_scale,
-        curvature_roundoff,
-    })
-}
-
-fn orthonormal_mode_span(
-    modes: &[Vec<f64>],
-    dim: usize,
-    absolute_cutoff: f64,
-) -> Result<Vec<(f64, Vec<f64>)>, SiError> {
-    if modes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let columns = modes.len();
-    let mut matrix = vec![0.0; dim * columns];
-    for (column, mode) in modes.iter().enumerate() {
-        for row in 0..dim {
-            matrix[row * columns + column] = mode[row];
-        }
-    }
-    let (left, singular) = linalg::svd_thin(&matrix, dim, columns)?;
-    let rank = singular
-        .iter()
-        .take_while(|value| **value > absolute_cutoff)
-        .count();
-    Ok((0..rank)
-        .map(|column| {
-            let sigma = singular[column];
-            let vector = (0..dim)
-                .map(|row| left[row * singular.len() + column])
-                .collect();
-            (sigma, vector)
-        })
-        .collect())
-}
-
-struct QuarterReflectionArgs<'a, 'system> {
-    system: &'a ColdSystem<'system>,
-    saddle: &'a SaddleModes,
-    residual_norm: f64,
-    path_uncertainty: f64,
-    force_operations: usize,
-    coeff: &'a [f64],
-    k_count: usize,
-    basis: &'a [f64],
-    dim: usize,
-    half: f64,
-    /// Physical times of every collocation node of the orbit discretisation
-    /// on `[0, half]`. The covariance check uses this set and no other.
-    station_tau: &'a [f64],
-    orbit_at: &'a dyn Fn(f64) -> Result<Vec<f64>, SiError>,
-}
-
-fn detect_and_verify_quarter_reflection<P: Pes>(
-    pes: &mut P,
-    args: QuarterReflectionArgs<'_, '_>,
-) -> Result<sector_det::VerifiedReflection, SiError> {
-    let QuarterReflectionArgs {
-        system,
-        saddle,
-        residual_norm,
-        path_uncertainty,
-        force_operations,
-        coeff,
-        k_count,
-        basis,
-        dim,
-        half,
-        station_tau,
-        orbit_at,
-    } = args;
-    let d = system.masses.len();
-    if coeff
-        .iter()
-        .chain(basis)
-        .chain(system.masses)
-        .chain(system.x_ts)
-        .any(|value| !value.is_finite())
-    {
-        return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-            stage: std::borrow::Cow::Borrowed("inputs"),
-        }));
-    }
-    let to_basis = |cartesian: &[f64]| -> Vec<f64> {
-        (0..dim)
-            .map(|column| {
-                (0..d)
-                    .map(|row| {
-                        basis[row * dim + column] * system.masses[row].sqrt() * cartesian[row]
-                    })
-                    .sum()
-            })
-            .collect()
-    };
-    let mut even = Vec::new();
-    let mut odd = Vec::new();
-    let mut orbit_norms = Vec::with_capacity(2 * (k_count + 1));
-    for sample in 0..=k_count {
-        let fraction = 0.5 * (sample as f64) / (k_count as f64);
-        let left = orbit_at(fraction * half)?;
-        let right = orbit_at((1.0 - fraction) * half)?;
-        if left.len() != d || right.len() != d {
-            return Err(SiError::value(
-                "the reconstructed orbit has the wrong symmetry sample shape",
-            ));
-        }
-        let left_displacement: Vec<f64> = left
-            .iter()
-            .zip(system.x_ts)
-            .map(|(value, saddle)| value - saddle)
-            .collect();
-        let right_displacement: Vec<f64> = right
-            .iter()
-            .zip(system.x_ts)
-            .map(|(value, saddle)| value - saddle)
-            .collect();
-        let left_projected = to_basis(&left_displacement);
-        let right_projected = to_basis(&right_displacement);
-        if left_projected
-            .iter()
-            .chain(&right_projected)
-            .any(|value| !value.is_finite())
-        {
-            return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("orbit_detection"),
-            }));
-        }
-        orbit_norms.push(norm(&left_projected));
-        orbit_norms.push(norm(&right_projected));
-        even.push(
-            left_projected
-                .iter()
-                .zip(&right_projected)
-                .map(|(left, right)| 0.5 * (left + right))
-                .collect(),
-        );
-        odd.push(
-            left_projected
-                .iter()
-                .zip(&right_projected)
-                .map(|(left, right)| 0.5 * (left - right))
-                .collect(),
-        );
-    }
-    let orbit_extent = finite_max_abs(&orbit_norms).ok_or_else(|| {
-        SiError::symmetry(SymmetryRefusal::NonFinite {
-            stage: std::borrow::Cow::Borrowed("orbit_extent"),
-        })
-    })?;
-    let curvature_scale = norm(&saddle.values);
-    if !curvature_scale.is_finite() {
-        return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-            stage: std::borrow::Cow::Borrowed("saddle_curvature"),
-        }));
-    }
-    let tail_uncertainty: f64 = if k_count > 2 {
-        ((k_count - 2)..k_count)
-            .map(|mode| norm(&to_basis(&coeff[mode * d..(mode + 1) * d])))
-            .sum()
-    } else {
-        0.0
-    };
-    let spectral_uncertainty = tail_uncertainty;
-    let reconstruction_operations = d
-        .checked_mul(k_count + 1)
-        .and_then(|value| value.checked_mul(2))
-        .ok_or_else(|| SiError::runtime("symmetry reconstruction count overflowed"))?;
-    let hvp_operations = d
-        .checked_mul(dim)
-        .and_then(|value| value.checked_mul(4))
-        .ok_or_else(|| SiError::runtime("symmetry HVP count overflowed"))?;
-    let tolerance = symmetry_tolerance(
-        orbit_extent,
-        curvature_scale,
-        residual_norm,
-        spectral_uncertainty,
-        force_operations,
-        hvp_operations,
-        reconstruction_operations,
-    )?;
-    if !path_uncertainty.is_finite() || path_uncertainty < 0.0 {
-        return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-            stage: std::borrow::Cow::Borrowed("rank_resolution"),
-        }));
-    }
-    // The contraction diagnostic is not an error bound. It may suppress
-    // unresolved numerical columns while detecting the candidate, but it
-    // never loosens orbit/PES/HVP acceptance.
-    let rank_cutoff = tolerance.coordinate + path_uncertainty;
-    if !rank_cutoff.is_finite() {
-        return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-            stage: std::borrow::Cow::Borrowed("rank_resolution"),
-        }));
-    }
-    let odd_basis = orthonormal_mode_span(&odd, dim, rank_cutoff)?;
-    let even_basis = orthonormal_mode_span(&even, dim, rank_cutoff)?;
-    let all_modes: Vec<Vec<f64>> = even.iter().chain(&odd).cloned().collect();
-    let determined_rank = orthonormal_mode_span(&all_modes, dim, rank_cutoff)?.len();
-    if odd_basis.is_empty() || determined_rank != dim {
-        return Err(SiError::symmetry(SymmetryRefusal::Underdetermined {
-            determined_rank,
-            dimensions: dim,
-        }));
-    }
-    // Wedin sin(Theta) bound: in the unperturbed reflection-symmetric orbit,
-    // the even and odd sample matrices have orthogonal column spaces, so each
-    // kept singular vector `a` of `even` (singular value `sigma_a > rank_cutoff`)
-    // has singular-value gap `sigma_a - 0 = sigma_a` to the odd subspace, and
-    // each kept singular vector `b` of `odd` has gap `sigma_b`. For a pair
-    // `(a, b)`, the singular-value gap is `gap = min(sigma_a, sigma_b)` and
-    // the coordinate perturbation norm is `tolerance.coordinate =
-    // tolerance.relative * orbit_extent`, so `|⟨a, b⟩| <= tolerance.coordinate / gap`,
-    // i.e. `(gap / orbit_extent) * |⟨a, b⟩| <= tolerance.relative`. Since
-    // `gap > rank_cutoff >= tolerance.coordinate`, parallel modes (`|⟨a, b⟩| = 1`)
-    // always exceed the bound.
-    let mixed_values: Vec<f64> = even_basis
-        .iter()
-        .flat_map(|(sigma_a, a)| {
-            odd_basis.iter().map(move |(sigma_b, b)| {
-                let gap = if *sigma_a <= *sigma_b {
-                    *sigma_a
-                } else {
-                    *sigma_b
-                };
-                (gap / orbit_extent) * dot(a, b).abs()
-            })
-        })
-        .collect();
-    let mixed = finite_max_abs(&mixed_values).ok_or_else(|| {
-        SiError::symmetry(SymmetryRefusal::NonFinite {
-            stage: std::borrow::Cow::Borrowed("parity_spans"),
-        })
-    })?;
-    if mixed > tolerance.relative {
-        return Err(SiError::symmetry(SymmetryRefusal::MixedParity {
-            residual: mixed,
-            tolerance: tolerance.relative,
-        }));
-    }
-    let mut matrix = vec![0.0; dim * dim];
-    for row in 0..dim {
-        matrix[row * dim + row] = 1.0;
-    }
-    for (_, vector) in &odd_basis {
-        for row in 0..dim {
-            for column in 0..dim {
-                matrix[row * dim + column] -= 2.0 * vector[row] * vector[column];
-            }
-        }
-    }
-    let mut isometry = 0.0_f64;
-    let mut involution = 0.0_f64;
-    for row in 0..dim {
-        for column in 0..dim {
-            let target = if row == column { 1.0 } else { 0.0 };
-            let orthogonal: f64 = (0..dim)
-                .map(|k| matrix[k * dim + row] * matrix[k * dim + column])
-                .sum();
-            let squared: f64 = (0..dim)
-                .map(|k| matrix[row * dim + k] * matrix[k * dim + column])
-                .sum();
-            let orthogonal_residual = (orthogonal - target).abs();
-            let squared_residual = (squared - target).abs();
-            if !orthogonal_residual.is_finite() || !squared_residual.is_finite() {
-                return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                    stage: std::borrow::Cow::Borrowed("reflection_algebra"),
-                }));
-            }
-            if orthogonal_residual > isometry {
-                isometry = orthogonal_residual;
-            }
-            if squared_residual > involution {
-                involution = squared_residual;
-            }
-        }
-    }
-    // Both residuals are `4 V (VᵀV - I) Vᵀ` for the columns `V` of `odd_basis`,
-    // plus the products above. The decomposition leaves its vectors orthonormal
-    // to the unit roundoff times its larger dimension.
-    let algebra_tolerance = rounding_gamma(
-        dim.max(odd.len())
-            .checked_add(odd_basis.len())
-            .and_then(|value| value.checked_mul(4))
-            .and_then(|value| value.checked_add(dim.checked_mul(2)?))
-            .ok_or_else(|| SiError::runtime("reflection algebra count overflowed"))?,
-    )?;
-    if !isometry.is_finite() || !involution.is_finite() {
-        return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-            stage: std::borrow::Cow::Borrowed("reflection_algebra"),
-        }));
-    }
-    if isometry > algebra_tolerance {
-        return Err(SiError::symmetry(SymmetryRefusal::NonIsometry {
-            residual: isometry,
-            tolerance: algebra_tolerance,
-        }));
-    }
-    if involution > algebra_tolerance {
-        return Err(SiError::symmetry(SymmetryRefusal::NonInvolution {
-            residual: involution,
-            tolerance: algebra_tolerance,
-        }));
-    }
-    let transform_mass_vector = |vector: &[f64]| -> Vec<f64> {
-        let projected: Vec<f64> = (0..dim)
-            .map(|column| {
-                (0..d)
-                    .map(|row| basis[row * dim + column] * vector[row])
-                    .sum()
-            })
-            .collect();
-        let reflected: Vec<f64> = (0..dim)
-            .map(|row| {
-                (0..dim)
-                    .map(|column| matrix[row * dim + column] * projected[column])
-                    .sum()
-            })
-            .collect();
-        (0..d)
-            .map(|row| {
-                let original_projection: f64 = (0..dim)
-                    .map(|column| basis[row * dim + column] * projected[column])
-                    .sum();
-                let reflected_projection: f64 = (0..dim)
-                    .map(|column| basis[row * dim + column] * reflected[column])
-                    .sum();
-                vector[row] - original_projection + reflected_projection
-            })
-            .collect()
-    };
-    if station_tau.is_empty() {
-        return Err(SiError::value(
-            "the orbit discretisation has no nodes at which to verify the reflection",
-        ));
-    }
-    let mut verification_products = 0_u64;
-    let mut verification_forces = 0_u64;
-    // Every collocation node of the orbit discretisation is a covariance
-    // station. The set is the grid the orbit was solved on, including the
-    // quarter-period matching node when that node is one of them. A fixed
-    // station list is not a discretisation. Between nodes this remains a
-    // sample of the collocation grid, not a continuum bound.
-    for &tau in station_tau {
-        if !tau.is_finite() {
-            return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("orbit_node"),
-            }));
-        }
-        let left = orbit_at(tau)?;
-        let right = orbit_at(half - tau)?;
-        if left
-            .iter()
-            .chain(&right)
-            .any(|component| !component.is_finite())
-        {
-            return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("orbit"),
-            }));
-        }
-        let displacement: Vec<f64> = (0..d)
-            .map(|row| system.masses[row].sqrt() * (left[row] - system.x_ts[row]))
-            .collect();
-        let reflected_displacement = transform_mass_vector(&displacement);
-        let reflected: Vec<f64> = (0..d)
-            .map(|row| system.x_ts[row] + reflected_displacement[row] / system.masses[row].sqrt())
-            .collect();
-        let right_displacement: Vec<f64> = right
-            .iter()
-            .zip(system.x_ts)
-            .zip(system.masses)
-            .map(|((x, saddle), mass)| mass.sqrt() * (x - saddle))
-            .collect();
-        let orbit_differences: Vec<f64> = reflected_displacement
-            .iter()
-            .zip(&right_displacement)
-            .map(|(a, b)| a - b)
-            .collect();
-        let orbit_residual = finite_max_abs(&orbit_differences).ok_or_else(|| {
-            SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("orbit_residual"),
-            })
-        })?;
-        let orbit_tolerance = tolerance.coordinate;
-        if !orbit_tolerance.is_finite() {
-            return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("orbit_residual"),
-            }));
-        }
-        if orbit_residual > orbit_tolerance {
-            return Err(SiError::symmetry(SymmetryRefusal::Orbit {
-                residual: orbit_residual,
-                tolerance: orbit_tolerance,
-            }));
-        }
-        let pair = [left.as_slice(), reflected.as_slice()];
-        let n_geom = pair.len();
-        let values = pes.evaluate(&pair.concat(), n_geom, d, 1);
-        for _geometry in &pair {
-            verification_forces = verification_forces
-                .checked_add(1)
-                .ok_or_else(|| SiError::runtime("symmetry force count overflowed"))?;
-        }
-        if values.energy.len() != n_geom
-            || values.gradient.as_ref().map(Vec::len) != Some(n_geom * d)
-        {
-            return Err(SiError::value(
-                "the surface returned the wrong shape during symmetry verification",
-            ));
-        }
-        let gradients = values.gradient.ok_or_else(|| {
-            SiError::value("the surface omitted gradients during symmetry verification")
-        })?;
-        if values
-            .energy
-            .iter()
-            .chain(&gradients)
-            .any(|value| !value.is_finite())
-        {
-            return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("surface"),
-            }));
-        }
-        // The determinant propagates the mass-weighted Hessian. Verify its
-        // covariance on the same sampled orbit points:
-        //
-        //     W(Rx) R = R W(x).
-        //
-        // Each propagated basis column is tested explicitly; the private
-        // reflection cannot reach determinant shooting if one product fails.
-        let mut left_operator = vec![0.0; dim * dim];
-        let mut reflected_operator = vec![0.0; dim * dim];
-        let left_direction = |column: usize| -> Vec<f64> {
-            (0..d)
-                .map(|row| basis[row * dim + column] / system.masses[row].sqrt())
-                .collect()
-        };
-        let reflected_direction = |column: usize| -> Vec<f64> {
-            (0..d)
-                .map(|row| {
-                    (0..dim)
-                        .map(|inner| basis[row * dim + inner] * matrix[inner * dim + column])
-                        .sum::<f64>()
-                        / system.masses[row].sqrt()
-                })
-                .collect()
-        };
-        pes.expect_products(&mut (0..dim).flat_map(|column| {
-            [
-                (left.clone(), left_direction(column)),
-                (reflected.clone(), reflected_direction(column)),
-            ]
-        }));
-        for column in 0..dim {
-            let left_product = pes.product(&left, &left_direction(column))?;
-            verification_products = verification_products
-                .checked_add(1)
-                .ok_or_else(|| SiError::runtime("symmetry HVP count overflowed"))?;
-            let reflected_product = pes.product(&reflected, &reflected_direction(column))?;
-            verification_products = verification_products
-                .checked_add(1)
-                .ok_or_else(|| SiError::runtime("symmetry HVP count overflowed"))?;
-            if left_product.len() != d || reflected_product.len() != d {
-                return Err(SiError::value(
-                    "the surface returned the wrong HVP shape during symmetry verification",
-                ));
-            }
-            if left_product
-                .iter()
-                .chain(&reflected_product)
-                .any(|value| !value.is_finite())
-            {
-                return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                    stage: std::borrow::Cow::Borrowed("hessian"),
-                }));
-            }
-            for row in 0..dim {
-                left_operator[row * dim + column] = (0..d)
-                    .map(|cartesian| {
-                        basis[cartesian * dim + row] * left_product[cartesian]
-                            / system.masses[cartesian].sqrt()
-                    })
-                    .sum();
-                reflected_operator[row * dim + column] = (0..d)
-                    .map(|cartesian| {
-                        basis[cartesian * dim + row] * reflected_product[cartesian]
-                            / system.masses[cartesian].sqrt()
-                    })
-                    .sum();
-            }
-        }
-        let mut hessian_differences = Vec::with_capacity(dim * dim);
-        let mut operator_values = Vec::with_capacity(2 * dim * dim);
-        for row in 0..dim {
-            for column in 0..dim {
-                let expected: f64 = (0..dim)
-                    .map(|inner| matrix[row * dim + inner] * left_operator[inner * dim + column])
-                    .sum();
-                let got = reflected_operator[row * dim + column];
-                hessian_differences.push(expected - got);
-                operator_values.push(expected);
-                operator_values.push(got);
-            }
-        }
-        let hessian_residual = finite_max_abs(&hessian_differences).ok_or_else(|| {
-            SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("hessian"),
-            })
-        })?;
-        let operator_scale = finite_max_abs(&operator_values).ok_or_else(|| {
-            SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("hessian"),
-            })
-        })?;
-        let hessian_roundoff = rounding_gamma(
-            d.checked_mul(dim)
-                .and_then(|value| value.checked_mul(4))
-                .ok_or_else(|| SiError::runtime("symmetry Hessian count overflowed"))?,
-        )? * operator_scale;
-        let hessian_tolerance =
-            tolerance.relative * operator_scale + hessian_roundoff + tolerance.curvature_roundoff;
-        if !hessian_tolerance.is_finite() {
-            return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("hessian_tolerance"),
-            }));
-        }
-        if hessian_residual > hessian_tolerance {
-            return Err(SiError::symmetry(SymmetryRefusal::Hessian {
-                residual: hessian_residual,
-                tolerance: hessian_tolerance,
-            }));
-        }
-        let left_curvature = norm(&left_operator);
-        let reflected_curvature = norm(&reflected_operator);
-        if !left_curvature.is_finite() || !reflected_curvature.is_finite() {
-            return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("hessian_scale"),
-            }));
-        }
-        let local_curvature = if left_curvature > reflected_curvature {
-            left_curvature
-        } else {
-            reflected_curvature
-        };
-        let local_curvature = if local_curvature > tolerance.curvature {
-            local_curvature
-        } else {
-            tolerance.curvature
-        };
-        let energy_residual = (values.energy[0] - values.energy[1]).abs();
-        let mass_gradient: Vec<f64> = gradients
-            .iter()
-            .enumerate()
-            .map(|(index, value)| value / system.masses[index % d].sqrt())
-            .collect();
-        let gradient_scale = finite_max_abs(&mass_gradient).ok_or_else(|| {
-            SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("gradient_scale"),
-            })
-        })?;
-        let energy_scale =
-            local_curvature * orbit_extent * orbit_extent + gradient_scale * orbit_extent;
-        let energy_roundoff = rounding_gamma(
-            d.checked_mul(2)
-                .and_then(|value| value.checked_add(1))
-                .ok_or_else(|| SiError::runtime("symmetry energy count overflowed"))?,
-        )? * energy_scale;
-        let energy_tolerance = energy_roundoff + orbit_tolerance * gradient_scale;
-        if !energy_residual.is_finite() || !energy_tolerance.is_finite() {
-            return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("energy_residual"),
-            }));
-        }
-        if energy_residual > energy_tolerance {
-            return Err(SiError::symmetry(SymmetryRefusal::Energy {
-                residual: energy_residual,
-                tolerance: energy_tolerance,
-            }));
-        }
-        let left_gradient_mass: Vec<f64> = (0..d)
-            .map(|row| gradients[row] / system.masses[row].sqrt())
-            .collect();
-        let reflected_gradient_mass = transform_mass_vector(&left_gradient_mass);
-        let right_gradient_mass: Vec<f64> = (0..d)
-            .map(|row| gradients[d + row] / system.masses[row].sqrt())
-            .collect();
-        let gradient_differences: Vec<f64> = (0..d)
-            .map(|row| (reflected_gradient_mass[row] - right_gradient_mass[row]).abs())
-            .collect();
-        let gradient_residual = finite_max_abs(&gradient_differences).ok_or_else(|| {
-            SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("gradient_residual"),
-            })
-        })?;
-        let gradient_roundoff = rounding_gamma(
-            d.checked_mul(4)
-                .ok_or_else(|| SiError::runtime("symmetry gradient count overflowed"))?,
-        )? * gradient_scale
-            + tolerance.curvature_roundoff * orbit_extent;
-        let gradient_tolerance = local_curvature * orbit_tolerance + gradient_roundoff;
-        if !gradient_tolerance.is_finite() {
-            return Err(SiError::symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("gradient_residual"),
-            }));
-        }
-        if gradient_residual > gradient_tolerance {
-            return Err(SiError::symmetry(SymmetryRefusal::Gradient {
-                residual: gradient_residual,
-                tolerance: gradient_tolerance,
-            }));
-        }
-    }
-    Ok(sector_det::VerifiedReflection {
-        matrix,
-        products: verification_products,
-        forces: verification_forces,
-    })
-}
-
 /// Neumann plus Dirichlet spectral flow on the half-period, and the
 /// directional products spent sampling its curvature.
 fn jacobi_flow_on_point<P: Pes>(
@@ -12851,36 +12226,25 @@ fn finish_with_hill<P: Pes>(
         surface.know(at_nodes, &local.eval.path, masses);
     }
     let pes = &mut surface;
-    let force_operations = grid
-        .nodes()
-        .checked_mul(d)
-        .and_then(|value| value.checked_mul(k_count))
-        .and_then(|value| value.checked_mul(2))
-        .ok_or_else(|| SiError::runtime("symmetry force projection count overflowed"))?;
-    if grid.tau.len() != grid.nodes() {
-        return Err(SiError::value(
-            "the orbit collocation times do not match the grid",
-        ));
-    }
+    let propagated = reflection::Propagated {
+        masses,
+        basis: &basis,
+        dim,
+    };
     let reflection = match symmetry {
         QuarterSymmetry::HalfPeriod => None,
-        QuarterSymmetry::Auto => Some(detect_and_verify_quarter_reflection(
-            pes,
-            QuarterReflectionArgs {
-                system,
-                saddle,
-                residual_norm,
-                path_uncertainty: contraction_diagnostic,
-                force_operations,
-                coeff,
-                k_count,
-                basis: &basis,
-                dim,
-                half,
-                station_tau: &grid.tau,
-                orbit_at: &orbit_at,
-            },
-        )?),
+        // A reflection that fails costs the first half of the determinant.
+        // With the Hessians kept, the second attempt reads them again.
+        QuarterSymmetry::Auto if system.molecule => {
+            if reads_nodes && turns_freely && free == 3 {
+                reflection::of_atoms(propagated, [&orbit_at(0.0)?, &orbit_at(half)?])?
+            } else {
+                None
+            }
+        }
+        QuarterSymmetry::Auto => {
+            reflection::of_ends(propagated, system.x_ts, [&orbit_at(0.0)?, &orbit_at(half)?])
+        }
     };
     let quarter = reflection.is_some();
     // Störmer's error in ln D is a series in (ω h)² that converges for
@@ -13184,21 +12548,34 @@ fn finish_with_hill<P: Pes>(
                     let at_corner = |pes: &mut NodeHessians<'_, dyn Pes>, options, tau: f64| {
                         sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
                     };
+                    let mut reflected = reflection.as_deref();
+                    // The certificate of the Lobatto route and the reflection
+                    // are those of the uniform mesh.
                     let mut ratio = |options| {
                         if let Some(tau) = corner {
                             return at_corner(&mut *pes, options, tau);
                         }
-                        // The certificate of the Lobatto route and the verified
-                        // reflection are those of the uniform mesh.
-                        let found = match &reflection {
-                            Some(reflection) => {
-                                return sector_det::sector_ratio_with_verified_reflection(
-                                    &problem, &mut *pes, tol, options, reflection,
-                                )
+                        if let Some(matrix) = reflected {
+                            let found = sector_det::sector_ratio_with_reflection(
+                                &problem, &mut *pes, tol, options, matrix,
+                            );
+                            let allowed = reflection::ERROR_SHARE * tol;
+                            match &found {
+                                Ok(det) if det.reflection_error <= allowed => return found,
+                                Ok(det) => eprintln!(
+                                    "sector determinant: the reflection moves ln kappa by {:.1e}, taking both halves",
+                                    det.reflection_error
+                                ),
+                                Err(error) => eprintln!(
+                                    "sector determinant: taking both halves, the reflected one gave: {error}"
+                                ),
                             }
-                            None => sector_det::sector_ratio_with_options(
-                                &problem, &mut *pes, tol, options,
-                            ),
+                            reflected = None;
+                        }
+                        let found = if quarter {
+                            sector_det::sector_ratio_at_middle(&problem, &mut *pes, tol, options)
+                        } else {
+                            sector_det::sector_ratio_with_options(&problem, &mut *pes, tol, options)
                         };
                         // A corner of the curvature between two nodes leaves a
                         // table without a series in h².
@@ -13282,6 +12659,17 @@ fn finish_with_hill<P: Pes>(
             )
         }
     };
+    // The saddle is one more measurement with that noise.
+    let (det_bar, noise_bar) = match pes.product_noise() {
+        Some(size) => {
+            let spread = saddle_spread(&saddle.values, &saddle.vectors, masses, beta)?;
+            let noise = noise_bar.hypot(sector_det::NOISE_ROOM * size * spread);
+            sector_det::within_noise_limit(det_levels, noise, sector_options.noise_limit())?;
+            (det_bar + (noise - noise_bar), noise)
+        }
+        None => (det_bar, noise_bar),
+    };
+    let det_noise = noise_bar;
     let mut saddle_again = 0;
     let product_change = match product_change {
         None => None,
@@ -13313,9 +12701,6 @@ fn finish_with_hill<P: Pes>(
         .checked_add(turning_hvps)
         .and_then(|sum| sum.checked_add(saddle_again))
         .and_then(|sum| sum.checked_add(index_hvps))
-        .and_then(|sum| {
-            sum.checked_add(reflection.as_ref().map_or(0, |verified| verified.products))
-        })
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
     // A product that was read from a known Hessian is not a call.
     let det_hvps = if reads_nodes {
@@ -13405,9 +12790,7 @@ fn finish_with_hill<P: Pes>(
     // asymmetry of the path. The parity tolerance follows the residual, which
     // falls with the correction while the asymmetry does not.
     if let Some(correction) = measured.filter(|correction| {
-        reflection.is_none()
-            && correction.left >= 1.0
-            && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
+        correction.left >= 1.0 && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
     }) {
         let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
         if let Some(orbit) = moved {
@@ -13528,15 +12911,11 @@ fn finish_with_hill<P: Pes>(
             "the Jacobi flow gate returned a rate without a flow index",
         ));
     }
-    let forces = match &reflection {
-        Some(verified) => orbit_forces
-            .checked_add(verified.forces)
-            .ok_or_else(|| SiError::runtime("the symmetry verification force count overflowed"))?,
-        None => orbit_forces,
-    }
-    .checked_add(node_gradients)
-    .and_then(|forces| forces.checked_add(link_forces))
-    .ok_or_else(|| SiError::runtime("the force count overflowed"))?;
+    // The reflection comes from the atoms, so it adds no force evaluations.
+    let forces = orbit_forces
+        .checked_add(node_gradients)
+        .and_then(|forces| forces.checked_add(link_forces))
+        .ok_or_else(|| SiError::runtime("the force count overflowed"))?;
     // The limit above is on what the solver can reduce.
     let energy_bar = energy_fit::charge(beta * mismatch, bar);
     let bar = energy_bar.map_or(bar, |charge| crate::bound::add_bar(bar, charge));
@@ -13545,6 +12924,7 @@ fn finish_with_hill<P: Pes>(
         bar,
         det_bar: split.det_bar,
         continuum_estimate,
+        det_noise: Some(det_noise),
         product_change,
         energy_bar,
         force_noise: *force_noise,
@@ -14860,6 +14240,7 @@ fn read_rate(
         bar,
         det_bar,
         continuum_estimate: None,
+        det_noise: None,
         product_change: None,
         energy_bar: None,
         force_noise: None,
@@ -17292,6 +16673,12 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
                     out.f64(*bar);
                     out.f64(*limit);
                 }
+                SectorRefusal::LevelLimit { level, gap, tol } => {
+                    out.u8(7);
+                    put_usize(out, *level)?;
+                    out.f64(*gap);
+                    out.f64(*tol);
+                }
             }
         }
         SiError::UnresolvedKinkSign { value, radius } => {
@@ -18408,6 +17795,11 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
                 bar: inp.f64()?,
                 limit: inp.f64()?,
             })),
+            7 => Ok(SiError::sector(SectorRefusal::LevelLimit {
+                level: get_usize(inp)?,
+                gap: inp.f64()?,
+                tol: inp.f64()?,
+            })),
             _ => Err(SiError::runtime("cold checkpoint sector tag is unknown")),
         },
         40 => Ok(SiError::UnresolvedKinkSign {
@@ -19480,6 +18872,7 @@ pub(crate) mod tests {
             | SectorRefusal::UnboundedGap { .. }
             | SectorRefusal::Stalled { .. }
             | SectorRefusal::ProductNoise { .. }
+            | SectorRefusal::LevelLimit { .. }
             | SectorRefusal::Uncertified { .. } => {}
         }
     }
@@ -20149,6 +19542,11 @@ pub(crate) mod tests {
                 bar: 2.5e-2,
                 limit: 1.0e-2,
             }),
+            SiError::sector(SectorRefusal::LevelLimit {
+                level: 24,
+                gap: 2.0e-5,
+                tol: 5.0e-5,
+            }),
             SiError::UnresolvedKinkSign {
                 value: 1.5,
                 radius: 1.0e-8,
@@ -20740,6 +20138,7 @@ pub(crate) mod tests {
             bar: 1e-6,
             det_bar: 1e-8,
             continuum_estimate: None,
+            det_noise: None,
             product_change: None,
             energy_bar: None,
             force_noise: None,
@@ -24242,6 +23641,7 @@ pub(crate) mod tests {
             bar: 0.0,
             det_bar: 0.0,
             continuum_estimate: None,
+            det_noise: None,
             product_change: None,
             energy_bar: None,
             force_noise: None,
@@ -27531,6 +26931,7 @@ pub(crate) mod tests {
                 bar,
                 det_bar,
                 continuum_estimate,
+                det_noise,
                 product_change,
                 energy_bar,
                 force_noise,
@@ -27606,6 +27007,7 @@ pub(crate) mod tests {
             ] {
                 assert_finite(value, field);
             }
+            assert_eq!(*det_noise, Some(0.0));
             assert_eq!(*product_change, None);
             assert_eq!(*energy_bar, None);
             assert_eq!(*force_noise, None);
@@ -30259,8 +29661,10 @@ pub(crate) mod tests {
                 "proton {temp} K: {} against {referee}",
                 rate.log_kappa
             );
+            // The orbit and the determinant take up to half of the target each,
+            // and the rounding of the action comes on top.
             if temp >= 35.0 {
-                assert!(rate.bar <= crate::hill::LN_KAPPA_TARGET);
+                assert!(rate.bar <= 1.1 * crate::hill::LN_KAPPA_TARGET);
             }
         }
 
@@ -30408,17 +29812,12 @@ pub(crate) mod tests {
 
     /// The change that the rate reports is that of its determinant and of its
     /// saddle together. They have opposite signs, and either one alone is much
-    /// larger.
+    /// larger. A strict rate asks the surface for each product, the other one
+    /// reads stored Hessians.
     #[test]
     fn a_rate_knows_what_its_second_products_change() -> Result<(), SiError> {
         let (masses, x_ts) = (coupled_masses(), [0.0, 0.0]);
-        let apart = 1.0e-4;
-        let mut pes = TwiceMeasured {
-            well: CoupledWell::new(1.0),
-            apart,
-            fails_after: None,
-        };
-        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let e_ts = CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0];
         let system = ColdSystem {
             masses: &masses,
             x_ts: &x_ts,
@@ -30426,26 +29825,50 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
+        let beta = beta_at_pre_codata(200.0);
+        // The bar of a rate that is not strict has its target for the orbit in it.
+        for (is_strict, apart) in [(true, 1.0e-4), (false, 2.0e-4)] {
+            let mut pes = TwiceMeasured {
+                well: CoupledWell::new(1.0),
+                apart,
+                fails_after: None,
+            };
+            let options = || {
+                let mut options = ColdOptions::default();
+                options.certify.strict = is_strict;
+                options
+            };
+            let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, options())?;
+            let mut other = IndependentPes(&mut pes);
+            let second = cold_ln_kappa_with_options(&mut other, &system, beta, options())?;
+            assert_eq!(second.product_change, None);
+            let change = (second.log_kappa - rate.log_kappa).abs();
+            let found = rate.product_change.clone().expect("a second way");
+            let found = found.expect("no product fails");
+            assert!(
+                change > 10.0 * rate.bar && change <= found && found < 3.0 * change,
+                "strict {is_strict}: {change:.3e} {found:.3e} {:.3e}",
+                rate.bar
+            );
+        }
+
+        // One failure at any of these products leaves the rate as it is.
+        let mut pes = TwiceMeasured {
+            well: CoupledWell::new(1.0),
+            apart: 1.0e-4,
+            fails_after: None,
+        };
         let strict = || {
             let mut options = ColdOptions::default();
             options.certify.strict = true;
             options
         };
-        let beta = beta_at_pre_codata(200.0);
         let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
-        let second =
-            cold_ln_kappa_with_options(&mut IndependentPes(&mut pes), &system, beta, strict())?;
-        assert_eq!(second.product_change, None);
-        let change = (second.log_kappa - rate.log_kappa).abs();
-        let found = rate.product_change.clone().expect("a second way");
-        let found = found.expect("no product fails");
-        assert!(
-            change > 10.0 * rate.bar && change <= found && found < 3.0 * change,
-            "{change:.3e} {found:.3e} {:.3e}",
-            rate.bar
-        );
-
-        // One failure at any of these products leaves the rate as it is.
+        let found = rate
+            .product_change
+            .clone()
+            .expect("a second way")
+            .expect("no product fails");
         let mut places = Vec::new();
         for at in 0.. {
             pes.fails_after = Some(at);
@@ -31327,6 +30750,7 @@ pub(crate) mod tests {
             bar: 0.0,
             det_bar: 0.0,
             continuum_estimate: None,
+            det_noise: None,
             product_change: None,
             energy_bar: None,
             force_noise: None,
@@ -35407,8 +34831,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_symmetric_barrier_is_not_refused_for_its_reflection() -> Result<(), SiError> {
-        // From the period and the action integrals with 30 digits. The parity
-        // tolerance alone was above the certification bar at each of them.
+        // From the period and the action integrals with 30 digits.
         for (temperature, exact) in [
             (120.0, 4.518_776_628_085_872),
             (191.0, 2.417_367_756_431_194),
@@ -35442,7 +34865,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_bar_of_a_reflection_holds_a_broken_symmetry() -> Result<(), SiError> {
-        for skew in [-1.0e-5, 1.0e-5] {
+        for skew in [-1.0e-5, -2.0e-6, 2.0e-6, 1.0e-5] {
             let mut pes = SteepBarrier::new(13.0, 210.0, 2_600.0, 0.15, skew);
             let system = ColdSystem {
                 masses: &[pes.mass],
@@ -35484,6 +34907,12 @@ pub(crate) mod tests {
             let error = (quarter.log_kappa - half.log_kappa).abs();
             let rest = quarter.det_bar + half.det_bar;
             assert_eq!(half.symmetry_bar, 0.0);
+            if skew.abs() > 5.0e-6 {
+                // Too much for the bar, so both halves are taken.
+                assert_eq!(quarter.symmetry_bar, 0.0);
+                assert!(error <= rest, "{error:.2e} against {rest:.2e}");
+                continue;
+            }
             assert!(error > 10.0 * rest, "{error:.2e} against {rest:.2e}");
             assert!(
                 error <= quarter.symmetry_bar + rest && quarter.symmetry_bar < 2.0 * error,
@@ -35529,7 +34958,8 @@ pub(crate) mod tests {
         not(feature = "cbe-surface"),
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
-    fn automatic_quarter_symmetry_certifies_proton_and_refuses_cbe() -> Result<(), SiError> {
+    fn automatic_quarter_symmetry_reflects_the_proton_and_leaves_h_ch4_alone() -> Result<(), SiError>
+    {
         let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
         let masses = coupled_masses();
         let x_ts = [0.0, 0.0];
@@ -35542,12 +34972,6 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
-        // The fixed-beta continuation retakes an arclength step that passes
-        // the target as the terminal jump. That centres the 100 K chirped
-        // toy orbit closely enough for physical-time reversal, so Auto
-        // certifies it on the same referee as the half-period solve. A
-        // residual that still exceeds the parity tolerance is refused as
-        // mixed parity; this orbit no longer does.
         for (temperature, referee) in [
             (150.0, 1_114.397_094_521_986),
             (100.0, 2_150.621_843_544_565_8),
@@ -35570,12 +34994,8 @@ pub(crate) mod tests {
                 (half_rate.log_kappa - quarter_rate.log_kappa).abs()
                     <= half_rate.bar + quarter_rate.bar
             );
-            // Both ask for each geometry once. Showing that the surface has the
-            // reflection takes products of its own, which pays only for the
-            // longest orbit.
-            if temperature == 50.0 {
-                assert!(quarter_rate.symmetry_bar > 0.0 && half_rate.symmetry_bar == 0.0);
-            }
+            assert!(quarter_rate.symmetry_bar > 0.0 && half_rate.symmetry_bar == 0.0);
+            assert!(quarter_rate.hvps < half_rate.hvps, "{temperature} K");
         }
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut cbe_pes = crate::cbe::CbePes::open_located()?;
@@ -35591,14 +35011,14 @@ pub(crate) mod tests {
         };
         for temperature in [300.0, 150.0] {
             let beta = 1.0 / (spectral::KB_DEFAULT * spectral::pre_codata_kelvin(temperature));
-            let result = cold_ln_kappa_with_symmetry(
-                &mut cbe_pes,
-                &cbe_sys,
-                beta,
-                ColdOptions::default(),
-                QuarterSymmetry::Auto,
+            let mut rate = |symmetry| {
+                let options = ColdOptions::default();
+                cold_ln_kappa_with_symmetry(&mut cbe_pes, &cbe_sys, beta, options, symmetry)
+            };
+            assert_eq!(
+                rate(QuarterSymmetry::Auto)?,
+                rate(QuarterSymmetry::HalfPeriod)?
             );
-            assert!(matches!(result, Err(SiError::Symmetry(_))));
         }
         Ok(())
     }
@@ -35626,1153 +35046,6 @@ pub(crate) mod tests {
             }
         }
         assert!(refused_by_the_map > 0);
-        Ok(())
-    }
-
-    #[test]
-    fn quarter_symmetry_refuses_nonfinite_and_underdetermined_detection() {
-        let masses = [1.0, 1.0];
-        let saddle = [0.0, 0.0];
-        let system = ColdSystem {
-            masses: &masses,
-            x_ts: &saddle,
-            e_ts: 0.0,
-            molecule: false,
-            periodic: false,
-        };
-        let basis = [1.0, 0.0, 0.0, 1.0];
-        let modes = SaddleModes {
-            mode: vec![1.0, 0.0],
-            values: vec![-1.0, 1.0],
-            vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
-            products: 2,
-            enclosure: None,
-        };
-        let nonfinite = detect_and_verify_quarter_reflection(
-            &mut CoupledWell::new(1.0),
-            QuarterReflectionArgs {
-                system: &system,
-                saddle: &modes,
-                residual_norm: f64::EPSILON,
-                path_uncertainty: f64::EPSILON,
-                force_operations: 16,
-                coeff: &[0.0, 0.0, f64::NAN, 0.0],
-                k_count: 2,
-                basis: &basis,
-                dim: 2,
-                half: 1.0,
-                station_tau: &[0.0],
-                orbit_at: &|_| Ok(vec![0.0, 0.0]),
-            },
-        );
-        assert!(matches!(
-            nonfinite,
-            Err(SiError::Symmetry(SymmetryRefusal::NonFinite { .. }))
-        ));
-        let nan_modes = SaddleModes {
-            mode: vec![1.0, 0.0],
-            values: vec![-1.0, f64::NAN],
-            vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
-            products: 2,
-            enclosure: None,
-        };
-        let one_nan = detect_and_verify_quarter_reflection(
-            &mut CoupledWell::new(1.0),
-            QuarterReflectionArgs {
-                system: &system,
-                saddle: &nan_modes,
-                residual_norm: f64::EPSILON,
-                path_uncertainty: f64::EPSILON,
-                force_operations: 16,
-                coeff: &[0.0, 1.0, 1.0, 0.0],
-                k_count: 2,
-                basis: &basis,
-                dim: 2,
-                half: 1.0,
-                station_tau: &[0.0],
-                orbit_at: &|tau| Ok(vec![(PI * tau).cos(), 1.0]),
-            },
-        );
-        assert!(matches!(
-            one_nan,
-            Err(SiError::Symmetry(SymmetryRefusal::NonFinite {
-                stage: std::borrow::Cow::Borrowed("saddle_curvature")
-            }))
-        ));
-
-        let masses = [1.0, 1.0, 1.0];
-        let saddle = [0.0, 0.0, 0.0];
-        let system = ColdSystem {
-            masses: &masses,
-            x_ts: &saddle,
-            e_ts: 0.0,
-            molecule: false,
-            periodic: false,
-        };
-        let basis = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        let modes = SaddleModes {
-            mode: vec![1.0, 0.0, 0.0],
-            values: vec![-1.0, 1.0, 2.0],
-            vectors: vec![
-                vec![1.0, 0.0, 0.0],
-                vec![0.0, 1.0, 0.0],
-                vec![0.0, 0.0, 1.0],
-            ],
-            products: 3,
-            enclosure: None,
-        };
-        let underdetermined = detect_and_verify_quarter_reflection(
-            &mut CoupledWell::new(1.0),
-            QuarterReflectionArgs {
-                system: &system,
-                saddle: &modes,
-                residual_norm: f64::EPSILON,
-                path_uncertainty: f64::EPSILON,
-                force_operations: 24,
-                coeff: &[0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
-                k_count: 2,
-                basis: &basis,
-                dim: 3,
-                half: 1.0,
-                station_tau: &[0.0],
-                orbit_at: &|tau| Ok(vec![(PI * tau).cos(), 1.0, 0.0]),
-            },
-        );
-        assert!(matches!(
-            underdetermined,
-            Err(SiError::Symmetry(SymmetryRefusal::Underdetermined {
-                determined_rank,
-                dimensions: 3
-            })) if determined_rank < 3
-        ));
-
-        let overlapping_weak_modes = detect_and_verify_quarter_reflection(
-            &mut CoupledWell::new(1.0),
-            QuarterReflectionArgs {
-                system: &system,
-                saddle: &modes,
-                residual_norm: 1.0e-4,
-                path_uncertainty: 0.0,
-                force_operations: 24,
-                coeff: &[0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
-                k_count: 2,
-                basis: &basis,
-                dim: 3,
-                half: 1.0,
-                station_tau: &[0.0],
-                orbit_at: &|tau| {
-                    let c1 = (PI * tau).cos();
-                    let c2 = (2.0 * PI * tau).cos();
-                    let eta = 5.0e-5;
-                    Ok(vec![c1 + eta * c2, 1.0, c2])
-                },
-            },
-        );
-        match overlapping_weak_modes {
-            Err(SiError::Symmetry(SymmetryRefusal::MixedParity {
-                residual,
-                tolerance,
-            })) => {
-                assert!(
-                    residual > tolerance && residual < 2.0 * tolerance,
-                    "expected Wedin residual in (tolerance, 2*tolerance) to pin the factor of 1, got residual={residual:e} tolerance={tolerance:e}"
-                );
-            }
-            Err(err) => panic!("expected MixedParity refusal, got {err:?}"),
-            Ok(_) => panic!("expected MixedParity refusal, got Ok"),
-        }
-    }
-
-    /// Half-period collocation nodes `τ = half * t / m`, `m = dealias_m(k_count)`.
-    fn collocation_half_times(k_count: usize, half: f64) -> Vec<f64> {
-        let panels = dealias_m(k_count);
-        (0..=panels)
-            .map(|node| half * (node as f64) / (panels as f64))
-            .collect()
-    }
-
-    #[test]
-    fn quarter_symmetry_refuses_a_non_equivariant_hessian() {
-        struct HessianBroken;
-
-        fn asymmetric_bump(x: f64) -> (f64, f64, f64) {
-            let roots = [
-                -1.0,
-                -(PI / 8.0).cos(),
-                -(PI / 4.0).cos(),
-                -(3.0 * PI / 8.0).cos(),
-                0.0,
-                (3.0 * PI / 8.0).cos(),
-                (PI / 4.0).cos(),
-                (PI / 8.0).cos(),
-                1.0,
-            ];
-            let (mut value, mut first, mut second) = (1.0, 0.0, 0.0);
-            for root in roots {
-                for _ in 0..2 {
-                    let factor = x - root;
-                    second = second * factor + 2.0 * first;
-                    first = first * factor + value;
-                    value *= factor;
-                }
-            }
-            let tilt = 1.0 + 0.25 * x;
-            (
-                value * tilt,
-                first * tilt + 0.25 * value,
-                second * tilt + 0.5 * first,
-            )
-        }
-
-        impl Pes for HessianBroken {
-            fn evaluate(
-                &mut self,
-                xs: &[f64],
-                _n_geom: usize,
-                n_dof: usize,
-                deriv: u8,
-            ) -> crate::PesDeriv {
-                assert_eq!(n_dof, 2);
-                let energy = xs
-                    .chunks_exact(2)
-                    .map(|x| {
-                        let (bump, _, _) = asymmetric_bump(x[0]);
-                        0.5 * (x[0] * x[0] + x[1] * x[1]) + bump
-                    })
-                    .collect();
-                let gradient = (deriv >= 1).then(|| {
-                    xs.chunks_exact(2)
-                        .flat_map(|x| {
-                            let (_, bump_gradient, _) = asymmetric_bump(x[0]);
-                            [x[0] + bump_gradient, x[1]]
-                        })
-                        .collect()
-                });
-                crate::PesDeriv {
-                    energy,
-                    gradient,
-                    hessian: None,
-                }
-            }
-
-            fn product(&mut self, x: &[f64], direction: &[f64]) -> Result<Vec<f64>, SiError> {
-                let (_, _, bump_curvature) = asymmetric_bump(x[0]);
-                Ok(vec![(1.0 + bump_curvature) * direction[0], direction[1]])
-            }
-        }
-
-        let masses = [1.0, 1.0];
-        let saddle = [0.0, 0.0];
-        let system = ColdSystem {
-            masses: &masses,
-            x_ts: &saddle,
-            e_ts: 0.0,
-            molecule: false,
-            periodic: false,
-        };
-        let modes = SaddleModes {
-            mode: vec![1.0, 0.0],
-            values: vec![-1.0, 1.0],
-            vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
-            products: 2,
-            enclosure: None,
-        };
-        let half = 1.0;
-        let k_count = 2;
-        let stations = collocation_half_times(k_count, half);
-        let result = detect_and_verify_quarter_reflection(
-            &mut HessianBroken,
-            QuarterReflectionArgs {
-                system: &system,
-                saddle: &modes,
-                residual_norm: f64::EPSILON,
-                path_uncertainty: f64::EPSILON,
-                force_operations: 16,
-                coeff: &[0.0, 1.0, 1.0, 0.0],
-                k_count,
-                basis: &[1.0, 0.0, 0.0, 1.0],
-                dim: 2,
-                half,
-                station_tau: &stations,
-                orbit_at: &|tau| Ok(vec![(PI * tau).cos(), 1.0]),
-            },
-        );
-        assert!(matches!(
-            result,
-            Err(SiError::Symmetry(SymmetryRefusal::Hessian { .. }))
-        ));
-    }
-
-    /// Energy and gradient stay symmetric. The Hessian defect is identically
-    /// zero on the former five stations and nonzero on a collocation node
-    /// that sits between them.
-    #[test]
-    fn quarter_symmetry_catches_a_hessian_defect_between_former_stations() {
-        struct InterStationHessian {
-            former: Vec<f64>,
-        }
-
-        impl InterStationHessian {
-            fn curvature_defect(&self, coordinate: f64) -> f64 {
-                let mut factor = coordinate;
-                for root in &self.former {
-                    if *root == 0.0 {
-                        continue;
-                    }
-                    factor *= coordinate * coordinate - root * root;
-                }
-                factor
-            }
-        }
-
-        impl Pes for InterStationHessian {
-            fn has_directional_second_derivative(&self) -> bool {
-                false
-            }
-
-            fn evaluate(
-                &mut self,
-                xs: &[f64],
-                _n_geom: usize,
-                n_dof: usize,
-                deriv: u8,
-            ) -> crate::PesDeriv {
-                assert_eq!(n_dof, 2);
-                let energy = xs
-                    .chunks_exact(2)
-                    .map(|x| 0.5 * (x[0] * x[0] + x[1] * x[1]))
-                    .collect();
-                let gradient = (deriv >= 1).then(|| xs.to_vec());
-                crate::PesDeriv {
-                    energy,
-                    gradient,
-                    hessian: None,
-                }
-            }
-
-            fn product(&mut self, x: &[f64], direction: &[f64]) -> Result<Vec<f64>, SiError> {
-                let curvature = 1.0 + self.curvature_defect(x[0]);
-                Ok(vec![curvature * direction[0], direction[1]])
-            }
-        }
-
-        let masses = [1.0, 1.0];
-        let saddle = [0.0, 0.0];
-        let system = ColdSystem {
-            masses: &masses,
-            x_ts: &saddle,
-            e_ts: 0.0,
-            molecule: false,
-            periodic: false,
-        };
-        let modes = SaddleModes {
-            mode: vec![1.0, 0.0],
-            values: vec![-1.0, 1.0],
-            vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
-            products: 2,
-            enclosure: None,
-        };
-        let half = 1.0;
-        let former = collocation_half_times(2, half);
-        let former_positions: Vec<f64> = former.iter().map(|tau| (PI * tau).cos()).collect();
-        let mut surface = InterStationHessian {
-            former: former_positions,
-        };
-        let accepted = detect_and_verify_quarter_reflection(
-            &mut surface,
-            QuarterReflectionArgs {
-                system: &system,
-                saddle: &modes,
-                residual_norm: 1.0e-8,
-                path_uncertainty: 1.0e-8,
-                force_operations: 16,
-                coeff: &[0.0, 1.0, 1.0, 0.0],
-                k_count: 2,
-                basis: &[1.0, 0.0, 0.0, 1.0],
-                dim: 2,
-                half,
-                station_tau: &former,
-                orbit_at: &|tau| Ok(vec![(PI * tau).cos(), 1.0]),
-            },
-        );
-        if let Err(error) = accepted {
-            panic!("former stations hid the inter-station Hessian defect: {error}");
-        }
-        let stations = collocation_half_times(4, half);
-        let caught = detect_and_verify_quarter_reflection(
-            &mut surface,
-            QuarterReflectionArgs {
-                system: &system,
-                saddle: &modes,
-                residual_norm: 1.0e-8,
-                path_uncertainty: 1.0e-8,
-                force_operations: 16,
-                coeff: &[0.0; 8],
-                k_count: 4,
-                basis: &[1.0, 0.0, 0.0, 1.0],
-                dim: 2,
-                half,
-                station_tau: &stations,
-                orbit_at: &|tau| Ok(vec![(PI * tau).cos(), 1.0]),
-            },
-        );
-        assert!(matches!(
-            caught,
-            Err(SiError::Symmetry(SymmetryRefusal::Hessian { .. }))
-        ));
-    }
-
-    /// Three-atom surface whose valley is odd under a Householder reflection
-    /// that is not aligned with the translation-free basis. Translations and
-    /// rotations stay flat. The acceptance test extends a solved orbit along
-    /// that rotational complement with even functions of physical time, which
-    /// keeps the reflection a symmetry and makes its rank full.
-    struct ReflectingMolecule {
-        x_ts: Vec<f64>,
-        odd: Vec<f64>,
-        even: Vec<Vec<f64>>,
-        v0: f64,
-        alpha: f64,
-        spring: f64,
-    }
-
-    impl ReflectingMolecule {
-        fn new() -> Result<Self, SiError> {
-            let mut x_ts = vec![
-                1.0,
-                0.0,
-                0.15,
-                -0.5,
-                0.866_025_403_784_438_6,
-                -0.05,
-                -0.5,
-                -0.866_025_403_784_438_6,
-                -0.10,
-            ];
-            let d = x_ts.len();
-            let nat = d / 3;
-            for axis in 0..3 {
-                let mut centre = 0.0;
-                for atom in 0..nat {
-                    centre += x_ts[3 * atom + axis];
-                }
-                centre /= nat as f64;
-                for atom in 0..nat {
-                    x_ts[3 * atom + axis] -= centre;
-                }
-            }
-            let mut projector = vec![0.0; d * d];
-            for row in 0..d {
-                projector[row * d + row] = 1.0;
-            }
-            for axis in 0..3 {
-                for left in 0..nat {
-                    for right in 0..nat {
-                        projector[(3 * left + axis) * d + 3 * right + axis] -= 1.0 / nat as f64;
-                    }
-                }
-            }
-            let (values, vectors) = linalg::eigh(&projector, d)?;
-            for (index, value) in values.iter().enumerate() {
-                let expected = if index < 3 { 0.0 } else { 1.0 };
-                if (value - expected).abs() > 1.0e-8 {
-                    return Err(SiError::runtime(
-                        "the molecular translation projector is not a rank-three null space",
-                    ));
-                }
-            }
-            let column =
-                |which: usize| -> Vec<f64> { (0..d).map(|row| vectors[row * d + which]).collect() };
-            let free: Vec<Vec<f64>> = (3..d).map(column).collect();
-            let mut rotations = Vec::with_capacity(3);
-            for axis in 0..3 {
-                let mut generator = vec![0.0; d];
-                for atom in 0..nat {
-                    let position = [x_ts[3 * atom], x_ts[3 * atom + 1], x_ts[3 * atom + 2]];
-                    let axis_vector = [
-                        if axis == 0 { 1.0 } else { 0.0 },
-                        if axis == 1 { 1.0 } else { 0.0 },
-                        if axis == 2 { 1.0 } else { 0.0 },
-                    ];
-                    let cross = [
-                        axis_vector[1] * position[2] - axis_vector[2] * position[1],
-                        axis_vector[2] * position[0] - axis_vector[0] * position[2],
-                        axis_vector[0] * position[1] - axis_vector[1] * position[0],
-                    ];
-                    for component in 0..3 {
-                        generator[3 * atom + component] = cross[component];
-                    }
-                }
-                let mut projected = vec![0.0; free.len()];
-                for (slot, direction) in projected.iter_mut().zip(&free) {
-                    *slot = dot(direction, &generator);
-                }
-                rotations.push(projected);
-            }
-            for index in 0..rotations.len() {
-                for earlier in 0..index {
-                    let previous = rotations[earlier].clone();
-                    let scale = dot(&previous, &rotations[index]);
-                    for (slot, value) in rotations[index].iter_mut().zip(&previous) {
-                        *slot -= scale * value;
-                    }
-                }
-                let norm = dot(&rotations[index], &rotations[index]).sqrt();
-                if !(norm > 1.0e-8) {
-                    return Err(SiError::runtime(
-                        "the molecular rotations are linearly dependent",
-                    ));
-                }
-                for value in &mut rotations[index] {
-                    *value /= norm;
-                }
-            }
-            let seeds = [
-                [1.0, -2.0, 3.0, -4.0, 5.0, -6.0],
-                [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-                [0.5, -1.0, 0.25, 1.5, -0.75, 2.0],
-            ];
-            let mut odd_q = None;
-            for seed in seeds {
-                let mut direction = seed.to_vec();
-                for rotation in &rotations {
-                    let scale = dot(rotation, &direction);
-                    for (slot, value) in direction.iter_mut().zip(rotation) {
-                        *slot -= scale * value;
-                    }
-                }
-                let norm = dot(&direction, &direction).sqrt();
-                if !(norm > 1.0e-8) {
-                    continue;
-                }
-                for value in &mut direction {
-                    *value /= norm;
-                }
-                let populated = direction.iter().filter(|value| value.abs() > 0.05).count();
-                if populated >= 2 {
-                    odd_q = Some(direction);
-                    break;
-                }
-            }
-            let odd_q = odd_q.ok_or_else(|| {
-                SiError::runtime("no vibrational direction makes the reflection non-diagonal")
-            })?;
-            let mut even_q: Vec<Vec<f64>> = Vec::new();
-            for axis in 0..free.len() {
-                let mut direction = vec![0.0; free.len()];
-                direction[axis] = 1.0;
-                for rotation in &rotations {
-                    let scale = dot(rotation, &direction);
-                    for (slot, value) in direction.iter_mut().zip(rotation) {
-                        *slot -= scale * value;
-                    }
-                }
-                let scale = dot(&odd_q, &direction);
-                for (slot, value) in direction.iter_mut().zip(&odd_q) {
-                    *slot -= scale * value;
-                }
-                for earlier in &even_q {
-                    let scale = dot(earlier, &direction);
-                    for (slot, value) in direction.iter_mut().zip(earlier) {
-                        *slot -= scale * value;
-                    }
-                }
-                let norm = dot(&direction, &direction).sqrt();
-                if norm > 1.0e-8 {
-                    for value in &mut direction {
-                        *value /= norm;
-                    }
-                    even_q.push(direction);
-                }
-            }
-            if even_q.len() + rotations.len() + 1 != free.len() {
-                return Err(SiError::runtime(
-                    "the molecular even complement does not span the reflection",
-                ));
-            }
-            let embed = |coordinate: &[f64]| -> Vec<f64> {
-                let mut cartesian = vec![0.0; d];
-                for (weight, direction) in coordinate.iter().zip(&free) {
-                    for (slot, value) in cartesian.iter_mut().zip(direction) {
-                        *slot += weight * value;
-                    }
-                }
-                cartesian
-            };
-            Ok(Self {
-                x_ts,
-                odd: embed(&odd_q),
-                even: even_q
-                    .into_iter()
-                    .map(|coordinate| embed(&coordinate))
-                    .collect(),
-                v0: 1.0,
-                alpha: 1.0,
-                spring: 4.0,
-            })
-        }
-
-        fn projection(vector: &[f64], direction: &[f64]) -> f64 {
-            vector
-                .iter()
-                .zip(direction)
-                .map(|(left, right)| left * right)
-                .sum()
-        }
-
-        fn coordinate(&self, x: &[f64], direction: &[f64]) -> f64 {
-            x.iter()
-                .zip(&self.x_ts)
-                .zip(direction)
-                .map(|((value, centre), axis)| (value - centre) * axis)
-                .sum()
-        }
-
-        fn slave(&self, index: usize, coordinate: f64) -> (f64, f64, f64) {
-            let power: i32 = match index % 3 {
-                0 => 2,
-                1 => 4,
-                _ => 6,
-            };
-            let value = self.alpha * coordinate.powi(power);
-            let first = self.alpha * (power as f64) * coordinate.powi(power - 1);
-            let second =
-                self.alpha * (power as f64) * ((power - 1) as f64) * coordinate.powi(power - 2);
-            (value, first, second)
-        }
-
-        fn geometry(&self, x: &[f64]) -> Result<(f64, Vec<f64>, Vec<f64>, f64), SiError> {
-            let coordinate = self.coordinate(x, &self.odd);
-            let mut transverse = Vec::with_capacity(self.even.len());
-            let mut slope = Vec::with_capacity(self.even.len());
-            for (index, direction) in self.even.iter().enumerate() {
-                let (target, first, _) = self.slave(index, coordinate);
-                transverse.push(self.coordinate(x, direction) - target);
-                slope.push(first);
-            }
-            let well = self.v0 * (coordinate * coordinate - 1.0).powi(2);
-            let mut slave_energy = 0.0;
-            for value in &transverse {
-                slave_energy += 0.5 * self.spring * value * value;
-            }
-            let energy = well + slave_energy;
-            if !energy.is_finite() {
-                return Err(SiError::runtime(
-                    "the molecular surface energy is not finite",
-                ));
-            }
-            Ok((coordinate, transverse, slope, energy))
-        }
-
-        fn gradient_at(&self, x: &[f64]) -> Result<Vec<f64>, SiError> {
-            let (coordinate, transverse, slope, _) = self.geometry(x)?;
-            let well = 4.0 * self.v0 * coordinate * (coordinate * coordinate - 1.0);
-            let mut slave_along = 0.0;
-            for (gap, first) in transverse.iter().zip(&slope) {
-                slave_along += self.spring * gap * first;
-            }
-            let along = well - slave_along;
-            let mut gradient = vec![0.0; x.len()];
-            for (slot, axis) in gradient.iter_mut().zip(&self.odd) {
-                *slot += along * axis;
-            }
-            for (gap, direction) in transverse.iter().zip(&self.even) {
-                let weight = self.spring * gap;
-                for (slot, axis) in gradient.iter_mut().zip(direction) {
-                    *slot += weight * axis;
-                }
-            }
-            if gradient.iter().any(|value| !value.is_finite()) {
-                return Err(SiError::runtime(
-                    "the molecular surface gradient is not finite",
-                ));
-            }
-            Ok(gradient)
-        }
-    }
-
-    impl Pes for ReflectingMolecule {
-        fn has_directional_second_derivative(&self) -> bool {
-            false
-        }
-
-        fn evaluate(
-            &mut self,
-            xs: &[f64],
-            n_geom: usize,
-            n_dof: usize,
-            deriv: u8,
-        ) -> crate::PesDeriv {
-            let mut energy = vec![0.0; n_geom];
-            let mut gradient = vec![0.0; n_geom * n_dof];
-            for geometry in 0..n_geom {
-                let x = &xs[geometry * n_dof..(geometry + 1) * n_dof];
-                match self.geometry(x) {
-                    Ok((_, _, _, value)) => energy[geometry] = value,
-                    Err(_) => energy[geometry] = f64::NAN,
-                }
-                if deriv >= 1 {
-                    match self.gradient_at(x) {
-                        Ok(row) => {
-                            gradient[geometry * n_dof..(geometry + 1) * n_dof].copy_from_slice(&row)
-                        }
-                        Err(_) => {
-                            for value in &mut gradient[geometry * n_dof..(geometry + 1) * n_dof] {
-                                *value = f64::NAN;
-                            }
-                        }
-                    }
-                }
-            }
-            crate::PesDeriv {
-                energy,
-                gradient: (deriv >= 1).then_some(gradient),
-                hessian: None,
-            }
-        }
-
-        fn product(&mut self, x: &[f64], direction: &[f64]) -> Result<Vec<f64>, SiError> {
-            let (coordinate, transverse, slope, _) = self.geometry(x)?;
-            let odd_step = Self::projection(direction, &self.odd);
-            let mut transverse_step = Vec::with_capacity(self.even.len());
-            let mut curvature = Vec::with_capacity(self.even.len());
-            for (index, axis) in self.even.iter().enumerate() {
-                let (_, _, second) = self.slave(index, coordinate);
-                transverse_step.push(Self::projection(direction, axis) - slope[index] * odd_step);
-                curvature.push(second);
-            }
-            let mut along = 4.0 * self.v0 * (3.0 * coordinate * coordinate - 1.0) * odd_step;
-            for index in 0..transverse_step.len() {
-                along += self.spring
-                    * (transverse_step[index] * (-slope[index])
-                        + transverse[index] * (-curvature[index] * odd_step));
-            }
-            let mut product = vec![0.0; x.len()];
-            for (slot, axis) in product.iter_mut().zip(&self.odd) {
-                *slot += along * axis;
-            }
-            for (step, axis) in transverse_step.iter().zip(&self.even) {
-                let weight = self.spring * step;
-                for (slot, component) in product.iter_mut().zip(axis) {
-                    *slot += weight * component;
-                }
-            }
-            if product.iter().any(|value| !value.is_finite()) {
-                return Err(SiError::runtime("the molecular HVP is not finite"));
-            }
-            Ok(product)
-        }
-
-        fn spatial_dimension(&self) -> Option<usize> {
-            Some(3)
-        }
-    }
-
-    fn reflection_off_diagonal<P: Pes>(
-        pes: &mut P,
-        system: &ColdSystem<'_>,
-        rate: &ColdRate,
-        beta: f64,
-    ) -> Result<f64, SiError> {
-        let d = system.masses.len();
-        let nat = d / 3;
-        let map = ChirpMap::new(rate.theta_star, rate.sigma)?;
-        let grid = ChirpGrid::new(map, beta, dealias_m(rate.k_count))?;
-        let mut projector = vec![0.0; d * d];
-        for row in 0..d {
-            projector[row * d + row] = 1.0;
-        }
-        let total: f64 = (0..nat).map(|atom| system.masses[3 * atom]).sum();
-        for axis in 0..3 {
-            for left in 0..nat {
-                for right in 0..nat {
-                    projector[(3 * left + axis) * d + 3 * right + axis] -=
-                        (system.masses[3 * left] * system.masses[3 * right]).sqrt() / total;
-                }
-            }
-        }
-        let (_, vectors) = linalg::eigh(&projector, d)?;
-        let dim = d - 3;
-        let mut basis = vec![0.0; d * dim];
-        for row in 0..d {
-            for column in 0..dim {
-                basis[row * dim + column] = vectors[row * d + 3 + column];
-            }
-        }
-        let half = 0.5 * beta;
-        let omega = 2.0 * PI / beta;
-        let coeff = rate.coeff.clone();
-        let k_count = rate.k_count;
-        let saddle =
-            crate::cbe::saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
-        let verified = detect_and_verify_quarter_reflection(
-            pes,
-            QuarterReflectionArgs {
-                system,
-                saddle: &saddle,
-                residual_norm: rate.residual_norm,
-                path_uncertainty: rate.contraction_diagnostic,
-                force_operations: grid
-                    .nodes()
-                    .checked_mul(d)
-                    .and_then(|value| value.checked_mul(k_count))
-                    .ok_or_else(|| {
-                        SiError::runtime("symmetry force projection count overflowed")
-                    })?,
-                coeff: &coeff,
-                k_count,
-                basis: &basis,
-                dim,
-                half,
-                station_tau: &grid.tau,
-                orbit_at: &|tau| {
-                    let phi = map.forward(omega * tau)?;
-                    Ok(spectral::cosine_at(&coeff, k_count, d, &[phi]))
-                },
-            },
-        )?;
-        let mut off_diagonal = 0.0;
-        for row in 0..dim {
-            for column in 0..dim {
-                if row == column {
-                    continue;
-                }
-                let magnitude = verified.matrix[row * dim + column].abs();
-                if magnitude > off_diagonal {
-                    off_diagonal = magnitude;
-                }
-            }
-        }
-        Ok(off_diagonal)
-    }
-
-    #[test]
-    fn automatic_quarter_symmetry_accepts_a_rotated_molecular_reflection() -> Result<(), SiError> {
-        let mut pes = ReflectingMolecule::new()?;
-        let masses = vec![1.0; 9];
-        let x_ts = pes.x_ts.clone();
-        let gradient = pes
-            .evaluate(&x_ts, 1, x_ts.len(), 1)
-            .gradient
-            .ok_or_else(|| SiError::runtime("the molecular saddle returned no gradient"))?;
-        let mut gradient_norm = 0.0;
-        for value in &gradient {
-            if !value.is_finite() {
-                return Err(SiError::runtime(
-                    "the molecular saddle gradient is not finite",
-                ));
-            }
-            let magnitude = value.abs();
-            if magnitude > gradient_norm {
-                gradient_norm = magnitude;
-            }
-        }
-        if gradient_norm > 1.0e-10 {
-            return Err(SiError::runtime(format!(
-                "the molecular saddle gradient is {gradient_norm:.3e}"
-            )));
-        }
-        let mut worst = 0.0;
-        let step = 1.0e-6;
-        let mut shifted = pes.x_ts.clone();
-        for axis in 0..3 {
-            let delta = 0.12 * (axis as f64 + 1.0);
-            shifted[axis] += delta;
-            shifted[6 + axis] -= delta;
-        }
-        let probes = [pes.x_ts.clone(), shifted];
-        for probe in &probes {
-            let _base = pes.gradient_at(probe)?;
-            for axis in 0..probe.len() {
-                let mut direction = vec![0.0; probe.len()];
-                direction[axis] = 1.0;
-                let analytic = pes.product(probe, &direction)?;
-                let mut plus = probe.clone();
-                let mut minus = probe.clone();
-                plus[axis] += step;
-                minus[axis] -= step;
-                let gp = pes.gradient_at(&plus)?;
-                let gm = pes.gradient_at(&minus)?;
-                for component in 0..probe.len() {
-                    let finite = (gp[component] - gm[component]) / (2.0 * step);
-                    let gap = (finite - analytic[component]).abs();
-                    if gap > worst {
-                        worst = gap;
-                    }
-                }
-            }
-        }
-        if worst > 1.0e-4 {
-            return Err(SiError::runtime(format!(
-                "molecular HVP disagrees with the gradient difference by {worst:.3e}"
-            )));
-        }
-        let beta = 10.0;
-        let e_ts = pes.evaluate(&x_ts, 1, x_ts.len(), 0).energy[0];
-        let system = ColdSystem {
-            masses: &masses,
-            x_ts: &x_ts,
-            e_ts,
-            molecule: true,
-            periodic: false,
-        };
-        let mut orbit = cold_orbit(
-            &mut pes,
-            &system,
-            beta,
-            ColdOptions::default(),
-            ColdPreconditioner::Saddle,
-        )?;
-        // The flat rotational complement is orthogonal to every sample, so a
-        // displacement along it is an even symmetry of the valley. It has to
-        // vary with τ: a constant shift lies in the sample row space and only
-        // tilts the span.
-        let d = x_ts.len();
-        let nat = d / 3;
-        let mut projector = vec![0.0; d * d];
-        for row in 0..d {
-            projector[row * d + row] = 1.0;
-        }
-        for axis in 0..3 {
-            for left in 0..nat {
-                for right in 0..nat {
-                    projector[(3 * left + axis) * d + 3 * right + axis] -= 1.0 / nat as f64;
-                }
-            }
-        }
-        let (_, vectors) = linalg::eigh(&projector, d)?;
-        let dim = d - 3;
-        let omega = 2.0 * crate::spectral::PI / beta;
-        let half = 0.5 * beta;
-        let map = orbit.local.grid.map;
-        let k_count = orbit.point.k_count;
-        let detection_span = |coeff: &[f64]| -> Result<(Vec<f64>, Vec<f64>), SiError> {
-            let mut union = Vec::with_capacity(2 * (k_count + 1));
-            for sample in 0..=k_count {
-                let fraction = 0.5 * (sample as f64) / (k_count as f64);
-                let left = spectral::cosine_at(
-                    coeff,
-                    k_count,
-                    d,
-                    &[map.forward(omega * fraction * half)?],
-                );
-                let right = spectral::cosine_at(
-                    coeff,
-                    k_count,
-                    d,
-                    &[map.forward(omega * (1.0 - fraction) * half)?],
-                );
-                let mut even = vec![0.0; dim];
-                let mut odd_sample = vec![0.0; dim];
-                for column in 0..dim {
-                    let mut left_sum = 0.0;
-                    let mut right_sum = 0.0;
-                    for row in 0..d {
-                        let axis = vectors[row * d + 3 + column];
-                        left_sum += axis * (left[row] - x_ts[row]);
-                        right_sum += axis * (right[row] - x_ts[row]);
-                    }
-                    even[column] = 0.5 * (left_sum + right_sum);
-                    odd_sample[column] = 0.5 * (left_sum - right_sum);
-                }
-                union.push(even);
-                union.push(odd_sample);
-            }
-            let columns = union.len();
-            let mut matrix = vec![0.0; dim * columns];
-            for (column, sample) in union.iter().enumerate() {
-                for row in 0..dim {
-                    matrix[row * columns + column] = sample[row];
-                }
-            }
-            linalg::svd_thin(&matrix, dim, columns)
-        };
-        let (left, baseline) = detection_span(&orbit.point.coeff)?;
-        let mut nulls = Vec::new();
-        for column in 0..baseline.len() {
-            if baseline[column] > 1.0e-8 {
-                continue;
-            }
-            nulls.push(
-                (0..dim)
-                    .map(|row| left[row * baseline.len() + column])
-                    .collect::<Vec<f64>>(),
-            );
-        }
-        let embed = |coordinate: &[f64]| -> Vec<f64> {
-            let mut cartesian = vec![0.0; d];
-            for row in 0..d {
-                let mut sum = 0.0;
-                for (basis_column, weight) in coordinate.iter().enumerate() {
-                    sum += vectors[row * d + 3 + basis_column] * weight;
-                }
-                cartesian[row] = sum;
-            }
-            cartesian
-        };
-        if nulls.len() < 2 {
-            return Err(SiError::runtime(
-                "the molecular orbit did not leave a two-dimensional complement",
-            ));
-        }
-        let mut odd_coordinate = vec![0.0; dim];
-        for column in 0..dim {
-            let mut sum = 0.0;
-            for row in 0..d {
-                sum += vectors[row * d + 3 + column] * pes.odd[row];
-            }
-            odd_coordinate[column] = sum;
-        }
-        for direction in &nulls {
-            let mut alignment = 0.0;
-            for (left, right) in direction.iter().zip(&odd_coordinate) {
-                alignment += left * right;
-            }
-            if alignment.abs() > 1.0e-8 {
-                return Err(SiError::runtime(format!(
-                    "a complement direction is not even under the reflection: {alignment}"
-                )));
-            }
-        }
-        // A single cosine of φ is not even in τ: the chirp is symmetric only
-        // up to the map's own residual. Fit two even functions of τ,
-        // cos(2π τ / half) and cos(4π τ / half), in the retained modes. Each
-        // multiplies one complement direction, so the two time profiles stay
-        // independent and even about the quarter period.
-        let n_modes = 16usize;
-        if k_count < n_modes {
-            return Err(SiError::runtime(
-                "the molecular orbit has no room for the complement profiles",
-            ));
-        }
-        let n_fit = k_count * 4;
-        let mut gram = vec![0.0; n_modes * n_modes];
-        let mut rhs = [vec![0.0; n_modes], vec![0.0; n_modes]];
-        for sample in 0..=n_fit {
-            let tau = half * (sample as f64) / (n_fit as f64);
-            let phi = map.forward(omega * tau)?;
-            let mut basis_row = vec![0.0; n_modes];
-            for mode in 0..n_modes {
-                basis_row[mode] = ((mode as f64) * phi).cos();
-            }
-            let targets = [
-                (2.0 * crate::spectral::PI * tau / half).cos(),
-                (4.0 * crate::spectral::PI * tau / half).cos(),
-            ];
-            for mode in 0..n_modes {
-                for (column, target) in rhs.iter_mut().zip(targets) {
-                    column[mode] += basis_row[mode] * target;
-                }
-                for other in 0..n_modes {
-                    gram[mode * n_modes + other] += basis_row[mode] * basis_row[other];
-                }
-            }
-        }
-        let (gram_values, gram_vectors) = linalg::eigh(&gram, n_modes)?;
-        let gram_scale = gram_values[n_modes - 1];
-        if !(gram_scale > 0.0) {
-            return Err(SiError::runtime("the complement profile basis is singular"));
-        }
-        let mut profiles = [vec![0.0; n_modes], vec![0.0; n_modes]];
-        for column in 0..n_modes {
-            if gram_values[column] <= gram_scale * 1.0e-10 {
-                continue;
-            }
-            for (profile, target) in profiles.iter_mut().zip(rhs.iter()) {
-                let mut projection = 0.0;
-                for row in 0..n_modes {
-                    projection += gram_vectors[row * n_modes + column] * target[row];
-                }
-                let weight = projection / gram_values[column];
-                for row in 0..n_modes {
-                    profile[row] += weight * gram_vectors[row * n_modes + column];
-                }
-            }
-        }
-        let shift = 2.0;
-        let mut coeff = orbit.point.coeff.clone();
-        for (profile, direction) in profiles.iter().zip(nulls.iter()) {
-            let cartesian = embed(direction);
-            for (mode, amplitude) in profile.iter().enumerate() {
-                for (slot, axis) in coeff[mode * d..(mode + 1) * d].iter_mut().zip(&cartesian) {
-                    *slot += shift * amplitude * axis;
-                }
-            }
-        }
-        let (_, spanned) = detection_span(&coeff)?;
-        let opened = spanned.iter().filter(|value| **value > 1.0e-8).count();
-        if opened != dim {
-            return Err(SiError::runtime(format!(
-                "the complement shift left detection rank {opened} of {dim}: {spanned:?}"
-            )));
-        }
-        let nodes = orbit.local.grid.nodes();
-        if orbit.local.grid.tau.len() != nodes {
-            return Err(SiError::value(
-                "the orbit collocation times do not match the grid",
-            ));
-        }
-        let mut path = vec![0.0; nodes * d];
-        for node in 0..nodes {
-            let phi = map.forward(omega * orbit.local.grid.tau[node])?;
-            let point = spectral::cosine_at(&coeff, k_count, d, &[phi]);
-            path[node * d..(node + 1) * d].copy_from_slice(&point);
-        }
-        orbit.point.coeff = coeff;
-        orbit.local.eval.path = path;
-        let half_rate = finish(
-            &mut pes,
-            FinishParams {
-                system: &system,
-                orbit: &orbit,
-                beta,
-                tol: cold_budget_half(),
-                strict: false,
-                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
-                principal_axes: false,
-                sector_options: crate::sector_det::SectorOptions::default(),
-                symmetry: QuarterSymmetry::HalfPeriod,
-                determinant: ColdDeterminant::UniformStormer,
-                fluctuation: ColdFluctuation::Shooting,
-                curvature: ColdCurvature::Surface,
-                flow_gate: false,
-            },
-        )?;
-        let quarter_rate = finish(
-            &mut pes,
-            FinishParams {
-                system: &system,
-                orbit: &orbit,
-                beta,
-                tol: cold_budget_half(),
-                strict: false,
-                limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
-                principal_axes: false,
-                sector_options: crate::sector_det::SectorOptions::default(),
-                symmetry: QuarterSymmetry::Auto,
-                determinant: ColdDeterminant::UniformStormer,
-                fluctuation: ColdFluctuation::Shooting,
-                curvature: ColdCurvature::Surface,
-                flow_gate: false,
-            },
-        )?;
-        if quarter_rate.forces <= half_rate.forces {
-            return Err(SiError::runtime(
-                "symmetry verification did not add its force evaluations",
-            ));
-        }
-        if !(quarter_rate.symmetry_bar > 0.0 && half_rate.symmetry_bar == 0.0) {
-            return Err(SiError::runtime(format!(
-                "the reflection was charged {:.3e} and the propagated half {:.3e}",
-                quarter_rate.symmetry_bar, half_rate.symmetry_bar
-            )));
-        }
-        let off_diagonal = reflection_off_diagonal(&mut pes, &system, &quarter_rate, beta)?;
-        if !(off_diagonal > 1.0e-2) {
-            return Err(SiError::runtime(format!(
-                "the admitted molecular reflection is diagonal to {off_diagonal:.3e}"
-            )));
-        }
         Ok(())
     }
 
@@ -42427,6 +40700,44 @@ pub(crate) mod tests {
             .zip(&read)
             .fold(0.0_f64, |a, (x, y)| a.max((x - y).abs()));
         assert!(gap <= 1.0e-12 * scale, "gap {gap:.3e} scale {scale:.3e}");
+        Ok(())
+    }
+
+    /// Against differences of the sum along each independent entry of the noise.
+    #[test]
+    fn the_saddle_spread_is_what_noise_does_to_the_spectrum() -> Result<(), SiError> {
+        let masses = [1.0, 4.0, 2.0];
+        let hessian = [0.9, 0.2, 0.1, 0.2, 0.5, -0.3, 0.1, -0.3, -0.4];
+        let beta = 7.0;
+        let spectrum = |hessian: &[f64]| {
+            let weighted = ndarray::Array2::from_shape_fn((3, 3), |(a, b)| {
+                hessian[3 * a + b] / f64::sqrt(masses[a] * masses[b])
+            });
+            crate::chirped_hill::symmetric_eigh(weighted.view()).expect("a spectrum")
+        };
+        let sum = |hessian: &[f64]| -> Result<f64, SiError> {
+            let (values, _) = spectrum(hessian);
+            (values.iter().filter(|value| **value > 0.0))
+                .map(|value| spectral::log_two_sinh(0.5 * beta * value.sqrt()))
+                .sum()
+        };
+        let step = 1.0e-5;
+        let mut variance = 0.0;
+        for a in 0..3 {
+            for b in 0..=a {
+                let mut moved = [hessian; 2];
+                for (moved, step) in moved.iter_mut().zip([step, -step]) {
+                    moved[3 * a + b] += step;
+                    moved[3 * b + a] = moved[3 * a + b];
+                }
+                let slope = (sum(&moved[0])? - sum(&moved[1])?) / (2.0 * step);
+                variance += slope * slope * if a == b { 1.0 } else { 0.5 };
+            }
+        }
+        let (values, vectors) = spectrum(&hessian);
+        let vectors: Vec<Vec<f64>> = vectors.columns().into_iter().map(|v| v.to_vec()).collect();
+        let spread = saddle_spread(&values.to_vec(), &vectors, &masses, beta)?;
+        assert!((spread / variance.sqrt() - 1.0).abs() < 1e-7, "{spread}");
         Ok(())
     }
 

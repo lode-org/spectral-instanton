@@ -17,9 +17,10 @@
 //! energy of the whole integrand, so an error of the reactant or of the integral over the energy
 //! is in both and cancels. Nothing here is fitted.
 //!
-//! The formula has tunnelling only. It is no good where a part of the reaction goes over the top
-//! of the lower surface, or so close below it that the orbit is short, and
-//! [`Growth::uncertain`] is the size of this part.
+//! The orbit has tunnelling only. It is no good where a part of the reaction goes over the top of
+//! the lower surface, or so close below it that the orbit is short, and [`Growth::uncertain`] is
+//! the size of this part. The passage of one level holds there too, see [`Barrier::ln_passage`],
+//! so that [`super::levels`] takes over from a fifth on.
 //!
 //! [`path_rate`] multiplies the golden rule of the solver by the growth.
 
@@ -58,6 +59,9 @@ const LEAST_ENERGY: f64 = 1e-12;
 
 /// Step of the logarithm of the energy above the wells for the second derivative.
 const LOG_STEP: f64 = 0.01;
+
+/// Depth below the top, as a part of the barrier, of the orbit that gives the period there.
+const TOP: f64 = 1e-3;
 
 /// Largest [`Growth::uncertain`] for which the growth is used.
 pub const LARGEST_UNCERTAIN_GROWTH: f64 = 0.35;
@@ -121,6 +125,8 @@ pub(super) struct Barrier<'a> {
     slopes: f64,
     top: f64,
     pub(super) height: f64,
+    /// Minus the derivative of the action by the energy at the top.
+    period_at_the_top: f64,
     /// Higher one of the two wells.
     floor: f64,
     /// Points of a half of an orbit from the turning point at 0 to the top at 1.
@@ -191,6 +197,7 @@ impl<'a> Barrier<'a> {
             slopes: (ds0 - ds1).abs(),
             top: 0.0,
             height: crossing,
+            period_at_the_top: 0.0,
             floor: f64::NEG_INFINITY,
             rule,
         };
@@ -199,7 +206,13 @@ impl<'a> Barrier<'a> {
             out.height = out.surface(out.top)[0];
         }
         out.floor = out.lowest(-1.0).max(out.lowest(1.0));
-        (out.height > out.floor).then_some(out)
+        if !(out.height > out.floor) {
+            return None;
+        }
+        let depth = TOP * (out.height - out.floor);
+        let [near, far] = [depth, 2.0 * depth].map(|depth| out.action(out.height - depth) / depth);
+        out.period_at_the_top = 2.0 * near - far;
+        Some(out)
     }
 
     /// The diabatic states with wells that are [`lowered`].
@@ -344,6 +357,37 @@ impl<'a> Barrier<'a> {
         (2.0 * PI * self.hop * self.hop / (speed * self.slopes)).min(1.0)
     }
 
+    /// `ln` of the probability to pass at any energy.
+    ///
+    /// Below the top it is that of the orbit. Above it the action goes on with the slope that the
+    /// orbits close below the top have, as for a parabolic barrier. In both cases a passage by a
+    /// strong hop is `x / (1 + x)` with `x = B(d) exp(-W)`, so that it never exceeds one. Above
+    /// the crossing the particle passes it twice, with the hop of Landau and Zener.
+    ///
+    /// For a barrier at weak coupling it is the first order in the square of the coupling.
+    pub(super) fn ln_passage(&self, energy: f64) -> f64 {
+        let below = self.crossing - energy;
+        // The width of an Airy function, where the crossing is no longer passed with one speed.
+        let least = 0.5 * (0.25 * self.slopes * self.slopes).cbrt();
+        let speed = (2.0 * below.abs().max(least)).sqrt();
+        let d = self.hop * self.hop / (speed * self.slopes);
+        if below < 0.0 {
+            let change = 2.0 * PI * d;
+            let hop = -(-change).exp_m1();
+            let twice = if self.weak { change } else { hop / (1.0 + hop) };
+            return (2.0 * twice).ln();
+        }
+        if self.weak {
+            return (2.0 * PI * d).ln() - self.action(energy);
+        }
+        let action = if energy < self.height {
+            self.action(energy)
+        } else {
+            (self.height - energy) * self.period_at_the_top
+        };
+        -(action - hop(d).0).exp().ln_1p()
+    }
+
     /// Orbit at the largest value of the integrand, with a Gaussian around it.
     fn stationary(&self) -> Option<Orbit> {
         let barrier = self.height - self.floor;
@@ -446,12 +490,15 @@ pub(super) fn path_rate(
     let Grown {
         holds,
         close,
-        low_barrier,
+        uncertain,
         ..
     } = grown;
     let mut grown = grown.rate;
     if holds && !close {
-        return Ok(grown).into();
+        return PathRate {
+            rate: Ok(grown),
+            uncertain,
+        };
     }
     let compare = |rate: &mut GeneralizedNaRate, other: &GeneralizedNaRate| {
         if close {
@@ -465,19 +512,14 @@ pub(super) fn path_rate(
             compare(&mut rate, &grown);
             Ok(rate).into()
         }
-        Err(refusal) if !holds => PathRate {
-            rate: Err(refusal),
-            beyond: close.then_some(grown),
-            low_barrier: false,
-        },
+        Err(refusal) if !holds => Err(refusal).into(),
         other => {
             if let Ok(other) = other {
                 compare(&mut grown, &other);
             }
             PathRate {
                 rate: Ok(grown),
-                beyond: None,
-                low_barrier,
+                uncertain,
             }
         }
     }
@@ -486,18 +528,15 @@ pub(super) fn path_rate(
 /// What [`path_rate`] found.
 pub(super) struct PathRate {
     pub(super) rate: Result<GeneralizedNaRate, GeneralizedNaRefusal>,
-    /// Without a rate, the golden rule times its growth when it is just beyond its limits.
-    pub(super) beyond: Option<GeneralizedNaRate>,
-    /// Whether the rate has a growth that is close to its limit for the reaction over the top.
-    pub(super) low_barrier: bool,
+    /// [`Growth::uncertain`] of a rate with a growth, and zero for any other one.
+    pub(super) uncertain: f64,
 }
 
 impl From<Result<GeneralizedNaRate, GeneralizedNaRefusal>> for PathRate {
     fn from(rate: Result<GeneralizedNaRate, GeneralizedNaRefusal>) -> Self {
         Self {
             rate,
-            beyond: None,
-            low_barrier: false,
+            uncertain: 0.0,
         }
     }
 }
@@ -509,8 +548,8 @@ struct Grown {
     holds: bool,
     /// Whether it is close to one of them, on either side.
     close: bool,
-    /// Whether this is the one for the reaction over the top.
-    low_barrier: bool,
+    /// See [`Growth::uncertain`].
+    uncertain: f64,
 }
 
 /// `None` far beyond the limits of the growth and without a golden rule.
@@ -560,7 +599,7 @@ fn grown_rate(
             && (size < CLOSE_GROWTH[1]
                 || uncertain > CLOSE_UNCERTAIN[0]
                 || energy < CLOSE_ENERGY_RATIO[1]),
-        low_barrier: uncertain > CLOSE_UNCERTAIN[0],
+        uncertain,
     }))
 }
 

@@ -1918,7 +1918,9 @@ mod tests {
             let miss = (found.rate.log_kappa - referee).abs();
             assert!(miss <= found.rate.bar, "{temperature} K: {miss:.3e}");
             assert!(found.nodes <= 65, "{temperature} K: {}", found.nodes);
-            assert_eq!(found.rate.det_hvps, 18 * (found.nodes as u64 + 2));
+            // Twelve products at each point and at the two that show their noise,
+            // and one that shows that the six rigid motions are free.
+            assert_eq!(found.rate.det_hvps, 12 * (found.nodes as u64 + 2) + 1);
             assert_eq!(found.noise, 0.0);
         }
     }

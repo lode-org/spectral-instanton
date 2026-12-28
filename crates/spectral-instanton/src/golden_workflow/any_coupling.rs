@@ -28,14 +28,13 @@ use rayon::prelude::*;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, expm1_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
-use super::diabatic::{Crossing, Diabatic, StatesSummary};
+use super::diabatic::{unreliable, Diabatic, StatesSummary};
 use super::effective::{Effective, Places};
 use super::harmonic_orders::HarmonicOrders;
-use super::input_range::require_coupling;
 use super::molecule::{Crossed, Molecule, MoleculeSummary};
 use super::{
-    instanton, refused, schema_version, GoldenSystem, Model, ModelConfig, ThermalPaths, INVERSE_CM,
-    KCAL_MOL,
+    input_range, instanton, refused, schema_version, GoldenSystem, Model, ModelConfig,
+    ThermalPaths, INVERSE_CM, KCAL_MOL,
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
@@ -165,6 +164,7 @@ impl JoinedConfig {
                 "coupling_factors must contain positive finite numbers",
             ));
         }
+        input_range::require(&config.temperatures, &config.model)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             ModelConfig::Diabatic { states, .. } => states.resolve(base),
@@ -173,12 +173,12 @@ impl JoinedConfig {
                 coupling_cm1,
                 ..
             } => {
-                require_coupling(*coupling_cm1)?;
+                input_range::require_coupling(*coupling_cm1)?;
                 surfaces.resolve(base);
             }
             model @ ModelConfig::SpinBoson { .. } => {
                 let (_, coupling) = model.build()?;
-                require_coupling(coupling / INVERSE_CM)?;
+                input_range::require_coupling(coupling / INVERSE_CM)?;
             }
             model => {
                 return Err(SiError::value(format!(
@@ -225,6 +225,7 @@ pub struct JoinedReport {
 pub struct JoinedRecord {
     pub temperature_k: f64,
     pub coupling_factor: f64,
+    /// `ok`, `approximate` where the paths next to a barrier of the reactant merge, or `refused`.
     pub status: &'static str,
     /// The coupling where the golden-rule path changes the state.
     pub coupling_cm1: Option<f64>,
@@ -463,6 +464,10 @@ struct Golden {
     /// See [`JoinedRecord::correlation_return`].
     returned: Option<f64>,
     warning: Option<String>,
+    /// Distance of `instanton` from the integral over the energy, where paths next to a barrier
+    /// merge and steepest descent does not hold. The limit of the lower surface has the same
+    /// error.
+    merging: Option<f64>,
 }
 
 impl Golden {
@@ -546,6 +551,7 @@ fn golden_of(
             path,
             returned: None,
             warning: None,
+            merging: None,
         },
         None => Golden {
             log_rate: instanton,
@@ -558,6 +564,7 @@ fn golden_of(
             path,
             returned: None,
             warning: None,
+            merging: None,
         },
     })
 }
@@ -596,18 +603,35 @@ impl<'a> Reaction<'a, Diabatic> {
                 states.crossings.len()
             )));
         };
-        if !states.other_minima.is_empty() {
+        let [frequencies] = states.frequencies.as_slice() else {
             return Err(SiError::value(format!(
-                "the reactant has {} wells, and any-coupling joins the limits of one",
-                states.other_minima.len() + 1
+                "the reactant has {} minima in `minima_bohr`, and any-coupling joins the limits \
+                 of one",
+                states.frequencies.len()
             )));
-        }
+        };
         let golden = || {
-            let path = instanton(&Crossing::new(states, crossing), beta, 1.0)?;
-            states.require_even_coupling(0, path.orbit.hop(), beta)?;
-            let log_rate = path.log_rate_times_zr - states.log_partition(beta)?;
-            if let Ok(exact) = states.exact(beta) {
-                return golden_of(path, log_rate, Some((exact.log_rate, 0.0)));
+            let (path, merging) = states.only_path(beta)?;
+            let [partition, _] = states.log_partitions(beta)?;
+            let log_rate = path.log_rate_times_zr - partition;
+            let exact = states.exact(beta).ok();
+            let exact = exact.map(|exact| (exact.log_rate, 0.0));
+            if let Some(ratio) = merging {
+                if exact.is_none() {
+                    return Err(SiError::value(unreliable(ratio)));
+                }
+                return Ok(Golden {
+                    warning: Some(format!(
+                        "{}. The golden rule of the row is the exact one, and the limit of the \
+                         lower surface is from the path",
+                        unreliable(ratio)
+                    )),
+                    merging: Some(ln_certified(ratio).abs()),
+                    ..golden_of(path, log_rate, exact)?
+                });
+            }
+            if exact.is_some() {
+                return golden_of(path, log_rate, exact);
             }
             let time = beta - path.orbit.tau();
             let orders = states.harmonic_orders(beta, time, path.orbit.hop())?;
@@ -619,7 +643,7 @@ impl<'a> Reaction<'a, Diabatic> {
             unit: 1.0,
             minimum: states.minimum.clone(),
             crossing: crossing.clone(),
-            frequencies: states.frequencies[0].clone(),
+            frequencies: frequencies.clone(),
             golden: golden(),
         })
     }
@@ -643,6 +667,7 @@ impl<'a> Reaction<'a, Effective> {
                 path,
                 returned: None,
                 warning: None,
+                merging: None,
             }
         });
         Self {
@@ -727,6 +752,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         let beta = self.beta;
         let golden = self.golden.as_ref().map_err(SiError::clone)?;
         let ln_golden = golden.log_rate + 2.0 * ln_certified(factor);
+        let merging = golden.merging.unwrap_or(0.0);
         let ends = [&self.minimum[..], &self.crossing[..]];
         let factor = factor * self.unit;
         let Some(slow) = modes.slow(self.states, ends, line, beta)? else {
@@ -740,6 +766,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
             let states = self.states;
             let mut surface = LowerSurface { states, factor };
             let mut lower = surface.rate(ends[0], ends[1], &self.frequencies, beta, &cusp)?;
+            lower.limit_error = lower.limit_error.hypot(merging);
             lower.ln_rate += golden.scale;
             lower.limit += golden.scale;
             return Ok(join(ln_golden, golden.error, lower));
@@ -764,6 +791,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         )?;
         lower.ln_rate += ln_golden - ln_slow;
         lower.limit += ln_golden - ln_slow;
+        lower.limit_error = lower.limit_error.hypot(merging);
         Ok(join(ln_golden, golden.error.hypot(numerical), lower))
     }
 
@@ -778,7 +806,11 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         if let Err(error) = self.fill(&mut row, factor, keep_fast_modes) {
             row.refusal = Some(refused(&error));
         } else {
-            row.status = "ok";
+            let merging = self
+                .golden
+                .as_ref()
+                .is_ok_and(|golden| golden.merging.is_some());
+            row.status = if merging { "approximate" } else { "ok" };
         }
         row.wall_seconds = started.elapsed().as_secs_f64();
         row
@@ -1108,7 +1140,9 @@ fn sum_of_rows(a: JoinedRecord, b: JoinedRecord) -> JoinedRecord {
 }
 
 pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
+    input_range::require(&config.temperatures, &config.model)?;
     let (model, coupling) = config.model.build()?;
+    input_range::require_warm(&config.temperatures, &model)?;
     let mut results = Vec::new();
     let places = Places::default();
     for &temperature in &config.temperatures {

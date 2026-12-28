@@ -129,6 +129,9 @@ pub struct UniformSummary {
     /// would be where the measurement of that error fails.
     #[serde(skip)]
     pub products: f64,
+    /// What [`settle`] has put into the bars of [`Self::products`].
+    #[serde(skip)]
+    pub charged: f64,
     /// The orbit of the row, where it has one.
     #[serde(skip)]
     pub own: Option<OwnOrbit>,
@@ -692,12 +695,12 @@ pub(super) fn add_uniform<P: Pes>(
     // Behind every rate, so that none depends on it on a surface that learns.
     let wants = |row: &RateRecord| (row.uniform.as_ref()).is_some_and(|own| own.ln_kappa.is_some());
     if report.results.iter().any(wants) {
-        let (modes, calls) = counted(pes, monitor, |pes| LooseModes::new(pes, system, &modes));
+        let (loose, calls) = counted(pes, monitor, |pes| LooseModes::new(pes, system, &modes));
         summary.count(calls);
         for row in report.results.iter_mut().filter(|row| wants(row)) {
             let beta = beta_of(row);
-            let size = modes.as_ref().map_err(|error| error.to_string());
-            let size = size.and_then(|modes| modes.size(beta).map_err(|error| error.to_string()));
+            let size = loose.as_ref().map_err(|error| error.to_string());
+            let size = size.and_then(|loose| loose.size(beta).map_err(|error| error.to_string()));
             if let Some(uniform) = &mut row.uniform {
                 uniform.soft_modes = Some(size);
             }
@@ -788,8 +791,14 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     settle_counts(config, row, 0.0);
     if let Some(uniform) = &mut row.uniform {
         let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
+        uniform.charged = std::mem::take(&mut uniform.products);
         for bar in bars.into_iter().flatten() {
-            *bar += uniform.products;
+            *bar += uniform.charged;
+        }
+        if let Some(size) = &uniform.soft_modes {
+            let part = size.as_ref().ok().copied();
+            uniform.bar.soft_modes = part;
+            uniform.bar.total = uniform.bar.total.zip(part).map(|(bar, part)| bar + part);
         }
     }
     row.forget_bars();
@@ -814,7 +823,8 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     });
     row.warning = soft_mode_warning(config, row, counts);
     charge_soft_modes(row);
-    let products = row.uniform.as_ref().map_or(0.0, |uniform| uniform.products);
+    let uniform = row.uniform.as_ref();
+    let products = uniform.map_or(0.0, |uniform| uniform.products + uniform.charged);
     if let Some(bar) = row.recommended.as_mut().and_then(|best| best.bar.as_mut()) {
         *bar += products;
     }
@@ -838,44 +848,31 @@ fn rests_on_uniform(row: &RateRecord) -> bool {
     })
 }
 
-/// Put what the soft modes do at the saddle into the bar of the uniform rate, and
-/// of the recommended one where it rests on that rate. Where it is unknown there is
-/// no bar, and the warning says so first. A rate with the integral over a bend or an
-/// internal rotation gets it too: the orbits of the family have a part of what the
-/// integral takes off, and with a bend it was up to 0.4 too low.
+/// Put what the soft modes do at the saddle into the bar of the recommended rate
+/// where it rests on the uniform one. Where it is unknown there is no bar, and the
+/// warning says so first. A rate with the integral over a bend or an internal
+/// rotation gets it too: the orbits of the family have a part of what the integral
+/// takes off, and with a bend it was up to 0.4 too low.
 fn charge_soft_modes(row: &mut RateRecord) {
-    let Some(size) = soft_part(row) else {
+    let Some(size) = soft_part(row).filter(|_| rests_on_uniform(row)) else {
         return;
     };
     let unknown = size.err().map(unknown_soft_modes);
     let part = size.ok();
-    let best = rests_on_uniform(row);
-    if let Some(unknown) = unknown.filter(|_| best) {
+    if let Some(unknown) = unknown {
         row.warning = Some(match row.warning.take() {
             Some(other) => format!("{unknown}. {other}"),
             None => unknown,
         });
     }
-    let Some(uniform) = &mut row.uniform else {
-        return;
-    };
-    // settle_counts can run again on a row whose uniform bar already holds this part.
-    let charged = uniform.bar.soft_modes.is_some();
-    uniform.bar.soft_modes = part;
-    if !charged {
-        uniform.bar.total = uniform.bar.total.zip(part).map(|(bar, part)| bar + part);
-    }
-    if best {
-        if let Some(best) = row.recommended.as_mut() {
-            best.bar = best.bar.zip(part).map(|(bar, part)| bar + part);
-        }
+    if let Some(best) = &mut row.recommended {
+        best.bar = best.bar.zip(part).map(|(bar, part)| bar + part);
     }
 }
 
 pub(super) fn soft_modes(row: &RateRecord) -> Option<f64> {
     row.uniform.as_ref()?.bar.soft_modes
 }
-
 
 /// The formula of the integral over the soft mode of the row, whatever the row
 /// recommends.
@@ -1486,6 +1483,7 @@ pub(super) mod tests {
     #[test]
     fn the_error_of_the_orbit_is_in_the_bar_of_a_soft_mode_once() {
         const ORBIT: f64 = 0.5;
+        let config = turning();
         for formula in [Formula::Plain, Formula::Uniform] {
             let mut row = row(8.0, 4.0);
             row.stopping_bar.total = Some(ORBIT);
@@ -1508,12 +1506,16 @@ pub(super) mod tests {
                 bar: Some(ORBIT - 0.0625 + 0.25),
                 ..best(formula, 8.0)
             };
-            row.recommended = Some(or_integrated(&row, start));
-            charge_products(&mut row);
-            let rate = super::best(&row).expect("a rate");
-            assert_eq!(rate.ln_kappa, 4.0);
-            assert_eq!(rate.bar, Some(ORBIT + 0.125 + 0.25), "{formula:?}");
-            assert_eq!(rate.numerical, Some(ORBIT + 0.125), "{formula:?}");
+            row.recommended = Some(start);
+            settle(&config, &mut row);
+            // The counts of the orbits choose again in the settled row.
+            for _ in 0..2 {
+                let rate = super::best(&row).expect("a rate");
+                assert_eq!(rate.ln_kappa, 4.0);
+                assert_eq!(rate.bar, Some(ORBIT + 0.125 + 0.25), "{formula:?}");
+                assert_eq!(rate.numerical, Some(ORBIT + 0.125), "{formula:?}");
+                settle_counts(&config, &mut row, 0.0);
+            }
         }
     }
 

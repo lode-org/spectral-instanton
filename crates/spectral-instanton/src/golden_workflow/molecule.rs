@@ -1425,8 +1425,8 @@ impl Molecule {
                 let (lowest, at_crossing, crossed) =
                     lowest_crossing(&states, &crossing.symbols, given, &masses)?;
                 let zero = well.energy;
-                let first_calls = force_calls(&reactant.1)? + force_calls(&product.1)?;
                 let noise = EngineNoise::measure(&states, &bottom, &at_crossing);
+                let first_calls = force_calls(&reactant.1)? + force_calls(&product.1)?;
                 let engines = Engines {
                     minimum: moved,
                     crossing: lowest,
@@ -2401,7 +2401,9 @@ impl Molecule {
                     log: flux.at.log + ln_certified(2.0 * PI),
                     error: flux
                         .error()
-                        .map(|error| loose.iter().fold(error, |sum, part| sum + part) + near_line.ln_error())
+                        .map(|error| {
+                            loose.iter().fold(error, |sum, part| sum + part) + near_line.ln_error()
+                        })
                         .filter(|error| error.is_finite()),
                     noise,
                     beta: flux.at.beta,

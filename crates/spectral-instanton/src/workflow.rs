@@ -7663,6 +7663,7 @@ mod tests {
                 },
                 vec![],
                 &[],
+                &mut None,
                 &mut report,
                 &mut |_| {
                     read += 1;
@@ -7818,6 +7819,7 @@ mod tests {
                     uniform.orbits,
                     uniform.zero_point_push,
                     uniform.numerical,
+                    uniform.soft_modes,
                 ]
                 .into_iter()
                 .flatten()

@@ -1009,7 +1009,6 @@ pub struct StoppingBar {
     /// a rate, because the target does not limit these errors:
     /// [`Self::products`], [`Self::energies`], [`Self::force_jump`], that of noisy
     /// forces in the determinant, and that of the integral over a soft mode.
-    /// determinant, and that of the integral over a soft mode.
     pub target_met: Option<bool>,
     /// Why `total` is above the target.
     pub above_target: Option<String>,
@@ -2089,6 +2088,22 @@ struct Jump {
     products: u64,
 }
 
+impl Jump {
+    /// Add the errors of the orbit in the row to the rate integrated over the bend.
+    fn add_to_bend(&self, products: &ProductError, bend: &mut BendRate) {
+        let error = products.known() + self.part.unwrap_or(0.0);
+        bend.gaussian.bar += error;
+        bend.bar.gaussian += error;
+    }
+
+    /// Add the errors of the turned orbit to the rate integrated over the rotation.
+    fn add_to_turn(&self, products: &ProductError, turn: &mut RotationRate) {
+        let error = products.known() + self.part.unwrap_or(0.0);
+        turn.gaussian_bar += error;
+        turn.bar.gaussian += error;
+    }
+}
+
 /// Look for a jump of the force where the fluctuations of `orbit` reach. The
 /// rate does not rest on the geometries that this asks for, so a surface that
 /// fails there leaves it as it is.
@@ -2800,7 +2815,6 @@ fn run_rows<P: Pes>(
                     Ok((error, orbit))
                 }) {
                     Some(Ok((error, orbit))) => {
-                        let known = error.known();
                         products = error;
                         let cold = turn.turned.as_mut();
                         let hvps = cold.as_ref().map_or(0, |rate| rate.hvps);
@@ -2816,9 +2830,7 @@ fn run_rows<P: Pes>(
                         if let Some(rate) = cold {
                             count_jump(rate, &found);
                         }
-                        let combined = known + found.part.unwrap_or(0.0);
-                        turn.gaussian_bar += combined;
-                        turn.bar.gaussian += combined;
+                        found.add_to_turn(&products, turn);
                         turned_jump = found;
                     }
                     Some(Err(error)) => rate = Err(error),
@@ -3106,9 +3118,7 @@ fn integrate_bend<P: Pes>(
         rate = Err(SiError::runtime(reason));
     }
     if let Ok(bend) = &mut rate {
-        let error = products.known() + jump.part.unwrap_or(0.0);
-        bend.gaussian.bar += error;
-        bend.bar.gaussian += error;
+        jump.add_to_bend(&products, bend);
     }
     let bent = (rate.as_ref().ok()).and_then(|bend| turning(bend.bent_orbit.as_ref()));
     apply_bend(record, rate);
@@ -7306,6 +7316,224 @@ mod tests {
                 assert!((more.unwrap_or(0.0) - bar.unwrap_or(0.0)).abs() < 1.0e-12);
             }
         }
+    }
+
+    /// A rate from the orbits near the crossover leaves out what a jump of the force
+    /// does, as the plain one does. A row without a plain rate, above the crossover
+    /// or below it, has that in its bar, and where the part is unknown it stays
+    /// refused.
+    #[test]
+    fn a_rate_without_an_orbit_of_its_own_has_the_jump_of_the_force() {
+        use crate::force_jump::tests::{BentBarrier, MASSES};
+        const KELVIN: [f64; 3] = [28.0, 40.0, 60.0];
+        /// Coupled channels.
+        const EXACT: [f64; 3] = [51.747, 12.233, 1.828];
+        let config: WorkflowConfig = toml::from_str(
+            "temperatures = [28.0]\n[system]\nname = \"crease\"\n[pes]\nkind = \"proton\"\n",
+        )
+        .expect("config");
+        // The monitor is read before and after each step: the crossover, its
+        // orbits, and then the first search for a jump.
+        let rows = |jump: f64, answers: usize, curvature: ColdCurvature| {
+            let mut pes = BentBarrier::new(jump, [0.7, 0.16], [0.0, 1.0]);
+            let saddle = pes.saddle();
+            let system = ColdSystem {
+                masses: &MASSES,
+                x_ts: &saddle,
+                e_ts: pes.evaluate(&saddle, 1, 3, 0).energy[0],
+                molecule: false,
+                periodic: false,
+            };
+            let mut report = report_of(measurement_row("ok", None));
+            report.results = (KELVIN.iter())
+                .map(|kelvin| refused(*kelvin, SiError::runtime("too noisy"), Instant::now()))
+                .collect();
+            let mut read = 0;
+            crossover::add_uniform(
+                &config,
+                &mut pes,
+                &system,
+                &saddle::Left::default(),
+                || ColdOptions {
+                    curvature,
+                    ..ColdOptions::default()
+                },
+                vec![],
+                &[],
+                &mut report,
+                &mut |_| {
+                    read += 1;
+                    SurfaceSnapshot {
+                        failure: (read > answers).then(|| "no answer".to_string()),
+                        ..SurfaceSnapshot::default()
+                    }
+                },
+            );
+            report.results
+        };
+        // The interpolated Hessians let each orbit start from the one before it.
+        for (curvature, limit) in [
+            (ColdCurvature::Surface, 0.01),
+            (ColdCurvature::Interpolated, 0.1),
+        ] {
+            let found = rows(-1.2e-3, usize::MAX, curvature);
+            for (row, exact) in found.iter().zip(EXACT) {
+                let kelvin = row.temperature_k;
+                let uniform = row.uniform.as_ref().expect("uniform");
+                let jump = uniform.force_jump.expect("a jump");
+                let left = uniform.bar.numerical.expect("a bar") - jump;
+                assert!(
+                    jump > 0.05 && left > 0.0 && left < limit,
+                    "{kelvin} K: {jump} {left}"
+                );
+                let best = row.recommended.as_ref().expect("a rate");
+                assert_eq!(best.bar, uniform.bar.total);
+                let off = (best.ln_kappa - exact).abs();
+                assert!(off < best.bar.expect("a bar"), "{kelvin} K: {off}");
+            }
+            for row in rows(0.0, usize::MAX, curvature) {
+                assert_eq!(row.uniform.expect("uniform").force_jump, None);
+                assert_eq!(row.status, "ok");
+            }
+        }
+        for row in rows(-1.2e-3, 4, ColdCurvature::Surface) {
+            assert_eq!(row.status, "refused");
+            assert!(row.recommended.is_none());
+            let reason = row.uniform.and_then(|uniform| uniform.refusal);
+            assert!(reason.expect("a reason").contains("a jump of the force"));
+        }
+    }
+
+    /// The bar of the solver has the error of the energies already.
+    #[test]
+    fn every_error_of_a_bent_or_turned_orbit_is_in_its_bars_once() {
+        let products = ProductError::Estimate(Some(0.5));
+        let jump = || Jump {
+            part: Some(0.25),
+            ..Jump::default()
+        };
+
+        let mut bend = bend_rate(GaussianOrbit::Bent);
+        (bend.gaussian.bar, bend.bar.gaussian) = (1.0, 1.0);
+        bend.gaussian.energy_bar = Some(0.125);
+        jump().add_to_bend(&products, &mut bend);
+        let mut row = index_refusal();
+        apply_bend(&mut row, Ok(bend));
+        let bend = row.bend.expect("bend");
+        assert_eq!(bend.gaussian.bar, Some(1.75));
+        let bar = bend.integrated.bar;
+        assert_eq!(bar.gaussian, Some(1.75));
+        let parts = [bar.beads, bar.radial, bar.angular, bar.cut, bar.coordinate];
+        let sum = 1.75 + parts.into_iter().flatten().sum::<f64>();
+        assert!((bar.total.expect("a bar") - sum).abs() < 1.0e-15, "{bar:?}");
+        assert_eq!(row.stopping_bar.total, bar.total);
+
+        let mut turn = rotation_rate(RotationOrbit::HalfPeriod);
+        (turn.gaussian_bar, turn.bar.gaussian) = (1.0, 1.0);
+        turn.turned.as_mut().expect("turned").energy_bar = Some(0.125);
+        jump().add_to_turn(&products, &mut turn);
+        let mut row = index_refusal();
+        apply_rotation(&mut row, Ok(turn));
+        let turn = row.internal_rotation.expect("rotation");
+        assert_eq!(turn.gaussian.bar, Some(1.75));
+        let bar = turn.integrated.bar;
+        assert_eq!(bar.gaussian, Some(1.75));
+        assert_eq!(bar.total, Some(1.75 + 0.5 + 1.0));
+        assert_eq!(row.stopping_bar.total, bar.total);
+    }
+
+    /// The path turns round beside a crease, the energies do not quite fit the
+    /// gradients there, and the products have an error as well. Each is in every bar
+    /// once, at half the crossover temperature and close below it. The uniform route
+    /// keeps no orbit, so its row solves another one.
+    #[test]
+    fn every_error_of_a_rate_is_in_each_of_its_bars_once() {
+        const PRODUCTS: f64 = 0.125;
+        let mut pes = crate::force_jump::tests::BentBarrier::new(-1.2e-3, [0.7, 0.16], [0.0, 1.0]);
+        let saddle = pes.saddle();
+        let energy = pes.evaluate(&saddle, 1, 3, 0).energy[0];
+        let geometry = Geometry {
+            symbols: vec!["Ne".to_string()],
+            coordinates_bohr: saddle.to_vec(),
+            masses_au: crate::force_jump::tests::MASSES.to_vec(),
+            cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            fixed: vec![false; 3],
+        };
+        let mut numericals = Vec::new();
+        for route in ["chirped", "uniform"] {
+            let config: WorkflowConfig = toml::from_str(&format!(
+                "route = \"{route}\"\nuniform = true\ntemperatures = [46.0, 26.0]\n\
+                 [system]\nname = \"crease\"\n[pes]\nkind = \"proton\"\n"
+            ))
+            .expect("config");
+            let mut report = report_of(measurement_row("ok", None));
+            report.results.clear();
+            run_generic_monitored(
+                &config,
+                WorkflowCommand::Rate,
+                &geometry,
+                energy,
+                &mut pes,
+                &mut report,
+                |_| SurfaceSnapshot::default(),
+                |_, _, _, _, _| Ok(ProductError::Estimate(Some(PRODUCTS))),
+            );
+            for row in &report.results {
+                let kelvin = row.temperature_k;
+                let bar = &row.stopping_bar;
+                let total = bar.total.expect("a bar");
+                let jump = bar.force_jump.expect("a jump");
+                assert!(jump > 0.1 && bar.products == Some(PRODUCTS), "{bar:?}");
+                let own = [
+                    bar.continuum_estimate,
+                    bar.determinant,
+                    bar.orbit,
+                    bar.roundoff,
+                    bar.symmetry,
+                    bar.energies,
+                ];
+                let own: f64 = own.into_iter().flatten().sum();
+                let sum = own + PRODUCTS + jump;
+                assert!((total - sum).abs() < 1.0e-12, "{route} {kelvin} K: {bar:?}");
+
+                let uniform = &row.uniform.as_ref().expect("uniform").bar;
+                let numerical = uniform.numerical.expect("a bar");
+                if route == "chirped" && kelvin < 30.0 {
+                    assert!(bar.energies.expect("energies") > 1.0e-3, "{bar:?}");
+                    assert!((numerical - total).abs() < 1.0e-12, "{numerical} {total}");
+                }
+                numericals.push(numerical);
+                let left = numerical - PRODUCTS - jump;
+                // The orbits near the crossover are found with few Hessians, and next
+                // to a crease that leaves 0.06. It is less than either part.
+                let limit = if kelvin > 40.0 { 0.1 } else { 0.01 };
+                assert!(left > 0.0 && left < limit, "{route} {kelvin} K: {left:.3e}");
+                let sum: f64 = [
+                    uniform.next_order,
+                    uniform.continuation,
+                    uniform.orbits,
+                    uniform.zero_point_push,
+                    uniform.numerical,
+                ]
+                .into_iter()
+                .flatten()
+                .sum();
+                assert!((uniform.total.expect("a bar") - sum).abs() < 1.0e-12);
+
+                let best = row.recommended.as_ref().expect("a rate");
+                let uniform = row.uniform.as_ref().and_then(|uniform| uniform.ln_kappa);
+                let gap = (best.ln_kappa - uniform.expect("a rate")).abs();
+                let bar = best.bar.expect("a bar");
+                assert!((bar - sum - gap).abs() < 1.0e-12, "{bar} {sum} {gap}");
+            }
+            assert_eq!(report.results.len(), 2);
+        }
+        // The orbit that is solved again has the errors of the one that was kept.
+        assert!(
+            (numericals[3] - numericals[1]).abs() < 1.0e-3,
+            "{numericals:?}"
+        );
     }
 
     #[test]

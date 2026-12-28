@@ -64,6 +64,7 @@ static const surface surfaces[] = {
     {"free-pair", 2, {1, 1}}, {"three-states", 2, {0, 1}},
     {"tight-bend", 3, {6, 8, 16}}, {"wide-bend", 3, {6, 8, 16}},
     {"softens", 1, {1}},
+    {"creased-turn", 4, {1, 6, 8, 1}},
 };
 
 /* sech^2 barrier of mass 1 u with opacity 12 at its crossover of 300 K, and two
@@ -72,9 +73,18 @@ static const double kelvin = 3.1668115634556e-6;
 static const double mass = 1822.888486209;
 static const double across = 0.05;
 
+/* The slope of "creased-turn" along the axis falls by this much, in hartree/bohr, where the axis is
+ * 4.6 bohr long, just past the turning points of its orbits. */
+static const double slope_jump = 3e-3;
+
 static int is(const surface *s, const char *id)
 {
     return strcmp(s->id, id) == 0;
+}
+
+static int turns(const surface *s)
+{
+    return is(s, "turn") || is(s, "creased-turn");
 }
 
 /* Three atoms in a row with two states. */
@@ -299,7 +309,7 @@ static double complex turn_energy(const double complex *x)
 }
 
 /* Forces by a complex step, which leaves no error of its own. */
-static double turn(const double *x, double *force)
+static double turn(const double *x, double slope, double *force)
 {
     double complex z[12];
     for (int i = 0; i < 12; ++i) {
@@ -307,10 +317,20 @@ static double turn(const double *x, double *force)
     }
     for (int i = 0; i < 12; ++i) {
         z[i] = x[i] + 1e-30 * I;
-        force[i] = -cimag(turn_energy(z)) / 1e-30;
+        force[i] = -cimag(turn_energy(z) + slope * (apart(z, 1, 2) - 4.6)) / 1e-30;
         z[i] = x[i];
     }
-    return creal(turn_energy(z));
+    return creal(turn_energy(z) + slope * (apart(z, 1, 2) - 4.6));
+}
+
+/* The slope that the crease of "creased-turn" adds on the side of x. */
+static double crease(const surface *s, const double *x)
+{
+    double axis = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        axis += (x[6 + k] - x[3 + k]) * (x[6 + k] - x[3 + k]);
+    }
+    return is(s, "creased-turn") && sqrt(axis) > 4.6 ? -slope_jump : 0.0;
 }
 
 /* A barrier along x whose mode along y softens away from it, so that the path
@@ -343,8 +363,8 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
 {
     double sech = 1.0 / cosh(x[0] / width());
     (void)count;
-    if (is(s, "turn")) {
-        *energy = turn(x, force);
+    if (turns(s)) {
+        *energy = turn(x, crease(s, x), force);
         return SUCCESS;
     }
     if (is(s, "softens")) {
@@ -391,7 +411,7 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
     double curvature =
         height() / (width() * width()) * sech * sech * (4.0 - 6.0 * sech * sech);
     (void)count;
-    if (is(s, "turn")) {
+    if (turns(s)) {
         double at[12], ahead[12], behind[12], largest = 1e-300;
         for (int i = 0; i < 12; ++i) {
             largest = fmax(largest, fabs(v[i]));
@@ -401,7 +421,7 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
             for (int i = 0; i < 12; ++i) {
                 at[i] = x[i] + (side ? -step : step) * v[i];
             }
-            turn(at, side ? behind : ahead);
+            turn(at, crease(s, x), side ? behind : ahead);
         }
         for (int i = 0; i < 12; ++i) {
             product[i] = (behind[i] - ahead[i]) / (2.0 * step);

@@ -216,6 +216,16 @@ fn an_integral_that_gives_no_rate_does_not_end_the_search() {
 
 /// The rows of the molecule with a turn, in the order of `temperatures`.
 fn turn(name: &str, temperatures: &str, options: &str) -> Vec<serde_json::Value> {
+    turn_on("turn", "scan", name, temperatures, options)
+}
+
+fn turn_on(
+    surface: &str,
+    command: &str,
+    name: &str,
+    temperatures: &str,
+    options: &str,
+) -> Vec<serde_json::Value> {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("potlibc-{name}"));
     std::fs::create_dir_all(&directory).expect("create the directory of the case");
     let bohr = 0.529177210903;
@@ -250,14 +260,58 @@ fn turn(name: &str, temperatures: &str, options: &str) -> Vec<serde_json::Value>
                 frame = [0]
                 [pes]
                 kind = "potlibc"
-                surface = "turn"
+                surface = "{surface}"
                 library = "{}"
             "#,
             libraries()[0].display()
         ),
     )
     .expect("write config");
-    rows(&command(&config))
+    rows(&run(command, &config))
+}
+
+/// The force jumps just past the turning points of the orbits. What that does to the
+/// rate is in the bar of the integral once, over the orbit from the saddle and over
+/// the turned one. The recommended bar has the error of the orbit once as well, where
+/// the integral and the uniform rate both start from it.
+#[test]
+fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
+    let number = |value: &serde_json::Value| value.as_f64().unwrap_or(0.0);
+    let rows = turn_on("creased-turn", "rate", "crease", "140.0, 90.0", "");
+    for (row, orbit) in rows.iter().zip(["saddle", "half-period"]) {
+        let (turn, bar) = (&row["internal_rotation"], &row["stopping_bar"]);
+        assert_eq!(turn["gaussian"]["orbit"], orbit, "{row}");
+        let integrated = &turn["integrated"]["bar"];
+        let jump = number(&bar["force_jump"]);
+        assert!(jump > 1e-3, "{bar}");
+        let left = number(&integrated["gaussian"]) - jump - number(&bar["products"]);
+        assert!(
+            left > 0.0 && left < 2e-4,
+            "{orbit}: {left:e} beside {jump:e}"
+        );
+        assert_eq!(turn["gaussian"]["bar"], integrated["gaussian"]);
+        let sum: f64 = (integrated.as_object().expect("a bar").iter())
+            .filter(|(name, _)| *name != "total")
+            .map(|(_, part)| number(part))
+            .sum();
+        assert!((number(&integrated["total"]) - sum).abs() < 1e-12);
+    }
+    let turned = &rows[1];
+    assert_eq!(turned["formula"], "rotation-integrated");
+    let integrated = &turned["internal_rotation"]["integrated"]["bar"]["total"];
+    assert_eq!(turned["stopping_bar"]["total"], *integrated);
+
+    let row = &rows[0];
+    assert_eq!(row["formula"], "gaussian");
+    assert_eq!(row["recommended"]["formula"], "rotation-integrated");
+    let uniform = &row["uniform"]["bar"];
+    let gap = number(&row["uniform"]["ln_kappa"]) - number(&row["ln_kappa"]);
+    let once = number(&row["internal_rotation"]["integrated"]["bar"]["total"])
+        + number(&uniform["total"])
+        - number(&uniform["numerical"])
+        + gap.abs();
+    let bar = number(&row["recommended"]["bar"]);
+    assert!((bar - once).abs() < 1e-6, "{bar} and {once}");
 }
 
 /// The integral starts from the orbit of each route, on the chirped one also

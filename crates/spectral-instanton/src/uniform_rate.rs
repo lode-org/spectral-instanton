@@ -195,6 +195,28 @@ pub struct CrossoverFamily {
     /// The fit with one orbit moved, [`OwnOrbit::moved`].
     moved: Vec<Shape>,
     next_order: Vec<f64>,
+    /// The orbits that were solved for this family, without those it was given.
+    pub(crate) paths: Vec<SolvedOrbit>,
+}
+
+/// The path of an orbit of a family.
+#[derive(Clone, Debug)]
+pub(crate) struct SolvedOrbit {
+    /// `β/β_c`.
+    pub ratio: f64,
+    pub orbit: Orbit,
+    /// Products of the surface that its rate took.
+    pub hvps: u64,
+}
+
+impl SolvedOrbit {
+    pub(crate) fn new(ratio: f64, rate: &ColdRate, hvps: u64) -> Result<Self, SiError> {
+        Ok(Self {
+            ratio,
+            orbit: path_of(rate)?,
+            hvps,
+        })
+    }
 }
 
 impl From<UniformRefusal> for SiError {
@@ -622,6 +644,17 @@ fn quieter_rate<P: Pes>(
     })
 }
 
+fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
+    let map = ChirpMap::from_parts(
+        rate.map == ColdMap::Plain,
+        rate.theta_star,
+        rate.sigma,
+        rate.amplitude_mode,
+        rate.amplitude,
+    )?;
+    Ok(Orbit::new(&rate.coeff, rate.k_count, map))
+}
+
 impl OwnOrbit {
     /// Hessian products that [`OwnOrbit::with_rate`] takes, each with an energy.
     pub(crate) const PRODUCTS: u64 = CURVATURE_NODES as u64;
@@ -635,14 +668,7 @@ impl OwnOrbit {
         beta_c: f64,
         rate: &ColdRate,
     ) -> Result<Self, SiError> {
-        let map = ChirpMap::from_parts(
-            rate.map == ColdMap::Plain,
-            rate.theta_star,
-            rate.sigma,
-            rate.amplitude_mode,
-            rate.amplitude,
-        )?;
-        let orbit = Orbit::new(&rate.coeff, rate.k_count, map);
+        let orbit = path_of(rate)?;
         let path = [-rate.action, (rate.b_int - rate.action) / beta];
         Self::read(
             pes,
@@ -887,6 +913,7 @@ impl CrossoverFamily {
         let mut orbits = vec![];
         let mut refused = vec![];
         let mut ladder = None;
+        let mut paths = vec![];
         for delta in family {
             if let Some(orbit) = known.iter().find(|orbit| orbit.ratio == 1.0 + delta) {
                 orbits.push(*orbit);
@@ -900,11 +927,12 @@ impl CrossoverFamily {
                     .flatten()
             });
             // What the ladder refuses is left to the march from the saddle.
-            if let Some(Ok(orbit)) = ladder
+            if let Some(Ok((orbit, path))) = ladder
                 .as_mut()
                 .map(|ladder| ladder.climb(pes, *delta, first.reborrow(true)))
             {
                 orbits.push(orbit);
+                paths.push(path);
                 continue;
             }
             let mut solve = |options: ColdOptions<'_>| {
@@ -913,7 +941,8 @@ impl CrossoverFamily {
                 let mut orbit = OwnOrbit::new(pes, system, beta, beta_c, &rate)?;
                 // Noise of the forces can leave the orbit further away.
                 orbit.tolerance = orbit.tolerance.min(tolerance);
-                Ok(orbit)
+                let path = SolvedOrbit::new(orbit.ratio, &rate, rate.hvps)?;
+                Ok((orbit, path))
             };
             let orbit = solve(first).or_else(|error: SiError| {
                 // The basis of a tighter orbit grows without a limit where the
@@ -933,7 +962,10 @@ impl CrossoverFamily {
                 .map_err(|_| error)
             });
             match orbit {
-                Ok(orbit) => orbits.push(orbit),
+                Ok((orbit, path)) => {
+                    orbits.push(orbit);
+                    paths.push(path);
+                }
                 Err(error) => refused.push((1.0 + delta, error.to_string())),
             }
         }
@@ -980,6 +1012,7 @@ impl CrossoverFamily {
             dropped,
             moved,
             next_order,
+            paths,
         })
     }
 

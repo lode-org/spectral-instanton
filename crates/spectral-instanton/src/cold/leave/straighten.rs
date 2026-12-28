@@ -463,6 +463,7 @@ mod tests {
                     rotors,
                     ..ColdOptions::default()
                 },
+                Default::default(),
                 Missed::Searched,
                 |coeff, k_count, map| {
                     orbit = Some((coeff.to_vec(), k_count, map));

@@ -32,8 +32,8 @@ use super::turning::{turned_hessian, turned_vector, Frame, Turning};
 use super::valence::{self, point_behind, vibrations_without_point, Behind, Doubted};
 use super::{
     instanton, instanton_within, is_normal, joined, start_share, within, GoldenRecord,
-    ThermalPaths, FAR_FROM_EXACT, FINE_ENOUGH, INVERSE_CM, INVERTED_SHARE, KCAL_MOL, START_SHARE,
-    WRONG,
+    ThermalPaths, TimeIntegralRecord, FAR_FROM_EXACT, FINE_ENOUGH, INVERSE_CM, INVERTED_SHARE,
+    KCAL_MOL, START_SHARE, WRONG,
 };
 use crate::climb::relax_minimum;
 use crate::crossed_lines::CrossedLines;
@@ -67,6 +67,11 @@ use crate::workflow::{
     engine_gate, force_calls, read_xyz, refusal_kind, resolve_path, EngineGate, HvpMethod, Refusal,
     StationaryPoint, FOUR_CALL_STEP_BOHR,
 };
+
+mod inverted;
+
+use inverted::FittedMolecule;
+pub use inverted::SurfaceFitRecord;
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
 const GRADIENT_ERROR: f64 = 3e-6;
@@ -950,6 +955,9 @@ struct Engines {
     first_calls: u64,
     /// Whether the product has a minimum where the molecule holds together, once it was asked.
     holds: OnceCell<bool>,
+    /// The surfaces around the minimum of the reactant for an inverted crossing, once a row
+    /// needed them.
+    fit: RefCell<Option<FittedMolecule>>,
 }
 
 impl Engines {
@@ -965,6 +973,7 @@ impl Engines {
             product: OnceCell::new(),
             first_calls,
             holds: OnceCell::new(),
+            fit: RefCell::new(None),
         }
     }
 
@@ -1708,6 +1717,17 @@ impl Molecule {
         na_tst_and_wc_rate(&crossing, &self.well(), &channel.masses, beta, 1.0, true)
     }
 
+    /// The same for all crossing points of the kind, in atomic units of time.
+    fn classical_rate(
+        &self,
+        channel: &Channel<'_>,
+        beta: f64,
+        coupling: f64,
+    ) -> Result<f64, SiError> {
+        let rate = self.classical(channel, beta, coupling)?;
+        Ok(rate.na_tst_rate * channel.kind.count as f64)
+    }
+
     /// What the rate at this temperature leaves out. An engine without a coupling of its own
     /// takes too long for the energies.
     fn reach(&self, beta: f64) -> Option<ReachRecord> {
@@ -1772,6 +1792,24 @@ impl Molecule {
                 noise,
             ))
         });
+        let inverted = prepared.as_ref().ok().and_then(|(channels, ..)| {
+            let classical = channels
+                .iter()
+                .map(|own| self.classical_rate(own, beta, coupling));
+            let found = self.inverted_rate(channels, beta, coupling)?;
+            Some((found, classical.sum::<Result<f64, SiError>>()))
+        });
+        let unknown = match inverted {
+            Some((Ok(found), classical)) => {
+                let classical = classical.map(|rate| rate / exp_certified(per_second));
+                return (
+                    self.inverted_row(found, classical, started, temperature, calls_before),
+                    Vec::new(),
+                );
+            }
+            Some((Err(unsure), _)) => Some(unsure),
+            None => None,
+        };
         let (mut solved, classical) = match &prepared {
             Err(error) => (Err(NoResult::from(error.clone())), Err(error.clone())),
             Ok((channels, partition, left, at_minimum)) => {
@@ -1807,10 +1845,7 @@ impl Molecule {
                 let solved: Vec<_> = channels.iter().map(solve).collect();
                 let classical: Result<Vec<f64>, SiError> = channels
                     .iter()
-                    .map(|channel| {
-                        let rate = self.classical(channel, beta, coupling)?;
-                        Ok(rate.na_tst_rate * channel.kind.count as f64)
-                    })
+                    .map(|channel| self.classical_rate(channel, beta, coupling))
                     .collect();
                 (Ok(solved), classical)
             }
@@ -1829,6 +1864,18 @@ impl Molecule {
         let classical =
             classical.map(|rates| exact_sum_f64(&rates) * exp_certified(shift - per_second));
         let found = total.as_ref().ok();
+        let best = unknown.as_ref().filter(|_| found.is_none());
+        if let Some(best) = best.and_then(|unsure| Self::best_contour(unsure, beta)) {
+            return (
+                self.inverted_row(best, classical, started, temperature, calls_before),
+                Vec::new(),
+            );
+        }
+        // The integral says how far an instanton can be off.
+        let error = found.and_then(|total| match &unknown {
+            Some(unsure) => total.error.map(|own| own.max(unsure.error(total.log))),
+            None => total.error,
+        });
         let single = self.single(&solved);
         let rate = found.map(|total| exp_certified(total.log));
         let classical_rate = classical.as_ref().ok().copied();
@@ -1838,7 +1885,7 @@ impl Molecule {
                 None => "refused",
                 Some(total) if total.unknown_error => "approximate",
                 Some(_) if reach.as_ref().is_some_and(|reach| reach.approximate) => "approximate",
-                Some(_) if comes_back(&solved) => "approximate",
+                Some(_) if comes_back(&solved) || unknown.is_some() => "approximate",
                 Some(_) if self.is_doubtful(1.0, beta) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) => "ok",
@@ -1855,9 +1902,7 @@ impl Molecule {
             exact_rate_per_s: None,
             classical_rate_per_s: classical_rate,
             ln_rate: found.map(|total| total.log),
-            ln_rate_error: found
-                .filter(|_| !comes_back(&solved))
-                .and_then(|total| total.error),
+            ln_rate_error: error.filter(|_| !comes_back(&solved)),
             noise_bar: found.and_then(|total| total.noise),
             action: single.map(|solved| solved.path.orbit.action()),
             product_time_fraction: single.map(Solved::product_share),
@@ -1867,7 +1912,16 @@ impl Molecule {
             engine_calls: self.engine_calls_since(calls_before),
             warning: joined(
                 (found
-                    .and_then(|total| self.warning(&solved, total))
+                    .and_then(|total| {
+                        let missing = unknown.as_ref().map(|unsure| {
+                            format!(
+                                "the crossing is inverted, where an instanton can miss the rate by far, \
+                                 and the integral over real time has no result: {}",
+                                unsure.reason
+                            )
+                        });
+                        joined(missing.into_iter().chain(self.warning(&solved, total)))
+                    })
                     .into_iter())
                 .chain(self.almost_linear.clone()),
             ),
@@ -1879,8 +1933,8 @@ impl Molecule {
             }),
             channels: Some(self.records(&solved, |solved| solved.log)),
             paths: None,
-            time_integral: None,
-            target_met: None,
+            target_met: unknown.as_ref().map(|_| false),
+            time_integral: unknown.map(|unsure| TimeIntegralRecord::new(&Err(unsure), None, beta)),
             reach,
             wall_seconds: started.elapsed().as_secs_f64(),
         };

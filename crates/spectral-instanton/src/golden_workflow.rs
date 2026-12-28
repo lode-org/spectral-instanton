@@ -17,6 +17,7 @@ mod correlation;
 mod crossing_point;
 mod diabatic;
 mod effective;
+mod fitted_surfaces;
 mod fixed_energy;
 mod harmonic_orders;
 mod input_range;
@@ -62,7 +63,9 @@ pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, Wel
 pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
-pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
+pub use molecule::{
+    ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfaceFitRecord, SurfacesConfig,
+};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use real_time::TimeIntegralRecord;

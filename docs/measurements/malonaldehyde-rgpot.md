@@ -14,6 +14,9 @@ capnp encode CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
   > malonaldehyde-xtb.bin
 ```
 
+`malonaldehyde_xtb.capnp` sets `accuracy = 0.0001`. The numbers below were
+taken with the earlier value, 0.01.
+
 Then run the default route, or name a temperature:
 
 ```text

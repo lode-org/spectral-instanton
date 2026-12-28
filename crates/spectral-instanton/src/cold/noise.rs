@@ -1,0 +1,451 @@
+//! The orbit search on forces that carry noise.
+//!
+//! An electronic-structure code ends its self-consistent field at a limit, and
+//! what is left of the error jumps from one geometry to the next. The residual
+//! of an orbit is a weighted sum of forces, so it cannot fall below the same
+//! sum of their errors. More cosines do not help: they let in as much noise as
+//! they average out.
+//!
+//! [`Machine::notice_noise`] recognises that where the search is stuck. The
+//! target of `ln κ` then becomes the smallest one that the noise allows, and
+//! the same search goes on with it: the residual limits rise, and so does the
+//! share of the bar that stands for the orbit. A search that is never stuck
+//! never asks, and is the same to the last bit.
+
+use super::{dot, lift, local_at, mass_scaled, Accuracy, Local, Machine, Point, LARGEST_ORBIT_FACTOR};
+use crate::carried::{path_noise, NOISE_MARGIN};
+use crate::chirp::ChirpGrid;
+use crate::error::SiError;
+use crate::pes::Pes;
+
+/// Largest target that a user may set, and so the largest that noise may.
+const LARGEST_TARGET: f64 = 0.1;
+
+/// Share of the noise at a node that is left on a grid four times as fine. A
+/// jump of the surface leaves 0.5 and noise 1.
+const NOISE_LEFT: f64 = 0.7;
+
+/// The same on a grid twice as fine, where only a path that is not resolved
+/// leaves less.
+const UNRESOLVED_LEFT: f64 = 0.4;
+
+/// Most that a finer grid shows of noise. More of it is a narrow part of the
+/// surface that the coarse grid had missed.
+const NOISE_SHOWN: f64 = 2.0;
+
+/// Largest residual, in units of what [`path_noise`] leaves in one, that noise
+/// is asked about. The error of a self-consistent field is alike at neighbouring
+/// points, so its slow part is larger than the fast one that is measured. With
+/// NWChem it moved the residual of H + H2 by up to 21 of these units.
+const SLOW_PART: f64 = 50.0;
+
+/// Times that noise is found before it refuses a search, which has no larger
+/// target then. The search can still end by itself, but not forever.
+const PATIENCE: usize = 4;
+
+/// The force noise that keeps the orbit of a rate from the target that was
+/// asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForceNoise {
+    /// Typical error of one component of a force in hartree/bohr.
+    pub size: f64,
+    /// The size at which the target that was asked for can be reached.
+    pub allowed: f64,
+    /// Smallest target of `ln κ` that the noise allows. The rate has it.
+    pub target: f64,
+}
+
+impl ForceNoise {
+    /// The noise in the refusal of a search that could not go on with it.
+    pub(crate) fn of(error: &SiError) -> Option<Self> {
+        match *error {
+            SiError::ForceNoise {
+                noise,
+                allowed,
+                target,
+            } => Some(Self {
+                size: noise,
+                allowed,
+                target,
+            }),
+            _ => None,
+        }
+    }
+
+    fn refusal(self) -> SiError {
+        SiError::ForceNoise {
+            noise: self.size,
+            allowed: self.allowed,
+            target: self.target,
+        }
+    }
+}
+
+/// What a search knows of the noise of the forces.
+#[derive(Default)]
+pub(super) struct Known {
+    /// The accuracy that was asked for. `None` in a search that cannot take a
+    /// larger target.
+    asked: Option<Accuracy>,
+    found: Option<ForceNoise>,
+    /// Largest residual that did not fall because of it.
+    residual: f64,
+    /// How often it was found.
+    times: usize,
+}
+
+impl Known {
+    pub(super) fn new(asked: Accuracy) -> Self {
+        Self {
+            asked: (!asked.strict).then_some(asked),
+            ..Self::default()
+        }
+    }
+
+    /// The noise that has lifted the target.
+    pub(super) fn lifted(&self) -> Option<ForceNoise> {
+        let asked = self.asked?.target;
+        self.found.filter(|found| found.target > asked)
+    }
+
+    /// `error` of a search, or the noise where it was found and no larger target
+    /// is allowed.
+    pub(super) fn reason(&self, error: SiError) -> SiError {
+        match (self.asked, self.found) {
+            (None, Some(found)) => found.refusal(),
+            _ => error,
+        }
+    }
+
+    /// Residual limit that the noise allows. `n` coefficients share it at a
+    /// fixed `β`; a step along the branch has none.
+    fn limit(&self, fixed: Option<usize>) -> f64 {
+        let (Some(_), Some(found)) = (self.asked, self.found) else {
+            return 0.0;
+        };
+        let accuracy = Accuracy {
+            strict: false,
+            target: found.target,
+        };
+        let limit = match fixed {
+            Some(n) => accuracy.search() / (n as f64).sqrt(),
+            None => accuracy.share(),
+        };
+        limit.max(self.residual)
+    }
+}
+
+/// What noise `node` of the mass-weighted gradient leaves in one coefficient of
+/// the residual. The residual is the sum over the nodes with the weights of the
+/// action, `2 w / φ̇`, times a cosine.
+fn in_the_residual(node: f64, grid: &ChirpGrid) -> f64 {
+    let weights: f64 = (grid.weights.iter().zip(&grid.rate))
+        .map(|(w, rate)| (w / rate).powi(2))
+        .sum();
+    node * (2.0 * weights).sqrt()
+}
+
+fn weighted_noise(gradient: &[f64], masses: &[f64]) -> Result<f64, SiError> {
+    path_noise(&mass_scaled(gradient, masses), masses.len())
+}
+
+/// Largest moment about its line that noise in the forces `gradient` on the path
+/// can give the orbit of a linear molecule. It moves the atoms against the
+/// softest of the `vibrations` of the saddle. Without noise that is rounding.
+pub(super) fn moment_of_noise(
+    gradient: &[f64],
+    masses: &[f64],
+    vibrations: &[f64],
+) -> Result<f64, SiError> {
+    let softest = vibrations.iter().copied().filter(|value| *value > 0.0);
+    let aside =
+        NOISE_MARGIN * weighted_noise(gradient, masses)? / softest.fold(f64::INFINITY, f64::min);
+    Ok(aside * aside)
+}
+
+impl<P: Pes> Machine<'_, '_, '_, P> {
+    /// `target`, or the residual limit that the noise allows where it is larger.
+    pub(super) fn above_noise(&self, target: f64, fixed: Option<usize>) -> f64 {
+        target.max(self.linear.noise.limit(fixed))
+    }
+
+    /// Whether noise of the forces keeps a residual of size `stuck` at `point`
+    /// from a smaller target. The search has then taken it into its targets.
+    ///
+    /// The last coefficients of the gradient along the path tell at no cost
+    /// whether to ask. Two finer grids on the same path then tell noise from a
+    /// path that is not resolved and from a jump of the surface.
+    pub(super) fn notice_noise(
+        &mut self,
+        point: &Point,
+        local: &Local,
+        stuck: f64,
+    ) -> Result<bool, SiError> {
+        let masses = self.system.masses;
+        let d = masses.len();
+        let first = weighted_noise(&local.eval.gradient, masses)?;
+        if !(stuck <= SLOW_PART * in_the_residual(first, &local.grid)) {
+            return Ok(false);
+        }
+        let mut finer = Vec::with_capacity(2);
+        for refinement in [2, 4] {
+            let k_count = refinement * point.k_count;
+            if k_count > crate::orbit::COSINE_LIMIT {
+                return Ok(false);
+            }
+            let path = Point {
+                coeff: lift(&point.coeff, point.k_count, d, k_count),
+                k_count,
+                ..*point
+            };
+            finer.push(local_at(
+                self.pes,
+                &mut self.counter,
+                self.system,
+                self.rotor.as_ref(),
+                self.principal_axes,
+                &path,
+            )?);
+            // A path that is not resolved is known after the first of them.
+            let shown = weighted_noise(&finer[0].eval.gradient, masses)?;
+            if !(UNRESOLVED_LEFT * first..=NOISE_SHOWN * first).contains(&shown) {
+                return Ok(false);
+            }
+        }
+        let last = weighted_noise(&finer[1].eval.gradient, masses)?;
+        if !(NOISE_LEFT * first..=NOISE_SHOWN * first).contains(&last) {
+            return Ok(false);
+        }
+        // The two grids have the same path, so all that differs in its residual
+        // is noise, the slow part included.
+        let count = point.coeff.len();
+        let apart: Vec<f64> = (finer[0].rq[..count].iter())
+            .zip(&finer[1].rq[..count])
+            .map(|(a, b)| a - b)
+            .collect();
+        let fast = in_the_residual(last, &finer[1].grid) * (point.k_count as f64).sqrt();
+        let distance = dot(&apart, &apart).sqrt().max(fast);
+        let size = path_noise(&finer[1].eval.gradient, d)? / (d as f64).sqrt();
+        self.take_noise(size, distance, stuck)
+    }
+
+    /// Take noise of the forces of the given `size` into the targets, which
+    /// keeps the path `distance` away from its orbit.
+    fn take_noise(&mut self, size: f64, distance: f64, stuck: f64) -> Result<bool, SiError> {
+        let share = LARGEST_ORBIT_FACTOR * distance;
+        let target = 2.0 * share;
+        let known = &mut self.linear.noise;
+        let asked = known.asked.map(Accuracy::share);
+        let found = ForceNoise {
+            size,
+            allowed: size * asked.unwrap_or_else(crate::hill::action_tolerance) / share,
+            target,
+        };
+        if asked.is_none() || !(target <= LARGEST_TARGET) {
+            known.times += 1;
+            if known.times == PATIENCE {
+                return Err(found.refusal());
+            }
+            if asked.is_none() {
+                known.found = Some(found);
+            }
+            return Ok(false);
+        }
+        let more = stuck > known.residual;
+        known.residual = known.residual.max(stuck);
+        if known.found.is_some_and(|before| target <= before.target) {
+            return Ok(more);
+        }
+        known.found = Some(found);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::pes::DirectionalProduct;
+    use crate::KB_DEFAULT;
+    use crate::{
+        cold_ln_kappa_with_options, coupled_masses, CertifyOptions, ColdCurvature, ColdOptions,
+        ColdRate, ColdSystem, CoupledWell, PesDeriv,
+    };
+
+    /// The proton model with an error in its forces that changes from one
+    /// geometry to the next, as after a self-consistent field that ends early.
+    /// Rounding does not change the error, so that every machine has the same.
+    pub(crate) struct NoisyForces {
+        pub(crate) well: CoupledWell,
+        /// Typical error of one component in hartree/bohr.
+        pub(crate) size: f64,
+        pub(crate) seed: u32,
+        pub(crate) gradients: usize,
+    }
+
+    impl NoisyForces {
+        pub(crate) fn new(size: f64, seed: u32) -> Self {
+            Self {
+                well: CoupledWell::new(1.0),
+                size,
+                seed,
+                gradients: 0,
+            }
+        }
+    }
+
+    impl Pes for NoisyForces {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let mut made = self.well.evaluate(xs, n, d, deriv);
+            if let Some(gradient) = &mut made.gradient {
+                self.gradients += n;
+                for (x, g) in xs.chunks_exact(d).zip(gradient.chunks_exact_mut(d)) {
+                    let at: f64 = (x.iter().zip(2_u32..))
+                        .map(|(x, i)| 1.0e6 * x * f64::from(i).sqrt())
+                        .sum();
+                    for (g, i) in g.iter_mut().zip(1_u32..) {
+                        let phase = f64::from(self.seed) * f64::from(i + 2).sqrt();
+                        *g += self.size * 2.0_f64.sqrt() * (at * f64::from(i) + phase).sin();
+                    }
+                }
+            }
+            made
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            self.well.directional(x, v)
+        }
+    }
+
+    fn rate<P: Pes>(
+        pes: &mut P,
+        kelvin: f64,
+        options: ColdOptions<'_>,
+    ) -> Result<ColdRate, SiError> {
+        let x_ts = [0.0, 0.0];
+        let system = ColdSystem {
+            masses: &coupled_masses(),
+            x_ts: &x_ts,
+            e_ts: CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0],
+            molecule: false,
+            periodic: false,
+        };
+        cold_ln_kappa_with_options(pes, &system, 1.0 / (KB_DEFAULT * kelvin), options)
+    }
+
+    fn on(curvature: ColdCurvature) -> ColdOptions<'static> {
+        ColdOptions {
+            curvature,
+            ..ColdOptions::default()
+        }
+    }
+
+    #[test]
+    fn a_search_on_noisy_forces_ends_with_a_rate_inside_its_bar() {
+        for curvature in [ColdCurvature::Interpolated, ColdCurvature::Surface] {
+            for kelvin in [150.0, 100.0] {
+                let clean = rate(&mut CoupledWell::new(1.0), kelvin, on(curvature)).expect("rate");
+                assert_eq!(clean.force_noise, None);
+                for seed in 1..=3 {
+                    let what = format!("{curvature:?}, {kelvin} K, seed {seed}");
+                    let mut quiet = NoisyForces::new(1.0e-12, seed);
+                    let found = rate(&mut quiet, kelvin, on(curvature)).expect("rate");
+                    assert_eq!(found.force_noise, None, "{what}");
+
+                    let mut noisy = NoisyForces::new(1.0e-6, seed);
+                    let found = rate(&mut noisy, kelvin, on(curvature))
+                        .unwrap_or_else(|error| panic!("{what}: {error}"));
+                    let error = (found.log_kappa - clean.log_kappa).abs();
+                    assert!(error <= found.bar, "{what}: {error:.1e} {:.1e}", found.bar);
+                    assert!(noisy.gradients < 5000, "{what}: {}", noisy.gradients);
+                    let noise = found.force_noise.unwrap_or_else(|| panic!("{what}"));
+                    assert!((3.0e-7..=3.0e-6).contains(&noise.size), "{what}: {noise:?}");
+                    assert!(noise.allowed < noise.size, "{what}: {noise:?}");
+                    assert!(found.orbit_bar <= noise.target, "{what}: {noise:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn noise_that_no_target_allows_is_refused() {
+        for curvature in [ColdCurvature::Interpolated, ColdCurvature::Surface] {
+            let mut noisy = NoisyForces::new(1.0e-3, 1);
+            match rate(&mut noisy, 150.0, on(curvature)) {
+                Err(SiError::ForceNoise { target, .. }) => assert!(target > LARGEST_TARGET),
+                other => panic!("{curvature:?}: {other:?}"),
+            }
+            assert!(noisy.gradients < 5000, "{curvature:?}: {}", noisy.gradients);
+        }
+    }
+
+    /// A certified search has no larger target. It ends all the same.
+    #[test]
+    fn a_strict_search_on_noisy_forces_is_refused_for_the_noise() {
+        let strict = ColdOptions {
+            certify: CertifyOptions {
+                strict: true,
+                ..CertifyOptions::default()
+            },
+            ..ColdOptions::default()
+        };
+        let mut noisy = NoisyForces::new(1.0e-6, 1);
+        match rate(&mut noisy, 150.0, strict) {
+            Err(SiError::ForceNoise { noise, allowed, .. }) => assert!(allowed < noise),
+            other => panic!("{other:?}"),
+        }
+        assert!(noisy.gradients < 10_000, "{}", noisy.gradients);
+    }
+
+    /// A bend that noise of the forces leaves in a linear molecule is no
+    /// rotation about its line. A bend without noise is.
+    #[test]
+    fn noise_does_not_bend_a_linear_molecule() {
+        let masses = [1.0e4; 9];
+        let (nodes, bend) = (25, 1.0e-4_f64);
+        let forces = |noise: f64| -> Vec<f64> {
+            (0..9 * nodes)
+                .map(|at| noise * (at as f64 * at as f64).sin())
+                .collect()
+        };
+        let vibrations = [-1.0e-5, 1.0e-5, 2.0e-5];
+        let moment = 1.0e4 * bend * bend;
+        let clean = moment_of_noise(&forces(0.0), &masses, &vibrations).unwrap();
+        let noisy = moment_of_noise(&forces(1.0e-6), &masses, &vibrations).unwrap();
+        assert!(clean < 1.0e-9 * moment, "{clean:e}");
+        assert!(noisy > moment, "{noisy:e}");
+    }
+
+    /// Forces that jump at one place on the path.
+    struct Step(CoupledWell);
+
+    impl Pes for Step {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let mut made = self.0.evaluate(xs, n, d, deriv);
+            if let Some(gradient) = &mut made.gradient {
+                for (x, g) in xs.chunks_exact(d).zip(gradient.chunks_exact_mut(d)) {
+                    if x[0] > 0.1 {
+                        g[0] += 1.0e-6;
+                    }
+                }
+            }
+            made
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            self.0.directional(x, v)
+        }
+    }
+
+    #[test]
+    fn a_jump_of_the_surface_is_not_noise() {
+        let found = rate(
+            &mut Step(CoupledWell::new(1.0)),
+            150.0,
+            on(ColdCurvature::Surface),
+        );
+        match found {
+            Ok(rate) => assert_eq!(rate.force_noise, None),
+            Err(error) => assert!(!matches!(error, SiError::ForceNoise { .. }), "{error}"),
+        }
+    }
+}

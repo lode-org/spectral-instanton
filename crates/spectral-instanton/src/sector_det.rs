@@ -5712,6 +5712,9 @@ struct DiagonalGaps {
     /// Whether the table goes on past its spare levels while
     /// [`DiagonalGaps::falls_inside`] holds.
     persistent: bool,
+    /// Bar of the newest extrapolant where its gap certifies it and only
+    /// [`DiagonalGaps::trend_of_earlier`] is more than the tolerance.
+    passed: Option<f64>,
 }
 
 /// Consecutive gap ratios a certificate needs.
@@ -5808,6 +5811,7 @@ impl DiagonalGaps {
             spare_levels: CERTIFYING_RATIOS,
             growth: 1.0,
             persistent: false,
+            passed: None,
         }
     }
 
@@ -6076,12 +6080,14 @@ impl DiagonalGaps {
         roundoff: f64,
         tol: f64,
     ) -> FloorStep {
+        self.passed = None;
         let noise = 2.0 * roundoff;
         let left = |q: f64| (gap + noise) * q / (1.0 - q);
         if let DiagonalStep::Certify { bar, .. } = step {
             let tail = certified_contraction_ratio(&self.previous, gap).map_or(f64::INFINITY, left);
             let trend = self.trend_of_earlier();
             if trend > tol && self.spare_levels > 0 {
+                self.passed = Some(bar.max(tail).max(trend).max(roundoff));
                 return FloorStep::Above;
             }
             let truncation = bar.max(tail).max(trend.min(0.9999 * tol));
@@ -6466,6 +6472,22 @@ fn curvature_defect(
         total += response.of(&signed)?;
     }
     Ok(CURVATURE_DEFECT_MARGIN * total)
+}
+
+/// [`curvature_defect`] at the [`Response`] to the finest of the `sums`.
+/// Infinite where one of them is not finite, and zero without any.
+fn defect_of(
+    nodes: &[f64],
+    sums: &[Vec<f64>],
+    divided: bool,
+    dim: usize,
+    half: f64,
+) -> Result<f64, SiError> {
+    match Response::to(sums, dim, half)? {
+        Some(response) => curvature_defect(nodes, sums, divided, &response),
+        None if sums.is_empty() => Ok(0.0),
+        None => Ok(f64::INFINITY),
+    }
 }
 
 /// The node `sums` of the levels as they would be on a periodic grid: without
@@ -6968,11 +6990,112 @@ where
         }))
     }
 
+    /// The curvature at `tau`, also beyond a turning point, where the orbit runs
+    /// back as it came.
     fn curvature_at(&mut self, tau: f64) -> Result<Vec<f64>, SiError> {
+        let half = 0.5 * self.problem.beta;
+        let tau = tau.abs();
+        let tau = if tau > half { 2.0 * half - tau } else { tau };
         let x = (self.problem.orbit_at)(tau)?;
         Ok(self.curvature_matrix(&x)?.matrix)
     }
+
+    /// Whether the products along the propagated columns give another curvature
+    /// than those along the axes. The error of a product from a difference of
+    /// forces depends on its direction.
+    fn directions_matter(&mut self, record: Option<&CurvatureRecord>) -> Result<bool, SiError> {
+        let stretches = record.and_then(|record| record.nodes.as_ref());
+        let Some(nodes) = stretches.and_then(|stretches| stretches.first()) else {
+            return Ok(false);
+        };
+        // The columns start along the axes and have turned most at the match.
+        let Some(at) = nodes.values.len().checked_sub(2).filter(|at| *at > 0) else {
+            return Ok(false);
+        };
+        let recorded = symmetric(&nodes.values[at], self.problem.dim);
+        let along_axes = self.curvature_at(nodes.stretch.node(at))?;
+        let apart = norm(&difference(&recorded, &along_axes));
+        Ok(apart > SAME_CURVATURE * norm(&along_axes))
+    }
+
+    /// The curvature at the nodes of `legs` from products along the axes. The
+    /// levels share many of their nodes, which `known` keeps by their time.
+    fn curvature_along_axes(
+        &mut self,
+        legs: &Legs,
+        known: &mut HashMap<i64, Vec<f64>>,
+    ) -> Result<CurvatureRecord, SiError> {
+        let half = 0.5 * self.problem.beta;
+        // The image of the first leg stands for the second one.
+        let second = match self.quarter_reflection {
+            Some(_) => &[][..],
+            None => &legs.backward[..],
+        };
+        let divided = legs.forward.len() + legs.backward.len() > 2;
+        let mut record = CurvatureRecord::new(self.problem.dim);
+        for stretch in legs.forward.iter().chain(second) {
+            if let Some(nodes) = &mut record.nodes {
+                nodes.push(StretchNodes {
+                    stretch: *stretch,
+                    values: Vec::with_capacity(stretch.steps + 1),
+                });
+            }
+            for n in 0..=stretch.steps {
+                let end = n == 0 || n == stretch.steps;
+                let tau = stretch.node(n);
+                let omega = if divided && end {
+                    // Both sides of a jump may be one time to `known`.
+                    self.curvature_at(tau)?
+                } else {
+                    let time = (tau / half * (1_i64 << 46) as f64).round() as i64;
+                    match known.get(&time) {
+                        Some(omega) => omega.clone(),
+                        None => {
+                            let omega = self.curvature_at(tau)?;
+                            known.insert(time, omega.clone());
+                            omega
+                        }
+                    }
+                };
+                let share = if end { 0.5 } else { 1.0 };
+                record.add(share * stretch.h.abs(), omega);
+            }
+        }
+        Ok(record)
+    }
 }
+
+/// The node sums of all levels from products along the axes.
+#[derive(Default)]
+struct AlongAxes {
+    known: HashMap<i64, Vec<f64>>,
+    sums: Vec<Vec<f64>>,
+    newest: Option<CurvatureRecord>,
+}
+
+impl AlongAxes {
+    /// Measure those of `levels` that are new.
+    fn follow<X, P>(
+        &mut self,
+        prop: &mut Propagator<'_, '_, X, P>,
+        levels: &[TableLevel],
+    ) -> Result<(), SiError>
+    where
+        X: Fn(f64) -> Result<Vec<f64>, SiError>,
+        P: Pes,
+    {
+        for level in &levels[self.sums.len()..] {
+            let record = prop.curvature_along_axes(&level.legs, &mut self.known)?;
+            self.sums.push(record.sum.clone());
+            self.newest = Some(record);
+        }
+        Ok(())
+    }
+}
+
+/// Two curvatures of one geometry that differ by less than this part of it are
+/// from the same products.
+const SAME_CURVATURE: f64 = 1.0e-12;
 
 /// Largest error of `ln κ` that the noise of the products may leave, one per
 /// cent of the rate. It is a limit of its own: [`LN_KAPPA_CERTIFICATION_BAR`]
@@ -8014,6 +8137,9 @@ where
         let mut product_noise: Option<Option<ProductNoise>> = None;
         let mut searched = 0usize;
         prop.first_legs.clear();
+        let mut along_axes: Option<AlongAxes> = None;
+        let mut passed: Option<(usize, f64)> = None;
+        let mut of_this_grid = false;
         let mut level = 0usize;
         // Every level has a node at a jump, and at a corner, where the legs meet.
         let divided = matches!(place, SectorMatch::Corner) || !jumps.is_empty();
@@ -8130,30 +8256,50 @@ where
                         }
                     }
                 };
+                if let Some(bar) = gaps.passed.take() {
+                    if passed.is_none_or(|(_, least)| bar < least) {
+                        passed = Some((level, bar));
+                    }
+                }
                 // Double precision need not reach `tol`. The bar then says so,
                 // as long as a rate may carry it.
                 let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
                 if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
                     // The gaps do not show what the curvature does between
                     // the nodes before they have reached it.
-                    let periodic = periodic_sums(
-                        &sums,
-                        newest.as_ref(),
-                        divided,
-                        quarter_reflection,
-                        problem,
-                    )?;
-                    let defect = match Response::to(&periodic, problem.dim, half)? {
-                        Some(response) => {
-                            curvature_defect(&nodes, &periodic, divided, &response)?
-                                + jumps.iter().map(|jump| jump.error).sum::<f64>()
-                        }
-                        None if sums.is_empty() => 0.0,
-                        None => f64::INFINITY,
+                    let placed: f64 = jumps.iter().map(|jump| jump.error).sum();
+                    let grid = |sums: &[Vec<f64>], newest: Option<&CurvatureRecord>| {
+                        let sums =
+                            periodic_sums(sums, newest, divided, quarter_reflection, problem)?;
+                        let defect = defect_of(&nodes, &sums, divided, problem.dim, half)?;
+                        Ok::<_, SiError>((sums, defect + placed))
+                    };
+                    if let Some(axes) = &mut along_axes {
+                        axes.follow(&mut prop, &levels)?;
+                    }
+                    let (periodic, mut defect) = match &along_axes {
+                        Some(axes) => grid(&axes.sums, axes.newest.as_ref())?,
+                        None => grid(&sums, newest.as_ref())?,
                     };
                     // The shifts of the node sums by a jump can cancel by
                     // chance, so a jump that shows is never left in the grid.
-                    more = prop.find_jumps(newest.as_ref(), &periodic, half, tol)?;
+                    let record = along_axes.as_ref().map_or(&newest, |axes| &axes.newest);
+                    more = prop.find_jumps(record.as_ref(), &periodic, half, tol)?;
+                    // The columns turn with the step, and the error of products
+                    // from differences of forces with them. That is no change of
+                    // the curvature between the nodes.
+                    if more.is_empty()
+                        && defect > tol.max(bar)
+                        && along_axes.is_none()
+                        && prop.directions_matter(newest.as_ref())?
+                    {
+                        let mut axes = AlongAxes::default();
+                        axes.follow(&mut prop, &levels)?;
+                        let (periodic, along) = grid(&axes.sums, axes.newest.as_ref())?;
+                        defect = along;
+                        more = prop.find_jumps(axes.newest.as_ref(), &periodic, half, tol)?;
+                        along_axes = Some(axes);
+                    }
                     searched = level;
                     let det = SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
@@ -8173,8 +8319,10 @@ where
                     if more.is_empty() && defect <= tol.max(bar) {
                         return prop.with_noise(det, &levels, tol);
                     }
-                    if defect <= limit {
+                    let better = |old: &SectorDet| !of_this_grid || det.bar < old.bar;
+                    if defect <= limit && fallback.as_ref().is_none_or(better) {
                         fallback = Some(det);
+                        of_this_grid = true;
                     }
                     // Noise of the products moves the node sums, too, and
                     // further levels do not lower it.
@@ -8220,6 +8368,7 @@ where
                         let rises = levels[1..].windows(2).rev().take(2);
                         if rises.filter(|pair| pair[1].gap > pair[0].gap).count() == 2
                             && fallback.is_none()
+                            && passed.is_none()
                             && !prop.pes.redraw_noise(1)
                         {
                             let table = NoisyTable {
@@ -8280,10 +8429,48 @@ where
             );
             continue;
         }
+        let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
+        // No later level certified. The one whose gap did keeps what the gaps
+        // before it predict, and what the later ones moved by.
+        if let (false, Some((at, bar))) = (of_this_grid, passed) {
+            let mut axes = AlongAxes::default();
+            let matter = prop.directions_matter(newest.as_ref())?;
+            let used = if matter {
+                axes.follow(&mut prop, &levels)?;
+                (&axes.sums, axes.newest.as_ref())
+            } else {
+                (&sums, newest.as_ref())
+            };
+            let periodic = periodic_sums(used.0, used.1, divided, quarter_reflection, problem)?;
+            let defect = defect_of(&nodes[..at], &periodic[..at], divided, problem.dim, half)?
+                + jumps.iter().map(|jump| jump.error).sum::<f64>();
+            let taken = &levels[at - 1];
+            let moved = (levels[at..].iter())
+                .map(|later| (later.extrapolant - taken.extrapolant).abs())
+                .fold(0.0, f64::max);
+            let bar = bar.max(moved).max(defect);
+            if bar <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR) {
+                let [dirichlet, neumann, kink] = taken.conditions;
+                fallback = Some(SectorDet {
+                    raw: -0.5 * (d as f64 * 4.0_f64.ln() + taken.extrapolant)
+                        + problem.removed as f64 * problem.beta.ln(),
+                    bar: summed_sector_bar(bar, taken.column_bar)?,
+                    continuum_estimate: bar,
+                    noise: 0.0,
+                    products: prop.products,
+                    levels: at,
+                    coarse_steps: coarse,
+                    dirichlet_cond: Some(dirichlet),
+                    neumann_cond: Some(neumann),
+                    kink_schur_abs: Some(kink),
+                    product_change: None,
+                    reflection_error: 0.0,
+                });
+            }
+        }
         if let Some(det) = fallback {
             return prop.with_noise(det, &levels, tol);
         }
-        let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
         let table = NoisyTable {
             levels: &levels,
             nodes: &nodes,
@@ -9475,6 +9662,39 @@ mod tests {
         // with its spare levels.
         let slow: Vec<f64> = (0..12).map(|i| 9e-5 * 0.9_f64.powi(i)).collect();
         assert_eq!(decide(&slow, 1e-12, tol), None);
+    }
+
+    /// The gaps of a barrier beside a stiff mode with products from differences
+    /// of forces. The sixth level certifies, but the gaps before it predict
+    /// more than the tolerance, and no later gap certifies again.
+    #[test]
+    fn a_certificate_that_the_earlier_gaps_doubt_is_kept_with_what_they_predict() {
+        let tol = 5e-8;
+        let gaps = [
+            5.980e-1, 2.793e-3, 7.003e-4, 2.605e-5, 5.373e-8, 1.603e-7, 1.600e-8, 8.499e-10,
+        ];
+        let mut watch = DiagonalGaps::new();
+        let mut kept = Vec::new();
+        for (i, &gap) in gaps.iter().enumerate() {
+            let step = watch.observe(gap, tol, i + 2);
+            if matches!(step, DiagonalStep::Continue) {
+                continue;
+            }
+            assert!(matches!(
+                watch.beside_rounding(step, gap, 1.0e-12, tol),
+                FloorStep::Above
+            ));
+            kept.extend(watch.passed.take().map(|bar| (i + 2, bar)));
+            assert!(watch.bar_of_rise(gap, 1.0e-12, tol).is_none());
+            if watch.refine_past(gap, 1.0e-12, tol) != PastGap::Refine {
+                break;
+            }
+        }
+        let [(6, bar)] = kept[..] else {
+            panic!("{kept:?}");
+        };
+        let moved: f64 = gaps[5..].iter().sum();
+        assert!(bar > moved && bar < 1.0e-4, "{bar:e}");
     }
 
     /// The gaps of H + CH4 on the CBE surface at 57.52 K, next to the
@@ -13607,6 +13827,98 @@ mod tests {
         println!("certified {certified}, priced {priced}, missed {missed}");
         assert!(priced > 300, "priced {priced}, certified {certified}");
         assert_eq!(missed, 0);
+        Ok(())
+    }
+
+    /// Two coupled channels with products whose error depends on the direction,
+    /// as those from differences of forces have it from the fourth derivatives.
+    struct SkewedPair {
+        error: f64,
+        products: usize,
+    }
+
+    impl Pes for SkewedPair {
+        fn evaluate(&mut self, _: &[f64], n: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            blank_deriv(n)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.products += 1;
+            let square = v[0] * v[0] + v[1] * v[1];
+            let along = [
+                (16.0 + 6.0 * (3.0 * x[0]).sin()) * v[0] + 2.0 * v[1],
+                2.0 * v[0] + (9.0 - 5.0 * x[0]) * v[1],
+            ];
+            Ok((0..2)
+                .map(|row| along[row] + self.error * v[row].powi(3) / square)
+                .collect())
+        }
+    }
+
+    /// The propagated columns turn with the step, so the node sums of the
+    /// levels differ by the error of the products. No finer grid lowers that.
+    #[test]
+    fn products_with_an_error_of_their_direction_do_not_look_like_a_jump() -> Result<(), SiError> {
+        // It runs back and forth twice, so the identity reflects the half period.
+        let mut problem = noisy_problem(false);
+        problem.orbit_at = |tau: f64| {
+            let turn = 4.0 * std::f64::consts::PI * tau;
+            Ok(vec![0.25 * (1.0 - turn.cos()), 0.0])
+        };
+        let reflection = [1.0, 0.0, 0.0, 1.0];
+        for reflected in [false, true] {
+            let run = |error: f64| {
+                let mut surface = SkewedPair { error, products: 0 };
+                let options = SectorOptions::default();
+                let det = if reflected {
+                    sector_ratio_with_reflection(
+                        &problem,
+                        &mut surface,
+                        5.0e-8,
+                        options,
+                        &reflection,
+                    )?
+                } else {
+                    sector_ratio_at_middle(&problem, &mut surface, 5.0e-8, options)?
+                };
+                assert_eq!(det.products, surface.products as u64);
+                Ok::<_, SiError>(det)
+            };
+            let exact = run(0.0)?;
+            assert!(exact.bar <= 5.0e-8, "{:e}", exact.bar);
+            for error in [1.0e-7, 1.0e-6, 1.0e-5] {
+                let skewed = run(error)?;
+                assert!(skewed.bar <= 5.0e-8, "{error:e}: {:e}", skewed.bar);
+                assert_eq!(skewed.levels, exact.levels);
+                let moved = (skewed.raw - exact.raw).abs();
+                assert!(moved <= error, "{error:e}: {moved:e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A jump next to a turning point is looked for on both sides of it.
+    #[test]
+    fn the_curvature_beyond_a_turning_point_is_that_before_it() -> Result<(), SiError> {
+        let problem: SectorProblem<'static, fn(f64) -> Result<Vec<f64>, SiError>> = SectorProblem {
+            orbit_at: |tau| {
+                if (0.0..=0.5).contains(&tau) {
+                    Ok(vec![0.3 * tau, 0.0])
+                } else {
+                    Err(SiError::value("beyond the half period"))
+                }
+            },
+            ..pair_problem(false)
+        };
+        assert_eq!(problem.beta, 1.0);
+        let mut surface = SkewedPair {
+            error: 0.0,
+            products: 0,
+        };
+        let mut prop = open_pair(&problem, &mut surface);
+        for (beyond, before) in [(-0.125, 0.125), (0.625, 0.375)] {
+            assert_eq!(prop.curvature_at(beyond)?, prop.curvature_at(before)?);
+        }
         Ok(())
     }
 

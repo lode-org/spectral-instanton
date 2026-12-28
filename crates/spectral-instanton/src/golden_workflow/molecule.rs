@@ -23,8 +23,8 @@ use super::bond::{unknown_interference, BondStates, Level, Probability};
 use super::correlation::{without_free_bends, Correlation};
 use super::fixed_energy::{
     BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter, log_rate,
-    near_the_lowest_level, reactant_states, require_bound_energy, require_rotation, separate_levels,
-    settles, thermal_density, Cost, Density, EnergyRecord, NoResult,
+    near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
+    separate_levels, settles, thermal_density, Cost, Density, EnergyRecord, NoResult,
     too_close_for_a_path,
 };
 use super::lowest_levels::{LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes};
@@ -102,6 +102,11 @@ const DOUBTFUL_PATHS: f64 = 0.1;
 const UNKNOWN_ERROR: &str = "the noise of the forces of the engine is large enough to remove a \
                              soft vibration, so no error of the rate can be given and the rate is \
                              not confirmed";
+/// Warning of a row whose molecule comes back to the crossing point.
+const COMES_BACK: &str =
+    "the molecule vibrates in the product and comes back to the crossing point. The rate has the \
+     first pass only. The later ones can make the true rate larger or smaller. By how much is not \
+     known here, so there is no error of the rate";
 /// Return of the correlation function from which a rate has a warning.
 const DOUBTFUL_RETURN: f64 = 0.05;
 /// Largest step of an atom that takes a product from a saddle, in bohr.
@@ -1902,6 +1907,11 @@ impl Molecule {
                 noise,
             ))
         });
+        // The integral over real time has the first pass only, like an instanton.
+        let held = |cost: &mut Cost| {
+            let mut channels = prepared.iter().flat_map(|(channels, ..)| channels);
+            channels.find_map(|own| own.held(beta, cost))
+        };
         let inverted = prepared.as_ref().ok().and_then(|(channels, ..)| {
             let classical = channels
                 .iter()
@@ -1912,6 +1922,7 @@ impl Molecule {
         let unknown = match inverted {
             Some((Ok(found), classical)) => {
                 let classical = classical.map(|rate| rate / exp_certified(per_second));
+                let found = found.with_return(held(&mut cost));
                 return (
                     self.inverted_row(found, classical, started, temperature, calls_before),
                     Vec::new(),
@@ -1977,6 +1988,7 @@ impl Molecule {
         let found = total.as_ref().ok();
         let best = unknown.as_ref().filter(|_| found.is_none());
         if let Some(best) = best.and_then(|unsure| Self::best_contour(unsure, beta)) {
+            let best = best.with_return(held(&mut cost));
             return (
                 self.inverted_row(best, classical, started, temperature, calls_before),
                 Vec::new(),
@@ -2599,12 +2611,7 @@ impl Molecule {
             });
         }
         if comes_back(solved) {
-            warnings.push(
-                "the molecule vibrates in the product and comes back to the crossing point. The rate \
-                 has the first pass only. The later ones can make the true rate larger or smaller. \
-                 By how much is not known here, so there is no error of the rate"
-                    .to_string(),
-            );
+            warnings.push(COMES_BACK.to_string());
         }
         // An error of the instanton that is too small for a warning of its own adds up with it.
         let small = 0.0..=ln_certified(DOUBTFUL_FACTOR);
@@ -3995,12 +4002,15 @@ impl<'a> Channel<'a> {
     /// Its quadratic surface takes the molecule away for good along such a vibration, so only
     /// the other vibrations can show a return. `None` when nothing bends down, when the product
     /// falls apart, or when the other vibrations keep the molecule away.
-    fn held(
-        &self,
-        surfaces: [(f64, &[f64], &[f64]); 2],
-        beta: f64,
-        cost: &mut Cost,
-    ) -> Option<Held> {
+    fn held(&self, beta: f64, cost: &mut Cost) -> Option<Held> {
+        let surfaces = self.internal.each_ref().map(|surface| {
+            let Quadratic {
+                energy,
+                gradient,
+                hessian,
+            } = surface;
+            (*energy, &gradient[..], &hessian[..])
+        });
         let held = without_free_bends(surfaces, self.molecule.engines.is_some()).ok()??;
         if let Some(engines) = &self.molecule.engines {
             let masses = coordinate_masses(&self.molecule.masses_amu);
@@ -4136,15 +4146,7 @@ impl<'a> Channel<'a> {
 
     /// Compares the instanton with the integral over the real time on the quadratic surfaces.
     fn check(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64, cost: &mut Cost) -> Check {
-        let surfaces = self.internal.each_ref().map(|surface| {
-            let Quadratic {
-                energy,
-                gradient,
-                hessian,
-            } = surface;
-            (*energy, &gradient[..], &hessian[..])
-        });
-        let held = self.held(surfaces, beta, cost);
+        let held = self.held(beta, cost);
         if held.is_some() {
             return Check {
                 held,
@@ -5837,7 +5839,8 @@ mod tests {
     }
 
     /// The product is held beyond one bend without a force and has a second one with a force. No
-    /// other way to the rate takes such a molecule, so it must not be left out.
+    /// other way to the rate takes such a molecule, so it must not be left out. The integral has
+    /// the first pass only, and the exact rate is 0.37 to 0.60 lower in its logarithm.
     #[test]
     fn an_inverted_product_with_a_force_along_a_bend_has_an_integral_over_real_time() {
         let from_angstrom = |x: f64, z: f64| {
@@ -5865,6 +5868,12 @@ mod tests {
 
         assert!(!channels[0].is_held_beyond_a_bend(&mut cost));
         assert!(molecule.has_time_integral(&channels, &mut cost));
+
+        let row = molecule.thermal_row(1_000.0, 10.0 * INVERSE_CM);
+        assert!(row.time_integral.is_some() && row.rate_per_s.is_some());
+        assert_eq!((row.status, row.ln_rate_error), ("approximate", None));
+        let warning = row.warning.unwrap();
+        assert!(warning.contains("comes back"), "{warning}");
     }
 
     /// The saddle falls apart on one side and has a well on the other. The sign of a vibration

@@ -34,6 +34,8 @@ const WINDOW_REACH: f64 = 7.0;
 const CONTRACTION: f64 = 0.7;
 /// Largest number of stretch states, of both surfaces together, in one calculation.
 const LARGEST_BASIS: usize = 5500;
+/// Classical count of stretch states over [`LARGEST_BASIS`] above which they are not calculated.
+const HOPELESS: f64 = 1.5;
 /// The states of the basis miss some energy levels this close to the cutoff.
 const DEPLETED: f64 = 0.2 * EV_TO_HARTREE;
 /// Part of the classical estimate of the rate above the highest complete level that is its error.
@@ -255,6 +257,19 @@ struct Grid {
     /// Reactant, product and coupling at each angle, with `r` running fastest.
     values: Vec<[Vec<f64>; 3]>,
     wall: f64,
+}
+
+impl Grid {
+    /// Classical number of the stretch states of both surfaces below `energy`, at every angle.
+    fn count(&self, jacobi: &Jacobi, energy: f64) -> f64 {
+        let cell = self.steps[0] * self.steps[1];
+        let mass = (jacobi.reduced[0] * jacobi.reduced[1]).sqrt();
+        let depths: Vec<f64> = (self.values.iter())
+            .flat_map(|values| values[..2].iter().flatten())
+            .map(|own| (energy - own).max(0.0))
+            .collect();
+        exact_sum_f64(&depths) * cell * mass / (2.0 * std::f64::consts::PI)
+    }
 }
 
 /// `n x n` kinetic energy on equidistant points.
@@ -633,8 +648,9 @@ impl Pair {
         share(marks[0], 0.5 * (low + high))
     }
 
-    /// The blocks of `list` up to the first one that has no levels on a surface.
-    fn blocks(&self, list: &[usize]) -> Result<Vec<Block>, SiError> {
+    /// The blocks of `list` up to the first one that has no levels on a surface, and with what
+    /// couples them for `coupled`.
+    fn blocks(&self, list: &[usize], coupled: bool) -> Result<Vec<Block>, SiError> {
         type Side = (Vec<f64>, Array2<f64>);
         let functions: Vec<_> = (list.iter())
             .take_while(|k| **k + 4 < self.cosines.len())
@@ -651,7 +667,9 @@ impl Pair {
                     let level = |surface: &Surface| {
                         surface.levels([k, k], &functions[place], self.top.cutoff)
                     };
-                    Ok([level(&self.surfaces[0])?, level(&self.surfaces[1])?])
+                    let [reactant, product] = &self.surfaces;
+                    let (reactant, product) = rayon::join(|| level(reactant), || level(product));
+                    Ok([reactant?, product?])
                 })
                 .collect::<Result<_, SiError>>()?;
             let count = found.len();
@@ -665,7 +683,7 @@ impl Pair {
         let block = |place: usize| {
             let (k, own) = (list[place], &sides[place]);
             let states = [&own[0].1, &own[1].1];
-            let next = (sides.get(place + 1)).filter(|_| list[place + 1] == k + 1);
+            let next = (sides.get(place + 1)).filter(|_| coupled && list[place + 1] == k + 1);
             let next = next.map(|next| {
                 let mut lower = functions[place].slice(s![1.., ..]).to_owned();
                 for (row, mut function) in lower.rows_mut().into_iter().enumerate() {
@@ -913,6 +931,9 @@ fn nothing_meets() -> SiError {
 
 /// The sum with the coupling of all projections, whose blocks are `blocks`.
 fn together(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed, SiError> {
+    if blocks.is_empty() {
+        return Err(nothing_meets());
+    }
     let known = momenta(&MOMENTA, &|j| turned_together(blocks, j, top, beta))?;
     if known.is_empty() {
         return Err(nothing_meets());
@@ -967,36 +988,35 @@ fn apart(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed, S
     ))
 }
 
-/// The blocks of [`PROJECTIONS`], until the last ones add nothing.
+/// The blocks of [`PROJECTIONS`], until the last ones add nothing. Those of one list here are
+/// calculated together, because three are too few for the threads.
 fn listed_blocks(pair: &Pair, beta: f64) -> Result<Vec<Block>, SiError> {
     let mut blocks: Vec<Block> = Vec::new();
-    for group in [
-        &PROJECTIONS[..6],
-        &PROJECTIONS[6..9],
-        &PROJECTIONS[9..12],
-        &PROJECTIONS[12..],
-    ] {
-        let found = pair.blocks(group)?;
-        let open = found.len() == group.len();
-        blocks.extend(found);
-        let ends: Vec<Option<Flux>> = [0, blocks.len().saturating_sub(1)]
-            .into_iter()
-            .filter_map(|place| blocks.get(place))
-            .map(|block| {
-                turned(
-                    std::slice::from_ref(block),
-                    block.projection,
-                    false,
-                    pair.top,
-                    beta,
-                )
-            })
-            .collect::<Result<_, _>>()?;
-        let [Some(first), Some(last)] = ends[..] else {
-            break;
-        };
-        if !open || exp_certified(last.log() - first.log()) < LAST_SHARE {
-            break;
+    for groups in [&[0..6][..], &[6..9, 9..12], &[12..PROJECTIONS.len()]] {
+        let whole = groups[0].start..groups[groups.len() - 1].end;
+        let mut found = pair.blocks(&PROJECTIONS[whole], false)?.into_iter();
+        for group in groups {
+            blocks.extend(found.by_ref().take(group.len()));
+            let ends: Vec<Option<Flux>> = [0, blocks.len().saturating_sub(1)]
+                .into_iter()
+                .filter_map(|place| blocks.get(place))
+                .map(|block| {
+                    turned(
+                        std::slice::from_ref(block),
+                        block.projection,
+                        false,
+                        pair.top,
+                        beta,
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            let [Some(first), Some(last)] = ends[..] else {
+                return Ok(blocks);
+            };
+            let open = blocks.len() == group.end;
+            if !open || exp_certified(last.log() - first.log()) < LAST_SHARE {
+                return Ok(blocks);
+            }
         }
     }
     Ok(blocks)
@@ -1005,7 +1025,7 @@ fn listed_blocks(pair: &Pair, beta: f64) -> Result<Vec<Block>, SiError> {
 /// The blocks with at most [`COUPLED_LEVELS`] levels of a surface, and their highest energy.
 fn coupled_blocks(pair: &Pair, beta: f64) -> Result<(Vec<Block>, Top), SiError> {
     let all: Vec<usize> = (0..pair.cosines.len()).collect();
-    let mut blocks = pair.blocks(&all)?;
+    let mut blocks = pair.blocks(&all, true)?;
     let mut cutoff = pair.top.cutoff;
     for side in 0..2 {
         let mut levels: Vec<f64> = (blocks.iter())
@@ -1027,10 +1047,8 @@ fn coupled_blocks(pair: &Pair, beta: f64) -> Result<(Vec<Block>, Top), SiError> 
     Ok((blocks, pair.top.lowered(cutoff, beta)))
 }
 
-/// Distance in `ln` of the flux with the factor from that with the coupling of the projections, in
-/// a small basis: the larger one of the whole flux and of its part below an energy where that basis
-/// has all levels.
-fn compared(pair: &Pair, beta: f64) -> Result<f64, SiError> {
+/// Highest energy of the small basis of [`compared`], where both surfaces have states below it.
+fn compared_cutoff(pair: &Pair) -> Result<f64, SiError> {
     let mut levels: Vec<f64> = (pair.surfaces.iter())
         .flat_map(|surface| surface.energies.iter().copied())
         .collect();
@@ -1039,8 +1057,31 @@ fn compared(pair: &Pair, beta: f64) -> Result<f64, SiError> {
         .get(COMPARED_BASIS)
         .copied()
         .unwrap_or(pair.top.cutoff);
+    let open = |surface: &Surface| surface.energies.iter().any(|energy| *energy < cutoff);
+    if pair.surfaces.iter().all(open) {
+        Ok(cutoff)
+    } else {
+        Err(one_sided())
+    }
+}
+
+fn one_sided() -> SiError {
+    refuse(format!(
+        "the lowest {COMPARED_BASIS} stretch states are of one surface, so the coupling of the \
+         projections has no estimate"
+    ))
+}
+
+/// Distance in `ln` of the flux with the factor from that with the coupling of the projections, in
+/// a small basis: the larger one of the whole flux and of its part below an energy where that basis
+/// has all levels.
+fn compared(pair: &Pair, beta: f64) -> Result<f64, SiError> {
+    let cutoff = compared_cutoff(pair)?;
     let small = pair.truncated(cutoff, beta);
     let (blocks, top) = coupled_blocks(&small, beta)?;
+    if blocks.is_empty() {
+        return Err(one_sided());
+    }
     let coupled = together(&small, &blocks, top, beta)?;
     let apart = apart(&small, &blocks, top, beta)?;
     let below = (coupled.below - apart.below).abs();
@@ -1171,13 +1212,10 @@ fn whole_sum(pair: &Pair, beta: f64, coupled: Option<bool>) -> Result<Summed, Si
             return together(pair, &blocks, top, beta);
         }
     }
-    let mut sum = apart(pair, &listed_blocks(pair, beta)?, pair.top, beta)?;
     if coupled.is_none() {
-        // The difference in a small basis can be near zero by chance, so the size of the factor
-        // counts too.
-        sum.projections = sum.projections.max(compared(pair, beta)?);
+        compared_cutoff(pair)?;
     }
-    Ok(sum)
+    apart(pair, &listed_blocks(pair, beta)?, pair.top, beta)
 }
 
 impl ThreeAtoms<'_> {
@@ -1418,6 +1456,12 @@ impl ThreeAtoms<'_> {
         let cutoff = self.cutoff(beta, own.above)?;
         let jacobi = &region.jacobi;
         let grid = self.grid(region, cutoff, own)?;
+        let needed = grid.count(jacobi, cutoff - (own.above - own.least).max(0.0) / beta);
+        if needed > HOPELESS * LARGEST_BASIS as f64 {
+            return Err(refuse(format!(
+                "about {needed:.0} stretch states are needed, and at most {LARGEST_BASIS} are taken"
+            )));
+        }
         let mut surfaces = [
             Surface::new(&grid, 0, jacobi, cutoff + own.spare)?,
             Surface::new(&grid, 1, jacobi, cutoff + own.spare)?,
@@ -1492,13 +1536,19 @@ impl ThreeAtoms<'_> {
             ..COARSE
         };
         let coarse = self.pair(&region, beta, &coarse)?;
-        let coarse = whole_sum(&coarse, beta, Some(sum.coupled))?;
+        let (coarse, compared) = rayon::join(
+            || whole_sum(&coarse, beta, Some(sum.coupled)),
+            || (!sum.coupled).then(|| compared(&fine, beta)).transpose(),
+        );
+        let coarse = coarse?;
         let error = StateSumError {
             windows: sum.windows,
             grid: (sum.log - coarse.log).abs(),
             cutoff: sum.cutoff,
             rotation: sum.rotation,
-            projections: sum.projections,
+            // The difference in a small basis can be near zero by chance, so the size of the factor
+            // counts too.
+            projections: sum.projections.max(compared?.unwrap_or(0.0)),
         };
         let partition = self.log_partition(beta)? + ln_certified(wells as f64);
         Ok(StateSum {
@@ -1599,6 +1649,38 @@ mod tests {
         let difference = (coupled - factor).abs();
         assert!(difference > 0.1, "{difference}");
         assert!(compared > 0.9 * difference, "{compared} {difference}");
+    }
+
+    /// Without states of the product in the small basis nothing can be compared there.
+    #[test]
+    fn a_small_basis_of_one_surface_is_refused() {
+        let beta = 1.0 / (KELVIN * 600.0);
+        with_the_bent_molecule(|molecule| {
+            let region = molecule.region(beta).unwrap();
+            let mut pair = molecule.pair(&region, beta, &COARSE).unwrap();
+            compared_cutoff(&pair).unwrap();
+            for energy in &mut pair.surfaces[1].energies {
+                *energy += 1.0;
+            }
+            let error = compared(&pair, beta).unwrap_err().to_string();
+            assert!(error.contains("of one surface"), "{error}");
+        });
+    }
+
+    #[test]
+    fn the_classical_number_of_stretch_states_is_close_to_the_true_one() {
+        let beta = 1.0 / (KELVIN * 600.0);
+        with_the_bent_molecule(|molecule| {
+            let region = molecule.region(beta).unwrap();
+            let cutoff = molecule.cutoff(beta, COARSE.above).unwrap();
+            let grid = molecule.grid(&region, cutoff, &COARSE).unwrap();
+            let found = [0, 1].map(|state| {
+                let surface = Surface::new(&grid, state, &region.jacobi, cutoff).unwrap();
+                surface.energies.len()
+            });
+            let ratio = grid.count(&region.jacobi, cutoff) / (found[0] + found[1]) as f64;
+            assert!((ratio - 1.0).abs() < 0.2, "{ratio}");
+        });
     }
 
     #[test]

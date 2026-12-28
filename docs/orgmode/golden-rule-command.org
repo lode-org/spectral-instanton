@@ -1121,13 +1121,21 @@ The command calculates the two stretches at fixed angles of the bend first. Thei
 | =refusal=                     | Null, or why there is no sum. The row then has the rate of the instanton.                      |
 | =instanton=                   | Status, rate, error and warning that the row has without the sum.                             |
 
-=action=, =channels=, =reach= and the other numbers of the row are those of the instanton. The row is =ok= when the error of the sum is at most 0.3 in $\ln k$ and the reactant is harmonic. The rate is over the harmonic partition function of the reactant, so =warning= says where a vibration of the reactant departs from that by more than a quarter of $k_B T$. The error does not contain this, and also not the error of the surface.
+=action=, =channels=, =reach= and the other numbers of the row are those of the instanton. The row is =ok= when the error of the sum is at most 0.3 in $\ln k$ and the reactant is harmonic. Where a row has =target_met=, it is that of the sum. The rate is over the harmonic partition function of the reactant, so =warning= says where a vibration of the reactant departs from that by more than a quarter of $k_B T$. The error does not contain this, and also not the error of the surface.
 
-Rotation couples the projections of the angular momentum on the line from the third atom to the other two. In the tests this coupling raised the rate by @COUPLING@. The states have it as long as there are at most 2200 stretch states, and 2400 levels of one surface. Above that each geometry has a factor for its classical average. =error.projections= is then the larger of the factor and of its difference from the coupled states in a smaller basis.
+Rotation couples the projections of the angular momentum on the line from the third atom to the other two. In the tests this coupling raised the rate by about a quarter in the median, and at most by 70 %. The states have it as long as there are at most 2200 stretch states, and 2400 levels of one surface. Above that each geometry has a factor for its classical average. =error.projections= is then the larger of the factor and of its difference from the coupled states in a smaller basis.
 
-@TEST@
+The sum was tested on 24 random molecules at 300, 500, 1000 and 2000 K, 12 with a linear and 12 with a bent crossing. Half of them have a zero of the coupling within one thermal width of the lowest crossing. The reference is another program with a finer grid, more states and higher energies. The error held it in all 96 rows, with a largest distance of 0.8 times the error. The median error was 0.16 and the median distance 0.01 in $\ln k$. At 2000 K the median error was 0.40. For three of the molecules a third program in other coordinates and without such a basis has the same flux of the molecule that does not rotate within 0.002 in the logarithm.
 
-@COST@
+A heavier or a hotter molecule has more states. At most 5500 stretch states of both surfaces together are taken, and at most 3 million geometries. Above that the row has a refusal in =state_sum= and keeps the rate of the instanton, and also where the lowest states are all of one surface. With the surface and the masses of the example on eight threads:
+
+| Total mass in u | 300 K   | 500 K   | 1000 K  | 2000 K  |
+|-----------------+---------+---------+---------+---------|
+|             9.1 | 21 s    | 50 s    | 60 s    | 160 s   |
+|            18.1 | 110 s   | 90 s    | 260 s   | refused |
+|            36.3 | refused | refused | refused | refused |
+
+The memory was at most 7 GB. Such a refusal took up to 3 minutes. Set =state_sum = false= for molecules that are too heavy.
 
 ** What the instanton leaves out
 Molecules with two or with more than three atoms have the rate of the instanton, and so have three atoms where the sum over the states is refused. The instanton takes the vibrations as harmonic, apart from [[*The bend of a linear crossing][the bend of a linear crossing]], the coupling at the hop only, and one path. The command looks on the surface how far this holds, and =reach= in a row has what it finds:
@@ -1154,7 +1162,14 @@ The command walks along the floor of the valley, with all stiff vibrations relax
 - A crossing that is not linear, and surfaces that are not from potlibc, keep the harmonic bend. When only one of the crossing and the reactant is linear, they get the factor of [[*A linear and a bent structure in one rate][a linear and a bent structure]].
 
 ** How far off the instanton is in the example
-@TABLE@
+For the example the rates are, in s⁻¹:
+
+| $T$ / K | Sum over the states | Error in $\ln k$ | Instanton | Instanton over sum |
+|---------+---------------------+------------------+-----------+--------------------|
+|     300 | 1.45e4              | 0.11             | 7.08e4    | 4.9                |
+|     500 | 2.88e6              | 0.05             | 9.33e6    | 3.2                |
+|    1000 | 2.80e8              | 0.19             | 3.05e8    | 1.1                |
+|    2000 | 4.20e9              | 0.48             | 1.69e9    | 0.40               |
 
 Two causes are left:
 

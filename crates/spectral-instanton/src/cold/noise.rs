@@ -103,6 +103,11 @@ impl Known {
         }
     }
 
+    /// Whether the search can take a larger target.
+    pub(super) fn may_lift(&self) -> bool {
+        self.asked.is_some()
+    }
+
     /// The noise that has lifted the target.
     pub(super) fn lifted(&self) -> Option<ForceNoise> {
         let asked = self.asked?.target;
@@ -144,6 +149,13 @@ fn in_the_residual(node: f64, grid: &ChirpGrid) -> f64 {
         .map(|(w, rate)| (w / rate).powi(2))
         .sum();
     node * (2.0 * weights).sqrt()
+}
+
+/// The noise that the forces on the path of `local` leave in one coefficient of
+/// its residual.
+pub(super) fn of_the_residual(local: &Local, masses: &[f64]) -> Result<f64, SiError> {
+    let node = weighted_noise(&local.eval.gradient, masses)? / (masses.len() as f64).sqrt();
+    Ok(in_the_residual(node, &local.grid))
 }
 
 fn weighted_noise(gradient: &[f64], masses: &[f64]) -> Result<f64, SiError> {

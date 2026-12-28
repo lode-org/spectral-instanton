@@ -40,13 +40,13 @@ use std::f64::consts::PI;
 
 use super::{
     action_jacobian_with_curvatures, correct_seeded_orbit, crossover, dealias_m, dense_order, dot,
-    native_cosines, norm, finish, null_direction, opening_map, project_symmetric, sector_det,
-    system_motion, system_rotor_for, BorderedSolver, ColdCurvature, ColdGridMap, ColdOptions,
-    ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear, Local, Machine, Point,
-    QuarterSymmetry, RotorModel, SaddleModes, DEPENDENT_GENERATORS, SEEDED_RETRIES,
+    native_cosines, noise, norm, finish, null_direction, opening_map, project_symmetric,
+    sector_det, system_motion, system_rotor_for, BorderedSolver, ColdCurvature, ColdGridMap,
+    ColdOptions, ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear, Local, Machine,
+    Point, QuarterSymmetry, RotorModel, SaddleModes, DEPENDENT_GENERATORS, SEEDED_RETRIES,
 };
 use crate::bend::is_pair;
-use crate::carried::NodalCurvature;
+use crate::carried::{NodalCurvature, NOISE_MARGIN};
 use crate::chirp::{self, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
 use crate::error::SiError;
@@ -561,10 +561,29 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         Variation::of(self.machine, &self.local, self.point.k_count)
     }
 
+    /// Whether noise of the forces alone makes steps of this `length` on a path
+    /// with these `modes`. No step then leads closer to the stationary path. The
+    /// rate judges the orbit that starts here.
+    fn is_noise(&self, modes: &Modes, length: f64) -> Result<bool, SiError> {
+        if length > PASSING {
+            return Ok(false);
+        }
+        let noise = noise::of_the_residual(&self.local, self.machine.system.masses)?;
+        let give = norm(
+            &modes
+                .values
+                .iter()
+                .map(|value| 1.0 / value)
+                .collect::<Vec<_>>(),
+        );
+        Ok(length <= NOISE_MARGIN * noise * give / self.unit)
+    }
+
     /// Goes with Newton steps to the stationary path next to this one, until a
-    /// step is shorter than `shortest`. With `held` the path does not move along
-    /// that direction, and the force along it stays. Steps that do not contract
-    /// are refused: they would lead to some other path.
+    /// step is shorter than `shortest` or [no more than noise](Self::is_noise).
+    /// With `held` the path does not move along that direction, and the force
+    /// along it stays. Steps that do not contract are refused: they would lead to
+    /// some other path.
     fn correct(&mut self, shortest: f64, held: Option<&[f64]>) -> Result<Modes, SiError> {
         let mut measured = false;
         for _ in 0..STEPS {
@@ -596,6 +615,9 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
                     measured = false;
                     continue;
                 }
+            }
+            if self.is_noise(&modes, length)? {
+                return Ok(modes);
             }
             if measured {
                 break;
@@ -1137,7 +1159,8 @@ pub(crate) fn rate_from<P: Pes>(
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     options.curvature = ColdCurvature::Surface;
-    let (orbit, tol) = correct_seeded_orbit(
+    let accuracy = options.accuracy()?;
+    let orbit = correct_seeded_orbit(
         pes,
         system,
         beta,
@@ -1145,10 +1168,11 @@ pub(crate) fn rate_from<P: Pes>(
         start.k_count,
         start.map,
         beta,
-        options.accuracy()?,
+        accuracy,
         SEEDED_RETRIES,
         options.rotors,
     )?;
+    let accuracy = accuracy.beside(orbit.force_noise);
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     finish(
         pes,
@@ -1156,12 +1180,13 @@ pub(crate) fn rate_from<P: Pes>(
             system,
             orbit: &orbit,
             beta,
-            tol,
+            tol: accuracy.share(),
             strict: options.certify.strict,
-            limit: options.ln_kappa_target,
+            limit: accuracy.target,
             principal_axes: options.principal_axes,
             sector_options: sector_det::SectorOptions {
                 fairgrieve_jepson: options.estimate.fairgrieve_jepson,
+                noisy_forces: sector_options.noisy_forces || orbit.force_noise.is_some(),
                 ..sector_options
             },
             symmetry: QuarterSymmetry::HalfPeriod,

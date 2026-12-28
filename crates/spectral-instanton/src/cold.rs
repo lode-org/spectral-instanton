@@ -721,6 +721,14 @@ impl Accuracy {
         target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
     };
 
+    /// The same, or the target that `noise` of the forces allows.
+    fn beside(self, noise: Option<ForceNoise>) -> Self {
+        Self {
+            target: noise.map_or(self.target, |noise| noise.target),
+            ..self
+        }
+    }
+
     /// Allowance of the orbit, and again of the determinant.
     fn share(self) -> f64 {
         if self.strict {
@@ -5594,8 +5602,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             let mut actual = f0 - f1;
             let mut g1 = inf_norm(&trial_local.rq)?;
             let known = self.linear.noise.lifted().is_some();
-            // Inside the target the correction still has to meet it.
-            let unsettled = g1 > target || (g <= target && dz > target);
+            // Inside the target the correction still has to meet it, and noise
+            // below what the target allows can end the descent there, too.
+            let ends_inside =
+                fixed && !strict && !carried && self.linear.noise.may_lift() && !(actual > 0.0);
+            let unsettled = g1 > target || (g <= target && (dz > target || ends_inside));
             if !(g1 <= orbit_hessians::CONTRACTION * g) && (known || unsettled) {
                 let inside = known && g <= self.above_noise(target, limited);
                 if inside || self.notice_noise(&point, &local, g)? {
@@ -8100,11 +8111,9 @@ fn observed_rate<P: Pes>(
         }
     };
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
-    let mut accuracy = options.accuracy()?;
-    if let Some(noise) = orbit.force_noise {
-        accuracy.target = noise.target;
-    }
-    let orbit = with_own_rotor(pes, system, beta, options, orbit)?;
+    let accuracy = options.accuracy()?.beside(orbit.force_noise);
+    let orbit = with_own_rotor(pes, system, beta, options, accuracy, orbit)?;
+    let accuracy = accuracy.beside(orbit.force_noise);
     let tol = accuracy.share();
     let mut sector_options = sector_options;
     if options.estimate.fairgrieve_jepson {
@@ -8142,6 +8151,7 @@ fn with_own_rotor<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
+    accuracy: Accuracy,
     orbit: ColdOrbit,
 ) -> Result<ColdOrbit, SiError> {
     let other = match &orbit.rotor {
@@ -8161,7 +8171,7 @@ fn with_own_rotor<P: Pes>(
         return Ok(orbit);
     }
     options.curvature = ColdCurvature::Surface;
-    let (own, _) = correct_seeded_orbit(
+    let own = correct_seeded_orbit(
         pes,
         system,
         beta,
@@ -8169,7 +8179,7 @@ fn with_own_rotor<P: Pes>(
         orbit.point.k_count,
         orbit.point.map,
         beta,
-        options.accuracy()?,
+        accuracy,
         SEEDED_RETRIES,
         ColdRotors::Any,
     )?;
@@ -8180,6 +8190,15 @@ fn with_own_rotor<P: Pes>(
     Ok(ColdOrbit {
         forces: total(orbit.forces, own.forces)?,
         hvps: total(orbit.hvps, own.hvps)?,
+        // The later search names only noise that asks for more than the first,
+        // and not what the target of the row allows.
+        force_noise: match (own.force_noise, orbit.force_noise) {
+            (Some(more), Some(first)) => Some(ForceNoise {
+                allowed: first.allowed,
+                ..more
+            }),
+            (more, first) => more.or(first),
+        },
         ..own
     })
 }
@@ -8969,7 +8988,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
     };
     let fitted_grid = ChirpGrid::new(fitted, seed_beta, dealias_m(k))?;
     let fitted_coeff = chirp::reproject(&coeff, k, d, &map, &fitted_grid)?;
-    let (orbit, _) = correct_seeded_orbit(
+    let orbit = correct_seeded_orbit(
         pes,
         system,
         beta,
@@ -9006,7 +9025,7 @@ fn correct_seeded_rate<P: Pes>(
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     // One attempt: the callers of the seeded rate fall back on its refusal.
-    let (orbit, tol) = correct_seeded_orbit(
+    let orbit = correct_seeded_orbit(
         pes,
         system,
         beta,
@@ -9018,6 +9037,7 @@ fn correct_seeded_rate<P: Pes>(
         1,
         ColdRotors::Same,
     )?;
+    let accuracy = accuracy.beside(orbit.force_noise);
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     finish(
         pes,
@@ -9025,12 +9045,13 @@ fn correct_seeded_rate<P: Pes>(
             system,
             orbit: &orbit,
             beta,
-            tol,
+            tol: accuracy.share(),
             strict: accuracy.strict,
             limit: accuracy.target,
             principal_axes: false,
             sector_options: sector_det::SectorOptions {
                 fairgrieve_jepson,
+                noisy_forces: orbit.force_noise.is_some(),
                 ..sector_det::SectorOptions::default()
             },
             symmetry: QuarterSymmetry::HalfPeriod,
@@ -9054,7 +9075,7 @@ fn correct_seeded_orbit<P: Pes>(
     accuracy: Accuracy,
     attempts: usize,
     rotors: ColdRotors,
-) -> Result<(ColdOrbit, f64), SiError> {
+) -> Result<ColdOrbit, SiError> {
     let d = system.masses.len();
     if system.x_ts.len() != d || d == 0 {
         return Err(SiError::value("the saddle does not match the masses"));
@@ -9104,7 +9125,10 @@ fn correct_seeded_orbit<P: Pes>(
         last_system_norm: 0.0,
         last_krylov_solver: None,
         solve_guess: None,
-        linear: Linear::default(),
+        linear: Linear {
+            noise: noise::Known::new(accuracy),
+            ..Linear::default()
+        },
         principal_axes: false,
         carry: false,
         reference: None,
@@ -9187,6 +9211,11 @@ fn correct_seeded_orbit<P: Pes>(
         let fine = machine.local(&lifted)?;
         let coarse = lift(&corrected.local.rq, corrected.point.k_count, d, k_new);
         let shift = sup_abs_diff(&fine.rq, &coarse)?;
+        let limited = Some(corrected.point.coeff.len());
+        target = machine.above_noise(target, limited);
+        if shift > target && machine.notice_noise(&lifted, &fine, shift)? {
+            target = machine.above_noise(target, limited);
+        }
         if shift <= target {
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, strict)?;
             break;
@@ -9196,7 +9225,8 @@ fn correct_seeded_orbit<P: Pes>(
         }
         shift_before = shift;
         doublings += 1;
-        target = machine.residual_limit(tol, lifted.coeff.len());
+        let limit = machine.residual_limit(tol, lifted.coeff.len());
+        target = machine.above_noise(limit, Some(lifted.coeff.len()));
         corrected = seeded_correct(
             &mut machine,
             &lifted,
@@ -9230,6 +9260,7 @@ fn correct_seeded_orbit<P: Pes>(
     let newton_steps = machine.newton_steps;
     let newton = machine.newton.clone();
     let rotor = machine.rotor.clone();
+    let force_noise = machine.linear.noise.lifted();
     drop(machine);
     let orbit = ColdOrbit {
         saddle,
@@ -9247,9 +9278,9 @@ fn correct_seeded_orbit<P: Pes>(
         newton_steps,
         newton,
         rung_lams: Vec::new(),
-        force_noise: None,
+        force_noise,
     };
-    Ok((orbit, tol))
+    Ok(orbit)
 }
 
 /// Factor by which a doubling of the cosines lowers the residual that is left

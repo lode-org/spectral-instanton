@@ -523,6 +523,110 @@ noise of up to 0.1 and not 0.01 as a single one: without one of them the rate at
 Where a model changes \(\ln\kappa\) by more than 0.3 the rate is refused. Of the
 anharmonicity of the modes across the path the bar has only \(s\).
 
+**A bend that the orbit makes soft.** A linear path has a doubly degenerate bend.
+Where the barrier is thinner for a bent molecule, the bend costs less action on the
+orbit than at the saddle. With \(\lambda\) its curvature at the saddle and
+\(\lambda_\mathrm{eff}\) the one of the action along the mean of the bend over the
+imaginary time, all other modes relaxed, \(\lambda_\mathrm{eff}\) can fall to zero
+close to the crossover. Then \(h\) has a pole there and no orbit gives it. For
+NH\(_3^+\) + H\(_2\), with a crossover at 150.6 K,
+\(\lambda_\mathrm{eff}/\lambda\) is 0.30 at \(\rho=1.06\) and −0.30 at 1.12.
+
+The two directions of the pair add \(-\ln(\lambda_\mathrm{eff}/\lambda)\) to
+\(\ln\kappa_1\). Taken off, the rest \(h_0\) is smooth. The rate is then the mean over
+the bend \(z\) of the molecule at rest,
+
+\[
+\kappa=\frac{\int\mathrm{d}^2z\;e^{-\beta V(z)}\,P(z)\,
+F\!\left(\rho\,\frac{\omega(z)}{\omega(0)};A(z),h_0(z)\right)}
+{\int\mathrm{d}^2z\;e^{-\beta\lambda z^2/2}} ,
+\]
+
+with \(V\) the energy of the bent saddle, \(P\) the quantum factor of the other modes
+across the path, \(\omega\) the frequency over the barrier and \(F\) the uniform
+formula above.
+
+**The shape at a bend.** \(A(z)\) and \(h_0(z)\) come from orbits with the mean of the
+bend held at \(z\), at \(\rho=1.22\) and 1.36. Their action
+\(S(z)\) gives \(\Delta S(z)=\beta V(z)-S(z)\) and with it \(A(z)\). Their prefactor
+over that of the bent molecule at rest gives \(h_0(z)\). Both enter as the change
+against the straight orbit on the same ring, so that most of the error of the ring
+drops out. The change is taken at five bends, as a polynomial in \(z^2\), and is
+carried on in a line to other temperatures.
+
+**Its error.** The bar of the shift is a sum of what \(\ln\kappa\) changes by, each
+time integrated anew: with a radial rule of lower order, with one of the straight orbits
+left out, with \(A\) constant above the crossover, with the nearer of the two held orbits
+alone, with the finer ring in place of the limit of many beads, and with one of the
+five bends left out. The last one shows a rough surface. The estimate
+`uniform.bar.soft_modes` leaves out both directions of this bend, because it stands for
+the error of a harmonic one. With a threefold axis no term is linear in the bend along the
+path, so the bend takes nothing from the quartic part of the barrier either.
+
+The straight path does not know this shape. On NH\(_3^+\) + H\(_2\) \(h_0\) falls from
+2.7 to below zero with the bend, because a molecule that is already bent has no soft
+bend left. With \(h_0\) and the growth of \(A\) taken from the straight orbits,
+\(\ln\kappa\) is 0.2 too high at 200 K and 2 at 140 K.
+
+**No part counts twice.** The formula with the full \(h\) already holds the change of
+\(\omega\) with the bend. On an orbit held at the bend \(z\) the action is
+\(\beta V(z)-\Delta S(z)\), so that its curvature is
+
+\[
+\beta\lambda_\mathrm{eff}=\beta\lambda-\frac{\mathrm{d}^2\Delta S}{\mathrm{d}z^2},
+\qquad
+-\ln\frac{\lambda_\mathrm{eff}}{\lambda}
+=\ln\frac{\int\mathrm{d}^2z\,e^{-\beta\lambda z^2/2+\Delta S(z)-\Delta S(0)}}
+{\int\mathrm{d}^2z\,e^{-\beta\lambda z^2/2}} .
+\]
+
+Left and right are the same quantity in the harmonic limit: once as the softer bend of
+the orbit, once as the mean over bent molecules with a thinner barrier. The integral
+over \(\omega(z)\) therefore belongs to \(h_0\) and not to \(h\). With \(h\) it stands
+in the rate twice. The integral over \(V\) alone, with \(\omega\) as at the saddle,
+goes with the full \(h\), and is what other rows have at and above the crossover.
+
+**Where this ends.** \(\ln F\) grows with \(\omega\), and \(\omega\) with the bend. The
+mean over the bend exists only while \(\beta V(z)\) grows faster than
+\(\ln F(\rho\,\omega(z)/\omega(0))\). A negative \(\lambda_\mathrm{eff}\) does not
+break this: it says that the integrand rises first, not that it never falls. What
+counts is how far \(\omega\) goes on rising. With \(A\) and \(h_0\) of the straight
+path and \(\rho=1.36\), the limits are these. If \(\omega^2\) grows in proportion to
+the energy of the bend, an energy of \(k_BT_c\) may raise \(\omega\) by up to 48, 28
+and 16 % at \(A=6\), 9 and 14. If \(\omega\) grows exponentially with that energy, the
+limit is 5, 4 and 3 %. Past it the bend is no longer a mode around a straight path, no
+mean of it is bound, and `rate` refuses the row: the integral over the bend has no
+end. It also refuses where the barrier vanishes for a bent molecule, where fewer than
+three straight orbits are found, and where more than the mean of the bend is unstable
+on an orbit. A row that has another value then keeps it without a bar, and says why.
+Below the coldest straight orbit the usual formula takes over.
+
+**When it is used.** Only for a molecule with a doubly degenerate bend, and only if
+\(\lambda_\mathrm{eff}\) is less than half of \(\lambda\) on an orbit at
+\(\rho\le1.36\). All other rows keep their formula. Which one a row has does not depend
+on the other temperatures of the input. From
+\(\rho=1.06\) on, where the integral over the bend along the orbit exists, that
+integral is the value, plus what the uniform formula has beyond the single orbit.
+
+**No first-order correction yet.** `[anharmonic]` gives no corrected value for these
+rows. Its integral over the energy next to the crossover takes the modes across the
+path at each energy, and the mean over the bend here is taken at the temperature. The
+two do not fit together. Tried on H + CH\(_4\) at 300 K, whose bend is not soft, this
+formula with its first order gives \(\ln\kappa=1.65\). The usual one gives 1.88, and
+all orders, sampled, 1.91.
+
+**Test.** Six models of an atom and a rigid rotor with a threefold axis, whose barrier
+frequency rises or falls with the bend, have exact rates from close coupling at six
+temperatures from 0.91 to 2 times that of the crossover. With this formula forced on,
+the largest error of \(\ln\kappa\) is 0.23, and one of the 36 values lay outside its
+bar, by 0.005, when the bar did not have the last two parts yet. The formula with \(h\) and the integral over \(V\) alone is off by up to
+0.44, with 12 values outside. Where \(\omega\) hardly changes with the bend, the usual
+formula is the better one: 0.04 against 0.08 in the root mean square.
+
+NH\(_3^+\) + H\(_2\) on the surface of 2025 has 5.2e-13 cm\(^3\)/s at 300 K, with a bar
+of 0.21 in \(\ln\kappa\), against 5.1e-13 from ring polymers. Across 141 K, where the
+integral along the orbit takes over, neighbouring rows go on smoothly within their bars.
+
 **Checks.** \(\ln\kappa\) of the symmetric Eckart barrier with
 \(\gamma=12\) and a crossover at 300 K:
 

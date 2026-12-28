@@ -3508,6 +3508,33 @@ mod tests {
     }
 
     #[test]
+    fn a_molecule_without_a_path_at_another_time_has_no_rate() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering::Relaxed},
+            Arc,
+        };
+        let fails = Arc::new(AtomicBool::new(false));
+        let broken = fails.clone();
+        let mut molecule = pyramid([LIGHT; 3], true);
+        let surface: EngineEval = Box::new(move |x: &[f64]| {
+            if broken.load(Relaxed) {
+                return Err(SiError::value("the state is lost"));
+            }
+            Ok(springs(x, true))
+        });
+        molecule.engines.as_mut().unwrap().states[1] = RefCell::new(RgpotGate::new(surface));
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 800.0);
+        let cost = &mut Cost::default();
+        let path = instanton(channel, beta, 1e-4).unwrap();
+        let check = channel.check(&path, beta, 1e-4, cost);
+        assert!(channel.beyond(&path, &check, beta, 1e-4, cost).is_ok());
+        fails.store(true, Relaxed);
+        let refusal = channel.beyond(&path, &check, beta, 1e-4, cost).unwrap_err();
+        assert_eq!(refusal.refusal().kind, "no-time-integral");
+    }
+
+    #[test]
     fn a_product_that_flattens_soon_costs_few_calls_of_its_engine() {
         let molecule = flattening_pyramid(1.3, 0.1);
         let row = molecule.thermal_row(800.0, 1e-4);

@@ -6514,12 +6514,11 @@ mod tests {
         quartic::JUMP.set([0.0; 3]);
     }
 
-    /// The rate of a symmetric Eckart barrier that is narrower than the first displacements.
-    #[test]
-    fn a_row_starts_again_with_a_shorter_step() {
-        let config: WorkflowConfig = toml::from_str(
+    /// A symmetric Eckart barrier that is narrower than the first displacements.
+    fn narrow_config(temperatures: &[f64], strictness: Strictness) -> WorkflowConfig {
+        let mut config: WorkflowConfig = toml::from_str(
             r#"
-                temperatures = [900.0, 700.0]
+                temperatures = [900.0]
                 [system]
                 name = "narrow"
                 [pes]
@@ -6529,53 +6528,69 @@ mod tests {
             "#,
         )
         .expect("config");
+        config.temperatures = temperatures.to_vec();
+        config.strictness = strictness;
+        config
+    }
+
+    /// The rows of the narrow barrier and the calls of its engine. The engine fails at
+    /// question `stops` of the monitor.
+    fn narrow_rows(
+        config: &WorkflowConfig,
+        own_step: bool,
+        stops: usize,
+    ) -> (Vec<RateRecord>, u64) {
         // Any run that makes a report to fill.
         let proton: WorkflowConfig = toml::from_str(
             "temperatures = [150.0]\n[system]\nname = \"p\"\n[pes]\nkind = \"proton\"\n",
         )
         .expect("config");
-        let mass = 200.0 * AMU;
         let geometry = Geometry {
             symbols: vec!["Hg".to_string()],
             coordinates_bohr: vec![0.0; 3],
-            masses_au: vec![mass; 3],
+            masses_au: vec![200.0 * AMU; 3],
             cell_angstrom: [0.0; 9],
             periodic_axes: [false; 3],
             fixed: vec![false; 3],
         };
+        let height = quartic::NARROW[0] * EV_TO_HARTREE;
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        let mut surface = quartic::narrow_barrier();
+        surface.own_step = own_step;
+        let (mut gate, handle) = surface_gate(surface, source);
+        let mut report = execute(&proton, WorkflowCommand::Rate).expect("report");
+        report.results.clear();
+        let mut asked = 0;
+        run_generic_monitored(
+            config,
+            WorkflowCommand::Rate,
+            &geometry,
+            height,
+            &mut gate,
+            &mut report,
+            |gate| {
+                asked += 1;
+                let mut stats = engine_stats(gate, &handle);
+                if asked == stops {
+                    stats.failure = Some("the engine stopped".to_string());
+                }
+                stats
+            },
+            |system, beta, products, calls, free| {
+                engine_step_error(&handle, source, system, beta, products, calls, free)
+            },
+        );
+        let calls = lock_engine(&handle).expect("engine").calls;
+        (report.results, calls)
+    }
+
+    #[test]
+    fn a_row_starts_again_with_a_shorter_step() {
+        let config = narrow_config(&[900.0, 700.0], Strictness::Production);
+        let mass = 200.0 * AMU;
         let [height, width] = quartic::NARROW;
         let (height, width) = (height * EV_TO_HARTREE, width * ANGSTROM_TO_BOHR);
-        let run_until = |config: &WorkflowConfig, own_step, stops: usize| {
-            let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
-            let mut surface = quartic::narrow_barrier();
-            surface.own_step = own_step;
-            let (mut gate, handle) = surface_gate(surface, source);
-            let mut report = execute(&proton, WorkflowCommand::Rate).expect("report");
-            report.results.clear();
-            let mut asked = 0;
-            run_generic_monitored(
-                config,
-                WorkflowCommand::Rate,
-                &geometry,
-                height,
-                &mut gate,
-                &mut report,
-                |gate| {
-                    asked += 1;
-                    let mut stats = engine_stats(gate, &handle);
-                    if asked == stops {
-                        stats.failure = Some("the engine stopped".to_string());
-                    }
-                    stats
-                },
-                |system, beta, products, calls, free| {
-                    engine_step_error(&handle, source, system, beta, products, calls, free)
-                },
-            );
-            let calls = lock_engine(&handle).expect("engine").calls;
-            (report.results, calls)
-        };
-        let run = |own_step| run_until(&config, own_step, 0);
+        let run = |own_step| narrow_rows(&config, own_step, 0);
 
         // A jump on the orbit, out of reach of the displacements at the saddle.
         for jump in [
@@ -6603,7 +6618,14 @@ mod tests {
         for wider in [1.0, 1.5] {
             quartic::WIDER.set(wider);
             for row in run(false).0 {
-                let reason = row.refusal.expect("a refusal").reason;
+                // The uniform rate can hold where the plain one is refused.
+                if let Some(rate) = &row.recommended {
+                    let known = known(1.0 / (KB_DEFAULT * row.temperature_k));
+                    let bar = rate.bar.expect("a bar");
+                    assert!((rate.ln_kappa - known).abs() <= bar, "{known}");
+                }
+                let refusal = row.plain_refusal.or(row.refusal).expect("a refusal");
+                let reason = refusal.reason;
                 let cause = if wider > 1.0 {
                     "product_noise"
                 } else {
@@ -6635,23 +6657,26 @@ mod tests {
         quartic::WIDER.set(1.9);
         let colder = |own_step| {
             let row = run(own_step).0.pop().expect("the colder row");
-            (row.ln_kappa, row.refusal)
+            (row.ln_kappa, row.plain_refusal.or(row.refusal))
         };
         let reason = colder(false).1.expect("a refusal").reason;
         assert!(reason.contains("product_noise"), "{reason}");
         let value = colder(true).0.expect("a rate");
         let known = known(1.0 / (KB_DEFAULT * 700.0));
         assert!((value - known).abs() < 6.0e-5, "{value} {known}");
+        quartic::WIDER.set(1.0);
+    }
 
+    #[test]
+    fn a_certified_row_starts_again_with_a_shorter_step() {
+        quartic::WIDER.set(1.9);
+        let certified = narrow_config(&[700.0], Strictness::Certified);
         // A failure that is found where a certified row is refused for noise. Three
         // questions come before the rows.
-        let mut certified = config.clone();
-        certified.temperatures = vec![700.0];
-        certified.strictness = Strictness::Certified;
-        let row = run_until(&certified, false, 4).0.pop().expect("a row");
+        let row = narrow_rows(&certified, false, 4).0.pop().expect("a row");
         let reason = row.refusal.expect("a refusal").reason;
         assert!(reason.contains("the engine stopped"), "{reason}");
-        let row = run_until(&certified, true, 0).0.pop().expect("a row");
+        let row = narrow_rows(&certified, true, 0).0.pop().expect("a row");
         assert_eq!(row.status, "ok");
         assert!(row.evaluations.hvp_step_bohr.is_some());
         quartic::WIDER.set(1.0);

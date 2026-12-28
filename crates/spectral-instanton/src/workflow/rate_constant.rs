@@ -17,6 +17,7 @@ use rgsafemath_core::{exact_sum_f64, gamma};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
+use super::reactant_level::Level;
 use super::saddle::{newton_step, strain, Left};
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
@@ -34,7 +35,7 @@ use crate::{DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, KB_DEFAULT};
 /// CODATA 2018.
 const ATOMIC_UNIT_OF_TIME_S: f64 = 2.418_884_326_585_7e-17;
 /// CODATA 2018.
-const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_20;
+pub(super) const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_20;
 const HARTREE_TO_KCAL_MOL: f64 = 627.509_474;
 
 /// Default of `separation_angstrom`.
@@ -377,30 +378,26 @@ fn all_or_none(key: &str, values: &[(&str, Option<f64>)]) -> Result<bool, SiErro
     )))
 }
 
-/// Put the rate constants of `[rate_constant]` into the report.
+/// Relax the reactants of `[rate_constant]`. `None` where no row has a rate for
+/// them.
 ///
 /// `failure` names a failed surface call, which some surfaces answer with
 /// zeros.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn attach<P: Pes + Send>(
+pub(super) fn solve<P: Pes + Send>(
     config: &WorkflowConfig,
     command: WorkflowCommand,
     geometry: &Geometry,
     saddle_energy: f64,
-    left: &Left,
     pes: &mut P,
-    report: &mut WorkflowReport,
+    report: &WorkflowReport,
     failure: impl FnOnce(&mut P) -> Option<String>,
-) {
-    let Some(settings) = config.rate_constant.as_ref() else {
-        return;
-    };
+) -> Option<Result<Reaction, SiError>> {
+    let settings = config.rate_constant.as_ref()?;
     if command == WorkflowCommand::Orbit
         || !(report.results.iter()).any(|row| crossover::best(row).is_some())
     {
-        return;
+        return None;
     }
-    let unit = settings.unit();
     let mut geometry = geometry.clone();
     if config.pes.kind() == "cbe" {
         // This surface never sees the box of a `.con` file.
@@ -411,10 +408,24 @@ pub(super) fn attach<P: Pes + Send>(
         .map(|row| effective_temperature(config, row.temperature_k))
         .fold(f64::INFINITY, f64::min);
     let accuracy = report.target * KB_DEFAULT * coldest;
-    let mut solved = Reaction::solve(settings, &geometry, saddle_energy, accuracy, pes);
-    if let Some(reason) = failure(pes) {
-        solved = Err(SiError::runtime(reason));
-    }
+    let solved = Reaction::solve(settings, &geometry, saddle_energy, accuracy, pes);
+    Some(match failure(pes) {
+        Some(reason) => Err(SiError::runtime(reason)),
+        None => solved,
+    })
+}
+
+/// Put the rate constants of the solved reactants in every row.
+pub(super) fn attach(
+    config: &WorkflowConfig,
+    left: &Left,
+    solved: Result<Reaction, SiError>,
+    report: &mut WorkflowReport,
+) {
+    let Some(settings) = config.rate_constant.as_ref() else {
+        return;
+    };
+    let unit = settings.unit();
     let constants = solved.and_then(|reaction| {
         let rows = report
             .results
@@ -575,7 +586,7 @@ impl Body {
     }
 }
 
-struct Reaction {
+pub(super) struct Reaction {
     summary: ReactionSummary,
     saddle: Body,
     reactants: Vec<Body>,
@@ -682,6 +693,20 @@ impl Reaction {
             // An extrapolated energy has twice one of them and once another.
             energy_scale: saddle_energy.abs()
                 + if apart.extrapolated { 3.0 } else { 1.0 } * energy.abs(),
+        })
+    }
+
+    /// Energy of the lowest level of two separate reactants. One reactant is
+    /// bound, and its levels are not the energies from one of them up.
+    pub(super) fn lowest_level(&self, saddle_energy: f64) -> Option<Level> {
+        (self.reactants.len() == 2).then(|| {
+            let vibrations = self.reactants.iter().flat_map(|body| &body.curvatures);
+            let zero_point: f64 = vibrations.map(|curvature| 0.5 * curvature.sqrt()).sum();
+            let offsets: f64 = self.reactants.iter().map(|body| body.offset).sum();
+            Level {
+                energy: saddle_energy - self.summary.barrier_hartree + zero_point,
+                bar: self.interaction + offsets,
+            }
         })
     }
 
@@ -1070,10 +1095,15 @@ impl<P: Pes> Pes for Part<'_, P> {
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         self.calls.hvps += 1;
         let jet = self.pes.directional(&self.embed(x), &self.direction(v))?;
+        // A surface with exact products alone returns no higher derivatives.
+        let known = |series: &[f64]| match series {
+            [] => Vec::new(),
+            _ => take(series, self.atoms),
+        };
         Ok(DirectionalProduct {
             value: take(&jet.value, self.atoms),
-            cubic: take(&jet.cubic, self.atoms),
-            quartic: take(&jet.quartic, self.atoms),
+            cubic: known(&jet.cubic),
+            quartic: known(&jet.quartic),
             ..jet
         })
     }

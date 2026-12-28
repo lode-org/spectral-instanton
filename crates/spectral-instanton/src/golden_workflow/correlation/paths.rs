@@ -73,17 +73,22 @@ impl Correlation {
         self.convergent_path()
     }
 
-    /// The path that the integral over the real time belongs to. The refusal says why it does not
-    /// exist.
-    pub fn convergent_path(&self) -> Result<QuadraticPath, SiError> {
-        let converges = |s: f64| self.log_start(s).is_some();
+    /// A time on the product at which the trace converges.
+    pub(super) fn inside(&self) -> Option<f64> {
         // The interval contains a time close to zero or to the whole one, unless both states bend
         // down.
         let small = (1..=HALVINGS).map(|k| 0.5_f64.powi(k));
         let beside = small.flat_map(|part| [part, 1.0 - part, -part, 1.0 + part]);
         let between = (1..INNER_TIMES).map(|k| f64::from(k) / f64::from(INNER_TIMES));
         let mut times = beside.chain(between).map(|part| part * self.beta);
-        let inside = times.find(|s| converges(*s)).ok_or_else(|| {
+        times.find(|s| self.log_start(*s).is_some())
+    }
+
+    /// The path that the integral over the real time belongs to. The refusal says why it does not
+    /// exist.
+    pub fn convergent_path(&self) -> Result<QuadraticPath, SiError> {
+        let converges = |s: f64| self.log_start(s).is_some();
+        let inside = self.inside().ok_or_else(|| {
             SiError::runtime(
                 "the harmonic surfaces have no instanton at this temperature: both bend down, and \
                  the trace over them diverges at every time",

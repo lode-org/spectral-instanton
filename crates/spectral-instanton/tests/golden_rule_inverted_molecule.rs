@@ -1,0 +1,182 @@
+//! `golden-rule` for an inverted crossing between two engines. The rate is an integral over real
+//! time on surfaces that are fitted around the minimum of the reactant.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+
+const BOHR: f64 = 0.529_177_210_903;
+/// Mass of the bond in daltons.
+const MASS: f64 = 1.007_192_7;
+/// The bond is long, so that the turning of the two atoms hardly changes with it.
+const REST: f64 = 60.0;
+/// A well that gets wider towards the crossing, from the second power of the elongation on. An
+/// instanton between real geometries has 0.21 times the exact rate at 526 K.
+const WELL: [f64; 5] = [
+    0.041_179_654_363_346_97,
+    0.041_862_750_486_760_83,
+    0.024_091_675_561_117_003,
+    0.013_779_330_315_952_2,
+    0.004_679_950_509_346_295,
+];
+const LINE: [f64; 2] = [-0.006_247_765_947_821_499, -0.020_129_786_225_802_78];
+const CROSSING: f64 = -1.052_306_537_629_97;
+/// Hartree.
+const COUPLING: f64 = 4e-4;
+const HARTREE_CM1: f64 = 219_474.631_363_2;
+
+fn directory(name: &str) -> PathBuf {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("inverted-{name}"));
+    std::fs::create_dir_all(&directory).expect("create the directory");
+    directory
+}
+
+fn golden_rule(config: &Path) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("golden-rule")
+        .arg(config)
+        .output()
+        .expect("run spectral-instanton");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {errors}"))
+}
+
+/// The two atoms on engines. The product has no result for bonds that are longer by `largest`.
+fn molecule(name: &str, largest: f64, temperatures: &[f64]) -> Value {
+    let place = directory(name);
+    let library = place.join("bond.so");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_polynomial_bond.c");
+    let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&library)
+        .arg(&source)
+        .arg("-lm")
+        .status()
+        .expect("run the C compiler");
+    assert!(built.success());
+    let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
+    for (file, bond) in [("minimum.xyz", REST), ("crossing.xyz", REST + CROSSING)] {
+        write(file, format!("2\n\nH 0 0 0\nD 0 0 {}\n", bond * BOHR));
+    }
+    let text = |terms: &[f64]| {
+        terms
+            .iter()
+            .map(f64::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    write("reactant.txt", format!("{REST} 100 0 0 {}", text(&WELL)));
+    write("product.txt", format!("{REST} {largest} {}", text(&LINE)));
+    write(
+        "config.toml",
+        format!(
+            r#"
+                schema_version = 1
+                temperatures = {temperatures:?}
+                [system]
+                name = "two atoms"
+                [model]
+                kind = "molecule"
+                masses_amu = [{mass}, {mass}]
+                coupling_cm1 = {coupling}
+                [model.surfaces]
+                kind = "rgpot"
+                minimum = "minimum.xyz"
+                crossing = "crossing.xyz"
+                reactant = {{ engine = "{engine}", config = "reactant.txt" }}
+                product = {{ engine = "{engine}", config = "product.txt" }}
+            "#,
+            mass = 2.0 * MASS,
+            coupling = COUPLING * HARTREE_CM1,
+            engine = library.display(),
+        ),
+    );
+    golden_rule(&place.join("config.toml"))
+}
+
+/// The same bond as two states with one coordinate, which has an exact rate.
+fn one_coordinate(temperatures: &[f64]) -> Value {
+    let place = directory("exact");
+    let terms = |first: i32, values: &[f64]| -> Vec<Value> {
+        let of = |(power, value): (i32, &f64)| match power {
+            0 => json!({ "coefficient": value }),
+            _ => json!({ "coefficient": value, "powers": { "x": power } }),
+        };
+        (first..).zip(values).map(of).collect()
+    };
+    let states = json!({
+        "coordinates": ["x"],
+        "states": [
+            { "name": "well", "energy_hartree": terms(2, &WELL), "minima_bohr": [[0.0]] },
+            { "name": "line", "energy_hartree": terms(0, &LINE) },
+        ],
+        "couplings": [{
+            "between": ["well", "line"],
+            "energy_hartree": [{ "coefficient": COUPLING }],
+            "crossings_bohr": [[CROSSING]],
+        }],
+    });
+    std::fs::write(place.join("states.json"), states.to_string()).expect("write");
+    let config = place.join("config.toml");
+    let text = format!(
+        "schema_version = 1\ntemperatures = {temperatures:?}\n[system]\nname = \"one coordinate\"\n\
+         [model]\nkind = \"diabatic\"\nmasses_amu = [{MASS}]\n\
+         [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+         reactant = \"well\"\nproduct = \"line\"\n"
+    );
+    std::fs::write(&config, text).expect("write");
+    golden_rule(&config)
+}
+
+fn number(row: &Value, key: &str) -> f64 {
+    row[key]
+        .as_f64()
+        .unwrap_or_else(|| panic!("{key}: {row:#}"))
+}
+
+#[test]
+fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
+    let temperatures = [1000.0, 526.0, 300.0];
+    let (found, exact) = (
+        molecule("rate", 100.0, &temperatures),
+        one_coordinate(&temperatures),
+    );
+    for (k, row) in found["results"].as_array().unwrap().iter().enumerate() {
+        let exact = number(&exact["results"][k], "exact_rate_per_s");
+        assert_eq!(row["status"], "ok", "{row:#}");
+        let off = (number(row, "rate_per_s") / exact).ln().abs();
+        assert!(
+            off < 0.18 && off < number(row, "ln_rate_error"),
+            "{off}: {row:#}"
+        );
+        assert!(number(row, "ln_rate_error") < 0.5, "{row:#}");
+        // Two for the Hessian of the product, and then one for each geometry of the fit.
+        assert!(number(row, "engine_calls") < 30.0, "{row:#}");
+        let time = &row["time_integral"];
+        let fit = &time["surface_fit"];
+        assert_eq!(row["target_met"], true, "{row:#}");
+        assert!(number(fit, "gradients") >= 4.0, "{row:#}");
+        assert!(number(fit, "ln_error") + number(time, "ln_error") <= number(row, "ln_rate_error"));
+        assert!(time["hop_bohr"].as_array().unwrap().len() == 6, "{row:#}");
+    }
+}
+
+/// The path of the instanton stays where the product has a result, and the fit needs it at the
+/// minimum of the reactant too.
+#[test]
+fn a_product_without_a_result_at_the_reactant_leaves_an_approximate_instanton() {
+    let report = molecule("failing", -0.3, &[526.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "approximate", "{row:#}");
+    assert!(number(row, "rate_per_s") > 0.0);
+    assert!(number(row, "ln_rate_error") > 1.6, "{row:#}");
+    assert_eq!(row["target_met"], false, "{row:#}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("the crossing is inverted"), "{warning}");
+    assert!(
+        row["time_integral"]["refusal"]["reason"].is_string(),
+        "{row:#}"
+    );
+}

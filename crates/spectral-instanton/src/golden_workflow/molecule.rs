@@ -3052,12 +3052,20 @@ impl<'a> Channel<'a> {
         Ok(!(same_sign && last.abs() > 0.5 * quadratic))
     }
 
-    /// Whether the product bends down at the crossing point without a force along the bend, and the
-    /// molecule holds together further out.
+    /// Whether the product bends down at the crossing point without a force along any of the bends,
+    /// and the molecule holds together further out.
+    ///
+    /// The force is tested here and not by [`without_free_bends`], which may also leave out bends
+    /// with a force when the product itself is asked. There is a force when the top along the
+    /// vibration is more than half a quantum above the crossing.
     fn is_held_beyond_a_bend(&self, cost: &mut Cost) -> bool {
-        let surfaces =
-            (self.internal.each_ref()).map(|own| (own.energy, &own.gradient[..], &own.hessian[..]));
-        let is_bent = matches!(without_free_bends(surfaces, true), Ok(Some(_)));
+        let is_bent = Principal::new(&self.internal[1]).is_ok_and(|product| {
+            let modes = product.curvatures.iter().zip(&product.slopes);
+            let mut downward = modes.filter(|(curvature, _)| **curvature < 0.0).peekable();
+            downward.peek().is_some()
+                && product.curvatures.iter().any(|curvature| *curvature >= 0.0)
+                && downward.all(|(curvature, slope)| slope.powi(2) <= (-curvature).powf(1.5))
+        });
         let molecule = self.molecule;
         is_bent
             && molecule.engines.as_ref().is_some_and(|engines| {
@@ -3331,6 +3339,7 @@ mod tests {
     use super::super::fixed_energy::thermal_density;
     use super::super::{csv_cells, fixed_energy, input_range::require_warm, instanton, Model};
     use super::*;
+    use crate::dft::BOHR_PER_ANGSTROM;
     use crate::spin_boson::log_vibrational_partition;
     use crate::workflow::EngineEval;
 
@@ -4504,6 +4513,23 @@ mod tests {
     /// A bent molecule `A B B` with bonds to `A` in the inverted regime. The product bends down by
     /// `bend` where one of them gets longer and the other shorter, and a `wall` holds it or not.
     fn bent_molecule(bend: f64, wall: f64) -> Molecule {
+        springs_between(
+            ("O", 15.994_915),
+            [[0.5, 1.82, 0.1361, 2.9814], [0.4312, 1.7906, 0.162, 3.0857]],
+            [-0.0033, bend, wall],
+            [1.835_201_515_812, 2.888_751_649_319],
+        )
+    }
+
+    /// Springs of the reactant and the product with the constant and the length of both bonds to
+    /// the first atom, and of the distance between the other two. The product has an energy, a bend
+    /// and a wall. The crossing point has the length of the bonds and the distance.
+    fn springs_between(
+        (element, mass): (&str, f64),
+        [reactant, product]: [[f64; 4]; 2],
+        own: [f64; 3],
+        crossing: [f64; 2],
+    ) -> Molecule {
         let surface = |[k, rest, across, apart]: [f64; 4], [zero, bend, wall]: [f64; 3]| {
             move |x: &[f64]| {
                 let (mut energy, mut gradient) = (zero, vec![0.0; 9]);
@@ -4530,17 +4556,12 @@ mod tests {
                 (energy, gradient)
             }
         };
-        let reactant = [0.5, 1.82, 0.1361, 2.9814];
-        let product = [0.4312, 1.7906, 0.162, 3.0857];
         let engine = |springs: [f64; 4], own: [f64; 3]| {
             let surface = surface(springs, own);
             let called: EngineEval = Box::new(move |x: &[f64]| Ok(surface(x)));
             RefCell::new(RgpotGate::new(called))
         };
-        let states = [
-            engine(reactant, [0.0; 3]),
-            engine(product, [-0.0033, bend, wall]),
-        ];
+        let states = [engine(reactant, [0.0; 3]), engine(product, own)];
         let place = |bond: f64, apart: f64| {
             let high = (bond * bond - 0.25 * apart * apart).sqrt();
             vec![
@@ -4555,14 +4576,14 @@ mod tests {
                 high,
             ]
         };
-        let elements: Vec<String> = ["O", "H", "H"].map(String::from).to_vec();
+        let elements: Vec<String> = [element, "H", "H"].map(String::from).to_vec();
         let minimum = place(reactant[1], reactant[3]);
-        let crossing = place(1.835_201_515_812, 2.888_751_649_319);
+        let crossing = place(crossing[0], crossing[1]);
         let at_minimum = State::of_engine(&states[0], &minimum).unwrap();
         let at_crossing =
             [0, 1].map(|state: usize| State::of_engine(&states[state], &crossing).unwrap());
         Molecule::new(
-            &[15.994_915, LIGHT, LIGHT],
+            &[mass, LIGHT, LIGHT],
             (elements.clone(), minimum, at_minimum),
             (elements, crossing, at_crossing),
             Some(Engines::new(states, 0.0, 0)),
@@ -4587,6 +4608,37 @@ mod tests {
         let warning = row.warning.unwrap_or_default();
         assert!(!warning.contains("over real time"), "{warning}");
         assert!(row.rate_per_s.is_some() || row.refusal.is_some());
+    }
+
+    /// The product is held beyond one bend without a force and has a second one with a force. No
+    /// other way to the rate takes such a molecule, so it must not be left out.
+    #[test]
+    fn an_inverted_product_with_a_force_along_a_bend_has_an_integral_over_real_time() {
+        let from_angstrom = |x: f64, z: f64| {
+            let [x, z] = [x, z].map(|part| part * BOHR_PER_ANGSTROM);
+            [(x * x + z * z).sqrt(), 2.0 * x]
+        };
+        let molecule = springs_between(
+            ("N", 14.003_074),
+            [[0.3, 1.9, 0.06, 3.0], [0.3, 2.05, 0.06, 3.1]],
+            [-0.014, -0.08, 0.08],
+            from_angstrom(0.780_724_038_610, 0.569_409_894_711),
+        );
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let product = Principal::new(&channels[0].internal[1]).unwrap();
+        let modes = product.curvatures.iter().zip(&product.slopes);
+        let downward: Vec<bool> = modes
+            .filter(|(curvature, _)| **curvature < 0.0)
+            .map(|(curvature, slope)| slope.powi(2) > (-curvature).powf(1.5))
+            .collect();
+        assert!(downward.contains(&true) && downward.contains(&false));
+        let masses = coordinate_masses(&molecule.masses_amu);
+        let engines = molecule.engines.as_ref().unwrap();
+        let mut cost = Cost::default();
+        assert!(engines.product_holds(&molecule.crossing, &masses, &mut cost));
+
+        assert!(!channels[0].is_held_beyond_a_bend(&mut cost));
+        assert!(molecule.has_time_integral(&channels, &mut cost));
     }
 
     /// The saddle falls apart on one side and has a well on the other. The sign of a vibration

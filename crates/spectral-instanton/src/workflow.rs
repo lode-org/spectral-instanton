@@ -1057,6 +1057,10 @@ impl StoppingBar {
     }
 
     fn compare(&mut self, target: f64, formula: Option<RateFormula>, status: &str) {
+        // `NoisyForces::mark` gave the reason, which the parts do not always show.
+        if status == NOISE_LIMITED && self.above_target.is_some() {
+            return;
+        }
         let Some(total) = self.total else {
             return;
         };
@@ -8681,6 +8685,19 @@ mod tests {
         assert!(reason.contains("at least 4000 times smaller"), "{reason}");
         bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
         assert_eq!((bar.target_met, bar.above_target), (Some(true), None));
+    }
+
+    #[test]
+    fn the_reason_of_a_row_marked_for_noise_stays() {
+        let mut report = certified_run(1.0e-6, 0.0);
+        let row = &mut report.results[0];
+        let marked = row.stopping_bar.above_target.clone();
+        assert!(marked.is_some());
+        for target in [1.0e-4, 1.0] {
+            row.stopping_bar.compare(target, row.formula, row.status);
+            assert_eq!(row.stopping_bar.target_met, Some(false));
+            assert_eq!(row.stopping_bar.above_target, marked);
+        }
     }
 
     #[test]

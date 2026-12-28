@@ -1,6 +1,6 @@
 //! Rows of the `golden-rule` command at a fixed energy.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
-use crate::laplace_inversion::{inverse_laplace_at, AtEnergy, ThermalLog};
+use crate::laplace_inversion::{inverse_laplace_at, inverse_laplace_with_noise, AtEnergy, ThermalLog};
 use crate::nonadiabatic_lobatto::{
     ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck,
 };
@@ -590,7 +590,7 @@ pub(super) fn flux(
     let solve = |elements: &ElementLengths, steps: usize| {
         let mut finer = elements.finer(None);
         let no_value = Cell::new(false);
-        let mut paths: Vec<(f64, LobattoGoldenRate)> = Vec::new();
+        let paths: RefCell<Vec<(f64, LobattoGoldenRate)>> = RefCell::default();
         let of_hessians = Cell::new(0.0_f64);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
             let options = model.options(beta);
@@ -609,7 +609,7 @@ pub(super) fn flux(
             cost.hessians += found.calls.hessians;
             Ok(found)
         };
-        let found = inverse_laplace_at(surface_energy, start, &mut |beta| {
+        let mut sample = |beta: f64| {
             let found = path(beta)?;
             let sample = ThermalLog {
                 log: model.log_internal_flux(&found, beta),
@@ -619,15 +619,17 @@ pub(super) fn flux(
             if !sample.log.is_finite() {
                 no_value.set(true);
             }
-            paths.push((beta, found));
+            paths.borrow_mut().push((beta, found));
             Ok(sample)
-        })
-        .and_then(|at| {
+        };
+        let noise = |beta: f64| model.noise(sampled(&paths.borrow(), beta)?);
+        let found = inverse_laplace_with_noise(surface_energy, start, &mut sample, &noise);
+        let found = found.and_then(|at| {
             let path = path(at.beta)?;
             Ok(Flux {
                 at,
                 path,
-                log_time_factor: log_time_factor(model, &at, &paths, coupling),
+                log_time_factor: log_time_factor(model, &at, &paths.borrow(), coupling),
                 of_hessians: of_hessians.get(),
             })
         });
@@ -645,8 +647,17 @@ pub(super) fn flux(
         (found, finer)
     };
     on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |found| {
-        found.as_ref().map_or(0.0, |flux| flux.at.error)
+        found
+            .as_ref()
+            .map_or(0.0, |flux| flux.at.error_by_samples())
     })?
+}
+
+/// The last path at one of the temperatures of the samples.
+fn sampled(paths: &[(f64, LobattoGoldenRate)], beta: f64) -> Option<&LobattoGoldenRate> {
+    let mut last = paths.iter().rev();
+    last.find(|(sample, _)| *sample == beta)
+        .map(|(_, path)| path)
 }
 
 /// The change of `ln N(E)` when each of its thermal instantons gets the whole integral over the
@@ -660,8 +671,7 @@ fn log_time_factor(
     let betas = at.betas();
     let mut factors = betas;
     for (factor, beta) in factors.iter_mut().zip(betas) {
-        let (_, path) = paths.iter().rev().find(|(sample, _)| *sample == beta)?;
-        *factor = model.log_time_factor(path, beta, coupling)?;
+        *factor = model.log_time_factor(sampled(paths, beta)?, beta, coupling)?;
     }
     Some(at.log_with(factors)? - at.log)
 }

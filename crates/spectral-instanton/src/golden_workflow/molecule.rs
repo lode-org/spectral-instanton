@@ -2992,6 +2992,11 @@ impl ThermalPaths for Channel<'_> {
         path.log_rate_times_zr - self.log_rigid(path, beta) + self.log_rotation(path, beta)
     }
 
+    fn noise(&self, path: &LobattoGoldenRate) -> Option<f64> {
+        let noise = self.molecule.deviation_by_path(path);
+        noise.filter(|noise| noise.is_finite())
+    }
+
     fn log_time_factor(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Option<f64> {
         let (correlation, leading) = self.correlation(path, beta, coupling)?;
         Some(correlation.log_integral(leading.product_time)? - leading.log_integral)
@@ -3732,6 +3737,30 @@ mod tests {
         assert!(fixed_energy::csv_cells(&row)
             .iter()
             .any(|cell| says_why(cell)));
+    }
+
+    /// More noise widens the range of the temperatures, and then takes less of the rate.
+    #[test]
+    fn noise_along_the_paths_widens_the_temperatures_of_an_energy() {
+        let mut molecule = pyramid([LIGHT; 3], true);
+        let mut row = |size: f64| {
+            let noise = |size: f64| HessianNoise {
+                columns: vec![vec![size; 12]; 8],
+            };
+            molecule.engines.as_mut().unwrap().noise = Ok(Some(EngineNoise {
+                minimum: noise(0.0),
+                path: [noise(size), noise(size)],
+            }));
+            molecule.energy_row(9.0, None, 1e-4)
+        };
+        let [exact, little, much] = [0.0, 1e-12, 1e-5].map(&mut row);
+        assert_eq!(little.rate_per_s, exact.rate_per_s);
+        assert_eq!(little.thermal_paths, exact.thermal_paths);
+        assert_eq!(much.thermal_paths, exact.thermal_paths + 2);
+        let distance = (much.rate_per_s.unwrap() / exact.rate_per_s.unwrap()).ln();
+        assert!(distance.abs() < much.ln_error.unwrap(), "{distance}");
+        let bars = [&little, &much].map(|row| row.noise_bar.unwrap());
+        assert!(bars[1] < 1e7 * bars[0], "{bars:?}");
     }
 
     /// A minimum along a soft mode can be gone with the noise. The rate is then as without it, and

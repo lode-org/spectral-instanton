@@ -308,12 +308,12 @@ pub(crate) fn path_sum<P: Pes>(
         out.forces += ring.ring.forces;
         // The steps are as long on every ring, and the first one costs least.
         let before = if last.is_none() {
-            ring.before_last_step(path).transpose()?
+            ring.before_last_step(path, &mut along).transpose()?
         } else {
             None
         };
         if let Some(mut before) = before {
-            noise = (before.sum()?.0.total() - now.total()).abs();
+            noise = (before.sum(&mut along)?.0.total() - now.total()).abs();
             out.hvps += before.ring.hvps;
             out.forces += before.ring.forces;
         }
@@ -480,23 +480,26 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         along: &mut PathDerivatives<'_>,
     ) -> Result<Self, SiError> {
         let mut ring = Ring::new(pes, system, beta, n);
-        let d = ring.d;
         let y = along.beads(n)?;
         let held = match path {
             Path::Orbit { held, .. } => *held,
             Path::Rest(_) | Path::Saddle(..) => Held::Nothing,
         };
-        Self::about(ring, y, held, motions, path)
+        Self::about(ring, y, held, motions, path, along)
     }
 
     /// The path before the last step of its search, where noise ended it.
-    fn before_last_step(self, path: &'m Path<'_>) -> Option<Result<Self, SiError>> {
+    fn before_last_step(
+        self,
+        path: &'m Path<'_>,
+        along: &mut PathDerivatives<'_>,
+    ) -> Option<Result<Self, SiError>> {
         let (y, _) = self.ring.before_last_step(&self.y)?;
         let held = match path {
             Path::Orbit { held, .. } => *held,
             _ => Held::Nothing,
         };
-        Some(Self::about(self.ring, y, held, self.motions, path))
+        Some(Self::about(self.ring, y, held, self.motions, path, along))
     }
 
     /// The sum about the ring `y`.
@@ -506,6 +509,7 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         held: Held<'m>,
         motions: &'m [Generator],
         path: &Path<'_>,
+        along: &mut PathDerivatives<'_>,
     ) -> Result<Self, SiError> {
         let (n, d) = (ring.n, ring.d);
         let (rest, expected) = match path {
@@ -549,8 +553,8 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
                         }
                     })
                     .collect();
-                let along: Vec<f64> = jets.iter().flat_map(|jet| jet.gradient.clone()).collect();
-                border = joined(&along, 1, &border, k);
+                let turned: Vec<f64> = jets.iter().flat_map(|jet| jet.gradient.clone()).collect();
+                border = joined(&turned, 1, &border, k);
                 k += 1;
                 turn = Some((angle, jets));
             }
@@ -1430,11 +1434,14 @@ mod tests {
             calls: 0,
         };
         let first = |surface: &mut Barrier| {
-            let mut ring = Loop::new(surface, &system, beta, 64, &[], &path).expect("ring");
+            let root = vec![MASS.sqrt()];
+            let mut along = PathDerivatives::along(&orbit, root, &[]);
+            let mut ring =
+                Loop::new(surface, &system, beta, 64, &[], &path, &mut along).expect("ring");
             let forces = ring.ring.forces;
-            let sum = ring.sum().expect("sum").0.total();
-            let before = ring.before_last_step(&path).map(|before| {
-                let before = before.expect("ring").sum().expect("sum").0.total();
+            let sum = ring.sum(&mut along).expect("sum").0.total();
+            let before = ring.before_last_step(&path, &mut along).map(|before| {
+                let before = before.expect("ring").sum(&mut along).expect("sum").0.total();
                 (before - sum).abs()
             });
             (sum, forces, before)

@@ -63,6 +63,7 @@ static const surface surfaces[] = {
     {"any-size", 0, {0}},    {"no-charge", 1, {1}},   {"turn", 4, {1, 6, 8, 1}},
     {"free-pair", 2, {1, 1}}, {"three-states", 2, {0, 1}},
     {"tight-bend", 3, {6, 8, 16}}, {"wide-bend", 3, {6, 8, 16}},
+    {"softens", 1, {1}},
 };
 
 /* sech^2 barrier of mass 1 u with opacity 12 at its crossover of 300 K, and two
@@ -312,12 +313,42 @@ static double turn(const double *x, double *force)
     return creal(turn_energy(z));
 }
 
+/* A barrier along x whose mode along y softens away from it, so that the path
+ * leaves the line y = 0 in the cold. */
+static const double top_of_line = 0.018968, half = 0.91544, stiff = 0.018497;
+static const double softening = 0.057392, wall = 0.107294;
+
+static double softens(const double *x, double *force)
+{
+    double well = 1.0 - x[0] * x[0] / (half * half), y2 = x[1] * x[1];
+    force[0] = 4.0 * top_of_line * well * x[0] / (half * half) + 2.0 * softening * x[0] * y2;
+    force[1] = -x[1] * (stiff - 2.0 * softening * x[0] * x[0] + 4.0 * wall * y2);
+    force[2] = -across * x[2];
+    return top_of_line * well * well + 0.5 * across * x[2] * x[2]
+           + y2 * (0.5 * stiff - softening * x[0] * x[0] + wall * y2);
+}
+
+static void softens_product(const double *x, const double *v, double *product)
+{
+    double xx = 4.0 * top_of_line / (half * half) * (3.0 * x[0] * x[0] / (half * half) - 1.0)
+                - 2.0 * softening * x[1] * x[1];
+    double xy = -4.0 * softening * x[0] * x[1];
+    double yy = stiff - 2.0 * softening * x[0] * x[0] + 12.0 * wall * x[1] * x[1];
+    product[0] = xx * v[0] + xy * v[1];
+    product[1] = xy * v[0] + yy * v[1];
+    product[2] = across * v[2];
+}
+
 int potlibc_evaluate(const surface *s, size_t count, const double *x, double *energy, double *force)
 {
     double sech = 1.0 / cosh(x[0] / width());
     (void)count;
     if (is(s, "turn")) {
         *energy = turn(x, force);
+        return SUCCESS;
+    }
+    if (is(s, "softens")) {
+        *energy = softens(x, force);
         return SUCCESS;
     }
     if (is(s, "free-pair")) {
@@ -375,6 +406,10 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         for (int i = 0; i < 12; ++i) {
             product[i] = (behind[i] - ahead[i]) / (2.0 * step);
         }
+        return SUCCESS;
+    }
+    if (is(s, "softens")) {
+        softens_product(x, v, product);
         return SUCCESS;
     }
     if (is(s, "free-pair")) {

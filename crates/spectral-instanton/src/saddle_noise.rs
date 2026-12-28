@@ -90,7 +90,7 @@ impl SaddleNoise {
                     .sum()
             })
             .collect();
-        ProductNoise::of(&changes)
+        ProductNoise::of(&changes, 0.0)
     }
 
     /// The error that the noise leaves in `ln κ` at `beta`, where it keeps a

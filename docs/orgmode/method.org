@@ -216,9 +216,25 @@ $\kappa_G$ is the Gaussian rate of the orbit of index 1: the straight one above 
 
 $\kappa_G$ comes from the same solver as every other rate of the command. The two integrals are taken on one ring polymer, on which most of the bead error cancels between them, and once more with twice the beads. The radius ends where the integrand has fallen by $e^{10}$ from its largest value, to within a factor of $e$, in the direction where it falls most slowly. It uses a Gauss--Jacobi rule with the weight $r$ and the angle a Gauss--Chebyshev rule in $\cos 3\varphi$. The relaxed rings are followed outwards by continuation. A ring that is lost, or whose other modes do not have exactly one negative direction, refuses the integral.
 
+*Noise in the forces.* A relaxed ring is stationary to $10^{-9}$ bohr, and one that is held at a bend or an angle to $10^{-7}$. Noise in the forces can keep the Newton steps longer than that. The search then ends when three steps in a row are shorter than $10^{-5}$ bohr and add up to no more than the longest of them, and the last one is longer than half of that. Steps that only follow the noise do not shrink and get nowhere. Those of a ring that still moves add up, however slowly they shrink. The logarithm of the weight is taken before and after the last of these steps. The largest change on each ring, times $8/3$ for the two weights in the extrapolation of the beads, is part of =integrated.bar.beads=. Rings whose steps stay longer than $10^{-5}$ bohr refuse the integral. The integral over an internal rotation below does the same.
+
 *Which value the command returns.* Above the split =ln_kappa= is the Gaussian rate, as before, and the integrated rate is printed beside it. Below the split =ln_kappa= is the integrated rate, and the Gaussian rate of one bent orbit is printed beside it. The field =formula= names the choice. The returned value jumps at the split. On the CBE surface at 60 K the Gaussian =ln κ= is 71.11 and the integrated one 67.63.
 
 The condition for bent stationary points, $9\gamma^2 \ge 16\kappa\lambda$, and the plane integral of the quartic form are those of the soft-doublet section of [[https://arxiv.org/abs/2612.20344][arXiv:2612.20344]].
+
+* An orbit that straightens
+A bent molecule has three rotations and a straight one has two, with one vibration more. Where the orbit has another shape than the saddle, each has its own rotations and vibrations in the rate, and the ratio of the rotational partition functions keeps a factor $\sqrt{2\pi/\beta}$ or its inverse.
+
+At the temperature where the orbit straightens, the harmonic rate is infinite from both sides: the bend has no curvature there. The integral over the bend is finite. With the amplitude $r$ of the bend in its two directions and all else relaxed, the action is $S_0 + a r^2/2 + b r^4$, and with $D = a^2/(16 b)$ the integral adds to $\ln\kappa$
+
+\[
+\ln\frac{1 + \operatorname{erf}\sqrt{D}}{2} \quad (a < 0,\ \text{bent orbit}), \qquad
+\ln\!\left[\sqrt{\pi D}\, e^{D} \operatorname{erfc}\sqrt{D}\right] \quad (a > 0,\ \text{straight orbit}).
+\]
+
+For a bent orbit $D$ is the action that the bend saves, an eighth of the curvature along the bend times the squared amplitude. For a straight one $b$ comes from the force on a path that is held at the bend where the action has risen by one.
+
+This leaves out how the determinant of the other modes changes along the bend, so the recommended rate adds the size of the shift to its bar. For twelve such pairs of random three-atom molecules it was compared with an integral on a ring of 64 beads that has the determinant at every bend. The harmonic rates are up to 6.1 above that integral, and the moved ones lie within 0.33 of it. Where a second bend is almost as soft as the first the error can be larger than the shift: on a model surface the moved rate was 1.1 too low, with a shift of $-0.3$. A bend whose action falls below the harmonic one ($b < 0$) by more than a first order of 0.3 has no such integral and is refused.
 
 * A rate integrated over an internal rotation
 In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.
@@ -237,7 +253,9 @@ $\kappa_G$ is the Gaussian rate of one orbit and $\int_G$ the Gaussian approxima
 
 $\kappa_G$ comes from the cosine solver, and the ratio of the integrals from one ring polymer and one of twice the beads. The turned rings are found by continuation. The angles form a periodic trapezoidal rule that is doubled until =ln κ= settles, and the new angles of each doubling are the nodes of a Gauss--Chebyshev rule in $\cos\sigma\varphi$.
 
-*Which value the command returns.* When the orbit continued from the saddle has index 1, =ln_kappa= is its Gaussian rate and the integrated one is printed beside it. When that orbit is unstable against the turn (index 2) and the one turned by half a period is stable, =ln_kappa= is the integrated rate and =formula= is =rotation-integrated=.
+*Which value the command returns.* When the orbit continued from the saddle has index 1, =ln_kappa= is its Gaussian rate and the integrated one is printed beside it. When that orbit is unstable against the turn (index 2) =ln_kappa= is the integrated rate and =formula= is =rotation-integrated=. $\kappa_G$ then belongs to the orbit turned by half a period. Where that one is unstable too, as between two planar orbits, it belongs to the stable orbit of lowest action at another angle.
+
+*Angles without an orbit.* The barrier can be flatter at one angle than at another, so each angle has a crossover of its own. At a temperature between them the ring shrinks to a point on part of the turn. That part has no instanton rate, and the integral is refused with the angle where it begins.
 
 * Stopping
 The default target for the adaptive spectral calculation is =1e-7= in =ln κ=. The orbit receives half of it. The determinant has a separate convergence estimate, reported as =stopping_bar.continuum_estimate=. Neither estimate bounds model error or the semiclassical approximation. The =stopping_bar= fields of the output record what each part reached. The [[file:limitations.org][limitations]] page says what those numbers do and do not cover.

@@ -2,6 +2,8 @@
 //! Reference BLAS is the serial paper path. Set a threaded BLAS to one thread
 //! before a timed run if the process is not linked to the reference library.
 
+use faer::c64;
+
 use crate::error::{SiError, SpdRefusal};
 use crate::outward::{div_up, neg_ln_one_minus_up};
 
@@ -969,6 +971,168 @@ pub fn solve_symmetric(factor: &SymFactor, rhs: &[f64]) -> Result<Vec<f64>, SiEr
     Ok(solved)
 }
 
+/// `A = Q T Q^T` of a symmetric matrix with the orthogonal `Q` as reflections and the
+/// tridiagonal `T`. It has the solutions with every shift of `A` for less than its eigenvectors.
+pub(crate) struct Tridiagonal {
+    n: usize,
+    reflections: Vec<f64>,
+    scales: Vec<f64>,
+    diagonal: Vec<f64>,
+    beside: Vec<f64>,
+}
+
+impl Tridiagonal {
+    pub(crate) fn new(a: ndarray::Array2<f64>) -> Result<Self, SiError> {
+        let n = a.nrows();
+        let order = i32::try_from(n)
+            .map_err(|_| SiError::value("symmetric tridiagonal dimension overflows"))?;
+        if n == 0 || a.ncols() != n {
+            return Err(SiError::value("symmetric tridiagonal length"));
+        }
+        if a.iter().any(|v| !v.is_finite()) {
+            return Err(SiError::value("symmetric tridiagonal input is not finite"));
+        }
+        // The matrix is symmetric, so its rows are its columns.
+        let mut reflections = into_row_major(a);
+        let (mut diagonal, mut beside) = (vec![0.0; n], vec![0.0; n - 1]);
+        let mut scales = vec![0.0; n - 1];
+        let mut info = 0i32;
+        let mut reduce = |work: &mut [f64], length: i32| unsafe {
+            lapack::dsytrd(
+                b'L',
+                order,
+                &mut reflections,
+                order,
+                &mut diagonal,
+                &mut beside,
+                &mut scales,
+                work,
+                length,
+                &mut info,
+            );
+        };
+        let mut best = [0.0];
+        reduce(&mut best, -1);
+        let length = best[0].max(1.0) as i32;
+        reduce(&mut vec![0.0; length as usize], length);
+        if info != 0 {
+            return Err(SiError::runtime(format!("dsytrd info {info}")));
+        }
+        Ok(Self {
+            n,
+            reflections,
+            scales,
+            diagonal,
+            beside,
+        })
+    }
+
+    fn turned(&self, transposed: u8, vector: &[f64]) -> Result<Vec<f64>, SiError> {
+        if vector.len() != self.n {
+            return Err(SiError::value("symmetric tridiagonal vector length"));
+        }
+        let (order, mut turned, mut info) = (self.n as i32, vector.to_vec(), 0i32);
+        let mut work = [0.0];
+        unsafe {
+            lapack::dormtr(
+                b'L',
+                b'L',
+                transposed,
+                order,
+                1,
+                &self.reflections,
+                order,
+                &self.scales,
+                &mut turned,
+                order,
+                &mut work,
+                1,
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return Err(SiError::runtime(format!("dormtr info {info}")));
+        }
+        Ok(turned)
+    }
+
+    /// `Q^T x`.
+    pub(crate) fn inward(&self, x: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.turned(b'T', x)
+    }
+
+    /// `Q x`.
+    pub(crate) fn outward(&self, x: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.turned(b'N', x)
+    }
+
+    /// The smallest and the largest absolute eigenvalue.
+    pub(crate) fn extremes(&self) -> Result<[f64; 2], SiError> {
+        let (mut values, mut beside) = (self.diagonal.clone(), self.beside.clone());
+        let mut info = 0i32;
+        unsafe {
+            lapack::dsterf(self.n as i32, &mut values, &mut beside, &mut info);
+        }
+        if info != 0 {
+            return Err(SiError::runtime(format!("dsterf info {info}")));
+        }
+        let sizes = values.iter().map(|value| value.abs());
+        Ok(sizes.fold([f64::INFINITY, 0.0], |[low, high], size| {
+            [low.min(size), high.max(size)]
+        }))
+    }
+
+    /// `T x`.
+    pub(crate) fn times(&self, x: &[f64]) -> Vec<f64> {
+        let mut product: Vec<f64> = self.diagonal.iter().zip(x).map(|(d, x)| d * x).collect();
+        for (k, value) in self.beside.iter().enumerate() {
+            product[k] += value * x[k + 1];
+            product[k + 1] += value * x[k];
+        }
+        product
+    }
+
+    /// `(T - i shift)^-1 x`, by elimination with row interchanges.
+    pub(crate) fn resolvent(&self, shift: f64, x: &[f64]) -> Vec<c64> {
+        let n = self.n;
+        let zero = c64::new(0.0, 0.0);
+        let mut solved: Vec<c64> = x.iter().map(|&value| c64::new(value, 0.0)).collect();
+        // Rows of the upper triangle: the diagonal and the two entries to its right.
+        let mut upper = vec![[zero; 3]; n];
+        let entry = |k: usize| {
+            self.beside
+                .get(k)
+                .map_or(zero, |&value| c64::new(value, 0.0))
+        };
+        let mut row = [c64::new(self.diagonal[0], -shift), entry(0), zero];
+        for k in 0..n - 1 {
+            let mut below = [
+                entry(k),
+                c64::new(self.diagonal[k + 1], -shift),
+                entry(k + 1),
+            ];
+            if below[0].norm_sqr() > row[0].norm_sqr() {
+                std::mem::swap(&mut row, &mut below);
+                solved.swap(k, k + 1);
+            }
+            let share = below[0] / row[0];
+            upper[k] = row;
+            row = [below[1] - share * row[1], below[2] - share * row[2], zero];
+            let above = solved[k];
+            solved[k + 1] -= share * above;
+        }
+        upper[n - 1] = row;
+        for k in (0..n).rev() {
+            let mut rest = solved[k];
+            for (value, right) in upper[k][1..].iter().zip(k + 1..n) {
+                rest -= *value * solved[right];
+            }
+            solved[k] = rest / upper[k][0];
+        }
+        solved
+    }
+}
+
 /// Cholesky factor `A = L Lᵀ` of a symmetric positive definite matrix.
 #[derive(Debug, Clone)]
 pub struct SpdFactor {
@@ -1600,6 +1764,48 @@ pub fn cancelled_shift_logdet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tridiagonal_form_has_the_solutions_with_every_shift() {
+        // One, two and nine rows. The last matrix has the eigenvalue zero.
+        for n in [1, 2, 9] {
+            let factor = |i: usize, k: usize| (1.7 * i as f64 + 0.9 * (k * k) as f64).sin();
+            let a = ndarray::Array2::from_shape_fn((n, n), |(i, j)| {
+                let sign = |k: usize| if k % 2 == 0 { 1.0 } else { -0.5 };
+                (0..n.min(8))
+                    .map(|k| sign(k) * factor(i, k) * factor(j, k))
+                    .sum::<f64>()
+            });
+            let form = Tridiagonal::new(a.clone()).unwrap();
+            let x: Vec<f64> = (0..n).map(|i| (0.4 + i as f64).cos()).collect();
+            let inward = form.inward(&x).unwrap();
+            let close = |a: &[f64], b: &[f64]| {
+                assert!(
+                    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-11),
+                    "{a:?} {b:?}"
+                );
+            };
+            close(&form.outward(&inward).unwrap(), &x);
+            let product = form.outward(&form.times(&inward)).unwrap();
+            close(&product, &a.dot(&ndarray::arr1(&x)).to_vec());
+            let values = eigvalsh(&into_row_major(a.clone()), n).unwrap();
+            let sizes = values.iter().map(|value| value.abs());
+            let [low, high] = form.extremes().unwrap();
+            assert!((low - sizes.clone().fold(f64::MAX, f64::min)).abs() < 1e-13);
+            assert!((high - sizes.fold(0.0, f64::max)).abs() < 1e-13);
+            for shift in [0.3, 1e-3] {
+                // `(A - i s) (u + i v) = x`.
+                let solved = form.resolvent(shift, &inward);
+                let part = |of: fn(&c64) -> f64| {
+                    let along: Vec<f64> = solved.iter().map(of).collect();
+                    ndarray::Array1::from(form.outward(&along).unwrap())
+                };
+                let (u, v) = (part(|value| value.re), part(|value| value.im));
+                close(&(a.dot(&u) + &v * shift).to_vec(), &x);
+                close(&(a.dot(&v) - &u * shift).to_vec(), &vec![0.0; n]);
+            }
+        }
+    }
 
     #[test]
     fn a_determinant_bar_is_not_below_the_logarithm_it_bounds() {

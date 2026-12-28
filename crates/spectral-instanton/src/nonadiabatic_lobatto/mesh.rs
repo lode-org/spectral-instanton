@@ -888,4 +888,8 @@ impl<R: Pes, P: Pes> DiscreteAction for LobattoAction<'_, R, P> {
             .then(|| self.mesh.rigid_basis(z, &self.pair.masses))
             .transpose()
     }
+
+    fn has_exact_hessian(&self) -> bool {
+        matches!(self.curvature, Curvature::Surface)
+    }
 }

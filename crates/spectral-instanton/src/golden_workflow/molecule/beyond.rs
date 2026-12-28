@@ -233,10 +233,7 @@ impl Channel<'_> {
             .flatten()
             .into_iter()
             .chain([Start::of_path(path, beta)]);
-        starts.find_map(|start| {
-            self.lifted(lift, start, beta, coupling, &options, None)
-                .ok()
-        })
+        starts.find_map(|start| self.lifted(lift, start, beta, coupling, &options).ok())
     }
 
     /// The rate beyond the instanton. A refusal says that the molecule has no rate, because it

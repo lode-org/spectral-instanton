@@ -7647,14 +7647,7 @@ pub(crate) fn orbit_rate<P: Pes>(
     sector_options: sector_det::SectorOptions,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    // Atoms that change places say where the reflection is. A model has none.
-    let shoots = options.fluctuation == ColdFluctuation::Shooting
-        && options.determinant == ColdDeterminant::UniformStormer;
-    let symmetry = if system.molecule && shoots {
-        QuarterSymmetry::Auto
-    } else {
-        QuarterSymmetry::HalfPeriod
-    };
+    let symmetry = symmetry_of(system, options);
     observed_rate(
         pes,
         system,
@@ -7670,6 +7663,17 @@ pub(crate) fn orbit_rate<P: Pes>(
         observe,
     )
     .map(|(rate, _)| rate)
+}
+
+/// Atoms that change places say where the reflection is. A model has none.
+fn symmetry_of(system: &ColdSystem<'_>, options: &ColdOptions<'_>) -> QuarterSymmetry {
+    let shoots = options.fluctuation == ColdFluctuation::Shooting
+        && options.determinant == ColdDeterminant::UniformStormer;
+    if system.molecule && shoots {
+        QuarterSymmetry::Auto
+    } else {
+        QuarterSymmetry::HalfPeriod
+    }
 }
 
 /// Forwards every call to `inner` and counts gradients and Hessian-vector

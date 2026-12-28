@@ -255,17 +255,16 @@ fn the_lowest_level_of_a_single_bond_has_most_of_the_thermal_rate() {
 }
 
 /// The error holds what the noise of the forces does, and without noise it is as narrow as
-/// that of the path. At an energy the noise also selects the temperatures of the paths, and moves
-/// all rates to one side with it.
+/// that of the path.
 #[test]
 fn the_error_holds_the_noise_of_the_forces() {
-    for (kind, rows, log, error, levels, seeds) in [
+    for (kind, rows, log, error, noise, seeds) in [
         (
             "thermal",
             "temperatures = [200.0]",
             "ln_rate",
             "ln_rate_error",
-            &[1e-5][..],
+            1e-5,
             12,
         ),
         (
@@ -273,7 +272,16 @@ fn the_error_holds_the_noise_of_the_forces() {
             "energies_kcal_mol = [5.0]",
             "ln_cumulative_probability",
             "ln_error",
-            &[1e-6, 3e-6],
+            1e-6,
+            12,
+        ),
+        // So much noise takes the wide range of temperatures, which the overlap does not need.
+        (
+            "energy",
+            "energies_kcal_mol = [5.0]",
+            "ln_cumulative_probability",
+            "ln_error",
+            1e-5,
             12,
         ),
     ] {
@@ -286,18 +294,16 @@ fn the_error_holds_the_noise_of_the_forces() {
         };
         let [exact, narrow, rounding] = row(0.0, 0);
         assert!(rounding < 1e-2 * narrow, "{kind}: {rounding:e} {narrow:e}");
-        for noise in levels {
-            let found: Vec<[f64; 3]> = (1..=seeds).map(|seed| row(*noise, seed)).collect();
-            for [log, error, bar] in &found {
-                assert!((log - exact).abs() <= *error, "{kind}: {log} {error:e}");
-                assert!(bar < error, "{kind}: {bar:e} {error:e}");
-            }
-            let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {
-                (found.iter().map(|row| values(row).powi(2)).sum::<f64>() / seeds as f64).sqrt()
-            };
-            // The bar is three times the standard deviation.
-            let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
-            assert!((1.5..8.0).contains(&ratio), "{kind} {noise:e}: {ratio}");
+        let found: Vec<[f64; 3]> = (1..=seeds).map(|seed| row(noise, seed)).collect();
+        for [log, error, bar] in &found {
+            assert!((log - exact).abs() <= *bar, "{kind}: {log} {bar:e}");
+            assert!(bar < error, "{kind}: {bar:e} {error:e}");
         }
+        let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {
+            (found.iter().map(|row| values(row).powi(2)).sum::<f64>() / seeds as f64).sqrt()
+        };
+        // The bar is three times the standard deviation.
+        let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
+        assert!((1.5..8.0).contains(&ratio), "{kind} {noise:e}: {ratio}");
     }
 }

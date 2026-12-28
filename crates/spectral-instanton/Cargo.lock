@@ -1904,7 +1904,8 @@ dependencies = [
 [[package]]
 name = "rgsafemath-core"
 version = "0.14.1"
-source = "git+https://github.com/OmniPotentRPC/rgsafemath?rev=e98eb974bcff7d5313d741712b4d30a78e419d67#e98eb974bcff7d5313d741712b4d30a78e419d67"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "629127cbcc4c5be13c2b6bc50e96da0e5214993e27314284c12d879bd632c0ce"
 dependencies = [
  "ndarray",
 ]

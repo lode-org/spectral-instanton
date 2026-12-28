@@ -240,8 +240,3 @@ crate-type = ["cdylib"]
 # An independent reference for the elementary functions.
 libm = "=0.2.16"
 serde_json = "1.0.154"
-
-# No release of rgsafemath has the kernels of an angle in radians, of the
-# hyperbolic functions and of powers. This revision has them.
-[patch.crates-io]
-rgsafemath-core = { git = "https://github.com/OmniPotentRPC/rgsafemath", rev = "e98eb974bcff7d5313d741712b4d30a78e419d67" }

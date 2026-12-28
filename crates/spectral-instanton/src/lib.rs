@@ -36,6 +36,7 @@ pub mod cbe_ring;
 pub mod flags;
 mod certified_math;
 mod climb;
+mod force_jump;
 mod forcegate;
 mod index;
 mod interpolated;
@@ -82,6 +83,7 @@ pub use orbit_hessians::OrbitRoute;
 mod counter;
 mod dct;
 mod fft;
+mod saddle_noise;
 mod sector_det;
 mod transverse_gy;
 pub use bordered::{
@@ -100,8 +102,8 @@ pub use cold::{
     cold_orbit_from_uniform, jacobi_orbit, read_cold_ladder_checkpoint,
     write_cold_ladder_checkpoint, AmplitudeMode, CarriedFallback, CertifyOptions, ChirpedOrbit,
     ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap,
-    ColdRotors, ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate,
-    ColdSystem, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry,
+    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdRotors,
+    ColdSystem, ForceNoise, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry,
     StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
@@ -112,6 +114,7 @@ pub use rgmin::EisenstatWalker;
 mod detprime;
 pub mod dft;
 mod doublewell;
+mod energy_fit;
 mod error;
 #[cfg(feature = "certify_mpfr")]
 pub mod mpfr_cheb;

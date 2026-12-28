@@ -34,7 +34,7 @@ Raises:
 - =ValueError= for an unknown =command= or =format=;
 - =RuntimeError= when the configuration cannot be read or the run cannot start, with the message the command would print.
 
-A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows.
+A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for.
 
 #+begin_src python
 import json
@@ -44,7 +44,7 @@ report = json.loads(
     spectral_instanton.run("examples/config/eckart.toml", command="rate")
 )
 for row in report["results"]:
-    if row["status"] == "ok":
+    if row["status"] != "refused":
         best = row["recommended"]
         print(row["temperature_k"], best["ln_kappa"], best["bar"], best["formula"])
     else:

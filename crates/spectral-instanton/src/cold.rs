@@ -29771,8 +29771,8 @@ pub(crate) mod tests {
         well: CoupledWell,
         /// Relative difference of the two ways.
         apart: f64,
-        /// Products of the second way before the one that fails.
-        fails_after: Option<usize>,
+        /// Products of the second way before those that fail, and how many fail.
+        fails_after: Option<(usize, usize)>,
     }
 
     impl Pes for TwiceMeasured {
@@ -29805,10 +29805,11 @@ pub(crate) mod tests {
             x: &[f64],
             v: &[f64],
         ) -> Result<Option<Vec<f64>>, SiError> {
-            if let Some(left) = self.fails_after.as_mut() {
-                let failed = *left == 0;
-                *left = left.wrapping_sub(1);
-                if failed {
+            if let Some((before, failures)) = self.fails_after.as_mut() {
+                if *before > 0 {
+                    *before -= 1;
+                } else if *failures > 0 {
+                    *failures -= 1;
                     return Err(SiError::runtime("no answer"));
                 }
             }
@@ -29893,7 +29894,7 @@ pub(crate) mod tests {
             );
         }
 
-        // One failure at any of these products leaves the rate as it is.
+        // Failures from any of these products on leave the rate as it is.
         let mut pes = TwiceMeasured {
             well: CoupledWell::new(1.0),
             apart: 1.0e-4,
@@ -29912,7 +29913,7 @@ pub(crate) mod tests {
             .expect("no product fails");
         let mut places = Vec::new();
         for at in 0.. {
-            pes.fails_after = Some(at);
+            pes.fails_after = Some((at, usize::MAX));
             let failed = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
             assert_eq!(failed.log_kappa.to_bits(), rate.log_kappa.to_bits());
             assert_eq!(failed.bar.to_bits(), rate.bar.to_bits());
@@ -29931,6 +29932,16 @@ pub(crate) mod tests {
         assert!(
             places.len() > 3 && places.iter().rposition(|saddle| !saddle) == Some(places.len() - 3)
         );
+
+        // The determinant is measured again after one failure.
+        for at in 0..places.len() - 2 {
+            pes.fails_after = Some((at, 1));
+            let failed = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
+            assert_eq!(failed.log_kappa.to_bits(), rate.log_kappa.to_bits());
+            assert_eq!(failed.bar.to_bits(), rate.bar.to_bits());
+            let change = failed.product_change.expect("a second way");
+            assert_eq!(change.expect("a change").to_bits(), found.to_bits());
+        }
         Ok(())
     }
 

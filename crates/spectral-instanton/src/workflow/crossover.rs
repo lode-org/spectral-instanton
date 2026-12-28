@@ -17,6 +17,7 @@ use crate::cold::CountedPes;
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
 use crate::loose_modes::LooseModes;
+use crate::rotation::angle_slope;
 use crate::uniform_rate::{crossover_beta_of, known_saddle, SolvedOrbit};
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
@@ -139,6 +140,9 @@ pub struct UniformSummary {
     /// bars. No formula is chosen by it either.
     #[serde(skip)]
     pub soft_modes: Option<Result<f64, String>>,
+    /// The same without the mode of the internal rotation of the configuration.
+    #[serde(skip)]
+    pub beside_rotation: Option<Result<f64, String>>,
 }
 
 /// An estimate, not a bound. Of the anharmonicity of the modes across the path
@@ -702,12 +706,18 @@ pub(super) fn add_uniform<P: Pes>(
     if report.results.iter().any(wants) {
         let (loose, calls) = counted(pes, monitor, |pes| LooseModes::new(pes, system, &modes));
         summary.count(calls);
+        let turn = config.internal_rotation.as_ref();
+        let slope = turn.and_then(|turn| angle_slope(turn, system.x_ts));
         for row in report.results.iter_mut().filter(|row| wants(row)) {
             let beta = beta_of(row);
-            let size = loose.as_ref().map_err(|error| error.to_string());
-            let size = size.and_then(|loose| loose.size(beta).map_err(|error| error.to_string()));
+            let read = |size: &dyn Fn(&LooseModes) -> Result<f64, SiError>| {
+                let loose = loose.as_ref().map_err(|error| error.to_string())?;
+                size(loose).map_err(|error| error.to_string())
+            };
             if let Some(uniform) = &mut row.uniform {
-                uniform.soft_modes = Some(size);
+                uniform.soft_modes = Some(read(&|loose| loose.size(beta)));
+                uniform.beside_rotation =
+                    (slope.as_ref()).map(|slope| read(&|loose| loose.size_beside(beta, slope)));
             }
         }
     }
@@ -806,6 +816,10 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
             uniform.bar.soft_modes = part;
             uniform.bar.total = uniform.bar.total.zip(part).map(|(bar, part)| bar + part);
         }
+        if let (Some(turn), Some(Ok(part))) = (&mut row.internal_rotation, &uniform.beside_rotation)
+        {
+            turn.other_soft_modes = turn.integrated.ln_kappa.map(|_| *part);
+        }
     }
     row.forget_bars();
 }
@@ -842,10 +856,20 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     forget_bar(row);
 }
 
+/// Whether the row recommends the integral over an internal rotation as it is, on
+/// top of the plain rate.
+fn rests_on_rotation(row: &RateRecord) -> bool {
+    let best = row.recommended.as_ref();
+    best.is_some_and(|best| best.formula == Formula::RotationIntegrated)
+}
+
 /// What the soft modes at the saddle add to the bar of a uniform rate.
 fn soft_part(row: &RateRecord) -> Option<Result<f64, &str>> {
-    let size = row.uniform.as_ref()?.soft_modes.as_ref()?;
-    Some(size.as_ref().map(|size| *size).map_err(String::as_str))
+    row.uniform.as_ref()?.soft_modes.as_ref().map(borrowed)
+}
+
+fn borrowed(size: &Result<f64, String>) -> Result<f64, &str> {
+    size.as_ref().map(|size| *size).map_err(String::as_str)
 }
 
 /// Whether the row recommends a rate whose bar has the part of the soft modes.
@@ -864,8 +888,21 @@ fn rests_on_uniform(row: &RateRecord) -> bool {
 /// warning says so first. A rate with the integral over a bend or an internal
 /// rotation gets it too: the orbits of the family have a part of what the integral
 /// takes off, and with a bend it was up to 0.4 too low.
+///
+/// The integral over a rotation on top of the plain rate needs no orbit of the
+/// family. It holds the potential of the rotated mode and the path that relaxes in
+/// it, so the part of that mode would count twice. The other soft modes are as
+/// harmonic in it as in any other rate, and their part is in its bar.
 fn charge_soft_modes(row: &mut RateRecord) {
-    let Some(size) = soft_part(row).filter(|_| rests_on_uniform(row)) else {
+    let beside = || (row.uniform.as_ref()?.beside_rotation.as_ref()).map(borrowed);
+    let size = if rests_on_uniform(row) {
+        soft_part(row)
+    } else if rests_on_rotation(row) {
+        beside()
+    } else {
+        None
+    };
+    let Some(size) = size else {
         return;
     };
     let unknown = size.err().map(unknown_soft_modes);
@@ -2088,6 +2125,62 @@ pub(super) mod tests {
         );
         let (own, ..) = settled(Ok(0.7), Formula::UniformRotationIntegrated, 0.9, None);
         near(own, 0.8);
+    }
+
+    /// The integral on top of the plain rate holds the rotated mode, and has the
+    /// others harmonic. On top of the uniform rate the part of every mode counts.
+    #[test]
+    fn a_rate_over_a_rotation_has_the_part_of_the_other_soft_modes() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [300.0]
+                [system]
+                name = "turn"
+                molecule = true
+                [internal_rotation]
+                axis = [0, 1]
+                rotor = [2]
+                frame = [3]
+                [pes]
+                kind = "rgpot"
+                engine = "libengine.so"
+                config = "none"
+            "#,
+        )
+        .expect("config");
+        let settled = |formula, other: Result<f64, String>| {
+            let mut row = row(2.0, 2.0);
+            row.bend = None;
+            let mut turn = RotationSummary::default();
+            turn.integrated.ln_kappa = Some(2.0);
+            turn.integrated.bar.total = Some(0.01);
+            row.internal_rotation = Some(turn);
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(1.5),
+                temperature_ratio: 0.5,
+                soft_modes: Some(Ok(0.7)),
+                beside_rotation: Some(other),
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(formula, 1.5));
+            settle(&config, &mut row);
+            let turn = row.internal_rotation.expect("the integral");
+            let bar = row.recommended.expect("a rate").bar;
+            (bar, turn.other_soft_modes, row.warning)
+        };
+        let own = settled(Formula::Plain, Ok(0.2)).0.expect("a bar");
+        for (formula, part) in [
+            (Formula::RotationIntegrated, 0.2),
+            (Formula::UniformRotationIntegrated, 0.7),
+        ] {
+            let (bar, other, _) = settled(formula, Ok(0.2));
+            assert!((bar.expect("a bar") - own - part).abs() < 1e-12, "{bar:?}");
+            assert_eq!(other, Some(0.2));
+        }
+        let (bar, other, warning) =
+            settled(Formula::RotationIntegrated, Err("no gradient".to_string()));
+        assert_eq!((bar, other), (None, None));
+        assert!(warning.expect("a reason").contains("no gradient"));
     }
 
     #[test]

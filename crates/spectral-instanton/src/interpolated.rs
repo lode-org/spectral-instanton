@@ -192,8 +192,23 @@ fn converged<P: Pes>(
             session.borrow_mut().measure(coeff, k_count, map, nodes)
         };
         let attempt = match start {
-            Some(start) => leave::rate_from(surface, system, beta, &mut pass, start, measure),
-            None => orbit_rate(surface, system, beta, &mut pass, measure),
+            Some(start) => leave::rate_from(
+                surface,
+                system,
+                beta,
+                &mut pass,
+                start,
+                Default::default(),
+                measure,
+            ),
+            None => orbit_rate(
+                surface,
+                system,
+                beta,
+                &mut pass,
+                Default::default(),
+                measure,
+            ),
         };
         searched = pass.curvature;
         match attempt {
@@ -261,6 +276,7 @@ fn charged_noise<P: Pes>(
         system,
         beta,
         &mut options.reborrow(false),
+        Default::default(),
         |_, _, _| {
             session.borrow_mut().on_orbit = true;
             Ok(())

@@ -1110,6 +1110,7 @@ pub(crate) fn rate_from<P: Pes>(
     beta: f64,
     options: &mut ColdOptions<'_>,
     start: &NearOrbit,
+    sector_options: sector_det::SectorOptions,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     options.curvature = ColdCurvature::Surface;
@@ -1137,7 +1138,7 @@ pub(crate) fn rate_from<P: Pes>(
             principal_axes: options.principal_axes,
             sector_options: sector_det::SectorOptions {
                 fairgrieve_jepson: options.estimate.fairgrieve_jepson,
-                ..sector_det::SectorOptions::default()
+                ..sector_options
             },
             symmetry: QuarterSymmetry::HalfPeriod,
             determinant: options.determinant,
@@ -1257,6 +1258,7 @@ mod tests {
                 &system,
                 ratio * 2.0 * PI / omega_b,
                 ColdOptions::default(),
+                Default::default(),
                 missed,
                 |_, _, _| Ok(()),
             )

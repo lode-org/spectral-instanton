@@ -2477,7 +2477,13 @@ fn run_rows<P: Pes>(
                     let mut find = |pes: &mut P, options| {
                         let found = &mut found_orbit;
                         crate::cold::found_or_on_the_surface(
-                            pes, &system, beta, options, missed, found,
+                            pes,
+                            &system,
+                            beta,
+                            options,
+                            Default::default(),
+                            missed,
+                            found,
                         )
                     };
                     let strict = options.certify.strict;

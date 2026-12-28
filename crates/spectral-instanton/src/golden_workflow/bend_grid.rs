@@ -387,6 +387,11 @@ impl BendLevels {
     }
 
     /// The logarithm of [`Self::trace`] for real times.
+    ///
+    /// With a negative time on the product its high levels count more and more, and behind a
+    /// quartic wall their sum has no end. The value then depends on the ceiling: by 0.01 at -0.3
+    /// of the whole time and by 0.1 at -0.4 for a bend of 1400 cm⁻¹ at 1000 K, and by ten times
+    /// as much at -0.3 for one of 2100 cm⁻¹. [`Quality::Coarse`] does not always show this.
     pub fn log_trace(&self, times: [f64; 2]) -> f64 {
         ln_certified(self.trace(times.map(|time| c64::new(time, 0.0))).re)
     }
@@ -436,9 +441,39 @@ mod tests {
         let beta = 400.0;
         let parts = parts.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
         let closed = super::super::correlation::Correlation::new(parts, beta).unwrap();
-        for time in [0.1, 0.5, 0.8] {
+        for (time, error) in [(0.1, 1e-6), (0.5, 1e-6), (0.8, 1e-6), (-0.1, 1e-4), (-0.2, 1e-3)] {
             let time = time * beta;
-            close(found.log_trace([beta - time, time]), closed.log_start(time).unwrap(), 1e-6);
+            close(found.log_trace([beta - time, time]), closed.log_start(time).unwrap(), error);
+        }
+    }
+
+    /// A path in the inverted regime has a negative time on the product. The levels at the top of
+    /// the grid then count, and a higher grid shows how much they still miss.
+    #[test]
+    fn a_held_bend_has_its_trace_at_a_negative_time() {
+        let beta = 315.775;
+        let (own, downward, wall) = (0.0128_f64, 0.0064_f64, 6e-9_f64);
+        let ceiling = 18.0 / beta + 0.5 * own;
+        let levels = |ceiling: f64| {
+            let surface = |curvature: f64, wall: f64| {
+                let found = BendSurface::new(vec![vec![1.0]], ceiling, |x| {
+                    let x = x[0];
+                    let energy = 0.5 * curvature * x * x + wall * x.powi(4);
+                    Ok((energy, vec![curvature * x + 4.0 * wall * x.powi(3)]))
+                });
+                found.unwrap().unwrap()
+            };
+            let both = [surface(own * own, 0.0), surface(-downward * downward, wall)];
+            BendLevels::new(&both, ceiling, Quality::Full).unwrap().unwrap()
+        };
+        let (found, higher) = (levels(ceiling), levels(1.8 * ceiling));
+        // From the levels of a grid with 401 points and an energy of 0.15 hartree.
+        for (share, expected, error) in
+            [(-0.1, -2.11460, 1e-3), (-0.2, -2.17674, 3e-3), (-0.3, -2.14872, 2e-2)]
+        {
+            let times = [(1.0 - share) * beta, share * beta];
+            close(found.log_trace(times), expected, error);
+            close(higher.log_trace(times), expected, 0.3 * error);
         }
     }
 

@@ -1002,7 +1002,7 @@ fn a_fixed_energy_can_contain_the_rotation() {
 #[test]
 fn a_turning_molecule_has_the_exact_rate_just_above_its_lowest_level() {
     let change = [
-        ("temperatures = [600.0]", "energies_kcal_mol = [1.65, 1.8]"),
+        ("temperatures = [1000.0]", "energies_kcal_mol = [1.65, 1.8]"),
         (
             "coupling_cm1 = 10.0",
             "coupling_cm1 = 10.0\nrotation = true",

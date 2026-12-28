@@ -696,9 +696,10 @@ pub struct GoldenRecord {
     /// a bend it has the error of the sum over its steps. With an integral over real time the
     /// estimated distance to the exact rate is part of it.
     /// `None` when a molecule comes back to the crossing point, because the rate has the first
-    /// pass only.
+    /// pass only. An integral over real time keeps the error of the first pass then.
     pub ln_rate_error: Option<f64>,
-    /// Whether `ln_rate_error` is at most a factor of 2, for a row with an integral over real time.
+    /// Whether `ln_rate_error` is at most a factor of 2 and no molecule comes back, for a row with an
+    /// integral over real time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_met: Option<bool>,
     /// Part of `ln_rate_error` that the noise of the forces of an engine sets.

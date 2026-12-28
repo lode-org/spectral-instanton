@@ -2385,6 +2385,8 @@ fn run_rows<P: Pes>(
     let temperatures = command_temperatures(config, command);
     // Start and calls before a row that starts again with a shorter step.
     let mut again: Option<(Instant, SurfaceSnapshot)> = None;
+    // Whether the row looks for another orbit than the one that no integral took.
+    let mut searches = false;
     while let Some(&temperature) = temperatures.get(report.results.len()) {
         let (started, first) = again
             .take()
@@ -2420,7 +2422,8 @@ fn run_rows<P: Pes>(
             orbit = Some(Orbit::new(coeff, k_count, map));
             Ok(())
         };
-        let missed = if integrates_bend(config) || config.internal_rotation.is_some() {
+        let integrates = integrates_bend(config) || config.internal_rotation.is_some();
+        let missed = if integrates && !searches {
             Missed::Refused
         } else {
             Missed::Searched
@@ -2574,6 +2577,10 @@ fn run_rows<P: Pes>(
             }),
             (result, _) => result,
         };
+        let leaves_open = missed == Missed::Refused
+            && result
+                .as_ref()
+                .is_err_and(crate::cold::leave::may_have_missed);
         let surface_failure = current.failure.as_deref();
         let failed = surface_failure.is_some();
         let scattered = matches!(&result, Err(error) if error.stays_on_a_tighter_orbit());
@@ -2756,8 +2763,12 @@ fn run_rows<P: Pes>(
             previous = current;
             record.wall_seconds = started.elapsed().as_secs_f64();
         }
+        // An integral over a soft mode comes first. Where it gives no rate either,
+        // there may still be an orbit of index one.
+        let search = leaves_open && !failed && record.refusal.is_some();
         // The products before and after a change of the step do not belong to one rate.
-        if previous.shorter_step != shorter_step {
+        if previous.shorter_step != shorter_step || search {
+            searches |= search;
             report.orbit_file = None;
             saddle_hessian = None;
             again = Some((started, first));
@@ -2788,6 +2799,7 @@ fn run_rows<P: Pes>(
         certified_limit.push(noisy);
         orbit_limit.push(too_noisy_for);
         report.results.push(record);
+        searches = false;
     }
     let any_limited = certified_limit.iter().any(Option::is_some)
         || orbit_limit.iter().any(Option::is_some);

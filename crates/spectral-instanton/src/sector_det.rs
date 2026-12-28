@@ -6268,7 +6268,7 @@ where
             return Some(Err(SiError::sector(SectorRefusal::ProductNoise {
                 level: at + 1,
                 bar,
-                limit: self.options.noise_limit(),
+                limit: tol,
             })));
         }
         if let Err(error) = within_noise_limit(at + 1, bar, self.options.noise_limit()) {

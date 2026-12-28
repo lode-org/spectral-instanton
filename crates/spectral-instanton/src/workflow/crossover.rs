@@ -375,8 +375,14 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
     }
     let formula = row.recommended.as_ref().map(|best| best.formula);
     if let (Some(best), Some(Formula::TwoPasses)) = (&row.recommended, formula) {
-        let own = row.second_pass.as_ref().and_then(|second| second.bar.numerical);
-        let products = row.uniform.as_ref().map_or(0.0, |uniform| uniform.products + uniform.charged);
+        let own = row
+            .second_pass
+            .as_ref()
+            .and_then(|second| second.bar.numerical);
+        let products = row
+            .uniform
+            .as_ref()
+            .map_or(0.0, |uniform| uniform.products + uniform.charged);
         return Some(Estimate {
             ln_kappa: best.ln_kappa,
             bar: best.bar,
@@ -959,36 +965,52 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
     }
 }
 
-/// Next to a second pass neither orbit has the rate, and the one over both passes takes
-/// its place. Where the second pass or that rate was not found, nothing measures how
-/// far the rate of the one orbit is off.
+/// Next to a second pass or a shoulder the orbit does not have the rate, and the one over
+/// both takes its place, by its share. Where that place or that rate was not found,
+/// nothing measures how far the rate of the orbit is off.
 fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
     let Some(second) = &row.second_pass else {
         return best;
     };
+    let unknown = |best: Recommendation, why: &str| Recommendation {
+        bar: None,
+        reason: format!(
+            "{}. The potential has a second pass or a shoulder next to the saddle, and nothing \
+             measures how far that moves this rate: {why}",
+            best.reason
+        ),
+        ..best
+    };
     let Some(ln_kappa) = second.ln_kappa else {
-        let reason = second.refusal.as_deref().unwrap_or("");
-        return Recommendation {
-            bar: None,
-            reason: format!(
-                "{}. The saddle has a second pass next to it, and nothing measures how far that \
-                 moves this rate: {reason}",
-                best.reason
-            ),
-            ..best
-        };
+        let why = second.refusal.as_deref().unwrap_or("");
+        return unknown(best, why);
+    };
+    if row.straightening.is_some() {
+        return unknown(best, "the molecule becomes straight as well");
+    }
+    let (share, rest) = (second.share, 1.0 - second.share);
+    let gap = best.ln_kappa - ln_kappa;
+    let own = second.bar.total;
+    let bar = match best.bar {
+        Some(bar) => own.map(|own| share * own + rest * bar),
+        None => own.map(|own| own + rest * gap.abs()),
+    };
+    let part = if rest > 0.0 {
+        format!(", and has a share of {share:.2} here because that place is not flat for this temperature")
+    } else {
+        String::new()
     };
     Recommendation {
         formula: Formula::TwoPasses,
-        ln_kappa,
-        bar: second.bar.total,
-        zero_point_push: 0.0,
-        numerical: second.bar.numerical.unwrap_or(0.0),
+        ln_kappa: ln_kappa + rest * gap,
+        bar,
+        zero_point_push: rest * best.zero_point_push,
+        numerical: share * second.bar.numerical.unwrap_or(0.0) + rest * best.numerical,
         reason: format!(
-            "a second pass lies next to the saddle, and the motion from one to the other is one \
-             with a single rate. The {} rate of the orbit over one of them lies {:.2} from it",
+            "a second pass or a shoulder lies next to the saddle, and the motion from one to the \
+             other is one with a single rate. It lies {:.2} from the {} rate of the orbit{part}",
+            gap.abs(),
             best.formula.name(),
-            (best.ln_kappa - ln_kappa).abs()
         ),
     }
 }

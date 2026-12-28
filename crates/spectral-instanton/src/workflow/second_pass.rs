@@ -1,4 +1,4 @@
-//! A second pass beside the saddle of the input, and the rate over both.
+//! A second pass or a shoulder beside the saddle of the input, and the rate over both.
 
 use std::time::Instant;
 
@@ -11,14 +11,19 @@ use super::{
     effective_temperature, AnharmonicSummary, SurfaceSnapshot, WorkflowCommand, WorkflowConfig,
     WorkflowReport,
 };
-use crate::two_passes::{compare, pointer, second_valley, shared_rate, Other, Pass, Pointer, Probe};
+use crate::two_passes::{
+    compare, pointer, second_valley, shared_rate, straightens, Kind, Other, Pass, Pointer, Probe,
+    Valley,
+};
 use crate::units::BOHR_TO_ANGSTROM;
 use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
 
-/// The second pass, or why the one that the orbits point to was not found. Absent
+/// The second pass or the shoulder, or why the one that the orbits point to was not found. Absent
 /// where nothing points to one.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SecondPassReport {
+    /// Whether the potential only gets flat there and has no saddle of its own.
+    pub shoulder: bool,
     /// Energy of its saddle above that of the rates.
     pub energy_kcal_mol: Option<f64>,
     /// Farthest that an atom moves from one saddle to the other.
@@ -33,6 +38,10 @@ pub struct SecondPassReport {
 /// The rate over both passes at the temperature of a row.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SecondPassSummary {
+    /// Share of this rate in the recommended one, the rest is that of the orbit. It is
+    /// 1 where the potential has a second pass or a shoulder, and goes to 0 where it is
+    /// not flat for the temperature of the row.
+    pub share: f64,
     pub ln_kappa: Option<f64>,
     pub bar: SecondPassBar,
     /// Weight of the side of the second pass where the path crosses the barrier.
@@ -79,25 +88,30 @@ pub(super) fn add<P: Pes>(
     let betas: Vec<f64> = (report.results.iter())
         .map(|row| beta_of(row.temperature_k))
         .collect();
-    let mut pointers: Vec<(f64, Pointer)> = (probes.iter().zip(&betas))
-        .filter_map(|(probe, beta)| {
+    let pointers: Vec<Option<(f64, Pointer)>> = (probes.iter().zip(&betas))
+        .map(|(probe, beta)| {
             let probe = probe.as_ref()?;
             // The pointer is a look at numbers that are there. Where they do not allow
             // it, the row stays as it is.
             let found = pointer(system, hessian, *beta, probe).ok()??;
-            Some((probe.depth, found))
+            let bend = straightens(system, &found.start).unwrap_or(false);
+            (!bend).then_some((probe.depth, found))
         })
         .collect();
     // The orbit that leads farthest away from the saddle knows most of the rest.
-    pointers.sort_by(|(a, _), (b, _)| b.total_cmp(a));
-    if pointers.is_empty() {
+    let Some((_, first)) = (pointers.iter().flatten()).max_by(|(a, _), (b, _)| a.total_cmp(b))
+    else {
         return;
-    }
+    };
+    let points: Vec<bool> = pointers.iter().map(Option::is_some).collect();
     let started = Instant::now();
     let slowest = betas.iter().fold(0.0_f64, |most, beta| most.max(*beta));
+    let hottest = betas
+        .iter()
+        .fold(f64::INFINITY, |least, beta| least.min(*beta));
     let slowest = 2.0 * std::f64::consts::PI / slowest;
     let (found, evaluations) = counted(pes, monitor, |pes| {
-        search(pes, system, hessian, &pointers[0].1, slowest)
+        search(pes, system, hessian, first, [slowest, hottest])
     });
     let mut summary = SecondPassReport {
         evaluations,
@@ -107,7 +121,7 @@ pub(super) fn add<P: Pes>(
         Ok(Some(second)) => second,
         Ok(None) => {
             summary.refusal = Some(
-                "the orbits pointed to a second pass, and there is none on this surface"
+                "the orbits pointed to a second pass or a shoulder, and the surface has none"
                     .to_string(),
             );
             summary.wall_seconds = started.elapsed().as_secs_f64();
@@ -116,9 +130,10 @@ pub(super) fn add<P: Pes>(
         }
         Err(error) => {
             let reason = error.to_string();
-            for (row, probe) in report.results.iter_mut().zip(probes) {
-                if probe.is_some() && row.ln_kappa.is_some() {
+            for (row, points) in report.results.iter_mut().zip(&points) {
+                if *points && row.ln_kappa.is_some() {
                     row.second_pass = Some(SecondPassSummary {
+                        share: 1.0,
                         refusal: Some(reason.clone()),
                         ..SecondPassSummary::default()
                     });
@@ -130,6 +145,7 @@ pub(super) fn add<P: Pes>(
             return;
         }
     };
+    summary.shoulder = second.kind != Kind::Saddle;
     summary.energy_kcal_mol = Some(second.energy * HARTREE_TO_KCAL_MOL);
     summary.distance_angstrom = Some(second.distance * BOHR_TO_ANGSTROM);
     summary.coordinates_angstrom = system.molecule.then(|| {
@@ -139,8 +155,10 @@ pub(super) fn add<P: Pes>(
     });
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.second_pass = Some(summary);
-    for ((row, probe), beta) in report.results.iter_mut().zip(probes).zip(betas) {
-        if row.ln_kappa.is_none() || integrated_formula(row).is_some() {
+    let rows = report.results.iter_mut().zip(probes).zip(points);
+    for (((row, probe), points), beta) in rows.zip(betas) {
+        let share = second.share(beta);
+        if !points || share <= 0.0 || row.ln_kappa.is_none() || integrated_formula(row).is_some() {
             continue;
         }
         let Some(probe) = probe else {
@@ -159,6 +177,7 @@ pub(super) fn add<P: Pes>(
                     ));
                 }
                 SecondPassSummary {
+                    share,
                     ln_kappa: Some(rate.ln_kappa),
                     bar: SecondPassBar {
                         total: Some(rate.model + rate.numerical),
@@ -173,6 +192,7 @@ pub(super) fn add<P: Pes>(
                 }
             }
             Err(error) => SecondPassSummary {
+                share,
                 evaluations,
                 refusal: Some(error.to_string()),
                 ..SecondPassSummary::default()
@@ -182,17 +202,19 @@ pub(super) fn add<P: Pes>(
     }
 }
 
-/// The second pass, or `None` where nothing falls behind a ridge. An error says that there
-/// is a valley and that no search found its saddle.
+/// The second pass or the shoulder, or `None` where the surface has neither. An error says
+/// that there is one and that no search found its place.
 fn search<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     hessian: &[f64],
     pointer: &Pointer,
-    slowest: f64,
+    [slowest, hottest]: [f64; 2],
 ) -> Result<Option<Pass>, SiError> {
-    let Some(start) = second_valley(pes, system, hessian, pointer)? else {
-        return Ok(None);
+    let start = match second_valley(pes, system, hessian, pointer, hottest)? {
+        Valley::Second(start) => start,
+        Valley::Shoulder(pass) => return Ok((!straightens(system, &pass.x)?).then_some(pass)),
+        Valley::Rises => return Ok(None),
     };
     let found = locate_within(
         pointer.distance.max(0.5),
@@ -211,8 +233,10 @@ fn search<P: Pes>(
                 Some(found) => (found.x, found.energy),
                 None => (start.clone(), pes.settled(&start)?.0),
             };
-            match compare(system, &x, energy, pointer)? {
-                Other::Second(pass) => return Ok(Some(pass)),
+            match compare(system, hessian, &x, energy, pointer)? {
+                Other::Second(pass) => {
+                    return Ok((!straightens(system, &pass.x)?).then_some(pass));
+                }
                 Other::Same => "the search led back to the first one".to_string(),
             }
         }

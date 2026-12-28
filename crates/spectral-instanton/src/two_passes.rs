@@ -28,6 +28,7 @@ use ndarray::{Array1, Array2, ArrayView2, Axis};
 
 use crate::carried::{bofill, NodalCurvature};
 use crate::cold::{system_motion, ColdSystem};
+use crate::line::MolecularLine;
 use crate::spectral::ExternalMotion;
 use crate::step_error::{saddle_modes, Orbit};
 use crate::uniform_rate::OwnOrbit;
@@ -39,8 +40,10 @@ const PLACES: usize = 6;
 const STEPS: [usize; 2] = [48, 96];
 /// Spacing of `y` in units of the thermal length of one time step.
 const SPACING: f64 = 0.6;
-/// How far the places go beyond either pass, in units of the distance of the two.
+/// How far the places go beyond either pass, in units of the distance of the two and of
+/// the width of the motion along `y` at the first. The larger one counts.
 const MARGIN: f64 = 0.55;
+const WIDTHS: f64 = 2.5;
 /// Longest step of a component of the mass-weighted path, in `√m_e` bohr.
 const LONGEST: f64 = 8.0;
 /// Step at which the path counts as found, and that at which the small strip has done
@@ -61,13 +64,23 @@ const END_WEIGHT: f64 = 1.0e-4;
 const DIRECTION: f64 = 0.05;
 /// Farthest and nearest an atom moves from one pass to the other, in bohr.
 const REACH: [f64; 2] = [0.1, 3.0];
-/// Energy of a second pass above the first from which it has no part in the rate that
-/// would show, in units of the temperature and the zero-point energy of the motion to it.
-const TOO_HIGH: f64 = 2.5;
-/// Share of the way to a second minimum of the quartic from which the pointer looks for
-/// one. The quartic follows from the orbit alone, and next to a high second pass it only
-/// has a shoulder. Of 120 test molecules every second pass had 0.90 or more.
-const SHOULDER: f64 = 0.88;
+/// Energy of the flat place above the first pass from which it has no part in the rate
+/// that would show, in units of the temperature and the zero-point energy of the motion
+/// to it. The share of the rate over both goes down between the two.
+const TOO_HIGH: [f64; 2] = [3.0, 4.0];
+/// How far beyond the orbit its fourth order still says where the flat place is, in units
+/// of the distance of the orbit from the saddle. The third order says it much farther.
+const RESOLVED: f64 = 10.0;
+/// How much lower than on the quartic the least curvature may be, in units of that at the
+/// saddle. The surface decides, so the pointer has to point too often and not too rarely.
+const DOUBT: f64 = 0.1;
+/// Points around the flat place that fix it, half the distance from the first to the last
+/// in units of the way from the saddle, the rounds that this may take, and the move
+/// between two of them at which it is found.
+const AROUND: usize = 5;
+const AROUND_REACH: f64 = 0.25;
+const AROUND_ROUNDS: usize = 8;
+const AROUND_FOUND: f64 = 0.01;
 /// Steps of the search for the second valley to the place that the pointer names, how far
 /// it goes in units of that way, and the most gradients at one place.
 const TO_POINTER: f64 = 4.0;
@@ -78,6 +91,8 @@ const VALLEY_GRADIENTS: usize = 8;
 const ON_FLOOR: f64 = 0.3;
 const ON_SADDLE: f64 = 0.03;
 const LEVEL: f64 = 1.0e-6;
+/// Least curvature across the way that counts, in units of that along it at the saddle.
+const SOFTEST: f64 = 0.02;
 /// Difference in energy below which two passes are images of each other, in hartree.
 const SAME_ENERGY: f64 = 1.0e-7;
 
@@ -233,25 +248,44 @@ pub(crate) struct Probe {
     pub depth: f64,
 }
 
-/// Where the surface around an orbit says that a second pass lies.
+/// Where the surface around an orbit says that a second pass or a shoulder lies.
 #[derive(Clone, Debug)]
 pub(crate) struct Pointer {
     pub start: Vec<f64>,
     /// Farthest move of an atom from the first pass, in bohr.
     pub distance: f64,
-    /// Energy above the first pass, in hartree.
-    pub energy: f64,
-    /// Place of the ridge between the two in the same measure, and its energy.
-    pub ridge: [f64; 2],
 }
 
-/// Looks for a second pass beside the saddle, without a call of the surface.
+/// How flat a direction is, from 0 for one that the orbit describes to 1.
+///
+/// The rate of an orbit takes the modes across it as harmonic, with the curvature `own`
+/// at the saddle. A place with the curvature `least` is flat for the motion at `β` where
+/// its frequency lies below `2π/β`, and flat at any temperature where the curvature is
+/// zero. A mode that is soft and harmonic is not flat, so `least` also counts against
+/// half of `own`. Nothing jumps between the two ends.
+pub(crate) fn flatness(least: f64, own: f64, beta: f64) -> f64 {
+    let thermal = (2.0 * PI / beta).powi(2).min(0.5 * own);
+    if thermal > 0.0 {
+        (1.0 - least / thermal).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// 1 for a place low enough to have a part in the motion about the first pass, where the
+/// curvature is `own`, and 0 for one too high. See [`TOO_HIGH`].
+fn lowness(energy: f64, own: f64, beta: f64) -> f64 {
+    let height = energy / (beta.recip() + 0.5 * own.sqrt());
+    ((TOO_HIGH[1] - height) / (TOO_HIGH[1] - TOO_HIGH[0])).clamp(0.0, 1.0)
+}
+
+/// Looks for a second pass or a shoulder beside the saddle, without a call of the surface.
 ///
 /// The energy along the orbit is that of the orbit and the kinetic energy, and its
 /// equation of motion has the force. On the line from the saddle to the place where
 /// the orbit crosses the barrier the potential, its slope and the Hessian at the
-/// saddle give a polynomial of fourth order. It points to a second pass where it has
-/// a second minimum behind a ridge.
+/// saddle give a polynomial of fourth order. It points to its second minimum, or without
+/// one to the place where it rises least, or without an inflection to where it bends least.
 pub(crate) fn pointer(
     system: &ColdSystem<'_>,
     hessian: &[f64],
@@ -323,33 +357,49 @@ pub(crate) fn pointer(
     let a2 = 0.5 * bent;
     let a3 = 4.0 * (energy - a2) - (slope - bent);
     let a4 = (slope - bent) - 3.0 * (energy - a2);
-    if !(a2 > 0.0 && a4 > 0.0 && 9.0 * a3 * a3 > SHOULDER * 32.0 * a2 * a4) {
+    if !(a2 > 0.0 && a3 != 0.0 && a4.is_finite()) {
         return Ok(None);
     }
-    let inside = (9.0 * a3 * a3 - 32.0 * a2 * a4).max(0.0);
-    let value = |t: f64| t * t * (a2 + t * (a3 + t * a4));
-    // Both have the sign of `-a3`. The nearer one is the ridge.
-    let far = -a3.signum() * (3.0 * a3.abs() + inside.sqrt()) / (8.0 * a4);
-    let near = if inside > 0.0 {
-        0.5 * a2 / (a4 * far)
-    } else {
-        far
+    let square = dot(&shift, &shift);
+    let own = 2.0 * a2 / square;
+    let quartic = |a4: f64| -> (f64, f64) {
+        let [ridge, inflection] = [32.0, 24.0].map(|part| 9.0 * a3 * a3 - part * a2 * a4);
+        let far = if ridge > 0.0 {
+            (3.0 * a3.abs() + ridge.sqrt()) / (8.0 * a4)
+        } else if inflection > 0.0 {
+            (3.0 * a3.abs() + inflection.sqrt()) / (12.0 * a4)
+        } else {
+            a3.abs() / (4.0 * a4)
+        };
+        (far, (2.0 * a2 - 0.75 * a3 * a3 / a4) / square)
     };
-    let own = longest_move(&shift, &roots);
-    let distance = far.abs() * own;
-    let zero_point = 0.5 * (bent / dot(&shift, &shift)).sqrt();
+    // Without the fourth order: the one with which the place is just flat, and the start at
+    // twice its distance, where that with which a second minimum begins has this.
+    let unknown = 0.375 * a3 * a3 / a2;
+    let (mut far, mut least) = quartic(a4.max(f64::MIN_POSITIVE));
+    let mut order = a4;
+    if !(a4 > 0.0 && far < RESOLVED) {
+        order = unknown;
+        (far, least) = quartic(unknown);
+        far = far.max(a3.abs() / (4.0 * unknown));
+    }
+    // All of these places have the sign of `-a3`.
+    let energy = far * far * (a2 + far * (far * order - a3.abs()));
+    if order == unknown {
+        far *= 2.0;
+    }
+    let distance = far * longest_move(&shift, &roots);
     if !(REACH[0]..=REACH[1]).contains(&distance)
-        || value(far) > TOO_HIGH * (beta.recip() + zero_point)
+        || flatness(least - DOUBT * own, own, beta) * lowness(energy, own, beta) <= 0.0
     {
         return Ok(None);
     }
+    let far = -a3.signum() * far;
     Ok(Some(Pointer {
         start: (system.x_ts.iter().zip(&shift).zip(&roots))
             .map(|((x, v), root)| x + far * v / root)
             .collect(),
         distance,
-        energy: value(far),
-        ridge: [near.abs() * own, value(near)],
     }))
 }
 
@@ -360,18 +410,63 @@ pub(crate) enum Other {
     Second(Pass),
 }
 
-/// The second pass, turned onto the first.
+/// The second pass, turned onto the first, or the shoulder in its place.
 #[derive(Clone, Debug)]
 pub(crate) struct Pass {
     pub x: Vec<f64>,
+    pub kind: Kind,
+    /// Curvature of the first pass in the direction of this one.
+    pub own: f64,
     /// Energy above the first pass, in hartree.
     pub energy: f64,
     /// Farthest move of an atom from the first pass, in bohr.
     pub distance: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Kind {
+    Saddle,
+    /// With the least curvature on the way there.
+    Shoulder {
+        least: f64,
+    },
+}
+
+impl Pass {
+    /// Share of the rate over both at `β`, by the surface alone, so that the rate of a row
+    /// does not depend on how its orbit pointed here.
+    pub fn share(&self, beta: f64) -> f64 {
+        let flat = match self.kind {
+            Kind::Saddle => 1.0,
+            Kind::Shoulder { least } => flatness(least, self.own, beta),
+        };
+        flat * lowness(self.energy, self.own, beta)
+    }
+}
+
+/// Whether the way from the saddle to `x` takes the molecule through or next to a line.
+/// The pass on the other side of that line is then the saddle turned about it.
+pub(crate) fn straightens(system: &ColdSystem<'_>, x: &[f64]) -> Result<bool, SiError> {
+    const NEXT_TO_LINE: f64 = 0.25;
+    if !system.molecule {
+        return Ok(false);
+    }
+    let own = MolecularLine::through(system.x_ts)?.off_axis;
+    for i in 0..=24 {
+        let part = 0.05 * f64::from(i);
+        let between: Vec<f64> = (system.x_ts.iter().zip(x))
+            .map(|(a, b)| a + part * (b - a))
+            .collect();
+        if MolecularLine::through(&between)?.off_axis < NEXT_TO_LINE * own {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn compare(
     system: &ColdSystem<'_>,
+    hessian: &[f64],
     x: &[f64],
     energy: f64,
     pointer: &Pointer,
@@ -385,7 +480,9 @@ pub(crate) fn compare(
         return Ok(Other::Same);
     }
     Ok(Other::Second(Pass {
+        own: Frame::new(system, &x)?.curvature(hessian)?,
         x,
+        kind: Kind::Saddle,
         energy,
         distance,
     }))
@@ -510,6 +607,24 @@ impl Frame {
         self.across.len()
     }
 
+    /// Curvature along `y` of the floor at a saddle with this Hessian.
+    fn curvature(&self, hessian: &[f64]) -> Result<f64, SiError> {
+        let free = &self.across[self.rigid..];
+        let times = |v: &[f64]| -> Vec<f64> {
+            (hessian.chunks_exact(v.len()))
+                .map(|row| dot(row, v))
+                .collect()
+        };
+        let along = times(&self.along);
+        let images: Vec<Vec<f64>> = free.iter().map(|u| times(u)).collect();
+        let across: Vec<f64> = (free.iter())
+            .flat_map(|u| images.iter().map(|image| dot(u, image)))
+            .collect();
+        let mixed: Vec<f64> = free.iter().map(|u| dot(u, &along)).collect();
+        let step = linalg::solve(&across, free.len(), &mixed)?;
+        Ok(dot(&self.along, &along) - dot(&mixed, &step))
+    }
+
     /// Cartesian coordinates at `y` and `z`.
     fn at(&self, y: f64, z: &[f64]) -> Vec<f64> {
         let mut q: Vec<f64> = (self.middle.iter().zip(&self.along))
@@ -540,6 +655,9 @@ struct Floor {
     hessian: Vec<f64>,
     /// Coordinates and gradient of the last call, mass-weighted.
     last: (Vec<f64>, Vec<f64>),
+    /// Least curvature that a step across divides by. In a softer mode, such as a twist,
+    /// the force is noise, and where it is not the way hardly changes the energy.
+    softest: f64,
 }
 
 /// A place on the floor.
@@ -547,11 +665,37 @@ struct OnFloor {
     y: f64,
     z: Vec<f64>,
     slope: f64,
+    energy: f64,
     /// Whether the surface still falls to both sides, as next to a saddle.
     barrier: bool,
 }
 
 impl Floor {
+    /// Takes the Hessian of the surface at `x`. An update leaves the softest modes, the
+    /// twist of a planar saddle among them, too far off for a place away from it.
+    fn measure<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        x: &[f64],
+    ) -> Result<(), SiError> {
+        let gradient = pes.try_evaluate(x, 1, x.len(), 1)?.gradient;
+        let gradient = gradient.unwrap_or_default();
+        if gradient.len() != x.len() || gradient.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::runtime(
+                "the surface returned no finite gradient at the shoulder",
+            ));
+        }
+        let mut counter = CallCounter::default();
+        let free = matches!(self.frame.motion, ExternalMotion::Molecule { .. });
+        let masses = system.masses;
+        let found = NodalCurvature::measured(pes, masses, free, x, &gradient, &mut counter)?;
+        let (q, f) = NodalCurvature::weigh(x, &gradient, masses);
+        self.last = (q, f);
+        self.hessian = found.hessians.concat();
+        Ok(())
+    }
+
     /// The place at `y`, from `z`. `None` where it was not found.
     fn at<P: Pes>(
         &mut self,
@@ -564,7 +708,9 @@ impl Floor {
         let (d, free) = (frame.roots.len(), &frame.across[frame.rigid..]);
         for _ in 0..VALLEY_GRADIENTS {
             let x = frame.at(y, &z);
-            let gradient = pes.try_evaluate(&x, 1, d, 1)?.gradient.unwrap_or_default();
+            let answer = pes.try_evaluate(&x, 1, d, 1)?;
+            let energy = answer.energy.first().copied().unwrap_or(f64::NAN);
+            let gradient = answer.gradient.unwrap_or_default();
             if gradient.len() != d || gradient.iter().any(|value| !value.is_finite()) {
                 return Err(SiError::runtime(
                     "the surface returned no finite gradient on the way to the second pass",
@@ -596,7 +742,14 @@ impl Floor {
                 .flat_map(|u| images.iter().map(|image| dot(u, image)))
                 .collect();
             let force: Vec<f64> = free.iter().map(|u| -dot(u, &gradient)).collect();
-            let step = linalg::solve(&across, free.len(), &force)?;
+            let (values, vectors) = linalg::eigh(&across, free.len())?;
+            let n = free.len();
+            let mut step = vec![0.0; n];
+            for (mode, value) in values.iter().enumerate() {
+                let along: f64 = (0..n).map(|a| vectors[a * n + mode] * force[a]).sum();
+                let part = along / value.abs().max(self.softest).copysign(*value);
+                (0..n).for_each(|a| step[a] += part * vectors[a * n + mode]);
+            }
             let largest = step.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
             let slope = dot(&frame.along, &gradient)
                 + (step.iter().zip(&images))
@@ -612,11 +765,12 @@ impl Floor {
                 .zip(&step)
                 .for_each(|(z, step)| *z += part * step);
             if largest < close {
-                let barrier = linalg::eigvalsh(&across, free.len())?[0] < 0.0;
+                let barrier = values[0] < 0.0;
                 return Ok(Some(OnFloor {
                     y,
                     z,
                     slope,
+                    energy,
                     barrier,
                 }));
             }
@@ -625,16 +779,27 @@ impl Floor {
     }
 }
 
+/// Where the floor of a valley leads.
+pub(crate) enum Valley {
+    /// It only rises, and bends too little for a shoulder.
+    Rises,
+    /// Behind a ridge it stops falling about here.
+    Second(Vec<f64>),
+    Shoulder(Pass),
+}
+
 /// Follows the floor in the direction of `pointer` to the place where it stops falling
-/// behind a ridge. `None` where it only rises, or runs down from the barrier.
+/// behind a ridge, or to its shoulder. `hottest` is the smallest `β` of the rows.
 pub(crate) fn second_valley<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     hessian: &[f64],
     pointer: &Pointer,
-) -> Result<Option<Vec<f64>>, SiError> {
+    hottest: f64,
+) -> Result<Valley, SiError> {
     let frame = Frame::new(system, &pointer.start)?;
     let (length, width) = (frame.length, frame.width());
+    let own = frame.curvature(hessian)?;
     let start = (
         weighted(system.x_ts, &frame.roots),
         vec![0.0; frame.roots.len()],
@@ -643,16 +808,20 @@ pub(crate) fn second_valley<P: Pes>(
         frame,
         hessian: hessian.to_vec(),
         last: start,
+        softest: SOFTEST * own.abs(),
     };
     let start = |y: f64, z: Vec<f64>| OnFloor {
         y,
         z,
         slope: 0.0,
+        energy: system.e_ts,
         barrier: true,
     };
     let mut before = start(-1.5 * length, vec![0.0; width]);
     let mut last = start(-0.5 * length, vec![0.0; width]);
     let mut fell = false;
+    // The least curvature between two places, and the middle of these.
+    let mut least = (own, last.y, vec![0.0; width]);
     let between = |a: &OnFloor, b: &OnFloor, y: f64| -> Vec<f64> {
         let part = (y - a.y) / (b.y - a.y);
         a.z.iter()
@@ -671,8 +840,18 @@ pub(crate) fn second_valley<P: Pes>(
             }
             continue;
         };
+        let curvature = (here.slope - last.slope) / (here.y - last.y);
+        if curvature < least.0 {
+            let y = 0.5 * (here.y + last.y);
+            least = (curvature, y, between(&last, &here, y));
+        }
         if !here.barrier {
-            return Ok(None);
+            if fell || flatness(least.0, own, hottest) > 0.0 {
+                return Err(SiError::runtime(
+                    "the way along the shoulder leads down from the barrier",
+                ));
+            }
+            return Ok(Valley::Rises);
         }
         if fell && here.slope > 0.0 {
             // Onto the place where the slope is zero, from both sides.
@@ -682,12 +861,12 @@ pub(crate) fn second_valley<P: Pes>(
                 let y = (low.y * high.slope - high.y * low.slope) / (high.slope - low.slope);
                 let z = between(low, high, y);
                 let Some(found) = floor.at(pes, y, z.clone(), ON_SADDLE)? else {
-                    return Ok(Some(floor.frame.at(y, &z)));
+                    return Ok(Valley::Second(floor.frame.at(y, &z)));
                 };
                 let done = found.slope.abs() < LEVEL;
                 let side = usize::from(found.slope > 0.0);
                 if done {
-                    return Ok(Some(floor.frame.at(y, &found.z)));
+                    return Ok(Valley::Second(floor.frame.at(y, &found.z)));
                 }
                 sides[side] = found;
             }
@@ -697,12 +876,118 @@ pub(crate) fn second_valley<P: Pes>(
             } else {
                 high
             };
-            return Ok(Some(floor.frame.at(nearer.y, &nearer.z)));
+            return Ok(Valley::Second(floor.frame.at(nearer.y, &nearer.z)));
         }
         fell |= here.slope < 0.0;
+        // Beyond the place of the pointer, and as stiff as next to the saddle again.
+        let over = !fell && here.y > 0.45 * length && curvature > 0.5 * own.max(2.0 * least.0);
         (before, last) = (last, here);
+        if over {
+            break;
+        }
     }
-    Ok(None)
+    if fell {
+        return Ok(Valley::Rises);
+    }
+    // The coarse steps see the least curvature a little too high.
+    if flatness(least.0 - 0.25 * own, own, hottest) <= 0.0 || least.1 <= -0.5 * length {
+        return Ok(Valley::Rises);
+    }
+    let start = floor.frame.at(least.1, &least.2);
+    shoulder(pes, system, floor, start, own)
+}
+
+/// The place where the floor rises least, or where it bends least if it bends upwards
+/// everywhere. The direction to it is that of the floor, so it does not depend on what
+/// pointed there.
+fn shoulder<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    mut floor: Floor,
+    mut x: Vec<f64>,
+    own: f64,
+) -> Result<Valley, SiError> {
+    const LOOKS: i32 = 400;
+    let lost = || SiError::runtime("the shoulder beside the saddle was not found");
+    for _ in 0..AROUND_ROUNDS {
+        floor.frame = Frame::new(system, &x)?;
+        floor.measure(pes, system, &x)?;
+        let (length, width) = (floor.frame.length, floor.frame.width());
+        let nodes: Vec<f64> = (0..AROUND)
+            .map(|i| AROUND_REACH * (2.0 * i as f64 / (AROUND - 1) as f64 - 1.0))
+            .collect();
+        let mut found = Vec::new();
+        for t in &nodes {
+            let y = (0.5 + t) * length;
+            let z = found
+                .last()
+                .map_or(vec![0.0; width], |on: &OnFloor| on.z.clone());
+            found.push(floor.at(pes, y, z, ON_SADDLE)?.ok_or_else(lost)?);
+        }
+        if found.iter().any(|on| !on.barrier) {
+            return Err(SiError::runtime(
+                "the way along the shoulder leads down from the barrier",
+            ));
+        }
+        // The slope as a polynomial through these places.
+        let size = AROUND;
+        let powers: Vec<f64> = (nodes.iter())
+            .flat_map(|t| (0..size).map(move |k| t.powi(k as i32)))
+            .collect();
+        let slopes: Vec<f64> = found.iter().map(|on| on.slope).collect();
+        let series = linalg::solve(&powers, size, &slopes)?;
+        let slope = |t: f64| (0..size).map(|k| series[k] * t.powi(k as i32)).sum::<f64>();
+        let bend = |t: f64| {
+            (1..size)
+                .map(|k| k as f64 * series[k] * t.powi(k as i32 - 1))
+                .sum::<f64>()
+                / length
+        };
+        let at = |i: i32| 1.2 * AROUND_REACH * f64::from(i) / f64::from(LOOKS);
+        let lowest = (-LOOKS..=LOOKS)
+            .min_by(|a, b| bend(at(*a)).total_cmp(&bend(at(*b))))
+            .unwrap_or(0);
+        let least = bend(at(lowest));
+        let mut t = at(lowest);
+        if least < 0.0 {
+            t = at((lowest..=LOOKS)
+                .find(|i| bend(at(*i)) >= 0.0)
+                .unwrap_or(LOOKS));
+        }
+        let own_z = found
+            .iter()
+            .enumerate()
+            .map(|(i, on)| {
+                let weight: f64 = (0..size)
+                    .filter(|j| *j != i)
+                    .map(|j| (t - nodes[j]) / (nodes[i] - nodes[j]))
+                    .product();
+                (weight, on)
+            })
+            .fold(vec![0.0; width], |mut sum, (weight, on)| {
+                sum.iter_mut()
+                    .zip(&on.z)
+                    .for_each(|(s, z)| *s += weight * z);
+                sum
+            });
+        x = floor.frame.at((0.5 + t) * length, &own_z);
+        if t.abs() > AROUND_FOUND {
+            continue;
+        }
+        if slope(t) < 0.0 {
+            return Ok(Valley::Second(x));
+        }
+        let distance =
+            (x.iter().zip(system.x_ts)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+        return Ok(Valley::Shoulder(Pass {
+            x,
+            kind: Kind::Shoulder { least },
+            own,
+            energy: found[size / 2].energy - system.e_ts,
+            distance,
+        }));
+    }
+    Err(lost())
 }
 
 /// The surface at the nodes: a row of places of `y` for each time.
@@ -728,8 +1013,13 @@ struct Strip<'a> {
 }
 
 impl<'a> Strip<'a> {
-    fn new(system: &'a ColdSystem<'a>, frame: &'a Frame, [times, places]: [usize; 2]) -> Self {
-        let half = (0.5 + MARGIN) * frame.length;
+    fn new(
+        system: &'a ColdSystem<'a>,
+        frame: &'a Frame,
+        width: f64,
+        [times, places]: [usize; 2],
+    ) -> Self {
+        let half = 0.5 * frame.length + (MARGIN * frame.length).max(WIDTHS * width);
         let places = (0..places)
             .map(|k| -half * (PI * (k as f64 + 0.5) / places as f64).cos())
             .collect();
@@ -1443,18 +1733,21 @@ fn grid(strip: &Strip<'_>, reach: [f64; 2], beta: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Width of the thermal motion along `y` with this curvature.
+fn spread(curvature: f64, beta: f64) -> f64 {
+    let frequency = curvature.max(0.0).sqrt();
+    if frequency * beta < 1.0e-3 {
+        return f64::INFINITY;
+    }
+    (2.0 * frequency * (0.5 * beta * frequency).tanh())
+        .recip()
+        .sqrt()
+}
+
 /// How far the motion along `y` goes beyond a place with this curvature.
 fn reach(curvature: f64, beta: f64, length: f64) -> f64 {
-    let frequency = curvature.max(0.0).sqrt();
-    let spread = if frequency * beta < 1.0e-3 {
-        f64::INFINITY
-    } else {
-        (2.0 * frequency * (0.5 * beta * frequency).tanh())
-            .recip()
-            .sqrt()
-    };
     // The potential has risen up to there already.
-    (3.5 * spread).min(4.0 * length)
+    (3.5 * spread(curvature, beta)).min(4.0 * length)
 }
 
 struct Solver<'a> {
@@ -1463,6 +1756,8 @@ struct Solver<'a> {
     /// Squared frequencies of the first pass without the unstable one.
     vibrations: Vec<f64>,
     beta: f64,
+    /// Width of the motion along `y` at the first pass.
+    width: f64,
 }
 
 impl<'a> Solver<'a> {
@@ -1476,7 +1771,7 @@ impl<'a> Solver<'a> {
         steps: usize,
         found: f64,
     ) -> Result<(Strip<'a>, Vec<f64>, Array2<f64>), SiError> {
-        let mut strip = Strip::new(self.system, self.frame, nodes);
+        let mut strip = Strip::new(self.system, self.frame, self.width, nodes);
         strip.ask(pes, start)?;
         let ends = strip.ends();
         if ends.iter().any(|end| *end <= 0.0) {
@@ -1800,6 +2095,7 @@ pub(crate) fn shared_rate<P: Pes>(
             .filter(|value| *value > 0.0)
             .collect(),
         beta,
+        width: spread(frame.curvature(hessian)?, beta).min(frame.length),
     };
     let (still, at_rest) = solver.at_rest(pes)?;
     let ratio = beta / still.beta_c;

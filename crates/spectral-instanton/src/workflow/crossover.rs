@@ -631,7 +631,8 @@ fn apply(
         Ok((rate, products)) => {
             summary.products = products;
             let jump = row.stopping_bar.jump_next_order.unwrap_or(0.0);
-            summary.jump_next_order = JUMP_MARGIN * rate.jump_next_order.max(jump);
+            summary.jump_next_order = JUMP_MARGIN * rate.jump_next_order.max(jump)
+                + row.stopping_bar.jump_fluctuations.unwrap_or(0.0);
             summary.ln_kappa = Some(rate.ln_kappa);
             summary.zero_point_push = Some(rate.zero_point_push);
             summary.bar = UniformBar {

@@ -23,15 +23,19 @@
 //! the speed `v`, as if the path went on straight at that speed. What the turn of
 //! the path changes in that integral is the relative error of the kick, and that
 //! times the measured change of `ln κ` by the kick is left for the bar. A kick
-//! that the determinant leaves out counts in full, or the integral of its part
-//! of the period where that is larger. No sum here lets two creases cancel.
+//! that the determinant leaves out counts in full there. Neither has what the
+//! fluctuations pick up beyond a crease that the orbit does not cross: the
+//! leading order in `ħ` has no such part, so it says how far the rate is from
+//! the exact one and stands beside the bar. So does the integral of the part of
+//! the period of a left-out kick where that is larger than the kick. No sum here
+//! lets two creases cancel.
 //!
 //! Where the gradient falls across the crease, the second order in `J` has the
 //! same sign as the first and is added. For a vibration of the frequency `ω`
 //! about a point of the crease it is `(ln 2 + π − 2)/√(2π) · Jσ/ω` of the first.
 //! Where the gradient grows, the second order makes the part smaller, and it is
 //! left out. A kick holds all orders of the harmonic motion, so none is added
-//! there. The part is an estimate and goes into the bar, not into the rate.
+//! there. Both parts are estimates, and neither goes into the rate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, SQRT_2};
@@ -916,12 +920,28 @@ impl Follow<'_> {
     }
 }
 
-/// Estimated size of the part that a jump of the force has in `ln κ` and the
-/// determinant leaves out, with its margin, and the calls that it took. The
-/// part is zero without a jump. `products` is what the Hessians along the orbit
+/// What a jump of the force does to `ln κ` and the determinant leaves out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct JumpParts {
+    /// Error of the rate at the leading order in `ħ`.
+    pub leading: f64,
+    /// What the fluctuations pick up beyond the crease, which that order lacks.
+    pub fluctuations: f64,
+}
+
+impl JumpParts {
+    #[cfg(test)]
+    fn both(self) -> f64 {
+        self.leading + self.fluctuations
+    }
+}
+
+/// Estimated size of the parts that a jump of the force has in `ln κ` and the
+/// determinant leaves out, with their margin, and the calls that it took. They
+/// are zero without a jump. `products` is what the Hessians along the orbit
 /// may cost when there is one. `saddle` keeps the Hessian of the saddle for the
 /// other temperatures. `kicks` are the crossings that the determinant found. The
-/// part has all of those that it leaves out.
+/// leading part has all of those that it leaves out.
 pub(crate) fn ln_kappa_force_jump<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -930,17 +950,17 @@ pub(crate) fn ln_kappa_force_jump<P: Pes>(
     products: u64,
     saddle: &mut Option<Vec<f64>>,
     kicks: &[ForceKick],
-) -> (Result<f64, SiError>, Calls) {
+) -> (Result<JumpParts, SiError>, Calls) {
     // A fitted surface is smooth, and to ask it can cost calls of the true one.
     if pes.gradient_is_smooth() {
-        return (Ok(0.0), Calls::default());
+        return (Ok(JumpParts::default()), Calls::default());
     }
     let mut surface = Surface::new(pes);
-    let part = part_of_the_jumps(&mut surface, system, beta, orbit, products, saddle, kicks);
-    (part, surface.calls)
+    let parts = parts_of_the_jumps(&mut surface, system, beta, orbit, products, saddle, kicks);
+    (parts, surface.calls)
 }
 
-fn part_of_the_jumps<P: Pes>(
+fn parts_of_the_jumps<P: Pes>(
     surface: &mut Surface<'_, P>,
     system: &ColdSystem<'_>,
     beta: f64,
@@ -948,7 +968,7 @@ fn part_of_the_jumps<P: Pes>(
     products: u64,
     saddle: &mut Option<Vec<f64>>,
     kicks: &[ForceKick],
-) -> Result<f64, SiError> {
+) -> Result<JumpParts, SiError> {
     let masses = system.masses;
     let hessian = match saddle {
         Some(hessian) => hessian,
@@ -1074,7 +1094,7 @@ fn part_of_the_jumps<P: Pes>(
             }
         }
     }
-    let mut part = 0.0;
+    let mut parts = JumpParts::default();
     let mut row = 0;
     for (number, (sheet, held)) in sheets.iter().zip(&mut held).enumerate() {
         let of_kicks = (held.iter())
@@ -1088,13 +1108,13 @@ fn part_of_the_jumps<P: Pes>(
             widths[row + find][at]
         };
         if held.is_empty() {
-            part += MARGIN * path.part(sheet, width);
+            parts.fluctuations += MARGIN * path.part(sheet, width);
         }
         held.sort_by(|(a, _), (b, _)| a.phi.total_cmp(&b.phi));
         let mut from = 0.0;
         for (i, (kick, place)) in held.iter().enumerate() {
             let to = (held.get(i + 1)).map_or(PI, |(next, _)| 0.5 * (kick.phi + next.phi));
-            if kick.taken {
+            let own = {
                 let rate = 2.0 * PI / (beta * orbit.map.inverse(kick.phi)?.g);
                 let along = orbit.derivative_mapped(kick.phi, 1);
                 let speed: f64 = along.iter().zip(&place.normal).map(|(a, n)| a * n).sum();
@@ -1104,16 +1124,20 @@ fn part_of_the_jumps<P: Pes>(
                     .zip(kick.widths)
                     .map(|(end, width)| path.bent(place, speed, kick.phi, *end, width))
                     .sum();
-                part += kick.change * (MARGIN * 0.5 * bent + SMALLEST_REST);
-            } else {
-                part += (MARGIN * path.between(from, to).part(sheet, width)).max(kick.change);
+                kick.change * (MARGIN * 0.5 * bent + SMALLEST_REST)
+            };
+            parts.leading += own;
+            if !kick.taken {
+                let mean = MARGIN * path.between(from, to).part(sheet, width);
+                parts.leading += kick.change;
+                parts.fluctuations += (mean - kick.change - own).max(0.0);
             }
             from = to;
         }
         row += sheet.len();
     }
-    if part.is_finite() {
-        Ok(part)
+    if (parts.leading + parts.fluctuations).is_finite() {
+        Ok(parts)
     } else {
         Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("part of a jump of the force"),
@@ -1388,7 +1412,7 @@ mod tests {
         let (part, calls) = ln_kappa_force_jump(pes, &system, BETA, &orbit, 1000, &mut None, kicks);
         // The part also has the kicks that the determinant leaves out.
         let bar = rate.bar - rate.kicks_left_out.unwrap_or(0.0);
-        Ok((rate.log_kappa, bar, part?, calls))
+        Ok((rate.log_kappa, bar, part?.both(), calls))
     }
 
     /// `ln κ` of the smooth barrier from the cumulative reaction probability,
@@ -1459,6 +1483,8 @@ mod tests {
             let (part, _) =
                 ln_kappa_force_jump(&mut barrier, &system, beta, &orbit, 1000, &mut None, &[]);
             let part = part?;
+            assert_eq!(part.leading, 0.0);
+            let part = part.fluctuations;
             assert!(part > 0.01 && part < most, "{before}: {part}");
 
             let mut surface = Surface::new(&mut barrier);
@@ -1524,6 +1550,8 @@ mod tests {
             let (part, _) =
                 ln_kappa_force_jump(&mut barrier, &system, beta, &orbit, 1000, &mut None, &[]);
             let part = part?;
+            assert_eq!(part.leading, 0.0);
+            let part = part.fluctuations;
             assert!((0.02..0.1).contains(&part), "{tilt}: {part}");
         }
         Ok(())
@@ -1688,7 +1716,7 @@ mod tests {
         system: &ColdSystem<'_>,
         orbit: &Orbit,
         kicks: &[ForceKick],
-    ) -> Result<f64, SiError> {
+    ) -> Result<JumpParts, SiError> {
         ln_kappa_force_jump(pes, system, BETA, orbit, 1000, &mut None, kicks).0
     }
 
@@ -1699,47 +1727,52 @@ mod tests {
             let (rate, orbit) = found(&mut barrier, BETA)?;
             let start = barrier.saddle();
             let system = barrier.system(&start);
-            let whole = part_with(&mut barrier, &system, &orbit, &[])?;
+            let whole = part_with(&mut barrier, &system, &orbit, &[])?.both();
             let change = 0.5 * whole;
             let kicks = kicks_of(&rate, change);
             assert_eq!(kicks.len(), 2);
             let mut part = |kicks: &[ForceKick]| part_with(&mut barrier, &system, &orbit, kicks);
-            let left = part(&kicks)?;
+            let left = part(&kicks)?.both();
             let least = 2.0 * SMALLEST_REST * change;
             assert!(
                 left >= least && left < 0.6 * whole,
                 "{jump}: {left} of {whole}"
             );
 
-            // Left out, each counts with its change or with its part of the
-            // period.
+            // Left out, each counts with its change and the error of that, or
+            // with its part of the period.
+            let own = left / change;
             let mut out = kicks.clone();
-            for (change, expected) in [(1.0e-3 * whole, whole), (3.0 * whole, 6.0 * whole)] {
+            for change in [1.0e-3 * whole, 3.0 * whole] {
+                let leading = (2.0 + own) * change;
+                let expected = leading.max(whole);
                 out.iter_mut()
                     .for_each(|kick| (kick.taken, kick.change) = (false, change));
-                let part = part(&out)?;
+                let parts = part(&out)?;
                 assert!(
-                    (part - expected).abs() < 1.0e-9 * whole,
-                    "{part} {expected}"
+                    (parts.both() - expected).abs() < 1.0e-9 * whole
+                        && (parts.leading - leading).abs() < 1.0e-9 * whole,
+                    "{parts:?} {expected}"
                 );
             }
             // One of them alone takes nothing from the rest of the other.
             out[0] = kicks[0].clone();
-            let mixed = part(&out)?;
+            let mixed = part(&out)?.both();
             assert!(mixed > 3.0 * whole + 0.5 * least, "{mixed} {left} {whole}");
-            assert!(mixed < 3.0 * whole + left, "{mixed} {left} {whole}");
+            let most = 3.0 * whole * (1.0 + own) + left;
+            assert!(mixed < most, "{mixed} {left} {whole}");
 
             // Kicks across another direction are none of the crease that was
             // found. Each has the error of a plane at its place.
             let mut turned = kicks.clone();
             turned.iter_mut().for_each(|kick| kick.jump.swap(0, 1));
-            let own = part(&turned)? - whole;
+            let own = part(&turned)?.both() - whole;
             assert!(
                 own > least && own < 2.0 * MARGIN * change + least,
                 "{jump}: {own}"
             );
             turned.iter_mut().for_each(|kick| kick.taken = false);
-            let own = part(&turned)? - whole;
+            let own = part(&turned)?.both() - whole;
             assert!(own > (2.0 - 1.0e-9) * change, "{jump}: {own}");
         }
         Ok(())
@@ -1752,13 +1785,13 @@ mod tests {
         let (rate, orbit) = found(&mut crossed, BETA)?;
         let start = crossed.saddle();
         let system = crossed.system(&start);
-        let first = part_with(&mut crossed, &system, &orbit, &[])?;
+        let first = part_with(&mut crossed, &system, &orbit, &[])?.both();
         let kicks = kicks_of(&rate, 0.5 * first);
-        let first_left = part_with(&mut crossed, &system, &orbit, &kicks)?;
-        let second = part_with(&mut other, &system, &orbit, &[])?;
+        let first_left = part_with(&mut crossed, &system, &orbit, &kicks)?.both();
+        let second = part_with(&mut other, &system, &orbit, &[])?.both();
         let mut both = TwoCreases(crossed, other);
-        let whole = part_with(&mut both, &system, &orbit, &[])?;
-        let left = part_with(&mut both, &system, &orbit, &kicks)?;
+        let whole = part_with(&mut both, &system, &orbit, &[])?.both();
+        let left = part_with(&mut both, &system, &orbit, &kicks)?.both();
         let case = format!("{whole} {left}, {first} {first_left}, {second}");
         assert!(second > 0.02 && first_left < 0.6 * first, "{case}");
         assert!((whole - first - second).abs() < 0.1 * whole, "{case}");

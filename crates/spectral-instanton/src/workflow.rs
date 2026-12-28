@@ -512,10 +512,20 @@ impl RateRecord {
     /// does at the order that the bar leaves out.
     fn warn_of_a_jump(&mut self) {
         let bar = &self.stopping_bar;
-        let (Some(next), Some(total)) = (bar.jump_next_order, bar.total) else {
+        let Some(total) = bar.total.filter(|_| self.ln_kappa.is_some()) else {
             return;
         };
-        if self.ln_kappa.is_some() && next > total {
+        let beside = bar.jump_fluctuations.unwrap_or(0.0);
+        let next = bar.jump_next_order.unwrap_or(0.0);
+        if beside > total {
+            self.warn(&format!(
+                "the fluctuations of the orbit reach a place where the force of the surface jumps. \
+                 That moves the exact rate by up to about {beside:.1e} in ln kappa, more than the \
+                 bar {total:.1e} of ln_kappa. The instanton rate leaves it out, and no setting \
+                 makes it smaller. recommended.bar has it"
+            ));
+        }
+        if next > total {
             self.warn(&format!(
                 "the force of the surface jumps on the orbit, and ln_kappa takes that at the \
                  order of the other fluctuations. The next order in hbar of the jump is expected \
@@ -707,8 +717,8 @@ fn above_target(
         }
         Some(RateFormula::Gaussian) if jump >= energies && jump >= products && jump > 0.0 => {
             format!(
-                "the force of the surface jumps where the fluctuations of the orbit reach, which \
-             leaves an estimated error of {jump:.1e}, added after the target was checked"
+                "the force of the surface jumps on the orbit, which leaves an estimated error of \
+                 {jump:.1e}, added after the target was checked"
             )
         }
         Some(RateFormula::Gaussian) if energies > products => format!(
@@ -1025,9 +1035,9 @@ pub struct StoppingBar {
     /// measure it. Every bar of the row that would contain it is then `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub products_failure: Option<String>,
-    /// Estimated error of `ln κ` from a jump of the force along the orbit or
-    /// beside it, which the determinant does not see. Absent where none was
-    /// found.
+    /// Estimated error of `ln κ` at the leading order in `ħ` from a jump of the
+    /// force on the orbit: what a jump in the determinant leaves open there, and
+    /// `kicks_left_out`. Absent where the orbit crosses none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_jump: Option<f64>,
     /// Change of `ln κ` by the jumps on the orbit that the determinant leaves
@@ -1040,6 +1050,12 @@ pub struct StoppingBar {
     /// no bar of a plain rate has that order. `recommended.bar` has it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jump_next_order: Option<f64>,
+    /// Estimate of what the fluctuations do to `ln κ` where they reach a jump
+    /// of the force that the orbit does not cross, or that the determinant
+    /// leaves out, beyond `kicks_left_out`. The leading order in `ħ` has no such
+    /// part, so it is no part of `total` either. `recommended.bar` has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jump_fluctuations: Option<f64>,
     /// Why the search for a jump of the force ended without an answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_jump_refusal: Option<String>,
@@ -1047,7 +1063,6 @@ pub struct StoppingBar {
     /// a rate, because the target does not limit these errors:
     /// [`Self::products`], [`Self::energies`], [`Self::force_jump`], that of noisy
     /// forces in the determinant, and that of the integral over a soft mode.
-    /// determinant, and that of the integral over a soft mode.
     pub target_met: Option<bool>,
     /// Why `total` is above the target.
     pub above_target: Option<String>,
@@ -1090,6 +1105,7 @@ impl StoppingBar {
 
     fn set_force_jump(&mut self, jump: Jump) {
         self.force_jump = jump.part;
+        self.jump_fluctuations = jump.fluctuations;
         self.force_jump_refusal = jump.refusal;
     }
 
@@ -2123,6 +2139,7 @@ const FORCE_JUMP_SHARE: f64 = 0.03;
 #[derive(Clone, Debug, Default)]
 struct Jump {
     part: Option<f64>,
+    fluctuations: Option<f64>,
     refusal: Option<String>,
     forces: u64,
     products: u64,
@@ -2176,8 +2193,10 @@ fn jump_of_the_force<P: Pes>(
         Some(reason) => Err(SiError::runtime(reason)),
         None => found,
     };
+    let above_zero = |part: f64| (part > 0.0).then_some(part);
     let jump = Jump {
-        part: (found.as_ref().ok()).copied().filter(|part| *part > 0.0),
+        part: (found.as_ref().ok()).and_then(|found| above_zero(found.leading)),
+        fluctuations: (found.as_ref().ok()).and_then(|found| above_zero(found.fluctuations)),
         refusal: found.err().map(|error| error.to_string()),
         forces: calls.forces,
         products: calls.products,
@@ -3122,6 +3141,7 @@ fn integrate_bend<P: Pes>(
     let mut products = record.stopping_bar.product_error();
     let mut jump = Jump {
         part: record.stopping_bar.force_jump,
+        fluctuations: record.stopping_bar.jump_fluctuations,
         refusal: record.stopping_bar.force_jump_refusal.clone(),
         ..Jump::default()
     };
@@ -7466,6 +7486,18 @@ mod tests {
             warning.contains("5.0e-2, more than the bar 2.0e-3"),
             "{warning}"
         );
+        row.warning = None;
+        row.stopping_bar.jump_next_order = None;
+        for (beside, said) in [(1.0e-3, false), (1.25, true)] {
+            row.stopping_bar.jump_fluctuations = Some(beside);
+            row.warn_of_a_jump();
+            let warning = row.warning.as_deref().unwrap_or("");
+            assert_eq!(
+                warning.contains("1.2e0 in ln kappa, more than the bar 2.0e-3"),
+                said,
+                "{warning}"
+            );
+        }
         row.ln_kappa = None;
         row.warning = None;
         row.warn_of_a_jump();
@@ -7515,6 +7547,7 @@ mod tests {
                 bar.total = bar.total.map(|total| total + held.unwrap_or(0.0));
                 bar.add_force_jump(Jump {
                     part: found,
+                    fluctuations: next.map(|next| 2.0 * next),
                     ..Jump::default()
                 });
                 if let Some(orbit) = orbit {
@@ -7554,7 +7587,7 @@ mod tests {
         for (best, smooth) in recommended(None, None, Some(0.125)).iter().zip(&smooth) {
             assert_eq!(best.formula, smooth.formula);
             let more = best.bar.expect("bar") - smooth.bar.expect("bar");
-            assert!((more - 0.5).abs() < 1.0e-12, "{more}");
+            assert!((more - 0.75).abs() < 1.0e-12, "{more}");
         }
     }
 
@@ -7650,6 +7683,7 @@ mod tests {
                 force_jump: None,
                 kicks_left_out: None,
                 jump_next_order: None,
+                jump_fluctuations: None,
                 force_jump_refusal: None,
                 interpolation: None,
                 energies: None,

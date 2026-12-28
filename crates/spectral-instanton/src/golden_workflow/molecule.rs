@@ -19,9 +19,9 @@ use crate::spin_boson::log_vibrational_partition;
 use super::bond::{unknown_interference, BondStates, Level, Probability};
 use super::correlation::{without_free_bends, Correlation};
 use super::fixed_energy::{
-    BondLevel, BondOverlap, descends, flux, level_scatter, log_rate, near_the_lowest_level,
-    reactant_states, require_bound_energy, require_rotation, separate_levels, settles,
-    thermal_density, vibrational_density, Cost, Density, EnergyRecord, NoResult,
+    BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter, log_rate,
+    near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
+    separate_levels, settles, thermal_density, Cost, Density, EnergyRecord, NoResult,
 };
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::reach::{ReachRecord, Vibrations};
@@ -35,7 +35,7 @@ use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
-use crate::laplace_inversion::AtEnergy;
+use crate::laplace_inversion::{AtEnergy, WithoutNoise};
 use crate::linalg;
 use crate::line::{self, straighten};
 use crate::nonadiabatic_lobatto::{
@@ -618,6 +618,8 @@ struct Solved {
     next_order: Option<f64>,
     /// What steepest descent leaves of it, for a row at an energy.
     remainder: f64,
+    /// Where the noise of an engine is known.
+    certain: Option<WithoutNoise>,
     /// Distance of the energy to the lowest level of the reactant surface over the width of the
     /// thermal distribution, for a row at an energy.
     widths: Option<f64>,
@@ -1436,12 +1438,20 @@ impl Molecule {
     /// Standard deviation of the logarithm of `N(E)` or of the rate, the larger one, by the
     /// noise of the Hessian of the minimum. The energy counts from its lowest level, and the
     /// rate has the density of states too.
-    fn deviation_at_energy(&self, energy: f64, beta: f64) -> Result<Option<f64>, SiError> {
+    fn deviation_at_energy(
+        &self,
+        energy: f64,
+        rotation: Rotation,
+        beta: f64,
+    ) -> Result<Option<f64>, SiError> {
         let masses = coordinate_masses(&self.masses_amu);
+        let turning = Rotor::of_atoms(&self.minimum, &masses)?.log_partition(rotation)?;
         let logs = |well: &ReactantWell<'_>| -> Result<[f64; 2], SiError> {
             let (partition, _) = reactant_partition(well, &masses, 1.0, 1.0, true)?;
             let probability = 0.5 * beta * exact_sum_f64(&partition.frequencies);
-            let density = vibrational_density(&partition.frequencies, energy)?;
+            let density = thermal_density(self.modes(), energy, &|beta| {
+                log_vibrational_partition(&partition.frequencies, beta) + turning(beta)
+            })?;
             Ok([probability, probability - density.log])
         };
         let probability = self.deviation_by_minimum(|well| Ok(logs(well)?[0]))?;
@@ -1594,6 +1604,7 @@ impl Molecule {
                         beta,
                         next_order: None,
                         remainder: 0.0,
+                        certain: None,
                         widths: None,
                         log_time_factor: None,
                         passages: Passages::Averaged,
@@ -1763,14 +1774,20 @@ impl Molecule {
                 // At one temperature a path has more energy than the reactant, since the rate rises
                 // with the temperature. So it has this energy at a lower temperature.
                 let start = channel.start_beta(energy)?.max(*coldest);
-                let flux = flux(channel, energy, start, coupling, &mut cost)?;
+                let mut flux = flux(channel, energy, start, coupling, &mut cost)?;
                 let excess = channel.excess_at_energy(&flux.path, flux.at.beta);
                 excess.require_states()?;
                 // The vibrations of the minimum are in the density of states too, with at most the
                 // weight that they have here.
                 let left = 2.0 * self.minimum_error(flux.at.beta)?;
                 let along = self.deviation_by_path(&flux.path);
-                let noise = along.zip(self.deviation_at_energy(*above, flux.at.beta)?);
+                let certain = along
+                    .and_then(|along| channel.without_noise(&flux.at, &flux.path, coupling, along));
+                // `noise_bar` has this noise.
+                if let Some(certain) = &certain {
+                    flux.at.remainder = certain.remainder;
+                }
+                let noise = along.zip(self.deviation_at_energy(*above, rotation, flux.at.beta)?);
                 let noise =
                     noise.map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
@@ -1786,6 +1803,7 @@ impl Molecule {
                     beta: flux.at.beta,
                     next_order: Some(flux.at.next_order),
                     remainder: flux.at.remainder,
+                    certain,
                     widths: Some(above / flux.at.spread),
                     log_time_factor: flux.log_time_factor,
                     passages: Passages::Averaged,
@@ -1896,9 +1914,22 @@ impl Molecule {
                             .filter(|_| !passages().any(Passages::is_overlap))
                             .and_then(|scatter| separate_levels(scatter, width));
                         let interference = passages().filter_map(|one| one.warning(zero_point));
+                        let worst = |a: &&Solved, b: &&Solved| {
+                            let apart = |one: &Solved| !descends(one.next_order);
+                            (apart(a).cmp(&apart(b))).then(a.remainder.total_cmp(&b.remainder))
+                        };
+                        let flux = solved_ones()
+                            .max_by(worst)
+                            .and_then(Solved::descent_warning);
+                        let states = density.as_ref().and_then(|one| {
+                            let (next, left) = (one.next_order, one.remainder);
+                            descent_warning("the density of states", next, left, None)
+                        });
                         joined(
                             self.warning(&solved, total)
                                 .into_iter()
+                                .chain(flux)
+                                .chain(states)
                                 .chain(near)
                                 .chain(levels)
                                 .chain(interference),
@@ -2296,6 +2327,7 @@ impl Solved {
                 self.error = Some(found.error).filter(|error| error.is_finite());
                 self.next_order = None;
                 self.remainder = left;
+                self.certain = None;
                 self.log_time_factor = None;
                 self.passages = Passages::Overlap {
                     ln_instanton: self.log,
@@ -2311,6 +2343,25 @@ impl Solved {
             }
             _ => {}
         }
+    }
+
+    /// Why what is left of `N(E)` makes the rate approximate.
+    fn descent_warning(&self) -> Option<String> {
+        if self.passages.is_overlap() {
+            return (!settles(self.remainder)).then(|| {
+                format!(
+                    "the overlap of the wave functions along the bond leaves up to {:.2} of the \
+                     logarithm of N(E)",
+                    self.remainder
+                )
+            });
+        }
+        descent_warning(
+            "N(E)",
+            self.next_order,
+            self.remainder,
+            self.certain.as_ref(),
+        )
     }
 
     /// Logarithm of the integral over the time divided by its leading order, in `N(E)` for a
@@ -2897,6 +2948,23 @@ impl<'a> Channel<'a> {
             [Some(old), Some(new)] => last.moved(&old, &new),
             _ => last,
         })
+    }
+
+    /// What the noise of the engine leaves of steepest descent, next to the flux on the quadratic
+    /// surfaces. `along` is the standard deviation of one sample. The rotation is that of `path`.
+    fn without_noise(
+        &self,
+        at: &AtEnergy,
+        path: &LobattoGoldenRate,
+        coupling: f64,
+        along: f64,
+    ) -> Option<WithoutNoise> {
+        let harmonic = at.betas().map(|beta| {
+            let leading = self.correlation(path, beta, coupling);
+            let log = leading.map_or(f64::NAN, |(_, leading)| leading.log_integral);
+            log + self.log_rotation(path, beta)
+        });
+        at.without_noise(along, harmonic)
     }
 
     fn solve_quadratic(
@@ -4356,18 +4424,23 @@ mod tests {
             .any(|cell| says_why(cell)));
     }
 
+    /// Noise of the second derivatives at the minimum and along the path.
+    fn set_noise(molecule: &mut Molecule, minimum: f64, path: f64) {
+        let noise = |size: f64| HessianNoise {
+            columns: vec![vec![size; 12]; 8],
+        };
+        molecule.engines.as_mut().unwrap().noise = Ok(Some(EngineNoise {
+            minimum: noise(minimum),
+            path: [noise(path), noise(path)],
+        }));
+    }
+
     /// More noise widens the range of the temperatures, and then takes less of the rate.
     #[test]
     fn noise_along_the_paths_widens_the_temperatures_of_an_energy() {
         let mut molecule = pyramid([LIGHT; 3], true);
         let mut row = |size: f64| {
-            let noise = |size: f64| HessianNoise {
-                columns: vec![vec![size; 12]; 8],
-            };
-            molecule.engines.as_mut().unwrap().noise = Ok(Some(EngineNoise {
-                minimum: noise(0.0),
-                path: [noise(size), noise(size)],
-            }));
+            set_noise(&mut molecule, 0.0, size);
             molecule.energy_row(9.0, None, 1e-4)
         };
         let [exact, little, much] = [0.0, 1e-12, 1e-5].map(&mut row);
@@ -4378,6 +4451,45 @@ mod tests {
         assert!(distance.abs() < much.ln_error.unwrap(), "{distance}");
         let bars = [&little, &much].map(|row| row.noise_bar.unwrap());
         assert!(bars[1] < 1e7 * bars[0], "{bars:?}");
+    }
+
+    /// The distance to harmonic surfaces is zero, so the noise can hide only that of others.
+    #[test]
+    fn noise_that_hides_what_steepest_descent_leaves_is_said_in_words() {
+        let mut molecule = flattening_pyramid(0.5, 0.3);
+        let expected = molecule.energy_row(12.0, None, 1e-4);
+        assert_eq!(expected.status, "ok");
+        let says_why = |text: &str| text.contains("less noise may show that it is less");
+        assert!(!says_why(&serde_json::to_string(&expected).unwrap()));
+
+        // The first of these that is too much for the row.
+        let mut hidden = [1e-4, 3e-4, 1e-3, 3e-3].into_iter().map(|size| {
+            set_noise(&mut molecule, 0.0, size);
+            molecule.energy_row(12.0, None, 1e-4)
+        });
+        let row = hidden.find(|row| row.status != "ok").unwrap();
+        assert_eq!(row.status, "approximate");
+        assert!(row.ln_error > expected.ln_error);
+        assert!(says_why(&serde_json::to_string(&row).unwrap()));
+        assert!(fixed_energy::csv_cells(&row)
+            .iter()
+            .any(|cell| says_why(cell)));
+    }
+
+    /// A molecule that turns has another density of states, and the noise changes it by another
+    /// part.
+    #[test]
+    fn the_noise_at_an_energy_counts_the_rotation() {
+        let mut molecule = pyramid([LIGHT; 3], true);
+        set_noise(&mut molecule, 1e-5, 0.0);
+        let [still, turning] = [Rotation::Without, Rotation::Whole].map(|rotation| {
+            let found = molecule.deviation_at_energy(9.0 * KCAL_MOL, rotation, 300.0);
+            found.unwrap().unwrap()
+        });
+        assert!(
+            (turning / still - 1.0).abs() > 1e-3,
+            "{turning:e} {still:e}"
+        );
     }
 
     /// A minimum along a soft mode can be gone with the noise. The rate is then as without it, and
@@ -4395,23 +4507,14 @@ mod tests {
             }
             Ok(lower)
         };
-        let set_noise = |molecule: &mut Molecule, size: f64| {
-            let noise = |size: f64| HessianNoise {
-                columns: vec![vec![size; 12]; 8],
-            };
-            molecule.engines.as_mut().unwrap().noise = Ok(Some(EngineNoise {
-                minimum: noise(size),
-                path: [noise(0.0), noise(0.0)],
-            }));
-        };
-        set_noise(&mut molecule, 1e-9);
+        set_noise(&mut molecule, 1e-9, 0.0);
         let small = molecule.deviation_by_minimum(lost).unwrap();
         assert!(small.unwrap().is_finite());
-        set_noise(&mut molecule, 1e-5);
+        set_noise(&mut molecule, 1e-5, 0.0);
         let large = molecule.deviation_by_minimum(lost).unwrap();
         assert_eq!(large, Some(f64::INFINITY));
 
-        set_noise(&mut molecule, f64::NAN);
+        set_noise(&mut molecule, f64::NAN, 0.0);
         let row = molecule.thermal_row(2_000.0, 1e-4);
         assert_eq!((row.status, row.ln_rate), ("approximate", expected.ln_rate));
         assert_eq!((row.ln_rate_error, row.noise_bar), (None, None));
@@ -4863,6 +4966,7 @@ mod tests {
                 beta,
                 next_order: None,
                 remainder: 0.0,
+                certain: None,
                 widths: None,
                 log_time_factor: None,
                 passages: Passages::Averaged,

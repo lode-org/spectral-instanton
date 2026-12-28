@@ -34,6 +34,7 @@ use crate::anharmonic::Generator;
 use crate::bend::{combine, dot, gram, Ring};
 use crate::error::SiError;
 use crate::linalg;
+use crate::node_hessians::random_sign;
 use crate::pes::Pes;
 use crate::step_error::Orbit;
 
@@ -48,6 +49,13 @@ enum Source<'m> {
 /// Displacement in bohr of the shorter step for surfaces that give products
 /// only. Third and fourth derivatives are then differences of products.
 const STEP: f64 = 0.02;
+/// One more pair of products at every time shows their noise. With this multiple
+/// of [`STEP`] between the other two, the weights below take a slope or a
+/// curvature and its error of second order out of the three values.
+const BETWEEN: f64 = 1.5;
+const ONLY_NOISE: [f64; 3] = [1.75, -3.0, 1.25];
+/// Place of the derivatives of [`PathDerivatives::redraw`].
+pub(crate) const REDRAWN: usize = 2;
 /// Steps of the mapped half period on the first and on the finest grid. A smooth
 /// surface takes 16 to 64. Where a fitted surface joins two forms its fourth
 /// derivative has a peak as narrow as [`STEP`], which takes hundreds.
@@ -69,9 +77,18 @@ struct Higher {
     rigid: Vec<f64>,
     /// `L` of every column of `rigid`.
     turns: Vec<Vec<f64>>,
-    /// The derivatives, and those of the shorter step alone for a surface that
-    /// gives products only.
+    /// The derivatives. For a surface that gives products only then come those of
+    /// the shorter step alone, and the first ones with redrawn noise.
     orders: Vec<Orders>,
+    noise: Option<Noise>,
+}
+
+/// Noise of the products at one time.
+struct Noise {
+    /// Error of one component.
+    size: f64,
+    /// What [`Higher::orders`] is made from.
+    towers: Vec<Tower>,
 }
 
 struct Time {
@@ -290,16 +307,23 @@ impl<'m> PathDerivatives<'m> {
             wanted.push((i, sums_of_pairs(&columns(&frame.0, self.root.len()))));
             frames.push(frame);
         }
-        let towers = self.towers(ring, &wanted)?;
-        for ((i, (basis, rigid, turns)), towers) in missing.into_iter().zip(frames).zip(towers) {
+        let towers = self.towers(ring, &wanted, true)?;
+        for ((i, (basis, rigid, turns)), (mut towers, size)) in
+            missing.into_iter().zip(frames).zip(towers)
+        {
             let orders = (towers.iter())
                 .map(|towers| self.orders(&self.times[i].hessian, &basis, &rigid, &turns, towers))
                 .collect();
+            let noise = size.map(|size| Noise {
+                size,
+                towers: towers.swap_remove(0),
+            });
             self.times[i].higher = Some(Higher {
                 basis,
                 rigid,
                 turns,
                 orders,
+                noise,
             });
         }
         Ok(())
@@ -309,6 +333,55 @@ impl<'m> PathDerivatives<'m> {
     /// step alone at `which = 1`.
     pub(crate) fn has_shorter(&self) -> bool {
         (self.times.iter()).all(|time| time.higher.as_ref().is_some_and(|own| own.orders.len() > 1))
+    }
+
+    /// Add noise of the measured size to the derivatives, another one for each
+    /// `draw`. [`Self::third`] and [`Self::fourth`] have them at [`REDRAWN`].
+    /// `false` for a surface without noise.
+    pub(crate) fn redraw(&mut self, draw: u64) -> bool {
+        let d = self.root.len();
+        for i in 0..self.times.len() {
+            let time = &self.times[i];
+            let Some((own, noise)) =
+                (time.higher.as_ref()).and_then(|own| own.noise.as_ref().map(|noise| (own, noise)))
+            else {
+                return false;
+            };
+            // The size is another one on every path.
+            let mut state = noise.size.to_bits() ^ (draw << 32) ^ time.at as u64;
+            let mut sign = || random_sign(&mut state, noise.size);
+            let entries: Vec<f64> = (0..d * d).map(|_| sign()).collect();
+            let hessian: Vec<f64> = (0..d * d)
+                .map(|ab| {
+                    let (a, b) = (ab / d, ab % d);
+                    0.5 * (entries[ab] + entries[b * d + a]) / (self.root[a] * self.root[b])
+                })
+                .collect();
+            let towers: Vec<Tower> = (sums_of_pairs(&columns(&own.basis, d)).iter())
+                .zip(&noise.towers)
+                .map(|(v, known)| {
+                    let products: [Vec<f64>; 4] =
+                        std::array::from_fn(|_| self.root.iter().map(|r| sign() / r).collect());
+                    let here = combine(&hessian, d, v, 1);
+                    let size = length(&self.light(v)).max(f64::MIN_POSITIVE);
+                    let mut noisy = steps(&here, size, &products).0;
+                    let all = noisy.cubic.iter_mut().chain(&mut noisy.quartic);
+                    all.zip(known.cubic.iter().chain(&known.quartic))
+                        .for_each(|(v, known)| *v += known);
+                    noisy
+                })
+                .collect();
+            let orders = self.orders(&time.hessian, &own.basis, &own.rigid, &own.turns, &towers);
+            if let Some(own) = &mut self.times[i].higher {
+                own.orders.truncate(REDRAWN);
+                own.orders.push(orders);
+            }
+        }
+        true
+    }
+
+    fn light(&self, v: &[f64]) -> Vec<f64> {
+        v.iter().zip(&self.root).map(|(v, r)| v / r).collect()
     }
 
     fn higher(&self) -> impl Iterator<Item = &Higher> {
@@ -345,10 +418,10 @@ impl<'m> PathDerivatives<'m> {
             sizes.push(size);
             wanted.push((i, sums_of_pairs(&units)));
         }
-        let towers = self.towers(ring, &wanted)?;
+        let towers = self.towers(ring, &wanted, false)?;
         let mut out = Vec::with_capacity(vectors.len());
         for ((size, (_, along)), towers) in sizes.iter().zip(&wanted).zip(&towers) {
-            let (p, towers) = (size.len(), &towers[0]);
+            let (p, towers) = (size.len(), &towers.0[0]);
             let mut value = vec![0.0; p * p];
             for s in 0..p {
                 value[s * p + s] = dot(&towers[s].quartic, &along[s]) * size[s].powi(4);
@@ -418,19 +491,21 @@ impl<'m> PathDerivatives<'m> {
         Ok((combine(&across, m, &vectors, m), rigid, turns))
     }
 
-    /// The towers of every direction at every time, one list for each step.
+    /// The towers of every direction at every time, one list for each step, and
+    /// the error of one component of the products. That takes more of them, and
+    /// only `noise` asks for it.
     #[allow(clippy::type_complexity)]
     fn towers<P: Pes>(
         &self,
         ring: &mut Ring<'_, P>,
         wanted: &[(usize, Vec<Vec<f64>>)],
-    ) -> Result<Vec<Vec<Vec<Tower>>>, SiError> {
+        noise: bool,
+    ) -> Result<Vec<(Vec<Vec<Tower>>, Option<f64>)>, SiError> {
         let d = self.root.len();
-        let root = &self.root;
         let Some((first, _)) = wanted.first() else {
             return Ok(Vec::new());
         };
-        let light = |v: &[f64]| -> Vec<f64> { v.iter().zip(root).map(|(v, r)| v / r).collect() };
+        let light = |v: &[f64]| self.light(v);
         let calls: usize = wanted.iter().map(|(_, along)| along.len()).sum();
         if gives_jets(ring.surface(), &light(&self.times[*first].y)) {
             let mut out = Vec::with_capacity(wanted.len());
@@ -444,59 +519,65 @@ impl<'m> PathDerivatives<'m> {
                         quartic: light(&jet.quartic),
                     });
                 }
-                out.push(vec![towers]);
+                out.push((vec![towers], None));
             }
             ring.hvps += calls as u64;
             return Ok(out);
         }
-        const SHIFTS: [f64; 4] = [STEP, -STEP, 2.0 * STEP, -2.0 * STEP];
         let mut points = Vec::with_capacity(calls * SHIFTS.len() * d);
         let mut directions = Vec::with_capacity(points.capacity());
+        let mut ask = |x: &[f64], unit: &[f64], shift: f64| {
+            points.extend(x.iter().zip(unit).map(|(x, v)| x + shift * v));
+            directions.extend_from_slice(unit);
+        };
+        let unit = |v: &[f64]| -> (Vec<f64>, f64) {
+            let v = light(v);
+            let size = length(&v).max(f64::MIN_POSITIVE);
+            (v.iter().map(|v| v / size).collect(), size)
+        };
         for (i, along) in wanted {
             let x = light(&self.times[*i].y);
             for v in along {
-                let mut unit = light(v);
-                let size = length(&unit).max(f64::MIN_POSITIVE);
-                unit.iter_mut().for_each(|v| *v /= size);
-                for shift in SHIFTS {
-                    points.extend(x.iter().zip(&unit).map(|(x, v)| x + shift * v));
-                    directions.extend_from_slice(&unit);
+                let unit = unit(v).0;
+                SHIFTS.iter().for_each(|shift| ask(&x, &unit, *shift));
+            }
+        }
+        // Along the softest vector, where the step errs least.
+        let softest = (d - self.motions.len()).checked_sub(1).filter(|_| noise);
+        if let Some(softest) = softest {
+            for (i, along) in wanted {
+                let x = light(&self.times[*i].y);
+                let unit = unit(&along[softest]).0;
+                for shift in [BETWEEN * STEP, -BETWEEN * STEP] {
+                    ask(&x, &unit, shift);
                 }
             }
         }
-        let count = calls * SHIFTS.len();
+        let count = points.len() / d;
         let products = ring.surface().products(&points, &directions, count, d, 1)?;
         ring.hvps += count as u64;
-        let mut products = products.chunks_exact(d).map(light);
+        let (own, between) = products.split_at(calls * SHIFTS.len() * d);
+        let mut own = own.chunks_exact(SHIFTS.len() * d);
+        let mut between = between.chunks_exact(2 * d);
         let mut out = Vec::with_capacity(wanted.len());
         for (i, along) in wanted {
-            let mut both = [Vec::new(), Vec::new()];
-            for v in along {
-                let size = length(&light(v)).max(f64::MIN_POSITIVE);
-                let here = combine(&self.times[*i].hessian, d, v, 1);
-                let mut tower = |step: f64| -> Result<Tower, SiError> {
-                    let (plus, minus) = (products.next().zip(products.next()))
-                        .ok_or_else(|| SiError::runtime("a batch of products is too short"))?;
-                    let cubic = (plus.iter().zip(&minus))
-                        .map(|(p, m)| size * size * (p - m) / (2.0 * step));
-                    let quartic = (plus.iter().zip(&minus).zip(&here))
-                        .map(|((p, m), h)| size.powi(3) * (p + m - 2.0 * h / size) / (step * step));
-                    Ok(Tower {
-                        cubic: cubic.collect(),
-                        quartic: quartic.collect(),
-                    })
-                };
-                let (short, long) = (tower(STEP)?, tower(2.0 * STEP)?);
-                let better = |a: &[f64], b: &[f64]| -> Vec<f64> {
-                    a.iter().zip(b).map(|(a, b)| a + (a - b) / 3.0).collect()
-                };
-                both[0].push(Tower {
-                    cubic: better(&short.cubic, &long.cubic),
-                    quartic: better(&short.quartic, &long.quartic),
-                });
-                both[1].push(short);
-            }
-            out.push(both.into());
+            let hessian = &self.times[*i].hessian;
+            let of_time: Vec<&[f64]> = own.by_ref().take(along.len()).collect();
+            let (best, short) = (along.iter().zip(&of_time))
+                .map(|(v, four)| {
+                    let four: Vec<Vec<f64>> = four.chunks_exact(d).map(light).collect();
+                    steps(&combine(hessian, d, v, 1), unit(v).1, &four)
+                })
+                .unzip::<_, _, Vec<_>, Vec<_>>();
+            let size = softest.zip(between.next()).map(|(softest, between)| {
+                let size = unit(&along[softest]).1;
+                let here: Vec<f64> = (combine(hessian, d, &along[softest], 1).iter())
+                    .zip(&self.root)
+                    .map(|(h, root)| h * root / size)
+                    .collect();
+                noise_of(&here, of_time[softest], between)
+            });
+            out.push((vec![best, short], size));
         }
         Ok(out)
     }
@@ -645,6 +726,61 @@ impl Higher {
         }
         sum
     }
+}
+
+/// Displacements of the products of one tower.
+const SHIFTS: [f64; 4] = [STEP, -STEP, 2.0 * STEP, -2.0 * STEP];
+
+/// The tower along a vector that is `size` long as a displacement, and that of the
+/// shorter step alone. `here` is the Hessian times the vector, and `products` are
+/// those along the unit displacement at [`SHIFTS`].
+fn steps(here: &[f64], size: f64, products: &[Vec<f64>]) -> (Tower, Tower) {
+    let tower = |plus: &[f64], minus: &[f64], step: f64| {
+        let cubic = (plus.iter().zip(minus)).map(|(p, m)| size * size * (p - m) / (2.0 * step));
+        let quartic = (plus.iter().zip(minus).zip(here))
+            .map(|((p, m), h)| size.powi(3) * (p + m - 2.0 * h / size) / (step * step));
+        Tower {
+            cubic: cubic.collect(),
+            quartic: quartic.collect(),
+        }
+    };
+    let short = tower(&products[0], &products[1], STEP);
+    let long = tower(&products[2], &products[3], 2.0 * STEP);
+    let better = |a: &[f64], b: &[f64]| -> Vec<f64> {
+        a.iter().zip(b).map(|(a, b)| a + (a - b) / 3.0).collect()
+    };
+    let best = Tower {
+        cubic: better(&short.cubic, &long.cubic),
+        quartic: better(&short.quartic, &long.quartic),
+    };
+    (best, short)
+}
+
+/// Error of one component of a product, from those at the displacements 1, −1, 2,
+/// −2, [`BETWEEN`] and −[`BETWEEN`] times [`STEP`]. `here` is the one without a
+/// displacement, from two Hessian entries each.
+fn noise_of(here: &[f64], four: &[f64], between: &[f64]) -> f64 {
+    let d = here.len();
+    let pairs = [(four, 0, 1.0), (between, 0, BETWEEN), (four, 2 * d, 2.0)];
+    let mut squares = 0.0;
+    let (mut of_odd, mut of_even) = (0.0, 0.0);
+    let mut of_here = 0.0;
+    for ((_, _, step), weight) in pairs.iter().zip(ONLY_NOISE) {
+        of_odd += 2.0 * (weight / (2.0 * step)).powi(2);
+        of_even += 2.0 * (weight / (step * step)).powi(2);
+        of_here -= 2.0 * weight / (step * step);
+    }
+    of_even += 0.5 * of_here * of_here;
+    for i in 0..d {
+        let (mut odd, mut even) = (0.0, of_here * here[i]);
+        for ((from, first, step), weight) in pairs.iter().zip(ONLY_NOISE) {
+            let (plus, minus) = (from[first + i], from[first + d + i]);
+            odd += weight * (plus - minus) / (2.0 * step);
+            even += weight * (plus + minus) / (step * step);
+        }
+        squares += odd * odd / of_odd + even * even / of_even;
+    }
+    (squares / (2 * d) as f64).sqrt()
 }
 
 fn bead_angle(k: usize, n: usize) -> f64 {

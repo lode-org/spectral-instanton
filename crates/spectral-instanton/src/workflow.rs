@@ -2225,12 +2225,13 @@ fn run_rows<P: Pes>(
             previous = current;
             record.wall_seconds = started.elapsed().as_secs_f64();
         }
-        // An integral over a soft mode comes first. Where it gives no rate either,
-        // there may still be an orbit of index one.
-        let search = leaves_open && !failed && record.refusal.is_some();
         // The products before and after a change of the step do not belong to one rate.
-        if previous.shorter_step != shorter_step || search {
-            searches |= search;
+        let stepped = previous.shorter_step != shorter_step;
+        // An integral over a soft mode comes first, also after a change of the step.
+        // Where it gives no rate either, there may still be an orbit of index one.
+        let search = leaves_open && !stepped && !failed && record.refusal.is_some();
+        if stepped || search {
+            searches = search;
             report.orbit_file = None;
             again = Some((started, first));
             continue;

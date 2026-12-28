@@ -11,11 +11,19 @@
 //! The upper surface goes on as it is and stays closed. `N(E)` has every order of the coupling,
 //! the tunnelling and the reflection above the top. Nothing is fitted.
 //!
-//! What this leaves out is that the reactant is a well. Its levels take the place of the integral
-//! over the energy, and the rate would be `omega / (2 pi) sum_n N(E_n) exp(-beta E_n)` with levels
-//! at a distance `hbar omega`. Where the lowest one lies is not certain so close to the top. The
-//! error has half of the logarithm between the sums with levels from the minimum on and from half
-//! a quantum above it.
+//! Between two equal wells this integral is the rate. Each level has a partner on the other side
+//! and none is emptied, so the reactant stays as it is at equilibrium. Another product keeps what
+//! it gets. The
+//! levels `E_n = U + (n + 1/2) hbar omega` of the reactant, with `omega` that of the lower
+//! surface, are then emptied within a few vibrations, and the rate is
+//! ```text
+//! k Z_R = omega / (2 pi) sum_n f(N(E_n)) exp(-beta E_n).
+//! ```
+//! `f(N) = N` is the rate at which a thermal reactant passes for the first time. The inverse time
+//! at which `1/e` of a level is left, when the part `N` of it leaves in each vibration, has
+//! `f(N) = -ln(1 - N)` for a small `N` and `f(1) = 1 / (1 - 1/e)`. The two differ by at most a
+//! factor of 1.6. Both are a rate of such a reactant, so the result is their geometric mean and its
+//! error holds both.
 
 use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
 
@@ -38,6 +46,21 @@ const SECTOR: f64 = 0.03;
 const PANELS: usize = 6;
 const NODES: usize = 24;
 
+/// Place of the lowest level above the minimum in quanta, and the one that gives its error. The
+/// levels of a well that opens above them are lower than those of a parabola.
+const LOWEST: [f64; 2] = [0.5, 0.4];
+
+/// Parts of the error by the place of the levels: of the change between the two places, with the
+/// product another one than the reactant and with two equal wells.
+const PLACE_ERROR: [f64; 2] = [1.5, 0.5];
+
+/// Least distance of two levels in units of `k_B T`. A sum with a smaller one is the integral.
+const LEAST_QUANTUM: f64 = 0.05;
+
+/// The wells are equal when their minima on the lower surface differ by less than this part of the
+/// quantum of the reactant.
+const EQUAL: f64 = 1e-6;
+
 /// Exponent `beta E` above the top at which the integral and the sums end.
 const TAIL: f64 = 34.0;
 
@@ -45,8 +68,8 @@ const TAIL: f64 = 34.0;
 /// `sqrt(hbar / (m omega))` and of its distance to the top.
 const MOVED_END: [f64; 2] = [0.3, 0.5];
 
-/// Part of the error that is always there.
-const LEAST_ERROR: f64 = 0.03;
+/// Part of the error that is always there, with another product and with two equal wells.
+const LEAST_ERROR: [f64; 2] = [0.1, 0.05];
 
 /// The curves end where their first two derivatives are below this, in units of the quantum and
 /// the length of the reactant, and the search for this place in these units.
@@ -59,7 +82,8 @@ const MOST_POSITIONS: usize = 1000;
 pub struct LowBarrierRate {
     /// `k Z_R`.
     pub rate_zr: f64,
-    /// Estimated error of `ln(rate_zr)` by the levels of the reactant.
+    /// Estimated error of `ln(rate_zr)` by the levels of the reactant: by their places and by how
+    /// fast each one is emptied.
     pub level_error: f64,
     /// The same by the places of the two ends.
     pub end_error: f64,
@@ -150,6 +174,16 @@ struct Passage<'a> {
     top: f64,
     /// Quantum of the lower surface at the reactant.
     quantum: f64,
+    equal: bool,
+}
+
+/// `ln` of the rate in units of the frequency of the reactant, by two ways to count.
+#[derive(Clone, Copy)]
+struct Sums {
+    /// Every particle that passes for the first time.
+    passed: f64,
+    /// The inverse time after which `1/e` of a level is left.
+    emptied: f64,
 }
 
 impl Passage<'_> {
@@ -172,24 +206,71 @@ impl Passage<'_> {
         Ok(ln_certified(exact_sum_f64(&terms) / (2.0 * PI)) - self.beta * lowest)
     }
 
-    /// `ln` of the same with levels from `lowest` quanta above the minimum on.
-    fn levels(&self, ends: [f64; 2], sector: f64, lowest: f64) -> Result<f64, SiError> {
+    /// The same with levels from `lowest` quanta above the minimum on.
+    fn levels(&self, ends: [f64; 2], sector: f64, lowest: f64) -> Result<Sums, SiError> {
         let open = OpenEnds::new(&self.channels, ends, sector);
-        let scale = open.lowest();
-        let end = (self.top - scale).max(0.0) + TAIL / self.beta;
-        let mut terms = Vec::new();
+        let quantum = self.quantum.max(LEAST_QUANTUM / self.beta);
+        let end = self.top - self.bottom + TAIL / self.beta;
+        let (mut passed, mut emptied) = (Vec::new(), Vec::new());
         for n in 0.. {
-            let above = self.bottom - scale + (n as f64 + lowest) * self.quantum;
+            let above = (n as f64 + lowest) * quantum;
             if above > end {
                 break;
             }
-            if above > 0.0 {
-                let weight = self.quantum * exp_certified(-self.beta * above);
-                terms.push(weight * open.probability(scale + above)?);
-            }
+            let weight = quantum * exp_certified(-self.beta * above);
+            let probability = open.probability(self.bottom + above)?;
+            passed.push(weight * probability);
+            emptied.push(weight * inverse_time(probability));
         }
-        Ok(ln_certified(exact_sum_f64(&terms) / (2.0 * PI)) - self.beta * scale)
+        let ln_sum = |terms: &[f64]| {
+            ln_certified(exact_sum_f64(terms) / (2.0 * PI)) - self.beta * self.bottom
+        };
+        Ok(Sums {
+            passed: ln_sum(&passed),
+            emptied: ln_sum(&emptied),
+        })
     }
+
+    /// `ln` of the rate.
+    fn ln_rate(&self, ends: [f64; 2], sector: f64) -> Result<f64, SiError> {
+        if self.equal {
+            return self.integral(ends, sector);
+        }
+        let sums = self.levels(ends, sector, LOWEST[0])?;
+        Ok(0.5 * (sums.passed + sums.emptied))
+    }
+
+    /// Error of [`Self::ln_rate`] by the levels.
+    fn level_error(&self, ends: [f64; 2], sector: f64) -> Result<f64, SiError> {
+        let [middle, lower] = LOWEST.map(|lowest| self.levels(ends, sector, lowest));
+        let (middle, lower) = (middle?, lower?);
+        Ok(if self.equal {
+            (self.integral(ends, sector)? - middle.passed).abs()
+                + PLACE_ERROR[1] * (middle.passed - lower.passed).abs()
+                + LEAST_ERROR[1]
+        } else {
+            0.5 * (middle.emptied - middle.passed)
+                + PLACE_ERROR[0] * (middle.emptied - lower.emptied).abs()
+                + LEAST_ERROR[0]
+        })
+    }
+}
+
+/// The inverse time in vibrations after which `1/e` of a level is left. The part `probability` of
+/// what is there leaves evenly in each vibration.
+fn inverse_time(probability: f64) -> f64 {
+    let p = probability.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        return 0.0;
+    }
+    if p >= 1.0 {
+        return 1.0 / (1.0 - (-1.0_f64).exp());
+    }
+    let rate = -(-p).ln_1p();
+    let whole = (1.0 / rate).floor();
+    // `ln` of what is left after the whole vibrations, as a part of `1/e`.
+    let rest = 1.0 - whole * rate;
+    1.0 / (whole - (-rest).exp_m1() / p)
 }
 
 /// Rate `k Z_R` over a barrier below [`LOW_BARRIER`].
@@ -242,16 +323,19 @@ pub fn low_barrier_rate(
     let step = 1e-3 / well.frequency.sqrt();
     let slopes = [step, -step].map(|shift| lower(&system, top.reactant + shift)[1]);
     let stiffness = ((slopes[0] - slopes[1]) / (2.0 * step)).max(0.0);
+    let bottom = energy(top.reactant);
+    let quantum = stiffness.sqrt() / well.frequency;
     let passage = Passage {
         channels,
         beta: scaled,
-        bottom: energy(top.reactant),
+        bottom,
         top: energy(top.place),
-        quantum: stiffness.sqrt() / well.frequency,
+        quantum,
+        equal: (top.product).is_some_and(|x| (energy(x) - bottom).abs() < EQUAL * quantum),
     };
 
-    let ln_rate = passage.integral(ends, SECTOR)?;
-    let coarse = passage.integral(ends, 2.0 * SECTOR)?;
+    let ln_rate = passage.ln_rate(ends, SECTOR)?;
+    let coarse = passage.ln_rate(ends, 2.0 * SECTOR)?;
     let mut end_error: f64 = 0.0;
     for side in [0, 1] {
         if side == 1 && top.product.is_none() {
@@ -261,23 +345,14 @@ pub fn low_barrier_rate(
         for shift in [-distance, distance] {
             let mut moved = ends;
             moved[side] += shift;
-            let change = passage.integral(moved, 2.0 * SECTOR)? - coarse;
+            let change = passage.ln_rate(moved, 2.0 * SECTOR)? - coarse;
             end_error = end_error.max(change.abs());
         }
     }
-    // A minimum without a curvature has no quantum, and its levels are as close as those of the
-    // integral.
-    let level_error = if passage.quantum * scaled > 1e-3 {
-        let [from_minimum, from_half] =
-            [0.0, 0.5].map(|lowest| passage.levels(ends, 2.0 * SECTOR, lowest));
-        0.5 * (from_minimum? - from_half?).abs()
-    } else {
-        0.0
-    };
     let rate_zr = ln_rate.exp() * omega;
     let found = LowBarrierRate {
         rate_zr,
-        level_error: level_error + LEAST_ERROR,
+        level_error: passage.level_error(ends, 2.0 * SECTOR)?,
         end_error,
         numerical_error: (coarse - ln_rate).abs(),
     };

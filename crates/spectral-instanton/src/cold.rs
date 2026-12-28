@@ -8813,6 +8813,9 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
     )
 }
 
+/// Least cosines to which a rejected seed is cut, see [`correct_seeded_orbit`].
+const SEEDED_LEAST_COSINES: usize = 12;
+
 /// Attempts of the seeded fixed-beta corrector in [`cold_orbit_from_uniform`],
 /// each from the seed with the radius the previous rejection left. The
 /// seeded rate keeps one attempt, since its callers fall back on a refusal.
@@ -8821,7 +8824,7 @@ const SEEDED_RETRIES: usize = 8;
 /// Fixed-beta correction of a seeded orbit. A rejected step has already
 /// shrunk the radius. The cold continuation retakes such a step in shorter
 /// rungs; a seeded orbit has none, so the correction restarts from the seed
-/// with the smaller radius.
+/// with the smaller radius. `None` where every attempt was rejected.
 #[allow(clippy::too_many_arguments)]
 fn seeded_correct<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
@@ -8830,9 +8833,8 @@ fn seeded_correct<P: Pes>(
     radius: &mut RtrRadius,
     step: f64,
     strict: bool,
-    what: &str,
     attempts: usize,
-) -> Result<Corrected, SiError> {
+) -> Result<Option<Corrected>, SiError> {
     for _ in 0..attempts {
         if let Outcome::Accepted(corrected) = machine.correct(
             point.clone(),
@@ -8847,18 +8849,20 @@ fn seeded_correct<P: Pes>(
                 strict,
             },
         )? {
-            return Ok(corrected);
+            return Ok(Some(corrected));
         }
     }
-    if attempts == 1 {
-        // The cold routes fall back on this refusal, so it keeps its wording.
-        return Err(SiError::runtime(format!(
-            "the {what} corrector rejected its step"
-        )));
-    }
-    Err(SiError::runtime(format!(
-        "the {what} corrector rejected {attempts} shrinking steps"
-    )))
+    Ok(None)
+}
+
+/// The refusal of a correction for which [`seeded_correct`] has no orbit.
+fn seeded_rejection(what: &str, attempts: usize) -> SiError {
+    // The cold routes fall back on this refusal, so it keeps its wording.
+    SiError::runtime(if attempts == 1 {
+        format!("the {what} corrector rejected its step")
+    } else {
+        format!("the {what} corrector rejected {attempts} shrinking steps")
+    })
 }
 
 /// A seeded chirped orbit without its fluctuation determinant.
@@ -9119,16 +9123,45 @@ fn correct_seeded_orbit<P: Pes>(
         delta_lam.abs()
     };
     let mut radius = RtrRadius::new(step);
-    let mut corrected = seeded_correct(
+    let first = seeded_correct(
         &mut machine,
         &point,
         target,
         &mut radius,
         step,
         strict,
-        "seeded fixed-beta",
         attempts,
     )?;
+    let mut corrected = match first {
+        Some(corrected) => corrected,
+        // Where the force jumps, the residual on the nodes jumps as a node
+        // passes the crease, and can have no zero. Other nodes have one. Those
+        // of half the cosines cost less, and the doublings below come back.
+        None if !strict && machine.beyond_doubling(&point, tol) > 0.0 => {
+            let k_new = if point.k_count >= 2 * SEEDED_LEAST_COSINES {
+                point.k_count / 2
+            } else {
+                2 * point.k_count
+            };
+            let lifted = Point {
+                coeff: lift(&point.coeff, point.k_count.min(k_new), d, k_new),
+                k_count: k_new,
+                ..point.clone()
+            };
+            let target = machine.residual_limit(tol, lifted.coeff.len());
+            seeded_correct(
+                &mut machine,
+                &lifted,
+                target,
+                &mut RtrRadius::new(step),
+                step,
+                strict,
+                attempts,
+            )?
+            .ok_or_else(|| seeded_rejection("seeded fixed-beta", attempts))?
+        }
+        None => return Err(seeded_rejection("seeded fixed-beta", attempts)),
+    };
     // The cold route doubles the cosines whenever the coarse residual moves
     // by more than the target on the fine grid, and repeats the check on the
     // doubled orbit. The seeded route applies the same test, and on a rough
@@ -9165,16 +9198,33 @@ fn correct_seeded_orbit<P: Pes>(
         shift_before = shift;
         doublings += 1;
         target = machine.residual_limit(tol, lifted.coeff.len());
-        corrected = seeded_correct(
+        let refined = seeded_correct(
             &mut machine,
             &lifted,
             target,
             &mut radius,
             step,
             strict,
-            "refined seeded",
             attempts,
         )?;
+        corrected = match refined {
+            Some(refined) => refined,
+            // As above. The orbit of the smaller basis stands with a correction
+            // on the larger one, and its bar holds what that leaves.
+            None => {
+                let beyond = if strict {
+                    0.0
+                } else {
+                    machine.beyond_doubling(&corrected.point, tol)
+                };
+                if !(beyond > 0.0) {
+                    return Err(seeded_rejection("refined seeded", attempts));
+                }
+                corrected =
+                    machine.take_tail(corrected, lifted, fine, shift, beyond, tol, strict)?;
+                break;
+            }
+        };
     }
     let contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
         SiError::runtime("the seeded cold orbit ended without a contraction diagnostic")
@@ -11583,6 +11633,7 @@ fn march_to<P: Pes>(
         let mut resume = false;
         let mut carried_diagnostic: Option<f64> = None;
         let mut stalled = false;
+        let mut held: Option<(Corrected, Point, Local, f64)> = None;
         let mut shift_before = match rough_basis {
             // Without a jump of the force one more doubling costs little and
             // shows more.
@@ -11619,6 +11670,28 @@ fn march_to<P: Pes>(
                 branch_target,
             )? {
                 Outcome::Rejected => {
+                    // Where the force jumps, the residual on the nodes jumps as
+                    // a node passes the crease, and can have no zero. The orbit
+                    // of the basis before stands, as where a doubling holds.
+                    if let Some((c, lifted, fine, shift)) = held.take().filter(|_| !strict) {
+                        let share = if terminal { last_tol } else { tol };
+                        let beyond = machine.beyond_doubling(&c.point, share);
+                        if beyond > 0.0 {
+                            let k = c.point.k_count;
+                            point.coeff.truncate(k * d);
+                            tangent.q.truncate(k * d);
+                            point.k_count = k;
+                            radius.radius = radius_before;
+                            if terminal {
+                                break Some(
+                                    machine
+                                        .take_tail(c, lifted, fine, shift, beyond, share, strict)?,
+                                );
+                            }
+                            rough_basis = Some((k, f64::INFINITY));
+                            break Some(c);
+                        }
+                    }
                     // The reference update floors the radius at the
                     // smallest positive normal. Once a rejection no
                     // longer reduces it, the next proposal is the same
@@ -11784,6 +11857,7 @@ fn march_to<P: Pes>(
                     resume = false;
                 }
             }
+            held = Some((c, start.clone(), fine, shift));
         };
         let Some(corrected) = corrected else {
             rejected += 1;
@@ -12255,9 +12329,11 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                     &mut radius,
                     lam_target - lam_c,
                     false,
-                    "carried determinant convergence",
                     1,
-                ) {
+                )
+                .and_then(|converged| {
+                    converged.ok_or_else(|| seeded_rejection("carried determinant convergence", 1))
+                }) {
                     Ok(converged) => converged,
                     Err(error) => return Err(refuse(error, machine.linear)),
                 };

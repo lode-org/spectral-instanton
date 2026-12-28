@@ -9,3 +9,6 @@ the crossover temperature this bar can be above the target. The rate is then
 returned with it and not refused. A single temperature that searches its own
 orbit was affected only where its search went behind a jump of the force. It
 could stop at few cosines there, with `ln κ` off by up to 4e-4.
+Some temperatures of such a ladder were refused because the search had no orbit
+on its number of cosines. It now keeps the orbit of the smaller basis with that
+correction, or starts again with half the cosines.

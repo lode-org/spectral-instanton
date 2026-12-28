@@ -8584,8 +8584,18 @@ where
                 });
             }
         }
-        if let Some(det) = fallback {
+        // A kick can leave a short stretch beside a turning point. Its curvature
+        // then takes more levels than the noise of the products allows, and
+        // starts on a finer grid instead.
+        let short = !kicks.is_empty() && doubling == 0 && defect_before.is_some();
+        if let Some(det) = fallback.take_if(|det| !short || det.bar <= tol) {
             return prop.with_noise(det, &levels, tol);
+        }
+        if fallback.is_some()
+            || short && matches!(refusal, SectorRefusal::CurvatureUnresolved { .. })
+        {
+            doubling = 1;
+            continue;
         }
         if let Some(newest_level) = levels.last() {
             for finer in FINER_COURSE {

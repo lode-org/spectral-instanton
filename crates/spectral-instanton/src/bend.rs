@@ -51,11 +51,13 @@ use rgmin::continuation::{
 };
 
 use crate::cbe;
+use crate::carried::invariant_hessian;
 use crate::cbe_ring::{Factor, Sector};
 use crate::cold::{
     cold_ln_kappa_from_uniform, cold_ln_kappa_with_orbit, system_motion, ColdOptions, ColdRate,
 };
 use crate::error::SiError;
+use crate::node_hessians::{rigid_motions_are_free, NodeHessians};
 use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::gauss_jacobi_rule;
 use crate::step_error::Orbit;
@@ -83,6 +85,12 @@ const ESTIMATE_STEP: f64 = 0.7;
 /// Hessians of the whole ring after which [`estimated_shift`] gives up. It took 37
 /// on H + CH4 at 100 K, and 264 at 60 K without a result.
 const ESTIMATE_HESSIANS: usize = 50;
+/// Largest Cartesian distance, in bohr, of a ring whose Hessians
+/// [`estimated_shift`] takes over. They move the shift by less than 1e-5.
+const SAME_RING: f64 = 1e-6;
+/// The Hessians of the ring before are used again while they make every step
+/// this much shorter than the last.
+const SHRINKS: f64 = 0.4;
 /// First two points of the Gauss-Laguerre rule of order three. The third one
 /// lies far out, where rings are hard to follow. Without its weight of 0.01 the
 /// estimated integral is too small, by at most 1 % of the Gaussian one.
@@ -364,6 +372,23 @@ pub(crate) struct Ring<'p, P: Pes> {
     pub(crate) hvps: u64,
     /// No Hessian is taken once `hvps` has reached this.
     most_hvps: u64,
+    /// Set for a ring that saves calls where its result needs no more digits.
+    thrift: Option<Thrift>,
+}
+
+/// What a ring keeps to save calls of the surface.
+struct Thrift {
+    /// Whether the rigid motions of each bead take what the gradient says.
+    free: bool,
+    /// Cartesian ring of the last gradient, and that gradient.
+    slope: (Vec<f64>, Vec<f64>),
+    /// Cartesian ring of the last Hessians, and these.
+    bend: (Vec<f64>, Vec<Vec<f64>>),
+}
+
+/// Whether no component of two rings differs by more than [`SAME_RING`].
+fn same_ring(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= SAME_RING)
 }
 
 /// The straight ring, the fixed gauge slice through it and the bend plane.
@@ -462,6 +487,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             forces: 0,
             hvps: 0,
             most_hvps: u64::MAX,
+            thrift: None,
         }
     }
 
@@ -497,11 +523,15 @@ impl<'p, P: Pes> Ring<'p, P> {
     /// Action of the full ring, and the gradient of half of it over `β_N`.
     pub(crate) fn gradient(&mut self, y: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         let (n, d) = (self.n, self.d);
-        let out = self.pes.try_evaluate(&self.cartesian(y), n, d, 1)?;
+        let x = self.cartesian(y);
+        let out = self.pes.try_evaluate(&x, n, d, 1)?;
         self.forces += n as u64;
         let mut g = out
             .gradient
             .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
+        if let Some(thrift) = &mut self.thrift {
+            thrift.slope = (x, g.clone());
+        }
         let mut springs = 0.0;
         for j in 0..n {
             let (before, after) = self.neighbours(j);
@@ -535,6 +565,11 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Mass-weighted Hessians at `n` Cartesian points.
     pub(crate) fn hessians(&mut self, x: &[f64], n: usize) -> Result<Vec<Vec<f64>>, SiError> {
+        if let Some(thrift) = &self.thrift {
+            if same_ring(&thrift.bend.0, x) {
+                return Ok(thrift.bend.1.clone());
+            }
+        }
         if self.hvps >= self.most_hvps {
             // Not a runtime error, after which a branch would try shorter steps.
             return Err(SiError::value(
@@ -542,6 +577,23 @@ impl<'p, P: Pes> Ring<'p, P> {
             ));
         }
         let d = self.d;
+        if let Some(thrift) = &mut self.thrift {
+            if thrift.free && same_ring(&thrift.slope.0, x) {
+                let mut products = 0;
+                let hessians = (x.chunks_exact(d).zip(thrift.slope.1.chunks_exact(d)))
+                    .map(|(x, g)| {
+                        let mut block = invariant_hessian(self.pes, x, g, &mut products)?;
+                        for (ab, value) in block.iter_mut().enumerate() {
+                            *value /= self.root[ab / d] * self.root[ab % d];
+                        }
+                        Ok(block)
+                    })
+                    .collect::<Result<Vec<_>, SiError>>()?;
+                self.hvps += products;
+                thrift.bend = (x.to_vec(), hessians.clone());
+                return Ok(hessians);
+            }
+        }
         let mut directions = vec![0.0; d * n * d];
         for a in 0..d {
             for j in 0..n {
@@ -550,7 +602,7 @@ impl<'p, P: Pes> Ring<'p, P> {
         }
         let columns = self.pes.products(x, &directions, n, d, d)?;
         self.hvps += (n * d) as u64;
-        Ok((0..n)
+        let hessians: Vec<Vec<f64>> = (0..n)
             .map(|j| {
                 let mut block = vec![0.0; d * d];
                 for a in 0..d {
@@ -562,7 +614,11 @@ impl<'p, P: Pes> Ring<'p, P> {
                 }
                 block
             })
-            .collect())
+            .collect();
+        if let Some(thrift) = &mut self.thrift {
+            thrift.bend = (x.to_vec(), hessians.clone());
+        }
+        Ok(hessians)
     }
 
     pub(crate) fn surface(&mut self) -> &mut P {
@@ -618,21 +674,39 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Stationary ring near `y`.
     pub(crate) fn relax(&mut self, mut y: Vec<f64>) -> Result<Vec<f64>, SiError> {
+        let settled = if self.thrift.is_some() { 1e-7 } else { 1e-9 };
+        let mut factored: Option<(Sector, Factor)> = None;
+        let mut before = f64::INFINITY;
         for _ in 0..40 {
             let (_, g) = self.gradient(&y)?;
-            let rigid = orthonormal(&self.generators(&y), RIGID)?;
-            let blocks = self.blocks(&y)?;
-            let sector = self.sector(&blocks, -1.0, &rigid, RIGID);
             let rhs: Vec<f64> = g.iter().map(|v| -v).collect();
-            let (step, _) = sector.solve(&sector.factor()?, &rhs, &[0.0; RIGID]);
+            let again = factored.take().and_then(|(sector, factor)| {
+                let (step, _) = sector.solve(&factor, &rhs, &[0.0; RIGID]);
+                (self.largest(&step) < SHRINKS * before).then_some((sector, factor, step))
+            });
+            let (sector, factor, step) = match again {
+                Some(again) => again,
+                None => {
+                    let rigid = orthonormal(&self.generators(&y), RIGID)?;
+                    let blocks = self.blocks(&y)?;
+                    let sector = self.sector(&blocks, -1.0, &rigid, RIGID);
+                    let factor = sector.factor()?;
+                    let (step, _) = sector.solve(&factor, &rhs, &[0.0; RIGID]);
+                    (sector, factor, step)
+                }
+            };
             let largest = self.largest(&step);
             let scale = (0.1 / largest).min(1.0);
             for (v, s) in y.iter_mut().zip(&step) {
                 *v += scale * s;
             }
-            if largest < 1e-9 {
+            if largest < settled {
                 return Ok(y);
             }
+            if self.thrift.is_some() && scale == 1.0 {
+                factored = Some((sector, factor));
+            }
+            before = largest;
         }
         Err(SiError::runtime(
             "the ring polymer did not become stationary",
@@ -1285,6 +1359,21 @@ fn require_molecule(system: &ColdSystem<'_>) -> Result<(), SiError> {
     }
 }
 
+/// Whether the Hessians of `system` give every rigid motion what the gradient
+/// says. It takes one product at the saddle.
+fn turns_freely<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    saddle: &cbe::SaddleModes,
+) -> Result<bool, SiError> {
+    if !NodeHessians::turns_freely(pes, system.molecule) {
+        return Ok(false);
+    }
+    let stiffest = (saddle.values.iter()).fold(0.0_f64, |most, value| most.max(value.abs()));
+    let at_rest = vec![0.0; system.masses.len()];
+    rigid_motions_are_free(pes, system.masses, system.x_ts, &at_rest, stiffest)
+}
+
 /// Estimate of the `ln κ` integrated over the bend less the Gaussian one, for a
 /// straight `orbit` of Morse index 1.
 ///
@@ -1303,7 +1392,13 @@ pub(crate) fn estimated_shift<P: Pes>(
     let stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v)).sqrt();
     let n = (0.5 * beta * stiffest / ESTIMATE_STEP).ceil().max(8.0) as usize;
     let mut ring = Ring::new(pes, system, beta, n);
-    ring.most_hvps = (ESTIMATE_HESSIANS * n * ring.d) as u64;
+    let free = turns_freely(ring.pes, system, &saddle)?;
+    ring.most_hvps = (ESTIMATE_HESSIANS * n * (ring.d - if free { RIGID } else { 0 })) as u64;
+    ring.thrift = Some(Thrift {
+        free,
+        slope: Default::default(),
+        bend: Default::default(),
+    });
     let (y, eigenvalue, plane) = straight_ring(&mut ring, orbit)?;
     // The action rises as `curvature r²/2`.
     let curvature = 2.0 * ring.step * eigenvalue;

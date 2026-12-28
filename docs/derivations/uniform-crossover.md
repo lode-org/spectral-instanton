@@ -275,6 +275,26 @@ with the same limit on what they may leave open. For D + D\(_2\) at twice the
 crossover temperature they give \(0.63\pm0.53\), where exact scattering gives 0.38.
 Barriers that narrow fast stay refused.
 
+**How the orbits are found.** With \(v=\delta/(1+\delta)\) the cosines of the orbit
+at \(\delta\) are \(c_k=v^{k/2}y_k(v)\), with \(v\) for \(k=0\), and \(y_k\) is smooth
+through the crossover. The first orbit is solved for a given amplitude of the
+unstable mode, with \(\omega^2\) unknown, because at a given temperature the path
+at rest is a solution too. Each later one starts from the cubic in \(v\) through
+the last two orbits and their derivatives. Newton's method then takes two or three
+steps with model Hessians and the forces of the surface.
+
+The Hessians of the surface are measured at 9 and 17 Chebyshev--Lobatto points of
+the length of the finished path, and at 33 or 65 where \(\ln\kappa\) still changes by
+more than \(5\times10^{-3}\). The bar of the orbit has twice the last change. On H +
+CH4, H + H\(_2\), D + D\(_2\) and seven barriers of one dimension the error against
+129 points was at most 0.9 of the change, and mostly far less. A few extra points
+between those of one level are no replacement: on H + H\(_2\) they changed
+\(\ln\kappa\) by less than \(10^{-6}\) where the error was \(1.3\times10^{-3}\).
+
+For H + CH4 the four orbits cost 1,909 gradients, with two for a product, and
+29,123 when each is solved from the saddle. The uniform rate at 300 K changes by
+\(3\times10^{-4}\).
+
 **A third derivative that jumps.** \(A\) is smooth only where the potential is.
 A surface written with an odd power of \(|q|\), such as BKMP2 for H + H\(_2\),
 has a jump of \(V'''\) where \(q=0\), and a symmetric orbit crosses this place at
@@ -412,7 +432,8 @@ at the orbit, at the top, and halfway up along the path of the orbit, which need
 no further call to the surface. The bar of the four orbits carries \(2|W_2|\),
 scaled with \(\rho\) above the crossover. The bar adds the change when
 \(\ln A\) is continued without its slope, three times for one orbit alone, the
-largest change when one orbit is left out, and the numerical bar of the orbits.
+largest change when one orbit is left out, and the changes when \(\ln\kappa\) of each
+orbit moves by its numerical bar.
 Where a model changes \(\ln\kappa\) by more than 0.3 the rate is refused. Of the
 anharmonicity of the modes across the path the bar has only \(s\).
 

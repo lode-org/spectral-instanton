@@ -1812,6 +1812,17 @@ fn rigid_basis(
     Ok(gens)
 }
 
+/// [`rigid_basis`] of the cosines `coeff` of an orbit of `system`.
+pub(crate) fn rigid_motions_of_orbit(
+    system: &ColdSystem<'_>,
+    coeff: &[f64],
+    k_count: usize,
+) -> Result<Vec<Vec<f64>>, SiError> {
+    let rotor = system_rotor(system)?;
+    let motion = system_motion(system)?;
+    rigid_basis(coeff, k_count, system.masses, motion, rotor.as_ref())
+}
+
 /// Laboratory translations and rotations pinned by the rank tests.
 ///
 /// A non-molecule has no generators. A linear molecule is dependent and

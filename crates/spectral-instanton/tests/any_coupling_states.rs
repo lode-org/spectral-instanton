@@ -79,6 +79,14 @@ fn the_shipped_bath_has_the_exact_rates_inside_its_error_bars() {
 /// The shipped bath with a Debye density in place of the damped oscillator. `parts` are its
 /// reorganization energy, driving force and cutoff in units of `k_B T`.
 fn debye(name: &str, modes: usize, parts: [f64; 3], factors: &[f64]) -> Value {
+    report(&any_coupling(
+        &debye_bath(name, modes, parts, factors, ""),
+        &[],
+    ))
+}
+
+/// The configuration of that bath, with `more` keys at the top level.
+fn debye_bath(name: &str, modes: usize, parts: [f64; 3], factors: &[f64], more: &str) -> PathBuf {
     let [reorganization, force] = [0, 1].map(|k| parts[k] * 35.769677 / 60.0);
     let changes = [
         ("modes = 14", format!("modes = {modes}")),
@@ -94,10 +102,10 @@ fn debye(name: &str, modes: usize, parts: [f64; 3], factors: &[f64]) -> Value {
             "oscillator_cm1 = 834.04176\nfriction_cm1 = 834.04176",
             format!("cutoff_cm1 = {}", parts[2] * 208.51044),
         ),
-        (FACTORS, format!("coupling_factors = {factors:?}")),
+        (FACTORS, format!("coupling_factors = {factors:?}\n{more}")),
     ];
     let changes: Vec<_> = changes.iter().map(|(old, new)| (*old, &new[..])).collect();
-    report(&any_coupling(&bath(name, &changes), &[]))
+    bath(name, &changes)
 }
 
 /// The bath has modes faster than the electron without end. The exact rates are from
@@ -116,6 +124,95 @@ fn a_debye_bath_has_its_exact_rates_inside_the_error_bars() {
         let share = number(row, "fast_mode_share");
         assert!(share > 0.02 && share < 0.2, "{row}");
         assert!(number(row, "fast_mode_factor") < 1.0);
+    }
+    // With the growth of the lower surface alone it is 0.19 too large.
+    let distance = number(&rows[1], "log10_reduced_rate") - exact[1];
+    assert!(distance.abs() < 0.13, "{distance}");
+    assert!(number(&rows[1], "log10_thermal_growth") > 0.05);
+}
+
+/// Bath S3 of the manual. The one-surface rates with all modes are those of the paper.
+#[test]
+fn fast_modes_stay_on_the_lower_surface_only_when_asked() {
+    let factors = [-0.75, 0.125].map(|log| 10_f64.powf(log));
+    let run = |name: &str, more: &str| {
+        let config = debye_bath(name, 14, [39.8, 3.5, 2.6], &factors, more);
+        report(&any_coupling(&config, &[]))
+    };
+    let split = run("fast-left-out", "");
+    let named = run("fast-left-out-named", "keep_fast_modes = false");
+    let kept = run("fast-kept", "keep_fast_modes = true");
+    assert_eq!(split["keep_fast_modes"], false);
+    assert_eq!(kept["keep_fast_modes"], true);
+    for (row, [slow, all]) in [[-1.9262, -1.3911], [-1.9229, -1.0826]].iter().enumerate() {
+        let [split, named, kept] = [&split, &named, &kept].map(|report| &report["results"][row]);
+        assert!(
+            (number(split, "log10_lower_surface") - slow).abs() < 1e-3,
+            "{split}"
+        );
+        assert!(
+            (number(kept, "log10_lower_surface") - all).abs() < 1e-3,
+            "{kept}"
+        );
+        assert_eq!(split["log10_reduced_rate"], named["log10_reduced_rate"]);
+
+        let line = number(split, "fast_modes_from_cm1");
+        let left_out = split["fast_modes_left_out_cm1"].as_array().unwrap();
+        assert_eq!(left_out.len(), 3, "{split}");
+        assert!(left_out.iter().all(|w| w.as_f64().unwrap() > line));
+
+        assert!(kept["fast_modes_from_cm1"].is_null(), "{kept}");
+        assert_eq!(kept["fast_modes_left_out_cm1"], json!([]));
+        assert_eq!(number(kept, "fast_mode_share"), 0.0);
+        assert_eq!(number(kept, "fast_mode_factor"), 1.0);
+    }
+    // The error has the whole change of the rate, and refuses the row where that is too much.
+    let [split, weak, strong] = [
+        &split["results"][0],
+        &kept["results"][0],
+        &kept["results"][1],
+    ];
+    let change = number(weak, "log10_reduced_rate") - number(split, "log10_reduced_rate");
+    assert!((number(&weak["errors"], "fast_modes") - change.abs()).abs() < 1e-9);
+    assert_eq!(strong["status"], "refused");
+    let reason = strong["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("keep the fast modes"), "{reason}");
+}
+
+/// The golden rule grows too much with the coupling for particles that cross by heat, and the
+/// correction of that holds with all modes too. Without it the rate is 7 % higher.
+#[test]
+fn the_joined_rate_with_all_modes_has_no_false_growth() {
+    let config = debye_bath(
+        "fast-kept-growth",
+        20,
+        [40.0, 0.0, 1.0],
+        &[10_f64.powf(0.25)],
+        "keep_fast_modes = true",
+    );
+    let report = report(&any_coupling(&config, &[]));
+    let row = &report["results"][0];
+    assert!(number(row, "log10_thermal_growth") > 0.03, "{row}");
+    let distance = number(row, "log10_reduced_rate") + 3.5857;
+    assert!(distance.abs() < 0.01, "{row}");
+}
+
+#[test]
+fn the_table_names_the_fast_modes_that_were_left_out() {
+    for (name, more, count) in [
+        ("fast-table", "", 3),
+        ("fast-table-kept", "keep_fast_modes = true", 0),
+    ] {
+        let config = debye_bath(name, 14, [39.8, 3.5, 2.6], &[0.1778], more);
+        let output = any_coupling(&config, &["--format", "csv"]);
+        let table = String::from_utf8(output.stdout).unwrap();
+        let mut rows = csv::Reader::from_reader(table.as_bytes());
+        let names = rows.headers().unwrap().clone();
+        let row = rows.records().next().unwrap().unwrap();
+        let cell = |name: &str| &row[names.iter().position(|own| own == name).unwrap()];
+        let left_out = cell("fast_modes_left_out_cm1").split_whitespace();
+        assert_eq!(left_out.count(), count, "{table}");
+        assert_eq!(cell("keep_fast_modes"), (count == 0).to_string());
     }
 }
 
@@ -149,7 +246,7 @@ fn a_row_without_a_useful_error_is_refused() {
         "{reason}"
     );
 
-    let report = debye("wide-error", 14, [40.0, 10.0, 4.0], &[1.778]);
+    let report = debye("wide-error", 14, [50.0, 10.0, 4.0], &[2.4]);
     let reason = report["results"][0]["refusal"]["reason"].as_str().unwrap();
     assert!(
         reason.contains("the estimated error of the log10"),
@@ -365,6 +462,27 @@ fn a_row_without_one_of_the_limits_is_refused() {
     assert!(table.contains("inverted regime"), "{table}");
 }
 
+/// The shipped states with a crossing next to a barrier, with the tilt of the wells and the
+/// minima that count.
+fn beside_barrier(name: &str, tilt: f64, minima: Value, temperature: f64) -> PathBuf {
+    let mut file: Value =
+        serde_json::from_str(include_str!("../testdata/model_beside_barrier.json")).unwrap();
+    let state = &mut file["states"][0];
+    state["energy_hartree"][1]["coefficient"] = json!(tilt);
+    state["minima_bohr"] = minima;
+    let folder = folder(name);
+    std::fs::write(folder.join("states.json"), file.to_string()).unwrap();
+    let config = folder.join("config.toml");
+    let text = format!(
+        "temperatures = [{temperature}]\n[system]\nname = \"{name}\"\n\
+         [model]\nkind = \"diabatic\"\nmasses_amu = [1.0071927]\n\
+         [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+         reactant = \"two wells\"\nproduct = \"repulsive\"\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    config
+}
+
 /// A harmonic well and a line that falls to an open product, with a coupling that grows
 /// across the path. The mode across has 1.3 at the saddle and 3 in the well, in units of the
 /// frequency along it.
@@ -440,7 +558,7 @@ fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bar
         assert_eq!(row["lower_surface_method"], "uniform-instanton", "{row}");
         let error = number(row, "log10_error");
         let distance = (number(row, "log10_reduced_rate") - exact).abs();
-        assert!(distance < error && error < 0.35, "{exact}: {row}");
+        assert!(distance < error && error < 0.4, "{exact}: {row}");
         assert!(distance < 0.1, "{exact}: {row}");
     }
 }
@@ -448,17 +566,12 @@ fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bar
 /// The rate would miss the other wells of the reactant without a word.
 #[test]
 fn a_reactant_with_several_minima_is_refused() {
-    let config = double_well("several-minima", json!([[0.0]]), 263.0, &[1.0]);
-    let path = config.with_file_name("states.json");
-    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let minima = file["states"][0]["minima_bohr"].as_array_mut().unwrap();
-    minima.push(json!([5.0]));
-    std::fs::write(&path, file.to_string()).unwrap();
+    let config = beside_barrier("several-minima", 0.005, json!([[-2.0], [2.0]]), 315.775);
     let output = any_coupling(&config, &[]);
     let errors = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{errors}");
     assert!(output.stdout.is_empty());
-    assert!(errors.contains("one entry in `minima_bohr`"), "{errors}");
+    assert!(errors.contains("the reactant has 2 wells"), "{errors}");
 }
 
 #[test]

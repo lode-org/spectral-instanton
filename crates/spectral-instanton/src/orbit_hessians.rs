@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::carried::{bofill, NodalCurvature, Provenance};
 use crate::chirp::{cosine_coefficients, phi_derivative, ChirpMap};
+use crate::cold::leave::{may_have_missed, near_orbit, NearOrbit};
 use crate::cold::{CarriedFallback, ColdCurvature, ColdOptions, ColdSystem, CountedPes};
 use crate::counter::CallCounter;
 use crate::dct::cc_synthesize;
@@ -237,12 +238,6 @@ fn follow_the_gradient(curvature: &mut NodalCurvature) -> Result<(), SiError> {
     Ok(())
 }
 
-/// Whether a refused rate can be tried again with safer options.
-pub(crate) fn can_retry(options: &ColdOptions<'_>) -> bool {
-    options.curvature == ColdCurvature::Interpolated
-        || (!options.certify.strict && has_loose_target(options))
-}
-
 /// An infinite target is an invalid option, and its refusal has to stand.
 fn has_loose_target(options: &ColdOptions<'_>) -> bool {
     options.ln_kappa_target.is_finite() && options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR
@@ -284,39 +279,78 @@ impl LastOrbit {
 ///
 /// A refusal is then the one of the surface route with the default target, or of
 /// [`ColdCurvature::Carried`] with that target, whose refusals at the final
-/// orbit stand. Strict certification does not accept the interpolated curvature, and
-/// that refusal stands. `run` leaves [`ColdCurvature::Surface`] in the options
-/// when it took that route already. The second value is the first refusal and
-/// what all abandoned runs cost.
+/// orbit stand, or that the forces are too noisy for every route. Strict
+/// certification does not accept the interpolated curvature, and that refusal
+/// stands. `run` leaves [`ColdCurvature::Surface`] in the options
+/// when it took that route already.
+///
+/// A refusal that is left may come from an orbit with further negative modes, or
+/// from a search that lost its branch. With [`Missed::Searched`] the rate then
+/// runs a last time from a path that [`near_orbit`] finds, which is the third
+/// argument of `run`. When that path leads to no orbit of index one either, the
+/// refusal before it stands.
+///
+/// The second value is the first refusal and what all abandoned runs cost.
 pub(crate) fn or_on_the_surface<P: Pes, R>(
     pes: &mut P,
+    (system, beta): (&ColdSystem<'_>, f64),
     options: &mut ColdOptions<'_>,
-    mut run: impl FnMut(&mut CountedPes<'_, P>, &mut ColdOptions<'_>) -> Result<R, SiError>,
+    missed: Missed,
+    mut run: impl FnMut(
+        &mut CountedPes<'_>,
+        &mut ColdOptions<'_>,
+        Option<&NearOrbit>,
+    ) -> Result<R, SiError>,
 ) -> Result<(R, Option<CarriedFallback>), SiError> {
     let mut counted = CountedPes::new(pes);
     let mut abandoned: Option<CarriedFallback> = None;
+    let mut start: Option<(NearOrbit, SiError)> = None;
     loop {
-        let error = match run(&mut counted, options) {
+        let near = start.as_ref().map(|(near, _)| near);
+        let error = match run(&mut counted, options, near) {
             Ok(rate) => return Ok((rate, abandoned)),
             Err(error) => error,
         };
-        if options.certify.strict {
+        if options.certify.strict || matches!(error, SiError::ForceNoise { .. }) {
             return Err(error);
         }
-        if has_loose_target(options) {
+        if let Some((_, before)) = start {
+            return Err(if may_have_missed(&error) {
+                before
+            } else {
+                error
+            });
+        }
+        let reason = abandoned.map_or_else(|| error.to_string(), |first| first.reason);
+        if !options.certify.strict && has_loose_target(options) {
             options.ln_kappa_target = LN_KAPPA_CERTIFICATION_BAR;
-        } else if options.curvature == ColdCurvature::Interpolated {
+        } else if !options.certify.strict && options.curvature == ColdCurvature::Interpolated {
             options.curvature = ColdCurvature::Surface;
+        } else if missed == Missed::Searched && may_have_missed(&error) {
+            let Ok(near) = near_orbit(&mut counted, system, beta, options) else {
+                return Err(error);
+            };
+            start = Some((near, error));
         } else {
             return Err(error);
         }
         let spent = &counted.counter;
         abandoned = Some(CarriedFallback {
-            reason: abandoned.map_or_else(|| error.to_string(), |first| first.reason),
+            reason,
             forces: spent.gradient,
             hvps: spent.hessian,
         });
     }
+}
+
+/// What follows a refusal that leaves open whether an orbit of index one exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Missed {
+    /// The refusal, with the orbit it is about. An integral over the mode that
+    /// makes this orbit unstable starts from it.
+    Refused,
+    /// A search for that orbit.
+    Searched,
 }
 
 #[cfg(test)]
@@ -811,18 +845,13 @@ mod tests {
                         orbits += 1;
                         Ok(())
                     };
+                    let missed = Missed::Searched;
                     if interpolated {
-                        interpolated_with_orbit(&mut pes, system, beta, options, observe).is_ok()
+                        interpolated_with_orbit(&mut pes, system, beta, options, missed, observe)
+                            .is_ok()
                     } else {
-                        found_or_on_the_surface(
-                            &mut pes,
-                            system,
-                            beta,
-                            options,
-                            Default::default(),
-                            observe,
-                        )
-                        .is_ok()
+                        found_or_on_the_surface(&mut pes, system, beta, options, missed, observe)
+                            .is_ok()
                     }
                 });
                 assert!(pes.failed);
@@ -831,12 +860,32 @@ mod tests {
         }
     }
 
+    /// [`or_on_the_surface`] without the search for another orbit.
+    fn retried<R>(
+        well: &mut CoupledWell,
+        options: &mut ColdOptions<'_>,
+        mut run: impl FnMut(
+            &mut CountedPes<'_>,
+            &mut ColdOptions<'_>,
+        ) -> Result<R, SiError>,
+    ) -> Result<(R, Option<CarriedFallback>), SiError> {
+        proton(150.0, |system, beta| {
+            or_on_the_surface(
+                well,
+                (system, beta),
+                options,
+                Missed::Refused,
+                |pes, options, _| run(pes, options),
+            )
+        })
+    }
+
     #[test]
     fn a_refused_run_is_repeated_on_the_surface_once() {
         let mut well = CoupledWell::new(1.0);
         let mut routes = Vec::new();
         let mut options = on(ColdCurvature::Interpolated);
-        let (value, abandoned) = or_on_the_surface(&mut well, &mut options, |pes, options| {
+        let (value, abandoned) = retried(&mut well, &mut options, |pes, options| {
             pes.evaluate(&[0.1, 0.0], 1, 2, 1);
             routes.push(options.curvature);
             match options.curvature {
@@ -856,7 +905,7 @@ mod tests {
 
         let mut runs = 0;
         let mut options = on(ColdCurvature::Interpolated);
-        let refused = or_on_the_surface(&mut well, &mut options, |_, options| {
+        let refused = retried(&mut well, &mut options, |_, options| {
             runs += 1;
             options.curvature = ColdCurvature::Surface;
             Err::<(), _>(SiError::index(1, 5))
@@ -873,7 +922,7 @@ mod tests {
             ln_kappa_target: 1e-2,
             ..on(ColdCurvature::Interpolated)
         };
-        let (_, abandoned) = or_on_the_surface(&mut well, &mut options, |pes, options| {
+        let (_, abandoned) = retried(&mut well, &mut options, |pes, options| {
             pes.evaluate(&[0.1, 0.0], 1, 2, 1);
             runs.push((options.curvature, options.ln_kappa_target));
             match runs.len() {
@@ -903,7 +952,7 @@ mod tests {
             ln_kappa_target: 1e-2,
             ..on(ColdCurvature::Carried)
         };
-        let refused = or_on_the_surface(&mut well, &mut options, |_, options| {
+        let refused = retried(&mut well, &mut options, |_, options| {
             runs.push((options.curvature, options.ln_kappa_target));
             Err::<(), _>(SiError::index(1, 3))
         });

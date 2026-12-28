@@ -718,6 +718,31 @@ impl Floor {
         Ok(())
     }
 
+    /// Curvatures and modes of the Hessian across the direction, over all of `z`.
+    fn modes_across(&self) -> Result<Vec<(f64, Vec<f64>)>, SiError> {
+        let (d, rigid) = (self.frame.roots.len(), self.frame.rigid);
+        let free = &self.frame.across[rigid..];
+        let n = free.len();
+        let across: Vec<f64> = (free.iter())
+            .flat_map(|u| {
+                let image: Vec<f64> = self
+                    .hessian
+                    .chunks_exact(d)
+                    .map(|row| dot(row, u))
+                    .collect();
+                free.iter().map(move |v| dot(v, &image))
+            })
+            .collect();
+        let (values, vectors) = linalg::eigh(&across, n)?;
+        Ok((values.iter().enumerate())
+            .map(|(mode, value)| {
+                let mut z = vec![0.0; rigid];
+                z.extend((0..n).map(|a| vectors[a * n + mode]));
+                (*value, z)
+            })
+            .collect())
+    }
+
     /// The place at `y`, from `z`. `None` where it was not found.
     fn at<P: Pes>(
         &mut self,
@@ -938,6 +963,7 @@ fn shoulder<P: Pes>(
         floor.frame = Frame::new(system, &x)?;
         floor.measure(pes, system, &x)?;
         let (length, width) = (floor.frame.length, floor.frame.width());
+        let modes = floor.modes_across()?;
         let nodes: Vec<f64> = (0..AROUND)
             .map(|i| AROUND_REACH * (2.0 * i as f64 / (AROUND - 1) as f64 - 1.0))
             .collect();
@@ -984,7 +1010,7 @@ fn shoulder<P: Pes>(
                 .find(|i| bend(at(*i)) >= 0.0)
                 .unwrap_or(LOOKS));
         }
-        let own_z = found
+        let mut own_z = found
             .iter()
             .enumerate()
             .map(|(i, on)| {
@@ -1000,6 +1026,14 @@ fn shoulder<P: Pes>(
                     .for_each(|(s, z)| *s += weight * z);
                 sum
             });
+        // What is left along a mode as soft as a twist would tilt the next direction, and
+        // grow from round to round.
+        for (value, mode) in &modes {
+            let part = dot(mode, &own_z);
+            if 0.5 * value.abs() * part * part < NO_ENERGY {
+                own_z.iter_mut().zip(mode).for_each(|(z, u)| *z -= part * u);
+            }
+        }
         x = floor.frame.at((0.5 + t) * length, &own_z);
         if t.abs() > AROUND_FOUND {
             continue;

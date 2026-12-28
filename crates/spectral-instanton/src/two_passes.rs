@@ -31,7 +31,7 @@ use crate::cold::{system_motion, ColdSystem};
 use crate::line::MolecularLine;
 use crate::spectral::ExternalMotion;
 use crate::step_error::{saddle_modes, Orbit};
-use crate::uniform_rate::OwnOrbit;
+use crate::uniform_rate::{CrossoverFamily, OwnOrbit};
 use crate::{linalg, CallCounter, Pes, SiError};
 
 /// Places of `y` where the surface is asked.
@@ -60,6 +60,13 @@ const NEWTON: usize = 60;
 /// Largest weight of the ends of the range of `y`. What lies beyond has about this part
 /// in the rate.
 const END_WEIGHT: f64 = 1.0e-4;
+/// `β/β_c` from which the rate over both passes comes from the path at that temperature.
+/// Below, it comes from the one at [`ANCHOR`], which is known at that to [`ANCHOR_CLOSE`]
+/// after so many rounds.
+const OWN_PATH_FROM: f64 = 1.35;
+const ANCHOR: f64 = 1.35;
+const ANCHOR_CLOSE: f64 = 0.01;
+const ANCHOR_ROUNDS: usize = 8;
 /// Error of `ln κ` for the choice of the straight line between the passes as `y`. A
 /// line that is turned by the bend of one pass moved the rates of the test case by
 /// 0.01 to 0.05.
@@ -246,8 +253,10 @@ impl Placement {
 }
 
 /// The orbit of a row, with what its rate says about its energy.
+#[derive(Clone)]
 pub(crate) struct Probe {
     pub orbit: Orbit,
+    pub beta: f64,
     /// Energy of the saddle above that of the orbit, in hartree.
     pub depth: f64,
 }
@@ -296,6 +305,9 @@ pub(crate) fn pointer(
     beta: f64,
     probe: &Probe,
 ) -> Result<Option<Pointer>, SiError> {
+    // The orbit is that of its own temperature, and the row can be another.
+    let row = beta;
+    let beta = probe.beta;
     const POINTS: usize = 400;
     let motion = system_motion(system)?;
     let roots = roots_of(system.masses);
@@ -382,7 +394,8 @@ pub(crate) fn pointer(
     let unknown = 0.375 * a3 * a3 / a2;
     let (mut far, mut least) = quartic(a4.max(f64::MIN_POSITIVE));
     let mut order = a4;
-    if !(a4 > 0.0 && far < RESOLVED) {
+    let unit = longest_move(&shift, &roots);
+    if !(a4 > 0.0 && far < RESOLVED && far * unit >= REACH[0]) {
         order = unknown;
         (far, least) = quartic(unknown);
         far = far.max(a3.abs() / (4.0 * unknown));
@@ -392,9 +405,9 @@ pub(crate) fn pointer(
     if order == unknown {
         far *= 2.0;
     }
-    let distance = far * longest_move(&shift, &roots);
+    let distance = far * unit;
     if !(REACH[0]..=REACH[1]).contains(&distance)
-        || flatness(least - DOUBT * own, own, beta) * lowness(energy, own, beta) <= 0.0
+        || flatness(least - DOUBT * own, own, row) * lowness(energy, own, row) <= 0.0
     {
         return Ok(None);
     }
@@ -1737,6 +1750,9 @@ struct Rest {
     /// Logarithm of the classical rate over it, over that of the first pass. All of
     /// this is in the rate of the path as well, and none of it grows below the crossover.
     level: f64,
+    /// See [`Shared`].
+    second_side: f64,
+    ridge: f64,
 }
 
 /// What the passes and the path that serves both of them give at one temperature.
@@ -1887,12 +1903,15 @@ impl<'a> Solver<'a> {
         let energy = (table.action(z.view(), self.beta + change)
             - table.action(z.view(), self.beta - change))
             / (2.0 * change);
+        let [second_side, ridge] = sides(&table, &here, 0, self.frame.length);
         let rest = Rest {
             action: here.action,
             energy,
             beta_c,
             along: along * beta_c,
             level: self.level(&table, &z, &here, -curvature)?,
+            second_side,
+            ridge,
         };
         Ok((rest, strip.asked))
     }
@@ -2114,113 +2133,196 @@ fn times(ratio: f64) -> usize {
     }
 }
 
-/// The rate over both passes at `β`, which has this `share` in that of the row. `orbit` is
-/// that of the row and starts the search.
+/// Weight of the side of the second pass at a step of half the period, and the highest
+/// energy between the passes there.
+fn sides(table: &Table, here: &Variation, step: usize, length: f64) -> [f64; 2] {
+    let second = (here.weight.row(step).iter().zip(&table.y))
+        .filter(|(_, y)| **y > 0.0)
+        .map(|(w, _)| w)
+        .sum();
+    let ridge = (table.v.row(step).iter().zip(&table.y))
+        .filter(|(_, y)| y.abs() < 0.5 * length)
+        .fold(f64::NEG_INFINITY, |most, (v, _)| most.max(*v));
+    [second, ridge]
+}
+
+/// The path that serves both passes and is close to its crossover. It has the rates of the
+/// rows closer to that and above it, where no path moves.
+#[derive(Clone, Debug)]
+pub(crate) struct Anchor {
+    family: CrossoverFamily,
+}
+
+impl Anchor {
+    /// From an orbit at about `beta`.
+    pub fn new<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        hessian: &[f64],
+        mut beta: f64,
+        orbit: &Orbit,
+        second: &Pass,
+    ) -> Result<Self, SiError> {
+        let frame = Frame::new(system, &second.x)?;
+        for _ in 0..ANCHOR_ROUNDS {
+            let solver = Solver::new(system, &frame, hessian, beta)?;
+            let (still, asked) = solver.at_rest(pes)?;
+            let wanted = ANCHOR * still.beta_c;
+            if (wanted / beta - 1.0).abs() < ANCHOR_CLOSE {
+                let found = solver.shared(pes, &still, asked, orbit)?;
+                let family = CrossoverFamily::of_one(found.own, still.beta_c);
+                return Ok(Self { family });
+            }
+            beta = wanted;
+        }
+        Err(SiError::runtime(
+            "the crossover of the path that serves both passes was not found",
+        ))
+    }
+}
+
+/// What [`Solver::shared`] finds.
+struct Found {
+    own: OwnOrbit,
+    hessians: u64,
+    second_side: f64,
+    ridge: f64,
+}
+
+/// The rate over both passes at `β`, which has this `share` in that of the row. `orbit`
+/// starts the search for the path, and `anchor` gives the one close to the crossover, for a
+/// row that needs it.
 pub(crate) fn shared_rate<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     hessian: &[f64],
     beta: f64,
-    orbit: &Orbit,
+    orbit: Option<&Orbit>,
     second: &Pass,
     share: f64,
+    anchor: &mut impl FnMut(&mut P) -> Result<Anchor, SiError>,
 ) -> Result<Shared, SiError> {
     let frame = Frame::new(system, &second.x)?;
-    let vibrations = saddle_modes(system, frame.motion, hessian)?;
-    let vibrations: Vec<f64> = vibrations.iter().map(|(value, _)| *value).collect();
-    let unstable = vibrations.iter().filter(|value| **value <= 0.0).count();
-    if unstable != 1 {
-        return Err(SiError::runtime(
-            "the first of the two passes has no single unstable mode",
-        ));
-    }
-    let solver = Solver {
-        system,
-        frame: &frame,
-        vibrations: vibrations
-            .into_iter()
-            .filter(|value| *value > 0.0)
-            .collect(),
-        beta,
-        width: spread(frame.curvature(hessian)?, beta).min(frame.length),
-    };
-    let (still, at_rest) = solver.at_rest(pes)?;
+    let solver = Solver::new(system, &frame, hessian, beta)?;
+    let (still, asked) = solver.at_rest(pes)?;
     let ratio = beta / still.beta_c;
-    if ratio <= 1.0 {
-        return Err(SiError::runtime(
-            "the temperature is above the crossover of the path that serves both passes",
-        ));
+    if ratio < OWN_PATH_FROM {
+        let family = anchor(pes)?.family;
+        let beta = ratio * family.beta_c;
+        let rate = family.uniform(beta).or_else(|_| family.bounded(beta))?;
+        return Ok(Shared {
+            ln_kappa: still.level + rate.ln_kappa,
+            numerical: rate.bar.numerical,
+            model: rate.bar.total() - rate.bar.numerical,
+            hessians: asked,
+            second_side: still.second_side,
+            ridge: still.ridge,
+        });
     }
-    let times = times(ratio);
-    let place = {
-        let mean = orbit.at(0.5 * PI)?;
-        Placement::new(&mean, system.x_ts, system.masses, frame.motion)?
-    };
-    let half = STEPS[0] / 2;
-    let start = (0..=half)
-        .map(|i| {
-            let x = orbit.at(PI * i as f64 / half as f64)?;
-            Ok(frame.z_of(&place.placed(&x)))
-        })
-        .collect::<Result<Vec<_>, SiError>>()?;
-    let start = Array2::from_shape_vec((half + 1, frame.width()), start.concat())
-        .map_err(|error| SiError::runtime(error.to_string()))?;
-    let (small, _, start) = solver.path(pes, start, SMALL, STEPS[0], NEAR)?;
-    let (strip, y, z) = solver.path(pes, start, [times, PLACES], STEPS[1], FOUND)?;
-    let table = Table::new(&strip, beta, STEPS[1], &y, false)?;
-    let here = table.vary(z.view());
-    let [fine, still_error] = solver.ln_kappa(&table, &z, &here)?;
-    let coarse = Table::new(&strip, beta, STEPS[0], &y, false)?;
-    let coarse_z = newton(&coarse, &coarse.z, frame.rigid)?;
-    let coarse_here = coarse.vary(coarse_z.view());
-    let [rough, _] = solver.ln_kappa(&coarse, &coarse_z, &coarse_here)?;
-    let simple = Table::new(&strip, beta, STEPS[0], &y, true)?;
-    let [simple, _] = solver.ln_kappa(&simple, &coarse_z, &simple.vary(coarse_z.view()))?;
-    let ends = here
-        .weight
-        .column(0)
-        .iter()
-        .chain(here.weight.column(y.len() - 1))
-        .fold(0.0_f64, |most, w| most.max(*w));
-    if ends > END_WEIGHT {
-        return Err(SiError::runtime(
-            "the motion between the two passes goes on beyond them",
-        ));
-    }
-    let ln_kappa = fine + (fine - rough) / 3.0;
-    let interpolated = (simple - rough).abs();
-    let numerical = (fine - rough).abs() / 3.0 + interpolated + still_error + DIRECTION;
-
-    let change = 1.0e-3 * beta;
-    let energy = (coarse.action(coarse_z.view(), beta + change)
-        - coarse.action(coarse_z.view(), beta - change))
-        / (2.0 * change);
-    let depth = still.energy - energy;
-    let gap = still.action - coarse_here.action;
-    let next_order = (still.along - curvature_along(&table, &z, &here)) / depth / 24.0;
-    let own = OwnOrbit::of_values(
-        [beta, still.beta_c],
-        [gap, depth],
-        [ln_kappa - still.level, numerical],
-        next_order,
-    )?;
-    let uniform = own.uniform_with_share(share)?;
-    let top = here.weight.nrows() / 2;
-    let on = |second: bool| -> f64 {
-        (here.weight.row(top).iter().zip(&y))
-            .filter(|(_, y)| (**y > 0.0) == second)
-            .map(|(w, _)| w)
-            .sum()
-    };
-    let ridge = (table.v.row(top).iter().zip(&y))
-        .filter(|(_, y)| y.abs() < 0.5 * frame.length)
-        .fold(f64::NEG_INFINITY, |most, (v, _)| most.max(*v));
+    let orbit = orbit.ok_or_else(|| SiError::runtime("no orbit leads to the path"))?;
+    let found = solver.shared(pes, &still, asked, orbit)?;
+    let uniform = found.own.uniform_with_share(share)?;
     Ok(Shared {
         ln_kappa: still.level + uniform.ln_kappa,
-        numerical,
+        numerical: found.own.bar,
         model: uniform.bar.total() - uniform.bar.numerical,
-        hessians: strip.asked + small.asked + at_rest,
-        second_side: on(true),
-        ridge,
+        hessians: found.hessians,
+        second_side: found.second_side,
+        ridge: found.ridge,
     })
+}
+
+impl<'a> Solver<'a> {
+    fn new(
+        system: &'a ColdSystem<'a>,
+        frame: &'a Frame,
+        hessian: &[f64],
+        beta: f64,
+    ) -> Result<Self, SiError> {
+        let modes = saddle_modes(system, frame.motion, hessian)?;
+        let modes: Vec<f64> = modes.iter().map(|(value, _)| *value).collect();
+        if modes.iter().filter(|value| **value <= 0.0).count() != 1 {
+            return Err(SiError::runtime(
+                "the first of the two passes has no single unstable mode",
+            ));
+        }
+        Ok(Self {
+            system,
+            frame,
+            vibrations: modes.into_iter().filter(|value| *value > 0.0).collect(),
+            beta,
+            width: spread(frame.curvature(hessian)?, beta).min(frame.length),
+        })
+    }
+
+    /// The path that moves, with the rate over it. `asked` counts the Hessians before.
+    fn shared<P: Pes>(
+        &self,
+        pes: &mut P,
+        still: &Rest,
+        asked: u64,
+        orbit: &Orbit,
+    ) -> Result<Found, SiError> {
+        let (system, frame, beta) = (self.system, self.frame, self.beta);
+        let times = times(beta / still.beta_c);
+        let place = {
+            let mean = orbit.at(0.5 * PI)?;
+            Placement::new(&mean, system.x_ts, system.masses, frame.motion)?
+        };
+        let half = STEPS[0] / 2;
+        let start = (0..=half)
+            .map(|i| {
+                let x = orbit.at(PI * i as f64 / half as f64)?;
+                Ok(frame.z_of(&place.placed(&x)))
+            })
+            .collect::<Result<Vec<_>, SiError>>()?;
+        let start = Array2::from_shape_vec((half + 1, frame.width()), start.concat())
+            .map_err(|error| SiError::runtime(error.to_string()))?;
+        let (small, _, start) = self.path(pes, start, SMALL, STEPS[0], NEAR)?;
+        let (strip, y, z) = self.path(pes, start, [times, PLACES], STEPS[1], FOUND)?;
+        let table = Table::new(&strip, beta, STEPS[1], &y, false)?;
+        let here = table.vary(z.view());
+        let [fine, still_error] = self.ln_kappa(&table, &z, &here)?;
+        let coarse = Table::new(&strip, beta, STEPS[0], &y, false)?;
+        let coarse_z = newton(&coarse, &coarse.z, frame.rigid)?;
+        let coarse_here = coarse.vary(coarse_z.view());
+        let [rough, _] = self.ln_kappa(&coarse, &coarse_z, &coarse_here)?;
+        let simple = Table::new(&strip, beta, STEPS[0], &y, true)?;
+        let [simple, _] = self.ln_kappa(&simple, &coarse_z, &simple.vary(coarse_z.view()))?;
+        let ends = here
+            .weight
+            .column(0)
+            .iter()
+            .chain(here.weight.column(y.len() - 1))
+            .fold(0.0_f64, |most, w| most.max(*w));
+        if ends > END_WEIGHT {
+            return Err(SiError::runtime(
+                "the motion between the two passes goes on beyond them",
+            ));
+        }
+        let ln_kappa = fine + (fine - rough) / 3.0;
+        let interpolated = (simple - rough).abs();
+        let numerical = (fine - rough).abs() / 3.0 + interpolated + still_error + DIRECTION;
+
+        let change = 1.0e-3 * beta;
+        let energy = (coarse.action(coarse_z.view(), beta + change)
+            - coarse.action(coarse_z.view(), beta - change))
+            / (2.0 * change);
+        let depth = still.energy - energy;
+        let gap = still.action - coarse_here.action;
+        let next_order = (still.along - curvature_along(&table, &z, &here)) / depth / 24.0;
+        let own = OwnOrbit::of_values(
+            [beta, still.beta_c],
+            [gap, depth],
+            [ln_kappa - still.level, numerical],
+            next_order,
+        )?;
+        let [second_side, ridge] = sides(&table, &here, here.weight.nrows() / 2, frame.length);
+        Ok(Found {
+            own,
+            hessians: strip.asked + small.asked + asked,
+            second_side,
+            ridge,
+        })
+    }
 }

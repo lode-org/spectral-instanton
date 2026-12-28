@@ -3038,11 +3038,12 @@ fn run_rows<P: Pes>(
             let rate = rate.as_ref()?;
             Some(Probe {
                 orbit: crate::uniform_rate::path_of(rate).ok()?,
+                beta,
                 depth: (rate.b_int - rate.action) / beta,
             })
         })
         .collect();
-    crossover::add_uniform(
+    let family = crossover::add_uniform(
         config,
         pes,
         &system,
@@ -3065,6 +3066,7 @@ fn run_rows<P: Pes>(
         pes,
         &system,
         &probes,
+        family.as_ref(),
         &saddle_hessian,
         report,
         &mut monitor,

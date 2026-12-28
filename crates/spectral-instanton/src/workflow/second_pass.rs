@@ -8,15 +8,15 @@ use super::crossover::{counted, integrated_formula, is_asked, UniformCalls};
 use super::rate_constant::HARTREE_TO_KCAL_MOL;
 use super::saddle::{locate_within, Target};
 use super::{
-    effective_temperature, AnharmonicSummary, SurfaceSnapshot, WorkflowCommand, WorkflowConfig,
-    WorkflowReport,
+    effective_temperature, row_is_refused, AnharmonicSummary, RateRecord, SurfaceSnapshot,
+    WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::two_passes::{
-    compare, pointer, second_valley, shared_rate, straightens, Kind, Other, Pass, Pointer, Probe,
-    Valley,
+    compare, pointer, second_valley, shared_rate, straightens, Anchor, Kind, Other, Pass, Pointer,
+    Probe, Valley,
 };
 use crate::units::BOHR_TO_ANGSTROM;
-use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
+use crate::{ColdSystem, CrossoverFamily, Pes, SiError, KB_DEFAULT};
 
 /// The second pass or the shoulder, or why the one that the orbits point to was not found. Absent
 /// where nothing points to one.
@@ -64,13 +64,15 @@ pub struct SecondPassBar {
 }
 
 /// Follows the pointers of the rows to a second pass, and puts the rate over both
-/// passes into every row that has an orbit. A run whose rows point to none asks the
+/// passes into every row that has a rate. One without an orbit, as above the crossover, takes
+/// those of the `family` that its rate comes from. A run whose rows point to none asks the
 /// surface for nothing here and reports nothing.
 pub(super) fn add<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
     system: &ColdSystem<'_>,
     probes: &[Option<Probe>],
+    family: Option<&CrossoverFamily>,
     saddle: &Option<Vec<f64>>,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
@@ -88,9 +90,28 @@ pub(super) fn add<P: Pes>(
     let betas: Vec<f64> = (report.results.iter())
         .map(|row| beta_of(row.temperature_k))
         .collect();
-    let pointers: Vec<Option<(f64, Pointer)>> = (probes.iter().zip(&betas))
-        .map(|(probe, beta)| {
-            let probe = probe.as_ref()?;
+    // The coldest one points best, and the warmest one is next to the path of a warm row.
+    let [coldest, warmest] = family.map_or([None, None], |family| {
+        [family.paths.last(), family.paths.first()].map(|solved| {
+            let solved = solved?;
+            let own = family
+                .orbits
+                .iter()
+                .find(|own| (own.ratio / solved.ratio - 1.0).abs() < 1.0e-9)?;
+            let beta = family.beta_c * solved.ratio;
+            Some(Probe {
+                orbit: solved.orbit.clone(),
+                beta,
+                depth: own.depth(family.beta_c),
+            })
+        })
+    });
+    let has_rate = |row: &RateRecord| {
+        row.recommended.is_some() && !row_is_refused(row.status, row.refusal.is_some())
+    };
+    let pointers: Vec<Option<(f64, Pointer)>> = (probes.iter().zip(&betas).zip(&report.results))
+        .map(|((probe, beta), row)| {
+            let probe = (probe.as_ref()).or(coldest.as_ref().filter(|_| has_rate(row)))?;
             // The pointer is a look at numbers that are there. Where they do not allow
             // it, the row stays as it is.
             let found = pointer(system, hessian, *beta, probe).ok()??;
@@ -131,7 +152,7 @@ pub(super) fn add<P: Pes>(
         Err(error) => {
             let reason = error.to_string();
             for (row, points) in report.results.iter_mut().zip(&points) {
-                if *points && row.ln_kappa.is_some() {
+                if *points && has_rate(row) {
                     row.second_pass = Some(SecondPassSummary {
                         share: 1.0,
                         refusal: Some(reason.clone()),
@@ -155,18 +176,39 @@ pub(super) fn add<P: Pes>(
     });
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.second_pass = Some(summary);
+    // The path close to the crossover starts from the same orbit in every run, and is
+    // the same for all rows that need it.
+    let mut close: Option<Result<Anchor, String>> = None;
     let rows = report.results.iter_mut().zip(probes).zip(points);
     for (((row, probe), points), beta) in rows.zip(betas) {
         let share = second.share(beta);
-        if !points || share <= 0.0 || row.ln_kappa.is_none() || integrated_formula(row).is_some() {
+        if !points || share <= 0.0 || !has_rate(row) || integrated_formula(row).is_some() {
             continue;
         }
-        let Some(probe) = probe else {
-            continue;
-        };
+        let start = probe.as_ref().or(warmest.as_ref());
         let started = Instant::now();
         let (rate, evaluations) = counted(pes, monitor, |pes| {
-            shared_rate(pes, system, hessian, beta, &probe.orbit, &second, share)
+            let mut anchor = |pes: &mut _| {
+                let known = close.get_or_insert_with(|| {
+                    let start = (warmest.as_ref().or(start)).ok_or_else(|| {
+                        "no orbit leads to the path that serves both passes".to_string()
+                    })?;
+                    Anchor::new(pes, system, hessian, start.beta, &start.orbit, &second)
+                        .map_err(|error| error.to_string())
+                });
+                known.clone().map_err(SiError::runtime)
+            };
+            let orbit = start.map(|start| &start.orbit);
+            shared_rate(
+                pes,
+                system,
+                hessian,
+                beta,
+                orbit,
+                &second,
+                share,
+                &mut anchor,
+            )
         });
         row.second_pass = Some(match rate {
             Ok(rate) => {

@@ -517,6 +517,8 @@ impl Neighbours {
 ///
 /// `saddle` keeps the mass-weighted Hessian of the saddle.
 ///
+/// Returns the orbits near the crossover, where a row needed them.
+///
 /// `lost_to_noise` marks the rows whose own search ended in noise of the forces.
 /// The orbits near the crossover are searched for on the same forces, and took
 /// five times the calls to end the same way.
@@ -532,9 +534,9 @@ pub(super) fn add_uniform<P: Pes>(
     saddle: &mut Option<Vec<f64>>,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-) {
+) -> Option<CrossoverFamily> {
     if !is_asked(config) || report.command == WorkflowCommand::Orbit {
-        return;
+        return None;
     }
     let started = Instant::now();
     let mut summary = CrossoverSummary::default();
@@ -551,7 +553,7 @@ pub(super) fn add_uniform<P: Pes>(
             summary.refusal = Some(reason);
             summary.wall_seconds = started.elapsed().as_secs_f64();
             report.crossover = Some(summary);
-            return;
+            return None;
         }
     };
     orbits.resize(report.results.len(), None);
@@ -732,6 +734,7 @@ pub(super) fn add_uniform<P: Pes>(
     }
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
+    family.and_then(Result::ok).or(closer.flatten())
 }
 
 /// A refusal for noise holds for the orbits of the crossover too.
@@ -1187,7 +1190,8 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
                 .to_string(),
         );
     }
-    match soft_part(row) {
+    let part = soft_part(row).filter(|_| rests_on_uniform(row));
+    match part {
         Some(Err(_)) => return None,
         Some(Ok(size)) if size <= NEIGHBOUR_TOLERANCE => return None,
         _ => {}
@@ -1205,7 +1209,7 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
         }
         None => "is not available on this surface".to_string(),
     };
-    Some(match soft_part(row) {
+    Some(match part {
         Some(Ok(size)) => format!(
             "a mode across the path is soft at the saddle, and this rate has it harmonic. Its own \
              potential changes ln kappa by up to about {size:.2}, which the bar contains. The \

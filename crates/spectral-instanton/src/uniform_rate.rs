@@ -748,6 +748,12 @@ impl OwnOrbit {
         )
     }
 
+    /// Energy of the saddle above that of the orbit, the derivative of the action gap by `β`.
+    pub(crate) fn depth(&self, beta_c: f64) -> f64 {
+        let ratio = self.ratio;
+        self.action_gap / beta_c * (self.slope + (1.0 + ratio) / (ratio * (ratio - 1.0)))
+    }
+
     /// A path that is not the orbit of one saddle, with its own crossover. `gap` is
     /// the action of its path at rest minus that of the path, and `depth` the
     /// derivative of it by `β`.
@@ -1124,6 +1130,20 @@ impl CrossoverFamily {
             next_order,
             paths,
         })
+    }
+
+    /// The family of one path, for a path that has no relatives.
+    pub(crate) fn of_one(orbit: OwnOrbit, beta_c: f64) -> Self {
+        Self {
+            beta_c,
+            orbits: vec![orbit],
+            refused: vec![],
+            fit: Shape::alone(&orbit),
+            dropped: vec![],
+            moved: vec![Shape::alone(&orbit.moved())],
+            next_order: vec![orbit.next_order],
+            paths: vec![],
+        }
     }
 
     /// `ln κ` from the integral over the unstable mode of the barrier with its quartic part,

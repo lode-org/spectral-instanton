@@ -1,0 +1,1 @@
+A report says in the new field `bar_leaves_out`, and in its text form, that the error bars of its rates leave out the anharmonicity of the modes across the path. With the table `[anharmonic]` a row below 0.6 of the crossover temperature has a warning that its correction is not reliable there. The corrected value stays.

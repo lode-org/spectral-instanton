@@ -23,6 +23,7 @@ mod line_paths;
 mod molecule;
 mod noise;
 mod reach;
+mod real_time;
 mod turning;
 
 use std::fs;
@@ -55,6 +56,7 @@ use fixed_energy::FixedEnergy;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
+pub use real_time::TimeIntegralRecord;
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
 const KCAL_MOL: f64 = 1.0 / 627.509_474_063_1;
@@ -244,6 +246,12 @@ trait ThermalPaths {
     /// `ln(k Z)` of a path without its free motions as a rigid body.
     fn log_internal_flux(&self, path: &LobattoGoldenRate, _beta: f64) -> f64 {
         path.log_rate_times_zr
+    }
+
+    /// Standard deviation of `ln(k Z)` by the noise of the forces along a path. `None` without
+    /// noise.
+    fn noise(&self, _path: &LobattoGoldenRate) -> Option<f64> {
+        None
     }
 
     /// Logarithm of the integral over the time of the hop, divided by its leading order that a
@@ -618,8 +626,8 @@ impl GoldenReport {
 pub struct GoldenRecord {
     pub temperature_k: f64,
     /// `ok`, `approximate` for a rate that depends on where the time integral ends, that
-    /// steepest descent does not hold for, whose error is unknown for the noise of an engine or
-    /// that [`ReachRecord`] has remarks on, or `refused`.
+    /// steepest descent does not hold for, whose error is above a factor of 2 or unknown for the
+    /// noise of an engine, or that [`ReachRecord`] has remarks on, or `refused`.
     pub status: &'static str,
     /// Ratio of the thermal integral over the energy to its value by steepest descent, along
     /// straight lines, for a crossing next to a barrier of the reactant.
@@ -642,8 +650,12 @@ pub struct GoldenRecord {
     pub ln_rate: Option<f64>,
     /// Estimated error of `ln_rate` as a solution of the instanton equations. The
     /// distance of the instanton from the exact rate is not part of it. With an integral over
-    /// a bend it has the error of the sum over its steps.
+    /// a bend it has the error of the sum over its steps. With an integral over real time the
+    /// estimated distance to the exact rate is part of it.
     pub ln_rate_error: Option<f64>,
+    /// Whether `ln_rate_error` is at most a factor of 2, for a row with an integral over real time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_met: Option<bool>,
     /// Part of `ln_rate_error` that the noise of the forces of an engine sets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub noise_bar: Option<f64>,
@@ -659,7 +671,8 @@ pub struct GoldenRecord {
     pub engine_calls: Option<u64>,
     /// Why the rate is less certain than its status says, from [`joined`]: that it is far from
     /// the exact rate and by which factor, what the harmonic surfaces of a molecule show,
-    /// or that steepest descent does not hold for paths next to a barrier.
+    /// that steepest descent does not hold for paths next to a barrier, or that a molecule is
+    /// almost linear.
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
@@ -672,6 +685,9 @@ pub struct GoldenRecord {
     /// The paths through the crossings of diabatic states.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paths: Option<Vec<PathRecord>>,
+    /// The integral over real time that has the place of the paths through inverted crossings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_integral: Option<TimeIntegralRecord>,
     /// What the rate leaves out, for the states of a potlibc surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<ReachRecord>,
@@ -832,7 +848,7 @@ fn instanton_within(
             };
             path_on(model, beta, coupling, elements, options)
         },
-        |rate| rate.error.total().unwrap_or(f64::INFINITY),
+        |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
     )
 }
 
@@ -926,6 +942,8 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         classical_refusal: None,
         channels: None,
         paths: None,
+        time_integral: None,
+        target_met: None,
         reach: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
@@ -1096,34 +1114,73 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
     cells.into()
 }
 
-fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
-    let failed = |error: csv::Error| SiError::runtime(format!("serialize CSV: {error}"));
-    let (mut columns, mut rows): (Vec<&str>, Vec<Vec<String>>) = match &report.results {
-        GoldenResults::Temperatures(rows) => {
-            (CSV_COLUMNS.into(), rows.iter().map(csv_cells).collect())
-        }
-        GoldenResults::Energies(rows) => (
-            fixed_energy::CSV_COLUMNS.into(),
-            rows.iter().map(fixed_energy::csv_cells).collect(),
-        ),
-        GoldenResults::CrossingTemperatures(rows) => (
-            crossing_point::THERMAL_COLUMNS.into(),
-            rows.iter().map(crossing_point::thermal_cells).collect(),
-        ),
-        GoldenResults::CrossingEnergies(rows) => (
-            crossing_point::ENERGY_COLUMNS.into(),
-            rows.iter().map(crossing_point::energy_cells).collect(),
-        ),
-    };
-    if let GoldenResults::Energies(records) = &report.results {
-        if records.iter().any(|row| row.angular_momentum.is_some()) {
-            columns.push("angular_momentum");
-            for (cells, record) in rows.iter_mut().zip(records) {
-                let momentum = record.angular_momentum.map(|j| j.to_string());
-                cells.push(momentum.unwrap_or_default());
+/// Rows with the names of their columns.
+struct Table {
+    columns: Vec<&'static str>,
+    rows: Vec<Vec<String>>,
+}
+
+impl Table {
+    fn of(results: &GoldenResults) -> Self {
+        let (columns, rows): (Vec<&str>, Vec<Vec<String>>) = match results {
+            GoldenResults::Temperatures(rows) => {
+                (CSV_COLUMNS.into(), rows.iter().map(csv_cells).collect())
+            }
+            GoldenResults::Energies(rows) => (
+                fixed_energy::CSV_COLUMNS.into(),
+                rows.iter().map(fixed_energy::csv_cells).collect(),
+            ),
+            GoldenResults::CrossingTemperatures(rows) => (
+                crossing_point::THERMAL_COLUMNS.into(),
+                rows.iter().map(crossing_point::thermal_cells).collect(),
+            ),
+            GoldenResults::CrossingEnergies(rows) => (
+                crossing_point::ENERGY_COLUMNS.into(),
+                rows.iter().map(crossing_point::energy_cells).collect(),
+            ),
+        };
+        let mut table = Self { columns, rows };
+        if let GoldenResults::Energies(records) = results {
+            if records.iter().any(|row| row.angular_momentum.is_some()) {
+                table.columns.push("angular_momentum");
+                for (cells, record) in table.rows.iter_mut().zip(records) {
+                    let momentum = record.angular_momentum.map(|j| j.to_string());
+                    cells.push(momentum.unwrap_or_default());
+                }
             }
         }
+        table
     }
+
+    /// The rows of `other` below these. A column that only one of the tables has is empty in the
+    /// rows of the other one.
+    fn append(&mut self, other: Self) {
+        for column in &other.columns {
+            if !self.columns.contains(column) {
+                self.columns.push(column);
+            }
+        }
+        for cells in &mut self.rows {
+            cells.resize(self.columns.len(), String::new());
+        }
+        self.rows.extend(other.rows.into_iter().map(|cells| {
+            let mut line = vec![String::new(); self.columns.len()];
+            for (column, cell) in other.columns.iter().zip(cells) {
+                let place = self.columns.iter().position(|own| own == column);
+                line[place.expect("a column of both tables")] = cell;
+            }
+            line
+        }));
+    }
+}
+
+fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
+    let failed = |error: csv::Error| SiError::runtime(format!("serialize CSV: {error}"));
+    let mut table = Table::of(&report.results);
+    if let Some(averages) = &report.averages {
+        table.append(Table::of(averages));
+    }
+    let Table { columns, rows } = table;
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer
         .write_record(REPORT_COLUMNS.iter().chain(&columns).chain([&LAST_COLUMN]))
@@ -1145,19 +1202,6 @@ fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
     String::from_utf8(bytes).map_err(|error| SiError::runtime(format!("CSV UTF-8: {error}")))
 }
 
-impl GoldenConfig {
-    /// Refuses CSV for energies and temperatures together, which are two tables.
-    pub fn require_format(&self, format: OutputFormat) -> Result<(), SiError> {
-        let both = self.temperatures.is_some() && self.energies_kcal_mol.is_some();
-        if both && matches!(format, OutputFormat::Csv) {
-            return Err(SiError::value(
-                "energies and temperatures together are two tables; use json, or csv with one of them",
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// Write the report to `path`, or to standard output without one.
 pub fn write_or_print(
     report: &GoldenReport,
@@ -1176,6 +1220,7 @@ pub fn write_or_print(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nonadiabatic_lobatto::ReactantCheck;
 
     /// Error of the result on each mesh in turn, `None` for a mesh without one, and the error
     /// of the result that is reported with whether each solved mesh had all its Newton steps.
@@ -1211,5 +1256,60 @@ mod tests {
         for (errors, best, full) in cases {
             assert_eq!(refined(errors), (best, full.to_vec()));
         }
+    }
+
+    /// Two crossed lines whose paths have an error from their Hessians.
+    struct RoughHessians {
+        lines: Lines,
+        error: f64,
+        solved: std::cell::Cell<usize>,
+    }
+
+    impl ThermalPaths for RoughHessians {
+        fn options(&self, beta: f64) -> LobattoGoldenOptions {
+            LobattoGoldenOptions {
+                reactant_check: ReactantCheck::NoReactant,
+                ..self.lines.options(beta)
+            }
+        }
+
+        fn path(
+            &self,
+            beta: f64,
+            coupling: f64,
+            options: &LobattoGoldenOptions,
+        ) -> Result<LobattoGoldenRate, SiError> {
+            self.solved.set(self.solved.get() + 1);
+            let mut found = self.lines.path(beta, coupling, options)?;
+            found.error.hessians = Some(self.error);
+            Ok(found)
+        }
+    }
+
+    /// Finer elements cost more engine calls and leave this error as it is. At a fixed energy
+    /// it is a part of the error once.
+    #[test]
+    fn an_error_of_the_hessians_asks_for_no_finer_elements() {
+        const ERROR: f64 = 0.1;
+        let energy = -5.0 * KCAL_MOL;
+        let [exact, rough] = [0.0, ERROR].map(|error| {
+            let lines = Lines {
+                lines: CrossedLines::new(AMU_TO_AU, [0.03, -0.02]).unwrap(),
+                attempt: None,
+            };
+            let start = lines.start(energy).unwrap();
+            let model = RoughHessians {
+                lines,
+                error,
+                solved: Default::default(),
+            };
+            instanton(&model, start, 5e-5).unwrap();
+            let thermal = model.solved.take();
+            let mut cost = fixed_energy::Cost::default();
+            let flux = fixed_energy::flux(&model, energy, start, 5e-5, &mut cost).unwrap();
+            ([thermal, model.solved.take()], flux.total_error())
+        });
+        assert_eq!(rough.0, exact.0);
+        assert!((rough.1 - exact.1 - ERROR).abs() < 1e-6 * ERROR);
     }
 }

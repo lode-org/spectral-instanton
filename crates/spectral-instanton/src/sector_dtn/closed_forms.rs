@@ -32,8 +32,7 @@ use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{
     curvature_corner, sector_ratio_at_corner, sector_ratio_change, sector_ratio_with_options,
-    sector_ratio_with_verified_reflection, SectorDet, SectorModes, SectorOptions, SectorProblem,
-    VerifiedReflection,
+    sector_ratio_with_reflection, SectorDet, SectorModes, SectorOptions, SectorProblem,
 };
 use crate::sector_dtn::{dtn_ratio, DtnDet, DtnModes, DtnProblem};
 
@@ -522,14 +521,9 @@ impl Problem {
     /// are even about `T/2`.
     fn shoot_reflected(&self, panels: usize, tol: f64) -> Result<SectorDet, SiError> {
         self.propagated(panels, self.tau_star, |problem, pes| {
-            let reflection = VerifiedReflection {
-                matrix: Array2::eye(problem.dim).into_raw_vec_and_offset().0,
-                products: 0,
-                forces: 0,
-                tolerance: 0.0,
-            };
+            let reflection = Array2::eye(problem.dim).into_raw_vec_and_offset().0;
             let options = SectorOptions::default();
-            sector_ratio_with_verified_reflection(problem, pes, tol, options, &reflection)
+            sector_ratio_with_reflection(problem, pes, tol, options, &reflection)
         })
     }
 
@@ -1311,7 +1305,9 @@ fn a_sharp_cusp_is_refused() {
             matches!(
                 refused,
                 Err(SiError::Sector(
-                    SectorRefusal::Stalled { .. } | SectorRefusal::CurvatureUnresolved { .. }
+                    SectorRefusal::Stalled { .. }
+                        | SectorRefusal::LevelLimit { .. }
+                        | SectorRefusal::CurvatureUnresolved { .. }
                 ))
             ),
             "{at}: {refused:?}"
@@ -1347,6 +1343,7 @@ fn no_place_of_a_jump_or_a_cusp_gives_a_value_outside_its_bar() {
                     Err(SiError::Sector(
                         SectorRefusal::Stalled { .. }
                         | SectorRefusal::UnboundedGap { .. }
+                        | SectorRefusal::LevelLimit { .. }
                         | SectorRefusal::CurvatureUnresolved { .. },
                     )) if shape.contains("cusp") => {}
                     Err(other) => panic!("{name}: {other}"),
@@ -1426,7 +1423,7 @@ fn the_change_of_a_determinant_with_a_cusp_is_measured_at_the_cusp() -> Result<(
 }
 
 #[test]
-fn a_jump_is_found_on_an_orbit_with_a_verified_reflection() -> Result<(), SiError> {
+fn a_jump_is_found_on_an_orbit_with_a_reflection() -> Result<(), SiError> {
     let beta = 16.0;
     for lengths in [[2.8, 3.0, 2.8], [3.7, 3.72, 3.7], [2.0, 5.0, 2.0]] {
         let directions = vec![stairs(lengths.to_vec(), beta), harmonic(1.1, beta)];
@@ -1492,23 +1489,32 @@ fn a_gap_that_is_small_by_chance_is_followed_to_a_certificate() -> Result<(), Si
 }
 
 #[test]
-fn a_finer_grid_certifies_a_table_that_began_outside_its_series() -> Result<(), SiError> {
+fn a_table_that_began_outside_its_series_is_certified_late_or_on_a_finer_grid(
+) -> Result<(), SiError> {
     // Four panels are a third of what the kink asks for. At level 7 the last
     // three ratios fit the tolerance, and the value is off by 1.6e-4.
-    let (kink, beta) = pendulum(1.0, 0.03);
-    let problem = Problem::new(beta, 1.3, vec![kink, harmonic(1.3, beta), free()]);
     let panels = 4;
-    let refused = problem.shoot(panels, 5e-5, 0);
+    let beside = |frequency: f64| {
+        let (kink, beta) = pendulum(1.0, 0.03);
+        Problem::new(beta, 1.3, vec![kink, harmonic(frequency, beta), free()])
+    };
+    let slow = beside(1.3);
+    let det = slow.shoot(panels, 5e-5, 0)?;
+    slow.covered_by("a third of the panels", &det);
+    assert!(det.levels > 7 && det.coarse_steps == panels, "{det:?}");
+    // Beside a fast vibration the gaps still fall at the last level.
+    let fast = beside(12.0);
+    let refused = fast.shoot(panels, 5e-8, 0);
     assert!(
         matches!(
             refused,
-            Err(SiError::Sector(SectorRefusal::UnboundedGap { .. }))
+            Err(SiError::Sector(SectorRefusal::LevelLimit { level: 24, .. }))
         ),
         "{refused:?}"
     );
-    let det = problem.shoot(panels, 5e-5, 1)?;
-    problem.covered_by("twice the panels", &det);
-    assert!(det.coarse_steps == 2 * panels && det.bar <= 5e-5);
+    let det = fast.shoot(panels, 5e-8, 1)?;
+    fast.covered_by("twice the panels", &det);
+    assert!(det.coarse_steps == 2 * panels && det.bar <= 1e-7, "{det:?}");
     Ok(())
 }
 

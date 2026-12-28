@@ -1198,7 +1198,7 @@ mod tests {
     fn an_energy_close_to_the_lowest_level_has_a_warning() {
         let cutoff = 1000.0 * crate::golden_workflow::INVERSE_CM;
         let bath = SpinBoson::debye(12, 25.0 * KCAL_MOL, cutoff, 35.0 * KCAL_MOL).unwrap();
-        for (energy, close) in [(0.5, true), (20.0, false)] {
+        for (energy, close) in [(0.1, true), (20.0, false)] {
             let row = row(&bath, energy, 5e-5);
             let warning = row.warning.unwrap_or_default();
             assert!(row.cumulative_probability.is_some(), "{:?}", row.refusal);

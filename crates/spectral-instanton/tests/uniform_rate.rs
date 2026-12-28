@@ -549,6 +549,39 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
     assert!(above_the_limit_of_one_orbit > 0);
 }
 
+/// The search with interpolated Hessians ends on an orbit with other noise. Where
+/// that is more than a single orbit may have, the quieter of two searches counts.
+#[test]
+fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
+    let case = Case::new(gaussian, 0.0, 0.0, 12.0);
+    let system = case.system();
+    let bars = |curvature: ColdCurvature, noise: f64| -> Vec<f64> {
+        let mut surface = Noisy {
+            barrier: Barrier::line(gaussian),
+            noise,
+            since: 0,
+        };
+        let options = || ColdOptions {
+            curvature,
+            ..ColdOptions::default()
+        };
+        let family = CrossoverFamily::new(&mut surface, &system, case.beta_c, options)
+            .unwrap_or_else(|error| panic!("{curvature:?} {noise:e}: {error}"));
+        assert_eq!(family.orbits.len(), 4, "{noise:e}: {:?}", family.refused);
+        family.orbits.iter().map(|orbit| orbit.bar).collect()
+    };
+    for noise in [2e-3, 2.5e-3, 3e-3, 3.5e-3] {
+        let direct = bars(ColdCurvature::Surface, noise);
+        let kept = bars(ColdCurvature::Interpolated, noise);
+        for (direct, kept) in direct.iter().zip(&kept) {
+            assert!(
+                *kept <= direct.max(1.01e-2),
+                "{noise:e}: {kept:e} {direct:e}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_third_derivative_that_jumps_at_the_top_leaves_a_rate_on_both_sides() {
     let mut case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);

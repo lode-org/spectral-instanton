@@ -78,9 +78,13 @@ fn run(name: &str, rows: &str, place: &dyn Fn(usize, [f64; 3]) -> [f64; 3]) -> V
          product = \"product.json\"\n"
     );
     std::fs::write(&config, text).unwrap();
+    golden_rule(&config)
+}
+
+fn golden_rule(config: &Path) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("golden-rule")
-        .arg(&config)
+        .arg(config)
         .output()
         .unwrap();
     let errors = String::from_utf8_lossy(&output.stderr);
@@ -92,6 +96,7 @@ fn first(report: &Value) -> &Value {
 }
 
 const THERMAL: &str = "temperatures = [1000.0]";
+const TURNING: &str = "energies_kcal_mol = [40.0]\nangular_momenta = [0]";
 
 #[test]
 fn an_atom_next_to_the_line_changes_no_rate() {
@@ -121,10 +126,25 @@ fn an_atom_next_to_the_line_changes_no_rate() {
     }
 }
 
+/// How far the rate at a temperature is from the one of the molecule on its line.
+fn off_the_straight_rate(name: &str, row: &Value) -> f64 {
+    let straight = run(&format!("{name}-straight"), THERMAL, &|_, x| x);
+    let rate = |row: &Value| row["rate_per_s"].as_f64().unwrap();
+    (rate(row) / rate(first(&straight)) - 1.0).abs()
+}
+
+/// The turn about the axis is in the bends of a rate at a temperature. One angular momentum has
+/// it as a rotation, so only that row depends on the count.
 #[test]
 fn an_almost_linear_molecule_says_how_it_was_counted() {
     let place = |atom: usize, [x, y, z]: [f64; 3]| [x + if atom == 1 { 1e-4 } else { 0.0 }, y, z];
     let found = run("almost", THERMAL, &place);
+    let row = first(&found);
+    assert_eq!(row["status"], "ok", "{row}");
+    assert!(row["warning"].is_null(), "{row}");
+    let off = off_the_straight_rate("almost", row);
+    assert!(off < 5e-3, "{off}");
+    let found = run("almost-turning", TURNING, &place);
     assert_eq!(found["modes"], 3);
     let warning = first(&found)["warning"].as_str().unwrap();
     for part in [
@@ -142,21 +162,24 @@ fn an_almost_linear_molecule_says_how_it_was_counted() {
 
 /// The minimum has more decimals than the crossing point.
 #[test]
-fn a_linear_minimum_with_a_bent_crossing_point_is_refused_with_the_reason() {
+fn a_linear_minimum_with_an_almost_linear_crossing_point_has_the_rate_of_the_line() {
     let place = |atom: usize, [x, y, z]: [f64; 3]| {
         [x + if atom == 1 && z > 0.0 { 1e-3 } else { 0.0 }, y, z]
     };
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("linear-mixed");
-    run("mixed", THERMAL, &place);
-    let straight = state(0.0, false, &|_, x| x).to_string();
-    std::fs::write(folder.join("minimum.json"), straight).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
-        .arg("golden-rule")
-        .arg(folder.join("linear.toml"))
-        .output()
-        .unwrap();
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let row = first(&report);
+    let mixed = |name: &str, rows: &str| -> Value {
+        run(name, rows, &place);
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("linear-{name}"));
+        let straight = state(0.0, false, &|_, x| x).to_string();
+        std::fs::write(folder.join("minimum.json"), straight).unwrap();
+        golden_rule(&folder.join("linear.toml"))
+    };
+    let found = mixed("mixed", THERMAL);
+    let row = first(&found);
+    assert_eq!(row["status"], "ok", "{row}");
+    let off = off_the_straight_rate("mixed", row);
+    assert!(off < 5e-3, "{off}");
+    let found = mixed("mixed-turning", TURNING);
+    let row = first(&found);
     assert_eq!(row["status"], "refused");
     let warning = row["warning"].as_str().unwrap();
     assert!(
@@ -165,7 +188,7 @@ fn a_linear_minimum_with_a_bent_crossing_point_is_refused_with_the_reason() {
     );
     let reason = row["refusal"]["reason"].as_str().unwrap();
     assert!(
-        reason.contains("give its coordinates with six decimals"),
+        reason.contains("is linear, and the turn about its axis"),
         "{reason}"
     );
 }

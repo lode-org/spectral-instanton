@@ -921,7 +921,9 @@ pub struct ColdRate {
     /// Spectral condition number `max |λ_i| / min |λ_i|` of the reduced cosine
     /// Hessian (`projected` on the removal route, or the kink-bordered
     /// transverse Hessian `trans` on the Fairgrieve–Jepson route). Above 192
-    /// cosines `max |λ_i|` is its upper bound, the largest sum over a row.
+    /// cosines `max |λ_i|` is its upper bound, the largest sum over a row. `min |λ_i|` is
+    /// then read after the stiff cosines are eliminated, which can put it slightly
+    /// above the smallest eigenvalue, so that the ratio is an estimate.
     pub morse_hessian_cond: f64,
     /// Orientation-invariant Fairgrieve–Jepson Wronskian kink Schur complement
     /// `σ̂_FJ` when `fairgrieve_jepson` is enabled (`0.0` on the removal route).

@@ -124,10 +124,10 @@
 //! A cusp is continuous and is not searched for here. Its defect falls as `h²`,
 //! and the table takes further levels as long as the defect falls. What stays
 //! above the tolerance is taken once more with half the step, unless the noise
-//! of the products explains it. A weak kink, as a jump of the force leaves in
-//! the curvature along the orbit, and a ripple shorter than the step lose most
-//! of their defect there. What is still above the tolerance is refused as
-//! [`SectorRefusal::CurvatureUnresolved`].
+//! of the products explains it or it is too large for that to help. A weak kink,
+//! as a jump of the force leaves in the curvature along the orbit, and a ripple
+//! shorter than the step lose most of their defect there. What is still above
+//! the tolerance is refused as [`SectorRefusal::CurvatureUnresolved`].
 //! The caller then looks for a corner ([`curvature_corner`]) and lets the two
 //! legs meet there, on a grid of two stretches ([`sector_ratio_at_corner`]).
 //!
@@ -7188,6 +7188,10 @@ const NEGLIGIBLE_NOISE: f64 = 5.0e-4;
 /// while the noise is open ([`Pes::noise_is_open`]) and more than `tol` allows.
 const FINER_COURSE: [usize; 2] = [2, 4];
 
+/// How much less a jump of the second derivative of the curvature shifts the node
+/// sums with half the step.
+const HALF_STEP_GAIN: f64 = 8.0;
+
 /// One level of a Neville table.
 #[derive(Clone)]
 struct TableLevel {
@@ -8572,10 +8576,16 @@ where
         };
         // A weak kink and a ripple shorter than the step shift the node sums at
         // every level, and a level more adds little. Half the step takes most of
-        // both away.
-        let mut halve = !finer
-            && more.is_empty()
-            && matches!(refusal, SectorRefusal::CurvatureUnresolved { .. });
+        // both away. A corner keeps a quarter and is for the caller to find.
+        let mut halve = match &refusal {
+            SectorRefusal::CurvatureUnresolved { defect, .. } => {
+                let least = defect_before.map_or(*defect, |before| defect.min(before));
+                !finer
+                    && more.is_empty()
+                    && least <= HALF_STEP_GAIN * tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR)
+            }
+            _ => false,
+        };
         if let Some((det, own)) = &fallback {
             // Noise of the products shifts the node sums as an unresolved
             // curvature does, but it has a limit of its own. A strict table

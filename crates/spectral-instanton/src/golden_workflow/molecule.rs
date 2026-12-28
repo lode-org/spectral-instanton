@@ -35,6 +35,7 @@ use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
 use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
+use super::shared_wells::SharedWells;
 use super::turning::{turned_hessian, turned_vector, Frame, Turning};
 use super::valence::{self, point_behind, vibrations_without_point, Behind, Doubted};
 use super::{
@@ -519,6 +520,9 @@ pub struct ChannelRecord {
     pub masses_amu: Vec<f64>,
     /// Number of these crossing points around the minimum.
     pub equivalent_crossings: usize,
+    /// Number of equal wells, with the one of the minimum, that share one of these crossing
+    /// points. The rate has this share of what goes through it.
+    pub wells_at_a_crossing: usize,
     /// Rate through all of them.
     pub rate_per_s: Option<f64>,
     /// Estimated error of the logarithm of the rate, as `ln_rate_error` at a temperature and
@@ -926,6 +930,8 @@ pub(super) struct Molecule {
     /// Without engines the surfaces are quadratic around the crossing point.
     engines: Option<Engines>,
     crossings: Crossings,
+    /// Between the wells that share a crossing point. `None` also where nothing is known of it.
+    shared: Option<SharedWells>,
     /// Whether an energy contains the rotation.
     rotates: bool,
     source: Option<StatesSource>,
@@ -1488,7 +1494,13 @@ impl Molecule {
             None => harmonic_minimum(&minimum, &reactant.gradient, &reactant.hessian, &masses)?,
         };
         let well = (&minimum[..], &bottom[..], &reactant.hessian[..]);
-        let crossings = equivalent_crossings(&elements, masses_amu, well, &crossing)?;
+        let gradients = crossed.each_ref().map(|state| &state.gradient[..]);
+        let hessians = crossed.each_ref().map(|state| &state.hessian[..]);
+        let crossings = equivalent_crossings(&elements, masses_amu, well, &crossing, gradients)?;
+        let shared = match crossings.wells {
+            1 => None,
+            _ => SharedWells::new(&crossing, &masses, crossed[0].energy, gradients, hessians)?,
+        };
         let mut molecule = Self {
             elements,
             masses_amu: masses_amu.to_vec(),
@@ -1500,6 +1512,7 @@ impl Molecule {
             crossed,
             engines,
             crossings,
+            shared,
             rotates: false,
             source: None,
             found: [Found::There, Found::There],
@@ -1846,7 +1859,44 @@ impl Molecule {
         coupling: f64,
     ) -> Result<f64, SiError> {
         let rate = self.classical(channel, beta, coupling)?;
-        Ok(rate.na_tst_rate * channel.kind.count as f64)
+        Ok(rate.na_tst_rate * self.crossings.ways(channel.kind))
+    }
+
+    /// Error of the logarithm of a rate for the parabolas around the wells that share a crossing
+    /// point. Infinite where nothing is known of the way between them.
+    fn wells_error(&self, beta: f64) -> f64 {
+        match (self.crossings.wells, &self.shared) {
+            (1, _) => 0.0,
+            (_, Some(shared)) => shared.ln_error(beta),
+            (_, None) => f64::INFINITY,
+        }
+    }
+
+    /// The largest of these errors in a row, where it needs a warning.
+    fn open_wells(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<f64> {
+        let solved = solved.iter().flatten().flatten();
+        let largest = solved
+            .map(|own| self.wells_error(own.beta))
+            .fold(0.0, f64::max);
+        (largest > ln_certified(DOUBTFUL_FACTOR)).then_some(largest)
+    }
+
+    /// What a row says about such an error.
+    fn wells_warning(&self, error: f64) -> String {
+        let wells = self.crossings.wells;
+        if error.is_finite() {
+            format!(
+                "{wells} equal wells of the reactant share each crossing point. The rate takes them \
+                 as harmonic, and it can be wrong by a factor of {:.1} for the way between them",
+                exp_certified(error)
+            )
+        } else {
+            format!(
+                "{wells} equal wells of the reactant share each crossing point. The reactant surface \
+                 does not fall to them from there, so nothing is known about the way between them \
+                 and the rate has no error"
+            )
+        }
     }
 
     /// What the rate at this temperature leaves out. An engine without a coupling of its own
@@ -1995,7 +2045,7 @@ impl Molecule {
                         let near_line = channel.near_line(beta, self.has_coupling())?;
                         let [reactant, crossing] = [near_line.reactant, near_line.crossing]
                             .map(|bend| exp_certified(bend.unwrap_or_default().ln_factor));
-                        let rate = rate.na_tst_rate * channel.kind.count as f64 / reactant;
+                        let rate = rate.na_tst_rate * self.crossings.ways(channel.kind) / reactant;
                         Ok([rate, crossing])
                     })
                     .collect();
@@ -2026,7 +2076,9 @@ impl Molecule {
             };
             solved.log += factor;
             let error = error + solved.near_line.ln_error();
-            solved.error = solved.error.map(|known| known + error);
+            let error = error + self.wells_error(beta);
+            solved.error =
+                (solved.error.map(|known| known + error)).filter(|error| error.is_finite());
             // The error of a rate whose molecule comes back stays unknown.
             if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
                 let known = solved.error.zip(reach.error_of_the_rate());
@@ -2070,6 +2122,7 @@ impl Molecule {
                     "approximate"
                 }
                 Some(_) if open_bends(&solved).is_some() => "approximate",
+                Some(_) if self.open_wells(&solved).is_some() => "approximate",
                 Some(_) if self.is_doubtful(1.0, beta) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) => "ok",
@@ -2129,7 +2182,9 @@ impl Molecule {
                 .filter_map(|(channel, solved)| {
                     let solved = solved.ok()?;
                     Some(Crossed {
-                        log_rate: solved.log + per_second + ln_certified(channel.kind.count as f64),
+                        log_rate: solved.log
+                            + per_second
+                            + ln_certified(self.crossings.ways(channel.kind)),
                         error: solved.error,
                         log_internal: channel.log_internal_flux(&solved.path, beta),
                         log_ratio_to_exact: solved.log_ratio_to_exact(),
@@ -2334,7 +2389,9 @@ impl Molecule {
                     error: flux
                         .error()
                         .map(|error| {
-                            loose.iter().fold(error, |sum, part| sum + part) + near_line.ln_error()
+                            loose.iter().fold(error, |sum, part| sum + part)
+                                + near_line.ln_error()
+                                + self.wells_error(flux.at.beta)
                         })
                         .filter(|error| error.is_finite()),
                     noise,
@@ -2429,6 +2486,7 @@ impl Molecule {
                         && !comes_back(&solved)
                         && self.inverted_is_right(&solved)
                         && open_bends(&solved).is_none()
+                        && self.open_wells(&solved).is_none()
                         && !rests_above(&solved)
                         && descends(reactant_next_order)
                         && orders().all(|next| descends(Some(next))) =>
@@ -2600,7 +2658,7 @@ impl Molecule {
                 continue;
             }
             let solved = solved.as_ref().map_err(NoResult::refusal)?;
-            parts.push((solved.log + ln_certified(kind.count as f64), solved));
+            parts.push((solved.log + ln_certified(self.crossings.ways(kind)), solved));
         }
         let largest = parts
             .iter()
@@ -2637,7 +2695,7 @@ impl Molecule {
     ) -> Option<f64> {
         let channels = solved.as_ref().ok()?.iter().zip(&self.crossings.kinds);
         let open: Vec<(&Solved, f64)> = channels
-            .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?, kind.count as f64)))
+            .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?, self.crossings.ways(kind))))
             .collect();
         let largest = open
             .iter()
@@ -2661,12 +2719,13 @@ impl Molecule {
             .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?.log, kind)))
             .collect();
         let largest = open.iter().fold(f64::MIN, |most, (log, _)| most.max(*log));
-        let rate = |count: fn(&EquivalentCrossings) -> usize| {
+        let rate = |ways: fn(&Crossings, &EquivalentCrossings) -> f64| {
             let rates = open.iter();
-            let rates = rates.map(|(log, kind)| count(kind) as f64 * exp_certified(log - largest));
+            let rates =
+                rates.map(|(log, kind)| ways(&self.crossings, kind) * exp_certified(log - largest));
             exact_sum_f64(&rates.collect::<Vec<_>>())
         };
-        rate(|kind| kind.count) / rate(|kind| kind.certain)
+        rate(Crossings::ways) / rate(Crossings::certain_ways)
     }
 
     /// Whether the exact rate of the quadratic surfaces confirms every path of the inverted
@@ -2723,6 +2782,10 @@ impl Molecule {
             });
         }
         warnings.extend(open_bends(solved).map(|near_line| near_line.warning()));
+        warnings.extend(
+            self.open_wells(solved)
+                .map(|error| self.wells_warning(error)),
+        );
         if comes_back(solved) {
             warnings.push(COMES_BACK.to_string());
         }
@@ -2902,6 +2965,12 @@ impl Molecule {
                 ));
             }
         }
+        if let Some(away) = self.crossings.undecided_sharing {
+            warnings.push(format!(
+                "an image of the crossing point is {away:.2} bohr away and counts as another one: if \
+                 it is the same one, other wells share it and the rate is at least twice too large"
+            ));
+        }
         if let Some(energy) = self.crossings.undecided_minimum {
             let doubt = if energy.is_finite() {
                 format!(
@@ -2973,8 +3042,9 @@ impl Molecule {
             ChannelRecord {
                 masses_amu: kind.masses.clone(),
                 equivalent_crossings: kind.count,
+                wells_at_a_crossing: self.crossings.wells,
                 rate_per_s: found
-                    .map(|solved| exp_certified(log_rate(solved)) * kind.count as f64)
+                    .map(|solved| exp_certified(log_rate(solved)) * self.crossings.ways(kind))
                     .filter(|rate| rate.is_finite()),
                 ln_error: found
                     .filter(|solved| !solved.comes_back())
@@ -3219,7 +3289,7 @@ impl<'a> SeparateLevels<'a> {
             .crossings
             .kinds
             .iter()
-            .map(|kind| kind.count as f64);
+            .map(|kind| molecule.crossings.ways(kind));
         let mut levels = Vec::new();
         let mut parts = Ok(CountedPart::default());
         let mut whole_time = true;

@@ -1392,6 +1392,26 @@ fn symmetry_numbers_multiply_every_rate_of_a_crossing_point() {
     assert_close("average", all, 3.0 * one, 1e-12);
 }
 
+/// Both hands of a chiral reactant share a planar crossing point.
+#[test]
+fn a_chiral_reactant_halves_every_rate_of_a_crossing_point() {
+    let coupling = "coupling_cm1 = 45.7";
+    let with = |name: &str, isomers: &str| {
+        let changed = format!("{coupling}\n{isomers}");
+        report(&golden_rule(&crossing(name, &[(coupling, &changed)]), &[]))
+    };
+    let one = with("one-form", "");
+    let chiral = with("two-hands", "reactant_optical_isomers = 2");
+    assert_eq!(number(&chiral["crossing_point"], "path_degeneracy"), 0.5);
+    for key in ["weak_coupling_rate_per_s", "landau_zener_rate_per_s"] {
+        let [one, half] = [&one, &chiral].map(|report| number(&report["averages"][0], key));
+        assert_close(key, half, 0.5 * one, 1e-12);
+    }
+    let both = "reactant_optical_isomers = 2\ncrossing_optical_isomers = 2";
+    let both = with("both-chiral", both);
+    assert_eq!(number(&both["crossing_point"], "path_degeneracy"), 1.0);
+}
+
 /// The lines of a CSV report by the names of their columns.
 fn csv_lines(output: &Output) -> Vec<HashMap<String, String>> {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(output));

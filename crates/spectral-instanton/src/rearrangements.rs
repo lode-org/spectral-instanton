@@ -52,6 +52,18 @@ impl Rearrangement {
         rgmin::align_rigid(&mut moved, geometries, weights.as_deref(), [false; 3]);
         moved
     }
+
+    /// This rearrangement after the reverse of `first`.
+    fn after_reverse_of(&self, first: &Self) -> Self {
+        let mut places = vec![0; self.places.len()];
+        for (own, before) in self.places.iter().zip(&first.places) {
+            places[*before] = *own;
+        }
+        Self {
+            places,
+            reflected: self.reflected != first.reflected,
+        }
+    }
 }
 
 /// Largest distance between an atom of `a` and the same atom of `b`.
@@ -165,6 +177,64 @@ pub struct Crossings {
     /// energy of an image that adds a crossing, on the harmonic surface of the minimum, in
     /// hartree. Infinite when only the structure beside the minimum has the symmetry.
     pub undecided_minimum: Option<f64>,
+    /// Minima of the same shape that share one of these crossing points, with the one of the
+    /// reactant.
+    pub wells: usize,
+    /// The same when only the certain rearrangements of the minimum are left.
+    certain_wells: usize,
+    /// Distance of the crossing point from the nearest image that adds a well, where the crossing
+    /// point is so far from it that the two may be different ones.
+    pub undecided_sharing: Option<f64>,
+}
+
+impl Crossings {
+    /// Crossing points of a kind for each well that shares them. The Gaussian around a crossing
+    /// point holds what all its wells send there, and only one of them is the reactant.
+    pub fn ways(&self, kind: &EquivalentCrossings) -> f64 {
+        kind.count as f64 / self.wells as f64
+    }
+
+    /// The same for the certain rearrangements of the minimum.
+    pub fn certain_ways(&self, kind: &EquivalentCrossings) -> f64 {
+        kind.certain as f64 / self.certain_wells as f64
+    }
+}
+
+/// Minima that the operations of a crossing point make of one, when it is `kept` by some of them.
+fn wells<'a>(own: &[Rearrangement], kept: impl Iterator<Item = &'a Rearrangement>) -> usize {
+    let kept: Vec<_> = kept.collect();
+    let mut found: Vec<&Rearrangement> = Vec::new();
+    for operation in own {
+        let is_known = |other: &&Rearrangement| {
+            let between = operation.after_reverse_of(other);
+            kept.iter().any(|same| **same == between)
+        };
+        if !found.iter().any(is_known) {
+            found.push(operation);
+        }
+    }
+    found.len()
+}
+
+/// Whether a rearrangement leaves the reactant state at the crossing point as it is. It can also
+/// exchange the reactant with the product, as in a transfer between two equal halves.
+fn keeps_the_state(
+    operation: &Rearrangement,
+    crossing: &[f64],
+    [reactant, product]: [&[f64]; 2],
+) -> bool {
+    let largest = reactant.iter().fold(0.0_f64, |most, g| most.max(g.abs()));
+    if largest == 0.0 {
+        return true;
+    }
+    // A short way along the gradient turns with the geometry.
+    let step = 1e-2 / largest;
+    let moved = crossing.iter().zip(reactant).map(|(x, g)| x + step * g);
+    let both: Vec<f64> = crossing.iter().copied().chain(moved).collect();
+    let image = operation.apply(&both, None);
+    let (from, to) = image.split_at(crossing.len());
+    let turned: Vec<f64> = (from.iter().zip(to)).map(|(a, b)| (b - a) / step).collect();
+    distance(&turned, reactant) <= distance(&turned, product)
 }
 
 /// The crossing points around one minimum that are rearrangements of the one at `crossing`.
@@ -174,12 +244,14 @@ pub struct Crossings {
 /// on different places of it, and those crossing points are listed apart. `hessian` is that of
 /// the reactant, row-major, at `structure`, and `minimum` is the minimum of its harmonic surface.
 /// That can be far away along a soft turn, where the surface is not harmonic. So a rearrangement
-/// that keeps only `structure` counts too, but it is not certain.
+/// that keeps only `structure` counts too, but it is not certain. `gradients` are those of the
+/// reactant and the product at the crossing point.
 pub fn equivalent_crossings(
     elements: &[String],
     masses: &[f64],
     (structure, minimum, hessian): (&[f64], &[f64], &[f64]),
     crossing: &[f64],
+    gradients: [&[f64]; 2],
 ) -> Result<Crossings, SiError> {
     let own = rearrangements(elements, None, crossing);
     let mut images: Vec<(Vec<f64>, f64, usize)> = Vec::new();
@@ -193,7 +265,7 @@ pub fn equivalent_crossings(
             }
         }
     }
-    for (operation, energy) in kept {
+    for (operation, energy) in &kept {
         let image = operation.apply(crossing, None);
         let away = distance(&image, crossing);
         if (SAME_PLACE..2.0 * SAME_PLACE).contains(&away) {
@@ -205,7 +277,7 @@ pub fn equivalent_crossings(
             distance(&turned, other) < 2.0 * SAME_PLACE
         });
         if let Some((_, least, _)) = known {
-            *least = least.min(energy);
+            *least = least.min(*energy);
             continue;
         }
         let mut there = vec![0.0; masses.len()];
@@ -227,7 +299,7 @@ pub fn equivalent_crossings(
             });
         }
         found[kind].count += 1;
-        images.push((image, energy, kind));
+        images.push((image, *energy, kind));
     }
     if found.is_empty() {
         return Err(SiError::value("the structures have no atoms"));
@@ -238,12 +310,28 @@ pub fn equivalent_crossings(
     {
         found[*kind].certain += 1;
     }
+    let of_state = |operation: &Rearrangement| keeps_the_state(operation, crossing, gradients);
+    let mut near = rearrangements_within(2.0 * SAME_PLACE, elements, None, crossing);
+    near.retain(|(operation, _)| of_state(operation));
+    let (same, open): (Vec<_>, Vec<_>) = (near.into_iter())
+        .map(|(operation, image)| (operation, distance(&image, crossing)))
+        .partition(|(_, away)| *away < SAME_PLACE);
+    let same: Vec<Rearrangement> = same.into_iter().map(|(operation, _)| operation).collect();
+    let is_kept = |operation: &Rearrangement| kept.iter().any(|(own, _)| own == operation);
+    let sharing = (open.iter())
+        .filter(|(operation, _)| !is_kept(operation))
+        .map(|(_, away)| *away)
+        .reduce(f64::min);
+    let certain = kept.iter().filter(|(_, energy)| *energy < DOUBTFUL_WELL);
     let energy = images.iter().map(|(_, energy, _)| *energy);
     let energy = energy.fold(0.0, f64::max);
     Ok(Crossings {
         kinds: found,
         undecided_image,
         undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(energy),
+        wells: wells(&same, kept.iter().map(|(operation, _)| operation)),
+        certain_wells: wells(&same, certain.map(|(operation, _)| operation)),
+        undecided_sharing: sharing,
     })
 }
 
@@ -274,7 +362,10 @@ mod tests {
         let hessian: Vec<f64> = (0..n * n)
             .map(|k| if k % (n + 1) == 0 { spring } else { 0.0 })
             .collect();
-        equivalent_crossings(&elements(), masses, (minimum, minimum, &hessian), crossing).unwrap()
+        let none = vec![0.0; n];
+        let gradients = [&none[..]; 2];
+        let well = (minimum, minimum, &hessian[..]);
+        equivalent_crossings(&elements(), masses, well, crossing, gradients).unwrap()
     }
 
     fn all_around(hydrogen: [f64; 3], crossing: &[f64]) -> Crossings {
@@ -363,7 +454,9 @@ mod tests {
             .collect();
         let masses = vec![LIGHT; names.len()];
         let well = (&minimum[..], &minimum[..], &hessian[..]);
-        let found = equivalent_crossings(&elements, &masses, well, &bent).unwrap();
+        let none = vec![0.0; n];
+        let gradients = [&none[..]; 2];
+        let found = equivalent_crossings(&elements, &masses, well, &bent, gradients).unwrap();
         assert_eq!(found.kinds.len(), 1);
         found.kinds[0].count
     }
@@ -393,5 +486,111 @@ mod tests {
             )
         };
         assert_eq!([0.0, 180.0, 90.0].map(acetylene), [1, 1, 2]);
+    }
+
+    /// Crossing points around a well, wells at a crossing point and the distance of an image.
+    fn shared(
+        names: &[&str],
+        minimum: &[f64],
+        crossing: &[f64],
+        gradients: [&[f64]; 2],
+    ) -> (usize, usize, Option<f64>) {
+        let elements: Vec<String> = names.iter().map(ToString::to_string).collect();
+        let n = minimum.len();
+        let hessian: Vec<f64> = (0..n * n)
+            .map(|k| if k % (n + 1) == 0 { 0.3 } else { 0.0 })
+            .collect();
+        let masses = vec![LIGHT; names.len()];
+        let well = (minimum, minimum, &hessian[..]);
+        let found = equivalent_crossings(&elements, &masses, well, crossing, gradients).unwrap();
+        assert_eq!(found.kinds.len(), 1);
+        let kind = &found.kinds[0];
+        let ways = kind.count as f64 / found.wells as f64;
+        assert_eq!((found.ways(kind), found.certain_ways(kind)), (ways, ways));
+        (kind.count, found.wells, found.undecided_sharing)
+    }
+
+    /// A-B-A with these two bonds and an angle of 100 degrees.
+    fn two_bonds(first: f64, second: f64) -> Vec<f64> {
+        let (sin, cos) = 100_f64.to_radians().sin_cos();
+        vec![
+            first,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            second * cos,
+            second * sin,
+            0.0,
+        ]
+    }
+
+    #[test]
+    fn two_unequal_bonds_share_the_crossing_where_they_are_equal() {
+        let names = ["O", "S", "O"];
+        let (well, middle) = (two_bonds(2.4, 3.1), two_bonds(2.8, 2.8));
+        let none = [&[0.0; 9][..]; 2];
+        assert_eq!(shared(&names, &well, &middle, none), (1, 2, None));
+        assert_eq!(shared(&names, &middle, &middle, none), (1, 1, None));
+        assert_eq!(shared(&names, &middle, &well, none), (2, 1, None));
+        assert_eq!(shared(&names, &well, &well, none), (1, 1, None));
+
+        let (_, wells, away) = shared(&names, &well, &two_bonds(2.7, 2.9), none);
+        assert_eq!(wells, 1);
+        assert!((0.1..0.2).contains(&away.unwrap()), "{away:?}");
+    }
+
+    /// The other well of such a transfer is that of the product.
+    #[test]
+    fn an_exchange_of_the_two_states_makes_no_second_well() {
+        let middle = two_bonds(2.8, 2.8);
+        let slope = |first: f64, second: f64| {
+            let along = |k: usize, size: f64| (0..3).map(move |axis| (k, axis, size));
+            let mut gradient = [0.0; 9];
+            for (atom, axis, size) in along(0, first).chain(along(2, second)) {
+                gradient[3 * atom + axis] = size * middle[3 * atom + axis] / 2.8;
+                gradient[3 + axis] -= gradient[3 * atom + axis];
+            }
+            gradient
+        };
+        let well = two_bonds(2.4, 3.1);
+        let wells = |reactant: [f64; 9], product: [f64; 9]| {
+            shared(&["O", "S", "O"], &well, &middle, [&reactant, &product]).1
+        };
+        assert_eq!(wells(slope(0.1, -0.1), slope(-0.1, 0.1)), 1);
+        assert_eq!(wells(slope(0.1, 0.1), slope(-0.1, -0.1)), 2);
+    }
+
+    #[test]
+    fn both_hands_share_a_planar_crossing() {
+        let chain = |degrees: f64| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            vec![
+                0.4,
+                2.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                2.8,
+                0.0,
+                0.0,
+                3.2,
+                2.0 * cos,
+                2.0 * sin,
+            ]
+        };
+        let names = ["F", "O", "S", "Cl"];
+        let none = [&[0.0; 12][..]; 2];
+        for planar in [0.0, 180.0] {
+            let both = [chain(110.0), chain(planar)];
+            assert_eq!(shared(&names, &both[0], &both[1], none), (1, 2, None));
+            assert_eq!(shared(&names, &both[1], &both[0], none), (2, 1, None));
+        }
+        assert_eq!(
+            shared(&names, &chain(110.0), &chain(70.0), none),
+            (1, 1, None)
+        );
     }
 }

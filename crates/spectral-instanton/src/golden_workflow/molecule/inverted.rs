@@ -340,7 +340,8 @@ impl Molecule {
             minimum: &self.minimum,
             widths: &fit.widths,
         };
-        let per_second = ln_certified(AU_TIME_S);
+        // The rate is the share of one well in what goes through the crossing point.
+        let per_second = ln_certified(AU_TIME_S * self.crossings.wells as f64);
         let found = fit.surfaces.rate(&mut displaced_engines, beta, coupling);
         let Some(found) = found.map_err(|unsure| unsure.less(per_second))? else {
             return Ok(None);
@@ -364,7 +365,7 @@ impl Molecule {
         } = &found;
         // An instanton on the engines would take many thousand calls, so none checks the rate.
         let taken = integral.next_to(None);
-        let more = found.fit_error() + left + self.minimum_error(beta)?;
+        let more = found.fit_error() + left + self.minimum_error(beta)? + self.wells_error(beta);
         let unit = log_partition + per_second - turned;
         let record = TimeIntegralRecord {
             hop_bohr: Some(hop),
@@ -408,7 +409,7 @@ impl Molecule {
         let masses = coordinate_masses(&self.masses_amu);
         let left = (self.minimum_error(beta).ok())
             .zip(self.turned(&self.crossing, &masses).ok())
-            .map(|(left, turned)| left + turned.abs());
+            .map(|(left, turned)| left + turned.abs() + self.wells_error(beta));
         Some(InvertedRate {
             log: best.log,
             error: best.error.zip(left).map(|(error, left)| error + left),
@@ -442,10 +443,12 @@ impl Molecule {
             }),
         };
         let target_met = wide.is_none() && !found.comes_back;
-        let is_doubtful = found.doubt.is_some() || wide.is_some();
         // The integral over real time has no factor for the bends of a geometry near a line.
         let almost_linear = self.almost_linear(&Ok(Vec::new()));
-        let warnings = [found.doubt, wide, almost_linear];
+        let wells = self.wells_error(1.0 / (KB_HARTREE * temperature));
+        let wells = (wells > ln_certified(DOUBTFUL_FACTOR)).then(|| self.wells_warning(wells));
+        let is_doubtful = found.doubt.is_some() || wide.is_some() || wells.is_some();
+        let warnings = [found.doubt, wide, wells, almost_linear];
         let warning = joined(warnings.into_iter().flatten());
         GoldenRecord {
             temperature_k: temperature,

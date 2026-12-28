@@ -96,7 +96,7 @@ This is every diabatic crossing seen from close by, and the exact result is know
 | =crossing_frequencies_cm1=         | list of numbers | The vibrations at the crossing point without the coordinate that crosses, one less.        |
 | =reactant_moments_amu_bohr2=, =crossing_moments_amu_bohr2= | three numbers | Optional. Principal moments of inertia. Without them the energies have no rotation. A linear molecule is not accepted. |
 | =reactant_symmetry_number=, =crossing_symmetry_number= | integer | Optional, 1. Rotational symmetry numbers $\sigma_R$ and $\sigma_X$.       |
-| =crossing_optical_isomers=         | integer         | Optional, 1. Number $m$ of mirror images of the crossing point.                           |
+| =reactant_optical_isomers=, =crossing_optical_isomers= | integer | Optional, 1. Numbers $m_R$ and $m_X$ of mirror images: 2 for a structure that differs from its mirror image. |
 
 ** =[model]= with =kind = "bridge"=
 | Key           | Type            | Meaning                                                                              |
@@ -131,7 +131,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | Field                             | Meaning                                                                                          |
 |-----------------------------------+--------------------------------------------------------------------------------------------------|
 | =temperature_k=                   | The temperature.                                                                                 |
-| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, when a molecule comes back to the crossing point, when [[*Warnings of a molecule][the product stays above the reactant]], when [[*Paths that merge][paths merge]], when a [[*A branch point in the inverted regime][branch point]] is not under control, when the error bar of an [[*The integral over real time][integral over real time]] is above a factor of 2 or missing, or the integral is that far from the exact rate, when the rate can be [[*Distance to the exact rate][far from the exact one]] or a [[*Check of an inverted rate][check of an inverted rate]] fails, when =reach= has a reason or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, when a molecule comes back to the crossing point, when [[*Warnings of a molecule][the product stays above the reactant]], when [[*Paths that merge][paths merge]], when a [[*A branch point in the inverted regime][branch point]] is not under control, when the error bar of an [[*The integral over real time][integral over real time]] is above a factor of 2 or missing, or the integral is that far from the exact rate, when the rate can be [[*Distance to the exact rate][far from the exact one]] or a [[*Check of an inverted rate][check of an inverted rate]] fails, when =reach= has a reason, when the way between [[*Equivalent crossings][wells that share a crossing]] leaves a factor of more than 1.2, or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
 | =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
 | =harmonic_ratio_to_exact=         | For a molecule, instanton over exact rate on its harmonic surfaces, see [[*Error on the harmonic surfaces][there]]. For two quadratic states of your own in the inverted regime, the rate over the [[*Check of an inverted rate][exact one]]. Null for the other models. |
 | =ratio_to_classical=              | Instanton rate over the classical rate. Null for a rate without an error because of [[*Noise of the forces][noise]]. |
@@ -461,9 +461,9 @@ crossing_moments_amu_bohr2 = [12.08498, 56.73115, 57.9621]
 The coordinate that crosses is free of the others and has two straight lines. The vibrations and the rotation of the crossing point have the rest of the energy:
 \[
 N(E) = \sum_{E_n \le E} P(E - E_n), \qquad
-k(E) = \frac{\sigma_R\, m}{\sigma_X} \frac{N(E)}{2 \pi \hbar\, \rho(E)} .
+k(E) = \frac{\sigma_R\, m_X}{m_R\, \sigma_X} \frac{N(E)}{2 \pi \hbar\, \rho(E)} .
 \]
-Energies count from the lowest vibrational level of the reactant. $E_n$ is the energy of a state above the lowest level of the crossing point, so $E - E_n$ is the energy in the coordinate that crosses. It is never below the lowest level of the reactant.
+Energies count from the lowest vibrational level of the reactant. $E_n$ is the energy of a state above the lowest level of the crossing point, so $E - E_n$ is the energy in the coordinate that crosses. It is never below the lowest level of the reactant. The first factor is the number of crossing points around one reactant, where a crossing point that two reactants share counts half for each. A chiral reactant with a planar crossing point has $m_R = 2$: both hands go through the same crossing point, and only the molecules of one hand are in $\rho$. The rate constant of one hand and that of the mixture are the same.
 
 - $P$ of =weak_coupling_rate_per_s= is the Airy function of the golden rule for two lines, as above. It contains tunnelling, and it swings with the energy, see [[*The swing above the crossing][below]].
 - $P = 1 - \exp(-4 \pi \Delta^2 / \hbar\, \delta F v)$ of =landau_zener_rate_per_s= is that of Landau and Zener for two passages with the velocity $v$ at the crossing. It is zero below the crossing, and it is the only number of the command that is not of second order in $\Delta$.
@@ -521,7 +521,7 @@ The masses are the same when all atoms that move have the same mass. Otherwise t
 - With =mean_gradient_hartree_bohr= and =gradient_difference_hartree_bohr= the command cannot check the mass, and says so on standard error.
 
 ** Fields
-=crossing_point= in the report has the lowest level of the crossing point above that of the reactant, the path degeneracy $\sigma_R m / \sigma_X$, whether the energies have the rotation, the quantum $\Omega$ of the reactant along the coordinate that crosses, and the mass and the slopes in the rates. =matching_mass_amu= is the mass of the gradients, or null without them, and =mass_warning= is the text of the warning, or null.
+=crossing_point= in the report has the lowest level of the crossing point above that of the reactant, the path degeneracy $\sigma_R m_X / (m_R \sigma_X)$, whether the energies have the rotation, the quantum $\Omega$ of the reactant along the coordinate that crosses, and the mass and the slopes in the rates. =matching_mass_amu= is the mass of the gradients, or null without them, and =mass_warning= is the text of the warning, or null.
 
 | Field                                              | Meaning                                                                       |
 |----------------------------------------------------+-------------------------------------------------------------------------------|
@@ -726,6 +726,14 @@ In a test, 48 random models of three atoms had a linear reactant and a bent cros
 ** Equivalent crossings
 A minimum often reaches several crossings that are the same but for the numbers of the atoms or a reflection. The command finds them from the two structures: every rearrangement of atoms of one element that leaves the minimum as it is takes the crossing point to one of them. The rate is the sum over all. The methoxy cation has three, one for each hydrogen atom that stays.
 
+*Wells that share a crossing.* A crossing point can also have a symmetry that the minimum does not have. A chiral reactant can cross in a plane, and a molecule A-B-A with two unequal bonds where they are equal. The minimum then has images around the same crossing point, and all of them send molecules through it. The rate belongs to one well, so each has its share:
+\[
+k = \frac{\text{symmetry operations of the minimum}}{\text{symmetry operations of the crossing point}}\; k_\text{one},
+\]
+with rotations and reflections counted, and $k_\text{one}$ the rate through one crossing point with all that arrives there. The command finds both numbers from the structures. =wells_at_a_crossing= in =channels= is the number of wells at one crossing point: 2 for both examples, and the rate is half of $k_\text{one}$. An operation of the crossing point that exchanges the reactant with the product, as in a transfer between two equal halves, makes no second well of the reactant. The gradients of the two states tell it apart. An image of the crossing point between 0.1 and 0.2 bohr away counts as another one, with a warning.
+
+The rate takes each well as harmonic, but between two of them the surface has a top. The command estimates what this changes from the height of the top and from the curvature with which the reactant falls to both sides of the crossing point, and adds it to =ln_rate_error= or =ln_error=. Above a factor of 1.2 the row is =approximate= and has a warning. When the reactant does not fall to both sides there, nothing is known about the way between the wells. The row then has no error and is =approximate=. For a model of each example the classical rate was 4 to 13 % and 9 to 22 % above the classical integral over all wells from 300 to 1000 K.
+
 A structure from an optimization is not exactly symmetric, and a minimum can be almost symmetric without being so. The command tells them apart by the energy: it rearranges the minimum of the harmonic surface and calculates the energy of the result on that surface. A structure with a small force left so has the crossings of its minimum. Up to 1 kcal/mol the two are one, and the crossing counts. The distance would not do. Ordinary optimizations leave a methyl group turned by up to 0.3 bohr, which costs almost nothing, and two bonds that differ by 0.1 bohr cost a few kcal/mol. From 0.1 kcal/mol on the row has a [[*Warnings of a molecule][warning]].
 
 Along a soft turn the minimum of the harmonic surface can be far from the structure in the file, where the surface is not harmonic. A rearrangement that keeps only the structure in the file therefore counts too, and the row has a warning.
@@ -736,7 +744,8 @@ Isotopes make some of them different. =channels= in a row has one entry for each
 |----------------------------+----------------------------------------------------------------------------|
 | =masses_amu=               | Masses at the crossing point, in the order of the atoms in its file.       |
 | =equivalent_crossings=     | Number of crossings of this kind.                                          |
-| =rate_per_s=               | Rate through all of them.                                                  |
+| =wells_at_a_crossing=      | Number of equal wells of the reactant that share each of them.             |
+| =rate_per_s=               | Rate of one well through all of them.                                      |
 | =ln_error=                 | As =ln_rate_error=, or as =ln_error= without the part of $\rho$, with its noise. Null when the molecule comes back to this crossing point. |
 | =action=, =product_time_fraction=, =stationary_temperature_k= | Those of its path. The last one is for a fixed energy. |
 | =harmonic_ratio_to_exact=  | As for the row, on the harmonic surfaces of this kind.                     |
@@ -786,6 +795,8 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | Two paths have close actions.                | 3                 | With engines only. The first path of the search was not the one of the rate, and the row has that of a second search. The warning has both actions. Where the two change over, the other one can add to the rate. |
 | The product stays above the reactant.        | 0.3               | With engines only. The path would lose more than this of its action before it is the lowest one, and there is no other one to search. The row is =approximate=. |
 | An image of the crossing point is close.     | 0.1 to 0.2 bohr   | A rearrangement moves an atom of the crossing point by this distance. The image counts as the same crossing. If it is another one, the rate is up to twice as large. |
+| An image of the crossing point is another one. | 0.1 to 0.2 bohr | A rearrangement that the minimum does not have moves an atom of the crossing point by this distance. The image counts as another crossing. If it is the same one, other wells share it, and the rate is at least twice too large. |
+| Wells share a crossing point.                | a factor of 1.2   | The way between them is not harmonic, and the rate can be wrong by the factor in the warning, see [[*Equivalent crossings][above]]. The row is =approximate=. |
 | An image of the path is close.               | 0.1 to 0.2 bohr   | The same for a path that is less symmetric than its crossing point.                      |
 | The minimum may not be symmetric.            | 0.1 to 1 kcal/mol | A rearrangement takes the minimum to a structure with this energy on its harmonic surface. The structure counts as the same minimum. If it is another one, the rate is too large by the factor in the warning. A tighter optimization of the minimum decides it. |
 | Only the structure in the file is symmetric. |                   | The minimum of its harmonic surface is not. The structure counts as symmetric. If the minimum is another one, the rate is too large by the factor in the warning. A tighter optimization decides this too. |

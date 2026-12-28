@@ -1559,7 +1559,9 @@ impl Molecule {
             exact_rate_per_s: None,
             classical_rate_per_s: classical_rate,
             ln_rate: found.map(|total| total.log),
-            ln_rate_error: found.and_then(|total| total.error),
+            ln_rate_error: found
+                .filter(|_| !comes_back(&solved))
+                .and_then(|total| total.error),
             noise_bar: found.and_then(|total| total.noise),
             action: single.map(|solved| solved.path.orbit.action()),
             product_time_fraction: single.map(Solved::product_share),
@@ -1760,6 +1762,7 @@ impl Molecule {
                 .map(|density| exp_certified(density.log) * KCAL_MOL),
             ln_cumulative_probability: log,
             ln_error: found
+                .filter(|_| !comes_back(&solved))
                 .and_then(|total| total.error)
                 .zip(density.as_ref())
                 .map(|(error, density)| error + density.error + density.remainder),
@@ -1910,8 +1913,8 @@ impl Molecule {
         if comes_back(solved) {
             warnings.push(
                 "the molecule vibrates in the product and comes back to the crossing point. The rate \
-                 has the first pass only. The later ones can make the true rate larger or smaller, \
-                 and by how much is not known here"
+                 has the first pass only. The later ones can make the true rate larger or smaller. \
+                 By how much is not known here, so there is no error of the rate"
                     .to_string(),
             );
         }
@@ -2102,7 +2105,9 @@ impl Molecule {
                 rate_per_s: found
                     .map(|solved| exp_certified(log_rate(solved)) * kind.count as f64)
                     .filter(|rate| rate.is_finite()),
-                ln_error: found.and_then(|solved| solved.error),
+                ln_error: found
+                    .filter(|solved| !solved.comes_back())
+                    .and_then(|solved| solved.error),
                 action: found.map(|solved| solved.path.orbit.action()),
                 product_time_fraction: found.map(Solved::product_share),
                 harmonic_ratio_to_exact: found
@@ -2127,23 +2132,13 @@ impl Molecule {
 
 /// Largest return of the correlation function among the channels of a row.
 fn largest_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<f64> {
-    let checks = solved.iter().flatten().flatten();
-    checks
-        .filter_map(|solved| {
-            let check = &solved.check;
-            match &check.held {
-                Some(held) => held.returned,
-                None => check.quadratic.as_ref()?.returned,
-            }
-        })
-        .max_by(f64::total_cmp)
+    let solved = solved.iter().flatten().flatten();
+    solved.filter_map(Solved::returned).max_by(f64::total_cmp)
 }
 
-/// Whether so much comes back that the first pass is no rate.
+/// Whether so much comes back in one of the channels that the first pass is no rate.
 fn comes_back(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
-    let mut checks = solved.iter().flatten().flatten();
-    checks.any(|solved| solved.check.held.is_some())
-        || largest_return(solved).is_some_and(|share| share > DOUBTFUL_RETURN)
+    solved.iter().flatten().flatten().any(Solved::comes_back)
 }
 
 fn no_exact_result() -> NoResult {
@@ -2154,6 +2149,20 @@ fn no_exact_result() -> NoResult {
 }
 
 impl Solved {
+    /// Return of the correlation function.
+    fn returned(&self) -> Option<f64> {
+        match &self.check.held {
+            Some(held) => held.returned,
+            None => self.check.quadratic.as_ref()?.returned,
+        }
+    }
+
+    /// Whether so much comes back that the first pass is no rate. Its error then says nothing
+    /// about the rate.
+    fn comes_back(&self) -> bool {
+        self.check.held.is_some() || self.returned().is_some_and(|share| share > DOUBTFUL_RETURN)
+    }
+
     /// Logarithm of the integral over the time divided by its leading order, in `N(E)` for a
     /// row at an energy. There the factor at the temperature of the path does not replace a
     /// missing one: it belongs to another integral.
@@ -3711,10 +3720,12 @@ mod tests {
     }
 
     /// Both quadratic surfaces curve down here, too much for a path as long as the thermal
-    /// time. Those of the engines do not.
+    /// time. Those of the engines do not, and the product falls apart.
     #[test]
     fn a_rate_of_an_engine_without_a_check_says_so() {
         let mut molecule = pyramid([LIGHT; 3], true);
+        let open = bent_product(|step| pulled(step, 0.3, -0.12), 0.0, 0.0);
+        molecule.engines.as_mut().unwrap().states[1] = RefCell::new(RgpotGate::new(open));
         let steep = steep_pyramid(1, 1.6).crossed[1].hessian.clone();
         for state in &mut molecule.crossed {
             state.hessian.clone_from(&steep);
@@ -4042,7 +4053,7 @@ mod tests {
     #[test]
     fn noise_that_leaves_no_minimum_leaves_the_rate_unconfirmed() {
         let mut molecule = pyramid([LIGHT; 3], true);
-        let expected = molecule.thermal_row(2_000.0, 1e-4);
+        let expected = molecule.thermal_row(4_000.0, 1e-4);
         assert!(expected.ln_rate_error.is_some());
         let entry = molecule.reactant.hessian[0];
         let lost = |well: &ReactantWell<'_>| {
@@ -4069,7 +4080,7 @@ mod tests {
         assert_eq!(large, Some(f64::INFINITY));
 
         set_noise(&mut molecule, f64::NAN);
-        let row = molecule.thermal_row(2_000.0, 1e-4);
+        let row = molecule.thermal_row(4_000.0, 1e-4);
         assert_eq!((row.status, row.ln_rate), ("approximate", expected.ln_rate));
         assert_eq!((row.ln_rate_error, row.noise_bar), (None, None));
         assert!(expected.ratio_to_classical.is_some());
@@ -4165,14 +4176,17 @@ mod tests {
         for row in [&cold, &engine] {
             assert_eq!(row.status, "approximate");
             assert!(row.correlation_return.unwrap() > 0.9);
+            assert_eq!(row.ln_rate_error, None);
+            assert_eq!(row.channels.as_ref().unwrap()[0].ln_error, None);
             let warning = row.warning.as_ref().unwrap();
             assert!(warning.contains("comes back"), "{warning}");
         }
         let energy = pyramid([LIGHT; 3], false).energy_row(4.0, None, 1e-4);
-        assert_eq!(energy.status, "approximate");
+        assert_eq!((energy.status, energy.ln_error), ("approximate", None));
         assert!(energy.warning.unwrap().contains("comes back"));
         let hot = pyramid([LIGHT; 3], false).thermal_row(8_000.0, 1e-4);
         assert!(hot.correlation_return.unwrap() < DOUBTFUL_RETURN);
+        assert!(hot.ln_rate_error.is_some());
         assert!(!hot.warning.unwrap_or_default().contains("comes back"));
     }
 
@@ -4293,10 +4307,12 @@ mod tests {
         let row = |bond, engines| pyramid_with([LIGHT; 3], bond, engines).thermal_row(1e3, 1e-4);
         let warned = row(held, true);
         assert_eq!(warned.status, "approximate", "{:?}", warned.refusal);
+        assert_eq!(warned.ln_rate_error, None);
         assert!(warned.warning.unwrap().contains("comes back"));
         for (bond, engines) in [(held, false), (falling, false), (falling, true)] {
             let row = row(bond, engines);
             assert_eq!(row.status, "ok", "{:?} {:?}", row.refusal, row.warning);
+            assert!(row.ln_rate_error.is_some());
             assert!(!row.warning.unwrap_or_default().contains("comes back"));
         }
     }

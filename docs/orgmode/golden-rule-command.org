@@ -147,7 +147,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 
 CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
 
-=ln_rate_error= says how well the instanton equations are solved. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example.
+=ln_rate_error= says how well the instanton equations are solved. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example. It is null when a [[*Warnings of a molecule][molecule comes back]] to the crossing point.
 
 * The exact rate
 The rate is $\Delta^2$ times the integral of the flux correlation function over real time. It is taken along the line of the stationary imaginary time, where the integrand has no phase to first order. The integral ends at the first decay, where the integrand is below $10^{-12}$, as for the continuous bath. When this takes longer than half a period of the slowest mode, =exact_refusal= says so.
@@ -310,7 +310,7 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =rate_per_s=, =exact_rate_per_s=                           | $k(E)$ in s⁻¹. Null for two lines without =attempt_frequency_cm1=.                               |
 | =reactant_states_per_kcal_mol=                             | $\rho(E)$.                                                                                       |
 | =ln_cumulative_probability=                                | Logarithm of =cumulative_probability=.                                                           |
-| =ln_error=                                                 | Estimated distance of $\ln k$ to the exact golden-rule rate over smooth densities of states, see above. |
+| =ln_error=                                                 | Estimated distance of $\ln k$ to the exact golden-rule rate over smooth densities of states, see above. Null when a [[*Warnings of a molecule][molecule comes back]] to the crossing point. |
 | =level_scatter=                                            | Of a molecule, the typical relative difference of its separate levels to the smooth density, averaged over $k_B T$ at =stationary_temperature_k=. |
 | =time_integral_factor=                                     | $N(E)$ with the whole integral over the time of the hop, over =cumulative_probability=.            |
 | =noise_bar=                                                | The part of =ln_error= that [[*Noise of the forces][noise of the forces]] makes. Only for a molecule with engines. |
@@ -605,7 +605,7 @@ Isotopes make some of them different. =channels= in a row has one entry for each
 | =masses_amu=               | Masses at the crossing point, in the order of the atoms in its file.       |
 | =equivalent_crossings=     | Number of crossings of this kind.                                          |
 | =rate_per_s=               | Rate through all of them.                                                  |
-| =ln_error=                 | As =ln_rate_error=, or as =ln_error= without the part of $\rho$, with its noise. |
+| =ln_error=                 | As =ln_rate_error=, or as =ln_error= without the part of $\rho$, with its noise. Null when the molecule comes back to this crossing point. |
 | =action=, =product_time_fraction=, =stationary_temperature_k= | Those of its path. The last one is for a fixed energy. |
 | =harmonic_ratio_to_exact=  | As for the row, on the harmonic surfaces of this kind.                     |
 | =refusal=                  | Null, or why this kind has no rate.                                        |
@@ -654,7 +654,7 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | The minimum may not be symmetric.            | 0.1 to 1 kcal/mol | A rearrangement takes the minimum to a structure with this energy on its harmonic surface. The structure counts as the same minimum. If it is another one, the rate is too large by the factor in the warning. A tighter optimization of the minimum decides it. |
 | Only the structure in the file is symmetric. |                   | The minimum of its harmonic surface is not. The structure counts as symmetric. If the minimum is another one, the rate is too large by the factor in the warning. A tighter optimization decides this too. |
 
-The check of the return makes a row =approximate= and does not correct the rate. When a molecule vibrates in a well of the product near the crossing, it comes back to the crossing, and the later passes add to the first one or cancel it. The instanton has the first pass only, so the true rate can be higher or lower. A better number needs the levels of the product, which this command does not compute. =correlation_return= compares the size of the correlation function later on with that of the first pass. The later parts have changing signs and can cancel, so it is not how far the rate is off. In a model pyramid in the inverted regime at 1000 K the rate is about 10 % too high.
+The check of the return makes a row =approximate= and does not correct the rate. The row has no =ln_rate_error= or =ln_error= then, because the later passes are not in the rate and can change it by far more than the path is off. When a molecule vibrates in a well of the product near the crossing, it comes back to the crossing, and the later passes add to the first one or cancel it. The instanton has the first pass only, so the true rate can be higher or lower. A better number needs the levels of the product, which this command does not compute. =correlation_return= compares the size of the correlation function later on with that of the first pass. The later parts have changing signs and can cancel, so it is not how far the rate is off. In a model pyramid in the inverted regime at 1000 K the rate is about 10 % too high, and in a model of three atoms at 1000 K it is more than two times the exact one.
 
 *A product that bends down.* On a harmonic surface a downward vibration of the product takes the molecule away for good, and nothing comes back. This is right when the molecule falls apart. A real product can also hold the molecule further out, and then it comes back to the crossing. The check leaves the downward vibrations out for such a product and looks for the return in the others:
 

@@ -402,7 +402,7 @@ V=\frac{\lambda q^2}{2}+\frac{V'''q^3}{6}
 saddle.
 
 About an axis of three or more equal positions two bends have one curvature, and their
-directions are arbitrary. On a model with a threefold axis \(V''''-3\sum_l
+directions are arbitrary. The program looks for axes of up to 12 positions. On a model with a threefold axis \(V''''-3\sum_l
 V_{qql}^2/\lambda_l\) of one direction was 8 or \(-16\), in units of
 \(\lambda^{3/2}\), depending on how the molecule was turned, because the other
 direction is among the modes \(l\). So \(s_1\) of a pair is the integral over the

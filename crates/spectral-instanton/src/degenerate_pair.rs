@@ -24,14 +24,14 @@ use crate::spectral::{principal_inertia, ExternalMotion};
 /// error of 1e-3 eV/Å moves a saddle by more than 0.02 along a soft bend.
 const PLACE: f64 = 0.1;
 /// Highest number of equal positions about an axis that is looked for.
-const MOST: usize = 6;
+const MOST: usize = 12;
 /// Relative distance of two neighbouring curvatures that noise may cause.
 const CLOSE: f64 = 0.2;
 /// Share of a turned mode that stays among the modes of its group, and in the plane
 /// of its pair.
 const INSIDE: f64 = 0.9;
-/// Smallest part of a turned mode along its partner. It is the sine of the angle,
-/// 0.59 or more up to [`MOST`] positions, and zero for a single mode.
+/// Smallest part of a turned mode along its partner. It is the sine of the angle. One
+/// of the repeated turns gives a pair 0.86 or more, and none gives a single mode any.
 const ACROSS: f64 = 0.5;
 
 /// Vibrations of a saddle with their degenerate pairs.
@@ -143,16 +143,23 @@ impl Paired {
                 vector
             })
             .collect();
-        let turned: Vec<Vec<f64>> = vectors.iter().map(|v| turn.of_mode(v)).collect();
         let partner = |j: usize| -> Option<(usize, usize)> {
-            let along = dot(&vectors[j], &turned[j]);
-            let (other, across) = (0..n)
-                .filter(|&i| i != j)
-                .map(|i| (i, dot(&vectors[i], &turned[j])))
-                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))?;
-            let inside = along * along + across * across;
-            (across.abs() > ACROSS && inside > INSIDE)
-                .then(|| (other, turn.fold(across.abs().atan2(along))))
+            let once = turn.of_mode(&vectors[j]);
+            let mut image = once.clone();
+            let mut best = (j, 0.0, 0.0);
+            for _ in 0..turn.positions / 2 {
+                for i in (0..n).filter(|&i| i != j) {
+                    let across = dot(&vectors[i], &image).abs();
+                    if across > best.1 {
+                        best = (i, across, dot(&vectors[j], &image));
+                    }
+                }
+                image = turn.of_mode(&image);
+            }
+            let (other, across, along) = best;
+            let step = (dot(&vectors[other], &once).abs()).atan2(dot(&vectors[j], &once));
+            (across > ACROSS && along * along + across * across > INSIDE)
+                .then(|| (other, turn.fold(step)))
         };
         let found: Vec<Option<(usize, usize)>> = (0..n).map(partner).collect();
         for (j, &k) in group.iter().enumerate() {
@@ -233,7 +240,11 @@ impl Turn {
                     .collect();
                 // A bent molecule that is almost straight has every atom near one line.
                 let moves = |image: &Vec<usize>| image.iter().enumerate().any(|(a, b)| a != *b);
-                if let Some(image) = image.filter(moves) {
+                // A turn by a twelfth takes a ring of eleven close to itself.
+                let returns = |image: &Vec<usize>| {
+                    (0..atoms).all(|a| (0..positions).fold(a, |at, _| image[at]) == a)
+                };
+                if let Some(image) = image.filter(|image| moves(image) && returns(image)) {
                     return Ok(Some(Self {
                         positions,
                         matrix,
@@ -444,7 +455,7 @@ pub(crate) mod tests {
     #[test]
     fn noise_does_not_split_a_pair() {
         let motion = ExternalMotion::Molecule { linear: false };
-        for positions in 3..=6 {
+        for positions in (3..=9).chain([MOST]) {
             let (x, masses) = top(positions, 0.2);
             let system = system(&x, &masses);
             for noise in [0.0, 1e-6, 1e-2] {
@@ -490,7 +501,7 @@ pub(crate) mod tests {
             let turn = Turn::of(&system(x, masses), motion).unwrap();
             turn.map(|turn| turn.positions)
         };
-        for count in 3..=6 {
+        for count in 3..=MOST {
             let (x, masses) = top(count, 0.4);
             assert_eq!(positions(&x, &masses), Some(count));
         }
@@ -519,5 +530,7 @@ pub(crate) mod tests {
         assert_eq!(turn(5).fold(4.0 * PI / 5.0), 5);
         assert_eq!(turn(6).fold(PI / 3.0), 6);
         assert_eq!(turn(6).fold(2.0 * PI / 3.0), 3);
+        assert_eq!(turn(7).fold(6.0 * PI / 7.0), 7);
+        assert_eq!(turn(8).fold(PI / 2.0), 4);
     }
 }

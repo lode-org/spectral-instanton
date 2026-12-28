@@ -581,7 +581,7 @@ impl HessianFit {
             .map(|(j, hessian)| (j as f64, hessian.as_slice()))
             .collect();
         let d = self.measured.first()?.len().isqrt();
-        noise_in(&course, (course.len() - 1) as f64, d, d)
+        noise_in(&course, &[], (course.len() - 1) as f64, d, d)
     }
 
     /// The noise of a product from Hessians close to the points on both sides.

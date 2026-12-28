@@ -333,6 +333,13 @@ pub trait Pes {
         false
     }
 
+    /// The Hessians along the orbit jump between the two times of each of
+    /// `jumps`, or bend where both are one, and are smooth elsewhere. A store of
+    /// Hessians needs this to tell their noise from their course.
+    fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
+        let _ = jumps;
+    }
+
     /// Whether what [`Self::redraw_noise`] draws may be the course of the
     /// Hessians along the orbit and no noise, because the points of
     /// [`Self::expect_hessians`] are too far apart to tell.

@@ -12656,11 +12656,15 @@ fn finish_with_hill<P: Pes>(
                         at_corner(&mut *pes, options, tau)
                     };
                     let removed = ratio(sector_options);
-                    // Both forms are of one matrix, so noise of the products is
-                    // the same in them. The expanded one lowers only rounding.
+                    // Both forms are of one matrix and sample the same curvature,
+                    // so noise of the products is the same in them. The expanded
+                    // one lowers only rounding.
                     let limited = match &removed {
                         Ok(det) => det.bar - det.noise > tol,
-                        Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => false,
+                        Err(SiError::Sector(
+                            SectorRefusal::ProductNoise { .. }
+                            | SectorRefusal::CurvatureUnresolved { .. },
+                        )) => false,
                         Err(_) => true,
                     };
                     let mut det = if limited && !sector_options.fairgrieve_jepson {
@@ -16726,6 +16730,12 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
                     out.opt_f64(*roundoff);
                     out.f64(*tol);
                 }
+                SectorRefusal::CurvatureUnresolved { level, defect, tol } => {
+                    out.u8(5);
+                    put_usize(out, *level)?;
+                    out.f64(*defect);
+                    out.f64(*tol);
+                }
                 SectorRefusal::FormsApart {
                     apart,
                     removed,
@@ -17859,6 +17869,11 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
                 roundoff: inp.opt_f64()?,
                 tol: inp.f64()?,
             })),
+            5 => Ok(SiError::sector(SectorRefusal::CurvatureUnresolved {
+                level: get_usize(inp)?,
+                defect: inp.f64()?,
+                tol: inp.f64()?,
+            })),
             8 => Ok(SiError::sector(SectorRefusal::FormsApart {
                 apart: inp.f64()?,
                 removed: inp.f64()?,
@@ -18946,6 +18961,7 @@ pub(crate) mod tests {
             | SectorRefusal::UnboundedGap { .. }
             | SectorRefusal::Stalled { .. }
             | SectorRefusal::FormsApart { .. }
+            | SectorRefusal::CurvatureUnresolved { .. }
             | SectorRefusal::ProductNoise { .. }
             | SectorRefusal::LevelLimit { .. }
             | SectorRefusal::Uncertified { .. } => {}
@@ -19616,6 +19632,11 @@ pub(crate) mod tests {
                 apart: 5.2e-7,
                 removed: 5.2e-8,
                 expanded: 5.6e-9,
+            }),
+            SiError::sector(SectorRefusal::CurvatureUnresolved {
+                level: 5,
+                defect: 2.0e-3,
+                tol: 5.0e-5,
             }),
             SiError::sector(SectorRefusal::ProductNoise {
                 level: 4,

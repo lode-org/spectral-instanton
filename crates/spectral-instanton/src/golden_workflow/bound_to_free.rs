@@ -21,8 +21,10 @@ use crate::diabatic_states::Polynomial;
 use crate::error::SiError;
 use crate::linalg;
 
-/// Energies above the crossing that count, in `k_B T`.
+/// Energies above the crossing that always count, in `k_B T`.
 const HIGHEST_LEVEL: f64 = 40.0;
+/// Largest part of the rate that the levels above the highest one can have.
+const LEFT_OUT: f64 = 1e-5;
 /// `int |p| dx` behind a turning point where a function has decayed.
 const DECAYED: f64 = 40.0;
 /// Share of the largest wave number of the grid that the product of both functions reaches.
@@ -92,8 +94,10 @@ impl BoundToFree<'_> {
                 -below.signum()
             }
         };
-        let coarse = self.with_width(beta, open, 1.0)?;
-        let fine = self.with_width(beta, open, 1.25)?;
+        let bottoms = self.minima.map(|x| self.reactant.energy(&[x]));
+        let highest = self.crossing.max(bottoms[0]).max(bottoms[1]) + HIGHEST_LEVEL / beta;
+        let (coarse, highest) = self.with_width(beta, open, 1.0, highest)?;
+        let (fine, _) = self.with_width(beta, open, 1.25, highest)?;
         let error = (fine.log_rate - coarse.log_rate).abs() + fine.error;
         if !(error < LARGEST_ERROR) {
             return Err(SiError::runtime(format!(
@@ -300,9 +304,33 @@ impl BoundToFree<'_> {
         Some((wave / width).hypot(width * slope - widening * wave))
     }
 
-    fn with_width(&self, beta: f64, open: f64, finer: f64) -> Result<ExactRate, SiError> {
-        let bottoms = self.minima.map(|x| self.reactant.energy(&[x]));
-        let highest = self.crossing.max(bottoms[0]).max(bottoms[1]) + HIGHEST_LEVEL / beta;
+    /// Behind a barrier above the crossing the higher levels can carry the rate. So the sum goes on
+    /// until the levels above it cannot count, or the grid for them has too many points. It starts at
+    /// `highest`, and the energy where it ends comes with the rate.
+    fn with_width(
+        &self,
+        beta: f64,
+        open: f64,
+        finer: f64,
+        mut highest: f64,
+    ) -> Result<(ExactRate, f64), SiError> {
+        loop {
+            let (rate, enough) = self.up_to(highest, beta, open, finer)?;
+            if enough <= highest {
+                return Ok((rate, highest));
+            }
+            highest = enough;
+        }
+    }
+
+    /// The rate from the levels up to `highest`, and the energy up to which they are needed.
+    fn up_to(
+        &self,
+        highest: f64,
+        beta: f64,
+        open: f64,
+        finer: f64,
+    ) -> Result<(ExactRate, f64), SiError> {
         let grid = self.grid(highest, finer)?;
         let n = grid.points;
         let (levels, functions) = self.levels(&grid)?;
@@ -337,10 +365,31 @@ impl BoundToFree<'_> {
         if !(flux > 0.0 && partition > 0.0) {
             return Err(SiError::runtime("the exact rate is zero to rounding"));
         }
-        Ok(ExactRate {
+        // What is less than the rounding error of the sum does not count either.
+        let known = (flux - rounding).max(rounding);
+        let most = self.largest_square(&grid, &couplings, highest, beta) * partition;
+        let left = ln_certified(most) - ln_certified(known) - ln_certified(LEFT_OUT);
+        let enough = levels[0] + left / beta;
+        let rate = ExactRate {
             log_rate: ln_certified(2.0 * PI) + ln_certified(flux) - ln_certified(partition),
             error: rounding / flux,
-        })
+        };
+        Ok((rate, enough))
+    }
+
+    /// Bound of `|<psi_E | Delta | phi_n>|^2`, the norm of `Delta psi_E` on the grid. The product
+    /// moves there like a classical particle that no barrier holds back.
+    fn largest_square(&self, grid: &Grid, couplings: &[f64], energy: f64, beta: f64) -> f64 {
+        let parts = couplings.iter().enumerate().map(|(i, coupling)| {
+            let below = energy - self.product_energy(grid.at(i));
+            // The wave is finite where the particle turns.
+            let momentum = (2.0 * self.mass * below.max(1.0 / beta)).sqrt();
+            match below > 0.0 {
+                true => coupling * coupling * 2.0 * self.mass / (PI * momentum) * grid.step,
+                false => 0.0,
+            }
+        });
+        exact_sum_f64(&parts.collect::<Vec<_>>())
     }
 }
 
@@ -390,6 +439,53 @@ mod tests {
                 // Tunnelling at the lower temperature leaves less above the rounding errors.
                 assert!(got.error < 1e-3, "{beta}: {:e}", got.error);
             }
+        }
+    }
+
+    /// A product with a well next to the crossing and a barrier behind it, of 356 and 84 `k_B T`. Up
+    /// to 40 `k_B T` above the crossing the sum is 5.9 and 1.5 times too small. The expected values
+    /// are from Hermite functions and a power series for the product.
+    #[test]
+    fn levels_far_above_the_crossing_count_behind_a_barrier() {
+        let coupling = polynomial(&[1e-5]);
+        for (mass, curvature, product, crossing, expected) in [
+            (
+                2.0141,
+                0.004_060_922_358_081_197,
+                [
+                    0.083_213_227_889_564_77,
+                    -0.171_528_193_844_477_65,
+                    0.054_365_350_095_121_334,
+                    0.018_231_399_858_783_987,
+                ],
+                1.493_732_683_560_070_8,
+                -75.714_316,
+            ),
+            (
+                1.007_192_7,
+                0.015_645_313_585_108_296,
+                [
+                    0.005_328_720_091_660_881_5,
+                    -0.034_396_971_455_816_82,
+                    0.052_918_458_650_517_46,
+                    0.018_294_025_837_611_87,
+                ],
+                0.515_062_157_921_214_3,
+                -78.841_676,
+            ),
+        ] {
+            let (reactant, product) = (polynomial(&[0.0, 0.0, curvature]), polynomial(&product));
+            let model = BoundToFree {
+                reactant: &reactant,
+                product: &product,
+                coupling: &coupling,
+                mass: mass * 1822.888_486_209,
+                minima: [0.0; 2],
+                crossing: reactant.energy(&[crossing]),
+                product_within: None,
+            };
+            let got = model.log_rate(600.001_947_223_142_3).unwrap();
+            assert!((got.log_rate - expected).abs() < 1e-3, "{got:?} {expected}");
         }
     }
 

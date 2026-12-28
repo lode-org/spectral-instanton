@@ -60,19 +60,6 @@ const M05: Bent = Bent {
     product: terms(-0.0103, 0.153_043_478_260_869_6, 1.975, [0.0998, 3.2797]),
     bend: [-0.1414, 0.094],
 };
-const M06: Bent = Bent {
-    name: "M06",
-    masses: [14.003_074, H, H],
-    symbols: ["N", "H"],
-    minimum: [0.780_589_303_802, 0.666_780_082_702],
-    crossing: [0.802_706_343_111, 0.668_634_227_655],
-    reactant: Terms {
-        between: [0.0983, 2.9502],
-        ..NITROGEN
-    },
-    product: terms(0.0002, 0.124_612_476_370_510_41, 2.0074, [0.1035, 3.1017]),
-    bend: [-0.1333, 0.1337],
-};
 const M09: Bent = Bent {
     name: "M09",
     masses: [31.972_071_17, H, H],
@@ -252,67 +239,44 @@ fn row(molecule: &Bent, temperature: f64) -> Value {
 }
 
 /// The instanton has this `ln_instanton`, and the row takes at most `calls` calls of the engines.
-fn assert_instanton(molecule: &Bent, temperature: f64, ln_instanton: f64, calls: u64) {
+fn assert_rate(molecule: &Bent, temperature: f64, ln_rate: f64, calls: u64) {
     let row = row(molecule, temperature);
     let name = molecule.name;
-    let rate = row["ln_rate"]
+    let found = row["ln_rate"]
         .as_f64()
         .unwrap_or_else(|| panic!("{name}: {row:#}"));
-    // A rate from an integral over real time has no paths at other times.
-    let over_instanton = row["integral_over_leading"].as_f64().unwrap_or(1.0);
-    let found = rate - over_instanton.ln();
-    assert!((found - ln_instanton).abs() < 1e-5, "{name}: {found}");
+    assert!((found - ln_rate).abs() < 1e-5, "{name}: {found}");
     let engine_calls = row["engine_calls"].as_u64().unwrap();
     assert!(engine_calls <= calls, "{name}: {engine_calls}");
 }
 
-/// Every search for M11 at 1000 K ends on one path. With all starts on all meshes the refusal
-/// takes 490 000 calls.
+/// The path of the action alone is refused for M11 at 1000 K, and a refusal of the row took
+/// 490 000 calls. The paths at other energies of the product are stable and give the rate. The
+/// exact first pass is between 5.2e9 and 5.5e9 per second.
 #[test]
-fn a_path_that_is_refused_twice_ends_the_row_after_few_calls() {
+fn a_refused_path_does_not_end_the_search_at_other_energies() {
     let row = row(&M11, 1000.0);
-    assert_eq!(row["status"], "refused", "{row:#}");
-    assert_eq!(row["refusal"]["kind"], "numerical-refusal", "{row:#}");
-    let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("no rate on 8 elements, and more of them give the same path"),
-        "{reason}"
-    );
-    assert!(
-        reason.ends_with("golden_rule_refusal:orbit_index:even=0:odd=1"),
-        "{reason}"
-    );
+    assert_eq!(row["status"], "approximate", "{row:#}");
+    let [ln_rate, error] = ["ln_rate", "ln_rate_error"].map(|key| row[key].as_f64().unwrap());
+    assert!((ln_rate - 22.515_345_43).abs() < 1e-5, "{ln_rate}");
+    for exact in [5.2e9_f64, 5.5e9] {
+        assert!((ln_rate - exact.ln()).abs() < error, "{ln_rate} {error}");
+    }
     let calls = row["engine_calls"].as_u64().unwrap();
-    assert!(calls <= 15_000, "{calls}");
-}
-
-/// The first path of these is refused, and another one gives the rate. Without the memory of
-/// refused paths the instanton alone took 22 565 and 35 281 calls. It takes less than 8000 now, and
-/// the paths at other times take the others.
-#[test]
-fn another_path_still_gives_the_rate_after_a_refused_one() {
-    let light = |mass: f64| Bent {
-        masses: [M06.masses[0], H, mass],
-        ..M06
-    };
-    // From a path at a higher temperature.
-    assert_instanton(&light(1.1), 600.0, 26.494_973_11, 31_000);
-    // From the crossing on the second mesh, after the start from the last path has come to the
-    // refused one again.
-    assert_instanton(&light(1.01), 900.0, 26.598_748_50, 58_000);
+    assert!(calls <= 1_100, "{calls}");
 }
 
 #[test]
-fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
-    for (molecule, temperature, ln_instanton, calls) in [
-        (M05, 1300.0, 22.869_332_10, 1_900),
-        (M09, 1000.0, 23.207_994_73, 2_150),
-        (M10, 1000.0, 24.599_293_53, 8_700),
-        (M11, 1520.0, 24.673_846_97, 8_000),
-        (M12, 1300.0, 23.417_442_07, 1_800),
-        (M13, 1000.0, 23.670_178_02, 3_700),
+fn rows_that_need_no_refused_path_take_few_calls() {
+    for (molecule, temperature, ln_rate, calls) in [
+        (M05, 1300.0, 22.541_021_11, 1_600),
+        (M09, 1000.0, 22.652_843_06, 1_700),
+        (M10, 1000.0, 23.137_478_85, 1_400),
+        (M11, 1520.0, 22.469_965_11, 1_100),
+        (M12, 1300.0, 22.992_413_16, 1_400),
+        (M13, 1000.0, 22.970_003_40, 1_500),
         (SPRINGS, 1000.0, 22.851_266_39, 63),
     ] {
-        assert_instanton(&molecule, temperature, ln_instanton, calls);
+        assert_rate(&molecule, temperature, ln_rate, calls);
     }
 }

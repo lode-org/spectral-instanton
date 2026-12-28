@@ -7072,6 +7072,84 @@ mod tests {
         }
     }
 
+    /// The first path of the action alone is unstable, and its refusal holds for every mesh. With
+    /// the energy of the product raised, the same start gives a stable path at the same
+    /// temperature.
+    #[test]
+    fn a_path_that_is_refused_at_one_energy_is_found_at_another() {
+        let molecule = morse_molecule(
+            [14.003_074, 1.007_825_03, 1.007_825_03],
+            [
+                [0.824_299_341_424, 0.611_919_876_806],
+                [0.755_316_876_856, 0.718_614_604_922],
+            ],
+            [0.42, 1.94, 0.094, 3.1154],
+            [0.3731, 1.8905, 0.0956, 3.4074],
+            [-0.0132, -0.1244, 0.132],
+        );
+        let beta = 1.0 / (KB_HARTREE * 1_000.0);
+        let coupling = 10.0 * INVERSE_CM;
+        let mut cost = Cost::default();
+        let mut time_first = |channel: &Channel<'_>| {
+            let held = channel.held_bends(beta, &mut cost).unwrap();
+            let found = channel.time_first(&held, coupling, &mut cost).unwrap();
+            assert!(found.beyond.lift.unwrap() > 1e-3);
+            found.path.log_rate + found.beyond.log
+        };
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let channel = &channels[0];
+        let before = molecule.engine_calls();
+        let refusal = instanton(channel, beta, coupling).unwrap_err().to_string();
+        for part in [
+            "no rate on 8 elements, and more of them give the same path",
+            "golden_rule_refusal:orbit_index:even=0:odd=1",
+        ] {
+            assert!(refusal.contains(part), "{refusal}");
+        }
+        assert!(channel.is_settled(beta));
+        let calls = molecule.engine_calls_since(before).unwrap();
+        assert!(calls < 15_000, "{calls}");
+        let after_refusal = time_first(channel);
+        // The other way round, the paths that are found do not bring back the refused one.
+        let others = molecule.channels(Rotation::Without).unwrap();
+        let alone = time_first(&others[0]);
+        assert!(
+            (after_refusal - alone).abs() < 1e-6,
+            "{after_refusal} {alone}"
+        );
+        assert!(instanton(&others[0], beta, coupling).is_err());
+        let rate = molecule.thermal_row(1_000.0, coupling).rate_per_s.unwrap();
+        assert!((rate / 6.0e9 - 1.0).abs() < 0.01, "{rate}");
+    }
+
+    /// The first path of the action alone is refused, and another start leads to a stable one: from
+    /// a path at a higher temperature, or from the crossing point on the second mesh, after the
+    /// start from the last path has come to the refused one again. With all starts on all meshes
+    /// this takes 22 565 and 35 281 calls.
+    #[test]
+    fn another_path_is_still_found_after_a_refused_one() {
+        for (mass, kelvin, action) in [(1.1, 600.0, 0.200_145_794), (1.01, 900.0, 0.187_732_913)] {
+            let molecule = morse_molecule(
+                [14.003_074, 1.007_825_03, mass],
+                [
+                    [0.780_589_303_802, 0.666_780_082_702],
+                    [0.802_706_343_111, 0.668_634_227_655],
+                ],
+                [0.42, 1.94, 0.0983, 2.9502],
+                [0.3296, 2.0074, 0.1035, 3.1017],
+                [0.0002, -0.1333, 0.1337],
+            );
+            let channels = molecule.channels(Rotation::Without).unwrap();
+            let before = molecule.engine_calls();
+            let beta = 1.0 / (KB_HARTREE * kelvin);
+            let path = instanton(&channels[0], beta, 10.0 * INVERSE_CM).unwrap();
+            let found = path.orbit.action();
+            assert!((found - action).abs() < 1e-7, "{found}");
+            let calls = molecule.engine_calls_since(before).unwrap();
+            assert!(calls < 8_000, "{calls}");
+        }
+    }
+
     /// The product bends down where the second and the third bond change in opposite directions,
     /// and has no force along this. A wall holds the molecule in it or not. Every row has one
     /// warning at most.

@@ -28,7 +28,7 @@ use crate::pes::{Pes, PesDeriv};
 const SMALLEST_STIFFNESS: f64 = 0.1;
 
 type Vector = [f64; 3];
-type Matrix = [[f64; 3]; 3];
+pub(super) type Matrix = [[f64; 3]; 3];
 
 fn cross(a: Vector, b: Vector) -> Vector {
     [
@@ -162,6 +162,25 @@ fn inverse(a: &Matrix) -> Matrix {
     [0, 1, 2].map(|i| [0, 1, 2].map(|j| rows[j][i] / determinant))
 }
 
+/// `matrix a` for each 3 by 3 block `a` of a Hessian and `a matrix^T` after it.
+pub(super) fn turned_hessian(rotation: &Matrix, hessian: &[f64], d: usize) -> Vec<f64> {
+    let mut turned = vec![0.0; d * d];
+    for (row, column) in (0..d).flat_map(|row| (0..d).map(move |column| (row, column))) {
+        let (a, b) = (row - row % 3, column - column % 3);
+        let parts = [0, 1, 2].map(|k| {
+            let along = [0, 1, 2].map(|l| hessian[(a + k) * d + b + l]);
+            rotation[row % 3][k] * dot(along, rotation[column % 3])
+        });
+        turned[row * d + column] = exact_sum_f64(&parts);
+    }
+    turned
+}
+
+/// The atoms turned by `rotation`.
+pub(super) fn turned_vector(rotation: &Matrix, x: &[f64]) -> Vec<f64> {
+    atoms(x).flat_map(|atom| times(rotation, atom)).collect()
+}
+
 impl Frame {
     /// `masses` are those of the coordinates, and `rigid_modes` the number of rigid motions of
     /// the crossing point.
@@ -193,6 +212,15 @@ impl Frame {
         atoms(x)
             .map(|atom| [0, 1, 2].map(|k| atom[k] - centre[k]))
             .collect()
+    }
+
+    /// The turn of a geometry onto the crossing point, and the displacements of its atoms that
+    /// are left. `None` where the atoms are too close to a line.
+    pub fn onto(&self, x: &[f64]) -> Option<(Matrix, Vec<f64>)> {
+        let turned = self.turned(x)?;
+        let atoms = turned.atoms.iter().zip(&self.reference);
+        let left = atoms.flat_map(|(u, r)| [0, 1, 2].map(|k| u[k] - r[k]));
+        Some((turned.rotation, left.collect()))
     }
 
     /// `None` where the atoms are too close to a line.

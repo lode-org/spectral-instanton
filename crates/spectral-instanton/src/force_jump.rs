@@ -191,7 +191,11 @@ impl Crease {
     fn take_off(&self, x: &[f64], gradient: &mut [f64]) {
         if self.distance(x) > 0.0 {
             // The order is that of a gradient which falls along the normal.
-            let step = if self.order > 0.0 { self.jump } else { -self.jump };
+            let step = if self.order > 0.0 {
+                self.jump
+            } else {
+                -self.jump
+            };
             (gradient.iter_mut().zip(&self.normal)).for_each(|(g, n)| *g += step * n);
         }
     }
@@ -538,7 +542,8 @@ impl<'a, P: Pes> Surface<'a, P> {
             found.sort_by(|a, b| norm(&b.1).total_cmp(&norm(&a.1)));
             let mut kept: Vec<(i64, Vec<f64>)> = Vec::new();
             for (at, jump) in found.drain(..) {
-                let apart = |other: &(i64, _)| (other.0 - at).abs() > (DIFFERENCE / 2) as i64 * step;
+                let apart =
+                    |other: &(i64, _)| (other.0 - at).abs() > (DIFFERENCE / 2) as i64 * step;
                 if kept.len() < PLACES && kept.iter().all(apart) {
                     kept.push((at, jump));
                 }
@@ -650,7 +655,9 @@ impl<'a, P: Pes> Surface<'a, P> {
             let mut others = known.clone();
             for (t, gradient) in &mut others {
                 let x = line(*t).0;
-                found.iter().for_each(|crease| crease.take_off(&x, gradient));
+                found
+                    .iter()
+                    .for_each(|crease| crease.take_off(&x, gradient));
             }
             let suspect = (others.windows(DIFFERENCE + 1).enumerate())
                 .map(|(at, window)| (at, jump_in(|i| &window[i].1)))
@@ -1351,6 +1358,7 @@ mod tests {
             &system,
             beta,
             ColdOptions::default(),
+            Default::default(),
             crate::orbit_hessians::Missed::Refused,
             &mut |coeff: &[f64], k_count: usize, map| {
                 orbit = Some(Orbit::new(coeff, k_count, map));

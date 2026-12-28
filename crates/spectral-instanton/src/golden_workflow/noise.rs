@@ -9,6 +9,8 @@
 //! the forces have in one call. A Hessian with noise of this kind has a mixture of the samples
 //! in each column. The rate is put together again with such Hessians, without another call.
 
+use std::f64::consts::PI;
+
 use rgsafemath_core::blue_norm2;
 
 use crate::error::SiError;
@@ -32,7 +34,7 @@ const NOISE_FACTOR: f64 = 3.0;
 /// taken from smaller noise where the measured one is above this, and is then of first order.
 const FIRST_ORDER: f64 = 1e-4;
 
-/// Signs without a pattern, the same in every run.
+/// Random signs and numbers, the same in every run.
 pub(super) struct Signs(u64);
 
 impl Signs {
@@ -41,16 +43,31 @@ impl Signs {
     }
 
     pub fn next(&mut self) -> f64 {
+        if self.bits() & 1 == 0 {
+            1.0
+        } else {
+            -1.0
+        }
+    }
+
+    /// From a normal distribution of width one.
+    pub fn normal(&mut self) -> f64 {
+        let [radius, angle] = [0; 2].map(|_| self.share());
+        (-2.0 * (1.0 - radius).ln()).sqrt() * (2.0 * PI * angle).cos()
+    }
+
+    /// Uniform from 0 to below 1.
+    pub fn share(&mut self) -> f64 {
+        (self.bits() >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn bits(&mut self) -> u64 {
         // SplitMix64 of Steele, Lea and Flood, doi:10.1145/2714064.2660195.
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut bits = self.0;
         bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        if (bits ^ (bits >> 31)) & 1 == 0 {
-            1.0
-        } else {
-            -1.0
-        }
+        bits ^ (bits >> 31)
     }
 }
 

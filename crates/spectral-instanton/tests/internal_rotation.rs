@@ -62,6 +62,11 @@ struct Top {
     /// `B` of `B (sin 6φ − sin 12φ / 2)`, which tells the two senses of the
     /// turn apart but vanishes a quarter of the period from the orbit.
     skew: f64,
+    /// `T` of `T u cos 6φ` with `u = s²/(1 + s²)`, which is zero at the saddle.
+    /// It makes the two planar orbits unstable and twists the stable one.
+    twist: f64,
+    /// Share of the barrier that is gone at the other planar shape.
+    lowered: f64,
 }
 
 /// Pairs held by springs, with the constant.
@@ -96,6 +101,8 @@ impl Top {
             hindrance,
             loss,
             skew: 0.0,
+            twist: 0.0,
+            lowered: 0.0,
         }
     }
 
@@ -150,6 +157,7 @@ impl Top {
         energy += BARRIER * q.re * q.re;
         let mut slope = real(-4.0 * BARRIER / WIDTH) * s * q * q * q;
         let height = real(self.hindrance) * (real(1.0) - real(self.loss) * s * s * q);
+        let twist = real(self.twist) * s * s * q;
         // `3φ` is the sum of the three dihedrals, so that no other mode feels
         // the hindrance and an exchange still leaves it alone.
         let fours = [2, 3, 4].map(|f| [f, 0, 1, 5]);
@@ -168,9 +176,11 @@ impl Top {
         let wave = Dual::jet(0.5 * cos, -0.5 * sin * sum.du);
         let (sin2, cos2) = (2.0 * sum.re).sin_cos();
         let (sin4, cos4) = (4.0 * sum.re).sin_cos();
-        energy += self.skew * (sin2 - 0.5 * sin4);
+        energy += self.skew * (sin2 - 0.5 * sin4) + twist.re * cos2;
         let torque = height * Dual::jet(-0.5 * sin, -0.5 * cos * sum.du)
-            + real(self.skew) * Dual::jet(2.0 * (cos2 - cos4), (8.0 * sin4 - 4.0 * sin2) * sum.du);
+            + real(self.skew) * Dual::jet(2.0 * (cos2 - cos4), (8.0 * sin4 - 4.0 * sin2) * sum.du)
+            + twist * Dual::jet(-2.0 * sin2, -4.0 * cos2 * sum.du)
+            + real(self.lowered * BARRIER) * q * q * Dual::jet(0.5 * sin, 0.5 * cos * sum.du);
         for (four, (_, slopes)) in fours.iter().zip(turns) {
             for (atom, part) in four.iter().zip(slopes) {
                 for k in 0..3 {
@@ -179,7 +189,11 @@ impl Top {
             }
         }
         energy += height.re * wave.re;
-        slope = slope - real(2.0 * self.hindrance * self.loss / WIDTH) * s * q * q * wave;
+        let low = real(self.lowered * BARRIER) * q * q;
+        energy -= low.re * (0.5 + wave.re);
+        slope = slope + real(4.0 / WIDTH) * low * s * q * (real(0.5) + wave);
+        slope = slope - real(2.0 * self.hindrance * self.loss / WIDTH) * s * q * q * wave
+            + real(2.0 * self.twist / WIDTH) * s * q * q * Dual::jet(cos2, -2.0 * sin2 * sum.du);
         for k in 0..3 {
             g[3 + k] = g[3 + k] + slope * e[k];
             g[k] = g[k] - slope * e[k];
@@ -301,6 +315,8 @@ fn a_turn_from_stiff_to_free_follows_the_separable_rotor() {
 fn the_model_surface_has_consistent_derivatives() {
     let mut top = Top::new(5e-3, 3.0);
     top.skew = 2e-3;
+    top.twist = 3e-3;
+    top.lowered = 0.4;
     let x: Vec<f64> = top
         .rest
         .iter()
@@ -386,4 +402,41 @@ fn the_integral_is_smooth_where_the_stable_orbit_changes() {
         integrated < 0.05 && gaussian > 10.0 * integrated,
         "{integrated} {gaussian}"
     );
+}
+
+/// Both planar orbits turn unstable on cooling and a twisted one between them
+/// takes over. The integral stays smooth there too.
+#[test]
+fn a_twisted_orbit_between_two_planar_ones_is_found() {
+    let mut top = Top::new(1e-3, 1.0);
+    top.twist = 3e-4;
+    let rates = [0.0, 1.0, 2.0, 3.0, 4.0].map(|step| {
+        let temperature = 1.0 / (1.0 / 190.0 + step * (1.0 / 110.0 - 1.0 / 190.0) / 4.0);
+        let rate = solve(&mut top, &Top::masses(), temperature).expect("rate");
+        println!(
+            "{temperature:.2} {:?} {:.5} {:.5} {:?}",
+            rate.gaussian_orbit, rate.gaussian, rate.log_kappa, rate.bar
+        );
+        rate
+    });
+    assert_eq!(rates[0].gaussian_orbit, RotationOrbit::Saddle);
+    assert_eq!(rates[4].gaussian_orbit, RotationOrbit::Turned);
+    assert_eq!(rates[4].saddle_orbit_index, 2);
+    let fourth = |v: [f64; 5]| (v[0] - 4.0 * v[1] + 6.0 * v[2] - 4.0 * v[3] + v[4]).abs();
+    let integrated = fourth([0, 1, 2, 3, 4].map(|i| rates[i].log_kappa));
+    let gaussian = fourth([0, 1, 2, 3, 4].map(|i| rates[i].gaussian));
+    assert!(
+        integrated < 0.1 && gaussian > 10.0 * integrated,
+        "{integrated} {gaussian}"
+    );
+}
+
+/// The barrier is flatter at the other planar shape, so that the temperature is
+/// above the crossover on that part of the turn and no orbit exists there.
+#[test]
+fn a_turn_past_angles_without_an_orbit_is_refused() {
+    let mut top = Top::new(0.1 * BARRIER, 1.0);
+    top.lowered = 0.4;
+    let error = solve(&mut top, &Top::masses(), 245.0).expect_err("no orbit at some angles");
+    assert!(error.to_string().contains("shrinks to a point"), "{error}");
 }

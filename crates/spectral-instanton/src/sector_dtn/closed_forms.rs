@@ -32,7 +32,7 @@ use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{
     curvature_corner, sector_ratio_at_corner, sector_ratio_change, sector_ratio_with_options,
-    SectorDet, SectorModes, SectorOptions, SectorProblem,
+    sector_ratio_with_reflection, SectorDet, SectorModes, SectorOptions, SectorProblem,
 };
 use crate::sector_dtn::{dtn_ratio, DtnDet, DtnModes, DtnProblem};
 
@@ -514,6 +514,19 @@ impl Problem {
         };
         self.propagated(panels, self.tau_star, |problem, pes| {
             sector_ratio_with_options(problem, pes, tol, options)
+        })
+    }
+
+    /// [`Problem::shoot`] over a quarter of the period, for curvatures that
+    /// are even about `T/2`.
+    fn shoot_reflected(&self, panels: usize, tol: f64) -> Result<SectorDet, SiError> {
+        self.propagated(panels, self.tau_star, |problem, pes| {
+            // The cold path admits a reflection only after it has checked the
+            // orbit. This even curvature is the identity on the propagated
+            // coordinates, and the determinant prices what that image leaves.
+            let reflection = Array2::eye(problem.dim).into_raw_vec_and_offset().0;
+            let options = SectorOptions::default();
+            sector_ratio_with_reflection(problem, pes, tol, options, &reflection)
         })
     }
 
@@ -1284,31 +1297,79 @@ fn a_kink_is_refused_where_rounding_exceeds_what_a_rate_may_carry() {
 }
 
 #[test]
-fn a_jump_or_a_cusp_stalls_above_rounding_and_is_refused() {
-    // The error depends on where between two nodes the jump falls. It has no
+fn a_sharp_cusp_is_refused() {
+    // The error depends on where between two nodes the cusp falls. It has no
     // expansion in `h²`, and the gaps do not contract.
+    let beta = 16.0;
+    for at in [3.9, 4.1, 4.33, 5.0] {
+        let problem = Problem::new(beta, 3.5, vec![bent([2.0, 2.0], [3.0, 3.0], at, beta)]);
+        let refused = problem.shoot(problem.panels(), 5e-5, 0);
+        assert!(
+            matches!(
+                refused,
+                Err(SiError::Sector(
+                    SectorRefusal::Stalled { .. } | SectorRefusal::CurvatureUnresolved { .. }
+                ))
+            ),
+            "{at}: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn no_place_of_a_jump_or_a_cusp_gives_a_value_outside_its_bar() {
     let beta = 16.0;
     for (shape, levels, slopes) in [
         ("cusp", [2.0, 2.0], [3.0, 3.0]),
-        ("jump", [1.0, 6.0], [0.0, 0.0]),
+        ("soft cusp", [2.0, 2.0], [0.1, 0.1]),
+        ("jump from 1 to 6", [1.0, 6.0], [0.0, 0.0]),
         ("jump and bend", [0.5, 2.0], [1.5, 0.2]),
+        ("jump of 5 %", [2.0, 2.1], [0.0, 0.0]),
+        ("jump of 0.5 %", [2.0, 2.01], [0.0, 0.0]),
+        ("jump of 1e-4", [2.0, 2.0002], [0.0, 0.0]),
+        ("jump of 1e-9", [2.0, 2.0 + 2e-9], [0.0, 0.0]),
     ] {
-        for at in [3.9, 4.1, 4.33, 5.0] {
-            let problem = Problem::new(beta, 3.5, vec![bent(levels, slopes, at, beta)]);
-            let refused = problem.shoot(problem.panels(), 5e-5, 0);
-            assert!(
-                matches!(
-                    refused,
-                    Err(SiError::Sector(SectorRefusal::Stalled {
-                        gap,
-                        roundoff: Some(roundoff),
-                        ..
-                    })) if gap > 1e6 * roundoff
-                ),
-                "{shape} at {at}: {refused:?}"
-            );
+        for tol in [5e-5, 5e-8] {
+            // The last place is the match.
+            for at in (0..100)
+                .map(|place| 0.3 + 0.0731 * f64::from(place))
+                .chain([0.25 * beta])
+            {
+                let name = format!("{shape} at {at}, {tol:e}");
+                let problem = Problem::new(beta, 3.5, vec![bent(levels, slopes, at, beta)]);
+                match problem.shoot(problem.panels(), tol, 0) {
+                    Ok(det) => {
+                        problem.covered_by(&name, &det);
+                    }
+                    Err(SiError::Sector(
+                        SectorRefusal::Stalled { .. }
+                        | SectorRefusal::UnboundedGap { .. }
+                        | SectorRefusal::CurvatureUnresolved { .. },
+                    )) if shape.contains("cusp") => {}
+                    Err(other) => panic!("{name}: {other}"),
+                }
+            }
         }
     }
+}
+
+#[test]
+fn a_grid_is_divided_at_every_one_of_several_jumps() -> Result<(), SiError> {
+    let beta = 16.0;
+    // An even number of elements has a jump at the match.
+    for elements in 2..=7 {
+        for step in [0.01, 0.4] {
+            let lengths: Vec<f64> = (0..elements)
+                .map(|i| 8.0 / f64::from(elements) * (1.4 + step * f64::from(i * i % 3)))
+                .collect();
+            let name = format!("{elements} elements, step {step}");
+            let directions = vec![stairs(lengths, beta), harmonic(1.1, beta)];
+            let problem = Problem::new(beta, 2.3, directions);
+            let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+            problem.covered_by(&name, &det);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1363,6 +1424,39 @@ fn the_change_of_a_determinant_with_a_cusp_is_measured_at_the_cusp() -> Result<(
                 (change - exact).abs() < share * exact.abs(),
                 "cusp at {at}: {change:e} for {exact:e}"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_jump_is_found_on_an_orbit_with_a_verified_reflection() -> Result<(), SiError> {
+    let beta = 16.0;
+    for lengths in [[2.8, 3.0, 2.8], [3.7, 3.72, 3.7], [2.0, 5.0, 2.0]] {
+        let directions = vec![stairs(lengths.to_vec(), beta), harmonic(1.1, beta)];
+        let problem = Problem::new(beta, 2.3, directions);
+        let det = problem.shoot_reflected(problem.panels(), 5e-5)?;
+        problem.covered_by(&format!("{lengths:?}"), &det);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_jump_that_force_differences_smear_out_is_certified() -> Result<(), SiError> {
+    let beta = 16.0;
+    // The smear keeps the integral of the curvature. The ratio moves by its
+    // square.
+    for smear in [1e-7, 1e-5, 1e-3] {
+        for place in 0..20 {
+            let at = 1.1 + 0.31 * f64::from(place);
+            for levels in [[2.0, 2.01], [2.0, 2.3]] {
+                let mut jump = bent(levels, [0.0, 0.0], at, beta);
+                let sharp = jump.w;
+                jump.w = Box::new(move |tau| 0.5 * (sharp(tau - smear) + sharp(tau + smear)));
+                let problem = Problem::new(beta, 2.0, vec![jump, harmonic(1.1, beta)]);
+                let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+                problem.covered_by(&format!("{levels:?} at {at}, smear {smear}"), &det);
+            }
         }
     }
     Ok(())

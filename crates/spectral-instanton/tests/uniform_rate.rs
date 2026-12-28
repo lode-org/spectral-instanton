@@ -528,6 +528,40 @@ fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
     }
 }
 
+/// The same with a harmonic mode across the orbit, which leaves the rate as it
+/// is. The two legs of the determinant then meet at a point that each reaches
+/// with other rounding, and its two Hessians are no noise.
+#[test]
+fn a_mode_across_an_orbit_through_a_corner_leaves_its_rate() {
+    for ratio in [1.22, 1.6] {
+        let case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);
+        let beta = ratio * case.beta_c;
+        let mut line = Barrier::line(ridge::<1>);
+        let alone = cold_ln_kappa(&mut line, &case.system(), beta).expect("one coordinate");
+        for (direction, side) in [
+            ([0.6, -0.8], 3.0),
+            ([0.8, 0.6], 3.0),
+            ([0.28, 0.96], 0.3),
+            ([1.0, 0.0], 12.0),
+        ] {
+            let mut case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);
+            case.masses = vec![case.masses[0]; 2];
+            case.top = vec![0.0; 2];
+            let mut barrier = Barrier {
+                profile: ridge::<1>,
+                direction: direction.to_vec(),
+                side,
+            };
+            let place = format!("{ratio} {direction:?} {side}");
+            let rate = cold_ln_kappa(&mut barrier, &case.system(), beta)
+                .unwrap_or_else(|error| panic!("{place}: {error}"));
+            assert!(rate.bar < 1e-4, "{place}: {}", rate.bar);
+            let apart = (rate.log_kappa - alone.log_kappa).abs();
+            assert!(apart < rate.bar + alone.bar, "{place}: {apart:e}");
+        }
+    }
+}
+
 /// Noise that is too large ends the determinant with its own refusal, and no
 /// search for a corner follows the measurement of the noise. Small noise does not
 /// hide a corner. Where the grid with the corner as a node converges beside the
@@ -566,6 +600,79 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
             assert!(measured > 0.0, "{place}");
         } else {
             assert!(noisy.bar > 2.0 * quiet.bar, "{place}");
+        }
+    }
+}
+
+/// Next to the crossover the fit magnifies the noise of its orbits, and without
+/// one of them it gives another rate.
+#[test]
+fn the_numerical_bar_holds_the_noise_of_the_orbits() {
+    let case = Case::new(gaussian, 0.0, 0.0, 12.0);
+    let system = case.system();
+    let family = |noise: f64| {
+        let mut surface = Noisy {
+            barrier: Barrier::line(gaussian),
+            noise,
+            since: 0,
+        };
+        CrossoverFamily::new(&mut surface, &system, case.beta_c, ColdOptions::default)
+            .expect("family")
+    };
+    let largest =
+        |family: &CrossoverFamily| family.orbits.iter().map(|o| o.bar).fold(0.0, f64::max);
+    let quiet = family(0.0);
+    let mut above_the_limit_of_one_orbit = 0;
+    for noise in [3e-4, 1e-3, 2e-3, 3e-3] {
+        let noisy = family(noise);
+        assert_eq!(noisy.orbits.len(), 4, "{noise:e}: {:?}", noisy.refused);
+        above_the_limit_of_one_orbit += usize::from(largest(&noisy) > 1.01e-2);
+        for ratio in [0.6, 0.8, 0.95, 1.0, 1.05, 1.15] {
+            let at =
+                |family: &CrossoverFamily| family.uniform(ratio * case.beta_c).expect("uniform");
+            let (rate, known) = (at(&noisy), at(&quiet));
+            let error = (rate.ln_kappa - known.ln_kappa).abs();
+            let bar = rate.bar.numerical;
+            assert!(error <= bar, "{noise:e}, β/βc {ratio}: {error:e} {bar:e}");
+            assert!(bar >= largest(&noisy));
+            assert!(known.bar.numerical <= 1.5 * largest(&quiet));
+            if ratio == 1.0 {
+                assert!(bar > 1.5 * largest(&noisy), "{noise:e}: {bar:e}");
+            }
+        }
+    }
+    assert!(above_the_limit_of_one_orbit > 0);
+}
+
+/// The search with interpolated Hessians ends on an orbit with other noise. Where
+/// that is more than a single orbit may have, the quieter of two searches counts.
+#[test]
+fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
+    let case = Case::new(gaussian, 0.0, 0.0, 12.0);
+    let system = case.system();
+    let bars = |curvature: ColdCurvature, noise: f64| -> Vec<f64> {
+        let mut surface = Noisy {
+            barrier: Barrier::line(gaussian),
+            noise,
+            since: 0,
+        };
+        let options = || ColdOptions {
+            curvature,
+            ..ColdOptions::default()
+        };
+        let family = CrossoverFamily::new(&mut surface, &system, case.beta_c, options)
+            .unwrap_or_else(|error| panic!("{curvature:?} {noise:e}: {error}"));
+        assert_eq!(family.orbits.len(), 4, "{noise:e}: {:?}", family.refused);
+        family.orbits.iter().map(|orbit| orbit.bar).collect()
+    };
+    for noise in [2e-3, 2.5e-3, 3e-3, 3.5e-3] {
+        let direct = bars(ColdCurvature::Surface, noise);
+        let kept = bars(ColdCurvature::Interpolated, noise);
+        for (direct, kept) in direct.iter().zip(&kept) {
+            assert!(
+                *kept <= direct.max(1.01e-2),
+                "{noise:e}: {kept:e} {direct:e}"
+            );
         }
     }
 }

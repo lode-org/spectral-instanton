@@ -215,6 +215,10 @@ pub struct SectorOptions {
     /// shows, so a table may scatter by more before it is refused, and the noise
     /// may take more of `ln κ`. The bar holds what it shows.
     pub noisy_forces: bool,
+    /// The orbit is one of several behind a fit, such as
+    /// [`crate::CrossoverFamily`]. Noise of the products may then take up to 0.1
+    /// of `ln κ` and not 0.01, because the fit changes by more without the orbit.
+    pub behind_a_fit: bool,
 }
 
 impl SectorOptions {
@@ -222,6 +226,8 @@ impl SectorOptions {
     pub(crate) fn noise_limit(&self) -> f64 {
         if self.noisy_forces {
             NOISY_FORCES_LIMIT
+        } else if self.behind_a_fit {
+            FITTED_NOISE_LIMIT
         } else {
             PRODUCT_NOISE_LIMIT
         }
@@ -344,8 +350,8 @@ pub struct SectorDet {
     /// above this part and the column term.
     pub continuum_estimate: f64,
     /// Part of [`SectorDet::bar`] that the noise of the products sets, at most
-    /// [`PRODUCT_NOISE_LIMIT`]. Zero where the table converged without it and
-    /// no stored Hessian carries it.
+    /// [`PRODUCT_NOISE_LIMIT`] unless [`SectorOptions::behind_a_fit`]. Zero where
+    /// the table converged without it and no stored Hessian carries it.
     pub noise: f64,
     pub products: u64,
     pub levels: usize,
@@ -6073,6 +6079,11 @@ pub const PRODUCT_NOISE_LIMIT: f64 = 1.0e-2;
 /// The same on forces whose noise has lifted the target of the orbit already. The
 /// error is propagated to first order, which says nothing beyond a factor `e`.
 const NOISY_FORCES_LIMIT: f64 = 1.0;
+
+/// The same for one of several orbits behind a fit. The rate of H + CH4 at 300 K
+/// moves by 0.005 without one of its four orbits. Without two it has only the
+/// orbit of the temperature itself, and moves by 0.04.
+const FITTED_NOISE_LIMIT: f64 = 1.0e-1;
 
 /// Levels that are propagated a second time to measure the noise.
 pub(crate) const NOISE_LEVELS: usize = 4;
@@ -12765,5 +12776,17 @@ mod tests {
         assert!(within_noise_limit(3, 0.05, quiet.noise_limit()).is_err());
         assert!(within_noise_limit(3, 0.9, noisy.noise_limit()).is_ok());
         assert!(within_noise_limit(3, 1.1, noisy.noise_limit()).is_err());
+    }
+
+    #[test]
+    fn an_orbit_behind_a_fit_may_carry_more_noise() {
+        let alone = SectorOptions::default();
+        let fitted = SectorOptions {
+            behind_a_fit: true,
+            ..alone
+        };
+        assert!(within_noise_limit(3, 0.02, alone.noise_limit()).is_err());
+        assert!(within_noise_limit(3, 0.02, fitted.noise_limit()).is_ok());
+        assert!(within_noise_limit(3, 0.11, fitted.noise_limit()).is_err());
     }
 }

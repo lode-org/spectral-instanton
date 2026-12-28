@@ -375,6 +375,13 @@ pub enum SectorRefusal {
         roundoff: Option<f64>,
         tol: f64,
     },
+    /// Two forms of one determinant are `apart`, more than their error bars
+    /// `removed` and `expanded` allow, so one of the bars is wrong.
+    FormsApart {
+        apart: f64,
+        removed: f64,
+        expanded: f64,
+    },
     /// The Hessian-vector products carry noise that leaves the logarithm of
     /// the ratio uncertain by up to `bar`, more than a rate may carry.
     ProductNoise { level: usize, bar: f64, limit: f64 },
@@ -1643,6 +1650,16 @@ impl SiError {
             )
     }
 
+    /// Whether noise of the forces can end a calculation this way.
+    pub(crate) fn can_be_noise(&self) -> bool {
+        matches!(
+            self,
+            Self::ColdContinuation(_)
+                | Self::Continuation(_)
+                | Self::Sector(SectorRefusal::ProductNoise { .. })
+        )
+    }
+
     pub fn value(msg: impl Into<String>) -> Self {
         SiError::Value(msg.into())
     }
@@ -2169,6 +2186,14 @@ impl fmt::Display for SectorRefusal {
                 f,
                 "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}: the determinant does not converge with the time step. A corner in the curvature along the orbit can do that, and noise of the forces can hide one from the search. If the products are differences of forces, converge the forces more tightly or make hvp_step_bohr larger",
                 fmt_optional_tolerance(*roundoff)
+            ),
+            SectorRefusal::FormsApart {
+                apart,
+                removed,
+                expanded,
+            } => write!(
+                f,
+                "sector_refusal:forms_apart:apart={apart:.6e}:removed={removed:.6e}:expanded={expanded:.6e}: two forms of the kink-removed determinant are further apart than their error bars allow"
             ),
             SectorRefusal::ProductNoise { level, bar, limit } => write!(
                 f,

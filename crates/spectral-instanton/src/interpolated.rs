@@ -42,6 +42,7 @@ use crate::error::SiError;
 use crate::node_hessians::{noise_in, with_noise, Noise, EXACT};
 use crate::orbit_hessians::{self, LastOrbit, Missed};
 use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::sector_det::SectorOptions;
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
@@ -191,9 +192,18 @@ fn converged<P: Pes>(
             observe(coeff, k_count, map)?;
             session.borrow_mut().measure(coeff, k_count, map, nodes)
         };
+        let determinant = SectorOptions::default();
         let attempt = match start {
-            Some(start) => leave::rate_from(surface, system, beta, &mut pass, start, measure),
-            None => orbit_rate(surface, system, beta, &mut pass, measure),
+            Some(start) => leave::rate_from(
+                surface,
+                system,
+                beta,
+                &mut pass,
+                start,
+                determinant,
+                measure,
+            ),
+            None => orbit_rate(surface, system, beta, &mut pass, determinant, measure),
         };
         searched = pass.curvature;
         match attempt {
@@ -256,11 +266,12 @@ fn charged_noise<P: Pes>(
         return Ok(0.0);
     }
     session.borrow_mut().rewind(true);
-    let priced = orbit_rate(
+    orbit_rate(
         &mut Interpolating(session),
         system,
         beta,
         &mut options.reborrow(false),
+        SectorOptions::default(),
         |_, _, _| {
             session.borrow_mut().on_orbit = true;
             Ok(())
@@ -268,7 +279,7 @@ fn charged_noise<P: Pes>(
     )?;
     // The noise can keep this pass from the last correction of the orbit, and
     // the other parts of its bar are then those of another orbit.
-    let noise = priced.det_noise.unwrap_or(0.0);
+    let noise = session.borrow().charged;
     let counts = noise > NEGLIGIBLE_NOISE * options.ln_kappa_target;
     Ok(if counts { noise } else { 0.0 })
 }
@@ -669,6 +680,8 @@ struct Session<'p, P> {
     determinant_products: u64,
     /// Whether this pass charges the noise of the Hessians.
     priced: bool,
+    /// What the noise added to the bar in this pass.
+    charged: f64,
     /// The surface refused a question about the determinant.
     surface_refused: bool,
 }
@@ -685,6 +698,7 @@ impl<'p, P: Pes> Session<'p, P> {
             on_orbit: false,
             determinant_products: 0,
             priced: false,
+            charged: 0.0,
             surface_refused: false,
         }
     }
@@ -694,6 +708,7 @@ impl<'p, P: Pes> Session<'p, P> {
         self.next = 0;
         self.on_orbit = false;
         self.priced = priced;
+        self.charged = 0.0;
         self.fit.redrawn = None;
     }
 
@@ -885,6 +900,10 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         let session = self.0.borrow();
         let noise = session.fit.noise.filter(|_| session.priced)?;
         Some(noise.size)
+    }
+
+    fn charge_noise(&mut self, noise: f64) {
+        self.0.borrow_mut().charged = noise;
     }
 
     /// The orbit search only: on the orbit the products of the fit are cheaper.

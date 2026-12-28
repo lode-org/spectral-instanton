@@ -1125,27 +1125,30 @@ mod tests {
             .iter()
             .flat_map(|mass| [mass * AMU; 3])
             .collect();
-        for off_axis in [1.0e-6, 1.0e-5, 1.0e-4, 1.2e-3, 9.0e-3] {
-            let start = [-BOND, 0.0, 0.0, 0.0, off_axis, 0.0, BOND, 0.0, 0.0];
-            let found = locate(
-                Target::Saddle,
-                &mut Buckling,
-                &start,
-                &masses,
-                true,
-                false,
-                None,
-                WARM,
-            );
-            let linear = |x: &[f64]| spectral::molecule_is_linear(x, &masses).expect("rank");
-            match found {
-                Err(refusal) => assert!(
-                    refusal.to_string().contains("curves down in 2 directions"),
-                    "{off_axis}: {refusal}"
-                ),
-                Ok(search) => {
-                    let x = search.found.map_or(start.to_vec(), |found| found.x);
-                    assert!(linear(&x), "{off_axis}: {x:?}");
+        for target in [Target::Saddle, Target::Minimum] {
+            for off_axis in [1.0e-6, 1.0e-5, 1.0e-4, 1.2e-3, 9.0e-3] {
+                let start = [-BOND, 0.0, 0.0, 0.0, off_axis, 0.0, BOND, 0.0, 0.0];
+                let found = locate(
+                    target,
+                    &mut Buckling,
+                    &start,
+                    &masses,
+                    true,
+                    false,
+                    None,
+                    WARM,
+                );
+                let linear = |x: &[f64]| spectral::molecule_is_linear(x, &masses).expect("rank");
+                match found {
+                    Err(refusal) if matches!(target, Target::Saddle) => assert!(
+                        refusal.to_string().contains("curves down in 2 directions"),
+                        "{off_axis}: {refusal}"
+                    ),
+                    Err(refusal) => panic!("{off_axis}: {refusal}"),
+                    Ok(search) => {
+                        let x = search.found.map_or(start.to_vec(), |found| found.x);
+                        assert!(linear(&x), "{off_axis}: {x:?}");
+                    }
                 }
             }
         }

@@ -418,7 +418,7 @@ A rate without the rotation, or with one angular momentum, has the rotation at a
 
 With =rotation = true= the partition function of a rigid classical body goes into $k Z$ and into the partition function of the reactant before the inversion. The body in $k Z$ has the moment of inertia of the whole path. The average of these rows over the energy is the rate at a temperature. In the cold take =without_lowest_levels= for it, because the energies closest to the lowest level carry the rate there and their rows are refused as too low for a path.
 
-=angular_momenta = [0, 10, 20]= gives $k(E, J)$. The energy is again the whole one, and $J$ stays the same on the way. The energy moves freely between the vibrations and the $2 J + 1$ levels of the rotation about the body, which are those of a rigid asymmetric top. The $2 J + 1$ directions in space cancel in the rate. The path is that without rotation, so the centrifugal force does not change it. The overlap along the bond of two atoms has this force. The reactant and the product have their lowest level with this $J$, each with the rotation at its own minimum, and an energy below one of them is refused.
+=angular_momenta = [0, 10, 20]= gives $k(E, J)$. The energy is again the whole one, and $J$ stays the same on the way. A linear and a bent structure in one rate have no such row. The energy moves freely between the vibrations and the $2 J + 1$ levels of the rotation about the body, which are those of a rigid asymmetric top. The $2 J + 1$ directions in space cancel in the rate. The path is that without rotation, so the centrifugal force does not change it. The overlap along the bond of two atoms has this force. The reactant and the product have their lowest level with this $J$, each with the rotation at its own minimum, and an energy below one of them is refused.
 
 Symmetry numbers are in no rate of a molecule. The sum over the equivalent crossings contains them.
 
@@ -670,7 +670,39 @@ Rows with the status =ok= were within 0.1. The large values belong to molecules 
 Sometimes the files do not show where the point is, because the surface in these coordinates curves down along a turn. Examples are methyl formate and pairs of molecules that a weak bond holds together. The row then has the rate with the vibrations of the structure and is always =approximate=. Its error lets each vibration that the files do not fix be as low as 10 cm⁻¹. When the Hessian of the file curves down too, there is no error, and for a reactant no rate.
 
 ** Linear molecules
-The command decides from the coordinates in the files whether the minimum and the crossing point are linear, and =modes= in the report has the number of vibrations. A molecule is linear when no atom is further than 5e-6 bohr from the best line through all atoms, and its atoms are then put on this line. Six decimals in ångström or bohr are enough. From there to 0.01 bohr the molecule counts as bent, and =warning= has the distance. A wrong count changes the rate by several percent or more. [[file:limitations.org][The limitations]] have the reasons for these two numbers.
+The command decides from the coordinates in the files whether the minimum and the crossing point are linear, and =modes= in the report has the number of vibrations. A molecule is linear when no atom is further than 5e-6 bohr from the best line through all atoms, and its atoms are then put on this line. Six decimals in ångström or bohr are enough. From there to 0.01 bohr the molecule counts as bent, and =warning= has the distance, unless the rate has a factor for its bend, see below. A wrong count changes the rate by several percent or more. [[file:limitations.org][The limitations]] have the reasons for these two numbers.
+
+*** A linear and a bent structure in one rate
+Acetylene, CO₂ and HCN are linear and can have a bent crossing. The linear structure has one vibration more and one rotation less. One bend of its equal pair becomes the turn about the long axis of the bent one, and the rate has both.
+
+The turn and a harmonic bend describe a bent molecule only when it is far from its line. Closer to it the command takes the bend and the turn together, as the motion of a particle in a plane with the distance $\rho$ from the line and the energy
+
+$$V = \frac{c}{2} \rho^2 + a \rho^4 .$$
+
+- A bent structure has both numbers in its Hessian. The energy at the line is one eighth of the curvature of the bend times $\rho_0^2$. From five times the larger of $k_B T$ and the quantum of the bend on nothing changes.
+- A linear structure has $c$ in its Hessian and not $a$. At a crossing the difference of the two states gives the larger part of $a$: a bend that costs one state more than the other moves the crossing to other bond lengths. The rest comes from the bent reactant.
+- The partition function is that of the quantum levels in the plane, or the classical one where $k_B T$ is above twice the quantum.
+
+The same holds for two bent structures of which one is close to its line. Nothing changes for them when both energies at the line are above three times the larger of $k_B T$ and the quantum of the bend. The two factors nearly cancel, and so do their errors, so the rate has the difference of the two errors. A rate at one energy is an integral over temperatures. Whether it needs the factor is decided once, at the temperature that belongs to the energy. A rate at one energy without =rotation= still has the turn about the long axis when one of the two structures is linear, or when its energy at the line is below one quantum of the bend, because the turn is a part of the bends there.
+
+=near_line= in =channels= has what the rate got at the =reactant= and at the =crossing=. It is absent when nothing changed:
+
+| Field         | Meaning                                                                        |
+|---------------+--------------------------------------------------------------------------------|
+| =barrier_cm1= | Energy at the line above the structure, zero for a linear one.                 |
+| =ln_factor=   | Logarithm of the partition function over that of the harmonic bend and the turn. |
+| =ln_error=    | Its part of the error of the rate.                                             |
+
+The error has half of the logarithm at a bent structure, the part of $a$ that is not known at a linear one, and the change of the two large moments of inertia over the width of the bend. A row whose error from the bends is above a factor of 1.2 is =approximate=. It has no rate and a reason when
+
+- one of these parts changes the rate by more than a factor of 1.6, for example with a very soft bend at a linear structure
+- a structure is so close to its line that its Hessian does not tell whether it is linear or bent
+- one structure is linear and the energy of the bent one falls along a vibration, so its Hessian does not tell how far it is from its line
+- one angular momentum is asked for, because the turn about the axis is a part of the bends of the linear structure
+
+With the integral over [[*The bend of a linear crossing][the bend of a linear crossing]] the crossing has that factor and not this one.
+
+In a test, 48 random models of three atoms had a linear reactant and a bent crossing or the other way round, at 500, 1000 and 2000 K. With heavy atoms 133 of the 144 rows had a rate. All were within 20 % of the classical integral over the bonds and the angle, and the error of each row held it. The other 11 rows had a reason.
 
 ** Equivalent crossings
 A minimum often reaches several crossings that are the same but for the numbers of the atoms or a reflection. The command finds them from the two structures: every rearrangement of atoms of one element that leaves the minimum as it is takes the crossing point to one of them. The rate is the sum over all. The methoxy cation has three, one for each hydrogen atom that stays.
@@ -1088,7 +1120,7 @@ The command walks along the floor of the valley, with all stiff vibrations relax
 - Where nothing stops the bend or the valley ends before, the rate keeps the harmonic bend, and =not_covered= has the reason. The same holds for crossings with different isotopes in them.
 - A row without an instanton rate has no integral, and its classical rate has the harmonic bend.
 - The reactant keeps its harmonic vibrations. In the example its bend leads out of the well, so there is no integral over it, and =reactant= marks the row.
-- A crossing that is not linear, and surfaces that are not from potlibc, keep the harmonic bend.
+- A crossing that is not linear, and surfaces that are not from potlibc, keep the harmonic bend. When only one of the crossing and the reactant is linear, they get the factor of [[*A linear and a bent structure in one rate][a linear and a bent structure]].
 
 ** How far off the example is
 All rows of the example are =approximate=, and the rate at low temperature is too high. The comparison is with the golden-rule sum over the quantum states of both surfaces in all coordinates of the molecule, with the coupling at every geometry and the same harmonic partition function of the reactant. The sum comes from a calculation of this project and not from the literature. It is exact in the coordinates for a molecule that does not rotate, and approximate in how the rotation couples to the bend, so it holds within a factor of about 1.5:

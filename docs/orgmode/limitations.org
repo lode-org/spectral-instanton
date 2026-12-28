@@ -257,6 +257,11 @@ Noise in the forces bends a linear molecule by more than the first limit: with 3
 
 The bend rises when the force at 5 and at 10 times the distance of the noise agrees with its curvature to half of it. A molecule that is really bent by less than the step of a differenced product fails that and is refused. An orbit has the same rule with the softest vibration of the saddle for its bend, and without those two forces. Without noise only the first limit counts. A moment about the line no larger than that noise, and no larger than one millionth of the largest moment, is not a bend either. Beside a bent saddle a moment below one millionth of the smallest one of the saddle is what the search has left, and the orbit is straight. Where the command allows either count, a straight orbit beside a bent saddle, or the reverse, uses the ratio of the two rotational partition functions.
 
+=golden-rule= has no such warning where the rate has a factor for the bend and the turn together, which a structure close to its line gets. It then has the same rate on both sides of the limit. [[file:golden-rule-command.org][The golden-rule command]] says what this factor needs and when a row is refused in place of it.
+
+- The factor belongs to the softest pair of bends only. A molecule of four or more atoms has other bends, which stay harmonic.
+- For acetylene on GFN2-xTB with a made-up product the row at 1000 K has 368 s⁻¹ with an error of 0.44 in the logarithm. The classical integral over both bends times the quantum factors is 569 s⁻¹, at the upper end of this error.
+
 The commands =rate= and =golden-rule= with an engine first move the atoms to the saddle or to the minimum, so a file of theirs can have fewer decimals. A crossing point stays where the file has it. A model of the kind =crossing-point= has moments of inertia and no coordinates, and that of =generic-pes-rate= says itself whether a molecule is linear.
 
 * The cosine route of the companion crate

@@ -527,7 +527,7 @@ mod tests {
             cubic: 0.0,
             quartic: 3e-9,
             taken: 0.0,
-            plane: Some(Plane {
+            plane: Some(super::Plane {
                 ripple: 0.0,
                 start: 0.0,
                 volume: Volume(Vec::new()),
@@ -738,7 +738,7 @@ mod tests {
                 cubic,
                 quartic: 3e-11,
                 taken: 0.0,
-                plane: Some(Plane {
+                plane: Some(super::Plane {
                     ripple,
                     start: 0.3,
                     volume: Volume(vec![-0.004, 0.0, 0.0, 0.001]),

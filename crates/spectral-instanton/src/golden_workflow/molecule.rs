@@ -24,10 +24,11 @@ use super::correlation::{without_free_bends, Correlation};
 use super::fixed_energy::{
     BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter, log_rate,
     near_the_lowest_level, reactant_states, require_bound_energy, require_rotation, separate_levels,
-    settles, thermal_density, Cost, Density, EnergyRecord, NoResult,
-    too_close_for_a_path,
+    settles, thermal_density, too_close_for_a_path, Cost, Density, EnergyRecord, NoResult,
 };
-use super::lowest_levels::{LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes};
+use super::lowest_levels::{
+    CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
+};
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::reach::{ReachRecord, Vibrations};
 use super::turning::{turned_hessian, turned_vector, Frame, Turning};
@@ -118,9 +119,6 @@ const GAPS: usize = 8;
 const CHECK_ERROR: f64 = 1e-6;
 /// Factor between the instanton and the integral over the time from which a rate has a warning.
 const DOUBTFUL_FACTOR: f64 = 1.2;
-/// Temperature in kelvin below which an energy close to the lowest level has no path. In ten minutes
-/// the search for the pyramid had one at 12.6 K and none at 9.4 K.
-const COLDEST_PATH: f64 = 12.0;
 /// Lowest levels and smooth rest over the thermal rate, in either direction, from which on a row at an
 /// energy has a warning.
 const DOUBTFUL_SUM: f64 = 1.15;
@@ -2191,7 +2189,8 @@ impl Molecule {
             let mut solve = |open: Open<'_>| -> Result<Solved, NoResult> {
                 let (channel, above, coldest) = &open?;
                 if let Some(above) = too_close {
-                    return Err(too_close_for_a_path(above));
+                    let known = separate.as_ref().is_some_and(|own| own.smooth.is_some());
+                    return Err(too_close_for_a_path(above, known));
                 }
                 let energy = energy + zero_point;
                 // At one temperature a path has more energy than the reactant, since the rate rises
@@ -2372,9 +2371,6 @@ impl Molecule {
                             ),
                             None => text,
                         });
-                        let apart = separate
-                            .as_ref()
-                            .and_then(|separate| separate.warning.clone());
                         let passages = || (solved.iter().flatten().flatten()).map(|one| &one.passages);
                         let levels = level_scatter
                             .filter(|_| !passages().any(Passages::is_overlap))
@@ -2387,12 +2383,12 @@ impl Molecule {
                                 .chain(states)
                                 .chain(near)
                                 .chain(levels)
-                                .chain(apart)
                                 .chain(unknown_levels)
                                 .chain(interference),
                         )
                     })
                     .into_iter())
+                .chain(separate.as_ref().and_then(|own| own.warning.clone()))
                 .chain(self.almost_linear.clone()),
             ),
             refusal: total.as_ref().err().cloned(),
@@ -3038,7 +3034,7 @@ impl<'a> SeparateLevels<'a> {
             .iter()
             .map(|kind| kind.count as f64);
         let mut levels = Vec::new();
-        let mut parts = Ok([0.0; 2]);
+        let mut parts = Ok(CountedPart::default());
         let mut whole_time = true;
         let mut too_close = None;
         let mut warnings = Vec::new();
@@ -3046,11 +3042,9 @@ impl<'a> SeparateLevels<'a> {
             let (nodes, _) = nodes.as_mut().map_err(|reason| reason.clone())?;
             levels.extend(channel.sharp(count));
             whole_time &= channel.has_whole_time();
-            too_close = too_close.or(channel.too_close(energy, COLDEST_PATH));
+            too_close = too_close.or(channel.too_close(energy));
             let own = channel.smooth_part(nodes, energy);
-            parts = parts.and_then(|parts: [f64; 2]| {
-                own.map(|own| [parts[0] + count * own[0], parts[1] + count * own[1]])
-            });
+            parts = parts.and_then(|parts: CountedPart| own.map(|own| parts.plus(count, own)));
             let far = |misfit: &Misfit| misfit.log_ratio.abs() > ln_certified(DOUBTFUL_SUM);
             warnings.extend(channel.misfit.filter(far).map(|misfit| {
                 format!(
@@ -3062,10 +3056,16 @@ impl<'a> SeparateLevels<'a> {
             }));
         }
         let smooth = match parts {
-            Ok([leading, whole]) => Some(SmoothPart {
-                cumulative_probability: leading,
-                time_integral_factor: (whole_time && leading > 0.0).then(|| whole / leading),
-            }),
+            Ok(part) => {
+                let any = whole_time && part.leading > 0.0;
+                Some(SmoothPart {
+                    cumulative_probability: part.leading,
+                    time_integral_factor: any.then(|| part.whole / part.leading),
+                    ln_error: any
+                        .then(|| part.error / part.leading)
+                        .filter(|error| error.is_finite()),
+                })
+            }
             Err(reason) => {
                 warnings.push(format!(
                     "N(E) without the lowest levels has no number: {reason}"
@@ -3103,11 +3103,20 @@ fn cold_paths<'a>(
         sum.gradients += path.calls.gradients;
         sum.hessians += path.calls.hessians;
         paid.set(sum);
+        let linear = path.dtn.rigid_modes == 5;
+        let turning = |rotor: Result<Rotor, SiError>| {
+            rotor
+                .and_then(|rotor| rotor.log_partition(Rotation::Whole))
+                .map_or(f64::NAN, |log| log(beta))
+        };
         Ok(ThermalNode {
             log: channel.log_internal_flux(&path, beta) + beta * zero_point,
             log_factor: channel.log_time_factor(&path, beta, coupling),
             error: path.error.total().unwrap_or(f64::INFINITY),
-            inertia: path.dtn.moments_path,
+            moments: path.dtn.moments_path,
+            linear,
+            change_of_shape: turning(Rotor::of_moments(path.dtn.moments_path, linear))
+                - turning(Rotor::of_atoms(path.orbit.hop(), &channel.masses)),
         })
     });
     Ok((nodes, cost))

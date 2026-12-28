@@ -569,8 +569,10 @@ fn the_interpolated_determinant_is_opt_in_and_reports_its_estimate() {
         assert!(number(&bar["interpolation"]) <= number(&bar["determinant"]));
         let calls = &interpolated["evaluations"];
         let count = |name: &str| calls[name].as_u64().expect(name);
-        // Two coordinates, and what the search for a jump of the force took.
-        let search = count("determinant_hvps") - 2 * count("interpolation_nodes");
+        // Two coordinates at the nodes and at the 8 places beside them that
+        // measure the noise, and what the search for a jump of the force took.
+        let nodes = 2 * (count("interpolation_nodes") + 8);
+        let search = count("determinant_hvps") - nodes;
         assert!(search <= 20, "{search}");
         assert!(
             calls["determinant_hvps"].as_u64() < direct["evaluations"]["determinant_hvps"].as_u64()

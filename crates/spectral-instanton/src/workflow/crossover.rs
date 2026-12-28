@@ -14,7 +14,7 @@ use super::{
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
 use crate::held::FreeCoordinates;
-use crate::uniform_rate::crossover_beta_of;
+use crate::uniform_rate::{crossover_beta_of, known_saddle};
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
     OwnOrbit, Pes, SiError, KB_DEFAULT,
@@ -408,6 +408,8 @@ pub(super) fn plain(row: &RateRecord) -> Option<Estimate> {
 /// finished before the first call here, so their values do not depend on it,
 /// also on a surface that learns from its calls.
 ///
+/// `saddle` keeps the mass-weighted Hessian of the saddle.
+///
 /// `lost_to_noise` marks the rows whose own search ended in noise of the forces.
 /// The orbits near the crossover are searched for on the same forces, and took
 /// five times the calls to end the same way.
@@ -420,6 +422,7 @@ pub(super) fn add_uniform<P: Pes>(
     options: impl Fn() -> ColdOptions<'static>,
     mut orbits: Vec<Option<ColdRate>>,
     lost_to_noise: &[bool],
+    saddle: &mut Option<Vec<f64>>,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) {
@@ -428,10 +431,11 @@ pub(super) fn add_uniform<P: Pes>(
     }
     let started = Instant::now();
     let mut summary = CrossoverSummary::default();
-    let (beta_c, calls) = counted(pes, monitor, |pes| crossover_beta_of(pes, system));
+    let (found, calls) = counted(pes, monitor, |pes| known_saddle(pes, system, saddle));
     summary.evaluations = calls;
-    let beta_c = match beta_c {
-        Ok(beta_c) => beta_c,
+    let found = found.and_then(|modes| Ok((crossover_beta_of(&modes)?, modes)));
+    let (beta_c, modes) = match found {
+        Ok(found) => found,
         Err(error) => {
             let reason = error.to_string();
             for row in &mut report.results {
@@ -464,7 +468,7 @@ pub(super) fn add_uniform<P: Pes>(
         })
         .then(|| {
             let (family, calls) = counted(pes, monitor, |pes| {
-                CrossoverFamily::new(pes, system, beta_c, &options)
+                CrossoverFamily::of_saddle(pes, system, &modes, &options, None)
             });
             summary.count(calls);
             family.map_err(|error| error.to_string())
@@ -557,7 +561,7 @@ pub(super) fn add_uniform<P: Pes>(
                         _ => &[],
                     };
                     let (closer, calls) = counted(pes, monitor, |pes| {
-                        CrossoverFamily::closer(pes, system, beta_c, &options, known)
+                        CrossoverFamily::of_saddle(pes, system, &modes, &options, Some(known))
                     });
                     summary.count(calls);
                     let closer = closer.ok();

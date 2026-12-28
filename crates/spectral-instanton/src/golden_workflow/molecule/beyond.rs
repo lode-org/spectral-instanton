@@ -275,7 +275,7 @@ impl Channel<'_> {
             let harmonic = || -> Option<f64> {
                 // Where the product bends down, its harmonic surface takes the molecule away for
                 // good, and the product itself holds it.
-                let (correlation, time) = fixed.as_ref().filter(|_| check.held_return.is_none())?;
+                let (correlation, time) = fixed.as_ref().filter(|_| check.held.is_none())?;
                 let one = Carried::new(correlation, *time, None)?;
                 let all = one
                     .correlation

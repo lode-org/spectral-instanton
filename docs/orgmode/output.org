@@ -29,7 +29,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =provenance=     | object         | See below.                                                                                    |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
 | =results=        | array          | One row per temperature, in the order evaluated.                                              |
-| =bar_leaves_out= | string         | What no bar of =recommended=, =uniform= or a rate constant has a part for: the anharmonicity of the modes across the path, other than how their zero-point energy moves the path. Absent when only the path itself can move, and in a run without a rate. |
+| =bar_leaves_out= | string         | What no bar of =recommended=, =uniform= or a rate constant has a part for: the anharmonicity of the modes across the path, other than how their zero-point energy moves the path and what the ones softer than the barrier do at the saddle. Absent when only the path itself can move, and in a run without a rate. |
 | =rate_constant=  | object         | See below. Only with =[rate_constant]= in the configuration, for a =rate= or =scan= with at least one =ok= row.|
 
 ** =charge=
@@ -220,7 +220,9 @@ A saddle or a reactant that is almost linear has a warning too, see [[file:limit
 
 Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set where the error of the products is unknown, see [[*=stopping_bar=][stopping_bar]]. It is also set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
 
-At and above the crossover the warning is set where the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.
+The bar of a recommended uniform rate contains what the soft modes do at the saddle, =uniform.bar.soft_modes=, and the warning gives that size. Below the crossover a mode can be softer on the orbit than at the saddle, and the bar does not contain the difference.
+
+At and above the crossover the warning is set where that size is above 0.1 and the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.
 
 Where the orbit and the saddle are not both straight or both bent and =straightening= has no =shift=, the warning gives the reason. The rate is then too high close to the temperature where the orbit straightens, and nothing measures by how much.
 
@@ -260,11 +262,12 @@ No rate is changed where =level_bar_hartree= is =kT= or more. Many fitted surfac
 |---------------------+--------------------------------------------------------------------------------------------------------------------------------------------|
 | =ln_kappa=          | The uniform =ln κ=, or null.                                                                                                               |
 | =zero_point_push=   | How much of =ln_kappa= is that term. It is above zero only where a mode is so much stiffer along the orbit that the usual formula fails by more than its bar. Take it off before you add an anharmonic correction of second order, which has the same term. =[anharmonic]= does so. |
-| =bar.total=         | The sum of the five parts below.                                                                                                           |
+| =bar.total=         | The sum of the six parts below. |
 | =bar.next_order=    | The first correction in =ħ= along the path, which the formula leaves out: twice its mean over the energies up to the top of the barrier, or that mean plus the value at the energy of the orbit where the row used its own orbit. |
 | =bar.continuation=  | Change when the orbits are continued to or past the crossover by another model. Three times that where the row used its own orbit. Where a mode across the path is much stiffer along the orbits than at the saddle, also the change when the modes are classical and the distance between two forms of the formula. |
 | =bar.orbits=        | Largest change when one of the orbits is left out. Zero where the row used its own orbit.                                                  |
 | =bar.zero_point_push= | What the zero-point energy of the modes across the path leaves open below the crossover. It changes the path, and the usual formula leaves that out. This is the distance from the rate that has it, or the size of the term where =ln_kappa= has it. Below half of the crossover temperature it is never less than that size where a mode is stiffer along the orbit. Zero at and above the crossover. |
+| =bar.soft_modes=    | What the modes across the path that are softer than the barrier can do to =ln κ= at the saddle. The formula has them harmonic. This is the sum of two sizes: what its own potential does, to fourth order and with the volume of the rotations, and what changes when it does not follow the path. It is in the bar of a recommended uniform rate and not in the value. The bar of a recommended plain rate leaves it out. The bar of a rate with the integral over the bend has it too, because the formula and that integral share a part. Null where only the path itself can move. Null without =bar.total= where the forces next to the saddle did not give it; the uniform rate then has no bar. |
 | =bar.numerical=     | What the numerical errors of the orbit or orbits make of the rate. The formula magnifies noise of the forces next to the crossover, up to 2.6 times for H + CH_4. It is never below the largest bar of an orbit. It includes =stopping_bar.products= where the row has that, also when the row used the four orbits.  |
 | =temperature_ratio= | Temperature over the crossover temperature.                                                                                                |
 | =evaluations=       | Gradients, products and whole Hessians of this row on top of =evaluations= and =crossover.evaluations=. |
@@ -482,7 +485,8 @@ reactant_level_mean_energy_hartree, reactant_level_spread_hartree,
 reactant_level_shift, reactant_level_bar_threshold,
 reactant_level_bar_orbits, reactant_level_bar_level,
 reactant_level_bar_first_order, reactant_level_refusal, charge,
-charge_note, bar_energies, force_noise, force_noise_allowed
+charge_note, bar_energies, force_noise, force_noise_allowed,
+uniform_bar_soft_modes
 #+end_src
 
 With =[rate_constant]= these follow:

@@ -236,25 +236,24 @@ fn the_rate_settles_with_the_number_of_modes() {
 
 #[test]
 fn a_row_without_a_useful_error_is_refused() {
-    let report = debye("moved-line", 14, [50.0, 20.0, 2.0], &[1.778]);
+    // log10(k beta hbar) from the hierarchical equations of motion. Another line between fast and
+    // slow modes leaves less than 2 k_B T of a barrier in the first bath.
+    for (name, parts, factor, exact) in [
+        ("moved-line", [50.0, 20.0, 2.0], 1.778, -1.302),
+        ("half-the-cutoff", [50.0, 10.0, 4.0], 2.4, -1.548),
+    ] {
+        let report = debye(name, 14, parts, &[factor]);
+        let row = &report["results"][0];
+        assert_eq!(row["status"], "ok", "{row}");
+        let distance = (number(row, "log10_reduced_rate") - exact).abs();
+        assert!(distance < number(row, "log10_error"), "{row}");
+    }
+
+    let report = debye("wide-error", 14, [50.0, 10.0, 8.0], &[3.2]);
     let row = &report["results"][0];
     assert_eq!(row["status"], "refused");
     assert!(row["rate_per_s"].is_null() && row["log10_error"].is_null());
     let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("the line between fast and slow modes"),
-        "{reason}"
-    );
-
-    // log10(k beta hbar) is -1.548 in the hierarchical equations of motion.
-    let report = debye("half-the-cutoff", 14, [50.0, 10.0, 4.0], &[2.4]);
-    let row = &report["results"][0];
-    assert_eq!(row["status"], "ok", "{row}");
-    let distance = (number(row, "log10_reduced_rate") + 1.548).abs();
-    assert!(distance < number(row, "log10_error"), "{row}");
-
-    let report = debye("wide-error", 14, [50.0, 10.0, 8.0], &[3.2]);
-    let reason = report["results"][0]["refusal"]["reason"].as_str().unwrap();
     assert!(
         reason.contains("the estimated error of the log10"),
         "{reason}"
@@ -418,6 +417,48 @@ fn states_that_are_not_quadratic_keep_the_instanton() {
     assert!(cell("warning").contains("comes back"), "{table}");
 }
 
+/// The bath of 14 vibrations opens the gap, and one more with the frequency `k_B T` moves the
+/// coupling alone, by 0.4 of its value as the root of the mean square. The exact rates are from
+/// hierarchical equations of motion.
+#[test]
+fn a_vibration_that_moves_the_coupling_alone_is_in_the_error() {
+    let path = folder("moving-coupling").join("config.toml");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let file = file.join("testdata/bath_with_a_moving_coupling.json");
+    let masses = [1.0; 15];
+    let text = format!(
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            coupling_factors = [0.1, 1.0, 2.0, 3.0]
+            [system]
+            name = "bath with one more vibration that moves the coupling"
+            [model]
+            kind = "diabatic"
+            masses_amu = {masses:?}
+            [model.states]
+            kind = "polynomial"
+            file = {file:?}
+            reactant = "r"
+            product = "p"
+        "#
+    );
+    std::fs::write(&path, text).unwrap();
+    let report = report(&any_coupling(&path, &[]));
+    let rows = report["results"].as_array().unwrap();
+    let exact = [-5.548, -3.562, -2.914, -2.419];
+    assert_eq!(rows.len(), exact.len());
+    for (row, exact) in rows.iter().zip(exact) {
+        let off = number(row, "log10_reduced_rate") - exact;
+        assert!(off.abs() < number(row, "log10_error"), "{exact} {row}");
+    }
+    // The golden rule at the hop is too small by the mean square of the coupling.
+    let change = number(&rows[0]["errors"], "coupling_change");
+    assert!((change - 1.16_f64.log10()).abs() < 1e-3, "{change}");
+    let off = exact[0] - number(&rows[0], "log10_reduced_rate");
+    assert!(off > 0.5 * change, "{off} {change}");
+}
+
 #[test]
 fn the_sign_of_the_coupling_does_not_matter() {
     let factors = (FACTORS, "coupling_factors = [0.1, 1.0]");
@@ -439,24 +480,15 @@ fn the_sign_of_the_coupling_does_not_matter() {
 
 #[test]
 fn a_row_without_one_of_the_limits_is_refused() {
-    let config = bath(
-        "no-barrier",
-        &[(FACTORS, "coupling_factors = [20.0, 40.0]")],
-    );
+    let config = bath("no-barrier", &[(FACTORS, "coupling_factors = [40.0]")]);
     let output = any_coupling(&config, &[]);
     assert_eq!(output.status.code(), Some(3));
-    for (row, message) in report(&output)["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(["barrier on the lower adiabatic surface is 1.67", "no "])
-    {
-        assert_eq!(row["status"], "refused");
-        assert!(row["rate_per_s"].is_null() && row["log10_error"].is_null());
-        let reason = row["refusal"]["reason"].as_str().unwrap();
-        assert!(reason.contains(message), "{reason}");
-        assert!(number(row, "log10_golden_rule") < 0.0);
-    }
+    let row = &report(&output)["results"][0];
+    assert_eq!(row["status"], "refused");
+    assert!(row["rate_per_s"].is_null() && row["log10_error"].is_null());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("no "), "{reason}");
+    assert!(number(row, "log10_golden_rule") < 0.0);
 
     let inverted = [
         (DRIVING_FORCE, "driving_force_kcal_mol = 50.0"),
@@ -467,6 +499,20 @@ fn a_row_without_one_of_the_limits_is_refused() {
     let table = String::from_utf8_lossy(&output.stdout);
     assert!(table.starts_with("system,command,model,modes,temperature_k,coupling_factor"));
     assert!(table.contains("inverted regime"), "{table}");
+}
+
+/// The exact rate is from hierarchical equations of
+/// motion.
+#[test]
+fn a_low_barrier_of_many_modes_has_its_exact_rate_inside_the_error() {
+    let report = debye("low-barrier", 14, [40.0, 10.0, 4.0], &[5.62]);
+    let rows = report["results"].as_array().unwrap();
+    for (row, exact) in rows.iter().zip([-0.325]) {
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["lower_surface_method"], "low-barrier", "{row}");
+        let distance = (number(row, "log10_reduced_rate") - exact).abs();
+        assert!(distance < number(row, "log10_error"), "{exact}: {row}");
+    }
 }
 
 /// The shipped states with a crossing next to a barrier, with the tilt of the wells and the

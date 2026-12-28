@@ -8,6 +8,7 @@ mod error;
 mod flux_side;
 mod levels;
 mod limits;
+mod low_barrier;
 mod paths;
 mod predissociation;
 mod propagator;

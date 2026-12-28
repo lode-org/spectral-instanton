@@ -859,6 +859,9 @@ struct OverLowBarrier {
 /// the two differ by more than both errors, except for a rate more than [`FAILED`] times off the
 /// transmission. No reactant behind so low a barrier has such a rate. A dividing
 /// surface at a given place keeps its own rate.
+///
+/// Without a barrier a rate of the solver stays too: where the states cross close to the minimum
+/// of the reactant, a coupling far below `k_B T` removes the barrier, and the golden rule holds.
 fn over_a_low_barrier(
     model: &Model,
     beta: f64,

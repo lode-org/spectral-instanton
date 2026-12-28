@@ -8661,6 +8661,57 @@ mod tests {
         report
     }
 
+    /// The proton model with a step of the energy that its forces do not have.
+    struct SteppedWell(crate::CoupledWell);
+
+    impl Pes for SteppedWell {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::PesDeriv {
+            let mut out = self.0.evaluate(xs, n, d, deriv);
+            for (energy, x) in out.energy.iter_mut().zip(xs.chunks(d)) {
+                *energy += if x[0] > 0.3 { 2.0e-5 } else { 0.0 };
+            }
+            out
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::DirectionalProduct, SiError> {
+            self.0.directional(x, v)
+        }
+    }
+
+    #[test]
+    fn the_uniform_rate_has_the_error_of_the_energies_once() {
+        let mut pes = SteppedWell(crate::CoupledWell::new(1.0));
+        let geometry = Geometry {
+            symbols: vec!["H".to_string()],
+            coordinates_bohr: vec![0.0, 0.0],
+            masses_au: crate::coupled_masses(),
+            cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            fixed: vec![false; 2],
+        };
+        let energy = pes.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let mut config = proton("");
+        config.uniform = Some(true);
+        let mut report = report_of(measurement_row("ok", None));
+        report.results.clear();
+        let command = WorkflowCommand::Rate;
+        run_generic(&config, command, &geometry, energy, &mut pes, &mut report);
+        let row = &report.results[0];
+        let energies = row.stopping_bar.energies.expect("the step of the energy");
+        let orbit = row.stopping_bar.total.expect("bar");
+        let uniform = row.uniform.as_ref().expect("uniform rate");
+        let uniform = uniform.bar.numerical.expect("numerical bar");
+        assert!(energies > 0.5 * orbit, "{energies:e} {orbit:e}");
+        assert!(
+            (uniform - orbit).abs() < 0.1 * energies,
+            "{uniform:e} {orbit:e} {energies:e}"
+        );
+    }
+
     #[test]
     fn forces_that_are_too_noisy_for_the_target_are_named_in_the_row() {
         let clean = noisy_report("", 0.0);

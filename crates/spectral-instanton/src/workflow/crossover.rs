@@ -827,7 +827,10 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         }
         or_straightened(row, best)
     });
-    let warnings = [determinant_warning(row), soft_mode_warning(config, row, counts)];
+    let warnings = [
+        determinant_warning(row),
+        soft_mode_warning(config, row, counts),
+    ];
     let warnings: Vec<String> = warnings.into_iter().flatten().collect();
     row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     charge_soft_modes(row);

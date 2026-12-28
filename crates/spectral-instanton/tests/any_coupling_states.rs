@@ -117,6 +117,10 @@ fn a_debye_bath_has_its_exact_rates_inside_the_error_bars() {
         assert!(share > 0.02 && share < 0.2, "{row}");
         assert!(number(row, "fast_mode_factor") < 1.0);
     }
+    // With the growth of the lower surface alone it is 0.19 too large.
+    let distance = number(&rows[1], "log10_reduced_rate") - exact[1];
+    assert!(distance.abs() < 0.13, "{distance}");
+    assert!(number(&rows[1], "log10_thermal_growth") > 0.05);
 }
 
 #[test]

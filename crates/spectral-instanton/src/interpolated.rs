@@ -713,7 +713,8 @@ impl HessianTable {
         })
     }
 
-    /// How far past `[-1, 1]` the table may be read.
+    /// How far past its first and last point the table may be read, in half the
+    /// distance between these two.
     ///
     /// The values at the points have the largest effect on the value at `1 + e`
     /// when they alternate in sign, and their polynomial is then the Chebyshev
@@ -729,12 +730,15 @@ impl HessianTable {
     /// past the end of the path. A Hessian that stays constant there has a kink
     /// in time, and the grids of the determinant do not converge on one.
     fn at_or_past_the_end(&self, place: f64) -> Result<Vec<f64>, SiError> {
-        let past = place.abs() - 1.0;
+        let (Some(high), Some(low)) = (self.nodes.first(), self.nodes.last()) else {
+            return self.at(place);
+        };
+        let past = (place - high).max(low - place) / (0.5 * (high - low));
         if past > self.reach() {
             return Err(SiError::coarse(format!(
-                "the determinant moved the orbit, and it turns {past:.1e} of half the path length \
-                 past the {} points where the Hessians were measured. They can be extrapolated by \
-                 {:.1e}; use the direct determinant",
+                "the determinant moved the orbit, and it turns past the {} points where the \
+                 Hessians were measured, by {past:.1e} of half the path between them. They can be \
+                 extrapolated by {:.1e}; use the direct determinant",
                 self.nodes.len(),
                 self.reach()
             )));
@@ -1970,6 +1974,49 @@ mod tests {
                     assert!(refusal.contains("use the direct determinant"), "{refusal}");
                 }
             }
+        }
+    }
+
+    /// A short piece beside a corner has its points closer together, and what
+    /// they say of a place past the end gets worse in a shorter distance.
+    #[test]
+    fn a_short_piece_is_read_past_its_end_by_its_own_length() {
+        // x = cos φ, so the path starts at x = 1.
+        let map = ChirpMap::plain(0.5 * PI).expect("map");
+        let path = Path::new(&[1.0], &[0.0, 1.0], 2, map, LENGTH_SAMPLES, PATH_CELLS);
+        let path = path.expect("path");
+        let points = POINTS_BESIDE_CORNERS;
+        let sign = |j: usize| if j % 2 == 0 { 1.0 } else { -1.0 };
+        let steepest: Vec<Vec<f64>> = (0..points).map(|j| vec![sign(j)]).collect();
+        let hessian = |u: f64| 1.0 + u + u * u * u;
+        let degree = (points - 1) as f64;
+        for (corner, side) in [(0.96, 1.0), (-0.96, -1.0), (0.96, -1.0)] {
+            let half = 0.5 * (1.0 - corner * side);
+            let place = |reaches: f64| side * (1.0 + reaches * half * 2.0 / (degree * degree));
+            let read = |fit: &mut Course, reaches: f64| {
+                let found = fit.product(&path, &[-place(reaches)], &[1.0]);
+                found.map(|product| product.expect("on the path")[0])
+            };
+            let mut fit = Course::new(&[corner], &[steepest.clone(), steepest.clone()]);
+            let fit = fit.as_mut().expect("tables");
+            for reaches in [0.0, 0.5, 0.9] {
+                let found = read(fit, reaches).expect("a Hessian");
+                assert!(found.abs() < 2.0_f64.cosh(), "{corner} {reaches}: {found}");
+            }
+            for reaches in [1.1, 3.0, 40.0] {
+                let refusal = read(fit, reaches).expect_err("too far").to_string();
+                assert!(refusal.contains("use the direct determinant"), "{refusal}");
+            }
+            let smooth = [0, 1].map(|piece| {
+                let points = points_of(&[corner], piece, points).into_iter();
+                points.map(|u| vec![hessian(u)]).collect()
+            });
+            let mut fit = Course::new(&[corner], &smooth).expect("tables");
+            let miss = (read(&mut fit, 0.9).expect("a Hessian") - hessian(place(0.9))).abs();
+            assert!(
+                miss < 0.02 * (place(0.9).abs() - 1.0),
+                "{corner} {side}: {miss:e}"
+            );
         }
     }
 

@@ -44,6 +44,7 @@ const POINTS: usize = 2000;
 const NEXT_TO_CROSSOVER: f64 = 1.0 - 1e-6;
 /// Largest `1/A` that is the rounding of a mode that does not follow the path.
 const UNCOUPLED: f64 = 1e-6;
+const NOT_FINITE: &str = "the integral over the potential of a soft mode is not finite";
 
 #[derive(Clone, Debug)]
 struct Mode {
@@ -225,7 +226,6 @@ impl LooseModes {
         let inverse = |quartic: f64| quartic / (4.0 * self.beta_c * self.omega.powi(4));
         let mut sum = 0.0;
         for mode in &self.modes {
-            let x = 0.5 * beta * mode.curvature.sqrt();
             let mut size = mode.shift(beta).abs();
             if inverse(mode.taken) > UNCOUPLED {
                 if inverse(self.quartic) <= UNCOUPLED {
@@ -238,14 +238,24 @@ impl LooseModes {
                     - self.at_top(ratio, self.quartic + mode.taken)?;
                 size += change.abs();
             }
-            sum += size * x / x.sinh();
+            sum += without_zero_point(size, beta, mode);
         }
         if sum.is_finite() {
             Ok(sum)
         } else {
-            Err(SiError::runtime(
-                "the integral over the potential of a soft mode is not finite",
-            ))
+            Err(SiError::runtime(NOT_FINITE))
+        }
+    }
+
+    /// Size 1 alone: what the potential of the modes and the rotations along them do
+    /// to a rate without tunnelling.
+    pub fn at_saddle(&self, beta: f64) -> Result<f64, SiError> {
+        let part = |mode: &Mode| without_zero_point(mode.shift(beta).abs(), beta, mode);
+        let sum: f64 = self.modes.iter().map(part).sum();
+        if sum.is_finite() {
+            Ok(sum)
+        } else {
+            Err(SiError::runtime(NOT_FINITE))
         }
     }
 
@@ -256,6 +266,12 @@ impl LooseModes {
         let pair = PI * ratio / (PI * ratio).sin() * PI.sqrt() * phi;
         Ok(pair.ln() + ln_erfcx(phi)?)
     }
+}
+
+/// `size` by `x / sinh x` of the mode.
+fn without_zero_point(size: f64, beta: f64, mode: &Mode) -> f64 {
+    let x = 0.5 * beta * mode.curvature.sqrt();
+    size * x / x.sinh()
 }
 
 impl Mode {
@@ -419,6 +435,7 @@ mod tests {
                 (found + share(ratio) * expected).abs() < 1e-5,
                 "{found} {expected}"
             );
+            assert_eq!(own.at_saddle(beta).unwrap(), found);
         }
     }
 

@@ -443,7 +443,9 @@ pub struct RateRecord {
     pub temperature_k: f64,
     /// `ok` when the row has a rate, plain or uniform, and `noise-limited` when
     /// noise of the forces keeps that rate from the `certified` that was asked
-    /// for. [`StoppingBar::above_target`] then has the reason.
+    /// for. [`StoppingBar::above_target`] then has the reason. `uncertain` when
+    /// the run could not measure the error of the approximation, see
+    /// [`RateRecord::warning`].
     pub status: &'static str,
     /// The value to use, and why.
     pub recommended: Option<Recommendation>,
@@ -503,6 +505,10 @@ pub struct RateRecord {
 /// `status` of a row with a rate that noise of the forces keeps from the
 /// `certified` that was asked for.
 const NOISE_LIMITED: &str = "noise-limited";
+
+/// `status` of a row with a rate and no measure of its error but the size of the
+/// tunnelling itself.
+const UNCERTAIN: &str = "uncertain";
 
 /// What noise of the forces keeps from the accuracy `asked`, and the way out.
 fn too_noisy(size: f64, allowed: f64, asked: &str) -> String {

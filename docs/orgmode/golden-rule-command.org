@@ -1033,7 +1033,7 @@ k = \frac{2 \pi}{\hbar Z} \sum_n e^{-\beta E_n} \left| \langle \psi_{E_n} | \Del
 \qquad
 Z = \sum_n e^{-\beta E_n} ,
 \]
-with the levels $\phi_n$ of the whole reactant state and the product $\psi_E$ normalized in energy. The coupling is in the integral at every geometry. Its estimated error is below 1 %, or =exact_refusal= says why there is no exact rate. The other rates use the harmonic vibrations at the minimum for $Z$.
+with the levels $\phi_n$ of the whole reactant state and the product $\psi_E$ normalized in energy. The coupling is in the integral at every geometry. The sum goes to at least 40 $k_B T$ above the crossing, and on until the levels above could add at most about $10^{-5}$ of the rate. Behind a high barrier these levels can carry the whole rate. The estimated error is below 1 %, or =exact_refusal= says why there is no exact rate. The other rates use the harmonic vibrations at the minimum for $Z$.
 
 | Mass, u | Temperature | Instanton over exact rate |
 |---------+-------------+---------------------------|

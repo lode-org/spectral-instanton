@@ -825,7 +825,8 @@ struct Session<'p, P> {
     priced: bool,
     /// What the noise added to the bar in this pass.
     charged: f64,
-    /// The surface refused a question about the determinant.
+    /// The surface refused a question about the determinant, or answers with
+    /// another step from now on.
     surface_refused: bool,
 }
 
@@ -969,6 +970,22 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
 
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         self.0.borrow_mut().surface.check_orbit(at)
+    }
+
+    /// The Hessians of the fit are made of the products of the surface, so
+    /// different steps of those scatter in it too. No more points are measured
+    /// after that: their Hessians would have another step than the rest.
+    ///
+    /// A rate with fewer Hessians may fail while the one with all of them holds,
+    /// so its table keeps the step.
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        let session = &mut *self.0.borrow_mut();
+        if session.fit.coarser.is_some() {
+            return Ok(false);
+        }
+        let shorter = session.surface.shorten_a_mixed_step()?;
+        session.surface_refused |= shorter;
+        Ok(shorter)
     }
 
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
@@ -1135,6 +1152,15 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
     }
 }
 
+/// Lets `ask` question the wrapper around `surface`, which has no orbit yet.
+#[cfg(test)]
+pub(crate) fn ask_the_wrapper<P: Pes>(surface: &mut P, ask: impl FnOnce(&mut dyn Pes)) {
+    ask(&mut Interpolating(&RefCell::new(Session::new(
+        surface,
+        &[],
+    ))));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1250,6 +1276,38 @@ mod tests {
             );
             assert!(surface.products < products);
         });
+    }
+
+    /// A surface that can always take a shorter step, and how often it did.
+    struct Shortened(u32);
+
+    impl Pes for Shortened {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            unreachable!()
+        }
+
+        fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+            self.0 += 1;
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn a_table_with_fewer_hessians_keeps_the_step() {
+        let mut surface = Shortened(0);
+        let session = RefCell::new(Session::new(&mut surface, &[1.0]));
+        session.borrow_mut().fit.coarser = Some(Course::default());
+        let shortens = || {
+            Interpolating(&session)
+                .shorten_a_mixed_step()
+                .expect("an answer")
+        };
+        assert!(!shortens());
+        assert!(!session.borrow().surface_refused);
+        session.borrow_mut().rewind(false);
+        assert!(shortens());
+        assert!(session.borrow().surface_refused);
+        assert_eq!(surface.0, 1);
     }
 
     #[test]

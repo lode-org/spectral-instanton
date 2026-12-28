@@ -1960,8 +1960,9 @@ mod tests {
         assert!(stretch_at_rest(&mut surface, 0.01).is_err());
     }
 
-    #[test]
-    fn a_last_step_counts_in_every_weight_of_its_own_ring_and_in_no_other() {
+    /// The noise that each of two weights counts, of the ring of a noisy search
+    /// or of one that was found before it without noise.
+    fn noise_of_two_weights(of_the_noisy_ring: bool) -> [f64; 2] {
         let x = [
             [0.0; 3],
             [SIDE, 0.0, 0.0],
@@ -1985,10 +1986,6 @@ mod tests {
         let mut ring = Ring::new(&mut surface, &system, 1000.0, 1);
         let start: Vec<f64> = x.iter().zip(&ring.root).map(|(x, r)| x * r).collect();
         let quiet = ring.relax(start.clone()).expect("a saddle");
-        ring.surface().noise = 1e-7;
-        let noisy = ring.relax(start).expect("a saddle");
-        assert!(ring.before_last_step(&noisy).is_some());
-
         let block = ring.blocks(&quiet).expect("block").remove(0);
         let (_, vectors) = linalg::eigh(&block, 9).expect("modes");
         // The two vibrations above the rigid motions.
@@ -1997,12 +1994,26 @@ mod tests {
             .flat_map(|row| row[7..].iter().copied())
             .collect();
         let frame = ring.frame(quiet.clone(), plane).expect("frame");
-        assert_eq!(ring.noise, 0.0);
-        for held in [true, false] {
+
+        ring.surface().noise = 1e-7;
+        let noisy = ring.relax(start).expect("a saddle");
+        let y = if of_the_noisy_ring { noisy } else { quiet };
+        [true, false].map(|held| {
             ring.noise = 0.0;
-            ring.weight(&noisy, &frame, held).expect("weight");
-            assert!(ring.noise > 1e-12, "{held}");
-        }
+            ring.weight(&y, &frame, held).expect("weight");
+            ring.noise
+        })
+    }
+
+    #[test]
+    fn the_last_step_of_a_noisy_search_counts_in_every_weight_of_its_ring() {
+        let noise = noise_of_two_weights(true);
+        assert!(noise.iter().all(|noise| *noise > 1e-12), "{noise:?}");
+    }
+
+    #[test]
+    fn the_last_step_of_a_noisy_search_does_not_count_for_another_ring() {
+        assert_eq!(noise_of_two_weights(false), [0.0; 2]);
     }
 
     #[test]

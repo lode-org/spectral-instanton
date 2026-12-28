@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::cbe::{saddle_modes, SaddleModes};
 use crate::held::FreeCoordinates;
-use crate::line::straighten;
+use crate::line::{onto_line, straighten};
 use crate::spectral::{self, ExternalMotion};
 use crate::units::BOHR_TO_ANGSTROM;
 use crate::{Pes, Phase, SiError};
@@ -489,6 +489,10 @@ pub(crate) fn locate<P: Pes>(
         }
         for (value, moved) in x.iter_mut().zip(&step) {
             *value += moved;
+        }
+        if frame == (ExternalMotion::Molecule { linear: true }) {
+            // No force bends a line of atoms, so only noise can have done it.
+            onto_line(&mut x)?;
         }
         if converged {
             best = (offset, x.clone(), energy);
@@ -1096,6 +1100,94 @@ mod tests {
 
         fn has_directional_second_derivative(&self) -> bool {
             false
+        }
+    }
+
+    /// Three atoms on a line that the outer springs keep straight, with an error
+    /// of up to `noise` in every component of the force.
+    struct Taut {
+        noise: Rough,
+    }
+
+    impl Pes for Taut {
+        fn evaluate(&mut self, x: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            let mut energy = 0.0;
+            let mut gradient = vec![0.0; 9];
+            for (i, j) in [(0, 1), (1, 2)] {
+                let apart = difference(&x[3 * i..3 * i + 3], &x[3 * j..3 * j + 3]);
+                let distance = longest(&apart);
+                energy += 0.2 * (distance - BOND).powi(2);
+                for (axis, value) in apart.iter().enumerate() {
+                    let force = 0.4 * (distance - BOND) * value / distance;
+                    gradient[3 * i + axis] += force;
+                    gradient[3 * j + axis] -= force;
+                }
+            }
+            for axis in 0..3 {
+                let bend = x[axis] + x[6 + axis] - 2.0 * x[3 + axis];
+                energy += 0.005 * bend * bend;
+                for (atom, share) in [(0, 1.0), (1, -2.0), (2, 1.0)] {
+                    gradient[3 * atom + axis] += 0.01 * share * bend;
+                }
+            }
+            for (at, value) in gradient.iter_mut().enumerate() {
+                *value += self.noise.error(x, at as u64);
+            }
+            PesDeriv {
+                energy: vec![energy],
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut at = |step: f64| {
+                let x: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + step * v).collect();
+                self.evaluate(&x, 1, 9, 1).gradient.expect("gradient")
+            };
+            let (plus, minus) = (at(5.0e-3), at(-5.0e-3));
+            Ok(difference(&plus, &minus)
+                .iter()
+                .map(|change| change / 1.0e-2)
+                .collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn noise_of_the_forces_does_not_bend_a_straight_molecule() {
+        let masses: Vec<f64> = [1.0, 12.0, 1.0]
+            .iter()
+            .flat_map(|mass| [mass * AMU; 3])
+            .collect();
+        for longer in [1.0e-3, 2.0e-3, 5.0e-3, 1.0e-2, 2.0e-2] {
+            let end = BOND + longer;
+            let start = [-end, 0.0, 0.0, 0.0, 0.0, 0.0, end, 0.0, 0.0];
+            let mut pes = Taut {
+                noise: Rough { noise: 1.0e-6 },
+            };
+            let search = locate(
+                Target::Minimum,
+                &mut pes,
+                &start,
+                &masses,
+                true,
+                false,
+                None,
+                WARM,
+            );
+            let found = search
+                .expect("search")
+                .found
+                .expect("the search moves the atoms");
+            assert!((longest(&found.x[..3]) - BOND).abs() < 1.0e-4);
+            assert!(
+                spectral::molecule_is_linear(&found.x, &masses).expect("rank"),
+                "{longer}"
+            );
         }
     }
 

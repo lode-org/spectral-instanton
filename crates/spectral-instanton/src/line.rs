@@ -77,6 +77,13 @@ impl MolecularLine {
         self.off_axis <= self.limit
     }
 
+    fn collect(&self, x: &mut [f64]) {
+        for atom in x.chunks_exact_mut(3) {
+            let foot = self.foot(atom);
+            atom.copy_from_slice(&foot);
+        }
+    }
+
     /// The point of the line next to an atom.
     fn foot(&self, atom: &[f64]) -> [f64; 3] {
         let along: f64 = (0..3)
@@ -89,13 +96,15 @@ impl MolecularLine {
 /// Puts the atoms of a linear molecule on its line. A bent one stays as it is.
 pub(crate) fn straighten(x: &mut [f64]) -> Result<(), SiError> {
     let line = MolecularLine::through(x)?;
-    if x.len() < 9 || !line.is_linear() {
-        return Ok(());
+    if x.len() >= 9 && line.is_linear() {
+        line.collect(x);
     }
-    for atom in x.chunks_exact_mut(3) {
-        let foot = line.foot(atom);
-        atom.copy_from_slice(&foot);
-    }
+    Ok(())
+}
+
+/// Puts the atoms on their best line, however far from it they are.
+pub(crate) fn onto_line(x: &mut [f64]) -> Result<(), SiError> {
+    MolecularLine::through(x)?.collect(x);
     Ok(())
 }
 

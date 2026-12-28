@@ -7,6 +7,7 @@ use std::time::Instant;
 use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certified};
 use serde::Serialize;
 
+use super::lowest_levels::{SharpLevel, SmoothPart};
 use super::{
     far_from_exact, joined, no_number, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths,
     FINE_ENOUGH, KCAL_MOL,
@@ -111,6 +112,16 @@ pub struct EnergyRecord {
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
+    /// Of a molecule, the levels that a smooth `N(E)` does not contain. The sum over them of
+    /// `weight exp(-beta energy)` and the integral of `N(E) exp(-beta E)` of
+    /// `without_lowest_levels` are together the thermal rate times `2 pi hbar Q`, when each of
+    /// them has its `time_integral_factor`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lowest_levels: Option<Vec<SharpLevel>>,
+    /// `N(E)` of all other levels. A refused row has it too, when the energy is above the lowest
+    /// level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub without_lowest_levels: Option<SmoothPart>,
     /// The crossing points of a molecule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<ChannelRecord>>,
@@ -403,6 +414,19 @@ pub(super) fn too_low(above: f64) -> NoResult {
         format!(
             "the energy is too low for a path: it is {:.3} kcal/mol above the lowest level of the \
              reactant, and a path needs an average over many levels",
+            above / KCAL_MOL
+        ),
+    )
+}
+
+/// Refusal of an energy that only a path at a few kelvin has. The whole rotation then decides
+/// `N(E)`, and it is known without that path.
+pub(super) fn too_close_for_a_path(above: f64) -> NoResult {
+    NoResult::new(
+        "no-rate",
+        format!(
+            "the energy is only {:.3} kcal/mol above the lowest level that is open, too close for a \
+             path. N(E) is in without_lowest_levels",
             above / KCAL_MOL
         ),
     )
@@ -800,13 +824,15 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         warning: joined(at_energy.into_iter().chain(thermal).chain(near)),
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
+        lowest_levels: None,
+        without_lowest_levels: None,
         channels: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()
 }
 
-pub(super) const CSV_COLUMNS: [&str; 26] = [
+pub(super) const CSV_COLUMNS: [&str; 31] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -833,11 +859,22 @@ pub(super) const CSV_COLUMNS: [&str; 26] = [
     "exact_refusal_reason",
     "warning",
     "engine_calls",
+    "lowest_level_energies_kcal_mol",
+    "lowest_level_weights_kcal_mol",
+    "lowest_level_time_integral_factors",
+    "probability_without_lowest_levels",
+    "time_integral_factor_without_lowest_levels",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
     let refusal = row.refusal.as_ref();
     let exact = row.exact_refusal.as_ref();
+    let levels = |value: &dyn Fn(&SharpLevel) -> Option<f64>| {
+        let levels = row.lowest_levels.iter().flatten();
+        let values: Vec<String> = levels.map(|level| optional(value(level))).collect();
+        values.join(";")
+    };
+    let smooth = row.without_lowest_levels;
     let cells: [String; CSV_COLUMNS.len()] = [
         row.energy_kcal_mol.to_string(),
         row.status.to_string(),
@@ -865,6 +902,11 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
         row.warning.clone().unwrap_or_default(),
         row.engine_calls.map(|n| n.to_string()).unwrap_or_default(),
+        levels(&|level| Some(level.energy_kcal_mol)),
+        levels(&|level| Some(level.weight_kcal_mol)),
+        levels(&|level| level.time_integral_factor),
+        optional(smooth.map(|part| part.cumulative_probability)),
+        optional(smooth.and_then(|part| part.time_integral_factor)),
     ];
     cells.into()
 }

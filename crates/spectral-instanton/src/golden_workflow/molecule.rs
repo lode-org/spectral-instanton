@@ -5,10 +5,11 @@
 //! minimum often reaches several crossing points that are rearrangements of the one in the
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
@@ -20,8 +21,9 @@ use super::correlation::{without_free_bends, Correlation};
 use super::fixed_energy::{
     descends, flux, level_scatter, log_rate, near_the_lowest_level, reactant_states,
     require_bound_energy, require_rotation, separate_levels, settles, thermal_density,
-    vibrational_density, Cost, Density, EnergyRecord, NoResult,
+    vibrational_density, Cost, Density, EnergyRecord, NoResult, too_close_for_a_path,
 };
+use super::lowest_levels::{LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes};
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::reach::{ReachRecord, Vibrations};
 use super::turning::{Frame, Turning};
@@ -99,6 +101,12 @@ const GAPS: usize = 8;
 const CHECK_ERROR: f64 = 1e-6;
 /// Factor between the instanton and the integral over the time from which a rate has a warning.
 const DOUBTFUL_FACTOR: f64 = 1.2;
+/// Temperature in kelvin below which an energy close to the lowest level has no path. In ten minutes
+/// the search for the pyramid had one at 12.6 K and none at 9.4 K.
+const COLDEST_PATH: f64 = 12.0;
+/// Lowest levels and smooth rest over the thermal rate, in either direction, from which on a row at an
+/// energy has a warning.
+const DOUBTFUL_SUM: f64 = 1.15;
 /// Largest factor that the energies below the lowest level of the reactant can add to a rate.
 const LARGEST_EXCESS: f64 = 2.0;
 /// Relative change of `beta` for the mean energy of a rate.
@@ -1592,11 +1600,36 @@ impl Molecule {
         .with_a_number()
     }
 
-    pub fn energy_row(
+    #[cfg(test)]
+    fn energy_row(
         &self,
         energy_kcal_mol: f64,
         angular_momentum: Option<u32>,
         coupling: f64,
+    ) -> EnergyRecord {
+        let mut rows = self.energy_rows([(energy_kcal_mol, angular_momentum)], coupling);
+        rows.remove(0)
+    }
+
+    /// The rows of these energies and angular momenta. The thermal paths of their lowest levels
+    /// belong to all of them, and the first row that needs one has its calls.
+    pub fn energy_rows(
+        &self,
+        energies: impl IntoIterator<Item = (f64, Option<u32>)>,
+        coupling: f64,
+    ) -> Vec<EnergyRecord> {
+        let mut apart = SeparateLevels::default();
+        (energies.into_iter())
+            .map(|(energy, momentum)| self.row_at_energy(energy, momentum, coupling, &mut apart))
+            .collect()
+    }
+
+    fn row_at_energy<'a>(
+        &'a self,
+        energy_kcal_mol: f64,
+        angular_momentum: Option<u32>,
+        coupling: f64,
+        apart: &mut SeparateLevels<'a>,
     ) -> EnergyRecord {
         let started = Instant::now();
         let rotation = match angular_momentum {
@@ -1609,9 +1642,10 @@ impl Molecule {
         let mut cost = Cost::default();
         let zero_point = 0.5 * exact_sum_f64(&self.frequencies);
         let mut prepare = || -> Result<_, NoResult> {
-            require_bound_energy(energy)?;
+            require_bound_energy(energy).map_err(NoResult::closed)?;
             let rotor = Rotor::of_atoms(&self.minimum, &coordinate_masses(&self.masses_amu))?;
-            require_rotation("reactant", &rotor, rotation, 0.0, energy)?;
+            require_rotation("reactant", &rotor, rotation, 0.0, energy)
+                .map_err(NoResult::closed)?;
             let density = reactant_states(&self.frequencies, &rotor, rotation, energy)?;
             let turning = rotor.log_partition(rotation)?;
             let raised = thermal_density(self.modes(), energy, &|beta| {
@@ -1625,7 +1659,8 @@ impl Molecule {
                 // The reactant does have states at this energy, so its surface is wrong here.
                 let (mut above, mut coldest) = (energy, density.beta);
                 if let Some(level) = reactant {
-                    require_rotation("reactant", &rotor, rotation, level - zero_point, energy)?;
+                    require_rotation("reactant", &rotor, rotation, level - zero_point, energy)
+                        .map_err(NoResult::closed)?;
                     let own = energy + zero_point - level;
                     above = above.min(own);
                     if let Some(states) = channel.reactant_states(own)? {
@@ -1669,6 +1704,14 @@ impl Molecule {
             Ok((open, states, density.beta))
         };
         let prepared = prepare();
+        let no_state = match &prepared {
+            Ok((channels, ..)) => channels
+                .iter()
+                .all(|one| one.as_ref().is_err_and(|refusal| refusal.closed)),
+            Err(refusal) => refusal.closed,
+        };
+        let separate = (!no_state).then(|| apart.at(self, energy, rotation, coupling, &mut cost));
+        let too_close = separate.as_ref().and_then(|separate| separate.too_close);
         let mut density = None;
         let mut filled = None;
         let solved = prepared.map(|(channels, states, beta)| {
@@ -1677,6 +1720,9 @@ impl Molecule {
             type Open<'a> = Result<(Channel<'a>, f64, f64), NoResult>;
             let mut solve = |open: Open<'_>| -> Result<Solved, NoResult> {
                 let (channel, above, coldest) = &open?;
+                if let Some(above) = too_close {
+                    return Err(too_close_for_a_path(above));
+                }
                 let energy = energy + zero_point;
                 // At one temperature a path has more energy than the reactant, since the rate rises
                 // with the temperature. So it has this energy at a lower temperature.
@@ -1801,6 +1847,15 @@ impl Molecule {
                         let widths =
                             (solved.iter().flatten().flatten()).filter_map(|one| one.widths);
                         let near = near_the_lowest_level(widths.fold(f64::INFINITY, f64::min));
+                        let near = near.map(|text| match separate.as_ref().and_then(|own| own.smooth) {
+                            Some(_) => format!(
+                                "{text}. lowest_levels and without_lowest_levels together have that part"
+                            ),
+                            None => text,
+                        });
+                        let apart = separate
+                            .as_ref()
+                            .and_then(|separate| separate.warning.clone());
                         let levels =
                             level_scatter.and_then(|scatter| separate_levels(scatter, width));
                         joined(
@@ -1808,6 +1863,7 @@ impl Molecule {
                                 .into_iter()
                                 .chain(near)
                                 .chain(levels)
+                                .chain(apart)
                                 .chain(unknown_levels),
                         )
                     })
@@ -1816,6 +1872,10 @@ impl Molecule {
             ),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
+            lowest_levels: separate
+                .as_ref()
+                .and_then(|separate| separate.levels.clone()),
+            without_lowest_levels: separate.as_ref().and_then(|separate| separate.smooth),
             channels: Some(self.records(&solved, |solved| rate(solved.log))),
             wall_seconds: started.elapsed().as_secs_f64(),
         }
@@ -2274,6 +2334,168 @@ impl Solved {
     fn temperature(&self) -> f64 {
         1.0 / (KB_HARTREE * self.beta)
     }
+}
+
+/// The thermal paths of one kind of crossing, and what the new ones have cost.
+type ColdPaths<'a> = (ThermalNodes<'a>, Rc<Cell<Cost>>);
+
+/// The lowest levels of all crossings of a molecule, for the rows of one run.
+#[derive(Default)]
+struct SeparateLevels<'a> {
+    /// The thermal paths of each kind of crossing.
+    nodes: Vec<Result<ColdPaths<'a>, String>>,
+    by_rotation: Vec<(Rotation, Result<Vec<LowestLevels>, String>)>,
+}
+
+/// The part of a row at one energy that has the lowest levels apart.
+struct Separate {
+    levels: Option<Vec<SharpLevel>>,
+    smooth: Option<SmoothPart>,
+    /// The distance to a lowest level that is too small for a path.
+    too_close: Option<f64>,
+    warning: Option<String>,
+}
+
+impl Separate {
+    fn failed(reason: &str) -> Self {
+        Self {
+            levels: None,
+            smooth: None,
+            too_close: None,
+            warning: Some(format!(
+                "the lowest level is not known apart from N(E): {reason}"
+            )),
+        }
+    }
+}
+
+impl<'a> SeparateLevels<'a> {
+    fn at(
+        &mut self,
+        molecule: &'a Molecule,
+        energy: f64,
+        rotation: Rotation,
+        coupling: f64,
+        cost: &mut Cost,
+    ) -> Separate {
+        if self.nodes.is_empty() {
+            let kinds = molecule.crossings.kinds.iter();
+            self.nodes = kinds
+                .map(|kind| cold_paths(molecule, kind, coupling).map_err(|error| error.to_string()))
+                .collect();
+        }
+        let found = self.find(molecule, energy, rotation);
+        for nodes in self.nodes.iter().flatten() {
+            let paid = nodes.1.take();
+            cost.paths += paid.paths;
+            cost.gradients += paid.gradients;
+            cost.hessians += paid.hessians;
+        }
+        found.unwrap_or_else(|reason| Separate::failed(&reason))
+    }
+
+    fn find(
+        &mut self,
+        molecule: &Molecule,
+        energy: f64,
+        rotation: Rotation,
+    ) -> Result<Separate, String> {
+        let known = self
+            .by_rotation
+            .iter()
+            .position(|(own, _)| *own == rotation);
+        let index = known.unwrap_or_else(|| {
+            let of_nodes = |nodes: &mut Result<ColdPaths<'a>, String>| {
+                let (nodes, _) = nodes.as_mut().map_err(|reason| reason.clone())?;
+                LowestLevels::separate(nodes, rotation)
+            };
+            let levels = self.nodes.iter_mut().map(of_nodes).collect();
+            self.by_rotation.push((rotation, levels));
+            self.by_rotation.len() - 1
+        });
+        let channels = self.by_rotation[index]
+            .1
+            .as_mut()
+            .map_err(|reason| reason.clone())?;
+        let counts = molecule
+            .crossings
+            .kinds
+            .iter()
+            .map(|kind| kind.count as f64);
+        let mut levels = Vec::new();
+        let mut parts = Ok([0.0; 2]);
+        let mut whole_time = true;
+        let mut too_close = None;
+        let mut warnings = Vec::new();
+        for ((channel, count), nodes) in channels.iter_mut().zip(counts).zip(&mut self.nodes) {
+            let (nodes, _) = nodes.as_mut().map_err(|reason| reason.clone())?;
+            levels.extend(channel.sharp(count));
+            whole_time &= channel.has_whole_time();
+            too_close = too_close.or(channel.too_close(energy, COLDEST_PATH));
+            let own = channel.smooth_part(nodes, energy);
+            parts = parts.and_then(|parts: [f64; 2]| {
+                own.map(|own| [parts[0] + count * own[0], parts[1] + count * own[1]])
+            });
+            let far = |misfit: &Misfit| misfit.log_ratio.abs() > ln_certified(DOUBTFUL_SUM);
+            warnings.extend(channel.misfit.filter(far).map(|misfit| {
+                format!(
+                    "at {:.0} K the lowest levels and N(E) without them add up to {:.2} times the \
+                     thermal rate, because the instanton is not a sum over separate levels there",
+                    misfit.kelvin,
+                    exp_certified(misfit.log_ratio)
+                )
+            }));
+        }
+        let smooth = match parts {
+            Ok([leading, whole]) => Some(SmoothPart {
+                cumulative_probability: leading,
+                time_integral_factor: (whole_time && leading > 0.0).then(|| whole / leading),
+            }),
+            Err(reason) => {
+                warnings.push(format!(
+                    "N(E) without the lowest levels has no number: {reason}"
+                ));
+                None
+            }
+        };
+        Ok(Separate {
+            levels: Some(levels),
+            smooth,
+            too_close,
+            warning: joined(warnings),
+        })
+    }
+}
+
+fn cold_paths<'a>(
+    molecule: &'a Molecule,
+    kind: &'a EquivalentCrossings,
+    coupling: f64,
+) -> Result<ColdPaths<'a>, SiError> {
+    let channel = Channel::new(molecule, kind, Rotation::Without)?;
+    let surfaces = channel.internal.iter().filter_map(Quadratic::frequencies);
+    let frequencies = surfaces
+        .flatten()
+        .chain(molecule.frequencies.iter().copied());
+    let softest = frequencies.fold(f64::INFINITY, f64::min);
+    let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+    let cost = Rc::new(Cell::new(Cost::default()));
+    let paid = Rc::clone(&cost);
+    let nodes = ThermalNodes::new(softest, move |beta| {
+        let path = instanton(&channel, beta, coupling)?;
+        let mut sum = paid.get();
+        sum.paths += 1;
+        sum.gradients += path.calls.gradients;
+        sum.hessians += path.calls.hessians;
+        paid.set(sum);
+        Ok(ThermalNode {
+            log: channel.log_internal_flux(&path, beta) + beta * zero_point,
+            log_factor: channel.log_time_factor(&path, beta, coupling),
+            error: path.error.total().unwrap_or(f64::INFINITY),
+            inertia: path.dtn.inertia_path,
+        })
+    });
+    Ok((nodes, cost))
 }
 
 /// The crossing points of one kind.
@@ -3905,7 +4127,7 @@ mod tests {
     }
 
     #[test]
-    fn an_energy_close_to_the_lowest_level_of_the_reactant_needs_no_path() {
+    fn an_energy_close_to_the_lowest_level_needs_the_paths_of_that_level_only() {
         let molecule = pyramid([LIGHT; 3], false);
         let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
         let channels = molecule.channels(Rotation::Without).unwrap();
@@ -3913,14 +4135,17 @@ mod tests {
         let level = (reactant.unwrap() - zero_point) / KCAL_MOL;
         for (above, rotates) in [(0.02, false), (0.3, false), (0.01, true)] {
             let molecule = pyramid([LIGHT; 3], false).rotating(rotates);
-            let row = molecule.energy_row(level + above, None, 1e-4);
-            let refusal = row.refusal.unwrap();
+            let rows = molecule.energy_rows([(level + above, None); 2], 1e-4);
+            assert!(rows[0].thermal_paths > 0 && rows[0].without_lowest_levels.is_some());
+            let row = &rows[1];
+            let refusal = row.refusal.clone().unwrap();
             assert_eq!(refusal.kind, "no-rate");
             let place = format!("too low for a path: it is {above:.3} kcal/mol above");
             assert!(refusal.reason.contains(&place), "{}", refusal.reason);
             assert_eq!(row.thermal_paths, 0);
         }
-        let engine = pyramid([LIGHT; 3], true).energy_row(0.1, None, 1e-4);
+        let molecule = pyramid([LIGHT; 3], true);
+        let engine = molecule.energy_rows([(0.1, None); 2], 1e-4).remove(1);
         let reason = engine.refusal.unwrap().reason;
         assert!(reason.contains("0.100 kcal/mol above"), "{reason}");
         assert_eq!((engine.thermal_paths, engine.gradients), (0, 0));
@@ -3931,7 +4156,10 @@ mod tests {
     #[test]
     fn a_turning_molecule_has_a_rate_close_to_its_lowest_level() {
         let molecule = pyramid([LIGHT; 3], false).rotating(true);
-        let row = molecule.energy_row(1.7, None, 1e-4);
+        // The first row has the paths of the lowest level.
+        let row = molecule
+            .energy_rows([(1.63, None), (1.7, None)], 1e-4)
+            .remove(1);
         assert_ne!(row.status, "refused", "{:?}", row.refusal);
         assert!(row.stationary_temperature_k.unwrap() < 60.0);
         assert!(row.thermal_paths <= 30, "{}", row.thermal_paths);
@@ -4877,6 +5105,83 @@ mod tests {
             (average / thermal - 1.0).abs() < 0.03,
             "{average:e} {thermal:e}"
         );
+    }
+
+    /// The lowest levels and the integral of `N(E)` without them over the thermal rate.
+    fn sum_over_energies(molecule: &Molecule, temperature: f64) -> f64 {
+        let beta = 1.0 / (KB_HARTREE * temperature);
+        let rotation = if molecule.rotates {
+            Rotation::Whole
+        } else {
+            Rotation::Without
+        };
+        let mut apart = SeparateLevels::default();
+        let mut at = |energy: f64| {
+            let energy = energy * KCAL_MOL;
+            let found = apart.at(molecule, energy, rotation, 1e-4, &mut Cost::default());
+            (
+                found.levels.unwrap(),
+                found.smooth.unwrap().cumulative_probability,
+            )
+        };
+        let boltzmann = |energy: f64| (-beta * energy * KCAL_MOL).exp();
+        let step = 0.02;
+        let levels = at(1.0).0;
+        let sharp = levels
+            .iter()
+            .map(|one| one.weight_kcal_mol * boltzmann(one.energy_kcal_mol));
+        let rest = (0..600)
+            .map(|k| 1.0 + step * (k as f64 + 0.5))
+            .map(|energy| at(energy).1 * step * boltzmann(energy));
+        let sum = sharp.chain(rest).sum::<f64>() * KCAL_MOL;
+        let turning = Rotor::of_atoms(&molecule.minimum, &coordinate_masses(&molecule.masses_amu))
+            .unwrap()
+            .log_partition(rotation)
+            .unwrap();
+        let states = log_vibrational_partition(&molecule.frequencies, beta) + turning(beta);
+        let average = sum / states.exp() / (2.0 * PI * AU_TIME_S);
+        average / molecule.thermal_row(temperature, 1e-4).rate_per_s.unwrap()
+    }
+
+    #[test]
+    fn the_lowest_levels_and_the_rows_have_the_thermal_rate_of_a_cold_molecule() {
+        for rotating in [false, true] {
+            let molecule = pyramid([LIGHT; 3], false).rotating(rotating);
+            for temperature in [100.0, 200.0, 400.0] {
+                let part = sum_over_energies(&molecule, temperature);
+                assert!(
+                    (0.9..1.15).contains(&part),
+                    "{rotating} {temperature} K: {part}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_has_the_lowest_levels_in_its_csv_cells() {
+        let molecule = pyramid([LIGHT; 3], false);
+        let row = molecule.energy_row(9.0, None, 1e-4);
+        let levels = row.lowest_levels.clone().unwrap();
+        assert!(
+            (levels[0].energy_kcal_mol - 1.622).abs() < 1e-3,
+            "{levels:?}"
+        );
+        let cell = |name: &str| {
+            let index = fixed_energy::CSV_COLUMNS
+                .iter()
+                .position(|own| *own == name);
+            fixed_energy::csv_cells(&row)[index.unwrap()].clone()
+        };
+        let cells = cell("lowest_level_energies_kcal_mol");
+        let found: Vec<f64> = cells.split(';').map(|part| part.parse().unwrap()).collect();
+        let expected: Vec<f64> = levels.iter().map(|level| level.energy_kcal_mol).collect();
+        assert_eq!(found, expected);
+        let smooth = row.without_lowest_levels.unwrap().cumulative_probability;
+        assert_eq!(
+            cell("probability_without_lowest_levels").parse(),
+            Ok(smooth)
+        );
+        assert!(smooth > 0.0);
     }
 
     /// One angular momentum takes its energy out on both sides.

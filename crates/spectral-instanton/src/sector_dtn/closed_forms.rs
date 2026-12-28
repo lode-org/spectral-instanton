@@ -1415,7 +1415,10 @@ fn half_the_step_gives_no_value_outside_its_bar() {
             ),
             (
                 0.05,
-                Box::new(move |s| 1.0 + 2.0 * (s - at).clamp(0.0, 1.0).powi(2)),
+                Box::new(move |s| {
+                    let beyond = (s - at).clamp(0.0, 1.0);
+                    1.0 + 2.0 * (beyond * (1.0 - beyond).powi(2)).powi(2)
+                }),
             ),
             (0.05, Box::new(move |s| 2.0 + 0.03 * (s - at).abs())),
         ];

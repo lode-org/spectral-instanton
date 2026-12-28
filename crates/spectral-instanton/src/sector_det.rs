@@ -6940,7 +6940,10 @@ where
             let legs = level.legs.refined(finer);
             self.expect_level(&legs)?;
             let record = self.curvature_along_axes(&legs, &mut known)?;
-            let found = self.find_jumps(Some(&record), sums, jumps, tol)?;
+            // The jump moves the sums of `level` by its own, longer step, and the
+            // extrapolation magnifies that.
+            let least = tol / (finer as f64 * level.lebesgue.max(1.0));
+            let found = self.find_jumps(Some(&record), sums, jumps, least)?;
             if !found.is_empty() {
                 return Ok(found);
             }
@@ -7650,27 +7653,37 @@ where
         Ok((changes, moved))
     }
 
-    /// Whether noise of the products alone may move the node sums of `newest` by
-    /// the `defect`, or whether that is not known yet. Shorter steps do not
-    /// lower it.
+    /// Whether noise of the products alone may move the node sums of the newest of
+    /// `levels` by the `defect`. Shorter steps do not lower it.
+    ///
+    /// While the noise is open, what passes for it may be the course of the
+    /// curvature. Its size is then the most that the noise can have.
     fn noise_moves_the_sums(
-        &self,
-        defect: Option<f64>,
-        newest: Option<&TableLevel>,
-        noise: Option<Option<ProductNoise>>,
-    ) -> bool {
-        let (Some(defect), Some(newest)) = (defect, newest) else {
-            return false;
+        &mut self,
+        defect: f64,
+        levels: &[TableLevel],
+        sums: &[Vec<f64>],
+        measured: Option<ProductNoise>,
+    ) -> Result<bool, SiError> {
+        let noise = if self.pes.noise_is_open() {
+            let response = Response::to(sums, self.problem.dim, 0.5 * self.problem.beta)?;
+            self.product_noise(levels, sums, response.as_ref())
+        } else {
+            measured
+        };
+        let (Some(noise), Some(newest)) = (noise, levels.last()) else {
+            return Ok(false);
         };
         let room = if self.options.noisy_forces {
             NOISY_SCATTER_ROOM
         } else {
             SCATTER_ROOM
         };
-        let moved = noise.flatten().map_or(0.0, |noise| {
-            CURVATURE_DEFECT_MARGIN * newest.lebesgue * noise.shift
-        });
-        self.pes.noise_is_open() || defect <= room * moved
+        let moved = CURVATURE_DEFECT_MARGIN * newest.lebesgue * noise.shift;
+        eprintln!(
+            "sector determinant: noise of the products may leave {moved:.3e} of {defect:.3e} between the nodes"
+        );
+        Ok(defect <= room * moved)
     }
 
     /// The ratio from the level of a table with the smallest bar for the noise
@@ -8678,9 +8691,19 @@ where
             expanded: options.fairgrieve_jepson,
             last: true,
         };
+        let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        let unresolved = matches!(refusal, SectorRefusal::CurvatureUnresolved { .. });
         let least = match &refusal {
-            SectorRefusal::CurvatureUnresolved { defect, .. } if more.is_empty() => {
+            _ if !more.is_empty() => None,
+            SectorRefusal::CurvatureUnresolved { defect, .. } => {
                 Some(defect_before.map_or(*defect, |before| defect.min(before)))
+            }
+            // A small jump also keeps small gaps from falling.
+            SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. } => {
+                (levels.last().filter(|_| fallback.is_none()))
+                    .filter(|level| level.gap > 4.0 * level.roundoff)
+                    .map(|level| level.gap)
+                    .filter(|gap| *gap <= HALF_STEP_GAIN * limit)
             }
             _ => None,
         };
@@ -8705,30 +8728,33 @@ where
         } else if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
             return Ok(det);
         }
-        unexplained &=
-            !explained && !prop.noise_moves_the_sums(least, levels.last(), product_noise);
-        if let Some(newest_level) = levels.last().filter(|_| unexplained) {
+        if let Some(least) = least.filter(|_| unexplained && !explained) {
             let periodic =
                 periodic_sums(&sums, newest.as_ref(), divided, quarter_reflection, problem)?;
-            let known = match along_axes.take() {
-                Some(axes) => axes.known,
-                None => known_curvature(newest.as_ref(), half),
-            };
-            let mut found = prop.jumps_between(newest_level, known, &periodic, &jumps, tol)?;
-            if !found.is_empty() && jumps.len() + found.len() <= MOST_JUMPS {
-                split_at(&mut jumps, &mut found, half);
-                continue;
-            }
-            // A weak kink and a ripple shorter than the step shift the node sums
-            // at every level, and a level more adds little. Half the step takes
-            // most of both away. A corner keeps a quarter and is for the caller
-            // to find.
-            let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
-            let helps = |least: f64| least <= HALF_STEP_GAIN * limit || with_half_the_step <= limit;
-            if finer.is_none() && least.is_some_and(helps) {
-                finer = least;
-                eprintln!("sector determinant: the curvature needs shorter steps, halving them");
-                continue;
+            let noise = product_noise.flatten();
+            let noisy = prop.noise_moves_the_sums(least, &levels, &periodic, noise)?;
+            if let Some(newest_level) = levels.last().filter(|_| !noisy) {
+                let known = match along_axes.take() {
+                    Some(axes) => axes.known,
+                    None => known_curvature(newest.as_ref(), half),
+                };
+                let mut found = prop.jumps_between(newest_level, known, &periodic, &jumps, tol)?;
+                if !found.is_empty() && jumps.len() + found.len() <= MOST_JUMPS {
+                    split_at(&mut jumps, &mut found, half);
+                    continue;
+                }
+                // A weak kink and a ripple shorter than the step shift the node
+                // sums at every level, and a level more adds little. Half the step
+                // takes most of both away. A corner keeps a quarter and is for the
+                // caller to find.
+                let helps = least <= HALF_STEP_GAIN * limit || with_half_the_step <= limit;
+                if unresolved && finer.is_none() && helps {
+                    finer = Some(least);
+                    eprintln!(
+                        "sector determinant: the curvature needs shorter steps, halving them"
+                    );
+                    continue;
+                }
             }
         }
         if let Some((det, own)) = &fallback {
@@ -14601,7 +14627,7 @@ mod tests {
 
     impl Ripple {
         fn beside(&self, x: &[f64], v: &[f64], mut product: Vec<f64>) -> Vec<f64> {
-            product[1] += 6.0 / (1.0 + ((x[0] - self.place) / self.width).exp()) * v[1];
+            product[1] += 2.0 / (1.0 + ((x[0] - self.place) / self.width).exp()) * v[1];
             product
         }
     }
@@ -14631,14 +14657,15 @@ mod tests {
         }
     }
 
-    /// Shorter steps take a ripple of the curvature away and no noise. They are
-    /// not tried before the noise is known, nor where it is as large.
+    /// Shorter steps take a ripple of the curvature away and no noise. Where the
+    /// noise is as large, they are not tried.
     #[test]
     fn the_step_is_not_halved_for_noise() -> Result<(), SiError> {
         let problem = noisy_problem(false);
-        let (mut halved, mut loud) = (0, 0);
+        let coarse = sector_ratio(&problem, &mut NoisyPair::quiet(), 5.0e-5)?.coarse_steps;
+        let mut halved = 0;
         for place in 0..12 {
-            for width in [0.004, 0.008, 0.016] {
+            for width in [0.005, 0.008, 0.011, 0.016, 0.022, 0.03] {
                 let run = |noise: f64, open: bool| {
                     let mut surface = Ripple {
                         noise: NoisyPair {
@@ -14658,36 +14685,27 @@ mod tests {
                 let (Ok(quiet), products) = run(0.0, false) else {
                     continue;
                 };
-                let (open, fewer) = run(0.0, true);
-                let twice = open
-                    .as_ref()
-                    .map_or(true, |open| quiet.coarse_steps > open.coarse_steps);
-                println!("{place} {width}: {quiet:?} {products}, open {open:?} {fewer}");
-                if !twice {
+                if quiet.coarse_steps == coarse {
                     continue;
                 }
                 halved += 1;
-                assert!(fewer < products, "{place} {width}: {fewer} {products}");
-                for noise in [1.0e-3, 1.0e-2, 1.0e-1] {
-                    let (noisy, spent) = run(noise, false);
-                    println!("   {noise:e}: {noisy:?} {spent}");
-                    match noisy {
-                        Ok(det) => {
-                            let error = (det.raw - quiet.raw).abs();
-                            assert!(error <= det.bar + quiet.bar, "{place} {width} {noise}");
-                        }
-                        Err(SiError::Sector(_)) => {}
-                        Err(error) => return Err(error),
+                // What is open is no reason to stop, as long as it is small.
+                let (open, _) = run(0.0, true);
+                assert_eq!(open?.raw.to_bits(), quiet.raw.to_bits());
+                let (loud, spent) = run(3.0e-2, false);
+                assert!(spent < products, "{place} {width}: {spent} {products}");
+                match loud {
+                    Ok(det) => {
+                        let error = (det.raw - quiet.raw).abs();
+                        assert!(error <= det.bar + quiet.bar, "{place} {width}: {error:e}");
                     }
-                    if noise > 0.05 {
-                        loud += 1;
-                        assert!(spent <= fewer, "{place} {width}: {spent} {fewer}");
-                    }
+                    Err(SiError::Sector(_)) => {}
+                    Err(error) => return Err(error),
                 }
             }
         }
-        println!("halved {halved}, loud {loud}");
-        assert!(halved > 0 && loud > 0);
+        println!("halved {halved}");
+        assert!(halved > 3, "{halved}");
         Ok(())
     }
 

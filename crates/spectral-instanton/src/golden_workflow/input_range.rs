@@ -43,6 +43,16 @@ fn require_between(key: &str, value: f64, limits: [f64; 2], unit: &str) -> Resul
     )))
 }
 
+/// Both couplings of a bridge that has them as numbers.
+fn require_bridge_couplings(couplings: [(&str, Option<f64>); 2]) -> Result<(), SiError> {
+    for (key, value) in couplings {
+        if let Some(value) = value {
+            require_between(key, value, COUPLING_CM1, "cm^-1")?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a zero or endless coupling as well.
 pub(super) fn require_coupling(value: f64) -> Result<(), SiError> {
     require_between("model.coupling_cm1", value, COUPLING_CM1, "cm^-1")
@@ -206,6 +216,16 @@ pub(super) fn require(config: &GoldenConfig) -> Result<(), SiError> {
             require_coupling(*coupling_cm1)
         }
         ModelConfig::Diabatic { .. } => Ok(()),
+        ModelConfig::Bridge(bridge) => {
+            if let Some(SurfacesConfig::Quadratic {
+                crossing_height_kcal_mol: Some(height),
+                ..
+            }) = &bridge.surfaces
+            {
+                require_height(*height)?;
+            }
+            require_bridge_couplings(bridge.couplings_cm1())
+        }
     }
 }
 
@@ -239,6 +259,7 @@ pub(super) fn require_warm(temperatures: &[f64], model: &Model) -> Result<(), Si
             (wavenumbers, model.crossing_hessians())
         }
         Model::CrossingPoint(crossing) => (crossing.wavenumbers(), Vec::new()),
+        Model::Bridge(model) => (model.summary().reactant_frequencies_cm1, model.hessians()),
         // The path of two lines has a closed form.
         Model::CrossedLines(_) => return Ok(()),
     };

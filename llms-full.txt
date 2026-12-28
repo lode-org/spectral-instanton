@@ -854,7 +854,7 @@ It is the default for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =
 - *The orbit is held to the same residual.* The interpolated Hessian steers the search. The residual of the orbit is made of true gradients, and its limit is that of ="direct"=.
 - *The stiffness of the shift is checked on the surface.* In the cold an orbit consists of two jumps, and shifting them against each other costs almost nothing, so the residual does not show a shift. Before an orbit is accepted, one Hessian-vector product of the surface along the whole path has to confirm the stiffness that the interpolated Hessians give to the shift. If it does and the orbit is still too far away, the search takes another step. If it does not, the Hessians are measured once more on that path. If they still disagree, the stiffness is measured on the surface and the shift is corrected with it. An orbit whose shift stays open is refused, and the search is repeated with ="direct"=. The last stage of the search moves the orbit by very little. It uses the answer of the surface once more, with the change that the interpolated Hessians tell, as long as that change is below a tenth. The products of the check are in =evaluations.orbit_hvps=. A path that a reflection of the surface maps onto itself cannot have the shift, and the search keeps to such paths where it finds the reflection.
 - *A refused search is repeated with ="direct"=.* The row then has =evaluations.orbit_fallback= with the reason, and the calls of both searches are counted. A refusal is therefore always the one of ="direct"=, but it takes longer.
-- *An orbit with further negative modes starts another search.* The search follows one path from the crossover down. It can stay on a symmetric path after a bent orbit has split off, land beside the orbit, or stop. A search with ="direct"= that ends so is followed by one from temperature to temperature, which leaves each further negative mode in the direction where the action falls. It also follows a search with =orbit = "direct"= in the configuration. A row whose orbit it finds has the first refusal in =evaluations.orbit_fallback=, and it takes about twenty times the calls of an undisturbed search in the molecules that were tested. With =bend_integral= or =[internal_rotation]= the integral over the soft mode comes first, because it starts from the unstable orbit. This search follows only where the integral gives no rate.
+- *An orbit with further negative modes starts another search.* The search follows one path from the crossover down. It can stay on a symmetric path after a bent orbit has split off, land beside the orbit, or stop. A search with ="direct"= that ends so is followed by one from temperature to temperature, which leaves each further negative mode in the direction where the action falls. It also follows a search with =orbit = "direct"= in the configuration. A row whose orbit it finds has the first refusal in =evaluations.orbit_fallback=, and it takes about twenty times the calls of an undisturbed search in the molecules that were tested. With =bend_integral= or =[internal_rotation]= the integral over the soft mode comes first, because it starts from the unstable orbit. This search follows only where the integral gives no rate. A doubly degenerate soft bend is left to that integral. The orbit that it finds can be bent beside a straight saddle, or straight beside a bent one. =straightening= in [[file:output.org][the row]] says how far the bend moves such a rate.
 - *The integrals keep ="direct"=.* The integral over the soft bend and the integral over an internal rotation solve orbits of their own, and those searches ask the surface for every product.
 - *The search measures the noise of the forces.* An SCF that stops at a limit leaves an error that jumps from one point of the path to the next. The search reads its size from the forces on the path, without further calls, and does not take a difference of forces below ten times that size for curvature. An error that changes smoothly along the path looks like the surface itself: neither this nor any other check of the program can see it, and it goes into the rate, so converge the SCF to =thresh 1e-7= in NWChem, or as tightly in another code.
 - *The gain grows when the temperature falls.* The table counts the search on H + CH4 in gradients, with two gradients for a Hessian-vector product.
@@ -1310,12 +1310,21 @@ This is every diabatic crossing seen from close by, and the exact result is know
 | =reactant_symmetry_number=, =crossing_symmetry_number= | integer | Optional, 1. Rotational symmetry numbers $\sigma_R$ and $\sigma_X$.       |
 | =crossing_optical_isomers=         | integer         | Optional, 1. Number $m$ of mirror images of the crossing point.                           |
 
+** =[model]= with =kind = "bridge"=
+| Key           | Type            | Meaning                                                                              |
+|---------------+-----------------+--------------------------------------------------------------------------------------|
+| =masses_amu=  | list of numbers | Mass of each coordinate in the file, or of each atom of a molecule.                  |
+| =states=      | table           | The three states and the two couplings, from [[*A bridge between the two states][a file]]. |
+| =surfaces=    | table           | In place of =states=: the outer two states of a molecule, as for =kind = "molecule"=. |
+| =bridge=      | table           | With =surfaces=: the bridge, with =engine= and =config= next to engines, and with =file= next to files. |
+| =reactant_bridge_coupling_cm1=, =bridge_product_coupling_cm1= | number | With =surfaces=: the two couplings as wavenumbers, not zero. |
+
 ** Largest and smallest values
 A value outside these limits is an error that names it, with the exit status 2. The limits are far from every system. Outside them a rate would overflow or be zero, or the calculation would need more memory than a computer has.
 
 | Key                                                          | Limits of its size                                      |
 |--------------------------------------------------------------+---------------------------------------------------------|
-| =coupling_cm1=                                               | $10^{-100}$ to $10^{100}$ cm⁻¹                          |
+| =coupling_cm1= and the two couplings of a bridge             | $10^{-100}$ to $10^{100}$ cm⁻¹                          |
 | =reorganization_energy_kcal_mol=, =driving_force_kcal_mol=   | at most $10^6$ kcal/mol                                 |
 | =cutoff_cm1=, =oscillator_cm1=, =friction_cm1=               | at most $10^6$ cm⁻¹                                     |
 | =temperatures=                                               | at most $10^6$ K                                        |
@@ -1326,7 +1335,7 @@ A value outside these limits is an error that names it, with the exit status 2. 
 | =mean_gradient_hartree_bohr=, =gradient_difference_hartree_bohr= | $10^{-10}$ to $10^6$ hartree/bohr                   |
 | =reactant_gradient_hartree_bohr=, =product_gradient_hartree_bohr= | each number at most $10^6$ hartree/bohr            |
 
-A temperature is also too low when $\beta \hbar \omega$ of the stiffest vibration is above 30000. This is 0.14 K for a vibration of 3000 cm⁻¹. The vibrations are those of the reactant at its minimum and of both states at the crossing points. The coupling in a file of diabatic states has no limits.
+A temperature is also too low when $\beta \hbar \omega$ of the stiffest vibration is above 30000. This is 0.14 K for a vibration of 3000 cm⁻¹. The vibrations are those of the reactant at its minimum and of both states at the crossing points. The couplings in a file of diabatic states have no limits.
 
 * Report
 The report has =schema_version=, =command=, =validity=, =system=, =model=, =modes=, =provenance= as for the [[file:output.org][other commands]], and =results= with one row for each temperature. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused.
@@ -2225,6 +2234,130 @@ The harmonic partition function of the reactant is wrong too, which the ratios d
 
 Do not use such a rate as a number.
 
+* A bridge between the two states
+The reactant and the product can have no coupling of their own and still react, when both couple to a third state. With this state far above the crossing, the reaction is known as superexchange. The rate is that of a direct coupling of about $\Delta_{RB} \Delta_{BP} / (V_B - V)$, with the energy $V_B - V$ of the bridge over the crossing. The command has the full expression, so that the bridge can also be close to the crossing.
+
+The configuration =crates/spectral-instanton/examples/config/golden-rule-bridge.toml= is the carbon atom [[*Diabatic states from a file][above]] with a third state between the well and the line:
+
+#+begin_src toml
+schema_version = 1
+temperatures = [300.0, 200.0]
+
+[system]
+name = "carbon atom that leaves its well through a third state"
+
+[model]
+kind = "bridge"
+masses_amu = [12.0]
+
+[model.states]
+kind = "polynomial"
+file = "../../testdata/model_well_bridge_and_line.json"
+reactant = "bound"
+bridge = "ion pair"
+product = "repulsive"
+#+end_src
+
+| Temperature | =status=      | =rate_per_s=           | =ln_rate_error= | Exact rate, s⁻¹        |
+|-------------+---------------+------------------------+-----------------+------------------------|
+| 200 K       | =ok=          | $2.389 \times 10^{-5}$ | 0.07            | $2.442 \times 10^{-5}$ |
+| 300 K       | =ok=          | 0.0471                 | 0.07            | 0.0480                 |
+| 450 K       | =ok=          | 65.0                   | 0.07            | 66.0                   |
+| 600 K       | =approximate= | 3878                   | 1.06            | 3984                   |
+
+The exact rates are the decay rates of the levels of the reactant with all three states and both couplings to all orders. They are not in the report.
+
+** The formula
+The rate is of second order in each of the two couplings. Ansari, Trenins and Richardson, "Uniform instanton theory for bridge-mediated nonadiabatic tunneling" (arXiv:2610.03462), write it as an integral over the two times $\tau'$ and $\tau''$ that a closed path spends on the bridge:
+\[
+k = \frac{1}{Z_R} \int_0^\infty\!\! d\tau' \int_0^\infty\!\! d\tau''\, W(\tau', \tau''),
+\qquad
+W = \frac{\sqrt{2 \pi}\, |\Delta_{RB} \Delta_{BP}|^2\, e^{-S}}{\sqrt{-S_{\tau\tau} \det(M - 1)}},
+\qquad \hbar = 1 .
+\]
+$S$ is the action of the path with these two times and $M$ its stability matrix. The paper takes the integral by steepest descent for a low bridge, from the exponent to first order around $\tau' = \tau'' = 0$ for a high one, and to second order for a formula that holds in both cases. The command finds the path at each node of a quadrature instead, 16 over the sum of the two times and 4 over their difference. The next order in $\hbar$ is in the rate too, for states from a file in the times and the positions, and for a molecule only in the time between the reactant and the product. The quadrature, the next order and the errors are not in the paper.
+
+** Where the formula ends
+The formula holds only as long as heat does not populate the bridge. The paper says so, and expects a mechanism of two steps at high temperature, with a rate from two ordinary golden rules and chemical kinetics. Then the paths stay on the bridge for as long as they can, and the integral over the time has no end of its own.
+
+The command therefore also has the golden rule for the first step $k_1$ from the reactant to the bridge and for the second step $k_2$ from the bridge to the product. With the way back from the bridge the two steps have the rate
+\[
+\frac{k_1 k_2 Z_B}{k_1 Z_R + k_2 Z_B} .
+\]
+
+- *ok.* The first step is at most 0.1 times the rate through the bridge, and the integral over the time on the bridge ends. For a molecule the bridge is also above the crossing and the error at most 0.7. The rate is that of the formula.
+- *approximate.* In every other case the rate is the sum of the one through the bridge and that of the two steps. This sum is not in the paper. The exact rate is expected between that through the bridge alone and that with a first step from which nothing comes back. This can be a factor of 100 or more, and =warning= says why.
+- *refused.* Only a row without any number, for example without a finite rate at the crossing.
+
+The first step is a rate into a continuum of levels. A small molecule in the gas phase has few levels on the bridge, and its rate is then closer to =through_bridge_per_s= than to =rate_per_s=. The error has both.
+
+** How good it is
+Random models with one coordinate and anharmonic states, a bridge from 7 kcal/mol below to 30 above the crossing, 80 to 400 K and couplings of 5 to 300 cm⁻¹. The exact rates have both couplings to all orders. The rule and the models of each set were fixed before the comparison.
+
+| Set               | =ok= rows inside the error | Median and largest error of $\ln k$ | Median =ln_rate_error= | =approximate= rows inside |
+|-------------------+----------------------------+-------------------------------------+------------------------+---------------------------|
+| States, first     | 57 of 60                   | 0.010, 0.24                         | 0.04                   | 55 of 55                  |
+| States, second    | 61 of 63                   | 0.006, 0.16                         | 0.04                   | 49 of 49                  |
+| Molecules, second | 37 of 37                   | 0.004, 0.03                         | 0.21                   | 79 of 79                  |
+
+The median error of an =approximate= row is 5 in $\ln k$ for states and 10 for molecules. With two to six coordinates the exact rates of second order were inside the error in all 16 =ok= rows that have one. The models have no friction and no solvent, so there is no comparison for a bridge that relaxes.
+
+** The states in a file
+The file has the form of that for [[*Diabatic states from a file][two states]], with three states and two couplings. The couplings are those of the bridge to the reactant and to the product.
+
+- The reactant has one entry in =minima_bohr=.
+- Each coupling has at least one entry in =crossings_bohr=, a point near the crossing of its two states. Two states that do not cross have a point where they come close. The path in imaginary time can still change the state there.
+- The command looks for the crossing of the reactant and the product itself. It starts from the points in the file and from halfway to the minimum. An entry in =minima_bohr= of the bridge is one more start.
+- A coupling between the reactant and the product is an error, because the rate has no interference of the two ways.
+- The rate is for the lowest crossing of the outer two states. A second one is only in the error, as =other_crossings=.
+
+** A molecule with a bridge
+=[model.surfaces]= has the minimum, the crossing point and the outer two states as for [[*A molecule from files][a molecule]], and =[model.bridge]= the third surface. With engines it is one more engine:
+
+#+begin_src toml
+[model]
+kind = "bridge"
+masses_amu = [15.99491462, 1.00782503]
+reactant_bridge_coupling_cm1 = 100.0
+bridge_product_coupling_cm1 = 150.0
+
+[model.surfaces]
+kind = "rgpot"
+minimum = "minimum.xyz"
+crossing = "crossing.xyz"
+reactant = { engine = "libengine.so", config = "reactant.txt" }
+product = { engine = "libengine.so", config = "product.txt" }
+
+[model.bridge]
+engine = "libengine.so"
+config = "bridge.txt"
+#+end_src
+
+With =kind = "quadratic"= it is =file= with the energy, the gradient and the Hessian of the bridge at the crossing point of the other two, in the form of =reactant= and =product=.
+
+The path is the one between the reactant and the product. The bridge changes its rate by the integral over the times on the bridge with the quadratic surfaces of all three states at the crossing point, relative to the same surfaces without the bridge. This needs one Hessian of the bridge for a run and no call for a temperature. The price is an error of at least 0.13 in $\ln k$, =quadratic_surfaces=, which grows as the bridge comes close to the crossing.
+
+** The rows
+=bridge= in the report has the minimum, the crossing, the energy of the bridge above it and the two couplings. A row has:
+
+| Field                                   | Meaning                                                                                    |
+|-----------------------------------------+--------------------------------------------------------------------------------------------|
+| =status=                                | =ok=, =approximate= or =refused=, see above.                                               |
+| =rate_per_s=, =ln_rate=                 | The rate.                                                                                  |
+| =ln_rate_range=                         | Where the exact $\ln k$ is expected. An =approximate= row has a range that is not symmetric. |
+| =ln_rate_error=                         | Distance of =ln_rate= to the farther end of this range.                                    |
+| =through_bridge_per_s=                  | The rate as if the bridge had no population.                                               |
+| =two_step_rate_per_s=                   | The rate of the two steps, with the way back.                                              |
+| =first_step_rate_per_s=                 | The first step alone.                                                                      |
+| =bridge_gap_kcal_mol=                   | Energy of the bridge over that of the hop of the path between the outer states.            |
+| =effective_coupling_cm1=                | The direct coupling of the outer states that has the same rate.                            |
+| =mean_bridge_time_fs=                   | Mean of $\tau' + \tau''$.                                                                  |
+| =error_parts=                           | =numerical=, =next_order=, =coupling= for the orders after the second one, =coupling_change= along the path, =quadratic_surfaces= of a molecule, =other_crossings= and =two_steps=. |
+| =engine_calls=                          | For a molecule with engines, the calls of this row.                                        |
+| =warning=, =refusal=, =wall_seconds=    | As in the other models.                                                                    |
+
+The rows are for temperatures only. CSV has both ends of the range as =ln_rate_low= and =ln_rate_high=, and no =error_parts=.
+
 ---
 
 ## Source: docs/orgmode/goswami.org
@@ -2689,6 +2822,7 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - =LobattoGoldenRate::error= is an estimate and not a bound. It interpolates the surfaces between the quadrature nodes of the path, so it does not see a change of the curvature that is narrower than the distance of these nodes. In a test the frequency of a mode across the path doubled within a fifth of the way from the hop to the turning point. With two elements of degree 8, $\ln k$ was off by $3 \times 10^{-5}$ beside an estimate of $8 \times 10^{-7}$. A second solve with other elements shows such a change.
 - The error of Hessians from a fit is not known. =LogRateError::hessians= and =total= are =None= with them.
 - The golden-rule instanton is a Gaussian integral over real time. In the inverted regime of a bath with stiff modes it can be several times the exact rate, with a small error of the path. The command =golden-rule= warns where it has an exact rate to compare with. A molecule has none.
+- Two states that couple only through a third one have a rate from [[file:golden-rule-command.org][=golden-rule=]] with =kind = "bridge"=. It holds as long as the bridge is not populated. Where it is, the row is =approximate= and its error can be a factor of 100 or more. A direct coupling next to the bridge, more than one bridge and friction are not covered. For a molecule the bridge is a quadratic surface at the crossing point.
 - For a molecule with a soft bend the harmonic vibrations can make the rate much too high. With them the potlibc surface =mch-wl= is 20 times above the quantum sum at 300 K. The integral over the bend of a linear crossing brings this to 4.5, see [[file:golden-rule-command.org][the golden-rule command]]. It is there with the states of a potlibc surface only, and not with a =molecule= from files.
 - For [[file:golden-rule-command.org][two states from a file]] an inverted crossing with a product that is open has an integral over real time in place of the instanton. It is not exact either: where line and curve disagree or the next order in $\hbar$ is large the row is =approximate=, sometimes with the rate of the instanton. In 5 of 1392 test rows the bar was too narrow. A product that falls slowly next to a vibration can take minutes for a row. For a product that is bound behind a barrier the integral ends before $C$ comes back, so the rate is an average over the levels of the product. The exact rate at a coupling that small can be lower by many decades, and with several coordinates no row shows this. A bound product whose correlation function does not decay, a reactant with several wells in the file and a molecule keep the instanton.
 - The solver covers the leading golden-rule instanton. It refuses a path with more than one unstable direction over the path and $\tau$. A path next to a branch point in the inverted regime has a rate for [[file:golden-rule-command.org][two states from a file]]. This rate leaves out what the correlation function does after its first decay. A molecule with such a path is refused, or has a warning when its harmonic surfaces show the branch point. A crossing next to a barrier of one surface has a rate for two states from a file. For a molecule the search does not start from such paths and may not find them. In the inverted regime the solver also refuses some crossings on the inner side of a steep wall where the leading rate would be right, because the index does not tell them from those where it is wrong. Next to a barrier the rate also diverges close to the temperature where two paths of one well merge and disappear. The command =golden-rule= warns there. With one coordinate it gives the rate from an integral over the energy, with several the divergent one.
@@ -3026,6 +3160,20 @@ $\kappa_G$ comes from the same solver as every other rate of the command. The tw
 
 The condition for bent stationary points, $9\gamma^2 \ge 16\kappa\lambda$, and the plane integral of the quartic form are those of the soft-doublet section of [[https://arxiv.org/abs/2612.20344][arXiv:2612.20344]].
 
+* An orbit that straightens
+A bent molecule has three rotations and a straight one has two, with one vibration more. Where the orbit has another shape than the saddle, each has its own rotations and vibrations in the rate, and the ratio of the rotational partition functions keeps a factor $\sqrt{2\pi/\beta}$ or its inverse.
+
+At the temperature where the orbit straightens, the harmonic rate is infinite from both sides: the bend has no curvature there. The integral over the bend is finite. With the amplitude $r$ of the bend in its two directions and all else relaxed, the action is $S_0 + a r^2/2 + b r^4$, and with $D = a^2/(16 b)$ the integral adds to $\ln\kappa$
+
+\[
+\ln\frac{1 + \operatorname{erf}\sqrt{D}}{2} \quad (a < 0,\ \text{bent orbit}), \qquad
+\ln\!\left[\sqrt{\pi D}\, e^{D} \operatorname{erfc}\sqrt{D}\right] \quad (a > 0,\ \text{straight orbit}).
+\]
+
+For a bent orbit $D$ is the action that the bend saves, an eighth of the curvature along the bend times the squared amplitude. For a straight one $b$ comes from the force on a path that is held at the bend where the action has risen by one.
+
+This leaves out how the determinant of the other modes changes along the bend, so the recommended rate adds the size of the shift to its bar. For twelve such pairs of random three-atom molecules it was compared with an integral on a ring of 64 beads that has the determinant at every bend. The harmonic rates are up to 6.1 above that integral, and the moved ones lie within 0.33 of it. Where a second bend is almost as soft as the first the error can be larger than the shift: on a model surface the moved rate was 1.1 too low, with a shift of $-0.3$. A bend whose action falls below the harmonic one ($b < 0$) by more than a first order of 0.3 has no such integral and is refused.
+
 * A rate integrated over an internal rotation
 In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.
 
@@ -3085,7 +3233,7 @@ The module =nonadiabatic_lobatto= solves the rate in two steps that can be used 
 | Prefactor        | =lobatto_golden_rule_prefactor=, =lobatto_golden_rule_path_rate=            | =LobattoGoldenRate=          |
 | Both in one call | =lobatto_golden_rule_rate=, =lobatto_golden_rule_surrogate_rate=            | =LobattoGoldenRate=          |
 
-The command [[file:golden-rule-command.org][=spectral-instanton golden-rule=]] runs both steps for a spin-boson model and compares the rate with the exact one, or for a molecule or two diabatic states from files. It also gives [[file:golden-rule-command.org][rates at a fixed energy]].
+The command [[file:golden-rule-command.org][=spectral-instanton golden-rule=]] runs both steps for a spin-boson model and compares the rate with the exact one, or for a molecule or two diabatic states from files. The two states can also [[file:golden-rule-command.org][couple through a third one]]. It also gives [[file:golden-rule-command.org][rates at a fixed energy]].
 
 =golden::SegmentBasis::Lobatto { elements, degree }= sends =golden::golden_rule_rate= through the same solver. =SegmentBasis::Cosine= keeps the half-range sine series.
 
@@ -3559,6 +3707,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =plain_refusal= | object or null | Why a row with a uniform rate has no plain one. |
 | =bend=          | object or null | The integrated and the Gaussian rate, compared. |
 | =bend_estimate= | object or null | How far the bend would move the plain rate.     |
+| =straightening= | object         | Only where one of the orbit and the saddle is straight and the other bent: how far the bend moves the plain rate. |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
@@ -3642,6 +3791,17 @@ Below the crossover the estimate follows the bend in one direction on a ring of 
 
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
+** =straightening=
+A saddle can be straight while its orbit is bent, or bent while its orbit is straight. The plain rate then has the rotations of each. It is infinite at the temperature where the orbit straightens, because the bend has no curvature there. The row has this object only in such a case.
+
+| Field         | Meaning                                                                                                                     |
+|---------------+-----------------------------------------------------------------------------------------------------------------------------|
+| =shift=       | What the integral over the bend adds to =ln κ=, from the action along the bend. Null when it was refused.                    |
+| =evaluations= | Gradients, products and whole Hessians that it took.                                                                        |
+| =refusal=     | Why there is no shift. The recommended rate then has no bar, and =warning= says so.                                          |
+
+=recommended= has the shift and adds its size to the bar. [[file:method.org][The method page]] has the formula and its error. Such a pair has a rate with =route = "chirped"= only, and only where neither =bend_integral= nor =[internal_rotation]= is on. =anharmonic= is refused there.
+
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -3649,6 +3809,8 @@ At and above the crossover the path rests at the saddle. The shift is then the i
 | =ln_kappa= | The value of that formula.                                                                                                                                                             |
 | =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the plain one then.         |
 | =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |
+
+Where the orbit and the saddle are not both straight or both bent, the rate that is chosen below is moved by the =shift= of =straightening=. It is then =bend-integrated= or =uniform-bend-integrated=, and its =bar= is wider by the size of the shift.
 
 The uniform rate is recommended at and above the crossover, where the plain one was refused or does not follow the orbits farther below the crossover, and wherever the two differ by more than a tenth of the bar. The part =uniform.bar.zero_point_push= is left out of the bar in this comparison and in those below, so it changes no choice. Colder than that they are the same rate, and the plain one is recommended. Its =bar= is then the bar of the uniform rate plus the difference.
 
@@ -3670,6 +3832,8 @@ A saddle or a reactant that is almost linear has a warning too, see [[file:limit
 Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set where the error of the products is unknown, see [[*=stopping_bar=][stopping_bar]]. It is also set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
 
 At and above the crossover the warning is set where the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.
+
+Where the orbit and the saddle are not both straight or both bent and =straightening= has no =shift=, the warning gives the reason. The rate is then too high close to the temperature where the orbit straightens, and nothing measures by how much.
 
 Just above the temperature where the orbit splits, two counts of its negative modes can disagree. The integral is then refused with both routes, and the rate that is left diverges; the warning says so. Below that temperature only =route = "chirped"= integrates over an internal rotation.
 
@@ -3800,7 +3964,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 Where the plain rate was refused every field in this object is null.
 
 ** =total_evaluations=
-The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate= and =internal_rotation=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
+The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening= and =internal_rotation=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
 
 | Field                    | Meaning                                                                                                                                       |
 |--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|

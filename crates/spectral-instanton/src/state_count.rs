@@ -13,8 +13,10 @@ use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
 
 use crate::error::SiError;
 use crate::linalg;
+use crate::spectral::{molecule_is_linear, principal_inertia};
 
-/// Smallest moment of inertia over the largest one below which a molecule is linear.
+/// Smallest moment of inertia over the largest one below which moments without a geometry are
+/// those of a linear molecule.
 const LINEAR: f64 = 1e-6;
 /// Largest angular momentum. The levels need a matrix with twice as many rows.
 const LARGEST_MOMENTUM: u32 = 500;
@@ -35,6 +37,7 @@ pub(crate) enum Rotation {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rotor {
     moments: [f64; 3],
+    linear: bool,
 }
 
 impl Rotor {
@@ -45,44 +48,32 @@ impl Rotor {
                 "the three moments of inertia have to be positive and finite",
             ));
         }
-        Ok(Self { moments })
+        let linear = moments[0] < LINEAR * moments[2];
+        Ok(Self { moments, linear })
     }
 
     /// The body of atoms at `x` with a mass for every coordinate.
     pub fn of_atoms(x: &[f64], masses: &[f64]) -> Result<Self, SiError> {
-        let mass = |atom: usize| masses[3 * atom];
-        let atoms = x.len() / 3;
-        let sum =
-            |term: &dyn Fn(usize) -> f64| exact_sum_f64(&(0..atoms).map(term).collect::<Vec<_>>());
-        let total = sum(&mass);
-        let centre = [0, 1, 2].map(|k| sum(&|atom| mass(atom) * x[3 * atom + k]) / total);
-        let at = |atom: usize, k: usize| x[3 * atom + k] - centre[k];
-        let mut tensor = [0.0; 9];
-        for k in 0..3 {
-            for l in 0..3 {
-                tensor[3 * k + l] = sum(&|atom| {
-                    let square: f64 = (0..3).map(|m| at(atom, m).powi(2)).sum();
-                    let own = if k == l { square } else { 0.0 };
-                    mass(atom) * (own - at(atom, k) * at(atom, l))
-                });
-            }
-        }
-        Self::of_inertia(&tensor)
+        let moments = principal_inertia(x, masses)?.moments;
+        let moments = [moments[0], moments[1], moments[2]];
+        Self::of_moments(moments, molecule_is_linear(x, masses)?)
     }
 
-    /// The body with a row-major tensor of inertia.
-    pub fn of_inertia(tensor: &[f64; 9]) -> Result<Self, SiError> {
-        let moments = linalg::eigvalsh_values(tensor, 3)?;
+    /// The body with these principal moments, whose atoms say whether it is linear.
+    pub fn of_moments(mut moments: [f64; 3], linear: bool) -> Result<Self, SiError> {
+        moments.sort_by(f64::total_cmp);
         let largest = moments[2];
         if !(largest.is_finite() && largest > 0.0) {
             return Err(SiError::value("a single atom does not rotate"));
         }
-        // The small moment of a linear molecule is zero to rounding.
-        Self::new([moments[0].max(0.1 * LINEAR * largest), moments[1], largest])
-    }
-
-    fn is_linear(&self) -> bool {
-        self.moments[0] < LINEAR * self.moments[2]
+        if linear {
+            // The moment of a linear molecule about its line has no use and can be zero.
+            moments[0] = 0.1 * LINEAR * largest;
+        }
+        Ok(Self {
+            linear,
+            ..Self::new(moments)?
+        })
     }
 
     /// Energies of the `2 J + 1` levels of one angular momentum, without the `2 J + 1`
@@ -96,7 +87,7 @@ impl Rotor {
         let j = f64::from(momentum);
         let square = j * (j + 1.0);
         let [a, b, c] = self.moments.map(|moment| 0.5 / moment);
-        if self.is_linear() {
+        if self.linear {
             return Ok(vec![c * square]);
         }
         // The states with the projection k on the axis of the smallest moment. The other two
@@ -136,7 +127,7 @@ impl Rotor {
         };
         // Q = 2 I / beta, or sqrt(pi I_1 I_2 I_3) (2 / beta)^(3/2).
         let power = self.classical_power(rotation);
-        let log_scale = match (rotation, self.is_linear()) {
+        let log_scale = match (rotation, self.linear) {
             (Rotation::Whole, true) => ln_certified(2.0 * self.moments[2]),
             (Rotation::Whole, false) => ln_certified(8.0 * PI * self.volume()) * 0.5,
             _ => 0.0,
@@ -154,7 +145,7 @@ impl Rotor {
 
     /// The power of `1 / beta` in the partition function of this part of the rotation.
     pub fn classical_power(&self, rotation: Rotation) -> f64 {
-        match (rotation, self.is_linear()) {
+        match (rotation, self.linear) {
             (Rotation::Whole, true) => 1.0,
             (Rotation::Whole, false) => 1.5,
             _ => 0.0,
@@ -194,7 +185,7 @@ impl Rotor {
     /// Number of classical states of the whole rotation below `energy`.
     pub fn states_below(&self, energy: f64) -> f64 {
         let energy = energy.max(0.0);
-        if self.is_linear() {
+        if self.linear {
             2.0 * self.moments[2] * energy
         } else {
             8.0 / 3.0 * (2.0 * self.volume()).sqrt() * energy.powf(1.5)
@@ -259,10 +250,360 @@ impl StateCount {
     }
 }
 
+/// Logarithm of the smooth density of states of harmonic vibrations with this part of the rotation
+/// at an `energy` above their lowest level, and its error by the rounding of numbers. `None` when
+/// the terms cancel each other, as for very many vibrations close to the lowest level.
+///
+/// The density of states is the inverse Laplace transform of the partition function `Z(beta)`. The
+/// poles at `beta = 2 pi i n / omega` give what oscillates with the energy, which are the separate
+/// levels. The pole at zero gives the smooth part, a polynomial of the energy above the minimum:
+/// G. Haarhoff, Mol. Phys. 7, 101 (1963), doi:10.1080/00268976300100871. For one vibration it is one
+/// level in a quantum.
+///
+/// The classical rotation of a body that is not linear has half of a power of the energy. The series
+/// then ends before the energy gets a negative power.
+pub(crate) fn log_smooth_density(
+    omega: &[f64],
+    (rotor, rotation): (&Rotor, Rotation),
+    energy: f64,
+) -> Result<Option<(f64, f64)>, SiError> {
+    /// Largest error of the sum in the logarithm.
+    const LARGEST_ERROR: f64 = 1e-6;
+    let bottom = energy + 0.5 * exact_sum_f64(omega);
+    // The power of the energy in the first term, a whole number or a half more.
+    let power = omega.len() as f64 + rotor.classical_power(rotation) - 1.0;
+    let mut log_first = match rotation {
+        // The partition function of the classical rotation is its value at 1 over a power of beta.
+        Rotation::Whole => rotor.log_partition(rotation)?(1.0),
+        Rotation::Without | Rotation::Momentum(_) => 0.0,
+    };
+    let mut factor = power;
+    while factor > 0.0 {
+        log_first -= ln_certified(factor);
+        factor -= 1.0;
+    }
+    if factor < 0.0 {
+        // Gamma(1/2)
+        log_first -= 0.5 * ln_certified(PI);
+    }
+    let logs: Vec<f64> = omega.iter().map(|omega| ln_certified(*omega)).collect();
+    log_first -= exact_sum_f64(&logs);
+    let levels = match rotation {
+        Rotation::Momentum(momentum) => rotor.levels(momentum)?,
+        Rotation::Without | Rotation::Whole => vec![0.0],
+    };
+    let mut terms = Vec::new();
+    for left in levels.iter().map(|level| bottom - level) {
+        if left > 0.0 {
+            let share = exp_certified(power * ln_certified(left / bottom));
+            terms.extend(
+                smooth_terms(omega, power, left)
+                    .into_iter()
+                    .map(|term| share * term),
+            );
+        }
+    }
+    let sum = exact_sum_f64(&terms);
+    let sizes: Vec<f64> = terms.iter().map(|term| term.abs()).collect();
+    let error = 8.0 * power.max(1.0) * f64::EPSILON * exact_sum_f64(&sizes) / sum;
+    let log = log_first + power * ln_certified(bottom) + ln_certified(sum.max(f64::MIN_POSITIVE));
+    Ok((sum > 0.0 && error < LARGEST_ERROR && log.is_finite()).then_some((log, error)))
+}
+
+/// The terms of [`log_smooth_density`] over the first one, at an `energy` above the minimum.
+fn smooth_terms(omega: &[f64], power: f64, energy: f64) -> Vec<f64> {
+    let last = (0.5 * power).floor() as usize;
+    // ln(y / sinh y) = sum_k (-1)^k zeta(2 k) / k (y / pi)^(2 k), with y = beta omega / 2.
+    let squares: Vec<f64> = (omega.iter())
+        .map(|omega| (omega / (2.0 * PI * energy)).powi(2))
+        .collect();
+    let mut powers = vec![1.0; omega.len()];
+    let mut logs = vec![0.0];
+    let mut series = vec![1.0];
+    let mut terms = vec![1.0];
+    let mut falling = 1.0;
+    for k in 1..=last {
+        for (power, square) in powers.iter_mut().zip(&squares) {
+            *power *= square;
+        }
+        let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+        logs.push(sign * zeta_of_twice(k) * exact_sum_f64(&powers));
+        // The exponential of a series, from its derivative.
+        let next: Vec<f64> = (1..=k).map(|j| logs[j] * series[k - j]).collect();
+        series.push(exact_sum_f64(&next) / k as f64);
+        let above = power - 2.0 * k as f64;
+        falling *= (above + 1.0) * (above + 2.0);
+        terms.push(series[k] * falling);
+    }
+    terms
+}
+
+/// Riemann's zeta function of `2 k`.
+fn zeta_of_twice(k: usize) -> f64 {
+    let known = [6.0, 90.0, 945.0, 9450.0, 93555.0];
+    match known.get(k - 1) {
+        Some(divisor) => PI.powi(2 * k as i32) / divisor,
+        None => exact_sum_f64(
+            &(1..=40)
+                .map(|n| f64::from(n).powi(-2 * k as i32))
+                .collect::<Vec<_>>(),
+        ),
+    }
+}
+
+/// A bond on its real surface instead of a harmonic one.
+pub(crate) struct Bond {
+    pub reduced_mass: f64,
+    /// Length at the minimum.
+    pub length: f64,
+    pub omega: f64,
+}
+
+impl Bond {
+    /// Logarithm of the smooth density of states at an `energy` above the minimum of the surface,
+    /// and its error, with `surface` as the energy and its slope at a length. `None` where the bond
+    /// is not held on both sides.
+    ///
+    /// The levels lie one quantum of the action apart, so the density is the time of a round trip
+    /// over `2 pi`. The distance of the levels falls with the energy when the bond gets softer. An
+    /// angular momentum acts as a force along the bond, and the whole rotation is classical, both
+    /// with the length that the bond has on its way.
+    pub fn log_density(
+        &self,
+        surface: &mut dyn FnMut(f64) -> Result<(f64, f64), SiError>,
+        rotation: Rotation,
+        energy: f64,
+    ) -> Result<Option<(f64, f64)>, SiError> {
+        /// Difference of two sums that is small enough.
+        const CLOSE: f64 = 1e-6;
+        let turning = match rotation {
+            Rotation::Momentum(momentum) => {
+                let j = f64::from(momentum);
+                j * (j + 1.0) / (2.0 * self.reduced_mass)
+            }
+            Rotation::Without | Rotation::Whole => 0.0,
+        };
+        // The energy that is left for the motion along the bond, and its slope.
+        let mut left = |length: f64| -> Result<(f64, f64), SiError> {
+            let (height, slope) = surface(length)?;
+            let turns = turning / (length * length);
+            Ok((energy - height - turns, 2.0 * turns / length - slope))
+        };
+        let swing = (2.0 * energy / self.reduced_mass).sqrt() / self.omega;
+        let Some(shortest) = self.end(&mut left, -swing)? else {
+            return Ok(None);
+        };
+        let Some(longest) = self.end(&mut left, swing)? else {
+            return Ok(None);
+        };
+        // With the length as the cosine of an angle, the root at the two ends cancels and the sum
+        // over the middles of equal steps converges fast. A third of the steps keeps its middles.
+        let (middle, half) = (0.5 * (longest + shortest), 0.5 * (longest - shortest));
+        let mut terms = Vec::new();
+        let mut last = f64::NAN;
+        let mut error = f64::INFINITY;
+        for steps in [8, 24, 72] {
+            for step in (0..steps).filter(|step| steps == 8 || step % 3 != 1) {
+                let angle = PI * (f64::from(step) + 0.5) / f64::from(steps);
+                let length = middle + half * angle.cos();
+                let (left, _) = left(length)?;
+                if !(left > 0.0) {
+                    return Ok(None);
+                }
+                let width = half * angle.sin();
+                terms.push(if rotation == Rotation::Whole {
+                    let inertia = self.reduced_mass * length * length;
+                    2.0 * inertia * (2.0 * self.reduced_mass * left).sqrt() * width
+                } else {
+                    (0.5 * self.reduced_mass / left).sqrt() * width
+                });
+            }
+            let log = ln_certified(exact_sum_f64(&terms) / f64::from(steps));
+            error = (log - last).abs();
+            last = log;
+            if error < CLOSE {
+                break;
+            }
+        }
+        Ok((last.is_finite() && error.is_finite()).then_some((last, error)))
+    }
+
+    /// The first length in the direction of `swing` from the minimum where no energy is `left`.
+    fn end(
+        &self,
+        left: &mut dyn FnMut(f64) -> Result<(f64, f64), SiError>,
+        swing: f64,
+    ) -> Result<Option<f64>, SiError> {
+        /// Steps of a quarter of the harmonic swing until the bond counts as broken.
+        const STEPS: usize = 80;
+        let (mut inside, mut outside) = (self.length, None);
+        for _ in 0..STEPS {
+            let next = (inside + 0.25 * swing).max(0.5 * inside);
+            if left(next)?.0 > 0.0 {
+                inside = next;
+            } else {
+                outside = Some(next);
+                break;
+            }
+        }
+        let Some(mut outside) = outside else {
+            return Ok(None);
+        };
+        let mut length = 0.5 * (inside + outside);
+        for _ in 0..60 {
+            let (value, slope) = left(length)?;
+            if value > 0.0 {
+                inside = length;
+            } else {
+                outside = length;
+            }
+            let newton = length - value / slope;
+            let between = (newton - inside) * (newton - outside) < 0.0;
+            let next = if between {
+                newton
+            } else {
+                0.5 * (inside + outside)
+            };
+            let moved = (next - length).abs();
+            length = next;
+            if moved < 1e-9 * swing.abs() {
+                break;
+            }
+        }
+        Ok(Some(length))
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::laplace_inversion::{inverse_laplace_at, ThermalLog};
     use crate::spin_boson::log_vibrational_partition;
+
+    /// One vibration has one level in a quantum at every energy.
+    #[test]
+    fn one_vibration_has_one_level_in_a_quantum() {
+        let rotor = Rotor::new([1.0, 1.0, 1.0]).unwrap();
+        for energy in [0.001, 0.2, 1.0, 1.37, 5.0, 40.5] {
+            let own = (&rotor, Rotation::Without);
+            let (log, _) = log_smooth_density(&[0.7], own, energy).unwrap().unwrap();
+            assert!((log + 0.7_f64.ln()).abs() < 1e-14, "{energy}: {log}");
+        }
+    }
+
+    /// The known polynomials of two and three vibrations.
+    #[test]
+    fn a_few_vibrations_have_their_known_polynomials() {
+        let rotor = Rotor::new([1.0, 1.0, 1.0]).unwrap();
+        let [a, b, c]: [f64; 3] = [0.7, 1.3, 2.9];
+        let at = |omega: &[f64], energy: f64| {
+            let own = (&rotor, Rotation::Without);
+            log_smooth_density(omega, own, energy)
+                .unwrap()
+                .unwrap()
+                .0
+                .exp()
+        };
+        for energy in [0.01, 0.8, 6.0] {
+            let two = (energy + 0.5 * (a + b)) / (a * b);
+            assert!((at(&[a, b], energy) / two - 1.0).abs() < 1e-13);
+            let bottom = energy + 0.5 * (a + b + c);
+            let squares = a * a + b * b + c * c;
+            let three = (0.5 * bottom * bottom - squares / 24.0) / (a * b * c);
+            assert!((at(&[a, b, c], energy) / three - 1.0).abs() < 1e-13);
+        }
+    }
+
+    /// The smooth density has the number of levels in it, without a choice of an average: both are
+    /// summed over the same wide window with smooth ends.
+    #[test]
+    fn the_smooth_density_has_the_number_of_levels() {
+        let omega = [40.0, 63.0, 63.0, 187.0, 211.0, 235.0];
+        let rotor = Rotor::new([1.0, 1.0, 1.0]).unwrap();
+        let count = StateCount::vibrations(&omega, 1.0, 1600);
+        let window = |energy: f64| 0.5 * (1.0 - (2.0 * PI * energy / 1600.0).cos());
+        let levels = count.states.iter().enumerate();
+        let levels: f64 = levels.map(|(j, states)| states * window(j as f64)).sum();
+        let smooth = |energy: f64| {
+            let own = (&rotor, Rotation::Without);
+            log_smooth_density(&omega, own, energy)
+                .unwrap()
+                .unwrap()
+                .0
+                .exp()
+        };
+        let energies = (1..1600).map(f64::from);
+        let smooth: f64 = energies.map(|e| smooth(e) * window(e)).sum();
+        assert!((smooth / levels - 1.0).abs() < 1e-3, "{smooth} {levels}");
+    }
+
+    /// Far above the quanta steepest descent finds the same, with every part of the rotation.
+    #[test]
+    fn steepest_descent_finds_the_smooth_density_at_a_high_energy() {
+        let omega = [0.8, 1.1, 1.7, 2.3];
+        let bent = Rotor::new([3.0, 5.0, 6.0]).unwrap();
+        let line = Rotor::new([1e-9, 5.0, 5.0]).unwrap();
+        for rotor in [bent, line] {
+            for rotation in [Rotation::Without, Rotation::Whole, Rotation::Momentum(4)] {
+                let turning = rotor.log_partition(rotation).unwrap();
+                let descent = inverse_laplace_at(45.0, 4.0 / 45.0, &mut |beta| {
+                    Ok(ThermalLog {
+                        log: log_vibrational_partition(&omega, beta) + turning(beta),
+                        error: 0.0,
+                    })
+                })
+                .unwrap();
+                let found = log_smooth_density(&omega, (&rotor, rotation), 45.0).unwrap();
+                let apart = (found.unwrap().0 - descent.log).abs();
+                assert!(apart < 2e-3, "{rotation:?}: {apart}");
+            }
+        }
+    }
+
+    /// Many vibrations close to their lowest level need more digits than there are.
+    #[test]
+    fn terms_that_cancel_are_no_density() {
+        let rotor = Rotor::new([1.0, 1.0, 1.0]).unwrap();
+        let own = (&rotor, Rotation::Without);
+        assert!(log_smooth_density(&[1.0; 400], own, 0.5).unwrap().is_none());
+        assert!(log_smooth_density(&[1.0; 30], own, 5.0).unwrap().is_some());
+    }
+
+    /// A Kratzer bond, `D (1 - r0 / r)^2`, has a known action with every angular momentum.
+    #[test]
+    fn a_real_bond_has_the_density_of_its_levels() {
+        let (mass, deep, length) = (1700.0_f64, 0.17_f64, 1.8_f64);
+        let omega = (2.0 * deep / mass).sqrt() / length;
+        let bond = Bond {
+            reduced_mass: mass,
+            length,
+            omega,
+        };
+        let mut surface = |r: f64| {
+            let part = 1.0 - length / r;
+            Ok((deep * part * part, 2.0 * deep * part * length / (r * r)))
+        };
+        for energy in [0.1 * omega, 0.5 * omega, 0.05, 0.12] {
+            let left = deep - energy;
+            let vibrations = (0.5 * mass).sqrt() * deep * length / left.powf(1.5);
+            let turning = 2.0 * mass * deep * length * length * energy / left;
+            for (rotation, expected) in [
+                (Rotation::Without, vibrations),
+                (Rotation::Whole, vibrations * turning),
+                (Rotation::Momentum(3), vibrations),
+            ] {
+                if rotation == Rotation::Momentum(3) && energy < omega {
+                    continue;
+                }
+                let found = bond.log_density(&mut surface, rotation, energy).unwrap();
+                let (log, error) = found.unwrap();
+                let apart = (log - expected.ln()).abs();
+                assert!(apart < 1e-6, "{rotation:?} {energy}: {apart:e} {error:e}");
+            }
+        }
+        let broken = bond.log_density(&mut surface, Rotation::Without, 1.01 * deep);
+        assert_eq!(broken.unwrap(), None);
+    }
 
     /// Every combination of the quanta by three loops.
     #[test]
@@ -327,7 +668,7 @@ mod tests {
     fn all_angular_momenta_together_are_the_classical_rotation() {
         let bent = Rotor::new([40.0, 90.0, 120.0]).unwrap();
         let line = Rotor::of_atoms(&[0.0, 0.0, 0.0, 0.0, 0.0, 2.0], &[40.0; 6]).unwrap();
-        assert!(line.is_linear() && !bent.is_linear());
+        assert!(line.linear && !bent.linear);
         for (rotor, largest) in [(bent, 0.01), (line, 0.01)] {
             let beta = 0.8;
             let sum: f64 = (0..90)
@@ -338,6 +679,50 @@ mod tests {
                 .sum();
             let whole = rotor.log_partition(Rotation::Whole).unwrap()(beta).exp();
             assert!((sum / whole - 1.0).abs() < largest, "{sum} {whole}");
+        }
+    }
+
+    /// Atoms of carbon along a turned line, one bond of `6 h` apart, with the middle one off the
+    /// line by `3 off`, and the smallest moment. Every coordinate is exact.
+    pub(crate) fn almost_straight_chain(atoms: usize, off: f64, from: f64) -> (Vec<f64>, f64) {
+        const H: f64 = 0.4375;
+        let mass = 12.0 * crate::AMU;
+        let middle = atoms / 2;
+        let place = |atom: usize| {
+            let along = 2.0 * H * atom as f64;
+            let across = if atom == middle { off } else { 0.0 };
+            [
+                from + along + 2.0 * across,
+                2.0 * along + across - from,
+                2.0 * along - 2.0 * across,
+            ]
+        };
+        // The tensor in the plane of the atoms, from sums over whole numbers.
+        let n = atoms as f64;
+        let bond = 6.0 * H;
+        let from_centre = middle as f64 - 0.5 * (n - 1.0);
+        let along = bond * bond * n * (n * n - 1.0) / 12.0;
+        let across = 9.0 * off * off * (1.0 - 1.0 / n);
+        let mixed = 3.0 * off * bond * from_centre;
+        let largest = 0.5 * (along + across + (along - across).hypot(2.0 * mixed));
+        let smallest = mass * (along * across - mixed * mixed) / largest;
+        ((0..atoms).flat_map(place).collect(), smallest)
+    }
+
+    /// The rounding of the largest moment is larger than the smallest one of the longest chain.
+    #[test]
+    fn an_almost_straight_chain_has_its_smallest_moment() {
+        for atoms in [3, 20, 100, 400] {
+            for off in [2.0_f64.powi(-18), 2.0_f64.powi(-15)] {
+                for from in [0.0, 128.0, 1024.0] {
+                    let (x, expected) = almost_straight_chain(atoms, off, from);
+                    let masses = vec![12.0 * crate::AMU; x.len()];
+                    let rotor = Rotor::of_atoms(&x, &masses).unwrap();
+                    assert!(!rotor.linear);
+                    let error = rotor.moments[0] / expected - 1.0;
+                    assert!(error.abs() < 1e-8, "{atoms} {off} {from}: {error}");
+                }
+            }
         }
     }
 

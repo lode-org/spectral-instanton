@@ -55,6 +55,8 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         table[0].push("formula".to_string());
     }
     let mut notes = Vec::new();
+    // The same warning at several temperatures is one note.
+    let mut warnings: Vec<(String, String)> = Vec::new();
     for row in &report.results {
         let mut cells = vec![row.temperature_k.to_string()];
         match crossover::best(row) {
@@ -80,7 +82,12 @@ pub(super) fn render(report: &WorkflowReport) -> String {
             }
         }
         if let Some(warning) = &row.warning {
-            notes.push(format!("{} K warning: {warning}", row.temperature_k));
+            match warnings.last_mut() {
+                Some((kelvin, same)) if same == warning => {
+                    *kelvin += &format!(", {}", row.temperature_k);
+                }
+                _ => warnings.push((row.temperature_k.to_string(), warning.clone())),
+            }
         }
         for (_, of) in &columns {
             let k = row.rate_constant.as_ref().and_then(of);
@@ -92,8 +99,11 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         table.push(cells);
     }
     aligned(&mut out, &table);
-    for note in &notes {
-        line(&mut out, note);
+    let warned = warnings
+        .into_iter()
+        .map(|(kelvin, text)| format!("{kelvin} K warning: {text}"));
+    for note in notes.into_iter().chain(warned) {
+        line(&mut out, &note);
     }
     if report
         .results
@@ -101,6 +111,9 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         .any(|row| crossover::best(row).is_some())
     {
         line(&mut out, ERRORS);
+    }
+    if let Some(left_out) = report.bar_leaves_out {
+        line(&mut out, &format!("This error leaves out {left_out}."));
     }
     first_order(&mut out, report);
 
@@ -275,7 +288,7 @@ fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
         }
         Some(Formula::Plain) | None => row.formula,
     };
-    above_target(target, bar, formula, &row.stopping_bar)
+    above_target(target, bar, formula, &row.stopping_bar, row.status)
 }
 
 /// A bar of `ln k` is not small, so the range is given and not a `±`.

@@ -8,11 +8,12 @@ use serde::Serialize;
 use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, row_is_refused, surface_takes_bend,
-    BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand,
-    WorkflowConfig, WorkflowReport, FORCE_NOISE, REFUSED_TOO,
+    BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, SystemConfig,
+    WorkflowCommand, WorkflowConfig, WorkflowReport, FORCE_NOISE, REFUSED_TOO,
 };
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
+use crate::held::FreeCoordinates;
 use crate::uniform_rate::crossover_beta_of;
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
@@ -103,6 +104,11 @@ pub struct UniformSummary {
     /// crossover.
     #[serde(skip)]
     pub plain_is_wrong: bool,
+    /// The error of the products and of the saddle, until [`settle`] puts it into
+    /// the bars. No formula is chosen by it: the row could not tell which one it
+    /// would be where the measurement of that error fails.
+    #[serde(skip)]
+    pub products: f64,
 }
 
 /// An estimate, not a bound. Of the anharmonicity of the modes across the path
@@ -231,7 +237,7 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
 pub(super) fn counted<P: Pes, T>(
     pes: &mut P,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-    work: impl FnOnce(&mut CountedPes<'_, P>) -> Result<T, SiError>,
+    work: impl FnOnce(&mut CountedPes<'_>) -> Result<T, SiError>,
 ) -> (Result<T, SiError>, UniformCalls) {
     let before = monitor(pes);
     let mut surface = CountedPes::new(pes);
@@ -273,7 +279,8 @@ pub(super) fn integrated_formula(row: &RateRecord) -> Option<Formula> {
 }
 
 /// `ln κ` integrated over the soft mode of the row, with its formula and bar.
-fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, f64)> {
+/// The bar is `None` where a part of it is unknown.
+fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, Option<f64>)> {
     let bend = row.bend.as_ref().map(|bend| {
         let rate = &bend.integrated;
         (Formula::BendIntegrated, rate.ln_kappa, rate.bar.total)
@@ -283,7 +290,7 @@ fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, f64)> {
         (Formula::RotationIntegrated, rate.ln_kappa, rate.bar.total)
     });
     let (formula, ln_kappa, bar) = bend.or(turn)?;
-    Some((formula, ln_kappa?, bar?))
+    Some((formula, ln_kappa?, bar))
 }
 
 /// One `ln κ` of a row with its two errors.
@@ -310,14 +317,17 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
             Some(uniform),
             soft,
         ) => {
-            let (_, bar) = shift_at_rest(row).or(soft.map(|(_, _, bar)| (0.0, bar)))?;
+            let bar = match shift_at_rest(row) {
+                Some((_, bar)) => Some(bar),
+                None => soft?.2,
+            };
             (
                 row.recommended.as_ref()?.ln_kappa,
-                uniform.bar.numerical.map(|own| own + bar),
+                uniform.bar.numerical.zip(bar).map(|(own, bar)| own + bar),
             )
         }
         (Some(formula), _, Some((integrated, ln_kappa, bar))) if formula == integrated => {
-            (ln_kappa, Some(bar))
+            (ln_kappa, bar)
         }
         _ => (row.ln_kappa?, row.stopping_bar.total),
     };
@@ -440,15 +450,25 @@ pub(super) fn add_uniform<P: Pes>(
             let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
             // The errors of the products and of the saddle, together where the
             // row has an orbit.
-            let products = row.stopping_bar.products;
+            let jump = row.stopping_bar.force_jump.unwrap_or(0.0);
+            // A failed measurement is not an error of the products. It must not
+            // choose the formula. The jump is already known and stays in the bar.
+            let products = match &row.stopping_bar.products_failure {
+                Some(_) => Some(0.0),
+                None => row.stopping_bar.products,
+            };
+            let products = products.map_or_else(|| left.error(beta), Ok);
             let of_family = |family: &CrossoverFamily, bounded: bool| {
-                let mut rate = if bounded {
+                let rate = if bounded {
                     family.bounded(beta)?
                 } else {
                     family.uniform(beta)?
                 };
-                rate.bar.numerical += products.map_or_else(|| left.error(beta), Ok)?;
-                Ok::<_, SiError>(rate)
+                let mut rate = rate;
+                let products = products.as_ref().map_err(|error| error.to_string());
+                let products = *products.map_err(SiError::runtime)?;
+                rate.bar.numerical += jump;
+                Ok::<_, SiError>((rate, products))
             };
             let mut rate = match &family {
                 Some(Ok(family)) => of_family(family, false).map_err(|error| error.to_string()),
@@ -465,11 +485,13 @@ pub(super) fn add_uniform<P: Pes>(
                 )),
             };
             if has_orbit && (ratio >= CrossoverFamily::OWN_ORBIT_FROM || rate.is_err()) {
-                let products = products.unwrap_or(0.0);
+                // Products stay off the orbit until the formula is chosen. The
+                // energies and the force jump are already known.
+                let known = row.stopping_bar.energies.unwrap_or(0.0) + jump;
                 let (alone, spent) = counted(pes, monitor, |pes| {
                     let orbit = match orbit {
                         Some(mut orbit) => {
-                            orbit.bar += products;
+                            orbit.bar += known;
                             orbit
                         }
                         None => cold_ln_kappa_with_options(pes, system, beta, options())?,
@@ -477,7 +499,8 @@ pub(super) fn add_uniform<P: Pes>(
                     OwnOrbit::new(pes, system, beta, beta_c, &orbit)?.uniform()
                 });
                 calls = spent;
-                rate = alone.map_err(|error| error.to_string());
+                let measured = row.stopping_bar.products.unwrap_or(0.0);
+                rate = (alone.map(|rate| (rate, measured))).map_err(|error| error.to_string());
             }
             if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio) {
                 let closer = closer.get_or_insert_with(|| {
@@ -524,7 +547,7 @@ fn has_noisy_forces(row: &RateRecord) -> bool {
 
 fn apply(
     row: &mut RateRecord,
-    rate: Result<CrossoverRate, String>,
+    rate: Result<(CrossoverRate, f64), String>,
     ratio: f64,
     calls: UniformCalls,
 ) {
@@ -534,7 +557,8 @@ fn apply(
         ..UniformSummary::default()
     };
     match rate {
-        Ok(rate) => {
+        Ok((rate, products)) => {
+            summary.products = products;
             summary.ln_kappa = Some(rate.ln_kappa);
             summary.zero_point_push = Some(rate.zero_point_push);
             summary.bar = UniformBar {
@@ -606,6 +630,41 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
         row.recommended = Some(best);
     }
     row.warning = soft_mode_warning(config, row);
+    charge_products(row);
+    forget_bars(row);
+}
+
+/// Put the error of the products and of the saddle into the bars of the uniform
+/// and of the recommended rate.
+fn charge_products(row: &mut RateRecord) {
+    let Some(uniform) = &mut row.uniform else {
+        return;
+    };
+    let products = std::mem::take(&mut uniform.products);
+    let best = row.recommended.as_mut().map(|best| &mut best.bar);
+    let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
+    for bar in bars.into_iter().chain(best).flatten() {
+        *bar += products;
+    }
+}
+
+/// Without the size of one error there is no bar.
+fn forget_bars(row: &mut RateRecord) {
+    row.forget_bars();
+    let Some(reason) = &row.stopping_bar.products_failure else {
+        return;
+    };
+    if let Some(best) = &mut row.recommended {
+        best.bar = None;
+    }
+    let unknown = format!(
+        "the rate has no error bar, because the noise and the error of the Hessian-vector \
+         products are unknown: {reason}"
+    );
+    row.warning = Some(match row.warning.take() {
+        Some(other) => format!("{unknown}. {other}"),
+        None => unknown,
+    });
 }
 
 /// How far the integral over the soft mode of the row moves its plain rate.
@@ -632,7 +691,7 @@ fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
     if gap <= allowed(Some(&best)) {
         return best;
     }
-    let bar = best.bar.map(|bar| bar + own);
+    let bar = best.bar.zip(own).map(|(bar, own)| bar + own);
     let zero_point_push = best.zero_point_push;
     let pushed = (row.uniform.as_ref())
         .and_then(|uniform| uniform.zero_point_push)
@@ -846,6 +905,21 @@ fn left_out(bend: &BendEstimate, allowed: f64) -> Option<String> {
     ))
 }
 
+/// Whether anything can move but the path itself.
+pub(super) fn has_modes_across(
+    system: &SystemConfig,
+    coordinates: usize,
+    free: Option<&FreeCoordinates>,
+) -> bool {
+    let (moving, rigid) = match free {
+        Some(free) => (free.masses().len(), 0),
+        None if system.molecule => (coordinates, 6),
+        None if system.periodic => (coordinates, 3),
+        None => (coordinates, 0),
+    };
+    moving > rigid + 1
+}
+
 /// The rate of a row whose uniform rate was refused for `reason`.
 fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
     if let Some(formula) = integrated_formula(row) {
@@ -1000,6 +1074,25 @@ pub(super) mod tests {
         let soft = alone(78.0);
         assert_eq!((soft.formula, soft.bar), (Formula::BendIntegrated, None));
         assert!(soft.reason.contains("why"), "{}", soft.reason);
+    }
+
+    #[test]
+    fn only_a_system_with_another_mode_has_one_across_the_path() {
+        let system = |rigid: &str| -> SystemConfig {
+            toml::from_str(&format!("name = \"s\"\n{rigid}")).expect("system")
+        };
+        let has = |rigid, coordinates| has_modes_across(&system(rigid), coordinates, None);
+        assert!(!has("", 1) && has("", 2));
+        assert!(!has("molecule = true", 6) && has("molecule = true", 9));
+        assert!(has("periodic = true", 6));
+        let x = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+        let line = |atoms: usize| {
+            let held: Vec<bool> = (0..3 * atoms).map(|dof| dof % 3 > 0).collect();
+            let axes = FreeCoordinates::open_axes(&held);
+            let free = FreeCoordinates::new(&x[..3 * atoms], &[1.0; 9][..3 * atoms], &held, axes);
+            has_modes_across(&system("molecule = true"), 3 * atoms, Some(&free))
+        };
+        assert!(!line(2) && line(3));
     }
 
     #[test]

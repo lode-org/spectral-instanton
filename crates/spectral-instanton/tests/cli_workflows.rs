@@ -3,7 +3,9 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROTON_150K_REFEREE: f64 = 1_114.397_094_521_986;
-const CBE_300K_REFEREE: f64 = 2.273_406_079_128_106_8;
+/// 2.27340607912810677 on the surface with the rounded unit of its forces. The
+/// Python reference moves by -6.441e-7 with the exact unit.
+const CBE_300K_REFEREE: f64 = 2.273_405_435_0;
 
 fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -238,6 +240,7 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "gp_fits",
             "gp_observations",
             "bar_products",
+            "bar_force_jump",
         ] {
             let index = header.iter().position(|name| *name == key).expect(key);
             assert!(cells[index].is_empty(), "{key} printed {}", cells[index]);
@@ -565,10 +568,10 @@ fn the_interpolated_determinant_is_opt_in_and_reports_its_estimate() {
         assert!(miss <= number(&bar["total"]), "{miss:.3e}: {bar}");
         assert!(number(&bar["interpolation"]) <= number(&bar["determinant"]));
         let calls = &interpolated["evaluations"];
-        assert_eq!(
-            calls["determinant_hvps"].as_u64(),
-            calls["interpolation_nodes"].as_u64().map(|nodes| 2 * nodes)
-        );
+        let count = |name: &str| calls[name].as_u64().expect(name);
+        // Two coordinates, and what the search for a jump of the force took.
+        let search = count("determinant_hvps") - 2 * count("interpolation_nodes");
+        assert!(search <= 20, "{search}");
         assert!(
             calls["determinant_hvps"].as_u64() < direct["evaluations"]["determinant_hvps"].as_u64()
         );
@@ -736,6 +739,8 @@ fn the_first_order_correction_gives_the_exact_rate_of_a_barrier_through_the_cros
     };
     let without = report(text);
     let with = report(&format!("{text}[anharmonic]\n"));
+    // Nothing is across a path on a line.
+    assert!(with["bar_leaves_out"].is_null() && without["bar_leaves_out"].is_null());
     let number = |value: &serde_json::Value| value.as_f64().expect("a number");
     // From exact scattering, see docs/derivations/uniform-crossover.md.
     for (i, exact) in [1.487, 1.817, 2.280, 2.956].into_iter().enumerate() {
@@ -1160,7 +1165,11 @@ fn a_molecule_with_fixed_atoms_has_a_rate_when_nothing_can_turn() {
         let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
         let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
         assert!((ln_kappa - REFERENCE).abs() < bar, "{ln_kappa}");
+        assert!(report["bar_leaves_out"].is_string(), "{report}");
     }
+    let table = run("rate", &config, "text");
+    let table = String::from_utf8(table.stdout).expect("text UTF-8");
+    assert!(table.contains("leaves out the anharmonicity of the modes across the path"));
     // The orbit file has all atoms, and the forces on those that do not move.
     rate([7, 7], "", false);
     for route in ["uniform", "chirped"] {

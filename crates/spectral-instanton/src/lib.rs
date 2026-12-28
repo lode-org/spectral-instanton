@@ -36,6 +36,7 @@ pub mod cbe_ring;
 pub mod flags;
 mod certified_math;
 mod climb;
+mod force_jump;
 mod forcegate;
 mod index;
 mod interpolated;
@@ -113,6 +114,7 @@ pub use rgmin::EisenstatWalker;
 mod detprime;
 pub mod dft;
 mod doublewell;
+mod energy_fit;
 mod error;
 #[cfg(feature = "certify_mpfr")]
 pub mod mpfr_cheb;
@@ -252,6 +254,7 @@ mod hill_band;
 mod prefactor_cert;
 mod inertia;
 mod linalg;
+mod line;
 mod memory;
 pub use linalg::solve as dense_solve;
 mod log_domain;
@@ -456,11 +459,11 @@ pub use rpipc::{
 pub use sector_dtn::{DtnDet, DtnGauge, DtnInertia};
 pub use spectral::{
     cartesian_atoms, cell_motion, cosine_path, cosine_velocity, eckart_basis, external_motion,
-    fluctuation_samples, fluctuation_samples_at, frame_atoms, imaginary_mode, inertia_is_linear,
-    initial_coefficients, kinetic_integrals, log_abs_det3, log_two_sinh, molecule_is_linear,
-    moment_floor, pre_codata_kelvin, principal_axes, principal_inertia, projection_basis,
-    rigid_modes, rotation_axes, thermal_phase, ts_terms, ExternalMotion, PrincipalInertia,
-    RigidModes, KB_DEFAULT,
+    fluctuation_samples, fluctuation_samples_at, frame_atoms, imaginary_mode, initial_coefficients,
+    kinetic_integrals, log_abs_det3, log_two_sinh, molecule_is_linear, moment_floor,
+    pre_codata_kelvin, principal_axes, principal_inertia, projection_basis, rigid_modes,
+    rotation_axes, thermal_phase, ts_terms, ExternalMotion, PrincipalInertia, RigidModes,
+    KB_DEFAULT,
 };
 pub use surface::{adjacency_from_shifts, hessian_on_pairs, PesBand, PesPoint, RgpotForcePes};
 pub use twoloop::{

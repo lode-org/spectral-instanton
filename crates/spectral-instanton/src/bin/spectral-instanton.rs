@@ -112,7 +112,7 @@ impl From<Format> for OutputFormat {
     }
 }
 
-/// Exit status when the report was written but no row in it is a rate as accurate as asked.
+/// Exit status when the report was written but no row in it is `ok`.
 const NO_ROW_AS_ASKED: i32 = 3;
 
 /// Whether two paths name one file, which may not exist yet.
@@ -202,7 +202,7 @@ fn run(
             std::process::exit(NO_ROW_AS_ASKED);
         }
     }
-    Ok(accepted)
+    Ok(report.results.iter().any(|row| row.status == "ok"))
 }
 
 /// Before the calculation, for a command whose report has no text form.
@@ -220,7 +220,6 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
     let config = GoldenConfig::from_path(&arguments.config)?;
     refuse_text(&arguments, config.output.as_ref())?;
     let (format, output) = destination(&arguments, config.output.as_ref());
-    config.require_format(format)?;
     let report = golden_workflow::execute(&config)?;
     golden_workflow::write_or_print(&report, format, output)?;
     if let Some(warning) = report
@@ -267,7 +266,9 @@ fn main() {
     match result {
         Ok(true) => {}
         Ok(false) => {
-            eprintln!("spectral-instanton: every configured temperature or energy was refused");
+            eprintln!(
+                "spectral-instanton: every configured temperature or energy was refused or is noise-limited"
+            );
             std::process::exit(NO_ROW_AS_ASKED);
         }
         Err(error) => {

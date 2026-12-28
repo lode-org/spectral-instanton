@@ -5825,12 +5825,13 @@ impl DiagonalGaps {
     /// A periodic determinant, `strict` at the strict tolerance and `expanded`
     /// in the form that a refused table is computed again in.
     ///
-    /// The plain form at the usual tolerance is not persistent: a rate that the
-    /// expanded one gives keeps its digits.
+    /// The plain form is not persistent: a rate that the expanded one gives keeps
+    /// its digits, and at the strict tolerance the levels past the spare ones find
+    /// noise of the products that the gaps are inside of by chance.
     fn periodic(strict: bool, expanded: bool) -> Self {
         Self {
             growth: if strict { STRICT_GROWTH } else { 1.0 },
-            persistent: strict || expanded,
+            persistent: expanded,
             ..Self::new()
         }
     }
@@ -8413,13 +8414,8 @@ where
                                 expanded: options.fairgrieve_jepson,
                                 last: false,
                             };
-                            if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)?
-                            {
-                                within_noise_limit(
-                                    det.levels,
-                                    det.noise,
-                                    options.noise_limit(),
-                                )?;
+                            if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
+                                within_noise_limit(det.levels, det.noise, options.noise_limit())?;
                                 return Ok(det);
                             }
                         }
@@ -8513,16 +8509,6 @@ where
                 });
             }
         }
-        if let Some(det) = fallback {
-            return prop.with_noise(det, &levels, tol);
-        }
-        if let Some(newest_level) = levels.last() {
-            for finer in FINER_COURSE {
-                if prop.pes.noise_is_open() {
-                    prop.expect_level(&newest_level.legs.refined(finer))?;
-                }
-            }
-        }
         let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
         let table = NoisyTable {
             levels: &levels,
@@ -8535,6 +8521,35 @@ where
             expanded: options.fairgrieve_jepson,
             last: true,
         };
+        if let Some(det) = fallback {
+            // Noise of the products shifts the node sums as an unresolved
+            // curvature does, but it has a limit of its own. A strict table
+            // would be refused for it.
+            let unclear = of_this_grid && more.is_empty() && !problem.precise && det.bar > tol;
+            let noisy = match unclear.then(|| prop.noisy_ratio(&table, &mut product_noise, tol)) {
+                None | Some(Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))) => None,
+                Some(noisy) => noisy?,
+            };
+            return match noisy {
+                Some(noisy) if noisy.bar < det.bar => Ok(noisy),
+                explained => {
+                    let mut det = prop.with_noise(det, &levels, tol)?;
+                    if explained.is_some() {
+                        // The rounding along the columns is no noise.
+                        let rounding = levels[det.levels - 1].column_bar;
+                        det.noise = det.noise.max(det.bar - rounding);
+                    }
+                    Ok(det)
+                }
+            };
+        }
+        if let Some(newest_level) = levels.last() {
+            for finer in FINER_COURSE {
+                if prop.pes.noise_is_open() {
+                    prop.expect_level(&newest_level.legs.refined(finer))?;
+                }
+            }
+        }
         if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
             within_noise_limit(det.levels, det.noise, options.noise_limit())?;
             return Ok(det);
@@ -9554,7 +9569,7 @@ mod tests {
         // The gaps before level 9 predict a larger error there than `tol`.
         let plain = decide(&gaps, roundoff, tol);
         assert!(plain.is_none_or(|(level, _)| level > 9), "{plain:?}");
-        let strict = DiagonalGaps::periodic(true, false);
+        let strict = DiagonalGaps::periodic(true, true);
         let (level, bar) = decide_with(strict, &gaps, roundoff, tol).expect("a certificate");
         let left: f64 = gaps[level - 1..].iter().sum();
         assert!(
@@ -9571,9 +9586,12 @@ mod tests {
             1.2, 0.24, 9.5e-3, 1.4e-2, 2.4e-3, 2.9e-5, 7.2e-5, 1.1e-5, 9.6e-8, 2.8e-7, 4.2e-8,
             4.8e-10, 8.8e-10, 1.8e-10,
         ];
-        assert_eq!(decide(&gaps, 2.5e-11, 5e-8), None);
-        let strict = DiagonalGaps::periodic(true, false);
-        let (level, bar) = decide_with(strict, &gaps, 2.5e-11, 5e-8).expect("a certificate");
+        let strict = |expanded| {
+            let table = DiagonalGaps::periodic(true, expanded);
+            decide_with(table, &gaps, 2.5e-11, 5e-8)
+        };
+        assert_eq!(strict(false), None);
+        let (level, bar) = strict(true).expect("a certificate");
         let left: f64 = gaps[level - 1..].iter().sum();
         assert!(
             level <= 14 && 0.5 * left <= bar && bar <= 5e-8,
@@ -9589,7 +9607,7 @@ mod tests {
             let mut watch = DiagonalGaps {
                 previous: vec![1.086e-4, 1.167e-4, 4.044e-5, 7.828e-6, 7.999e-7, 5.404e-8],
                 spare_levels: 0,
-                ..DiagonalGaps::periodic(persistent, false)
+                ..DiagonalGaps::periodic(true, persistent)
             };
             let past = watch.refine_past(4.369e-8, 4.5e-10, 5e-8);
             assert_eq!(past == PastGap::Refine, persistent);
@@ -14217,7 +14235,9 @@ mod tests {
                 conditions: [1.0; 3],
             });
         }
-        let noise = prop.product_noise(&levels, &[], None).expect("a second way");
+        let noise = prop
+            .product_noise(&levels, &[], None)
+            .expect("a second way");
         assert!(noise.offset > 1.0e-3, "{noise:?}");
         assert!(noise.scatter < 0.1 * noise.offset, "{noise:?}");
         Ok(())
@@ -14302,6 +14322,76 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// The noise of a surface that is known only once it was asked for finer
+    /// points.
+    struct OpenNoise {
+        surface: NoisyPair,
+        asked: std::cell::Cell<bool>,
+        open: bool,
+    }
+
+    impl Pes for OpenNoise {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::pes::PesDeriv {
+            self.surface.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.surface.product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.surface.independent_product(x, v)
+        }
+
+        fn expect_hessians(
+            &mut self,
+            _: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+            _: f64,
+        ) -> Result<(), SiError> {
+            self.open &= !self.asked.get();
+            Ok(())
+        }
+
+        fn noise_is_open(&self) -> bool {
+            self.asked.set(true);
+            self.open
+        }
+    }
+
+    /// Node sums that move by more than the tolerance and less than the limit
+    /// of a rate, which the noise explains.
+    #[test]
+    fn a_kept_value_says_what_noise_leaves_of_its_bar() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let tol = 5.0e-5;
+        let exact = sector_ratio(&problem, &mut NoisyPair::quiet(), 5.0e-7)?;
+        let pair = || NoisyPair {
+            seed: 2,
+            noise: 1.0e-4,
+            independent: true,
+            ..NoisyPair::quiet()
+        };
+        let kept = sector_ratio(&problem, &mut pair(), tol)?;
+        assert!(kept.bar > tol && kept.bar < 1.0e-4, "{:e}", kept.bar);
+        assert!((kept.raw - exact.raw).abs() < kept.bar);
+        // No mode is removed, so the columns leave no rounding.
+        assert_eq!(kept.noise, kept.bar);
+        let mut open = OpenNoise {
+            surface: pair(),
+            asked: std::cell::Cell::new(false),
+            open: true,
+        };
+        let known = sector_ratio(&problem, &mut open, tol)?;
+        assert!(!open.open);
+        assert_eq!(known.raw.to_bits(), kept.raw.to_bits());
+        assert_eq!(known.noise, kept.noise);
+        Ok(())
     }
 
     #[test]

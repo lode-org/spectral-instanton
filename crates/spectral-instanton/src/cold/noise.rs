@@ -120,7 +120,7 @@ impl Known {
 
     /// Residual limit that the noise allows. `n` coefficients share it at a
     /// fixed `β`; a step along the branch has none.
-    fn limit(&self, fixed: Option<usize>) -> f64 {
+    fn limit(&self, fixed: Option<usize>, unit: f64) -> f64 {
         let (Some(_), Some(found)) = (self.asked, self.found) else {
             return 0.0;
         };
@@ -129,8 +129,8 @@ impl Known {
             target: found.target,
         };
         let limit = match fixed {
-            Some(n) => accuracy.search() / (n as f64).sqrt(),
-            None => accuracy.share(),
+            Some(n) => unit * accuracy.search() / (n as f64).sqrt(),
+            None => unit * accuracy.share(),
         };
         limit.max(self.residual)
     }
@@ -148,6 +148,13 @@ fn in_the_residual(node: f64, grid: &ChirpGrid) -> f64 {
 
 fn weighted_noise(gradient: &[f64], masses: &[f64]) -> Result<f64, SiError> {
     path_noise(&mass_scaled(gradient, masses), masses.len())
+}
+
+/// The smallest positive one of `curvatures`.
+pub(super) fn softest_vibration(curvatures: &[f64]) -> f64 {
+    (curvatures.iter().copied())
+        .filter(|value| *value > 0.0)
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// How far noise in the forces on the path of an orbit moves its atoms away from
@@ -170,9 +177,7 @@ impl Aside {
         masses: &[f64],
         vibrations: &[f64],
     ) -> Result<Self, SiError> {
-        let bend = (vibrations.iter().copied())
-            .filter(|value| *value > 0.0)
-            .fold(f64::INFINITY, f64::min);
+        let bend = softest_vibration(vibrations);
         let moved = weighted_noise(gradient, masses)? / bend;
         let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
         Ok(Self {
@@ -186,7 +191,7 @@ impl Aside {
 impl<P: Pes> Machine<'_, '_, '_, P> {
     /// `target`, or the residual limit that the noise allows where it is larger.
     pub(super) fn above_noise(&self, target: f64, fixed: Option<usize>) -> f64 {
-        target.max(self.linear.noise.limit(fixed))
+        target.max(self.linear.noise.limit(fixed, self.residual_unit()))
     }
 
     /// Whether noise of the forces keeps a residual of size `stuck` at `point`
@@ -252,7 +257,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
     /// Take noise of the forces of the given `size` into the targets, which
     /// keeps the path `distance` away from its orbit.
     fn take_noise(&mut self, size: f64, distance: f64, stuck: f64) -> Result<bool, SiError> {
-        let share = LARGEST_ORBIT_FACTOR * distance;
+        let share = LARGEST_ORBIT_FACTOR * distance / self.residual_unit();
         let target = 2.0 * share;
         let known = &mut self.linear.noise;
         let asked = known.asked.map(Accuracy::share);

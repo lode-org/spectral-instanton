@@ -106,8 +106,7 @@ pub use cold::{
     ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap,
     ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdRotors,
     ColdSystem, ForceNoise, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer,
-    QuarterSymmetry,
-    StepPairRate,
+    QuarterSymmetry, StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
 mod trace;
@@ -229,11 +228,12 @@ pub use nonadiabatic_lobatto::{
     PathHessians, PathPoint, ReactantCheck, ReactantWell, RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
-    bo_instanton_1d, bo_instanton_1d_rate_zr, exact_two_channel_flux_side_rate,
-    exact_two_channel_scattering_rate, eyring_tst_rate_zr, golden_rule_analytic_rate_zr,
-    lobatto_generalized_na_rate, marcus_rate_zr, rpi_generalized_na_rate, ExactFluxSideOptions,
-    ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
-    GeneralizedNaRate, GeneralizedNaRefusal, ZarotiadisDoubleHarmonic,
+    any_coupling_na_rate, bo_instanton_1d, bo_instanton_1d_rate_zr,
+    exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate, eyring_tst_rate_zr,
+    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
+    rpi_generalized_na_rate, ExactFluxSideOptions, ExactFluxSideRate, ExactScatteringOptions,
+    GeneralizedLobattoOptions, GeneralizedNaModel, GeneralizedNaRate, GeneralizedNaRefusal,
+    RateWay, ZarotiadisDoubleHarmonic,
 };
 pub use quad::{
     gauss_jacobi_rule, gauss_legendre_rule, gauss_lobatto_rule, legendre_p_and_deriv,
@@ -248,6 +248,7 @@ pub use gamma2::{
     quartic_relative, quartic_relative_second, quartic_two_loop, CumulantCorrection,
     Gamma2Estimate, Gamma2System,
 };
+mod diffusion;
 mod dual;
 #[cfg(feature = "gpridge")]
 mod gp_local;
@@ -303,6 +304,7 @@ pub mod workflow;
 pub mod any_coupling_workflow;
 pub mod golden_workflow;
 mod fast_modes;
+mod loose_modes;
 mod lower_adiabatic;
 mod mean_field;
 pub mod spin_boson;

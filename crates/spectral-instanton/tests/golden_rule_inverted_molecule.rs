@@ -144,14 +144,14 @@ fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
         one_coordinate(&temperatures),
     );
     for (k, row) in found["results"].as_array().unwrap().iter().enumerate() {
-        let exact = number(&exact["results"][k], "exact_rate_per_s");
+        let without_fit = &exact["results"][k];
+        let exact = number(without_fit, "exact_rate_per_s");
         assert_eq!(row["status"], "ok", "{row:#}");
         let off = (number(row, "rate_per_s") / exact).ln().abs();
         assert!(
             off < 0.18 && off < number(row, "ln_rate_error"),
             "{off}: {row:#}"
         );
-        assert!(number(row, "ln_rate_error") < 0.5, "{row:#}");
         // Two for the Hessian of the product, and then one for each geometry of the fit.
         assert!(number(row, "engine_calls") < 30.0, "{row:#}");
         let time = &row["time_integral"];
@@ -159,7 +159,16 @@ fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
         assert_eq!(row["target_met"], true, "{row:#}");
         assert!(number(fit, "gradients") >= 4.0, "{row:#}");
         assert!(number(fit, "ln_error") + number(time, "ln_error") <= number(row, "ln_rate_error"));
-        assert!(time["hop_bohr"].as_array().unwrap().len() == 6, "{row:#}");
+        let hop = time["hop_bohr"].as_array().unwrap();
+        assert!(hop.len() == 6, "{row:#}");
+        // The same method on the surfaces themselves, which know no rotation of the bond.
+        let bond = hop[5].as_f64().unwrap() - hop[2].as_f64().unwrap();
+        let rotation = 2.0 * (bond / REST).ln();
+        let apart = number(row, "ln_rate") - number(without_fit, "ln_rate") - rotation;
+        let left = number(fit, "ln_error");
+        assert!(apart.abs() < left && left < 0.15, "{apart}: {row:#}");
+        let wider = number(row, "ln_rate_error") - number(without_fit, "ln_rate_error");
+        assert!(wider < left + 0.03, "{wider}: {row:#}");
     }
 }
 

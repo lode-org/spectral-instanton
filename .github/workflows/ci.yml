@@ -127,9 +127,13 @@ jobs:
           workspaces: crates/spectral-instanton
       - name: Check the native quadrature rules
         run: cargo check --locked --all-targets --features gjp-native
+      # No --release: these tests take less than a second either way, and the
+      # optimised build of the library takes far longer to compile.
       - name: Test the library with gpridge
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
         run: >-
-          cargo test --release --locked --no-fail-fast --features con,gpridge
+          cargo test --locked --no-fail-fast --features con,gpridge
           --lib -- gpridge gp_local::
       # si-gpridge-cpmd needs gpridge, so its tests on the H + CH4 surface run here.
       - name: Test the programs and the examples with gpridge

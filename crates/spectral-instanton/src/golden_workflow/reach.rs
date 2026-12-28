@@ -93,14 +93,33 @@ impl Departure {
     }
 }
 
+/// Largest departures within the thermal widths around the minimum and in the crossing.
+#[derive(Default)]
+pub(super) struct Around {
+    pub reactant: Option<Departure>,
+    pub crossing: Option<Departure>,
+    pub coupling: Option<CouplingChange>,
+}
+
 impl ReachRecord {
+    /// `around` is what the surfaces say within the thermal widths. Without an answer from there
+    /// the other parts still hold.
     pub(super) fn new(
-        reactant: Option<Departure>,
-        (crossing, coupling): (Option<Departure>, Option<CouplingChange>),
+        around: Result<Around, SiError>,
         bend: Result<Option<FreeBend>, SiError>,
         product_level_over_kt: Option<f64>,
     ) -> Self {
         let mut not_covered = Vec::new();
+        let Around {
+            reactant,
+            crossing,
+            coupling,
+        } = around.unwrap_or_else(|error| {
+            not_covered.push(format!(
+                "whether the vibrations are harmonic is not known: {error}"
+            ));
+            Around::default()
+        });
         let around = "around the minimum of the reactant";
         for (place, departure) in [(around, &reactant), ("in the crossing", &crossing)] {
             not_covered.extend(departure.as_ref().and_then(|found| found.remark(place)));
@@ -135,15 +154,6 @@ impl ReachRecord {
             not_covered,
             approximate,
         }
-    }
-
-    /// The surfaces gave no answer within the thermal widths.
-    pub(super) fn unknown(error: &SiError) -> Self {
-        let mut record = Self::new(None, (None, None), Ok(None), None);
-        let what = format!("whether the vibrations are harmonic is not known: {error}");
-        record.not_covered.insert(0, what);
-        record.approximate = true;
-        record
     }
 }
 
@@ -487,9 +497,32 @@ pub(super) mod tests {
         let found = vibrations.look(1000.0, None, 0).unwrap();
         assert!(found.0.is_none());
         assert!((vibrations.lowest_level() - 0.0375).abs() < 1e-9);
-        let level = |over_kt: f64| ReachRecord::new(None, (None, None), Ok(None), Some(over_kt));
-        assert!(!ReachRecord::new(None, found, Ok(None), None).approximate);
-        assert!(!level(-1.0).approximate && level(1.0).approximate);
+        let around = Around {
+            crossing: found.0,
+            coupling: found.1,
+            ..Around::default()
+        };
+        assert!(!ReachRecord::new(Ok(around), Ok(None), None).approximate);
+        let level = |over_kt: f64| {
+            ReachRecord::new(Ok(Around::default()), Ok(None), Some(over_kt)).approximate
+        };
+        assert!(!level(-1.0) && level(1.0));
+    }
+
+    /// The rate has the integral over the bend also when the surfaces end within the thermal
+    /// width of another vibration.
+    #[test]
+    fn a_bend_with_an_integral_stays_without_the_other_vibrations() {
+        let bend = FreeBend {
+            wavenumber_cm1: 80.0,
+            ln_factor: -1.5,
+            ln_error: 1e-3,
+        };
+        let failed = Err(SiError::value("the surface ends here"));
+        let record = ReachRecord::new(failed, Ok(Some(bend)), Some(-1.0));
+        assert_eq!(record.bend.unwrap().ln_factor, -1.5);
+        assert_eq!(record.product_level_over_kt, Some(-1.0));
+        assert!(record.approximate && record.not_covered[0].contains("the surface ends here"));
     }
 
     /// The two bond lengths of three atoms, and the angle between the bonds.

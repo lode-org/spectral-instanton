@@ -107,6 +107,7 @@ pub struct RgpotGate<F> {
     product: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     independent: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     orbit_check: Option<OrbitCheck>,
+    mixed_step: Option<Box<dyn FnMut() -> Result<bool, SiError> + Send>>,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     batch: Option<Batch>,
     expected: Option<Expected>,
@@ -141,6 +142,7 @@ where
             product: None,
             independent: None,
             orbit_check: None,
+            mixed_step: None,
             hessian: None,
             batch: None,
             expected: None,
@@ -197,6 +199,14 @@ where
         H: FnMut(&dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> + Send + 'static,
     {
         self.orbit_check = Some(Box::new(check));
+    }
+
+    /// Closure for [`Pes::shorten_a_mixed_step`]. A later call replaces the one stored here.
+    pub(crate) fn set_mixed_step<H>(&mut self, shorten: H)
+    where
+        H: FnMut() -> Result<bool, SiError> + Send + 'static,
+    {
+        self.mixed_step = Some(Box::new(shorten));
     }
 
     /// Exact energy Hessian. A later call replaces the one stored here.
@@ -455,6 +465,12 @@ where
 
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         self.orbit_check.as_mut().map_or(Ok(()), |check| check(at))
+    }
+
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.mixed_step
+            .as_mut()
+            .map_or(Ok(false), |shorten| shorten())
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

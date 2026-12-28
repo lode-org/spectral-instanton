@@ -40,7 +40,7 @@ use std::f64::consts::PI;
 use rgsafemath_core::{blue_norm2, gemv_dot2_colmajor, Neumaier};
 use serde::{Deserialize, Serialize};
 
-use crate::bound::publish_cold_split;
+use crate::bound::{add_bar, publish_cold_split, widen_bar, ColdBarSplit};
 use crate::carried::rigid_basis;
 use crate::chirp::ChirpMap;
 use crate::cold::leave::NearOrbit;
@@ -235,7 +235,7 @@ fn converged<P: Pes>(
                     // Where the points before added nothing and these miss
                     // nothing, the product is no number and `max` takes the change.
                     let change = change.max(MISSING_MARGIN * missed);
-                    let settles = total_bar(&rate, change) <= limit;
+                    let settles = limited_bar(&rate, change).total <= limit;
                     let noise = charged_noise(&mut fitted, &orbit, system, beta, options, settles)?;
                     let change = Change { change, noise };
                     match settled(rate, nodes, change, fitted.asked.hessian, limit) {
@@ -326,10 +326,17 @@ struct Change {
     noise: f64,
 }
 
-/// The bar of `rate` with `more` in its determinant.
-fn total_bar(rate: &ColdRate, more: f64) -> f64 {
-    let (orbit, roundoff) = (rate.orbit_bar, rate.roundoff_bar);
-    publish_cold_split(rate.det_bar + more, orbit, roundoff, rate.symmetry_bar).total
+/// The bar of `rate` with `left` more for its determinant, without the part of
+/// the energies, which the target does not limit.
+fn limited_bar(rate: &ColdRate, left: f64) -> ColdBarSplit {
+    let mut split = publish_cold_split(
+        rate.det_bar + left,
+        rate.orbit_bar,
+        rate.roundoff_bar,
+        rate.symmetry_bar,
+    );
+    split.total = add_bar(split.total, widen_bar(rate.spectrum_bar));
+    split
 }
 
 fn settled(
@@ -340,12 +347,7 @@ fn settled(
     limit: f64,
 ) -> Result<InterpolatedRate, SiError> {
     let explained = noise >= change;
-    let split = publish_cold_split(
-        rate.det_bar + if explained { noise } else { change },
-        rate.orbit_bar,
-        rate.roundoff_bar,
-        rate.symmetry_bar,
-    );
+    let split = limited_bar(&rate, if explained { noise } else { change });
     // The noise has a limit of its own, which its rate has checked.
     let exempt = if explained { noise } else { 0.0 };
     if !split.total.is_finite() || split.total - exempt > limit {
@@ -356,7 +358,9 @@ fn settled(
             split.total
         )));
     }
-    rate.bar = split.total;
+    rate.bar = rate
+        .energy_bar
+        .map_or(split.total, |energies| add_bar(split.total, energies));
     rate.det_bar = split.det_bar;
     rate.orbit_bar = split.orbit_bar;
     rate.roundoff_bar = split.roundoff_bar;
@@ -1903,6 +1907,74 @@ mod tests {
                 assert_eq!(path.locate(&x, end), Some((place, end)));
             }
         }
+    }
+
+    /// The barrier `V / (1 + (x / a)²)`.
+    struct Lorentzian {
+        height: f64,
+        width: f64,
+    }
+
+    impl Pes for Lorentzian {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
+            let at = |x: &f64| 1.0 / (1.0 + (x / self.width).powi(2));
+            let slope = |x: &f64| -2.0 * self.height * x / self.width.powi(2) * at(x).powi(2);
+            PesDeriv {
+                energy: xs.iter().map(|x| self.height * at(x)).collect(),
+                gradient: (deriv > 0).then(|| xs.iter().map(slope).collect()),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let squared = (x[0] / self.width).powi(2);
+            let curvature = 2.0 * self.height * (3.0 * squared - 1.0)
+                / (self.width.powi(2) * (1.0 + squared).powi(3));
+            Ok(vec![curvature * v[0]])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// Here 17 points change `ln κ` by 4e-7 against 9 points and are still
+    /// 1.3e-4 off.
+    #[test]
+    fn a_change_that_is_small_by_chance_does_not_settle() {
+        let (opacity, crossover, kelvin) = (2.5906, 1132.66, 336.24);
+        let height = opacity * KB_DEFAULT * crossover;
+        let mut barrier = Lorentzian {
+            height,
+            width: (2.0 * height).sqrt() / (2.0 * PI * KB_DEFAULT * crossover),
+        };
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: height,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        let strict = ColdOptions {
+            certify: CertifyOptions {
+                strict: true,
+                jacobi_flow: false,
+            },
+            ..ColdOptions::default()
+        };
+        let exact = cold_ln_kappa_with_options(&mut barrier, &system, beta, strict)
+            .expect("strict rate")
+            .log_kappa;
+        let found = cold_ln_kappa_interpolated(&mut barrier, &system, beta, ColdOptions::default())
+            .expect("interpolated rate");
+        let miss = (found.rate.log_kappa - exact).abs();
+        assert!(
+            miss <= found.rate.bar,
+            "{miss:.3e} beside {:.3e}",
+            found.rate.bar
+        );
+        assert!(found.nodes > 17, "{}", found.nodes);
     }
 
     /// The filter `hill` of the job with the H + CH4 surface selects this test.

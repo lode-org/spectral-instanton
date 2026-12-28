@@ -291,8 +291,8 @@ CH4, H + H\(_2\), D + D\(_2\) and seven barriers of one dimension the error agai
 between those of one level are no replacement: on H + H\(_2\) they changed
 \(\ln\kappa\) by less than \(10^{-6}\) where the error was \(1.3\times10^{-3}\).
 
-For H + CH4 the four orbits cost 1,909 gradients, with two for a product, and
-29,123 when each is solved from the saddle. The uniform rate at 300 K changes by
+For H + CH4 the four orbits cost 1,861 gradients, with two for a product, and
+29,125 when each is solved from the saddle. The uniform rate at 300 K changes by
 \(3\times10^{-4}\).
 
 **A third derivative that jumps.** \(A\) is smooth only where the potential is.
@@ -379,6 +379,57 @@ An anharmonic correction of second order around the orbit contains \(s\).
 `CrossoverRate::zero_point_push` is what the value has of it, and such a correction has
 to take that off first. The integral over a soft bend contains it for the bend. Where a
 rate is moved by that integral, the share goes from the value into the bar.
+
+**A mode that is softer than the barrier.** The formula keeps every mode across
+the path harmonic twice. Its partition function at the saddle is that of a parabola,
+and the path is relaxed in it without a limit. A soft bend has a potential of its own
+over the width that the temperature gives it. Near a straight shape that potential is
+quartic, and the volume of the rotations changes along it. Near the crossover the rate
+of such a molecule was up to 1.2 too high in \(\ln\kappa\).
+
+Two sizes measure this from the third and fourth derivatives of \(V\) at the saddle, in
+mass-weighted normal coordinates. The first is the integral over the mode \(q\) with
+the curvature \(\lambda\) and the other modes \(l\) relaxed:
+
+\[
+s_1=\ln\frac{\int J(q)\,e^{-\beta V(q)}\,\mathrm{d}q}
+{\int e^{-\beta\lambda q^2/2}\,\mathrm{d}q},\qquad
+V=\frac{\lambda q^2}{2}+\frac{V'''q^3}{6}
++\frac{q^4}{24}\Bigl(V''''-3\sum_l\frac{V_{qql}^2}{\lambda_l}\Bigr)
+\]
+
+\(J\) is the determinant of the inertia that is linear in \(q\), over its value at the
+saddle. The bend of a linear molecule is a pair and takes the integral over the plane,
+with \(J=1\).
+
+The second is the part of the path. A path \(a\cos\nu\tau\) along the unstable mode
+\(F\) has the action \(\beta v a^4/64\) of fourth order, and
+
+\[
+v=V_{FFFF}-\sum_k t_k,\qquad
+t_k=V_{FFk}^2\left(\frac{2}{\lambda_k}+\frac{1}{\lambda_k+4\omega^2}\right),\qquad
+A=\frac{4\beta_c\omega^4}{v}
+\]
+
+\(s_2\) is the change of the uniform rate, with \(\varphi=(1-\rho)\sqrt{A/\rho}\), when
+\(v\) becomes \(v+t_k\), so that the mode does not follow the path. Below the crossover
+it is taken at the crossover.
+
+The bar gets \((|s_1|+|s_2|)\,x/\sinh x\) with \(x=\beta\sqrt\lambda/2\), summed over the
+modes with \(\lambda<\omega^2\). The last factor leaves out what a mode in its ground
+state has as zero-point energy. The value does not change. The derivatives take two
+forces for each of these modes and two along the path. Where a coupled path has
+\(v\le0\), the size does not exist and the rate has no bar.
+
+The frequency of the barrier changes along the mode as well. That is not in the bar,
+because \(h\) has it: put on top of the formula it made the rates worse near the
+crossover. For the same reason \(s_1\) stays in the bar of a rate with the integral over
+the bend. That integral lets the top of the barrier move with the bend, of which \(h\)
+has the harmonic part, so together they count it twice. On four models with a
+threefold axis such rates were too low by up to 0.4 against path-integral values.
+
+This is a size and not an expansion with a known remainder. It looks at the saddle, so
+a mode that is softer on the orbit than at the saddle is not in it.
 
 **The orbit that runs three times.** From \(\rho=3/2\) on the term with \(n=3\)
 counts, first as an orbit above its own crossover. The factor \(e^{3\delta_3h}\)
@@ -576,7 +627,10 @@ of the harmonic value and the mean of the potential over all orientations, with 
 change between them. Where a mode falls below three quarters of its last frequency, its
 zero-point energy makes a well of its own. One curve has no coupling to the excited
 states of that mode, which weakens this well. The value leaves such a well out, and the
-bar has the changes with half of it and with all of it.
+bar has the changes with half of it and with all of it. The coupling also reflects a part
+of the wave into states of the mode that have no energy to leave. No single curve has
+that, so the bar has 0.4 more, a little above the largest loss in models with an exact
+rate.
 
 Two species meet with every angular momentum \(l\), and \(l(l+1)B\) with \(B=1/2I\)
 along the path is part of \(V\). The energy \(E\) of all of them starts at the level.

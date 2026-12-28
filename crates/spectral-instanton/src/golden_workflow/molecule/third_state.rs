@@ -1,21 +1,21 @@
 //! A molecule whose reactant and product couple only through a third state.
 //!
 //! The path is the one between the reactant and the product, and the bridge changes its rate by a
-//! factor. That comes from the integral over the times on the bridge for the quadratic surfaces of
-//! the three states at the crossing point, over the same without the bridge.
+//! factor. That comes from the integral over the times on the bridge, over the same without the
+//! bridge, see [`super::bridge_factor`].
 
 use std::cell::RefCell;
 use std::time::Instant;
 
 use rgsafemath_core::{exp_certified, ln_certified};
 
+use super::bridge_factor::{AtKind, Place};
 use super::{
-    coordinate_masses, distance, engine_gate, force_calls, mass_weighted, per_root_mass, read_xyz,
-    row_major, Channel, EngineGate, HvpMethod, Molecule, Quadratic, Rotation, State, SurfacePoint,
-    SurfacesConfig, SAME_POINT,
+    coordinate_masses, distance, engine_gate, force_calls, read_xyz, Channel, EngineGate,
+    HvpMethod, LobattoGoldenRate, Molecule, Rotation, State, SurfacePoint, SurfacesConfig,
+    SAME_POINT,
 };
 use crate::bridge_state::path::log_partition;
-use crate::bridge_state::quadratic::{at_crossing, AtCrossing};
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::golden_workflow::bridge::{
@@ -23,15 +23,8 @@ use crate::golden_workflow::bridge::{
     Mechanisms, ABOVE_MOLECULE,
 };
 use crate::golden_workflow::{INVERSE_CM, KCAL_MOL};
-use crate::lower_adiabatic::Local;
 use crate::units::KB_HARTREE;
 
-/// Error of `ln k` that every row has, from quadratic surfaces for the bridge.
-const SMALLEST_ERROR: f64 = 0.13;
-/// Part of the distance between the factor of the bridge and `1 / gap^2` in the error, and what
-/// it has more with the bridge below the crossing.
-const FROM_GAP: f64 = 0.4;
-const BELOW_CROSSING: [f64; 2] = [1.5, 0.5];
 /// Largest error of the rate through the bridge in a row that is `ok`.
 const LARGEST_ERROR: f64 = 0.7;
 /// The error without an integral over the times on the bridge.
@@ -136,27 +129,6 @@ impl BridgedMolecule {
         all
     }
 
-    /// The bridge at the crossing points of one kind.
-    fn at_kind(&self, channel: &Channel<'_>, beta: f64) -> Result<AtCrossing, SiError> {
-        let local = |own: &Quadratic| Local {
-            energy: own.energy,
-            gradient: own.gradient.clone(),
-            hessian: own.hessian.clone(),
-        };
-        let slope = per_root_mass(&self.bridge.gradient, &channel.masses);
-        let columns = channel.split.internal.columns().into_iter();
-        let weighted = mass_weighted(&self.bridge.hessian, &channel.masses)?;
-        let bridge = Local {
-            energy: self.bridge.energy,
-            gradient: columns
-                .map(|column| column.iter().zip(&slope).map(|(a, b)| a * b).sum())
-                .collect(),
-            hessian: row_major(&channel.split.reduce(&weighted)),
-        };
-        let [reactant, product] = channel.internal.each_ref().map(local);
-        at_crossing([&reactant, &bridge, &product], beta, None)
-    }
-
     pub fn thermal_row(&self, temperature: f64) -> BridgeRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -164,20 +136,42 @@ impl BridgedMolecule {
         let [first, second] = self.couplings;
         let over_gap = 1.0 / gap.abs().max(1.0 / beta);
         // The two states alone, with the coupling of a bridge that is far away.
-        let row = self
+        let calls_before = self.molecule.engine_calls();
+        let (row, crossed) = self
             .molecule
-            .thermal_row(temperature, first * second * over_gap);
+            .thermal(temperature, first * second * over_gap);
         let per_second = ln_certified(AU_TIME_S);
-        let kinds = self.molecule.channels(Rotation::Without);
-        let all: Vec<AtCrossing> = kinds
-            .iter()
-            .flatten()
-            .filter_map(|channel| self.at_kind(channel, beta).ok())
-            .collect();
+        let channels = self.molecule.channels(Rotation::Without);
+        let with_paths = crossed.len() == self.molecule.crossings.kinds.len();
+        let places: Vec<(&Channel<'_>, Option<&LobattoGoldenRate>)> = if with_paths {
+            (crossed.iter())
+                .map(|one| (&one.channel, Some(&one.path)))
+                .collect()
+        } else {
+            let channels = channels.iter().flatten();
+            channels.map(|channel| (channel, None)).collect()
+        };
         let count: usize = (self.molecule.crossings.kinds.iter())
             .map(|kind| kind.count)
             .sum();
         let partition = log_partition(&self.molecule.frequencies, beta);
+        let over_first_step = (row.ln_rate).map(|log| {
+            log + partition + per_second
+                - ln_certified(count as f64)
+                - 2.0 * (ln_certified(over_gap) + ln_certified(first))
+        });
+        let all: Vec<AtKind> = (places.into_iter())
+            .filter_map(|(channel, path)| {
+                let place = Place {
+                    channel,
+                    path,
+                    bridge: &self.bridge,
+                    beta,
+                    over_first_step,
+                };
+                place.find().ok()
+            })
+            .collect();
         let step = |which: usize| {
             let log = all.first()?.steps[which]?;
             let log = log + 2.0 * ln_certified(self.couplings[which]) + ln_certified(count as f64);
@@ -208,11 +202,9 @@ impl BridgedMolecule {
 
         let factors: Vec<_> = all.iter().filter_map(|one| one.factor.as_ref()).collect();
         let main = factors.first().filter(|_| factors.len() == all.len());
-        let away = |log: f64| (log - 2.0 * ln_certified(over_gap)).abs();
         let mut errors = BridgeErrors {
             numerical: row.ln_rate_error,
             next_order: next_order(&[order.unwrap_or(0.0)], 0.0),
-            quadratic_surfaces: SMALLEST_ERROR,
             ..BridgeErrors::default()
         };
         if row.refusal.is_some() {
@@ -220,11 +212,13 @@ impl BridgedMolecule {
         }
         let factor = match main {
             Some(found) => {
-                errors.quadratic_surfaces += FROM_GAP * away(found.log);
-                if gap <= 0.0 {
-                    let [more, constant] = BELOW_CROSSING;
-                    errors.quadratic_surfaces += more * away(found.log) + constant;
-                    reasons.push("the bridge is below the crossing point".to_string());
+                errors.quadratic_surfaces = found.error;
+                if found.only_crossing {
+                    reasons.push(
+                        "the engines gave no states along the path, so the surfaces are the \
+                         quadratic ones of the crossing point"
+                            .to_string(),
+                    );
                 }
                 errors.coupling = coupling_order(
                     (first * first + second * second) * found.mean_time * found.mean_time,
@@ -235,10 +229,10 @@ impl BridgedMolecule {
                 found.log
             }
             None => {
-                errors.quadratic_surfaces += WITHOUT_INTEGRAL + (beta * gap).abs();
+                errors.quadratic_surfaces = WITHOUT_INTEGRAL + (beta * gap).abs();
                 reasons.push(
-                    "the integral over the time on the bridge has no value for the quadratic \
-                     surfaces of the crossing point, so the coupling is D_RB D_BP / gap"
+                    "the integral over the time on the bridge has no value, so the coupling is \
+                     D_RB D_BP / gap"
                         .to_string(),
                 );
                 2.0 * ln_certified(over_gap)
@@ -247,8 +241,8 @@ impl BridgedMolecule {
         let own = errors.through_bridge();
         if let Some(own) = own.filter(|own| reasons.is_empty() && *own >= LARGEST_ERROR) {
             reasons.push(format!(
-                "the error of the rate through the bridge is {own:.2} in ln k, mostly because the \
-                 surfaces of the bridge are quadratic here"
+                "the error of the rate through the bridge is {own:.2} in ln k, and at most \
+                 {LARGEST_ERROR} is accepted"
             ));
         }
         let correction = order.unwrap_or(0.0) + factor - 2.0 * ln_certified(over_gap);
@@ -260,12 +254,14 @@ impl BridgedMolecule {
             left: main.map_or(f64::NEG_INFINITY, |found| found.left),
             has_path: main.is_some(),
             reasons,
+            notes: all.first().and_then(|one| one.note).into_iter().collect(),
             above: ABOVE_MOLECULE,
             gap: Some(gap),
             effective_coupling: Some(first * second * exp_certified(0.5 * factor)),
             mean_time: main.map(|found| found.mean_time),
         };
-        found.row(temperature, row.engine_calls, started)
+        let engine_calls = self.molecule.engine_calls_since(calls_before);
+        found.row(temperature, engine_calls, started)
     }
 }
 

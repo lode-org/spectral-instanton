@@ -3,7 +3,10 @@
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64, ln_certified};
 
 use super::orders::{covariance, over_points, over_time};
-use super::ring::{log_weight, ClosedPath, Ring, Surface, BRIDGE, DIRECT, REACTANT, THROUGH_BRIDGE};
+use super::quadratic::log_step_from_levels;
+use super::ring::{
+    log_weight, ClosedPath, Grid, Ring, Smooth, Surface, BRIDGE, DIRECT, REACTANT, THROUGH_BRIDGE,
+};
 use super::{over_bridge_times, BridgeTimes, End, Integral};
 use crate::error::SiError;
 use crate::linalg;
@@ -21,7 +24,26 @@ const SMALLEST_SHARE: f64 = 0.08;
 /// Largest step of a point over the distance from the minimum to the crossing.
 const REACH: f64 = 0.3;
 /// Degree of the elements and nodes over the bridge times, and those that check them.
-const RESOLUTION: [(usize, [usize; 2]); 2] = [(12, [16, 4]), (10, [12, 3])];
+const RESOLUTION: [Grid; 2] = [
+    Grid {
+        degree: 12,
+        nodes: [16, 4],
+        newton_steps: 60,
+    },
+    Grid {
+        degree: 10,
+        nodes: [12, 3],
+        newton_steps: 60,
+    },
+];
+/// The same for surfaces that are expansions, whose error is much larger than that of the paths.
+/// The time of a path grows with the third power of the degree and of the number of modes, and
+/// most of it is for paths that do not exist.
+pub(crate) const COARSE: Grid = Grid {
+    degree: 6,
+    nodes: [12, 3],
+    newton_steps: 24,
+};
 /// Fastest vibration of the product over that of the reactant, at least.
 const PRODUCT_FREQUENCY: f64 = 0.6;
 
@@ -94,6 +116,36 @@ impl<S: Surface> Crossing<'_, S> {
 /// `ln Z` of vibrations with their zero-point energy.
 pub(crate) fn log_partition(frequencies: &[f64], beta: f64) -> f64 {
     log_vibrational_partition(frequencies, beta) - 0.5 * beta * exact_sum_f64(frequencies)
+}
+
+/// Largest difference of two states over the thermal energy where they still cross.
+const CROSSED: f64 = 1e-3;
+
+/// What the rate of one step to or from the bridge comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepFrom {
+    Path,
+    /// The crossing without tunnelling.
+    Crossing,
+    /// The levels of the bridge, which is an upper limit.
+    Levels,
+}
+
+impl StepFrom {
+    /// What a row says about its first step.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Path => None,
+            Self::Crossing => Some(
+                "the first step to the bridge has no path, so first_step_rate_per_s has no \
+                 tunnelling",
+            ),
+            Self::Levels => Some(
+                "the first step to the bridge has no path, so first_step_rate_per_s is an upper \
+                 limit of it",
+            ),
+        }
+    }
 }
 
 /// `ln |D|` and its gradient at a point, of the coupling with this number.
@@ -258,8 +310,19 @@ impl<S: Surface> ThreeStates<'_, S> {
     }
 
     /// `ln(k Z)` of the golden rule for the first step to the bridge, or for the second one from
-    /// there. It is at least that of the crossing without tunnelling.
-    pub fn log_step(&self, second: bool, beta: f64) -> Result<f64, SiError> {
+    /// there. It is at least that of the crossing without tunnelling. A first step to a bridge
+    /// that the reactant never meets has the levels of the bridge when it has no path.
+    pub fn log_step(&self, second: bool, beta: f64) -> Result<(f64, StepFrom), SiError> {
+        self.log_step_on(RESOLUTION[0], second, beta)
+    }
+
+    /// The same on this grid.
+    pub fn log_step_on(
+        &self,
+        grid: Grid,
+        second: bool,
+        beta: f64,
+    ) -> Result<(f64, StepFrom), SiError> {
         let (states, place, coupling) = if second {
             ([self.bridge, self.product], self.crossings[1], 1)
         } else {
@@ -277,7 +340,7 @@ impl<S: Surface> ThreeStates<'_, S> {
         let ring = Ring::new(
             [states[0], states[1], states[1]],
             place.len(),
-            RESOLUTION[0].0,
+            grid,
             [first, other],
             beta,
             self.reach(),
@@ -291,14 +354,23 @@ impl<S: Surface> ThreeStates<'_, S> {
             let log = log_weight(&path)? + hops[0] + hops[1];
             log.is_finite().then_some(log)
         });
-        let classical = crossing
-            .log_classical(beta)
+        let [one, other] = states.map(|state| state.local(place).energy);
+        // Where two states only come close their slopes are nearly the same, and the classical
+        // rate, which is zero, would come out as large as one likes.
+        let crossed = beta * (one - other).abs() <= CROSSED;
+        let classical = (crossed.then(|| crossing.log_classical(beta)))
+            .unwrap_or_else(|| Err(SiError::value("the two states do not cross")))
             .map(|log| log + 2.0 * at(place));
         match (tunnelling, classical) {
             // Tunnelling does not make a rate smaller, so a path with less is another one.
-            (Some(log), Ok(classical)) => Ok(log.max(classical)),
-            (Some(log), Err(_)) => Ok(log),
-            (None, classical) => classical,
+            (Some(log), Ok(classical)) => Ok((log.max(classical), StepFrom::Path)),
+            (Some(log), Err(_)) => Ok((log, StepFrom::Path)),
+            (None, Ok(classical)) => Ok((classical, StepFrom::Crossing)),
+            (None, Err(error)) => (!second)
+                .then(|| log_step_from_levels(&self.bridge.local(place), beta))
+                .flatten()
+                .map(|log| (log + 2.0 * at(place), StepFrom::Levels))
+                .ok_or(error),
         }
     }
 
@@ -315,7 +387,7 @@ impl<S: Surface> ThreeStates<'_, S> {
 
     fn integral(
         &self,
-        (degree, nodes): (usize, [usize; 2]),
+        grid: Grid,
         beta: f64,
     ) -> Result<(Ring<'_, S>, ClosedPath, f64, Integral<Start>), SiError> {
         let crossing = self.direct_crossing();
@@ -325,7 +397,7 @@ impl<S: Surface> ThreeStates<'_, S> {
         let ring = Ring::new(
             [self.reactant, self.bridge, self.product],
             d,
-            degree,
+            grid,
             [fastest, product],
             beta,
             self.reach(),
@@ -352,10 +424,24 @@ impl<S: Surface> ThreeStates<'_, S> {
             ));
         }
         let start = (x, path.times[1]);
-        let found = over_bridge_times(&mut paths, beta, gap, nodes, (log, start))?;
+        let found = over_bridge_times(&mut paths, beta, gap, grid.nodes, (log, start))?;
         Ok((ring, path, gap, found))
     }
 
+    /// The integral over the times on the bridge, over the same without it for a direct coupling
+    /// of 1, on a coarse grid.
+    pub fn factor(&self, beta: f64) -> Result<Integral<()>, SiError> {
+        let (_, path, _, found) = self.integral(COARSE, beta)?;
+        let direct = log_weight(&path)
+            .ok_or_else(|| SiError::runtime("the path between the two states is unstable"))?;
+        Ok(Integral {
+            log: found.log - direct,
+            ..found.without_place()
+        })
+    }
+}
+
+impl<S: Smooth> ThreeStates<'_, S> {
     /// The rate through the bridge with a path for each time on it.
     pub fn through(&self, beta: f64) -> Result<Through, SiError> {
         let (ring, path, gap, found) = self.integral(RESOLUTION[0], beta)?;
@@ -410,5 +496,73 @@ impl<S: Surface> ThreeStates<'_, S> {
             coupling_order: (squares[0] + squares[1]) * found.mean_time * found.mean_time,
             coupling_width: 0.5 * exact_dot_f64(&moved, &slope),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge_state::expanded::Expanded;
+    use crate::lower_adiabatic::Local;
+
+    const BETA: f64 = 1000.0;
+
+    /// `energy + curvature (x - bottom)^2 / 2` with one coordinate.
+    fn parabola(energy: f64, bottom: f64, curvature: f64) -> Expanded {
+        let own = Local {
+            energy,
+            gradient: vec![0.0],
+            hessian: vec![curvature],
+        };
+        Expanded::new(vec![(vec![bottom], own)]).unwrap()
+    }
+
+    fn first_step(bridge: &Expanded, place: f64) -> (f64, StepFrom) {
+        let reactant = parabola(0.0, 0.0, 1e-4);
+        let product = parabola(-0.05, 40.0, 1e-4);
+        let one = |_: usize, _: &[f64]| (0.0, vec![0.0]);
+        let model = ThreeStates {
+            reactant: &reactant,
+            bridge,
+            product: &product,
+            minimum: &[0.0],
+            frequencies: &[1e-2],
+            crossings: [&[place], &[20.0], &[7.5]],
+            log_couplings: &one,
+        };
+        model.log_step(false, BETA).unwrap()
+    }
+
+    #[test]
+    fn a_bridge_that_the_reactant_never_meets_has_the_limit_of_its_levels() {
+        // Three times as stiff, with its bottom at 6, so it is closest at 9.
+        let bridge = parabola(7.4e-3, 6.0, 3e-4);
+        let away = |x: f64| {
+            let reactant = parabola(0.0, 0.0, 1e-4);
+            bridge.local(&[x]).energy - reactant.local(&[x]).energy
+        };
+        assert!(away(9.0) > 1e-3 && away(9.0) < away(8.9) && away(9.0) < away(9.1));
+        // The slopes are nearly the same there, so the classical rate would have no limit.
+        for place in [9.0, 9.001, 8.99] {
+            let (log, from) = first_step(&bridge, place);
+            let levels = log_step_from_levels(&bridge.local(&[place]), BETA).unwrap();
+            assert_eq!(from, StepFrom::Levels);
+            assert!((log - levels).abs() < 1e-9, "{log} {levels}");
+        }
+    }
+
+    #[test]
+    fn a_bridge_that_the_reactant_meets_has_a_path() {
+        let bridge = parabola(0.0, 12.0, 1e-4);
+        let (log, from) = first_step(&bridge, 6.0);
+        assert_eq!(from, StepFrom::Path);
+        // A thermal crossing with some tunnelling through the last 1.8 mhartree.
+        let classical = 0.5 * (2.0 * std::f64::consts::PI / BETA).ln()
+            - (1e-4_f64 * 12.0).ln()
+            - BETA * 0.5e-4 * 36.0;
+        assert!(
+            log > classical - 1e-9 && log < classical + 6.0,
+            "{log} {classical}"
+        );
     }
 }

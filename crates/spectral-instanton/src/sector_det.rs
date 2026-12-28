@@ -6925,6 +6925,29 @@ where
         Ok(jumps)
     }
 
+    /// [`Self::find_jumps`] on a finer grid than the newest `level` has, where it
+    /// found none. Further levels cost more, and the weights of the extrapolation
+    /// grow with them. `known` holds the curvature at the nodes of that level.
+    fn jumps_between(
+        &mut self,
+        level: &TableLevel,
+        mut known: HashMap<i64, Vec<f64>>,
+        sums: &[Vec<f64>],
+        jumps: &[Jump],
+        tol: f64,
+    ) -> Result<Vec<Jump>, SiError> {
+        for finer in FINER_COURSE {
+            let legs = level.legs.refined(finer);
+            self.expect_level(&legs)?;
+            let record = self.curvature_along_axes(&legs, &mut known)?;
+            let found = self.find_jumps(Some(&record), sums, jumps, tol)?;
+            if !found.is_empty() {
+                return Ok(found);
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// Place of the jump in the interval of length `h` behind `from`, whose
     /// `sides` predict different curvatures in it. A misplaced jump costs
     /// `whole` times the part of `h` by which it is off. `None` where the
@@ -7109,7 +7132,7 @@ where
                     // Both sides of a jump may be one time to `known`.
                     self.curvature_at(tau)?
                 } else {
-                    let time = (tau / half * (1_i64 << 46) as f64).round() as i64;
+                    let time = key_of(tau, half);
                     match known.get(&time) {
                         Some(omega) => omega.clone(),
                         None => {
@@ -7153,6 +7176,35 @@ impl AlongAxes {
         }
         Ok(())
     }
+}
+
+/// Divides the grid at the jumps that were `found` as well.
+fn split_at(jumps: &mut Vec<Jump>, found: &mut Vec<Jump>, half: f64) {
+    jumps.append(found);
+    jumps.sort_by(|a, b| a.at.total_cmp(&b.at));
+    eprintln!(
+        "sector determinant: the curvature jumps at {:?} of the half period, splitting the grid there",
+        jumps.iter().map(|jump| jump.at / half).collect::<Vec<_>>()
+    );
+}
+
+/// The time `tau` as a key, equal for the same node of two grids.
+fn key_of(tau: f64, half: f64) -> i64 {
+    (tau / half * (1_i64 << 46) as f64).round() as i64
+}
+
+/// The curvature at the nodes of a `record`, for the points of a finer grid.
+fn known_curvature(record: Option<&CurvatureRecord>, half: f64) -> HashMap<i64, Vec<f64>> {
+    (record
+        .and_then(|record| record.nodes.as_ref())
+        .into_iter()
+        .flatten())
+    .flat_map(|nodes| {
+        let at =
+            |(n, value): (usize, &Vec<f64>)| (key_of(nodes.stretch.node(n), half), value.clone());
+        nodes.values.iter().enumerate().map(at)
+    })
+    .collect()
 }
 
 /// Two curvatures of one geometry that differ by less than this part of it are
@@ -8567,12 +8619,7 @@ where
             more = prop.find_jumps(newest.as_ref(), &periodic, &jumps, least)?;
         }
         if !more.is_empty() && jumps.len() + more.len() <= MOST_JUMPS {
-            jumps.append(&mut more);
-            jumps.sort_by(|a, b| a.at.total_cmp(&b.at));
-            eprintln!(
-                "sector determinant: the curvature jumps at {:?} of the half period, splitting the grid there",
-                jumps.iter().map(|jump| jump.at / half).collect::<Vec<_>>()
-            );
+            split_at(&mut jumps, &mut more, half);
             continue;
         }
         let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
@@ -8631,57 +8678,67 @@ where
             expanded: options.fairgrieve_jepson,
             last: true,
         };
-        // A weak kink and a ripple shorter than the step shift the node sums at
-        // every level, and a level more adds little. Half the step takes most of
-        // both away. A corner keeps a quarter and is for the caller to find.
-        let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         let least = match &refusal {
-            SectorRefusal::CurvatureUnresolved { defect, .. }
-                if more.is_empty() && finer.is_none() =>
-            {
+            SectorRefusal::CurvatureUnresolved { defect, .. } if more.is_empty() => {
                 Some(defect_before.map_or(*defect, |before| defect.min(before)))
             }
             _ => None,
-        }
-        .filter(|least| *least <= HALF_STEP_GAIN * limit || with_half_the_step <= limit);
-        let mut halve = least.is_some();
-        if let Some((det, own)) = &fallback {
+        };
+        let mut unexplained =
+            least.is_some() && fallback.as_ref().is_none_or(|(det, _)| det.bar > tol);
+        let mut explained = false;
+        if let Some((det, _)) = &fallback {
             // Noise of the products shifts the node sums as an unresolved
             // curvature does, but it has a limit of its own. A strict table
             // would be refused for it.
             let unclear = of_this_grid && more.is_empty() && !problem.precise && det.bar > tol;
-            halve &= det.bar > tol;
-            let noisy = match (unclear || halve)
-                .then(|| prop.noisy_ratio(&table, &mut product_noise, tol))
-            {
-                None => None,
-                Some(Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))) => {
-                    halve = false;
-                    None
-                }
-                Some(noisy) => noisy?,
-            };
-            halve &= !prop.noise_moves_the_sums(least, levels.last(), product_noise);
-            match noisy {
-                Some(noisy) if noisy.bar < det.bar => return Ok(noisy),
-                None if halve => {}
-                explained => {
-                    let mut det = prop.with_noise(det.clone(), own, tol)?;
-                    if explained.is_some() {
-                        // The rounding along the columns is no noise.
-                        let rounding = own[det.levels - 1].column_bar;
-                        det.noise = det.noise.max(det.bar - rounding);
+            if unclear || unexplained {
+                match prop.noisy_ratio(&table, &mut product_noise, tol) {
+                    Ok(Some(noisy)) if noisy.bar < det.bar => return Ok(noisy),
+                    Ok(noisy) => explained = noisy.is_some(),
+                    Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {
+                        unexplained = false;
                     }
-                    return Ok(det);
+                    Err(error) => return Err(error),
                 }
             }
         } else if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
             return Ok(det);
         }
-        if halve && !prop.noise_moves_the_sums(least, levels.last(), product_noise) {
-            finer = least;
-            eprintln!("sector determinant: the curvature needs shorter steps, halving them");
-            continue;
+        unexplained &=
+            !explained && !prop.noise_moves_the_sums(least, levels.last(), product_noise);
+        if let Some(newest_level) = levels.last().filter(|_| unexplained) {
+            let periodic =
+                periodic_sums(&sums, newest.as_ref(), divided, quarter_reflection, problem)?;
+            let known = match along_axes.take() {
+                Some(axes) => axes.known,
+                None => known_curvature(newest.as_ref(), half),
+            };
+            let mut found = prop.jumps_between(newest_level, known, &periodic, &jumps, tol)?;
+            if !found.is_empty() && jumps.len() + found.len() <= MOST_JUMPS {
+                split_at(&mut jumps, &mut found, half);
+                continue;
+            }
+            // A weak kink and a ripple shorter than the step shift the node sums
+            // at every level, and a level more adds little. Half the step takes
+            // most of both away. A corner keeps a quarter and is for the caller
+            // to find.
+            let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+            let helps = |least: f64| least <= HALF_STEP_GAIN * limit || with_half_the_step <= limit;
+            if finer.is_none() && least.is_some_and(helps) {
+                finer = least;
+                eprintln!("sector determinant: the curvature needs shorter steps, halving them");
+                continue;
+            }
+        }
+        if let Some((det, own)) = &fallback {
+            let mut det = prop.with_noise(det.clone(), own, tol)?;
+            if explained {
+                // The rounding along the columns is no noise.
+                let rounding = own[det.levels - 1].column_bar;
+                det.noise = det.noise.max(det.bar - rounding);
+            }
+            return Ok(det);
         }
         if doubling >= options.unbounded_grid_doublings {
             return Err(SiError::sector(refusal));

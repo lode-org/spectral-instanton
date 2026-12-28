@@ -1152,7 +1152,7 @@ A heavier or a hotter molecule has more states. At most 5500 stretch states of b
 |            18.1 | 110 s   | 90 s    | 260 s   | refused |
 |            36.3 | refused | refused | refused | refused |
 
-The memory was at most 7 GB. Such a refusal took up to 3 minutes. Set =state_sum = false= for molecules that are too heavy.
+The memory was at most 7 GB. Such a refusal took between half a minute and 200 s. Set =state_sum = false= for molecules that are too heavy.
 
 ** What the instanton leaves out
 Molecules with two or with more than three atoms have the rate of the instanton, and so have three atoms where the sum over the states is refused. The instanton takes the vibrations as harmonic, apart from [[*The bend of a linear crossing][the bend of a linear crossing]], the coupling at the hop only, and one path. The command looks on the surface how far this holds, and =reach= in a row has what it finds:

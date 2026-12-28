@@ -42,6 +42,11 @@ pub(super) const EXPANSION_PRODUCTS: u64 = 2;
 /// one.
 const COLLAPSED_SHARE: f64 = 1e-3;
 
+/// The same where noise of the forces has lifted the target. The noise leaves a
+/// few `1e-3` close to the crossover. What that does to `ln κ` is measured with
+/// the last correction and is in the bar.
+const NOISY_SHARE: f64 = 1e-2;
+
 /// Width in `ln β` of the interval below the crossover where the
 /// continuation opens on the expansion.
 ///
@@ -92,14 +97,17 @@ impl Onset {
         let curvature = saddle.values[at];
         let step = EXPANSION_STEP / (-curvature).sqrt().sqrt();
         let direction: Vec<f64> = mode.iter().zip(masses).map(|(v, m)| v / m.sqrt()).collect();
+        let at = |sign: f64| -> Vec<f64> {
+            let pairs = system.x_ts.iter().zip(&direction);
+            pairs.map(|(x, v)| x + sign * step * v).collect()
+        };
+        pes.expect_products(
+            &mut [1.0, -1.0]
+                .map(|sign| (at(sign), direction.clone()))
+                .into_iter(),
+        );
         let mut side = |sign: f64| -> Result<Vec<f64>, SiError> {
-            let x: Vec<f64> = system
-                .x_ts
-                .iter()
-                .zip(&direction)
-                .map(|(x, v)| x + sign * step * v)
-                .collect();
-            let image = pes.product(&x, &direction)?;
+            let image = pes.product(&at(sign), &direction)?;
             if image.len() != masses.len() {
                 return Err(SiError::value("directional product length"));
             }
@@ -234,11 +242,15 @@ pub(super) fn refuse_collapsed(
     beta: f64,
 ) -> Result<(), SiError> {
     let (_, share) = balance(system, orbit, beta)?;
-    if share <= COLLAPSED_SHARE {
+    let limit = match orbit.force_noise {
+        Some(_) => NOISY_SHARE,
+        None => COLLAPSED_SHARE,
+    };
+    if share <= limit {
         return Ok(());
     }
     Err(SiError::continuation(format!(
-        "the orbit at beta {beta:.6e} is not resolved from the saddle: {share:.3e} of the force along the unstable mode is unbalanced, above {COLLAPSED_SHARE:.0e}"
+        "the orbit at beta {beta:.6e} is not resolved from the saddle: {share:.3e} of the force along the unstable mode is unbalanced, above {limit:.0e}"
     )))
 }
 

@@ -10,10 +10,12 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, l
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};
+use super::harmonic_orders::{harmonic_orders, HarmonicOrders};
 use super::line_integral::{beside_barrier, integral_over_leading};
-use super::line_paths::{CrossingLines, LinePath};
+use super::line_paths::{CrossingLines, LinePath, OnLine};
 use super::{
-    far_from_exact, instanton, joined, refused, GoldenRecord, ThermalPaths, INVERSE_CM, KCAL_MOL,
+    far_from_exact, instanton, is_normal, joined, refused, start_share, GoldenRecord, ThermalPaths,
+    INVERSE_CM, KCAL_MOL,
 };
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig};
@@ -22,17 +24,13 @@ use crate::golden::DiabaticPair;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_guided_rate, lobatto_golden_rule_rate, mass_weighted, na_tst_and_wc_rate,
-    per_root_mass, reactant_partition, row_major, CrossingPoint, LobattoGoldenOptions,
-    LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, ReactantCheck, ReactantWell,
+    per_root_mass, reactant_partition, row_major, BranchCrossing, BranchPart, CrossingPoint,
+    LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, ReactantCheck, counts,
+    fall_of_theta, ReactantWell,
 };
 use crate::rearrangements::distance;
 use crate::units::KB_HARTREE;
 use crate::workflow::Refusal;
-
-/// Smallest part of the thermal time on either state at the start.
-const START_SHARE: f64 = 0.1;
-/// Largest time on the reactant at the start of an inverted path, in thermal times.
-const INVERTED_SHARE: f64 = 2.0;
 
 /// Largest change of the coupling over the width of the reactant, relative to its value at the
 /// hop. The rate has the square of the value and misses about the square of this change.
@@ -50,6 +48,13 @@ const STEEPEST_DESCENT: RangeInclusive<f64> = 0.9..=1.2;
 const UNCHECKED: &str = "the crossing is next to a barrier of the reactant, and the straight \
     lines to the wells have no path at this temperature that could tell whether steepest \
     descent holds";
+
+/// Next order of the integral next to a branch point from which a row has a warning.
+const LARGE_NEXT_ORDER: f64 = 0.2;
+
+/// Part of a path in the rate that needs no warning of its own. Next to a branch point the path is
+/// rather too large.
+const SMALL_SHARE: f64 = 0.01;
 
 /// Difference of two paths that are one: of the time over `beta hbar`, the action over `hbar`
 /// and the turning points in bohr.
@@ -107,7 +112,36 @@ pub struct PathRecord {
     pub action: Option<f64>,
     /// Share of `beta hbar` that the path spends on the product.
     pub product_time_fraction: Option<f64>,
+    /// Where the integral over real time crosses the real axis, when the path is close to a
+    /// branch point of the flux correlation function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_point: Option<BranchRecord>,
     pub refusal: Option<Refusal>,
+}
+
+/// The rate next to a branch point. It is the integral over real time in front of it.
+#[derive(Clone, Debug, Serialize)]
+pub struct BranchRecord {
+    /// Whether the branch point is between this place and the path.
+    pub passed: bool,
+    /// The rate divided by the leading one, or null behind the branch point.
+    pub rate_over_leading: Option<f64>,
+    /// The next order of the integral, which is in the rate.
+    pub next_order: f64,
+    pub hop_bohr: Vec<f64>,
+    pub product_time_fraction: f64,
+}
+
+impl BranchRecord {
+    fn new(crossing: &BranchCrossing, beta: f64) -> Self {
+        Self {
+            passed: crossing.passed,
+            rate_over_leading: crossing.log_factor.map(exp_certified),
+            next_order: crossing.next_order,
+            hop_bohr: crossing.hop.clone(),
+            product_time_fraction: 1.0 - crossing.tau / beta,
+        }
+    }
 }
 
 /// The model of a file with the vibrations of its reactant.
@@ -328,7 +362,12 @@ impl Diabatic {
 
     /// Refuses a coupling that changes too much around the hop, where it is taken. It can be
     /// zero there, as in the plane of a molecule.
-    fn require_even_coupling(&self, well: usize, hop: &[f64], beta: f64) -> Result<(), SiError> {
+    pub(super) fn require_even_coupling(
+        &self,
+        well: usize,
+        hop: &[f64],
+        beta: f64,
+    ) -> Result<(), SiError> {
         let slope = per_root_mass(&self.coupling.gradient(hop), &self.masses);
         let d = slope.len();
         let hessian = self.states[0].hessian(self.minimum(well));
@@ -374,6 +413,32 @@ impl Diabatic {
             crossing: heights.fold(f64::NEG_INFINITY, f64::max),
         }
         .log_rate(beta)
+    }
+
+    /// Whether both states are quadratic and the coupling is one number, so that the
+    /// correlation function of the harmonic surfaces is the exact one.
+    pub(super) fn is_harmonic(&self) -> bool {
+        self.states.iter().all(|state| state.degree() <= 2) && self.coupling.degree() == 0
+    }
+
+    /// What the instanton leaves out for the quadratic surfaces of the states at `point`, with
+    /// the path at the product time `time`.
+    pub(super) fn harmonic_orders(
+        &self,
+        beta: f64,
+        time: f64,
+        point: &[f64],
+    ) -> Result<Option<HarmonicOrders>, SiError> {
+        let locals = self.states.each_ref().map(|state| state.local(point));
+        let slopes = locals
+            .each_ref()
+            .map(|local| per_root_mass(&local.gradient, &self.masses));
+        let [reactant, product] = locals
+            .each_ref()
+            .map(|local| mass_weighted(&local.hessian, &self.masses));
+        let hessians = [row_major(&reactant?), row_major(&product?)];
+        let surface = |k: usize| (locals[k].energy, &slopes[k][..], &hessians[k][..]);
+        harmonic_orders([surface(0), surface(1)], beta, time)
     }
 
     /// The straight lines from one crossing to every well.
@@ -423,6 +488,8 @@ impl Diabatic {
     /// search along the split of the period, which needs no straight line.
     fn paths_through(&self, crossing: usize, lines: &[CrossingLines<'_>], beta: f64) -> Vec<Found> {
         let point = &self.crossings[crossing];
+        // The integral over the energy has the correction along the lines.
+        let branch_points = !beside_barrier(lines);
         let mut found: Vec<Found> = Vec::new();
         for (well, (minimum, lines)) in self.minima().zip(lines).enumerate() {
             let starts = lines.paths(beta);
@@ -434,8 +501,16 @@ impl Diabatic {
                         point,
                         minimum,
                         start,
+                        branch_points,
                     };
-                    instanton(&near, beta, 1.0)
+                    let mut rate = instanton(&near, beta, 1.0)?;
+                    if self.masses.len() > 1
+                        && !branch_points
+                        && near.is_near_branch_point(&rate, beta)
+                    {
+                        rate.branch = Some(BranchPart::Unknown);
+                    }
+                    Ok(rate)
                 })
                 .collect();
             // The lines are the exact paths of one coordinate.
@@ -460,6 +535,9 @@ impl Diabatic {
                         return Err(NoRate::BelowMinimum(depth));
                     }
                     self.require_even_coupling(well, rate.orbit.hop(), beta)?;
+                    if let Some(BranchPart::Close(crossing)) = &rate.branch {
+                        self.require_even_coupling(well, &crossing.hop, beta)?;
+                    }
                     Ok(rate)
                 });
                 let one = Found {
@@ -481,7 +559,7 @@ impl Diabatic {
                 }
             }
         }
-        found
+        each_integral_once(found, beta)
     }
 
     /// The path of a model with one well and one crossing. It is refused where steepest descent
@@ -559,6 +637,15 @@ impl Diabatic {
             _ => 0.0,
         };
         let solved: Vec<&LobattoGoldenRate> = paths.iter().filter_map(Found::solved).collect();
+        let unclear = found.and_then(|total| {
+            let share = |path: &LobattoGoldenRate| {
+                exp_certified(path.log_rate_times_zr - total.log_partition - total.log)
+            };
+            let large = solved.iter().filter(|path| share(path) > SMALL_SHARE);
+            large
+                .into_iter()
+                .find_map(|path| unclear_branch_point(path))
+        });
         let single = match solved.as_slice() {
             [only] => found.map(|_| *only),
             _ => None,
@@ -580,13 +667,14 @@ impl Diabatic {
         };
         GoldenRecord {
             temperature_k: temperature,
-            status: match (found, &warning) {
-                (None, _) => "refused",
-                (Some(_), None) => "ok",
-                (Some(_), Some(_)) => "approximate",
+            status: match found {
+                None => "refused",
+                Some(_) if warning.is_none() && unclear.is_none() => "ok",
+                Some(_) => "approximate",
             },
             integral_over_leading: ratio,
             correlation_return: None,
+            harmonic_ratio_to_exact: None,
             ratio_to_classical: over_classical(rate),
             exact_ratio_to_classical: over_classical(exact_rate),
             rate_per_s: rate,
@@ -594,12 +682,14 @@ impl Diabatic {
             classical_rate_per_s: classical_rate,
             ln_rate: log_rate,
             ln_rate_error: found.and_then(|total| total.error),
+            noise_bar: None,
             action: single.map(|path| path.orbit.action()),
             product_time_fraction: single.map(|path| 1.0 - path.orbit.tau() / beta),
             newton_steps: count(|path| path.orbit.iterations()),
             gradients: count(|path| path.calls.gradients),
             hessians: count(|path| path.calls.hessians),
-            warning: joined(warning.into_iter().chain(below).chain(far)),
+            engine_calls: None,
+            warning: joined([warning, unclear, below, far].into_iter().flatten()),
             refusal: total.as_ref().err().map(NoRate::refusal),
             exact_refusal: exact.as_ref().err().map(|error| Refusal {
                 kind: "no-exact-result".to_string(),
@@ -608,8 +698,10 @@ impl Diabatic {
             classical_refusal: classical.as_ref().err().map(refused),
             channels: None,
             paths: Some(self.records(&paths, found, beta)),
+            reach: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
+        .with_a_number()
     }
 
     fn records(&self, paths: &[Found], total: Option<&Total>, beta: f64) -> Vec<PathRecord> {
@@ -630,6 +722,9 @@ impl Diabatic {
                 ln_error: found.and_then(|path| path.error.total()),
                 action: orbit.map(|orbit| orbit.action()),
                 product_time_fraction: orbit.map(|orbit| 1.0 - orbit.tau() / beta),
+                branch_point: found
+                    .and_then(LobattoGoldenRate::branch_crossing)
+                    .map(|crossing| BranchRecord::new(crossing, beta)),
                 refusal: match &path.rate {
                     Some(rate) => rate.as_ref().err().map(NoRate::refusal),
                     None => Some(Refusal {
@@ -662,6 +757,54 @@ fn unreliable(ratio: f64) -> String {
          and their rate by steepest descent is not reliable: the integral over the energy along \
          straight lines to the wells is {ratio:.2} times it"
     )
+}
+
+/// Paths of one crossing without those that count an integral a second time. The rate of a path
+/// behind a branch point is the integral in front of it, and that is also the rate of a path
+/// there.
+fn each_integral_once(mut found: Vec<Found>, beta: f64) -> Vec<Found> {
+    // The surface of negative time and that time without its sign.
+    let backward = |path: &LobattoGoldenRate| match path.orbit.tau() {
+        tau if tau < 0.0 => Some((0, -tau)),
+        tau if tau > beta => Some((1, tau - beta)),
+        _ => None,
+    };
+    let places: Vec<_> = found
+        .iter()
+        .map(|one| {
+            let path = one.solved()?;
+            let passed = path.branch_crossing().is_some_and(|branch| branch.passed);
+            Some((one.well, backward(path)?, passed))
+        })
+        .collect();
+    let again = |(well, (surface, time), passed): &(usize, (usize, f64), bool)| {
+        let in_front = |other: &(usize, (usize, f64), bool)| {
+            other.0 == *well && other.1 .0 == *surface && other.1 .1 < *time
+        };
+        *passed && places.iter().flatten().any(in_front)
+    };
+    let mut again = places.iter().map(|place| place.as_ref().is_some_and(again));
+    found.retain(|_| !again.next().unwrap_or(false));
+    found
+}
+
+/// The warning for a path next to a branch point whose rate can be wrong.
+fn unclear_branch_point(path: &LobattoGoldenRate) -> Option<String> {
+    match path.branch.as_ref()? {
+        BranchPart::Unknown => Some(
+            "a branch point of the flux correlation function may be close to the path, and there \
+             is no rate that takes it into account, so that of the path can be far too large"
+                .to_string(),
+        ),
+        BranchPart::Close(crossing) if crossing.next_order.abs() > LARGE_NEXT_ORDER => {
+            Some(format!(
+                "next to a branch point of the flux correlation function the next order of the \
+                 integral over real time is {:.2} of the rate",
+                crossing.next_order
+            ))
+        }
+        BranchPart::Close(_) => None,
+    }
 }
 
 /// `ln sum exp`.
@@ -724,11 +867,94 @@ struct NearLine<'a> {
     point: &'a [f64],
     minimum: &'a [f64],
     start: &'a LinePath<'a>,
+    branch_points: bool,
+}
+
+impl NearLine<'_> {
+    /// Whether the coordinates across the lines have a branch point of the correlation function
+    /// that changes `rate`. True when this is not known.
+    ///
+    /// Next to a barrier `Theta` changes along the lines too. That part belongs to the integral
+    /// over the energy, and it goes on in a path that turns back in one coordinate.
+    fn is_near_branch_point(&self, rate: &LobattoGoldenRate, beta: f64) -> bool {
+        if (0.0..=beta).contains(&rate.orbit.tau()) {
+            return false;
+        }
+        let options = LobattoGoldenOptions {
+            branch_points: false,
+            ..self.options(beta)
+        };
+        let across = || {
+            let mut pair = self.model.pair(beta, 1.0)?;
+            let Some(all) = fall_of_theta(&mut pair, &rate.orbit, &options)? else {
+                return Ok(false);
+            };
+            if !counts(all)? {
+                return Ok(false);
+            }
+            let along = self.along_the_lines(beta, &options)?;
+            counts(all - along)
+        };
+        across().unwrap_or(true)
+    }
+
+    /// [`fall_of_theta`] of the path in the one coordinate of the lines.
+    fn along_the_lines(&self, beta: f64, options: &LobattoGoldenOptions) -> Result<f64, SiError> {
+        let lines = AlongLines(self);
+        let rate = instanton(&lines, beta, 1.0)?;
+        fall_of_theta(&mut lines.pair(beta, 1.0)?, &rate.orbit, options)?
+            .ok_or_else(|| SiError::runtime("the path along the lines is unstable"))
+    }
+}
+
+/// The model in the one coordinate of the lines, for a path that turns back.
+struct AlongLines<'a>(&'a NearLine<'a>);
+
+impl AlongLines<'_> {
+    fn pair(
+        &self,
+        beta: f64,
+        coupling: f64,
+    ) -> Result<DiabaticPair<OnLine<'_>, OnLine<'_>>, SiError> {
+        let [reactant, product] = self.0.start.states();
+        DiabaticPair::new(reactant, product, coupling, 1.0, vec![1.0], beta)
+    }
+}
+
+impl ThermalPaths for AlongLines<'_> {
+    fn options(&self, beta: f64) -> LobattoGoldenOptions {
+        self.0.options(beta)
+    }
+
+    fn path(
+        &self,
+        beta: f64,
+        coupling: f64,
+        options: &LobattoGoldenOptions,
+    ) -> Result<LobattoGoldenRate, SiError> {
+        let start = self.0.start;
+        let seed = LobattoGoldenSeed {
+            hop: vec![0.0],
+            tau: start.tau,
+            reactant: vec![start.length()],
+            reactant_energy_override: Some(self.0.model.states[0].energy(self.0.minimum)),
+            turning_reactant: None,
+            turning_product: None,
+        };
+        let guide = |alpha: usize, part: f64| {
+            let [s, slope] = start.distance_at(alpha, part, beta);
+            [vec![s], vec![slope]]
+        };
+        lobatto_golden_rule_guided_rate(&mut self.pair(beta, coupling)?, &seed, &guide, options)
+    }
 }
 
 impl ThermalPaths for NearLine<'_> {
     fn options(&self, beta: f64) -> LobattoGoldenOptions {
-        path_options((0.0..=beta).contains(&self.start.tau))
+        LobattoGoldenOptions {
+            branch_points: self.branch_points,
+            ..path_options((0.0..=beta).contains(&self.start.tau))
+        }
     }
 
     fn path(
@@ -748,9 +974,14 @@ impl ThermalPaths for NearLine<'_> {
         };
         let guide = |alpha: usize, part: f64| self.start.at(alpha, part, beta);
         let rate = lobatto_golden_rule_guided_rate(&mut pair, &seed, &guide, options);
+        let one_unstable = match &rate {
+            Ok(rate) => rate.branch_crossing().is_some_and(|branch| branch.passed),
+            Err(SiError::Golden(GoldenRefusal::OrbitIndex { odd: 0, .. })) => true,
+            Err(_) => false,
+        };
         match rate {
             // Next to a barrier the hop of an inverted path can be unstable with the time held.
-            Err(SiError::Golden(GoldenRefusal::OrbitIndex { odd: 0, .. })) if !options.hop_held => {
+            rate if one_unstable && !options.hop_held => {
                 let held = LobattoGoldenOptions {
                     hop_held: true,
                     ..options.clone()
@@ -769,6 +1000,7 @@ fn path_options(normal: bool) -> LobattoGoldenOptions {
         // The states can be straight or curve down together along the normal of the seam. A
         // path of the inverted regime has a value in this form only next to a barrier.
         hop_held: normal,
+        branch_points: true,
         ..LobattoGoldenOptions::default()
     }
 }
@@ -793,19 +1025,13 @@ impl<'a> Crossing<'a> {
             .zip(&slopes[1])
             .map(|(r, p)| r - p)
             .collect();
-        let [reactant, product] = slopes
+        let slopes = slopes
             .each_ref()
             .map(|slope| exact_dot_f64(slope, &difference));
-        let share = -product / (reactant - product);
-        let share = if (0.0..=1.0).contains(&share) {
-            share.clamp(START_SHARE, 1.0 - START_SHARE)
-        } else {
-            share.clamp(1.0 - INVERTED_SHARE, INVERTED_SHARE)
-        };
         Self {
             model,
             point,
-            share: if share.is_nan() { 0.5 } else { share },
+            share: start_share(slopes),
         }
     }
 
@@ -857,7 +1083,7 @@ impl<'a> Crossing<'a> {
 
 impl ThermalPaths for Crossing<'_> {
     fn options(&self, _beta: f64) -> LobattoGoldenOptions {
-        path_options((0.0..=1.0).contains(&self.share))
+        path_options(is_normal(self.share))
     }
 
     fn path(

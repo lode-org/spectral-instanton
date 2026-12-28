@@ -44,6 +44,14 @@ fn require_between(key: &str, value: f64, limits: [f64; 2], unit: &str) -> Resul
     )))
 }
 
+/// Refuses a zero or endless coupling as well.
+pub(super) fn require_coupling(value: f64) -> Result<(), SiError> {
+    require_between("model.coupling_cm1", value, COUPLING_CM1, "cm^-1")
+}
+
+/// A list of the configuration with its key, limits and unit.
+type Sizes<'a> = (&'static str, &'a [f64], [f64; 2], &'static str);
+
 /// The minimum of the reactant is its lowest point, so every crossing point is above it.
 fn require_height(value: f64) -> Result<(), SiError> {
     if value > 0.0 && value <= LARGEST_ENERGY_KCAL_MOL {
@@ -54,14 +62,6 @@ fn require_height(value: f64) -> Result<(), SiError> {
          to be above the minimum of the reactant, by at most {LARGEST_ENERGY_KCAL_MOL:e} kcal/mol"
     )))
 }
-
-/// Refuses a zero or endless coupling as well.
-fn require_coupling(value: f64) -> Result<(), SiError> {
-    require_between("model.coupling_cm1", value, COUPLING_CM1, "cm^-1")
-}
-
-/// A list of the configuration with its key, limits and unit.
-type Sizes<'a> = (&'static str, &'a [f64], [f64; 2], &'static str);
 
 /// Refuses a value of the configuration that is out of range by itself.
 pub(super) fn require(temperatures: &[f64], model: &ModelConfig) -> Result<(), SiError> {

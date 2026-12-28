@@ -13,8 +13,10 @@ use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
 
 use crate::error::SiError;
 use crate::linalg;
+use crate::spectral::{molecule_is_linear, principal_inertia};
 
-/// Smallest moment of inertia over the largest one below which a molecule is linear.
+/// Smallest moment of inertia over the largest one below which moments without a geometry are
+/// those of a linear molecule.
 const LINEAR: f64 = 1e-6;
 /// Largest angular momentum. The levels need a matrix with twice as many rows.
 const LARGEST_MOMENTUM: u32 = 500;
@@ -35,6 +37,7 @@ pub(crate) enum Rotation {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rotor {
     moments: [f64; 3],
+    linear: bool,
 }
 
 impl Rotor {
@@ -45,39 +48,32 @@ impl Rotor {
                 "the three moments of inertia have to be positive and finite",
             ));
         }
-        Ok(Self { moments })
+        let linear = moments[0] < LINEAR * moments[2];
+        Ok(Self { moments, linear })
     }
 
     /// The body of atoms at `x` with a mass for every coordinate.
     pub fn of_atoms(x: &[f64], masses: &[f64]) -> Result<Self, SiError> {
-        let mass = |atom: usize| masses[3 * atom];
-        let atoms = x.len() / 3;
-        let sum =
-            |term: &dyn Fn(usize) -> f64| exact_sum_f64(&(0..atoms).map(term).collect::<Vec<_>>());
-        let total = sum(&mass);
-        let centre = [0, 1, 2].map(|k| sum(&|atom| mass(atom) * x[3 * atom + k]) / total);
-        let at = |atom: usize, k: usize| x[3 * atom + k] - centre[k];
-        let mut tensor = [0.0; 9];
-        for k in 0..3 {
-            for l in 0..3 {
-                tensor[3 * k + l] = sum(&|atom| {
-                    let square: f64 = (0..3).map(|m| at(atom, m).powi(2)).sum();
-                    let own = if k == l { square } else { 0.0 };
-                    mass(atom) * (own - at(atom, k) * at(atom, l))
-                });
-            }
-        }
-        let moments = linalg::eigvalsh_values(&tensor, 3)?;
+        let moments = principal_inertia(x, masses)?.moments;
+        let moments = [moments[0], moments[1], moments[2]];
+        Self::of_moments(moments, molecule_is_linear(x, masses)?)
+    }
+
+    /// The body with these principal moments, whose atoms say whether it is linear.
+    pub fn of_moments(mut moments: [f64; 3], linear: bool) -> Result<Self, SiError> {
+        moments.sort_by(f64::total_cmp);
         let largest = moments[2];
         if !(largest.is_finite() && largest > 0.0) {
             return Err(SiError::value("a single atom does not rotate"));
         }
-        // The small moment of a linear molecule is zero to rounding.
-        Self::new([moments[0].max(0.1 * LINEAR * largest), moments[1], largest])
-    }
-
-    fn is_linear(&self) -> bool {
-        self.moments[0] < LINEAR * self.moments[2]
+        if linear {
+            // The moment of a linear molecule about its line has no use and can be zero.
+            moments[0] = 0.1 * LINEAR * largest;
+        }
+        Ok(Self {
+            linear,
+            ..Self::new(moments)?
+        })
     }
 
     /// Energies of the `2 J + 1` levels of one angular momentum, without the `2 J + 1`
@@ -91,7 +87,7 @@ impl Rotor {
         let j = f64::from(momentum);
         let square = j * (j + 1.0);
         let [a, b, c] = self.moments.map(|moment| 0.5 / moment);
-        if self.is_linear() {
+        if self.linear {
             return Ok(vec![c * square]);
         }
         // The states with the projection k on the axis of the smallest moment. The other two
@@ -130,10 +126,11 @@ impl Rotor {
             Rotation::Without | Rotation::Whole => vec![0.0],
         };
         // Q = 2 I / beta, or sqrt(pi I_1 I_2 I_3) (2 / beta)^(3/2).
-        let (log_scale, power) = match (rotation, self.is_linear()) {
-            (Rotation::Whole, true) => (ln_certified(2.0 * self.moments[2]), 1.0),
-            (Rotation::Whole, false) => (ln_certified(8.0 * PI * self.volume()) * 0.5, 1.5),
-            _ => (0.0, 0.0),
+        let power = self.classical_power(rotation);
+        let log_scale = match (rotation, self.linear) {
+            (Rotation::Whole, true) => ln_certified(2.0 * self.moments[2]),
+            (Rotation::Whole, false) => ln_certified(8.0 * PI * self.volume()) * 0.5,
+            _ => 0.0,
         };
         Ok(move |beta: f64| {
             let lowest = levels[0];
@@ -146,14 +143,49 @@ impl Rotor {
         })
     }
 
+    /// The power of `1 / beta` in the partition function of this part of the rotation.
+    pub fn classical_power(&self, rotation: Rotation) -> f64 {
+        match (rotation, self.linear) {
+            (Rotation::Whole, true) => 1.0,
+            (Rotation::Whole, false) => 1.5,
+            _ => 0.0,
+        }
+    }
+
+    /// The sum over the separate levels of this part of the rotation at `beta + i time`, over its
+    /// value at `beta`: the modulus and the phase.
+    pub fn decay(
+        &self,
+        rotation: Rotation,
+        beta: f64,
+    ) -> Result<impl Fn(f64) -> (f64, f64) + 'static, SiError> {
+        let levels = match rotation {
+            Rotation::Momentum(momentum) => self.levels(momentum)?,
+            Rotation::Without | Rotation::Whole => vec![0.0],
+        };
+        let weights: Vec<f64> = (levels.iter())
+            .map(|level| exp_certified(-beta * (level - levels[0])))
+            .collect();
+        let sum = exact_sum_f64(&weights);
+        Ok(move |time: f64| {
+            let part = |turn: fn(f64) -> f64| -> f64 {
+                let terms = levels.iter().zip(&weights);
+                let terms: Vec<f64> = terms.map(|(e, weight)| weight * turn(e * time)).collect();
+                exact_sum_f64(&terms)
+            };
+            let (real, imaginary) = (part(f64::cos), -part(f64::sin));
+            (real.hypot(imaginary) / sum, imaginary.atan2(real))
+        })
+    }
+
     fn volume(&self) -> f64 {
         self.moments.iter().product()
     }
 
     /// Number of classical states of the whole rotation below `energy`.
-    fn states_below(&self, energy: f64) -> f64 {
+    pub fn states_below(&self, energy: f64) -> f64 {
         let energy = energy.max(0.0);
-        if self.is_linear() {
+        if self.linear {
             2.0 * self.moments[2] * energy
         } else {
             8.0 / 3.0 * (2.0 * self.volume()).sqrt() * energy.powf(1.5)
@@ -219,7 +251,7 @@ impl StateCount {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::spin_boson::log_vibrational_partition;
 
@@ -286,7 +318,7 @@ mod tests {
     fn all_angular_momenta_together_are_the_classical_rotation() {
         let bent = Rotor::new([40.0, 90.0, 120.0]).unwrap();
         let line = Rotor::of_atoms(&[0.0, 0.0, 0.0, 0.0, 0.0, 2.0], &[40.0; 6]).unwrap();
-        assert!(line.is_linear() && !bent.is_linear());
+        assert!(line.linear && !bent.linear);
         for (rotor, largest) in [(bent, 0.01), (line, 0.01)] {
             let beta = 0.8;
             let sum: f64 = (0..90)
@@ -297,6 +329,50 @@ mod tests {
                 .sum();
             let whole = rotor.log_partition(Rotation::Whole).unwrap()(beta).exp();
             assert!((sum / whole - 1.0).abs() < largest, "{sum} {whole}");
+        }
+    }
+
+    /// Atoms of carbon along a turned line, one bond of `6 h` apart, with the middle one off the
+    /// line by `3 off`, and the smallest moment. Every coordinate is exact.
+    pub(crate) fn almost_straight_chain(atoms: usize, off: f64, from: f64) -> (Vec<f64>, f64) {
+        const H: f64 = 0.4375;
+        let mass = 12.0 * crate::AMU;
+        let middle = atoms / 2;
+        let place = |atom: usize| {
+            let along = 2.0 * H * atom as f64;
+            let across = if atom == middle { off } else { 0.0 };
+            [
+                from + along + 2.0 * across,
+                2.0 * along + across - from,
+                2.0 * along - 2.0 * across,
+            ]
+        };
+        // The tensor in the plane of the atoms, from sums over whole numbers.
+        let n = atoms as f64;
+        let bond = 6.0 * H;
+        let from_centre = middle as f64 - 0.5 * (n - 1.0);
+        let along = bond * bond * n * (n * n - 1.0) / 12.0;
+        let across = 9.0 * off * off * (1.0 - 1.0 / n);
+        let mixed = 3.0 * off * bond * from_centre;
+        let largest = 0.5 * (along + across + (along - across).hypot(2.0 * mixed));
+        let smallest = mass * (along * across - mixed * mixed) / largest;
+        ((0..atoms).flat_map(place).collect(), smallest)
+    }
+
+    /// The rounding of the largest moment is larger than the smallest one of the longest chain.
+    #[test]
+    fn an_almost_straight_chain_has_its_smallest_moment() {
+        for atoms in [3, 20, 100, 400] {
+            for off in [2.0_f64.powi(-18), 2.0_f64.powi(-15)] {
+                for from in [0.0, 128.0, 1024.0] {
+                    let (x, expected) = almost_straight_chain(atoms, off, from);
+                    let masses = vec![12.0 * crate::AMU; x.len()];
+                    let rotor = Rotor::of_atoms(&x, &masses).unwrap();
+                    assert!(!rotor.linear);
+                    let error = rotor.moments[0] / expected - 1.0;
+                    assert!(error.abs() < 1e-8, "{atoms} {off} {from}: {error}");
+                }
+            }
         }
     }
 

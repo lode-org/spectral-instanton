@@ -256,8 +256,8 @@ impl<'a> Reduced<'a> {
     pub(super) fn closed_frequency(&self) -> Option<f64> {
         let [reactant, product] = self.wells;
         let value = |x: f64, state: usize| self.states(x)[state][0];
-        let top = value(0.0, 0);
-        if value(reactant - self.span, 0) <= top || value(product + self.span, 1) <= top {
+        let (top, distance) = (value(0.0, 0), product - reactant);
+        if value(reactant - distance, 0) <= top || value(product + distance, 1) <= top {
             return None;
         }
         let stiffness = self.states(reactant)[0][2].max(self.states(product)[1][2]);

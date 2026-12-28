@@ -41,22 +41,30 @@
 //! error, see [`LogRateError`].
 
 mod adapt;
+mod branch_point;
 mod broken;
 mod dense;
 mod dtn;
+mod element_hessian;
 mod guided;
 mod mesh;
 mod newton;
+mod noise;
 mod partition;
 mod path_curvature;
+mod path_hessian;
 mod refine;
 mod ring;
+mod sparse;
 mod start;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
+use crate::line::different_rigid_motions;
 use crate::pes::{Pes, Phase};
 use crate::quad::lobatto_shapes_at;
 
@@ -66,20 +74,23 @@ use mesh::{
     OrbitSamples, PanelMesh, Shares, TimeCurvature,
 };
 use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
+use noise::{SweptHessians, TakenHessians};
 use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFactor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 use refine::Tube;
 use start::{search_split, SplitSearch};
 
 pub(crate) use adapt::ElementLengths;
+pub(crate) use branch_point::{counts, fall_of_theta};
+pub use branch_point::BranchCrossing;
 pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub(crate) use dense::{mass_weighted, row_major};
 pub(crate) use guided::lobatto_golden_rule_guided_rate;
 pub(crate) use mesh::PanelSamples;
 pub(crate) use partition::{
-    height_of_minimum, log_rigid_factor, minimum_offset, per_root_mass, reactant_partition,
-    largest_component, rigid_part, RIGID_FORCE, RigidSplit,
+    harmonic_minimum, height_of_minimum, largest_component, log_rigid_factor, minimum_offset,
+    per_root_mass, raised_by_noise, reactant_partition, rigid_part, RigidSplit, RIGID_FORCE,
 };
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};
@@ -88,6 +99,7 @@ pub use path_curvature::{
     OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
 };
 pub(crate) use refine::{path_error, StoredPath};
+pub(crate) use sparse::{lobatto_golden_rule_sparse_rate, NearbyHessians, PlacedHessian};
 pub use ring::{rpi_golden_rule_rate, RpiGoldenRate};
 
 /// Discretization, tolerances and physics of a two-panel solve.
@@ -140,9 +152,20 @@ pub struct LobattoGoldenOptions {
     /// is not fixed by `tau` alone, so the hop cannot be relaxed. In the inverted regime
     /// only a path next to a barrier has a rate in this form.
     pub hop_held: bool,
+    /// Take the branch points of the flux correlation function into the rate of an inverted
+    /// path, see [`LobattoGoldenRate::branch`]. It has no effect together with
+    /// [`Self::hop_held`], and with Hessians that are not those of the surfaces.
+    pub branch_points: bool,
+    /// The time of the seed is close to the stationary one. In the inverted regime the search
+    /// then begins there, and not where one surface has no time. From there it can come to
+    /// another path of an anharmonic surface.
+    pub near_seed: bool,
     /// Give a path whose elements are too coarse for an estimate of its error, with an
     /// infinite error in place of [`GoldenRefusal::CoarsePath`].
     pub keep_coarse: bool,
+    /// Keep the Hessians of the path and of its determinant with the rate. Only the noise of an
+    /// engine needs them, and for a path of many modes they are most of the memory.
+    pub keep_hessians: bool,
 }
 
 impl Default for LobattoGoldenOptions {
@@ -163,7 +186,10 @@ impl Default for LobattoGoldenOptions {
             dtn_max_phase: 2.5,
             dtn_degree: None,
             hop_held: false,
+            branch_points: false,
+            near_seed: false,
             keep_coarse: false,
+            keep_hessians: false,
         }
     }
 }
@@ -360,6 +386,17 @@ impl LobattoGoldenOrbit {
         self.mesh.turning_point(&self.dofs, 1)
     }
 
+    /// Energy that the path keeps, `V - m v^2 / 2` in imaginary time.
+    pub(crate) fn energy(&self) -> f64 {
+        // Next to the turning point nearly all of it is that of the surface.
+        let panel = &self.samples[0];
+        let last = self.mesh.layout.elements[0] - 1;
+        let (length, _) = self.mesh.element_length(&self.dofs, self.period, 0, last);
+        let slope = &panel.dx[panel.dx.len() - self.mesh.layout.dim..];
+        let kinetic = 0.5 * mesh::weighted_square(&self.masses, slope) * (2.0 / length).powi(2);
+        panel.energy[panel.energy.len() - 1] - kinetic
+    }
+
     /// Largest component of the scaled gradient, see
     /// [`LobattoGoldenOptions::newton_tolerance`].
     pub fn residual(&self) -> f64 {
@@ -543,8 +580,9 @@ pub struct LogRateError {
     /// mode that is the same on both surfaces.
     pub rounding: f64,
     /// Hessians between the points where they are known. It is zero with
-    /// [`HessianSource::Surface`] and the change of `ln k` in the last refinement of
-    /// [`lobatto_golden_rule_path_rate`]. It is `None` with Hessians from a fit and with
+    /// [`HessianSource::Surface`]. From [`lobatto_golden_rule_path_rate`] it contains the
+    /// last refinement and, for a free molecule, the noise of the Hessians with the one of
+    /// the reactant. It is `None` with Hessians from a fit and with
     /// those that the caller brings along in [`Curvature::Path`].
     pub hessians: Option<f64>,
     /// Energy of the reactant geometry above the harmonic minimum, over `k_B T`. With
@@ -558,6 +596,25 @@ impl LogRateError {
     pub fn total(&self) -> Option<f64> {
         Some(self.path + self.determinant + self.rounding + self.hessians? + self.reactant?)
     }
+
+    /// [`Self::total`] without [`Self::hessians`], which finer elements do not make smaller.
+    pub(crate) fn of_elements(&self) -> Option<f64> {
+        Some(self.path + self.determinant + self.rounding + self.reactant?)
+    }
+}
+
+/// What a branch point of the flux correlation function does to the rate of an inverted path.
+///
+/// Ansari, Heller, Trenins and Richardson, Nat. Commun. 15, 4335 (2024),
+/// doi:10.1038/s41467-024-48463-2.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum BranchPart {
+    /// The rate is that of the integral over real time in front of the branch point.
+    Close(BranchCrossing),
+    /// The rate is that of the leading formula. A branch point may be close, but the integral
+    /// in front of it was not found.
+    Unknown,
 }
 
 /// Golden-rule rate of a stationary path.
@@ -581,11 +638,25 @@ pub struct LobattoGoldenRate {
     /// Estimated error of `ln k`.
     pub error: LogRateError,
     pub dtn: DtnTwoPanelResult,
+    /// The part of a branch point in the rate, with [`LobattoGoldenOptions::branch_points`].
+    /// `None` when none is near.
+    pub branch: Option<BranchPart>,
     /// Source of the Hessians along the path on the reactant and on the product.
     pub hessian_source: [HessianSource; 2],
     /// Evaluations for the path, the determinant and the reactant. Hessians that the
     /// caller brings along with [`Curvature::Path`] are not among them.
     pub calls: SurfaceCalls,
+    hessians: Option<Arc<TakenHessians>>,
+}
+
+impl LobattoGoldenRate {
+    /// Where the integral of a rate next to a branch point crosses the real axis.
+    pub fn branch_crossing(&self) -> Option<&BranchCrossing> {
+        match self.branch.as_ref()? {
+            BranchPart::Close(crossing) => Some(crossing),
+            BranchPart::Unknown => None,
+        }
+    }
 }
 
 fn trace_label(variable: &str, label: &'static str) -> Option<&'static str> {
@@ -619,7 +690,7 @@ pub fn lobatto_golden_rule_orbit<R: Pes, P: Pes>(
         calls: SurfaceCalls::default(),
     };
     let mut newton = options.newton();
-    let search = match search_split(&mut action, &mut z, &newton) {
+    let search = match search_split(&mut action, &mut z, options.near_seed, &newton) {
         Ok(search) => search,
         // Without a maximum on the way the iteration of all variables still finds the
         // path from a seed that is close to it.
@@ -863,7 +934,8 @@ fn surrogate_orbit_from<R: Pes, P: Pes>(
 /// barrier next to the crossing (Ye et al., J. Chem. Theory Comput. (2025),
 /// doi:10.1021/acs.jctc.5c01040). In the inverted regime a barrier has such paths too, and
 /// so has a crossing on the inner side of a steep wall, behind a branch point of the flux
-/// correlation function. The second kind is refused because its rate can be far too small.
+/// correlation function. The second kind is refused because its rate can be far too small,
+/// unless [`LobattoGoldenOptions::branch_points`] takes the branch point into account.
 ///
 /// Refused with [`GoldenRefusal::CoarsePath`] when the elements are too coarse for an
 /// error of the path in [`LogRateError`]: on finer elements no path is found, `S''`
@@ -896,9 +968,15 @@ fn prefactor<R: Pes, P: Pes>(
     curvature: Curvature<'_>,
     calls: SurfaceCalls,
 ) -> Result<LobattoGoldenRate, SiError> {
-    let (factor, mut rate) = path_rate(pair, orbit, seed, options, curvature, calls)?;
-    factor.estimate(pair, options, &mut rate)?;
-    Ok(rate)
+    let leading =
+        path_rate(pair, orbit, seed, options, curvature, calls).and_then(|(factor, mut rate)| {
+            factor.estimate(pair, options, &mut rate)?;
+            Ok(rate)
+        });
+    if options.branch_points && !options.hop_held && matches!(curvature, Curvature::Surface) {
+        return branch_point::with_branch_points(pair, orbit, seed, options, leading);
+    }
+    leading
 }
 
 /// Rate without the errors of its path and its determinant, and the factor that
@@ -923,10 +1001,8 @@ struct PathFactor {
     dtn: DtnTwoPanelResult,
     time: TimeCurvature,
     hessian_source: [HessianSource; 2],
-    /// Hessians at the quadrature nodes of the path.
-    hessians: [Vec<Vec<f64>>; 2],
-    /// Elements of the determinant.
-    sweep: SweepMesh,
+    hessians: Arc<TakenHessians>,
+    keep_hessians: bool,
 }
 
 impl PathFactor {
@@ -955,8 +1031,10 @@ impl PathFactor {
         // Without a held hop an unstable fluctuation is the first thing to be refused.
         let held = held.then(curvature_by_time).transpose()?;
         let time = held.clone().unwrap_or_else(|| 0.0.into());
+        let mut swept = SweptHessians::default();
+        let kept = options.keep_hessians.then_some(&mut swept);
         let dtn = two_panel_determinant(
-            pair, mesh, z, samples, &sweep, free, &time, curvature, &hessians, calls,
+            pair, mesh, z, samples, &sweep, free, &time, curvature, &hessians, calls, kept,
         )?;
         let time = match held {
             Some(time) => time,
@@ -966,8 +1044,14 @@ impl PathFactor {
             dtn,
             time,
             hessian_source,
-            hessians,
-            sweep,
+            hessians: Arc::new(TakenHessians {
+                path: hessians,
+                swept,
+                sweep,
+                free,
+                hop_held: options.hop_held,
+            }),
+            keep_hessians: options.keep_hessians,
         })
     }
 
@@ -981,9 +1065,7 @@ impl PathFactor {
         calls: SurfaceCalls,
     ) -> Result<LobattoGoldenRate, SiError> {
         if !reactant.has_rigid_modes(self.dtn.rigid_modes) {
-            return Err(SiError::value(
-                "the hop and the reactant minimum have different rigid motions",
-            ));
+            return Err(different_rigid_motions("the hop"));
         }
         let log_rate_times_zr = log_unnormalized_rate(
             pair,
@@ -1011,8 +1093,10 @@ impl PathFactor {
             log_partition: reactant.log_partition,
             error,
             dtn: self.dtn.clone(),
+            branch: None,
             hessian_source: self.hessian_source,
             calls,
+            hessians: self.keep_hessians.then(|| Arc::clone(&self.hessians)),
         })
     }
 
@@ -1051,14 +1135,15 @@ impl PathFactor {
             nodes: &orbit.mesh.element.nodes,
             shares: &orbit.mesh.shares,
             samples: &orbit.samples,
-            hessians: &self.hessians,
+            hessians: &self.hessians.path,
             clock: &|time| Ok((time, 1.0)),
         };
         let (tube, degree) = (Tube::new(&path)?, orbit.mesh.layout.degree);
-        let determinant = tube.determinant_error(&self.sweep, self.dtn.log_prefactor_ratio)?;
+        let sweep = &self.hessians.sweep;
+        let determinant = tube.determinant_error(sweep, self.dtn.log_prefactor_ratio)?;
         let finest = SweepMesh {
-            degree: self.sweep.degree + 4,
-            ..self.sweep.clone()
+            degree: sweep.degree + 4,
+            ..sweep.clone()
         };
         let whole = orbit.mesh.layout.elements.map(|count| vec![1; count]);
         let mut coupling = |hop: &[f64]| pair.resolve_coupling(hop);

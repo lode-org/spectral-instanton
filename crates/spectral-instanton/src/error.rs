@@ -371,6 +371,9 @@ pub enum SectorRefusal {
         roundoff: Option<f64>,
         tol: f64,
     },
+    /// The Hessian-vector products carry noise that leaves the logarithm of
+    /// the ratio uncertain by up to `bar`, more than a rate may carry.
+    ProductNoise { level: usize, bar: f64, limit: f64 },
     /// `dgesdd` did not certify a singular value strictly above the column defect.
     ///
     /// `lower` is the singular value after the backward-error allowance is
@@ -1210,6 +1213,13 @@ pub enum SiError {
         spent: u64,
         limit: u64,
     },
+    /// `what` needs more memory than the system has left. Both sizes are in bytes, and
+    /// nothing of it was allocated.
+    Memory {
+        what: Cow<'static, str>,
+        needed: usize,
+        available: usize,
+    },
     /// The true engine, started at the orbit a surrogate settled on, did not
     /// agree with the surrogate's rate to within `bar` in `passes` validation
     /// passes. `validated` is the last pass's rate, `None` if it refused.
@@ -1364,6 +1374,15 @@ pub enum SiError {
     /// The next cosine count would pass [`crate::orbit::COSINE_LIMIT`].
     CosineLimit {
         count: usize,
+    },
+    /// The forces carry an error of about `noise` hartree/bohr that jumps from
+    /// one geometry to the next. The smallest target of `ln κ` that it allows is
+    /// `target`, and that is not acceptable. With `allowed` or less the target
+    /// that was asked for can be reached.
+    ForceNoise {
+        noise: f64,
+        allowed: f64,
+        target: f64,
     },
     /// A kink-tail reactant is not a minimum.
     ///
@@ -1590,6 +1609,26 @@ impl fmt::Display for RpiPcRefusal {
 }
 
 impl SiError {
+    /// Whether the table of a determinant has no series in the time step. The
+    /// cause then lies in the curvature along the orbit. Noise of the products
+    /// that is measured has a refusal of its own and is no such cause.
+    pub(crate) fn has_no_series(&self) -> bool {
+        matches!(
+            self,
+            Self::Sector(SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. })
+        )
+    }
+
+    /// Whether a tighter orbit is refused for the same cause. It has the same
+    /// curvature, the same forces and the same products.
+    pub(crate) fn stays_on_a_tighter_orbit(&self) -> bool {
+        self.has_no_series()
+            || matches!(
+                self,
+                Self::ForceNoise { .. } | Self::Sector(SectorRefusal::ProductNoise { .. })
+            )
+    }
+
     pub fn value(msg: impl Into<String>) -> Self {
         SiError::Value(msg.into())
     }
@@ -2114,8 +2153,12 @@ impl fmt::Display for SectorRefusal {
                 tol,
             } => write!(
                 f,
-                "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}",
+                "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}: the determinant does not converge with the time step. A corner in the curvature along the orbit can do that, and noise of the forces can hide one from the search. If the products are differences of forces, converge the forces more tightly or make hvp_step_bohr larger",
                 fmt_optional_tolerance(*roundoff)
+            ),
+            SectorRefusal::ProductNoise { level, bar, limit } => write!(
+                f,
+                "sector_refusal:product_noise:level={level}:bar={bar:.6e}:limit={limit:.6e}: the noise of the forces in the Hessian-vector products leaves ln kappa uncertain by up to {bar:.1e}. Converge the self-consistent field of the engine more tightly, or make hvp_step_bohr larger, which divides the noise by the step"
             ),
             SectorRefusal::Uncertified { injected, lower } => write!(
                 f,
@@ -2465,6 +2508,16 @@ impl fmt::Display for SiError {
             SiError::BudgetExhausted { what, spent, limit } => {
                 write!(f, "budget_exhausted:{what}:spent={spent}:limit={limit}")
             }
+            SiError::Memory {
+                what,
+                needed,
+                available,
+            } => write!(
+                f,
+                "{what} needs {:.1} GB of memory, and {:.1} GB are free",
+                *needed as f64 / 1e9,
+                *available as f64 / 1e9
+            ),
             SiError::ValidationRefused {
                 passes,
                 hybrid,
@@ -2635,6 +2688,14 @@ impl fmt::Display for SiError {
                 "kink_tail:overlap={overlap:.8e}:runner_up={runner_up:.8e}:eigenvalue={eigenvalue:.8e}"
             ),
             SiError::CosineLimit { count } => write!(f, "cosine_limit:count={count}"),
+            SiError::ForceNoise {
+                noise,
+                allowed,
+                target,
+            } => write!(
+                f,
+                "force_noise:noise={noise:.1e}:allowed={allowed:.1e}:target={target:.1e}"
+            ),
             SiError::UnstableReactant { eigenvalue, cutoff } => write!(
                 f,
                 "unstable_reactant:eigenvalue={eigenvalue:.8e}:cutoff={cutoff:.8e}"
@@ -3040,14 +3101,28 @@ mod tests {
             })
             .to_string()
         };
-        assert_eq!(
-            stalled(Some(2.5e-9)),
-            "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=2.50000000e-9:tol=5.000000e-5"
-        );
-        assert_eq!(
-            stalled(None),
-            "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=absent:tol=5.000000e-5"
-        );
+        for (roundoff, printed) in [(Some(2.5e-9), "2.50000000e-9"), (None, "absent")] {
+            let text = stalled(roundoff);
+            let key = format!(
+                "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff={printed}:tol=5.000000e-5: "
+            );
+            assert!(text.starts_with(&key), "{text}");
+            assert!(
+                text.contains("corner") && text.contains("hvp_step_bohr"),
+                "{text}"
+            );
+        }
+        let noise = SiError::sector(SectorRefusal::ProductNoise {
+            level: 4,
+            bar: 0.025,
+            limit: 0.01,
+        });
+        assert!(!noise.has_no_series() && noise.stays_on_a_tighter_orbit());
+        let noise = noise.to_string();
+        assert!(noise.starts_with(
+            "sector_refusal:product_noise:level=4:bar=2.500000e-2:limit=1.000000e-2: "
+        ));
+        assert!(noise.contains("hvp_step_bohr"), "{noise}");
         let uncertified = SiError::sector(SectorRefusal::Uncertified {
             injected: 1.25,
             lower: 0.5,
@@ -3352,6 +3427,19 @@ mod tests {
         assert_eq!(
             sigma.to_string(),
             format!("acc1x_refusal:non_finite_sigma:sigma={:.8e}", 0.25)
+        );
+    }
+
+    #[test]
+    fn force_noise_displays_every_field() {
+        let error = SiError::ForceNoise {
+            noise: 3.1e-4,
+            allowed: 2.4e-7,
+            target: 0.13,
+        };
+        assert_eq!(
+            error.to_string(),
+            "force_noise:noise=3.1e-4:allowed=2.4e-7:target=1.3e-1"
         );
     }
 

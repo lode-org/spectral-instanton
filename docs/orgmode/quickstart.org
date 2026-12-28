@@ -78,6 +78,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "evaluations": {
         "determinant_hvps": 619,
+        "engine_calls": null,
         "exact_hvps": null,
         "forces": 1393,
         "gpridge": null,
@@ -101,7 +102,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "plain_refusal": null,
       "recommended": {
-        "bar": 0.4134683012818469,
+        "bar": 0.4117211671646687,
         "formula": "plain",
         "ln_kappa": 8.161391858098671,
         "reason": "far below the crossover temperature the two are the same rate: they differ by 2.2e-3, less than a tenth of the bar"
@@ -112,6 +113,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "above_target": null,
         "continuum_estimate": 3.018319364613294e-8,
         "determinant": 6.617444900424222e-24,
+        "force_noise": null,
+        "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 6.268279838284546e-12,
@@ -129,10 +132,11 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "uniform": {
         "bar": {
           "continuation": 0.0,
-          "next_order": 0.41123351679940234,
+          "next_order": 0.40948638268222237,
           "numerical": 8.018946192597123e-8,
           "orbits": 0.0,
-          "total": 0.41123359698886425
+          "total": 0.40948646287168605,
+          "zero_point_push": 1.7763568394002505e-15
         },
         "evaluations": {
           "forces": 1425,
@@ -141,7 +145,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         },
         "ln_kappa": 8.159157153805689,
         "refusal": null,
-        "temperature_ratio": 0.5
+        "temperature_ratio": 0.5,
+        "zero_point_push": 0.0
       },
       "warning": null,
       "wall_seconds": 0.014531945
@@ -158,6 +163,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "evaluations": {
         "determinant_hvps": 1113,
+        "engine_calls": null,
         "exact_hvps": null,
         "forces": 2431,
         "gpridge": null,
@@ -181,7 +187,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "plain_refusal": null,
       "recommended": {
-        "bar": 0.4112468547017719,
+        "bar": 0.4150903149390597,
         "formula": "plain",
         "ln_kappa": 17.958659304044595,
         "reason": "far below the crossover temperature the two are the same rate: they differ by 1.2e-5, less than a tenth of the bar"
@@ -192,6 +198,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "above_target": null,
         "continuum_estimate": 8.000006348769544e-9,
         "determinant": 1.6543612251060553e-24,
+        "force_noise": null,
+        "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
         "roundoff": 2.855338721085438e-11,
@@ -209,10 +217,11 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "uniform": {
         "bar": {
           "continuation": 0.0,
-          "next_order": 0.4112346638035841,
+          "next_order": 0.41507812404087185,
           "numerical": 5.80285597359804e-8,
           "orbits": 0.0,
-          "total": 0.4112347218321438
+          "total": 0.4150781820694316,
+          "zero_point_push": 0.0
         },
         "evaluations": {
           "forces": 2463,
@@ -221,7 +230,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         },
         "ln_kappa": 17.958647171174967,
         "refusal": null,
-        "temperature_ratio": 0.3333333333333333
+        "temperature_ratio": 0.3333333333333333,
+        "zero_point_push": 0.0
       },
       "warning": null,
       "wall_seconds": 0.067373959
@@ -250,7 +260,7 @@ Expected: one row at 150 K with =status= =ok=, =ln_kappa= =1114.3970945222256=, 
 | Status | Meaning                                                          |
 |--------+------------------------------------------------------------------|
 | 0      | The report was written and at least one temperature has a rate.  |
-| 3      | The report was written and every temperature in it was refused.  |
+| 3      | The report was written and no temperature has the rate that was asked for. |
 | 2      | The configuration could not be read, or the run could not start. |
 
 * Optional: H + CH4 on the CBE surface
@@ -277,9 +287,9 @@ cargo run --release --bin spectral-instanton -- \
 
 #+begin_src text
 T (K)   ln kappa          numerical error   recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
-300     1.650938 ± 0.38   5.2e-5            9.8947e-20 (6.75e-20 to 1.45e-19)   1.8439e-19 (6.75e-20 to 5.04e-19)   1.8985e-20               uniform
-250     2.735543 ± 0.31   5.1e-5            3.4670e-21 (2.55e-21 to 4.71e-21)   4.2244e-21 (2.55e-21 to 7.00e-21)   2.2486e-22               uniform
-200     5.244089 ± 0.31   5.1e-5            5.6531e-23 (4.15e-23 to 7.70e-23)   5.6531e-23 (4.15e-23 to 7.70e-23)   2.9840e-25               gaussian
+300     1.692804 ± 0.40   6.0e-5            1.0318e-19 (6.91e-20 to 1.54e-19)   1.8439e-19 (6.91e-20 to 4.92e-19)   1.8985e-20               uniform
+250     2.735544 ± 0.31   5.7e-5            3.4670e-21 (2.54e-21 to 4.73e-21)   4.2244e-21 (2.54e-21 to 7.02e-21)   2.2486e-22               uniform
+200     5.244090 ± 0.25   5.8e-5            5.6531e-23 (4.42e-23 to 7.24e-23)   5.6531e-23 (4.42e-23 to 7.24e-23)   2.9841e-25               gaussian
 #+end_src
 
 Both rate constants come with the range that the estimated error of their formula allows. The recommended one is the one to use. The plain instanton one is the one to compare with published instanton rates. It breaks down towards the crossover temperature, here 341 K.

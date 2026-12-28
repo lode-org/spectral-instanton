@@ -47,21 +47,20 @@ enum Command {
     /// A model with one coordinate has the exact rate beside it. It is a double well, with or without a bias, or a bound state that crosses a repulsive one.
     ///
     /// Its rate holds from weak to strong coupling while the lower adiabatic surface keeps a clear
-    /// barrier, at a temperature that is neither close to the crossover nor low. A row is
-    /// refused when the quantum fluctuations around the path would change the rate by more
-    /// than about 20 %, because the wells are not harmonic over them or because the path is at
-    /// the wrong imaginary time. It is also refused when the next order of the integral over
-    /// time is larger than the rate. A biased double well has no exact rate beside it, only its
-    /// golden rule, and is often refused at medium and strong coupling.
+    /// barrier, at a temperature that is not close to the crossover. In the cold it is the sum over
+    /// the decays of the levels of the reactant. The rate of a path is refused when the quantum
+    /// fluctuations around the path would change the rate by more than about 20 %, because the
+    /// wells are not harmonic over them or because the path is at the wrong imaginary time. It is
+    /// also refused when the next order of the integral over time is larger than the rate. A biased
+    /// double well has no exact rate beside it, only its golden rule, and is often refused at
+    /// medium and strong coupling.
     ///
-    /// The rate is up to 30 % too large just below the temperature at which it is refused as
-    /// too close to the crossover. It is up to 40 % too small at low temperature, and a row
-    /// has a warning when the path has little energy above both the reactant and the product, or
-    /// when this next order is above 20 % of the rate. It also has one when another dividing
-    /// surface gives a rate that differs by more than 10 %. The rate of two closed wells of nearly
-    /// the same energy can be up to 23 % too large in the cold, with a warning too. The field
-    /// rate_error estimates the whole error, with numerical_error as the part from the mesh. It
-    /// is no bound, so compare the rate with the exact one in the same row, where there is one.
+    /// The rate is up to 30 % too large just below the temperature at which it is refused as too
+    /// close to the crossover. A row has a warning when this next order is above 20 % of the rate,
+    /// when another dividing surface or another way to the rate differs by more than 10 %, and when
+    /// hardly any barrier is left. The field rate_error estimates the whole error, with
+    /// numerical_error as the part from the mesh. It is no bound, so compare the rate with the
+    /// exact one in the same row, where there is one.
     AnyCoupling(Arguments),
 }
 
@@ -115,7 +114,7 @@ impl From<Format> for OutputFormat {
     }
 }
 
-/// Exit status when the report was written but every row in it is a refusal.
+/// Exit status when the report was written but no row in it has the rate that was asked for.
 const EVERY_ROW_REFUSED: i32 = 3;
 
 /// Whether two paths name one file, which may not exist yet.
@@ -171,8 +170,9 @@ fn destination<'a>(
     (format, path)
 }
 
-/// Run one command and write its report. `Ok(false)` means every row was
-/// refused, so no temperature produced a rate.
+/// Run one command and write its report. `Ok(false)` means that no temperature has the
+/// rate that was asked for: each was refused, or is less accurate than
+/// `strictness = "certified"`.
 fn run(
     command: WorkflowCommand,
     mut arguments: Arguments,
@@ -200,7 +200,7 @@ fn run(
         different_files()?;
         spectral_instanton::write_orbit_file(&config, command, &report)?;
     }
-    Ok(accepted)
+    Ok(report.results.iter().any(|row| row.status == "ok"))
 }
 
 /// Before the calculation, for a command whose report has no text form.
@@ -218,7 +218,6 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
     let config = GoldenConfig::from_path(&arguments.config)?;
     refuse_text(&arguments, config.output.as_ref())?;
     let (format, output) = destination(&arguments, config.output.as_ref());
-    config.require_format(format)?;
     let report = golden_workflow::execute(&config)?;
     golden_workflow::write_or_print(&report, format, output)?;
     if let Some(warning) = report
@@ -265,7 +264,7 @@ fn main() {
     match result {
         Ok(true) => {}
         Ok(false) => {
-            eprintln!("spectral-instanton: every configured temperature or energy was refused");
+            eprintln!("spectral-instanton: every configured temperature or energy was refused or is noise-limited");
             std::process::exit(EVERY_ROW_REFUSED);
         }
         Err(error) => {

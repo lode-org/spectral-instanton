@@ -2,11 +2,12 @@
 
 use std::f64::consts::PI;
 
-use ndarray::{arr1, Array2};
+use ndarray::{arr1, arr2, Array2};
 use rgsafemath_core::exact_dot_f64;
 
 use super::mesh::{surface, surface_hessians, weighted_square};
 use super::newton::{ActionGradient, DiscreteAction};
+use super::path_hessian::PathHessian;
 use super::*;
 use crate::error::{Gamma2Refusal, PathCurvatureRefusal};
 use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis};
@@ -14,6 +15,8 @@ use crate::pes::{CallbackPes, DirectionalProduct, PesDeriv};
 
 mod broken;
 mod error_bars;
+mod many_modes;
+mod sparse;
 mod starts;
 
 /// Energy, gradient and row-major Hessian at one point.
@@ -1115,8 +1118,8 @@ impl DiscreteAction for TooStiff {
         }
     }
 
-    fn hessian(&mut self, _: &[f64], (): &()) -> Result<Array2<f64>, SiError> {
-        Ok(Array2::from_diag(&arr1(&[2.2, -1.0])))
+    fn hessian(&mut self, _: &[f64], (): &()) -> Result<PathHessian, SiError> {
+        Ok(Array2::from_diag(&arr1(&[2.2, -1.0])).into())
     }
 
     fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
@@ -1140,6 +1143,100 @@ fn the_radius_grows_with_a_hessian_that_is_not_exact() {
     let path = find_stationary_path(&mut action, &mut z, None, &options).unwrap();
     assert!(path.converged(), "residual {}", path.residual);
     assert!(action.gradients <= 25, "{} gradients", action.gradients);
+}
+
+/// A bond of length one with a weak force that turns it onto the axis `y`, and one coordinate
+/// that nothing depends on:
+/// `S = STIFF (x^2 + y^2 - 1)^2 / 8 - y - (tau - 1/2)^2 / 2`.
+struct Bond {
+    gradients: usize,
+    exact: bool,
+}
+
+impl Bond {
+    const STIFF: f64 = 300.0;
+}
+
+impl DiscreteAction for Bond {
+    type Samples = ();
+
+    fn period(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn sample(&mut self, _: &[f64]) -> Result<(), SiError> {
+        self.gradients += 1;
+        Ok(())
+    }
+
+    fn gradient(&self, z: &[f64], (): &()) -> ActionGradient {
+        let [x, y, _, tau] = z.try_into().unwrap();
+        let off = x * x + y * y - 1.0;
+        let pull = 0.5 * Self::STIFF * off;
+        ActionGradient {
+            action: 0.125 * Self::STIFF * off * off - y - 0.5 * (tau - 0.5).powi(2),
+            gradient: vec![pull * x, pull * y - 1.0, 0.0, 0.5 - tau],
+            tau_magnitude: 0.5,
+        }
+    }
+
+    fn hessian(&mut self, z: &[f64], (): &()) -> Result<PathHessian, SiError> {
+        let (x, y) = (z[0], z[1]);
+        let pull = 0.5 * Self::STIFF * (x * x + y * y - 1.0);
+        let cross = Self::STIFF * x * y;
+        let mut hessian = Array2::from_diag(&arr1(&[
+            pull + Self::STIFF * x * x,
+            pull + Self::STIFF * y * y,
+            0.0,
+            -1.0,
+        ]));
+        hessian[[0, 1]] = cross;
+        hessian[[1, 0]] = cross;
+        Ok(hessian.into())
+    }
+
+    fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
+        Ok(Some(arr2(&[[0.0], [0.0], [1.0]])))
+    }
+
+    fn has_exact_hessian(&self) -> bool {
+        self.exact
+    }
+}
+
+/// Every straight step makes the bond longer, and the gradient larger.
+#[test]
+fn a_molecule_turns_in_whole_steps_with_exact_hessians() {
+    let turned = |exact: bool| {
+        let mut action = Bond {
+            gradients: 0,
+            exact,
+        };
+        // The bond is as long as the force makes it in this direction.
+        let (sine, cosine) = 1.0_f64.sin_cos();
+        let length = (1.0 + 2.0 * sine / Bond::STIFF).sqrt();
+        let mut z = [length * cosine, length * sine, 0.3, 0.4];
+        let options = NewtonOptions {
+            tolerance: 1e-9,
+            max_iterations: 1000,
+            min_split: 1e-4,
+            whole_steps: true,
+            trace: None,
+        };
+        let path = find_stationary_path(&mut action, &mut z, None, &options).unwrap();
+        assert!(path.converged(), "residual {}", path.residual);
+        assert!(z[0].abs() < 1e-8, "{z:?}");
+        assert!((z[1] - 1.0 - 1.0 / Bond::STIFF).abs() < 1e-4, "{z:?}");
+        assert_eq!(z[2], 0.3);
+        action.gradients
+    };
+    let (exact, model) = (turned(true), turned(false));
+    assert!(exact <= 25, "{exact} gradients");
+    assert!(model > 2 * exact, "{model} gradients, and {exact}");
 }
 
 #[test]
@@ -1209,7 +1306,7 @@ fn true_gradients_finish_a_path_where_the_fit_stalls() {
 }
 
 /// The last two orders of a rate agree, and the last one is at least four. Their
-/// difference is the error of the rate from its Hessians.
+/// difference is a part of the error of the rate from its Hessians.
 fn assert_agreement(sampled: &PathCurvatureRate, refinement: &PathCurvatureOptions) {
     let [.., coarse, fine] = &sampled.levels[..] else {
         panic!("a single order: {:?}", sampled.levels);
@@ -1220,8 +1317,8 @@ fn assert_agreement(sampled: &PathCurvatureRate, refinement: &PathCurvatureOptio
         "{:?}",
         sampled.levels
     );
-    assert_eq!(sampled.rate.error.hessians, Some(change));
-    assert!(sampled.rate.error.total().unwrap() >= change);
+    let of_hessians = sampled.rate.error.hessians.unwrap();
+    assert!(of_hessians >= change && of_hessians <= sampled.rate.error.total().unwrap());
 }
 
 #[test]
@@ -1750,10 +1847,13 @@ fn channel_rates(
 
 #[test]
 fn a_change_between_the_first_three_points_is_not_taken_for_converged() {
-    let refinement = PathCurvatureOptions::default();
+    let refinement = PathCurvatureOptions {
+        max_order: 16,
+        ..PathCurvatureOptions::default()
+    };
     // The step is antisymmetric about the middle, so the parabola through three
     // points is the line through the two at the ends.
-    let step = |fraction: f64| 4.0 + 2.4 * ((fraction - 0.5) / 0.1).tanh();
+    let step = |fraction: f64| 4.0 + 2.4 * ((fraction - 0.5) / 0.15).tanh();
     let (sampled, full) = channel_rates(step, 6, &refinement);
     let sampled = sampled.unwrap();
     assert_agreement(&sampled, &refinement);

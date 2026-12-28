@@ -27,16 +27,17 @@
 //! solve, which has the Hessians of the surfaces at the nodes of these elements, is
 //! compared in the same way with those of two and of four more degrees in the tube.
 
-use ndarray::{Array1, Array2, ArrayView1, Axis};
+use ndarray::{s, Array1, Array2, ArrayView1, Axis};
 
 use super::dense::from_row_major;
-use super::dtn::{split_nodes, sweep_path, SweepMesh};
+use super::dtn::{split_nodes, sweep_path, SurfacePart, SweepMesh};
 use super::mesh::{
     assemble_gradient, assemble_hessian, path_time_curvature, OrbitSamples, PanelMesh,
     PanelSamples, Shares, TimeCurvature,
 };
 use super::newton::{find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions};
 use super::path_curvature::path_points;
+use super::path_hessian::PathHessian;
 use super::start::FixedSplit;
 use super::LobattoGoldenOptions;
 use crate::error::{GoldenRefusal, SiError};
@@ -344,15 +345,22 @@ impl<'a> Tube<'a> {
 
     /// Hessian at one time on the stored path, or beside it at `x`. The surface is known
     /// to third order only along the path, so only that part of the way to `x` counts.
+    /// `part` of it is given.
     fn hessian(
         &self,
         alpha: usize,
         (element, time): (usize, f64),
         x: Option<&[f64]>,
+        part: SurfacePart,
     ) -> Result<Vec<f64>, SiError> {
         let (xi, _) = (self.path.clock)(time)?;
         let (stored, stencil) = (&self.panels[alpha][element], self.rule.at(xi)?.lagrange);
-        let mut hessian = stencil.dot(&stored.hessian[0]);
+        let step = match part {
+            SurfacePart::Whole => 1,
+            SurfacePart::Diagonal => self.path.masses.len() + 1,
+        };
+        let entries = |stored: &Array2<f64>| stencil.dot(&stored.slice(s![.., ..;step]));
+        let mut hessian = entries(&stored.hessian[0]);
         if let Some(x) = x {
             let (place, tangent) = (stencil.dot(&stored.place), stencil.dot(&stored.tangent));
             let (mut along, mut length) = (0.0, 0.0);
@@ -361,7 +369,7 @@ impl<'a> Tube<'a> {
                 length += mass * tangent[a] * tangent[a];
             }
             if length > 0.0 {
-                hessian.scaled_add(along / length, &stencil.dot(&stored.hessian[1]));
+                hessian.scaled_add(along / length, &entries(&stored.hessian[1]));
             }
         }
         Ok(hessian.to_vec())
@@ -385,7 +393,7 @@ impl<'a> Tube<'a> {
             masses,
             free,
             time,
-            &mut |alpha, nodes| {
+            &mut |alpha, nodes, part| {
                 let moved = finer
                     .map(|finer| self.places(finer, alpha, nodes))
                     .transpose()?;
@@ -395,7 +403,7 @@ impl<'a> Tube<'a> {
                     .map(|(row, &node)| {
                         let d = masses.len();
                         let x = moved.as_ref().map(|places| &places[row * d..(row + 1) * d]);
-                        self.hessian(alpha, node, x)
+                        self.hessian(alpha, node, x, part)
                     })
                     .collect()
             },
@@ -441,7 +449,7 @@ impl<'a> Tube<'a> {
             nodes[alpha].iter().map(at).collect::<Result<Vec<_>, _>>()
         };
         let hessians = |alpha: usize| {
-            let at = |&node: &(usize, f64)| self.hessian(alpha, node, None);
+            let at = |&node: &(usize, f64)| self.hessian(alpha, node, None, SurfacePart::Whole);
             nodes[alpha].iter().map(at).collect::<Result<Vec<_>, _>>()
         };
         let mut action = TubeAction {
@@ -612,7 +620,7 @@ impl<'a> Tube<'a> {
             nodes
                 .iter()
                 .zip(finer.samples[alpha].x.chunks_exact(path.masses.len()))
-                .map(|(&node, x)| self.hessian(alpha, node, Some(x)))
+                .map(|(&node, x)| self.hessian(alpha, node, Some(x), SurfacePart::Whole))
                 .collect::<Result<Vec<_>, _>>()
         };
         let time = or_too_coarse(path_time_curvature(
@@ -673,16 +681,17 @@ impl DiscreteAction for TubeAction<'_> {
         assemble_gradient(self.path.masses, self.path.period, self.mesh, z, samples)
     }
 
-    fn hessian(&mut self, z: &[f64], samples: &OrbitSamples) -> Result<Array2<f64>, SiError> {
+    fn hessian(&mut self, z: &[f64], samples: &OrbitSamples) -> Result<PathHessian, SiError> {
         let (masses, period) = (self.path.masses, self.path.period);
-        Ok(assemble_hessian(
+        assemble_hessian(
             masses,
             period,
             self.mesh,
             z,
             samples,
             &self.hessians,
-        ))
+            self.path.free,
+        )
     }
 
     fn rigid_basis(&self, z: &[f64]) -> Result<Option<Array2<f64>>, SiError> {

@@ -16,10 +16,15 @@ mod correlation;
 mod crossing_point;
 mod diabatic;
 mod fixed_energy;
+mod harmonic_orders;
 mod input_range;
 mod line_integral;
 mod line_paths;
 mod molecule;
+mod noise;
+mod reach;
+mod turning;
+mod valence;
 
 use std::fs;
 use std::path::Path;
@@ -45,10 +50,11 @@ pub use crate::diabatic_states::StatesConfig;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
 use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
 use diabatic::Diabatic;
-pub use diabatic::{CrossingSummary, PathRecord, StatesSummary, WellSummary};
+pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
 use fixed_energy::FixedEnergy;
-pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, SurfacesConfig};
+pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
+pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
@@ -131,7 +137,8 @@ pub enum ModelConfig {
     },
     /// Diabatic states in coordinates of their own, with a coupling that can depend on them.
     Diabatic {
-        /// Masses in the order of the coordinates in the file of the states.
+        /// Masses in the order of the coordinates in the file of the states, or of the atoms of
+        /// a potlibc surface.
         masses_amu: Vec<f64>,
         states: StatesConfig,
     },
@@ -240,6 +247,12 @@ trait ThermalPaths {
         path.log_rate_times_zr
     }
 
+    /// Standard deviation of `ln(k Z)` by the noise of the forces along a path. `None` without
+    /// noise.
+    fn noise(&self, _path: &LobattoGoldenRate) -> Option<f64> {
+        None
+    }
+
     /// Logarithm of the integral over the time of the hop, divided by its leading order that a
     /// path has. `None` where it is not known.
     fn log_time_factor(
@@ -305,9 +318,17 @@ impl ModelConfig {
     }
 
     /// The model and its coupling in atomic units. The file of diabatic states has a coupling
-    /// of its own, and the one here is 1.
+    /// of its own, and the one here is 1. That of a potlibc surface is the one at the crossing
+    /// point.
     fn build(&self) -> Result<(Model, f64), SiError> {
         let (model, coupling_cm1) = match *self {
+            Self::Diabatic {
+                ref masses_amu,
+                states: StatesConfig::Potlibc(ref states),
+            } => {
+                let (molecule, coupling) = Molecule::of_states(masses_amu, states)?;
+                return Ok((Model::Molecule(Box::new(molecule)), coupling));
+            }
             Self::Diabatic {
                 ref masses_amu,
                 ref states,
@@ -604,8 +625,9 @@ impl GoldenReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct GoldenRecord {
     pub temperature_k: f64,
-    /// `ok`, `approximate` for a rate that depends on where the time integral ends or that
-    /// steepest descent does not hold for, or `refused`.
+    /// `ok`, `approximate` for a rate that depends on where the time integral ends, that
+    /// steepest descent does not hold for, whose error is unknown for the noise of an engine or
+    /// that [`ReachRecord`] has remarks on, or `refused`.
     pub status: &'static str,
     /// Ratio of the thermal integral over the energy to its value by steepest descent, along
     /// straight lines, for a crossing next to a barrier of the reactant.
@@ -614,6 +636,10 @@ pub struct GoldenRecord {
     /// [`SpinBoson::correlation_return`]. For a molecule it is that of the quadratic surfaces of
     /// its crossing point.
     pub correlation_return: Option<f64>,
+    /// Instanton over exact rate on the harmonic surfaces at the crossing point of a molecule,
+    /// without the return of its correlation function. `None` where that rate says nothing, and
+    /// for a model without a crossing point.
+    pub harmonic_ratio_to_exact: Option<f64>,
     pub ratio_to_classical: Option<f64>,
     pub exact_ratio_to_classical: Option<f64>,
     pub rate_per_s: Option<f64>,
@@ -623,8 +649,12 @@ pub struct GoldenRecord {
     /// `ln k` with `k` in inverse seconds.
     pub ln_rate: Option<f64>,
     /// Estimated error of `ln_rate` as a solution of the instanton equations. The
-    /// distance of the instanton from the exact rate is not part of it.
+    /// distance of the instanton from the exact rate is not part of it. With an integral over
+    /// a bend it has the error of the sum over its steps.
     pub ln_rate_error: Option<f64>,
+    /// Part of `ln_rate_error` that the noise of the forces of an engine sets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_bar: Option<f64>,
     /// `S / hbar`.
     pub action: Option<f64>,
     /// Share of `beta hbar` that the path spends on the product.
@@ -632,9 +662,13 @@ pub struct GoldenRecord {
     pub newton_steps: Option<usize>,
     pub gradients: Option<usize>,
     pub hessians: Option<usize>,
+    /// Every call of the engines of a molecule in this row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_calls: Option<u64>,
     /// Why the rate is less certain than its status says, from [`joined`]: that it is far from
     /// the exact rate and by which factor, what the harmonic surfaces of a molecule show,
-    /// or that steepest descent does not hold for paths next to a barrier.
+    /// that steepest descent does not hold for paths next to a barrier, or that a molecule is
+    /// almost linear.
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
@@ -647,7 +681,42 @@ pub struct GoldenRecord {
     /// The paths through the crossings of diabatic states.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paths: Option<Vec<PathRecord>>,
+    /// What the rate leaves out, for the states of a potlibc surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach: Option<ReachRecord>,
     pub wall_seconds: f64,
+}
+
+/// The refusal of a rate that no number can hold.
+fn no_number() -> Refusal {
+    Refusal {
+        kind: "no-number".to_string(),
+        reason: "the rate is infinite or not a number".to_string(),
+    }
+}
+
+impl GoldenRecord {
+    /// Refuses a row whose rate is infinite or not a number, which a report has no value for.
+    fn with_a_number(self) -> Self {
+        if self.rate_per_s.is_none_or(f64::is_finite) {
+            return self;
+        }
+        Self {
+            status: "refused",
+            refusal: Some(no_number()),
+            ratio_to_classical: None,
+            rate_per_s: None,
+            ln_rate: None,
+            ln_rate_error: None,
+            action: None,
+            product_time_fraction: None,
+            newton_steps: None,
+            gradients: None,
+            hessians: None,
+            warning: None,
+            ..self
+        }
+    }
 }
 
 /// Error of `ln k` that needs no finer path. The instanton itself is not better than one
@@ -657,6 +726,15 @@ const FINE_ENOUGH: f64 = 5e-3;
 const HELPFUL: f64 = 0.7;
 /// Largest number of elements of a path.
 const MOST_ELEMENTS: usize = 16;
+/// Smallest part of the thermal time on either surface at the start of a normal path.
+const START_SHARE: f64 = 0.1;
+/// Largest time on the reactant at the start of an inverted path, in thermal times.
+const INVERTED_SHARE: f64 = 2.0;
+/// Meshes without a result, one after the other, that end the refinement of a known result.
+const MOST_FAILURES: usize = 2;
+/// Newton steps for the mesh after such a one. A path mostly needs about ten, and a mesh without
+/// one takes all that it may have.
+const FEW_STEPS: usize = 20;
 /// Factor to the exact rate, in either direction, above which a row has a warning.
 const FAR_FROM_EXACT: f64 = 1.1;
 
@@ -688,21 +766,25 @@ fn path_on(
     (found, finer)
 }
 
-/// Result on the first mesh with an error below [`FINE_ENOUGH`], or else the one with the
+/// Result on the first mesh with an error of at most `enough`, or else the one with the
 /// smallest error. The first mesh is `coarsest`, and each other one is that which `solve`
-/// returns for the mesh before it. The refinement ends at [`MOST_ELEMENTS`], or when it no
-/// longer helps because the error is one of rounding. Without any result the refusal is that
-/// of the finest mesh, and says how many elements that has.
+/// returns for the mesh before it, with at most the given number of Newton steps. The refinement
+/// ends at [`MOST_ELEMENTS`], or when it no longer helps because the error is one of rounding. A
+/// mesh without a result does not end it, but [`MOST_FAILURES`] of them do once there is a result.
+/// Without any result the refusal is that of the finest mesh, and says how many elements that
+/// has.
 pub(super) fn on_a_fine_mesh<T>(
     coarsest: ElementLengths,
-    mut solve: impl FnMut(&ElementLengths) -> (Result<T, SiError>, ElementLengths),
+    enough: f64,
+    mut solve: impl FnMut(&ElementLengths, usize) -> (Result<T, SiError>, ElementLengths),
     error: impl Fn(&T) -> f64,
 ) -> Result<T, SiError> {
     let mut elements = coarsest;
-    let (mut best, mut finer) = solve(&elements);
+    let (mut best, mut finer) = solve(&elements, usize::MAX);
+    let mut failures = 0;
     loop {
         let before = best.as_ref().map_or(f64::INFINITY, &error);
-        if before <= FINE_ENOUGH {
+        if before <= enough {
             return best;
         }
         if finer.count() > MOST_ELEMENTS {
@@ -716,12 +798,15 @@ pub(super) fn on_a_fine_mesh<T>(
         }
         elements = finer;
         let found;
-        (found, finer) = solve(&elements);
-        let after = found.as_ref().map_or(f64::INFINITY, &error);
-        if best.is_err() || after < before {
+        let failed = before.is_finite() && failures > 0;
+        (found, finer) = solve(&elements, if failed { FEW_STEPS } else { usize::MAX });
+        let after = found.as_ref().ok().map(&error);
+        failures = if after.is_some() { 0 } else { failures + 1 };
+        if best.is_err() || after.is_some_and(|after| after < before) {
             best = found;
         }
-        if before.is_finite() && after > HELPFUL * before {
+        let helps = after.map_or(failures < MOST_FAILURES, |after| after <= HELPFUL * before);
+        if before.is_finite() && !helps {
             return best;
         }
     }
@@ -735,12 +820,48 @@ fn instanton(
     beta: f64,
     coupling: f64,
 ) -> Result<LobattoGoldenRate, SiError> {
+    instanton_within(FINE_ENOUGH, model, beta, coupling)
+}
+
+/// The same with an error of at most `enough`, where a mesh allows it.
+fn instanton_within(
+    enough: f64,
+    model: &impl ThermalPaths,
+    beta: f64,
+    coupling: f64,
+) -> Result<LobattoGoldenRate, SiError> {
     let options = model.options(beta);
     on_a_fine_mesh(
         ElementLengths::of(&options),
-        |elements| path_on(model, beta, coupling, elements, options.clone()),
-        |rate| rate.error.total().unwrap_or(f64::INFINITY),
+        enough,
+        |elements, steps| {
+            let options = LobattoGoldenOptions {
+                max_iterations: options.max_iterations.min(steps),
+                ..options.clone()
+            };
+            path_on(model, beta, coupling, elements, options)
+        },
+        |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
     )
+}
+
+/// Share of the thermal time on the reactant at the start, from two lines with the slopes of
+/// the reactant and the product along the normal of the seam. Slopes of one sign belong to the
+/// inverted regime, and the share is then outside of 0 to 1.
+fn start_share([reactant, product]: [f64; 2]) -> f64 {
+    let share = product / (product - reactant);
+    if share.is_nan() {
+        0.5
+    } else if is_normal(share) {
+        share.clamp(START_SHARE, 1.0 - START_SHARE)
+    } else {
+        share.clamp(1.0 - INVERTED_SHARE, INVERTED_SHARE)
+    }
+}
+
+/// Whether a path has a positive time on both surfaces.
+fn is_normal(share: f64) -> bool {
+    (0.0..=1.0).contains(&share)
 }
 
 /// The warning of a row with all its reasons.
@@ -791,6 +912,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         },
         integral_over_leading: None,
         correlation_return: returned,
+        harmonic_ratio_to_exact: None,
         ratio_to_classical: log_rate.map(ratio),
         exact_ratio_to_classical: exact_log_rate.map(ratio),
         rate_per_s: log_rate.map(rate),
@@ -798,11 +920,13 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         classical_rate_per_s: Some(rate(classical)),
         ln_rate: log_rate.map(|value| value - per_second),
         ln_rate_error: solved.and_then(|rate| rate.error.total()),
+        noise_bar: None,
         action: solved.map(|rate| rate.orbit.action()),
         product_time_fraction: solved.map(|rate| 1.0 - rate.orbit.tau() / beta),
         newton_steps: solved.map(|rate| rate.orbit.iterations()),
         gradients: solved.map(|rate| rate.calls.gradients),
         hessians: solved.map(|rate| rate.calls.hessians),
+        engine_calls: None,
         warning: log_rate
             .zip(exact_log_rate)
             .and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact)),
@@ -811,8 +935,10 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         classical_refusal: None,
         channels: None,
         paths: None,
+        reach: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
+    .with_a_number()
 }
 
 fn thermal_rows(
@@ -925,10 +1051,11 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
 const REPORT_COLUMNS: [&str; 4] = ["system", "command", "model", "modes"];
 const LAST_COLUMN: &str = "git_sha";
 
-const CSV_COLUMNS: [&str; 19] = [
+const CSV_COLUMNS: [&str; 21] = [
     "temperature_k",
     "status",
     "correlation_return",
+    "harmonic_ratio_to_exact",
     "ratio_to_classical",
     "exact_ratio_to_classical",
     "rate_per_s",
@@ -945,6 +1072,7 @@ const CSV_COLUMNS: [&str; 19] = [
     "refusal_reason",
     "exact_refusal_reason",
     "warning",
+    "engine_calls",
 ];
 
 fn csv_cells(row: &GoldenRecord) -> Vec<String> {
@@ -955,6 +1083,7 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
         row.temperature_k.to_string(),
         row.status.to_string(),
         optional(row.correlation_return),
+        optional(row.harmonic_ratio_to_exact),
         optional(row.ratio_to_classical),
         optional(row.exact_ratio_to_classical),
         optional(row.rate_per_s),
@@ -971,38 +1100,78 @@ fn csv_cells(row: &GoldenRecord) -> Vec<String> {
         refusal.map(|item| item.reason.clone()).unwrap_or_default(),
         exact.map(|item| item.reason.clone()).unwrap_or_default(),
         row.warning.clone().unwrap_or_default(),
+        row.engine_calls.map(|n| n.to_string()).unwrap_or_default(),
     ];
     cells.into()
 }
 
-fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
-    let failed = |error: csv::Error| SiError::runtime(format!("serialize CSV: {error}"));
-    let (mut columns, mut rows): (Vec<&str>, Vec<Vec<String>>) = match &report.results {
-        GoldenResults::Temperatures(rows) => {
-            (CSV_COLUMNS.into(), rows.iter().map(csv_cells).collect())
-        }
-        GoldenResults::Energies(rows) => (
-            fixed_energy::CSV_COLUMNS.into(),
-            rows.iter().map(fixed_energy::csv_cells).collect(),
-        ),
-        GoldenResults::CrossingTemperatures(rows) => (
-            crossing_point::THERMAL_COLUMNS.into(),
-            rows.iter().map(crossing_point::thermal_cells).collect(),
-        ),
-        GoldenResults::CrossingEnergies(rows) => (
-            crossing_point::ENERGY_COLUMNS.into(),
-            rows.iter().map(crossing_point::energy_cells).collect(),
-        ),
-    };
-    if let GoldenResults::Energies(records) = &report.results {
-        if records.iter().any(|row| row.angular_momentum.is_some()) {
-            columns.push("angular_momentum");
-            for (cells, record) in rows.iter_mut().zip(records) {
-                let momentum = record.angular_momentum.map(|j| j.to_string());
-                cells.push(momentum.unwrap_or_default());
+/// Rows with the names of their columns.
+struct Table {
+    columns: Vec<&'static str>,
+    rows: Vec<Vec<String>>,
+}
+
+impl Table {
+    fn of(results: &GoldenResults) -> Self {
+        let (columns, rows): (Vec<&str>, Vec<Vec<String>>) = match results {
+            GoldenResults::Temperatures(rows) => {
+                (CSV_COLUMNS.into(), rows.iter().map(csv_cells).collect())
+            }
+            GoldenResults::Energies(rows) => (
+                fixed_energy::CSV_COLUMNS.into(),
+                rows.iter().map(fixed_energy::csv_cells).collect(),
+            ),
+            GoldenResults::CrossingTemperatures(rows) => (
+                crossing_point::THERMAL_COLUMNS.into(),
+                rows.iter().map(crossing_point::thermal_cells).collect(),
+            ),
+            GoldenResults::CrossingEnergies(rows) => (
+                crossing_point::ENERGY_COLUMNS.into(),
+                rows.iter().map(crossing_point::energy_cells).collect(),
+            ),
+        };
+        let mut table = Self { columns, rows };
+        if let GoldenResults::Energies(records) = results {
+            if records.iter().any(|row| row.angular_momentum.is_some()) {
+                table.columns.push("angular_momentum");
+                for (cells, record) in table.rows.iter_mut().zip(records) {
+                    let momentum = record.angular_momentum.map(|j| j.to_string());
+                    cells.push(momentum.unwrap_or_default());
+                }
             }
         }
+        table
     }
+
+    /// The rows of `other` below these. A column that only one of the tables has is empty in the
+    /// rows of the other one.
+    fn append(&mut self, other: Self) {
+        for column in &other.columns {
+            if !self.columns.contains(column) {
+                self.columns.push(column);
+            }
+        }
+        for cells in &mut self.rows {
+            cells.resize(self.columns.len(), String::new());
+        }
+        self.rows.extend(other.rows.into_iter().map(|cells| {
+            let mut line = vec![String::new(); self.columns.len()];
+            for (column, cell) in other.columns.iter().zip(cells) {
+                let place = self.columns.iter().position(|own| own == column);
+                line[place.expect("a column of both tables")] = cell;
+            }
+            line
+        }));
+    }
+}
+
+fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
+    let failed = |error: csv::Error| SiError::runtime(format!("serialize CSV: {error}"));
+    let mut table = Table::of(&report.results);
+    if let Some(averages) = &report.averages {
+        table.append(Table::of(averages));
+    }
+    let Table { columns, rows } = table;
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer
         .write_record(REPORT_COLUMNS.iter().chain(&columns).chain([&LAST_COLUMN]))
@@ -1024,19 +1193,6 @@ fn render_csv(report: &GoldenReport) -> Result<String, SiError> {
     String::from_utf8(bytes).map_err(|error| SiError::runtime(format!("CSV UTF-8: {error}")))
 }
 
-impl GoldenConfig {
-    /// Refuses CSV for energies and temperatures together, which are two tables.
-    pub fn require_format(&self, format: OutputFormat) -> Result<(), SiError> {
-        let both = self.temperatures.is_some() && self.energies_kcal_mol.is_some();
-        if both && matches!(format, OutputFormat::Csv) {
-            return Err(SiError::value(
-                "energies and temperatures together are two tables; use json, or csv with one of them",
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// Write the report to `path`, or to standard output without one.
 pub fn write_or_print(
     report: &GoldenReport,
@@ -1050,4 +1206,101 @@ pub fn write_or_print(
         OutputFormat::Csv | OutputFormat::Text => render_csv(report)?,
     };
     write_text(&text, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nonadiabatic_lobatto::ReactantCheck;
+
+    /// Error of the result on each mesh in turn, `None` for a mesh without one, and the error
+    /// of the result that is reported with whether each solved mesh had all its Newton steps.
+    fn refined(errors: &[Option<f64>]) -> (Option<f64>, Vec<bool>) {
+        let mut solved = Vec::new();
+        let coarsest = ElementLengths::of(&LobattoGoldenOptions::default());
+        let solve = |elements: &ElementLengths, steps: usize| {
+            let found = errors[solved.len()].ok_or_else(|| SiError::runtime("no path"));
+            solved.push(steps > FEW_STEPS);
+            (found, elements.finer(None))
+        };
+        let found = on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |error| *error);
+        (found.ok(), solved)
+    }
+
+    #[test]
+    fn one_mesh_without_a_path_does_not_end_the_refinement() {
+        let cases = [
+            (
+                &[Some(0.1), None, Some(1e-3)][..],
+                Some(1e-3),
+                &[true, true, false][..],
+            ),
+            (
+                &[Some(0.1), None, None, Some(1e-3)],
+                Some(0.1),
+                &[true, true, false],
+            ),
+            (&[None, None, Some(0.1), Some(1e-3)], Some(1e-3), &[true; 4]),
+            (&[None; 4], None, &[true; 4]),
+            (&[Some(0.1), Some(0.09)], Some(0.09), &[true; 2]),
+        ];
+        for (errors, best, full) in cases {
+            assert_eq!(refined(errors), (best, full.to_vec()));
+        }
+    }
+
+    /// Two crossed lines whose paths have an error from their Hessians.
+    struct RoughHessians {
+        lines: Lines,
+        error: f64,
+        solved: std::cell::Cell<usize>,
+    }
+
+    impl ThermalPaths for RoughHessians {
+        fn options(&self, beta: f64) -> LobattoGoldenOptions {
+            LobattoGoldenOptions {
+                reactant_check: ReactantCheck::NoReactant,
+                ..self.lines.options(beta)
+            }
+        }
+
+        fn path(
+            &self,
+            beta: f64,
+            coupling: f64,
+            options: &LobattoGoldenOptions,
+        ) -> Result<LobattoGoldenRate, SiError> {
+            self.solved.set(self.solved.get() + 1);
+            let mut found = self.lines.path(beta, coupling, options)?;
+            found.error.hessians = Some(self.error);
+            Ok(found)
+        }
+    }
+
+    /// Finer elements cost more engine calls and leave this error as it is. At a fixed energy
+    /// it is a part of the error once.
+    #[test]
+    fn an_error_of_the_hessians_asks_for_no_finer_elements() {
+        const ERROR: f64 = 0.1;
+        let energy = -5.0 * KCAL_MOL;
+        let [exact, rough] = [0.0, ERROR].map(|error| {
+            let lines = Lines {
+                lines: CrossedLines::new(AMU_TO_AU, [0.03, -0.02]).unwrap(),
+                attempt: None,
+            };
+            let start = lines.start(energy).unwrap();
+            let model = RoughHessians {
+                lines,
+                error,
+                solved: Default::default(),
+            };
+            instanton(&model, start, 5e-5).unwrap();
+            let thermal = model.solved.take();
+            let mut cost = fixed_energy::Cost::default();
+            let flux = fixed_energy::flux(&model, energy, start, 5e-5, &mut cost).unwrap();
+            ([thermal, model.solved.take()], flux.total_error())
+        });
+        assert_eq!(rough.0, exact.0);
+        assert!((rough.1 - exact.1 - ERROR).abs() < 1e-6 * ERROR);
+    }
 }

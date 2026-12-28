@@ -448,6 +448,34 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         Ok(self.free.gradient(&product))
     }
 
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.surface
+            .check_orbit(&|angle| self.free.point(&at(angle)))
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let product = self
+            .surface
+            .independent_product(&self.free.point(x), &self.free.direction(v))?;
+        Ok(product.map(|product| self.free.gradient(&product)))
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        let free = &self.free;
+        self.surface
+            .expect_products(&mut pairs.map(|(x, v)| (free.point(&x), free.direction(&v))))
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        let free = &self.free;
+        self.surface.expect_independent_products(
+            &mut pairs.map(|(x, v)| (free.point(&x), free.direction(&v))),
+        )
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let Some(all) = self.surface.whole_hessian(&self.free.point(x))? else {
             return Ok(None);
@@ -462,10 +490,18 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         let all = self
             .surface
             .directional(&self.free.point(x), &self.free.direction(v))?;
+        // A surface without higher derivatives leaves them empty.
+        let kept = |of: &[f64]| -> Vec<f64> {
+            if of.is_empty() {
+                Vec::new()
+            } else {
+                self.free.gradient(of)
+            }
+        };
         Ok(DirectionalProduct {
-            value: self.free.gradient(&all.value),
-            cubic: self.free.gradient(&all.cubic),
-            quartic: self.free.gradient(&all.quartic),
+            value: kept(&all.value),
+            cubic: kept(&all.cubic),
+            quartic: kept(&all.quartic),
             // No entry of the map is above one.
             ops: all.ops,
             scale: all.scale,
@@ -474,6 +510,10 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {

@@ -15,8 +15,10 @@ use super::{LobattoGoldenOptions, LobattoGoldenSeed};
 use crate::error::{Gamma2Refusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
+use crate::line::different_rigid_motions;
 use crate::pes::Pes;
-use crate::ward::ward_rigid_basis;
+use crate::rigid::cartesian_rigid_symmetry;
+use crate::ward::{ward_project_hessian, ward_rigid_basis};
 
 const PI: f64 = std::f64::consts::PI;
 const LN_2: f64 = std::f64::consts::LN_2;
@@ -247,6 +249,30 @@ pub(crate) fn reactant_partition(
     Ok((partition, split.modes))
 }
 
+/// The Hessian of a free molecule with every curvature raised by the noise that the Hessian
+/// shows itself.
+///
+/// The gradient fixes the rigid rows and columns, so what is wrong in them is the noise of
+/// the elements.
+pub(crate) fn raised_by_noise(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = masses.len();
+    let exact = ward_project_hessian(x, gradient, masses, hessian)?;
+    let wrong: Vec<f64> = hessian.iter().zip(&exact).map(|(a, b)| a - b).collect();
+    let internal = d - 3 - cartesian_rigid_symmetry(x, masses, 3)?.rotations;
+    let noise = blue_norm2(&wrong) / ((d * d - internal * internal) as f64).sqrt();
+    let mut raised = hessian.to_vec();
+    raised
+        .iter_mut()
+        .step_by(d + 1)
+        .for_each(|value| *value += noise);
+    Ok(raised)
+}
+
 /// `M^-1/2 g`, the gradient by mass-weighted coordinates.
 pub(crate) fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
     gradient
@@ -308,6 +334,21 @@ pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Re
     )))
 }
 
+/// The gradient `g` in the span of `basis`, and `W^-1 g`, the way from the harmonic minimum
+/// there. `vibrations` is `W` between the columns of `basis`.
+fn way_from_minimum(
+    gradient: &[f64],
+    basis: &Array2<f64>,
+    vibrations: &Array2<f64>,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let force: Vec<f64> = basis
+        .axis_iter(Axis(1))
+        .map(|direction| exact_dot_f64(&direction.to_vec(), gradient))
+        .collect();
+    let shift = linalg::solve(&row_major(vibrations), force.len(), &force)?;
+    Ok((force, shift))
+}
+
 /// `beta / 2 g^T W^-1 g` in the span of `basis`, the energy of a geometry above the
 /// harmonic minimum over `k_B T`, and the norm of `g` in that span. `vibrations` is
 /// `W` between the columns of `basis`.
@@ -317,11 +358,7 @@ fn height_above_minimum(
     vibrations: &Array2<f64>,
     beta: f64,
 ) -> Result<(f64, f64), SiError> {
-    let force: Vec<f64> = basis
-        .axis_iter(Axis(1))
-        .map(|direction| exact_dot_f64(&direction.to_vec(), gradient))
-        .collect();
-    let shift = linalg::solve(&row_major(vibrations), force.len(), &force)?;
+    let (force, shift) = way_from_minimum(gradient, basis, vibrations)?;
     Ok((
         0.5 * beta * exact_dot_f64(&force, &shift),
         blue_norm2(&force),
@@ -346,6 +383,25 @@ pub(crate) fn height_of_minimum(
     let weighted = per_root_mass(gradient, masses);
     let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
     height_above_minimum(&weighted, &split.internal, &vibrations, 1.0)
+}
+
+/// Minimum of the harmonic surface about a geometry `x` of a free molecule, without a
+/// translation or a rotation between the two.
+pub(crate) fn harmonic_minimum(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let split = RigidSplit::new(x, masses, true)?;
+    let weighted = per_root_mass(gradient, masses);
+    let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
+    let (_, shift) = way_from_minimum(&weighted, &split.internal, &vibrations)?;
+    let step = split.internal.dot(&Array1::from(shift));
+    let moved = x.iter().zip(&step).zip(masses);
+    Ok(moved
+        .map(|((x, step), mass)| x - step / mass.sqrt())
+        .collect())
 }
 
 /// Energy of a reactant geometry above the harmonic minimum over `k_B T`, or the
@@ -405,6 +461,8 @@ pub(super) struct ReactantFactor {
     pub modes: Option<usize>,
     /// Energy of the geometry above the minimum over `k_B T`, where it is checked.
     pub offset: Option<f64>,
+    /// Change of `ln Z_R` by the noise of the Hessian of a free molecule.
+    pub noise: f64,
 }
 
 impl ReactantFactor {
@@ -428,6 +486,7 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
             rounding: 0.0,
             modes: None,
             offset: Some(0.0),
+            noise: 0.0,
         });
     }
     let d = pair.masses.len();
@@ -473,6 +532,19 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
     };
     let (partition, modes) = reactant_partition(&well, &pair.masses, pair.period, pair.hbar, free)?;
     let beta = pair.period / pair.hbar;
+    let noise = match &gradient {
+        Some(gradient) if free => {
+            let raised = raised_by_noise(x, gradient, &hessian, &pair.masses)?;
+            let raised = ReactantWell {
+                hessian: &raised,
+                ..well
+            };
+            let (other, _) =
+                reactant_partition(&raised, &pair.masses, pair.period, pair.hbar, free)?;
+            (other.log - partition.log).abs()
+        }
+        _ => 0.0,
+    };
     let offset = gradient
         .map(|gradient| minimum_offset(x, &gradient, &hessian, &pair.masses, beta, free))
         .transpose()?;
@@ -481,6 +553,7 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
         rounding: partition.rounding,
         modes: Some(modes),
         offset,
+        noise,
     })
 }
 
@@ -580,9 +653,7 @@ pub fn na_tst_and_wc_rate(
 
     let split = RigidSplit::new(crossing.coordinates, masses, free_cartesian)?;
     if split.modes != reactant_modes {
-        return Err(SiError::value(
-            "the crossing point and the reactant minimum have different rigid motions",
-        ));
+        return Err(different_rigid_motions("the crossing point"));
     }
     let excluded = concatenate(
         Axis(1),

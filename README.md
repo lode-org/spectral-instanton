@@ -97,12 +97,13 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
 - `recommended` holds the rate to use, its estimated error and the reason.
   Near, at and above the crossover temperature it is the uniform rate.
   Far below it is `ln_kappa`, the plain rate of the single orbit.
-- `status` is `ok` or `refused`. A refused row has no rate; its
-  `refusal` field says why. The program does not print a partial rate as a
-  success.
-- The exit status is 0 when at least one temperature gave a rate, 3 when
-  every temperature was refused (the report is still written), and 2 when
-  the configuration could not be read or run.
+- `status` is `ok`, `refused` or `noise-limited`. A refused row has no rate;
+  its `refusal` field says why. The program does not print a partial rate as a
+  success. A `noise-limited` row asked for `strictness = "certified"`, and the
+  forces were too noisy for it: it has the rate of `"production"`.
+- The exit status is 0 when at least one temperature is `ok`, 3 when none
+  is (the report is still written), and 2 when the configuration could not
+  be read or run.
 - `formula` says what `ln_kappa` is. On a `gaussian` row it equals
   `log_determinant + phase + rotation + stable_modes − action`, each listed
   under `components`. On a `bend-integrated` row it is the rate

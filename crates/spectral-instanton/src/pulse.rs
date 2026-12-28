@@ -57,7 +57,7 @@ use gauss_jacobi_quad::MapPoint;
 use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
-use crate::pes::Pes;
+use crate::pes::{rows, Pes};
 use crate::spectral::{self, PI};
 
 /// Basis family used to represent and adapt the cold instanton orbit.
@@ -660,6 +660,7 @@ pub fn evaluate<P: Pes>(
         b_int,
         path,
         gradient,
+        energy: got.energy,
         action_width,
     })
 }
@@ -687,6 +688,7 @@ pub fn jacobian_matvec<P: Pes>(
     let dx = dct::cc_synthesize(v, k_count, d, grid.m)?;
     require_finite(&dx, "the pulse Jacobian displacement")?;
     let mut hv = zeroed(path_extent, "pulse Jacobian")?;
+    pes.expect_products(&mut rows(path, &dx, d));
     for t in 0..nodes {
         let product = pes.product(&path[t * d..(t + 1) * d], &dx[t * d..(t + 1) * d])?;
         if product.len() != d {
@@ -1574,6 +1576,7 @@ mod tests {
             b_int: 4.0,
             path: vec![0.0; coarse_grid.nodes()],
             gradient: vec![0.0; coarse_grid.nodes()],
+            energy: Vec::new(),
             action_width: 0.0,
         };
         let fine_eval = chirp::ChirpEval {
@@ -1583,6 +1586,7 @@ mod tests {
             b_int: 4.0 + 2.0e-7,
             path: vec![0.0; 4 * k + 1],
             gradient: vec![0.0; 4 * k + 1],
+            energy: Vec::new(),
             action_width: 0.0,
         };
         let mut fine_rq = vec![0.0; 2 * k];
@@ -1978,6 +1982,7 @@ mod tests {
             b_int: 1.0,
             path: vec![0.0; 1],
             gradient: vec![0.0; 1],
+            energy: Vec::new(),
             action_width: 0.0,
         };
         assert_value(

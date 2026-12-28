@@ -12,7 +12,7 @@ use rustfft::FftPlanner;
 
 use crate::error::SiError;
 use crate::linalg::{self, EPS};
-use crate::pes::Pes;
+use crate::pes::{rows, Pes};
 use crate::spectral::{cosine_path, PI};
 
 /// Log-absolute primed determinant on the uniform grid, and the grid length.
@@ -349,6 +349,7 @@ fn potential_product<P: Pes>(
     pes: &mut P,
 ) -> Result<Vec<f64>, SiError> {
     let mut out = vec![0.0; nq * d];
+    pes.expect_products(&mut rows(path, direction, d));
     for bead in 0..nq {
         let geometry = &path[bead * d..(bead + 1) * d];
         let step = &direction[bead * d..(bead + 1) * d];

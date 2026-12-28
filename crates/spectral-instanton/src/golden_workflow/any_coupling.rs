@@ -22,10 +22,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, expm1_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
 use super::diabatic::{Diabatic, StatesSummary};
+use super::harmonic_orders::HarmonicOrders;
 use super::{
     input_range, instanton, refused, schema_version, GoldenSystem, Model, ModelConfig,
     ThermalPaths, INVERSE_CM, KCAL_MOL,
@@ -34,7 +35,8 @@ use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::fast_modes::{Modes, Slow};
 use crate::golden::DiabaticPair;
-use crate::lower_adiabatic::{CuspOrbit, Local, LowerRate, LowerSurface, TwoStates};
+use crate::lower_adiabatic::{CuspOrbit, Local, LowerRate, LowerSurface, Side, TwoStates};
+use crate::mean_field::{MeanField, MeanFieldRate, Start};
 use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
     ReactantCheck,
@@ -49,7 +51,7 @@ use crate::workflow::{
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "a barrier left on the lower adiabatic surface and no inverted regime; \
     the formula that joins the two limits was up to 30 % wrong for the baths of its paper, and \
-    with modes faster than the electron the rate was up to 2.1 times the exact one; the error of \
+    with modes faster than the electron the rate was up to 2.3 times the exact one; the error of \
     each row is an estimate that has this in it";
 
 /// Largest error of the formula itself against exact rates in the paper.
@@ -59,6 +61,17 @@ const LARGEST_THEORY_ERROR: f64 = 0.3;
 const FULL_ERROR_FROM: f64 = 0.25;
 /// Relative error of a golden-rule rate that is an instanton without an exact rate beside it.
 const GOLDEN_ERROR: f64 = 0.1;
+/// Relative error of the integral over the time, without what comes back.
+const INTEGRAL_ERROR: f64 = 0.02;
+/// Relative change of this integral by what comes back, over the return. The largest one was 2
+/// between the integral that ends with half a period and one over twelve periods with a slow
+/// damping, for 57 wells with 4 to 10 coordinates.
+const RETURN_ERROR: f64 = 2.0;
+/// Error of an instanton over what it leaves out on the harmonic surfaces, for states that are
+/// not quadratic. The harmonic surfaces have the size of this part, not its value.
+const ANHARMONIC_ORDERS: f64 = 2.0;
+/// Return of the correlation function from which a row has a warning.
+const DOUBTFUL_RETURN: f64 = 0.05;
 /// Other places of the line between fast and slow modes, over its own. Between them is a
 /// factor of two. The change of the rate is a part of its error. At half of its place nearly
 /// every mode of a damped bath is fast, and rows are lost where the golden rule holds.
@@ -142,7 +155,8 @@ impl JoinedConfig {
         match &mut config.model {
             ModelConfig::Diabatic { states, .. } => states.resolve(base),
             model @ ModelConfig::SpinBoson { .. } => {
-                model.build()?;
+                let (_, coupling) = model.build()?;
+                input_range::require_coupling(coupling / INVERSE_CM)?;
             }
             model => {
                 return Err(SiError::value(format!(
@@ -198,8 +212,11 @@ pub struct JoinedRecord {
     pub log10_error: Option<f64>,
     /// `log10(k beta hbar)` of the golden rule.
     pub log10_golden_rule: Option<f64>,
-    /// `exact` or `instanton`.
+    /// `exact`, `time-integral` or `instanton`.
     pub golden_rule_method: Option<&'static str>,
+    /// The part of the correlation function of two diabatic states that comes back, for their
+    /// harmonic surfaces.
+    pub correlation_return: Option<f64>,
     /// `log10(k beta hbar)` on the lower adiabatic surface.
     pub log10_lower_surface: Option<f64>,
     pub lower_surface_method: Option<&'static str>,
@@ -213,12 +230,29 @@ pub struct JoinedRecord {
     pub barrier_kcal_mol: Option<f64>,
     /// Crossover temperature of that barrier over the temperature.
     pub crossover_ratio: Option<f64>,
+    /// `log10` of the growth of the lower-surface rate with the coupling for the particles that
+    /// cross by heat, times their share.
+    pub log10_thermal_growth: Option<f64>,
+    /// `log10(k beta hbar)` of the mean-field theory, see [`crate::mean_field`]. The reactant
+    /// has no coupling, as in the paper.
+    pub log10_mean_field: Option<f64>,
+    /// The same with the reactant of the lower adiabatic surface.
+    pub log10_mean_field_coupled_reactant: Option<f64>,
+    /// Error of `log10_mean_field` by the number of beads, without that of the theory.
+    pub mean_field_error: Option<f64>,
+    /// Crossover temperature of the mean-field theory over the temperature. It has a rate from
+    /// one on.
+    pub mean_field_crossover_ratio: Option<f64>,
+    /// Why there is no mean-field rate.
+    pub mean_field_refusal: Option<String>,
     /// Frequency above which the modes only make the coupling smaller.
     pub fast_modes_from_cm1: Option<f64>,
     /// Their share of the reorganization energy.
     pub fast_mode_share: Option<f64>,
     /// Their factor of the coupling.
     pub fast_mode_factor: Option<f64>,
+    /// Why the golden rule of the row is less certain than its status says.
+    pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
 }
@@ -232,8 +266,8 @@ pub struct JoinedErrors {
     pub lower_surface_limit: f64,
     /// Anharmonicity of the reactant on the lower surface.
     pub reactant: f64,
-    /// The formula lets the golden rule grow with the coupling as much as the lower surface.
-    /// This is the change of the rate when the golden rule does not.
+    /// The formula lets the golden rule grow with the coupling. This is the change of the rate
+    /// when it does not.
     pub growth: f64,
     /// Change of the rate with the line between fast and slow modes.
     pub fast_modes: f64,
@@ -352,6 +386,60 @@ struct Golden {
     /// `ln k` of the instanton, from which the limit of the lower surface follows.
     instanton: f64,
     path: LobattoGoldenRate,
+    /// See [`JoinedRecord::correlation_return`].
+    returned: Option<f64>,
+    warning: Option<String>,
+}
+
+impl Golden {
+    /// This instanton with the orders after the leading one. They come from the harmonic
+    /// surfaces, so they are exact for quadratic states. For other ones they only widen the
+    /// error.
+    fn with_orders(self, orders: Option<HarmonicOrders>, quadratic: bool) -> Self {
+        let Some(HarmonicOrders { beyond, returned }) = orders else {
+            let warning = "the golden rule is not checked against the integral over the time, \
+                           because the harmonic surfaces have none for this path";
+            return Self {
+                warning: Some(warning.to_string()),
+                ..self
+            };
+        };
+        let warning = match returned {
+            Some(share) if share <= DOUBTFUL_RETURN => None,
+            Some(share) => Some(format!(
+                "{:.0} % of the correlation function of the harmonic surfaces comes back, so the \
+                 rate depends on where the integral over the time ends",
+                100.0 * share.min(1.0)
+            )),
+            None => Some(
+                "the return of the correlation function of the harmonic surfaces is not known, so \
+                 the golden rule is only partly checked against the integral over the time"
+                    .to_string(),
+            ),
+        };
+        let numerical = self.path.error.total().unwrap_or(GOLDEN_ERROR);
+        let with_warning = Self {
+            returned,
+            warning,
+            ..self
+        };
+        if !quadratic {
+            return Self {
+                error: blue_norm2(&[numerical, GOLDEN_ERROR, ANHARMONIC_ORDERS * beyond]),
+                ..with_warning
+            };
+        }
+        let end = match returned {
+            Some(share) if share <= DOUBTFUL_RETURN => RETURN_ERROR * share,
+            _ => blue_norm2(&[GOLDEN_ERROR, beyond]),
+        };
+        Self {
+            log_rate: with_warning.log_rate + beyond,
+            error: blue_norm2(&[numerical, INTEGRAL_ERROR, end]),
+            method: "time-integral",
+            ..with_warning
+        }
+    }
 }
 
 /// A model at one temperature with what its rows for all couplings have in common.
@@ -379,6 +467,8 @@ fn golden_of(
             method: "exact",
             instanton,
             path,
+            returned: None,
+            warning: None,
         },
         None => Golden {
             log_rate: instanton,
@@ -386,6 +476,8 @@ fn golden_of(
             method: "instanton",
             instanton,
             path,
+            returned: None,
+            warning: None,
         },
     })
 }
@@ -435,8 +527,12 @@ impl<'a> Reaction<'a, Diabatic> {
             let path = states.only_path(beta)?;
             let [partition, _] = states.log_partitions(beta)?;
             let log_rate = path.log_rate_times_zr - partition;
-            let exact = states.exact(beta).ok();
-            golden_of(path, log_rate, exact.map(|rate| (rate.log_rate, 0.0)))
+            if let Ok(exact) = states.exact(beta) {
+                return golden_of(path, log_rate, Some((exact.log_rate, 0.0)));
+            }
+            let time = beta - path.orbit.tau();
+            let orders = states.harmonic_orders(beta, time, path.orbit.hop())?;
+            Ok(golden_of(path, log_rate, None)?.with_orders(orders, states.is_harmonic()))
         };
         Ok(Self {
             states,
@@ -585,6 +681,26 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         row.coupling_over_kt = Some(beta * coupling);
         row.log10_golden_rule = Some(reduced(ln_golden));
         row.golden_rule_method = Some(golden.method);
+        row.correlation_return = golden.returned;
+        row.warning = golden.warning.clone();
+
+        let sides = [0, 1].map(|state| golden.path.orbit.path(state));
+        match self.mean_field(row, factor, hop, &sides) {
+            Ok(rate) => {
+                row.log10_mean_field = Some(reduced(rate.ln_rate));
+                row.mean_field_error = Some(rate.error / LN_10);
+                let whole = LowerSurface {
+                    states: self.states,
+                    factor: factor * self.unit,
+                };
+                // The reactant can be lost on the lower surface, and then this value is null.
+                row.log10_mean_field_coupled_reactant = whole
+                    .deeper(&self.minimum, &self.frequencies, beta)
+                    .ok()
+                    .map(|deeper| reduced(rate.ln_rate - deeper));
+            }
+            Err(error) => row.mean_field_refusal = Some(refused(&error).reason),
+        }
 
         let modes = Modes::at(self.states, &self.crossing)?;
         let coupling = factor * self.unit * self.states.coupling(&self.crossing).energy.abs();
@@ -615,6 +731,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         row.lower_surface_method = Some(lower.method.name());
         row.barrier_kcal_mol = Some(lower.barrier / beta / KCAL_MOL);
         row.crossover_ratio = Some(lower.crossover_ratio);
+        row.log10_thermal_growth = Some(lower.thermal_growth() / LN_10);
         row.adiabatic_weight = Some(weight);
         for (joined, moved) in moved.into_iter().zip(&lines[1..]) {
             let joined = joined.map_err(|error| {
@@ -645,22 +762,60 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
     }
 }
 
+impl<S: TwoStates> Reaction<'_, S> {
+    fn mean_field(
+        &self,
+        row: &mut JoinedRecord,
+        factor: f64,
+        hop: &[f64],
+        sides: &[Side; 2],
+    ) -> Result<MeanFieldRate, SiError> {
+        let theory = MeanField {
+            states: self.states,
+            factor: factor * self.unit,
+        };
+        let ratio = theory.crossover_ratio(&self.crossing, self.beta)?;
+        row.mean_field_crossover_ratio = Some(ratio);
+        if !(ratio > 1.0) {
+            return Err(SiError::value(
+                "the temperature is above the crossover of the mean-field theory",
+            ));
+        }
+        theory.rate(&Start { hop, sides }, &self.frequencies, self.beta)
+    }
+}
+
+/// The published formula multiplies the golden rule by the growth of the lower-surface rate with
+/// the coupling `D`. For particles that cross by heat it is about `exp(beta D)`, which is linear
+/// in `D`, while the exact rate has even powers alone. At a weak coupling such a particle is on
+/// the upper surface as often as on the lower one, and the mean of both is `cosh(beta D)`. The
+/// adiabatic share of the rate keeps the growth of the lower surface.
 fn join(ln_golden: f64, golden_error: f64, lower: LowerRate) -> Joined {
     let golden_weight = 1.0 / (1.0 + exp_certified(ln_golden - lower.limit));
     let weight = 1.0 / (1.0 + exp_certified(lower.limit - ln_golden));
     let formula = ln_certified(1.0 + LARGEST_THEORY_ERROR);
-    let without_growth = exp_certified(lower.limit - lower.ln_rate);
+    // The logarithm of the rate changes with that of the limit by minus `golden_weight`, and by
+    // `weight` when the rate on the lower surface moves with the limit. A rate from its own orbit
+    // moves with it only by the errors that both orbits have in common, whose part is not known.
+    let limit_weight = if lower.follows_limit {
+        weight
+    } else {
+        weight.max(golden_weight)
+    };
+    let upper = 1.0 + 0.5 * golden_weight * expm1_certified(-2.0 * lower.thermal_growth());
+    let ln_upper = ln_certified(upper);
+    let without_growth = weight + golden_weight * exp_certified(lower.limit - lower.ln_rate);
     let errors = JoinedErrors {
         formula: formula * (weight / FULL_ERROR_FROM).min(1.0),
         golden_rule: golden_weight * golden_error,
         lower_surface: lower.error,
-        lower_surface_limit: weight * lower.limit_error,
+        lower_surface_limit: limit_weight * lower.limit_error,
         reactant: lower.reactant,
-        growth: ln_certified(weight + golden_weight * without_growth).abs(),
+        growth: (ln_certified(without_growth) - ln_upper).abs(),
         fast_modes: 0.0,
     };
     Joined {
-        ln_rate: lower.ln_rate + ln_certified(weight),
+        ln_rate: lower.ln_rate + ln_certified(weight) + ln_upper,
         weight,
         errors,
         lower,
@@ -722,7 +877,7 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     })
 }
 
-const CSV_COLUMNS: [&str; 33] = [
+const CSV_COLUMNS: &[&str] = &[
     "system",
     "command",
     "model",
@@ -737,6 +892,7 @@ const CSV_COLUMNS: [&str; 33] = [
     "log10_error",
     "log10_golden_rule",
     "golden_rule_method",
+    "correlation_return",
     "log10_lower_surface",
     "lower_surface_method",
     "log10_lower_surface_limit",
@@ -750,9 +906,16 @@ const CSV_COLUMNS: [&str; 33] = [
     "error_fast_modes",
     "barrier_kcal_mol",
     "crossover_ratio",
+    "log10_thermal_growth",
+    "log10_mean_field",
+    "log10_mean_field_coupled_reactant",
+    "mean_field_error",
+    "mean_field_crossover_ratio",
+    "mean_field_refusal",
     "fast_modes_from_cm1",
     "fast_mode_share",
     "fast_mode_factor",
+    "warning",
     "refusal_kind",
     "refusal_reason",
     "git_sha",
@@ -780,6 +943,7 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             optional(row.log10_error),
             optional(row.log10_golden_rule),
             row.golden_rule_method.unwrap_or_default().to_string(),
+            optional(row.correlation_return),
             optional(row.log10_lower_surface),
             row.lower_surface_method.unwrap_or_default().to_string(),
             optional(row.log10_lower_surface_limit),
@@ -793,9 +957,16 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             part(|errors| errors.fast_modes),
             optional(row.barrier_kcal_mol),
             optional(row.crossover_ratio),
+            optional(row.log10_thermal_growth),
+            optional(row.log10_mean_field),
+            optional(row.log10_mean_field_coupled_reactant),
+            optional(row.mean_field_error),
+            optional(row.mean_field_crossover_ratio),
+            row.mean_field_refusal.clone().unwrap_or_default(),
             optional(row.fast_modes_from_cm1),
             optional(row.fast_mode_share),
             optional(row.fast_mode_factor),
+            row.warning.clone().unwrap_or_default(),
             refusal.map(|item| item.kind.clone()).unwrap_or_default(),
             refusal.map(|item| item.reason.clone()).unwrap_or_default(),
             report.provenance.git_sha.clone(),
@@ -821,4 +992,84 @@ pub fn write_or_print(
         OutputFormat::Csv | OutputFormat::Text => render_csv(report)?,
     };
     write_text(&text, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower_adiabatic::Method;
+
+    fn part_of_the_limit(ln_golden: f64, follows_limit: bool) -> f64 {
+        let lower = LowerRate {
+            ln_rate: 0.5,
+            error: 0.0,
+            reactant: 0.0,
+            method: if follows_limit {
+                Method::Limit
+            } else {
+                Method::Uniform
+            },
+            limit: 0.0,
+            limit_error: 0.3,
+            follows_limit,
+            thermal_rise: 0.0,
+            crossover_ratio: 0.5,
+            barrier: 5.0,
+        };
+        join(ln_golden, 0.0, lower).errors.lower_surface_limit
+    }
+
+    #[test]
+    fn the_error_of_the_limit_has_the_weight_that_the_limit_has_in_the_rate() {
+        for ln_golden in [-3.0_f64, 0.0, 3.0] {
+            let weight = 1.0 / (1.0 + (-ln_golden).exp());
+            let found = [true, false].map(|follows| part_of_the_limit(ln_golden, follows));
+            assert!((found[0] - 0.3 * weight).abs() < 1e-15, "{found:?}");
+            let largest = weight.max(1.0 - weight);
+            assert!((found[1] - 0.3 * largest).abs() < 1e-15, "{found:?}");
+        }
+    }
+
+    /// The logarithm of the rate over the golden rule, and the parts of its error.
+    fn joined(ln_golden: f64, rise: f64, thermal_rise: f64) -> (f64, JoinedErrors) {
+        let limit = -3.0;
+        let lower = LowerRate {
+            ln_rate: limit + rise,
+            error: 0.0,
+            reactant: 0.0,
+            method: Method::Limit,
+            limit,
+            limit_error: 0.0,
+            follows_limit: true,
+            thermal_rise,
+            crossover_ratio: 0.5,
+            barrier: 5.0,
+        };
+        let joined = join(ln_golden, 0.0, lower);
+        (joined.ln_rate - ln_golden, joined.errors)
+    }
+
+    #[test]
+    fn heat_puts_a_weakly_coupled_particle_on_both_surfaces() {
+        for rise in [0.0_f64, 0.01, 0.5, 2.0] {
+            let (ratio, errors) = joined(-60.0, rise, rise);
+            let mean = rise.cosh().ln();
+            assert!((ratio - mean).abs() < 1e-13, "{ratio} {mean}");
+            assert!((errors.growth - mean).abs() < 1e-13, "{errors:?}");
+            // Without heat the formula is that of the paper.
+            let (ratio, errors) = joined(-60.0, rise, 0.0);
+            assert!((ratio - rise).abs() < 1e-13, "{ratio} {rise}");
+            assert!((errors.growth - rise).abs() < 1e-13, "{errors:?}");
+        }
+        // The particle crosses with less than the whole growth of the rate.
+        assert_eq!(joined(-60.0, 0.5, 0.8).0, joined(-60.0, 0.5, 0.5).0);
+        assert_eq!(joined(-60.0, -0.1, 0.3).0, joined(-60.0, -0.1, 0.0).0);
+    }
+
+    #[test]
+    fn a_strong_coupling_leaves_the_rate_on_the_lower_surface() {
+        let (ratio, errors) = joined(60.0, 2.0, 2.0);
+        assert!((ratio + 60.0 - (-3.0 + 2.0)).abs() < 1e-13, "{ratio}");
+        assert!(errors.growth < 1e-13);
+    }
 }

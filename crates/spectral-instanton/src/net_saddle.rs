@@ -31,8 +31,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
-use ndarray::Array1;
-use rgsaddle::{index_at, IndexCheck};
+use ndarray::ArrayView1;
+use rgsaddle::IndexCheck;
 use rgsafemath_core::{log_add_exp_certified, log_sinh_positive};
 use rustfft::num_complex::Complex;
 
@@ -44,6 +44,7 @@ use crate::cold::ColdSystem;
 use crate::error::SiError;
 use crate::forcegate::RgpotGate;
 use crate::galerkin::{cc_grid, dealias_m};
+use crate::index::settled_index;
 use crate::pes::Pes;
 use crate::log_domain::log_cosh;
 pub use crate::quantum_rate::eckart_exact_transmission;
@@ -2301,10 +2302,7 @@ pub fn continuum_threshold<P: Pes + Send + 'static>(
         return Err(SiError::value("the saddle width does not match the masses").into());
     }
     let point = PesPoint::new(pes);
-    let mut check = IndexCheck::first_order();
-    check.lowest = saddle.len().min(check.lowest);
-    let index = index_at(&point, Array1::from_vec(saddle.to_vec()).view(), check)
-        .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
+    let index = settled_index(&point, ArrayView1::from(saddle), IndexCheck::first_order())?;
     if index.negative != 1 {
         return Err(
             SiError::runtime(format!("the saddle index is {}, not 1", index.negative)).into(),

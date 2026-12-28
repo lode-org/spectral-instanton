@@ -180,6 +180,32 @@ pub trait Pes {
         Ok(self.directional(x, v)?.value)
     }
 
+    /// `H(x) v` from other evaluations than those of [`Self::product`], so that
+    /// the two differ by the errors of both. `None` where products have no
+    /// error besides rounding, or where the surface knows no second way.
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let _ = (x, v);
+        Ok(None)
+    }
+
+    /// Gives the next answers of [`Self::independent_product`] other noise, a
+    /// repeatable one for each `draw`. `false` from a surface that takes them
+    /// from calls, and from one without noise.
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        let _ = draw;
+        false
+    }
+
+    /// Refuse an orbit on which the energy or the gradient jumps.
+    ///
+    /// `at(φ)` is the geometry at the mapped angle `φ` of the orbit, which goes
+    /// from one turning point to the other in `[0, π]`. Only a surface whose
+    /// products can miss a jump overrides this.
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        let _ = at;
+        Ok(())
+    }
+
     /// The whole Hessian at `x`, row-major, from a surface that makes one for
     /// less than its products along every coordinate. `None` from any other.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -235,6 +261,12 @@ pub trait Pes {
                 context: ShapeContext::BatchedHvpDirections,
             }));
         }
+        self.expect_products(&mut directions.chunks_exact(n_dof.max(1)).enumerate().map(
+            |(pair, direction)| {
+                let begin = pair % n_points * n_dof;
+                (points[begin..begin + n_dof].to_vec(), direction.to_vec())
+            },
+        ));
         let mut products = vec![0.0; direction_cells];
         for direction in 0..n_directions {
             for point in 0..n_points {
@@ -262,6 +294,47 @@ pub trait Pes {
         Ok(products)
     }
 
+    /// The geometries at which the next [`Self::product`] calls need every
+    /// column of the Hessian. A store of Hessians measures them here together.
+    /// Each point comes with its time on the orbit, which turns at `0` and at
+    /// `half`. The default leaves `points` unread, and the products are asked
+    /// for either way.
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        let _ = (points, half);
+        Ok(())
+    }
+
+    /// The geometries and directions of the next [`Self::product`] calls, in
+    /// their order. None of them depends on the answer to another.
+    ///
+    /// A surface that answers many geometries at once can work them out here.
+    /// It then returns `true`. The default leaves `pairs` unread. The products
+    /// are asked for either way.
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        let _ = pairs;
+        false
+    }
+
+    /// The same for the next [`Self::independent_product`] calls.
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        let _ = pairs;
+        false
+    }
+
+    /// Whether what [`Self::redraw_noise`] draws may be the course of the
+    /// Hessians along the orbit and no noise, because the points of
+    /// [`Self::expect_hessians`] are too far apart to tell.
+    fn noise_is_open(&self) -> bool {
+        false
+    }
+
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
     ///
     /// A surface implements this by evaluating its force on dual numbers.
@@ -277,6 +350,13 @@ pub trait Pes {
     /// surrogate has just learnt the new gradients, instead of reusing one
     /// factor per cosine count.
     fn curvature_without_surface_calls(&self) -> bool {
+        false
+    }
+
+    /// Whether a Hessian product at one geometry changes with [`Self::set_phase`].
+    /// The determinant of such a surface reads no Hessian that the search for
+    /// the orbit measured.
+    fn curvature_depends_on_phase(&self) -> bool {
         false
     }
 
@@ -331,7 +411,8 @@ pub trait Pes {
 
     /// Which part of the calculation the next calls serve. A surface that
     /// answers Hessians differently for the Newton Jacobian and for the Hill
-    /// determinant reads this; the default ignores it.
+    /// determinant reads this, and says so in
+    /// [`Self::curvature_depends_on_phase`]. The default ignores it.
     fn set_phase(&mut self, _phase: Phase) {}
 
     /// Token for the curvature this surface currently answers.
@@ -434,6 +515,164 @@ pub trait Pes {
     }
 }
 
+/// A borrowed surface is one too, so a caller can pass any surface to a generic
+/// solver without a copy of that solver for its type. Every method goes on: a
+/// default in its place would answer for the surface.
+#[deny(clippy::missing_trait_methods)]
+impl Pes for &mut (dyn Pes + '_) {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        (**self).evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        (**self).try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        (**self).settled(x)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        (**self).product(x, v)
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        (**self).independent_product(x, v)
+    }
+
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        (**self).redraw_noise(draw)
+    }
+
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        (**self).check_orbit(at)
+    }
+
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        (**self).whole_hessian(x)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        (**self).products(points, directions, n_points, n_dof, n_directions)
+    }
+
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        (**self).expect_hessians(points, half)
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        (**self).expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        (**self).expect_independent_products(pairs)
+    }
+
+    fn noise_is_open(&self) -> bool {
+        (**self).noise_is_open()
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        (**self).directional(x, v)
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        (**self).curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        (**self).curvature_depends_on_phase()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        (**self).values_without_surface_calls()
+    }
+
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<EnclosedProduct, SiError> {
+        (**self).enclosed_product(x, v)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        (**self).has_directional_second_derivative()
+    }
+
+    fn taylor_jet(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        order: usize,
+    ) -> Result<Vec<maryada::Interval>, TaylorRefusal> {
+        (**self).taylor_jet(x, v, order)
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        (**self).set_phase(phase)
+    }
+
+    fn generation(&self) -> u64 {
+        (**self).generation()
+    }
+
+    fn linear_product(&self) -> bool {
+        (**self).linear_product()
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        (**self).spatial_dimension()
+    }
+
+    fn periodic(&self) -> bool {
+        (**self).periodic()
+    }
+
+    fn rigid_symmetry(
+        &self,
+        x: &[f64],
+        masses: &[f64],
+    ) -> Result<crate::rigid::RigidSymmetry, SiError> {
+        (**self).rigid_symmetry(x, masses)
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        (**self).certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(&mut self, orbit: &BernsteinOrbit<'_>) -> Result<f64, SiError> {
+        (**self).certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        (**self).coupled_well_mpfr_v0()
+    }
+}
+
 pub use crate::rigid::{cartesian_rigid_symmetry, RigidSymmetry};
 
 /// A surface whose coordinates are a free Cartesian molecule or a periodic cell.
@@ -453,8 +692,27 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }
 
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.surface.check_orbit(at)
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.surface.product(x, v)
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.surface.independent_product(x, v)
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        self.surface.expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.surface.expect_independent_products(pairs)
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -467,6 +725,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {
@@ -546,7 +808,7 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
 /// The calls that a surface receives, also from a calculation that ends in a
 /// refusal and returns no counts.
-pub(crate) struct CallTally<'a, P> {
+pub(crate) struct CallTally<'a, P: ?Sized> {
     surface: &'a mut P,
     /// Geometries at which an energy was asked for, alone or with derivatives.
     pub geometries: u64,
@@ -556,7 +818,7 @@ pub(crate) struct CallTally<'a, P> {
     pub products: u64,
 }
 
-impl<'a, P> CallTally<'a, P> {
+impl<'a, P: ?Sized> CallTally<'a, P> {
     pub fn new(surface: &'a mut P) -> Self {
         Self {
             surface,
@@ -574,10 +836,14 @@ impl<'a, P> CallTally<'a, P> {
     }
 }
 
-impl<P: Pes> Pes for CallTally<'_, P> {
+impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.count(n_geom, deriv);
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.surface.check_orbit(at)
     }
 
     fn try_evaluate(
@@ -601,6 +867,14 @@ impl<P: Pes> Pes for CallTally<'_, P> {
         self.surface.product(x, v)
     }
 
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        let product = self.surface.independent_product(x, v);
+        if !matches!(product, Ok(None)) {
+            self.products += 1;
+        }
+        product
+    }
+
     fn products(
         &mut self,
         points: &[f64],
@@ -614,6 +888,17 @@ impl<P: Pes> Pes for CallTally<'_, P> {
             .products(points, directions, n_points, n_dof, n_directions)
     }
 
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        self.surface.expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.surface.expect_independent_products(pairs)
+    }
+
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         self.products += 1;
         self.surface.directional(x, v)
@@ -621,6 +906,10 @@ impl<P: Pes> Pes for CallTally<'_, P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.surface.curvature_depends_on_phase()
     }
 
     fn values_without_surface_calls(&self) -> bool {
@@ -837,6 +1126,9 @@ pub fn dense_hessian<P: Pes + ?Sized>(pes: &mut P, x: &[f64]) -> Result<Vec<f64>
     let mut h = vec![0.0; d * d];
     let mut bounds: Vec<f64> = Vec::with_capacity(d);
     let mut unit = vec![0.0; d];
+    if !measured {
+        pes.expect_products(&mut unit_directions(x));
+    }
     for j in 0..d {
         unit[j] = 1.0;
         let answer = if measured {
@@ -901,6 +1193,39 @@ pub fn dense_hessian<P: Pes + ?Sized>(pes: &mut P, x: &[f64]) -> Result<Vec<f64>
     Ok(h)
 }
 
+/// Each row of `points` with the same row of `directions`.
+pub(crate) fn rows<'a>(
+    points: &'a [f64],
+    directions: &'a [f64],
+    d: usize,
+) -> impl Iterator<Item = (Vec<f64>, Vec<f64>)> + 'a {
+    let pairs = points.chunks_exact(d).zip(directions.chunks_exact(d));
+    pairs.map(|(x, v)| (x.to_vec(), v.to_vec()))
+}
+
+/// The unit vector of each coordinate in turn at every row of `points`.
+pub(crate) fn axes_along(
+    points: &[f64],
+    d: usize,
+) -> impl Iterator<Item = (Vec<f64>, Vec<f64>)> + '_ {
+    (0..d).flat_map(move |column| {
+        points.chunks_exact(d).map(move |x| {
+            let mut unit = vec![0.0; d];
+            unit[column] = 1.0;
+            (x.to_vec(), unit)
+        })
+    })
+}
+
+/// `x` with the unit vector of each coordinate.
+pub(crate) fn unit_directions(x: &[f64]) -> impl Iterator<Item = (Vec<f64>, Vec<f64>)> + '_ {
+    (0..x.len()).map(|column| {
+        let mut unit = vec![0.0; x.len()];
+        unit[column] = 1.0;
+        (x.to_vec(), unit)
+    })
+}
+
 /// The symmetric Hessian at `x` and the number of products it took: none from a
 /// surface with a [`Pes::whole_hessian`], and one for each coordinate with
 /// [`dense_hessian`].
@@ -912,6 +1237,26 @@ pub(crate) fn measured_hessian<P: Pes + ?Sized>(
         Some(h) => Ok((h, 0)),
         None => Ok((dense_hessian(pes, x)?, x.len() as u64)),
     }
+}
+
+/// [`measured_hessian`] at each of `points`, and the products of all.
+pub(crate) fn measured_hessians<P: Pes + ?Sized>(
+    pes: &mut P,
+    points: &[Vec<f64>],
+) -> Result<(Vec<Vec<f64>>, u64), SiError> {
+    let mut hessians = Vec::with_capacity(points.len());
+    let mut products = 0;
+    for (index, x) in points.iter().enumerate() {
+        // The first point tells whether the surface has whole Hessians.
+        if index == 1 && products > 0 && !pes.has_directional_second_derivative() {
+            let left = points[index..].iter();
+            pes.expect_products(&mut left.flat_map(|x| unit_directions(x)));
+        }
+        let (hessian, asked) = measured_hessian(pes, x)?;
+        products += asked;
+        hessians.push(hessian);
+    }
+    Ok((hessians, products))
 }
 
 /// The checked and symmetrized [`Pes::whole_hessian`].

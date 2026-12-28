@@ -14,13 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SiError;
 use crate::nonadiabatic_generalized::{
-    biased_decay_width_rate, biased_golden_rule_rate_zr, exact_predissociation_rate,
-    exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate,
-    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate,
+    any_coupling_na_rate, biased_decay_width_rate, biased_golden_rule_rate_zr,
+    exact_predissociation_rate, exact_two_channel_flux_side_rate,
+    exact_two_channel_scattering_rate, golden_rule_analytic_rate_zr, predissociation_width_rate,
     projected_two_channel_flux_side_rate, BiasedDoubleHarmonic, BoundCurve, ExactFluxSideOptions,
     ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
     GeneralizedNaRate, GeneralizedNaRefusal, DecayWidthRate, Predissociation,
-    ProjectedFluxSideRate, RepulsiveCurve, ZarotiadisDoubleHarmonic, CLEAR_OF_CROSSOVER,
+    ProjectedFluxSideRate, RateWay, RepulsiveCurve, ZarotiadisDoubleHarmonic, CLEAR_OF_CROSSOVER,
     LARGEST_DRIFT, LEAST_ENERGY_RATIO,
 };
 use crate::workflow::{
@@ -30,10 +30,9 @@ use crate::workflow::{
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
-    close to the crossover temperature the rate is up to 30 % too large, and at low \
-    temperature it is up to 40 % too small; rate_error estimates the whole error and is no \
-    bound, so compare the rate with the exact or the projected rate of the row, and with the \
-    golden rule where a biased model has neither";
+    close to the crossover temperature the rate is up to 30 % too large; rate_error estimates \
+    the whole error and is no bound, so compare the rate with the exact or the projected rate \
+    of the row, and with the golden rule where a biased model has neither";
 
 /// What the two exact rates of a report are, and which one is the reference of the solver.
 /// They differ in what the product does. An instanton rate has a reactant in thermal
@@ -46,7 +45,9 @@ const CONVENTIONS: &str = "compare an instanton rate, such as rate_zr, with proj
     diabatic potentials are constant beyond product_end, the product minimum of the lower \
     adiabatic surface, and the levels of the reactant below the asymptotes are part of the rate. \
     biased-harmonic has only this one, and for a negative bias it is the rate of the reverse \
-    reaction times exp(beta bias), so product_end is on the side of the reactant";
+    reaction times exp(beta bias), so product_end is on the side of the reactant. For \
+    predissociation exact_rate_zr is the thermal sum over the decay widths of the levels, which \
+    depends on no time, and flux_side_rate_zr is too small where the levels are wide";
 
 /// Relative numerical error of the scattering rate. Its largest change with twice the
 /// sectors was 2e-4, for wells at 2.3 to 6 and `beta` from 1.5 to 12 in units with
@@ -58,6 +59,9 @@ const LARGE_NEXT_ORDER: f64 = 0.2;
 
 /// Relative change of the rate to another dividing surface above which a row has a warning.
 const LARGE_SURFACE_CHANGE: f64 = 0.1;
+
+/// [`GeneralizedNaRate::growth_error`] above which a row has a warning.
+const LARGE_GROWTH_ERROR: f64 = 0.2;
 
 /// [`GeneralizedNaRate::return_excess`] above which a row has a warning.
 const LARGE_RETURN_EXCESS: f64 = 0.05;
@@ -372,6 +376,14 @@ pub struct AnyCouplingRecord {
     pub coupling: f64,
     pub status: &'static str,
     pub rate_zr: Option<f64>,
+    /// Growth of the rate beyond the second order in the coupling, when `rate_zr` is the golden
+    /// rule times this. The fields about the surface and its path are those of the golden rule
+    /// then. Absent for the rate of a surface at the coupling of the row.
+    pub growth: Option<f64>,
+    /// Number of levels of the reactant with an equal share that would give `rate_zr`, when it is
+    /// the sum over their decays. The fields about the surface and its path are then those of the
+    /// rate that this one replaces, and absent when no path has one.
+    pub levels: Option<f64>,
     /// Relative change that is already in `rate_zr`, from the sum over the paths towards the
     /// golden rule with its next order. Absent unless the coupling is weak and no path with two
     /// nuclear flux operators matters.
@@ -382,7 +394,9 @@ pub struct AnyCouplingRecord {
     /// `surface_error`, `time_error`, `theory_error` and `numerical_error`. It is no bound.
     pub rate_error: Option<f64>,
     /// Part of the error from the choice of the dividing surface, and where `correction` is not
-    /// zero the difference that this leaves. Absent without another surface to compare with.
+    /// zero the difference that this leaves. Close to the limits of the growth it is at
+    /// least the difference to the rate without it, or with it. Absent without another surface to
+    /// compare with.
     pub surface_error: Option<f64>,
     /// Part of the error from the integral over time: the size of `next_order` up to 0.2, or
     /// that of `return_excess` when it is larger. Where `correction` is not zero it is half of
@@ -401,7 +415,7 @@ pub struct AnyCouplingRecord {
     pub unresolved_branches: Option<usize>,
     /// Estimated relative error of `exact_rate_zr`.
     pub exact_error: Option<f64>,
-    /// Which of the two exact rates `exact_rate_zr` is.
+    /// Which of the exact rates `exact_rate_zr` is.
     pub exact_method: Option<&'static str>,
     /// Exact rate of the model with an open product, in rows where the levels below the
     /// asymptotes can matter, and in all rows of the biased model.
@@ -670,13 +684,14 @@ impl References {
                     ..config.options((curvature / model.mass()).sqrt())
                 };
                 let flux_side = exact_predissociation_rate(model, beta, delta, &opts);
+                let widths = predissociation_width_rate(model, beta, delta);
                 Self {
-                    exact: flux_side.as_ref().ok().map(|found| Exact {
-                        method: "flux-side",
+                    exact: widths.as_ref().ok().map(|found| Exact {
+                        method: "decay-widths",
                         rate_zr: found.rate_zr,
-                        error: found.plateau_error + found.rounding_error,
+                        error: found.error(),
                     }),
-                    exact_refusal: flux_side.as_ref().err().map(refusal),
+                    exact_refusal: widths.as_ref().err().map(refusal),
                     scattering: None,
                     flux_side,
                     golden_rule: None,
@@ -687,14 +702,22 @@ impl References {
     }
 }
 
-fn warning(rate: &GeneralizedNaRate) -> Option<String> {
+/// The other models have a second exact rate, or say in `projected_refusal` why not.
+const NO_EXACT_RATE: &str =
+    "there is no exact rate to compare this rate with, for the reason in exact_refusal";
+
+fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String> {
     let excess = rate.return_excess.filter(|&x| x > LARGE_RETURN_EXCESS);
+    // A sum over levels has no error from the energy of a path.
     let energies = rate.energy_ratio.zip(rate.product_energy_ratio);
+    let energies = energies.filter(|_| rate.levels.is_none());
+    // With less energy the rate can be too small although the next order is negative.
+    let clear = energies.is_some_and(|(r, p)| r.min(p) >= LEAST_ENERGY_RATIO);
+    let surplus = rate.next_order.filter(|_| clear).map_or(0.0, |size| -size);
     let change = rate
         .surface_change
         .filter(|change| change.abs() > LARGE_SURFACE_CHANGE);
     let too_large = change.is_some_and(|change| change < 0.0);
-    // This says that the rate is too small.
     let low = |&(reactant, product): &(f64, f64)| {
         reactant.max(product) < LEAST_ENERGY_RATIO
             && rate.action_margin >= CLEAR_OF_CROSSOVER
@@ -705,13 +728,18 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
         format!(
             "the energy of the path is {reactant:.2} times the zero-point energy above the \
              reactant and {product:.2} times above the product, and with both below \
-             {LEAST_ENERGY_RATIO} the rate is up to 40 % too small"
+             {LEAST_ENERGY_RATIO} the rate is 0.55 to 1.4 times the exact one"
         )
     });
     let large_order = rate.next_order.filter(|t| t.abs() > LARGE_NEXT_ORDER);
     let large_order = large_order.map(|size| {
+        let too_large = if surplus > 0.0 {
+            ", so it is too large by about this part"
+        } else {
+            ""
+        };
         format!(
-            "the next order of the integral over time is {:+.0} % of the rate",
+            "the next order of the integral over time is {:+.0} % of the rate{too_large}",
             100.0 * size
         )
     });
@@ -724,14 +752,48 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
             if too_large { "large" } else { "small" },
         )
     });
-    let comes_back = excess.map(|excess| {
+    // Beside a sum over levels the difference is the error of the path. It is in `rate_error`.
+    let other = rate
+        .other_change
+        .filter(|change| rate.levels.is_none() && change.abs() > LARGE_SURFACE_CHANGE);
+    let other = other.map(|change| {
+        let way = match rate.other_way {
+            Some(RateWay::Levels) => "the sum over the levels of the reactant",
+            Some(RateWay::Growth) => "the golden rule times its growth with the coupling",
+            _ => "a dividing surface at this coupling",
+        };
         format!(
-            "about {:.0} % of the rate is not in its integral over one period of the two closed \
-             wells, so it is too large, and the golden rule with it",
-            100.0 * excess
+            "{way} gives a rate that is {:.0} % {}, and the row is close to where the two change \
+             places",
+            100.0 * change.abs(),
+            if change < 0.0 { "smaller" } else { "larger" },
         )
     });
-    let warnings: Vec<_> = [surface, comes_back, low_energy, large_order]
+    let growth = rate
+        .growth_error
+        .filter(|&error| error > LARGE_GROWTH_ERROR);
+    let growth = growth.map(|error| {
+        format!(
+            "the coupling leaves only a low barrier or makes the rate many times larger, and its \
+             growth with the coupling is uncertain by about {:.0} %",
+            100.0 * error
+        )
+    });
+    // The golden rule has the same error where the two agree. Elsewhere it can be too small.
+    let same = |excess: f64| {
+        golden_rule.is_some_and(|golden| (golden / rate.rate_zr - 1.0).abs() < 0.5 * excess)
+    };
+    let excess = excess.filter(|_| surplus <= LARGE_NEXT_ORDER);
+    let comes_back =
+        excess.map(|excess| {
+            format!(
+            "about {:.0} % of the rate is not in its integral over one period of the two closed \
+             wells, so it is too large{}",
+            100.0 * excess,
+            if same(excess) { ", and the golden rule with it" } else { "" }
+        )
+        });
+    let warnings: Vec<_> = [other, growth, surface, comes_back, low_energy, large_order]
         .into_iter()
         .flatten()
         .collect();
@@ -740,6 +802,7 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
 
 fn unresolved_branches(found: &Result<GeneralizedNaRate, GeneralizedNaRefusal>) -> Option<usize> {
     let refused = match found {
+        Ok(rate) if rate.path_refusal.is_some() => return None,
         Ok(rate) => &rate.refused,
         Err(GeneralizedNaRefusal::Unresolved { refused, .. }) => refused,
         Err(_) => return None,
@@ -755,7 +818,7 @@ fn row(
     exact_config: &ExactConfig,
 ) -> AnyCouplingRecord {
     let started = Instant::now();
-    let found = lobatto_generalized_na_rate(model.states(), beta, delta, options);
+    let found = any_coupling_na_rate(model.states(), beta, delta, options);
     let References {
         exact,
         exact_refusal,
@@ -767,13 +830,23 @@ fn row(
     let scattering = scattering.as_ref().map(Result::as_ref);
     let projected_rate = projected.as_ref().and_then(|rate| rate.as_ref().ok());
     let solved = found.as_ref().ok();
+    let with_path = solved.filter(|rate| rate.path_refusal.is_none());
+    let of_path = |value: fn(&GeneralizedNaRate) -> f64| {
+        with_path.map(value).filter(|value| value.is_finite())
+    };
     // Its formula has the same Gaussian without an end.
-    let undamped = matches!(found, Err(GeneralizedNaRefusal::NoDecay { .. }));
+    let refused = match &found {
+        Ok(rate) => rate.path_refusal.as_deref(),
+        Err(refused) => Some(refused),
+    };
+    let undamped = matches!(refused, Some(GeneralizedNaRefusal::NoDecay { .. }));
     AnyCouplingRecord {
         beta,
         coupling: delta,
         status: if solved.is_some() { "ok" } else { "refused" },
         rate_zr: solved.map(|rate| rate.rate_zr),
+        growth: solved.and_then(|rate| rate.growth),
+        levels: solved.and_then(|rate| rate.levels),
         correction: solved.and_then(|rate| rate.correction),
         exact_rate_zr: exact.map(|exact| exact.rate_zr),
         ratio_to_exact: solved
@@ -799,21 +872,25 @@ fn row(
         flux_side_plateau_error: flux_side.as_ref().ok().map(|rate| rate.plateau_error),
         flux_side_rounding_error: flux_side.as_ref().ok().map(|rate| rate.rounding_error),
         golden_rule_rate_zr: golden_rule.filter(|_| !undamped),
-        surface_position: solved.map(|rate| rate.x_alpha_star),
-        nuclear_share: solved.map(|rate| rate.frac_nn),
-        mixed_share: solved.map(|rate| rate.frac_ne_en),
-        electronic_share: solved.map(|rate| rate.frac_ee),
-        action_margin: solved
-            .map(|rate| rate.action_margin)
-            .filter(|margin| margin.is_finite()),
+        surface_position: of_path(|rate| rate.x_alpha_star),
+        nuclear_share: of_path(|rate| rate.frac_nn),
+        mixed_share: of_path(|rate| rate.frac_ne_en),
+        electronic_share: of_path(|rate| rate.frac_ee),
+        action_margin: of_path(|rate| rate.action_margin),
         expansion_change: solved.and_then(|rate| rate.expansion_change),
         energy_ratio: solved.and_then(|rate| rate.energy_ratio),
         product_energy_ratio: solved.and_then(|rate| rate.product_energy_ratio),
         next_order: solved.and_then(|rate| rate.next_order),
         return_excess: solved.and_then(|rate| rate.return_excess),
-        warning: solved.and_then(warning),
-        elements_per_panel: solved.map(|rate| rate.elems_per_panel),
-        potential_evaluations: solved.map(|rate| rate.pot_evals),
+        warning: solved.and_then(|rate| {
+            let own = warning(rate, golden_rule);
+            let alone = matches!(model, Model::Bond(_)) && exact.is_none();
+            let alone = alone.then(|| NO_EXACT_RATE.to_string());
+            let all: Vec<_> = own.into_iter().chain(alone).collect();
+            (!all.is_empty()).then(|| all.join("; "))
+        }),
+        elements_per_panel: with_path.map(|rate| rate.elems_per_panel),
+        potential_evaluations: with_path.map(|rate| rate.pot_evals),
         refusal: found.as_ref().err().map(solver_refusal),
         exact_refusal,
         projected_refusal: projected
@@ -849,7 +926,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 48] = [
+const CSV_COLUMNS: [&str; 50] = [
     "system",
     "command",
     "model",
@@ -857,6 +934,8 @@ const CSV_COLUMNS: [&str; 48] = [
     "coupling",
     "status",
     "rate_zr",
+    "growth",
+    "levels",
     "correction",
     "exact_rate_zr",
     "ratio_to_exact",
@@ -916,6 +995,8 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             row.coupling.to_string(),
             row.status.to_string(),
             optional(row.rate_zr),
+            optional(row.growth),
+            optional(row.levels),
             optional(row.correction),
             optional(row.exact_rate_zr),
             optional(row.ratio_to_exact),

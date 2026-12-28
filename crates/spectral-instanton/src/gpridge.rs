@@ -2390,6 +2390,11 @@ impl<O: Pes> Pes for GpCurvaturePes<O> {
         !self.curvature_from_surface()
     }
 
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.orbit_from_surface != (self.policy == HillPolicy::True)
+            || self.oracle.curvature_depends_on_phase()
+    }
+
     fn values_without_surface_calls(&self) -> bool {
         self.phase == Phase::Surrogate
     }
@@ -2418,6 +2423,18 @@ impl<O: Pes> Pes for GpCurvaturePes<O> {
             return product;
         }
         Ok(self.directional(x, v)?.value)
+    }
+
+    /// From the surface where its products are used. Those of the process are
+    /// derivatives of one smooth function and carry no noise.
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        if !self.curvature_from_surface() {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let product = self.oracle.independent_product(x, v);
+        self.timers.oracle += started.elapsed();
+        product
     }
 
     fn set_phase(&mut self, phase: Phase) {
@@ -2736,6 +2753,25 @@ mod tests {
                         "{phase:?}, {policy:?}, {orbit_from_surface}, order {order}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_determinant_of_the_fit_reads_no_hessian_of_the_search_on_the_surface() {
+        for policy in [HillPolicy::Gp, HillPolicy::True] {
+            for orbit_from_surface in [false, true] {
+                let mut pes = variance_stub_pes();
+                (pes.policy, pes.orbit_from_surface) = (policy, orbit_from_surface);
+                let from_surface = [Phase::Orbit, Phase::Hill].map(|phase| {
+                    pes.phase = phase;
+                    !pes.curvature_without_surface_calls()
+                });
+                assert_eq!(
+                    pes.curvature_depends_on_phase(),
+                    from_surface[0] != from_surface[1],
+                    "{policy:?}, {orbit_from_surface}"
+                );
             }
         }
     }

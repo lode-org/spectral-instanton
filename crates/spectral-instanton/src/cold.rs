@@ -7289,6 +7289,10 @@ impl Pes for CountedPes<'_> {
         self.inner.check_orbit(at)
     }
 
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.inner.shorten_a_mixed_step()
+    }
+
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let product = self.inner.independent_product(x, v);
         if !matches!(product, Ok(None)) {
@@ -12610,6 +12614,16 @@ fn finish_with_hill<P: Pes>(
                     let at_corner = |pes: &mut NodeHessians<'_, dyn Pes>, options, tau: f64| {
                         sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
                     };
+                    // Products with different steps leave a table without a series.
+                    // A row without a determinant then starts again, and nothing
+                    // measured before that counts.
+                    let starts_again = Cell::new(false);
+                    let has_one = Cell::new(false);
+                    let shortens = |pes: &mut NodeHessians<'_, dyn Pes>, error: &SiError| {
+                        let scatters = error.has_no_series() && !has_one.get();
+                        starts_again.set(scatters && pes.shorten_a_mixed_step()?);
+                        Ok::<_, SiError>(starts_again.get())
+                    };
                     let mut reflected = reflection.as_deref();
                     // The certificate of the Lobatto route and the reflection
                     // are those of the uniform mesh.
@@ -12628,9 +12642,14 @@ fn finish_with_hill<P: Pes>(
                                     "sector determinant: the reflection moves ln kappa by {:.1e}, taking both halves",
                                     det.reflection_error
                                 ),
-                                Err(error) => eprintln!(
-                                    "sector determinant: taking both halves, the reflected one gave: {error}"
-                                ),
+                                Err(error) => {
+                                    if shortens(&mut *pes, error)? {
+                                        return found;
+                                    }
+                                    eprintln!(
+                                        "sector determinant: taking both halves, the reflected one gave: {error}"
+                                    );
+                                }
                             }
                             reflected = None;
                         }
@@ -12642,6 +12661,11 @@ fn finish_with_hill<P: Pes>(
                         // A corner of the curvature between two nodes leaves a
                         // table without a series in h².
                         let without_series = found.as_ref().is_err_and(SiError::has_no_series);
+                        if let Err(error) = &found {
+                            if shortens(&mut *pes, error)? {
+                                return found;
+                            }
+                        }
                         if !(without_series && matches!(hill, HillHessian::SectorProducts)) {
                             return found;
                         }
@@ -12656,12 +12680,13 @@ fn finish_with_hill<P: Pes>(
                         at_corner(&mut *pes, options, tau)
                     };
                     let removed = ratio(sector_options);
+                    has_one.set(removed.is_ok());
                     // Both forms are of one matrix, so noise of the products is
                     // the same in them. The expanded one lowers only rounding.
                     let limited = match &removed {
                         Ok(det) => det.bar - det.noise > tol,
                         Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => false,
-                        Err(_) => true,
+                        Err(_) => !starts_again.get(),
                     };
                     let mut det = if limited && !sector_options.fairgrieve_jepson {
                         let expanded = ratio(sector_options.with_fairgrieve_jepson(true));

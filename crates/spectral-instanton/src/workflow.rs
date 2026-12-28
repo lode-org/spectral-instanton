@@ -2605,12 +2605,15 @@ fn run_rows<P: Pes>(
             *requests = asked;
         }
         previous = current;
-        // Products with different steps on one orbit scatter as noise does.
-        if scattered && !failed && previous.other_steps > other_steps {
-            if let Err(error) = step_error(&system, beta, Differenced::Scattered, 0, free) {
-                eprintln!("the step of the products was not judged: {error}");
+        // Products with different steps on one orbit scatter as noise does. The
+        // determinant can have asked for a shorter step already.
+        if scattered && !failed {
+            if previous.shorter_step == shorter_step && previous.other_steps > other_steps {
+                if let Err(error) = step_error(&system, beta, Differenced::Scattered, 0, free) {
+                    eprintln!("the step of the products was not judged: {error}");
+                }
+                previous = monitor(pes);
             }
-            previous = monitor(pes);
             if previous.shorter_step != shorter_step {
                 again = Some((started, first));
                 continue;
@@ -4558,13 +4561,14 @@ impl EngineSurface {
 
     /// A step that fits everywhere, in place of one that some products could not take. The
     /// surface has no jump where the last one of them was.
-    fn shorten_a_mixed_step(&mut self) -> Result<(), SiError> {
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        let before = self.shortened;
         if let Some(line) = self.mixed.take().filter(|_| self.own_step) {
             if !self.jumps_along(&line)? {
                 self.shorten();
             }
         }
-        Ok(())
+        Ok(self.shortened > before)
     }
 
     fn shorten(&mut self) {
@@ -4890,6 +4894,8 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     gate.set_product(move |x, v| lock_engine(&curvature)?.product(source, x, v));
     let path = Arc::clone(&handle);
     gate.set_orbit_check(move |at| lock_engine(&path)?.check_orbit(at));
+    let mixed = Arc::clone(&handle);
+    gate.set_mixed_step(move || lock_engine(&mixed)?.shorten_a_mixed_step());
     // Half the step moves every point of the difference and doubles the noise of
     // the forces in the product.
     let halved = source.step_bohr.map(|step| HvpSource {
@@ -5137,6 +5143,13 @@ impl Pes for WorkflowOracle {
         match self {
             Self::Cbe(pes) => pes.check_orbit(at),
             Self::Rgpot(pes) => pes.check_orbit(at),
+        }
+    }
+
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        match self {
+            Self::Cbe(pes) => pes.shorten_a_mixed_step(),
+            Self::Rgpot(pes) => pes.shorten_a_mixed_step(),
         }
     }
 

@@ -1,0 +1,1 @@
+A row that starts again with a shorter step of its Hessian-vector products now does so before the search for a corner of the curvature and before the error of the first step is measured. Both belong to products that the row no longer uses, so it needs fewer force calls.

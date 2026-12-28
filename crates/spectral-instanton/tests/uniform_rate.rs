@@ -237,6 +237,10 @@ struct Noisy {
     noise: f64,
     /// Products of the first way since the last one of the second.
     since: usize,
+    /// Whether some products took another step than the rest.
+    mixed: bool,
+    /// Products of both ways since the shorter step was set.
+    asked: usize,
 }
 
 impl Noisy {
@@ -260,12 +264,21 @@ impl Pes for Noisy {
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.since += 1;
+        self.asked += 1;
         Ok(self.differenced(x, v, 0.9))
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.since = 0;
+        self.asked += 1;
         Ok(Some(self.differenced(x, v, 2.9)))
+    }
+
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        if self.mixed {
+            self.asked = 0;
+        }
+        Ok(std::mem::take(&mut self.mixed))
     }
 }
 
@@ -575,6 +588,8 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
             barrier: Barrier::line(profile),
             noise,
             since: 0,
+            mixed: false,
+            asked: 0,
         };
         let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
         (rate, surface.since)
@@ -602,6 +617,30 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
             assert!(noisy.bar > 2.0 * quiet.bar, "{place}");
         }
     }
+}
+
+/// Products with different steps leave a table without a series, as a corner does.
+/// The row starts again with one step, so a search for the corner is of no use.
+#[test]
+fn products_with_different_steps_start_no_search_for_a_corner() {
+    let case = Case::new(ridge::<10>, 0.0, 0.0, 12.0);
+    let mut surface = Noisy {
+        barrier: Barrier::line(ridge::<10>),
+        noise: 0.0,
+        since: 0,
+        mixed: true,
+        asked: 0,
+    };
+    let mut rate = || {
+        let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
+        (rate, surface.asked)
+    };
+    let (refused, asked) = rate();
+    assert!(matches!(refused, Err(SiError::Sector(_))), "{refused:?}");
+    assert_eq!(asked, 0, "products after the shorter step");
+    let (again, asked) = rate();
+    again.expect("a rate with one step");
+    assert!(asked > 0);
 }
 
 #[test]

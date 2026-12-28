@@ -226,6 +226,10 @@ impl Pes for Counted<'_> {
         self.pes.check_orbit(at)
     }
 
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.pes.shorten_a_mixed_step()
+    }
+
     fn try_evaluate(
         &mut self,
         xs: &[f64],

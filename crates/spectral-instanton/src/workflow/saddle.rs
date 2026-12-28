@@ -33,7 +33,7 @@ const SAME_MODES: f64 = 1.0e-2;
 /// Longest step of an atom in bohr. The harmonic surface holds no further.
 const LONGEST_STEP: f64 = 0.1;
 /// Distance in bohr from the file at which an atom belongs to another structure.
-const FARTHEST: f64 = 0.5;
+pub(crate) const FARTHEST: f64 = 0.5;
 /// Steps in a row that come no closer before the noise of the forces has the
 /// last word.
 const STALLS: usize = 6;
@@ -498,6 +498,24 @@ pub(crate) fn locate<P: Pes>(
     slowest: f64,
     noise: f64,
 ) -> Result<Search, SiError> {
+    locate_within(
+        FARTHEST, target, pes, start, masses, molecule, periodic, free, slowest, noise,
+    )
+}
+
+/// [`locate`] for a start from which an atom can be up to `most` bohr away.
+pub(crate) fn locate_within<P: Pes>(
+    most: f64,
+    target: Target,
+    pes: &mut P,
+    start: &[f64],
+    masses: &[f64],
+    molecule: bool,
+    periodic: bool,
+    free: Option<&FreeCoordinates>,
+    slowest: f64,
+    noise: f64,
+) -> Result<Search, SiError> {
     pes.set_phase(Phase::Saddle);
     let longest = |step: &[f64]| match free {
         Some(free) => longest(&free.direction(step)),
@@ -655,7 +673,7 @@ pub(crate) fn locate<P: Pes>(
             best = (offset, x.clone(), energy);
             break;
         }
-        if farthest(&x, start) > 2.0 * FARTHEST {
+        if farthest(&x, start) > 2.0 * most {
             return Err(missed(format!(
                 "The search for one went {:.2} angstrom away from it",
                 2.0 * accepted
@@ -672,7 +690,7 @@ pub(crate) fn locate<P: Pes>(
     }
     let (offset, mut x, energy) = best;
     let distance = farthest(&x, start);
-    if distance > FARTHEST {
+    if distance > most {
         return Err(missed(format!(
             "The search for one ended {:.2} angstrom away from it, and at most {accepted:.2} is \
              accepted",

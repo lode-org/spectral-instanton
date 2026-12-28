@@ -19,6 +19,7 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, l
 use crate::cold::{cold_ln_kappa_with_options, ColdOptions, ColdSystem};
 use crate::error::SiError;
 use crate::linalg;
+use crate::nonadiabatic_lobatto::LobattoGoldenOptions;
 use crate::pes::{Pes, PesDeriv};
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::{log_two_sinh, PI};
@@ -65,6 +66,11 @@ pub(crate) trait TwoStates {
     fn state(&self, which: usize, x: &[f64]) -> Local;
 
     fn coupling(&self, x: &[f64]) -> Local;
+
+    /// Accepted gradient of the action of a golden-rule path on these states.
+    fn path_tolerance(&self) -> f64 {
+        LobattoGoldenOptions::default().newton_tolerance
+    }
 }
 
 /// The lower surface with the coupling multiplied by `factor`.
@@ -285,7 +291,7 @@ fn sum_of_exps(exponents: &[f64], largest: f64) -> f64 {
 }
 
 /// Minus `ln` of the partition function of harmonic vibrations.
-fn log_of_sinhs(frequencies: &[f64], beta: f64) -> Result<f64, SiError> {
+pub(crate) fn log_of_sinhs(frequencies: &[f64], beta: f64) -> Result<f64, SiError> {
     let parts = frequencies.iter().map(|w| log_two_sinh(0.5 * beta * w));
     Ok(exact_sum_f64(&parts.collect::<Result<Vec<_>, _>>()?))
 }
@@ -356,6 +362,11 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             }
         }
         missing("the search did not settle")
+    }
+
+    /// The saddle next to `start`.
+    pub fn saddle(&self, start: &[f64], beta: f64) -> Option<Vec<f64>> {
+        self.rest(start, 1, beta).ok().map(|saddle| saddle.x)
     }
 
     /// First correction of `ln Q` beyond the harmonic vibrations, from the third and fourth

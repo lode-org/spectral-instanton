@@ -43,7 +43,7 @@ use rgmin::continuation::{
 };
 use rgsafemath_core::log_sum_exp_certified;
 
-use crate::bend::{beside, cosines_of, dot, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
+use crate::bend::{beside, cosines_of, dot, gram, orthonormal, Ring, Steps, NEAR_SPLIT, RIGID};
 use crate::cbe_ring::{Factor, Sector};
 use crate::dual::Dual;
 use crate::error::SiError;
@@ -64,6 +64,13 @@ const EXCHANGE_ENERGY: f64 = 1e-3;
 /// they are in bohr.
 const EXCHANGE_NEARBY: usize = 8;
 const EXCHANGE_SHIFT: f64 = 1e-3;
+/// Largest distance in bohr between next neighbours but one on a ring that has
+/// shrunk to a point. A ring is stationary to `1e-7`.
+const POINT: f64 = 1e-6;
+/// Angles in half a period among which a minimum of the action is looked for,
+/// and the halvings that close in on it.
+const VALLEY_ANGLES: usize = 8;
+const VALLEY_HALVINGS: usize = 6;
 /// `1/3` of the change under a doubling is left of an error in `1/n²`.
 const RICHARDSON: f64 = 1.0 / 3.0;
 
@@ -119,6 +126,10 @@ pub enum RotationOrbit {
     /// The orbit turned by half a period. It takes over where the orbit
     /// continued from the saddle is unstable against the turn.
     HalfPeriod,
+    /// The orbit at the angle of the lowest action, where both of these are
+    /// unstable against the turn. That is so for a twisted orbit between two
+    /// planar ones.
+    Turned,
 }
 
 /// Parts of the error bar of [`RotationRate::log_kappa`].
@@ -128,7 +139,8 @@ pub enum RotationOrbit {
 #[derive(Clone, Copy, Debug)]
 pub struct RotationBar {
     pub gaussian: f64,
-    /// Change under a doubling of the beads.
+    /// Change under a doubling of the beads. Where noise in the forces ended the
+    /// search for a ring, also what its last step changed.
     pub beads: f64,
     /// Change under the last doubling of the angles.
     pub angle: f64,
@@ -344,6 +356,21 @@ impl Turn {
             }
         }
         (value, gradient, hessian)
+    }
+
+    /// Angle of an orbit from the saddle, in `(−π, π]`, for [`Self::jet`] to
+    /// count from. The dihedrals of an orbit half a turn away lie on both sides
+    /// of `±π`, where their mean means nothing. The mean direction does.
+    fn direction(&self, beads: &[f64], d: usize) -> f64 {
+        let (mut sine, mut cosine) = (0.0, 0.0);
+        for x in beads.chunks_exact(d) {
+            for (four, zero) in &self.pairs {
+                let (angle, _) = dihedral(&four.map(|i| place(x, i)));
+                sine += (angle - zero).sin();
+                cosine += (angle - zero).cos();
+            }
+        }
+        sine.atan2(cosine)
     }
 
     /// Turn the rotor of one geometry by `angle` about its axis.
@@ -572,7 +599,8 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             share,
             held: Vec::new(),
         };
-        let angle = circle.angle(&y, 0.0).value;
+        let near = turn.direction(&circle.ring.cartesian(&y), circle.ring.d);
+        let angle = circle.angle(&y, near).value;
         circle.held.push(Held {
             angle,
             y,
@@ -648,12 +676,20 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         x
     }
 
+    /// Whether every bead of `y` lies on one point. That is the saddle at this
+    /// angle. It is stationary too, but it has no phase to integrate over.
+    fn is_point(&self, y: &[f64]) -> bool {
+        self.ring.largest(&self.ring.velocity(y)) < POINT
+    }
+
     /// Ring with the angle `to` and every other mode stationary, near `from`.
     fn hold(&mut self, from: &Held, to: f64) -> Result<Held, SiError> {
         let mut y = self.rigid(from, to);
         let mut multiplier = from.multiplier;
         let mut factored: Option<(Sector, Factor)> = None;
         let mut before = f64::INFINITY;
+        self.ring.unsettled = None;
+        let mut steps = Steps::default();
         for _ in 0..40 {
             let (action, g) = self.ring.gradient(&y)?;
             let angle = self.angle(&y, to);
@@ -689,7 +725,25 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
                 *v += s;
             }
             multiplier -= forces[RIGID] / angle.norm;
-            if largest < 1e-7 {
+            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
+            if largest < 1e-7 || noisy {
+                if noisy {
+                    self.ring.unsettled = steps.last();
+                } else {
+                    if self.is_point(&y) {
+                        return Err(SiError::runtime(
+                            "the ring shrinks to a point at a fixed angle of the rotation",
+                        ));
+                    }
+                    // Every ring on the branch has one negative mode at its angle.
+                    // Newton's method can leave it for a ring that runs twice in one
+                    // period, which has more.
+                    if factor.negative != RIGID + 2 {
+                        return Err(SiError::runtime(
+                            "a mode besides the rotation turns unstable at a fixed angle",
+                        ));
+                    }
+                }
                 return Ok(Held {
                     angle: to,
                     y,
@@ -712,7 +766,27 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
     ///
     /// `sqrt(β_N / π) ∫ exp(W_held − W_free) dφ` is then the ratio of the
     /// integral to its Gaussian approximation.
+    ///
+    /// Where noise ended the search for `ring`, the noise of the ring takes in
+    /// what its last step changed.
     fn log_weight(&mut self, ring: &Held, held: bool) -> Result<(f64, (usize, usize)), SiError> {
+        let unsettled = self.ring.unsettled.take();
+        let weight = self.weight_of(ring, held)?;
+        if let Some(step) = unsettled {
+            let y: Vec<f64> = ring.y.iter().zip(&step).map(|(y, s)| y - s).collect();
+            let action = self.ring.gradient(&y)?.0;
+            let before = Held {
+                y,
+                action,
+                ..ring.clone()
+            };
+            let change = (self.weight_of(&before, held)?.0 - weight.0).abs();
+            self.ring.noise = self.ring.noise.max(change);
+        }
+        Ok(weight)
+    }
+
+    fn weight_of(&mut self, ring: &Held, held: bool) -> Result<(f64, (usize, usize)), SiError> {
         let generators = self.ring.generators(&ring.y);
         let rigid = orthonormal(&generators, RIGID)?;
         let mut blocks = self.ring.blocks(&ring.y)?;
@@ -788,8 +862,15 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
                 Err(ContinuationError::Branch(error)) => return Err(error),
                 Err(error) => {
                     highest = highest.max(path.highest);
+                    let cause = match error {
+                        ContinuationError::Stalled { at, cause, .. } => format!(
+                            "{cause} near {:.1} degrees",
+                            (start + sense * at).to_degrees()
+                        ),
+                        other => other.to_string(),
+                    };
                     lost.get_or_insert(format!(
-                        "the ring was lost on the turn from {:.1} to {:.1} degrees: {error}",
+                        "the ring was lost on the turn from {:.1} to {:.1} degrees: {cause}",
                         start.to_degrees(),
                         angle.to_degrees()
                     ));
@@ -802,6 +883,49 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             return Ok(None);
         }
         Err(SiError::runtime(lost.unwrap_or_default()))
+    }
+
+    /// The stable orbit of lowest action, when the first ring and the one half a
+    /// period away are both unstable against the turn. The multiplier is the
+    /// slope of the action in the angle, so a minimum lies where it changes sign
+    /// on the way from the first ring. `None` when it nowhere does.
+    fn valley(&mut self) -> Result<Option<Vec<f64>>, SiError> {
+        let origin = self.origin();
+        let step = self.turn.period() / (2 * VALLEY_ANGLES) as f64;
+        let mut lowest: Option<Held> = None;
+        for sense in [1.0, -1.0] {
+            let mut falls = Some(0.0);
+            for k in 1..=VALLEY_ANGLES {
+                let mut far = k as f64 * step;
+                if !(sense * self.reach(origin + sense * far)?.multiplier > 0.0) {
+                    falls = Some(far);
+                    continue;
+                }
+                let Some(mut near) = falls.take() else {
+                    continue;
+                };
+                for _ in 0..VALLEY_HALVINGS {
+                    let middle = 0.5 * (near + far);
+                    if sense * self.reach(origin + sense * middle)?.multiplier > 0.0 {
+                        far = middle;
+                    } else {
+                        near = middle;
+                    }
+                }
+                let ring = self.reach(origin + sense * far)?;
+                if lowest.as_ref().is_none_or(|low| ring.action < low.action) {
+                    lowest = Some(ring);
+                }
+            }
+        }
+        lowest.map(|ring| self.ring.relax(ring.y)).transpose()
+    }
+
+    /// The ring at `angle`, however high its action is.
+    fn reach(&mut self, angle: f64) -> Result<Held, SiError> {
+        let at = self.at(angle, f64::INFINITY)?;
+        at.map(|at| self.held[at].clone())
+            .ok_or_else(|| SiError::runtime("the ring was lost on the turn"))
     }
 
     /// Log-weight at `angle` over that of the free ring, or `−∞` where the
@@ -894,8 +1018,8 @@ struct Reference {
     /// Ring of the orbit continued from the saddle.
     saddle: Vec<f64>,
     index: usize,
-    /// Ring turned by half a period, when that is the stable orbit.
-    turned: Option<Vec<f64>>,
+    /// The stable orbit, when that is another one, and where it lies.
+    turned: Option<(Vec<f64>, RotationOrbit)>,
     /// Logarithm of its Gaussian integral, up to the constant of
     /// [`Circle::log_weight`].
     log_gaussian: f64,
@@ -925,25 +1049,34 @@ fn reference<P: Pes>(
                 Some(at) => circle.held[at].y.clone(),
                 None => circle.rigid(&first, angle),
             };
-            let y = circle.ring.relax(start)?;
-            let action = circle.ring.gradient(&y)?.0;
-            let half = Held {
-                y: y.clone(),
-                multiplier: 0.0,
-                action,
-                ..first.clone()
+            let half = circle.ring.relax(start)?;
+            let stable = |circle: &mut Circle<'_, '_, P>, y: &[f64]| -> Result<_, SiError> {
+                let ring = Held {
+                    y: y.to_vec(),
+                    multiplier: 0.0,
+                    action: circle.ring.gradient(y)?.0,
+                    ..first.clone()
+                };
+                let (log_gaussian, index) = circle.log_weight(&ring, false)?;
+                Ok((index == (1, 0) && ring.action < first.action).then_some(log_gaussian))
             };
-            let (log_gaussian, index) = circle.log_weight(&half, false)?;
-            if index != (1, 0) || !(action < first.action) {
-                return Err(SiError::runtime(
-                    "the orbit is unstable against the rotation and the one turned by half a \
-                     period is not stable",
-                ));
+            let mut found =
+                stable(&mut circle, &half)?.map(|log| (half, RotationOrbit::HalfPeriod, log));
+            if found.is_none() {
+                if let Some(y) = circle.valley()? {
+                    found = stable(&mut circle, &y)?.map(|log| (y, RotationOrbit::Turned, log));
+                }
             }
+            let Some((y, place, log_gaussian)) = found else {
+                return Err(SiError::runtime(
+                    "the orbit is unstable against the rotation and no stable one was found at \
+                     another angle",
+                ));
+            };
             Ok(Reference {
                 saddle,
                 index: 2,
-                turned: Some(y),
+                turned: Some((y, place)),
                 log_gaussian,
             })
         }
@@ -997,7 +1130,7 @@ pub fn rotation_integrated_rate<P: Pes>(
 
 /// [`rotation_integrated_rate`] about an orbit that is already solved.
 /// `gaussian` is its rate and bar, and `None` when its Morse index is not
-/// one. `options` are those of a solve for the orbit turned by half a period.
+/// one. `options` are those of a solve for a stable orbit at another angle.
 /// `before_turned` is called before that solve, once the integral is done.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn integrate_over_rotation<P: Pes>(
@@ -1089,10 +1222,10 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         Circle::new(&mut ring, &turn, coarse.saddle.clone(), true)?.integral(angles, fall)?;
 
     let turned = match (&coarse.turned, gaussian) {
-        (Some(y), _) => Some(cosines_of(&ring, y)),
+        (Some((y, place)), _) => Some((cosines_of(&ring, y), *place)),
         _ => None,
     };
-    let (mut forces, mut hvps) = (ring.forces, ring.hvps);
+    let (mut forces, mut hvps, mut noise) = (ring.forces, ring.hvps, ring.noise);
 
     let mut ring = Ring::new(pes, system, beta, 2 * n);
     let fine = reference(&mut ring, &turn, orbit)?;
@@ -1105,11 +1238,12 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         Circle::new(&mut ring, &turn, fine.saddle.clone(), false)?.integral(angles, fall)?;
     forces += ring.forces;
     hvps += ring.hvps;
+    noise += ring.noise;
 
     let mut rate = None;
     let (gaussian, gaussian_bar, gaussian_orbit) = match (gaussian, turned) {
         (Some((value, bar)), _) => (value, bar, RotationOrbit::Saddle),
-        (None, Some((coeff, k))) => {
+        (None, Some(((coeff, k), place))) => {
             before_turned(pes);
             let solved = crate::cold::cold_ln_kappa_from_uniform(
                 pes,
@@ -1120,7 +1254,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
                 k,
                 |_, _, _| Ok(()),
             )?;
-            let found = (solved.log_kappa, solved.bar, RotationOrbit::HalfPeriod);
+            let found = (solved.log_kappa, solved.bar, place);
             rate = Some(Box::new(solved));
             found
         }
@@ -1135,7 +1269,8 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     let turning = 2.0 * PI * PI * inertia / beta;
     let bar = RotationBar {
         gaussian: gaussian_bar,
-        beads: doubling.abs(),
+        // Two weights of each ring count, each at most `1 + RICHARDSON` times.
+        beads: doubling.abs() + 2.0 * (1.0 + RICHARDSON) * noise,
         angle: change,
         coordinate: (tilted - low).abs(),
         winding: 2.0 * (-turning).exp(),
@@ -1249,6 +1384,14 @@ mod tests {
             turn.turned(&mut x, angle);
             assert!((turn.jet(&x, angle).0 - angle).abs() < 1e-13, "{angle}");
         }
+        // Half a turn away and a little twisted, the dihedrals lie on both sides
+        // of `±π`.
+        let mut x = rest.clone();
+        turn.turned(&mut x, PI);
+        x[3 * 3] += 0.1;
+        x[3 * 4] -= 0.1;
+        let near = turn.direction(&x, 18);
+        assert!((turn.jet(&x, near).0.abs() - PI).abs() < 0.05);
         let x: Vec<f64> = rest
             .iter()
             .enumerate()

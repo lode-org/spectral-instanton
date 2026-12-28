@@ -192,8 +192,23 @@ fn converged<P: Pes>(
             session.borrow_mut().measure(coeff, k_count, map, nodes)
         };
         let attempt = match start {
-            Some(start) => leave::rate_from(surface, system, beta, &mut pass, start, measure),
-            None => orbit_rate(surface, system, beta, &mut pass, measure),
+            Some(start) => leave::rate_from(
+                surface,
+                system,
+                beta,
+                &mut pass,
+                start,
+                Default::default(),
+                measure,
+            ),
+            None => orbit_rate(
+                surface,
+                system,
+                beta,
+                &mut pass,
+                Default::default(),
+                measure,
+            ),
         };
         searched = pass.curvature;
         match attempt {
@@ -261,6 +276,7 @@ fn charged_noise<P: Pes>(
         system,
         beta,
         &mut options.reborrow(false),
+        Default::default(),
         |_, _, _| {
             session.borrow_mut().on_orbit = true;
             Ok(())
@@ -675,7 +691,7 @@ impl HessianFit {
             .map(|(j, hessian)| (j as f64, hessian.as_slice()))
             .collect();
         let d = self.measured.first()?.len().isqrt();
-        noise_in(&course, (course.len() - 1) as f64, d, d)
+        noise_in(&course, &[], (course.len() - 1) as f64, d, d)
     }
 
     /// The noise of a product from Hessians close to the points on both sides.

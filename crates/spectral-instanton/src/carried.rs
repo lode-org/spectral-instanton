@@ -727,6 +727,19 @@ pub(crate) fn invariant_hessian<P: Pes + ?Sized>(
     gradient: &[f64],
     products: &mut u64,
 ) -> Result<Vec<f64>, SiError> {
+    let mut hessian = invariant_columns(pes, x, gradient, products)?;
+    symmetrize(&mut hessian, x.len());
+    Ok(hessian)
+}
+
+/// [`invariant_hessian`] before its symmetric part is taken. The rest is the
+/// error of the products.
+pub(crate) fn invariant_columns<P: Pes + ?Sized>(
+    pes: &mut P,
+    x: &[f64],
+    gradient: &[f64],
+    products: &mut u64,
+) -> Result<Vec<f64>, SiError> {
     let directions = invariant_directions(x, gradient)?;
     let asked = directions.0.iter().skip(directions.1.len());
     pes.expect_products(&mut asked.map(|v| (x.to_vec(), v.clone())));
@@ -746,7 +759,9 @@ pub(crate) fn invariant_matrix(
     gradient: &[f64],
     product: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
 ) -> Result<Vec<f64>, SiError> {
-    matrix_along(invariant_directions(x, gradient)?, product)
+    let mut hessian = matrix_along(invariant_directions(x, gradient)?, product)?;
+    symmetrize(&mut hessian, x.len());
+    Ok(hessian)
 }
 
 /// The matrix of a linear map from its images of the basis of
@@ -771,7 +786,6 @@ fn matrix_along(
             }
         }
     }
-    symmetrize(&mut hessian, d);
     Ok(hessian)
 }
 

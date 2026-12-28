@@ -524,6 +524,11 @@ impl NoisyForces {
             SiError::Sector(crate::SectorRefusal::FormsApart { apart, .. }) if differences => {
                 (*apart, Some(*apart))
             }
+            // The target of the corrections stands for the orbit's part of the
+            // certified accuracy.
+            SiError::OrbitFloor { size, target, .. } => {
+                (size / target * crate::hill::action_tolerance(), None)
+            }
             _ => return None,
         };
         Some(Self {
@@ -560,7 +565,7 @@ impl NoisyForces {
     fn reason(&self) -> String {
         let size = self.force.zip(self.allowed()).map_or_else(
             || {
-                let times = self.ln_kappa_error / crate::hill::action_tolerance();
+                let times = (self.ln_kappa_error / crate::hill::action_tolerance()).ceil();
                 format!(
                     "the forces carry an error that jumps from one geometry to the next. The \
                      determinant needs one that is {times:.0} times smaller"
@@ -658,10 +663,12 @@ fn above_target(
              target"
                 .to_string()
         }
-        Some(RateFormula::Gaussian) if jump >= energies && jump >= products && jump > 0.0 => format!(
-            "the force of the surface jumps where the fluctuations of the orbit reach, which \
+        Some(RateFormula::Gaussian) if jump >= energies && jump >= products && jump > 0.0 => {
+            format!(
+                "the force of the surface jumps where the fluctuations of the orbit reach, which \
              leaves an estimated error of {jump:.1e}, added after the target was checked"
-        ),
+            )
+        }
         Some(RateFormula::Gaussian) if energies > products => format!(
             "the energies along the orbit do not quite fit its gradients, which leaves an \
              estimated error of {energies:.1e} and is added after the target was checked. \
@@ -1019,9 +1026,7 @@ impl StoppingBar {
 
     /// The errors the solver did not know when it checked the target.
     fn added_after_the_check(&self) -> f64 {
-        self.products.unwrap_or(0.0)
-            + self.energies.unwrap_or(0.0)
-            + self.force_jump.unwrap_or(0.0)
+        self.products.unwrap_or(0.0) + self.energies.unwrap_or(0.0) + self.force_jump.unwrap_or(0.0)
     }
 
     fn compare(&mut self, target: f64, formula: Option<RateFormula>, status: &str) {
@@ -2481,15 +2486,17 @@ fn run_rows<P: Pes>(
                     };
                     let strict = options.certify.strict;
                     match find(pes, options) {
-                        Err(error) if strict => ForceNoise::of(&error).map_or(Err(error), |noise| {
-                            eprintln!(
+                        Err(error) if strict => {
+                            ForceNoise::of(&error).map_or(Err(error), |noise| {
+                                eprintln!(
                                 "spectral-instanton: strictness = \"certified\" is out of reach at \
                                  {temperature} K: {}",
                                 too_noisy(noise.size, noise.allowed, "accuracy")
                             );
-                            too_noisy_for = Some(noise);
-                            find(pes, production_options(config))
-                        }),
+                                too_noisy_for = Some(noise);
+                                find(pes, production_options(config))
+                            })
+                        }
                         result => result,
                     }
                     .and_then(|mut rate| {
@@ -2791,8 +2798,8 @@ fn run_rows<P: Pes>(
         orbit_limit.push(too_noisy_for);
         report.results.push(record);
     }
-    let any_limited = certified_limit.iter().any(Option::is_some)
-        || orbit_limit.iter().any(Option::is_some);
+    let any_limited =
+        certified_limit.iter().any(Option::is_some) || orbit_limit.iter().any(Option::is_some);
     // The orbits of the family belong to no single row.
     let loosened = WorkflowConfig {
         strictness: Strictness::Production,
@@ -5055,7 +5062,8 @@ fn compared_step_error(
         .rev()
         .find(|points| step_error_products(system.masses.len(), *points) <= budget)
         .unwrap_or(*STEP_ERROR_POINTS.start());
-    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, noise, pairs).map_err(failed)?;
+    let sampled =
+        ln_kappa_step_error(system, beta, orbit, order, points, noise, pairs).map_err(failed)?;
     // The samples miss how errors add up along the propagated columns, and the
     // first grids of the determinant can cancel by accident. Neither has been
     // seen where the other failed.
@@ -8440,7 +8448,10 @@ mod tests {
     }
 
     fn noisy_report(settings: &str, size: f64) -> WorkflowReport {
-        let config = proton(settings);
+        report_on(&mut ColdNoise::new(size, 1), proton(settings))
+    }
+
+    fn report_on<P: Pes + Send>(pes: &mut P, config: WorkflowConfig) -> WorkflowReport {
         let masses_au = crate::coupled_masses();
         let geometry = Geometry {
             symbols: vec!["H".to_string()],
@@ -8450,17 +8461,41 @@ mod tests {
             periodic_axes: [false; 3],
             fixed: vec![false; 2],
         };
-        let mut pes = ColdNoise::new(size, 1);
         let energy = pes.evaluate(&geometry.coordinates_bohr, 1, 2, 0).energy[0];
         let mut report = report_of(measurement_row("ok", None));
         report.results.clear();
         report.strictness = config.strictness;
         let command = WorkflowCommand::Rate;
-        run_generic(&config, command, &geometry, energy, &mut pes, &mut report);
+        run_generic(&config, command, &geometry, energy, pes, &mut report);
         for row in &mut report.results {
             row.stopping_bar.compare(1e-4, row.formula, row.status);
         }
         report
+    }
+
+    /// The products are exact and the noise is far below what an orbit search
+    /// notices. Only the last corrections of the certified orbit show it.
+    #[test]
+    fn a_certified_orbit_that_stops_at_the_error_of_its_forces_leaves_a_rate() {
+        let row = |scatter: f64, salt: u64| {
+            let mut config = proton("strictness = \"certified\"");
+            config.temperatures = vec![80.0];
+            let mut pes = crate::cold::tests::RoughWell::new(scatter, salt);
+            report_on(&mut pes, config).results.remove(0)
+        };
+        let clean = row(0.0, 0);
+        assert_eq!(clean.status, "ok");
+        let exact = clean.ln_kappa.expect("rate");
+        for salt in 0..4 {
+            let row = row(1.0e-11, salt);
+            let bar = &row.stopping_bar;
+            assert_eq!(row.status, NOISE_LIMITED, "{salt}: {:?}", row.refusal);
+            let off = (row.ln_kappa.expect("rate") - exact).abs();
+            assert!(off <= bar.total.expect("bar"), "{salt}: {off:e}");
+            assert_eq!((bar.target_met, bar.force_noise), (Some(false), None));
+            let reason = bar.above_target.as_ref().expect("a reason");
+            assert!(reason.contains("times smaller"), "{reason}");
+        }
     }
 
     /// The report of a `certified` run at 150 K. `quiet` is the distance from

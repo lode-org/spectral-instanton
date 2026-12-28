@@ -1508,10 +1508,14 @@ pub(super) mod tests {
             };
             row.recommended = Some(start);
             settle(&config, &mut row);
-            let rate = super::best(&row).expect("a rate");
-            assert_eq!(rate.ln_kappa, 4.0);
-            assert_eq!(rate.bar, Some(ORBIT + 0.125 + 0.25), "{formula:?}");
-            assert_eq!(rate.numerical, Some(ORBIT + 0.125), "{formula:?}");
+            // The counts of the orbits choose again in the settled row.
+            for _ in 0..2 {
+                let rate = super::best(&row).expect("a rate");
+                assert_eq!(rate.ln_kappa, 4.0);
+                assert_eq!(rate.bar, Some(ORBIT + 0.125 + 0.25), "{formula:?}");
+                assert_eq!(rate.numerical, Some(ORBIT + 0.125), "{formula:?}");
+                settle_counts(&config, &mut row, 0.0);
+            }
         }
     }
 

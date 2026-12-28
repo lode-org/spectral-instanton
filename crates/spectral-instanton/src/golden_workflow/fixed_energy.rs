@@ -9,8 +9,8 @@ use serde::Serialize;
 
 use super::lowest_levels::{SharpLevel, SmoothPart};
 use super::{
-    far_from_exact, joined, no_number, on_a_fine_mesh, path_on, ChannelRecord, Lines, ThermalPaths,
-    FINE_ENOUGH, KCAL_MOL,
+    far_from_exact, joined, no_number, on_a_fine_mesh, path_on, within, ChannelRecord, Lines,
+    ThermalPaths, FINE_ENOUGH, KCAL_MOL, WRONG,
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
@@ -790,15 +790,20 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         |log_probability: f64, density: &Density| exp_certified(log_rate(log_probability, density));
     let log_probability = flux.map(|flux| flux.at.log + ln_certified(2.0 * PI));
     let at_energy = log_probability.zip(exact.as_ref().ok());
-    let at_energy =
-        at_energy.and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact));
+    let at_energy = at_energy.map(|(found, exact)| found - exact);
     let thermal = flux.and_then(|flux| {
         let exact = model.exact_thermal_flux(flux.at.beta, coupling)?;
         let kelvin = 1.0 / (KB_HARTREE * flux.at.beta);
         let rate = format!("the rate at {kelvin:.0} K that this one comes from");
         let found = model.log_internal_flux(&flux.path, flux.at.beta);
-        far_from_exact(&rate, found - exact)
+        Some((rate, found - exact))
     });
+    let close = [at_energy, thermal.as_ref().map(|(_, log_ratio)| *log_ratio)]
+        .into_iter()
+        .flatten()
+        .all(|log_ratio| within(WRONG, log_ratio));
+    let at_energy = at_energy.and_then(|ratio| far_from_exact("the instanton rate", ratio));
+    let thermal = thermal.and_then(|(rate, log_ratio)| far_from_exact(&rate, log_ratio));
     let near = flux.and_then(|flux| near_the_lowest_level(energy / flux.at.spread));
     let next_order = flux.map(|flux| flux.at.next_order);
     let reactant_next_order = density.and_then(|density| density.next_order);
@@ -812,7 +817,11 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         status: match found {
             None => "refused",
             Some(_)
-                if damped && settled && descends(next_order) && descends(reactant_next_order) =>
+                if damped
+                    && settled
+                    && close
+                    && descends(next_order)
+                    && descends(reactant_next_order) =>
             {
                 "ok"
             }

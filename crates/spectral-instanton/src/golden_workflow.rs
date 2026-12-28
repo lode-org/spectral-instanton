@@ -19,6 +19,7 @@ mod diabatic;
 mod fixed_energy;
 mod harmonic_orders;
 mod input_range;
+mod line_check;
 mod line_integral;
 mod line_paths;
 mod lowest_levels;
@@ -775,6 +776,8 @@ const MOST_FAILURES: usize = 2;
 const FEW_STEPS: usize = 20;
 /// Factor to the exact rate, in either direction, above which a row has a warning.
 const FAR_FROM_EXACT: f64 = 1.1;
+/// Factor to the exact rate, in either direction, above which a rate is not `ok`.
+const WRONG: f64 = 1.5;
 
 /// The path on `elements`, and the elements that would resolve it better. A path that is
 /// too coarse for an estimate of its error is a refusal, but tells where to refine.
@@ -917,6 +920,11 @@ fn far_from_exact(rate: &str, log_ratio: f64) -> Option<String> {
     })
 }
 
+/// Whether a rate is within a factor of `limit` of the exact one, by the logarithm of the ratio.
+fn within(limit: f64, log_ratio: f64) -> bool {
+    log_ratio.abs() <= ln_certified(limit)
+}
+
 fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
     let started = Instant::now();
     let beta = 1.0 / (KB_HARTREE * temperature);
@@ -941,11 +949,15 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
     let ratio = |value: f64| exp_certified(value - classical);
     let rate = |value: f64| exp_certified(value - per_second);
     let solved = instanton.as_ref().ok();
+    let log_ratio = log_rate
+        .zip(exact_log_rate)
+        .map(|(found, exact)| found - exact);
+    let close = log_ratio.is_none_or(|log_ratio| within(WRONG, log_ratio));
     GoldenRecord {
         temperature_k: temperature,
         status: match solved {
             None => "refused",
-            Some(_) if returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
+            Some(_) if close && returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
             Some(_) => "approximate",
         },
         integral_over_leading: None,
@@ -965,9 +977,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         gradients: solved.map(|rate| rate.calls.gradients),
         hessians: solved.map(|rate| rate.calls.hessians),
         engine_calls: None,
-        warning: log_rate
-            .zip(exact_log_rate)
-            .and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact)),
+        warning: log_ratio.and_then(|log_ratio| far_from_exact("the instanton rate", log_ratio)),
         refusal: instanton.as_ref().err().map(refusal),
         exact_refusal: exact.as_ref().err().map(refusal),
         classical_refusal: None,

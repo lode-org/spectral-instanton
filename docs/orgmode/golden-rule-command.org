@@ -131,9 +131,9 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | Field                             | Meaning                                                                                          |
 |-----------------------------------+--------------------------------------------------------------------------------------------------|
 | =temperature_k=                   | The temperature.                                                                                 |
-| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, when a molecule comes back to the crossing point, when [[*Paths that merge][paths merge]], when a [[*A branch point in the inverted regime][branch point]] is not under control, when the error bar of an [[*The integral over real time][integral over real time]] is above a factor of 2 or missing, or the integral is that far from the exact rate, when =reach= has a reason or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, when a molecule comes back to the crossing point, when [[*Paths that merge][paths merge]], when a [[*A branch point in the inverted regime][branch point]] is not under control, when the error bar of an [[*The integral over real time][integral over real time]] is above a factor of 2 or missing, or the integral is that far from the exact rate, when the rate can be [[*Distance to the exact rate][far from the exact one]] or a [[*Check of an inverted rate][check of an inverted rate]] fails, when =reach= has a reason or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
 | =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
-| =harmonic_ratio_to_exact=         | For a molecule, instanton over exact rate on its harmonic surfaces, see [[*Error on the harmonic surfaces][there]]. Null for the other models. |
+| =harmonic_ratio_to_exact=         | For a molecule, instanton over exact rate on its harmonic surfaces, see [[*Error on the harmonic surfaces][there]]. For two quadratic states of your own in the inverted regime, the rate over the [[*Check of an inverted rate][exact one]]. Null for the other models. |
 | =ratio_to_classical=              | Instanton rate over the classical rate. Null for a rate without an error because of [[*Noise of the forces][noise]]. |
 | =exact_ratio_to_classical=        | Exact golden-rule rate over the classical rate.                                                  |
 | =rate_per_s=, =exact_rate_per_s=  | Both rates in s⁻¹.                                                                               |
@@ -146,7 +146,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =newton_steps=                    | Newton iterations for the path.                                                                  |
 | =gradients=, =hessians=           | Evaluations of the surfaces without and with a Hessian on the mesh that the rate comes from.     |
 | =engine_calls=                    | Every call of the engines in this row, only for a molecule with engines.                         |
-| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that [[*Paths that merge][paths merge]], that a [[*A branch point in the inverted regime][branch point]] may be near, that [[*Noise of the forces][noise of the forces]] leaves no error, that a molecule is [[*Linear molecules][almost linear]], or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
+| =warning=                         | Null, or why the rate is less certain than its status says: how many times the exact rate it is, see [[*Distance to the exact rate][below]], that a [[*Check of an inverted rate][check of an inverted rate]] was not possible, that [[*Paths that merge][paths merge]], that a [[*A branch point in the inverted regime][branch point]] may be near, that [[*Noise of the forces][noise of the forces]] leaves no error, that a molecule is [[*Linear molecules][almost linear]], or what the harmonic surfaces of a molecule show, see [[*Warnings of a molecule][there]]. Several reasons stand one after the other, with a semicolon between them. |
 | =refusal=                         | Null, or the kind and the reason of a missing instanton rate. A rate above 10³⁰⁸ s⁻¹ is missing with the kind =no-number=. |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
@@ -222,11 +222,11 @@ The instanton takes the correlation function for a Gaussian in real time. In the
 | 2.4                  | $7.7 \times 10^{8}$  | 1.12                      |
 | 2.8                  | $5.3 \times 10^{8}$  | 0.77                      |
 
-The path is good in all these rows, so =ln_rate_error= is small and =status= is =ok=. A row has a =warning= with the ratio when the two rates differ by more than a factor of 1.1 in either direction. Take the exact rate then. The next order of the integral over time does not repair the instanton here.
+The path is good in all these rows, so =ln_rate_error= is small. A row has a =warning= with the ratio when the two rates differ by more than a factor of 1.1 in either direction, and =status= is =approximate= above a factor of 1.5. Take the exact rate then. The next order of the integral over time does not repair the instanton here.
 
-A row without an exact rate has no such check. A molecule never has one, and its stiff vibrations can have the same effect in the inverted regime. It has [[*Warnings of a molecule][checks of its own]] on its harmonic surfaces.
+A molecule never has an exact rate, and its stiff vibrations can have the same effect in the inverted regime. It has [[*Warnings of a molecule][checks of its own]] on its harmonic surfaces. Two states of your own in more than one coordinate have a [[*Check of an inverted rate][check on a line]] in the inverted regime. In the normal regime a row without an exact rate has no such check.
 
-The bath has no exact rate at a fixed energy. The =warning= there compares the two thermal rates at =stationary_temperature_k=, and the rate at the energy is off by almost the same factor.
+The bath has no exact rate at a fixed energy. The =warning= and =status= there compare the two thermal rates at =stationary_temperature_k=, and the rate at the energy is off by almost the same factor.
 
 * Rates at a fixed energy
 The configuration =crates/spectral-instanton/examples/config/golden-rule-lines.toml= is a light particle at the crossing of two lines, at three energies below the crossing:
@@ -727,7 +727,7 @@ The example is =approximate= for this reason: it has only six vibrations, and 99
 
 The integral needs no engine calls, also where the path on the quadratic surfaces needs a finer mesh, except for a [[*A second crossing][second crossing]] and for a product that bends down. For a molecule of five atoms it takes about 0.01 to 0.02 s for each crossing point and temperature. The time grows with the number of vibrations and with the span of their frequencies. With quadratic surfaces and vibrations from 30 to 3300 cm⁻¹ it is about 30 % of the run: 2 of 7 s for 30 vibrations, and 13 of 46 s for 66, on one thread.
 
-A molecule can be in the inverted regime too. Both surfaces then rise in the same direction at the crossing point, and =product_time_fraction= is below 0, or above 1 where the reactant is the steeper one. A rate at a fixed energy is refused there, because it needs slopes of opposite sign.
+A molecule can be in the inverted regime too. Both surfaces then rise in the same direction at the crossing point, and =product_time_fraction= is below 0, or above 1 where the reactant is the steeper one. =status= is then =ok= only when =harmonic_ratio_to_exact= is known and within a factor of 1.5 of one. With engines it is always =approximate=. Their wells need not be harmonic, which can take the rate far from the exact one in this regime, and the command does not ask the engine for it. A rate at a fixed energy is refused there, because it needs slopes of opposite sign.
 
 ** A second crossing
 A product that bends down at the crossing point has a harmonic surface that falls on both sides. On the side of the reactant it can meet the reactant again, often close to its minimum. The integral over the time then belongs to the path of that second crossing, and says nothing about the path of the first one. The two rates can differ by many orders of magnitude. A singularity of the correlation function lies between the paths.
@@ -804,7 +804,7 @@ product = "repulsive"
 | =couplings=      | The coupling of the two states in =between=, in either order.                                        |
 | =crossings_bohr= | A point near each lowest crossing of the two states.                                                 |
 
-The command moves each point to the minimum or to the lowest crossing next to it, and =states= in the report has where it ends, with the frequencies of the reactant and the height and the coupling of each crossing. The rate is the sum over the wells and the crossings that the file has. A well or a crossing that is not in the file is not in the rate. A crossing behind an inverted one, where the product is again below the reactant, is not added: its path has the rate of the inverted one once more.
+The command moves each point to the minimum or to the lowest crossing next to it, and =states= in the report has where it ends, with the frequencies of the reactant and the height and the coupling of each crossing. The rate is the sum over the wells and the crossings that the file has. A well or a crossing that is not in the file is not in the rate. A crossing behind an inverted one, where the product is again below the reactant, is not added: its path has the rate of the inverted one once more. A =warning= says so when the states cross at a lower energy on the straight line from a well to a crossing of the file, also in a refused row. Without an exact rate =status= is then =approximate=. A lower crossing away from these lines is not found.
 
 A normal mode with the wavenumber $\tilde\nu$ in units of $\sqrt{\mathrm{u}}\,\mathrm{bohr}$ is a coordinate with the mass 1 and the coefficient $\frac{1}{2} \cdot 1822.888 \cdot (4.55634 \times 10^{-6}\, \tilde\nu)^2$.
 
@@ -946,6 +946,17 @@ with the levels $\phi_n$ of the whole reactant state and the product $\psi_E$ no
 
 The hydrogen atom is in its lowest level at 300 K. The well is far from harmonic over the width of this level, and the instanton does not contain it. The row has a =warning=.
 
+** Check of an inverted rate
+In the inverted regime the path has a negative time on one state, and the harmonic width around it says little about an anharmonic well. The rate can then be far from the exact one although =ln_error= is small. In a soft well with one added vibration it is 0.21 times the exact rate at 526 K.
+
+In one coordinate the exact rate shows this. When both states are quadratic and the coupling is constant, the integral of the correlation function over the time is known in any number of coordinates. The rate over this integral is =harmonic_ratio_to_exact=, and =status= is =approximate= above a factor of 1.5. A product that holds the system brings the function back at later times. The integral ends with the first decay, because the instanton has only the first pass through the crossing. When the function does not die out, there is no such integral.
+
+For all other states in more than one coordinate the command takes the straight line, in mass-weighted coordinates, from the well to the hop. The two states on this line are a model in one coordinate with an exact rate and an instanton rate. Their ratio is =instanton_over_exact_on_line= in =paths=. When the other coordinates are not coupled to the line, the ratio is that of the whole model. Other wells on the line are part of both rates when they are deep enough for a level. A product that turns back behind the reactant goes on along its tangent there, because the reaction leaves the line in another coordinate. In deep tunnelling the exact rate is lost in rounding errors. The ratio is then that of the lowest of a few higher temperatures, up to twice the temperature of the row, that has both rates.
+
+=status= is =approximate= when this ratio is more than a factor of 1.35 away from one, and a =warning= names the ratio from a factor of 1.1. The limit is below the 1.5 of an exact rate because coupled coordinates add an error of their own, which the line does not see. With strong coupling between the coordinates the line finds only about half of the wrong rates and also marks some right ones.
+
+When the integral or the line that a row needs gives no ratio, =status= is =approximate= and the =warning= says why. The ratio is a check and not a correction, so the command does not multiply the rate by it.
+
 ** Paths
 =paths= in a row has one entry for each path from a well through a crossing, and one for a well without a path:
 
@@ -956,6 +967,7 @@ The hydrogen atom is in its lowest level at 300 K. The well is far from harmonic
 | =turning_reactant_bohr=, =turning_product_bohr=         | Where it turns on either state.                                |
 | =rate_per_s=, =ln_error=, =action=, =product_time_fraction= | Those of this path.                                        |
 | =branch_point=                                          | Only next to a [[*A branch point in the inverted regime][branch point]], see there. |
+| =instanton_over_exact_on_line=                          | Only for a path with a [[*Check of an inverted rate][check of an inverted rate]]. |
 | =refusal=                                               | Null, or why this path has no rate. The row is then refused too, except for the kind =no-path=. |
 
 A row with more than one path has no =action= and no =product_time_fraction= of its own. CSV has the sum only.

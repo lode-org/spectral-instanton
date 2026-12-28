@@ -13,13 +13,15 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, l
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};
+use super::correlation::Correlation;
 use super::harmonic_orders::{harmonic_orders, HarmonicOrders};
+use super::line_check::Line;
 use super::line_integral::{beside_barrier, integral_over_leading};
 use super::line_paths::{CrossingLines, LinePath, OnLine};
 use super::real_time::{RealTime, Taken, TimeIntegral, TimeIntegralRecord, Unsure};
 use super::{
-    far_from_exact, instanton, is_normal, joined, refused, start_share, GoldenRecord, ThermalPaths,
-    INVERSE_CM, KCAL_MOL,
+    far_from_exact, instanton, is_normal, joined, refused, start_share, within, GoldenRecord,
+    ThermalPaths, FAR_FROM_EXACT, INVERSE_CM, KCAL_MOL, WRONG,
 };
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig};
@@ -47,6 +49,10 @@ const COUPLING_CHANGE: f64 = 0.5;
 /// rates within 10 % of the exact ones had 0.92 to 1.19. Those that had less than 0.9 were 1.10 to
 /// 2.2 times the exact rate, and those that had more than 1.2 were 0.54 to 0.77 times it.
 const STEEPEST_DESCENT: RangeInclusive<f64> = 0.9..=1.2;
+
+/// Factor to the exact rate on the line, in either direction, above which an inverted rate is not
+/// `ok`. It is smaller than [`WRONG`], since coupled coordinates add an error of their own.
+const WRONG_ON_LINE: f64 = 1.35;
 
 /// The warning where the integral over the energy cannot be compared.
 const UNCHECKED: &str = "the crossing is next to a barrier of the reactant, and the straight \
@@ -123,6 +129,10 @@ pub struct PathRecord {
     /// branch point of the flux correlation function.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_point: Option<BranchRecord>,
+    /// For an inverted path in more than one coordinate: the instanton rate over the exact rate
+    /// on the straight line from the minimum of the reactant to the hop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instanton_over_exact_on_line: Option<f64>,
     pub refusal: Option<Refusal>,
 }
 
@@ -182,8 +192,12 @@ impl Deref for Diabatic {
 
 impl Diabatic {
     pub fn read(masses_amu: &[f64], states: &StatesConfig) -> Result<Self, SiError> {
+        Self::of_states(DiabaticStates::read(masses_amu, states)?)
+    }
+
+    pub(super) fn of_states(model: DiabaticStates) -> Result<Self, SiError> {
         let mut read = Self {
-            model: DiabaticStates::read(masses_amu, states)?,
+            model,
             frequencies: Vec::new(),
         };
         // The frequencies do not depend on the temperature.
@@ -356,6 +370,7 @@ impl Diabatic {
                 minima.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             ],
             crossing: heights.fold(f64::NEG_INFINITY, f64::max),
+            product_within: None,
         }
         .log_rate(beta)
     }
@@ -569,6 +584,16 @@ impl Diabatic {
             .collect()
     }
 
+    /// `ln k` through the first crossing, without the integral over the energy.
+    ///
+    /// The line check compares this instanton with the exact rate on that line. Inverted crossings
+    /// stay in the sum: this is not the row, which can replace them by the integral over real time.
+    pub(super) fn log_rate_of_paths(&self, beta: f64) -> Result<f64, SiError> {
+        let paths = self.paths_through(0, &self.lines(0), beta);
+        let direct = [false];
+        Ok(Total::of(&paths, &direct, None, self.log_partition(beta)?)?.log)
+    }
+
     pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -723,16 +748,37 @@ impl Diabatic {
         };
         let log_rate = found.map(|total| total.log + correction - per_second);
         let rate = log_rate.map(exp_certified);
-        let far = log_rate
+        let log_ratio = log_rate
             .zip(exact.as_ref().ok())
-            .and_then(|(found, exact)| {
-                let rate = match (any_inverted, inverted.contains(&false)) {
-                    (false, _) => "the instanton rate",
-                    (true, false) if !of_path => "the rate of the integral over real time",
-                    (true, _) => "the rate",
-                };
-                far_from_exact(rate, found + per_second - exact.log_rate)
-            });
+            .map(|(found_rate, exact)| found_rate + per_second - exact.log_rate);
+        let far = log_ratio.and_then(|log_ratio| {
+            let rate = match (any_inverted, inverted.contains(&false)) {
+                (false, _) => "the instanton rate",
+                (true, false) if !of_path => "the rate of the integral over real time",
+                (true, _) => "the rate",
+            };
+            far_from_exact(rate, log_ratio)
+        });
+        // The check judges the instanton. The row can already have replaced it by the integral
+        // over real time, so the comparison uses the sum of the paths.
+        let checked = match (found.is_some(), &exact) {
+            (true, Err(_)) => {
+                let direct = vec![false; self.crossings.len()];
+                match partitions
+                    .as_ref()
+                    .ok()
+                    .and_then(|[_, all]| Total::of(&paths, &direct, None, *all).ok())
+                {
+                    Some(total) => self.inverted_check(&paths, &total, beta),
+                    None => InvertedCheck::default(),
+                }
+            }
+            _ => InvertedCheck::default(),
+        };
+        let lower = self.lower_crossing();
+        let close = log_ratio.map_or(checked.good && lower.is_none(), |log_ratio| {
+            within(WRONG, log_ratio)
+        });
         let shown = partitions.as_ref().ok().map(|[_, all]| *all);
         let shown = shown.filter(|_| time_integral.is_some() || found.is_some());
         let exact_rate = exact.as_ref().ok();
@@ -749,7 +795,7 @@ impl Diabatic {
                 None => "refused",
                 Some(_) => {
                     let doubts = [&warning, &unclear, &wide, &doubtful];
-                    match missed.is_none() && doubts.into_iter().all(Option::is_none) {
+                    match missed.is_none() && close && doubts.into_iter().all(Option::is_none) {
                         true => "ok",
                         false => "approximate",
                     }
@@ -757,7 +803,7 @@ impl Diabatic {
             },
             integral_over_leading: ratio,
             correlation_return: None,
-            harmonic_ratio_to_exact: None,
+            harmonic_ratio_to_exact: checked.harmonic,
             ratio_to_classical: over_classical(rate),
             exact_ratio_to_classical: over_classical(exact_rate),
             rate_per_s: rate,
@@ -776,9 +822,17 @@ impl Diabatic {
             hessians: count(|path| path.calls.hessians),
             engine_calls: None,
             warning: joined(
-                [warning, unclear, doubtful, wide, far]
-                    .into_iter()
-                    .flatten(),
+                [
+                    warning,
+                    unclear,
+                    doubtful,
+                    wide,
+                    far,
+                    checked.warning,
+                    lower,
+                ]
+                .into_iter()
+                .flatten(),
             ),
             refusal: total.as_ref().err().map(refused),
             exact_refusal: exact.as_ref().err().map(|error| Refusal {
@@ -787,7 +841,7 @@ impl Diabatic {
             }),
             classical_refusal: classical.as_ref().err().map(refused),
             channels: None,
-            paths: Some(self.records(&paths, shown, beta)),
+            paths: Some(self.records(&paths, shown, &checked.on_line, beta)),
             time_integral: time_integral.map(|found| {
                 let log_unit = partitions.as_ref().ok().map(|[_, all]| all + per_second);
                 TimeIntegralRecord::new(&found, log_unit, beta)
@@ -798,8 +852,132 @@ impl Diabatic {
         .with_a_number()
     }
 
-    fn records(&self, paths: &[Found], log_partition: Option<f64>, beta: f64) -> Vec<PathRecord> {
-        let record = |path: &Found| {
+    /// `ln` of the rate over the exact one, when both states are quadratic and the coupling does
+    /// not change. The integral of the correlation function over the time is then known in any
+    /// number of coordinates.
+    fn log_ratio_of_quadratic_states(&self, total: &Total, tau: f64, beta: f64) -> Option<f64> {
+        if !self.is_harmonic() {
+            return None;
+        }
+        let scaled = |state: &Polynomial| -> Option<(f64, Vec<f64>, Vec<f64>)> {
+            let local = state.local(&self.minimum);
+            let hessian = mass_weighted(&local.hessian, &self.masses).ok()?;
+            let gradient = per_root_mass(&local.gradient, &self.masses);
+            Some((local.energy, gradient, row_major(&hessian)))
+        };
+        let scaled = [scaled(&self.states[0])?, scaled(&self.states[1])?];
+        let surfaces = scaled.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
+        let correlation = Correlation::new(surfaces, beta).ok()?;
+        let coupling = ln_certified(self.coupling.energy(&self.minimum).abs());
+        let exact = correlation.log_first_pass(beta - tau)? + 2.0 * coupling;
+        Some(total.log + total.log_partition - exact)
+    }
+
+    /// Compares the inverted paths with the exact rate of quadratic states, or each of them with
+    /// the exact rate on a line, see [`Line`].
+    fn inverted_check(&self, paths: &[Found], total: &Total, beta: f64) -> InvertedCheck {
+        let solved = paths.iter().filter_map(Found::solved);
+        let inverted = solved.filter(|path| !(0.0..=beta).contains(&path.orbit.tau()));
+        let Some(largest) =
+            inverted.max_by(|a, b| a.log_rate_times_zr.total_cmp(&b.log_rate_times_zr))
+        else {
+            return InvertedCheck::default();
+        };
+        let tau = largest.orbit.tau();
+        if let Some(log_ratio) = self.log_ratio_of_quadratic_states(total, tau, beta) {
+            return InvertedCheck {
+                good: within(WRONG, log_ratio),
+                warning: far_from_exact("the instanton rate", log_ratio),
+                harmonic: Some(exp_certified(log_ratio)),
+                on_line: Vec::new(),
+            };
+        }
+        if self.is_harmonic() {
+            return InvertedCheck {
+                good: false,
+                warning: Some(
+                    "the rate is in the inverted regime, where it can be far from the exact one, \
+                     and the check with the integral over the time was not possible: the \
+                     correlation function of the quadratic states does not die out"
+                        .to_string(),
+                ),
+                ..InvertedCheck::default()
+            };
+        }
+        let mut check = InvertedCheck {
+            on_line: vec![None; paths.len()],
+            ..InvertedCheck::default()
+        };
+        // The exact rate over the instanton rate, with the paths of the normal regime as exact.
+        let mut parts = Vec::with_capacity(paths.len());
+        let mut unchecked = 0.0;
+        for (place, path) in paths.iter().enumerate() {
+            let Some(rate) = path.solved() else { continue };
+            let share = exp_certified(rate.log_rate_times_zr - total.log_partition - total.log);
+            if (0.0..=beta).contains(&rate.orbit.tau()) {
+                parts.push(share);
+                continue;
+            }
+            let line = Line::new(self, self.minimum(path.well), rate.orbit.hop());
+            match line.and_then(|line| line.log_ratio(beta)) {
+                Ok(log_ratio) => {
+                    parts.push(share * exp_certified(-log_ratio));
+                    check.on_line[place] = Some(exp_certified(log_ratio));
+                }
+                Err(_) if unchecked + share <= SMALL_SHARE => {
+                    unchecked += share;
+                    parts.push(share);
+                }
+                Err(error) => {
+                    check.good = false;
+                    check.warning = Some(format!(
+                        "the rate is in the inverted regime, where it can be far from the exact \
+                         one, and the check on a line was not possible: {error}"
+                    ));
+                    return check;
+                }
+            }
+        }
+        let log_ratio = -ln_certified(exact_sum_f64(&parts));
+        check.good = within(WRONG_ON_LINE, log_ratio);
+        check.warning = (!within(FAR_FROM_EXACT, log_ratio)).then(|| {
+            format!(
+                "the rate is in the inverted regime, and on the straight line from the minimum of \
+                 the reactant to the hop the instanton rate is {:.2} times the exact one",
+                exp_certified(log_ratio)
+            )
+        });
+        check
+    }
+
+    /// The warning for a crossing that the file does not have and that is lower than its lowest
+    /// one. It is looked for on the lines from the minima to the crossings of the file only.
+    fn lower_crossing(&self) -> Option<String> {
+        let heights = self.crossings.iter().map(|x| self.states[0].energy(x));
+        let named = heights.fold(f64::INFINITY, f64::min);
+        let ways = (self.crossings.iter()).flat_map(|x| self.minima().map(move |well| (well, x)));
+        let lines = ways.filter_map(|(well, x)| Line::new(self, well, x).ok());
+        let lowest = lines
+            .filter_map(|line| line.lower_crossing())
+            .min_by(f64::total_cmp)?;
+        (lowest < named - 1e-3 * KCAL_MOL).then(|| {
+            format!(
+                "the states also cross at {:.2} kcal/mol, below the crossing of the file at {:.2} \
+                 kcal/mol, and the rate through that crossing is not in this one",
+                lowest / KCAL_MOL,
+                named / KCAL_MOL
+            )
+        })
+    }
+
+    fn records(
+        &self,
+        paths: &[Found],
+        log_partition: Option<f64>,
+        on_line: &[Option<f64>],
+        beta: f64,
+    ) -> Vec<PathRecord> {
+        let record = |(place, path): (usize, &Found)| {
             let found = path.solved();
             let orbit = found.map(|path| &path.orbit);
             PathRecord {
@@ -818,6 +996,7 @@ impl Diabatic {
                 branch_point: found
                     .and_then(LobattoGoldenRate::branch_crossing)
                     .map(|crossing| BranchRecord::new(crossing, beta)),
+                instanton_over_exact_on_line: on_line.get(place).copied().flatten(),
                 refusal: match &path.rate {
                     Some(rate) => rate.as_ref().err().map(refused),
                     None => Some(Refusal {
@@ -828,7 +1007,28 @@ impl Diabatic {
                 },
             }
         };
-        paths.iter().map(record).collect()
+        paths.iter().enumerate().map(record).collect()
+    }
+}
+
+/// How far the inverted paths of a row can be trusted.
+struct InvertedCheck {
+    good: bool,
+    warning: Option<String>,
+    /// Rate over exact rate when the states are quadratic.
+    harmonic: Option<f64>,
+    /// Instanton rate over exact rate on the line of each path, where it was calculated.
+    on_line: Vec<Option<f64>>,
+}
+
+impl Default for InvertedCheck {
+    fn default() -> Self {
+        Self {
+            good: true,
+            warning: None,
+            harmonic: None,
+            on_line: Vec::new(),
+        }
     }
 }
 

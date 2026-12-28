@@ -2401,7 +2401,9 @@ impl Molecule {
                     log: flux.at.log + ln_certified(2.0 * PI),
                     error: flux
                         .error()
-                        .map(|error| loose.iter().fold(error, |sum, part| sum + part) + near_line.ln_error())
+                        .map(|error| {
+                            loose.iter().fold(error, |sum, part| sum + part) + near_line.ln_error()
+                        })
                         .filter(|error| error.is_finite()),
                     noise,
                     beta: flux.at.beta,

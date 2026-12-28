@@ -631,7 +631,10 @@ fn a_configuration_that_cannot_be_used_exits_two_and_says_why() {
     let output = any_coupling(&path, &[]);
     assert_eq!(output.status.code(), Some(2));
     let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(errors.contains("spin-boson and diabatic"), "{errors}");
+    assert!(
+        errors.contains("spin-boson, diabatic and molecule"),
+        "{errors}"
+    );
 }
 
 #[test]

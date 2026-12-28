@@ -848,7 +848,7 @@ It is the default for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =
 - *The orbit is held to the same residual.* The interpolated Hessian steers the search. The residual of the orbit is made of true gradients, and its limit is that of ="direct"=.
 - *The stiffness of the shift is checked on the surface.* In the cold an orbit consists of two jumps, and shifting them against each other costs almost nothing, so the residual does not show a shift. Before an orbit is accepted, one Hessian-vector product of the surface along the whole path has to confirm the stiffness that the interpolated Hessians give to the shift. If it does and the orbit is still too far away, the search takes another step. If it does not, the Hessians are measured once more on that path. If they still disagree, the stiffness is measured on the surface and the shift is corrected with it. An orbit whose shift stays open is refused, and the search is repeated with ="direct"=. The last stage of the search moves the orbit by very little. It uses the answer of the surface once more, with the change that the interpolated Hessians tell, as long as that change is below a tenth. The products of the check are in =evaluations.orbit_hvps=. A path that a reflection of the surface maps onto itself cannot have the shift, and the search keeps to such paths where it finds the reflection.
 - *A refused search is repeated with ="direct"=.* The row then has =evaluations.orbit_fallback= with the reason, and the calls of both searches are counted. A refusal is therefore always the one of ="direct"=, but it takes longer.
-- *An orbit with further negative modes starts another search.* The search follows one path from the crossover down. It can stay on a symmetric path after a bent orbit has split off, land beside the orbit, or stop. A search with ="direct"= that ends so is followed by one from temperature to temperature, which leaves each further negative mode in the direction where the action falls. It also follows a search with =orbit = "direct"= in the configuration. A row whose orbit it finds has the first refusal in =evaluations.orbit_fallback=, and it takes about twenty times the calls of an undisturbed search in the molecules that were tested. With =bend_integral= or =[internal_rotation]= the integral over the soft mode comes first, because it starts from the unstable orbit. This search follows only where the integral gives no rate.
+- *An orbit with further negative modes starts another search.* The search follows one path from the crossover down. It can stay on a symmetric path after a bent orbit has split off, land beside the orbit, or stop. A search with ="direct"= that ends so is followed by one from temperature to temperature, which leaves each further negative mode in the direction where the action falls. It also follows a search with =orbit = "direct"= in the configuration. A row whose orbit it finds has the first refusal in =evaluations.orbit_fallback=, and it takes about twenty times the calls of an undisturbed search in the molecules that were tested. With =bend_integral= or =[internal_rotation]= the integral over the soft mode comes first, because it starts from the unstable orbit. This search follows only where the integral gives no rate. A doubly degenerate soft bend is left to that integral. The orbit that it finds can be bent beside a straight saddle, or straight beside a bent one. =straightening= in [[file:output.org][the row]] says how far the bend moves such a rate.
 - *The integrals keep ="direct"=.* The integral over the soft bend and the integral over an internal rotation solve orbits of their own, and those searches ask the surface for every product.
 - *The search measures the noise of the forces.* An SCF that stops at a limit leaves an error that jumps from one point of the path to the next. The search reads its size from the forces on the path, without further calls, and does not take a difference of forces below ten times that size for curvature. An error that changes smoothly along the path looks like the surface itself: neither this nor any other check of the program can see it, and it goes into the rate, so converge the SCF to =thresh 1e-7= in NWChem, or as tightly in another code.
 - *The gain grows when the temperature falls.* The table counts the search on H + CH4 in gradients, with two gradients for a Hessian-vector product.
@@ -3153,6 +3153,20 @@ $\kappa_G$ comes from the same solver as every other rate of the command. The tw
 
 The condition for bent stationary points, $9\gamma^2 \ge 16\kappa\lambda$, and the plane integral of the quartic form are those of the soft-doublet section of [[https://arxiv.org/abs/2612.20344][arXiv:2612.20344]].
 
+* An orbit that straightens
+A bent molecule has three rotations and a straight one has two, with one vibration more. Where the orbit has another shape than the saddle, each has its own rotations and vibrations in the rate, and the ratio of the rotational partition functions keeps a factor $\sqrt{2\pi/\beta}$ or its inverse.
+
+At the temperature where the orbit straightens, the harmonic rate is infinite from both sides: the bend has no curvature there. The integral over the bend is finite. With the amplitude $r$ of the bend in its two directions and all else relaxed, the action is $S_0 + a r^2/2 + b r^4$, and with $D = a^2/(16 b)$ the integral adds to $\ln\kappa$
+
+\[
+\ln\frac{1 + \operatorname{erf}\sqrt{D}}{2} \quad (a < 0,\ \text{bent orbit}), \qquad
+\ln\!\left[\sqrt{\pi D}\, e^{D} \operatorname{erfc}\sqrt{D}\right] \quad (a > 0,\ \text{straight orbit}).
+\]
+
+For a bent orbit $D$ is the action that the bend saves, an eighth of the curvature along the bend times the squared amplitude. For a straight one $b$ comes from the force on a path that is held at the bend where the action has risen by one.
+
+This leaves out how the determinant of the other modes changes along the bend, so the recommended rate adds the size of the shift to its bar. For twelve such pairs of random three-atom molecules it was compared with an integral on a ring of 64 beads that has the determinant at every bend. The harmonic rates are up to 6.1 above that integral, and the moved ones lie within 0.33 of it. Where a second bend is almost as soft as the first the error can be larger than the shift: on a model surface the moved rate was 1.1 too low, with a shift of $-0.3$. A bend whose action falls below the harmonic one ($b < 0$) by more than a first order of 0.3 has no such integral and is refused.
+
 * A rate integrated over an internal rotation
 In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.
 
@@ -3685,6 +3699,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =plain_refusal= | object or null | Why a row with a uniform rate has no plain one. |
 | =bend=          | object or null | The integrated and the Gaussian rate, compared. |
 | =bend_estimate= | object or null | How far the bend would move the plain rate.     |
+| =straightening= | object         | Only where one of the orbit and the saddle is straight and the other bent: how far the bend moves the plain rate. |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
@@ -3767,6 +3782,17 @@ Below the crossover the estimate follows the bend in one direction on a ring of 
 
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
+** =straightening=
+A saddle can be straight while its orbit is bent, or bent while its orbit is straight. The plain rate then has the rotations of each. It is infinite at the temperature where the orbit straightens, because the bend has no curvature there. The row has this object only in such a case.
+
+| Field         | Meaning                                                                                                                     |
+|---------------+-----------------------------------------------------------------------------------------------------------------------------|
+| =shift=       | What the integral over the bend adds to =ln κ=, from the action along the bend. Null when it was refused.                    |
+| =evaluations= | Gradients, products and whole Hessians that it took.                                                                        |
+| =refusal=     | Why there is no shift. The recommended rate then has no bar, and =warning= says so.                                          |
+
+=recommended= has the shift and adds its size to the bar. [[file:method.org][The method page]] has the formula and its error. Such a pair has a rate with =route = "chirped"= only, and only where neither =bend_integral= nor =[internal_rotation]= is on. =anharmonic= is refused there.
+
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -3774,6 +3800,8 @@ At and above the crossover the path rests at the saddle. The shift is then the i
 | =ln_kappa= | The value of that formula.                                                                                                                                                             |
 | =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the plain one then.         |
 | =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |
+
+Where the orbit and the saddle are not both straight or both bent, the rate that is chosen below is moved by the =shift= of =straightening=. It is then =bend-integrated= or =uniform-bend-integrated=, and its =bar= is wider by the size of the shift.
 
 The uniform rate is recommended at and above the crossover, where the plain one was refused or does not follow the orbits farther below the crossover, and wherever the two differ by more than a tenth of the bar. The part =uniform.bar.zero_point_push= is left out of the bar in this comparison and in those below, so it changes no choice. Colder than that they are the same rate, and the plain one is recommended. Its =bar= is then the bar of the uniform rate plus the difference.
 
@@ -3793,6 +3821,8 @@ A saddle or a reactant that is almost linear has a warning too, see [[file:limit
 Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set where the error of the products is unknown, see [[*=stopping_bar=][stopping_bar]]. It is also set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
 
 At and above the crossover the warning is set where the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.
+
+Where the orbit and the saddle are not both straight or both bent and =straightening= has no =shift=, the warning gives the reason. The rate is then too high close to the temperature where the orbit straightens, and nothing measures by how much.
 
 Just above the temperature where the orbit splits, two counts of its negative modes can disagree. The integral is then refused with both routes, and the rate that is left diverges; the warning says so. Below that temperature only =route = "chirped"= integrates over an internal rotation.
 
@@ -3894,7 +3924,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 Where the plain rate was refused every field in this object is null.
 
 ** =total_evaluations=
-The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate= and =internal_rotation=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
+The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening= and =internal_rotation=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
 
 | Field                    | Meaning                                                                                                                                       |
 |--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|

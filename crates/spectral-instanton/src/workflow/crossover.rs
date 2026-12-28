@@ -310,6 +310,19 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         return None;
     }
     let formula = row.recommended.as_ref().map(|best| best.formula);
+    if let (Some(best), Some(_)) = (&row.recommended, straightening_shift(row)) {
+        let numerical = match (best.formula, &row.uniform) {
+            (Formula::Uniform | Formula::UniformBendIntegrated, Some(uniform)) => {
+                uniform.bar.numerical
+            }
+            _ => row.stopping_bar.total,
+        };
+        return Some(Estimate {
+            ln_kappa: best.ln_kappa,
+            bar: best.bar,
+            numerical,
+        });
+    }
     let (ln_kappa, numerical) = match (formula, &row.uniform, over_soft_mode(row)) {
         (Some(Formula::Uniform), Some(uniform), _) => (uniform.ln_kappa?, uniform.bar.numerical),
         (
@@ -629,7 +642,7 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
                  {shift:.2} here; bend_integral = true gives that rate"
             );
         }
-        row.recommended = Some(best);
+        row.recommended = Some(or_straightened(row, best));
     }
     row.warning = soft_mode_warning(config, row);
     charge_products(row);
@@ -667,6 +680,47 @@ fn forget_bars(row: &mut RateRecord) {
         Some(other) => format!("{unknown}. {other}"),
         None => unknown,
     });
+}
+
+fn straightening_shift(row: &RateRecord) -> Option<f64> {
+    row.straightening.as_ref()?.shift
+}
+
+/// Beside a saddle of another shape both harmonic rates diverge where the orbit
+/// straightens. The integral over the bend does not, and the size of what it
+/// changes is taken for its error.
+fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
+    let Some(straightening) = &row.straightening else {
+        return best;
+    };
+    let Some(shift) = straightening.shift else {
+        let reason = straightening.refusal.as_deref().unwrap_or("");
+        return Recommendation {
+            bar: None,
+            reason: format!(
+                "{}. The orbit and the saddle are not both straight or both bent, and nothing \
+                 measures how far the bend moves this rate: {reason}",
+                best.reason
+            ),
+            ..best
+        };
+    };
+    Recommendation {
+        formula: match best.formula {
+            Formula::Plain => Formula::BendIntegrated,
+            Formula::Uniform => Formula::UniformBendIntegrated,
+            other => other,
+        },
+        ln_kappa: best.ln_kappa + shift,
+        bar: best.bar.map(|bar| bar + shift.abs()),
+        zero_point_push: best.zero_point_push,
+        reason: format!(
+            "the orbit and the saddle are not both straight or both bent. The harmonic rate \
+             diverges at the temperature where the orbit straightens, and the integral over the \
+             bend moves it by {shift:.2}, which the bar contains. Without that, {}",
+            best.reason
+        ),
+    }
 }
 
 /// How far the integral over the soft mode of the row moves its plain rate.
@@ -835,6 +889,14 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Option<String
                  temperature"
             )
         });
+    }
+    if let Some(straightening) = &row.straightening {
+        let reason = straightening.refusal.as_deref()?;
+        return Some(format!(
+            "the orbit and the saddle are not both straight or both bent, and the integral over \
+             the bend was refused: {reason}. Close to the temperature where the orbit straightens \
+             this rate is too high, without limit, and the bar does not contain that"
+        ));
     }
     if let Some(bend) = row.bend_estimate.as_ref().filter(|_| row.bend.is_none()) {
         return left_out(bend, allowed(row.recommended.as_ref()));
@@ -1019,7 +1081,7 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{refused, BendSummary, RotationSummary};
+    use super::super::{refused, BendSummary, RotationSummary, StraighteningSummary};
     use super::*;
 
     pub(in crate::workflow) fn row(plain: f64, integrated: f64) -> RateRecord {
@@ -1146,6 +1208,53 @@ pub(super) mod tests {
         let warning = warning.expect("the shift is left out");
         assert!(warning.contains("by -1.00"), "{warning}");
         assert!(settled(1.95, true).2.is_none());
+    }
+
+    #[test]
+    fn a_bend_beside_a_saddle_of_another_shape_moves_the_rate_and_widens_its_bar() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [300.0]
+                bend_integral = false
+                [system]
+                name = "bend"
+                molecule = true
+                [pes]
+                kind = "cbe"
+                library = "libcbe.so"
+            "#,
+        )
+        .expect("config");
+        let settled = |formula, shift: Option<f64>| {
+            let mut row = row(2.0, 2.0);
+            row.bend = None;
+            row.straightening = Some(StraighteningSummary {
+                shift,
+                refusal: shift.is_none().then(|| "no bend".to_string()),
+                ..StraighteningSummary::default()
+            });
+            row.recommended = Some(best(formula, 2.0));
+            settle(&config, &mut row);
+            let rate = super::best(&row).expect("a rate");
+            let recommended = row.recommended.expect("rate");
+            assert_eq!(rate.ln_kappa, recommended.ln_kappa);
+            assert_eq!(rate.bar, recommended.bar);
+            (recommended, row.warning)
+        };
+        for (from, to) in [
+            (Formula::Plain, Formula::BendIntegrated),
+            (Formula::Uniform, Formula::UniformBendIntegrated),
+        ] {
+            let (moved, warning) = settled(from, Some(-0.5));
+            assert_eq!((moved.formula, moved.ln_kappa), (to, 1.5));
+            assert!((moved.bar.expect("bar") - 0.6).abs() < 1.0e-15);
+            assert!(warning.is_none());
+            let (left, warning) = settled(from, None);
+            assert_eq!((left.formula, left.ln_kappa), (from, 2.0));
+            assert_eq!(left.bar, None);
+            let warning = warning.expect("nothing measures the bend");
+            assert!(warning.contains("no bend"), "{warning}");
+        }
     }
 
     #[test]

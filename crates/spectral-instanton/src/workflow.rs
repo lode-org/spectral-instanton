@@ -4006,6 +4006,8 @@ pub(crate) struct EngineSurface {
     mixed: Option<Line>,
     /// Differences disagreed on a smooth surface, and the step cannot be shortened.
     too_long: bool,
+    /// What was last said of a jump or of a step that is too long.
+    misfit: Option<String>,
 }
 
 /// The displacements of a differenced product.
@@ -4068,6 +4070,7 @@ impl EngineSurface {
                 other_steps: 0,
                 mixed: None,
                 too_long: false,
+                misfit: None,
             })
         };
         if let Some(angles) = skew_angles(&geometry.cell_angstrom) {
@@ -4375,7 +4378,7 @@ impl EngineSurface {
                     if !self.jumps_along(&line())? {
                         return Err(self.shorten_step(nominal));
                     }
-                    return Err(SiError::runtime(format!(
+                    return Err(self.surface_at_fault(format!(
                         "the gradients of the engine near one geometry do not belong to one smooth surface: the Hessian-vector product along one direction stays inconsistent with {} different steps. {WRONG_STATE}",
                         1 + OTHER_PRODUCT_STEPS.len(),
                     )));
@@ -4476,7 +4479,7 @@ impl EngineSurface {
         if !self.jumped {
             return Ok(());
         }
-        Err(SiError::runtime(format!(
+        Err(self.surface_at_fault(format!(
             "the gradients of the engine on the orbit do not belong to one smooth surface: the energy or the gradient jumps there. {WRONG_STATE}"
         )))
     }
@@ -4490,15 +4493,22 @@ impl EngineSurface {
         } else {
             self.too_long = true;
         }
-        SiError::runtime(format!(
+        self.surface_at_fault(format!(
             "the displacements of {failed:.1e} bohr in a differenced Hessian-vector product are too long for this surface: near one geometry the product changes by more than {:.0} % with the displacement, and the gradients between show no jump. Set a shorter hvp_step_bohr",
             100.0 * LARGEST_STEP_CHANGE,
         ))
     }
 
-    /// Whether products disagreed because of the surface or the step, and not of a failed call.
-    fn misfit(&self) -> bool {
-        self.jumped || self.too_long
+    fn surface_at_fault(&mut self, reason: String) -> SiError {
+        self.misfit = Some(reason.clone());
+        SiError::runtime(reason)
+    }
+
+    /// Whether `error` says that products disagreed because of the surface or the step, and
+    /// not that a call failed. A run goes on after such an error at another temperature.
+    fn is_misfit(&self, error: &SiError) -> bool {
+        let said = self.misfit.as_deref();
+        said.is_some_and(|reason| error.to_string().contains(reason))
     }
 
     /// Factor of the step of the differenced products.
@@ -4863,14 +4873,24 @@ fn engine_step_error(
     free: Option<&FreeCoordinates>,
 ) -> Result<ProductError, SiError> {
     if let (Some(_), Differenced::Along { orbit, .. }) = (source.step_bohr, &products) {
-        lock_engine(handle)?.check_orbit(&|angle| {
+        let mut engine = lock_engine(handle)?;
+        let checked = engine.check_orbit(&|angle| {
             let x = orbit.at_mapped(angle);
             free.map_or_else(|| x.clone(), |free| free.point(&x))
-        })?;
+        });
+        match checked {
+            Ok(()) => (),
+            Err(error) if engine.is_misfit(&error) => return Err(error),
+            Err(error) => {
+                return Ok(ProductError::Unknown(format!(
+                    "the search for a jump on the orbit failed: {error}"
+                )))
+            }
+        }
     }
     match compared_step_error(handle, source, system, beta, products, calls, free) {
         Ok(error) => Ok(ProductError::Estimate(Some(error))),
-        Err(error) if lock_engine(handle)?.misfit() => Err(error),
+        Err(error) if lock_engine(handle)?.is_misfit(&error) => Err(error),
         Err(error) => Ok(ProductError::Unknown(error.to_string())),
     }
 }
@@ -5594,6 +5614,8 @@ mod tests {
         thread_local! {
             /// Which of the next calls come from another electronic state, one bit for each.
             pub static OTHER_STATE: Cell<u64> = const { Cell::new(0) };
+            /// Whether every call fails.
+            pub static NO_ANSWER: Cell<bool> = const { Cell::new(false) };
         }
 
         unsafe extern "C" fn version() -> c_int {
@@ -5620,6 +5642,9 @@ mod tests {
             _: Option<CoordTransformFn>,
             _: *mut c_void,
         ) -> c_int {
+            if NO_ANSWER.get() {
+                return 1;
+            }
             unsafe {
                 let [x, y, z] = *r.cast::<[f64; 3]>();
                 *energy = y * x * x + z.powi(4);
@@ -5834,6 +5859,7 @@ mod tests {
                 other_steps: 0,
                 mixed: None,
                 too_long: false,
+                misfit: None,
             }
         }
     }
@@ -6101,9 +6127,29 @@ mod tests {
         assert!(unknown.contains("no answer"), "{unknown}");
         assert_eq!(calls(), before);
         // What the measurement found about the surface does.
-        lock_engine(&handle).expect("engine").jumped = true;
-        let refused = ask(Some(Err("a jump".into()))).expect_err("a jump");
+        let jump = lock_engine(&handle)
+            .expect("engine")
+            .surface_at_fault("a jump".into());
+        let refused = ask(Some(Err(jump.to_string()))).expect_err("a jump");
         assert!(refused.to_string().contains("a jump"), "{refused}");
+        // A jump at an earlier temperature does not make a failed call one.
+        let later = ask(Some(Err("no answer".into()))).expect("rate");
+        assert!(matches!(later, ProductError::Unknown(_)), "{later:?}");
+
+        // After a shorter step the orbit is searched for a jump.
+        lock_engine(&handle).expect("engine").shortened = 1;
+        quartic::NO_ANSWER.set(true);
+        let failed = ask(None).expect("rate");
+        quartic::NO_ANSWER.set(false);
+        assert!(
+            matches!(&failed, ProductError::Unknown(reason) if reason.contains("search for a jump")),
+            "{failed:?}"
+        );
+        assert!(size(ask(None).expect("smooth")) > 0.0);
+        quartic::OTHER_STATE.set(0x5555_5555_5555_5555);
+        let refused = ask(None).expect_err("a jump on the orbit");
+        quartic::OTHER_STATE.set(0);
+        assert!(refused.to_string().contains("smooth surface"), "{refused}");
     }
 
     #[test]
@@ -6945,6 +6991,71 @@ mod tests {
         assert!(best.reason.contains(&refusal), "{}", best.reason);
         assert!(report.results[1].recommended.is_none());
         assert_eq!(report.results[1].status, "refused");
+    }
+
+    /// Only the bars know of the error of the products. A formula chosen by it would
+    /// change where the measurement of that error fails.
+    #[test]
+    fn the_error_of_the_products_chooses_no_formula() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                temperatures = [330.0, 285.0, 240.0, 200.0, 150.0, 100.0]
+                [system]
+                name = "eckart"
+                [pes]
+                kind = "eckart"
+                opacity = 12.0
+                crossover_temperature = 300.0
+            "#,
+        )
+        .expect("config");
+        let barrier = crate::Eckart::from_opacity(12.0, 300.0).expect("barrier");
+        let system = ColdSystem {
+            masses: &[barrier.mass],
+            x_ts: &[0.0],
+            e_ts: barrier.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let plain = execute(&config, WorkflowCommand::Rate).unwrap();
+        let recommended = |products: Option<f64>| {
+            let mut report = plain.clone();
+            for row in &mut report.results {
+                (row.uniform, row.recommended) = (None, None);
+                row.stopping_bar.products = products;
+                row.stopping_bar.products_failure =
+                    products.is_none().then(|| "no answer".to_string());
+            }
+            crossover::add_uniform(
+                &config,
+                &mut barrier.clone(),
+                &system,
+                &saddle::Left::default(),
+                || eckart_options(&config),
+                vec![],
+                &mut report,
+                &mut |_| SurfaceSnapshot::default(),
+            );
+            let rows = report.results.iter_mut();
+            let best = rows.map(|row| {
+                crossover::settle(&config, row);
+                row.recommended.take().expect("a rate")
+            });
+            best.collect::<Vec<_>>()
+        };
+        let known = recommended(Some(0.0));
+        assert!(known.iter().any(|best| best.formula == Formula::Plain));
+        assert!(known.iter().any(|best| best.formula == Formula::Uniform));
+        for (products, bar) in [(Some(0.5), Some(0.5)), (None, None)] {
+            for (best, known) in recommended(products).iter().zip(&known) {
+                assert_eq!(best.formula, known.formula);
+                assert_eq!(best.ln_kappa.to_bits(), known.ln_kappa.to_bits());
+                let more = best.bar.map(|bar| bar - known.bar.expect("bar"));
+                assert_eq!(more.is_some(), bar.is_some());
+                assert!((more.unwrap_or(0.0) - bar.unwrap_or(0.0)).abs() < 1.0e-12);
+            }
+        }
     }
 
     #[test]

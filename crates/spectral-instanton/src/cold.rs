@@ -67,6 +67,7 @@ pub(crate) mod leave;
 pub(crate) mod noise;
 mod onset;
 mod reflection;
+mod second_variation;
 
 use checkpoint::{
     checkpoint_path_ready, curvature_tag, determinant_from_tag, determinant_tag, fluctuation_tag,
@@ -918,8 +919,10 @@ pub struct ColdRate {
     pub newton: Vec<NewtonIterate>,
     /// Spectral condition number `max |λ_i| / min |λ_i|` of the reduced cosine
     /// Hessian (`projected` on the removal route, or the kink-bordered
-    /// transverse Hessian `trans` on the Fairgrieve–Jepson route). Where half of
-    /// the cosines settle the index, it is that of their part of the matrix.
+    /// transverse Hessian `trans` on the Fairgrieve–Jepson route). Above 192
+    /// cosines `max |λ_i|` is its upper bound, the largest sum over a row. Where
+    /// half of the cosines settle the index, it is that of their part of the
+    /// matrix.
     pub morse_hessian_cond: f64,
     /// Orientation-invariant Fairgrieve–Jepson Wronskian kink Schur complement
     /// `σ̂_FJ` when `fairgrieve_jepson` is enabled (`0.0` on the removal route).
@@ -6144,14 +6147,13 @@ fn action_jacobian_with_curvatures<P: Pes>(
     retain_curvatures: bool,
 ) -> Result<ActionJacobianCurvatures, SiError> {
     let d = masses.len();
-    let n = k_count * d;
     let nodes = grid.nodes();
     if path.len() != nodes * d {
         return Err(SiError::value(
             "the Jacobian path does not match the chirp grid",
         ));
     }
-    let mut jac = vec![0.0; n * n];
+    let mut hessians = Vec::with_capacity(nodes * d * d);
     let mut curvatures = Vec::with_capacity(nodes);
     let mut products = 0u64;
     if nodal.is_none() {
@@ -6162,7 +6164,6 @@ fn action_jacobian_with_curvatures<P: Pes>(
         if !rate.is_finite() || rate <= 0.0 {
             return Err(SiError::runtime("the chirp grid rate is not positive"));
         }
-        let weight = 2.0 * grid.weights[t] / rate;
         let geometry = &path[t * d..(t + 1) * d];
         let hessian = match nodal {
             Some(nodal) => nodal.hessians[t]
@@ -6201,33 +6202,9 @@ fn action_jacobian_with_curvatures<P: Pes>(
             }
             curvatures.push(w_node);
         }
-        let phi = grid.phi[t];
-        for k in 0..k_count {
-            let ck = grid.map.basis(k, phi, 0);
-            for l in 0..k_count {
-                let factor = weight * ck * grid.map.basis(l, phi, 0);
-                for a in 0..d {
-                    let row = k * d + a;
-                    for b in 0..d {
-                        jac[row * n + l * d + b] += factor * hessian[a * d + b];
-                    }
-                }
-            }
-        }
+        hessians.extend(hessian);
     }
-    for column in 0..n {
-        let mut probe = vec![0.0; n];
-        probe[column] = 1.0;
-        let kinetic = chirp::kinetic_gradient(&probe, k_count, masses, grid)?;
-        if kinetic.len() != n {
-            return Err(SiError::runtime(
-                "the kinetic Jacobian column has the wrong length",
-            ));
-        }
-        for (row, value) in kinetic.iter().enumerate() {
-            jac[row * n + column] += *value;
-        }
-    }
+    let jac = second_variation::assembled(&hessians, masses, k_count, grid)?;
     Ok((jac, curvatures, products))
 }
 
@@ -6744,11 +6721,12 @@ fn index_on_half<P: Pes>(
         action_jacobian_with_curvatures(pes, masses, k_count, &grid, &path, nodes, false)?;
     let weighted = mass_weighted(&jac, n, masses)?;
     let (projected, _) = shifted_off_rigid(&weighted, n, &rigid)?;
-    let values = linalg::eigvalsh_values(&projected, n)?;
+    let values = second_variation::deciding_eigenvalues(&projected, k_count, d)?;
     let tolerance = morse_tolerance(&weighted, n)?.max(morse_tolerance(&projected, n)?);
     let inertia = enclosed_inertia(&values, tolerance)?;
-    let width = k_count.div_ceil(2) * d;
-    let before = linalg::eigvalsh_values(&principal_submatrix(&projected, n, width), width)?;
+    let lower = k_count.div_ceil(2);
+    let quarter = principal_submatrix(&projected, n, lower * d);
+    let before = second_variation::deciding_eigenvalues(&quarter, lower, d)?;
     let clear = |at: usize| values[at].abs() > CLEAR_EIGENVALUE * (values[at] - before[at]).abs();
     if inertia.negative != 1 || inertia.unresolved > 0 || !clear(0) || !clear(1) {
         return Ok((None, products));
@@ -6797,9 +6775,18 @@ fn projected_morse_index<P: Pes>(
             ));
         }
     }
-    let raw_values = linalg::eigvalsh_values(&weighted, n)?;
+    // The nested sequence compares the lowest eigenvalue itself.
+    let nested = matches!(resolution, MorseResolution::Nested);
+    let eigenvalues = |matrix: &[f64]| {
+        if nested {
+            linalg::eigvalsh_values(matrix, n)
+        } else {
+            second_variation::deciding_eigenvalues(matrix, k_count, d)
+        }
+    };
+    let raw_values = eigenvalues(&weighted)?;
     let (projected, scale) = shifted_off_rigid(&weighted, n, &local.rigid)?;
-    let projected_values = linalg::eigvalsh_values(&projected, n)?;
+    let projected_values = eigenvalues(&projected)?;
     let weighted_tol = morse_tolerance(&weighted, n)?;
     let projected_tol = morse_tolerance(&projected, n)?;
     let tolerance = if weighted_tol < projected_tol {
@@ -6860,7 +6847,7 @@ fn projected_morse_index<P: Pes>(
                     }
                 }
             }
-            let trans_values = linalg::eigvalsh_values(&trans, n)?;
+            let trans_values = eigenvalues(&trans)?;
             let trans_cond = spectrum_condition_number(&trans_values)?;
             let trans_enclosed = enclosed_inertia(&trans_values, tolerance)?;
             if trans_enclosed.unresolved > 0 {
@@ -7505,23 +7492,27 @@ pub fn cold_ln_kappa_with_options<P: Pes>(
     beta: f64,
     options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
-    let determinant = sector_det::SectorOptions::default();
-    let missed = Missed::Searched;
-    found_or_on_the_surface(
-        pes,
-        system,
-        beta,
-        options,
-        missed,
-        determinant,
-        |_, _, _| Ok(()),
-    )
+    found_or_on_the_surface(pes, system, beta, options, Missed::Searched, |_, _, _| {
+        Ok(())
+    })
 }
 
-/// [`cold_ln_kappa_with_options`] with the options of its determinant. It hands
-/// out the orbit before each determinant, so also when its Morse index is
-/// refused.
+/// [`cold_ln_kappa_with_options`] that hands out the orbit before each
+/// determinant, so also when its Morse index is refused.
 pub(crate) fn found_or_on_the_surface<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: ColdOptions<'_>,
+    missed: Missed,
+    observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    let sector_options = sector_det::SectorOptions::default();
+    found_with_sector_options(pes, system, beta, options, missed, sector_options, observe)
+}
+
+/// [`found_or_on_the_surface`] with the options of its determinant.
+pub(crate) fn found_with_sector_options<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
@@ -30455,7 +30446,9 @@ pub(crate) mod tests {
             );
         }
 
-        // One failure at any of these products leaves the rate as it is.
+        // One failure at any of these products leaves the rate as it is. In the
+        // determinant the ordinary product takes the place of the failed one, and
+        // the change still covers the difference of the two ways.
         let mut pes = TwiceMeasured {
             well: CoupledWell::new(1.0),
             apart: 1.0e-4,
@@ -30467,31 +30460,37 @@ pub(crate) mod tests {
             options
         };
         let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
-        let found = rate
-            .product_change
-            .clone()
-            .expect("a second way")
-            .expect("no product fails");
-        let mut places = Vec::new();
+        let second =
+            cold_ln_kappa_with_options(&mut IndependentPes(&mut pes), &system, beta, strict())?;
+        let apart = (second.log_kappa - rate.log_kappa).abs();
+        let (mut places, mut changes) = (Vec::new(), Vec::new());
         for at in 0.. {
             pes.fails_after = Some(at);
             let failed = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
             assert_eq!(failed.log_kappa.to_bits(), rate.log_kappa.to_bits());
             assert_eq!(failed.bar.to_bits(), rate.bar.to_bits());
             match failed.product_change.expect("a second way") {
-                Ok(change) => {
-                    assert_eq!(change.to_bits(), found.to_bits());
-                    break;
-                }
+                Ok(change) => changes.push(change / apart),
                 Err(reason) => {
                     assert!(reason.contains("no answer"), "{reason}");
-                    places.push(reason.contains("saddle"));
+                    places.push((at, reason.contains("saddle")));
                 }
             }
+            // The count goes below zero once a product has failed.
+            if pes.fails_after.is_some_and(|left| left <= at) {
+                break;
+            }
         }
-        // The two products at the saddle are the last ones.
+        changes.sort_by(f64::total_cmp);
+        let [least, .., most] = changes[..] else {
+            panic!("{changes:?}");
+        };
+        assert!(least >= 1.0 && most < 5.0, "{least:.3} {most:.3}");
+        // The first product asks whether there is a second way, and the two at the
+        // saddle are the last ones.
         assert!(
-            places.len() > 3 && places.iter().rposition(|saddle| !saddle) == Some(places.len() - 3)
+            matches!(places[..], [(0, false), (one, true), (two, true)] if one > 100 && two == one + 1),
+            "{places:?}"
         );
         Ok(())
     }

@@ -472,7 +472,6 @@ mod tests {
                     ..ColdOptions::default()
                 },
                 Missed::Searched,
-                Default::default(),
                 |coeff, k_count, map| {
                     orbit = Some((coeff.to_vec(), k_count, map));
                     Ok(())

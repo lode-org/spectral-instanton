@@ -11,7 +11,7 @@ fn libraries() -> &'static [PathBuf; 2] {
     BUILT.get_or_init(|| {
         let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-stand-in");
         std::fs::create_dir_all(&directory).expect("create the directory of the stand-in");
-        for name in ["barrier", "stops", "water", "h3plusuno"] {
+        for name in ["barrier", "stops", "water", "h3plusuno", "ripples"] {
             std::fs::write(directory.join(format!("libpotlibc-{name}.so")), "").expect("plugin");
         }
         let source =
@@ -198,6 +198,48 @@ fn every_option_of_the_rate_takes_a_named_surface() {
         let reason = row["bend"]["refusal"].as_str().expect("reason");
         assert!(reason.contains("free nonlinear molecule"), "{reason}");
     }
+}
+
+/// The Hessians on the points of an orbit do not settle on this surface.
+#[test]
+fn the_direct_determinant_follows_an_interpolated_one_that_gives_no_rate() {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-ripples");
+    std::fs::create_dir_all(&directory).expect("create the directory of the case");
+    std::fs::write(directory.join("saddle.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("write geometry");
+    let row = |determinant: &str| {
+        let config = directory.join(format!("{determinant}.toml"));
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                    temperatures = [220.0]
+                    determinant = "{determinant}"
+                    [system]
+                    name = "a mode across that ripples"
+                    geometry = "saddle.xyz"
+                    masses_amu = [1.0]
+                    [pes]
+                    kind = "potlibc"
+                    surface = "ripples"
+                    library = "{}"
+                "#,
+                libraries()[0].display()
+            ),
+        )
+        .expect("write config");
+        rows(&command(&config))[0].clone()
+    };
+    let (direct, found) = (row("direct"), row("interpolated"));
+    assert!(found["ln_kappa"].is_number(), "{found}");
+    assert_eq!(found["ln_kappa"], direct["ln_kappa"]);
+    assert!(direct["evaluations"].get("determinant_fallback").is_none());
+    let reason = (found["evaluations"]["determinant_fallback"].as_str()).expect("reason");
+    let warning = found["warning"].as_str().expect("warning");
+    assert!(warning.contains(reason), "{warning}");
+    assert!(
+        warning.contains("taken directly from the surface"),
+        "{warning}"
+    );
 }
 
 /// The integral has the first word on an orbit with a second negative mode.
@@ -742,6 +784,10 @@ fn two_states_give_the_rate_of_the_same_states_in_one_coordinate() {
         let error = ratio(field) / inertia - 1.0;
         assert!(error.abs() < 0.03, "{field}: {error}");
     }
+    // The product falls apart, so what the first pass leaves out is in the error of the rate.
+    let [left_out, error] = [&molecule["reach"]["ln_error"], &molecule["ln_rate_error"]]
+        .map(|value| value.as_f64().expect("error"));
+    assert!(left_out > 0.4 && error >= left_out, "{left_out} {error}");
 }
 
 /// Two surfaces with the same harmonic vibrations, one with less room for its bend. The bond
@@ -754,6 +800,9 @@ fn a_linear_crossing_has_the_integral_over_its_bend() {
         let found = golden_rule(&libraries()[1], surface, &["C", "O", "S"], [1, 2]);
         let row = rows(&found)[0].clone();
         let bend = row["reach"]["bend"]["ln_factor"].as_f64().expect("bend");
+        // The bend of the reactant is far from harmonic, so the error of the rate is not known.
+        assert!(row["reach"]["ln_error"].is_number(), "{row}");
+        assert!(row["ln_rate_error"].is_null(), "{row}");
         let step = 1e-4;
         let terms = (0..20_000).map(|k| {
             let u = (f64::from(k) + 0.5) * step;

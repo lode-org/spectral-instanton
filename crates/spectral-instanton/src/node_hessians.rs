@@ -18,6 +18,10 @@
 //! is smooth without noise ([`noise_in`]). [`Pes::independent_product`]
 //! answers from the same Hessians with other noise of that size, and the
 //! determinant prices what this changes.
+//!
+//! The error of a difference step is as smooth as the Hessians, so their course
+//! does not show it either. After [`Pes::measure_again`] the independent
+//! products come from Hessians that the surface measured in its second way.
 
 use std::collections::BTreeSet;
 
@@ -37,6 +41,12 @@ use crate::rigid::RigidSymmetry;
 /// much longer, and the soft eigenvalue of the determinant needs their
 /// Hessians apart: with 2^-49 the proton model at 44 K is 6e-6 off.
 const SAME_PLACE: f64 = 2.0 * f64::EPSILON;
+
+/// Two times on an orbit that are closer than this part of its half period are
+/// one. The legs of the determinant meet at a time that each computes from its
+/// own end, and the two geometries there can be further apart than
+/// [`SAME_PLACE`]. The nodes of different grids are far further apart.
+const SAME_TIME: f64 = 1.0e-13;
 
 /// Largest part of the stiffest curvature of the saddle that a rigid motion may
 /// have beside what the gradient says, in a molecule that turns freely.
@@ -118,7 +128,7 @@ impl Known {
 
 /// Below this part of the largest entry, what a Hessian keeps of its products
 /// is their rounding.
-const EXACT: f64 = 64.0 * f64::EPSILON;
+pub(crate) const EXACT: f64 = 64.0 * f64::EPSILON;
 
 /// Highest order of the divided differences in [`Differences`].
 const DIFFERENCES: usize = 16;
@@ -132,6 +142,40 @@ const HALF_COURSE: f64 = 3.0;
 /// to be corners.
 const BESIDE_CORNERS: f64 = 3.0;
 
+/// How much less a course with jumps of its derivatives leaves of the Hessians
+/// around a corner than one without, for the place to be a corner.
+const SHAPE_OF_A_CORNER: f64 = 10.0;
+
+/// Points on each side of a corner and the degree of the smooth course through
+/// them. A wide window is for a course that the points resolve well, and a narrow
+/// one keeps other corners out.
+const WINDOWS: [(usize, usize); 5] = [(7, 6), (9, 9), (11, 13), (10, 7), (13, 9)];
+
+/// The same for a course on each side of the corner.
+const SIDES: [(usize, usize); 3] = [(8, 5), (10, 7), (13, 9)];
+
+/// Points by which the place of a corner may be off before its shape is known.
+const NEAR: usize = 4;
+
+/// Derivatives of the Hessians that jump at a corner, from the first.
+const JUMPS: i32 = 3;
+
+/// With fewer points that no parameter takes a fit explains noise as well, so it
+/// has to be [`FAR_BEYOND_NOISE`] times better than one course.
+const LEAST_FREE: usize = 4;
+
+/// More than the noise of one engine differs along an orbit, less than a corner
+/// of exact Hessians stands out.
+const FAR_BEYOND_NOISE: f64 = 1e3;
+
+/// Places tried between the two points of a corner.
+const TIMES: usize = 9;
+
+/// Where both sides of a corner fit so many times better than one course across
+/// it, they may leave more than the noise beside it: the rest of a fit is not
+/// all noise, and noise never fits so well.
+const CLEAR_CORNER: f64 = 100.0;
+
 /// Most corners that are looked for.
 const MOST_CORNERS: usize = 2;
 
@@ -141,10 +185,10 @@ const POINTS_FOR_CORNERS: usize = 3 * DIFFERENCES;
 
 /// Noise in the products behind stored Hessians.
 #[derive(Clone, Copy, Debug)]
-struct Noise {
-    size: f64,
+pub(crate) struct Noise {
+    pub(crate) size: f64,
     /// Whether the course of the Hessians may be all there is.
-    open: bool,
+    pub(crate) open: bool,
 }
 
 /// The divided differences of a course of Hessians, from which its noise is
@@ -167,15 +211,7 @@ struct Differences {
 impl Differences {
     fn new(course: &[(f64, &[f64])], half: f64) -> Self {
         let highest = DIFFERENCES.min(course.len().saturating_sub(1));
-        let mut points = course.to_vec();
-        if course.first().is_some_and(|(time, _)| *time == 0.0) {
-            points.extend(course[1..=highest].iter().map(|(time, h)| (-time, *h)));
-        }
-        if course.last().is_some_and(|(time, _)| *time == half) {
-            let before = &course[course.len() - 1 - highest..course.len() - 1];
-            points.extend(before.iter().map(|(time, h)| (2.0 * half - time, *h)));
-        }
-        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let points = beyond_the_turns(course, half, highest);
         let squares = |order: usize| {
             (points.windows(order + 1))
                 .map(|window| (window[0].0, window[order].0, squared_difference(window)))
@@ -217,6 +253,24 @@ impl Differences {
     }
 }
 
+/// `course` and its next `count` points as the orbit runs back.
+fn beyond_the_turns<'h>(
+    course: &[(f64, &'h [f64])],
+    half: f64,
+    count: usize,
+) -> Vec<(f64, &'h [f64])> {
+    let mut points = course.to_vec();
+    if course.first().is_some_and(|(time, _)| *time == 0.0) {
+        points.extend(course[1..=count].iter().map(|(time, h)| (-time, *h)));
+    }
+    if course.last().is_some_and(|(time, _)| *time == half) {
+        let before = &course[course.len() - 1 - count..course.len() - 1];
+        points.extend(before.iter().map(|(time, h)| (2.0 * half - time, *h)));
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    points
+}
+
 /// Sum of the squares of the divided difference over the whole `window`, with
 /// weights of length one.
 fn squared_difference(window: &[(f64, &[f64])]) -> f64 {
@@ -248,7 +302,10 @@ fn squared_difference(window: &[(f64, &[f64])]) -> f64 {
 /// A surface with an odd power of an absolute value has corners. Its Hessians
 /// are exact there, and every grid steps over a corner in its own way, so the
 /// gaps between the grids show what it does. Noise is everywhere and a corner is
-/// at one place: without the differences across it the rest is much smaller.
+/// at one place: without the differences across it the rest is much smaller. So
+/// it is without the worst pieces of an engine that stops at a tolerance and is
+/// much less exact on some of an orbit, so a corner needs its shape as well
+/// ([`with_the_shape`]).
 ///
 /// A wrong Hessian is at one place too, and the grids may share it, so it stays
 /// noise. Without its own point the rest is as good as beside it, and a corner
@@ -271,6 +328,14 @@ fn corners_in(
         if far * beside >= everywhere {
             continue;
         }
+        let Some(shaped) = with_the_shape(course, differences, &corners, exact) else {
+            continue;
+        };
+        let beside = differences.least(&shaped);
+        if far * beside >= everywhere {
+            continue;
+        }
+        corners = shaped;
         let mut rest = course.to_vec();
         for _ in &corners {
             rest = without_a_wrong_one(&rest, differences.half)?;
@@ -279,6 +344,221 @@ fn corners_in(
         return (left > far * beside.max(exact)).then_some(corners);
     }
     None
+}
+
+/// `corners` where each has the shape of one: jumps of the first derivatives
+/// there explain what a smooth course leaves of the Hessians around it. They
+/// explain no noise, however much worse it is there than elsewhere.
+///
+/// Beside noise the least of the differences leaves the place open by a few
+/// points, so the shape is looked for at the nearest ones.
+fn with_the_shape(
+    course: &[(f64, &[f64])],
+    differences: &Differences,
+    corners: &[(f64, f64)],
+    exact: f64,
+) -> Option<Vec<(f64, f64)>> {
+    let half = differences.half;
+    let most = (WINDOWS.iter().chain(&SIDES))
+        .map(|(side, _)| *side)
+        .max()?;
+    if course.len() <= most {
+        return None;
+    }
+    let points = beyond_the_turns(course, half, most);
+    let pieces: Vec<(f64, f64)> = course.windows(2).map(|p| (p[0].0, p[1].0)).collect();
+    let mut shaped = corners.to_vec();
+    for n in 0..corners.len() {
+        let found = pieces.iter().position(|piece| *piece == corners[n])?;
+        let mut near: Vec<usize> = (0..pieces.len())
+            .filter(|at| at.abs_diff(found) <= NEAR)
+            .collect();
+        near.sort_by_key(|at| at.abs_diff(found));
+        let place = near.into_iter().map(|at| pieces[at]).find(|place| {
+            shaped[n] = *place;
+            let images: Vec<(f64, f64)> = (shaped.iter())
+                .flat_map(|(a, b)| [(*a, *b), (-b, -a), (2.0 * half - b, 2.0 * half - a)])
+                .collect();
+            let noise = differences.least(&shaped).max(exact);
+            let after = points.partition_point(|(time, _)| *time < place.1);
+            let around = |(side, degree): &(usize, usize)| {
+                let window = points.get(after.checked_sub(*side)?..after + side)?;
+                Window::new(window, *degree, place, &images)
+            };
+            WINDOWS.iter().filter_map(around).any(|w| w.jumps_explain())
+                && SIDES
+                    .iter()
+                    .filter_map(around)
+                    .any(|w| w.sides_explain(noise))
+        })?;
+        shaped[n] = place;
+    }
+    Some(shaped)
+}
+
+/// The Hessians around a corner.
+struct Window<'c> {
+    points: &'c [(f64, &'c [f64])],
+    degree: usize,
+    /// Between which times the corner is, and one more of them or of their images.
+    corners: Vec<(f64, f64)>,
+    /// Orthonormal polynomials up to `degree`.
+    smooth: Vec<Vec<f64>>,
+    /// What they leave of each entry.
+    rest: Vec<Vec<f64>>,
+}
+
+impl<'c> Window<'c> {
+    /// `None` with more than one of `images` beside `corner`.
+    fn new(
+        points: &'c [(f64, &'c [f64])],
+        degree: usize,
+        corner: &(f64, f64),
+        images: &[(f64, f64)],
+    ) -> Option<Self> {
+        let (first, last) = (points.first()?.0, points.last()?.0);
+        let mut corners = vec![*corner];
+        corners.extend(
+            (images.iter())
+                .filter(|other| *other != corner && other.0 < last && other.1 > first)
+                .copied(),
+        );
+        if corners.len() > 2 {
+            return None;
+        }
+        let mut window = Self {
+            points,
+            degree,
+            corners,
+            smooth: Vec::new(),
+            rest: Vec::new(),
+        };
+        for k in 0..=degree {
+            let polynomial = window.column(|time| window.polynomial(k, time));
+            add_direction(&mut window.smooth, polynomial);
+        }
+        window.rest = (0..points[0].1.len())
+            .map(|ab| {
+                let mut entry: Vec<f64> = points.iter().map(|(_, h)| h[ab]).collect();
+                project_out(&window.smooth, &mut entry);
+                entry
+            })
+            .collect();
+        Some(window)
+    }
+
+    fn column(&self, of: impl Fn(f64) -> f64) -> Vec<f64> {
+        self.points.iter().map(|(time, _)| of(*time)).collect()
+    }
+
+    /// From -1 to 1 along the window.
+    fn along(&self, time: f64) -> f64 {
+        let (first, last) = (self.points[0].0, self.points[self.points.len() - 1].0);
+        (2.0 * (time - first) / (last - first) - 1.0).clamp(-1.0, 1.0)
+    }
+
+    fn polynomial(&self, k: usize, time: f64) -> f64 {
+        (k as f64 * self.along(time).acos()).cos()
+    }
+
+    /// Mean square that the polynomials and `more` leave for each point that no
+    /// parameter takes, and how many these are.
+    fn left(&self, more: impl IntoIterator<Item = Vec<f64>>) -> Option<(f64, usize)> {
+        let mut basis = self.smooth.clone();
+        for direction in more {
+            add_direction(&mut basis, direction);
+        }
+        let free = self.points.len().checked_sub(basis.len())?;
+        let squares: f64 = (self.rest.iter())
+            .map(|entry| {
+                let mut entry = entry.clone();
+                project_out(&basis[self.smooth.len()..], &mut entry);
+                entry.iter().map(|r| r * r).sum::<f64>()
+            })
+            .sum();
+        (free > 0).then(|| (squares / free as f64, free))
+    }
+
+    /// Whether jumps of the first derivatives leave [`SHAPE_OF_A_CORNER`] times
+    /// less than one course does alone.
+    fn jumps_explain(&self) -> bool {
+        let jumps = |(a, b): &(f64, f64), at: usize| -> Vec<Vec<f64>> {
+            let corner = self.along(a + (b - a) * at as f64 / (TIMES - 1) as f64);
+            (1..=JUMPS)
+                .map(|power| self.column(|time| (self.along(time) - corner).max(0.0).powi(power)))
+                .collect()
+        };
+        let with_jumps = |at: usize, there: usize| {
+            let other = self.corners.get(1).map(|other| jumps(other, there));
+            self.left((jumps(&self.corners[0], at).into_iter()).chain(other.into_iter().flatten()))
+        };
+        let there = if self.corners.len() > 1 { TIMES } else { 1 };
+        let least = (0..TIMES)
+            .flat_map(|at| (0..there).map(move |there| (at, there)))
+            .filter_map(|(at, there)| with_jumps(at, there))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        match (self.left([]), least) {
+            (Some((alone, _)), Some((least, free))) => {
+                let better = if free < LEAST_FREE {
+                    FAR_BEYOND_NOISE
+                } else {
+                    SHAPE_OF_A_CORNER
+                };
+                better * better * least < alone
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a course of its own on each side of the corner leaves no more than
+    /// `noise`, or [`CLEAR_CORNER`] times less than one course does alone.
+    fn sides_explain(&self, noise: f64) -> bool {
+        let mut middles: Vec<f64> = self.corners.iter().map(|(a, b)| 0.5 * (a + b)).collect();
+        middles.sort_by(f64::total_cmp);
+        let beyond = |middle: f64, k: usize| {
+            self.column(|time| {
+                if time > middle {
+                    self.polynomial(k, time)
+                } else {
+                    0.0
+                }
+            })
+        };
+        let sides = (middles.iter())
+            .flat_map(|middle| (0..=self.degree).map(move |k| (*middle, k)))
+            .map(|(middle, k)| beyond(middle, k));
+        match (self.left([]), self.left(sides)) {
+            (Some((alone, _)), Some((least, free))) => {
+                let few = free < LEAST_FREE;
+                let better = if few { FAR_BEYOND_NOISE } else { CLEAR_CORNER };
+                (!few && least < BESIDE_CORNERS * BESIDE_CORNERS * noise)
+                    || better * better * least < alone
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `vector` without its parts along the orthonormal `basis`.
+fn project_out(basis: &[Vec<f64>], vector: &mut [f64]) {
+    for direction in basis.iter().chain(basis) {
+        let along: f64 = direction.iter().zip(&*vector).map(|(q, v)| q * v).sum();
+        for (v, q) in vector.iter_mut().zip(direction) {
+            *v -= along * q;
+        }
+    }
+}
+
+/// Adds what is new in `vector` to the orthonormal `basis`.
+fn add_direction(basis: &mut Vec<Vec<f64>>, mut vector: Vec<f64>) {
+    let length = |v: &[f64]| v.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let whole = length(&vector);
+    project_out(basis, &mut vector);
+    let new = length(&vector);
+    if new > 1e-10 * whole {
+        vector.iter_mut().for_each(|v| *v /= new);
+        basis.push(vector);
+    }
 }
 
 /// `course` without the point that costs it the most.
@@ -307,7 +587,12 @@ fn without_a_wrong_one<'h>(
 /// Its size `σ` is that of one component of a product along a unit vector. The
 /// Hessian is the symmetric part of `products` of them along orthonormal
 /// directions, and the sum of its squares then has `σ² products (d + 1)/2`.
-fn noise_in(course: &[(f64, &[f64])], half: f64, d: usize, products: usize) -> Option<Noise> {
+pub(crate) fn noise_in(
+    course: &[(f64, &[f64])],
+    half: f64,
+    d: usize,
+    products: usize,
+) -> Option<Noise> {
     let entries = course.iter().flat_map(|(_, h)| h.iter());
     let largest = entries.fold(0.0_f64, |most, h| most.max(h.abs()));
     let of_products = 0.5 * (products * (d + 1)) as f64;
@@ -343,6 +628,39 @@ struct Redrawn {
     hessians: Vec<Option<Vec<f64>>>,
 }
 
+/// A surface whose products are those of its second way.
+struct SecondWay<'p, P: ?Sized>(&'p mut P);
+
+impl<P: Pes + ?Sized> Pes for SecondWay<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.0.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        self.0.try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.0
+            .independent_product(x, v)?
+            .ok_or_else(|| SiError::runtime("the surface returned no independent Hessian product"))
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        self.0.expect_independent_products(pairs)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+}
+
 /// `size` with a sign that `state` gives.
 fn random_sign(state: &mut u64, size: f64) -> f64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -358,7 +676,7 @@ fn random_sign(state: &mut u64, size: f64) -> f64 {
 
 /// `hessian` at `x` plus noise as a measurement with products of noise `size`
 /// leaves it. A `molecule` has none along its rigid motions.
-fn with_noise(
+pub(crate) fn with_noise(
     hessian: &[f64],
     x: &[f64],
     molecule: bool,
@@ -382,7 +700,7 @@ fn with_noise(
         .collect())
 }
 
-pub(crate) struct NodeHessians<'p, P> {
+pub(crate) struct NodeHessians<'p, P: ?Sized> {
     pub(crate) surface: &'p mut P,
     molecule: bool,
     active: bool,
@@ -395,13 +713,18 @@ pub(crate) struct NodeHessians<'p, P> {
     /// Noise of the products along `course`.
     noise: Option<Noise>,
     redrawn: Redrawn,
+    /// The known Hessians from the second way of the surface, as far as they
+    /// were asked for.
+    again: Vec<Option<Vec<f64>>>,
+    /// Whether [`Pes::independent_product`] reads them, and not `redrawn`.
+    measured_again: bool,
     /// Gradients that the measurements took.
     pub(crate) gradients: u64,
     /// Products that the surface answered.
     pub(crate) products: u64,
 }
 
-impl<'p, P: Pes> NodeHessians<'p, P> {
+impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
     /// With `active` false every call goes to the surface.
     pub(crate) fn new(surface: &'p mut P, molecule: bool, active: bool) -> Self {
         Self {
@@ -414,6 +737,8 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
             whole: false,
             noise: None,
             redrawn: Redrawn::default(),
+            again: Vec::new(),
+            measured_again: false,
             gradients: 0,
             products: 0,
         }
@@ -460,6 +785,7 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
             self.whole = false;
             self.noise = None;
             self.redrawn = Redrawn::default();
+            self.again = Vec::new();
             self.generation = generation;
         }
     }
@@ -541,9 +867,49 @@ impl<'p, P: Pes> NodeHessians<'p, P> {
         self.measure(vec![x.to_vec()])?;
         Ok(self.known.places.len() - 1)
     }
+
+    /// `H v` with the Hessian of `index` from the second way of the surface.
+    fn product_again(&mut self, index: usize, v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        // Whole Hessians are no differences, whatever the products are.
+        if self.whole {
+            return Ok(None);
+        }
+        self.known.last = index;
+        if self.again.len() <= index {
+            self.again.resize(index + 1, None);
+        }
+        if self.again[index].is_none() {
+            let x = &self.known.places[index];
+            // A surface without a second way says so to the first question.
+            if self.again.iter().all(Option::is_none) {
+                if self.surface.independent_product(x, v)?.is_none() {
+                    return Ok(None);
+                }
+                self.products += 1;
+            }
+            let mut second = SecondWay(&mut *self.surface);
+            let hessian = if self.molecule {
+                self.gradients += 1;
+                let gradient = second
+                    .try_evaluate(x, 1, x.len(), 1)?
+                    .gradient
+                    .filter(|gradient| gradient.len() == x.len())
+                    .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
+                invariant_hessian(&mut second, x, &gradient, &mut self.products)?
+            } else {
+                self.products += x.len() as u64;
+                dense_hessian(&mut second, x)?
+            };
+            self.again[index] = Some(hessian);
+        }
+        let rows = self.again[index]
+            .iter()
+            .flat_map(|h| h.chunks_exact(v.len()));
+        Ok(Some(rows.map(|row| dot2(row, v)).collect()))
+    }
 }
 
-impl<P: Pes> Pes for NodeHessians<'_, P> {
+impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }
@@ -577,6 +943,9 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
             return self.surface.independent_product(x, v);
         }
         let index = self.index_of(x, v)?;
+        if self.measured_again {
+            return self.product_again(index, v);
+        }
         let Some(Noise { size, .. }) = self.noise else {
             return Ok(None);
         };
@@ -599,7 +968,11 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
     }
 
     fn redraw_noise(&mut self, draw: u64) -> bool {
-        let noisy = self.active && self.noise.is_some();
+        if !self.active {
+            return self.surface.redraw_noise(draw);
+        }
+        self.measured_again = false;
+        let noisy = self.noise.is_some();
         if noisy {
             self.redrawn = Redrawn {
                 draw,
@@ -607,6 +980,10 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
             };
         }
         noisy
+    }
+
+    fn measure_again(&mut self) {
+        self.measured_again = self.active;
     }
 
     fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
@@ -641,9 +1018,15 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
             }
         }
         self.measure(unknown)?;
-        // One Hessian at two times would pass for one without noise.
+        // One Hessian at two times would pass for one without noise, and two at
+        // one time hide what is between the others.
         let mut met: BTreeSet<usize> = self.course.iter().map(|(_, index)| *index).collect();
         for (time, x) in &points {
+            let known_time =
+                (self.course.iter()).any(|(other, _)| (time - other).abs() <= SAME_TIME * half);
+            if known_time {
+                continue;
+            }
             if let Some(index) = self.known.find(x).filter(|index| met.insert(*index)) {
                 self.course.push((*time, index));
             }
@@ -654,6 +1037,14 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
 
     fn noise_is_open(&self) -> bool {
         self.active && self.noise.is_some_and(|noise| noise.open)
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        self.surface.product_noise()
+    }
+
+    fn charge_noise(&mut self, noise: f64) {
+        self.surface.charge_noise(noise);
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -825,6 +1216,130 @@ mod tests {
         assert_eq!((tally.products, tally.gradients), (6, 2));
     }
 
+    /// Springs with a second way that is off by a part of the product. It is
+    /// missing without that part.
+    struct TwoWays(Springs, Option<f64>);
+
+    impl Pes for TwoWays {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            self.0.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.0.product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            let Some(part) = self.1 else {
+                return Ok(None);
+            };
+            let product = self.0.product(x, v)?;
+            Ok(Some(product.iter().map(|p| p * (1.0 + part)).collect()))
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_second_way_of_the_surface_is_measured_once_for_each_geometry() {
+        let springs = || Springs {
+            generation: 0,
+            stiffness: 0.3,
+        };
+        // A stretch of the first two atoms, which no rigid motion is.
+        let v = [0.1, 0.9, 0.0, -0.1, -0.9, 0.0, 0.0, 0.0, 0.0];
+        let mut surface = TwoWays(springs(), Some(1e-3));
+        let mut nodes = NodeHessians::new(&mut surface, false, true);
+        let first = nodes.product(&BENT, &v).expect("product");
+        assert!(matches!(nodes.independent_product(&BENT, &v), Ok(None)));
+        nodes.measure_again();
+        assert_eq!(nodes.products, 9);
+        for _ in 0..2 {
+            let second = nodes.independent_product(&BENT, &v).expect("product");
+            for (a, b) in second.expect("a second way").iter().zip(&first) {
+                assert!((a - 1.001 * b).abs() < 1e-9, "{a} {b}");
+            }
+            // One more finds out that there is a second way.
+            assert_eq!((nodes.products, nodes.gradients), (19, 0));
+        }
+        assert!(!nodes.redraw_noise(1));
+        assert!(matches!(nodes.independent_product(&BENT, &v), Ok(None)));
+
+        let mut surface = TwoWays(springs(), Some(1e-3));
+        let mut nodes = NodeHessians::new(&mut surface, false, true);
+        nodes.measure_again();
+        nodes.whole = true;
+        assert!(matches!(nodes.independent_product(&BENT, &v), Ok(None)));
+
+        let mut surface = TwoWays(springs(), None);
+        let mut nodes = NodeHessians::new(&mut surface, true, true);
+        nodes.measure_again();
+        assert!(matches!(nodes.independent_product(&BENT, &v), Ok(None)));
+        assert_eq!((nodes.products, nodes.gradients), (3, 1));
+    }
+
+    /// Springs that refuse every gradient after the first one.
+    struct OneGradient(TwoWays, bool);
+
+    impl Pes for OneGradient {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            self.0.evaluate(xs, n, d, deriv)
+        }
+
+        fn try_evaluate(
+            &mut self,
+            xs: &[f64],
+            n: usize,
+            d: usize,
+            deriv: u8,
+        ) -> Result<PesDeriv, SiError> {
+            if std::mem::replace(&mut self.1, true) {
+                return Err(SiError::runtime("no gradient here"));
+            }
+            Ok(self.0.evaluate(xs, n, d, deriv))
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.0.product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.0.independent_product(x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_refused_gradient_refuses_the_second_hessian() {
+        let springs = Springs {
+            generation: 0,
+            stiffness: 0.3,
+        };
+        let mut surface = OneGradient(TwoWays(springs, Some(1e-3)), false);
+        let mut nodes = NodeHessians::new(&mut surface, true, true);
+        let v = [0.1, 0.9, 0.0, -0.1, -0.9, 0.0, 0.0, 0.0, 0.0];
+        nodes.product(&BENT, &v).expect("product");
+        nodes.measure_again();
+        let refused = nodes.independent_product(&BENT, &v).expect_err("a refusal");
+        assert!(
+            refused.to_string().contains("no gradient here"),
+            "{refused}"
+        );
+    }
+
     /// The coupled well with noise in each product, the same one for a repeated
     /// question. The last field makes it that of one symmetric matrix for each
     /// geometry, with the squares that the Hessian has from separate products.
@@ -939,6 +1454,75 @@ mod tests {
             hessians[wrong][0] += 1e-4;
             let noise = found(&hessians).expect("an error");
             assert!(noise.size > 2e-6, "{wrong}: {:.3e}", noise.size);
+        }
+    }
+
+    /// The times of grids with as many `panels`.
+    fn times_of(panels: &[u32]) -> Vec<f64> {
+        let mut times: Vec<f64> = (panels.iter())
+            .flat_map(|panels| (0..=*panels).map(move |n| 60.0 * f64::from(n) / f64::from(*panels)))
+            .collect();
+        times.sort_by(f64::total_cmp);
+        times.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        times
+    }
+
+    #[test]
+    fn the_worst_pieces_of_uneven_noise_are_no_corners() {
+        // The errors of an engine that stops at a tolerance: small, and larger on some pieces.
+        // Where these are one or two, the rest is even without them.
+        let one = vec![(20.0, 26.0, 1e-6)];
+        let two = vec![(4.0, 7.0, 1e-6), (30.0, 34.0, 2e-6)];
+        let three = vec![(4.0, 6.0, 4e-6), (19.0, 21.0, 8e-6), (30.0, 32.0, 1e-6)];
+        for panels in [&[10, 20, 30, 40][..], &[14, 21, 28, 35, 42]] {
+            let times = times_of(panels);
+            for (pieces, seed) in [&one, &two, &three]
+                .into_iter()
+                .flat_map(|pieces| (1..40).map(move |seed| (pieces, seed)))
+            {
+                let mut state = seed;
+                let mut squares = 0.0;
+                let hessians: Vec<Vec<f64>> = (times.iter())
+                    .map(|time| {
+                        let piece = pieces.iter().find(|(a, b, _)| a < time && time < b);
+                        let size = piece.map_or(3e-9, |piece| piece.2);
+                        squares += size * size / times.len() as f64;
+                        let mut noise = || random_sign(&mut state, size);
+                        let along = (PI * time / 60.0).cos();
+                        let off = 0.3 * along + std::f64::consts::FRAC_1_SQRT_2 * noise();
+                        vec![along + noise(), off, off, noise()]
+                    })
+                    .collect();
+                let course: Vec<(f64, &[f64])> = (times.iter().copied())
+                    .zip(hessians.iter().map(Vec::as_slice))
+                    .collect();
+                let noise = noise_in(&course, 60.0, 2, 2).expect("noise");
+                let share = noise.size / squares.sqrt();
+                assert!(share > 0.3, "{} pieces, {seed}: {share}", pieces.len());
+            }
+        }
+    }
+
+    /// Between two geometries of the orbit another term comes in, with a jump of
+    /// the third derivative of the energy at the first and at the last of them.
+    #[test]
+    fn both_ends_of_a_switching_function_are_corners() {
+        for middle in [0.1, 0.0, -0.3] {
+            let panels = [30, 45, 60, 75, 90];
+            let times = times_of(&panels);
+            let hessians: Vec<Vec<f64>> = (times.iter())
+                .map(|time| {
+                    let along = (PI * time / 60.0).cos();
+                    let u = ((along - middle) / 0.6 + 0.5).clamp(0.0, 1.0);
+                    let switched = 1e-3 * u * (1.0 - u) * (1.0 - 2.0 * u);
+                    vec![along + switched, 0.3 * along, 0.3 * along, -switched]
+                })
+                .collect();
+            let course: Vec<(f64, &[f64])> = (times.iter().copied())
+                .zip(hessians.iter().map(Vec::as_slice))
+                .collect();
+            let noise = noise_in(&course, 60.0, 2, 2).map_or(0.0, |noise| noise.size);
+            assert!(noise < 1e-8, "{middle}: {noise:.3e}");
         }
     }
 
@@ -1244,6 +1828,52 @@ mod tests {
         }
         assert_eq!((nodes.products, nodes.gradients), (9, 3));
         assert_eq!(surface.1, 1);
+    }
+
+    /// Curvatures at the places `0, 1, 2, …` of one coordinate.
+    struct Listed(Vec<f64>);
+
+    impl Pes for Listed {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            unreachable!("only products are asked for")
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![self.0[x[0] as usize] * v[0]])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// A course of several grids along the orbit over
+    /// `exp(-x² - |x|³/10)` at three times the crossover. Its curvature is exact
+    /// and has a corner in the middle. Five times are in it twice, `1e-16` of the
+    /// half period apart, as each leg computes them from its own end.
+    #[test]
+    fn a_time_that_two_legs_reach_counts_once() {
+        let half = 18.0;
+        let table: Vec<(f64, f64)> = include_str!("../testdata/corner_course_0p1_at_3.txt")
+            .lines()
+            .map(|line| {
+                let (time, curvature) = line.split_once(' ').expect("two columns");
+                let number = |text: &str| text.parse::<f64>().expect("a number");
+                (number(time), number(curvature))
+            })
+            .collect();
+        let mut surface = Listed(table.iter().map(|(_, curvature)| *curvature).collect());
+        let mut nodes = NodeHessians::new(&mut surface, false, true);
+        let points = (table.iter().enumerate()).map(|(i, (time, _))| (*time, vec![i as f64]));
+        // The later of the two comes with its own grid or with one after it.
+        let (even, odd): (Vec<_>, Vec<_>) = points.partition(|(_, x)| x[0] as usize % 2 == 0);
+        for part in [even, odd] {
+            let mut points = part.into_iter().map(|(time, x)| (time, Ok(x)));
+            nodes.expect_hessians(&mut points, half).expect("Hessians");
+        }
+        assert_eq!((table.len(), nodes.course.len()), (366, 361));
+        let noise = nodes.noise.map_or(0.0, |noise| noise.size);
+        assert!(noise < 1e-11, "{noise:e}");
     }
 
     #[test]

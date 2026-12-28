@@ -70,6 +70,18 @@ impl ConjugateError {
             },
         }
     }
+
+    /// The times of a refusal that was made in another `unit` of time.
+    fn in_unit_of_time(self, unit: f64) -> Self {
+        match self {
+            ConjugateError::Ambiguous(hit) => ConjugateError::Ambiguous(AmbiguousCrossing {
+                tau: hit.tau * unit,
+                slope: hit.slope / unit,
+                ..hit
+            }),
+            failed => failed,
+        }
+    }
 }
 
 impl From<SiError> for ConjugateError {
@@ -465,9 +477,14 @@ pub(crate) fn periodic_morse_index(
     n: usize,
     nulls: &NullEnds,
 ) -> Result<usize, ConjugateError> {
-    let half = half_period_pieces(samples)?;
-    let neumann = sector_flow(&half, n, Sector::Neumann, nulls)?;
-    let dirichlet = sector_flow(&half, n, Sector::Dirichlet, nulls)?;
+    let mut half = half_period_pieces(samples)?;
+    let unit = period_unit(samples);
+    in_unit_of_time(&mut half, unit);
+    let count = |sector| {
+        sector_flow(&half, n, sector, nulls).map_err(|refusal| refusal.in_unit_of_time(unit))
+    };
+    let neumann = count(Sector::Neumann)?;
+    let dirichlet = count(Sector::Dirichlet)?;
     // Interlacing of the Neumann and Dirichlet sectors on a reflection-symmetric
     // orbit: their difference is the negative inertia at the symmetry point and
     // therefore lies in `0..=n`.
@@ -544,12 +561,38 @@ const CURVATURE_BAR: f64 = 1.0e-8;
 const PHASE_STEP: f64 = 0.05;
 /// Phase distance at or below this, together with a vanishing singular value, is a kernel.
 const KERNEL_PHASE: f64 = 3.6e-2;
-/// Phase distance strictly inside this window, and outside the kernel window, is refused.
+/// A mode that crossed a cut and ended strictly inside this window, but outside
+/// the kernel window, is refused.
 const GRAY_PHASE: f64 = 5.0e-2;
+/// Phase distance in which a null solution is recognized by its direction. The
+/// noise of a force-only Hessian moves one by a few hundredths.
+const NULL_PHASE: f64 = 0.3;
+/// Phase distance from the cut on which a Neumann mode starts, within which it
+/// is a zero mode. The grid moves the rotations of a molecule by about 1e-10,
+/// and a mode of a wavenumber at 50 K by about 1e-4.
+const ZERO_PHASE: f64 = 1.0e-6;
 /// A parked mode (angular speed at or below this) must clear the cut by
 /// `CROSS_HYSTERESIS` before the crossing counts. A moving mode counts at once.
 const PARKED_SPEED: f64 = 1.0e-3;
 const CROSS_HYSTERESIS: f64 = 1.0e-4;
+
+/// The time in which one period is 2π.
+///
+/// A Cayley angle compares a displacement with a momentum, so the unit of time
+/// decides how far a given mode is from a cut. In this one the limits above mean
+/// the same for every temperature and every system of units.
+fn period_unit(samples: &[JacobiSample]) -> f64 {
+    samples.iter().map(|step| step.duration).sum::<f64>() / (2.0 * PI)
+}
+
+fn in_unit_of_time(pieces: &mut [(f64, Vec<f64>)], unit: f64) {
+    for (duration, curvature) in pieces {
+        *duration /= unit;
+        for value in curvature {
+            *value *= unit * unit;
+        }
+    }
+}
 
 fn full_pieces(samples: &[JacobiSample]) -> Result<Vec<(f64, Vec<f64>)>, ConjugateError> {
     if samples.is_empty() {
@@ -675,6 +718,7 @@ fn sector_flow(
     nulls: &NullEnds,
 ) -> Result<usize, ConjugateError> {
     let flow = cayley_flow(pieces, n, sector)?;
+    let end: f64 = pieces.iter().map(|(duration, _)| duration).sum();
     let phase_roundoff = (flow.substeps as f64) * (n as f64) * PI * f64::EPSILON;
     let null_modes = null_modes(&flow, n, sector, nulls.of_sector(sector), phase_roundoff)?;
     let mut index = 0i32;
@@ -706,8 +750,26 @@ fn sector_flow(
             .rev()
             .find(|hit| hit.mode == mode)
             .is_some_and(|hit| (hit.level - cut).abs() < PI);
-        let past_roundoff = (theta - cut).abs() > phase_roundoff;
-        let resolved = crossed_inside && past_roundoff;
+        // Every mode starts on this cut, so a Neumann mode that never comes back
+        // to it has no crossing. The side on which it ends is its sign.
+        let at_the_start = matches!(sector, Sector::Neumann) && m == 0;
+        let past_roundoff = (theta - cut).abs()
+            > if at_the_start {
+                phase_roundoff.max(ZERO_PHASE)
+            } else {
+                phase_roundoff
+            };
+        let left_at_the_start = at_the_start && !flow.excluded_modes.contains(&mode);
+        let resolved = (crossed_inside || left_at_the_start) && past_roundoff;
+        let gap = gap_to_odd_multiple(theta);
+        if gap < GRAY_PHASE
+            && crossed_inside
+            && !at_the_start
+            && !flow.kernel_modes.contains(&mode)
+            && !null_modes.contains(&mode)
+        {
+            return Err(flow.near_the_cut(mode, end));
+        }
         if null_modes.contains(&mode) {
             index += rounded_turns;
         } else if flow.kernel_modes.contains(&mode) && !resolved {
@@ -738,12 +800,20 @@ fn dirichlet_crossings(
     pieces: &[(f64, Vec<f64>)],
     n: usize,
 ) -> Result<Vec<Crossing>, ConjugateError> {
-    Ok(cayley_flow(pieces, n, Sector::Dirichlet)?.crossings)
+    let flow = cayley_flow(pieces, n, Sector::Dirichlet)?;
+    for mode in 0..n {
+        if gap_to_odd_multiple(flow.args[mode]) < GRAY_PHASE && !flow.kernel_modes.contains(&mode) {
+            let end = pieces.iter().map(|(duration, _)| duration).sum();
+            return Err(flow.near_the_cut(mode, end));
+        }
+    }
+    Ok(flow.crossings)
 }
 
 struct CayleyFlow {
     crossings: Vec<Crossing>,
     args: Vec<f64>,
+    speeds: Vec<f64>,
     kernel_modes: Vec<usize>,
     excluded_modes: Vec<usize>,
     substeps: usize,
@@ -752,7 +822,19 @@ struct CayleyFlow {
     p: Vec<f64>,
 }
 
-/// Kernel modes that end along `ends`.
+impl CayleyFlow {
+    /// The refusal of a mode that ends too near a cut for its count.
+    fn near_the_cut(&self, mode: usize, end: f64) -> ConjugateError {
+        ConjugateError::Ambiguous(AmbiguousCrossing {
+            tau: end,
+            gap: gap_to_odd_multiple(self.args[mode]),
+            slope: self.speeds[mode],
+            tolerance: GRAY_PHASE,
+        })
+    }
+}
+
+/// Modes near a cut that end along `ends`.
 ///
 /// The eigenvector of the Cayley matrix holds the coefficients of a mode in the
 /// frame. On the cut the slope of a Neumann mode vanishes and so does the
@@ -762,8 +844,9 @@ struct CayleyFlow {
 /// their own: any mixture of them is an eigenvector. The share of `ends` in such
 /// a group does not depend on the mixture. The shares of all groups together
 /// give the number of null modes, and each group gets its own part of it. In a
-/// group, the modes that did not cross the cut are taken first. A crossing that
-/// may belong to another mode is then still counted or refused.
+/// group, a mode that has its own direction along `ends` is taken first, then
+/// the modes that did not cross the cut. A crossing that may belong to another
+/// mode is then still counted or refused.
 fn null_modes(
     flow: &CayleyFlow,
     n: usize,
@@ -771,7 +854,10 @@ fn null_modes(
     ends: &[Vec<f64>],
     tolerance: f64,
 ) -> Result<Vec<usize>, ConjugateError> {
-    if ends.is_empty() || flow.kernel_modes.is_empty() {
+    let near = |mode: usize| {
+        flow.kernel_modes.contains(&mode) || gap_to_odd_multiple(flow.args[mode]) < NULL_PHASE
+    };
+    if ends.is_empty() || !(0..n).any(near) {
         return Ok(Vec::new());
     }
     let (principal, vectors) = cayley_spectrum(&flow.y, &flow.p, n, sector, true)?;
@@ -793,7 +879,7 @@ fn null_modes(
             }
         }
         used[pick] = true;
-        if !flow.kernel_modes.contains(&mode) {
+        if !near(mode) {
             continue;
         }
         let mut real = vec![0.0; n];
@@ -830,6 +916,10 @@ fn null_modes(
     }
     Ok(pick_null_modes(shares, tolerance))
 }
+
+/// Share of the known null directions from which a mode is one of them and not
+/// a mixture.
+const OWN_DIRECTION: f64 = 0.9;
 
 /// How much of the known null directions one kernel mode has.
 struct EndShare {
@@ -872,7 +962,7 @@ fn pick_null_modes(mut shares: Vec<EndShare>, tolerance: f64) -> Vec<usize> {
     }
     let mut found = Vec::new();
     for (mut group, count) in groups.into_iter().zip(counts) {
-        group.sort_by_key(|entry| entry.crossed);
+        group.sort_by_key(|entry| (entry.share < OWN_DIRECTION, entry.crossed));
         found.extend(group.iter().take(count).map(|entry| entry.mode));
     }
     found
@@ -1098,6 +1188,7 @@ fn cayley_flow(
     Ok(CayleyFlow {
         crossings,
         args,
+        speeds,
         kernel_modes,
         excluded_modes,
         substeps,
@@ -1154,13 +1245,6 @@ fn classify_endpoint(
                 kernel_modes.push(mode);
             } else if gap <= KERNEL_PHASE && sigma <= KERNEL_PHASE {
                 kernel_modes.push(mode);
-            } else {
-                return Err(ConjugateError::Ambiguous(AmbiguousCrossing {
-                    tau: end,
-                    gap,
-                    slope: speeds[mode],
-                    tolerance: GRAY_PHASE,
-                }));
             }
         }
     }
@@ -3218,6 +3302,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A weak barrier leaves the first Neumann cut and stays close to it. How
+    /// close depends on the unit of time, and the mode is unstable in all of them.
+    #[test]
+    fn a_weakly_unstable_mode_is_counted_in_any_unit_of_time() {
+        let slices = 512usize;
+        for beta in [4.0, 4.0e3, 4.0e5] {
+            let dt = beta / slices as f64;
+            let count = |curvature: &[f64], known: bool| {
+                let n = curvature.len();
+                let mut matrix = vec![0.0; n * n];
+                for (axis, value) in curvature.iter().enumerate() {
+                    matrix[(n + 1) * axis] = *value;
+                }
+                let samples: Vec<JacobiSample> = (0..slices)
+                    .map(|idx| JacobiSample {
+                        tau: (idx as f64 + 0.5) * dt,
+                        duration: dt,
+                        curvature: matrix.clone(),
+                    })
+                    .collect();
+                let mut flat = vec![0.0; n];
+                flat[n - 1] = 1.0;
+                let nulls = NullEnds {
+                    rigid: if known { vec![flat] } else { Vec::new() },
+                    acceleration: Vec::new(),
+                };
+                periodic_morse_index(&samples, n, &nulls).expect("a resolved count")
+            };
+            let barrier = |turns: f64| -(2.0 * PI * turns / beta).powi(2);
+            for turns in [1.0e-3, 1.0e-2, 0.03, 0.1, 0.3, 0.45] {
+                let weak = barrier(turns);
+                assert_eq!(count(&[weak], false), 1, "beta {beta} turns {turns}");
+                assert_eq!(count(&[-weak], false), 0, "beta {beta} turns {turns}");
+                assert_eq!(
+                    count(&[weak, barrier(0.7), 0.0], true),
+                    2,
+                    "beta {beta} turns {turns}"
+                );
+                assert_eq!(
+                    count(&[-weak, barrier(0.7), 0.0], true),
+                    1,
+                    "beta {beta} turns {turns}"
+                );
+            }
+        }
+    }
+
+    /// The velocity of an orbit vanishes at the second turning point. An error
+    /// of the orbit or noise in its curvature moves it past that point or short
+    /// of it, and it is not an unstable mode on either side.
+    #[test]
+    fn a_velocity_that_misses_the_turning_point_is_known_in_any_unit_of_time() {
+        let slices = 512usize;
+        let velocity = NullEnds {
+            rigid: Vec::new(),
+            acceleration: vec![vec![1.0]],
+        };
+        for beta in [4.0, 4.0e3, 4.0e5] {
+            let dt = beta / slices as f64;
+            for miss in [1.0e-3, 1.0e-2, -1.0e-3, -1.0e-2] {
+                let samples: Vec<JacobiSample> = (0..slices)
+                    .map(|idx| JacobiSample {
+                        tau: (idx as f64 + 0.5) * dt,
+                        duration: dt,
+                        curvature: vec![-(2.0 * PI * (1.0 + miss) / beta).powi(2)],
+                    })
+                    .collect();
+                let mut half = half_period_pieces(&samples).expect("half a period");
+                in_unit_of_time(&mut half, period_unit(&samples));
+                let count = |nulls| {
+                    sector_flow(&half, 1, Sector::Dirichlet, nulls).expect("a resolved count")
+                };
+                assert_eq!(count(&velocity), 0, "beta {beta} miss {miss}");
+                let past = usize::from(miss > 0.0);
+                assert_eq!(count(&NullEnds::default()), past, "beta {beta} miss {miss}");
+            }
+        }
+    }
+
+    /// A mode that ends within rounding of a null mode has its own direction. It
+    /// must not be taken for the null mode, also when only the null mode crossed.
+    #[test]
+    fn a_null_mode_with_its_own_direction_comes_before_its_neighbours() {
+        let tolerance = 1.0e-11;
+        let entry = |mode, offset: f64, share, crossed| EndShare {
+            mode,
+            offset: offset * tolerance,
+            share,
+            crossed,
+        };
+        let pair = vec![entry(0, -0.3, 0.0, false), entry(1, 0.6, 1.0, true)];
+        assert_eq!(pick_null_modes(pair, tolerance), [1]);
+        let chain = vec![
+            entry(0, -0.8, 0.0, false),
+            entry(1, 0.1, 0.0, false),
+            entry(2, 1.0, 0.0, true),
+            entry(3, 1.9, 1.0, true),
+        ];
+        assert_eq!(pick_null_modes(chain, tolerance), [3]);
+        let mixed = vec![entry(0, 0.2, 0.6, true), entry(1, -0.2, 0.4, false)];
+        assert_eq!(pick_null_modes(mixed, tolerance), [1]);
     }
 
     /// The null direction spread over eleven equal modes is a small part of each

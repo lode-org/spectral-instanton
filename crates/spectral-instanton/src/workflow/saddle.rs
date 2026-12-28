@@ -18,8 +18,14 @@ use crate::units::BOHR_TO_ANGSTROM;
 use crate::{surrogate, Pes, PesDeriv, Phase, SiError};
 
 /// Largest component of the gradient, in hartree per bohr, of a geometry that
-/// is taken as it is.
+/// is taken as it is, if it is also [`NEGLIGIBLE`].
 const STATIONARY_GRADIENT: f64 = 3.0e-11;
+/// Distance from the stationary point along a mode, in widths of the ground
+/// state of the mode, that changes no rate.
+const NEGLIGIBLE: f64 = 1.0e-6;
+/// The lengths below hold for a barrier along which the ground state is at most
+/// this wide, in bohr. They grow with the width of a softer one.
+const ORDINARY_WIDTH: f64 = 1.0;
 /// Newton step of an atom, in bohr, that is the last one.
 const FOUND: f64 = 1.0e-9;
 /// Distance in bohr that an atom may move with the same modes.
@@ -125,9 +131,10 @@ impl Found {
 #[derive(Default)]
 pub(crate) struct Left {
     remainder: Option<Remainder>,
-    /// The saddle with its Hessian, where the search measured one there, and
-    /// the products behind it.
-    pub known: Option<(Point, u64)>,
+    /// The saddle with its Hessian, where the search measured one there.
+    pub known: Option<Point>,
+    /// Products of a search that found no other geometry.
+    pub products: u64,
 }
 
 struct Remainder {
@@ -234,11 +241,14 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    /// The geometry of the file as it stands.
-    fn as_given() -> Self {
+    /// The geometry of the file as it stands, after `products` at it.
+    fn as_given(products: u64) -> Self {
         Self {
             found: None,
-            left: Left::default(),
+            left: Left {
+                products,
+                ..Left::default()
+            },
         }
     }
 }
@@ -411,6 +421,36 @@ fn step_to(
     }
 }
 
+/// Distance from the stationary point along a mode with this slope and frequency
+/// in mass-weighted coordinates, in widths `(2ω)^-½` of its ground state.
+fn widths(slope: f64, frequency: f64) -> f64 {
+    slope.abs() * std::f64::consts::SQRT_2 / frequency.powf(1.5)
+}
+
+/// Whether the harmonic surface has its stationary point here, as far as a rate
+/// can tell.
+fn is_negligible(modes: &SaddleModes, gradient: &[f64], masses: &[f64]) -> bool {
+    let slopes = slopes(&modes.vectors, gradient, masses);
+    (slopes.iter().zip(&modes.values)).all(|(slope, curvature)| {
+        *slope == 0.0 || widths(*slope, curvature.abs().sqrt()) <= NEGLIGIBLE
+    })
+}
+
+/// How much longer the lengths of the search are for this barrier.
+fn room(modes: &SaddleModes, masses: &[f64], longest: impl Fn(&[f64]) -> f64) -> f64 {
+    let along = (0..modes.values.len())
+        .filter(|k| modes.values[*k] < 0.0)
+        .min_by(|a, b| modes.values[*a].total_cmp(&modes.values[*b]));
+    let Some(along) = along else {
+        return 1.0;
+    };
+    let width = (2.0 * modes.values[along].abs().sqrt()).sqrt().recip();
+    let state: Vec<f64> = (modes.vectors[along].iter().zip(masses))
+        .map(|(component, mass)| width * component / mass.sqrt())
+        .collect();
+    (longest(&state) / ORDINARY_WIDTH).max(1.0)
+}
+
 fn difference(x: &[f64], y: &[f64]) -> Vec<f64> {
     x.iter().zip(y).map(|(x, y)| x - y).collect()
 }
@@ -437,7 +477,10 @@ struct Stall {
 /// The stationary point next to `start`. That is `start` itself where it is
 /// stationary, or where its curvature is that of another one and the solver
 /// says so. With `free`, the coordinates are those that are kept beside fixed
-/// ones, and three of them need not belong to one atom.
+/// ones, and three of them need not belong to one atom. `slowest` is the
+/// frequency `2π k T` at the lowest temperature: a barrier with its crossover
+/// there is the softest that has an orbit. Without a limit a small gradient is
+/// enough.
 ///
 /// `noise` is the known standard deviation of each component of a gradient, or
 /// zero. The search then ends where the slopes are no larger, and hands out the
@@ -452,6 +495,7 @@ pub(crate) fn locate<P: Pes>(
     molecule: bool,
     periodic: bool,
     free: Option<&FreeCoordinates>,
+    slowest: f64,
     noise: f64,
 ) -> Result<Search, SiError> {
     pes.set_phase(Phase::Saddle);
@@ -459,7 +503,6 @@ pub(crate) fn locate<P: Pes>(
         Some(free) => longest(&free.direction(step)),
         None => longest(step),
     };
-    let farthest = |x: &[f64], y: &[f64]| longest(&difference(x, y));
     let motion = |x: &mut [f64]| -> Result<ExternalMotion, SiError> {
         if !molecule || periodic {
             return Ok(spectral::external_motion(molecule, periodic, false));
@@ -481,8 +524,11 @@ pub(crate) fn locate<P: Pes>(
     };
     let (mut energy, mut gradient) = answer(pes, &x)?;
     let given = gradient.iter().fold(0.0_f64, |a, g| a.max(g.abs()));
-    if given <= STATIONARY_GRADIENT && x == start {
-        return Ok(Search::as_given());
+    let small = given <= STATIONARY_GRADIENT && x == start;
+    let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
+    // This needs no curvature, and it is so at all but the lowest temperatures.
+    if small && widths(given / lightest.sqrt(), slowest) <= NEGLIGIBLE {
+        return Ok(Search::as_given(0));
     }
     let (key, name) = (target.key(), target.name());
     let missed = |why: String| {
@@ -491,7 +537,6 @@ pub(crate) fn locate<P: Pes>(
              {given:.1e} hartree/bohr. {why}. Optimise the {name} on this surface first"
         ))
     };
-    let accepted = FARTHEST * BOHR_TO_ANGSTROM;
     let mut whole = None;
     let mut modes_at = |pes: &mut P, x: &[f64], gradient: &[f64], frame| {
         if noise == 0.0 {
@@ -506,6 +551,16 @@ pub(crate) fn locate<P: Pes>(
     };
     let mut modes = modes_at(pes, &x, &gradient, frame)?;
     let mut hvps = modes.products;
+    if small && is_negligible(&modes, &gradient, masses) {
+        return Ok(Search::as_given(hvps));
+    }
+    let room = match target {
+        Target::Saddle => room(&modes, masses, longest),
+        Target::Minimum => 1.0,
+    };
+    let longest = |step: &[f64]| longest(step) / room;
+    let farthest = |x: &[f64], y: &[f64]| longest(&difference(x, y));
+    let accepted = FARTHEST * room * BOHR_TO_ANGSTROM;
     if unstable(&modes) != target.unstable() && given <= NEARLY_STATIONARY {
         // Off its axis a linear molecule with two unstable bends has one, for
         // the other one counts as a rotation there.
@@ -518,7 +573,10 @@ pub(crate) fn locate<P: Pes>(
         };
         return Ok(Search {
             found: on_axis.unless_at(start),
-            left: Left::default(),
+            left: Left {
+                products: hvps,
+                ..Left::default()
+            },
         });
     }
     if target == Target::Saddle && unstable(&modes) == 0 {
@@ -618,7 +676,7 @@ pub(crate) fn locate<P: Pes>(
         return Err(missed(format!(
             "The search for one ended {:.2} angstrom away from it, and at most {accepted:.2} is \
              accepted",
-            distance * BOHR_TO_ANGSTROM
+            distance * room * BOHR_TO_ANGSTROM
         )));
     }
     let mut left = Left::default();
@@ -666,15 +724,15 @@ pub(crate) fn locate<P: Pes>(
             offset,
         });
         left.known = whole.filter(|_| x == of_modes).map(|hessian| {
-            let point = Point {
+            Point {
                 x: x.clone(),
                 energy,
                 gradient,
                 hessian: Some(hessian),
-            };
-            (point, modes.products)
+            }
         });
     }
+    left.products = hvps;
     motion(&mut x)?;
     let found = Found {
         x,
@@ -707,6 +765,8 @@ mod tests {
     const WIDTH: f64 = 0.7;
     const ACROSS: [f64; 2] = [0.2, 0.05];
     const STIFFER: f64 = 0.04;
+    /// `2π k T` at 100 K.
+    const WARM: f64 = 2.0e-3;
 
     impl Rough {
         fn curvatures(x: &[f64]) -> [f64; 4] {
@@ -771,6 +831,63 @@ mod tests {
         }
     }
 
+    /// The top of a wide barrier, with noise in the gradient along it.
+    struct Wide {
+        curvature: f64,
+        noise: f64,
+    }
+
+    impl Pes for Wide {
+        fn evaluate(&mut self, x: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            let c = [-self.curvature, 4.0 * self.curvature, 25.0 * self.curvature];
+            let mut gradient: Vec<f64> = c.iter().zip(x).map(|(c, x)| c * x).collect();
+            gradient[0] += Rough { noise: self.noise }.error(x, 0);
+            PesDeriv {
+                energy: vec![0.5 * c.iter().zip(x).map(|(c, x)| c * x * x).sum::<f64>()],
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, _: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![
+                -self.curvature * v[0],
+                4.0 * self.curvature * v[1],
+                25.0 * self.curvature * v[2],
+            ])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The surface with all energies divided by `soft`.
+    struct Softer {
+        surface: Rough,
+        soft: f64,
+    }
+
+    impl Pes for Softer {
+        fn evaluate(&mut self, x: &[f64], n: usize, d: usize, order: u8) -> PesDeriv {
+            let mut point = self.surface.evaluate(x, n, d, order);
+            let values = point.energy.iter_mut();
+            for value in values.chain(point.gradient.iter_mut().flatten()) {
+                *value /= self.soft;
+            }
+            point
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let product = self.surface.product(x, v)?;
+            Ok(product.iter().map(|value| value / self.soft).collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
     /// Barrier or well along x with a soft mode across it that is stable there
     /// and not at `x > 2e-4`.
     struct Turning(Target);
@@ -822,7 +939,9 @@ mod tests {
             for off in [0.0, 1.0e-5] {
                 let start = [0.008, 0.0, off];
                 let surface = &mut Turning(target);
-                let search = locate(target, surface, &start, &[AMU; 3], false, false, None, 0.0);
+                let search = locate(
+                    target, surface, &start, &[AMU; 3], false, false, None, WARM, 0.0,
+                );
                 let found = search.expect("search").found.expect("another geometry");
                 assert!(found.x.iter().all(|x| x.abs() < 1.0e-8), "{:?}", found.x);
                 assert!(found.forces < 10, "{} forces", found.forces);
@@ -841,6 +960,7 @@ mod tests {
             false,
             false,
             None,
+            WARM,
             0.0,
         )
     }
@@ -857,8 +977,75 @@ mod tests {
             false,
             false,
             None,
+            WARM,
             given,
         )
+    }
+
+    /// With `soft` the masses are larger and the energies and temperatures smaller,
+    /// and every part of `ln κ` stays. The gradient of the last one is 4e-15.
+    #[test]
+    fn a_softer_surface_has_the_same_saddle() {
+        let start = [0.01, 0.0, 0.02];
+        let beta = 1.0 / (KB_DEFAULT * 200.0);
+        for noise in [0.0, 1.0e-6] {
+            let search = |soft: f64| {
+                let surface = &mut Softer {
+                    surface: Rough { noise },
+                    soft,
+                };
+                let (masses, slowest) = ([AMU * soft; 3], WARM / soft);
+                let target = Target::Saddle;
+                locate(
+                    target, surface, &start, &masses, false, false, None, slowest, 0.0,
+                )
+                .expect("search")
+            };
+            let known = search(1.0);
+            let error = known.left.error(beta).expect("error");
+            let known = known.found.expect("another geometry");
+            for soft in [1.0e6, 1.0e9, 1.0e12] {
+                let now = search(soft);
+                let left = now.left.error(beta * soft).expect("error");
+                // The noise is another one with each last digit of the geometry.
+                assert!(
+                    left <= 10.0 * error && error <= 10.0 * left,
+                    "{soft:e}: {left}"
+                );
+                let now = now.found.expect("another geometry");
+                assert!(now.forces <= 30, "{soft:e}: {}", now.forces);
+                for (now, known) in now.x.iter().zip(&known.x) {
+                    assert!((now - known).abs() <= 1.0e-8 + 1.0e2 * noise, "{soft:e}");
+                }
+            }
+        }
+    }
+
+    /// A light atom on a barrier where its ground state is 52 bohr wide. The file
+    /// is one bohr beside the saddle, and then less than a millionth of the width.
+    #[test]
+    fn a_wide_barrier_has_a_wide_search() {
+        let omega = 1.0e-7_f64;
+        let surface = |noise: f64| Wide {
+            curvature: AMU * omega * omega,
+            noise,
+        };
+        let search = |noise: f64, x: f64| {
+            let start = [x, 0.0, 0.0];
+            let (target, pes) = (Target::Saddle, &mut surface(noise));
+            locate(
+                target, pes, &start, &[AMU; 3], false, false, None, omega, 0.0,
+            )
+            .expect("search")
+        };
+        let found = search(0.0, 1.0).found.expect("another geometry");
+        assert!(found.x[0].abs() < 1.0e-6, "{}", found.x[0]);
+        assert!(found.forces < 10, "{} forces", found.forces);
+        assert!(search(0.0, 1.0e-6).found.is_none());
+        let slope = AMU * omega * omega;
+        let left = search(1.0e-3 * slope, 1.0).left;
+        let error = left.error(std::f64::consts::TAU / omega).expect("error");
+        assert!(error > 0.0 && error < 1.0e-3, "{error}");
     }
 
     /// Points in all directions at up to `farthest` bohr.
@@ -982,7 +1169,7 @@ mod tests {
     fn a_file_at_the_saddle_hands_out_the_hessian_of_the_search() {
         let search = search_in(1.0e-7, 1.0e-6, [0.0; 3]).expect("saddle");
         assert!(search.found.is_none());
-        let (saddle, _) = search.left.known.expect("Hessian");
+        let saddle = search.left.known.expect("Hessian");
         assert_eq!(saddle.x, [0.0; 3]);
         assert!(saddle.hessian.is_some());
         // More noise than was said ends the search as if none had been.
@@ -1078,6 +1265,7 @@ mod tests {
             false,
             false,
             Some(&free),
+            WARM,
             0.0,
         )
     }
@@ -1184,27 +1372,31 @@ mod tests {
             .iter()
             .flat_map(|mass| [mass * AMU; 3])
             .collect();
-        for off_axis in [1.0e-6, 1.0e-5, 1.0e-4, 1.2e-3, 9.0e-3] {
-            let start = [-BOND, 0.0, 0.0, 0.0, off_axis, 0.0, BOND, 0.0, 0.0];
-            let found = locate(
-                Target::Saddle,
-                &mut Buckling,
-                &start,
-                &masses,
-                true,
-                false,
-                None,
-                0.0,
-            );
-            let linear = |x: &[f64]| spectral::molecule_is_linear(x, &masses).expect("rank");
-            match found {
-                Err(refusal) => assert!(
-                    refusal.to_string().contains("curves down in 2 directions"),
-                    "{off_axis}: {refusal}"
-                ),
-                Ok(search) => {
-                    let x = search.found.map_or(start.to_vec(), |found| found.x);
-                    assert!(linear(&x), "{off_axis}: {x:?}");
+        for target in [Target::Saddle, Target::Minimum] {
+            for off_axis in [1.0e-6, 1.0e-5, 1.0e-4, 1.2e-3, 9.0e-3] {
+                let start = [-BOND, 0.0, 0.0, 0.0, off_axis, 0.0, BOND, 0.0, 0.0];
+                let found = locate(
+                    target,
+                    &mut Buckling,
+                    &start,
+                    &masses,
+                    true,
+                    false,
+                    None,
+                    WARM,
+                    0.0,
+                );
+                let linear = |x: &[f64]| spectral::molecule_is_linear(x, &masses).expect("rank");
+                match found {
+                    Err(refusal) if matches!(target, Target::Saddle) => assert!(
+                        refusal.to_string().contains("curves down in 2 directions"),
+                        "{off_axis}: {refusal}"
+                    ),
+                    Err(refusal) => panic!("{off_axis}: {refusal}"),
+                    Ok(search) => {
+                        let x = search.found.map_or(start.to_vec(), |found| found.x);
+                        assert!(linear(&x), "{off_axis}: {x:?}");
+                    }
                 }
             }
         }

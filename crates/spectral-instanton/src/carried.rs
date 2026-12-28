@@ -440,7 +440,7 @@ const GRADIENT_NOISE: f64 = 1.0e-6;
 /// The largest error of a gradient difference by the noise of [`path_noise`],
 /// which is the size of a typical error. SCF cycles end at different depths, so
 /// some geometries are far noisier than others.
-const NOISE_MARGIN: f64 = 10.0;
+pub(crate) const NOISE_MARGIN: f64 = 10.0;
 
 /// Typical noise of the gradients `f` at the nodes of a path, as a norm.
 ///
@@ -450,7 +450,7 @@ const NOISE_MARGIN: f64 = 10.0;
 /// quarter is read in two halves and the smaller one counts, because a series
 /// that still falls there is not noise. An error that is smooth along the path
 /// does not show.
-fn path_noise(f: &[f64], d: usize) -> Result<f64, SiError> {
+pub(crate) fn path_noise(f: &[f64], d: usize) -> Result<f64, SiError> {
     let panels = (f.len() / d).saturating_sub(1);
     if panels < 6 {
         return Ok(0.0);
@@ -721,7 +721,7 @@ fn invariant_directions(
 /// generator `L` and centre `c`. Only the orthogonal complement of those
 /// columns is asked of the surface. The rigid columns inherit the computed
 /// gradient's error, which the surface does not report.
-pub(crate) fn invariant_hessian<P: Pes>(
+pub(crate) fn invariant_hessian<P: Pes + ?Sized>(
     pes: &mut P,
     x: &[f64],
     gradient: &[f64],

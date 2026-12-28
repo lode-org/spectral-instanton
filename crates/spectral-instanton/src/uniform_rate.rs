@@ -23,7 +23,7 @@
 //!
 //! Every bar here is an estimate and none is an enclosure.
 
-use crate::cbe::saddle_modes;
+use crate::cbe::{saddle_modes, SaddleModes};
 use crate::chirp::ChirpMap;
 use crate::cold::{
     found_or_on_the_surface, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
@@ -569,14 +569,14 @@ impl Shape {
 pub(crate) fn crossover_beta_of<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
-) -> Result<f64, SiError> {
+) -> Result<(f64, SaddleModes), SiError> {
     pes.set_phase(Phase::Saddle);
     let modes = saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
     let lowest = modes.values.iter().copied().fold(f64::INFINITY, f64::min);
     if !(lowest < 0.0 && lowest.is_finite()) {
         return Err(SiError::runtime("the saddle has no unstable mode"));
     }
-    Ok(2.0 * PI / (-lowest).sqrt())
+    Ok((2.0 * PI / (-lowest).sqrt(), modes))
 }
 
 /// Noise of an orbit behind a fit that is worth a second search. For H + CH4 with

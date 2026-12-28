@@ -380,6 +380,57 @@ An anharmonic correction of second order around the orbit contains \(s\).
 to take that off first. The integral over a soft bend contains it for the bend. Where a
 rate is moved by that integral, the share goes from the value into the bar.
 
+**A mode that is softer than the barrier.** The formula keeps every mode across
+the path harmonic twice. Its partition function at the saddle is that of a parabola,
+and the path is relaxed in it without a limit. A soft bend has a potential of its own
+over the width that the temperature gives it. Near a straight shape that potential is
+quartic, and the volume of the rotations changes along it. Near the crossover the rate
+of such a molecule was up to 1.2 too high in \(\ln\kappa\).
+
+Two sizes measure this from the third and fourth derivatives of \(V\) at the saddle, in
+mass-weighted normal coordinates. The first is the integral over the mode \(q\) with
+the curvature \(\lambda\) and the other modes \(l\) relaxed:
+
+\[
+s_1=\ln\frac{\int J(q)\,e^{-\beta V(q)}\,\mathrm{d}q}
+{\int e^{-\beta\lambda q^2/2}\,\mathrm{d}q},\qquad
+V=\frac{\lambda q^2}{2}+\frac{V'''q^3}{6}
++\frac{q^4}{24}\Bigl(V''''-3\sum_l\frac{V_{qql}^2}{\lambda_l}\Bigr)
+\]
+
+\(J\) is the determinant of the inertia that is linear in \(q\), over its value at the
+saddle. The bend of a linear molecule is a pair and takes the integral over the plane,
+with \(J=1\).
+
+The second is the part of the path. A path \(a\cos\nu\tau\) along the unstable mode
+\(F\) has the action \(\beta v a^4/64\) of fourth order, and
+
+\[
+v=V_{FFFF}-\sum_k t_k,\qquad
+t_k=V_{FFk}^2\left(\frac{2}{\lambda_k}+\frac{1}{\lambda_k+4\omega^2}\right),\qquad
+A=\frac{4\beta_c\omega^4}{v}
+\]
+
+\(s_2\) is the change of the uniform rate, with \(\varphi=(1-\rho)\sqrt{A/\rho}\), when
+\(v\) becomes \(v+t_k\), so that the mode does not follow the path. Below the crossover
+it is taken at the crossover.
+
+The bar gets \((|s_1|+|s_2|)\,x/\sinh x\) with \(x=\beta\sqrt\lambda/2\), summed over the
+modes with \(\lambda<\omega^2\). The last factor leaves out what a mode in its ground
+state has as zero-point energy. The value does not change. The derivatives take two
+forces for each of these modes and two along the path. Where a coupled path has
+\(v\le0\), the size does not exist and the rate has no bar.
+
+The frequency of the barrier changes along the mode as well. That is not in the bar,
+because \(h\) has it: put on top of the formula it made the rates worse near the
+crossover. For the same reason \(s_1\) stays in the bar of a rate with the integral over
+the bend. That integral lets the top of the barrier move with the bend, of which \(h\)
+has the harmonic part, so together they count it twice. On four models with a
+threefold axis such rates were too low by up to 0.4 against path-integral values.
+
+This is a size and not an expansion with a known remainder. It looks at the saddle, so
+a mode that is softer on the orbit than at the saddle is not in it.
+
 **The orbit that runs three times.** From \(\rho=3/2\) on the term with \(n=3\)
 counts, first as an orbit above its own crossover. The factor \(e^{3\delta_3h}\)
 of a mode that stiffens grows there with every repetition, and the sum does not

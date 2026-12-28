@@ -932,6 +932,7 @@ fn relaxed_reactant(
         true,
         false,
         None,
+        f64::INFINITY,
     )?;
     let forces = engine.calls() - before;
     let Some(found) = search.found else {

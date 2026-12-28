@@ -918,7 +918,8 @@ pub struct ColdRate {
     pub newton: Vec<NewtonIterate>,
     /// Spectral condition number `max |λ_i| / min |λ_i|` of the reduced cosine
     /// Hessian (`projected` on the removal route, or the kink-bordered
-    /// transverse Hessian `trans` on the Fairgrieve–Jepson route).
+    /// transverse Hessian `trans` on the Fairgrieve–Jepson route). Where half of
+    /// the cosines settle the index, it is that of their part of the matrix.
     pub morse_hessian_cond: f64,
     /// Orientation-invariant Fairgrieve–Jepson Wronskian kink Schur complement
     /// `σ̂_FJ` when `fairgrieve_jepson` is enabled (`0.0` on the removal route).
@@ -2680,6 +2681,9 @@ struct Local {
     symmetry: Option<crate::rigid::RigidSymmetry>,
     /// The correction by which the fixed-β corrector accepted this point.
     correction: Option<LastCorrection>,
+    /// The search accepted half of these cosines, and the other half came with
+    /// [`Machine::take_tail`].
+    from_half: bool,
 }
 
 /// The last correction of an accepted fixed-β orbit. The corrector accepts the
@@ -3451,6 +3455,7 @@ fn local_at<P: Pes>(
         whole: OnceCell::new(),
         symmetry,
         correction: None,
+        from_half: false,
     })
 }
 
@@ -4806,6 +4811,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let residual_norm = inf_norm(&self.scaled(&local.eval.residual, k_count))?;
         let contraction_diagnostic = Some(last.left * last.size);
         local.correction = self.interpolation.is_none().then_some(last);
+        local.from_half = true;
         Ok(Corrected {
             point,
             local,
@@ -6624,6 +6630,133 @@ fn declared_kink_schur(
     .resolved()?)
 }
 
+/// `D^{-1} J D^{-1}` with the square roots `D` of the masses, symmetrized.
+fn mass_weighted(jac: &[f64], n: usize, masses: &[f64]) -> Result<Vec<f64>, SiError> {
+    let d = masses.len();
+    let mut mass_roots = Vec::with_capacity(d);
+    for mass in masses {
+        let root = mass.sqrt();
+        if root.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return Err(SiError::runtime("a Jacobian mass is not positive"));
+        }
+        mass_roots.push(root);
+    }
+    let mut weighted = vec![0.0; n * n];
+    for row in 0..n {
+        let row_mass = mass_roots[row % d];
+        for column in 0..n {
+            let column_mass = mass_roots[column % d];
+            weighted[row * n + column] = jac[row * n + column] / (row_mass * column_mass);
+        }
+    }
+    for row in 0..n {
+        for column in 0..row {
+            let mean = weighted[row * n + column].midpoint(weighted[column * n + row]);
+            weighted[row * n + column] = mean;
+            weighted[column * n + row] = mean;
+        }
+    }
+    Ok(weighted)
+}
+
+/// `P A P + scale Σ q qᵀ` for the orthonormal rigid generators `q`, `P` the
+/// projector off them, and the `scale`, the largest diagonal entry of `P A P`.
+fn shifted_off_rigid(
+    weighted: &[f64],
+    n: usize,
+    rigid: &[Vec<f64>],
+) -> Result<(Vec<f64>, f64), SiError> {
+    let mut projected = project_symmetric(weighted, n, rigid);
+    let mut scale = 0.0_f64;
+    for i in 0..n {
+        scale = scale.max(projected[i * n + i].abs());
+    }
+    if !scale.is_finite() {
+        return Err(SiError::runtime(
+            "the projected second variation is not finite",
+        ));
+    }
+    if scale == 0.0 {
+        scale = 1.0;
+    }
+    for direction in rigid {
+        for row in 0..n {
+            let left = scale * direction[row];
+            for column in 0..n {
+                projected[row * n + column] += left * direction[column];
+            }
+        }
+    }
+    Ok((projected, scale))
+}
+
+/// The nodes of an orbit on twice the cosines that the grid of half of them has,
+/// with the values of `d` coordinates at each.
+fn every_second_node(values: &[f64], d: usize) -> Vec<f64> {
+    values
+        .chunks_exact(d)
+        .step_by(2)
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// How far the two eigenvalues beside zero are from it, in lengths of what the
+/// upper half of the cosines did to them, for [`index_on_half`] to believe them.
+const CLEAR_EIGENVALUE: f64 = 100.0;
+
+/// The index of an orbit whose upper half of cosines came after the search
+/// ([`Local::from_half`]), from the lower half and every second node, or `None`
+/// where that does not settle that it is one. The matrix has an eighth of the
+/// cost, and the nodes half of the Hessians.
+///
+/// A principal submatrix has no more negative eigenvalues than the matrix. What
+/// it can miss is a positive one that further cosines bring below zero. They
+/// move it less than the last ones did, since the coefficients of the smooth
+/// eigenvector fall. So the same is asked of the lower quarter, and both
+/// eigenvalues beside zero have to be [`CLEAR_EIGENVALUE`] times their change
+/// away from it.
+///
+/// The other eigenvalues of `P A P` cover the rigid ones: where it has none in
+/// the rounding, `A` has at most one there for each rigid motion, by interlacing.
+fn index_on_half<P: Pes>(
+    pes: &mut P,
+    masses: &[f64],
+    point: &Point,
+    local: &Local,
+    measured: Option<&NodalCurvature>,
+) -> Result<(Option<ProjectedMorse>, u64), SiError> {
+    let d = masses.len();
+    let k_count = point.k_count / 2;
+    let grid = ChirpGrid::new(local.grid.map, local.grid.beta, dealias_m(k_count))?;
+    if 2 * k_count != point.k_count || k_count < 4 || 2 * grid.m != local.grid.m {
+        return Ok((None, 0));
+    }
+    let n = k_count * d;
+    let mut rigid: Vec<Vec<f64>> = local.rigid.iter().map(|q| q[..n].to_vec()).collect();
+    orthonormal_generators(&mut rigid, n)?;
+    let path = every_second_node(&local.eval.path, d);
+    let fewer = measured
+        .filter(|nodes| nodes.hessians.len() > grid.nodes())
+        .map(NodalCurvature::every_second);
+    let nodes = fewer.as_ref().or(measured);
+    let (jac, _, products) =
+        action_jacobian_with_curvatures(pes, masses, k_count, &grid, &path, nodes, false)?;
+    let weighted = mass_weighted(&jac, n, masses)?;
+    let (projected, _) = shifted_off_rigid(&weighted, n, &rigid)?;
+    let values = linalg::eigvalsh_values(&projected, n)?;
+    let tolerance = morse_tolerance(&weighted, n)?.max(morse_tolerance(&projected, n)?);
+    let inertia = enclosed_inertia(&values, tolerance)?;
+    let width = k_count.div_ceil(2) * d;
+    let before = linalg::eigvalsh_values(&principal_submatrix(&projected, n, width), width)?;
+    let clear = |at: usize| values[at].abs() > CLEAR_EIGENVALUE * (values[at] - before[at]).abs();
+    if inertia.negative != 1 || inertia.unresolved > 0 || !clear(0) || !clear(1) {
+        return Ok((None, products));
+    }
+    let cond = spectrum_condition_number(&values)?;
+    Ok((Some((1, values[0], Ok(0.0), products, cond, 0.0)), products))
+}
+
 /// Negative inertia of `P D^{-1} J D^{-1} P`.
 ///
 /// `J` is the chirped action Jacobian. `D` is the mass on each coefficient
@@ -6656,29 +6789,7 @@ fn projected_morse_index<P: Pes>(
         nodal,
         matches!(resolution, MorseResolution::FairgrieveJepson),
     )?;
-    let mut mass_roots = Vec::with_capacity(d);
-    for mass in masses {
-        let root = mass.sqrt();
-        if root.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return Err(SiError::runtime("a Jacobian mass is not positive"));
-        }
-        mass_roots.push(root);
-    }
-    let mut weighted = vec![0.0; n * n];
-    for row in 0..n {
-        let row_mass = mass_roots[row % d];
-        for column in 0..n {
-            let column_mass = mass_roots[column % d];
-            weighted[row * n + column] = jac[row * n + column] / (row_mass * column_mass);
-        }
-    }
-    for row in 0..n {
-        for column in 0..row {
-            let mean = weighted[row * n + column].midpoint(weighted[column * n + row]);
-            weighted[row * n + column] = mean;
-            weighted[column * n + row] = mean;
-        }
-    }
+    let weighted = mass_weighted(&jac, n, masses)?;
     for direction in &local.rigid {
         if direction.len() != n {
             return Err(SiError::runtime(
@@ -6687,27 +6798,7 @@ fn projected_morse_index<P: Pes>(
         }
     }
     let raw_values = linalg::eigvalsh_values(&weighted, n)?;
-    let mut projected = project_symmetric(&weighted, n, &local.rigid);
-    let mut scale = 0.0_f64;
-    for i in 0..n {
-        scale = scale.max(projected[i * n + i].abs());
-    }
-    if !scale.is_finite() {
-        return Err(SiError::runtime(
-            "the projected second variation is not finite",
-        ));
-    }
-    if scale == 0.0 {
-        scale = 1.0;
-    }
-    for direction in &local.rigid {
-        for row in 0..n {
-            let left = scale * direction[row];
-            for column in 0..n {
-                projected[row * n + column] += left * direction[column];
-            }
-        }
-    }
+    let (projected, scale) = shifted_off_rigid(&weighted, n, &local.rigid)?;
     let projected_values = linalg::eigvalsh_values(&projected, n)?;
     let weighted_tol = morse_tolerance(&weighted, n)?;
     let projected_tol = morse_tolerance(&projected, n)?;
@@ -8386,6 +8477,7 @@ impl ColdOrbit {
             return Ok(None);
         }
         let left = last.left - 1.0;
+        local.from_half = self.local.from_half;
         local.correction = Some(LastCorrection {
             step: last.step.clone(),
             size: last.size,
@@ -12350,19 +12442,27 @@ fn finish_with_hill<P: Pes>(
         && curvature != ColdCurvature::Carried
         && NodeHessians::pays(pes);
     let mut turns_freely = NodeHessians::<P>::turns_freely(pes, system.molecule);
-    let mut at_nodes: Option<NodalCurvature> = None;
+    let mut at_nodes: Option<(NodalCurvature, Vec<f64>)> = None;
     let shooting_index = match fluctuation {
         ColdFluctuation::Shooting => {
             let projected = match curvature {
                 ColdCurvature::Surface | ColdCurvature::Interpolated => {
                     let mut asked = CallCounter::default();
+                    let halves = local.from_half && !sector_options.fairgrieve_jepson;
                     if reads_nodes {
-                        let (path, gradient) = (&local.eval.path, &local.eval.gradient);
-                        let whole = match local.whole.get() {
-                            Some(Some(whole)) => Some(whole.clone()),
-                            _ => NodalCurvature::whole(pes, masses, path, gradient)?,
+                        let d = masses.len();
+                        let (mut path, mut gradient) =
+                            (local.eval.path.clone(), local.eval.gradient.clone());
+                        let whole = local.measured().cloned();
+                        if halves && whole.is_none() {
+                            path = every_second_node(&path, d);
+                            gradient = every_second_node(&gradient, d);
+                        }
+                        let whole = match whole {
+                            Some(whole) => Some(whole),
+                            None => NodalCurvature::whole(pes, masses, &path, &gradient)?,
                         };
-                        at_nodes = Some(match whole {
+                        let measured = match whole {
                             Some(whole) => whole,
                             None => {
                                 if turns_freely {
@@ -12370,7 +12470,6 @@ fn finish_with_hill<P: Pes>(
                                         .values
                                         .iter()
                                         .fold(0.0, |most, value| value.abs().max(most));
-                                    let d = masses.len();
                                     let (x, g) = (&path[..d], &gradient[..d]);
                                     turns_freely =
                                         rigid_motions_are_free(pes, masses, x, g, stiffest)?;
@@ -12380,26 +12479,51 @@ fn finish_with_hill<P: Pes>(
                                     pes,
                                     masses,
                                     turns_freely,
-                                    path,
-                                    gradient,
+                                    &path,
+                                    &gradient,
                                     &mut asked,
                                 )?
                             }
-                        });
+                        };
+                        at_nodes = Some((measured, path));
                     }
+                    let (on_half, half_products) = if halves {
+                        let nodes = at_nodes.as_ref().map(|(nodes, _)| nodes);
+                        index_on_half(pes, masses, point, local, nodes)?
+                    } else {
+                        (None, 0)
+                    };
                     let resolution = if sector_options.fairgrieve_jepson {
                         MorseResolution::FairgrieveJepson
                     } else {
                         MorseResolution::Discrete
                     };
-                    let mut assembled = projected_morse_index(
-                        pes,
-                        masses,
-                        point,
-                        local,
-                        at_nodes.as_ref(),
-                        resolution,
-                    );
+                    if let (true, None, Some((nodes, path))) = (halves, &on_half, &mut at_nodes) {
+                        if path.len() < local.eval.path.len() {
+                            let d = masses.len();
+                            let left = every_second_node(&local.eval.path[d..], d);
+                            let gradient = every_second_node(&local.eval.gradient[d..], d);
+                            let others = NodalCurvature::measured(
+                                pes,
+                                masses,
+                                turns_freely,
+                                &left,
+                                &gradient,
+                                &mut asked,
+                            )?;
+                            *nodes = nodes.interleaved(&others);
+                            path.clone_from(&local.eval.path);
+                        }
+                    }
+                    let nodes = at_nodes.as_ref().map(|(nodes, _)| nodes);
+                    let mut assembled = match on_half {
+                        Some(index) => Ok(index),
+                        None => projected_morse_index(pes, masses, point, local, nodes, resolution)
+                            .map(|mut index| {
+                                index.3 += half_products;
+                                index
+                            }),
+                    };
                     if let (true, Ok(index)) = (reads_nodes, &mut assembled) {
                         index.3 = asked.hessian;
                     }
@@ -12415,22 +12539,19 @@ fn finish_with_hill<P: Pes>(
                     };
                     if unresolved && !sector_options.fairgrieve_jepson {
                         let resolution = MorseResolution::FairgrieveJepson;
-                        match projected_morse_index(
-                            pes,
-                            masses,
-                            point,
-                            local,
-                            at_nodes.as_ref(),
-                            resolution,
-                        ) {
+                        match projected_morse_index(pes, masses, point, local, nodes, resolution) {
                             Ok(mut index) => {
                                 // Both assemblies take the same products.
                                 index.3 = if reads_nodes {
                                     asked.hessian
                                 } else {
-                                    index.3.checked_mul(2).ok_or_else(|| {
-                                        SiError::runtime("the HVP count overflowed")
-                                    })?
+                                    index
+                                        .3
+                                        .checked_mul(2)
+                                        .and_then(|both| both.checked_add(half_products))
+                                        .ok_or_else(|| {
+                                            SiError::runtime("the HVP count overflowed")
+                                        })?
                                 };
                                 index
                             }
@@ -12660,8 +12781,8 @@ fn finish_with_hill<P: Pes>(
     };
     pes.set_phase(Phase::Hill);
     let mut surface = NodeHessians::<dyn Pes>::new(&mut *pes, turns_freely, reads_nodes);
-    if let Some(at_nodes) = &at_nodes {
-        surface.know(at_nodes, &local.eval.path, masses);
+    if let Some((at_nodes, path)) = &at_nodes {
+        surface.know(at_nodes, path, masses);
     }
     let pes = &mut surface;
     let propagated = reflection::Propagated {
@@ -29326,9 +29447,12 @@ pub(crate) mod tests {
         assert!(miss <= once.bar + every_column.bar, "{miss:.3e}");
         // One product shows that the molecule turns freely. Then 12 for each of
         // 25 nodes of the orbit and 79 or 80 times of the grids with 8 to 40
-        // panels, instead of 4224.
+        // panels, instead of 4224. The search stops before its last correction,
+        // and what that one does to the determinant is measured on the path
+        // before it. Those are other geometries, 85 of them.
         assert_eq!(once.index_products, 1 + 25 * 12);
-        assert!(once.det_hvps <= 1 + 25 * 12 + 80 * 12, "{}", once.det_hvps);
+        let once_each = 1 + 25 * 12 + 80 * 12 + 85 * 12;
+        assert!(once.det_hvps <= once_each, "{}", once.det_hvps);
         Ok(())
     }
 
@@ -31702,6 +31826,7 @@ pub(crate) mod tests {
             whole: OnceCell::new(),
             symmetry: None,
             correction: None,
+            from_half: false,
         };
         let pre = Precond::Nodal(AbsoluteRoot {
             n: 1,
@@ -32925,6 +33050,115 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The lower half of the cosines gives the index that all of them give, with
+    /// half of the products.
+    #[test]
+    fn half_of_the_cosines_give_the_index_of_an_orbit() -> Result<(), SiError> {
+        let barrier = crate::quantum_rate::Eckart::from_opacity(2.0, 100.0)?;
+        let masses = [barrier.mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0],
+            e_ts: barrier.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        for kelvin in [87.7, 60.0, 40.0] {
+            let mut pes = barrier.clone();
+            let orbit = cold_orbit(
+                &mut pes,
+                &system,
+                1.0 / (spectral::KB_DEFAULT * kelvin),
+                ColdOptions::default(),
+                ColdPreconditioner::Saddle,
+            )?;
+            let (point, local) = (&orbit.point, &orbit.local);
+            let (half, products) = index_on_half(&mut pes, &masses, point, local, None)?;
+            let discrete = MorseResolution::Discrete;
+            let whole = projected_morse_index(&mut pes, &masses, point, local, None, discrete)?;
+            let half = half.expect("a clear index");
+            assert_eq!((half.0, whole.0), (1, 1), "{kelvin}");
+            assert_eq!(products, whole.3 / 2 + 1, "{kelvin}");
+            assert!((half.1 / whole.1 - 1.0).abs() < 1e-2, "{kelvin}");
+        }
+        Ok(())
+    }
+
+    /// The Hessian of a path of one coordinate is what the path says.
+    struct CurvatureIsPlace;
+
+    impl Pes for CurvatureIsPlace {
+        fn evaluate(
+            &mut self,
+            _xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            _deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            crate::pes::PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: Some(vec![0.0; n_geom * n_dof]),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![x[0] * v[0]])
+        }
+    }
+
+    /// Where the lower half of the cosines does not settle the index, it gives
+    /// none: for two negative eigenvalues, for one in the rounding, and for one
+    /// that the last cosines moved by more than a hundredth.
+    #[test]
+    fn half_of_the_cosines_leave_an_unclear_index_to_all_of_them() -> Result<(), SiError> {
+        let k_count = 16;
+        let on_half = |curvature: &dyn Fn(f64) -> f64| {
+            let map = ChirpMap::plain(0.5 * PI)?;
+            let grid = ChirpGrid::new(map, 2.0 * PI, dealias_m(k_count))?;
+            let path: Vec<f64> = (0..grid.nodes())
+                .map(|t| curvature(PI * t as f64 / grid.m as f64))
+                .collect();
+            let point = Point {
+                coeff: vec![0.0; k_count],
+                k_count,
+                lam: 0.0,
+                map: ChirpMap::plain(0.5 * PI)?,
+                beta_exact: None,
+            };
+            let local = Local {
+                eval: ChirpEval {
+                    residual: Vec::new(),
+                    residual_log_beta: Vec::new(),
+                    action: 0.0,
+                    b_int: 0.0,
+                    gradient: vec![0.0; path.len()],
+                    path,
+                    action_width: 0.0,
+                    energy: Vec::new(),
+                },
+                grid,
+                rq: Vec::new(),
+                rq_lam: Vec::new(),
+                rigid: Vec::new(),
+                curvature: None,
+                whole: OnceCell::new(),
+                symmetry: None,
+                correction: None,
+                from_half: true,
+            };
+            index_on_half(&mut CurvatureIsPlace, &[1.0], &point, &local, None)
+        };
+        let index = |found: (Option<ProjectedMorse>, u64)| found.0.map(|index| index.0);
+        assert_eq!(index(on_half(&|_| -0.5)?), Some(1));
+        assert_eq!(index(on_half(&|_| -2.0)?), None, "two are negative");
+        assert_eq!(index(on_half(&|_| 0.5)?), None, "none is negative");
+        assert_eq!(index(on_half(&|_| -1.0)?), None, "one is zero");
+        let bent = |phase: f64| -0.5 + 3.0 * (6.0 * phase).cos();
+        assert_eq!(index(on_half(&bent)?), None, "the sixth cosine moves it");
+        Ok(())
+    }
+
     #[test]
     fn morse_mutant_projected_resolution_runs_only_for_nested_index_one() -> Result<(), SiError> {
         let masses = coupled_masses();
@@ -33153,6 +33387,7 @@ pub(crate) mod tests {
             whole: OnceCell::new(),
             symmetry: None,
             correction: None,
+            from_half: false,
         };
         match projected_morse_index(
             &mut pes,
@@ -36547,6 +36782,7 @@ pub(crate) mod tests {
             whole: OnceCell::new(),
             symmetry: None,
             correction: None,
+            from_half: false,
         };
         let pre = Precond::Nodal(AbsoluteRoot {
             n,
@@ -37541,6 +37777,7 @@ pub(crate) mod tests {
                 curvature: None,
                 symmetry: None,
                 correction: None,
+                from_half: false,
             },
             residual_norm: 0.0,
             contraction_diagnostic: 1.0,
@@ -39383,6 +39620,7 @@ pub(crate) mod tests {
                 curvature: None,
                 symmetry: None,
                 correction: None,
+                from_half: false,
             },
             residual_norm: 0.0,
             contraction_diagnostic: 1.0,

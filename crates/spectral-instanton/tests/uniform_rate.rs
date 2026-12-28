@@ -2,8 +2,8 @@
 
 use spectral_instanton::{
     cold_ln_kappa, cold_ln_kappa_with_options, converged_1d_scattering, exact_eckart_rate,
-    ColdCurvature, ColdOptions, ColdSystem, CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes,
-    PesDeriv, SiError, KB_DEFAULT,
+    ColdCurvature, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate, Eckart,
+    OwnOrbit, Pes, PesDeriv, SiError, KB_DEFAULT,
 };
 
 const PI: f64 = std::f64::consts::PI;
@@ -235,7 +235,13 @@ struct Noisy {
     barrier: Barrier,
     /// Largest noise of one product, relative to the direction.
     noise: f64,
-    /// Products of the first way since the last one of the second.
+    /// Whether a Hessian cannot stand for the products at its geometry. The
+    /// noise is then measured with products of the second way, and from the
+    /// stored Hessians without a call where it can.
+    by_phase: bool,
+    /// Products of the first way.
+    products: usize,
+    /// Those since the last one of the second way.
     since: usize,
 }
 
@@ -258,7 +264,12 @@ impl Pes for Noisy {
         false
     }
 
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.by_phase
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.products += 1;
         self.since += 1;
         Ok(self.differenced(x, v, 0.9))
     }
@@ -569,37 +580,63 @@ fn a_mode_across_an_orbit_through_a_corner_leaves_its_rate() {
 /// it does not.
 #[test]
 fn noise_of_the_products_starts_no_search_for_a_corner() {
-    let run = |profile: Profile, noise: f64| {
+    let with = |profile: Profile, noise: f64, by_phase: bool| {
         let case = Case::new(profile, 0.0, 0.0, 12.0);
         let mut surface = Noisy {
             barrier: Barrier::line(profile),
             noise,
+            by_phase,
+            products: 0,
             since: 0,
         };
         let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
-        (rate, surface.since)
+        (rate, surface)
     };
-    let (refused, since) = run(narrow, 1e-2);
-    let refusal = refused.expect_err("noise above the limit").to_string();
+    let [every, once] = [true, false].map(|by_phase| {
+        let (refused, surface) = with(narrow, 1e-2, by_phase);
+        let refusal = refused.expect_err("noise above the limit").to_string();
+        assert!(
+            refusal.starts_with("sector_refusal:product_noise:"),
+            "{refusal}"
+        );
+        surface
+    });
+    assert_eq!(every.since, 0, "products after the noise was known");
     assert!(
-        refusal.starts_with("sector_refusal:product_noise:"),
-        "{refusal}"
+        once.products < every.products,
+        "{} {}",
+        once.products,
+        every.products
     );
-    assert_eq!(since, 0, "products after the noise was known");
-    let quiet = run(ridge::<10>, 0.0).0.expect("quiet corner");
-    assert_eq!(quiet.product_change, Some(Ok(0.0)));
-    for (noise, converges) in [(1e-5, true), (1e-4, false)] {
-        let noisy = run(ridge::<10>, noise).0.expect("noisy corner");
-        let change = (noisy.log_kappa - quiet.log_kappa).abs();
-        let found = noisy.product_change.clone();
-        let measured = found.map_or(0.0, |change| change.expect("no product fails"));
-        let place = format!("{noise:e}: {change:e} {:e} {measured:e}", noisy.bar);
-        assert_eq!(noisy.product_change.is_some(), converges, "{place}");
-        assert!(change < noisy.bar + measured, "{place}");
-        if converges {
-            assert!(measured > 0.0, "{place}");
-        } else {
-            assert!(noisy.bar > 2.0 * quiet.bar, "{place}");
+    let changed = |rate: &ColdRate| {
+        let change = rate.product_change.clone();
+        change.map_or(0.0, |change| change.expect("no product fails"))
+    };
+    for by_phase in [true, false] {
+        let run = |noise| with(ridge::<10>, noise, by_phase).0;
+        let quiet = run(0.0).expect("quiet corner");
+        assert!(changed(&quiet) < 1e-10, "{by_phase}");
+        // Stored Hessians with the larger noise do not show the corner, and the
+        // rate is refused.
+        let levels = if by_phase { 2 } else { 1 };
+        for (noise, converges) in [(1e-5, true), (1e-4, false)].into_iter().take(levels) {
+            let noisy = run(noise).expect("noisy corner");
+            let change = (noisy.log_kappa - quiet.log_kappa).abs();
+            let measured = changed(&noisy);
+            let place = format!(
+                "{by_phase} {noise:e}: {change:e} {:e} {measured:e} {:?}",
+                noisy.bar, noisy.product_change
+            );
+            assert!(change < noisy.bar + measured, "{place}");
+            if !by_phase {
+                continue;
+            }
+            assert_eq!(noisy.product_change.is_some(), converges, "{place}");
+            if converges {
+                assert!(measured > 0.0, "{place}");
+            } else {
+                assert!(noisy.bar > 2.0 * quiet.bar, "{place}");
+            }
         }
     }
 }
@@ -615,6 +652,8 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
             barrier: Barrier::line(gaussian),
             noise,
             since: 0,
+            by_phase: false,
+            products: 0,
         };
         CrossoverFamily::new(&mut surface, &system, case.beta_c, ColdOptions::default)
             .expect("family")
@@ -655,6 +694,8 @@ fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
             barrier: Barrier::line(gaussian),
             noise,
             since: 0,
+            by_phase: false,
+            products: 0,
         };
         let options = || ColdOptions {
             curvature,

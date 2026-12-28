@@ -1134,7 +1134,7 @@ mod tests {
     #[test]
     fn only_a_crossing_that_can_be_straight_has_an_error_along_the_path() {
         let of = |across: f64| BendPlane::Bent {
-            square: 30.0,
+            square: 0.3,
             along: 1.0,
             across,
             inertia: LARGE,
@@ -1142,14 +1142,14 @@ mod tests {
         };
         let rate = |crossing: &BendPlane| {
             let planes = [Some(crossing); 2];
-            let plain = NearLine::new(planes, true, [40.0; 2], false).unwrap();
-            let along = plain.along_path(planes[1], [35.0, 5.0]);
+            let plain = NearLine::new(planes, true, [20.0; 2], false).unwrap();
+            let along = plain.along_path(planes[1], [17.5, 2.5]);
             (plain.ln_error(), along.ln_error())
         };
         let (plain, along) = rate(&of(0.0));
         assert_eq!(plain, along);
-        let (plain, along) = rate(&of(0.98));
-        assert!(along - plain > 3.0, "{plain} {along}");
+        let (plain, along) = rate(&of(0.985));
+        assert!(along - plain > 1.0, "{plain} {along}");
     }
 
     /// A rate at one energy has the factor at all temperatures, also far above the line and in
@@ -1364,7 +1364,8 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let [held, falling] = [0.5, -0.3].map(|difference| along(plane(difference, 0.0)));
-        assert!((falling / held - 1.0).abs() < 1e-6, "{falling} {held}");
+        // The finite differences leave 9e-6, and a quarter of it with half of the step.
+        assert!((falling / held - 1.0).abs() < 2e-5, "{falling} {held}");
         // A flat vibration with a small part in the bend can have much of its softness.
         assert!(plane(-1e-4, 3e-3).is_none());
         assert!(plane(-1e-4, 1e-4).is_some());

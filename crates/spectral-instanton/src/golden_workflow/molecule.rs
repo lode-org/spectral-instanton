@@ -6945,9 +6945,10 @@ mod tests {
             let turning = rotor.log_partition(rotation).unwrap();
             let step = 1.5;
             let (mut flux, mut states) = (0.0, 0.0);
-            for j in 0..40 {
-                let energy = 1.0 + step * j as f64;
-                let row = molecule.energy_row(energy, None, 1e-4);
+            // All in one run, so that the cold paths of the lowest level are solved once.
+            let energies = (0..40).map(|j| (1.0 + step * j as f64, None));
+            for row in molecule.energy_rows(energies, 1e-4) {
+                let energy = row.energy_kcal_mol;
                 let weight = (-beta * energy * KCAL_MOL).exp();
                 let density = thermal_density(molecule.modes(), energy * KCAL_MOL, &|beta| {
                     log_vibrational_partition(&molecule.frequencies, beta)

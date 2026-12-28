@@ -1862,10 +1862,10 @@ impl Molecule {
         let total = self.total(&solved);
         let reach = total.as_ref().ok().and_then(|_| self.reach(beta));
         let bend = reach.as_ref().and_then(|reach| reach.bend);
-        if bend.is_none() && self.has_coupling() && classical.is_ok() {
+        if bend.is_none() && self.has_coupling() && solved.is_ok() {
             if let Err(error) = self.require_bends(beta) {
                 solved = Err(NoResult::from(error.clone()));
-                classical = Err(error);
+                classical = classical.and(Err(error));
             }
         }
         for solved in solved.iter_mut().flatten().flatten() {
@@ -2969,10 +2969,16 @@ impl<'a> Channel<'a> {
         NearLine::new(self.planes(), needed, betas, may_follow)
     }
 
-    /// Whether only one of the two structures turns about its long axis, and an energy has no
-    /// rotation that contains it.
+    /// Whether the turn about the long axis is a bend in one of the two structures, and an energy
+    /// has no rotation that contains it.
     fn turns_alone(&self) -> bool {
-        self.rotation == Rotation::Without && self.log_extra_turn() != 0.0
+        let in_a_bend = match self.planes() {
+            [Some(reactant), Some(crossing)] => {
+                reactant.turns_in_its_bend() || crossing.turns_in_its_bend()
+            }
+            _ => false,
+        };
+        self.rotation == Rotation::Without && (in_a_bend || self.log_extra_turn() != 0.0)
     }
 
     /// Whether [`Self::log_bends`] is more than zero for the reactant (0) or the crossing (1).
@@ -2996,7 +3002,7 @@ impl<'a> Channel<'a> {
     /// structures far from a line.
     fn log_bends_over_reactant(&self, beta: f64) -> f64 {
         let needed = needed(self.planes(), beta);
-        let turns = self.turns_alone() || needed.contains(&true);
+        let turns = self.turns_alone();
         self.log_bends_with(1, turns, needed, beta) - self.log_bends_with(0, turns, needed, beta)
     }
 
@@ -5814,6 +5820,28 @@ mod tests {
                 "{found:e} {expected:e}"
             );
             assert!(!warning.contains("almost linear"), "{warning}");
+        }
+    }
+
+    /// The same at one energy, where the rotation that a row leaves out must not contain the turn
+    /// of a molecule that is straight.
+    #[test]
+    fn a_reactant_a_little_off_its_line_has_the_rate_of_the_linear_one_at_one_energy() {
+        for rotates in [false, true] {
+            let [expected, found] = [None, Some(1e-7)].map(|turned| {
+                let linear = one_is_linear(true);
+                let molecule = turned.map_or_else(
+                    || one_is_linear(true),
+                    |turned| moved_off_line(&linear, turned),
+                );
+                let row = molecule.rotating(rotates).energy_row(30.0, None, 1e-4);
+                row.rate_per_s
+                    .unwrap_or_else(|| panic!("{:?}", row.refusal))
+            });
+            assert!(
+                (found / expected - 1.0).abs() < 0.03,
+                "{rotates}: {found:e} {expected:e}"
+            );
         }
     }
 }

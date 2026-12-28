@@ -1848,7 +1848,7 @@ $$V = \frac{c}{2} \rho^2 + a \rho^4 .$$
 - A linear structure has $c$ in its Hessian and not $a$. At a crossing the difference of the two states gives the larger part of $a$: a bend that costs one state more than the other moves the crossing to other bond lengths. The rest comes from the bent reactant.
 - The partition function is that of the quantum levels in the plane, or the classical one where $k_B T$ is above twice the quantum.
 
-The same holds for two bent structures of which one is close to its line. Nothing changes for them when both energies at the line are above three times the larger of $k_B T$ and the quantum of the bend. The two factors nearly cancel, and so do their errors, so the rate has the difference of the two errors. A rate at one energy is an integral over temperatures. Whether it needs the factor is decided once, at the temperature that belongs to the energy.
+The same holds for two bent structures of which one is close to its line. Nothing changes for them when both energies at the line are above three times the larger of $k_B T$ and the quantum of the bend. The two factors nearly cancel, and so do their errors, so the rate has the difference of the two errors. A rate at one energy is an integral over temperatures. Whether it needs the factor is decided once, at the temperature that belongs to the energy. A rate at one energy without =rotation= still has the turn about the long axis when one of the two structures is linear, or when its energy at the line is below one quantum of the bend, because the turn is a part of the bends there.
 
 =near_line= in =channels= has what the rate got at the =reactant= and at the =crossing=. It is absent when nothing changed:
 

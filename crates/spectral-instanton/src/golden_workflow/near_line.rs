@@ -464,6 +464,19 @@ impl BendPlane {
         }
     }
 
+    /// Whether the lowest level is not in the bent shape: the molecule is straight a little off
+    /// its line, or its energy at the line is below the quantum of the bend. The turn about the
+    /// axis is a part of the bends then, also for an energy without rotation. This does not
+    /// depend on the temperature, so an integral over temperatures has no step from it.
+    pub fn turns_in_its_bend(&self) -> bool {
+        match self {
+            Self::Bent { square, along, .. } => {
+                self.is_off_line() || along * square / 8.0 < along.sqrt()
+            }
+            Self::Straight { .. } => false,
+        }
+    }
+
     fn is_bent(&self) -> bool {
         !self.is_straight() && !self.is_off_line()
     }
@@ -994,6 +1007,20 @@ mod tests {
         let stiff = bent(1.0, 1e3);
         let refused = refusal(Some(&stiff), &wide);
         assert!(refused.contains("neither straight nor bent"), "{refused}");
+    }
+
+    #[test]
+    fn the_turn_is_a_part_of_the_bend_below_one_quantum() {
+        assert!(bent(1.0, 0.9).turns_in_its_bend());
+        assert!(!bent(1.0, 1.1).turns_in_its_bend());
+        let off_line = BendPlane::Bent {
+            square: 1e3,
+            along: 1.0,
+            across: 1.0,
+            inertia: LARGE,
+            seam: None,
+        };
+        assert!(off_line.turns_in_its_bend());
     }
 
     /// The factors of two bent structures and their errors cancel, and far from the line there

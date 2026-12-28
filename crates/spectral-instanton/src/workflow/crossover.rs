@@ -678,7 +678,9 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
         }
         row.recommended = Some(or_straightened(row, best));
     }
-    row.warning = soft_mode_warning(config, row);
+    let warnings = [determinant_warning(row), soft_mode_warning(config, row)];
+    let warnings: Vec<String> = warnings.into_iter().flatten().collect();
+    row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     charge_products(row);
     forget_bars(row);
 }
@@ -897,6 +899,16 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
     Some(format!(
         "a soft bend would not show: the integral over its potential at the saddle {missing}. \
          Where the bend is soft this rate is too high, and the bar does not contain that"
+    ))
+}
+
+/// The row has a rate of another determinant than the one that was asked for.
+fn determinant_warning(row: &RateRecord) -> Option<String> {
+    let reason = row.evaluations.determinant_fallback.as_ref()?;
+    Some(format!(
+        "the determinant was taken directly from the surface, because the interpolated one gave \
+         no rate ({reason}). The rate is that of determinant = \"direct\", and the points on the \
+         orbit came on top of its cost"
     ))
 }
 

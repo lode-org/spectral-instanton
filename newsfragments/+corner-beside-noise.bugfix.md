@@ -1,0 +1,1 @@
+The noise estimate of stored Hessians finds a corner of the curvature beside a piece of the orbit where the Hessians are much noisier, and in noise that hides most of it. The noise came out up to 34 times too large there, or the noisy piece passed for a corner and the noise came out too small.

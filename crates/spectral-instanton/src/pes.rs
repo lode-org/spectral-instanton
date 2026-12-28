@@ -615,6 +615,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).expect_independent_products(pairs)
     }
 
+    fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
+        (**self).expect_jumps(jumps)
+    }
+
     fn noise_is_open(&self) -> bool {
         (**self).noise_is_open()
     }

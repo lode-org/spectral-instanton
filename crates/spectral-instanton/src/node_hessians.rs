@@ -1084,6 +1084,9 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
     }
 
     fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
+        if !self.active {
+            return self.surface.expect_jumps(jumps);
+        }
         self.jumps = jumps.to_vec();
     }
 
@@ -1963,6 +1966,33 @@ mod tests {
         fn has_directional_second_derivative(&self) -> bool {
             false
         }
+    }
+
+    /// A curvature that jumps beside a time of the course passes for noise until
+    /// the place is known. The determinant tells it through a surface that is
+    /// only known as a `dyn Pes`, and through a store that keeps no Hessians.
+    #[test]
+    fn the_place_of_a_jump_reaches_the_store_behind_a_reference() {
+        fn tell<P: Pes>(mut surface: P, jumps: &[(f64, f64)], half: f64, count: usize) {
+            surface.expect_jumps(jumps);
+            let mut points = (0..count).map(|i| (half * i as f64 / 40.0, Ok(vec![i as f64])));
+            surface
+                .expect_hessians(&mut points, half)
+                .expect("Hessians");
+        }
+        let half = 2.0;
+        let curvature = |i: usize| 1.0 + if i > 13 { 5.0e-3 } else { 0.0 };
+        let place = (half * 13.0 / 40.0, half * 14.0 / 40.0);
+        let mut surface = Listed((0..=40).map(curvature).collect());
+        for (jumps, quiet) in [(&[][..], false), (&[place][..], true)] {
+            let mut nodes = NodeHessians::new(&mut surface, false, true);
+            tell(&mut nodes as &mut dyn Pes, jumps, half, 41);
+            let noise = nodes.noise.map_or(0.0, |noise| noise.size);
+            assert_eq!(noise < 1.0e-11, quiet, "{jumps:?}: {noise:e}");
+        }
+        let mut nodes = NodeHessians::new(&mut surface, false, true);
+        NodeHessians::<dyn Pes>::new(&mut nodes, false, false).expect_jumps(&[place]);
+        assert_eq!(nodes.jumps, [place]);
     }
 
     /// A course of several grids along the orbit over

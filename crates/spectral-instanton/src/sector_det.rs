@@ -6447,7 +6447,8 @@ const CURVATURE_DEFECT_MARGIN: f64 = 4.0;
 ///
 /// with the finest sum `S_k` for the integral, times
 /// [`CURVATURE_DEFECT_MARGIN`]. The gaps do not show this error before they
-/// have reached it.
+/// have reached it. One rounding of `S_k` is taken off each distance:
+/// [`extrapolation_roundoff_floor`] has it already.
 ///
 /// On a grid that is `divided` the sums also keep a series in `h²`: the part
 /// of the end terms that the derivatives at the ends do not describe. The
@@ -6465,19 +6466,22 @@ fn curvature_defect(
     let Some(finest) = sums.last() else {
         return Ok(0.0);
     };
+    let rounding = f64::EPSILON * response.of(finest)?;
+    let beyond_rounding =
+        |shift: &[f64]| -> Result<f64, SiError> { Ok((response.of(shift)? - rounding).max(0.0)) };
     let mut total = 0.0;
     let mut signed = vec![0.0; finest.len()];
     for (index, (weight, sum)) in extrapolation_weights(nodes).zip(sums).enumerate() {
         let distance = difference(sum, finest);
         if !divided {
-            total += weight.abs() * response.of(&distance)?;
+            total += weight.abs() * beyond_rounding(&distance)?;
             continue;
         }
         for (sum, value) in signed.iter_mut().zip(&distance) {
             *sum += weight * value;
         }
         if index + 1 >= sums.len() / 2 {
-            total += response.of(&distance)?;
+            total += beyond_rounding(&distance)?;
         }
     }
     if divided {
@@ -7627,13 +7631,14 @@ where
             0.0 => bar,
             noise => truncation + noise,
         };
-        if self.problem.precise {
+        if problem.precise {
             return Err(SiError::sector(SectorRefusal::ProductNoise {
                 level: at + 1,
                 bar,
                 limit: tol,
             }));
         }
+        within_noise_limit(at + 1, bar, self.options.noise_limit())?;
         let level = &levels[at];
         let [dirichlet, neumann, kink] = level.conditions;
         let reflection_error = self.reflection_error(levels)?;
@@ -8324,6 +8329,11 @@ where
                         along_axes = Some(axes);
                     }
                     searched = level;
+                    if defect > tol.max(bar) {
+                        eprintln!(
+                            "sector determinant level {level}: the curvature between the nodes leaves {defect:.3e} beside {bar:.3e}"
+                        );
+                    }
                     let det = SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
@@ -8340,7 +8350,9 @@ where
                         reflection_error: 0.0,
                     };
                     if more.is_empty() && defect <= tol.max(bar) {
-                        return prop.with_noise(det, &levels, tol);
+                        // The rounding grows with every level.
+                        let earlier = fallback.filter(|old| of_this_grid && old.bar < det.bar);
+                        return prop.with_noise(earlier.unwrap_or(det), &levels, tol);
                     }
                     let better = |old: &SectorDet| !of_this_grid || det.bar < old.bar;
                     if defect <= limit && fallback.as_ref().is_none_or(better) {
@@ -8444,7 +8456,14 @@ where
         if more.is_empty() && searched != level {
             let periodic =
                 periodic_sums(&sums, newest.as_ref(), divided, quarter_reflection, problem)?;
-            more = prop.find_jumps(newest.as_ref(), &periodic, half, tol)?;
+            // A strict table is refused for changes far below its tolerance. A
+            // jump that makes them moves each level by one part in the Lebesgue
+            // constant of what the extrapolants change by.
+            let least = (levels.iter().skip(2))
+                .filter(|level| problem.precise && level.gap > 4.0 * level.roundoff)
+                .map(|level| level.gap / level.lebesgue)
+                .fold(tol, f64::min);
+            more = prop.find_jumps(newest.as_ref(), &periodic, half, least)?;
         }
         if !more.is_empty() && jumps.len() + more.len() <= MOST_JUMPS {
             jumps.append(&mut more);
@@ -9532,8 +9551,9 @@ mod tests {
             3.728e-7, 7.739e-8, 4.616e-9, 1.201e-9, 3.397e-10, 3.582e-11,
         ];
         let (tol, roundoff) = (5e-8, 1.449e-12);
-        let (level, bar) = decide(&gaps, roundoff, tol).expect("a certificate");
-        assert!(level == 9 && bar < 1.5e-7, "{level} {bar:e}");
+        // The gaps before level 9 predict a larger error there than `tol`.
+        let plain = decide(&gaps, roundoff, tol);
+        assert!(plain.is_none_or(|(level, _)| level > 9), "{plain:?}");
         let strict = DiagonalGaps::periodic(true, false);
         let (level, bar) = decide_with(strict, &gaps, roundoff, tol).expect("a certificate");
         let left: f64 = gaps[level - 1..].iter().sum();

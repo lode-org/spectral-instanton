@@ -863,6 +863,39 @@ fn a_reactant_with_two_wells_leaves_out_no_crossing() {
     assert!(paths[3]["refusal"].is_null(), "{row}");
 }
 
+/// A line falls through the outer wall of the left well at two places. Both paths start in that
+/// well, and the second one gives no second rate.
+#[test]
+fn a_crossing_behind_an_inverted_one_does_not_count_again_with_two_wells() {
+    let vibration = 0.5 * 12.0 * 1822.888_486 * (1000.0 * 4.556_335e-6_f64).powi(2);
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![
+            constant(0.026_528_699_868_194_18),
+            term(-0.002_967_838_870_702_183, "x", 1),
+            term(-0.035_489_866_522_648_066, "x", 2),
+            term(0.013_624_660_628_712_66, "x", 4),
+            term(vibration, "y", 2),
+        ],
+        product: vec![
+            constant(-0.104_355_248_043_209_56),
+            term(-0.085_203_850_615_382_58, "x", 1),
+            term(vibration, "y", 2),
+        ],
+        coupling: vec![constant(0.000_4)],
+        minima: json!([[-1.119_722_460, 0.0], [1.161_591_297, 0.0]]),
+        crossings: json!([[-1.360_267_801, 0.0], [-1.659_330_904, 0.0]]),
+    };
+    let report = model.run("two-wells-one-wall", &[1.007_825_03, 12.0], &[300.0]);
+    let row = &report["results"][0];
+    // Each crossing has two wells, and the path that is left out stays in the list.
+    assert_eq!(row["rate_per_s"], row["paths"][0]["rate_per_s"], "{row}");
+    assert!(row["paths"][2]["rate_per_s"].is_f64(), "{row}");
+    // The vibration changes nothing, so this is the exact rate of the one coordinate.
+    let ratio = number(row, "rate_per_s") / 4.920_016_502e8;
+    assert!((0.7..1.4).contains(&ratio), "{row}");
+}
+
 /// The correlation function comes back in the real time, so its integral has no end.
 #[test]
 fn an_inverted_crossing_to_a_bound_product_keeps_the_rate_of_its_path() {

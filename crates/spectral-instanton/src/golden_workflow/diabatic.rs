@@ -539,7 +539,7 @@ impl Diabatic {
     /// function does not decay.
     fn time_integral(&self, beta: f64) -> Result<Option<TimeIntegral>, Unsure> {
         // A crossing behind an inverted one changes nothing, so it takes no finer elements either.
-        let crossings = self.crossings.iter().zip(self.behind());
+        let crossings = self.crossings.iter().zip(self.behind(&[]));
         let crossings = crossings.filter_map(|(point, behind)| (!behind).then_some(point));
         let points = std::iter::once(&self.minimum).chain(crossings);
         let mut largest = 0.0_f64;
@@ -570,19 +570,47 @@ impl Diabatic {
     }
 
     /// The crossings behind an inverted one, where the product is again below the reactant and the
-    /// time on the reactant is negative. With one well such a path has the rate of the one through
-    /// the inverted crossing once more. With several it can come from another well, and it counts.
-    fn behind(&self) -> Vec<bool> {
+    /// time on the reactant is negative. Such a path has the rate of the one through the inverted
+    /// crossing once more.
+    ///
+    /// With several wells such a crossing can also lie between two of them, and its path then counts.
+    /// It is left out only when every well with a path through it, in `paths`, has the inverted
+    /// crossing on the way.
+    fn behind(&self, paths: &[Found]) -> Vec<bool> {
         let shares = self.crossings.iter();
         let shares: Vec<f64> = shares
             .map(|point| Crossing::new(self, point).share)
             .collect();
+        let inverted: Vec<usize> = (0..shares.len()).filter(|k| shares[*k] > 1.0).collect();
         let one_well = self.other_minima.is_empty();
-        let inverted = one_well && shares.iter().any(|share| *share > 1.0);
-        shares
-            .iter()
-            .map(|share| inverted && *share < 0.0)
+        let wells = |crossing: usize| {
+            let own = paths.iter().filter(move |path| path.crossing == crossing);
+            own.filter(|path| path.rate.is_some()).map(|path| path.well)
+        };
+        let passed = |well: usize, crossing: usize| {
+            inverted.iter().any(|&first| {
+                wells(first).any(|own| own == well) && self.is_beyond(well, first, crossing)
+            })
+        };
+        let left_out = |crossing: usize| {
+            one_well || {
+                let mut own = wells(crossing).peekable();
+                own.peek().is_some() && own.all(|well| passed(well, crossing))
+            }
+        };
+        (shares.iter().enumerate())
+            .map(|(k, share)| *share < 0.0 && !inverted.is_empty() && left_out(k))
             .collect()
+    }
+
+    /// Whether `crossing` is further from the well than the crossing `first`, in its direction.
+    fn is_beyond(&self, well: usize, first: usize, crossing: usize) -> bool {
+        let away = |point: &[f64]| -> Vec<f64> {
+            let parts = point.iter().zip(self.minimum(well)).zip(&self.masses);
+            parts.map(|((x, x0), m)| (x - x0) * m.sqrt()).collect()
+        };
+        let [first, crossing] = [first, crossing].map(|k| away(&self.crossings[k]));
+        exact_dot_f64(&first, &crossing) > exact_dot_f64(&first, &first)
     }
 
     /// `ln k` through the first crossing, without the integral over the energy.
@@ -614,7 +642,7 @@ impl Diabatic {
         };
         // With a product that is bound the paths keep their rate.
         if time_integral.is_none() {
-            inverted = self.behind();
+            inverted = self.behind(&paths);
         }
         let path = log_of_paths(&paths, &inverted);
         let failed = paths
@@ -630,7 +658,7 @@ impl Diabatic {
         let useless = time_integral.as_ref();
         let useless = useless.and_then(|found| found.as_ref().err());
         if useless.is_some() && taken.is_none() {
-            inverted = self.behind();
+            inverted = self.behind(&paths);
         }
         // The correlation function of the one well has all of its crossings.
         if taken.is_some() {

@@ -737,12 +737,13 @@ The bends that curve down come from the engines on a grid, with at most one vibr
 
 - The other vibrations are taken at the crossing point and at the bottom of the well, for each state. This gives four calculations. The largest change between them stands for everything that is not harmonic.
 - A small molecule has separate rotational levels. The change that they make up to 2 ps counts in full.
+- Whether the levels of both states meet depends on their energies, and harmonic frequencies are 4 to 5 % too high. The energy of the product is therefore moved up and down by up to 5 % of the sum of the other frequencies, and the largest change counts. In small molecules at 1000 K this is often the largest part, so most of them have no number.
 - A coarser grid, a polynomial of a lower degree, and levels up to a higher energy.
 - The mixing of the bends with the other vibrations that the grid leaves out.
 
 The factor needs 70 to 700 more calls of the engines for a molecule of three or four atoms, and some seconds.
 
-*The first pass on the grid checks the paths.* It needs no path and is independent of them, and it has both states at the bottoms of their wells. When =rate_per_s= is from a [[*A product that bends down][time that was chosen first]], the two are compared:
+*The first pass on the grid checks the paths.* It needs no path and is independent of them, and it has both states at the bottoms of their wells. Its error is at least 0.1, which is for the vibrations that are not harmonic. When =rate_per_s= is from a [[*A product that bends down][time that was chosen first]], the two are compared:
 
 | Difference of the logarithms                | The row                                                                        |
 |---------------------------------------------+--------------------------------------------------------------------------------|

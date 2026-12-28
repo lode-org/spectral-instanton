@@ -55,7 +55,9 @@ use diabatic::Diabatic;
 pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
 use fixed_energy::FixedEnergy;
-pub use molecule::{AllPassesRecord, ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
+pub use molecule::{
+    AllPassesRecord, ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig,
+};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use real_time::TimeIntegralRecord;

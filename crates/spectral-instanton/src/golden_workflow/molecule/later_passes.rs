@@ -148,6 +148,7 @@ type Counted<'a> = (f64, f64, Result<&'a AllPasses, &'a NoResult>);
 /// The first pass of the paths next to that on the grid.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Compared {
+    /// Also where the product is not held, so that no grid is for it.
     Agree,
     /// The two rates per second at one crossing point. The first one is that of the paths.
     Differ([f64; 2]),
@@ -164,7 +165,10 @@ impl Compared {
         grid: Option<&Result<AllPasses, NoResult>>,
         coupling: f64,
     ) -> Result<Self, NoResult> {
-        let Some((error, Ok(grid))) = error.zip(grid) else {
+        let Some(grid) = grid else {
+            return Ok(Self::Agree);
+        };
+        let Some((error, grid)) = error.zip(grid.as_ref().ok()) else {
             return Ok(Self::Unknown);
         };
         let other = per_second(&grid.first, coupling);

@@ -4899,12 +4899,16 @@ mod tests {
             assert_eq!(row.status, "approximate", "{:?}", row.refusal);
             let off = (row.ln_rate.unwrap() - exact.ln()).abs();
             assert!(off < 0.12, "{off}");
-            assert!(off < row.ln_rate_error.unwrap() && row.ln_rate_error.unwrap() < 0.5);
+            let all = row.all_passes.unwrap();
+            let error = all.first_pass_ln_error.unwrap();
+            assert!(off < error && error < 0.5, "{error}");
+            // The later passes are not in the rate, and the error of the row has them.
+            assert!(all.factor_of_row_rate.is_none() && row.ln_rate_error.unwrap() > error);
             assert!(row.product_time_fraction.unwrap() < 0.3);
             assert!(row.integral_over_leading.is_none());
             let warning = row.warning.unwrap();
             assert!(
-                warning.contains("ln_rate_error is the error of this pass"),
+                warning.contains("rate_per_s has the first pass only"),
                 "{warning}"
             );
             assert!(row.gradients.unwrap() < 2_000, "{:?}", row.gradients);
@@ -4993,9 +4997,12 @@ mod tests {
         assert!(differ.warning().unwrap().contains("more than their errors"));
         assert!(compared(1.1, Some(0.1)).is_err());
         assert!(compared(1.1, Some(1.1)).is_ok_and(Compared::agrees));
+        // No grid is for a product that is not held.
+        assert!(Compared::new(own, Some(0.1), None, coupling).is_ok_and(Compared::agrees));
+        let refused = Err(NoResult::new("no-later-passes", "it bends too far"));
         for unknown in [
             compared(0.0, None),
-            Compared::new(own, Some(0.1), None, coupling),
+            Compared::new(own, Some(0.1), Some(&refused), coupling),
         ] {
             assert!(unknown.is_ok_and(|one| one.warning().unwrap().contains("not be compared")));
         }

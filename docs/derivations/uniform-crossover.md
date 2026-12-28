@@ -624,7 +624,7 @@ bar, by 0.005, when the bar did not have the last two parts yet. The formula wit
 formula is the better one: 0.04 against 0.08 in the root mean square.
 
 NH\(_3^+\) + H\(_2\) on the surface of 2025 has 5.2e-13 cm\(^3\)/s at 300 K, with a bar
-of 0.21 in \(\ln\kappa\), against 5.1e-13 from ring polymers. Across 141 K, where the
+of 0.22 in \(\ln\kappa\), against 5.1e-13 from ring polymers. Across 141 K, where the
 integral along the orbit takes over, neighbouring rows go on smoothly within their bars.
 
 **Checks.** \(\ln\kappa\) of the symmetric Eckart barrier with

@@ -6892,7 +6892,9 @@ mod tests {
             // error.
             assert_eq!(row.ln_rate_error.is_some(), linear_reactant);
             assert_eq!(warning.contains(COMES_BACK), !linear_reactant, "{warning}");
-            assert!(row.ln_rate_error.is_none_or(|error| off < error && error < 0.4));
+            assert!(row
+                .ln_rate_error
+                .is_none_or(|error| off < error && error < 0.4));
             let classical = row.classical_rate_per_s.unwrap();
             assert!((classical / expected - 1.0).abs() < 0.05, "{classical:e}");
             let near_line = row.channels.unwrap()[0].near_line.unwrap();

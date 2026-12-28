@@ -291,8 +291,8 @@ CH4, H + H\(_2\), D + D\(_2\) and seven barriers of one dimension the error agai
 between those of one level are no replacement: on H + H\(_2\) they changed
 \(\ln\kappa\) by less than \(10^{-6}\) where the error was \(1.3\times10^{-3}\).
 
-For H + CH4 the four orbits cost 1,909 gradients, with two for a product, and
-29,123 when each is solved from the saddle. The uniform rate at 300 K changes by
+For H + CH4 the four orbits cost 1,861 gradients, with two for a product, and
+29,125 when each is solved from the saddle. The uniform rate at 300 K changes by
 \(3\times10^{-4}\).
 
 **A third derivative that jumps.** \(A\) is smooth only where the potential is.

@@ -70,6 +70,9 @@ const LARGE_RETURN_EXCESS: f64 = 0.05;
 /// Logarithm of the growth from which a rate over a low barrier is that of the transmission.
 const LEAST_GROWTH: f64 = 0.05;
 
+/// Factor to the transmission over a low barrier from which another rate has failed.
+const FAILED: f64 = 3.0;
+
 /// `rate_error` of a rate over a low barrier above which the row is only `approximate`.
 const LARGE_ERROR: f64 = 0.5;
 
@@ -850,7 +853,9 @@ struct OverLowBarrier {
 /// The transmission has every order of the coupling, and the other rates start from the golden
 /// rule and lose their precision without a sign of it. So a row takes the transmission where the
 /// higher orders change the golden rule by more than [`LEAST_GROWTH`]. Elsewhere it takes the rate
-/// with the smaller error, and this error is at least the distance of both rates. A dividing
+/// with the smaller error, and this error is at least the distance of both rates. So it is where
+/// the two differ by more than both errors, except for a rate more than [`FAILED`] times off the
+/// transmission. No reactant behind so low a barrier has such a rate. A dividing
 /// surface at a given place keeps its own rate.
 fn over_a_low_barrier(
     model: &Model,
@@ -902,10 +907,11 @@ fn over_a_low_barrier(
     let apart = ln_certified(ratio).abs() > low.error() + rate.relative_error();
     let strong = (rate.growth).is_some_and(|growth| ln_certified(growth).abs() > LEAST_GROWTH);
     let better = strong || low.error() < rate.relative_error();
+    let failed = better && apart && ln_certified(ratio).abs() > ln_certified(FAILED);
     OverLowBarrier {
         taken: better.then_some(low),
         other_ratio: apart.then_some(if better { 1.0 / ratio } else { ratio }),
-        distance: (apart || !strong).then(|| ln_certified(ratio).abs()),
+        distance: ((apart || !strong) && !failed).then(|| ln_certified(ratio).abs()),
         refusal: None,
     }
 }
@@ -1011,7 +1017,12 @@ fn row(
                     Some(_) => "the path",
                     None => "the transmission over the low barrier",
                 };
-                format!("{other} gives {ratio:.2} times this rate, which is more than both errors")
+                let ratio = if (0.01..1e3).contains(&ratio) {
+                    format!("{ratio:.2}")
+                } else {
+                    format!("{ratio:.0e}")
+                };
+                format!("{other} gives {ratio} times this rate, which is more than both errors")
             });
             let alone = rate_zr.is_some() && matches!(model, Model::Bond(_)) && exact.is_none();
             let alone = alone.then(|| NO_EXACT_RATE.to_string());

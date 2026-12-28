@@ -445,9 +445,10 @@ pub struct RateRecord {
     pub status: &'static str,
     /// The value to use, and why.
     pub recommended: Option<Recommendation>,
-    /// The recommendation that a rate integrated over a soft mode replaced.
+    /// The recommendation before the integrals over a soft mode and the error of
+    /// the products.
     #[serde(skip)]
-    pub single: Option<Recommendation>,
+    pub unsettled: Option<Recommendation>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
     /// The plain rate of the single orbit at this temperature.
@@ -1414,7 +1415,7 @@ fn run_surface(
                         temperature_k: temperature,
                         status: "ok",
                         recommended: None,
-                        single: None,
+                        unsettled: None,
                         warning: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
@@ -3435,7 +3436,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         temperature_k: temperature,
         status: "ok",
         recommended: None,
-        single: None,
+        unsettled: None,
         warning: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
@@ -3497,7 +3498,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         temperature_k: temperature,
         status: "refused",
         recommended: None,
-        single: None,
+        unsettled: None,
         warning: None,
         formula: None,
         ln_kappa: None,
@@ -7028,7 +7029,7 @@ mod tests {
             anharmonic: None,
             refusal: None,
             recommended: None,
-            single: None,
+            unsettled: None,
             warning: None,
             uniform: None,
             plain_refusal: None,
@@ -7472,7 +7473,7 @@ mod tests {
             anharmonic: None,
             refusal,
             recommended: None,
-            single: None,
+            unsettled: None,
             warning: None,
             uniform: None,
             plain_refusal: None,

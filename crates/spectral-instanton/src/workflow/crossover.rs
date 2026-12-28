@@ -665,10 +665,23 @@ pub(super) fn shares_orbits(row: &RateRecord) -> bool {
 
 /// Finish the recommendation of a row whose integrals are done, and its warning.
 pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
-    if let Some(best) = row.recommended.take() {
-        let single = best.clone();
-        let mut best = or_integrated(row, best, 0.0);
-        row.single = Some(single).filter(|single| single.formula != best.formula);
+    row.unsettled = row.recommended.take();
+    settle_counts(config, row, 0.0);
+    if let Some(uniform) = &mut row.uniform {
+        let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
+        for bar in bars.into_iter().flatten() {
+            *bar += uniform.products;
+        }
+    }
+    row.forget_bars();
+}
+
+/// The recommendation and the warning of a settled row with `counts`, see
+/// [`or_integrated`]. The comparison starts from the bar without the error of
+/// the products, which must not choose the formula.
+pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, counts: f64) {
+    row.recommended = row.unsettled.clone().map(|best| {
+        let mut best = or_integrated(row, best, counts);
         let skipped = row.bend_estimate.as_ref().filter(|_| row.bend.is_none());
         let shift = skipped.and_then(|bend| bend.shift);
         if let (Formula::Plain, Some(shift)) = (best.formula, shift) {
@@ -678,22 +691,14 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
                  {shift:.2} here; bend_integral = true gives that rate"
             );
         }
-        row.recommended = Some(or_straightened(row, best));
+        or_straightened(row, best)
+    });
+    row.warning = soft_mode_warning(config, row, counts);
+    let products = row.uniform.as_ref().map_or(0.0, |uniform| uniform.products);
+    if let Some(bar) = row.recommended.as_mut().and_then(|best| best.bar.as_mut()) {
+        *bar += products;
     }
-    row.warning = soft_mode_warning(config, row);
-    charge_products(row);
-    forget_bars(row);
-}
-
-/// Compare the rates of a settled row again, now that `counts` is known, see
-/// [`or_integrated`].
-pub(super) fn settle_counts(row: &mut RateRecord, counts: f64) {
-    let is_single =
-        |best: &mut Recommendation| matches!(best.formula, Formula::Plain | Formula::Uniform);
-    let single = (row.single.take()).or_else(|| row.recommended.take_if(is_single));
-    if let Some(single) = single {
-        row.recommended = Some(or_integrated(row, single, counts));
-    }
+    forget_bar(row);
 }
 
 /// The formula of the integral over the soft mode of the row, whatever the row
@@ -702,32 +707,12 @@ pub(super) fn soft_formula(row: &RateRecord) -> Option<Formula> {
     over_soft_mode(row).map(|(formula, ..)| formula)
 }
 
-/// Put the error of the products and of the saddle into the bars of the uniform
-/// and of the recommended rate.
-fn charge_products(row: &mut RateRecord) {
-    let Some(uniform) = &mut row.uniform else {
-        return;
-    };
-    let products = std::mem::take(&mut uniform.products);
-    let best = [&mut row.recommended, &mut row.single]
-        .into_iter()
-        .flatten();
-    let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
-    for bar in (bars.into_iter().chain(best.map(|best| &mut best.bar))).flatten() {
-        *bar += products;
-    }
-}
-
 /// Without the size of one error there is no bar.
-fn forget_bars(row: &mut RateRecord) {
-    row.forget_bars();
+fn forget_bar(row: &mut RateRecord) {
     let Some(reason) = &row.stopping_bar.products_failure else {
         return;
     };
-    for best in [&mut row.recommended, &mut row.single]
-        .into_iter()
-        .flatten()
-    {
+    if let Some(best) = &mut row.recommended {
         best.bar = None;
     }
     let unknown = format!(
@@ -787,6 +772,13 @@ pub(super) fn soft_shift(row: &RateRecord) -> Option<f64> {
     Some(integrated - row.ln_kappa?)
 }
 
+fn with_counts(counts: f64) -> &'static str {
+    match counts {
+        0.0 => "",
+        _ => ", with the orbits for each saddle that either counts",
+    }
+}
+
 /// Both the plain and the uniform rate diverge where a mode across the orbit
 /// softens to zero. The integral over that mode moves the recommended one by
 /// what it moves the plain rate, if that is more than the bar, or than
@@ -813,10 +805,7 @@ fn or_integrated(row: &RateRecord, best: Recommendation, counts: f64) -> Recomme
     let pushed = (row.uniform.as_ref())
         .and_then(|uniform| uniform.zero_point_push)
         .unwrap_or(0.0);
-    let counted = match counts {
-        0.0 => "",
-        _ => ", with the orbits for each saddle that either counts",
-    };
+    let counted = with_counts(counts);
     match best.formula {
         Formula::Plain => Recommendation {
             formula: integral,
@@ -935,7 +924,7 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
 /// What can make the rate of the row wrong by more than its bar. The plain and
 /// the uniform rate diverge at a soft mode across the orbit, and without a rate
 /// integrated over that mode nothing shows whether they do.
-fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Option<String> {
+fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> Option<String> {
     if config.system.molecule && is_at_rest(row) {
         return warning_at_rest(config, row);
     }
@@ -946,13 +935,14 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Option<String
     }
     let left = best(row)?;
     if over_soft_mode(row).is_some() {
-        let shift = soft_shift(row).filter(|_| plain_is_wrong(row))?;
+        let shift = soft_shift(row).filter(|_| plain_is_wrong(row))? + counts;
+        let counted = with_counts(counts);
         return (shift.abs() > left.bar.unwrap_or(NEIGHBOUR_TOLERANCE)).then(|| {
             format!(
                 "a mode across the orbit is soft here: the integral over it moves the plain rate \
-                 by {shift:.2}. That is not in this rate or its bar, because the plain rate that \
-                 the integral starts from does not follow the orbits farther below the crossover \
-                 temperature"
+                 by {shift:.2}{counted}. That is not in this rate or its bar, because the \
+                 plain rate that the integral starts from does not follow the orbits farther below \
+                 the crossover temperature"
             )
         });
     }
@@ -1341,22 +1331,8 @@ pub(super) mod tests {
         assert!((soft.zero_point_push - 0.34).abs() < 1.0e-15);
     }
 
-    #[test]
-    fn the_plain_and_the_integrated_rate_are_compared_with_their_counts() {
-        let half = 0.5_f64.ln();
-        let mut row = row(80.0, 80.0);
-        row.recommended = Some(best(Formula::Plain, 80.0));
-        settle_counts(&mut row, 0.0);
-        assert_eq!(row.recommended.as_ref().unwrap().formula, Formula::Plain);
-        settle_counts(&mut row, half);
-        let soft = row.recommended.as_ref().unwrap();
-        assert_eq!(soft.formula, Formula::BendIntegrated);
-        assert!(soft.reason.contains("either counts"), "{}", soft.reason);
-    }
-
-    #[test]
-    fn an_integral_over_both_images_does_not_replace_the_rate_it_agrees_with() {
-        let config: WorkflowConfig = toml::from_str(
+    fn turning() -> WorkflowConfig {
+        toml::from_str(
             r#"
                 temperatures = [300.0]
                 [system]
@@ -1367,7 +1343,26 @@ pub(super) mod tests {
                 library = "libcbe.so"
             "#,
         )
-        .expect("config");
+        .expect("config")
+    }
+
+    #[test]
+    fn the_plain_and_the_integrated_rate_are_compared_with_their_counts() {
+        let half = 0.5_f64.ln();
+        let config = turning();
+        let mut row = row(80.0, 80.0);
+        row.recommended = Some(best(Formula::Plain, 80.0));
+        settle(&config, &mut row);
+        assert_eq!(row.recommended.as_ref().unwrap().formula, Formula::Plain);
+        settle_counts(&config, &mut row, half);
+        let soft = row.recommended.as_ref().unwrap();
+        assert_eq!(soft.formula, Formula::BendIntegrated);
+        assert!(soft.reason.contains("either counts"), "{}", soft.reason);
+    }
+
+    #[test]
+    fn an_integral_over_both_images_does_not_replace_the_rate_it_agrees_with() {
+        let config = turning();
         let both = 2.0_f64.ln();
         for formula in [Formula::Plain, Formula::Uniform] {
             let settled = |integrated| {
@@ -1376,7 +1371,7 @@ pub(super) mod tests {
                 settle(&config, &mut row);
                 let first = row.recommended.as_ref().unwrap().formula;
                 assert_ne!(first, formula);
-                settle_counts(&mut row, -both);
+                settle_counts(&config, &mut row, -both);
                 (first, row.recommended.unwrap())
             };
             let (_, alike) = settled(80.0 + both);
@@ -1385,6 +1380,51 @@ pub(super) mod tests {
             let (first, apart) = settled(82.0);
             assert_eq!((apart.formula, apart.ln_kappa), (first, 82.0));
         }
+    }
+
+    #[test]
+    fn the_error_of_the_products_does_not_choose_the_formula_with_the_counts_either() {
+        let config = turning();
+        let half = 0.5_f64.ln();
+        for (products, failure) in [(5.0, None), (0.0, Some("no answer".to_string()))] {
+            let settled = |integrated: f64| {
+                let mut row = row(80.0, integrated);
+                row.uniform = Some(UniformSummary {
+                    products,
+                    ..UniformSummary::default()
+                });
+                row.stopping_bar.products_failure = failure.clone();
+                row.recommended = Some(Recommendation {
+                    bar: Some(0.5),
+                    ..best(Formula::Plain, 80.0)
+                });
+                settle(&config, &mut row);
+                settle_counts(&config, &mut row, half);
+                row.recommended.expect("rate")
+            };
+            let (near, far) = (settled(80.0 - half - 0.4), settled(80.0 - half - 0.6));
+            assert_eq!(near.formula, Formula::Plain);
+            assert_eq!(far.formula, Formula::BendIntegrated);
+            assert_eq!(near.bar, failure.is_none().then_some(0.5 + products));
+        }
+    }
+
+    #[test]
+    fn a_wrong_plain_rate_warns_of_the_shift_with_the_counts() {
+        let config = turning();
+        let both = 2.0_f64.ln();
+        let mut row = row(80.0, 80.0 + both);
+        row.uniform = Some(UniformSummary {
+            ln_kappa: Some(79.0),
+            temperature_ratio: 0.9,
+            plain_is_wrong: true,
+            ..UniformSummary::default()
+        });
+        row.recommended = Some(best(Formula::Uniform, 79.0));
+        settle(&config, &mut row);
+        assert!(row.warning.as_ref().expect("a shift").contains("by 0.69"));
+        settle_counts(&config, &mut row, -both);
+        assert_eq!(row.warning, None);
     }
 
     #[test]
@@ -1496,7 +1536,8 @@ pub(super) mod tests {
             row.internal_rotation = turn;
             row
         };
-        let warning = |settings: &str, row: &RateRecord| soft_mode_warning(&config(settings), row);
+        let warning =
+            |settings: &str, row: &RateRecord| soft_mode_warning(&config(settings), row, 0.0);
         for off in ["bend_integral = false", "route = \"uniform\""] {
             let text = warning(off, &with(None, None)).expect("off");
             assert!(

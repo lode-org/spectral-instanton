@@ -783,7 +783,7 @@ impl Reaction {
             };
             if let (Some(own), Some(integrated)) = (own, integrated) {
                 if own != integrated {
-                    crossover::settle_counts(row, (integrated / own).ln());
+                    crossover::settle_counts(config, row, (integrated / own).ln());
                 }
             }
         }

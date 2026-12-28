@@ -125,6 +125,10 @@ fn a_debye_bath_has_its_exact_rates_inside_the_error_bars() {
         assert!(share > 0.02 && share < 0.2, "{row}");
         assert!(number(row, "fast_mode_factor") < 1.0);
     }
+    // With the growth of the lower surface alone it is 0.19 too large.
+    let distance = number(&rows[1], "log10_reduced_rate") - exact[1];
+    assert!(distance.abs() < 0.13, "{distance}");
+    assert!(number(&rows[1], "log10_thermal_growth") > 0.05);
 }
 
 /// Bath S3 of the manual. The one-surface rates with all modes are those of the paper.
@@ -173,6 +177,24 @@ fn fast_modes_stay_on_the_lower_surface_only_when_asked() {
     assert_eq!(strong["status"], "refused");
     let reason = strong["refusal"]["reason"].as_str().unwrap();
     assert!(reason.contains("keep the fast modes"), "{reason}");
+}
+
+/// The golden rule grows too much with the coupling for particles that cross by heat, and the
+/// correction of that holds with all modes too. Without it the rate is 7 % higher.
+#[test]
+fn the_joined_rate_with_all_modes_has_no_false_growth() {
+    let config = debye_bath(
+        "fast-kept-growth",
+        20,
+        [40.0, 0.0, 1.0],
+        &[10_f64.powf(0.25)],
+        "keep_fast_modes = true",
+    );
+    let report = report(&any_coupling(&config, &[]));
+    let row = &report["results"][0];
+    assert!(number(row, "log10_thermal_growth") > 0.03, "{row}");
+    let distance = number(row, "log10_reduced_rate") + 3.5857;
+    assert!(distance.abs() < 0.01, "{row}");
 }
 
 #[test]

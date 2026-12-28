@@ -104,6 +104,11 @@ pub struct UniformSummary {
     /// crossover.
     #[serde(skip)]
     pub plain_is_wrong: bool,
+    /// The error of the products and of the saddle, until [`settle`] puts it into
+    /// the bars. No formula is chosen by it: the row could not tell which one it
+    /// would be where the measurement of that error fails.
+    #[serde(skip)]
+    pub products: f64,
 }
 
 /// An estimate, not a bound. Of the anharmonicity of the modes across the path
@@ -358,6 +363,10 @@ pub(super) fn plain(row: &RateRecord) -> Option<Estimate> {
 /// integrated over a soft mode, which [`settle`] adds. The plain rows are
 /// finished before the first call here, so their values do not depend on it,
 /// also on a surface that learns from its calls.
+///
+/// `lost_to_noise` marks the rows whose own search ended in noise of the forces.
+/// The orbits near the crossover are searched for on the same forces, and took
+/// five times the calls to end the same way.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn add_uniform<P: Pes>(
     config: &WorkflowConfig,
@@ -366,6 +375,7 @@ pub(super) fn add_uniform<P: Pes>(
     left: &Left,
     options: impl Fn() -> ColdOptions<'static>,
     mut orbits: Vec<Option<ColdRate>>,
+    lost_to_noise: &[bool],
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) {
@@ -392,12 +402,19 @@ pub(super) fn add_uniform<P: Pes>(
     orbits.resize(report.results.len(), None);
     let beta_of =
         |row: &RateRecord| 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+    let is_lost = |at: usize, ratio: f64| {
+        lost_to_noise.get(at) == Some(&true) && ratio >= CrossoverFamily::OWN_ORBIT_CAN
+    };
     let family = report
         .results
         .iter()
-        .filter(|row| integrated_formula(row).is_none() && !has_noisy_forces(row))
-        .any(|row| {
+        .enumerate()
+        .filter(|(_, row)| integrated_formula(row).is_none() && !has_noisy_forces(row))
+        .any(|(at, row)| {
             let ratio = beta_of(row) / beta_c;
+            if is_lost(at, ratio) {
+                return false;
+            }
             ratio < CrossoverFamily::OWN_ORBIT_FROM
                 || (row.ln_kappa.is_none() && ratio <= CrossoverFamily::COLDEST)
         })
@@ -414,7 +431,7 @@ pub(super) fn add_uniform<P: Pes>(
         None => {}
     }
     let mut closer: Option<Option<CrossoverFamily>> = None;
-    for (row, orbit) in report.results.iter_mut().zip(orbits) {
+    for (at, (row, orbit)) in report.results.iter_mut().zip(orbits).enumerate() {
         let beta = beta_of(row);
         let ratio = beta / beta_c;
         summary.temperature_k = Some(row.temperature_k * ratio);
@@ -433,19 +450,34 @@ pub(super) fn add_uniform<P: Pes>(
             let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
             // The errors of the products and of the saddle, together where the
             // row has an orbit.
-            let products = row.stopping_bar.products;
+            let jump = row.stopping_bar.force_jump.unwrap_or(0.0);
+            // A failed measurement is not an error of the products. It must not
+            // choose the formula. The jump is already known and stays in the bar.
+            let products = match &row.stopping_bar.products_failure {
+                Some(_) => Some(0.0),
+                None => row.stopping_bar.products,
+            };
+            let products = products.map_or_else(|| left.error(beta), Ok);
             let of_family = |family: &CrossoverFamily, bounded: bool| {
-                let mut rate = if bounded {
+                let rate = if bounded {
                     family.bounded(beta)?
                 } else {
                     family.uniform(beta)?
                 };
-                rate.bar.numerical += products.map_or_else(|| left.error(beta), Ok)?;
-                Ok::<_, SiError>(rate)
+                let mut rate = rate;
+                let products = products.as_ref().map_err(|error| error.to_string());
+                let products = *products.map_err(SiError::runtime)?;
+                rate.bar.numerical += jump;
+                Ok::<_, SiError>((rate, products))
             };
             let mut rate = match &family {
                 Some(Ok(family)) => of_family(family, false).map_err(|error| error.to_string()),
                 Some(Err(reason)) => Err(reason.clone()),
+                None if is_lost(at, ratio) => Err(
+                    "noise of the forces ended the search for the orbit at this temperature, and \
+                     its neighbours near the crossover were not searched for"
+                        .to_string(),
+                ),
                 None => Err(format!(
                     "there is no plain orbit at this temperature, and T/Tc = {:.3} is too far \
                      below the crossover to take it from its neighbours",
@@ -453,11 +485,13 @@ pub(super) fn add_uniform<P: Pes>(
                 )),
             };
             if has_orbit && (ratio >= CrossoverFamily::OWN_ORBIT_FROM || rate.is_err()) {
-                let products = products.unwrap_or(0.0);
+                // Products stay off the orbit until the formula is chosen. The
+                // energies and the force jump are already known.
+                let known = row.stopping_bar.energies.unwrap_or(0.0) + jump;
                 let (alone, spent) = counted(pes, monitor, |pes| {
                     let orbit = match orbit {
                         Some(mut orbit) => {
-                            orbit.bar += products;
+                            orbit.bar += known;
                             orbit
                         }
                         None => cold_ln_kappa_with_options(pes, system, beta, options())?,
@@ -465,9 +499,10 @@ pub(super) fn add_uniform<P: Pes>(
                     OwnOrbit::new(pes, system, beta, beta_c, &orbit)?.uniform()
                 });
                 calls = spent;
-                rate = alone.map_err(|error| error.to_string());
+                let measured = row.stopping_bar.products.unwrap_or(0.0);
+                rate = (alone.map(|rate| (rate, measured))).map_err(|error| error.to_string());
             }
-            if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER {
+            if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio) {
                 let closer = closer.get_or_insert_with(|| {
                     let known = match &family {
                         Some(Ok(family)) => &family.orbits[..],
@@ -512,7 +547,7 @@ fn has_noisy_forces(row: &RateRecord) -> bool {
 
 fn apply(
     row: &mut RateRecord,
-    rate: Result<CrossoverRate, String>,
+    rate: Result<(CrossoverRate, f64), String>,
     ratio: f64,
     calls: UniformCalls,
 ) {
@@ -522,7 +557,8 @@ fn apply(
         ..UniformSummary::default()
     };
     match rate {
-        Ok(rate) => {
+        Ok((rate, products)) => {
+            summary.products = products;
             summary.ln_kappa = Some(rate.ln_kappa);
             summary.zero_point_push = Some(rate.zero_point_push);
             summary.bar = UniformBar {
@@ -570,6 +606,14 @@ fn stays_within(bend: &BendEstimate, allowed: f64) -> bool {
         .is_some_and(|shift| shift.abs() <= allowed.min(ESTIMATE_LIMIT))
 }
 
+/// Whether the uniform rate of a row can come from the orbits of the family.
+pub(super) fn shares_orbits(row: &RateRecord) -> bool {
+    (row.uniform.as_ref()).is_some_and(|uniform| {
+        let near = uniform.temperature_ratio * CrossoverFamily::OWN_ORBIT_FROM > 1.0;
+        uniform.ln_kappa.is_some() && (near || row.ln_kappa.is_none())
+    })
+}
+
 /// Finish the recommendation of a row whose integrals are done, and its warning.
 pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     if let Some(best) = row.recommended.take() {
@@ -586,7 +630,22 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
         row.recommended = Some(best);
     }
     row.warning = soft_mode_warning(config, row);
+    charge_products(row);
     forget_bars(row);
+}
+
+/// Put the error of the products and of the saddle into the bars of the uniform
+/// and of the recommended rate.
+fn charge_products(row: &mut RateRecord) {
+    let Some(uniform) = &mut row.uniform else {
+        return;
+    };
+    let products = std::mem::take(&mut uniform.products);
+    let best = row.recommended.as_mut().map(|best| &mut best.bar);
+    let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
+    for bar in bars.into_iter().chain(best).flatten() {
+        *bar += products;
+    }
 }
 
 /// Without the size of one error there is no bar.

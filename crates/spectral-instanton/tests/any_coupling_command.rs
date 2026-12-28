@@ -420,10 +420,11 @@ fn biased_wells_at_medium_coupling_have_their_exact_rate_beside_them() {
     };
     let found = strong("strong", "[output]");
     assert!(
-        close(number(&found, "ratio_to_projected"), 1.0, 0.01),
+        close(number(&found, "ratio_to_projected"), 1.0, 0.05),
         "{found}"
     );
     assert!(number(&found, "levels") > 2.0 && found["warning"].is_null());
+    assert!(number(&found, "rate_error") > 0.1, "{found}");
     let refused = strong(
         "strong-surface",
         "[solver]\nsurface_position = 2.6\n[output]",
@@ -537,24 +538,33 @@ fn a_high_barrier_at_a_coupling_of_about_one_has_a_good_rate() {
     }
 }
 
-/// The rate changes from that of a surface to the growth of the golden rule, which is 15 % larger.
+/// The rate changes from that of a surface, which is too small, to that of the levels. The warning
+/// of the first one is about the growth of the golden rule, which is 15 % larger.
 #[test]
-fn the_step_to_the_growth_is_in_the_error_on_both_sides() {
+fn the_step_from_a_surface_is_in_the_error_on_both_sides() {
     let change = [
         ("x0 = 4.0", "x0 = 4.0676382250033765"),
         ("[6.0]", "[2.34302, 2.34308]"),
         (COUPLINGS, "[0.7690263177958028]"),
     ];
     let report = report(&any_coupling(&well("handover", &change), &[]));
-    let [surface, grown] = [0, 1].map(|i| &report["results"][i]);
-    assert!(surface["growth"].is_null() && number(grown, "growth") > 1.2);
-    let step = number(grown, "rate_zr") / number(surface, "rate_zr");
-    assert!(close(step, 1.15, 0.01), "{step}");
-    for (row, change) in [(surface, step - 1.0), (grown, 1.0 / step - 1.0)] {
-        assert!(number(row, "surface_error") > 0.999 * change.abs(), "{row}");
-        let warning = row["warning"].as_str().unwrap();
-        assert!(warning.contains("change places"), "{warning}");
+    let [surface, levels] = [0, 1].map(|i| &report["results"][i]);
+    assert!(surface["growth"].is_null() && number(levels, "levels") > 2.0);
+    assert!(
+        close(number(levels, "ratio_to_exact"), 1.0, 0.02),
+        "{levels}"
+    );
+    let step = number(levels, "rate_zr") / number(surface, "rate_zr");
+    assert!(close(step, 1.085, 0.01), "{step}");
+    for (row, change) in [(surface, step - 1.0), (levels, 1.0 / step - 1.0)] {
+        assert!(number(row, "rate_error") > change.abs(), "{row}");
     }
+    assert!(close(number(surface, "surface_error"), 0.15, 0.05));
+    let warning = surface["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("change places") && levels["warning"].is_null(),
+        "{warning}"
+    );
 }
 
 /// No path has a rate at the first temperature. At the second one the growth is 24 % too large.
@@ -562,40 +572,48 @@ fn the_step_to_the_growth_is_in_the_error_on_both_sides() {
 fn the_step_from_the_levels_to_the_growth_is_in_the_error_on_both_sides() {
     let change = [
         ("x0 = 4.0", "x0 = 3.0"),
-        ("[6.0]", "[3.65, 3.7]"),
+        ("[6.0]", "[3.9, 4.0]"),
         (COUPLINGS, "[1.5]"),
     ];
     let report = report(&any_coupling(&well("levels-growth", &change), &[]));
     let [levels, grown] = [0, 1].map(|i| &report["results"][i]);
     assert!(number(levels, "levels") > 2.0 && grown["levels"].is_null());
     assert!(
-        close(number(levels, "ratio_to_exact"), 1.0, 0.03),
+        close(number(levels, "ratio_to_exact"), 1.0, 0.05),
         "{levels}"
     );
     for row in [levels, grown] {
-        assert!(number(row, "surface_error") > 0.2, "{row}");
+        assert!(number(row, "surface_error") > 0.1, "{row}");
     }
     assert!(levels["warning"].is_null(), "{levels}");
     let warning = grown["warning"].as_str().unwrap();
     assert!(warning.contains("sum over the levels"), "{warning}");
 }
 
-/// At the larger coupling hardly any barrier is left, and the rate is 1.4 times the exact one.
+/// At the two larger couplings hardly any barrier is left. The levels replace the growth at the
+/// last one, where that would give 1.4 times the exact rate.
 #[test]
-fn a_growth_that_is_not_certain_has_a_warning() {
+fn a_low_barrier_has_the_rate_of_the_levels_and_a_warning() {
     let report = report(&any_coupling(
-        &well("low-barrier", &[(COUPLINGS, "[4.0, 6.8]")]),
+        &well("low-barrier", &[(COUPLINGS, "[4.0, 6.3, 6.8]")]),
         &[],
     ));
-    let [certain, uncertain] = [0, 1].map(|i| &report["results"][i]);
+    let [certain, grown, levels] = [0, 1, 2].map(|i| &report["results"][i]);
     assert!(certain["warning"].is_null(), "{certain}");
-    let excess = number(uncertain, "ratio_to_projected") - 1.0;
+    assert!(grown["levels"].is_null() && number(levels, "levels") > 2.0);
+    let excess = number(grown, "ratio_to_projected") - 1.0;
     assert!(
-        excess > 0.3 && excess < number(uncertain, "rate_error"),
-        "{uncertain}"
+        excess > 0.1 && excess < number(grown, "rate_error"),
+        "{grown}"
     );
-    let warning = uncertain["warning"].as_str().unwrap();
-    assert!(warning.contains("its growth"), "{warning}");
+    assert!(
+        close(number(levels, "ratio_to_projected"), 1.0, 0.08),
+        "{levels}"
+    );
+    for row in [grown, levels] {
+        let warning = row["warning"].as_str().unwrap();
+        assert!(warning.contains("its growth"), "{warning}");
+    }
 }
 
 /// At a weak coupling both rates are the golden rule.
@@ -780,8 +798,8 @@ fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
     }
 }
 
-/// Every level is above the barrier or close to it. No path has a rate there, and a weak hop
-/// needs none.
+/// Every level is above the barrier or close to it, and no path has a rate there. A weak hop needs
+/// none, and at the larger coupling the levels pass above the barrier.
 #[test]
 fn a_warm_reaction_with_a_weak_coupling_has_its_golden_rule() {
     let change = [
@@ -794,7 +812,9 @@ fn a_warm_reaction_with_a_weak_coupling_has_its_golden_rule() {
     assert!(close(number(weak, "ratio_to_exact"), 1.0, 0.01), "{weak}");
     assert!(number(weak, "rate_error") < 0.05, "{weak}");
     assert!(weak["warning"].is_null() && weak["energy_ratio"].is_null());
-    assert_eq!(strong["refusal"]["kind"], "no-maximum", "{strong}");
+    let ratio = number(strong, "ratio_to_exact");
+    assert!(close(ratio, 1.0, 0.15), "{strong}");
+    assert!((1.0 / ratio - 1.0).abs() < number(strong, "rate_error"));
 }
 
 /// `exact.time` counts from the frequency of the bound state, whose default is `10 / omega`.

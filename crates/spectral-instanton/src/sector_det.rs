@@ -123,7 +123,11 @@
 //!
 //! A cusp is continuous and is not searched for here. Its defect falls as `h²`,
 //! and the table takes further levels as long as the defect falls. What stays
-//! above the tolerance is refused as [`SectorRefusal::CurvatureUnresolved`].
+//! above the tolerance is taken once more with half the step, unless the noise
+//! of the products explains it. A weak kink, as a jump of the force leaves in
+//! the curvature along the orbit, and a ripple shorter than the step lose most
+//! of their defect there. What is still above the tolerance is refused as
+//! [`SectorRefusal::CurvatureUnresolved`].
 //! The caller then looks for a corner ([`curvature_corner`]) and lets the two
 //! legs meet there, on a grid of two stretches ([`sector_ratio_at_corner`]).
 //!
@@ -1200,6 +1204,7 @@ impl Stretch {
 }
 
 /// The two legs of the half period, from its ends to the match at `τ*`.
+#[derive(Clone)]
 struct Legs {
     forward: Vec<Stretch>,
     backward: Vec<Stretch>,
@@ -1304,6 +1309,9 @@ struct Jump {
     after: f64,
     /// Error of the ratio's logarithm from the distance between the two.
     error: f64,
+    /// The most that the jump moves it with the node sum of the grid that showed
+    /// the jump, if it stays between two nodes there.
+    most: f64,
 }
 
 /// The curvature at the nodes of one stretch, in the order of its steps.
@@ -1379,7 +1387,7 @@ impl CurvatureRecord {
 const EULER_MACLAURIN: [f64; 4] = [1.0 / 12.0, -1.0 / 720.0, 1.0 / 30_240.0, -1.0 / 1_209_600.0];
 
 /// Nodes at the end of a stretch that give the derivatives there.
-const MOST_END_NODES: usize = 9;
+const MOST_END_NODES: usize = 11;
 
 /// Weights of the values at `0, 1, …, count − 1` in the derivatives at zero,
 /// one row for each order, of the polynomial through them.
@@ -6490,6 +6498,18 @@ fn curvature_defect(
     Ok(CURVATURE_DEFECT_MARGIN * total)
 }
 
+/// The most that `jumps` move the extrapolant through the levels with the squared
+/// steps `nodes` when they stay between the nodes. Their shifts of the node sums
+/// can cancel in [`curvature_defect`]. `finest` is the squared step of the level
+/// that showed them, and the shift of a sum grows with its step.
+fn error_of_jumps_inside(nodes: &[f64], finest: f64, jumps: &[Jump]) -> f64 {
+    let steps = extrapolation_weights(nodes).zip(nodes);
+    let sums: f64 = steps
+        .map(|(weight, node)| weight.abs() * (node / finest).sqrt())
+        .sum();
+    sums * jumps.iter().map(|jump| jump.most).sum::<f64>()
+}
+
 /// [`curvature_defect`] at the [`Response`] to the finest of the `sums`.
 /// Infinite where one of them is not finite, and zero without any.
 fn defect_of(
@@ -6763,9 +6783,12 @@ where
         &mut self,
         record: Option<&CurvatureRecord>,
         sums: &[Vec<f64>],
-        half: f64,
+        known: &[Jump],
         tol: f64,
     ) -> Result<Vec<Jump>, SiError> {
+        let half = 0.5 * self.problem.beta;
+        // The legs then meet at a jump that the grid already has.
+        let parted = known.iter().any(|jump| jump.at == self.problem.tau_star);
         let Some(stretches) = record.and_then(|record| record.nodes.as_ref()) else {
             return Ok(Vec::new());
         };
@@ -6789,7 +6812,10 @@ where
         let values = |stretch: &'_ StretchNodes| stretch.values.len();
         let mut rows: Vec<NodeRow<'_>> = Vec::with_capacity(stretches.len());
         if let [forward, backward] = &stretches[..] {
-            if forward.stretch.h == -backward.stretch.h && self.quarter_reflection.is_none() {
+            if forward.stretch.h == -backward.stretch.h
+                && self.quarter_reflection.is_none()
+                && !parted
+            {
                 let ahead = forward.values.iter();
                 let behind = backward.values.iter().rev().skip(1);
                 rows.push(NodeRow {
@@ -6800,7 +6826,7 @@ where
                 });
             }
         }
-        if let ([forward], false) = (&stretches[..], mirrored.is_empty()) {
+        if let ([forward], false) = (&stretches[..], mirrored.is_empty() || parted) {
             rows.push(NodeRow {
                 start: 0.0,
                 spacing: forward.stretch.h,
@@ -7003,6 +7029,7 @@ where
             before,
             after,
             error,
+            most: 0.5 * whole,
         }))
     }
 
@@ -7162,6 +7189,7 @@ const NEGLIGIBLE_NOISE: f64 = 5.0e-4;
 const FINER_COURSE: [usize; 2] = [2, 4];
 
 /// One level of a Neville table.
+#[derive(Clone)]
 struct TableLevel {
     legs: Legs,
     /// `ln D_B + ln D_C` on these legs.
@@ -7544,8 +7572,11 @@ where
 
     /// The ratio from the level of a table with the smallest bar for the noise
     /// of the products, or `None` where noise does not explain the table.
-    /// `noise` keeps the measurement for a table that goes on. The bar may
-    /// exceed [`PRODUCT_NOISE_LIMIT`].
+    /// `noise` keeps the measurement for a table that goes on.
+    ///
+    /// The refusal is [`SectorRefusal::ProductNoise`] where the noise is more
+    /// than [`SectorOptions::noise_limit`]. A strict determinant charges no
+    /// estimate and is refused for any noise.
     fn noisy_ratio(
         &mut self,
         table: &NoisyTable<'_>,
@@ -8115,10 +8146,12 @@ where
     let mut prop = open_propagator(problem, pes, options, quarter_reflection)?;
     let mut doubling = 0u8;
     let mut jumps: Vec<Jump> = Vec::new();
-    let mut fallback: Option<SectorDet> = None;
+    // With the levels of its own grid.
+    let mut fallback: Option<(SectorDet, Vec<TableLevel>)> = None;
+    let mut finer = false;
     loop {
         let scale = 1usize
-            .checked_shl(u32::from(doubling))
+            .checked_shl(u32::from(doubling) + u32::from(finer))
             .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
         let coarse = base_coarse
             .checked_mul(scale)
@@ -8312,7 +8345,7 @@ where
                     // The shifts of the node sums by a jump can cancel by
                     // chance, so a jump that shows is never left in the grid.
                     let record = along_axes.as_ref().map_or(&newest, |axes| &axes.newest);
-                    more = prop.find_jumps(record.as_ref(), &periodic, half, tol)?;
+                    more = prop.find_jumps(record.as_ref(), &periodic, &jumps, tol)?;
                     // The columns turn with the step, and the error of products
                     // from differences of forces with them. That is no change of
                     // the curvature between the nodes.
@@ -8325,7 +8358,7 @@ where
                         axes.follow(&mut prop, &levels)?;
                         let (periodic, along) = grid(&axes.sums, axes.newest.as_ref())?;
                         defect = along;
-                        more = prop.find_jumps(axes.newest.as_ref(), &periodic, half, tol)?;
+                        more = prop.find_jumps(axes.newest.as_ref(), &periodic, &jumps, tol)?;
                         along_axes = Some(axes);
                     }
                     searched = level;
@@ -8334,7 +8367,7 @@ where
                             "sector determinant level {level}: the curvature between the nodes leaves {defect:.3e} beside {bar:.3e}"
                         );
                     }
-                    let det = SectorDet {
+                    let mut det = SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
                         bar: summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?,
@@ -8351,17 +8384,25 @@ where
                     };
                     if more.is_empty() && defect <= tol.max(bar) {
                         // The rounding grows with every level.
-                        let earlier = fallback.filter(|old| of_this_grid && old.bar < det.bar);
+                        let earlier = fallback
+                            .map(|(old, _)| old)
+                            .filter(|old| of_this_grid && old.bar < det.bar);
                         return prop.with_noise(earlier.unwrap_or(det), &levels, tol);
                     }
-                    let better = |old: &SectorDet| !of_this_grid || det.bar < old.bar;
+                    if let Some(finest) = nodes.last().filter(|_| !more.is_empty()) {
+                        defect = defect.max(error_of_jumps_inside(&nodes, *finest, &more));
+                        det.bar = summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?;
+                        det.continuum_estimate = truncation.max(defect);
+                    }
+                    let better =
+                        |(old, _): &(SectorDet, _)| !(of_this_grid || finer) || det.bar < old.bar;
                     if defect <= limit && fallback.as_ref().is_none_or(better) {
-                        fallback = Some(det);
+                        fallback = Some((det, levels.clone()));
                         of_this_grid = true;
                     }
                     // Noise of the products moves the node sums, too, and
                     // further levels do not lower it.
-                    if more.is_empty() && fallback.is_none() {
+                    if more.is_empty() && fallback.is_none() && !problem.precise {
                         let table = NoisyTable {
                             levels: &levels,
                             nodes: &nodes,
@@ -8373,15 +8414,20 @@ where
                             expanded: options.fairgrieve_jepson,
                             last: false,
                         };
-                        if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
-                            if det.noise <= options.noise_limit() {
-                                return Ok(det);
+                        match prop.noisy_ratio(&table, &mut product_noise, tol) {
+                            Ok(Some(det)) => return Ok(det),
+                            // A later level may come below the limit.
+                            Ok(None) | Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {
                             }
+                            Err(error) => return Err(error),
                         }
                     }
                     // A smooth curvature that the coarse levels do not resolve
                     // converges faster than any power of the step.
-                    if more.is_empty() && defect < defect_before.unwrap_or(f64::INFINITY) {
+                    if more.is_empty()
+                        && level < LAST_LEVEL
+                        && defect < defect_before.unwrap_or(f64::INFINITY)
+                    {
                         defect_before = Some(defect);
                         gaps.go_on(gap);
                         continue;
@@ -8414,7 +8460,6 @@ where
                                 last: false,
                             };
                             if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
-                                within_noise_limit(det.levels, det.noise, options.noise_limit())?;
                                 return Ok(det);
                             }
                         }
@@ -8458,7 +8503,7 @@ where
                 .filter(|level| problem.precise && level.gap > 4.0 * level.roundoff)
                 .map(|level| level.gap / level.lebesgue)
                 .fold(tol, f64::min);
-            more = prop.find_jumps(newest.as_ref(), &periodic, half, least)?;
+            more = prop.find_jumps(newest.as_ref(), &periodic, &jumps, least)?;
         }
         if !more.is_empty() && jumps.len() + more.len() <= MOST_JUMPS {
             jumps.append(&mut more);
@@ -8484,14 +8529,17 @@ where
             let periodic = periodic_sums(used.0, used.1, divided, quarter_reflection, problem)?;
             let defect = defect_of(&nodes[..at], &periodic[..at], divided, problem.dim, half)?
                 + jumps.iter().map(|jump| jump.error).sum::<f64>();
+            let inside = (nodes.last()).map_or(0.0, |finest| {
+                error_of_jumps_inside(&nodes[..at], *finest, &more)
+            });
             let taken = &levels[at - 1];
             let moved = (levels[at..].iter())
                 .map(|later| (later.extrapolant - taken.extrapolant).abs())
                 .fold(0.0, f64::max);
-            let bar = bar.max(moved).max(defect);
+            let bar = bar.max(moved).max(defect).max(inside);
             if bar <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR) {
                 let [dirichlet, neumann, kink] = taken.conditions;
-                fallback = Some(SectorDet {
+                let det = SectorDet {
                     raw: -0.5 * (d as f64 * 4.0_f64.ln() + taken.extrapolant)
                         + problem.removed as f64 * problem.beta.ln(),
                     bar: summed_sector_bar(bar, taken.column_bar)?,
@@ -8505,10 +8553,12 @@ where
                     kink_schur_abs: Some(kink),
                     product_change: None,
                     reflection_error: 0.0,
-                });
+                };
+                if !finer || fallback.as_ref().is_none_or(|(old, _)| bar < old.bar) {
+                    fallback = Some((det, levels.clone()));
+                }
             }
         }
-        let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
         let table = NoisyTable {
             levels: &levels,
             nodes: &nodes,
@@ -8520,36 +8570,46 @@ where
             expanded: options.fairgrieve_jepson,
             last: fallback.is_none(),
         };
-        if let Some(det) = fallback {
+        // A weak kink and a ripple shorter than the step shift the node sums at
+        // every level, and a level more adds little. Half the step takes most of
+        // both away.
+        let mut halve = !finer
+            && more.is_empty()
+            && matches!(refusal, SectorRefusal::CurvatureUnresolved { .. });
+        if let Some((det, own)) = &fallback {
             // Noise of the products shifts the node sums as an unresolved
             // curvature does, but it has a limit of its own. A strict table
             // would be refused for it.
             let unclear = of_this_grid && more.is_empty() && !problem.precise && det.bar > tol;
-            let noisy = match unclear.then(|| prop.noisy_ratio(&table, &mut product_noise, tol)) {
-                None | Some(Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))) => None,
+            halve &= det.bar > tol;
+            let noisy = match (unclear || halve)
+                .then(|| prop.noisy_ratio(&table, &mut product_noise, tol))
+            {
+                None => None,
+                Some(Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))) => {
+                    halve = false;
+                    None
+                }
                 Some(noisy) => noisy?,
             };
-            return match noisy {
-                Some(noisy) if noisy.bar < det.bar => Ok(noisy),
+            match noisy {
+                Some(noisy) if noisy.bar < det.bar => return Ok(noisy),
+                None if halve => {}
                 explained => {
-                    let mut det = prop.with_noise(det, &levels, tol)?;
+                    let mut det = prop.with_noise(det.clone(), own, tol)?;
                     if explained.is_some() {
                         det.noise = det.bar;
                     }
-                    Ok(det)
-                }
-            };
-        }
-        if let Some(newest_level) = levels.last() {
-            for finer in FINER_COURSE {
-                if prop.pes.noise_is_open() {
-                    prop.expect_level(&newest_level.legs.refined(finer))?;
+                    return Ok(det);
                 }
             }
-        }
-        if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
-            within_noise_limit(det.levels, det.noise, options.noise_limit())?;
+        } else if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
             return Ok(det);
+        }
+        if halve {
+            finer = true;
+            eprintln!("sector determinant: the curvature needs shorter steps, halving them");
+            continue;
         }
         if doubling >= options.unbounded_grid_doublings {
             return Err(SiError::sector(refusal));
@@ -8995,7 +9055,7 @@ mod tests {
         let response = Response {
             frame: Array2::from_elem((1, 1), 1.0),
         };
-        for levels in 4..=13 {
+        for levels in 3..=13 {
             let nodes: Vec<f64> = (1..=levels).map(|k| f64::from(k).powi(-2)).collect();
             for place in 1..2000 {
                 let at = f64::from(place) / 667.0;
@@ -9009,6 +9069,17 @@ mod tests {
                 let defect = curvature_defect(&nodes, &sums, true, &response)?;
                 let error = CURVATURE_DEFECT_MARGIN * response.of(&[extrapolated])?;
                 assert!(defect >= error, "{levels} {at}: {defect} {error}");
+                let jump = Jump {
+                    at,
+                    before: at,
+                    after: at,
+                    error: 0.0,
+                    most: 0.5 * CURVATURE_DEFECT_MARGIN / f64::from(levels)
+                        * response.of(&[1.0])?,
+                };
+                let finest = f64::from(levels).powi(-2);
+                let most = error_of_jumps_inside(&nodes, finest, &[jump]);
+                assert!(most >= error, "{levels} {at}: {most} {error}");
             }
         }
         Ok(())
@@ -9583,12 +9654,16 @@ mod tests {
             1.2, 0.24, 9.5e-3, 1.4e-2, 2.4e-3, 2.9e-5, 7.2e-5, 1.1e-5, 9.6e-8, 2.8e-7, 4.2e-8,
             4.8e-10, 8.8e-10, 1.8e-10,
         ];
-        assert_eq!(decide(&gaps, 2.5e-11, 5e-8), None);
+        let rest = |level: usize| 0.5 * gaps[level - 1..].iter().sum::<f64>();
+        let plain = decide(&gaps, 2.5e-11, 5e-8);
+        assert!(
+            plain.is_none_or(|(level, bar)| level > 11 && rest(level) <= bar),
+            "{plain:?}"
+        );
         let strict = DiagonalGaps::periodic(true, false);
         let (level, bar) = decide_with(strict, &gaps, 2.5e-11, 5e-8).expect("a certificate");
-        let left: f64 = gaps[level - 1..].iter().sum();
         assert!(
-            level <= 14 && 0.5 * left <= bar && bar <= 5e-8,
+            level <= 14 && rest(level) <= bar && bar <= 5e-8,
             "{level} {bar:e}"
         );
     }
@@ -14369,6 +14444,85 @@ mod tests {
             }
         }
         println!("priced {priced}, refused {refused}");
+        Ok(())
+    }
+
+    /// A constant curvature with a jump. Its products become noisy once the jump
+    /// was found.
+    struct LoudAfterAJump {
+        noise: NoisyPair,
+        told: bool,
+    }
+
+    impl Pes for LoudAfterAJump {
+        fn evaluate(&mut self, _: &[f64], n: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            blank_deriv(n)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let NoisyPair { place, jump, .. } = self.noise;
+            let step = if x[0] > place { jump } else { 0.0 };
+            let mut out = vec![16.0 * v[0], 9.0 * (1.0 + step) * v[1]];
+            if self.told {
+                let loud = self.noise.differenced(x, v, 0x51);
+                let noise = std::mem::take(&mut self.noise.noise);
+                let quiet = self.noise.differenced(x, v, 0x51);
+                self.noise.noise = noise;
+                for (value, (loud, quiet)) in out.iter_mut().zip(loud.iter().zip(quiet)) {
+                    *value += loud - quiet;
+                }
+            }
+            Ok(out)
+        }
+
+        fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
+            self.told |= !jumps.is_empty();
+        }
+    }
+
+    /// The value of the undivided grid is all that is left where the divided one
+    /// does not settle. It keeps its own levels, and its bar holds the jump.
+    #[test]
+    fn a_value_from_before_the_grid_was_divided_holds_the_jump() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let (mut kept, mut refused) = (0, 0);
+        for jump in [1.0e-5, 3.0e-5, 1.0e-4, 1.0e-3] {
+            for seed in 0..40 {
+                let run = |noise: f64| {
+                    let mut surface = LoudAfterAJump {
+                        noise: NoisyPair {
+                            jump,
+                            place: 0.03 + 0.0113 * seed as f64,
+                            seed,
+                            noise,
+                            ..NoisyPair::quiet()
+                        },
+                        told: false,
+                    };
+                    let det = sector_ratio(&problem, &mut surface, 5.0e-5);
+                    (det, surface.told)
+                };
+                // Next to a turning point the two passes of a jump share a step.
+                let Ok(exact) = run(0.0).0 else {
+                    continue;
+                };
+                match run(0.3) {
+                    (Ok(det), told) => {
+                        let error = (det.raw - exact.raw).abs();
+                        assert!(
+                            error <= det.bar + exact.bar,
+                            "{jump} {seed}: {error:e} {:e}",
+                            det.bar
+                        );
+                        kept += usize::from(told);
+                    }
+                    (Err(SiError::Sector(_)), true) => refused += 1,
+                    (Err(error), _) => return Err(error),
+                }
+            }
+        }
+        println!("kept {kept}, refused {refused}");
+        assert!(kept > 0 && refused > 0, "{kept} {refused}");
         Ok(())
     }
 

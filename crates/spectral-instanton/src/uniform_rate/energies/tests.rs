@@ -1,6 +1,7 @@
-use super::{Energies, OwnOrbit, Reach, Threshold};
 use super::super::{ChirpMap, ColdMap, Orbit};
-use crate::spectral::PI;
+use super::{Band, Energies, Outside, OwnOrbit, Reach, Threshold};
+use crate::outer_path::{walk, Scale};
+use crate::spectral::{ExternalMotion, PI};
 use crate::{cold_ln_kappa, ColdSystem, Pes, PesDeriv, SiError, KB_DEFAULT};
 
 /// `V₀ sech²(x/a)` with a crossover at 340.71 K, less the same well on both
@@ -9,6 +10,8 @@ struct Wells {
     height: f64,
     width: f64,
     depth: f64,
+    /// Whether the rate knows the potential beside the barrier.
+    path: bool,
 }
 
 impl Wells {
@@ -18,6 +21,14 @@ impl Wells {
             height,
             width: (2.0 * height).sqrt() / (2.0 * PI * KB_DEFAULT * 340.71),
             depth: depth_cm1 / 219_474.631_363_2,
+            path: false,
+        }
+    }
+
+    fn with_path(depth_cm1: f64) -> Self {
+        Self {
+            path: true,
+            ..Self::new(depth_cm1)
         }
     }
 
@@ -55,19 +66,31 @@ impl Wells {
             molecule: false,
             periodic: false,
         };
-        let mut solve = |ratio: f64| {
-            let beta = ratio * beta_c;
-            let rate = cold_ln_kappa(self, &system, beta)?;
-            OwnOrbit::new(self, &system, beta, beta_c, &rate)
-        };
-        let own = solve(1.0 / (KB_DEFAULT * kelvin * beta_c))?;
         let threshold = Threshold {
             beta_c,
             barrier: top,
             frequencies: vec![],
             half_rotations: 0.0,
         };
-        let energies = threshold.energies(&own, reach, solve)?;
+        let outside = if self.path {
+            let scale = Scale {
+                level: 0.0,
+                quantum: threshold.quantum(),
+                width: threshold.width(),
+            };
+            let mut side = |sign| walk(self, &system, ExternalMotion::None, &[sign], scale);
+            let sides = [side(1.0)?, side(-1.0)?];
+            Some(Outside::new([&sides[0], &sides[1]], 0.0, scale.quantum)?)
+        } else {
+            None
+        };
+        let mut solve = |ratio: f64| {
+            let beta = ratio * beta_c;
+            let rate = cold_ln_kappa(self, &system, beta)?;
+            OwnOrbit::new(self, &system, beta, beta_c, &rate)
+        };
+        let own = solve(1.0 / (KB_DEFAULT * kelvin * beta_c))?;
+        let energies = threshold.energies(&own, reach, outside.as_ref(), solve)?;
         Ok((own, energies))
     }
 }
@@ -117,7 +140,77 @@ fn a_barrier_without_wells_keeps_its_rate() {
     assert!(error.abs() < 0.15, "{error:+.3}");
 }
 
-/// The fit through all seven orbits turns beyond the level here.
+/// Wells just before their first level, where the flux at the level is largest,
+/// deeper ones, and none, against the exact rate.
+#[test]
+fn the_path_beside_the_barrier_repairs_the_cold_rate() {
+    for (depth, kelvin, exact, plain) in [
+        (70.0, 40.0, 150.870_74, None),
+        (70.0, 60.0, 88.366_98, None),
+        (200.0, 40.0, 150.369_83, Some(2.5)),
+        (200.0, 60.0, WELLS_OF_200, Some(0.8)),
+        (0.0, 60.0, NO_WELL, None),
+    ] {
+        let (own, energies) = Wells::with_path(depth).rate(kelvin).expect("rate");
+        assert_eq!(energies.refusal, None);
+        let error = own.ln_kappa - exact;
+        if let Some(plain) = plain {
+            assert!(error > plain, "{depth} {kelvin}: plain {error:+.3}");
+        }
+        let error = error + energies.shift;
+        assert!(
+            error.abs() < 0.06,
+            "{depth} {kelvin}: {error:+.3} {energies:?}"
+        );
+        assert!(energies.rest.total() < 0.1, "{energies:?}");
+    }
+}
+
+/// Between two and three spreads above the level the factor of the path fades,
+/// and what is left out of it goes into the bar.
+#[test]
+fn the_factor_of_the_path_fades_without_a_step() {
+    let mut last = f64::NAN;
+    for kelvin in [100.0, 130.0, 140.0, 180.0, 220.0] {
+        let (own, energies) = Wells::with_path(0.0).rate(kelvin).expect("rate");
+        let z = energies.mean / energies.spread;
+        if z >= super::UNTOUCHED {
+            assert_eq!((energies.shift, energies.rest.total()), (0.0, 0.0));
+        } else if z > super::INTEGRATED {
+            assert!(energies.orbits_at.is_empty());
+            assert!(
+                energies.shift > 0.0 && energies.shift < 0.13,
+                "{kelvin} {energies:?}"
+            );
+            assert!(energies.rest.threshold > 0.1 * (z - super::INTEGRATED));
+        }
+        assert!(
+            z < super::INTEGRATED || !(energies.shift > last),
+            "{kelvin}: {energies:?} {}",
+            own.ratio
+        );
+        if z >= super::INTEGRATED {
+            last = energies.shift;
+        }
+    }
+}
+
+/// Orbits of two branches have no common curve, and the fit says so.
+#[test]
+fn orbits_that_jump_are_refused() {
+    let mut wells = Wells::new(0.0);
+    let mut orbits: Vec<OwnOrbit> = [120.0, 100.0, 80.0, 60.0]
+        .iter()
+        .map(|kelvin| wells.rate_for(Reach::Gaussian, *kelvin).expect("rate").0)
+        .collect();
+    let band = Band::through(&orbits, None).expect("one branch");
+    assert!(band.miss < 0.01, "{}", band.miss);
+    orbits[3].ln_a += 0.1;
+    let reason = Band::through(&orbits, None).err().expect("two branches");
+    assert!(reason.to_string().contains("one smooth curve"), "{reason}");
+}
+
+/// The fit through all seven orbits turned beyond the level here.
 #[test]
 fn the_integral_ends_at_the_level() {
     let (_, energies) = Wells::new(75.0).rate(50.0).expect("rate");

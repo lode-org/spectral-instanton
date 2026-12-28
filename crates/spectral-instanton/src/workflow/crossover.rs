@@ -47,6 +47,19 @@ pub struct CrossoverSummary {
     pub wall_seconds: f64,
     /// Why the orbits gave no uniform rate.
     pub refusal: Option<String>,
+    /// The path from the saddle out to the separate species. `null` where every
+    /// row is too warm for it, or without a level of the reactants.
+    pub path: Option<PathSummary>,
+}
+
+/// The path that gives the wave beside the barrier. Its calls are among
+/// [`CrossoverSummary::evaluations`] too.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PathSummary {
+    /// Points on either side, the saddle included.
+    pub stations: [usize; 2],
+    pub evaluations: UniformCalls,
+    pub refusal: Option<String>,
 }
 
 impl CrossoverSummary {

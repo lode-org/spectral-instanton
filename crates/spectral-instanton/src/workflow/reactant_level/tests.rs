@@ -32,8 +32,12 @@ fn energies(shift: f64, threshold: f64, below: bool) -> Energies {
 }
 
 fn applied(bar: f64, energies: Energies) -> RateRecord {
+    with_path(bar, energies, false)
+}
+
+fn with_path(bar: f64, energies: Energies, path: bool) -> RateRecord {
     let mut row = row(bar);
-    apply(&mut row, &mut LevelSummary::default(), energies, 0.0);
+    apply(&mut row, &mut LevelSummary::default(), energies, 0.0, path);
     row
 }
 
@@ -70,8 +74,55 @@ fn a_wide_threshold_part_warns_with_and_without_orbits_below_the_level() {
         &mut LevelSummary::default(),
         energies(0.0, 0.3, false),
         0.0,
+        false,
     );
     assert!(text(other).starts_with("a soft mode. Also, much of"));
+}
+
+#[test]
+fn a_known_path_leaves_the_levels_of_the_wells_out_of_the_warning() {
+    let text = |row: RateRecord| row.warning.expect("warning");
+    let known = text(with_path(0.2, energies(-0.5, 0.0, true), true));
+    assert!(known.contains("orbits lie below") && known.contains("from the path"));
+    assert!(!known.contains("can still raise"), "{known}");
+    let soft = text(with_path(0.2, energies(-0.5, 0.4, true), true));
+    assert!(soft.contains("soft") && soft.contains("0.40"), "{soft}");
+    assert_eq!(
+        with_path(0.2, energies(-0.5, 0.0, false), true).warning,
+        None
+    );
+}
+
+#[test]
+fn a_cut_rate_has_no_first_order_but_its_size_in_the_bar() {
+    let cut = |shift: f64| {
+        let mut row = row(0.2);
+        let mut first_order = anharmonic::AnharmonicSummary::default();
+        first_order.correction = Some(-0.15);
+        first_order.ln_kappa = Some(79.85);
+        first_order.ln_kappa_bar = Some(0.1);
+        row.anharmonic = Some(first_order);
+        let mut summary = LevelSummary::default();
+        apply(
+            &mut row,
+            &mut summary,
+            energies(shift, 0.0, false),
+            0.0,
+            true,
+        );
+        let bar = row.recommended.expect("rate").bar.expect("bar");
+        (row.anharmonic.expect("first order"), summary.bar, bar)
+    };
+    let (kept, part, bar) = cut(0.0);
+    assert_eq!((kept.ln_kappa, kept.warning), (Some(79.85), None));
+    assert_eq!(part.first_order, None);
+    assert!((bar - 0.21).abs() < 1.0e-15);
+    let (left, part, bar) = cut(-0.5);
+    assert_eq!((left.ln_kappa, left.ln_kappa_bar), (None, None));
+    let reason = left.warning.expect("reason");
+    assert!(reason.contains("reactants"), "{reason}");
+    assert_eq!(part.first_order, Some(0.15));
+    assert!((bar - 0.36).abs() < 1.0e-15);
 }
 
 #[test]
@@ -124,7 +175,7 @@ fn the_bar_of_the_level_goes_into_the_rate() {
     assert!((0.005..0.007).contains(&moved), "{moved}");
     assert_eq!(near.if_level_moves(0.0).expect("exact"), 0.0);
     let mut row = row(0.2);
-    apply(&mut row, &mut LevelSummary::default(), near, 0.05);
+    apply(&mut row, &mut LevelSummary::default(), near, 0.05, false);
     let bar = row.recommended.expect("rate").bar.expect("bar");
     assert!((bar - 0.36).abs() < 1.0e-15);
 }

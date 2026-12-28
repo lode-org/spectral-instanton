@@ -15,7 +15,8 @@
 //! `dE = -σ² db` the integral is `∫ e^{G(b) + (b - β) E(b)} s(b) σ(b) db` up to
 //! the `b` where `E = E₀`.
 
-use super::{fit_polynomial, horner, OwnOrbit};
+use super::outside::Factors;
+use super::{fit_polynomial, horner, Outside, OwnOrbit};
 use crate::error::SiError;
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::{log_two_sinh, PI};
@@ -40,18 +41,36 @@ const FALL: f64 = 6.0;
 /// level, and each colder one costs more than the last.
 const COLDER_FALL: f64 = 4.0;
 const MOST_COLDER: usize = 2;
+/// Orbits between the last one above the level and the first one below it, and
+/// how close to the level, in spreads, the last one needs none.
+const MOST_BETWEEN: usize = 2;
+const CLOSE: f64 = 0.3;
 const LEAST_ORBITS: usize = 3;
+/// Degree of the polynomial for the modes across the path where the orbits show
+/// the curvature of the gap less well than [`CURVATURE`], as the change of
+/// `ln s` with the degree of the fit.
+const ACROSS: usize = 2;
+const CURVATURE: f64 = 3.0e-3;
+/// Most that this polynomial may miss an orbit. Modes that change more than that
+/// need the prefactor of each orbit.
+const MOST_ACROSS: f64 = 0.1;
+/// Most that the fit may miss the action gap of an orbit.
+const MOST_MISS: f64 = 0.1;
 const POINTS: usize = 2000;
 /// Relative step in `β` of the derivatives.
 const DIFFERENCE: f64 = 1.0e-2;
 /// Largest energy, in spreads, at which the integral may end as if at the level.
 const AT_LEVEL: f64 = 1.0e-2;
 
-/// `N(E)` over the semiclassical one, for `energy` above the reactant level.
-/// The orbits do not see the potential outside the barrier. Next to the level
-/// the wave there is not semiclassical, and [`Rest::threshold`] stands for that.
-fn threshold_factor(_energy: f64) -> f64 {
-    1.0
+/// `N(E)` over the semiclassical one, as the mean between two energies above the
+/// reactant level, and again for each way in which it can be wrong. The orbits
+/// do not see the potential beside the barrier. Next to the level the wave there
+/// is not semiclassical. Without a path out there it stays one, and
+/// [`Rest::threshold`] stands for it.
+fn threshold_factor(outside: Option<&Outside>, from: f64, to: f64) -> Factors {
+    outside.map_or(Factors::default().map(|_| 1.0), |outside| {
+        outside.mean(from, to)
+    })
 }
 
 /// The saddle against the level of the reactants.
@@ -78,14 +97,32 @@ pub(crate) enum Reach {
     SoftMode,
 }
 
+impl Reach {
+    fn untouched(self) -> f64 {
+        match self {
+            Self::Gaussian => UNTOUCHED,
+            Self::SoftMode => UNTOUCHED + SOFT_MARGIN,
+        }
+    }
+
+    fn integrated(self) -> f64 {
+        match self {
+            Self::Gaussian => INTEGRATED,
+            Self::SoftMode => UNTOUCHED + SOFT_MARGIN,
+        }
+    }
+}
+
 /// What the integral leaves open. None is a bound.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rest {
-    /// What a level of a well next to the reactant level, or the reflection
-    /// there, can change: `2 ln⟨√(1 + Q/ε)⟩` over the energies `ε` above the
-    /// level, with `Q = ħ²ω²/4V` for the crossover frequency and the barrier
-    /// above the level. The wave gives each side a factor between about
-    /// `√(Q/ε)` and its inverse for `ε` below `Q`, and one above.
+    /// What the potential beside the barrier leaves open in the factor of the
+    /// wave there. Where that factor is not known, what a level of a well next to
+    /// the reactant level, or the reflection there, can change:
+    /// `2 ln⟨√(1 + Q/ε)⟩` over the energies `ε` above the level, with
+    /// `Q = ħ²ω²/4V` for the crossover frequency and the barrier above the
+    /// level. The wave gives each side a factor between about `√(Q/ε)` and its
+    /// inverse for `ε` below `Q`, and one above.
     pub threshold: f64,
     /// Largest change when one orbit is dropped, and the energies beyond the
     /// orbits.
@@ -128,17 +165,53 @@ impl Energies {
     }
 }
 
-/// `ln A` and `h` of some orbits as polynomials in `β_c/β`. Both go to a constant
-/// in the cold, where a polynomial in `ln β` swings between and beyond orbits.
+/// The action gap of an orbit from its `ln A`, and the logarithm of the factor
+/// before `e^G` in its `κ`.
+fn gap_of(ln_a: f64, ratio: f64) -> f64 {
+    ln_a.exp() * (ratio - 1.0).powi(2) / ratio
+}
+
+fn ln_prefactor(orbit: &OwnOrbit) -> f64 {
+    ln_prefactor_of(orbit.ln_a, orbit.h, orbit.ratio)
+}
+
+fn ln_prefactor_of(ln_a: f64, h: f64, ratio: f64) -> f64 {
+    0.5 * ((4.0 * PI / ratio).ln() + ln_a) + (ratio - 1.0) * h
+}
+
+/// `ln(√(2π) s)` for the second derivative of the gap in `β/β_c`.
+fn ln_along(curvature: f64, ratio: f64) -> f64 {
+    0.5 * (2.0 * PI * curvature).ln() + ratio.ln()
+}
+
+/// Some orbits as polynomials in `β_c/β`. `ln A` goes to a constant in the cold,
+/// where a polynomial in `ln β` swings between and beyond orbits.
+///
+/// Along one coordinate the prefactor is `√(2π) s`, with `s²` the second
+/// derivative of the gap. Its logarithm less that of `√(2π) s` is what the modes
+/// across the path do. It enters the energies with two derivatives, so an error
+/// of `s` counts much more there than in the rate.
 struct Band {
     middle: f64,
     half: f64,
     ln_a: Vec<f64>,
-    h: Vec<f64>,
+    across: Across,
+    /// Largest miss of the action gap at an orbit.
+    miss: f64,
+}
+
+/// The modes across the path between the orbits.
+enum Across {
+    /// The `h` of each orbit, less the `s` of the gap. Right where the orbits
+    /// show `s`, however fast a mode changes.
+    Exact(Vec<f64>),
+    /// One slow change through all orbits, which leaves out the error of `s`.
+    Smooth(Vec<f64>),
 }
 
 impl Band {
-    fn through(orbits: &[OwnOrbit]) -> Result<Self, SiError> {
+    /// `smooth` as in [`Across`], or as the orbits show it.
+    fn through(orbits: &[OwnOrbit], smooth: Option<bool>) -> Result<Self, SiError> {
         let ends = (1.0 / orbits[0].ratio, 1.0 / orbits[orbits.len() - 1].ratio);
         let (middle, half) = (0.5 * (ends.0 + ends.1), 0.5 * (ends.1 - ends.0));
         let at = |read: &dyn Fn(&OwnOrbit) -> f64| -> Vec<(f64, f64)> {
@@ -147,36 +220,92 @@ impl Band {
                 .map(|orbit| ((1.0 / orbit.ratio - middle) / half, read(orbit)))
                 .collect()
         };
-        Ok(Self {
-            middle,
-            half,
-            ln_a: fit_polynomial(
-                orbits.len(),
+        let gap_to = |degree: usize| {
+            fit_polynomial(
+                degree,
                 &at(&|orbit| orbit.ln_a),
                 &at(&|orbit| -orbit.slope * orbit.ratio * orbit.ratio * half),
-            )?,
-            h: fit_polynomial(orbits.len() - 1, &at(&|orbit| orbit.h), &[])?,
-        })
+            )
+        };
+        let mut band = Self {
+            middle,
+            half,
+            ln_a: gap_to(orbits.len() - 1)?,
+            across: Across::Exact(fit_polynomial(
+                orbits.len() - 1,
+                &at(&|orbit| orbit.h),
+                &[],
+            )?),
+            miss: 0.0,
+        };
+        let lower: Vec<f64> = (orbits.iter().map(|orbit| band.curvature(orbit.ratio))).collect();
+        band.ln_a = gap_to(orbits.len())?;
+        band.miss = (orbits.iter())
+            .map(|orbit| (band.gap(orbit.ratio) - gap_of(orbit.ln_a, orbit.ratio)).abs())
+            .fold(0.0, f64::max);
+        if !(band.miss < MOST_MISS) {
+            return Err(SiError::runtime(
+                "the orbits of the different temperatures do not lie on one smooth curve",
+            ));
+        }
+        let mut across = Vec::with_capacity(orbits.len());
+        let mut error = 0.0_f64;
+        for (orbit, lower) in orbits.iter().zip(lower) {
+            let curvature = band.curvature(orbit.ratio);
+            if !(curvature > 0.0) {
+                return Err(not_falling());
+            }
+            let change = 0.5 * (lower / curvature).ln().abs();
+            error = error.max(if change.is_nan() {
+                f64::INFINITY
+            } else {
+                change
+            });
+            let along = ln_along(curvature, orbit.ratio);
+            across.push((band.x(orbit.ratio), ln_prefactor(orbit) - along));
+        }
+        let slow = fit_polynomial(ACROSS.min(orbits.len() - 1), &across, &[])?;
+        let follows =
+            || (across.iter()).all(|(x, exact)| (horner(&slow, *x) - exact).abs() < MOST_ACROSS);
+        if smooth.unwrap_or_else(|| error > CURVATURE && follows()) {
+            band.across = Across::Smooth(slow);
+        }
+        Ok(band)
     }
 
-    fn alone(orbit: &OwnOrbit) -> Self {
-        Self {
-            middle: 1.0 / orbit.ratio,
-            half: 1.0,
-            ln_a: vec![orbit.ln_a, -orbit.slope * orbit.ratio * orbit.ratio],
-            h: vec![orbit.h],
+    fn is_smooth(&self) -> bool {
+        matches!(self.across, Across::Smooth(_))
+    }
+
+    fn x(&self, ratio: f64) -> f64 {
+        (1.0 / ratio - self.middle) / self.half
+    }
+
+    fn gap(&self, ratio: f64) -> f64 {
+        gap_of(horner(&self.ln_a, self.x(ratio)), ratio)
+    }
+
+    fn across(&self, ratio: f64) -> f64 {
+        let x = self.x(ratio);
+        match &self.across {
+            Across::Smooth(across) => horner(across, x),
+            Across::Exact(h) => {
+                ln_prefactor_of(horner(&self.ln_a, x), horner(h, x), ratio)
+                    - ln_along(self.curvature(ratio), ratio)
+            }
         }
     }
 
-    /// The action gap, and `ln κ` without it.
-    fn parts(&self, ratio: f64) -> [f64; 2] {
-        let x = (1.0 / ratio - self.middle) / self.half;
-        let (ln_a, delta) = (horner(&self.ln_a, x), ratio - 1.0);
-        [
-            ln_a.exp() * delta * delta / ratio,
-            0.5 * ((4.0 * PI / ratio).ln() + ln_a) + delta * horner(&self.h, x),
-        ]
+    /// Second derivative of the gap in `β/β_c`.
+    fn curvature(&self, ratio: f64) -> f64 {
+        let step = DIFFERENCE * ratio;
+        let near = [ratio + step, ratio, ratio - step];
+        derivatives(near.map(|ratio| self.gap(ratio)), step)[1]
     }
+}
+
+fn not_falling() -> SiError {
+    SiError::runtime("the energy of the orbits does not fall on cooling")
 }
 
 /// First and second derivative from three values `step` apart, colder first.
@@ -226,6 +355,11 @@ struct Integral {
     below: bool,
 }
 
+/// Largest change of `ln` from the first to the others.
+fn widest(all: Factors) -> f64 {
+    (all.iter()).fold(0.0, |most: f64, one| most.max((one / all[0]).ln().abs()))
+}
+
 /// `ln` of the part of a Gaussian above `-z` spreads from its mean.
 fn ln_share(z: f64) -> Result<f64, SiError> {
     let x = z / 2.0_f64.sqrt();
@@ -259,44 +393,40 @@ impl Threshold {
         let beta = ratio * self.beta_c;
         let step = DIFFERENCE * beta;
         let near = [1.0 + DIFFERENCE, 1.0, 1.0 - DIFFERENCE];
-        let of_path = |scale: f64| {
-            let gaps = near.map(|near| band.parts(ratio * scale * near)[0]);
-            derivatives(gaps, step * scale)[1]
-        };
         let mut weights = [0.0; 3];
         for (weight, scale) in weights.iter_mut().zip(near) {
-            let [gap, factor] = band.parts(ratio * scale);
-            *weight = self.ln_harmonic(beta * scale)? + gap + factor
-                - (beta * scale).ln()
-                - 0.5 * (2.0 * PI * of_path(scale)).ln();
+            *weight = self.ln_harmonic(beta * scale)?
+                + band.gap(ratio * scale)
+                + band.across(ratio * scale);
         }
         let [slope, variance] = derivatives(weights, step);
         let moments = Moments {
             ln_weight: weights[1],
             mean: -slope,
             variance,
-            of_path: of_path(1.0),
+            of_path: band.curvature(ratio) / (self.beta_c * self.beta_c),
         };
-        if moments.variance > 0.0 && moments.mean.is_finite() && moments.ln_weight.is_finite() {
+        let falls = moments.variance > 0.0 && moments.of_path > 0.0;
+        if falls && moments.mean.is_finite() && moments.ln_weight.is_finite() {
             Ok(moments)
         } else {
-            Err(SiError::runtime(
-                "the energy of the orbits does not fall on cooling",
-            ))
+            Err(not_falling())
         }
     }
 
     /// `ln` of the plain rate of an orbit, on the scale of [`Moments::ln_weight`].
     fn ln_rate(&self, orbit: &OwnOrbit) -> Result<f64, SiError> {
         let beta = orbit.ratio * self.beta_c;
-        let [gap, factor] = Band::alone(orbit).parts(orbit.ratio);
-        Ok(self.ln_harmonic(beta)? + gap + factor - beta.ln())
+        let gap = gap_of(orbit.ln_a, orbit.ratio);
+        Ok(self.ln_harmonic(beta)? + gap + ln_prefactor(orbit) - beta.ln())
     }
 
     fn rough(&self, orbit: &OwnOrbit) -> Result<Rough, SiError> {
         let beta = orbit.ratio * self.beta_c;
         let step = DIFFERENCE * beta;
-        let band = Band::alone(orbit);
+        let ln_a = |ratio: f64| {
+            orbit.ln_a - orbit.slope * orbit.ratio * orbit.ratio * (1.0 / ratio - 1.0 / orbit.ratio)
+        };
         let across = orbit.h - orbit.slope;
         let mut weights = [0.0; 3];
         for (weight, scale) in weights
@@ -304,7 +434,7 @@ impl Threshold {
             .zip([1.0 + DIFFERENCE, 1.0, 1.0 - DIFFERENCE])
         {
             *weight = self.ln_harmonic(beta * scale)?
-                + band.parts(orbit.ratio * scale)[0]
+                + gap_of(ln_a(orbit.ratio * scale), orbit.ratio * scale)
                 + across * (orbit.ratio * scale - 1.0);
         }
         let [slope, variance] = derivatives(weights, step);
@@ -323,10 +453,26 @@ impl Threshold {
     }
 
     /// Energy below which the wave outside the barrier is not semiclassical.
-    fn quantum(&self) -> f64 {
-        let top = self.barrier + 0.5 * self.frequencies.iter().sum::<f64>();
+    pub fn quantum(&self) -> f64 {
         let frequency = 2.0 * PI / self.beta_c;
-        0.25 * frequency * frequency / top
+        0.25 * frequency * frequency / self.top()
+    }
+
+    /// The barrier with the zero-point energies.
+    fn top(&self) -> f64 {
+        self.barrier + 0.5 * self.frequencies.iter().sum::<f64>()
+    }
+
+    /// Width of a barrier of that height and frequency, in mass-weighted length.
+    pub fn width(&self) -> f64 {
+        (2.0 * self.top()).sqrt() * self.beta_c / (2.0 * PI)
+    }
+
+    /// Whether the energies of the row come close enough to the level for the
+    /// wave beside the barrier to matter.
+    pub fn is_close(&self, orbit: &OwnOrbit, reach: Reach) -> Result<bool, SiError> {
+        let [mean, spread] = self.of_one_orbit(orbit)?;
+        Ok(spread <= 0.0 || mean < reach.untouched() * spread)
     }
 
     /// The energies of `orbit`, the one of the row. `solve` returns the orbit
@@ -335,6 +481,7 @@ impl Threshold {
         &self,
         orbit: &OwnOrbit,
         reach: Reach,
+        outside: Option<&Outside>,
         solve: impl FnMut(f64) -> Result<OwnOrbit, SiError>,
     ) -> Result<Energies, SiError> {
         let [mean, spread] = self.of_one_orbit(orbit)?;
@@ -352,50 +499,70 @@ impl Threshold {
             orbits_at: Vec::new(),
             refusal: None,
         };
-        let (untouched, integrated) = match reach {
-            Reach::Gaussian => (UNTOUCHED, INTEGRATED),
-            Reach::SoftMode => (UNTOUCHED + SOFT_MARGIN, UNTOUCHED + SOFT_MARGIN),
-        };
-        if known && z >= untouched {
+        if known && z >= reach.untouched() {
             return Ok(energies);
         }
-        if !known || z < integrated {
-            match self.integrate(orbit, solve, &mut energies) {
+        if !known || z < reach.integrated() {
+            match self.integrate(orbit, outside, solve, &mut energies) {
                 Ok(()) => return Ok(energies),
                 Err(error) if known => energies.refusal = Some(error.to_string()),
                 Err(error) => return Err(error),
             }
         }
         let share = ln_share(z)?;
+        let ([factor, open], threshold) = self.gaussian_threshold(outside, mean, spread);
         energies.rest = Rest {
-            threshold: self.gaussian_threshold(mean, spread),
+            threshold: if outside.is_some() { open } else { threshold },
             orbits: share.abs(),
         };
-        if z < INTEGRATED {
-            energies.shift = share;
-        }
+        // From the integral to a rate that stays as it is without a step. What a
+        // missing path leaves out has no value to go over to.
+        let part = if z < reach.integrated() {
+            1.0
+        } else if outside.is_some() {
+            reach.untouched() - z
+        } else {
+            0.0
+        };
+        energies.shift = part * (share + factor);
+        energies.rest.threshold += (1.0 - part) * factor.abs();
         Ok(energies)
     }
 
-    fn gaussian_threshold(&self, mean: f64, spread: f64) -> f64 {
+    /// For a Gaussian of energies above the level: `ln` of the factor beside the
+    /// barrier with what it is known to, and the most that it could be without a
+    /// path there.
+    fn gaussian_threshold(
+        &self,
+        outside: Option<&Outside>,
+        mean: f64,
+        spread: f64,
+    ) -> ([f64; 2], f64) {
         let (quantum, top) = (self.quantum(), mean.max(0.0) + 6.0 * spread);
-        let mut sums = [0.0; 2];
+        let (mut plain, mut bound, mut sums) = (0.0, 0.0, Factors::default());
+        let width = top / POINTS as f64;
         for i in 0..POINTS {
-            let energy = top * (i as f64 + 0.5) / POINTS as f64;
+            let energy = width * (i as f64 + 0.5);
             // The smallest square is taken out, or a mean far below the level
             // leaves nothing.
             let far = (energy - mean) / spread;
             let least = (-mean / spread).max(0.0);
             let weight = (0.5 * (least * least - far * far)).exp();
-            sums[0] += weight;
-            sums[1] += weight * (1.0 + quantum / energy).sqrt();
+            let factor = threshold_factor(outside, energy - 0.5 * width, energy + 0.5 * width);
+            plain += weight;
+            bound += weight * (1.0 + quantum / energy).sqrt();
+            for (sum, factor) in sums.iter_mut().zip(factor) {
+                *sum += weight * factor;
+            }
         }
-        2.0 * (sums[1] / sums[0]).ln()
+        let factor = (sums[0] / plain).ln();
+        ([factor, widest(sums)], 2.0 * (bound / plain).ln())
     }
 
     fn integrate(
         &self,
         orbit: &OwnOrbit,
+        outside: Option<&Outside>,
         mut solve: impl FnMut(f64) -> Result<OwnOrbit, SiError>,
         energies: &mut Energies,
     ) -> Result<(), SiError> {
@@ -453,6 +620,7 @@ impl Threshold {
         // One orbit below the level closes the range, and the colder ones tell
         // nothing about the energies above it.
         let mut closes = None;
+        let mut further: Vec<f64> = Vec::new();
         for (index, one) in orbits.iter().enumerate() {
             if self.rough(one)?.mean < 0.0 {
                 closes = Some(index);
@@ -461,6 +629,34 @@ impl Threshold {
         }
         if let Some(index) = closes {
             orbits.truncate((index + 1).max(LEAST_ORBITS));
+            // The energies between the last orbit above the level and the first
+            // below it can carry most of a cold rate.
+            let mut first_below = index;
+            for _ in 0..MOST_BETWEEN {
+                if first_below == 0 {
+                    break;
+                }
+                let above = &orbits[first_below - 1];
+                let rough = self.rough(above)?;
+                if ln_density(above, rough) < highest - COLDER_FALL
+                    || rough.mean < CLOSE * rough.variance.max(0.0).sqrt()
+                {
+                    break;
+                }
+                // Orbits closer than that turn their noise into a slope.
+                let between = (above.ratio * orbits[first_below].ratio).sqrt();
+                if between < APART * above.ratio {
+                    break;
+                }
+                let Ok(next) = solve(between) else { break };
+                orbits.insert(first_below, next);
+                further.push(next.ratio);
+                if self.rough(&next)?.mean < 0.0 {
+                    orbits.truncate((first_below + 1).max(LEAST_ORBITS));
+                } else {
+                    first_below += 1;
+                }
+            }
         }
         if orbits.len() < LEAST_ORBITS {
             return Err(failed.unwrap_or_else(|| {
@@ -472,9 +668,15 @@ impl Threshold {
         // before the coldest orbit. Without it the tail beyond the next one
         // stands for those energies, and what it leaves open goes into the bar.
         let (whole, change) = loop {
-            match self.with_change(&orbits, orbit) {
+            match self.with_change(&orbits, orbit, outside) {
                 Ok(found) => break found,
                 Err(error) => {
+                    if let Some(ratio) = further.pop() {
+                        if orbits.len() > LEAST_ORBITS {
+                            orbits.retain(|one| one.ratio != ratio);
+                        }
+                        continue;
+                    }
                     let colder = orbits[orbits.len() - 1].ratio > orbit.ratio;
                     if !colder || orbits.len() == LEAST_ORBITS {
                         return Err(error);
@@ -500,14 +702,20 @@ impl Threshold {
     }
 
     /// The integral, and the largest change when one orbit is dropped.
-    fn with_change(&self, orbits: &[OwnOrbit], row: &OwnOrbit) -> Result<(Integral, f64), SiError> {
-        let whole = self.over(orbits, row, orbits)?;
+    fn with_change(
+        &self,
+        orbits: &[OwnOrbit],
+        row: &OwnOrbit,
+        outside: Option<&Outside>,
+    ) -> Result<(Integral, f64), SiError> {
+        let smooth = Band::through(orbits, None)?.is_smooth();
+        let whole = self.over(orbits, smooth, row, orbits, outside)?;
         let mut change = 0.0_f64;
         if orbits.len() > LEAST_ORBITS {
             for skip in 1..orbits.len() - 1 {
                 let mut fewer = orbits.to_vec();
                 fewer.remove(skip);
-                let other = self.over(&fewer, row, orbits)?;
+                let other = self.over(&fewer, smooth, row, orbits, outside)?;
                 change = change.max((other.ln - whole.ln).abs());
             }
         }
@@ -517,10 +725,16 @@ impl Threshold {
     /// Integral of `N(E) e^{-βE}` from the level to the energy at the coldest
     /// orbit, over its value there, and the most that it can be. `ln N` is
     /// concave, so its tangent is the most. The curvature at the orbit is close
-    /// for a barrier without a well.
-    fn colder(&self, end: Moments, slope: f64) -> Result<[f64; 2], SiError> {
+    /// for a barrier without a well. The integral comes once for each of the
+    /// factors of [`threshold_factor`].
+    fn colder(
+        &self,
+        end: Moments,
+        slope: f64,
+        outside: Option<&Outside>,
+    ) -> Result<(Factors, f64), SiError> {
         if end.mean <= 0.0 {
-            return Ok([0.0; 2]);
+            return Ok((Factors::default(), 0.0));
         }
         let most = if slope * end.mean > 1.0e-9 {
             -(-slope * end.mean).exp_m1() / slope
@@ -533,17 +747,35 @@ impl Threshold {
         let stop = start + end.mean / scale;
         let fall = (start * start - stop * stop).exp();
         let area = ln_erfcx(start)?.exp() - fall * ln_erfcx(stop)?.exp();
-        Ok([0.5 * PI.sqrt() * scale * area, most])
+        let plain = 0.5 * PI.sqrt() * scale * area;
+        if outside.is_none() {
+            return Ok((Factors::default().map(|_| plain), most));
+        }
+        let (mut sums, mut all) = (Factors::default(), 0.0);
+        let width = end.mean / POINTS as f64;
+        for i in 0..POINTS {
+            let energy = width * (i as f64 + 0.5);
+            let down = end.mean - energy;
+            let weight = (-slope * down - 0.5 * down * down / end.variance).exp();
+            let factor = threshold_factor(outside, energy - 0.5 * width, energy + 0.5 * width);
+            all += weight;
+            for (sum, factor) in sums.iter_mut().zip(factor) {
+                *sum += weight * factor;
+            }
+        }
+        Ok((sums.map(|sum| plain * sum / all), most * sums[0] / all))
     }
 
     /// The integral over the energies of `range`, with `N` from `orbits`.
     fn over(
         &self,
         orbits: &[OwnOrbit],
+        smooth: bool,
         row: &OwnOrbit,
         range: &[OwnOrbit],
+        outside: Option<&Outside>,
     ) -> Result<Integral, SiError> {
-        let band = Band::through(orbits)?;
+        let band = Band::through(orbits, Some(smooth))?;
         let beta = row.ratio * self.beta_c;
         let unit = self.ln_rate(row)?;
         let ends = [range[0].ratio, range[range.len() - 1].ratio];
@@ -572,36 +804,43 @@ impl Threshold {
         }
         let coldest = coldest?;
         if crosses && coldest.mean > AT_LEVEL * coldest.variance.sqrt() {
-            return Err(SiError::runtime(
-                "the energy of the orbits does not fall on cooling",
-            ));
+            return Err(not_falling());
         }
         let (quantum, width) = (self.quantum(), (cold - warm) / POINTS as f64);
-        let mut sums = [0.0; 2];
+        let (mut sums, mut bound) = (Factors::default(), [0.0; 2]);
         for i in 0..POINTS {
             let here = (warm + (i as f64 + 0.5) * width).exp();
             let moments = self.moments(&band, here)?;
+            let half = 0.5 * moments.variance * here * self.beta_c * width;
+            let factor = threshold_factor(outside, moments.mean - half, moments.mean + half);
             let own = here * self.beta_c;
             let weight = (moments.ln_weight - unit + (own - beta) * moments.mean).exp()
                 * (moments.variance * moments.of_path).sqrt()
                 * own
-                * width
-                * threshold_factor(moments.mean);
-            sums[0] += weight;
-            sums[1] += weight * (1.0 + quantum / moments.mean.max(f64::MIN_POSITIVE)).sqrt();
+                * width;
+            for (sum, factor) in sums.iter_mut().zip(factor) {
+                *sum += weight * factor;
+            }
+            bound[0] += weight;
+            bound[1] += weight * (1.0 + quantum / moments.mean.max(f64::MIN_POSITIVE)).sqrt();
         }
         let [hot, own_cold] = [ends[0], ends[1]].map(|end| end * self.beta_c);
         // Between nothing and this. The value takes the middle.
-        let warmer = 0.5 * (warmest.ln_density(hot, beta) - unit).exp() / (beta - hot);
+        let warmer = 0.5 * (warmest.ln_density(hot, beta) - unit).exp() / (beta - hot)
+            * threshold_factor(outside, warmest.mean, warmest.mean)[0];
         let at_end = (coldest.ln_density(own_cold, beta) - unit).exp();
-        let beyond = if crosses {
-            [0.0; 2]
+        let (likely, most) = if crosses {
+            (Factors::default(), 0.0)
         } else {
-            self.colder(coldest, own_cold - beta)?
+            self.colder(coldest, own_cold - beta, outside)?
         };
-        let [likely, most] = beyond.map(|part| part * at_end);
-        let inside = sums[0] + likely + warmer;
-        if !(sums[0] > 0.0 && inside.is_finite()) {
+        let most = most * at_end;
+        let mut all = sums;
+        for (sum, likely) in all.iter_mut().zip(likely) {
+            *sum += likely * at_end + warmer;
+        }
+        let (inside, likely) = (all[0], likely[0] * at_end);
+        if !(sums[0] > 0.0 && all.iter().all(|sum| sum.is_finite())) {
             return Err(SiError::runtime(
                 "no orbit has an energy above the reactant level",
             ));
@@ -610,8 +849,12 @@ impl Threshold {
         let below = last.mean < self.heat(own_cold) || self.rough(row)?.mean < self.heat(beta);
         Ok(Integral {
             ln: inside.ln(),
-            threshold: 2.0 * (sums[1] / sums[0]).ln(),
-            open: ((most - likely + warmer) / inside).ln_1p(),
+            threshold: if outside.is_some() {
+                widest(all)
+            } else {
+                2.0 * (bound[1] / bound[0]).ln()
+            },
+            open: ((most - likely + warmer) / inside).ln_1p() + band.miss,
             own: own.flatten(),
             below,
         })

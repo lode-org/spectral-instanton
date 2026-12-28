@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use super::crossover::{self, counted};
+use super::anharmonic;
+use super::crossover::{self, counted, PathSummary};
 use super::rate_constant::HARTREE_TO_WAVENUMBER;
 use super::{
     cold_options, Formula, RateFormula, RateRecord, SurfaceSnapshot, WorkflowConfig, WorkflowReport,
@@ -13,8 +14,9 @@ use super::{
 use crate::bend::{straight_orbit_over_bend, BendSettings};
 use crate::cbe::saddle_modes;
 use crate::cold::system_motion;
+use crate::outer_path::{walk, Scale};
 use crate::spectral::PI;
-use crate::uniform_rate::{Energies, Reach, Threshold, UNTOUCHED};
+use crate::uniform_rate::{Energies, Outside, Reach, Threshold, UNTOUCHED};
 use crate::{cold_ln_kappa_with_options, ColdSystem, OwnOrbit, Pes, SiError};
 
 /// Smallest change of `ln κ` that is worth a sentence.
@@ -50,15 +52,17 @@ pub struct LevelSummary {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct LevelBar {
-    /// What a level of a well beside the barrier next to the reactant level can
-    /// change.
+    /// What the potential beside the barrier leaves open. Without a path there,
+    /// what a level of a well next to the reactant level can change.
     pub threshold: Option<f64>,
     pub orbits: Option<f64>,
     /// What the bar of the level itself changes.
     pub level: Option<f64>,
+    /// Size of the first order of `[anharmonic]`, which this rate leaves out.
+    pub first_order: Option<f64>,
 }
 
-pub(super) const CSV_COLUMNS: [&str; 9] = [
+pub(super) const CSV_COLUMNS: [&str; 10] = [
     "reactant_level_hartree",
     "reactant_level_bar_hartree",
     "reactant_level_mean_energy_hartree",
@@ -67,6 +71,7 @@ pub(super) const CSV_COLUMNS: [&str; 9] = [
     "reactant_level_bar_threshold",
     "reactant_level_bar_orbits",
     "reactant_level_bar_level",
+    "reactant_level_bar_first_order",
     "reactant_level_refusal",
 ];
 
@@ -82,6 +87,7 @@ pub(super) fn cells(row: &RateRecord) -> [String; CSV_COLUMNS.len()] {
         of(|level| level.bar.threshold),
         of(|level| level.bar.orbits),
         of(|level| level.bar.level),
+        of(|level| level.bar.first_order),
         level
             .and_then(|level| level.refusal.clone())
             .unwrap_or_default(),
@@ -120,7 +126,8 @@ pub(super) fn cut<P: Pes>(
         return;
     }
     let started = Instant::now();
-    let mut threshold: Option<Result<Threshold, String>> = None;
+    let mut saddle: Option<Result<(Threshold, Vec<f64>), String>> = None;
+    let mut outside: Option<Option<Outside>> = None;
     let mut solved: Vec<((Reach, f64), Result<OwnOrbit, String>)> = Vec::new();
     for row in &mut report.results {
         if row.recommended.is_none() {
@@ -144,12 +151,40 @@ pub(super) fn cut<P: Pes>(
                 Err(reason) => Err(reason.to_string()),
             },
             (Ok(()), Some(own)) => {
-                let (energies, calls) = counted(pes, &mut monitor, |pes| {
-                    let threshold = threshold.get_or_insert_with(|| {
+                let (close, calls) = counted(pes, &mut monitor, |pes| {
+                    let saddle = saddle.get_or_insert_with(|| {
                         against(pes, system, level.energy, &own, row.temperature_k, config)
                             .map_err(|error| error.to_string())
                     });
-                    let threshold = threshold
+                    let (threshold, _) = saddle
+                        .as_ref()
+                        .map_err(|reason| SiError::runtime(reason.clone()))?;
+                    whole.map_or(Ok(false), |reach| threshold.is_close(&own, reach))
+                });
+                if let Some(crossover) = &mut report.crossover {
+                    crossover.count(calls);
+                }
+                if let (Ok(true), None, Some(Ok((threshold, along)))) = (close, &outside, &saddle) {
+                    let mut path = PathSummary::default();
+                    let (found, calls) = counted(pes, &mut monitor, |pes| {
+                        beside(pes, system, level.energy, threshold, along, &mut path)
+                    });
+                    path.evaluations = calls;
+                    outside = Some(
+                        found
+                            .map_err(|error| path.refusal = Some(error.to_string()))
+                            .ok(),
+                    );
+                    if let Some(crossover) = &mut report.crossover {
+                        crossover.count(calls);
+                        crossover.path = Some(path);
+                    }
+                }
+                let beside = outside.as_ref().and_then(Option::as_ref);
+                let (energies, calls) = counted(pes, &mut monitor, |pes| {
+                    let (threshold, _) = saddle
+                        .as_ref()
+                        .ok_or_else(|| SiError::runtime("the saddle was not read"))?
                         .as_ref()
                         .map_err(|reason| SiError::runtime(reason.clone()))?;
                     let reach = match whole {
@@ -159,7 +194,7 @@ pub(super) fn cut<P: Pes>(
                             return Ok(Found::Plain(plain, reason));
                         }
                     };
-                    let energies = threshold.energies(&own, reach, |ratio| {
+                    let energies = threshold.energies(&own, reach, beside, |ratio| {
                         let known = solved.iter().find(|(at, _)| *at == (reach, ratio));
                         let orbit = match known {
                             Some((_, orbit)) => orbit.clone(),
@@ -174,7 +209,7 @@ pub(super) fn cut<P: Pes>(
                         orbit.map_err(SiError::runtime)
                     })?;
                     let moved = energies.if_level_moves(level.bar)?;
-                    Ok(Found::Cut(energies, moved))
+                    Ok(Found::Cut(energies, moved, beside.is_some()))
                 });
                 if let Some(crossover) = &mut report.crossover {
                     crossover.count(calls);
@@ -183,7 +218,9 @@ pub(super) fn cut<P: Pes>(
             }
         };
         match energies {
-            Ok(Found::Cut(energies, moved)) => apply(row, &mut summary, energies, moved),
+            Ok(Found::Cut(energies, moved, path)) => {
+                apply(row, &mut summary, energies, moved, path);
+            }
             Ok(Found::Plain(plain, reason)) => leave(row, &mut summary, Some(plain), reason),
             Err(reason) => leave(row, &mut summary, None, &reason),
         }
@@ -195,8 +232,9 @@ pub(super) fn cut<P: Pes>(
 }
 
 enum Found {
-    /// With what the bar of the level changes.
-    Cut(Energies, f64),
+    /// With what the bar of the level changes, and whether the potential beside
+    /// the barrier is known.
+    Cut(Energies, f64, bool),
     /// Mean and spread of the plain rate, and why the recommended one is not cut.
     Plain([f64; 2], &'static str),
 }
@@ -262,7 +300,7 @@ fn against<P: Pes>(
     own: &OwnOrbit,
     temperature: f64,
     config: &WorkflowConfig,
-) -> Result<Threshold, SiError> {
+) -> Result<(Threshold, Vec<f64>), SiError> {
     let modes = saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
     let kelvin = super::effective_temperature(config, temperature);
     let rotations = if system.molecule && !system.periodic {
@@ -281,13 +319,44 @@ fn against<P: Pes>(
     };
     let top = threshold.barrier + 0.5 * threshold.frequencies.iter().sum::<f64>();
     if top > 2.0 * PI / threshold.beta_c {
-        Ok(threshold)
+        let along = modes
+            .mode
+            .iter()
+            .zip(system.masses)
+            .map(|(v, m)| v * m.sqrt());
+        Ok((threshold, along.collect()))
     } else {
         Err(SiError::runtime(
             "the saddle does not lie one quantum of the crossover above the lowest level of the \
              reactants",
         ))
     }
+}
+
+/// The wave beside the barrier, from the path on both sides of the saddle.
+fn beside<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    level: f64,
+    threshold: &Threshold,
+    along: &[f64],
+    summary: &mut PathSummary,
+) -> Result<Outside, SiError> {
+    let motion = system_motion(system)?;
+    let scale = Scale {
+        level,
+        quantum: threshold.quantum(),
+        width: threshold.width(),
+    };
+    let size = along.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let mut sides = Vec::with_capacity(2);
+    for sign in [1.0, -1.0] {
+        let along: Vec<f64> = along.iter().map(|v| sign * v / size).collect();
+        let side = walk(pes, system, motion, &along, scale)?;
+        summary.stations[sides.len()] = side.stations.len();
+        sides.push(side);
+    }
+    Outside::new([&sides[0], &sides[1]], level, scale.quantum)
 }
 
 /// A rate that keeps the energies below the level, for `reason`. `plain` is the
@@ -326,8 +395,15 @@ fn warn(row: &mut RateRecord, warning: String) {
     });
 }
 
-/// `moved` is what the bar of the level changes.
-fn apply(row: &mut RateRecord, summary: &mut LevelSummary, energies: Energies, moved: f64) {
+/// `moved` is what the bar of the level changes. `path` says whether `energies`
+/// know the potential beside the barrier.
+fn apply(
+    row: &mut RateRecord,
+    summary: &mut LevelSummary,
+    energies: Energies,
+    moved: f64,
+    path: bool,
+) {
     summary.mean_energy_hartree = Some(energies.mean);
     summary.spread_hartree = Some(energies.spread);
     summary.shift = Some(energies.shift);
@@ -335,13 +411,22 @@ fn apply(row: &mut RateRecord, summary: &mut LevelSummary, energies: Energies, m
         threshold: Some(energies.rest.threshold),
         orbits: Some(energies.rest.orbits),
         level: Some(moved),
+        first_order: None,
     };
+    if energies.shift != 0.0 {
+        summary.bar.first_order = row
+            .anharmonic
+            .as_mut()
+            .and_then(anharmonic::AnharmonicSummary::leave_out);
+    }
     summary.orbits_at = energies.orbits_at;
     summary.refusal = energies.refusal;
     let Some(best) = &mut row.recommended else {
         return;
     };
-    best.bar = best.bar.map(|bar| bar + energies.rest.total() + moved);
+    best.bar = best
+        .bar
+        .map(|bar| bar + energies.rest.total() + moved + summary.bar.first_order.unwrap_or(0.0));
     if energies.shift != 0.0 {
         best.ln_kappa += energies.shift;
         if energies.shift.abs() >= VISIBLE {
@@ -361,22 +446,31 @@ fn apply(row: &mut RateRecord, summary: &mut LevelSummary, energies: Energies, m
         };
     }
     let part = energies.rest.threshold;
-    let warning = if energies.below {
-        Some(format!(
-            "orbits lie below the lowest level of the reactants, so there is a well on both sides \
-             of the barrier, or a mode across the orbit is soft. The energies below that level are \
-             left out. A level of a well close to it can still raise or lower ln kappa by up to \
+    let wide = best.bar.is_some_and(|bar| part > 0.5 * bar);
+    let below = "orbits lie below the lowest level of the reactants, so there is a well on both \
+                 sides of the barrier, or a mode across the orbit is soft. The energies below that \
+                 level are left out";
+    let warning = match (energies.below, path) {
+        (true, false) => Some(format!(
+            "{below}. A level of a well close to it can still raise or lower ln kappa by up to \
              {part:.2}, which the bar contains"
-        ))
-    } else if best.bar.is_some_and(|bar| part > 0.5 * bar) {
-        Some(format!(
+        )),
+        (false, false) if wide => Some(format!(
             "much of this rate comes from energies close to the lowest level of the reactants. The \
              orbits do not see the potential beside the barrier there. A level of a well close to \
              that energy, or the reflection of slow reactants, can raise or lower ln kappa by up \
              to {part:.2}, most of the bar"
-        ))
-    } else {
-        None
+        )),
+        (_, true) if wide => Some(format!(
+            "much of this rate comes from energies close to the lowest level of the reactants, \
+             where it depends on the potential beside the barrier. A mode across the path is soft \
+             there, or its zero-point energy is not well known, which leaves {part:.2} open in ln \
+             kappa, most of the bar"
+        )),
+        (true, true) => Some(format!(
+            "{below}, and the wells are taken from the path to the separate species"
+        )),
+        (false, _) => None,
     };
     if let Some(warning) = warning {
         warn(row, warning);

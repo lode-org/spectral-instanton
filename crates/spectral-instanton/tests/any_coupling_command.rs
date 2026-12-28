@@ -579,6 +579,45 @@ fn a_bias_belongs_to_the_biased_model_only() {
     }
 }
 
+/// The levels decay about as fast as they vibrate in both rows. A heavy bond still has an
+/// instanton rate there.
+#[test]
+fn a_bond_without_a_single_exact_rate_says_where_that_starts() {
+    let bond = include_str!("../examples/config/any-coupling-predissociation.toml");
+    let row = |name: &str, mass: &str, beta: &str, coupling: &str| {
+        let text: String = bond
+            .lines()
+            .map(|line| match line.split(" =").next() {
+                Some("betas") => format!("betas = [{beta}]\n"),
+                Some("couplings") => format!("couplings = [{coupling}]\n"),
+                Some("mass") => format!("mass = {mass}\n"),
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("any-coupling-{name}.toml"));
+        std::fs::write(&path, text).expect("write the configuration");
+        any_coupling(&path, &[])
+    };
+    let heavy = report(&row("wide-heavy", "35000.0", "526.2917", "9.5683e-4"));
+    let heavy = &heavy["results"][0];
+    assert!(heavy["exact_rate_zr"].is_null() && heavy["exact_error"].is_null());
+    assert!(number(heavy, "rate_zr") > 1e-7, "{heavy}");
+    let warning = heavy["warning"].as_str().unwrap();
+    assert!(warning.contains("no exact rate to compare"), "{warning}");
+    let reason = heavy["exact_refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("about as fast as they vibrate"), "{reason}");
+    assert!(reason.ends_with("a coupling of about 9.04e-4"), "{reason}");
+
+    let light = row("wide-light", "1781.0", "656.7634", "6.0910e-3");
+    let light: Value = serde_json::from_slice(&light.stdout).expect("a report");
+    let light = &light["results"][0];
+    assert!(
+        light["exact_rate_zr"].is_null() && light["exact_error"].is_null(),
+        "{light}"
+    );
+    assert!(number(light, "flux_side_rate_zr") > 0.0, "{light}");
+}
+
 /// At 275 K the rate comes from a distant surface. The path of SH at 150 K has the wrong
 /// imaginary time, and its rate would be 3.3 times the exact one.
 #[test]
@@ -604,7 +643,16 @@ fn a_bond_that_breaks_through_a_crossing_has_its_exact_rate_beside_it() {
     assert_eq!(deuteride["model"], "predissociation");
     assert_eq!(
         (&row["status"], &row["exact_method"]),
-        (&"ok".into(), &"flux-side".into())
+        (&"ok".into(), &"decay-widths".into())
+    );
+    assert!(number(row, "exact_error") < 0.01, "{row}");
+    assert!(
+        close(
+            number(row, "flux_side_rate_zr"),
+            number(row, "exact_rate_zr"),
+            0.01
+        ),
+        "{row}"
     );
     assert!(close(number(row, "ratio_to_exact"), 1.0, 0.05), "{row}");
     assert!(row["scattering_rate_zr"].is_null());

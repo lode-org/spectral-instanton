@@ -214,6 +214,43 @@ fn the_exact_rate_is_that_of_the_widths_of_the_levels() {
     }
 }
 
+/// The same rates from complex scaling, with the coupling constant everywhere. The flux-side
+/// rate of the last two is 0.84 and 0.67 times these, and its plateau hides that.
+#[test]
+fn the_width_rate_agrees_with_complex_scaling() {
+    for (isotope, kelvin, coupling, expected) in [
+        (HYDROGEN, 325.0, 1.0, 4.00818e-14),
+        (HYDROGEN, 160.0, 100.0, 4.19139e-12),
+        (DEUTERIUM, 275.0, 100.0, 3.23030e-11),
+        (DEUTERIUM, 270.0, 500.0, 9.98183e-10),
+        (DEUTERIUM, 450.0, 300.0, 2.47977e-08),
+        (HYDROGEN, 400.0, 1000.0, 3.43045e-07),
+    ] {
+        let beta = 1.0 / (kelvin * KELVIN);
+        let model = hydride(isotope);
+        let found = predissociation_width_rate(&model, beta, coupling * WAVENUMBER).unwrap();
+        let what = format!("{kelvin} K, {coupling} cm-1: {found:?}");
+        assert_close(found.rate_zr / expected, 1.0, 1e-3, &what);
+        assert!(found.mesh_error < 1e-6 && found.end_error < 1e-4, "{what}");
+    }
+}
+
+/// The levels that carry the rate decay about as fast as they vibrate. The onset is where the
+/// same bond still has a rate just below it and none just above.
+#[test]
+fn levels_that_decay_as_fast_as_they_vibrate_have_no_rate() {
+    let model = hydride(HYDROGEN);
+    let beta = 1.0 / (481.0 * KELVIN);
+    let rate = |coupling: f64| predissociation_width_rate(&model, beta, coupling);
+    let error = rate(1337.0 * WAVENUMBER).unwrap_err().to_string();
+    assert!(error.contains("about as fast as they vibrate"), "{error}");
+    let onset: f64 = error.rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(
+        rate(0.98 * onset).is_ok() && rate(1.02 * onset).is_err(),
+        "{error}"
+    );
+}
+
 /// Near the crossing the pairs of nuclear flux operators have a flat maximum in `tau` at these
 /// temperatures, or none, and give no good rate.
 #[test]

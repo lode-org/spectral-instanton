@@ -16,7 +16,7 @@ use crate::error::SiError;
 use crate::nonadiabatic_generalized::{
     any_coupling_na_rate, biased_decay_width_rate, biased_golden_rule_rate_zr,
     exact_predissociation_rate, exact_two_channel_flux_side_rate,
-    exact_two_channel_scattering_rate, golden_rule_analytic_rate_zr,
+    exact_two_channel_scattering_rate, golden_rule_analytic_rate_zr, predissociation_width_rate,
     projected_two_channel_flux_side_rate, BiasedDoubleHarmonic, BoundCurve, ExactFluxSideOptions,
     ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
     GeneralizedNaRate, GeneralizedNaRefusal, DecayWidthRate, Predissociation,
@@ -46,7 +46,9 @@ const CONVENTIONS: &str = "compare an instanton rate, such as rate_zr, with proj
     diabatic potentials are constant beyond product_end, the product minimum of the lower \
     adiabatic surface, and the levels of the reactant below the asymptotes are part of the rate. \
     biased-harmonic has only this one, and for a negative bias it is the rate of the reverse \
-    reaction times exp(beta bias), so product_end is on the side of the reactant";
+    reaction times exp(beta bias), so product_end is on the side of the reactant. For \
+    predissociation exact_rate_zr is the thermal sum over the decay widths of the levels, which \
+    depends on no time, and flux_side_rate_zr is too small where the levels are wide";
 
 /// Relative numerical error of the scattering rate. Its largest change with twice the
 /// sectors was 2e-4, for wells at 2.3 to 6 and `beta` from 1.5 to 12 in units with
@@ -410,7 +412,7 @@ pub struct AnyCouplingRecord {
     pub unresolved_branches: Option<usize>,
     /// Estimated relative error of `exact_rate_zr`.
     pub exact_error: Option<f64>,
-    /// Which of the two exact rates `exact_rate_zr` is.
+    /// Which of the exact rates `exact_rate_zr` is.
     pub exact_method: Option<&'static str>,
     /// Exact rate of the model with an open product, in rows where the levels below the
     /// asymptotes can matter, and in all rows of the biased model.
@@ -679,13 +681,14 @@ impl References {
                     ..config.options((curvature / model.mass()).sqrt())
                 };
                 let flux_side = exact_predissociation_rate(model, beta, delta, &opts);
+                let widths = predissociation_width_rate(model, beta, delta);
                 Self {
-                    exact: flux_side.as_ref().ok().map(|found| Exact {
-                        method: "flux-side",
+                    exact: widths.as_ref().ok().map(|found| Exact {
+                        method: "decay-widths",
                         rate_zr: found.rate_zr,
-                        error: found.plateau_error + found.rounding_error,
+                        error: found.error(),
                     }),
-                    exact_refusal: flux_side.as_ref().err().map(refusal),
+                    exact_refusal: widths.as_ref().err().map(refusal),
                     scattering: None,
                     flux_side,
                     golden_rule: None,
@@ -695,6 +698,10 @@ impl References {
         }
     }
 }
+
+/// The other models have a second exact rate, or say in `projected_refusal` why not.
+const NO_EXACT_RATE: &str =
+    "there is no exact rate to compare this rate with, for the reason in exact_refusal";
 
 fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String> {
     let excess = rate.return_excess.filter(|&x| x > LARGE_RETURN_EXCESS);
@@ -862,7 +869,13 @@ fn row(
         product_energy_ratio: solved.and_then(|rate| rate.product_energy_ratio),
         next_order: solved.and_then(|rate| rate.next_order),
         return_excess: solved.and_then(|rate| rate.return_excess),
-        warning: solved.and_then(|rate| warning(rate, golden_rule)),
+        warning: solved.and_then(|rate| {
+            let own = warning(rate, golden_rule);
+            let alone = matches!(model, Model::Bond(_)) && exact.is_none();
+            let alone = alone.then(|| NO_EXACT_RATE.to_string());
+            let all: Vec<_> = own.into_iter().chain(alone).collect();
+            (!all.is_empty()).then(|| all.join("; "))
+        }),
         elements_per_panel: solved.map(|rate| rate.elems_per_panel),
         potential_evaluations: solved.map(|rate| rate.pot_evals),
         refusal: found.as_ref().err().map(solver_refusal),

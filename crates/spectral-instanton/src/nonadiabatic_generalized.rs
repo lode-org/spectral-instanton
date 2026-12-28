@@ -57,11 +57,13 @@
 //! Born--Oppenheimer instanton, and the Marcus, Eyring and golden-rule rates. The exact
 //! scattering rate has the energies above the asymptotes, and the exact rate from the
 //! flux-side correlation function has all energies. For harmonic wells with a bias,
-//! [`biased_decay_width_rate`] has the exact rate with an open product.
+//! [`biased_decay_width_rate`] has the exact rate with an open product, and
+//! [`predissociation_width_rate`] has that of a bond.
 
 mod anharmonic;
 mod biased;
 mod bo_instanton;
+mod bond_decay;
 mod boundary;
 mod branch;
 mod closed_ring;
@@ -102,6 +104,7 @@ use crate::error::SiError;
 
 pub use biased::{biased_golden_rule_rate_zr, BiasedDoubleHarmonic};
 pub use bo_instanton::{bo_instanton_1d, bo_instanton_1d_rate_zr};
+pub use bond_decay::predissociation_width_rate;
 pub use branch::{Branch, Flux};
 pub use decay::{biased_decay_width_rate, DecayWidthRate};
 pub use flux_side::{

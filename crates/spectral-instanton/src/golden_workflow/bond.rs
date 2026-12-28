@@ -180,7 +180,7 @@ fn bisect(mut from: f64, mut to: f64, holds: impl Fn(f64) -> bool) -> f64 {
 }
 
 /// Both states along the bond, from the crossing at zero.
-pub(super) struct Bond {
+pub(super) struct BondStates {
     curves: [Curve; 2],
     /// Quantum of the reactant.
     omega: f64,
@@ -235,7 +235,7 @@ struct AtLevel {
     level: Level,
 }
 
-impl Bond {
+impl BondStates {
     /// Samples of both states. `state` gives the energies and their slopes at a distance from the
     /// crossing, or `None` where there are none. `turning` has the square root of the moment of
     /// inertia at the crossing and its change with the distance, and `lowest` is the lowest energy
@@ -883,13 +883,13 @@ mod tests {
 
     const HYDROXYL: f64 = 0.016_831_257_25;
 
-    fn hydroxyl_bond(energy: f64, lowest: f64) -> Bond {
+    fn hydroxyl_bond(energy: f64, lowest: f64) -> BondStates {
         let turning = [2.2 * (0.948_087 * 1_822.888_486_209_f64).sqrt(), 1.0];
-        Bond::new(&mut hydroxyl, HYDROXYL, energy, lowest, turning).unwrap()
+        BondStates::new(&mut hydroxyl, HYDROXYL, energy, lowest, turning).unwrap()
     }
 
     fn at(states: &mut dyn FnMut(f64) -> Surfaces, energy: f64) -> Option<Probability> {
-        Bond::new(states, 1.0, energy, energy, [1.0, 0.0])?.probability(energy, 0.0, 0.0)
+        BondStates::new(states, 1.0, energy, energy, [1.0, 0.0])?.probability(energy, 0.0, 0.0)
     }
 
     fn assert_holds(found: &Probability, exact: f64, most: f64) {
@@ -955,7 +955,8 @@ mod tests {
     /// The noise of the energies is a part of the error.
     #[test]
     fn a_loose_energy_widens_the_error() {
-        let bond = Bond::new(&mut oscillator(2.2, 1.2, 0.0), 1.0, 3.5, 3.5, [1.0, 0.0]).unwrap();
+        let bond =
+            BondStates::new(&mut oscillator(2.2, 1.2, 0.0), 1.0, 3.5, 3.5, [1.0, 0.0]).unwrap();
         let [still, loose] = [0.0, 0.1].map(|loose| bond.probability(3.5, 0.0, loose).unwrap());
         assert_eq!(still.log, loose.log);
         assert!(loose.error > still.error + 0.02);

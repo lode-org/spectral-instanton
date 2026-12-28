@@ -454,25 +454,33 @@ fn above_target(
     target: f64,
     bar: f64,
     formula: Option<RateFormula>,
-    products: Option<f64>,
+    parts: &StoppingBar,
 ) -> Option<String> {
     if bar <= target {
         return None;
     }
+    let products = parts.products.unwrap_or(0.0);
+    let energies = parts.energies.unwrap_or(0.0);
     // A rate is refused above the target, except for what the noise of the
     // products adds to the determinant.
-    let noisy = bar - products.unwrap_or(0.0) > target;
-    let source = match (formula, products) {
-        (Some(RateFormula::Gaussian), _) if noisy => {
+    let noisy = bar - products - energies > target;
+    let source = match formula {
+        Some(RateFormula::Gaussian) if noisy => {
             "the forces are noisy, and what that does to the determinant is not limited by the \
              target"
                 .to_string()
         }
-        (Some(RateFormula::Gaussian), Some(products)) if products > 0.0 => format!(
+        Some(RateFormula::Gaussian) if energies > products => format!(
+            "the energies along the orbit do not quite fit its gradients, which leaves an \
+             estimated error of {energies:.1e} and is added after the target was checked. \
+             Tighter convergence of the engine makes it smaller. On a fitted surface no setting \
+             does; the bar of this row holds the error"
+        ),
+        Some(RateFormula::Gaussian) if products > 0.0 => format!(
             "products that are differences of forces, or noise of the forces at the saddle, leave \
              an estimated error of {products:.1e}, which is added after the target was checked"
         ),
-        (Some(RateFormula::BendIntegrated | RateFormula::RotationIntegrated), _) => {
+        Some(RateFormula::BendIntegrated | RateFormula::RotationIntegrated) => {
             "the target does not limit the error of the integral over the soft mode".to_string()
         }
         _ => "the target does not limit every part of it".to_string(),
@@ -752,10 +760,14 @@ pub struct StoppingBar {
     /// and from what noisy forces leave of the distance to the saddle. `None`
     /// where it is not estimated.
     pub products: Option<f64>,
+    /// Estimated error of the action from energies along the orbit that do not
+    /// fit its gradients. Absent where it is less than one hundredth of the rest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energies: Option<f64>,
     /// Whether `total` is at most the target. It can be more in a row that has
-    /// a rate, because the target does not limit three errors:
-    /// [`Self::products`], that of noisy forces in the determinant, and that
-    /// of the integral over a soft mode.
+    /// a rate, because the target does not limit four errors:
+    /// [`Self::products`], [`Self::energies`], that of noisy forces in the
+    /// determinant, and that of the integral over a soft mode.
     pub target_met: Option<bool>,
     /// Why `total` is above the target.
     pub above_target: Option<String>,
@@ -772,7 +784,7 @@ impl StoppingBar {
             return;
         };
         self.target_met = Some(total <= target);
-        self.above_target = above_target(target, total, formula, self.products);
+        self.above_target = above_target(target, total, formula, self);
     }
 }
 
@@ -2670,6 +2682,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
+            energies: rate.energy_bar,
             ..StoppingBar::default()
         },
         evaluations: Evaluations {
@@ -2922,7 +2935,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 "target_met",
             ])
             .into_iter()
-            .chain(["charge", "charge_note"]),
+            .chain(["charge", "charge_note", "bar_energies"]),
         )
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
     let charge = report.charge.as_ref();
@@ -3094,6 +3107,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                     charge
                         .and_then(|charge| charge.note.clone())
                         .unwrap_or_default(),
+                    number(row.stopping_bar.energies),
                 ]),
             )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
@@ -6106,11 +6120,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,charge,charge_note"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,charge,charge_note,bar_energies"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -6289,6 +6303,7 @@ mod tests {
                 symmetry: Some(1.25),
                 products: Some(0.0),
                 interpolation: None,
+                energies: None,
                 target_met: Some(false),
                 above_target: Some("the bar is above the target".to_string()),
             },
@@ -7471,6 +7486,16 @@ mod tests {
         assert!(reason.contains("differences of forces"), "{reason}");
         assert!(text.contains("3.5e-4 (above the target)"), "{text}");
         assert!(text.contains(&format!("150 K: {reason}")), "{text}");
+
+        let mut bar = StoppingBar {
+            total: Some(1.9e-4),
+            energies: Some(1.3e-4),
+            ..StoppingBar::default()
+        };
+        bar.compare(1e-4, Some(RateFormula::Gaussian));
+        let reason = bar.above_target.expect("a reason");
+        assert!(reason.contains("do not quite fit"), "{reason}");
+        assert!(reason.contains("Tighter convergence"), "{reason}");
 
         let (bar, _) = shown(RateFormula::BendIntegrated, 3e-4);
         let reason = bar.above_target.expect("a reason");

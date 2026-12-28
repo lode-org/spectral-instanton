@@ -836,10 +836,15 @@ More noise than that is refused with =product_noise=, and the message names two 
 - ="two-call"=: the change of the energy between the two points may differ by 10^{-4} hartree from the integral of the two gradients.
 - The energy of the saddle has to fit that of a second geometry close by in the same way, and so has every point of the search for [[file:output.org][the saddle]].
 - Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart.
+- The energies along the finished orbit have to follow from the integral of the gradients along it. The two may move apart by 10^{-4} hartree. This is the only check that sees a state whose forces are those of the right one and whose energy is not, and it holds on every surface and not only with an engine. The energy of the saddle has to fit the nearest point of the orbit in the same way.
 
-A product that fails is taken again with 0.9, 1.1 and 0.5 times the step, and an energy that fails with the atoms moved by some 10^{-9} bohr, which changes the rounding only. On a path the energy and the gradient of a geometry both have to repeat. When the state keeps changing, the row is refused and the reason says so. A path with few points can exceed the limit too. Its energies then stay the same, and it is not refused. The check costs one more force call for the saddle and for each point of the search, and those that are taken again.
+A product that fails is taken again with 0.9, 1.1 and 0.5 times the step, and an energy that fails with the atoms moved by some 10^{-9} bohr, which changes the rounding only. On a path the energy and the gradient of a geometry both have to repeat. When the state keeps changing, the row is refused and the reason says so. A path with few points can exceed the limit too. Its energies then stay the same, and it is not refused. The check costs one more force call for the saddle and for each point of the search, and those that are taken again. The finished orbit is checked with the energies that came with its gradients. Only where the orbit passes far from the saddle are up to 15 more gradients taken, on the line between the two.
 
 It does not see everything. An ="exact"= product is one answer of the engine and is not compared with anything. A state that is closer than the limit on the path, or one that the engine gives for a whole stretch of the path, passes.
+
+The check along the finished orbit does see a state for a whole stretch, when its energy is another one. What passes there is a change of the energy below 10^{-4} hartree between the saddle and the orbit, and any change between the end of the orbit and the reactants: that one moves the barrier in =rate_constant= and not =ln κ=.
+
+Energies that miss the gradients by less than that limit still change the action. The largest distance between the two along the orbit, times the length of the orbit in imaginary time, is added to the error of the rate and stands in =stopping_bar.energies=. At 300 K 10^{-5} hartree makes 0.01 of =ln κ=. A looser self-consistent field has more of it. When it takes the error of a row above =target=, the row keeps its rate, =stopping_bar.target_met= is false and =above_target= says so. Tighter convergence of the engine makes this part smaller, another =target= or =strictness= does not. A fitted surface can have it from rounded unit constants, and then no setting helps: take the rate with the error that the row states.
 
 ** =kind = "potlibc"=
 A surface of the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] catalogue, by name. Works on Linux, where potlibc runs.
@@ -3293,7 +3298,7 @@ All in units of =ln κ=. Each is null where the plain rate was refused. These ar
 
 | Field         | Meaning                                                                                                                                |
 |---------------+----------------------------------------------------------------------------------------------------------------------------------------|
-| =total= | An estimate that combines the six parts below. They add up to it. |
+| =total= | An estimate that combines =continuum_estimate=, =determinant=, =orbit=, =roundoff=, =symmetry=, =products= and =energies= below. They add up to it. |
 | =continuum_estimate= | The continuum remainder of the fluctuation determinant: what its finite time steps leave of the limit of infinitely many. An estimate, not a bound. Null with =route = "uniform"=, where it is part of =determinant=. |
 | =determinant= | The rest of the determinant's error. With =determinant = "direct"= it is what the rounding error of the determinant exceeds =continuum_estimate= by, plus the rounding error of its matrix columns, and it is practically zero where the time steps decide the error. With =determinant = "interpolated"= it also contains =interpolation=. With =route = "uniform"= it is the whole error of the determinant. |
 | =orbit=       | The tolerance allocated to the orbit solve, or the error that the distance from the orbit leaves in =ln κ= where that is larger. With =orbit = "direct"= the error is measured with the last correction of the orbit, unless the orbit is so close that it cannot matter. Where the cosines that the search left out can move =ln κ= by more than a tenth of the tolerance, the orbit takes a correction with twice the cosines, and the error is what that correction leaves. It is an estimate, not a bound. With =orbit = "interpolated"= the field is the tolerance alone. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
@@ -3301,7 +3306,8 @@ All in units of =ln κ=. Each is null where the plain rate was refused. These ar
 | =symmetry=    | The parity tolerance of an admitted reflection symmetry, or zero on the default half-period path. Null with =route = "uniform"=. |
 | =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
-| =target_met= | Whether =total= is at most the =target= of the run. It can be false in an accepted row for three reasons: =products=, noise of the forces in the determinant, and the integral over a soft bend or an internal rotation. |
+| =energies= | Estimate: what energies along the orbit that do not quite fit its gradients do to the action, see [[file:config.org][another electronic state]]. Only present where it is more than one hundredth of the other parts. |
+| =target_met= | Whether =total= is at most the =target= of the run. It can be false in an accepted row for four reasons: =products=, =energies=, noise of the forces in the determinant, and the integral over a soft bend or an internal rotation. |
 | =above_target= | The reason when =target_met= is false, otherwise null. |
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
@@ -3446,7 +3452,8 @@ uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
 uniform_bar_zero_point_push, uniform_zero_point_push,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
 bend_estimate_shift, bend_estimate_refusal, total_forces,
-total_hvps, total_hessians, total_gradient_equivalents, warning, charge, charge_note
+total_hvps, total_hessians, total_gradient_equivalents, warning, charge,
+charge_note, bar_energies
 #+end_src
 
 With =[rate_constant]= these follow:

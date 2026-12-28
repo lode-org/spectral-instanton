@@ -284,8 +284,9 @@ impl LastOrbit {
 ///
 /// A refusal is then the one of the surface route with the default target, or of
 /// [`ColdCurvature::Carried`] with that target, whose refusals at the final
-/// orbit stand. Strict certification does not accept the interpolated curvature, and
-/// that refusal stands. `run` leaves [`ColdCurvature::Surface`] in the options
+/// orbit stand, or that the forces are too noisy for every route. Strict
+/// certification does not accept the interpolated curvature, and that refusal
+/// stands. `run` leaves [`ColdCurvature::Surface`] in the options
 /// when it took that route already. The second value is the first refusal and
 /// what all abandoned runs cost.
 pub(crate) fn or_on_the_surface<P: Pes, R>(
@@ -300,7 +301,7 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
             Ok(rate) => return Ok((rate, abandoned)),
             Err(error) => error,
         };
-        if options.certify.strict {
+        if options.certify.strict || matches!(error, SiError::ForceNoise { .. }) {
             return Err(error);
         }
         if has_loose_target(options) {

@@ -143,7 +143,6 @@ fn converged<P: Pes>(
     let mut previous: Option<f64> = None;
     let mut refusal: Option<SiError> = None;
     let mut searched = options.curvature;
-    let limit = options.ln_kappa_target;
     for (level, &nodes) in LEVELS.iter().enumerate() {
         session.borrow_mut().rewind();
         let mut pass = options.reborrow(level == 0);
@@ -160,6 +159,9 @@ fn converged<P: Pes>(
         searched = pass.curvature;
         match attempt {
             Ok(rate) => {
+                let limit = rate
+                    .force_noise
+                    .map_or(options.ln_kappa_target, |noise| noise.target);
                 let change = previous.map(|value| (rate.log_kappa - value).abs());
                 if let Some(change) = change.filter(|change| *change <= SETTLED * limit) {
                     let products = session.borrow().determinant_products;

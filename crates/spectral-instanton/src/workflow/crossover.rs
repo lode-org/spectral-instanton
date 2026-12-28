@@ -9,7 +9,7 @@ use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, row_is_refused, surface_takes_bend,
     BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, SystemConfig,
-    WorkflowCommand, WorkflowConfig, WorkflowReport, REFUSED_TOO,
+    WorkflowCommand, WorkflowConfig, WorkflowReport, FORCE_NOISE, REFUSED_TOO,
 };
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
@@ -391,7 +391,7 @@ pub(super) fn add_uniform<P: Pes>(
     let family = report
         .results
         .iter()
-        .filter(|row| integrated_formula(row).is_none())
+        .filter(|row| integrated_formula(row).is_none() && !has_noisy_forces(row))
         .any(|row| {
             let ratio = beta_of(row) / beta_c;
             ratio < CrossoverFamily::OWN_ORBIT_FROM
@@ -423,6 +423,8 @@ pub(super) fn add_uniform<P: Pes>(
                 "the plain orbit is unstable against the integrated mode at this temperature"
                     .to_string(),
             )
+        } else if has_noisy_forces(row) {
+            Err("the forces of the surface are too noisy for an orbit".to_string())
         } else {
             let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
             // The errors of the products and of the saddle, together where the
@@ -497,6 +499,11 @@ pub(super) fn add_uniform<P: Pes>(
     }
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
+}
+
+/// A refusal for noise holds for the orbits of the crossover too.
+fn has_noisy_forces(row: &RateRecord) -> bool {
+    (row.refusal.as_ref()).is_some_and(|refusal| refusal.kind == FORCE_NOISE)
 }
 
 fn apply(
@@ -951,6 +958,19 @@ pub(super) mod tests {
             reason: String::new(),
             zero_point_push: 0.0,
         }
+    }
+
+    #[test]
+    fn only_a_refusal_for_noise_keeps_the_crossover_orbits_from_being_searched() {
+        let noise = SiError::ForceNoise {
+            noise: 1.0e-4,
+            allowed: 1.0e-7,
+            target: 0.2,
+        };
+        assert!(has_noisy_forces(&refused(60.0, noise, Instant::now())));
+        let limit = SiError::cosine_limit(6144);
+        assert!(!has_noisy_forces(&refused(60.0, limit, Instant::now())));
+        assert!(!has_noisy_forces(&row(80.0, 80.0)));
     }
 
     #[test]

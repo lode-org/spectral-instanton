@@ -196,9 +196,24 @@ pub struct SectorOptions {
     /// restarts inside one column build and one mebibyte of `f64` payload.
     /// Eight is a handful of refits inside one sweep.
     pub curvature: crate::pes::CurvatureBudget,
+    /// The orbit was found on forces that carry noise, [`crate::ForceNoise`].
+    ///
+    /// Its Hessians then have more noise than a second measurement of them
+    /// shows, so a table may scatter by more before it is refused, and the noise
+    /// may take more of `ln κ`. The bar holds what it shows.
+    pub noisy_forces: bool,
 }
 
 impl SectorOptions {
+    /// Largest error of `ln κ` that the noise of the products may leave.
+    fn noise_limit(&self) -> f64 {
+        if self.noisy_forces {
+            NOISY_FORCES_LIMIT
+        } else {
+            PRODUCT_NOISE_LIMIT
+        }
+    }
+
     /// Enable the in-repo adaptation of Fairgrieve and Jepson's trivial-multiplier removal.
     pub fn with_fairgrieve_jepson(mut self, enabled: bool) -> Self {
         self.fairgrieve_jepson = enabled;
@@ -5945,12 +5960,21 @@ fn lebesgue_constant(nodes: &[f64]) -> f64 {
 /// [`LN_KAPPA_CERTIFICATION_BAR`]: crate::hill::LN_KAPPA_CERTIFICATION_BAR
 pub const PRODUCT_NOISE_LIMIT: f64 = 1.0e-2;
 
+/// The same on forces whose noise has lifted the target of the orbit already. The
+/// error is propagated to first order, which says nothing beyond a factor `e`.
+const NOISY_FORCES_LIMIT: f64 = 1.0;
+
 /// Levels that are propagated a second time to measure the noise.
 const NOISE_LEVELS: usize = 4;
 
 /// How many times the scatter measured on [`NOISE_LEVELS`] levels the newest
 /// gap of a table may show and still count as the same noise.
 const SCATTER_ROOM: f64 = 3.0;
+
+/// The same on forces whose noise the orbit search has found. Where the engine
+/// gives exact products, the table of H + H2 with a noise of 9e-7 hartree/bohr
+/// shows up to 7 times the measured scatter.
+const NOISY_SCATTER_ROOM: f64 = 12.0;
 
 /// Draws of the noise in stored Hessians that price what every level shares.
 const NOISE_DRAWS: u64 = 8;
@@ -6026,8 +6050,8 @@ impl ProductNoise {
 /// with the level and the truncation falls, so one level has the smallest bar.
 ///
 /// The newest gap shows the scatter too, since it is at most `F_{n−1} + F_n`.
-/// It raises `σ` where it needs up to [`SCATTER_ROOM`] times the measured one,
-/// which four levels leave possible.
+/// It raises `σ` where it needs up to `room` times the measured one, which four
+/// levels leave possible with [`SCATTER_ROOM`].
 ///
 /// `None` unless the noise explains what the table shows: the newest gap needs
 /// no more than that, every later extrapolant agrees with the one returned to
@@ -6036,13 +6060,14 @@ impl ProductNoise {
 fn noisy_level(
     levels: &[TableLevel],
     product: ProductNoise,
+    room: f64,
     tol: f64,
 ) -> Option<(usize, f64, f64)> {
     let [.., before, newest] = levels else {
         return None;
     };
     let shown = newest.gap / (before.lebesgue + newest.lebesgue);
-    if !(shown <= SCATTER_ROOM * product.scatter) {
+    if !(shown <= room * product.scatter) {
         return None;
     }
     let scatter = shown.max(product.scatter);
@@ -6262,14 +6287,14 @@ where
     }
 }
 
-fn within_noise_limit(level: usize, bar: f64) -> Result<(), SiError> {
-    if bar <= PRODUCT_NOISE_LIMIT {
+fn within_noise_limit(level: usize, bar: f64, limit: f64) -> Result<(), SiError> {
+    if bar <= limit {
         return Ok(());
     }
     Err(SiError::sector(SectorRefusal::ProductNoise {
         level,
         bar,
-        limit: PRODUCT_NOISE_LIMIT,
+        limit,
     }))
 }
 
@@ -6752,7 +6777,7 @@ where
                         prop.expect_level(mesh.refined(finer))?;
                         noise = prop.shared_noise(&levels, bar)?;
                     }
-                    within_noise_limit(level, noise)?;
+                    within_noise_limit(level, noise, options.noise_limit())?;
                     let product_change = prop.product_change(&levels, tol);
                     let reflection_error = prop.reflection_error(&levels)?;
                     return Ok(SectorDet {
@@ -6810,7 +6835,12 @@ where
         }
         if explains && !prop.pes.noise_is_open() {
             if let Some(noise) = prop.product_noise(&levels) {
-                let found = noisy_level(&levels, noise, tol);
+                let room = if options.noisy_forces {
+                    NOISY_SCATTER_ROOM
+                } else {
+                    SCATTER_ROOM
+                };
+                let found = noisy_level(&levels, noise, room, tol);
                 eprintln!(
                     "sector determinant: the noise of the products shifts every level by {:.3e} and each by {:.3e}, {}",
                     noise.offset,
@@ -6825,7 +6855,7 @@ where
                         0.0 => bar,
                         noise => truncation + noise,
                     };
-                    within_noise_limit(at + 1, bar)?;
+                    within_noise_limit(at + 1, bar, options.noise_limit())?;
                     let reflection_error = prop.reflection_error(&levels)?;
                     let level = &levels[at];
                     let [dirichlet, neumann, kink] = level.conditions;
@@ -12256,9 +12286,21 @@ mod tests {
             scatter: 1.0e-5,
         };
         let noisy = table(&[1.0e-1, 1.0e-3, 5.0e-5, 1.0e-4, 3.0e-4]);
-        assert!(noisy_level(&noisy, noise, 5.0e-5).is_some());
+        assert!(noisy_level(&noisy, noise, SCATTER_ROOM, 5.0e-5).is_some());
         // The newest gap is ten times what the noise makes of two levels.
         let stalled = table(&[1.0e-1, 1.0e-3, 5.0e-5, 1.0e-4, 5.0e-3]);
-        assert!(noisy_level(&stalled, noise, 5.0e-5).is_none());
+        assert!(noisy_level(&stalled, noise, SCATTER_ROOM, 5.0e-5).is_none());
+        // Forces with noise leave room for it, and the bar then holds it.
+        let (at, bar, _) = noisy_level(&stalled, noise, NOISY_SCATTER_ROOM, 5.0e-5).expect("noise");
+        let shown = 5.0e-3 / (stalled[4].lebesgue + stalled[5].lebesgue);
+        assert!(bar >= stalled[at].lebesgue * shown, "{bar}");
+        let quiet = SectorOptions::default();
+        let noisy = SectorOptions {
+            noisy_forces: true,
+            ..quiet
+        };
+        assert!(within_noise_limit(3, 0.05, quiet.noise_limit()).is_err());
+        assert!(within_noise_limit(3, 0.9, noisy.noise_limit()).is_ok());
+        assert!(within_noise_limit(3, 1.1, noisy.noise_limit()).is_err());
     }
 }

@@ -24,6 +24,7 @@ mod molecule;
 mod noise;
 mod reach;
 mod turning;
+mod valence;
 
 use std::fs;
 use std::path::Path;

@@ -241,6 +241,11 @@ The first limit is what a file with six decimals in ångström needs: rounding m
 
 The warning names the distance. When the molecule is really linear, its rate is wrong: the third rotation takes the place of a bend. Give the coordinates with six decimals, or put the atoms on one line. When it is really bent by this little, it turns about its long axis so easily that a rigid rotor is a poor model in either count.
 
+=golden-rule= has no such warning where the rate has a factor for the bend and the turn together, which a structure close to its line gets. It then has the same rate on both sides of the limit. [[file:golden-rule-command.org][The golden-rule command]] says what this factor needs and when a row is refused in place of it.
+
+- The factor belongs to the softest pair of bends only. A molecule of four or more atoms has other bends, which stay harmonic.
+- For acetylene on GFN2-xTB with a made-up product the row at 1000 K has 368 s⁻¹ with an error of 0.44 in the logarithm. The classical integral over both bends times the quantum factors is 569 s⁻¹, at the upper end of this error.
+
 The commands =rate= and =golden-rule= with an engine first move the atoms to the saddle or to the minimum, so a file of theirs can have fewer decimals. A crossing point stays where the file has it. A model of the kind =crossing-point= has moments of inertia and no coordinates, and that of =generic-pes-rate= says itself whether a molecule is linear.
 
 * The cosine route of the companion crate

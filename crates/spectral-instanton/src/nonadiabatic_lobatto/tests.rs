@@ -734,8 +734,10 @@ fn a_crossing_point_of_a_free_molecule_has_no_net_force() {
     }
 }
 
+/// A bent hop has one turn more than a linear reactant, in twice the volume `4 pi`. So the rate has
+/// the factor `8 pi^2 (2 pi)^-3 / (4 pi (2 pi)^-5/2)` beside both partition functions.
 #[test]
-fn linear_and_bent_geometries_are_not_combined() {
+fn a_linear_reactant_and_a_bent_hop_share_a_rate() {
     let expect = |refused: SiError, reason: &str| {
         let text = refused.to_string();
         assert!(text.contains(reason), "{text}");
@@ -756,10 +758,13 @@ fn linear_and_bent_geometries_are_not_combined() {
         reactant_check: ReactantCheck::OtherSurface,
         ..free_molecule()
     };
-    let panels = lobatto_golden_rule_rate(&mut triangle_pair(), &seed, &options);
-    expect(panels.unwrap_err(), "different rigid motions");
-    let ring = rpi_golden_rule_rate(&mut triangle_pair(), &seed, [8; 2], &options);
-    expect(ring.unwrap_err(), "different rigid motions");
+    let turns = 0.5 * (2.0 * PI).ln();
+    let panels = lobatto_golden_rule_rate(&mut triangle_pair(), &seed, &options).unwrap();
+    let expected = panels.log_rate_times_zr - panels.log_partition + turns;
+    assert_close("ln k", panels.log_rate, expected, 1e-13);
+    let ring = rpi_golden_rule_rate(&mut triangle_pair(), &seed, [8; 2], &options).unwrap();
+    let expected = ring.log_rate_times_zr - ring.log_partition + turns;
+    assert_close("ln k of a ring", ring.log_rate, expected, 1e-13);
     let mut pair = triangle_pair();
     let at_hop = [0, 1].map(|s| surface(&mut pair, s).evaluate(&seed.hop, 1, 9, 2));
     let reactant = ReactantWell {
@@ -769,8 +774,26 @@ fn linear_and_bent_geometries_are_not_combined() {
         spin_degeneracy: 1.0,
     };
     let crossing = crossing_at(&seed.hop, &at_hop);
-    let classical = na_tst_and_wc_rate(&crossing, &reactant, &pair.masses, 4.0, 1.0, true);
-    expect(classical.unwrap_err(), "different rigid motions");
+    let classical = na_tst_and_wc_rate(&crossing, &reactant, &pair.masses, 1.0, 1.0, true).unwrap();
+    // The hop as a reactant of its own with the same Hessian has every rigid motion of the hop.
+    let bent = ReactantWell {
+        coordinates: &seed.hop,
+        ..reactant
+    };
+    let own = na_tst_and_wc_rate(&crossing, &bent, &pair.masses, 1.0, 1.0, true).unwrap();
+    let parts = [&reactant, &bent].map(|well| {
+        reactant_partition(well, &pair.masses, 1.0, 1.0, true)
+            .unwrap()
+            .0
+            .log
+    });
+    let expected = own.log_na_tst_rate + parts[1] - parts[0] + turns;
+    assert_close(
+        "ln k at the crossing",
+        classical.log_na_tst_rate,
+        expected,
+        1e-11,
+    );
 
     // A linear turning point.
     let start = LobattoGoldenSeed {

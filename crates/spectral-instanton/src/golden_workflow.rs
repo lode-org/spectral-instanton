@@ -23,6 +23,7 @@ mod input_range;
 mod line_integral;
 mod line_paths;
 mod molecule;
+mod near_line;
 mod noise;
 mod reach;
 mod real_time;
@@ -60,6 +61,7 @@ pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, Wel
 pub use fixed_energy::EnergyRecord;
 use fixed_energy::FixedEnergy;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
+pub use near_line::{AlmostStraight, NearLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use real_time::TimeIntegralRecord;

@@ -121,12 +121,10 @@ pub(crate) fn warning<X: AsRef<[f64]>>(places: &[(&str, X)]) -> Option<String> {
     })
 }
 
-/// Refusal of a `place` and a reactant minimum of which one is linear and the other is bent.
+/// Refusal of a `place` and a reactant minimum whose rigid motions cannot belong to one molecule.
 pub(crate) fn different_rigid_motions(place: &str) -> SiError {
     SiError::value(format!(
-        "{place} and the reactant minimum have different rigid motions: one of them is linear and \
-         the other is bent. If the molecule is linear in both, give its coordinates with six \
-         decimals or put its atoms on one line"
+        "{place} and the reactant minimum have different rigid motions"
     ))
 }
 

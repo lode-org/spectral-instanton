@@ -178,10 +178,12 @@ impl BridgedMolecule {
             .map(|kind| kind.count)
             .sum();
         let partition = log_partition(&self.molecule.frequencies, beta);
+        let bends = (kinds.iter().flatten().next())
+            .map_or(0.0, |channel| channel.log_bends_over_reactant(beta));
         let step = |which: usize| {
             let log = all.first()?.steps[which]?;
             let log = log + 2.0 * ln_certified(self.couplings[which]) + ln_certified(count as f64);
-            Some(log - partition - per_second).filter(|log| log.is_finite())
+            Some(log + bends - partition - per_second).filter(|log| log.is_finite())
         };
         let mut reasons: Vec<String> = Vec::new();
         let (alone, order) = match (row.ln_rate, row.classical_rate_per_s) {

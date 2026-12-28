@@ -24,6 +24,8 @@
 
 use std::f64::consts::PI;
 
+use rgsafemath_core::{exp_certified, ln_certified, pow_certified, sinh_certified, sinpi_certified};
+
 use crate::cbe::SaddleModes;
 use crate::cold::{system_motion, ColdSystem};
 use crate::error::SiError;
@@ -238,7 +240,7 @@ impl LooseModes {
                     - self.at_top(ratio, self.quartic + mode.taken)?;
                 size += change.abs();
             }
-            sum += size * x / x.sinh();
+            sum += size * x / sinh_certified(x);
         }
         if sum.is_finite() {
             Ok(sum)
@@ -253,8 +255,8 @@ impl LooseModes {
     fn at_top(&self, ratio: f64, quartic: f64) -> Result<f64, SiError> {
         let a = 4.0 * self.beta_c * self.omega.powi(4) / quartic;
         let phi = (1.0 - ratio) * (a / ratio).sqrt();
-        let pair = PI * ratio / (PI * ratio).sin() * PI.sqrt() * phi;
-        Ok(pair.ln() + ln_erfcx(phi)?)
+        let pair = PI * ratio / sinpi_certified(ratio) * PI.sqrt() * phi;
+        Ok(ln_certified(pair) + ln_erfcx(phi)?)
     }
 }
 
@@ -262,7 +264,7 @@ impl Mode {
     /// `ln` of the integral over the mode over that of its parabola.
     fn shift(&self, beta: f64) -> f64 {
         if self.radial {
-            return self.side(beta, 0.0, |x| x).ln();
+            return ln_certified(self.side(beta, 0.0, |x| x));
         }
         let width = (beta * self.curvature).sqrt();
         let both: f64 = [1.0, -1.0]
@@ -273,7 +275,7 @@ impl Mode {
                 })
             })
             .sum();
-        (both / (2.0 * PI).sqrt()).ln()
+        ln_certified(both / (2.0 * PI).sqrt())
     }
 
     /// `∫ weight e^{-βV}` over one side of the mode, in thermal widths. It ends
@@ -281,7 +283,7 @@ impl Mode {
     /// good: the molecule leaves the saddle there.
     fn side(&self, beta: f64, cubic: f64, weight: impl Fn(f64) -> f64) -> f64 {
         let thermal = beta * self.curvature;
-        let third = beta * cubic / thermal.powf(1.5) / 6.0;
+        let third = beta * cubic / pow_certified(thermal, 1.5) / 6.0;
         let fourth = beta * self.quartic / (thermal * thermal) / 24.0;
         let energy = |x: f64| x * x * (0.5 + x * (third + x * fourth));
         // Narrow steps at the start, where a stiff quartic part ends the mode.
@@ -291,7 +293,7 @@ impl Mode {
             let highest = |a: &usize, b: &usize| levels[*a].total_cmp(&levels[*b]);
             (0..=POINTS).max_by(highest).unwrap_or(POINTS)
         });
-        let value = |i: usize| weight(at(i)) * (-levels[i]).exp();
+        let value = |i: usize| weight(at(i)) * exp_certified(-levels[i]);
         (0..end)
             .map(|i| 0.5 * (value(i) + value(i + 1)) * (at(i + 1) - at(i)))
             .sum()

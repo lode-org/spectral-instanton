@@ -643,7 +643,7 @@ impl Effective {
         let off = (coupling.at(&seen.q).energy - value).abs();
         let half = 0.5 * (seen.states[1].0 - seen.states[0].0).abs();
         let there = largest * value.abs();
-        let lower = beta * largest * off * there / half.hypot(there);
+        let lower = beta * largest * off * there / hypot_certified(half, there);
         if seen.own.is_none() {
             lower.max(2.0 * off / value.abs())
         } else {

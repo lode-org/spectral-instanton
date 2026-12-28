@@ -10,6 +10,8 @@
 //! atom to one of its kind all along the path. One that swaps the two ends of
 //! the path takes reactants to products and is none.
 
+use rgsafemath_core::{atan2_certified, sincos_certified};
+
 use super::Geometry;
 use crate::step_error::Orbit;
 use crate::Rotation;
@@ -173,7 +175,7 @@ impl Path {
                 sine += mass * dot(line, cross(*off, *to));
                 cosine += mass * dot(*off, *to);
             }
-            let (sine, cosine) = sine.atan2(cosine).sin_cos();
+            let (sine, cosine) = sincos_certified(atan2_certified(sine, cosine));
             for (row, (along, off)) in rows.iter_mut().zip(&parts) {
                 let aside = cross(line, *off);
                 row[place] = [0, 1, 2].map(|k| {

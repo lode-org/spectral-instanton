@@ -225,7 +225,7 @@ impl RateConstant {
         uncounted: f64,
     ) -> Result<Self, SiError> {
         Self::new(
-            ln_tst + kappa.ln_kappa + orbits.map_or(0.0, f64::ln),
+            ln_tst + kappa.ln_kappa + orbits.map_or(0.0, ln_certified),
             (kappa.bar)
                 .map(|bar| add_up(add_up(reactants, bar), uncounted))
                 .filter(|bar| bar.is_finite()),
@@ -783,7 +783,7 @@ impl Reaction {
             };
             if let (Some(own), Some(integrated)) = (own, integrated) {
                 if own != integrated {
-                    crossover::settle_counts(config, row, (integrated / own).ln());
+                    crossover::settle_counts(config, row, ln_certified(integrated / own));
                 }
             }
         }
@@ -874,14 +874,17 @@ impl Reaction {
                     .filter(|other| crossover::plain(other).is_some())
                     .max_by(|a, b| a.temperature_k.total_cmp(&b.temperature_k))
                     .and_then(|other| self.own_counts(config, geometry, other).0);
-                (colder, colder.map_or(0.0, |count| count.ln().abs()))
+                (
+                    colder,
+                    colder.map_or(0.0, |count| ln_certified(count).abs()),
+                )
             }
         };
         // The bar of the plain rate holds its distance from the recommended one,
         // without the counts.
         let kappas = crossover::plain(row).zip(crossover::recommended(row));
         let apart = kappas.map_or(0.0, |(plain, best)| plain.ln_kappa - best.ln_kappa);
-        let counts = (own.zip(recommended)).map_or(0.0, |(own, best)| (own / best).ln());
+        let counts = (own.zip(recommended)).map_or(0.0, |(own, best)| ln_certified(own / best));
         let farther = (apart + counts).abs() - apart.abs();
         Counted {
             orbits: [recommended, own],

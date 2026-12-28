@@ -14,6 +14,8 @@
 
 use std::f64::consts::PI;
 
+use rgsafemath_core::{exp_certified, ln_certified, pow_certified};
+
 use super::symmetry::Path;
 use super::Geometry;
 use crate::step_error::{EvenModes, Orbit};
@@ -42,16 +44,16 @@ const INTERVALS: i32 = 400;
 fn excess(action: impl Fn(f64) -> f64, reach: f64, harmonic: f64) -> f64 {
     let step = reach / f64::from(INTERVALS);
     let sum: f64 = (-INTERVALS..=INTERVALS)
-        .map(|i| (-action(step * f64::from(i))).exp())
+        .map(|i| exp_certified(-action(step * f64::from(i))))
         .sum();
-    harmonic - (step * sum).ln()
+    harmonic - ln_certified(step * sum)
 }
 
 /// Two images with the barrier `barrier` between them, each harmonic.
 fn between_images(barrier: f64) -> f64 {
     // Each image has the curvature `8 B` and half of the integral.
-    let harmonic = 0.5 * (2.0 * PI / (8.0 * barrier)).ln() + 2.0_f64.ln();
-    let reach = 1.0 + (FALL / barrier).powf(0.25);
+    let harmonic = 0.5 * ln_certified(2.0 * PI / (8.0 * barrier)) + ln_certified(2.0);
+    let reach = 1.0 + pow_certified(FALL / barrier, 0.25);
     excess(|a| barrier * (a * a - 1.0).powi(2), reach, harmonic)
 }
 
@@ -61,8 +63,8 @@ fn about_one_orbit(quartic: f64) -> f64 {
         // The action falls off again, towards another orbit. This is the first order.
         return 3.0 * quartic;
     }
-    let reach = (2.0 * FALL).sqrt().min((FALL / quartic).powf(0.25));
-    let harmonic = 0.5 * (2.0 * PI).ln();
+    let reach = (2.0 * FALL).sqrt().min(pow_certified(FALL / quartic, 0.25));
+    let harmonic = 0.5 * ln_certified(2.0 * PI);
     excess(|a| 0.5 * a * a + quartic * a.powi(4), reach, harmonic)
 }
 

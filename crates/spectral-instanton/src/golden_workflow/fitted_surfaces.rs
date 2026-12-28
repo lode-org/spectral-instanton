@@ -19,7 +19,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified};
+use rgsafemath_core::{exp_certified, hypot_certified, ln1p_certified, ln_certified};
 
 use faer::c64;
 use rayon::prelude::*;
@@ -396,7 +396,7 @@ fn solve_positive(matrix: &[f64], right: &[f64]) -> Result<(Vec<f64>, f64), SiEr
     let factor = linalg::factor_spd(&scaled, n).map_err(failed)?;
     let solution = linalg::solve_spd(&factor, &right).map_err(failed)?;
     let solution = solution.iter().zip(&sizes).map(|(v, s)| v / s).collect();
-    let half_log: f64 = sizes.iter().map(|s| s.ln()).sum();
+    let half_log: f64 = sizes.iter().map(|&s| ln_certified(s)).sum();
     Ok((solution, 0.5 * factor.log_det() + half_log))
 }
 
@@ -686,7 +686,10 @@ impl FittedSurfaces {
                 values.push(curvature.hessian[i * d + j]);
                 let size = curvature.hessian[i * d + i] * curvature.hessian[j * d + j];
                 let left = curvature.share * size.abs().sqrt();
-                noise.push((curvature.noise * self.lengths[i] * self.lengths[j]).hypot(left));
+                noise.push(hypot_certified(
+                    curvature.noise * self.lengths[i] * self.lengths[j],
+                    left,
+                ));
             }
         } else {
             self.states[state].geometries += 1;

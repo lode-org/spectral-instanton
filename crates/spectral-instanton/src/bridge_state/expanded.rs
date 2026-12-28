@@ -6,7 +6,7 @@
 //! jump, and along the line its error falls with the sixth power of the distance of the places.
 //! Outside of the outer places it is their expansion. A quadratic surface stays what it is.
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
+use rgsafemath_core::{repro_dot, repro_sum};
 
 use super::ring::Surface;
 use crate::error::SiError;
@@ -30,7 +30,7 @@ impl Expanded {
             return Err(SiError::value("a surface needs a place where it is known"));
         };
         let whole = apart(last, first);
-        let length = exact_dot_f64(&whole, &whole).sqrt();
+        let length = repro_dot(&whole, &whole).sqrt();
         let line: Vec<f64> = whole
             .iter()
             .map(|x| x / length.max(f64::MIN_POSITIVE))
@@ -39,7 +39,7 @@ impl Expanded {
         let end = places.len() - 1;
         let mut kept: Vec<(f64, Vec<f64>, Local)> = Vec::with_capacity(places.len());
         for (k, (place, own)) in places.into_iter().enumerate() {
-            let s = exact_dot_f64(&apart(&place, &first), &line);
+            let s = repro_dot(&apart(&place, &first), &line);
             let clear = |before: f64| (s - before).min(length - s) >= APART * length;
             let keep = match kept.last() {
                 None => true,
@@ -61,10 +61,10 @@ fn apart(a: &[f64], b: &[f64]) -> Vec<f64> {
 /// The expansion at the distance `step` from its place.
 fn moved(own: &Local, step: &[f64]) -> Local {
     let pull: Vec<f64> = (own.hessian.chunks_exact(step.len()))
-        .map(|row| exact_dot_f64(row, step))
+        .map(|row| repro_dot(row, step))
         .collect();
     Local {
-        energy: own.energy + exact_dot_f64(&own.gradient, step) + 0.5 * exact_dot_f64(&pull, step),
+        energy: own.energy + repro_dot(&own.gradient, step) + 0.5 * repro_dot(&pull, step),
         gradient: own.gradient.iter().zip(&pull).map(|(g, p)| g + p).collect(),
         hessian: own.hessian.clone(),
     }
@@ -96,7 +96,7 @@ fn from_start(t: f64) -> [[f64; 3]; 3] {
 impl Surface for Expanded {
     fn local(&self, x: &[f64]) -> Local {
         let (_, origin, _) = &self.places[0];
-        let s = exact_dot_f64(&apart(x, origin), &self.line);
+        let s = repro_dot(&apart(x, origin), &self.line);
         let next = self.places.partition_point(|(place, ..)| *place <= s);
         if next == 0 || next == self.places.len() {
             let (_, place, own) = &self.places[next.saturating_sub(1)];
@@ -117,12 +117,12 @@ impl Surface for Expanded {
                 .collect();
             let own = moved(own, &step);
             let across = |vector: &[f64]| -> (Vec<f64>, f64) {
-                let along = exact_dot_f64(vector, &self.line);
+                let along = repro_dot(vector, &self.line);
                 let rest = vector.iter().zip(&self.line).map(|(v, u)| v - along * u);
                 (rest.collect(), along)
             };
             let bend: Vec<f64> = (own.hessian.chunks_exact(d))
-                .map(|row| exact_dot_f64(row, &self.line))
+                .map(|row| repro_dot(row, &self.line))
                 .collect();
             let (slope, along) = across(&own.gradient);
             let (turn, curvature) = across(&bend);
@@ -156,7 +156,7 @@ impl Surface for Expanded {
             }
         }
         Local {
-            energy: exact_sum_f64(&energy),
+            energy: repro_sum(&energy),
             gradient,
             hessian,
         }

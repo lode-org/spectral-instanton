@@ -3,6 +3,8 @@
 
 use std::fmt::Write;
 
+use rgsafemath_core::exp_certified;
+
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::{above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, NOISE_LIMITED};
 
@@ -117,7 +119,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                  [internal_rotation] integrates over a turn about a bond",
                 row.temperature_k,
                 if excess > 0.0 { "too large" } else { "too small" },
-                excess.abs().exp()
+                exp_certified(excess.abs())
             ));
         }
         for (_, of) in &columns {

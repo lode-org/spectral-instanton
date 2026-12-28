@@ -6,7 +6,7 @@
 //! therefore taken again, with the reactant and the product known to second order at some places
 //! along the path between them.
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, ln_certified};
+use rgsafemath_core::{blue_norm2, ln_certified, repro_dot};
 
 use super::{mass_weighted, per_root_mass, row_major, Channel, LobattoGoldenRate, State};
 use crate::bridge_state::expanded::Expanded;
@@ -89,7 +89,7 @@ impl Place<'_, '_> {
     fn along(&self, vector: &[f64]) -> Vec<f64> {
         let columns = self.channel.split.internal.columns().into_iter();
         columns
-            .map(|column| exact_dot_f64(&column.to_vec(), vector))
+            .map(|column| repro_dot(&column.to_vec(), vector))
             .collect()
     }
 

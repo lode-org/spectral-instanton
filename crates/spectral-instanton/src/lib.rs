@@ -102,8 +102,8 @@ pub use cold::{
     cold_orbit_from_uniform, jacobi_orbit, read_cold_ladder_checkpoint,
     write_cold_ladder_checkpoint, AmplitudeMode, CarriedFallback, CertifyOptions, ChirpedOrbit,
     ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap,
-    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdSystem,
-    ForceNoise, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry,
+    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdRotors,
+    ColdSystem, ForceNoise, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry,
     StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};

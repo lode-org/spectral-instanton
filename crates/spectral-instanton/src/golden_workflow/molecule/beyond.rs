@@ -8,6 +8,7 @@
 use super::super::correlation::{Behaviour, Correlation, FreeRotation};
 use super::super::hop_time::{hop_time, reached, Lifted, Polynomial};
 use super::*;
+use crate::spectral::inertia_tensor;
 
 /// Hessians of an engine along a path at another time. It needs no more digits than the
 /// leading order has.
@@ -154,7 +155,10 @@ impl Channel<'_> {
             .flatten()
             .into_iter()
             .chain([Start::of_path(path, beta)]);
-        starts.find_map(|start| self.lifted(lift, start, beta, coupling, &options).ok())
+        starts.find_map(|start| {
+            self.lifted(lift, start, beta, coupling, &options, None)
+                .ok()
+        })
     }
 
     /// The rate beyond the instanton. A refusal says that the molecule has no rate, because it
@@ -269,7 +273,9 @@ impl Channel<'_> {
         if own.is_none() {
             let error = numerical + LEFT * log.abs();
             let harmonic = || -> Option<f64> {
-                let (correlation, time) = fixed.as_ref()?;
+                // Where the product bends down, its harmonic surface takes the molecule away for
+                // good, and the product itself holds it.
+                let (correlation, time) = fixed.as_ref().filter(|_| check.held_return.is_none())?;
                 let one = Carried::new(correlation, *time, None)?;
                 let all = one
                     .correlation
@@ -357,6 +363,7 @@ impl Channel<'_> {
 
     /// The rotation with each state at the bottom of its bound vibrations.
     fn free_rotation(&self) -> Option<FreeRotation> {
+        let masses: Vec<f64> = self.masses.iter().step_by(3).copied().collect();
         let tensors = self.internal.each_ref().map(|surface| {
             let state = Principal::new(surface).ok()?;
             let mut bottom = vec![0.0; surface.gradient.len()];
@@ -368,7 +375,7 @@ impl Channel<'_> {
                     }
                 }
             }
-            Some(inertia_tensor(&self.geometry(&bottom), &self.masses))
+            Some(inertia_tensor(&self.geometry(&bottom), &masses))
         });
         let [Some(reactant), Some(product)] = tensors else {
             return None;

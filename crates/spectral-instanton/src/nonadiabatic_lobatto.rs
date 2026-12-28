@@ -45,6 +45,7 @@ mod branch_point;
 mod broken;
 mod dense;
 mod dtn;
+mod element_hessian;
 mod guided;
 mod mesh;
 mod newton;
@@ -59,8 +60,11 @@ mod start;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
+use crate::line::different_rigid_motions;
 use crate::pes::{Pes, Phase};
 use crate::quad::lobatto_shapes_at;
 
@@ -69,8 +73,8 @@ use mesh::{
     equal_shares, path_time_curvature, split_allowed, surface, surface_gradients, LobattoAction,
     OrbitSamples, PanelMesh, Shares, TimeCurvature,
 };
-use newton::{find_stationary_path, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
-use noise::TakenHessians;
+use newton::{find_stationary_path, improve, NewtonOptions, StationaryPath, LARGEST_TOLERANCE};
+use noise::{SweptHessians, TakenHessians};
 use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFactor};
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 use refine::Tube;
@@ -96,7 +100,9 @@ pub use path_curvature::{
     OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
 };
 pub(crate) use refine::{path_error, StoredPath};
-pub(crate) use sparse::{lobatto_golden_rule_sparse_rate, NearbyHessians, PlacedHessian};
+pub(crate) use sparse::{
+    lobatto_golden_rule_short_path, lobatto_golden_rule_sparse_rate, NearbyHessians, PlacedHessian,
+};
 pub use ring::{rpi_golden_rule_rate, RpiGoldenRate};
 
 /// Discretization, tolerances and physics of a two-panel solve.
@@ -120,6 +126,10 @@ pub struct LobattoGoldenOptions {
     /// it is smaller. Neither is accepted above 0.1, where the energies of the
     /// surfaces differ by a tenth of `k_B T` at the hop.
     pub newton_tolerance: f64,
+    /// Smaller residual to which [`lobatto_golden_rule_orbit`] goes on from a path that meets
+    /// `newton_tolerance`. It stops where the noise of the surfaces keeps the residual from
+    /// falling, and does not refuse the path there.
+    pub newton_goal: Option<f64>,
     pub max_iterations: usize,
     /// The coordinates are Cartesian and the surfaces do not change under
     /// translations and rotations. Surfaces that do are refused, see
@@ -160,6 +170,9 @@ pub struct LobattoGoldenOptions {
     /// Give a path whose elements are too coarse for an estimate of its error, with an
     /// infinite error in place of [`GoldenRefusal::CoarsePath`].
     pub keep_coarse: bool,
+    /// Keep the Hessians of the path and of its determinant with the rate. Only the noise of an
+    /// engine needs them, and for a path of many modes they are most of the memory.
+    pub keep_hessians: bool,
 }
 
 impl Default for LobattoGoldenOptions {
@@ -171,6 +184,7 @@ impl Default for LobattoGoldenOptions {
             degree: 8,
             extra_quad_nodes: 3,
             newton_tolerance: 1e-11,
+            newton_goal: None,
             max_iterations: 60,
             free_cartesian: false,
             spin_degeneracy_reactant: 1.0,
@@ -183,6 +197,7 @@ impl Default for LobattoGoldenOptions {
             branch_points: false,
             near_seed: false,
             keep_coarse: false,
+            keep_hessians: false,
         }
     }
 }
@@ -193,7 +208,10 @@ fn positive(value: f64) -> bool {
 
 impl LobattoGoldenOptions {
     fn validate(&self) -> Result<(), SiError> {
-        if !(positive(self.newton_tolerance) && self.newton_tolerance <= LARGEST_TOLERANCE) {
+        let goal = self.newton_goal.unwrap_or(self.newton_tolerance);
+        if !(positive(self.newton_tolerance) && self.newton_tolerance <= LARGEST_TOLERANCE)
+            || !positive(goal)
+        {
             return Err(SiError::golden(GoldenRefusal::NewtonTolerance));
         }
         if !(positive(self.min_split) && self.min_split < 0.5 && positive(self.dtn_max_phase)) {
@@ -639,7 +657,10 @@ pub struct LobattoGoldenRate {
     /// Evaluations for the path, the determinant and the reactant. Hessians that the
     /// caller brings along with [`Curvature::Path`] are not among them.
     pub calls: SurfaceCalls,
-    hessians: TakenHessians,
+    /// `S''` with the whole path relaxed. [`Self::tau_curvature`] is another number where the
+    /// hop is held, and the determinant has the rest. `None` where it could not be solved for.
+    pub(crate) relaxed_time_curvature: Option<f64>,
+    hessians: Option<Arc<TakenHessians>>,
 }
 
 impl LobattoGoldenRate {
@@ -700,6 +721,8 @@ pub fn lobatto_golden_rule_orbit<R: Pes, P: Pes>(
     path.iterations += search.iterations;
     if let Some(resolution) = search.at_stop {
         path.tolerance = path.tolerance.max(resolution).min(LARGEST_TOLERANCE);
+    } else if let Some(goal) = options.newton_goal {
+        path = improve(&mut action, &mut z, path, goal, options.min_split);
     }
     let calls = action.calls;
     let mut orbit = LobattoGoldenOrbit::new(pair, mesh, z, path, calls, options.free_cartesian)?;
@@ -993,8 +1016,11 @@ fn path_rate<R: Pes, P: Pes>(
 struct PathFactor {
     dtn: DtnTwoPanelResult,
     time: TimeCurvature,
+    /// [`LobattoGoldenRate::relaxed_time_curvature`].
+    relaxed: Option<f64>,
     hessian_source: [HessianSource; 2],
-    hessians: TakenHessians,
+    hessians: Arc<TakenHessians>,
+    keep_hessians: bool,
 }
 
 impl PathFactor {
@@ -1019,29 +1045,36 @@ impl PathFactor {
         )?;
         let (masses, period, held) = (pair.masses.clone(), pair.period, options.hop_held);
         let curvature_by_time =
-            || path_time_curvature(&masses, period, mesh, z, samples, &hessians, free, held);
+            |held| path_time_curvature(&masses, period, mesh, z, samples, &hessians, free, held);
         // Without a held hop an unstable fluctuation is the first thing to be refused.
-        let held = held.then(curvature_by_time).transpose()?;
+        let held = held.then(|| curvature_by_time(true)).transpose()?;
         let time = held.clone().unwrap_or_else(|| 0.0.into());
-        let (dtn, swept, swept_nodes) = two_panel_determinant(
-            pair, mesh, z, samples, &sweep, free, &time, curvature, &hessians, calls,
+        let mut swept = SweptHessians::default();
+        let kept = options.keep_hessians.then_some(&mut swept);
+        let dtn = two_panel_determinant(
+            pair, mesh, z, samples, &sweep, free, &time, curvature, &hessians, calls, kept,
         )?;
-        let time = match held {
-            Some(time) => time,
-            None => curvature_by_time()?,
+        let (time, relaxed) = match held {
+            Some(time) => (time, curvature_by_time(false).ok().map(|time| time.value)),
+            None => {
+                let time = curvature_by_time(false)?;
+                let relaxed = time.value;
+                (time, Some(relaxed))
+            }
         };
         Ok(Self {
             dtn,
             time,
+            relaxed,
             hessian_source,
-            hessians: TakenHessians {
+            hessians: Arc::new(TakenHessians {
                 path: hessians,
                 swept,
-                swept_nodes,
                 sweep,
                 free,
                 hop_held: options.hop_held,
-            },
+            }),
+            keep_hessians: options.keep_hessians,
         })
     }
 
@@ -1055,9 +1088,7 @@ impl PathFactor {
         calls: SurfaceCalls,
     ) -> Result<LobattoGoldenRate, SiError> {
         if !reactant.has_rigid_modes(self.dtn.rigid_modes) {
-            return Err(SiError::value(
-                "the hop and the reactant minimum have different rigid motions",
-            ));
+            return Err(different_rigid_motions("the hop"));
         }
         let log_rate_times_zr = log_unnormalized_rate(
             pair,
@@ -1088,7 +1119,8 @@ impl PathFactor {
             branch: None,
             hessian_source: self.hessian_source,
             calls,
-            hessians: self.hessians.clone(),
+            relaxed_time_curvature: self.relaxed,
+            hessians: self.keep_hessians.then(|| Arc::clone(&self.hessians)),
         })
     }
 

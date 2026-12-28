@@ -1,0 +1,1 @@
+`spectral-instanton golden-rule` finds a cold path of a molecule with engines through paths at higher temperatures as soon as a short search from the crossing point fails. The first cold rate needed up to four times the engine calls.

@@ -562,9 +562,12 @@ pub(crate) enum Translation {
 
 /// Move all atoms by one vector and compare the change of the gradient with
 /// the change when neighbours in the list move against each other. `x` is in
-/// bohr. The vector points along no axis or diagonal of a usual cell.
+/// bohr. The vector points along no axis or diagonal of a usual cell. `softest`
+/// is the force constant, in hartree/bohr^2, below which a hold of the whole
+/// system does not count.
 pub(crate) fn translation(
     x: &[f64],
+    softest: f64,
     mut gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
 ) -> Result<Translation, SiError> {
     const STEP: [f64; 3] = [0.171, 0.113, 0.067];
@@ -587,7 +590,13 @@ pub(crate) fn translation(
     };
     let together = change(false)?;
     let against = if x.len() > 3 { change(true)? } else { 0.0 };
-    Ok(if together <= (1e-6 * against).max(1e-9) {
+    let length = STEP.iter().map(|step| step * step).sum::<f64>().sqrt();
+    let atoms = (x.len() / 3) as f64;
+    // The rounding of an ordinary surface is below 1e-9 hartree/bohr. A barrier
+    // for the lowest temperatures can be softer than that.
+    let rounding = 8.0 * f64::EPSILON * start.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let least = 1e-9_f64.min((softest * length / atoms.sqrt()).max(rounding));
+    Ok(if together <= (1e-6 * against).max(least) {
         Translation::Free
     } else if together > 1e-2 * against {
         Translation::Held
@@ -614,13 +623,34 @@ mod tests {
     #[test]
     fn a_held_system_is_told_from_a_free_one() {
         let x = [0.3, 0.1, -0.2, 1.4, 2.0, 0.7];
-        let of = |spring: f64, hold: f64| translation(&x, |x| pair(x, spring, hold));
+        let of = |spring: f64, hold: f64| translation(&x, 1.0, |x| pair(x, spring, hold));
         assert_eq!(of(0.4, 0.0).expect("free"), Translation::Free);
         assert_eq!(of(0.4, 0.3).expect("held"), Translation::Held);
         assert_eq!(of(0.4, 1e-3).expect("weak"), Translation::Unclear);
-        let atom = |hold: f64| translation(&x[..3], |x| Ok(x.iter().map(|v| hold * v).collect()));
-        assert_eq!(atom(0.0).expect("free atom"), Translation::Free);
-        assert_eq!(atom(1e-3).expect("held atom"), Translation::Held);
-        assert!(translation(&x, |_| Err(SiError::runtime("no"))).is_err());
+        let atom = |hold: f64, softest: f64| {
+            let gradient = |x: &[f64]| Ok(x.iter().map(|v| hold * v).collect());
+            translation(&x[..3], softest, gradient).expect("atom")
+        };
+        assert_eq!(atom(0.0, 1.0), Translation::Free);
+        assert_eq!(atom(1e-3, 1.0), Translation::Held);
+        // Hydrogen on a barrier with a crossover at 0.02 K.
+        assert_eq!(atom(2.9e-10, 1.0), Translation::Free);
+        assert_eq!(atom(2.9e-10, 2.9e-13), Translation::Held);
+        assert_eq!(atom(0.0, 2.9e-13), Translation::Free);
+        // The last digit of a force that is the same everywhere.
+        let mut calls = 0;
+        let constant = |_: &[f64]| {
+            calls += 1;
+            Ok(vec![
+                0.1 * (1.0 + f64::EPSILON * f64::from(calls)),
+                0.0,
+                0.0,
+            ])
+        };
+        assert_eq!(
+            translation(&x[..3], 1e-30, constant).expect("atom"),
+            Translation::Free
+        );
+        assert!(translation(&x, 1.0, |_| Err(SiError::runtime("no"))).is_err());
     }
 }

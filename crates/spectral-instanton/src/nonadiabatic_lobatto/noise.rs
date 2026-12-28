@@ -14,15 +14,37 @@ use super::LobattoGoldenRate;
 use crate::error::SiError;
 use crate::ward::ward_project_hessian;
 
+/// Hessians at the nodes of the elements of a determinant.
+#[derive(Debug, Default)]
+pub(super) struct SweptHessians {
+    hessians: [Vec<Vec<f64>>; 2],
+    /// The nodes of `hessians`, in the same order.
+    nodes: [Vec<(usize, f64)>; 2],
+}
+
+impl SweptHessians {
+    pub fn add(&mut self, alpha: usize, nodes: &[(usize, f64)], hessians: &[Vec<f64>]) {
+        for (&node, hessian) in nodes.iter().zip(hessians) {
+            if !self.nodes[alpha].contains(&node) {
+                self.nodes[alpha].push(node);
+                self.hessians[alpha].push(hessian.clone());
+            }
+        }
+    }
+
+    fn at(&self, alpha: usize, node: &(usize, f64)) -> Option<&Vec<f64>> {
+        let place = self.nodes[alpha].iter().position(|kept| kept == node)?;
+        self.hessians[alpha].get(place)
+    }
+}
+
 /// Hessians that a solve has put together.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct TakenHessians {
     /// At the quadrature nodes of the path.
     pub path: [Vec<Vec<f64>>; 2],
-    /// At those of the elements of the determinant.
-    pub swept: [Vec<Vec<f64>>; 2],
-    /// The nodes of `swept`, in the same order.
-    pub swept_nodes: [Vec<(usize, f64)>; 2],
+    /// Empty without [`LobattoGoldenOptions::keep_hessians`](super::LobattoGoldenOptions::keep_hessians).
+    pub swept: SweptHessians,
     pub sweep: SweepMesh,
     pub free: bool,
     pub hop_held: bool,
@@ -33,50 +55,30 @@ pub(super) struct TakenHessians {
 pub(crate) struct HessianChange {
     /// `ln(k Z_R)`.
     pub log: f64,
-    /// [`LobattoGoldenRate::relaxed_time_curvature`].
+    /// [`LobattoGoldenRate::relaxed_time_curvature`](super::LobattoGoldenRate).
     pub time_curvature: f64,
 }
 
 impl LobattoGoldenRate {
-    /// `S''` with the whole path relaxed. [`Self::tau_curvature`] is another number where the
-    /// hop is held, and the determinant has the rest.
-    pub(crate) fn relaxed_time_curvature(&self) -> Result<f64, SiError> {
-        self.relaxed_with(&self.hessians.path)
-    }
-
-    fn relaxed_with(&self, hessians: &[Vec<Vec<f64>>; 2]) -> Result<f64, SiError> {
-        let orbit = &self.orbit;
-        let time = path_time_curvature(
-            &orbit.masses,
-            orbit.period,
-            &orbit.mesh,
-            &orbit.dofs,
-            &orbit.samples,
-            hessians,
-            self.hessians.free,
-            false,
-        )?;
-        Ok(time.value)
-    }
-
     /// Changes of the rate for `draws` times new noise on every Hessian along the path.
     /// `noise` draws that of one Cartesian Hessian on the reactant, `0`, or the product. It
-    /// has to be small enough for a change of first order.
+    /// has to be small enough for a change of first order. The solve needs
+    /// [`LobattoGoldenOptions::keep_hessians`](super::LobattoGoldenOptions::keep_hessians).
     pub(crate) fn changes_by_hessian_noise(
         &self,
         draws: usize,
         noise: &mut dyn FnMut(usize) -> Vec<f64>,
     ) -> Result<Vec<HessianChange>, SiError> {
-        let relaxed = self.relaxed_time_curvature()?;
-        (0..draws).map(|_| self.change_by(noise, relaxed)).collect()
+        (0..draws).map(|_| self.change_by(noise)).collect()
     }
 
     fn change_by(
         &self,
         noise: &mut dyn FnMut(usize) -> Vec<f64>,
-        relaxed: f64,
     ) -> Result<HessianChange, SiError> {
-        let (orbit, taken) = (&self.orbit, &self.hessians);
+        let orbit = &self.orbit;
+        let taken = (self.hessians.as_ref())
+            .ok_or_else(|| SiError::value("the Hessians of this path were not kept"))?;
         let (mesh, z, masses) = (&orbit.mesh, &orbit.dofs, &orbit.masses);
         let d = masses.len();
         // The solve leaves nothing of the noise in the rigid motions of a free molecule.
@@ -96,16 +98,16 @@ impl LobattoGoldenRate {
             noisy(0, &orbit.samples[0].x, &taken.path[0])?,
             noisy(1, &orbit.samples[1].x, &taken.path[1])?,
         ];
-        let time = path_time_curvature(
-            masses,
-            orbit.period,
-            mesh,
-            z,
-            &orbit.samples,
-            &along,
-            taken.free,
-            taken.hop_held,
-        )?;
+        let curvature = |hop_held: bool| {
+            let (period, samples) = (orbit.period, &orbit.samples);
+            path_time_curvature(
+                masses, period, mesh, z, samples, &along, taken.free, hop_held,
+            )
+        };
+        let time = curvature(taken.hop_held)?;
+        let relaxed = self.relaxed_time_curvature.ok_or_else(|| {
+            SiError::value("the action of this path has no curvature in the time")
+        })?;
         let swept = sweep_path(
             &taken.sweep,
             orbit.hop(),
@@ -122,11 +124,9 @@ impl LobattoGoldenRate {
                 } else {
                     let mut known = Vec::with_capacity(nodes.len());
                     for node in nodes {
-                        let at = taken.swept_nodes[alpha]
-                            .iter()
-                            .position(|kept| kept == node)
+                        let hessian = (taken.swept.at(alpha, node))
                             .ok_or_else(|| SiError::value("a swept node has no stored Hessian"))?;
-                        known.push(taken.swept[alpha][at].clone());
+                        known.push(hessian.clone());
                     }
                     noisy(alpha, &path_points(mesh, z, alpha, nodes)?, &known)?
                 };
@@ -143,7 +143,7 @@ impl LobattoGoldenRate {
             log: swept.log_prefactor_ratio
                 - self.dtn.log_prefactor_ratio
                 - 0.5 * (time.value / self.tau_curvature).ln(),
-            time_curvature: self.relaxed_with(&along)? - relaxed,
+            time_curvature: curvature(false)?.value - relaxed,
         })
     }
 }

@@ -952,7 +952,7 @@ fn an_almost_linear_saddle_has_one_warning_for_all_temperatures() {
             &mut surface,
             &mut report,
             |_| SurfaceSnapshot::default(),
-            |_, _, _, _, _| Ok(super::super::ProductError::Estimate(Some(0.0))),
+            |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
         );
         assert_eq!(report.results.len(), 2);
         for row in &report.results {

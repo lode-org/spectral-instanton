@@ -79,6 +79,14 @@ fn the_shipped_bath_has_the_exact_rates_inside_its_error_bars() {
 /// The shipped bath with a Debye density in place of the damped oscillator. `parts` are its
 /// reorganization energy, driving force and cutoff in units of `k_B T`.
 fn debye(name: &str, modes: usize, parts: [f64; 3], factors: &[f64]) -> Value {
+    report(&any_coupling(
+        &debye_bath(name, modes, parts, factors, ""),
+        &[],
+    ))
+}
+
+/// The configuration of that bath, with `more` keys at the top level.
+fn debye_bath(name: &str, modes: usize, parts: [f64; 3], factors: &[f64], more: &str) -> PathBuf {
     let [reorganization, force] = [0, 1].map(|k| parts[k] * 35.769677 / 60.0);
     let changes = [
         ("modes = 14", format!("modes = {modes}")),
@@ -94,10 +102,10 @@ fn debye(name: &str, modes: usize, parts: [f64; 3], factors: &[f64]) -> Value {
             "oscillator_cm1 = 834.04176\nfriction_cm1 = 834.04176",
             format!("cutoff_cm1 = {}", parts[2] * 208.51044),
         ),
-        (FACTORS, format!("coupling_factors = {factors:?}")),
+        (FACTORS, format!("coupling_factors = {factors:?}\n{more}")),
     ];
     let changes: Vec<_> = changes.iter().map(|(old, new)| (*old, &new[..])).collect();
-    report(&any_coupling(&bath(name, &changes), &[]))
+    bath(name, &changes)
 }
 
 /// The bath has modes faster than the electron without end. The exact rates are from
@@ -121,6 +129,73 @@ fn a_debye_bath_has_its_exact_rates_inside_the_error_bars() {
     let distance = number(&rows[1], "log10_reduced_rate") - exact[1];
     assert!(distance.abs() < 0.13, "{distance}");
     assert!(number(&rows[1], "log10_thermal_growth") > 0.05);
+}
+
+/// Bath S3 of the manual. The one-surface rates with all modes are those of the paper.
+#[test]
+fn fast_modes_stay_on_the_lower_surface_only_when_asked() {
+    let factors = [-0.75, 0.125].map(|log| 10_f64.powf(log));
+    let run = |name: &str, more: &str| {
+        let config = debye_bath(name, 14, [39.8, 3.5, 2.6], &factors, more);
+        report(&any_coupling(&config, &[]))
+    };
+    let split = run("fast-left-out", "");
+    let named = run("fast-left-out-named", "keep_fast_modes = false");
+    let kept = run("fast-kept", "keep_fast_modes = true");
+    assert_eq!(split["keep_fast_modes"], false);
+    assert_eq!(kept["keep_fast_modes"], true);
+    for (row, [slow, all]) in [[-1.9262, -1.3911], [-1.9229, -1.0826]].iter().enumerate() {
+        let [split, named, kept] = [&split, &named, &kept].map(|report| &report["results"][row]);
+        assert!(
+            (number(split, "log10_lower_surface") - slow).abs() < 1e-3,
+            "{split}"
+        );
+        assert!(
+            (number(kept, "log10_lower_surface") - all).abs() < 1e-3,
+            "{kept}"
+        );
+        assert_eq!(split["log10_reduced_rate"], named["log10_reduced_rate"]);
+
+        let line = number(split, "fast_modes_from_cm1");
+        let left_out = split["fast_modes_left_out_cm1"].as_array().unwrap();
+        assert_eq!(left_out.len(), 3, "{split}");
+        assert!(left_out.iter().all(|w| w.as_f64().unwrap() > line));
+
+        assert!(kept["fast_modes_from_cm1"].is_null(), "{kept}");
+        assert_eq!(kept["fast_modes_left_out_cm1"], json!([]));
+        assert_eq!(number(kept, "fast_mode_share"), 0.0);
+        assert_eq!(number(kept, "fast_mode_factor"), 1.0);
+    }
+    // The error has the whole change of the rate, and refuses the row where that is too much.
+    let [split, weak, strong] = [
+        &split["results"][0],
+        &kept["results"][0],
+        &kept["results"][1],
+    ];
+    let change = number(weak, "log10_reduced_rate") - number(split, "log10_reduced_rate");
+    assert!((number(&weak["errors"], "fast_modes") - change.abs()).abs() < 1e-9);
+    assert_eq!(strong["status"], "refused");
+    let reason = strong["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("keep the fast modes"), "{reason}");
+}
+
+#[test]
+fn the_table_names_the_fast_modes_that_were_left_out() {
+    for (name, more, count) in [
+        ("fast-table", "", 3),
+        ("fast-table-kept", "keep_fast_modes = true", 0),
+    ] {
+        let config = debye_bath(name, 14, [39.8, 3.5, 2.6], &[0.1778], more);
+        let output = any_coupling(&config, &["--format", "csv"]);
+        let table = String::from_utf8(output.stdout).unwrap();
+        let mut rows = csv::Reader::from_reader(table.as_bytes());
+        let names = rows.headers().unwrap().clone();
+        let row = rows.records().next().unwrap().unwrap();
+        let cell = |name: &str| &row[names.iter().position(|own| own == name).unwrap()];
+        let left_out = cell("fast_modes_left_out_cm1").split_whitespace();
+        assert_eq!(left_out.count(), count, "{table}");
+        assert_eq!(cell("keep_fast_modes"), (count == 0).to_string());
+    }
 }
 
 #[test]
@@ -531,7 +606,10 @@ fn a_configuration_that_cannot_be_used_exits_two_and_says_why() {
     let output = any_coupling(&path, &[]);
     assert_eq!(output.status.code(), Some(2));
     let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(errors.contains("spin-boson and diabatic"), "{errors}");
+    assert!(
+        errors.contains("spin-boson, diabatic and molecule"),
+        "{errors}"
+    );
 }
 
 #[test]

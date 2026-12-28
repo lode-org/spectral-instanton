@@ -66,7 +66,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 let above = best
                     .numerical
                     .and_then(|bar| missed_target(row, report.target, bar));
-                let mark = match above {
+                let mark = match &above {
                     Some(_) if row.status == NOISE_LIMITED => " (noise-limited)",
                     Some(_) => " (above the target)",
                     None => "",
@@ -275,6 +275,9 @@ fn formula(row: &RateRecord) -> Option<&'static str> {
 
 /// Why `bar`, that of the rate in the table, is above the target.
 fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
+    if row.status == NOISE_LIMITED {
+        return row.stopping_bar.above_target.clone();
+    }
     let formula = match row.recommended.as_ref().map(|best| best.formula) {
         Some(Formula::Uniform) => None,
         Some(Formula::BendIntegrated | Formula::UniformBendIntegrated) => {

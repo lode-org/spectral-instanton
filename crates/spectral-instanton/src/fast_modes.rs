@@ -116,6 +116,11 @@ impl Modes {
         self.sum(|w| fast_share(w, line)) / self.sum(|_| 1.0)
     }
 
+    /// Frequencies above `line`.
+    pub fn above(&self, line: f64) -> impl Iterator<Item = f64> + '_ {
+        self.frequencies.iter().copied().filter(move |w| *w > line)
+    }
+
     pub fn highest_frequency(&self) -> f64 {
         self.frequencies.iter().fold(0.0, |most, w| most.max(*w))
     }
@@ -192,79 +197,92 @@ impl Modes {
     }
 }
 
+/// The minimum of the reactant next to `start` with its frequencies and its energy.
+pub(crate) fn minimum_of<S: TwoStates>(
+    states: &S,
+    start: &[f64],
+    beta: f64,
+) -> Result<(Vec<f64>, Vec<f64>, f64), SiError> {
+    let masses = states.masses();
+    let d = masses.len();
+    let mut minimum = start.to_vec();
+    for _ in 0..STEPS {
+        let here = states.state(0, &minimum);
+        let (gradient, hessian) = weighted(&here, masses);
+        let step = linalg::solve(&hessian, d, &gradient)?;
+        if beta * exact_dot_f64(&step, &gradient).abs() <= AT_REST {
+            let (curvatures, _) = linalg::eigh(&hessian, d)?;
+            if curvatures[0] > 0.0 {
+                let frequencies = curvatures.iter().map(|c| c.sqrt()).collect();
+                return Ok((minimum, frequencies, here.energy));
+            }
+            break;
+        }
+        let moved = step.iter().zip(masses).map(|(s, mass)| s / mass.sqrt());
+        minimum.iter_mut().zip(moved).for_each(|(x, s)| *x -= s);
+    }
+    Err(SiError::value("the reactant has no minimum"))
+}
+
+/// The point of lowest energy where both states are equal, and the part of the thermal time
+/// that a short path through it has on the reactant.
+pub(crate) fn lowest_crossing<S: TwoStates>(
+    all: &S,
+    start: &[f64],
+    beta: f64,
+) -> Result<(Vec<f64>, f64), SiError> {
+    let masses = all.masses();
+    let d = masses.len();
+    let mut crossing = start.to_vec();
+    let mut factor = 0.0;
+    for _ in 0..STEPS {
+        let states = [0, 1].map(|which| all.state(which, &crossing));
+        let gap = states[1].energy - states[0].energy;
+        let [a, b] = states.map(|state| weighted(&state, masses));
+        let shares = [0.5 - factor, 0.5 + factor];
+        let n = d + 1;
+        let mut matrix = vec![0.0; n * n];
+        let mut right = vec![0.0; n];
+        for i in 0..d {
+            for j in 0..d {
+                let k = i * d + j;
+                matrix[i * n + j] = shares[0] * a.1[k] + shares[1] * b.1[k];
+            }
+            matrix[i * n + d] = b.0[i] - a.0[i];
+            matrix[d * n + i] = b.0[i] - a.0[i];
+            right[i] = -(shares[0] * a.0[i] + shares[1] * b.0[i]);
+        }
+        right[d] = -gap;
+        let step = linalg::solve(&matrix, n, &right)?;
+        let force = exact_dot_f64(&step[..d], &right[..d]).abs() + (step[d] * gap).abs();
+        if beta * force <= AT_REST && (beta * gap).abs() <= 1e-9 {
+            let share = 0.5 - factor;
+            return if share > 0.0 && share < 1.0 {
+                Ok((crossing, share))
+            } else {
+                Err(SiError::value("the reaction is in the inverted regime"))
+            };
+        }
+        factor += step[d];
+        let moved = step.iter().zip(masses).map(|(s, mass)| s / mass.sqrt());
+        crossing.iter_mut().zip(moved).for_each(|(x, s)| *x += s);
+    }
+    Err(SiError::value("the states do not cross"))
+}
+
 impl<S: TwoStates> Slow<'_, S> {
     fn find_minimum(&mut self, beta: f64) -> Result<(), SiError> {
-        let d = self.minimum.len();
-        for _ in 0..STEPS {
-            let here = self.state(0, &self.minimum);
-            let (gradient, hessian) = weighted(&here, self.states.masses());
-            let step = linalg::solve(&hessian, d, &gradient)?;
-            if beta * exact_dot_f64(&step, &gradient).abs() <= AT_REST {
-                let (curvatures, _) = linalg::eigh(&hessian, d)?;
-                if curvatures[0] > 0.0 {
-                    self.frequencies = curvatures.iter().map(|c| c.sqrt()).collect();
-                    self.lift.iter_mut().for_each(|lift| *lift -= here.energy);
-                    return Ok(());
-                }
-                break;
-            }
-            let masses = self.states.masses();
-            let moved = step.iter().zip(masses).map(|(s, mass)| s / mass.sqrt());
-            self.minimum
-                .iter_mut()
-                .zip(moved)
-                .for_each(|(x, s)| *x -= s);
-        }
-        Err(SiError::value(
-            "the reactant has no minimum without its fast modes",
-        ))
+        let (minimum, frequencies, energy) = minimum_of(self, &self.minimum, beta)
+            .map_err(|error| SiError::value(format!("{error} without its fast modes")))?;
+        (self.minimum, self.frequencies) = (minimum, frequencies);
+        self.lift.iter_mut().for_each(|lift| *lift -= energy);
+        Ok(())
     }
 
-    /// The point of lowest energy where both states are equal.
     fn find_crossing(&mut self, beta: f64) -> Result<(), SiError> {
-        let d = self.crossing.len();
-        let mut factor = 0.0;
-        for _ in 0..STEPS {
-            let states = [0, 1].map(|which| self.state(which, &self.crossing));
-            let gap = states[1].energy - states[0].energy;
-            let [a, b] = states.map(|state| weighted(&state, self.states.masses()));
-            let shares = [0.5 - factor, 0.5 + factor];
-            let n = d + 1;
-            let mut matrix = vec![0.0; n * n];
-            let mut right = vec![0.0; n];
-            for i in 0..d {
-                for j in 0..d {
-                    let k = i * d + j;
-                    matrix[i * n + j] = shares[0] * a.1[k] + shares[1] * b.1[k];
-                }
-                matrix[i * n + d] = b.0[i] - a.0[i];
-                matrix[d * n + i] = b.0[i] - a.0[i];
-                right[i] = -(shares[0] * a.0[i] + shares[1] * b.0[i]);
-            }
-            right[d] = -gap;
-            let step = linalg::solve(&matrix, n, &right)?;
-            let force = exact_dot_f64(&step[..d], &right[..d]).abs() + (step[d] * gap).abs();
-            if beta * force <= AT_REST && (beta * gap).abs() <= 1e-9 {
-                self.share = 0.5 - factor;
-                return if self.share > 0.0 && self.share < 1.0 {
-                    Ok(())
-                } else {
-                    Err(SiError::value(
-                        "the reaction is in the inverted regime without its fast modes",
-                    ))
-                };
-            }
-            factor += step[d];
-            let masses = self.states.masses();
-            let moved = step.iter().zip(masses).map(|(s, mass)| s / mass.sqrt());
-            self.crossing
-                .iter_mut()
-                .zip(moved)
-                .for_each(|(x, s)| *x += s);
-        }
-        Err(SiError::value(
-            "the states do not cross without their fast modes",
-        ))
+        (self.crossing, self.share) = lowest_crossing(self, &self.crossing, beta)
+            .map_err(|error| SiError::value(format!("{error} without the fast modes")))?;
+        Ok(())
     }
 
     /// `ln` of the partition function of the harmonic reactant.
@@ -311,12 +329,16 @@ impl<S: TwoStates> TwoStates for Slow<'_, S> {
         slopes.for_each(|value| *value *= self.dressing);
         local
     }
+
+    fn path_tolerance(&self) -> f64 {
+        self.states.path_tolerance()
+    }
 }
 
 /// One of the two states as a surface.
 pub(crate) struct Surface<'a, S> {
-    states: &'a S,
-    which: usize,
+    pub states: &'a S,
+    pub which: usize,
 }
 
 impl<S: TwoStates> Pes for Surface<'_, S> {

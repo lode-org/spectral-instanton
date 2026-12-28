@@ -687,9 +687,12 @@ impl References {
     }
 }
 
-fn warning(rate: &GeneralizedNaRate) -> Option<String> {
+fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String> {
     let excess = rate.return_excess.filter(|&x| x > LARGE_RETURN_EXCESS);
     let energies = rate.energy_ratio.zip(rate.product_energy_ratio);
+    // With less energy the rate can be too small although the next order is negative.
+    let clear = energies.is_some_and(|(r, p)| r.min(p) >= LEAST_ENERGY_RATIO);
+    let surplus = rate.next_order.filter(|_| clear).map_or(0.0, |size| -size);
     let change = rate
         .surface_change
         .filter(|change| change.abs() > LARGE_SURFACE_CHANGE);
@@ -710,8 +713,13 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
     });
     let large_order = rate.next_order.filter(|t| t.abs() > LARGE_NEXT_ORDER);
     let large_order = large_order.map(|size| {
+        let too_large = if surplus > 0.0 {
+            ", so it is too large by about this part"
+        } else {
+            ""
+        };
         format!(
-            "the next order of the integral over time is {:+.0} % of the rate",
+            "the next order of the integral over time is {:+.0} % of the rate{too_large}",
             100.0 * size
         )
     });
@@ -724,13 +732,20 @@ fn warning(rate: &GeneralizedNaRate) -> Option<String> {
             if too_large { "large" } else { "small" },
         )
     });
-    let comes_back = excess.map(|excess| {
-        format!(
+    // The golden rule has the same error where the two agree. Elsewhere it can be too small.
+    let same = |excess: f64| {
+        golden_rule.is_some_and(|golden| (golden / rate.rate_zr - 1.0).abs() < 0.5 * excess)
+    };
+    let excess = excess.filter(|_| surplus <= LARGE_NEXT_ORDER);
+    let comes_back =
+        excess.map(|excess| {
+            format!(
             "about {:.0} % of the rate is not in its integral over one period of the two closed \
-             wells, so it is too large, and the golden rule with it",
-            100.0 * excess
+             wells, so it is too large{}",
+            100.0 * excess,
+            if same(excess) { ", and the golden rule with it" } else { "" }
         )
-    });
+        });
     let warnings: Vec<_> = [surface, comes_back, low_energy, large_order]
         .into_iter()
         .flatten()
@@ -811,7 +826,7 @@ fn row(
         product_energy_ratio: solved.and_then(|rate| rate.product_energy_ratio),
         next_order: solved.and_then(|rate| rate.next_order),
         return_excess: solved.and_then(|rate| rate.return_excess),
-        warning: solved.and_then(warning),
+        warning: solved.and_then(|rate| warning(rate, golden_rule)),
         elements_per_panel: solved.map(|rate| rate.elems_per_panel),
         potential_evaluations: solved.map(|rate| rate.pot_evals),
         refusal: found.as_ref().err().map(solver_refusal),

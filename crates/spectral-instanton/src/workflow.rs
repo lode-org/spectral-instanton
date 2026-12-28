@@ -540,6 +540,11 @@ impl NoisyForces {
             SiError::Sector(crate::SectorRefusal::FormsApart { apart, .. }) if differences => {
                 (*apart, Some(*apart))
             }
+            // The target of the corrections stands for the orbit's part of the
+            // certified accuracy.
+            SiError::OrbitFloor { size, target, .. } => {
+                (size / target * crate::hill::action_tolerance(), None)
+            }
             _ => return None,
         };
         Some(Self {
@@ -576,7 +581,7 @@ impl NoisyForces {
     fn reason(&self) -> String {
         let size = self.force.zip(self.allowed()).map_or_else(
             || {
-                let times = self.ln_kappa_error / crate::hill::action_tolerance();
+                let times = (self.ln_kappa_error / crate::hill::action_tolerance()).ceil();
                 format!(
                     "the forces carry an error that jumps from one geometry to the next. The \
                      determinant needs one that is {times:.0} times smaller"
@@ -1057,11 +1062,18 @@ impl StoppingBar {
     }
 
     fn compare(&mut self, target: f64, formula: Option<RateFormula>, status: &str) {
+        // `NoisyForces::mark` gave the reason, which the parts do not always show.
+        if status == NOISE_LIMITED && self.above_target.is_some() {
+            return;
+        }
         let Some(total) = self.total else {
             return;
         };
         self.target_met = Some(total <= target && status != NOISE_LIMITED);
-        self.above_target = above_target(target, total, formula, self, status);
+        // The noise that limits a row has given its reason where it was found.
+        if status != NOISE_LIMITED || self.above_target.is_none() {
+            self.above_target = above_target(target, total, formula, self, status);
+        }
     }
 }
 
@@ -2434,7 +2446,6 @@ fn run_rows<P: Pes>(
         None
     });
     let source = report.hvp;
-    let mut certified_limit: Vec<Option<NoisyForces>> = Vec::new();
     let mut orbit_limit: Vec<Option<ForceNoise>> = Vec::new();
     let differences = source.is_some_and(|source| source.noise_per_force().is_some());
     let mut limited: Vec<Option<NoisyForces>> = Vec::new();
@@ -2909,13 +2920,13 @@ fn run_rows<P: Pes>(
         }
         // A row that a soft mode was integrated for has another orbit.
         orbits.push(solved.filter(|_| record.formula == Some(RateFormula::Gaussian)));
-        certified_limit.push(noisy);
+        limited.push(noisy);
         orbit_limit.push(too_noisy_for);
         report.results.push(record);
         searches = false;
     }
-    let any_limited = certified_limit.iter().any(Option::is_some)
-        || orbit_limit.iter().any(Option::is_some);
+    let any_limited =
+        limited.iter().any(Option::is_some) || orbit_limit.iter().any(Option::is_some);
     // The orbits of the family belong to no single row.
     let loosened = WorkflowConfig {
         strictness: Strictness::Production,
@@ -2925,11 +2936,7 @@ fn run_rows<P: Pes>(
     let worst = (limited.iter().flatten())
         .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
         .cloned();
-    let config = if any_limited || limited.iter().any(Option::is_some) {
-        &loosened
-    } else {
-        config
-    };
+    let config = if any_limited { &loosened } else { config };
     crossover::add_uniform(
         config,
         pes,
@@ -2951,7 +2958,7 @@ fn run_rows<P: Pes>(
         .results
         .iter_mut()
         .zip(straight)
-        .zip(&certified_limit)
+        .zip(&limited)
         .zip(&orbit_limit)
     {
         if let Some(orbit) = orbit {
@@ -8572,7 +8579,10 @@ mod tests {
     }
 
     fn noisy_report(settings: &str, size: f64) -> WorkflowReport {
-        let config = proton(settings);
+        report_on(&mut ColdNoise::new(size, 1), proton(settings))
+    }
+
+    fn report_on<P: Pes + Send>(pes: &mut P, config: WorkflowConfig) -> WorkflowReport {
         let masses_au = crate::coupled_masses();
         let geometry = Geometry {
             symbols: vec!["H".to_string()],
@@ -8582,17 +8592,41 @@ mod tests {
             periodic_axes: [false; 3],
             fixed: vec![false; 2],
         };
-        let mut pes = ColdNoise::new(size, 1);
         let energy = pes.evaluate(&geometry.coordinates_bohr, 1, 2, 0).energy[0];
         let mut report = report_of(measurement_row("ok", None));
         report.results.clear();
         report.strictness = config.strictness;
         let command = WorkflowCommand::Rate;
-        run_generic(&config, command, &geometry, energy, &mut pes, &mut report);
+        run_generic(&config, command, &geometry, energy, pes, &mut report);
         for row in &mut report.results {
             row.stopping_bar.compare(1e-4, row.formula, row.status);
         }
         report
+    }
+
+    /// The products are exact and the noise is far below what an orbit search
+    /// notices. Only the last corrections of the certified orbit show it.
+    #[test]
+    fn a_certified_orbit_that_stops_at_the_error_of_its_forces_leaves_a_rate() {
+        let row = |scatter: f64, salt: u64| {
+            let mut config = proton("strictness = \"certified\"");
+            config.temperatures = vec![80.0];
+            let mut pes = crate::cold::tests::RoughWell::new(scatter, salt);
+            report_on(&mut pes, config).results.remove(0)
+        };
+        let clean = row(0.0, 0);
+        assert_eq!(clean.status, "ok");
+        let exact = clean.ln_kappa.expect("rate");
+        for salt in 0..4 {
+            let row = row(1.0e-11, salt);
+            let bar = &row.stopping_bar;
+            assert_eq!(row.status, NOISE_LIMITED, "{salt}: {:?}", row.refusal);
+            let off = (row.ln_kappa.expect("rate") - exact).abs();
+            assert!(off <= bar.total.expect("bar"), "{salt}: {off:e}");
+            assert_eq!((bar.target_met, bar.force_noise), (Some(false), None));
+            let reason = bar.above_target.as_ref().expect("a reason");
+            assert!(reason.contains("times smaller"), "{reason}");
+        }
     }
 
     /// The report of a `certified` run at 150 K. `quiet` is the distance from
@@ -8625,6 +8659,57 @@ mod tests {
             &mut report,
         );
         report
+    }
+
+    /// The proton model with a step of the energy that its forces do not have.
+    struct SteppedWell(crate::CoupledWell);
+
+    impl Pes for SteppedWell {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::PesDeriv {
+            let mut out = self.0.evaluate(xs, n, d, deriv);
+            for (energy, x) in out.energy.iter_mut().zip(xs.chunks(d)) {
+                *energy += if x[0] > 0.3 { 2.0e-5 } else { 0.0 };
+            }
+            out
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::DirectionalProduct, SiError> {
+            self.0.directional(x, v)
+        }
+    }
+
+    #[test]
+    fn the_uniform_rate_has_the_error_of_the_energies_once() {
+        let mut pes = SteppedWell(crate::CoupledWell::new(1.0));
+        let geometry = Geometry {
+            symbols: vec!["H".to_string()],
+            coordinates_bohr: vec![0.0, 0.0],
+            masses_au: crate::coupled_masses(),
+            cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            fixed: vec![false; 2],
+        };
+        let energy = pes.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let mut config = proton("");
+        config.uniform = Some(true);
+        let mut report = report_of(measurement_row("ok", None));
+        report.results.clear();
+        let command = WorkflowCommand::Rate;
+        run_generic(&config, command, &geometry, energy, &mut pes, &mut report);
+        let row = &report.results[0];
+        let energies = row.stopping_bar.energies.expect("the step of the energy");
+        let orbit = row.stopping_bar.total.expect("bar");
+        let uniform = row.uniform.as_ref().expect("uniform rate");
+        let uniform = uniform.bar.numerical.expect("numerical bar");
+        assert!(energies > 0.5 * orbit, "{energies:e} {orbit:e}");
+        assert!(
+            (uniform - orbit).abs() < 0.1 * energies,
+            "{uniform:e} {orbit:e} {energies:e}"
+        );
     }
 
     #[test]
@@ -8681,6 +8766,19 @@ mod tests {
         assert!(reason.contains("at least 4000 times smaller"), "{reason}");
         bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
         assert_eq!((bar.target_met, bar.above_target), (Some(true), None));
+    }
+
+    #[test]
+    fn the_reason_of_a_row_marked_for_noise_stays() {
+        let mut report = certified_run(1.0e-6, 0.0);
+        let row = &mut report.results[0];
+        let marked = row.stopping_bar.above_target.clone();
+        assert!(marked.is_some());
+        for target in [1.0e-4, 1.0] {
+            row.stopping_bar.compare(target, row.formula, row.status);
+            assert_eq!(row.stopping_bar.target_met, Some(false));
+            assert_eq!(row.stopping_bar.above_target, marked);
+        }
     }
 
     #[test]

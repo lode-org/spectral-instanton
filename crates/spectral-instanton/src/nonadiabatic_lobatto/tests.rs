@@ -1334,6 +1334,37 @@ fn a_molecule_turns_in_whole_steps_with_exact_hessians() {
 }
 
 #[test]
+fn only_hessians_of_the_surfaces_are_exact() {
+    let mut pair = triangle_pair();
+    let options = free_molecule();
+    let orbit = lobatto_golden_rule_orbit(&mut pair, &triangle_seed(), &options).unwrap();
+    let (sampled, _) = sample_path_curvature(
+        &mut pair,
+        &orbit.mesh,
+        &orbit.dofs,
+        &orbit.samples,
+        2,
+        None,
+        &mut true_hessians,
+    )
+    .unwrap();
+    for (curvature, exact) in [
+        (Curvature::Surface, true),
+        (Curvature::Surrogate, false),
+        (Curvature::Path(&sampled), false),
+    ] {
+        let action = LobattoAction {
+            pair: &mut pair,
+            mesh: &orbit.mesh,
+            free_cartesian: true,
+            curvature,
+            calls: SurfaceCalls::default(),
+        };
+        assert_eq!(action.has_exact_hessian(), exact, "{curvature:?}");
+    }
+}
+
+#[test]
 fn true_gradients_finish_a_path_where_the_fit_stalls() {
     let seed = predissociation_seed(2.3, 1.2);
     let learners = || {

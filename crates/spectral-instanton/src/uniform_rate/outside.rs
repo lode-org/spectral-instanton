@@ -362,6 +362,8 @@ pub(crate) struct Outside {
     /// With the potential beside the barrier raised, and lowered, by what it is
     /// known to, and with the wells that the zero-point energy makes there.
     others: Vec<Table>,
+    /// A mode across the path turns soft beside the barrier.
+    pub soft: bool,
 }
 
 impl Outside {
@@ -412,7 +414,8 @@ impl Outside {
                 .flat_map(|side| side.stations.iter().map(read))
                 .fold(0.0, f64::max)
         };
-        if most(|one| one.held) > 0.0 {
+        let soft = most(|one| one.held) > 0.0;
+        if soft {
             others.extend([table(0.0, [0.5, 1.0])?, table(0.0, [1.0, 1.0])?]);
         }
         if most(|one| one.dips) > NO_DIP * quantum {
@@ -421,6 +424,7 @@ impl Outside {
         Ok(Self {
             best: table(0.0, BEST)?,
             others,
+            soft,
         })
     }
 

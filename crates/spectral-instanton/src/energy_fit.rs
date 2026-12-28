@@ -150,8 +150,8 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::{
-        cold_ln_kappa, coupled_masses, uniform_ln_kappa, ColdSystem, CoupledWell,
-        DirectionalProduct, PesDeriv, KB_DEFAULT,
+        cold_ln_kappa, cold_ln_kappa_interpolated, coupled_masses, uniform_ln_kappa, ColdOptions,
+        ColdSystem, CoupledWell, DirectionalProduct, PesDeriv, KB_DEFAULT,
     };
 
     const X_TS: [f64; 2] = [0.0, 0.0];
@@ -207,7 +207,7 @@ mod tests {
     /// `ln κ`, the bar and its part from the energies at 150 K.
     type Rate = Result<(f64, f64, Option<f64>), SiError>;
 
-    fn both(place: f64, jump: f64, e_ts: f64) -> [Rate; 2] {
+    fn rates(place: f64, jump: f64, e_ts: f64) -> [Rate; 3] {
         let masses = coupled_masses();
         let cold = cold_ln_kappa(
             &mut Jump::new(place, jump),
@@ -217,13 +217,20 @@ mod tests {
         .map(|rate| (rate.log_kappa, rate.bar, rate.energy_bar));
         let uniform = uniform_ln_kappa(&mut Jump::new(place, jump), &system(&masses, e_ts), 150.0)
             .map(|rate| (rate.log_kappa, rate.bar, rate.energy_bar));
-        [cold, uniform]
+        let interpolated = cold_ln_kappa_interpolated(
+            &mut Jump::new(place, jump),
+            &system(&masses, e_ts),
+            1.0 / (KB_DEFAULT * 150.0),
+            ColdOptions::default(),
+        )
+        .map(|found| (found.rate.log_kappa, found.rate.bar, found.rate.energy_bar));
+        [cold, uniform, interpolated]
     }
 
     #[test]
     fn a_jump_of_the_energy_on_the_orbit_has_no_rate() {
         for jump in [2e-4, -1e-2] {
-            for rate in both(0.3, jump, saddle_energy()) {
+            for rate in rates(0.3, jump, saddle_energy()) {
                 let reason = rate.expect_err("a rate over a jump").to_string();
                 assert!(reason.contains("along the orbit do not fit"), "{reason}");
             }
@@ -232,7 +239,7 @@ mod tests {
 
     #[test]
     fn a_jump_between_the_saddle_and_the_orbit_has_no_rate() {
-        for rate in both(f64::INFINITY, 0.0, saddle_energy() + 2e-4) {
+        for rate in rates(f64::INFINITY, 0.0, saddle_energy() + 2e-4) {
             let reason = rate.expect_err("a rate over a jump").to_string();
             assert!(
                 reason.contains("energy of the saddle does not fit"),
@@ -242,9 +249,26 @@ mod tests {
     }
 
     #[test]
+    fn the_error_of_the_energies_asks_for_no_more_hessians() {
+        // At 141 K the estimate of what is left is above the last change.
+        let masses = coupled_masses();
+        let [smooth, jumped] = [0.0, 2e-5].map(|jump| {
+            cold_ln_kappa_interpolated(
+                &mut Jump::new(0.3, jump),
+                &system(&masses, saddle_energy()),
+                1.0 / (KB_DEFAULT * 141.0),
+                ColdOptions::default(),
+            )
+            .expect("rate")
+        });
+        assert!(jumped.rate.energy_bar.expect("a part") > ColdOptions::default().ln_kappa_target);
+        assert_eq!(jumped.nodes, smooth.nodes);
+    }
+
+    #[test]
     fn a_smaller_jump_is_in_the_bar() {
-        let smooth = both(f64::INFINITY, 0.0, saddle_energy());
-        let jumped = both(0.3, 2e-5, saddle_energy());
+        let smooth = rates(f64::INFINITY, 0.0, saddle_energy());
+        let jumped = rates(0.3, 2e-5, saddle_energy());
         for (smooth, jumped) in smooth.into_iter().zip(jumped) {
             let (exact, bar, part) = smooth.expect("smooth rate");
             assert_eq!(part, None);

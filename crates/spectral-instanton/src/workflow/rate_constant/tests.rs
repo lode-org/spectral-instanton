@@ -217,7 +217,9 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
             })
         };
         let kappas = [kappa(1.5, Some(0.3)), kappa(2.0, None)];
-        let k = reaction.rate_constants("cm3/s", beta, 0.0, kappas).unwrap();
+        let k = reaction
+            .rate_constants("cm3/s", beta, 0.0, kappas, Counted::default())
+            .unwrap();
         let tst = k.harmonic_tst;
         close(tst.ln_value, reference, tst.numerical_bar.unwrap());
         assert_eq!((tst.bar, tst.lower, tst.upper), (None, None, None));
@@ -522,7 +524,7 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
     for (temperature, reference) in FOUR_ATOMS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
         let k = reaction
-            .rate_constants("1/s", beta, 0.0, [None; 2])
+            .rate_constants("1/s", beta, 0.0, [None; 2], Counted::default())
             .unwrap();
         let tst = k.harmonic_tst;
         close(tst.ln_value, reference, tst.numerical_bar.unwrap());
@@ -587,6 +589,7 @@ fn run_at(
     };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let mut report = empty_report(config);
+    report.command = command;
     let mut calls = 0;
     run_generic_monitored(
         config,
@@ -700,6 +703,22 @@ fn every_returned_row_has_the_constants_of_its_recommended_and_its_plain_ln_kapp
 
     let orbit = run(&config, WorkflowCommand::Orbit, false);
     assert!(orbit.rate_constant.is_none() && orbit.results[0].rate_constant.is_none());
+}
+
+#[test]
+fn only_a_rate_without_the_uniform_one_asks_for_it() {
+    let mut config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
+    config.uniform = Some(false);
+    let report = run(&config, WorkflowCommand::Rate, false);
+    let level = report.results[0].reactant_level.as_ref().expect("a level");
+    assert_eq!(level.refusal.as_deref(), Some("it needs uniform = true"));
+
+    config.uniform = Some(true);
+    config.rate_constant = None;
+    config.reactant_level_hartree = Some(-0.16);
+    let orbit = run(&config, WorkflowCommand::Orbit, false);
+    assert!(orbit.results[0].ln_kappa.is_some());
+    assert!(orbit.results[0].reactant_level.is_none());
 }
 
 #[test]
@@ -1051,6 +1070,221 @@ fn a_value_below_the_range_of_the_numbers_keeps_its_logarithm() {
     assert!(RateConstant::new(f64::NAN, Some(0.1), Some(0.01)).is_err());
     assert!(RateConstant::new(0.0, Some(f64::NAN), Some(0.01)).is_err());
     assert!(RateConstant::new(0.0, None, Some(f64::NAN)).is_err());
+}
+
+/// H-C-C-H from springs and a barrier along sums of distances. Each term is
+/// `k s²/2 + c s³ + q s⁴` with `s = Σ aᵢ rᵢ − at`.
+struct Chain(Vec<Spring>);
+
+struct Spring {
+    k: [f64; 3],
+    at: f64,
+    parts: Vec<(usize, usize, f64)>,
+}
+
+impl Chain {
+    fn new(barrier: [f64; 3], [ends, middle, across]: [f64; 3], far: ([f64; 3], f64, f64)) -> Self {
+        let spring = |k: [f64; 3], at, parts: &[(usize, usize, f64)]| Spring {
+            k,
+            at,
+            parts: parts.to_vec(),
+        };
+        let stiff = 0.042_268_293_335_302;
+        Self(vec![
+            spring(barrier, 0.0, &[(0, 1, 1.0), (2, 3, -1.0)]),
+            spring([0.2, 0.0, 0.0], ends, &[(0, 1, 1.0), (2, 3, 1.0)]),
+            spring([0.510_887_429_775_861, 0.0, 0.0], middle, &[(1, 2, 1.0)]),
+            spring([stiff, 0.0, 0.0], across, &[(0, 2, 1.0)]),
+            spring([stiff, 0.0, 0.0], across, &[(1, 3, 1.0)]),
+            spring(far.0, far.1, &[(0, 3, 1.0), (0, 1, far.2), (2, 3, -far.2)]),
+            spring(far.0, far.1, &[(0, 3, 1.0), (0, 1, -far.2), (2, 3, far.2)]),
+        ])
+    }
+
+    /// Energy, gradient and the product of the Hessian with `v`.
+    fn all(&self, x: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
+        let (mut energy, mut gradient, mut product) = (0.0, vec![0.0; 12], vec![0.0; 12]);
+        for Spring { k, at, parts } in &self.0 {
+            let bonds: Vec<_> = (parts.iter())
+                .map(|&(i, j, share)| {
+                    let apart = |of: &[f64]| [0, 1, 2].map(|n| of[3 * i + n] - of[3 * j + n]);
+                    let (r, w) = (apart(x), apart(v));
+                    let length = r.iter().map(|r| r * r).sum::<f64>().sqrt();
+                    let unit = r.map(|r| r / length);
+                    let along: f64 = unit.iter().zip(w).map(|(u, w)| u * w).sum();
+                    let bent = [0, 1, 2].map(|n| (w[n] - along * unit[n]) / length);
+                    (i, j, share, length, unit, along, bent)
+                })
+                .collect();
+            let s = bonds.iter().map(|b| b.2 * b.3).sum::<f64>() - at;
+            let moved: f64 = bonds.iter().map(|b| b.2 * b.5).sum();
+            energy += s * s * (0.5 * k[0] + s * (k[1] + s * k[2]));
+            let slope = s * (k[0] + s * (3.0 * k[1] + 4.0 * s * k[2]));
+            let curvature = k[0] + s * (6.0 * k[1] + 12.0 * s * k[2]);
+            for (i, j, share, _, unit, _, bent) in bonds {
+                for n in 0..3 {
+                    let first = share * slope * unit[n];
+                    let second = share * (curvature * moved * unit[n] + slope * bent[n]);
+                    for (atom, sign) in [(i, 1.0), (j, -1.0)] {
+                        gradient[3 * atom + n] += sign * first;
+                        product[3 * atom + n] += sign * second;
+                    }
+                }
+            }
+        }
+        (energy, gradient, product)
+    }
+}
+
+impl Pes for Chain {
+    fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, _: u8) -> PesDeriv {
+        let all = |x| self.all(x, &[0.0; 12]);
+        let (energy, gradients): (Vec<_>, Vec<_>) =
+            (xs.chunks(n_dof)).map(|x| (all(x).0, all(x).1)).unzip();
+        PesDeriv {
+            energy,
+            gradient: Some(gradients.concat()),
+            hessian: None,
+        }
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        Ok(self.all(x, v).2)
+    }
+}
+
+/// The row at `temperature` for the saddle of `pes` with this dihedral in degrees.
+fn chain_row(pes: &mut Chain, dihedral: f64, temperature: f64, number: f64) -> RateRecord {
+    let (s, c) = dihedral.to_radians().sin_cos();
+    let bond = |stretch: f64, turned: f64| {
+        let scale = 1.0 + stretch / 5.33_f64.sqrt();
+        [2.2 * scale, turned, 0.7 * scale]
+    };
+    let place = |[a, _, h]: [f64; 3], [b, y, z]: [f64; 3]| {
+        let last = [b * c, b * s + y, 2.8 + z];
+        [
+            a, 0.0, -h, 0.0, 0.0, 0.0, 0.0, 0.0, 2.8, last[0], last[1], last[2],
+        ]
+    };
+    let geometry = Geometry {
+        symbols: ["H", "C", "C", "H"].map(String::from).to_vec(),
+        coordinates_bohr: place(bond(0.0, 0.0), bond(0.0, 0.0)).to_vec(),
+        masses_au: [1.0, 12.0, 12.0, 1.0].map(|m| [m * AMU; 3]).concat(),
+        cell_angstrom: [0.0; 9],
+        periodic_axes: [false; 3],
+        fixed: vec![false; 12],
+    };
+    let well = place(bond(0.45, 0.0), bond(-0.45, 0.2)).map(|x| x * BOHR_TO_ANGSTROM);
+    let rows: String = (well.chunks(3).zip(&geometry.symbols))
+        .map(|(x, symbol)| format!("{symbol} {} {} {}\n", x[0], x[1], x[2]))
+        .collect();
+    let file = std::env::temp_dir().join(format!(
+        "spectral-instanton-chain-{}-{dihedral}-{temperature}-{number}.xyz",
+        std::process::id()
+    ));
+    std::fs::write(&file, format!("4\n\n{rows}")).unwrap();
+    let config = toml::from_str::<WorkflowConfig>(&format!(
+        r#"
+        temperatures = [{temperature:?}]
+        [system]
+        name = "chain"
+        geometry = "chain.xyz"
+        molecule = true
+        [pes]
+        kind = "rgpot"
+        engine = "engine.so"
+        config = "engine.capnp"
+        [rate_constant]
+        saddle_symmetry_number = {number:?}
+        [[rate_constant.reactants]]
+        name = "well"
+        atoms = [0, 1, 2, 3]
+        geometry = {file:?}
+        symmetry_number = 1.0
+        "#
+    ))
+    .expect("test configuration");
+    let energy = pes.all(&geometry.coordinates_bohr, &[0.0; 12]).0;
+    let mut report = empty_report(&config);
+    run_generic_monitored(
+        &config,
+        WorkflowCommand::Rate,
+        &geometry,
+        energy,
+        pes,
+        &mut report,
+        |_| SurfaceSnapshot::default(),
+        |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
+    );
+    std::fs::remove_file(file).unwrap();
+    let shared = (report.rate_constant.as_ref()).unwrap_or_else(|| panic!("{:?}", report.results));
+    assert_eq!(shared.refusal, None);
+    report.results.remove(0)
+}
+
+#[test]
+fn the_rate_constants_count_the_orbits_of_each_saddle() {
+    // The orbit of a twisted saddle is planar.
+    let mut twisted = Chain::new(
+        [-0.029_978_830_974_014, 0.0, 0.004_927_024_042_514_6],
+        [4.617_358_552_246_078_5, 2.8, 4.134_005_321_718_877_5],
+        (
+            [0.000_591_304_895_573_913, -0.02, 0.01],
+            5.975_209_277_392_163,
+            0.6,
+        ),
+    );
+    // That of a planar one is not.
+    let mut planar = Chain::new(
+        [-0.055_434_712_650_724, 0.0, 0.011_444_779_696_549_9],
+        [
+            4.616_110_463_738_84,
+            2.799_111_134_912_442,
+            4.144_580_022_655_119,
+        ],
+        (
+            [0.016_297_841_184_256, -0.016_66, 0.01],
+            4.190_433_776_968_833,
+            1.0046,
+        ),
+    );
+    let check = |row: &RateRecord, orbits: Option<f64>| {
+        let k = row.rate_constant.as_ref().expect("rate constant");
+        assert_eq!([k.recommended_orbits, k.plain_orbits], [orbits; 2]);
+        let count = orbits.map_or(0.0, f64::ln);
+        let tst = k.harmonic_tst.ln_value;
+        let best = row.recommended.as_ref().unwrap().ln_kappa;
+        for (k, kappa) in [
+            (k.recommended.unwrap(), best),
+            (k.plain_instanton.unwrap(), row.ln_kappa.unwrap()),
+        ] {
+            assert!((k.ln_value - tst - kappa - count).abs() < 1.0e-12);
+        }
+    };
+    let shared = chain_row(&mut twisted, 150.0, 150.0, 0.5);
+    check(&shared, Some(0.5));
+    // One for each two saddles, as the number 1 says it already.
+    let by_hand = chain_row(&mut twisted, 150.0, 150.0, 1.0);
+    check(&by_hand, None);
+    let [counted, given] = [&shared, &by_hand].map(|row| {
+        let k = row.rate_constant.as_ref().unwrap();
+        k.plain_instanton.unwrap().ln_value
+    });
+    assert!((counted - given).abs() < 1.0e-12);
+    check(&chain_row(&mut planar, 0.0, 180.0, 1.0), Some(2.0));
+
+    // The mode out of the plane is soft, and the bar says what that does.
+    let k = shared.rate_constant.as_ref().unwrap();
+    let excess = k.soft_mirror_mode.expect("a soft mode");
+    let bar = shared.recommended.as_ref().unwrap().bar.unwrap();
+    assert!((excess - 0.147).abs() < 1.0e-3, "{excess}");
+    for k in [k.recommended.unwrap(), k.plain_instanton.unwrap()] {
+        assert!(k.bar.unwrap() >= bar + excess);
+    }
 }
 
 mod cbe {

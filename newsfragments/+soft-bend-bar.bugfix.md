@@ -1,0 +1,1 @@
+The error bar of a uniform rate contains what the modes softer than the barrier do at the saddle. Near the crossover the rate of a molecule with a soft bend was up to 1.2 too high in ln k, beside a bar of about 0.3. The new part `uniform.bar.soft_modes` comes from two forces for each such mode and two along the path. The rate itself does not change.

@@ -45,7 +45,6 @@ use super::{
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
-use crate::line::different_rigid_motions;
 use crate::pes::Pes;
 use crate::quad::gauss_legendre_rule;
 
@@ -612,16 +611,14 @@ fn rate_in_front<R: Pes, P: Pes>(
 ) -> Result<LobattoGoldenRate, SiError> {
     let found = in_front(pair, orbit, seed, options, calls)?;
     let reactant = reactant_factor(pair, seed, options, calls)?;
-    if !reactant.has_rigid_modes(found.determinant.rigid_modes) {
-        return Err(different_rigid_motions("the hop"));
-    }
+    let extra_turn = reactant.log_extra_turn(found.determinant.rigid_modes)?;
     let path = match finer(pair, orbit, seed, options, calls) {
         Ok(finer) => (finer.log_rate_times_zr - found.log_rate_times_zr).abs() + found.error,
         Err(_) if options.keep_coarse => f64::INFINITY,
         Err(error) => return Err(error),
     };
     let log_rate_times_zr = found.log_rate_times_zr;
-    let log_rate = log_rate_times_zr - reactant.log_partition;
+    let log_rate = log_rate_times_zr - reactant.log_partition + extra_turn;
     Ok(LobattoGoldenRate {
         orbit: orbit.clone(),
         rate: log_rate.exp(),

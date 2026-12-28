@@ -8,6 +8,8 @@
 //! is a Gaussian integral at any complex time. The golden-rule rate is the integral of it over
 //! `t`, and the instanton is the leading order of this integral.
 
+mod paths;
+
 use std::f64::consts::{LN_2, PI, SQRT_2};
 
 use faer::c64;
@@ -16,7 +18,7 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified}
 use crate::error::SiError;
 use crate::linalg;
 
-mod paths;
+pub(super) use paths::QuadraticPath;
 
 /// Periods of the slowest vibration over which the function can come back, as for a bath.
 const PERIODS: usize = 12;
@@ -33,6 +35,8 @@ const INTERVALS: [usize; 2] = [64, 4096];
 const CONVERGED: f64 = 1e-5;
 /// Halvings of a stretch of the time in the search for a path.
 const HALVINGS: i32 = 30;
+/// Parts of the whole time in the search for a time at which the trace converges.
+const INNER_TIMES: i32 = 64;
 /// Below this product of a frequency and a time the propagator is a series in it.
 const SLOW: f64 = 0.1;
 /// Below this product of a frequency and `beta` a direction is flat and has no period.
@@ -211,6 +215,10 @@ impl Correlation {
         })
     }
 
+    pub fn beta(&self) -> f64 {
+        self.beta
+    }
+
     /// Whether the reactant bends down in a direction. It then has no levels.
     pub fn reactant_bends_down(&self) -> bool {
         self.states[0].frequencies.iter().any(|w| w.im > 0.0)
@@ -301,29 +309,13 @@ impl Correlation {
         (log.is_finite() && start.converges).then_some(log)
     }
 
-    /// Product time and hopping point, in the coordinates of the surfaces, of the path that the
-    /// integral over the real time belongs to, for a path at `s` behind a singularity.
-    pub fn convergent_path(&self, s: f64) -> Option<(f64, Vec<f64>)> {
-        let converges = |s: f64| self.log_start(s).is_some();
-        let near = |end: f64| {
-            let mut steps = (1..=HALVINGS).map(|k| end + (s - end) * 0.5_f64.powi(k));
-            steps.find(|s| converges(*s))
-        };
-        let inside = near(0.0).or_else(|| near(self.beta))?;
-        let end = |outside: f64| bisect(inside, outside, converges);
-        let [low, high] = [-self.beta, 2.0 * self.beta].map(end);
-        // The slope of the action with `s` is the gap between the surfaces at the hopping point.
-        // The logarithm of `C` is convex at every scale of the action, so the gap has one zero.
-        let before = |s: f64| self.hop(s).is_ok_and(|hop| self.gap(&hop) > 0.0);
-        let time = bisect(low, high, before);
-        Some((time, self.place(&self.hop(time).ok()?)))
-    }
-
     /// `None` as for [`Self::log_start`], or where the function does not fall along the line.
     fn start(&self, s: f64) -> Option<Start> {
         let log = self.log_start(s)?;
-        let step = 1e-3 * self.beta;
-        let [before, after] = [self.log_start(s - step)?, self.log_start(s + step)?];
+        // A singularity can be closer to the path than a fixed step.
+        let mut steps = (0..HALVINGS).map(|k| 1e-3 * self.beta * 0.5_f64.powi(k));
+        let (step, before, after) =
+            steps.find_map(|h| Some((h, self.log_start(s - h)?, self.log_start(s + h)?)))?;
         let curvature = (before + after - 2.0 * log) / (step * step);
         let frequencies = self.states.iter().flat_map(|state| &state.frequencies);
         let slowest = frequencies
@@ -401,8 +393,10 @@ impl Correlation {
     /// `t`, and the determinant keeps its value.
     pub fn log_leading(&self, s: f64) -> Option<f64> {
         let curvature = self.action_curvature(s)?;
-        (curvature > 0.0)
-            .then(|| self.log(s, 0.0).log_modulus() + 0.5 * ln_certified(2.0 * PI / curvature))
+        // Behind a singularity both signs can change together.
+        let here = self.log(s, 0.0);
+        let square = curvature * here.log_determinant.im.cos().signum();
+        (square > 0.0).then(|| here.log_modulus() + 0.5 * ln_certified(2.0 * PI / curvature.abs()))
     }
 
     /// Minus the second derivative of the action in the time `s` on the product.
@@ -880,7 +874,7 @@ mod tests {
             let pair = [(a.0, &a.1[..], &a.2[..]), (b.0, &b.1[..], &b.2[..])];
             let correlation = Correlation::new(pair, 6.0).unwrap();
             assert!(correlation.log_start(2.0).is_none());
-            let (time, hop) = correlation.convergent_path(2.0).unwrap();
+            let QuadraticPath { time, hop, .. } = correlation.convergent_path().unwrap();
             let integral = |s: f64| correlation.behaviour(s).unwrap().log_integral.unwrap();
             assert!((integral(time) - integral(0.8 * time)).abs() < 0.02);
             let along = hop[0] * turn.cos() + hop[1] * turn.sin();
@@ -889,6 +883,46 @@ mod tests {
             let found = (time, integral(time));
             let (first, log): (f64, f64) = *last.get_or_insert(found);
             assert!((found.0 - first).abs() < 1e-5 && (found.1 - log).abs() < 1e-9);
+        }
+    }
+
+    /// The trace ends at `s = -1.785`, where the product is still below the reactant at the hop.
+    #[test]
+    fn a_trace_can_end_before_the_surfaces_cross() {
+        let surfaces = |slope: f64| {
+            let product = [slope, -0.4];
+            let surfaces = [
+                (0.0, &[1.0, -0.1][..], &[1.0, 0.0, 0.0, 1.6][..]),
+                (0.0, &product[..], &[1.3, 0.0, 0.0, 0.5][..]),
+            ];
+            Correlation::new(surfaces, 5.0).unwrap()
+        };
+        let correlation = surfaces(1.4);
+        assert!(correlation.log_start(-1.78).is_some() && correlation.log_start(-1.79).is_none());
+        let refusal = correlation.convergent_path().err().unwrap().to_string();
+        assert!(refusal.contains("-0.357 thermal times"), "{refusal}");
+        assert!(surfaces(2.0).convergent_path().is_ok());
+    }
+
+    /// The sums vanish at `s = -0.223_859`, see the test of the first singularity. The path is
+    /// closer to it than the largest step of the second derivative.
+    #[test]
+    fn a_path_next_to_a_singularity_is_not_behind_it() {
+        let surfaces = [(0.5, &[1.0][..], &[1.0][..]), (0.5, &[2.0][..], &[9.0][..])];
+        let correlation = Correlation::new(surfaces, 4.0).unwrap();
+        assert!(correlation.behaviour(-0.2235).is_some());
+        assert!(correlation.behaviour(-0.2240).is_none());
+    }
+
+    /// The line of the product time can be closer to an end of the axis than a thousandth of it.
+    #[test]
+    fn a_hop_close_to_an_end_is_not_behind_a_singularity() {
+        let (slope, other) = ([1.0], [-2000.0]);
+        let surfaces = [(3.0, &slope[..], &[1.0][..]), (3.0, &other[..], &[1.0][..])];
+        let correlation = Correlation::new(surfaces, 4.0).unwrap();
+        for s in [4.0 * 5e-4, 4.0 * 9e-5] {
+            let behaviour = correlation.behaviour(s).unwrap();
+            assert!(behaviour.log_integral.is_some(), "{s}");
         }
     }
 

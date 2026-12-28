@@ -14,6 +14,7 @@
 
 use ndarray::Array2;
 
+use super::guided::{guided_start, Guide};
 use super::mesh::{
     assemble_hessian, surface, surface_hessians, weighted_square, LobattoAction, OrbitSamples,
     PanelMesh, SurfaceCalls,
@@ -530,11 +531,22 @@ impl Sparse<'_> {
     }
 }
 
+/// How [`lobatto_golden_rule_sparse_rate`] looks for its path.
+#[derive(Clone, Copy)]
+pub(crate) enum SparseSearch<'a> {
+    /// With every search that there is.
+    Full,
+    /// With one search that takes at most this number of gradients at every node.
+    Short(usize),
+    /// Next to this path. Only the iteration of all variables is tried, because a search can leave
+    /// this path for another one.
+    Near(&'a Guide<'a>),
+}
+
 /// [`lobatto_golden_rule_rate`] with few Hessians of the surfaces.
 ///
 /// `nearby` are Hessians close to the path, and those along the path replace them. `noise`
-/// is the error of a component of a gradient of the surfaces. With `short` there is only one
-/// search, with at most this number of gradients at every node.
+/// is the error of a component of a gradient of the surfaces.
 pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     seed: &LobattoGoldenSeed,
@@ -542,17 +554,27 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     refinement: &PathCurvatureOptions,
     nearby: &mut NearbyHessians,
     noise: f64,
-    short: Option<usize>,
+    search: SparseSearch<'_>,
 ) -> Result<LobattoGoldenRate, SiError> {
     options.validate()?;
+    let guide = match search {
+        SparseSearch::Near(guide) => Some(guide),
+        _ => None,
+    };
     let mesh = options.mesh(pair.masses.len())?;
     let sparse = Sparse {
         seed,
         options,
         refinement,
         noise,
-        samples: short.unwrap_or(MODEL_SAMPLES),
-        start: mesh.seed(seed, pair.period, 0.0)?,
+        samples: match search {
+            SparseSearch::Short(samples) => samples,
+            _ => MODEL_SAMPLES,
+        },
+        start: match guide {
+            Some(guide) => guided_start(&mesh, guide, seed.tau),
+            None => mesh.seed(seed, pair.period, 0.0)?,
+        },
         mesh,
     };
     let trace = options.newton().trace;
@@ -564,7 +586,10 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
             sparse
                 .along_start(pair, &mut calls)
                 .and_then(|along| sparse.orbit(pair, &along, along_split, &mut calls))
-        } else if split_allowed(seed.tau, pair.period, options.min_split) || along_split {
+        } else if guide.is_some()
+            || along_split
+            || split_allowed(seed.tau, pair.period, options.min_split)
+        {
             sparse.orbit(pair, nearby, along_split, &mut calls)
         } else {
             continue;
@@ -589,7 +614,7 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
                 if let Some(label) = trace {
                     eprintln!("[{label}] no path on the model: {error}");
                 }
-                if short.is_some() {
+                if !matches!(search, SparseSearch::Full) {
                     return Err(error);
                 }
                 if matches!(error, SiError::Golden(GoldenRefusal::CoarsePath { .. })) {

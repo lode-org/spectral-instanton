@@ -1,19 +1,22 @@
-//! The path of one crossing between two quadratic surfaces.
+//! The stationary paths between two quadratic surfaces.
 //!
 //! The path with the time `beta - s` on the reactant and `s` on the product changes the
 //! surface where the momenta of both parts are the same. For quadratic surfaces this is a linear
 //! equation for the point of the hop, `S(s) x = f(s)`. The path is stationary in `s` too when
-//! the surfaces cross at `x`.
+//! the surfaces cross at `x`. No search along a discrete path is needed, and all paths are zeros
+//! of one function of `s`.
 //!
-//! There can be many such paths when the surfaces cross more than once. The one of a crossing
-//! comes from the crossing point at a high temperature, and is followed from there to the
-//! temperature of the rate. It can go behind a singularity of `C(s)`, where the integral over the
-//! time belongs to another path.
+//! There can be many of them. In the normal regime the instanton of a crossing is the one that
+//! comes from the crossing point at a high temperature. It is followed from there to the
+//! temperature of the rate. When the product bends down it can go behind a singularity of
+//! `C(s)`, where `S` has a negative eigenvalue, and is then a path over the top of that barrier.
+//! In the inverted regime, and where no path comes from a high temperature, the instanton is the
+//! path in the interval in which the trace converges. The action has no other zero there.
 
 use faer::c64;
 use rgsafemath_core::exact_dot_f64;
 
-use super::{Correlation, Propagator};
+use super::{bisect, Correlation, Propagator, HALVINGS, INNER_TIMES, SLOW};
 use crate::error::SiError;
 use crate::linalg::{eigvalsh_values, solve};
 
@@ -26,6 +29,17 @@ const STEPS: [f64; 3] = [0.1, 0.2, 1e-6];
 const NEAR: [f64; 2] = [0.02, 0.05];
 /// Newton steps at the first temperature and at the later ones.
 const NEWTON: [usize; 2] = [25, 6];
+
+/// A path with the same energy on both surfaces at its hop, in the coordinates of the surfaces.
+pub(in super::super) struct QuadraticPath {
+    /// Time on the product.
+    pub time: f64,
+    pub hop: Vec<f64>,
+    /// The hop in the vibrations of the reactant and in those of the product.
+    own: [Vec<f64>; 2],
+    /// Whether it comes from the crossing at a high temperature.
+    pub followed: bool,
+}
 
 /// `S` and `f` in the vibrations of the reactant, and their derivatives by `s`.
 struct Balance {
@@ -44,18 +58,52 @@ struct Point {
 }
 
 impl Correlation {
-    /// Time on the product and hopping point, in the coordinates of the surfaces, of the path of
-    /// the crossing at the origin. `share` is the part of the time on the product at a high
-    /// temperature, where the path is the one of two lines. `None` when no path comes from there.
-    pub fn path_from(&self, share: f64) -> Option<(f64, Vec<f64>)> {
-        let path = self.follow(share)?;
-        Some((path.share * self.beta, self.place(&path.hop)))
+    /// The instanton of the crossing at the origin. `share` is the part of the time on the
+    /// product at a high temperature, where the path is the one of two lines.
+    pub fn path(&self, share: f64) -> Result<QuadraticPath, SiError> {
+        let normal = (0.0..=1.0).contains(&share);
+        if let Some(point) = normal.then(|| self.follow(share)).flatten() {
+            return Ok(self.whole(point.share * self.beta, point.hop, true));
+        }
+        self.convergent_path()
     }
 
-    /// A point in the vibrations of the reactant, in the coordinates of the surfaces.
-    pub(super) fn place(&self, point: &[f64]) -> Vec<f64> {
-        let rows = self.directions.chunks_exact(point.len());
-        rows.map(|row| exact_dot_f64(row, point)).collect()
+    /// The path that the integral over the real time belongs to. The refusal says why it does not
+    /// exist.
+    pub fn convergent_path(&self) -> Result<QuadraticPath, SiError> {
+        let converges = |s: f64| self.log_start(s).is_some();
+        // The interval contains a time close to zero or to the whole one, unless both states bend
+        // down.
+        let small = (1..=HALVINGS).map(|k| 0.5_f64.powi(k));
+        let beside = small.flat_map(|part| [part, 1.0 - part, -part, 1.0 + part]);
+        let between = (1..INNER_TIMES).map(|k| f64::from(k) / f64::from(INNER_TIMES));
+        let mut times = beside.chain(between).map(|part| part * self.beta);
+        let inside = times.find(|s| converges(*s)).ok_or_else(|| {
+            SiError::runtime(
+                "the harmonic surfaces have no instanton at this temperature: both bend down, and \
+                 the trace over them diverges at every time",
+            )
+        })?;
+        let [low, high] = [-self.beta, 2.0 * self.beta].map(|end| bisect(inside, end, converges));
+        // The slope of the action with `s` is the gap between the surfaces at the hopping point.
+        // The logarithm of `C` is convex at every scale of the action, so the gap falls. At an
+        // end where only the fluctuations are singular the action is finite, and the gap can
+        // keep its sign up to there.
+        let gap = |s: f64| self.hop(s).map(|hop| self.gap(&hop));
+        for (end, sign) in [(low, 1.0), (high, -1.0)] {
+            let left = gap(end)?;
+            if left * sign <= 0.0 {
+                return Err(SiError::runtime(format!(
+                    "the harmonic surfaces have no instanton at this temperature: the trace over \
+                     them diverges from a product time of {:.3} thermal times on, and until there \
+                     the energies at the hop differ by at least {:.2} k_B T",
+                    end / self.beta,
+                    left.abs() * self.beta
+                )));
+            }
+        }
+        let time = bisect(low, high, |s| gap(s).is_ok_and(|gap| gap > 0.0));
+        Ok(self.whole(time, self.hop(time)?, false))
     }
 
     /// The path from the crossing at a high temperature, at the temperature of the rate. `None`
@@ -233,14 +281,14 @@ impl Correlation {
 
     /// The point where the path at the product time `s` changes from one surface to the other,
     /// in the vibrations of the reactant.
-    pub(super) fn hop(&self, s: f64) -> Result<Vec<f64>, SiError> {
+    fn hop(&self, s: f64) -> Result<Vec<f64>, SiError> {
         let Balance { sums, force, .. } = self.balance(self.beta, s);
         solve(&sums, force.len(), &force)
     }
 
     /// Energy of the product minus that of the reactant at a point in the vibrations of the
     /// reactant.
-    pub(super) fn gap(&self, point: &[f64]) -> f64 {
+    fn gap(&self, point: &[f64]) -> f64 {
         self.gap_and_slope(point).0
     }
 
@@ -270,6 +318,44 @@ impl Correlation {
             .map(|k| (0..n).map(|i| self.turn[i * n + k] * point[i]).sum())
             .collect()
     }
+
+    fn whole(&self, time: f64, hop: Vec<f64>, followed: bool) -> QuadraticPath {
+        QuadraticPath {
+            time,
+            hop: self.coordinates(0, &hop),
+            own: [hop.clone(), self.to_product(&hop)],
+            followed,
+        }
+    }
+
+    /// A vector in the vibrations of a state, in the coordinates of the surfaces.
+    fn coordinates(&self, state: usize, vector: &[f64]) -> Vec<f64> {
+        let n = vector.len();
+        let turned = |rows: &[f64], vector: &[f64]| -> Vec<f64> {
+            let rows = rows.chunks_exact(n);
+            rows.map(|row| exact_dot_f64(row, vector)).collect()
+        };
+        match state {
+            0 => turned(&self.directions, vector),
+            _ => turned(&self.directions, &turned(&self.turn, vector)),
+        }
+    }
+
+    /// The point of `path` on a surface at a part of the way in time from the hop to the turning
+    /// point, and its derivative by that part.
+    pub fn along(&self, path: &QuadraticPath, state: usize, part: f64) -> [Vec<f64>; 2] {
+        let half = 0.5 * [self.beta - path.time, path.time][state].abs();
+        let modes = &self.states[state];
+        let left = (1.0 - part) * half;
+        let ends = path.own[state].iter().zip(&modes.slopes);
+        let (mut places, mut slopes) = (Vec::new(), Vec::new());
+        for ((end, pull), w) in ends.zip(&modes.frequencies) {
+            let [value, slope, fallen, speed] = fall(*w, half, left);
+            places.push(end * value + pull * fallen);
+            slopes.push(-half * (end * slope + pull * speed));
+        }
+        [places, slopes].map(|vector| self.coordinates(state, &vector))
+    }
 }
 
 fn cosh(w: c64, t: f64) -> f64 {
@@ -277,6 +363,42 @@ fn cosh(w: c64, t: f64) -> f64 {
         (w.re * t).cosh()
     } else {
         (w.im * t).cos()
+    }
+}
+
+/// `c = cosh(w t) / cosh(w half)` at the time `t` from the turning point, its derivative by `t`,
+/// `(c - 1) / w^2`, and the derivative of this. A path that starts at `x` with the slope `g` is
+/// at `x c + g (c - 1) / w^2`.
+fn fall(w: c64, half: f64, t: f64) -> [f64; 4] {
+    let (size, square) = (w.re + w.im, (w * w).re);
+    // The last two without a difference, where the direction is almost flat.
+    let flat = |c: f64| {
+        let part = |t: f64| if size * t == 0.0 { t } else { t * ratio(w, t) };
+        let [sum, difference] = [0.5 * (half + t), 0.5 * (half - t)].map(part);
+        [-2.0 * sum * difference / c, part(t) / c]
+    };
+    let c = cosh(w, half);
+    if size * half < SLOW {
+        let [fallen, speed] = flat(c);
+        return [cosh(w, t) / c, square * speed, fallen, speed];
+    }
+    let (value, slope) = if w.im == 0.0 {
+        let (rise, fall) = ((size * (t - half)).exp(), (-size * (t + half)).exp());
+        let scale = 1.0 + (-2.0 * size * half).exp();
+        ((rise + fall) / scale, size * (rise - fall) / scale)
+    } else {
+        ((size * t).cos() / c, -size * (size * t).sin() / c)
+    };
+    [value, slope, (value - 1.0) / square, slope / square]
+}
+
+/// `sinh(w t) / (w t)`.
+fn ratio(w: c64, t: f64) -> f64 {
+    let y = (w.re + w.im) * t;
+    if w.im == 0.0 {
+        y.sinh() / y
+    } else {
+        y.sin() / y
     }
 }
 
@@ -337,21 +459,37 @@ mod tests {
         Correlation::new(surfaces, beta).unwrap()
     }
 
-    /// The surfaces cross at the hop, and the action does not change with the time and the hop.
-    /// The path of the crossing can go behind the singularity of a product that bends down.
+    /// A path has one momentum on both sides of the hop, no gap there, and no momentum at its
+    /// turning points.
     #[test]
-    fn a_path_belongs_to_the_crossing_that_it_comes_from() {
-        let bound = ([3.0, 0.1], [1.0, 0.2, 0.2, 0.5]);
-        for (product, beta, converges) in [
-            (([-1.0, 0.3], [1.3, -0.1, -0.1, 0.8]), 3.0, true),
-            (([-1.0, 0.3], [-1.0, 0.1, 0.1, 2.0]), 6.0, false),
+    fn a_path_is_smooth_at_its_hop_and_ends_at_rest() {
+        let bound = [1.0, 0.2, 0.2, 0.5];
+        let down = [-1.0, 0.1, 0.1, 2.0];
+        for (product, share, beta, followed) in [
+            (([-1.0, 0.3], [1.3, -0.1, -0.1, 0.8]), 0.75, 3.0, true),
+            // Behind the singularity of a product that bends down.
+            (([-1.0, 0.3], down), 0.75, 6.0, true),
+            // In the inverted regime, with a negative time on the product.
+            (([4.5, 0.3], [1.3, -0.1, -0.1, 0.8]), -2.0, 3.0, false),
         ] {
-            let correlation = correlation(&[bound, product], beta);
-            let path = correlation.follow(0.75).unwrap();
-            let time = path.share * beta;
-            assert!(correlation.gap(&path.hop).abs() < 1e-9);
-            assert!(apart(&correlation.hop(time).unwrap(), &path.hop) < 1e-9);
-            assert_eq!(correlation.log_start(time).is_some(), converges);
+            let correlation = correlation(&[([3.0, 0.1], bound), product], beta);
+            let path = correlation.path(share).unwrap();
+            assert_eq!(path.followed, followed);
+            assert_eq!(path.time < 0.0, !followed);
+            assert_eq!(
+                correlation.log_start(path.time).is_some(),
+                product.1 != down
+            );
+            assert!(correlation.gap(&path.own[0]).abs() < 1e-6);
+            let times = [beta - path.time, path.time];
+            let speed = [0, 1].map(|state| {
+                let [hop, slope] = correlation.along(&path, state, 0.0);
+                assert!(apart(&hop, &path.hop) < 1e-9);
+                assert!(size(&correlation.along(&path, state, 1.0)[1]) < 1e-9);
+                slope.iter().map(|x| x / times[state]).collect::<Vec<_>>()
+            });
+            let sum: Vec<f64> = speed[0].iter().zip(&speed[1]).map(|(a, b)| a + b).collect();
+            assert!(size(&sum) < 1e-6 * size(&speed[0]), "{speed:?}");
         }
     }
 
@@ -361,8 +499,8 @@ mod tests {
     fn a_path_ends_where_its_turning_points_are_at_infinity() {
         let hessian = [-1.0, 0.0, 0.0, 1.0];
         let surfaces = [([1.0, 0.0], hessian), ([-1.0, 0.0], hessian)];
-        assert!(correlation(&surfaces, 1.9 * PI).path_from(0.5).is_some());
-        assert!(correlation(&surfaces, 2.1 * PI).path_from(0.5).is_none());
+        assert!(correlation(&surfaces, 1.9 * PI).path(0.5).unwrap().followed);
+        assert!(correlation(&surfaces, 2.1 * PI).path(0.5).is_err());
     }
 
     /// The crossing point is the lowest one around it while the seam bends up. Otherwise no

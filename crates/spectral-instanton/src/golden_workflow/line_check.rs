@@ -387,7 +387,9 @@ mod tests {
         let barrier = |name: &str, level: f64, parts: [f64; 3]| {
             let reactant = vec![term(0.0618, "x", 2)];
             let product = (1..).zip(parts);
-            let product = product.map(|(power, part)| term(part, "x", power)).collect();
+            let product = product
+                .map(|(power, part)| term(part, "x", power))
+                .collect();
             let own = line(name, reactant, level, product, 1.008, &[1.0]).unwrap();
             own.closing_barrier()
         };

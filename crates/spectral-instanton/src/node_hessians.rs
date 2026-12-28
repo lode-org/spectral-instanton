@@ -391,13 +391,10 @@ fn corners_in(
             .copied()
             .chain(others.map(|n| pieces[*n]))
             .collect();
-        corners.extend(corner_near(
-            course,
-            differences,
-            (&pieces, at),
-            [&others, known],
-            exact,
-        ));
+        // Without the differences at all the other places few may be left that
+        // cross this one.
+        let near = |others| corner_near(course, differences, (&pieces, at), [others, known], exact);
+        corners.extend(near(&others).or_else(|| near(known)));
     }
     (!corners.is_empty()).then(|| corners.into_iter().map(|at| pieces[at]).collect())
 }
@@ -461,7 +458,7 @@ fn corner_near(
     let explained = far * left.min(quiet).max(exact);
     let jumps_are_better = |at: usize, others: usize| {
         let left: Vec<(f64, f64)> = around(at, others, &WINDOWS)
-            .filter_map(|window| Some((window.left_by_jumps()?.0, window.left_by_a_wrong_point()?)))
+            .filter_map(|window| Some((window.left_by_jumps()?.0, window.left_by_wrong_points(1)?)))
             .collect();
         left.iter().all(|(_, wrong)| *wrong > explained)
             && left.iter().any(|(jumps, wrong)| {
@@ -627,19 +624,18 @@ impl<'c> Window<'c> {
         }
     }
 
-    /// What is left without the corner, and with a value of its own for the point
-    /// that costs the most.
-    fn left_by_a_wrong_point(&self) -> Option<f64> {
+    /// What is left without the corner, and with values of their own for the `count`
+    /// neighbours that cost the most.
+    fn left_by_wrong_points(&self, count: usize) -> Option<f64> {
         let alone = |i: usize| -> Vec<f64> {
             let points = 0..self.points.len();
             points.map(|j| f64::from(u8::from(i == j))).collect()
         };
         let mut least: Option<f64> = None;
-        for mut more in self.jumps_of_the_other() {
-            more.push(Vec::new());
-            for i in 0..self.points.len() {
-                *more.last_mut()? = alone(i);
-                let left = self.left(more.iter().cloned())?.0;
+        for other in self.jumps_of_the_other() {
+            for first in 0..=self.points.len().checked_sub(count)? {
+                let wrong = (first..first + count).map(alone);
+                let left = self.left(other.iter().cloned().chain(wrong))?.0;
                 least = Some(least.map_or(left, |least| least.min(left)));
             }
         }
@@ -663,7 +659,8 @@ impl<'c> Window<'c> {
 
     /// Whether jumps of the first derivatives leave [`SHAPE_OF_A_CORNER`] times
     /// less than the course does without them. Jumps at the other corner alone
-    /// may explain all there is, so they are in both.
+    /// may explain all there is, so they are in both. Two wrong neighbours look
+    /// like a corner between them, but values of their own then leave far less.
     fn jumps_explain(&self) -> bool {
         let alone = (self.jumps_of_the_other().into_iter())
             .filter_map(|other| self.left(other))
@@ -677,6 +674,8 @@ impl<'c> Window<'c> {
                     SHAPE_OF_A_CORNER
                 };
                 better * better * least < alone
+                    && (self.left_by_wrong_points(2))
+                        .is_none_or(|wrong| least <= BESIDE_CORNERS * BESIDE_CORNERS * wrong)
             }
             _ => false,
         }

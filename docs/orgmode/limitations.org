@@ -94,7 +94,7 @@ With =determinant = "interpolated"= the Hessians of the determinant are interpol
 
 - Noise in the Hessians is estimated too. The estimate takes it as equally large at every point and at the saddle, and independent between geometries. Noise that changes slowly along the orbit looks like curvature and is not seen.
 - A change of the curvature that is narrower than the spacing of the points is not seen. A surface with a switching function or a seam on the path is an example. =determinant = "direct"= samples every time step.
-- At most two corners of the curvature are found on half an orbit, and none in noise that hides them. The direct determinant then follows, with a warning. It was tested on H + H_2 and two of its isotopologues on BKMP2 from 200 K to 300 K, where both values of =ln κ= differ by less than the bar, at most by =3e-6=.
+- At most two corners of the curvature are found on half an orbit, and none in noise that hides them. The direct determinant then follows, with a warning. It was tested on H + H_2 and three of its isotopologues on BKMP2 from 200 K to 300 K, where both values of =ln κ= differ by less than the bar, at most by =3e-6=.
 - The count of negative directions that gates the rate reads the interpolated Hessians too.
 - It was compared with the direct determinant on H + CH4 from 300 K to 60 K and on the =proton= model from 300 K to 50 K. The two values of =ln κ= differed by less than the bar, at most by =1e-5=. No other molecule and no bent orbit was compared.
 - =strictness = "certified"= refuses it.

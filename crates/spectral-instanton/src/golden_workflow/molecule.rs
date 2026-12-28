@@ -41,11 +41,11 @@ use crate::line::{self, different_rigid_motions, straighten};
 use crate::lower_adiabatic::Local;
 use crate::nonadiabatic_lobatto::{
     harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_rate,
-    lobatto_golden_rule_short_path, lobatto_golden_rule_sparse_rate, LobattoGoldenOrbit,
-    log_rigid_factor, mass_weighted, minimum_offset, na_tst_and_wc_rate, per_root_mass,
-    raised_by_noise, reactant_partition, rigid_part, row_major, CrossingPoint, ElementLengths,
-    LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, NearbyHessians,
-    PathCurvatureOptions, PlacedHessian, ReactantCheck, ReactantWell, RigidSplit, RIGID_FORCE,
+    lobatto_golden_rule_sparse_rate, log_rigid_factor, mass_weighted, minimum_offset,
+    na_tst_and_wc_rate, per_root_mass, raised_by_noise, reactant_partition, rigid_part, row_major,
+    CrossingPoint, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
+    NaTstWcRate, NearbyHessians, PathCurvatureOptions, PlacedHessian, ReactantCheck, ReactantWell,
+    RigidSplit, RIGID_FORCE,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
@@ -116,12 +116,6 @@ const SAME_POINT: f64 = 1e-6;
 /// does not lead to.
 const COOLING: f64 = 1.25;
 const COOLING_STEPS: i32 = 6;
-/// Gradients at every node of the first search for a path with engines. A start that is close
-/// needs about half of them.
-const SHORT_SEARCH: usize = 20;
-/// The same as [`COOLING`] for paths from short searches, which can be farther apart.
-const SHORT_COOLING: f64 = 2.0;
-const SHORT_COOLING_STEPS: i32 = 5;
 /// Largest difference of the Hessians of one state from two sources, by the largest entry.
 const SAME_CURVATURE: f64 = 1e-3;
 /// Largest slope in hartree/bohr along the seam at the lowest crossing of two engines.
@@ -2275,18 +2269,19 @@ impl Molecule {
             ));
         }
         let mut unknown = false;
+        let mut only_quadratic = false;
         let mut other: Option<(f64, &OtherCrossing)> = None;
         for check in quadratic() {
             match &check.integral {
                 Integral::OfOtherCrossing(crossing) => {
                     let ratio = crossing.log_integral - check.leading.log_integral;
-                    let most = other.map_or(ln_certified(FAR_FROM_EXACT), |(most, _)| most.abs());
-                    if ratio.abs() > most {
+                    if other.is_none_or(|(most, _)| ratio.abs() > most.abs()) {
                         other = Some((ratio, crossing));
                     }
                 }
                 Integral::Unknown => unknown = true,
-                Integral::OfPath(_) | Integral::OfQuadraticSurfacesOnly => {}
+                Integral::OfQuadraticSurfacesOnly => only_quadratic = true,
+                Integral::OfPath(_) => {}
             }
         }
         if let Some((ratio, crossing)) = other {
@@ -2300,6 +2295,14 @@ impl Molecule {
                 if energy < 0.0 { "lower" } else { "higher" },
                 ratio / ln_certified(10.0),
             ));
+        }
+        if only_quadratic {
+            warnings.push(
+                "the rate is not checked against the integral over the time, because on the \
+                 harmonic surfaces this integral belongs to a second crossing that the engines do \
+                 not have"
+                    .to_string(),
+            );
         }
         if unknown {
             warnings.push(
@@ -2605,10 +2608,7 @@ struct Start {
 
 impl Start {
     fn of_path(path: &LobattoGoldenRate, beta: f64) -> Self {
-        Self::of_orbit(&path.orbit, beta)
-    }
-
-    fn of_orbit(orbit: &LobattoGoldenOrbit, beta: f64) -> Self {
+        let orbit = &path.orbit;
         Self {
             share: orbit.tau() / beta,
             hop: orbit.hop().to_vec(),
@@ -3068,15 +3068,13 @@ impl<'a> Channel<'a> {
         lobatto_golden_rule_rate(&mut pair, &start.seed(beta), options)
     }
 
-    /// The path of a rate, on the surfaces of the molecule. With engines, `short` is the largest
-    /// number of gradients at every node, for one search only.
+    /// The path of a rate, on the surfaces of the molecule.
     fn search(
         &self,
         start: Start,
         beta: f64,
         coupling: f64,
         options: &LobattoGoldenOptions,
-        short: Option<usize>,
     ) -> Result<LobattoGoldenRate, SiError> {
         let found = match &self.molecule.engines {
             Some(Engines {
@@ -3107,7 +3105,6 @@ impl<'a> Channel<'a> {
                     &PATH_HESSIANS,
                     &mut self.nearby.borrow_mut(),
                     GRADIENT_ERROR,
-                    short,
                 );
                 if near_seed && found.is_err() {
                     lobatto_golden_rule_sparse_rate(
@@ -3117,7 +3114,6 @@ impl<'a> Channel<'a> {
                         &PATH_HESSIANS,
                         &mut self.nearby.borrow_mut(),
                         GRADIENT_ERROR,
-                        short,
                     )
                 } else {
                     found
@@ -3154,73 +3150,9 @@ impl<'a> Channel<'a> {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let found = self.search(start, beta, coupling, options, None)?;
+        let found = self.search(start, beta, coupling, options)?;
         *self.last.borrow_mut() = Some((beta, Start::of_path(&found, beta)));
         Ok(found)
-    }
-
-    /// The path on the surfaces of the engines at `beta` from one short search, without a rate.
-    /// It is a start for the next one.
-    fn short_path(
-        &self,
-        start: Start,
-        beta: f64,
-        coupling: f64,
-        options: &LobattoGoldenOptions,
-    ) -> Option<Start> {
-        let engines = self.molecule.engines.as_ref()?;
-        let [reactant, product] = engines.states.each_ref().map(|engine| EngineSide {
-            engine,
-            zero: engines.zero,
-        });
-        let masses = self.masses.clone();
-        let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta).ok()?;
-        let options = LobattoGoldenOptions {
-            newton_tolerance: self.options(beta).newton_tolerance,
-            ..options.clone()
-        };
-        let orbit = lobatto_golden_rule_short_path(
-            &mut pair,
-            &start.seed(beta),
-            &options,
-            &self.nearby.borrow(),
-            GRADIENT_ERROR,
-            SHORT_SEARCH,
-        );
-        let path = Start::of_orbit(&orbit.ok()?, beta);
-        *self.last.borrow_mut() = Some((beta, path.clone()));
-        Some(path)
-    }
-
-    /// The first path with engines, from short searches.
-    ///
-    /// Far below the crossover temperature the path is far from the one on the quadratic
-    /// surfaces, and a long search from there mostly fails. A path at a higher temperature is
-    /// closer, and it leads to the cold one.
-    fn first_path(
-        &self,
-        beta: f64,
-        coupling: f64,
-        options: &LobattoGoldenOptions,
-    ) -> Option<LobattoGoldenRate> {
-        self.molecule.engines.as_ref()?;
-        let start = self.first_start(beta);
-        if !is_normal(start.share) {
-            return None;
-        }
-        let short = Some(SHORT_SEARCH);
-        if let Ok(found) = self.search(start, beta, coupling, options, short) {
-            return Some(found);
-        }
-        let hotter = |step: i32| beta / SHORT_COOLING.powi(step);
-        let path = |start, beta| self.short_path(start, beta, coupling, options);
-        let warm = (1..=SHORT_COOLING_STEPS)
-            .find(|step| path(self.first_start(hotter(*step)), hotter(*step)).is_some())?;
-        for step in (1..warm).rev() {
-            path(self.next_start(hotter(step))?, hotter(step))?;
-        }
-        let start = self.next_start(beta)?;
-        self.search(start, beta, coupling, options, short).ok()
     }
 
     /// `ln` of the factor of the rigid motions that the flux of a path has. The molecule turns
@@ -3404,7 +3336,7 @@ impl<'a> Channel<'a> {
             // The path at `beta` is a start too, but not a good one where it changes fast.
             let mut starts = self.closed_start(beta).into_iter().chain([start.clone()]);
             let path =
-                starts.find_map(|start| self.search(start, beta, coupling, &options, None).ok())?;
+                starts.find_map(|start| self.search(start, beta, coupling, &options).ok())?;
             Some(internal(&path, beta))
         };
         let (Some(colder), Some(hotter)) = (log(MEAN_ENERGY_STEP), log(-MEAN_ENERGY_STEP)) else {
@@ -3535,15 +3467,6 @@ impl ThermalPaths for Channel<'_> {
         let last = self.next_start(beta);
         let first = || self.solve(self.first_start(beta), beta, coupling, options);
         let alone = last.is_none();
-        let short = if alone {
-            self.first_path(beta, coupling, options)
-        } else {
-            None
-        };
-        if let Some(found) = short {
-            self.require_symmetry(&found)?;
-            return Ok(found);
-        }
         let mut found = match last {
             Some(last) => self
                 .solve(last, beta, coupling, options)
@@ -3792,6 +3715,43 @@ mod tests {
         }
     }
 
+    /// The turn onto the crossing point changes with the geometry, but the turned atoms are
+    /// linear in the internal coordinates, so the projected Hessian is the second derivative.
+    #[test]
+    fn a_state_in_internal_coordinates_has_its_own_derivatives() {
+        let molecule = pyramid([LIGHT, LIGHT, HEAVY], true);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let q: Vec<f64> = [31.0, -24.0, 18.0, 27.0, -15.0, 22.0].to_vec();
+        let turn = [[0.36, 0.48, -0.8], [-0.8, 0.6, 0.0], [0.48, 0.64, 0.6]];
+        let mut x = turned_vector(&turn, &channel.geometry(&q));
+        x.iter_mut().for_each(|x| *x += 0.7);
+        let farthest = distance(&channel.geometry(&q), &molecule.crossing);
+        assert!(farthest > 0.5, "{farthest}");
+        for state in [0, 1] {
+            let there = molecule.second_order(state, &x).unwrap();
+            let (place, own) = channel.reduced(&x, &there).unwrap();
+            assert!(distance(&place, &q) < 1e-8, "{place:?}");
+            let step = 0.05;
+            for k in 0..q.len() {
+                let [up, down] = [step, -step].map(|step| {
+                    let mut moved = q.clone();
+                    moved[k] += step;
+                    let geometry = channel.geometry(&moved);
+                    let (energy, gradient) = springs(&geometry, state == 1);
+                    let slope = per_root_mass(&gradient, &channel.masses);
+                    (energy, channel.along_internal(&slope))
+                });
+                let slope = (up.0 - down.0) / (2.0 * step);
+                assert!((slope - own.gradient[k]).abs() < 1e-7, "{k} {slope}");
+                for l in 0..q.len() {
+                    let bend = (up.1[l] - down.1[l]) / (2.0 * step);
+                    let own = own.hessian[k * q.len() + l];
+                    assert!((bend - own).abs() < 1e-8, "{k} {l} {bend} {own}");
+                }
+            }
+        }
+    }
+
     /// The path of the engines is free in space and has the rigid motions in its determinant.
     /// On the quadratic surfaces they are taken out before. Both agree while the path is short.
     #[test]
@@ -3902,7 +3862,7 @@ mod tests {
             let beta = 1.0 / (KB_HARTREE * temperature);
             channel.closed_start(beta).is_some_and(|start| {
                 channel
-                    .search(start, beta, 1e-4, &channel.options(beta), None)
+                    .search(start, beta, 1e-4, &channel.options(beta))
                     .is_ok()
             })
         };
@@ -4852,9 +4812,19 @@ mod tests {
             assert!(warning.contains("10^"), "{warning}");
             assert_eq!(row.harmonic_ratio_to_exact, None);
         }
-        assert_eq!(only.warning, None);
-        let [second, only] = [second, only].map(|row| row.ln_rate.unwrap());
+        assert_eq!(only.status, "ok", "{:?}", only.refusal);
+        assert_eq!(only.harmonic_ratio_to_exact, None);
+        assert_eq!(only.correlation_return, None);
+        let warning = only.warning.unwrap();
+        assert!(warning.contains("engines do not have"), "{warning}");
+        let [second, only] = [second.ln_rate, only.ln_rate].map(Option::unwrap);
         assert!((second - only).abs() < 1e-3, "{second} {only}");
+
+        let energy = pyramid_with([LIGHT; 3], closed, true).energy_row(5.0, None, 1e-4);
+        assert_ne!(energy.status, "refused", "{:?}", energy.refusal);
+        assert_eq!(energy.ln_error, None);
+        let warning = energy.warning.unwrap();
+        assert!(warning.contains("engines do not have"), "{warning}");
     }
 
     /// The integral at the temperature of the path is not the one of a row at an energy.

@@ -116,7 +116,7 @@ These are the rates $\log_{10}(k \beta \hbar)$ on the lower surface for bath S3 
 |                   1.3 |              -1.923 |    -1.083 |
 |                   4.2 |              -1.031 |    -0.301 |
 
-The error then has the whole change of the rate against that without the fast modes, in =fast_modes=. More rows are refused for it: with all modes neither row of this table has a joined rate. A refused row still has =log10_lower_surface= where that is known. For the baths of the two sections below, 3 of 254 exact rates are outside the error bars with this key, and none without it. The rate is up to 2.8 times too large with it, and up to 2.1 times without.
+The error then has the whole change of the rate against that without the fast modes, in =fast_modes=. More rows are refused for it: with all modes neither row of this table has a joined rate. A refused row still has =log10_lower_surface= where that is known. For the baths of the two sections below, 5 of 310 exact rates are outside the error bars with this key, and none of 317 without it. The rate is up to 2.5 times too large with it, and up to 2.3 times without.
 
 ** The error
 =log10_error= is an estimate of the whole error, and no bound. =errors= has its parts, which add up in squares:
@@ -246,7 +246,7 @@ masses_amu = [12.0, 15.9949146, 1.00782503, 1.00782503, 1.00782503]
 coupling_cm1 = 40.8
 #+end_src
 
-$k_\mathrm{GR}$ is the rate of the golden-rule command, with the rotation of the molecule, all equivalent crossings and the noise of the forces. So the limit of a weak coupling is that rate. The coupling is the same at every geometry.
+$k_\mathrm{GR}$ is the rate of the golden-rule command, with the rotation of the molecule, all equivalent crossings and the noise of the forces. So the limit of a weak coupling is that rate. The coupling is the same at every geometry. States from potlibc have one that changes, and the command refuses them.
 
 The rate on the lower surface needs both states at thousands of geometries, too many for an engine. The command makes a smooth state from a few Hessians for it:
 
@@ -255,7 +255,7 @@ The rate on the lower surface needs both states at thousands of geometries, too 
 - The engine is then asked for energies and forces along the path, half way to the minimum and at the saddle of the lower surface for each coupling. Where the smooth state is off by more than 0.02 $k_B T$, it gets a Hessian there too, up to 24 at one temperature.
 - The smooth states give only the change $k(\Delta) / k_\mathrm{GR}(\Delta)$ of the rate. They have a golden rule of their own, and =effective_over_engine= compares it with that of the engine. What it is off by and what is left at the tested places is =effective_states= in =errors=. It counts with the share of the lower surface.
 
-Isotopes can make several kinds of crossings. Each kind has its own rate, and these add up. The other fields of such a row are those of the fastest kind. A row is refused when one kind is.
+Isotopes can make several kinds of crossings. Each kind has its own rate, and these add up. The parts of the error are the means of the kinds, weighted with their rates. The golden rule and the rates on the lower surface and of the mean-field theory are sums too, and the other fields of such a row are those of the fastest kind. A row is refused when one kind is.
 
 *A bath as a molecule has its exact rates.* An engine for the test turns and moves the 15 vibrations of the bath above as a molecule of seven atoms. The rates are within 0.004 in $\log_{10}$ of those of the bath itself, so the exact ones are within 0.03 and inside all error bars.
 
@@ -299,7 +299,7 @@ A row has no rate when one of the limits is missing or the error is too large. =
 
 In the second set above 10 of the 65 rows have no rate, all at couplings from 1.3 $k_B T$ on. Four of them had one without the fast modes, and the exact rate was outside all four error bars. In the third set 9 of 65 have none, 7 of them because of a barrier below 2 $k_B T$.
 
-=log10_golden_rule= stays in the row when it is known. It is no substitute for the rate at such a coupling. A file of diabatic states with more than one crossing, or with more than one minimum of the reactant, cannot be used.
+=log10_golden_rule= stays in the row when it is known, for a molecule with all kinds of crossings. It is no substitute for the rate at such a coupling. A file of diabatic states with more than one crossing, or with more than one minimum of the reactant, cannot be used.
 
 ** Report
 The exit status and the first fields are those of the other models below, and =states= and =molecule= are those of the golden-rule command. The rates are $k$ and not $k Z_R$.

@@ -67,6 +67,9 @@ const LARGE_GROWTH_ERROR: f64 = 0.2;
 /// [`GeneralizedNaRate::return_excess`] above which a row has a warning.
 const LARGE_RETURN_EXCESS: f64 = 0.05;
 
+/// Logarithm of the growth from which a rate over a low barrier is that of the transmission.
+const LEAST_GROWTH: f64 = 0.05;
+
 /// `rate_error` of a rate over a low barrier above which the row is only `approximate`.
 const LARGE_ERROR: f64 = 0.5;
 
@@ -838,11 +841,16 @@ struct OverLowBarrier {
     taken: Option<LowBarrierRate>,
     /// The rate that is not taken over the one that is, when they differ by more than both errors.
     other_ratio: Option<f64>,
+    /// Least error of `ln(rate_zr)`, by the distance of the two rates.
+    distance: Option<f64>,
     /// Why the row has no rate.
     refusal: Option<Refusal>,
 }
 
-/// Of the transmission and `found` the row takes the rate with the smaller error. A dividing
+/// The transmission has every order of the coupling, and the other rates start from the golden
+/// rule and lose their precision without a sign of it. So a row takes the transmission where the
+/// higher orders change the golden rule by more than [`LEAST_GROWTH`]. Elsewhere it takes the rate
+/// with the smaller error, and this error is at least the distance of both rates. A dividing
 /// surface at a given place keeps its own rate.
 fn over_a_low_barrier(
     model: &Model,
@@ -892,10 +900,12 @@ fn over_a_low_barrier(
     };
     let ratio = low.rate_zr / rate.rate_zr;
     let apart = ln_certified(ratio).abs() > low.error() + rate.relative_error();
-    let better = low.error() < rate.relative_error();
+    let strong = (rate.growth).is_some_and(|growth| ln_certified(growth).abs() > LEAST_GROWTH);
+    let better = strong || low.error() < rate.relative_error();
     OverLowBarrier {
         taken: better.then_some(low),
         other_ratio: apart.then_some(if better { 1.0 / ratio } else { ratio }),
+        distance: (apart || !strong).then(|| ln_certified(ratio).abs()),
         refusal: None,
     }
 }
@@ -912,6 +922,7 @@ fn row(
     let OverLowBarrier {
         taken: low,
         other_ratio,
+        distance,
         refusal: no_rate,
     } = over_a_low_barrier(model, beta, delta, options, &found);
     let References {
@@ -930,11 +941,9 @@ fn row(
         .or(low.map(|low| low.rate_zr));
     let rate_error = solved.map(GeneralizedNaRate::relative_error);
     let rate_error = rate_error.or(low.map(|low| low.error()));
-    // The error then reaches the other rate.
-    let apart = other_ratio.map(|ratio| ln_certified(ratio).abs());
-    let rate_error = rate_error.map(|error| apart.map_or(error, |apart| error.max(apart)));
-    let doubtful =
-        (low.is_some() || apart.is_some()) && rate_error.is_some_and(|error| error > LARGE_ERROR);
+    let rate_error = rate_error.map(|error| error.max(distance.unwrap_or(0.0)));
+    let doubtful = (low.is_some() || distance.is_some())
+        && rate_error.is_some_and(|error| error > LARGE_ERROR);
     let with_path = solved.filter(|rate| rate.path_refusal.is_none());
     let of_path = |value: fn(&GeneralizedNaRate) -> f64| {
         with_path.map(value).filter(|value| value.is_finite())

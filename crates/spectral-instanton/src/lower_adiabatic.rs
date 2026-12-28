@@ -977,4 +977,17 @@ mod tests {
         let expected = -3.0 * 0.02 / beta;
         assert!((rest.anharmonic / expected - 1.0).abs() < 1e-3);
     }
+
+    /// Well above the crossover and for a high barrier it is the factor of a parabola. A thin and
+    /// low barrier lets half of all particles pass, from the energy of the well on.
+    #[test]
+    fn the_transmission_over_a_low_barrier_has_its_limits() {
+        for ratio in [0.1, 0.5] {
+            let expected = (PI * ratio / (PI * ratio).sin()).ln();
+            let found = low_ln_kappa(ratio, 60.0).unwrap();
+            assert!((found - expected).abs() < 1e-6, "{ratio}: {found}");
+        }
+        let found = low_ln_kappa(1e4, 1.0).unwrap();
+        assert!((found - (1.0 - 2.0_f64.ln())).abs() < 1e-3, "{found}");
+    }
 }

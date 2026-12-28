@@ -7979,11 +7979,11 @@ fn observed_rate<P: Pes>(
         }
     };
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
+    let orbit = with_own_rotor(pes, system, beta, options, orbit)?;
     let mut accuracy = options.accuracy()?;
     if let Some(noise) = orbit.force_noise {
         accuracy.target = noise.target;
     }
-    let orbit = with_own_rotor(pes, system, beta, options, orbit)?;
     let tol = accuracy.share();
     let mut sector_options = sector_options;
     if options.estimate.fairgrieve_jepson {
@@ -8042,6 +8042,7 @@ fn with_own_rotor<P: Pes>(
         return Ok(orbit);
     }
     options.curvature = ColdCurvature::Surface;
+    let accuracy = options.accuracy()?;
     let (own, _) = correct_seeded_orbit(
         pes,
         system,
@@ -8050,9 +8051,10 @@ fn with_own_rotor<P: Pes>(
         orbit.point.k_count,
         orbit.point.map,
         beta,
-        options.accuracy()?,
+        accuracy,
         SEEDED_RETRIES,
         ColdRotors::Any,
+        noise::Known::after(accuracy, orbit.force_noise),
     )?;
     let total = |a: u64, b: u64| {
         a.checked_add(b)
@@ -8860,6 +8862,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
         options.accuracy()?,
         SEEDED_RETRIES,
         options.rotors,
+        noise::Known::default(),
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     Ok(ChirpedOrbit {
@@ -8897,6 +8900,7 @@ fn correct_seeded_rate<P: Pes>(
         accuracy,
         1,
         ColdRotors::Same,
+        noise::Known::default(),
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     finish(
@@ -8934,6 +8938,7 @@ fn correct_seeded_orbit<P: Pes>(
     accuracy: Accuracy,
     attempts: usize,
     rotors: ColdRotors,
+    noise: noise::Known,
 ) -> Result<(ColdOrbit, f64), SiError> {
     let d = system.masses.len();
     if system.x_ts.len() != d || d == 0 {
@@ -8984,7 +8989,10 @@ fn correct_seeded_orbit<P: Pes>(
         last_system_norm: 0.0,
         last_krylov_solver: None,
         solve_guess: None,
-        linear: Linear::default(),
+        linear: Linear {
+            noise,
+            ..Linear::default()
+        },
         principal_axes: false,
         carry: false,
         reference: None,
@@ -9067,7 +9075,7 @@ fn correct_seeded_orbit<P: Pes>(
         let fine = machine.local(&lifted)?;
         let coarse = lift(&corrected.local.rq, corrected.point.k_count, d, k_new);
         let shift = sup_abs_diff(&fine.rq, &coarse)?;
-        if shift <= target {
+        if shift <= machine.above_noise(target, Some(lifted.coeff.len())) {
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, strict)?;
             break;
         }
@@ -9110,6 +9118,7 @@ fn correct_seeded_orbit<P: Pes>(
     let newton_steps = machine.newton_steps;
     let newton = machine.newton.clone();
     let rotor = machine.rotor.clone();
+    let force_noise = machine.linear.noise.lifted();
     drop(machine);
     let orbit = ColdOrbit {
         saddle,
@@ -9127,7 +9136,7 @@ fn correct_seeded_orbit<P: Pes>(
         newton_steps,
         newton,
         rung_lams: Vec::new(),
-        force_noise: None,
+        force_noise,
     };
     Ok((orbit, tol))
 }
@@ -13691,7 +13700,8 @@ fn kind_behind_noise(
         return Ok(kind);
     }
     let by_noise = kind == RotorKind::Nonlinear;
-    let within = moments[0] <= aside.moment.max(STRAIGHT * saddle.least);
+    let by_a_soft_bend = aside.moment_of_a_soft_bend(saddle.least, masses);
+    let within = moments[0] <= aside.moment.max(by_a_soft_bend).max(STRAIGHT * saddle.least);
     if by_noise
         && !within
         && shape_behind_noise(path, aside.distance, &[aside.bend])? != Shape::Straight
@@ -35877,8 +35887,9 @@ pub(crate) mod tests {
         };
         assert!(piece(&orbit(2.0e-4), 1.0e-10)?.value < -6.0);
         // The first is hidden by noise. The second has less than a millionth of
-        // the saddle's moment, as a search leaves it beside a straight orbit.
-        for (by, moment) in [(2.0e-4, 1.0e-7), (6.0e-5, 1.0e-10)] {
+        // the saddle's moment, as a search leaves it beside a straight orbit. The
+        // third is as far off as noise moves an orbit that is about to bend.
+        for (by, moment) in [(2.0e-4, 1.0e-7), (6.0e-5, 1.0e-10), (2.0e-4, 1.0e-8)] {
             let refusal = piece(&orbit(by), moment).expect_err("the orbit is straight");
             assert!(refusal.to_string().contains("rotor rank"), "{refusal}");
         }

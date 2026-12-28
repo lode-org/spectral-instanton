@@ -103,6 +103,14 @@ impl Known {
         }
     }
 
+    /// What a search knows after another one that found this noise.
+    pub(super) fn after(asked: Accuracy, found: Option<ForceNoise>) -> Self {
+        Self {
+            found,
+            ..Self::new(asked)
+        }
+    }
+
     /// The noise that has lifted the target.
     pub(super) fn lifted(&self) -> Option<ForceNoise> {
         let asked = self.asked?.target;
@@ -180,6 +188,18 @@ impl Aside {
             bend,
             moment: (NOISE_MARGIN * moved).powi(2),
         })
+    }
+
+    /// The moment that noise makes where the orbit is about to bend. Its curvature
+    /// against the bend is zero there. What holds it is the quartic part, which gives
+    /// a bend `y` the force `λ y³ / 2L²` when the curvature `λ` ends at the distance
+    /// `L`. That is the bend of the saddle, whose moment is `saddle`, and 1 bohr
+    /// where the saddle is straight.
+    pub(super) fn moment_of_a_soft_bend(&self, saddle: f64, masses: &[f64]) -> f64 {
+        let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
+        let end = if saddle > 0.0 { saddle } else { lightest };
+        let moved = self.distance * lightest.sqrt();
+        (2.0 * moved * end).cbrt().powi(2)
     }
 }
 
@@ -316,19 +336,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// Add an error of the typical `size` to every component of the gradient at `x`.
+    pub(crate) fn add_noise(x: &[f64], gradient: &mut [f64], size: f64, seed: u32) {
+        let at: f64 = (x.iter().zip(2_u32..))
+            .map(|(x, i)| 1.0e6 * x * f64::from(i).sqrt())
+            .sum();
+        for (g, i) in gradient.iter_mut().zip(1_u32..) {
+            let phase = f64::from(seed) * f64::from(i + 2).sqrt();
+            *g += size * 2.0_f64.sqrt() * (at * f64::from(i) + phase).sin();
+        }
+    }
+
     impl Pes for NoisyForces {
         fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
             let mut made = self.well.evaluate(xs, n, d, deriv);
             if let Some(gradient) = &mut made.gradient {
                 self.gradients += n;
                 for (x, g) in xs.chunks_exact(d).zip(gradient.chunks_exact_mut(d)) {
-                    let at: f64 = (x.iter().zip(2_u32..))
-                        .map(|(x, i)| 1.0e6 * x * f64::from(i).sqrt())
-                        .sum();
-                    for (g, i) in g.iter_mut().zip(1_u32..) {
-                        let phase = f64::from(self.seed) * f64::from(i + 2).sqrt();
-                        *g += self.size * 2.0_f64.sqrt() * (at * f64::from(i) + phase).sin();
-                    }
+                    add_noise(x, g, self.size, self.seed);
                 }
             }
             made

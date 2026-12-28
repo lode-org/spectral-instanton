@@ -324,6 +324,7 @@ impl TimeMetric {
 mod tests {
     use super::super::super::found_or_on_the_surface;
     use super::*;
+    use crate::cold::noise::tests::add_noise;
     use crate::orbit_hessians::Missed;
     use crate::pes::PesDeriv;
 
@@ -371,6 +372,8 @@ mod tests {
     struct Row {
         first: f64,
         second: f64,
+        /// Typical error of a component of the gradient in hartree/bohr.
+        noise: f64,
     }
 
     const PAIRS: [(usize, usize); 3] = [(0, 1), (1, 2), (0, 2)];
@@ -379,10 +382,12 @@ mod tests {
         const BENDS: Self = Self {
             first: 0.02,
             second: -0.046,
+            noise: 0.0,
         };
         const STRAIGHTENS: Self = Self {
             first: -0.01,
             second: 0.05,
+            noise: 0.0,
         };
 
         fn saddle(&self) -> [f64; 9] {
@@ -488,7 +493,11 @@ mod tests {
     impl Pes for Row {
         fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, deriv: u8) -> PesDeriv {
             let all: Vec<_> = (xs.chunks_exact(n_dof))
-                .map(|x| self.at(x, &[0.0; 9]))
+                .map(|x| {
+                    let mut at = self.at(x, &[0.0; 9]);
+                    add_noise(x, &mut at.1, self.noise, 1);
+                    at
+                })
                 .collect();
             PesDeriv {
                 energy: all.iter().map(|at| at.0).collect(),
@@ -522,6 +531,25 @@ mod tests {
             assert!((found - log_kappa).abs() < 1e-3, "{ratio}: {found}");
             let moved = moved.expect("another shape");
             assert!((moved - shift).abs() < 0.02, "{ratio}: {moved}");
+        }
+        Ok(())
+    }
+
+    /// The search for the orbit with its own rotations knows the noise that the one
+    /// before it has found.
+    #[test]
+    fn noise_leaves_an_orbit_of_another_shape_its_rate() -> Result<(), SiError> {
+        for ratio in [1.3, 1.5, 1.8] {
+            let clean = Row::STRAIGHTENS.rate(ratio, ColdRotors::Any)?.0;
+            for noise in [1.0e-7, 1.0e-6] {
+                let noisy = Row {
+                    noise,
+                    ..Row::STRAIGHTENS
+                };
+                let rate = noisy.rate(ratio, ColdRotors::Any)?.0;
+                let error = (rate.log_kappa - clean.log_kappa).abs();
+                assert!(error <= rate.bar, "{ratio}, {noise:e}: {error:.1e} {:.1e}", rate.bar);
+            }
         }
         Ok(())
     }

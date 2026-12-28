@@ -414,6 +414,111 @@ fn paths_that_merge_next_to_a_barrier_have_a_warning_and_the_rate_of_the_integra
     }
 }
 
+/// Two wells with a barrier between them and one after them, behind which the state goes on
+/// almost flat for a short way. The barrier between the wells is low or high.
+fn two_wells_on_one_side(high: bool, crossing: f64) -> Model {
+    let (reactant, wells) = if high {
+        let powers = [
+            0.030_326_756_068_638,
+            0.018_343_244_280_134,
+            -0.008_419_581_821_987,
+            -0.012_926_374_162_946,
+            0.003_187_997_000_558,
+            0.004_087_175_641_741,
+            0.000_681_195_940_290,
+        ];
+        (powers, json!([[-3.4], [-1.0]]))
+    } else {
+        let powers = [
+            0.015_650_028_665_298,
+            0.016_221_599_393_829,
+            -0.010_591_575_428_388,
+            -0.011_798_127_031_653,
+            0.003_404_258_114_547,
+            0.004_357_450_386_621,
+            0.000_825_274_694_436,
+        ];
+        (powers, json!([[-2.6], [-1.2]]))
+    };
+    let energy = reactant.iter().rev().fold(0.0, |sum, c| sum * crossing + c);
+    let parts = reactant[1..].iter().zip(1..);
+    Model {
+        coordinates: json!(["x"]),
+        reactant: std::iter::once(constant(reactant[0]))
+            .chain(parts.map(|(c, power)| term(*c, "x", power)))
+            .collect(),
+        product: vec![constant(energy + 0.08 * crossing), term(-0.08, "x", 1)],
+        coupling: vec![constant(4e-4)],
+        minima: wells,
+        crossings: json!([[crossing]]),
+    }
+}
+
+/// The paths of the low barrier lie above it, and those of the high barrier just below and just
+/// above it. The integral counted both wells there and was 1.5 times too large.
+#[test]
+fn wells_without_a_barrier_between_them_count_once() {
+    for (name, high, crossing, betas) in [
+        ("one-side-low", false, 0.2, [1000.0, 1250.0]),
+        ("one-side-high", true, 0.35, [800.0, 1000.0]),
+    ] {
+        let model = two_wells_on_one_side(high, crossing);
+        let report = model.run(name, &[BARRIER_MASS], &betas.map(temperature));
+        for row in report["results"].as_array().unwrap() {
+            assert_eq!(row["status"], "ok", "{row}");
+            assert!(!warns_of_merging_paths(row), "{row}");
+            let ratio = number(row, "integral_over_leading");
+            assert!((ratio - 1.0).abs() < 0.03, "{row}");
+        }
+    }
+}
+
+/// The harmonic partition function of the wells is 1.21 times too small. The rate was 1.88 times
+/// the exact one with both wells above the barrier.
+#[test]
+fn paths_that_merge_behind_two_wells_have_the_rate_of_one_integral() {
+    let model = two_wells_on_one_side(true, 0.9);
+    let report = model.run("one-side-merging", &[BARRIER_MASS], &[temperature(1250.0)]);
+    let row = &report["results"][0];
+    assert!(warns_of_merging_paths(row), "{row}");
+    let ratio = number(row, "rate_per_s") / number(row, "exact_rate_per_s");
+    assert!((ratio / 1.21 - 1.0).abs() < 0.1, "{row}");
+}
+
+/// The low barrier is 1.1 `k_B T` above the higher well at 316 K and 0.5 at 789 K. The harmonic
+/// partition function is 0.80 and 0.88 times the exact one there. A row with an exact rate has no
+/// need of this warning.
+#[test]
+fn two_wells_that_a_low_barrier_hardly_separates_have_a_warning() {
+    let betas = [1000.0, 400.0].map(temperature);
+    let warns = |row: &Value| {
+        let warning = row["warning"].as_str().unwrap_or_default();
+        warning.contains("two wells of the reactant have a barrier of only")
+    };
+    for (high, expected) in [(false, [true, true]), (true, [false, false])] {
+        let mut model = two_wells_on_one_side(high, 0.2);
+        let one = model.run(&format!("near-wells-one-{high}"), &[BARRIER_MASS], &betas);
+        model.coordinates = json!(["x", "y"]);
+        model.reactant.push(term(0.1, "y", 2));
+        model.product.push(term(0.1, "y", 2));
+        let wells = model.minima.as_array().unwrap().iter();
+        model.minima = wells.map(|x| json!([x[0], 0.0])).collect();
+        model.crossings = json!([[0.2, 0.0]]);
+        let two = model.run(
+            &format!("near-wells-two-{high}"),
+            &[BARRIER_MASS, 2.0],
+            &betas,
+        );
+        for (row, expected) in expected.into_iter().enumerate() {
+            let [one, two] = [&one, &two].map(|report| &report["results"][row]);
+            assert!(!warns(one), "{one}");
+            assert_eq!(warns(two), expected, "{two}");
+        }
+        // The quantum of the higher well is 3.6 to 4.6 `k_B T` at 316 K.
+        assert_eq!(two["results"][0]["status"] == "ok", high, "{two}");
+    }
+}
+
 /// The lines are then not the paths, so the rate stays that of the paths.
 #[test]
 fn paths_that_merge_in_two_coordinates_have_a_warning_only() {

@@ -5,7 +5,7 @@
 //! the product add to it. Engines have no closed form, and there the paths alone give the leading
 //! order at the time where the whole integrand is smallest.
 
-use super::super::correlation::{Behaviour, Correlation, FreeRotation};
+use super::super::correlation::{Behaviour, Correlation, FreeRotation, Settled};
 use super::super::hop_time::{hop_time, reached, Lifted, Polynomial};
 use super::*;
 use crate::spectral::inertia_tensor;
@@ -49,8 +49,6 @@ pub(super) struct Beyond {
     pub returned: Option<f64>,
     /// Whether the rate has every later pass.
     pub settled: bool,
-    /// Whether the product of the engines falls apart, so that nothing comes back.
-    pub apart: bool,
     /// Standard deviation of the logarithm of the rate by the noise of all paths. `None` for
     /// the instanton alone and without noise.
     pub deviation: Option<f64>,
@@ -162,7 +160,6 @@ impl Channel<'_> {
             first_pass: error,
             returned: None,
             settled: false,
-            apart: false,
             deviation: None,
             lift: None,
             wall_unknown: false,
@@ -180,7 +177,6 @@ impl Channel<'_> {
         points: &[Lifted],
         check: &Check,
         beta: f64,
-        cost: &mut Cost,
     ) -> Beyond {
         if !check.returns() {
             return beyond;
@@ -191,28 +187,28 @@ impl Channel<'_> {
             beyond.error = None;
             return beyond;
         }
-        // The harmonic surface of a product that only pushes can still hold the molecule.
-        beyond.apart = self.falls_apart(check, cost);
-        if !beyond.apart {
-            let later = || -> Option<f64> {
-                let (correlation, time) = self.fixed_correlation(beta)?;
-                let rotation = self.free_rotation()?;
-                let change = |turning: Option<&Polynomial>| -> Option<f64> {
-                    let one = Carried::new(&correlation, time, turning)?;
-                    let all = one.correlation.log_settled(one.time, &rotation)?;
-                    Some((all.log - one.behaviour.log_integral?).abs() + all.spread)
-                };
-                let fixed = change(None)?;
-                match beyond_harmonic(points, &correlation).filter(|_| points.len() > 1) {
-                    Some(turning) => Some(fixed.max(change(Some(&turning))?)),
-                    None => Some(fixed),
-                }
+        let later = || -> Option<f64> {
+            let (correlation, time) = self.fixed_correlation(beta)?;
+            let rotation = self.free_rotation()?;
+            let change = |turning: Option<&Polynomial>| -> Option<f64> {
+                let one = Carried::new(&correlation, time, turning)?;
+                let all = one.correlation.log_settled(one.time, &rotation);
+                let all = all.filter(Settled::is_settled)?;
+                // The rate has the leading order or the first integral of the paths.
+                let first = [one.behaviour.log_leading?, one.behaviour.log_integral?];
+                let furthest = first.map(|first| (all.log - first).abs());
+                Some(furthest[0].max(furthest[1]) + all.spread)
             };
-            beyond.error = beyond
-                .error
-                .zip(later())
-                .map(|(first, later)| first + later);
-        }
+            let fixed = change(None)?;
+            match beyond_harmonic(points, &correlation).filter(|_| points.len() > 1) {
+                Some(turning) => Some(fixed.max(change(Some(&turning))?)),
+                None => Some(fixed),
+            }
+        };
+        beyond.error = beyond
+            .error
+            .zip(later())
+            .map(|(first, later)| first + later);
         beyond
     }
 
@@ -238,10 +234,7 @@ impl Channel<'_> {
             .flatten()
             .into_iter()
             .chain([Start::of_path(path, beta)]);
-        starts.find_map(|start| {
-            self.lifted(lift, start, beta, coupling, &options, None)
-                .ok()
-        })
+        starts.find_map(|start| self.lifted(lift, start, beta, coupling, &options).ok())
     }
 
     /// The rate beyond the instanton. A refusal says that the molecule has no rate, because it
@@ -252,13 +245,12 @@ impl Channel<'_> {
         check: &Check,
         beta: f64,
         coupling: f64,
-        cost: &mut Cost,
     ) -> Result<Beyond, NoResult> {
         let log_coupling = ln_certified(coupling.abs());
         let mut calls = SurfaceCalls::default();
         let Some(first) = Lifted::of_path(path, 0.0, beta, log_coupling) else {
             let alone = self.beyond_one_path(None, check, beta);
-            return Ok(self.with_later_passes(alone, &[], check, beta, cost));
+            return Ok(self.with_later_passes(alone, &[], check, beta));
         };
         let fixed = self.fixed_correlation(beta);
         // The whole integral of the surfaces themselves, where it belongs to this path.
@@ -348,12 +340,12 @@ impl Channel<'_> {
                 others.map_or(moved, |far| moved.min((far.log - found.log).abs()))
             });
         }
-        let mut alone = || {
+        let alone = || {
             let alone = Beyond {
                 calls,
                 ..self.beyond_one_path(Some(&first), check, beta)
             };
-            Ok(self.with_later_passes(alone, &points[..1], check, beta, cost))
+            Ok(self.with_later_passes(alone, &points[..1], check, beta))
         };
         // One estimate alone says nothing about its error.
         let Some(found) = found.filter(|_| own.is_some() || change.is_finite()) else {
@@ -363,19 +355,33 @@ impl Channel<'_> {
         let log = found.log - first.log;
         if own.is_none() {
             let error = numerical + LEFT * log.abs();
+            // Few paths can say less than the harmonic surfaces. The error of these then has the
+            // difference to the paths too.
+            let harmonic = || self.beyond_one_path(Some(&first), check, beta);
+            let other = (error >= LARGE_ERROR).then(harmonic).and_then(|other| {
+                let wide = other.error?.max((other.log - log).abs());
+                (wide < error).then_some(Beyond {
+                    error: Some(wide),
+                    first_pass: Some(wide),
+                    calls,
+                    ..other
+                })
+            });
+            if let Some(other) = other {
+                return Ok(self.with_later_passes(other, &points[..1], check, beta));
+            }
             let beyond = Beyond {
                 log,
                 error: Some(error),
                 first_pass: Some(error),
                 returned: None,
                 settled: false,
-                apart: false,
                 deviation: deviation_by_paths(points, drawn),
                 lift: None,
                 wall_unknown: false,
                 calls,
             };
-            return Ok(self.with_later_passes(beyond, points, check, beta, cost));
+            return Ok(self.with_later_passes(beyond, points, check, beta));
         }
         let (Some(carried), Some((correlation, time))) = (carried(points), own) else {
             return alone();
@@ -398,7 +404,6 @@ impl Channel<'_> {
             first_pass: Some(numerical + turned),
             returned,
             settled: false,
-            apart: false,
             deviation: None,
             lift: None,
             wall_unknown: false,
@@ -410,10 +415,13 @@ impl Channel<'_> {
             return Ok(beyond);
         }
         // The turning shifts the energy of the product, and with it the phase of every later pass.
+        // The files say this shift to first order only, so an integral that settles with or without
+        // it is a rate, whose error has what the other one leaves open.
         let all = self.free_rotation().and_then(|rotation| {
             let [own, fixed] =
                 [&carried, &fixed].map(|one| one.correlation.log_settled(one.time, &rotation));
-            own.zip(fixed)
+            let both = own.zip(fixed);
+            both.filter(|(own, fixed)| own.is_settled() || fixed.is_settled())
         });
         match all {
             Some((own, fixed)) => {
@@ -436,16 +444,6 @@ impl Channel<'_> {
             None => beyond.error = returned.map(|share| numerical + turned + share),
         }
         Ok(beyond)
-    }
-
-    /// Whether the product of an engine falls apart although its harmonic surface brings the
-    /// molecule back. The surface of a product that only pushes can still hold it.
-    pub(super) fn falls_apart(&self, check: &Check, cost: &mut Cost) -> bool {
-        check.returns()
-            && self.molecule.engines.as_ref().is_some_and(|engines| {
-                let masses = coordinate_masses(&self.molecule.masses_amu);
-                engines.product_falls_apart(&self.molecule.crossing, &masses, cost)
-            })
     }
 
     /// The rotation with each state at the bottom of its bound vibrations.

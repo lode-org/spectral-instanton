@@ -246,7 +246,14 @@ fn a_row_without_a_useful_error_is_refused() {
         "{reason}"
     );
 
-    let report = debye("wide-error", 14, [50.0, 10.0, 4.0], &[2.4]);
+    // log10(k beta hbar) is -1.548 in the hierarchical equations of motion.
+    let report = debye("half-the-cutoff", 14, [50.0, 10.0, 4.0], &[2.4]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    let distance = (number(row, "log10_reduced_rate") + 1.548).abs();
+    assert!(distance < number(row, "log10_error"), "{row}");
+
+    let report = debye("wide-error", 14, [50.0, 10.0, 8.0], &[3.2]);
     let reason = report["results"][0]["refusal"]["reason"].as_str().unwrap();
     assert!(
         reason.contains("the estimated error of the log10"),
@@ -624,7 +631,10 @@ fn a_configuration_that_cannot_be_used_exits_two_and_says_why() {
     let output = any_coupling(&path, &[]);
     assert_eq!(output.status.code(), Some(2));
     let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(errors.contains("spin-boson and diabatic"), "{errors}");
+    assert!(
+        errors.contains("spin-boson, diabatic and molecule"),
+        "{errors}"
+    );
 }
 
 #[test]

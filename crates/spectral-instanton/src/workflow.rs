@@ -6255,13 +6255,13 @@ mod tests {
         }
         quartic::JUMP.set([0.0; 3]);
         quartic::WIDER.set(1.9);
-        let stalled = |own_step| {
+        let colder = |own_step| {
             let row = run(own_step).0.pop().expect("the colder row");
             (row.ln_kappa, row.refusal)
         };
-        let reason = stalled(false).1.expect("a refusal").reason;
-        assert!(reason.contains("stalled"), "{reason}");
-        let value = stalled(true).0.expect("a rate");
+        let reason = colder(false).1.expect("a refusal").reason;
+        assert!(reason.contains("product_noise"), "{reason}");
+        let value = colder(true).0.expect("a rate");
         let known = known(1.0 / (KB_DEFAULT * 700.0));
         assert!((value - known).abs() < 6.0e-5, "{value} {known}");
         quartic::WIDER.set(1.0);

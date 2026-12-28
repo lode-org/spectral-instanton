@@ -201,6 +201,11 @@ pub struct Recommendation {
     /// of it as well, and it must not hide the shift by the integral.
     #[serde(skip)]
     pub zero_point_push: f64,
+    /// Another such part of `bar`: the errors of the calculation, without those
+    /// of the products. The integral over a mode starts from the same orbit and
+    /// has them too, so they do not tell which of the two rates is better.
+    #[serde(skip)]
+    pub numerical: f64,
 }
 
 const CSV_COLUMNS: [&str; 23] = [
@@ -758,9 +763,10 @@ fn apply(
 }
 
 /// Largest distance of the plain rate from the one over a soft mode at which the
-/// row still recommends the plain one.
+/// row still recommends the plain one. An error that both rates have is no part of
+/// it.
 fn allowed(best: Option<&Recommendation>) -> f64 {
-    best.and_then(|best| Some(best.bar? - best.zero_point_push))
+    best.and_then(|best| Some(best.bar? - best.zero_point_push - best.numerical))
         .unwrap_or(NEIGHBOUR_TOLERANCE)
 }
 
@@ -823,7 +829,12 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         }
         or_straightened(row, best)
     });
-    row.warning = soft_mode_warning(config, row, counts);
+    let warnings = [
+        determinant_warning(row),
+        soft_mode_warning(config, row, counts),
+    ];
+    let warnings: Vec<String> = warnings.into_iter().flatten().collect();
+    row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     charge_soft_modes(row);
     let uniform = row.uniform.as_ref();
     let products = uniform.map_or(0.0, |uniform| uniform.products + uniform.charged);
@@ -932,6 +943,7 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
         ln_kappa: best.ln_kappa + shift,
         bar: best.bar.map(|bar| bar + shift.abs()),
         zero_point_push: best.zero_point_push,
+        numerical: best.numerical,
         reason: format!(
             "the orbit and the saddle are not both straight or both bent. The harmonic rate \
              diverges at the temperature where the orbit straightens, and the integral over the \
@@ -945,6 +957,15 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
 pub(super) fn soft_shift(row: &RateRecord) -> Option<f64> {
     let (_, integrated, _) = over_soft_mode(row)?;
     Some(integrated - row.ln_kappa?)
+}
+
+/// What a shift was compared with, for the reason of a recommendation.
+fn what_decides(best: &Recommendation) -> &'static str {
+    if best.numerical > 0.0 {
+        "the bar without the errors that both rates have"
+    } else {
+        "the bar"
+    }
 }
 
 fn with_counts(counts: f64) -> &'static str {
@@ -987,11 +1008,12 @@ fn or_integrated(row: &RateRecord, best: Recommendation, counts: f64) -> Recomme
             ln_kappa: integrated,
             bar,
             zero_point_push,
+            numerical: best.numerical,
             reason: format!(
                 "a mode across the orbit is soft here: the plain rate lies {gap:.2} from the one \
                  integrated over that mode{counted}{}",
                 match best.bar {
-                    Some(_) => ", more than the bar".to_string(),
+                    Some(_) => format!(", more than {}", what_decides(&best)),
                     None => format!(". Nothing measures the rest of the error: {}", best.reason),
                 }
             ),
@@ -1006,11 +1028,13 @@ fn or_integrated(row: &RateRecord, best: Recommendation, counts: f64) -> Recomme
             ln_kappa: best.ln_kappa - pushed + shift,
             bar: bar.map(|bar| bar + pushed),
             zero_point_push: zero_point_push + pushed,
+            numerical: best.numerical,
             reason: format!(
                 "a mode across the orbit is soft here: the integral over it moves the plain rate \
-                 by {:.2}{counted}, more than the bar, and this is the uniform rate moved by as much. \
+                 by {:.2}{counted}, more than {}, and this is the uniform rate moved by as much. \
                  The uniform one is used because {}",
                 shift + counts,
+                what_decides(&best),
                 best.reason
             ),
         },
@@ -1048,10 +1072,12 @@ fn or_integrated_at_rest(best: Recommendation, shift: f64, own: f64) -> Recommen
         ln_kappa: best.ln_kappa + shift,
         bar: best.bar.map(|bar| bar + own),
         zero_point_push: best.zero_point_push,
+        numerical: best.numerical,
         reason: format!(
             "the bend at the saddle is soft: the integral over its potential there moves ln kappa \
-             by {shift:.2}, more than the bar, and this is the uniform rate moved by as much. The \
+             by {shift:.2}, more than {}, and this is the uniform rate moved by as much. The \
              uniform one is used because {}",
+            what_decides(&best),
             best.reason
         ),
     }
@@ -1113,6 +1139,16 @@ fn unknown_soft_modes(reason: &str) -> String {
         "the rate has no error bar, because nothing measures what the soft modes across the path do \
          to it: {reason}"
     )
+}
+
+/// The row has a rate of another determinant than the one that was asked for.
+fn determinant_warning(row: &RateRecord) -> Option<String> {
+    let reason = row.evaluations.determinant_fallback.as_ref()?;
+    Some(format!(
+        "the determinant was taken directly from the surface, because the interpolated one gave \
+         no rate ({reason}). The rate is that of determinant = \"direct\", and the points on the \
+         orbit came on top of its cost"
+    ))
 }
 
 /// What can make the rate of the row wrong by more than its bar. The plain and
@@ -1266,6 +1302,7 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
             ln_kappa,
             bar: None,
             zero_point_push: 0.0,
+            numerical: 0.0,
             reason: "the plain orbit is unstable against a soft mode, so only the rate integrated \
                      over that mode is left. Nothing here measures the rest of its error"
                 .to_string(),
@@ -1276,6 +1313,7 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
         ln_kappa,
         bar: None,
         zero_point_push: 0.0,
+        numerical: 0.0,
         reason: format!(
             "the uniform rate was refused, and nothing here measures the error of the plain one: \
              {reason}"
@@ -1294,6 +1332,7 @@ fn contradicted(row: &RateRecord, rate: &CrossoverRate) -> Option<f64> {
 fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendation {
     let total = rate.bar.total();
     let zero_point_push = rate.bar.zero_point_push;
+    let numerical = rate.bar.numerical;
     let bar = total - zero_point_push;
     let uniform = |reason: String| Recommendation {
         formula: Formula::Uniform,
@@ -1301,6 +1340,7 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
         bar: Some(total),
         reason,
         zero_point_push,
+        numerical,
     };
     let Some(plain) = row.ln_kappa else {
         return uniform(if ratio <= 1.0 {
@@ -1346,6 +1386,7 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
         ln_kappa: plain,
         bar: Some(total + gap),
         zero_point_push,
+        numerical,
         reason: format!(
             "far below the crossover temperature the two are the same rate: they differ by \
              {gap:.1e}, less than a tenth of the bar"
@@ -1378,6 +1419,7 @@ pub(super) mod tests {
             bar: Some(0.1),
             reason: String::new(),
             zero_point_push: 0.0,
+            numerical: 0.0,
         }
     }
 
@@ -1746,6 +1788,75 @@ pub(super) mod tests {
         assert!(row.warning.as_ref().expect("a shift").contains("by 0.69"));
         settle_counts(&config, &mut row, -both);
         assert_eq!(row.warning, None);
+    }
+
+    /// The integral starts from the same orbit, so what a jump of the force does to
+    /// its rate is in both and hides no soft mode. It stays in the bar.
+    #[test]
+    fn an_error_that_both_rates_have_does_not_choose_between_them() {
+        const SHARED: f64 = 5.0;
+        let config = turning();
+        for (formula, integral) in [
+            (Formula::Plain, Formula::BendIntegrated),
+            (Formula::Uniform, Formula::UniformBendIntegrated),
+        ] {
+            let settled = |integrated: f64| {
+                let mut row = row(80.0, integrated);
+                let bar = &mut row.bend.as_mut().expect("a bend").integrated.bar;
+                (bar.gaussian, bar.total) = (Some(SHARED), Some(SHARED + 0.01));
+                row.stopping_bar.total = Some(SHARED);
+                row.uniform = Some(UniformSummary {
+                    bar: UniformBar {
+                        numerical: Some(SHARED),
+                        ..UniformBar::default()
+                    },
+                    ..UniformSummary::default()
+                });
+                row.recommended = Some(Recommendation {
+                    bar: Some(SHARED + 0.25),
+                    numerical: SHARED,
+                    ..best(formula, 80.0)
+                });
+                settle(&config, &mut row);
+                let first = row.recommended.clone();
+                settle_counts(&config, &mut row, 0.0);
+                let last = row.recommended.expect("a rate");
+                assert_eq!(first.expect("a rate").bar, last.bar);
+                last
+            };
+            let (near, far) = (settled(79.8), settled(79.7));
+            assert_eq!((near.formula, near.bar), (formula, Some(SHARED + 0.25)));
+            assert_eq!((far.formula, far.ln_kappa), (integral, 79.7));
+            assert!((far.bar.expect("a bar") - (SHARED + 0.26)).abs() < 1.0e-12);
+            assert!(
+                far.reason.contains("that both rates have"),
+                "{}",
+                far.reason
+            );
+
+            let mut before = row(80.0, 80.0);
+            before.bend = None;
+            before.bend_estimate = Some(BendEstimate {
+                shift: Some(-0.2),
+                ..BendEstimate::default()
+            });
+            before.recommended = Some(Recommendation {
+                bar: Some(SHARED + 0.25),
+                numerical: SHARED,
+                ..best(formula, 80.0)
+            });
+            assert!(needs_bend(&before), "{formula:?}");
+        }
+        let start = Recommendation {
+            bar: Some(SHARED + 0.25),
+            numerical: SHARED,
+            ..best(Formula::Uniform, 1.0)
+        };
+        let at_rest = |shift| or_integrated_at_rest(start.clone(), shift, 0.01);
+        assert_eq!(at_rest(-0.2).formula, Formula::Uniform);
+        let soft = at_rest(-0.3);
+        assert_eq!(soft.formula, Formula::UniformBendIntegrated);
+        assert!((soft.bar.expect("a bar") - (SHARED + 0.26)).abs() < 1.0e-12);
     }
 
     #[test]

@@ -23,6 +23,9 @@
 //! Lengths are mass-weighted. They and the energies count in the units of the oscillator with the
 //! frequency of the reactant.
 
+pub(super) mod level_rates;
+
+use std::cell::OnceCell;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
@@ -188,6 +191,10 @@ pub(super) struct BondStates {
     highest: f64,
     /// Square root of the moment of inertia at the crossing, and its change with the distance.
     turning: [f64; 2],
+    /// Of the states between and behind `curves`, for the rates of the levels.
+    samples: Option<level_rates::RateSamples>,
+    /// The states on the steps of these rates, with all samples and with half of them.
+    steps: OnceCell<[level_rates::Steps; 2]>,
 }
 
 /// `ln N(E)` for a coupling of one, with its error.
@@ -201,7 +208,7 @@ pub(super) struct Probability {
 }
 
 /// A level of the reactant, with its energy from the minimum.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Level {
     pub number: usize,
     pub energy: f64,
@@ -329,6 +336,8 @@ impl BondStates {
             omega,
             highest: high,
             turning,
+            samples: None,
+            steps: OnceCell::new(),
         })
     }
 

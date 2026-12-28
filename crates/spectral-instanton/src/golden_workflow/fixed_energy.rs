@@ -78,6 +78,7 @@ pub struct EnergyRecord {
     pub level_scatter: Option<f64>,
     /// `N(E)` with the whole integral over the time of the hop, divided by the one of the
     /// instanton, which has the leading order. A molecule has it from its harmonic surfaces.
+    /// `ln_error` also has what steepest descent leaves of `N(E)` with this integral.
     pub time_integral_factor: Option<f64>,
     /// Part of `ln_error` that the noise of the forces of an engine sets.
     #[serde(skip_serializing_if = "Option::is_none")]

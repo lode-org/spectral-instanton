@@ -543,7 +543,9 @@ impl Correlation {
     /// died out, for the path at `s`, which can be behind a singularity.
     ///
     /// Without a damped vibration the function comes back later. A path crosses once, so its rate
-    /// is the integral up to the first return. `None` when the function does not die out.
+    /// has no part of what comes after the function has died out. A rise before that belongs to the
+    /// first pass, since a fast vibration can make one while the others still decay. `None` when
+    /// the function does not die out.
     pub fn log_first_pass(&self, s: f64) -> Option<f64> {
         let s = self.lowest(self.convergent_interval(s)?);
         let start = self.start(s)?;

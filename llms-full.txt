@@ -3521,6 +3521,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | Field | Meaning |
 |-------+---------|
 | =numerical= | Numerical error of the correction, the sum of =beads=, =step= and =orbits=. |
+| =beads= | Change at the last doubling of the beads, and at the last doubling of the times along the path at which the surface is differentiated. |
 | =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction. |
 | =resummation= | Next to the crossover, what =e^g= differs from =1 + g=. |
 | =zero_point_push= | How much of the first order is the push of the zero-point energy across the path on the path. |

@@ -78,6 +78,8 @@ Null for the =orbit= command and with =uniform = false=.
 | =path=          | The path from the saddle to the separate species on both sides, see =reactant_level= of a row: =stations= on either side, =evaluations=, which =crossover.evaluations= contains, and =refusal=. Null where no row needed it. |
 | =refusal=       | Why there is no crossover temperature, or why these orbits gave no uniform rate. Otherwise null.                                       |
 
+These orbits are searched for with the tolerances of =strictness = "production"= also in a =certified= run. The error that they leave is in =uniform.bar.numerical=, and most of the bar of a uniform rate is the next order of its formula.
+
 * Result row
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|

@@ -8,11 +8,12 @@ use serde::Serialize;
 use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, row_is_refused, surface_takes_bend,
-    BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand,
-    WorkflowConfig, WorkflowReport, REFUSED_TOO,
+    BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, SystemConfig,
+    WorkflowCommand, WorkflowConfig, WorkflowReport, REFUSED_TOO,
 };
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
+use crate::held::FreeCoordinates;
 use crate::uniform_rate::crossover_beta_of;
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
@@ -814,6 +815,21 @@ fn left_out(bend: &BendEstimate, allowed: f64) -> Option<String> {
     ))
 }
 
+/// Whether anything can move but the path itself.
+pub(super) fn has_modes_across(
+    system: &SystemConfig,
+    coordinates: usize,
+    free: Option<&FreeCoordinates>,
+) -> bool {
+    let (moving, rigid) = match free {
+        Some(free) => (free.masses().len(), 0),
+        None if system.molecule => (coordinates, 6),
+        None if system.periodic => (coordinates, 3),
+        None => (coordinates, 0),
+    };
+    moving > rigid + 1
+}
+
 /// The rate of a row whose uniform rate was refused for `reason`.
 fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
     if let Some(formula) = integrated_formula(row) {
@@ -955,6 +971,25 @@ pub(super) mod tests {
         let soft = alone(78.0);
         assert_eq!((soft.formula, soft.bar), (Formula::BendIntegrated, None));
         assert!(soft.reason.contains("why"), "{}", soft.reason);
+    }
+
+    #[test]
+    fn only_a_system_with_another_mode_has_one_across_the_path() {
+        let system = |rigid: &str| -> SystemConfig {
+            toml::from_str(&format!("name = \"s\"\n{rigid}")).expect("system")
+        };
+        let has = |rigid, coordinates| has_modes_across(&system(rigid), coordinates, None);
+        assert!(!has("", 1) && has("", 2));
+        assert!(!has("molecule = true", 6) && has("molecule = true", 9));
+        assert!(has("periodic = true", 6));
+        let x = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+        let line = |atoms: usize| {
+            let held: Vec<bool> = (0..3 * atoms).map(|dof| dof % 3 > 0).collect();
+            let axes = FreeCoordinates::open_axes(&held);
+            let free = FreeCoordinates::new(&x[..3 * atoms], &[1.0; 9][..3 * atoms], &held, axes);
+            has_modes_across(&system("molecule = true"), 3 * atoms, Some(&free))
+        };
+        assert!(!line(2) && line(3));
     }
 
     #[test]

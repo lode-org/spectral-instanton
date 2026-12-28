@@ -512,6 +512,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         },
         crossover: None,
         results: Vec::new(),
+        bar_leaves_out: None,
         rate_constant: None,
         orbit_file: None,
     }

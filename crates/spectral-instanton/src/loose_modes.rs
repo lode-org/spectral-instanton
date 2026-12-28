@@ -306,7 +306,8 @@ impl LooseModes {
     pub fn size(&self, beta: f64) -> Result<f64, SiError> {
         let mut sum = 0.0;
         for mode in &self.modes {
-            sum += (mode.shift(beta).abs() + self.of_path(mode, beta)?) * mode.classical(beta);
+            let of_path = self.of_path(self.quartic, mode.taken, beta)?;
+            sum += (mode.shift(beta).abs() + of_path) * mode.classical(beta);
         }
         finite(sum)
     }
@@ -317,7 +318,8 @@ impl LooseModes {
     /// The integral takes every other mode relaxed and harmonic. So it holds the
     /// potential along the coordinate and what the path does in it, and nothing of
     /// the other modes. A mode counts with the part of its thermal motion that does
-    /// not move the coordinate, `1 - (∂φ/∂q)²/λ / Σ (∂φ/∂q)²/λ`.
+    /// not move the coordinate, `1 - (∂φ/∂q)²/λ / Σ (∂φ/∂q)²/λ`. The rest of it is
+    /// held while the path relaxes, so it takes nothing of the quartic part away.
     ///
     /// Such a rate is far below the crossover, where the zero-point part of a mode
     /// that is mostly quartic is the larger one. It is in here.
@@ -344,28 +346,32 @@ impl LooseModes {
             let modes = own.clone().count() as f64;
             1.0 - own.map(|&k| spreads[k]).sum::<f64>() / whole / modes
         };
+        let held: f64 = (self.modes.iter())
+            .map(|mode| (1.0 - share(mode)) * mode.taken)
+            .sum();
         let mut sum = 0.0;
         for mode in &self.modes {
-            let of_path = self.of_path(mode, beta)? * mode.classical(beta);
-            sum += share(mode) * (mode.quantum_shift(beta).abs() + of_path);
+            let share = share(mode);
+            let of_path = self.of_path(self.quartic + held, share * mode.taken, beta)?;
+            sum += share * mode.quantum_shift(beta).abs() + of_path * mode.classical(beta);
         }
         finite(sum)
     }
 
-    /// Change of the uniform rate when the `mode` does not follow the path.
-    fn of_path(&self, mode: &Mode, beta: f64) -> Result<f64, SiError> {
+    /// Change of the uniform rate when a mode does not follow the path, which `taken`
+    /// away from the `quartic` part of the barrier.
+    fn of_path(&self, quartic: f64, taken: f64, beta: f64) -> Result<f64, SiError> {
         let ratio = (beta / self.beta_c).min(NEXT_TO_CROSSOVER);
         let inverse = |quartic: f64| quartic / (4.0 * self.beta_c * self.omega.powi(4));
-        if inverse(mode.taken) <= UNCOUPLED {
+        if inverse(taken) <= UNCOUPLED {
             return Ok(0.0);
         }
-        if inverse(self.quartic) <= UNCOUPLED {
+        if inverse(quartic) <= UNCOUPLED {
             return Err(SiError::runtime(
                 "a soft mode that follows the path takes the whole quartic part of the barrier away",
             ));
         }
-        let change =
-            self.at_top(ratio, self.quartic)? - self.at_top(ratio, self.quartic + mode.taken)?;
+        let change = self.at_top(ratio, quartic)? - self.at_top(ratio, quartic + taken)?;
         Ok(change.abs())
     }
 
@@ -640,6 +646,43 @@ mod tests {
         let left = two.size_beside(beta, &[1.0, 1.0]).expect("a size");
         let whole = own.modes[0].quantum_shift(beta).abs();
         assert!((left - 0.8 * whole).abs() < 1e-9 * whole, "{left} {whole}");
+    }
+
+    /// A mode that the integral holds does not follow the path beside it. So it cannot
+    /// take the quartic part of the barrier away there, and costs no other mode its size.
+    #[test]
+    fn a_held_mode_leaves_the_quartic_part_of_the_barrier() {
+        let barrier = PLANE.omega * PLANE.omega;
+        let whole = 2.0 / PLANE.lambda + 1.0 / (PLANE.lambda + 4.0 * barrier);
+        let mut own = modes(&mut Plane {
+            k: (1.2 * PLANE.q / whole).sqrt(),
+            c: 3e-9,
+            ..PLANE
+        });
+        let beta = 0.8 * own.beta_c;
+        assert!(own.quartic < 0.0 && own.size(beta).is_err());
+        assert_eq!(own.size_beside(beta, &[0.0, 1.0]).expect("a size"), 0.0);
+
+        // A second mode that follows the path as well has its part of the barrier that is
+        // left, and one that takes the rest of it away still has no size.
+        let mut second = own.modes[0].clone();
+        second.at = [Some(own.all.values.len()), None];
+        second.taken = 0.1 * PLANE.q;
+        own.all.values.push(second.curvature);
+        own.all.vectors.push(vec![0.0, 0.0]);
+        own.quartic -= second.taken;
+        own.modes.push(second);
+        let own_part = |own: &LooseModes| {
+            let part = own
+                .of_path(0.9 * PLANE.q, 0.1 * PLANE.q, beta)
+                .expect("a part");
+            own.modes[1].quantum_shift(beta).abs() + part * own.modes[1].classical(beta)
+        };
+        let size = own.size_beside(beta, &[0.0, 1.0]).expect("a size");
+        assert!((size - own_part(&own)).abs() < 1e-5 * size, "{size}");
+        own.quartic -= PLANE.q;
+        own.modes[1].taken += PLANE.q;
+        assert!(own.size_beside(beta, &[0.0, 1.0]).is_err());
     }
 
     /// Against the levels of each potential, from the cold to the classical side. The

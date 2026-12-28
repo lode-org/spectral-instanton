@@ -8553,11 +8553,18 @@ where
                     }
                     // A smooth curvature that the coarse levels do not resolve
                     // converges faster than any power of the step.
-                    if more.is_empty()
-                        && level < LAST_LEVEL
-                        && defect < defect_before.unwrap_or(f64::INFINITY)
-                    {
-                        defect_before = Some(defect);
+                    let least = defect_before.map_or(defect, |before| defect.min(before));
+                    let mut goes_on = more.is_empty() && level < LAST_LEVEL;
+                    let falls = defect < defect_before.unwrap_or(f64::INFINITY);
+                    if goes_on && !falls {
+                        // The points of further levels tell noise that is open
+                        // from the course of the curvature.
+                        goes_on = defect.is_finite()
+                            && prop.pes.noise_is_open()
+                            && prop.noise_moves_the_sums(least, &levels, &sums, &periodic, None)?;
+                    }
+                    if goes_on {
+                        defect_before = Some(least);
                         gaps.go_on(gap);
                         continue;
                     }

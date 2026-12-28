@@ -250,12 +250,13 @@ mod tests {
 
     #[test]
     fn the_error_of_the_energies_asks_for_no_more_hessians() {
+        // At 141 K the estimate of what is left is above the last change.
         let masses = coupled_masses();
         let [smooth, jumped] = [0.0, 2e-5].map(|jump| {
             cold_ln_kappa_interpolated(
                 &mut Jump::new(0.3, jump),
                 &system(&masses, saddle_energy()),
-                1.0 / (KB_DEFAULT * 150.0),
+                1.0 / (KB_DEFAULT * 141.0),
                 ColdOptions::default(),
             )
             .expect("rate")

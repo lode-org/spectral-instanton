@@ -6,8 +6,8 @@ use serde::Serialize;
 
 use super::crossover::{self, counted, UniformCalls};
 use super::{
-    effective_temperature, integrates_bend, RateRecord, SurfaceSnapshot, WorkflowConfig,
-    WorkflowReport,
+    effective_temperature, integrates_bend, row_is_refused, RateRecord, SurfaceSnapshot,
+    WorkflowConfig, WorkflowReport,
 };
 use crate::bend_channels::{bend_path, channel_rates, ChannelRate, WINDOW};
 use crate::{ColdSystem, Pes, KB_DEFAULT};
@@ -35,7 +35,7 @@ pub struct ResonanceSummary {
     /// What a resonance adds to the bar. `None` where none carries the rate and on
     /// a refused row.
     pub bar: Option<f64>,
-    /// The path is the same for all rows, and the first one counts it.
+    /// The path is the same for all rows, and the first one with a rate counts it.
     pub evaluations: UniformCalls,
     pub refusal: Option<String>,
 }
@@ -62,7 +62,7 @@ pub(super) fn check<P: Pes>(
     let (path, evaluations) = counted(pes, monitor, |pes| bend_path(pes, system, coldest));
     let mut summaries: Vec<(usize, ResonanceSummary)> = Vec::new();
     match path {
-        Ok(None) => return,
+        Ok(None) => {}
         Ok(Some(path)) => {
             let below: Vec<usize> = (0..report.results.len())
                 .filter(|&i| beta(&report.results[i]) > path.crossover())
@@ -73,20 +73,46 @@ pub(super) fn check<P: Pes>(
                 Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
             }
         }
-        Err(error) => summaries.extend((0..report.results.len()).map(|i| (i, refused(&error)))),
-    }
-    if let Some((_, first)) = summaries.first_mut() {
-        first.evaluations = evaluations;
+        Err(error) => {
+            let below = (0..report.results.len()).filter(|&i| !is_above(&report.results[i]));
+            summaries.extend(below.map(|i| (i, refused(&error))));
+        }
     }
     let seconds = started.elapsed().as_secs_f64();
-    let mut first = true;
+    let left = attach(&mut report.results, summaries, evaluations, seconds);
+    if let (Some(calls), Some(crossover)) = (left, &mut report.crossover) {
+        crossover.count(calls);
+        crossover.wall_seconds += seconds;
+    }
+}
+
+/// Whether the row is known to lie above the crossover, where nothing is checked.
+fn is_above(row: &RateRecord) -> bool {
+    (row.uniform.as_ref()).is_some_and(|uniform| uniform.temperature_ratio >= 1.0)
+}
+
+/// The calls of the path go to the first row that has a rate, because a refused row
+/// has no sum of its calls. Without such a row they are returned.
+fn attach(
+    rows: &mut [RateRecord],
+    summaries: Vec<(usize, ResonanceSummary)>,
+    evaluations: UniformCalls,
+    seconds: f64,
+) -> Option<UniformCalls> {
+    let has_rate = |row: &RateRecord| !row_is_refused(row.status, row.refusal.is_some());
+    let mut left = Some(evaluations);
     for (i, summary) in summaries {
-        let row = &mut report.results[i];
-        if std::mem::take(&mut first) {
+        let row = &mut rows[i];
+        row.resonance = Some(summary);
+        if !has_rate(row) {
+            continue;
+        }
+        if let (Some(calls), Some(check)) = (left.take(), &mut row.resonance) {
+            check.evaluations = calls;
             row.wall_seconds += seconds;
         }
-        row.resonance = Some(summary);
     }
+    left
 }
 
 fn refused(error: &crate::SiError) -> ResonanceSummary {
@@ -202,5 +228,24 @@ mod tests {
         mark(&mut row);
         assert_eq!(row.recommended.expect("a rate").bar, None);
         assert!(row.warning.expect("a warning").contains("has no bar"));
+    }
+
+    /// A refused row has no sum of its calls.
+    #[test]
+    fn the_calls_of_the_path_go_to_the_first_row_with_a_rate() {
+        let calls = UniformCalls {
+            forces: 100,
+            hvps: 1800,
+            hessians: None,
+        };
+        let mut lost = recommended(10.0);
+        lost.status = "refused";
+        let mut rows = vec![lost, recommended(10.0), recommended(10.0)];
+        let summaries = (0..3).map(|i| (i, rate(0.02))).collect();
+        assert!(attach(&mut rows, summaries, calls, 1.0).is_none());
+        let of = |row: &RateRecord| row.resonance.as_ref().map(|check| check.evaluations.forces);
+        let forces: Vec<_> = rows.iter().map(of).collect();
+        assert_eq!(forces, [Some(0), Some(100), Some(0)]);
+        assert!(attach(&mut rows, Vec::new(), calls, 1.0).is_some());
     }
 }

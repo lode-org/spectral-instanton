@@ -623,9 +623,7 @@ impl BendPath {
             let least = nodes[piece].quartic.min(nodes[piece + 1].quartic);
             profile.quartic.push(quartic.eval(x).0.max(least));
         }
-        if before == after {
-            profile.take_mirror();
-        }
+        profile.take_mirror(before);
         profile.settle_ends();
         for (w2, c) in profile.bend.iter().zip(&mut profile.quartic) {
             if !w2.is_finite() || !c.is_finite() {
@@ -649,23 +647,27 @@ impl BendPath {
 impl Profile {
     /// Makes a path equal on both sides where it is so within [`MIRRORED`]. The
     /// two resonances of a symmetric path lie closer than the errors of its points
-    /// and carry less where these errors tell the sides apart.
-    fn take_mirror(&mut self) {
-        let n = self.potential.len();
+    /// and carry less where these errors tell the sides apart. They can also put one
+    /// grid point more on one side, which is left out.
+    fn take_mirror(&mut self, saddle: usize) {
+        let after = self.potential.len() - 1 - saddle;
+        let side = saddle.min(after);
         let frequency = |w2: f64| w2.signum() * w2.abs().sqrt();
-        let same = (0..n / 2).all(|i| {
-            let j = n - 1 - i;
+        let same = (1..=side).all(|k| {
+            let (i, j) = (saddle - k, saddle + k);
             (self.potential[i] - self.potential[j]).abs() < MIRRORED
                 && (frequency(self.bend[i]) - frequency(self.bend[j])).abs() < MIRRORED
         });
-        if !same {
+        if !same || saddle.abs_diff(after) > 1 {
             return;
         }
         for values in [&mut self.potential, &mut self.bend, &mut self.quartic] {
-            for i in 0..n / 2 {
-                let mean = 0.5 * (values[i] + values[n - 1 - i]);
+            values.truncate(saddle + side + 1);
+            values.drain(..saddle - side);
+            for i in 0..side {
+                let mean = 0.5 * (values[i] + values[2 * side - i]);
                 values[i] = mean;
-                values[n - 1 - i] = mean;
+                values[2 * side - i] = mean;
             }
         }
     }
@@ -1330,6 +1332,29 @@ mod tests {
         let profile = path.profile()?;
         assert!(profile.quartic.iter().all(|c| *c >= 8.3e-12));
         Ok(())
+    }
+
+    /// The errors of the points can end one side a grid point later.
+    #[test]
+    fn a_symmetric_path_stays_so_with_one_more_point_on_a_side() {
+        let of = |bend: [f64; 5]| Profile {
+            potential: vec![0.0, 2.0, 3.0, 2.0, 0.0],
+            bend: bend.to_vec(),
+            quartic: vec![1.0; 5],
+        };
+        let near = 1.0e-6 * (1.0 + 1.0e-6);
+        let mut even = of([1.0e-6, 1.0e-6, 4.0e-6, near, 1.0e-6]);
+        even.potential.insert(0, 0.0);
+        even.bend.insert(0, 1.0e-6);
+        even.quartic.insert(0, 1.0);
+        even.take_mirror(3);
+        assert_eq!(even.potential, [0.0, 2.0, 3.0, 2.0, 0.0]);
+        assert_eq!(even.bend[1].to_bits(), even.bend[3].to_bits());
+        assert_eq!(even.quartic.len(), 5);
+
+        let mut odd = of([1.0e-6, 1.0e-6, 4.0e-6, 2.0e-6, 1.0e-6]);
+        odd.take_mirror(2);
+        assert_eq!(odd.bend[3], 2.0e-6);
     }
 
     #[test]

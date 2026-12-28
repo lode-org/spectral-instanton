@@ -206,7 +206,7 @@ The check runs once per command where the bend is integrated. It follows the ste
 | =channels=     | States of the bend for each angular momentum.                                                                       |
 | =channel_step= | Change of =ln_kappa= by the last of them.                                                                           |
 | =bar=          | What the resonance adds to the bar: the distance of the recommended rate from =ln_kappa=, and =channel_step=. Null where no resonance carries the rate, and on a refused row. |
-| =evaluations=  | Surface calls of the path, on the first row that has the check.                                                     |
+| =evaluations=  | Surface calls of the path, on the first row with a rate that has the check. Without one, =crossover.evaluations= has them. |
 | =refusal=      | Why there is no check. The text output has it too.                                                                  |
 
 The rate itself does not change. A row whose =recommended.bar= is null keeps none, and its =warning= has the size of =bar=. [[file:limitations.org][Limitations]] has the test of this bar.

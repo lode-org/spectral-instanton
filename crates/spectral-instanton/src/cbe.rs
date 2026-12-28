@@ -1765,7 +1765,7 @@ fn uniform_rate_on_orbit<P: Pes>(
     let half: Vec<usize> = (0..=n / 2).collect();
     let (mut fine, mut measured_nodes) = node_hessians(&mut *pes, n, &half)?;
     let mut forces_checked = false;
-    let mut bordered = |pes: &mut P, w: &[f64], nq: usize| {
+    let mut bordered = |pes: &mut P, w: &[f64], nq: usize, modes: Option<usize>| {
         let leak = hill::translation_level(
             pes,
             &hill_orbit,
@@ -1775,22 +1775,25 @@ fn uniform_rate_on_orbit<P: Pes>(
             &mut counter,
             &mut forces_checked,
         )?;
-        hill::hill_log_ratio_on_orbit(&hill_orbit, w, nq, None, true, eta, leak)
+        hill::hill_log_ratio_on_orbit(&hill_orbit, w, nq, modes, true, eta, leak)
     };
+    let mut refined = false;
     let mut coarser: Option<hill::HillRatio> = None;
     let mut interpolation_error = 0.0_f64;
-    let (ratio, samples) = loop {
+    let (mut ratio, mut samples) = loop {
         let samples = on_grid(&fine, n, nq);
-        // Interpolated samples are compared with those of half as many nodes.
-        let pair = bordered(pes, &samples, nq).and_then(|ratio| {
-            let before = if n == nq {
+        // The samples are compared with those of half as many nodes. That also
+        // holds once every node of the grid is measured: where the curvature
+        // has a corner, the grid itself is still too coarse.
+        let pair = bordered(pes, &samples, nq, None).and_then(|ratio| {
+            let before = if !hill.interpolation {
                 None
             } else if coarser.is_some() {
                 coarser.take()
             } else {
                 let every_other: Vec<f64> =
                     fine.chunks(block).step_by(2).flatten().copied().collect();
-                Some(bordered(pes, &on_grid(&every_other, n / 2, nq), nq)?)
+                Some(bordered(pes, &on_grid(&every_other, n / 2, nq), nq, None)?)
             };
             Ok((ratio, before))
         });
@@ -1798,11 +1801,17 @@ fn uniform_rate_on_orbit<P: Pes>(
             Ok((ratio, None)) => break (ratio, samples),
             Ok((ratio, Some(before))) => {
                 let change = (ratio.raw - before.raw).abs();
-                if change <= accept && ratio.n_negative_kept == before.n_negative_kept {
+                let settled = change <= accept && ratio.n_negative_kept == before.n_negative_kept;
+                if settled || n >= finest {
                     interpolation_error = change;
                     break (ratio, samples);
                 }
-                coarser = Some(ratio);
+                if n == nq {
+                    nq *= 2;
+                    refined = true;
+                } else {
+                    coarser = Some(ratio);
+                }
             }
             // The cutoff needs modes that this grid does not resolve.
             Err(SiError::Coarse(_)) if nq < finest => {
@@ -1827,6 +1836,24 @@ fn uniform_rate_on_orbit<P: Pes>(
         fine = merged;
         n *= 2;
     };
+    // A curvature that needed a finer grid may have a corner. Its harmonics fall
+    // so slowly that the estimate of what the mode cutoff leaves out is too
+    // small, so twice the modes measure it. That takes no new Hessian.
+    let mut cutoff_error = 0.0_f64;
+    for _ in 0..if refined { HILL_GRID_DOUBLINGS } else { 0 } {
+        let modes = 2 * ratio.modes;
+        // Mode `k` couples through weight `2k`, which needs `nq > 4k`.
+        nq = nq.max((4 * modes + 1).next_power_of_two());
+        let wider = on_grid(&fine, n, nq);
+        let next = bordered(pes, &wider, nq, Some(modes))?;
+        cutoff_error = (next.raw - ratio.raw).abs();
+        let settled = cutoff_error <= accept && next.n_negative_kept == ratio.n_negative_kept;
+        ratio = next;
+        samples = wider;
+        if settled {
+            break;
+        }
+    }
     if std::env::var("SI_PROFILE_HILL").is_ok() {
         eprintln!(
             "HILL nq={nq} modes={} matrix={} elapsed={:.3}s",
@@ -1889,8 +1916,8 @@ fn uniform_rate_on_orbit<P: Pes>(
     let (kinetic, b_int) = spectral::kinetic_integrals(&inst.coeff, inst.k_count, d, beta, &masses);
     let action = sum * (beta / nq as f64) + kinetic;
     let phase = spectral::thermal_phase(b_int)?;
-    let log_rot = if matches!(motion, spectral::ExternalMotion::Molecule { .. }) {
-        rotational_piece(&path, nq, masses, x_ts)?
+    let log_rot = if let spectral::ExternalMotion::Molecule { linear } = motion {
+        rotational_piece(&path, nq, masses, x_ts, linear)?
     } else {
         0.0
     };
@@ -1898,7 +1925,7 @@ fn uniform_rate_on_orbit<P: Pes>(
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("uniform ln kappa was not finite"));
     }
-    let bar = det_bar + interpolation_error + tol;
+    let bar = det_bar + interpolation_error + cutoff_error + tol;
     let orbit_response = orbit_response(
         &hill_orbit,
         &inst.correction,
@@ -2009,8 +2036,19 @@ pub(crate) fn saddle_log_2sinh(spectrum: &[f64], beta: f64) -> Result<f64, SiErr
     Ok(log_2sinh)
 }
 
-fn rotational_piece(path: &[f64], nq: usize, masses: &[f64], x_ts: &[f64]) -> Result<f64, SiError> {
-    let log_i = spectral::log_mean_inertia(path, nq, masses)?;
+fn rotational_piece(
+    path: &[f64],
+    nq: usize,
+    masses: &[f64],
+    x_ts: &[f64],
+    linear: bool,
+) -> Result<f64, SiError> {
+    if linear && !crate::line::MolecularLine::through(path)?.is_linear() {
+        return Err(SiError::runtime(
+            "the orbit and transition state do not have the same rotor rank",
+        ));
+    }
+    let log_i = spectral::log_mean_inertia(path, nq, masses, linear)?;
     let (_, log_i_ts, _) = spectral::eckart_basis(x_ts, masses)?;
     Ok(0.5 * (log_i - log_i_ts))
 }
@@ -2077,7 +2115,7 @@ fn score_at<P: Pes>(
     }
     let action = sum * (beta / nq as f64) + kinetic;
     let info = ts_from_spectrum(x_ts, spectrum, masses, beta)?;
-    let log_rot = rotational_piece(&x, nq, masses, x_ts)?;
+    let log_rot = rotational_piece(&x, nq, masses, x_ts, false)?;
     let orbit = hill::HillOrbit {
         coeff,
         k_count,
@@ -4393,6 +4431,25 @@ mod tests {
             "collinear H3 Tc {crossover:.6} K T {temperature:.6} K log_kappa {:.12} bar {:.3e}",
             rate.log_kappa, rate.bar
         );
+
+        // The even grid keeps the same two rotations.
+        let even = uniform_ln_kappa(&mut LepsH2, &system, temperature).expect("even grid");
+        let shift = (even.log_kappa - rate.log_kappa).abs();
+        assert!(
+            shift <= even.bar + rate.bar,
+            "even grid {} +- {:.1e}, chirped {} +- {:.1e}",
+            even.log_kappa,
+            even.bar,
+            rate.log_kappa,
+            rate.bar
+        );
+        assert!((even.log_rot - rate.log_rot).abs() < 1e-8);
+
+        // A linear saddle has no rotation about its axis, and a bent orbit has.
+        let mut bent = [x_ts.clone(), x_ts.clone()].concat();
+        rotational_piece(&bent, 2, &masses, &x_ts, true).expect("a linear orbit");
+        bent[10] += 1e-3;
+        assert!(rotational_piece(&bent, 2, &masses, &x_ts, true).is_err());
 
         let forced = crate::galerkin::rigid_generators(
             &x_ts,

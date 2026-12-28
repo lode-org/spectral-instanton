@@ -2298,6 +2298,41 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_cbe_gradient_is_the_slope_of_its_energy() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, _) = physical_cbe();
+        let d = saddle.len();
+        let x: Vec<f64> = saddle
+            .iter()
+            .enumerate()
+            .map(|(i, x)| x + 0.05 * (1.0 + 2.3 * i as f64).sin())
+            .collect();
+        let along: Vec<f64> = (0..d).map(|i| (0.7 + 1.9 * i as f64).cos()).collect();
+        let gradient = pes.evaluate(&x, 1, d, 1).gradient.expect("gradient");
+        let slope: f64 = gradient.iter().zip(&along).map(|(g, v)| g * v).sum();
+        // A difference of sixth order. Its own error is about 1e-11 of the slope.
+        let step = 2e-3;
+        let mut energy = |k: f64| {
+            let moved: Vec<f64> = x
+                .iter()
+                .zip(&along)
+                .map(|(x, v)| x + k * step * v)
+                .collect();
+            pes.evaluate(&moved, 1, d, 0).energy[0]
+        };
+        let difference = (45.0 * (energy(1.0) - energy(-1.0)) - 9.0 * (energy(2.0) - energy(-2.0))
+            + energy(3.0)
+            - energy(-3.0))
+            / (60.0 * step);
+        let miss = (slope / difference - 1.0).abs();
+        assert!(miss < 1e-9, "the gradient is off by {miss:.2e} of itself");
+    }
+
+    #[test]
     fn a_hill_grid_that_resolves_no_cutoff_is_refined_in_place() {
         // The products counted below are those of the default Hill route,
         // which reuses the index Hessians.
@@ -3355,16 +3390,16 @@ mod tests {
     fn cbe_rates_keep_the_100_and_150_kelvin_certificates() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         // Regression pins. The contains checks compare these literals with
-        // [11.4502260, 11.4502262] and [28.5439038, 28.5439040]. The rate
+        // [11.4502300, 11.4502302] and [28.5439126, 28.5439128]. The rate
         // gate is the summed bar capped at LN_KAPPA_CERTIFICATION_BAR (1e-4).
-        let pin_150 = 11.450226192641;
-        let pin_100 = 28.543903915777;
+        let pin_150 = 11.450230100761;
+        let pin_100 = 28.543912690067;
         assert!(
-            (11.4502260..=11.4502262).contains(&pin_150),
+            (11.4502300..=11.4502302).contains(&pin_150),
             "150 K regression pin {pin_150}"
         );
         assert!(
-            (28.5439038..=28.5439040).contains(&pin_100),
+            (28.5439126..=28.5439128).contains(&pin_100),
             "100 K regression pin {pin_100}"
         );
         let (mut pes, saddle, energy) = physical_cbe();

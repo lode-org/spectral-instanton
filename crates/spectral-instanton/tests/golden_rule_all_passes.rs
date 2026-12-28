@@ -8,12 +8,15 @@ use std::sync::OnceLock;
 use serde_json::Value;
 
 const HYDROGEN: f64 = 1.007_825_03;
+const DEUTERIUM: f64 = 2.014_101_78;
+const CARBON: f64 = 12.0;
 const NITROGEN: f64 = 14.003_074;
 
 /// A molecule with its geometries in angstrom and the terms of both engines.
 struct Molecule {
     name: &'static str,
-    atoms: usize,
+    masses: &'static [f64],
+    temperature: f64,
     minimum: &'static str,
     crossing: &'static str,
     reactant: &'static str,
@@ -23,7 +26,8 @@ struct Molecule {
 /// The model pyramid of `testdata`, with the wall that holds its bend.
 const PYRAMID: Molecule = Molecule {
     name: "pyramid",
-    atoms: 4,
+    masses: &[NITROGEN, HYDROGEN, HYDROGEN, HYDROGEN],
+    temperature: 1000.0,
     minimum: "N 0 0 0.337458538222
 H 0.947113876009 0 0
 H -0.473556938004 0.8202246769 0
@@ -52,7 +56,8 @@ bend 0 2 3 -0.08 0 0.05",
 /// A bent molecule of three atoms whose other vibrations are far from harmonic.
 const BENT: Molecule = Molecule {
     name: "bent",
-    atoms: 3,
+    masses: &[NITROGEN, HYDROGEN, HYDROGEN],
+    temperature: 1000.0,
     minimum: "N 0 0 0
 H 0.793765816355 0 0.617121372123
 H -0.793765816355 0 0.617121372123",
@@ -67,6 +72,27 @@ spring 0 1 0.3 2.1
 spring 0 2 0.3 2.1
 spring 1 2 0.12 3.1
 bend 0 1 2 -0.1 0 0.08",
+};
+
+/// A soft one of heavier atoms, where every part of the error of the later passes is small.
+const SOFT: Molecule = Molecule {
+    name: "soft",
+    masses: &[CARBON, DEUTERIUM, DEUTERIUM],
+    temperature: 1300.0,
+    minimum: "C 0 0 0
+D 0.930277433295 0 0.620089680583
+D -0.930277433295 0 0.620089680583",
+    crossing: "C 0 0 0
+D 0.881476939063 0 0.641348139201
+D -0.881476939063 0 0.641348139201",
+    reactant: "spring 0 1 0.144 2.06
+spring 0 2 0.144 2.06
+spring 1 2 0.0354 3.3315",
+    product: "energy 0.0008
+spring 0 1 0.144 2.1364
+spring 0 2 0.144 2.1364
+spring 1 2 0.0354 3.5988
+bend 0 1 2 -0.046 0 0.0781",
 };
 
 fn directory() -> PathBuf {
@@ -92,12 +118,17 @@ fn engine() -> &'static Path {
     })
 }
 
-/// The row of a molecule at 1000 K.
+/// The row of a molecule at its temperature.
 fn row(molecule: &Molecule) -> Value {
     let place = directory().join(molecule.name);
     std::fs::create_dir_all(&place).expect("create the directory of the case");
     let write = |file: &str, text: &str| std::fs::write(place.join(file), text).expect("write");
-    let atoms = molecule.atoms;
+    let Molecule {
+        masses,
+        temperature,
+        ..
+    } = molecule;
+    let atoms = masses.len();
     write("minimum.xyz", &format!("{atoms}\n\n{}\n", molecule.minimum));
     write(
         "crossing.xyz",
@@ -105,14 +136,11 @@ fn row(molecule: &Molecule) -> Value {
     );
     write("reactant.txt", molecule.reactant);
     write("product.txt", molecule.product);
-    let masses: Vec<f64> = (0..atoms)
-        .map(|k| if k == 0 { NITROGEN } else { HYDROGEN })
-        .collect();
     let engine = engine().display();
     let config = format!(
         r#"
             schema_version = 1
-            temperatures = [1000.0]
+            temperatures = [{temperature:?}]
             [system]
             name = "{}"
             [model]
@@ -186,4 +214,19 @@ fn later_passes_with_a_large_error_have_a_reason_and_no_number() {
         warning.contains("why the later ones have no number"),
         "{warning}"
     );
+}
+
+/// The exact later passes leave 0.22 to 0.24 of the first one. The grid alone has 0.68 with an error
+/// of 0.28 in its logarithm.
+#[test]
+fn later_passes_of_three_atoms_never_have_a_number() {
+    let row = row(&SOFT);
+    let all = &row["all_passes"];
+    assert!(all["factor_of_row_rate"].is_null(), "{row}");
+    let reason = all["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("a factor of 2"), "{reason}");
+    for exact in [0.22_f64, 0.24] {
+        let off = (exact * 4.43e10 / number(&row, "rate_per_s")).ln().abs();
+        assert!(off < number(&row, "ln_rate_error"), "{off}: {row}");
+    }
 }

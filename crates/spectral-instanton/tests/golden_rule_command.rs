@@ -864,7 +864,7 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
     let change = [
         (
             "temperatures = [600.0]",
-            "energies_kcal_mol = [8.0, -1.0, 0.5]",
+            "energies_kcal_mol = [8.0, -1.0, 0.5, 25.0]",
         ),
         (LIGHT, MIXED),
     ];
@@ -876,11 +876,18 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
     );
     let row = &report["results"][0];
     assert_ne!(row["status"], "refused", "{row}");
-    // The integral over the time on the harmonic surfaces and what steepest descent leaves.
-    let factor = number(row, "time_integral_factor");
-    assert!(factor > 0.5 && factor < 2.0, "{row}");
-    assert!(number(row, "ln_error") > factor.ln().abs(), "{row}");
-    assert!(number(row, "ln_error") < 0.5, "{row}");
+    // At the higher energy nothing comes back. The error has the integral over the time on the
+    // harmonic surfaces and what steepest descent leaves.
+    let high = &report["results"][3];
+    for row in [row, high] {
+        let factor = number(row, "time_integral_factor");
+        assert!(factor > 0.5 && factor < 2.0, "{row}");
+    }
+    let factor = number(high, "time_integral_factor");
+    assert!(number(high, "ln_error") > factor.ln().abs(), "{high}");
+    assert!(number(high, "ln_error") < 0.5, "{high}");
+    assert!(number(row, "correlation_return") > 0.05, "{row}");
+    assert!(row["ln_error"].is_null(), "{row}");
     // Four atoms have few levels at this energy.
     let scatter = number(row, "level_scatter");
     let warning = row["warning"].as_str().unwrap_or_default();

@@ -5793,10 +5793,19 @@ mod tests {
         assert!(bars[1] < 1e7 * bars[0], "{bars:?}");
     }
 
-    /// The distance to harmonic surfaces is zero, so the noise can hide only that of others.
+    /// The distance to harmonic surfaces is zero, so the noise can hide only that of others. The
+    /// product falls apart, because a molecule that comes back has no error.
     #[test]
     fn noise_that_hides_what_steepest_descent_leaves_is_said_in_words() {
-        let mut molecule = flattening_pyramid(0.5, 0.3);
+        let falls_less_further_out: Bond = |step| {
+            let (energy, slope) = pulled(step, -0.1, -0.3);
+            let flat = 1.0 / (1.0 + (step / 0.3).powi(2));
+            (
+                energy - 0.1 * step * step * flat,
+                slope - 0.2 * step * flat * flat,
+            )
+        };
+        let mut molecule = pyramid_with([LIGHT; 3], falls_less_further_out, true);
         let expected = molecule.energy_row(12.0, None, 1e-4);
         assert_eq!(expected.status, "ok");
         let says_why = |text: &str| text.contains("less noise may show that it is less");

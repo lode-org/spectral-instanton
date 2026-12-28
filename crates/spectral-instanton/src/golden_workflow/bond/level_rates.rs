@@ -45,6 +45,11 @@ const MOST_ADDED: usize = 256;
 const PHASE_STEP: f64 = 0.12;
 /// `int |p| dq` behind the wall of the product where its function starts.
 const WALL: f64 = 30.0;
+/// The same up to the first sample, which has to be this much, because the wall goes on from there
+/// as its tangent.
+const DEEP: f64 = 6.0;
+/// The samples of the wall end at this share of the bond at the crossing.
+const CLOSEST: f64 = 0.25;
 /// Growth of the distance between two samples of the product behind those of the reactant.
 const FARTHER: f64 = 1.2;
 /// The samples of the product end at this many times the bond at the crossing.
@@ -227,6 +232,8 @@ struct Point {
 pub(super) struct RateSamples {
     /// The states where the levels are.
     near: Vec<Point>,
+    /// The wall of the product before them, up to the first one of them.
+    wall: Vec<Point>,
     /// The product behind them.
     far: Vec<Point>,
     /// Largest number of halvings between two samples of [`BondStates`].
@@ -248,6 +255,8 @@ pub(super) struct Steps {
     step: f64,
     reactant: Vec<f64>,
     product: Vec<f64>,
+    /// The product on the steps before the first one, from there on.
+    wall: Vec<f64>,
     /// Square root of the moment of inertia.
     arms: Vec<f64>,
     far: Samples,
@@ -263,6 +272,7 @@ struct Turned<'a> {
     square: f64,
     reactant: Vec<f64>,
     product: Vec<f64>,
+    wall: Vec<f64>,
 }
 
 /// Energy of a level and its function.
@@ -299,7 +309,13 @@ impl BondStates {
         };
         let (near, finer) = self.near(&mut sample);
         let far = near.last().map(|last| self.far(*last, &mut sample));
-        self.samples = far.map(|far| RateSamples { near, far, finer });
+        let wall = self.wall(&near, &mut sample);
+        self.samples = far.map(|far| RateSamples {
+            near,
+            wall,
+            far,
+            finer,
+        });
         self.steps = OnceCell::new();
     }
 
@@ -334,6 +350,7 @@ impl BondStates {
         };
         let samples = self.samples.as_ref().map(|samples| RateSamples {
             near: points(&samples.near),
+            wall: points(&samples.wall),
             far: points(&samples.far),
             finer: samples.finer,
         });
@@ -360,6 +377,7 @@ impl BondStates {
             });
         RateSamples {
             far: far.collect(),
+            wall: near.first().copied().into_iter().collect(),
             near,
             finer: 0,
         }
@@ -390,14 +408,15 @@ impl BondStates {
     fn near(&self, sample: &mut dyn FnMut(f64) -> Option<Point>) -> (Vec<Point>, u32) {
         let mut points = self.points();
         let misfit = |[from, middle, to]: [&Point; 3]| {
-            let height = (middle.states[0][0] - self.highest).max(0.0);
             let miss = [0, 1].map(|state| {
+                let height = (middle.states[state][0] - self.highest).max(0.0);
                 let ends = [from, to].map(|point| (point.place, point.states[state]));
                 let [value, slope, _] = between(ends[0], ends[1], middle.place);
                 let [own, own_slope] = middle.states[state];
-                (own - value).abs() + (own_slope - slope).abs() * (to.place - from.place) / 8.0
+                let apart = (own_slope - slope).abs() * (to.place - from.place) / 8.0;
+                ((own - value).abs() + apart) / (1.0 + height)
             });
-            miss[0].max(miss[1]) / (1.0 + height)
+            miss[0].max(miss[1])
         };
         // Pieces with their misfit, their three samples and the halvings so far.
         let mut pieces: Vec<(f64, [Point; 3], u32)> = points
@@ -446,6 +465,35 @@ impl BondStates {
         (points, finer)
     }
 
+    /// The product before the first common sample, where its wall is not high enough there for
+    /// the highest level. The product can be softer than the reactant.
+    fn wall(&self, near: &[Point], sample: &mut dyn FnMut(f64) -> Option<Point>) -> Vec<Point> {
+        let behind = |point: &Point| (2.0 * (point.states[1][0] - self.highest)).max(0.0).sqrt();
+        let pairs = near.windows(2).take_while(|pair| behind(&pair[0]) > 0.0);
+        let mut deep: f64 = pairs
+            .map(|pair| behind(&pair[0]) * (pair[1].place - pair[0].place))
+            .sum();
+        let step = self.curves[1].step;
+        let change = self.turning[1].abs() / self.omega.sqrt();
+        let mut wall: Vec<Point> = near.first().copied().into_iter().collect();
+        while let Some(last) = wall.last().filter(|_| deep < DEEP || wall.len() % 2 == 0) {
+            let place = last.place - step;
+            let is_long = self.turning[0] + change * place > CLOSEST * self.turning[0];
+            let Some(mut point) = is_long.then(|| sample(place)).flatten() else {
+                break;
+            };
+            point.coarse = wall.len() % 2 == 0;
+            let own = behind(&point);
+            deep = if own > 0.0 { deep + own * step } else { 0.0 };
+            wall.push(point);
+        }
+        if wall.len() % 2 == 0 {
+            wall.pop();
+        }
+        wall.reverse();
+        wall
+    }
+
     /// The product from the `last` common sample on.
     fn far(&self, last: Point, sample: &mut dyn FnMut(f64) -> Option<Point>) -> Vec<Point> {
         let change = self.turning[1].abs() / self.omega.sqrt();
@@ -488,6 +536,17 @@ impl BondStates {
             levels.push(found.level);
         }
         Some(levels)
+    }
+
+    /// The energy from which on the product lets the bond go, infinite when it never does. `None`
+    /// for a product that goes down for ever.
+    pub fn product_limit(&self) -> Option<f64> {
+        Some(self.grids(0.0)[0].closed_below()? * self.omega)
+    }
+
+    /// The harmonic quantum of the reactant.
+    pub fn quantum(&self) -> f64 {
+        self.omega
     }
 
     /// Every level that has this energy at some angular momentum, from the lowest one, there. For
@@ -750,11 +809,21 @@ impl Steps {
         };
         let length = [bond.turning[0], bond.turning[1].abs() / bond.omega.sqrt()];
         let far = chosen(&samples.far, 1);
+        let steps_before = (samples.wall.len().max(1) - 1) * parts / doubled;
+        let wall = match steps_before {
+            0 => Vec::new(),
+            _ => {
+                let curve = chosen(&samples.wall, 1);
+                let places = (1..=steps_before).map(|i| start - i as f64 * step);
+                places.map(|q| curve.along(q)[0]).collect()
+            }
+        };
         Self {
             start,
             step,
             reactant: along(0),
             product: along(1),
+            wall,
             arms: places.iter().map(|q| length[0] + length[1] * q).collect(),
             beyond: beyond(&far, length),
             far,
@@ -775,6 +844,12 @@ impl Steps {
             square,
             reactant: raised(&self.reactant),
             product: raised(&self.product),
+            wall: (self.wall.iter().enumerate())
+                .map(|(i, value)| {
+                    let arm = self.arms[0] - self.length[1] * (i + 1) as f64 * self.step;
+                    value + 0.5 * square / (arm * arm * self.omega)
+                })
+                .collect(),
         }
     }
 }
@@ -1006,9 +1081,34 @@ impl Turned<'_> {
     fn wave(&self, energy: f64) -> Option<Vec<f64>> {
         let (step, count) = (self.steps.step, self.product.len());
         let gap = |value: f64| 2.0 * (value - energy);
-        // The wall goes on as its tangent before the first sample, where no level has a part.
-        let wall = (self.product[1] - self.product[0]) / step;
-        let before_samples = |back: usize| self.product[0] - wall * step * back as f64;
+        let known = self.wall.len();
+        let sampled = |back: usize| match back {
+            0 => self.product[0],
+            _ => self.wall[back - 1],
+        };
+        // The wall goes on as its tangent before the first sample.
+        let wall = match known {
+            0 => self.product[1] - self.product[0],
+            _ => sampled(known - 1) - sampled(known),
+        } / step;
+        let before_samples = |back: usize| match back <= known {
+            true => sampled(back),
+            false => sampled(known) - wall * step * (back - known) as f64,
+        };
+        // How far the samples go behind the wall. With less the phase of the function depends on
+        // where the wall is.
+        let behind = |value: &f64| gap(*value).max(0.0).sqrt() * step;
+        let samples = self.wall.iter().rev().chain(&self.product);
+        let deep = samples.map(behind).take_while(|part| *part > 0.0);
+        if deep
+            .scan(0.0, |sum, part| {
+                *sum += part;
+                Some(*sum)
+            })
+            .all(|sum| sum < DEEP - 0.5)
+        {
+            return None;
+        }
         let (mut back, mut decay) = (0, 0.0);
         while decay < WALL {
             let inside = gap(before_samples(back));
@@ -1018,7 +1118,7 @@ impl Turned<'_> {
                 0.0
             };
             back += 1;
-            if back > MOST_STEPS || (wall >= 0.0 && inside <= 0.0) {
+            if back > MOST_STEPS || (back > known + 1 && wall >= 0.0 && inside <= 0.0) {
                 return None;
             }
         }
@@ -1113,17 +1213,22 @@ mod tests {
     /// Oxygen and deuterium.
     const MASS: f64 = 3_260.869_718_076_492;
     const CROSSING: f64 = 2.412_222_6;
+    /// Depth and range of the reactant, and height and decay of the product.
+    const STEEP: [f64; 4] = [0.168_737_26, 1.426_021_7, 0.037_953_406, 2.358_035_9];
 
     /// A Morse curve and a product that falls by an exponential, each with a bump of this height,
     /// place and width in bohr. Energies count from the crossing.
-    fn curves(bumps: [[f64; 3]; 2], r: f64) -> [[f64; 2]; 2] {
-        let (deep, wide, rest) = (0.168_737_26, 1.426_021_7, 1.83);
+    fn curves(
+        [deep, wide, height, decay]: [f64; 4],
+        bumps: [[f64; 3]; 2],
+        r: f64,
+    ) -> [[f64; 2]; 2] {
+        let rest = 1.83;
         let morse = |r: f64| {
             let part = (-wide * (r - rest)).exp();
             let slope = 2.0 * deep * wide * part * (1.0 - part);
             [deep * (1.0 - part).powi(2), slope]
         };
-        let (height, decay) = (0.037_953_406, 2.358_035_9);
         let falls = height * (-decay * (r - CROSSING)).exp();
         let own = [
             morse(r),
@@ -1143,23 +1248,33 @@ mod tests {
 
     /// `outward` is the direction in which the bond gets longer. The count is that of the samples.
     fn bond(bumps: [[f64; 3]; 2], outward: f64) -> (BondStates, usize) {
+        bond_of(STEEP, bumps, outward, 0.09)
+    }
+
+    fn bond_of(
+        shape: [f64; 4],
+        bumps: [[f64; 3]; 2],
+        outward: f64,
+        highest: f64,
+    ) -> (BondStates, usize) {
+        let curves = |r: f64| curves(shape, bumps, r);
         let root = MASS.sqrt();
         let calls = std::cell::Cell::new(0);
         let mut rest = 1.83;
-        let slope = |r: f64| curves(bumps, r)[0][1];
+        let slope = |r: f64| curves(r)[0][1];
         let curvature = |r: f64| (slope(r + 1e-5) - slope(r - 1e-5)) / 2e-5;
         for _ in 0..50 {
             rest -= slope(rest) / curvature(rest);
         }
-        let bottom = curves(bumps, rest)[0][0];
+        let bottom = curves(rest)[0][0];
         let omega = (curvature(rest) / MASS).sqrt();
         let mut state = |distance: f64| {
             calls.set(calls.get() + 1);
             let part = |[value, slope]: [f64; 2]| [value - bottom, outward * slope / root];
-            Some(curves(bumps, CROSSING + outward * distance / root).map(part))
+            Some(curves(CROSSING + outward * distance / root).map(part))
         };
         let turning = [root * CROSSING, outward];
-        let (highest, lowest) = (0.09, 0.5 * omega);
+        let lowest = 0.5 * omega;
         let mut bond = BondStates::new(&mut state, omega, highest, lowest, turning).unwrap();
         bond.sample_for_rates(&mut state);
         (bond, calls.get())
@@ -1226,6 +1341,49 @@ mod tests {
                 ],
             );
         }
+    }
+
+    /// The product is open far inside the wall of the reactant.
+    #[test]
+    fn a_product_with_a_soft_wall_has_the_exact_rates() {
+        let shape = [0.190_245, 2.0, 0.04, 1.0];
+        for outward in [1.0, -1.0] {
+            let (bond, _) = bond_of(shape, [NONE; 2], outward, 0.155);
+            assert!(bond.samples.as_ref().unwrap().wall.len() > 1);
+            let levels = bond.level_rates(0.0).unwrap();
+            for (number, exact) in [
+                (3, 2.700_509e-5),
+                (4, 10.373_93),
+                (5, 54.891_45),
+                (7, 54.172_73),
+                (9, 8.627_782),
+            ] {
+                let found = levels[number];
+                let miss = (found.rate() - exact).abs();
+                assert!(found.rate_error() < 5e-3 * exact, "{found:?}");
+                assert!(
+                    miss < found.rate_error() + 1e-3 * exact,
+                    "{found:?} {exact}"
+                );
+            }
+        }
+    }
+
+    /// Two atoms at one place would have less energy than the level, so its rate depends on how
+    /// the product goes on there.
+    #[test]
+    fn a_product_without_a_wall_has_no_rate_above_its_top() {
+        let shape = [0.190_245, 1.331_23, 0.024_706, 0.246_33];
+        let (bond, _) = bond_of(shape, [NONE; 2], 1.0, 0.15);
+        let levels = bond.level_rates(0.0).unwrap();
+        assert_eq!(levels[4].product, Product::Open);
+        assert!(levels[4].rate_error() < 5e-3 * levels[4].rate());
+        for level in &levels[5..] {
+            assert_eq!(level.product, Product::Failed, "{level:?}");
+        }
+        // The rotation is a wall.
+        let turning = bond.level_rates(24.0 * 25.0).unwrap()[3];
+        assert_eq!(turning.product, Product::Open);
     }
 
     #[test]

@@ -6066,15 +6066,15 @@ mod tests {
         ])
     }
 
-    /// The exact number is the integral of the correlation function over the real time with the
-    /// wave functions of the bond, from an independent program.
+    /// The exact number is the sum over the levels of the bond and its rotation, from an
+    /// independent program.
     #[test]
     fn a_path_that_rests_in_the_product_is_not_the_one_of_the_rate() {
         let molecule = bond_that_rests_in_the_product();
         let row = molecule.thermal_row(50.0, 10.0 * INVERSE_CM);
         assert_ne!(row.status, "refused", "{row:?}");
         let log = row.ln_rate.unwrap();
-        assert!((log - 14.936).abs() < 0.5, "{log}");
+        assert!((log - 15.029).abs() < 0.5, "{log}");
         assert!((row.action.unwrap() - 12.02).abs() < 0.01, "{row:?}");
         let warning = row.warning.unwrap_or_default();
         assert!(!warning.contains("two paths"), "{warning}");
@@ -6087,9 +6087,9 @@ mod tests {
     fn a_second_path_takes_over_on_cooling() {
         let molecule = bond_that_rests_in_the_product();
         for (temperature, exact, close, most) in [
-            (300.0, 16.27, false, 700),
-            (200.0, 14.92, true, 1_300),
-            (100.0, 14.86, false, 1_500),
+            (300.0, 16.56, false, 700),
+            (200.0, 15.33, true, 1_300),
+            (100.0, 15.06, false, 1_500),
         ] {
             let row = molecule.thermal_row(temperature, 10.0 * INVERSE_CM);
             assert_ne!(row.status, "refused", "{row:?}");

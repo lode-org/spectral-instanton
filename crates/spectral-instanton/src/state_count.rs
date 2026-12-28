@@ -351,6 +351,129 @@ fn zeta_of_twice(k: usize) -> f64 {
     }
 }
 
+/// A bond on its real surface instead of a harmonic one.
+pub(crate) struct Bond {
+    pub reduced_mass: f64,
+    /// Length at the minimum.
+    pub length: f64,
+    pub omega: f64,
+}
+
+impl Bond {
+    /// Logarithm of the smooth density of states at an `energy` above the minimum of the surface,
+    /// and its error, with `surface` as the energy and its slope at a length. `None` where the bond
+    /// is not held on both sides.
+    ///
+    /// The levels lie one quantum of the action apart, so the density is the time of a round trip
+    /// over `2 pi`. The distance of the levels falls with the energy when the bond gets softer. An
+    /// angular momentum acts as a force along the bond, and the whole rotation is classical, both
+    /// with the length that the bond has on its way.
+    pub fn log_density(
+        &self,
+        surface: &mut dyn FnMut(f64) -> Result<(f64, f64), SiError>,
+        rotation: Rotation,
+        energy: f64,
+    ) -> Result<Option<(f64, f64)>, SiError> {
+        /// Difference of two sums that is small enough.
+        const CLOSE: f64 = 1e-6;
+        let turning = match rotation {
+            Rotation::Momentum(momentum) => {
+                let j = f64::from(momentum);
+                j * (j + 1.0) / (2.0 * self.reduced_mass)
+            }
+            Rotation::Without | Rotation::Whole => 0.0,
+        };
+        // The energy that is left for the motion along the bond, and its slope.
+        let mut left = |length: f64| -> Result<(f64, f64), SiError> {
+            let (height, slope) = surface(length)?;
+            let turns = turning / (length * length);
+            Ok((energy - height - turns, 2.0 * turns / length - slope))
+        };
+        let swing = (2.0 * energy / self.reduced_mass).sqrt() / self.omega;
+        let Some(shortest) = self.end(&mut left, -swing)? else {
+            return Ok(None);
+        };
+        let Some(longest) = self.end(&mut left, swing)? else {
+            return Ok(None);
+        };
+        // With the length as the cosine of an angle, the root at the two ends cancels and the sum
+        // over the middles of equal steps converges fast. A third of the steps keeps its middles.
+        let (middle, half) = (0.5 * (longest + shortest), 0.5 * (longest - shortest));
+        let mut terms = Vec::new();
+        let mut last = f64::NAN;
+        let mut error = f64::INFINITY;
+        for steps in [8, 24, 72] {
+            for step in (0..steps).filter(|step| steps == 8 || step % 3 != 1) {
+                let angle = PI * (f64::from(step) + 0.5) / f64::from(steps);
+                let length = middle + half * angle.cos();
+                let (left, _) = left(length)?;
+                if !(left > 0.0) {
+                    return Ok(None);
+                }
+                let width = half * angle.sin();
+                terms.push(if rotation == Rotation::Whole {
+                    let inertia = self.reduced_mass * length * length;
+                    2.0 * inertia * (2.0 * self.reduced_mass * left).sqrt() * width
+                } else {
+                    (0.5 * self.reduced_mass / left).sqrt() * width
+                });
+            }
+            let log = ln_certified(exact_sum_f64(&terms) / f64::from(steps));
+            error = (log - last).abs();
+            last = log;
+            if error < CLOSE {
+                break;
+            }
+        }
+        Ok((last.is_finite() && error.is_finite()).then_some((last, error)))
+    }
+
+    /// The first length in the direction of `swing` from the minimum where no energy is `left`.
+    fn end(
+        &self,
+        left: &mut dyn FnMut(f64) -> Result<(f64, f64), SiError>,
+        swing: f64,
+    ) -> Result<Option<f64>, SiError> {
+        /// Steps of a quarter of the harmonic swing until the bond counts as broken.
+        const STEPS: usize = 80;
+        let (mut inside, mut outside) = (self.length, None);
+        for _ in 0..STEPS {
+            let next = (inside + 0.25 * swing).max(0.5 * inside);
+            if left(next)?.0 > 0.0 {
+                inside = next;
+            } else {
+                outside = Some(next);
+                break;
+            }
+        }
+        let Some(mut outside) = outside else {
+            return Ok(None);
+        };
+        let mut length = 0.5 * (inside + outside);
+        for _ in 0..60 {
+            let (value, slope) = left(length)?;
+            if value > 0.0 {
+                inside = length;
+            } else {
+                outside = length;
+            }
+            let newton = length - value / slope;
+            let between = (newton - inside) * (newton - outside) < 0.0;
+            let next = if between {
+                newton
+            } else {
+                0.5 * (inside + outside)
+            };
+            let moved = (next - length).abs();
+            length = next;
+            if moved < 1e-9 * swing.abs() {
+                break;
+            }
+        }
+        Ok(Some(length))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -444,6 +567,42 @@ pub(crate) mod tests {
         let own = (&rotor, Rotation::Without);
         assert!(log_smooth_density(&[1.0; 400], own, 0.5).unwrap().is_none());
         assert!(log_smooth_density(&[1.0; 30], own, 5.0).unwrap().is_some());
+    }
+
+    /// A Kratzer bond, `D (1 - r0 / r)^2`, has a known action with every angular momentum.
+    #[test]
+    fn a_real_bond_has_the_density_of_its_levels() {
+        let (mass, deep, length) = (1700.0_f64, 0.17_f64, 1.8_f64);
+        let omega = (2.0 * deep / mass).sqrt() / length;
+        let bond = Bond {
+            reduced_mass: mass,
+            length,
+            omega,
+        };
+        let mut surface = |r: f64| {
+            let part = 1.0 - length / r;
+            Ok((deep * part * part, 2.0 * deep * part * length / (r * r)))
+        };
+        for energy in [0.1 * omega, 0.5 * omega, 0.05, 0.12] {
+            let left = deep - energy;
+            let vibrations = (0.5 * mass).sqrt() * deep * length / left.powf(1.5);
+            let turning = 2.0 * mass * deep * length * length * energy / left;
+            for (rotation, expected) in [
+                (Rotation::Without, vibrations),
+                (Rotation::Whole, vibrations * turning),
+                (Rotation::Momentum(3), vibrations),
+            ] {
+                if rotation == Rotation::Momentum(3) && energy < omega {
+                    continue;
+                }
+                let found = bond.log_density(&mut surface, rotation, energy).unwrap();
+                let (log, error) = found.unwrap();
+                let apart = (log - expected.ln()).abs();
+                assert!(apart < 1e-6, "{rotation:?} {energy}: {apart:e} {error:e}");
+            }
+        }
+        let broken = bond.log_density(&mut surface, Rotation::Without, 1.01 * deep);
+        assert_eq!(broken.unwrap(), None);
     }
 
     /// Every combination of the quanta by three loops.

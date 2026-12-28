@@ -6912,7 +6912,9 @@ mod tests {
         0.5 * (0.45 * (a - 2.1).powi(2) + 0.5 * (b - 2.3).powi(2))
     }
 
-    /// A linear reactant with a crossing at 150 degrees, or the other way round.
+    /// A linear reactant with a crossing at 150 degrees, or the other way round. A straight step
+    /// of a bend stretches both bonds, so a product that pulls harder at the linear crossing
+    /// bends down in a file, although its energy rises with the angle.
     fn one_is_linear(linear_reactant: bool) -> Molecule {
         let (energies, bottom, crossing): ([Bent; 2], f64, f64) = if linear_reactant {
             let reactant: Bent = |q| springs_of_bonds(q) + 0.06 * (1.0 + q[2]);
@@ -6926,7 +6928,7 @@ mod tests {
             let reactant: Bent = |q| springs_of_bonds(q) + 0.05 * (q[2] - TILTED).powi(2);
             let product: Bent = |[a, b, z]| {
                 let (a, b, z) = (a - 2.3, b - 2.35, z + 1.0);
-                0.009_625 + 0.05 * (1.0 + TILTED).powi(2) - 0.072 * a - 0.02 * b
+                0.009_625 + 0.05 * (1.0 + TILTED).powi(2) - 0.021_6 * a - 0.006 * b
                     + 0.06 * z
                     + 0.5 * (0.4 * a * a + 0.45 * b * b + 0.08 * z * z)
             };
@@ -6951,27 +6953,20 @@ mod tests {
     /// independent program. The atoms are heavy, so the rate is close to a classical one.
     #[test]
     fn a_linear_and_a_bent_structure_have_the_classical_rate() {
-        for (linear_reactant, expected) in [(true, 1.783_287e9), (false, 8.334_388e8)] {
+        for (linear_reactant, expected) in [(true, 1.783_287e9), (false, 8.240_093e8)] {
             let row = one_is_linear(linear_reactant).thermal_row(1000.0, 1e-4);
             let rate = row
                 .rate_per_s
                 .unwrap_or_else(|| panic!("{:?}", row.refusal));
+            let error = row.ln_rate_error.unwrap();
             let off = (rate / expected).ln().abs();
-            assert!(off < 0.05, "{rate:e}");
-            let warning = row.warning.unwrap();
-            // The molecule comes back from the product of the bent reactant, so that rate has no
-            // error.
-            assert_eq!(row.ln_rate_error.is_some(), linear_reactant);
-            assert_eq!(warning.contains(COMES_BACK), !linear_reactant, "{warning}");
-            assert!(row
-                .ln_rate_error
-                .is_none_or(|error| off < error && error < 0.4));
+            assert!(off < 0.05 && off < error && error < 0.4, "{rate:e} {error}");
             let classical = row.classical_rate_per_s.unwrap();
             assert!((classical / expected - 1.0).abs() < 0.05, "{classical:e}");
             let near_line = row.channels.unwrap()[0].near_line.unwrap();
             assert!(near_line.crossing.unwrap().ln_factor < -0.1);
             assert_eq!(row.status, "approximate");
-            assert!(warning.contains("almost straight"));
+            assert!(row.warning.unwrap().contains("almost straight"));
         }
     }
 

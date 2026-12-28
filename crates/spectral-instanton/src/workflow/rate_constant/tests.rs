@@ -1344,9 +1344,9 @@ mod cbe {
         assert!(bar_of(on_an_orbit) < 1.0e-3);
         // At 300 K the rate is read from four orbits with few calls each. Their
         // bars are far wider than their errors. The value of the same four orbits,
-        // each solved from the saddle, is good to 1.2e-4.
+        // each solved from the saddle, is good to 6e-5.
         let uniform = between.uniform.as_ref().unwrap();
-        let error = (uniform.ln_kappa.unwrap() - 1.692_788).abs();
+        let error = (uniform.ln_kappa.unwrap() - 1.692_804).abs();
         assert!(error < 1.0e-3 && error < bar_of(between), "{error:e}");
         assert!(bar_of(between) < 2.0e-2);
         let shared = report.rate_constant.as_ref().unwrap();

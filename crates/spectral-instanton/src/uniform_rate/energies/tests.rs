@@ -12,6 +12,8 @@ struct Wells {
     depth: f64,
     /// Whether the rate knows the potential beside the barrier.
     path: bool,
+    /// Whether a mode across the path turns soft there.
+    soft: bool,
 }
 
 impl Wells {
@@ -22,6 +24,7 @@ impl Wells {
             width: (2.0 * height).sqrt() / (2.0 * PI * KB_DEFAULT * 340.71),
             depth: depth_cm1 / 219_474.631_363_2,
             path: false,
+            soft: false,
         }
     }
 
@@ -79,7 +82,10 @@ impl Wells {
                 width: threshold.width(),
             };
             let mut side = |sign| walk(self, &system, ExternalMotion::None, &[sign], scale);
-            let sides = [side(1.0)?, side(-1.0)?];
+            let mut sides = [side(1.0)?, side(-1.0)?];
+            if self.soft {
+                sides[0].stations[3].held = 1.0e-9;
+            }
             Some(Outside::new([&sides[0], &sides[1]], 0.0, scale.quantum)?)
         } else {
             None
@@ -193,6 +199,50 @@ fn the_factor_of_the_path_fades_without_a_step() {
             last = energies.shift;
         }
     }
+}
+
+/// The reflection at a mode that turns soft is in the bar, not in the value, and
+/// fades with the factors.
+#[test]
+fn a_mode_that_turns_soft_widens_the_bar() {
+    for kelvin in [60.0, 130.0, 220.0] {
+        let mut wells = Wells::with_path(0.0);
+        let stiff = wells.rate(kelvin).expect("rate").1;
+        wells.soft = true;
+        let soft = wells.rate(kelvin).expect("rate").1;
+        let z = stiff.mean / stiff.spread;
+        let expected = super::SOFT_LOSS * (super::UNTOUCHED - z).clamp(0.0, 1.0);
+        assert_eq!(stiff.soft, 0.0);
+        assert!((soft.soft - expected).abs() < 1.0e-12, "{kelvin}: {soft:?}");
+        assert!(
+            (soft.shift - stiff.shift).abs() < 1.0e-5,
+            "{kelvin}: {soft:?}"
+        );
+        let wider = soft.rest.total() - stiff.rest.total();
+        assert!((wider - expected).abs() < 1.0e-5, "{kelvin}: {wider}");
+    }
+}
+
+#[test]
+fn an_integral_without_a_warmer_orbit_says_so() {
+    let mut wells = Wells::new(200.0);
+    let threshold = Threshold {
+        beta_c: 1.0 / (KB_DEFAULT * 340.71),
+        barrier: wells.at(0.0)[0],
+        frequencies: vec![],
+        half_rotations: 0.0,
+    };
+    let own = wells.rate(60.0).expect("rate").0;
+    let found = threshold
+        .energies(&own, Reach::Gaussian, None, |ratio| {
+            if ratio < own.ratio {
+                return Err(SiError::runtime("no such orbit"));
+            }
+            Ok(OwnOrbit { ratio, ..own })
+        })
+        .expect("a normal distribution");
+    assert_eq!(found.refusal.as_deref(), Some("no such orbit"));
+    assert!(found.shift.is_finite());
 }
 
 /// Orbits of two branches have no common curve, and the fit says so.

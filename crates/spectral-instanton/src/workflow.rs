@@ -2883,7 +2883,7 @@ fn run_rows<P: Pes>(
         }) = orbit.as_ref().filter(|_| asks)
         {
             // A failure of this test is one of the shift too, which then says why.
-            if crate::cold::leave::has_another_shape(pes, &system, beta, coeff, *k_count, *map)
+            if crate::cold::leave::may_have_another_shape(pes, &system, beta, coeff, *k_count, *map)
                 .unwrap_or(true)
             {
                 let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
@@ -2891,11 +2891,26 @@ fn run_rows<P: Pes>(
                         pes, &system, beta, coeff, *k_count, *map,
                     )
                 });
-                record.straightening = Some(StraighteningSummary {
-                    evaluations,
-                    refusal: shift.as_ref().err().map(ToString::to_string),
-                    shift: shift.ok(),
-                });
+                record.straightening = match shift {
+                    Ok(None) => {
+                        record.evaluations.forces += evaluations.forces;
+                        record.evaluations.hvps += evaluations.hvps;
+                        if let Some(more) = evaluations.hessians {
+                            *record.evaluations.hessians.get_or_insert(0) += more;
+                        }
+                        None
+                    }
+                    Ok(shift) => Some(StraighteningSummary {
+                        shift,
+                        evaluations,
+                        refusal: None,
+                    }),
+                    Err(error) => Some(StraighteningSummary {
+                        shift: None,
+                        evaluations,
+                        refusal: Some(error.to_string()),
+                    }),
+                };
                 previous = monitor(pes);
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }

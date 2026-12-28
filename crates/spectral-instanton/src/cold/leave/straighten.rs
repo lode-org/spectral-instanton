@@ -18,7 +18,7 @@
 
 use std::f64::consts::PI;
 
-use super::super::{averaged_inertia, orbit_kind, ColdRotors, RotorKind};
+use super::super::{averaged_inertia, nearly_straight, orbit_kind, ColdRotors, RotorKind};
 use super::*;
 
 /// Smallest share of a mode across the line of a straight orbit that makes it a
@@ -33,9 +33,10 @@ const NEAR_ONE: f64 = 0.2;
 /// integral then has no value of its own, and only its first order is taken.
 const FIRST_ORDER: f64 = 0.3;
 
-/// Whether the orbit at `coeff` is straight beside a bent saddle, or bent beside a
-/// straight one. This makes no call of the surface.
-pub(crate) fn has_another_shape<P: Pes>(
+/// Whether the orbit at `coeff` can be straight beside a bent saddle, or bent beside
+/// a straight one. This makes no call of the surface, so it leaves open whether noise
+/// of the forces bends the orbit.
+pub(crate) fn may_have_another_shape<P: Pes>(
     pes: &P,
     system: &ColdSystem<'_>,
     beta: f64,
@@ -49,11 +50,16 @@ pub(crate) fn has_another_shape<P: Pes>(
     let masses = system.masses;
     let grid = ChirpGrid::new(map, beta, dealias_m(k_count))?;
     let path = chirp::grid_series(coeff, k_count, masses.len(), &grid, 0)?;
-    Ok(orbit_kind(&path, masses)? != rotor.kind)
+    if orbit_kind(&path, masses)? != rotor.kind {
+        return Ok(true);
+    }
+    let (inertia, _) = averaged_inertia(&path, &grid, masses, 0.5 * beta)?;
+    let (moments, _) = linalg::eigh(&inertia, 3)?;
+    Ok(rotor.kind == RotorKind::Nonlinear && nearly_straight(moments[0], moments[2]))
 }
 
 /// What the integral over the bend adds to the harmonic `ln κ` of the orbit at
-/// `coeff`, which [`has_another_shape`].
+/// `coeff`, or `None` where the orbit has the shape of its saddle.
 pub(crate) fn straightening_shift<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -61,23 +67,19 @@ pub(crate) fn straightening_shift<P: Pes>(
     coeff: &[f64],
     k_count: usize,
     map: ChirpMap,
-) -> Result<f64, SiError> {
+) -> Result<Option<f64>, SiError> {
     let saddle_rotor = system_rotor_for(pes, system)?
         .ok_or_else(|| SiError::value("only a molecule straightens"))?;
     let masses = system.masses;
     let grid = ChirpGrid::new(map, beta, dealias_m(k_count))?;
     let path = chirp::grid_series(coeff, k_count, masses.len(), &grid, 0)?;
-    let kind = orbit_kind(&path, masses)?;
     let (inertia, _) = averaged_inertia(&path, &grid, masses, 0.5 * beta)?;
     // The least moment of inertia is the one about the line.
     let (_, axes) = linalg::eigh(&inertia, 3)?;
     let line = [axes[0], axes[3], axes[6]];
     let found = crossover(pes, system)?;
     pes.set_phase(Phase::Orbit);
-    let rotor = RotorModel {
-        allowed: ColdRotors::Any,
-        ..saddle_rotor
-    };
+    let rotor = saddle_rotor.allowing(ColdRotors::Any, &found.saddle);
     let mut machine = machine(pes, system, &found.saddle, rotor.into(), found.omega_b);
     let point = Point {
         coeff: coeff.to_vec(),
@@ -87,6 +89,9 @@ pub(crate) fn straightening_shift<P: Pes>(
         beta_exact: None,
     };
     let local = machine.local(&point)?;
+    let Some(kind) = local.rotor.as_ref().map(|own| own.kind) else {
+        return Ok(None);
+    };
     let mut search = Search {
         machine: &mut machine,
         point,
@@ -100,6 +105,7 @@ pub(crate) fn straightening_shift<P: Pes>(
         RotorKind::Nonlinear => search.of_bent_orbit(line),
         RotorKind::Linear => search.of_straight_orbit(line),
     }
+    .map(Some)
 }
 
 /// `ln[(1 + erf √D) / 2]`.
@@ -471,9 +477,10 @@ mod tests {
                 },
             )?;
             let (coeff, k_count, map) = orbit.expect("the orbit of a rate");
-            let shift = has_another_shape(&pes, &system, beta, &coeff, k_count, map)?
+            let shift = may_have_another_shape(&pes, &system, beta, &coeff, k_count, map)?
                 .then(|| straightening_shift(&mut pes, &system, beta, &coeff, k_count, map))
-                .transpose()?;
+                .transpose()?
+                .flatten();
             Ok((rate, shift))
         }
     }

@@ -1331,6 +1331,11 @@ struct RotorModel {
     /// [`ColdOptions::rotors`]. Under [`ColdRotors::Any`] each path has the
     /// rotations of its own shape.
     allowed: ColdRotors,
+    /// The vibrations of the saddle, which say how far noise of the forces can bend
+    /// a straight orbit. Without them no bend comes from noise.
+    vibrations: Vec<f64>,
+    /// The smallest moment of inertia of a bent molecule, and zero for a straight one.
+    least: f64,
 }
 
 impl RotorModel {
@@ -1347,22 +1352,34 @@ impl RotorModel {
         }
     }
 
+    /// This one, with `saddle` its saddle and `allowed` for the orbits beside it.
+    fn allowing(self, allowed: ColdRotors, saddle: &SaddleModes) -> Self {
+        Self {
+            allowed,
+            vibrations: saddle.values.clone(),
+            ..self
+        }
+    }
+
     /// The rotor of a path that is straight where this one is bent, or bent
-    /// where this one is straight, if that is allowed.
+    /// where this one is straight, if that is allowed. The surface has the slopes
+    /// `gradient` on the path.
     fn of_path(
         &self,
         path: &[f64],
+        gradient: &[f64],
         grid: &ChirpGrid,
         masses: &[f64],
     ) -> Result<Option<Self>, SiError> {
         if self.allowed == ColdRotors::Same {
             return Ok(None);
         }
-        let kind = orbit_kind(path, masses)?;
+        let (mut average, bar) = averaged_inertia(path, grid, masses, 0.5 * grid.beta)?;
+        let aside = noise::Aside::of_noise(gradient, masses, &self.vibrations)?;
+        let kind = kind_behind_noise(path, masses, self, &mut average, aside)?;
         if kind == self.kind {
             return Ok(None);
         }
-        let (average, bar) = averaged_inertia(path, grid, masses, 0.5 * grid.beta)?;
         rotor_model_from_inertia(&average, bar, kind).map(Some)
     }
 }
@@ -1476,6 +1493,11 @@ fn rotor_model_from_inertia(
         log_inertia,
         log_bar,
         allowed: ColdRotors::Same,
+        vibrations: Vec::new(),
+        least: match kind {
+            RotorKind::Linear => 0.0,
+            RotorKind::Nonlinear => values[0],
+        },
     })
 }
 
@@ -3435,7 +3457,9 @@ fn local_at<P: Pes>(
     )?;
     let symmetry = declared_symmetry(pes, system)?;
     let own = match rotor {
-        Some(rotor) if !principal_axes => rotor.of_path(&eval.path, &grid, system.masses)?,
+        Some(rotor) if !principal_axes => {
+            rotor.of_path(&eval.path, &eval.gradient, &grid, system.masses)?
+        }
         _ => None,
     };
     let rigid = if let Some(symmetry) = symmetry {
@@ -8002,7 +8026,10 @@ fn with_own_rotor<P: Pes>(
                 && !options.principal_axes
                 && options.curvature != ColdCurvature::Interpolated =>
         {
-            orbit_kind(&orbit.local.eval.path, system.masses)? != rotor.kind
+            let any = rotor.clone().allowing(options.rotors, &orbit.saddle);
+            let Local { eval, grid, .. } = &orbit.local;
+            any.of_path(&eval.path, &eval.gradient, grid, system.masses)?
+                .is_some()
         }
         _ => false,
     };
@@ -8915,14 +8942,12 @@ fn correct_seeded_orbit<P: Pes>(
             "the recycled orbit coefficients have the wrong dimension",
         ));
     }
-    let rotor = system_rotor_for(pes, system)?.map(|rotor| RotorModel {
-        allowed: rotors,
-        ..rotor
-    });
+    let rotor = system_rotor_for(pes, system)?;
     let strict = accuracy.strict;
     let tol = accuracy.share();
     pes.set_phase(Phase::Saddle);
     let saddle = saddle_for_system(pes, system)?;
+    let rotor = rotor.map(|rotor| rotor.allowing(rotors, &saddle));
     let mut at = 0usize;
     for (j, value) in saddle.values.iter().enumerate() {
         if *value < saddle.values[at] {
@@ -13603,17 +13628,15 @@ fn rigid_rotation(x: &[f64], m_atom: &[f64], axis: usize) -> Vec<f64> {
 }
 
 /// Largest moment about its line that a straight orbit may have, in units of the
-/// largest one.
+/// largest one and of the smallest one of a bent saddle.
 const STRAIGHT: f64 = 1.0e-6;
 
 fn nearly_straight(about_the_line: f64, largest: f64) -> bool {
     about_the_line <= STRAIGHT * largest
 }
 
-/// The rotational piece of the inertia averaged over the orbit. An orbit of a
-/// linear transition state that is bent by no more than noise of the forces can
-/// make it, which `aside` says, stays a line. A moment no larger than that noise
-/// is not a bend beside a bent saddle either.
+/// The rotational piece of the inertia averaged over the orbit, with the count of
+/// [`kind_behind_noise`].
 fn molecular_log_rot(
     path: &[f64],
     grid: &ChirpGrid,
@@ -13631,22 +13654,7 @@ fn molecular_log_rot(
             log_i_ts
         }
     };
-    let mut kind = orbit_kind(path, masses)?;
-    let (moments, axes) = linalg::eigh(&avg, 3)?;
-    let by_noise = kind != transition.kind
-        && transition.kind == RotorKind::Linear
-        && nearly_straight(moments[0], moments[2])
-        && shape_behind_noise(path, aside.distance, &[aside.bend])? == Shape::Straight;
-    // A moment below the noise is a line, including next to a bent saddle.
-    let rounding = moments[0] <= aside.moment && nearly_straight(moments[0], moments[2]);
-    if by_noise || rounding {
-        kind = RotorKind::Linear;
-    }
-    if kind == RotorKind::Linear && (by_noise || rounding) {
-        for (at, value) in avg.iter_mut().enumerate() {
-            *value -= moments[0] * axes[3 * (at / 3)] * axes[3 * (at % 3)];
-        }
-    }
+    let kind = kind_behind_noise(path, masses, transition, &mut avg, aside)?;
     if transition.allowed == ColdRotors::Any && kind != transition.kind {
         return other_rotor_piece(&avg, average_bar, kind, transition, 2.0 * half);
     }
@@ -13657,6 +13665,38 @@ fn molecular_log_rot(
         transition,
         nonlinear_transition_log,
     )
+}
+
+/// [`orbit_kind`], except that an orbit is straight too where noise of the forces
+/// can bend it as far as it is, or where it keeps next to nothing of the bend of its
+/// `saddle`, which is what the search has left. `average` is the inertia of the path.
+/// A straight one keeps no moment about its line that comes from this or from rounding.
+fn kind_behind_noise(
+    path: &[f64],
+    masses: &[f64],
+    saddle: &RotorModel,
+    average: &mut [f64; 9],
+    aside: noise::Aside,
+) -> Result<RotorKind, SiError> {
+    let kind = orbit_kind(path, masses)?;
+    let (moments, axes) = linalg::eigh(average, 3)?;
+    if !nearly_straight(moments[0], moments[2]) {
+        return Ok(kind);
+    }
+    let by_noise = kind == RotorKind::Nonlinear;
+    let within = moments[0] <= aside.moment.max(STRAIGHT * saddle.least);
+    if by_noise
+        && !within
+        && shape_behind_noise(path, aside.distance, &[aside.bend])? != Shape::Straight
+    {
+        return Ok(kind);
+    }
+    if by_noise || within {
+        for (at, value) in average.iter_mut().enumerate() {
+            *value -= moments[0] * axes[3 * (at / 3)] * axes[3 * (at % 3)];
+        }
+    }
+    Ok(RotorKind::Linear)
 }
 
 /// The inertia of a path averaged over its time `half`, and the rounding of that.
@@ -26593,6 +26633,8 @@ pub(crate) mod tests {
             log_inertia: 0.0,
             log_bar: 0.0,
             allowed: ColdRotors::Same,
+            vibrations: Vec::new(),
+            least: 0.0,
         };
         let molecule = spectral::ExternalMotion::Molecule { linear: false };
         for line in 0..3 {
@@ -39924,6 +39966,44 @@ pub(crate) mod tests {
         .concat();
         assert_eq!(orbit_kind(&swung, &masses)?, RotorKind::Nonlinear);
         assert!(orbit_kind(&swung[1..], &masses).is_err());
+        Ok(())
+    }
+
+    /// The count of an orbit next to a bent or a straight saddle is the same.
+    #[test]
+    fn noise_does_not_bend_a_straight_orbit() -> Result<(), SiError> {
+        let masses = [1.0, 1.0, 1.0, 12.0, 12.0, 12.0, 14.0, 14.0, 14.0];
+        let line = [0.0, 0.0, -1.7, 0.0, 0.0, 0.1, 0.0, 0.0, 2.3];
+        let mut bent = line;
+        bent[3] = 0.5;
+        let saddles = [rotor_model(&line, &masses)?, rotor_model(&bent, &masses)?];
+        let counted = |saddle: usize, off: f64, distance: f64| -> Result<_, SiError> {
+            let mut path = [line, line].concat();
+            path[3] += off;
+            path[13] -= off;
+            let mut average = [0.0; 9];
+            for frame in path.chunks_exact(9) {
+                let inertia = spectral::inertia_tensor(frame, &[1.0, 12.0, 14.0]);
+                (average.iter_mut().zip(inertia)).for_each(|(sum, part)| *sum += 0.5 * part);
+            }
+            let aside = noise::Aside {
+                distance,
+                bend: 1.0,
+                moment: 0.0,
+            };
+            let kind = kind_behind_noise(&path, &masses, &saddles[saddle], &mut average, aside)?;
+            let (moments, _) = linalg::eigh(&average, 3)?;
+            Ok((kind, moments[0].abs() < 1e-12))
+        };
+        for saddle in [0, 1] {
+            assert_eq!(counted(saddle, 1e-3, 0.0)?, (RotorKind::Nonlinear, false));
+            assert_eq!(counted(saddle, 1e-3, 1e-5)?, (RotorKind::Nonlinear, false));
+            assert_eq!(counted(saddle, 1e-3, 5e-4)?, (RotorKind::Linear, true));
+            assert_eq!(counted(saddle, 0.1, 0.1)?, (RotorKind::Nonlinear, false));
+        }
+        // What a search leaves of a large bend is no bend of the orbit.
+        assert_eq!(counted(0, 1e-4, 0.0)?, (RotorKind::Nonlinear, false));
+        assert_eq!(counted(1, 1e-4, 0.0)?, (RotorKind::Linear, true));
         Ok(())
     }
 

@@ -821,6 +821,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.surface.lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
     }
@@ -1011,6 +1015,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         self.surface.check_orbit(at)
+    }
+
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.surface.lengthen_steps(x, v)
     }
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
@@ -2007,6 +2015,11 @@ mod tests {
             self.hear("expect_jumps");
         }
 
+        fn lengthen_steps(&mut self, _: &[f64], _: &[f64]) -> Result<bool, SiError> {
+            self.hear("lengthen_steps");
+            Ok(false)
+        }
+
         fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
             self.hear("shorten_a_mixed_step");
             Ok(false)
@@ -2148,6 +2161,7 @@ mod tests {
         pes.expect_products(&mut std::iter::empty());
         pes.expect_independent_products(&mut std::iter::empty());
         pes.expect_jumps(&[]);
+        let _ = pes.lengthen_steps(&x, &v);
         let _ = pes.shorten_a_mixed_step();
         pes.noise_is_open();
         pes.product_noise();
@@ -2175,7 +2189,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 34);
+        assert_eq!(methods.len(), 35);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

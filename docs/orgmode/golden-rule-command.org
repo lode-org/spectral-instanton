@@ -677,7 +677,9 @@ Rows with the status =ok= were within 0.1. The large values belong to molecules 
 Sometimes the files do not show where the point is, because the surface in these coordinates curves down along a turn. Examples are methyl formate and pairs of molecules that a weak bond holds together. The row then has the rate with the vibrations of the structure and is always =approximate=. Its error lets each vibration that the files do not fix be as low as 10 cm⁻¹. When the Hessian of the file curves down too, there is no error, and for a reactant no rate.
 
 ** Linear molecules
-The command decides from the coordinates in the files whether the minimum and the crossing point are linear, and =modes= in the report has the number of vibrations. A molecule is linear when no atom is further than 5e-6 bohr from the best line through all atoms, and its atoms are then put on this line. Six decimals in ångström or bohr are enough. From there to 0.01 bohr the molecule counts as bent, and =warning= has the distance, unless the rate has a factor for its bend, see below. A wrong count changes the rate by several percent or more. [[file:limitations.org][The limitations]] have the reasons for these two numbers.
+The command decides from the coordinates in the files whether the minimum and the crossing point are linear, and =modes= in the report has the number of vibrations. A molecule is linear when no atom is further than 5e-6 bohr from the best line through all atoms, and its atoms are then put on this line. Six decimals in ångström or bohr are enough. From there to 0.01 bohr the molecule counts as bent, and =warning= has the distance, unless the rate has a factor for its bend, see below. A wrong count changes the rate by several percent or more.
+
+When the Hessian shows that a structure a little off its line is really linear, the command puts its atoms onto the line first, however far away they are. A linear molecule has two bends of the same curvature, and a bent one has next to none for the turn about its long axis, so the two curvatures must agree to 1 %. The structure then counts as linear. =moved_onto_line= in =channels= has =distance_bohr=, the largest distance of an atom from the line before, and =ln_error=, what the move adds to the error of the rate, for the =reactant= and the =crossing=. It is absent when nothing was moved, and null for the structure that was not. [[file:limitations.org][The limitations]] have the reasons for these two numbers.
 
 *** A linear and a bent structure in one rate
 Acetylene, CO₂ and HCN are linear and can have a bent crossing. The linear structure has one vibration more and one rotation less. One bend of its equal pair becomes the turn about the long axis of the bent one, and the rate has both.
@@ -686,13 +688,15 @@ The turn and a harmonic bend describe a bent molecule only when it is far from i
 
 $$V = \frac{c}{2} \rho^2 + a \rho^4 .$$
 
-- A bent structure has both numbers in its Hessian. The energy at the line is one eighth of the curvature of the bend times $\rho_0^2$. From five times the larger of $k_B T$ and the quantum of the bend on nothing changes.
+- A bent structure has both numbers in its Hessian. The energy at the line is one eighth of the curvature of the bend times $\rho_0^2$.
 - A linear structure has $c$ in its Hessian and not $a$. At a crossing the difference of the two states gives the larger part of $a$: a bend that costs one state more than the other moves the crossing to other bond lengths. The rest comes from the bent reactant.
-- The partition function is that of the quantum levels in the plane, or the classical one where $k_B T$ is above twice the quantum.
+- The partition function is that of the quantum levels in the plane, or the classical one where $k_B T$ is above twice the quantum. Where the energy at the line is above 12 quanta, the first order in $1/\rho_0^2$ takes the place of the levels.
 
-The same holds for two bent structures of which one is close to its line. Nothing changes for them when both energies at the line are above three times the larger of $k_B T$ and the quantum of the bend. The two factors nearly cancel, and so do their errors, so the rate has the difference of the two errors. A rate at one energy is an integral over temperatures. Whether it needs the factor is decided once, at the temperature that belongs to the energy. A rate at one energy without =rotation= still has the turn about the long axis when one of the two structures is linear, or when its energy at the line is below one quantum of the bend, because the turn is a part of the bends there.
+The reactant and the crossing both have this factor, or neither has. In the cold a path spends most of its time next to the reactant, so the zero-point levels of the two structures cancel in the rate. The factor of one of them alone would bring a shift back and make the rate at 80 K up to two times wrong.
 
-=near_line= in =channels= has what the rate got at the =reactant= and at the =crossing=. It is absent when nothing changed:
+The same holds for two bent structures of which one is close to its line. Nothing changes for them when both energies at the line are above three times the larger of $k_B T$ and the quantum of the bend. The two factors nearly cancel, and so do their errors, so the rate has the difference of the two errors. When the energy of a bent crossing falls along its bend, the crossing has no value for the factor. Neither structure has one then, and the error of the rate has the logarithm of the factor of the reactant. A crossing that falls along a vibration with less than 1 % of the softness of the bend keeps its factor. This is so for many products that a wall holds back. A rate at one energy is an integral over temperatures. Whether it needs the factor is decided once, at the temperature that belongs to the energy. A rate at one energy without =rotation= still has the turn about the long axis when one of the two structures is linear, or when its energy at the line is below one quantum of the bend, because the turn is a part of the bends there.
+
+=near_line= in =channels= has what the rate got at the =reactant= and at the =crossing=. It is absent when nothing changed, and null for a structure without a factor:
 
 | Field         | Meaning                                                                        |
 |---------------+--------------------------------------------------------------------------------|
@@ -704,10 +708,10 @@ The error has half of the logarithm at a bent structure, the part of $a$ that is
 
 - one of these parts changes the rate by more than a factor of 1.6, for example with a very soft bend at a linear structure
 - a structure is so close to its line that its Hessian does not tell whether it is linear or bent
-- one structure is linear and the energy of the bent one falls along a vibration, so its Hessian does not tell how far it is from its line
+- one structure is linear and the energy of the crossing falls along its bend, so its Hessian does not tell how far it is from its line
 - one angular momentum is asked for, because the turn about the axis is a part of the bends of the linear structure
 
-With the integral over [[*The bend of a linear crossing][the bend of a linear crossing]] the crossing has that factor and not this one.
+With the integral over [[*The bend of a linear crossing][the bend of a linear crossing]] the crossing has that factor and not this one, and the reactant keeps its own.
 
 In a test, 48 random models of three atoms had a linear reactant and a bent crossing or the other way round, at 500, 1000 and 2000 K. With heavy atoms 133 of the 144 rows had a rate. All were within 20 % of the classical integral over the bonds and the angle, and the error of each row held it. The other 11 rows had a reason.
 

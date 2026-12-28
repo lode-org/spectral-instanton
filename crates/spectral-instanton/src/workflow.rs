@@ -2317,17 +2317,15 @@ fn run_rows<P: Pes>(
                     };
                     let strict = options.certify.strict;
                     match find(pes, options) {
-                        Err(error) if strict => {
-                            ForceNoise::of(&error).map_or(Err(error), |noise| {
-                                eprintln!(
+                        Err(error) if strict => ForceNoise::of(&error).map_or(Err(error), |noise| {
+                            eprintln!(
                                 "spectral-instanton: strictness = \"certified\" is out of reach at \
                                  {temperature} K: {}",
                                 too_noisy(noise.size, noise.allowed, "accuracy")
                             );
-                                too_noisy_for = Some(noise);
-                                find(pes, production_options(config))
-                            })
-                        }
+                            too_noisy_for = Some(noise);
+                            find(pes, production_options(config))
+                        }),
                         result => result,
                     }
                     .and_then(|mut rate| {
@@ -2582,8 +2580,8 @@ fn run_rows<P: Pes>(
         orbit_limit.push(too_noisy_for);
         report.results.push(record);
     }
-    let any_limited =
-        certified_limit.iter().any(Option::is_some) || orbit_limit.iter().any(Option::is_some);
+    let any_limited = certified_limit.iter().any(Option::is_some)
+        || orbit_limit.iter().any(Option::is_some);
     // The orbits of the family belong to no single row.
     let loosened = WorkflowConfig {
         strictness: Strictness::Production,
@@ -4782,8 +4780,7 @@ fn compared_step_error(
         .rev()
         .find(|points| step_error_products(system.masses.len(), *points) <= budget)
         .unwrap_or(*STEP_ERROR_POINTS.start());
-    let sampled =
-        ln_kappa_step_error(system, beta, orbit, order, points, noise, pairs).map_err(failed)?;
+    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, noise, pairs).map_err(failed)?;
     // The samples miss how errors add up along the propagated columns, and the
     // first grids of the determinant can cancel by accident. Neither has been
     // seen where the other failed.
@@ -6169,13 +6166,13 @@ mod tests {
         }
         quartic::JUMP.set([0.0; 3]);
         quartic::WIDER.set(1.9);
-        let stalled = |own_step| {
+        let colder = |own_step| {
             let row = run(own_step).0.pop().expect("the colder row");
             (row.ln_kappa, row.refusal)
         };
-        let reason = stalled(false).1.expect("a refusal").reason;
-        assert!(reason.contains("stalled"), "{reason}");
-        let value = stalled(true).0.expect("a rate");
+        let reason = colder(false).1.expect("a refusal").reason;
+        assert!(reason.contains("product_noise"), "{reason}");
+        let value = colder(true).0.expect("a rate");
         let known = known(1.0 / (KB_DEFAULT * 700.0));
         assert!((value - known).abs() < 6.0e-5, "{value} {known}");
         quartic::WIDER.set(1.0);

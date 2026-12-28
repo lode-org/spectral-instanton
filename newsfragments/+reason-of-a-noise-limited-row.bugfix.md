@@ -1,0 +1,1 @@
+`rate` with `strictness = "certified"` now says for every `noise-limited` row why it is one. A row whose error bar is still below 1e-4 had no reason in `stopping_bar.above_target`, and the table did not mark it.

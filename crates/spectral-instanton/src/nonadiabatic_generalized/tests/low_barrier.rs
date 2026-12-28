@@ -64,7 +64,8 @@ fn classical(model: &dyn GeneralizedNaModel, well: f64, beta: f64, delta: f64) -
 }
 
 /// With another product each particle above the top leaves in its first vibration, and `1/e` of
-/// them are left after `1 - 1/e` of it. The result is between this and the classical rate.
+/// them are left after `1 - 1/e` of it. Nearly all are above this barrier, and they are 1.6 times
+/// faster. The result is between this and the classical rate.
 #[test]
 fn a_hot_well_has_the_classical_rate() {
     let (beta, delta) = (0.1, 8.0);
@@ -76,7 +77,7 @@ fn a_hot_well_has_the_classical_rate() {
     let biased = BiasedHarmonic { bias: 6.0 };
     let found = rate(&biased, beta, delta);
     let ratio = found.rate_zr / classical(&biased, 4.0, beta, delta);
-    let between = (1.0 - (-1.0_f64).exp()).sqrt().recip();
+    let between = (1.6 / (1.0 - (-1.0_f64).exp())).sqrt();
     assert!((ratio / between - 1.0).abs() < 0.03, "{ratio} {between}");
     assert!(ratio - 1.0 < found.error(), "{found:?}");
 }

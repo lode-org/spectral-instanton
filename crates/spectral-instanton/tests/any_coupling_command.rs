@@ -638,6 +638,26 @@ fn a_barrier_below_two_thermal_energies_has_the_rate_of_the_transmission() {
     assert_eq!(none["refusal"]["kind"], "no-barrier", "{none}");
 }
 
+/// The levels of this well leave within about a vibration. Their widths give one exact rate, and
+/// wave packets that start from each state of the reactant another one.
+#[test]
+fn a_biased_well_with_a_low_barrier_holds_both_exact_rates() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 3.0"),
+        ("x0 = 4.0", "x0 = 4.5"),
+        ("[6.0]", "[4.0]"),
+        (COUPLINGS, "[14.0]"),
+    ];
+    let report = report(&any_coupling(&well("biased-low-barrier", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    for exact in [8.257e7, 1.226e8_f64] {
+        let distance = (exact / number(row, "rate_zr")).ln().abs();
+        assert!(distance < number(row, "rate_error"), "{exact:e}: {row}");
+    }
+    assert!(number(row, "rate_error") < 0.8, "{row}");
+}
+
 /// At a weak coupling both rates are the golden rule.
 #[test]
 fn a_coupling_without_growth_keeps_the_rate_of_its_surface() {

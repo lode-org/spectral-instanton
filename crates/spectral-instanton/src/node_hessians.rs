@@ -48,6 +48,12 @@ const SAME_PLACE: f64 = 2.0 * f64::EPSILON;
 /// [`SAME_PLACE`]. The nodes of different grids are far further apart.
 const SAME_TIME: f64 = 1.0e-13;
 
+/// Points closer than this part of their mean distance count as one when the
+/// noise is read. The points of one table are further apart. Those of a table
+/// that is matched at a corner stand beside those of the table before it, and the
+/// error of an engine can be the same at both.
+const PAIR: f64 = 0.1;
+
 /// Largest part of the stiffest curvature of the saddle that a rigid motion may
 /// have beside what the gradient says, in a molecule that turns freely.
 const RIGID_MISFIT: f64 = 1.0e-4;
@@ -765,9 +771,27 @@ fn add_direction(basis: &mut Vec<Vec<f64>>, mut vector: Vec<f64>) {
     }
 }
 
+/// `course` without the second one of two points that nearly coincide, unless one
+/// of the `known` places is between them.
+fn without_pairs<'h>(
+    course: &[(f64, &'h [f64])],
+    known: &[(f64, f64)],
+    half: f64,
+) -> Vec<(f64, &'h [f64])> {
+    let apart = PAIR * half / course.len() as f64;
+    let mut kept = course.to_vec();
+    kept.dedup_by(|(next, _), (last, _)| {
+        let between = known.iter().any(|(a, b)| *last < *b && *next > *a);
+        *next - *last < apart && !between
+    });
+    kept
+}
+
 /// The noise in `course`, Hessians in `d` coordinates by their time on the
 /// orbit. `None` where the Hessians are exact. No difference is taken across the
 /// `known` places of a jump or a corner.
+///
+/// Of two points that nearly coincide only the first is used ([`PAIR`]).
 ///
 /// Its size `σ` is that of one component of a product along a unit vector. The
 /// Hessian is the symmetric part of `products` of them along orthonormal
@@ -779,6 +803,7 @@ pub(crate) fn noise_in(
     d: usize,
     products: usize,
 ) -> Option<Noise> {
+    let course = &without_pairs(course, known, half)[..];
     let entries = course.iter().flat_map(|(_, h)| h.iter());
     let largest = entries.fold(0.0_f64, |most, h| most.max(h.abs()));
     let of_products = 0.5 * (products * (d + 1)) as f64;
@@ -1946,6 +1971,36 @@ mod tests {
             !seen.open && (seen.size / 1e-7 - 1.0).abs() < 0.3,
             "{seen:?}"
         );
+    }
+
+    /// An error that two nearly coincident points share keeps its size, and the
+    /// points that stand on both sides of a jump stay apart.
+    #[test]
+    fn two_points_that_share_an_error_do_not_hide_it() {
+        let mut state = 11;
+        let size = 1e-4;
+        let mut times: Vec<f64> = (0..=80).map(|i| f64::from(i) / 80.0).collect();
+        let errors: Vec<f64> = times
+            .iter()
+            .map(|_| random_sign(&mut state, size))
+            .collect();
+        let beside: Vec<f64> = times[1..80].iter().map(|time| time + 1e-5).collect();
+        times.extend(beside);
+        times.sort_by(f64::total_cmp);
+        let hessians: Vec<[f64; 1]> = (times.iter())
+            .map(|time| [(PI * time).cos() + errors[(80.0 * time).round() as usize]])
+            .collect();
+        let course: Vec<(f64, &[f64])> = (times.iter().copied())
+            .zip(hessians.iter().map(|h| &h[..]))
+            .collect();
+        let seen = noise_in(&course, &[], 1.0, 1, 1).expect("noise");
+        assert!(
+            !seen.open && (seen.size / size - 1.0).abs() < 0.3,
+            "{seen:?}"
+        );
+        assert_eq!(without_pairs(&course, &[], 1.0).len(), 81);
+        let jump = [(times[1], times[2])];
+        assert_eq!(without_pairs(&course, &jump, 1.0).len(), 82);
     }
 
     /// A step in a smooth course is no noise once its place is known, also where

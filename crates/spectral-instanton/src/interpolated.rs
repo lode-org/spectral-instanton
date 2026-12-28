@@ -1557,6 +1557,8 @@ mod tests {
     use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
     use crate::{coupled_masses, dense_hessian, CoupledWell, KB_DEFAULT};
 
+    const LEVELS: [usize; 6] = [9, 17, 33, 65, 129, 257];
+
     /// [`CoupledWell`] with a count of every call.
     struct Counted {
         well: CoupledWell,
@@ -1952,7 +1954,7 @@ mod tests {
     fn a_turn_far_past_the_measured_path_is_refused() {
         let map = ChirpMap::plain(0.5 * PI).expect("map");
         let path = Path::new(&[1.0], &[0.0, 1.0], 2, map, 2_000, 400).expect("path");
-        for points in [9, 17, 33, 65, 129, 257] {
+        for &points in &LEVELS {
             // The measured values that grow fastest behind the end.
             let sign = |j: usize| if j % 2 == 0 { 1.0 } else { -1.0 };
             let measured: Vec<Vec<f64>> = (0..points).map(|j| vec![sign(j)]).collect();

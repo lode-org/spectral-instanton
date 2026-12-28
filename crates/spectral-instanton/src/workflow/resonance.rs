@@ -9,7 +9,7 @@ use super::{
     effective_temperature, integrates_bend, row_is_refused, RateRecord, SurfaceSnapshot,
     WorkflowConfig, WorkflowReport,
 };
-use crate::bend_channels::{bend_path, channel_rates, ChannelRate, WINDOW};
+use crate::bend_channels::{bend_path, channel_rates, ChannelRate, PathEnd, WINDOW};
 use crate::{ColdSystem, Pes, KB_DEFAULT};
 
 /// Part of the rate in [`WINDOW`] above which the row is approximate.
@@ -32,6 +32,12 @@ pub struct ResonanceSummary {
     pub channels: Option<usize>,
     /// Change of `ln_kappa` by the last channel.
     pub channel_step: Option<f64>,
+    /// `ln_kappa` less that of the same channels as separate semiclassical barriers. A
+    /// rate that is cut at the level of an end of the path has it in the bar.
+    pub wave: Option<f64>,
+    /// The lowest level on both sides of the barrier. The higher one is the lowest
+    /// energy at which anything can react.
+    pub ends: Option<[PathEnd; 2]>,
     /// What a resonance adds to the bar. `None` where none carries the rate and on
     /// a refused row.
     pub bar: Option<f64>,
@@ -71,6 +77,9 @@ pub(super) fn check<P: Pes>(
             match channel_rates(&path, &betas) {
                 Ok(rates) => summaries.extend(below.into_iter().zip(rates.iter().map(of_rate))),
                 Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
+            }
+            for (_, summary) in &mut summaries {
+                summary.ends = Some(path.ends());
             }
         }
         Err(error) => {
@@ -130,6 +139,7 @@ fn of_rate(rate: &ChannelRate) -> ResonanceSummary {
         ln_kappa: Some(rate.ln_kappa),
         channels: Some(rate.channels),
         channel_step: Some(rate.step),
+        wave: Some(rate.wave),
         ..Default::default()
     }
 }
@@ -141,7 +151,8 @@ pub(super) fn charge(report: &mut WorkflowReport) {
 }
 
 /// The channels have the resonance and the rate over the orbit does not, so their
-/// distance holds all of it.
+/// distance holds all of it. It also holds what the wave does at the level of the
+/// higher side, which is in the bar already.
 fn mark(row: &mut RateRecord) {
     let Some(best) = crossover::best(row) else {
         return;
@@ -152,12 +163,15 @@ fn mark(row: &mut RateRecord) {
     let (Some(channels), Some(step)) = (summary.ln_kappa, summary.channel_step) else {
         return;
     };
+    let level = row.reactant_level.as_ref();
+    let held = level.filter(|level| level.from_path);
+    let held = held.and_then(|level| level.bar.threshold).unwrap_or(0.0);
     let bar = (best.ln_kappa - channels).abs() + step;
     summary.bar = Some(bar);
     let whole = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut());
     let end = match whole {
         Some(whole) => {
-            *whole += bar;
+            *whole += (bar - held).max(0.0);
             "The bar holds the change of ln kappa by it".to_string()
         }
         None => format!("This rate has no bar, and the resonance moves ln kappa by about {bar:.1}"),
@@ -195,6 +209,7 @@ mod tests {
             share,
             energy: 350.0,
             channels: 5,
+            wave: 0.2,
         })
     }
 
@@ -208,6 +223,25 @@ mod tests {
         assert!((best.bar.expect("a bar") - 5.0).abs() < 1e-12);
         assert!(row.warning.expect("a warning").contains("approximate"));
         assert!(row.resonance.expect("a check").approximate);
+    }
+
+    #[test]
+    fn the_wave_at_the_higher_side_counts_once() {
+        let bar = |from_path: bool| {
+            let mut row = recommended(10.0);
+            row.resonance = Some(rate(0.9));
+            let mut level = super::super::LevelSummary {
+                from_path,
+                ..Default::default()
+            };
+            level.bar.threshold = Some(0.6);
+            row.reactant_level = Some(level);
+            mark(&mut row);
+            assert_eq!(row.resonance.and_then(|check| check.bar), Some(4.6));
+            row.recommended.and_then(|best| best.bar).expect("a bar")
+        };
+        assert!((bar(true) - 4.4).abs() < 1e-12);
+        assert!((bar(false) - 5.0).abs() < 1e-12);
     }
 
     #[test]

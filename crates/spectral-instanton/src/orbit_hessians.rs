@@ -864,10 +864,7 @@ mod tests {
     fn retried<R>(
         well: &mut CoupledWell,
         options: &mut ColdOptions<'_>,
-        mut run: impl FnMut(
-            &mut CountedPes<'_>,
-            &mut ColdOptions<'_>,
-        ) -> Result<R, SiError>,
+        mut run: impl FnMut(&mut CountedPes<'_>, &mut ColdOptions<'_>) -> Result<R, SiError>,
     ) -> Result<(R, Option<CarriedFallback>), SiError> {
         proton(150.0, |system, beta| {
             or_on_the_surface(

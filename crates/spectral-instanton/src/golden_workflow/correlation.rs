@@ -37,6 +37,9 @@ const CONVERGED: f64 = 1e-5;
 const HALVINGS: i32 = 30;
 /// Parts of the whole time in the search for a time at which the trace converges.
 const INNER_TIMES: i32 = 64;
+/// Largest logarithm of the function on a line over its smallest one, for the integral to stay on
+/// that line.
+const STEEP: f64 = 0.5;
 /// Below this product of a frequency and a time the propagator is a series in it.
 const SLOW: f64 = 0.1;
 /// Below this product of a frequency and `beta` a direction is flat and has no period.
@@ -329,6 +332,30 @@ impl Correlation {
         })
     }
 
+    /// The line for the integral that belongs to the path at `s`, which is `s` itself where the
+    /// function is about as small there as on any line.
+    ///
+    /// The path makes the action stationary, without the determinant. It can lie beside a
+    /// singularity of the determinant, where the function begins with a sharp peak, and a sum over
+    /// the time takes its steps and its end from the width of the peak. The integral does not
+    /// depend on the line, and the function has no such peak where it is smallest.
+    fn line(&self, s: f64) -> Option<f64> {
+        let here = self.log_start(s)?;
+        let step = 1e-3 * self.beta;
+        let rise = |s: f64| {
+            let mut steps = (0..HALVINGS).map(|k| step * 0.5_f64.powi(k));
+            steps.find_map(|h| Some(self.log_start(s + h)? - self.log_start(s - h)?))
+        };
+        let down = -step.copysign(rise(s)?);
+        let falls = |s: f64| rise(s).is_some_and(|rise| rise * down < 0.0);
+        // The logarithm is convex where the trace converges, so there is one smallest line.
+        let mut places = (0..HALVINGS).map(|k| s + down * 2.0_f64.powi(k));
+        let behind = places.find(|place| !falls(*place))?;
+        let smallest = bisect(s, behind, falls);
+        let steep = here - self.log_start(smallest)? > STEEP;
+        Some(if steep { smallest } else { s })
+    }
+
     /// `|C(s + i t)|` over its value at the start.
     fn modulus(&self, s: f64, start: Start, t: f64) -> f64 {
         exp_certified(self.log(s, t).log_modulus() - start.log)
@@ -337,9 +364,10 @@ impl Correlation {
     /// The function along the line of the product time `s`, or `None` as for
     /// [`Self::log_start`].
     pub fn behaviour(&self, s: f64) -> Option<Behaviour> {
-        let start = self.start(s)?;
+        let line = self.line(s)?;
+        let start = self.start(line)?;
         Some(Behaviour {
-            returned: self.returned(&|t| self.modulus(s, start, t), start.half, start.width),
+            returned: self.returned(&|t| self.modulus(line, start, t), start.half, start.width),
             log_integral: self.log_integral(s),
             log_leading: self.log_leading(s),
         })
@@ -474,6 +502,7 @@ impl Correlation {
     /// the function has not decayed by then, it fades out over the second half of this time: a
     /// sharp end would jump from one temperature to the next.
     pub fn log_integral(&self, s: f64) -> Option<f64> {
+        let s = self.line(s)?;
         let start = self.start(s)?;
         let step = 0.5 / start.width;
         let half = start.half.min(DECAY_TIMES as f64 * step);
@@ -936,6 +965,29 @@ mod tests {
         let correlation = Correlation::new(surfaces, 4.0).unwrap();
         assert!(correlation.behaviour(-0.2235).is_some());
         assert!(correlation.behaviour(-0.2240).is_none());
+    }
+
+    /// The second direction has no force and bends down in the product, and its sums vanish just
+    /// behind the path of the first one. The values are from an independent program with a fine
+    /// grid over the first decay, on lines farther from the singularity.
+    #[test]
+    fn a_singularity_beside_the_path_does_not_change_the_integral() {
+        let path = 1.345_335_453_417_433_5;
+        for (behind, bend, expected) in [
+            (0.3, 0.614_637_439_936_228_8, -21.972_714),
+            (1e-3, 0.871_892_371_527_815_3, -21.376_058),
+            (1e-5, 0.872_918_410_430_686, -21.372_653),
+        ] {
+            let surfaces = [
+                (12.0, &[8.0, 0.0][..], &[1.0, 0.0, 0.0, 1.0][..]),
+                (12.0, &[-9.6, 0.0][..], &[1.2996, 0.0, 0.0, -bend][..]),
+            ];
+            let correlation = Correlation::new(surfaces, 3.0).unwrap();
+            assert!(correlation.log_start(path + 0.99 * behind).is_some());
+            assert!(correlation.log_start(path + 1.01 * behind).is_none());
+            let integral = correlation.log_integral(path).unwrap();
+            assert!((integral - expected).abs() < 1e-4, "{behind}: {integral}");
+        }
     }
 
     /// The line of the product time can be closer to an end of the axis than a thousandth of it.

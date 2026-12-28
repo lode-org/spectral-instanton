@@ -13019,9 +13019,11 @@ fn finish_with_hill<P: Pes>(
                     let removed = ratio(sector_options);
                     // Both forms are of one matrix and sample the same curvature,
                     // so noise of the products is the same in them. The expanded
-                    // one lowers only rounding.
+                    // one lowers only rounding. Where the time steps set the bar
+                    // it gives nothing, and products from differences of forces
+                    // have another error along its columns.
                     let limited = match &removed {
-                        Ok(det) => det.bar - det.noise > tol,
+                        Ok(det) => det.bar - det.noise > tol.max(2.0 * det.continuum_estimate),
                         Err(SiError::Sector(
                             SectorRefusal::ProductNoise { .. }
                             | SectorRefusal::CurvatureUnresolved { .. },

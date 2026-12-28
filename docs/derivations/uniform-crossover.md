@@ -331,7 +331,7 @@ is of a higher order in \(\hbar\) than the rest of it. For \(h<0\) this form sta
 bounded. It lacks the first correction in \(\hbar\) too, and was between 0.17 too low
 and 0.15 too high in 60 models with one such mode.
 
-The formula stays where the two differ by no more than its own bar. From one to two
+Up to \(\rho=1.22\) the formula stays where the two differ by no more than its own bar. From one to two
 bars the rate goes over to the integral, whose bar also holds the change when the
 modes across the path are classical (\(h/\rho\) for \(h\)) and what is left of the
 distance between the two. Where no choice of orbits gives a rate, the integral is
@@ -367,7 +367,8 @@ formula as \(I_1\) and \(I_2\), and gives \(I_1\) the factor
 \(\exp[s-h^2\rho/(4A)]\). Far below the crossover \(I_1\) contains
 \(h^2\rho/(4A)\) by itself, so that exactly \(s\) is left.
 
-Where a row has its own orbit and \(\tilde h<0\), the formula stays the value as long
+Where a row has its own orbit and \(\tilde h<0\), the value is the one of the next
+section up to \(\rho=3/2\). From \(\rho=2\) on the formula stays the value as long
 as the two differ by no more than its bar without this part. From one to two bars the
 value goes over to the second rate. The bar gets the distance between the two while the
 formula is the value, \(s\) where the second rate is, and a mean in between. For
@@ -379,6 +380,30 @@ An anharmonic correction of second order around the orbit contains \(s\).
 `CrossoverRate::zero_point_push` is what the value has of it, and such a correction has
 to take that off first. The integral over a soft bend contains it for the bend. Where a
 rate is moved by that integral, the share goes from the value into the bar.
+
+**One form on both sides of \(\rho=1.22\).** Next to the crossover the four orbits give
+the rate with the factor of a stiffening mode under the integral, and farther below it
+the orbit of the temperature gave the rate with the factor in front. The two forms do not
+meet. On collinear H + H\(_2\) and BKMP2 \(\ln\kappa\) went from 1.158 at 278 K to
+1.652 at 276 K, and of 265 barriers 35 had such a step above 0.1. Where
+\(\tilde h<0\), the rate of one orbit therefore has
+
+\[
+I_n-\left[I_n-M_n\right]_{h=\mathrm{d}\ln A/\mathrm{d}\rho}
+\]
+
+in place of the term \(M_n\) of the formula for every \(n\), not only for the orbits that
+run three times or more (below). The bracket is what the change of the form would do to a
+barrier without modes across the path, so that such a barrier keeps its rate. \(I_1\)
+contains most of \(s\) by itself. The part of the bar for \(s\) is the distance from the
+second rate above, and never less than \(s\).
+
+This form counts fully up to \(\rho=3/2\) and fades out until \(\rho=2\). In the cold the
+formula goes over into the plain rate, which has the factor in front. From
+\(\rho=1.22\) on the four orbits use the same form where a row has no orbit of its own.
+Between the crossover and there the rate of the four orbits gets
+\((\rho-1)/0.22\) times what the two differ by at 1.22. At the crossover itself nothing
+changes.
 
 **A mode that is softer than the barrier.** The formula keeps every mode across
 the path harmonic twice. Its partition function at the saddle is that of a parabola,
@@ -442,7 +467,7 @@ have
 I_n-\left[I_n-M_n\right]_{h=\mathrm{d}\ln A/\mathrm{d}\rho}
 \]
 
-in place of the term \(M_n\) of the formula, where the factor multiplies. The
+in place of the term \(M_n\) of the formula, where the factor multiplies, also in the cold. The
 bracket is what the change would do to a barrier without modes across the path. It is
 taken off, so that such a barrier keeps its rate and nothing jumps at
 \(\tilde h=0\).

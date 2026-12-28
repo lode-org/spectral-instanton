@@ -986,8 +986,8 @@ fn the_bar_of_one_orbit_covers_a_mode_that_is_stiffer_along_it() {
             shares.push(rate.zero_point_push);
         }
     }
-    // The term is in the bar alone where that holds it, and else in the value.
-    assert_eq!(shares[..2], [0.0; 2]);
+    // The integral over the energies has the term by itself.
+    assert!(shares.iter().all(|share| *share > 0.0), "{shares:?}");
     assert!(shares[11] > 0.3, "{shares:?}");
 }
 
@@ -1069,12 +1069,9 @@ fn a_mode_that_keeps_its_frequency_adds_nothing_to_the_bar_of_the_push() {
 #[test]
 fn the_rate_of_one_orbit_has_no_step_where_its_mode_stiffens() {
     let mut last: Option<CrossoverRate> = None;
-    let mut shares = (0, 0);
-    for step in 0..30 {
+    for step in 0..100 {
         let ratio = 1.22 + 0.009 * f64::from(step);
         let next = Stiffer::new(30.0, 30.0, 14.0).alone(30.0, ratio);
-        shares.0 += usize::from(next.zero_point_push == 0.0);
-        shares.1 += usize::from(next.zero_point_push > 0.0);
         if let Some(last) = last {
             let step = next.ln_kappa - last.ln_kappa;
             assert!((0.0..0.25).contains(&step), "{ratio}: {step}");
@@ -1083,7 +1080,28 @@ fn the_rate_of_one_orbit_has_no_step_where_its_mode_stiffens() {
         }
         last = Some(next);
     }
-    assert!(shares.0 > 0 && shares.1 > 0, "{shares:?}");
+}
+
+/// The four orbits give the rate down to `β/β_c` = 1.22, and the orbit of the
+/// temperature from there on.
+#[test]
+fn the_usual_orbits_hand_over_to_the_orbit_of_the_temperature_without_a_step() {
+    let mild = [12.0, 30.0, 2.0];
+    for [beta_c, far, drop] in STIFFER_BELOW
+        .map(|(model, _)| model)
+        .into_iter()
+        .chain([mild])
+    {
+        let [usual, _] = Stiffer::new(beta_c, far, drop).families(beta_c);
+        let at = CrossoverFamily::OWN_ORBIT_FROM;
+        let before = usual.uniform((at - 1e-3) * beta_c).expect("uniform");
+        let after = Stiffer::new(beta_c, far, drop).alone(beta_c, at + 1e-3);
+        let step = after.ln_kappa - before.ln_kappa;
+        assert!(
+            (0.0..0.03).contains(&step),
+            "opacity {beta_c}, drop {drop}: {step}"
+        );
+    }
 }
 
 /// The integral over the energies takes over gradually.

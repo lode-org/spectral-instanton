@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::*;
 use crate::golden_workflow::fitted_surfaces::{
-    Curvature, Engine, FittedRate, FittedSurfaces, DIFFERENCED, MOST_MODES,
+    Curvature, Difference, Engine, FittedRate, FittedSurfaces, DIFFERENCED, MOST_MODES,
 };
 use crate::golden_workflow::diabatic::APPROXIMATE;
 use crate::golden_workflow::real_time::Unsure;
@@ -28,7 +28,7 @@ pub struct SurfaceFitRecord {
     /// Distance of the last gradients from what the fit had predicted, over its expected size.
     pub miss: f64,
     /// Part of `ln_rate_error` that the fit sets: twice the deviation, times the miss where that
-    /// is above 1.
+    /// is above 1, and 0.002 for the sums over the time.
     pub ln_error: f64,
 }
 
@@ -38,6 +38,14 @@ pub(super) struct FittedMolecule {
     /// Row-major displacements of the coordinates, one column for the zero-point width of each
     /// vibration.
     widths: Vec<f64>,
+}
+
+/// Half of the largest distance between two atoms.
+fn half_length(x: &[f64]) -> f64 {
+    let distance = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum();
+    let atoms = || x.chunks_exact(3);
+    let squares = atoms().flat_map(|a| atoms().map(move |b| distance(a, b)));
+    0.5 * squares.fold(0.0_f64, |most, own: f64| most.max(own)).sqrt()
 }
 
 /// The engines at displacements from the minimum of the reactant.
@@ -123,11 +131,32 @@ impl FittedMolecule {
             let product: Vec<f64> = rows.map(|row| repro_dot(row, &along)).collect();
             in_widths(&product, &widths)
         });
+        let differences = widths
+            .chunks_exact(n)
+            .zip(masses)
+            .map(|(row, mass)| Difference {
+                by: (row.iter().zip(&frequencies))
+                    .map(|(width, w)| 2.0 * w * mass * width * FOUR_CALL_STEP_BOHR)
+                    .collect(),
+                weights: row.iter().map(|w| w / FOUR_CALL_STEP_BOHR).collect(),
+            });
+        let differences = differences.collect();
         let curvature = Curvature {
             hessian: columns.collect::<Vec<_>>().concat(),
             noise: DIFFERENCED * noise / FOUR_CALL_STEP_BOHR,
+            // A step of one atom turns the molecule too, which the fit does not know.
+            share: 0.5 * (FOUR_CALL_STEP_BOHR / half_length(&molecule.minimum)).powi(2),
+            differences,
         };
-        let mut surfaces = FittedSurfaces::new(frequencies, lengths, noise);
+        let away = molecule.crossing.iter().zip(&molecule.minimum);
+        let away = away.zip(masses).map(|((x, from), mass)| (x - from) * mass);
+        let away = in_widths(&away.collect::<Vec<f64>>(), &widths);
+        let towards: Vec<f64> = away
+            .iter()
+            .zip(&frequencies)
+            .map(|(x, w)| 2.0 * w * x)
+            .collect();
+        let mut surfaces = FittedSurfaces::new(frequencies, lengths, noise, &towards);
         let mut displaced = Displaced {
             engines,
             minimum: &molecule.minimum,
@@ -145,7 +174,22 @@ pub(super) struct InvertedRate {
     pub error: Option<f64>,
     /// Why the rate is approximate, besides its error.
     pub doubt: Option<String>,
+    /// Return of the correlation function.
+    pub returned: Option<f64>,
     pub record: TimeIntegralRecord,
+}
+
+impl InvertedRate {
+    /// The rate of a molecule that comes back when the product is `held`: its error is that of the
+    /// first pass, which says nothing about the later ones.
+    pub(super) fn with_return(mut self, held: Option<Held>) -> Self {
+        if let Some(held) = held {
+            self.error = None;
+            self.doubt = joined([COMES_BACK.to_string()].into_iter().chain(self.doubt));
+            self.returned = held.returned;
+        }
+        self
+    }
 }
 
 impl Molecule {
@@ -210,6 +254,7 @@ impl Molecule {
             spread,
             miss,
             log_partition,
+            contour_is_lost,
             ..
         } = &found;
         // An instanton on the engines would take many thousand calls, so none checks the rate.
@@ -229,26 +274,42 @@ impl Molecule {
         Ok(Some(InvertedRate {
             log: taken.log - unit,
             error: taken.error.map(|error| error + more),
-            doubt: integral.large.map(|_| {
-                "the next order in hbar is as large as the integral over real time, and no \
-                 instanton checks it"
-                    .to_string()
-            }),
+            doubt: joined(
+                [
+                    integral.large.map(|_| {
+                        "the next order in hbar is as large as the integral over real time, and no \
+                         instanton checks it"
+                    }),
+                    contour_is_lost.then_some(
+                        "many surfaces that fit the engines as well have no such integral",
+                    ),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::to_string),
+            ),
+            returned: None,
             record,
         }))
     }
 
     /// The best contour of an integral that says nothing about its error, for a row without an
-    /// instanton.
-    pub(super) fn best_contour(unsure: &Unsure, beta: f64) -> Option<InvertedRate> {
+    /// instanton. It has no mean geometry of the hop, so the change of the rotation up to the
+    /// crossing point is part of the error.
+    pub(super) fn best_contour(&self, unsure: &Unsure, beta: f64) -> Option<InvertedRate> {
         let best = unsure.best()?;
+        let masses = coordinate_masses(&self.masses_amu);
+        let left = (self.minimum_error(beta).ok())
+            .zip(self.turned(&self.crossing, &masses).ok())
+            .map(|(left, turned)| left + turned.abs());
         Some(InvertedRate {
             log: best.log,
-            error: best.error,
+            error: best.error.zip(left).map(|(error, left)| error + left),
             doubt: Some(format!(
                 "the rate is that of the integral over real time, because there is no instanton: {}",
                 unsure.reason
             )),
+            returned: None,
             record: TimeIntegralRecord::new(&Err(unsure.clone()), None, beta),
         })
     }
@@ -264,23 +325,25 @@ impl Molecule {
     ) -> GoldenRecord {
         let calls = self.engine_calls_since(calls_before);
         let rate = exp_certified(found.log);
-        let wide = (found.error)
-            .filter(|error| *error > ln_certified(APPROXIMATE))
-            .map(|error| {
+        let error = found.error.filter(|error| error.is_finite());
+        let wide = match error {
+            None => Some("the rate is approximate: its error is not known".to_string()),
+            Some(error) => (error > ln_certified(APPROXIMATE)).then(|| {
                 let factor = exp_certified(error);
                 format!("the rate is approximate: its error bar is a factor of {factor:.1}")
-            });
-        let target_met = found.error.is_some() && wide.is_none();
-        let warning = joined([found.doubt, wide].into_iter().flatten());
+            }),
+        };
+        let target_met = wide.is_none();
+        let is_doubtful = found.doubt.is_some() || wide.is_some();
+        // The integral over real time has no factor for the bends of a geometry near a line.
+        let almost_linear = self.almost_linear(&Ok(Vec::new()));
+        let warnings = [found.doubt, wide, almost_linear];
+        let warning = joined(warnings.into_iter().flatten());
         GoldenRecord {
             temperature_k: temperature,
-            status: if warning.is_some() {
-                "approximate"
-            } else {
-                "ok"
-            },
+            status: if is_doubtful { "approximate" } else { "ok" },
             integral_over_leading: None,
-            correlation_return: None,
+            correlation_return: found.returned,
             harmonic_ratio_to_exact: None,
             ratio_to_classical: classical_rate.as_ref().ok().map(|other| rate / other),
             exact_ratio_to_classical: None,
@@ -288,7 +351,7 @@ impl Molecule {
             exact_rate_per_s: None,
             classical_rate_per_s: classical_rate.as_ref().ok().copied(),
             ln_rate: Some(found.log),
-            ln_rate_error: found.error,
+            ln_rate_error: error,
             target_met: Some(target_met),
             noise_bar: None,
             action: None,

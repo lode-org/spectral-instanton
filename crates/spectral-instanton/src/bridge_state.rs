@@ -19,6 +19,7 @@
 //! again, the bridge is populated and the reaction has two steps, each with its own rate. The
 //! integral ends there.
 
+pub(crate) mod expanded;
 mod orders;
 pub(crate) mod path;
 pub(crate) mod quadratic;
@@ -73,6 +74,18 @@ pub(crate) struct Integral<S> {
     pub left: f64,
     /// The solution with both times equal that is next to the mean.
     pub near_mean: S,
+}
+
+impl<S> Integral<S> {
+    pub fn without_place(self) -> Integral<()> {
+        Integral {
+            log: self.log,
+            mean_time: self.mean_time,
+            end: self.end,
+            left: self.left,
+            near_mean: (),
+        }
+    }
 }
 
 /// The integral, from `start` without a time on the bridge and with the value `log_start`. The

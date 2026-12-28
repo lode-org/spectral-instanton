@@ -188,8 +188,7 @@ impl Vibrations<'_> {
         let mut way: Vec<(f64, f64)> = Vec::new();
         let mut most = f64::NEG_INFINITY;
         let mut stopped = false;
-        // An even number of steps leaves every second place for the error.
-        while way.len() % 2 == 1 || !stopped {
+        while !stopped {
             let valley = |local: &Local| vibration_along(local, &along);
             let change = match way.len() {
                 MOST_STEPS.. => None,
@@ -210,7 +209,11 @@ impl Vibrations<'_> {
         }
         let sum = |every: usize| {
             let (mut before, mut height) = (0.0, 0.0);
-            let places = way.iter().skip(every - 1).step_by(every);
+            // The last place counts in every sum, also after an odd number of steps.
+            let numbered = way.iter().zip(1..);
+            let places = numbered
+                .filter(|(_, number)| number % every == 0 || *number == way.len())
+                .map(|(place, _)| place);
             let shares: Vec<f64> = places
                 .map(|(place, log)| {
                     let next = exp_certified(log - most);
@@ -237,6 +240,8 @@ impl Vibrations<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::super::tests::{angle_and_bonds, state};
     use super::*;
     use rgsafemath_core::exact_sum_f64;
@@ -249,6 +254,10 @@ mod tests {
     /// The crossing is at the first bond length 3, and both states share the energy of the
     /// second bond and of the bend.
     fn factor(quartic: f64, coupling: f64) -> Result<Option<FreeBend>, SiError> {
+        factor_at(quartic, &|angle| 1.0 + coupling * angle.powi(2))
+    }
+
+    fn factor_at(quartic: f64, coupling: &dyn Fn(f64) -> f64) -> Result<Option<FreeBend>, SiError> {
         let energy = |x: &[f64]| {
             let ([a, b], angle) = angle_and_bonds(x);
             let bend = 0.5 * BEND * angle.powi(2) + quartic * angle.powi(4);
@@ -257,7 +266,7 @@ mod tests {
         let product = |x: &[f64]| energy(x) + 0.05 * (3.0 - angle_and_bonds(x).0[0]);
         let surfaces = |x: &[f64]| Ok(vec![state(&energy, x), state(&product, x)]);
         let vibrations = Vibrations::new(&ROW, &MASSES, &surfaces)?;
-        let at = |x: &[f64]| Ok(1.0 + coupling * angle_and_bonds(x).1.powi(2));
+        let at = |x: &[f64]| Ok(coupling(angle_and_bonds(x).1));
         vibrations.free_bend(BETA, &at)
     }
 
@@ -284,6 +293,35 @@ mod tests {
             );
             assert!(found.ln_error < 0.02, "{found:?}");
         }
+    }
+
+    /// The surfaces need not reach further than the integral, and the number of steps does not
+    /// change its error.
+    #[test]
+    fn the_way_ends_where_the_integrand_has_fallen() {
+        let mut odd = 0;
+        for quartic in [0.005, 0.008, 0.012, 0.02, 0.03, 0.05] {
+            let angles = RefCell::new(Vec::new());
+            let found = factor_at(quartic, &|angle| {
+                angles.borrow_mut().push(angle);
+                1.0
+            });
+            assert!(found.unwrap().unwrap().ln_error < 0.02);
+            let (mut most, mut needed) = (f64::NEG_INFINITY, 0);
+            let angles = angles.into_inner();
+            for angle in &angles[1..] {
+                needed += 1;
+                let energy = BETA * (0.5 * BEND * angle.powi(2) + quartic * angle.powi(4));
+                let log = angle.sin().ln() - energy;
+                most = most.max(log);
+                if energy > FALL && log < most - FALL {
+                    break;
+                }
+            }
+            assert_eq!(angles.len(), 1 + needed, "{quartic}");
+            odd += needed % 2;
+        }
+        assert!(odd > 0);
     }
 
     /// The bend turns the molecule round before the energy stops it.

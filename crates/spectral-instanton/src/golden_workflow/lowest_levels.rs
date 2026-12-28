@@ -45,6 +45,9 @@ const NODES: usize = 7;
 const WINDOW: usize = 6;
 /// Part of `F` that is too small to be a level.
 const NO_PART: f64 = 3e-3;
+/// Temperature in kelvin below which an energy close to the lowest level has no path. Searches at 2 K
+/// take minutes. One at 0.5 K had no result after 45 minutes, with 14 of them for one path.
+const COLDEST_PATH: f64 = 1.0;
 /// Values of the smooth part between two temperatures for its integral.
 const VALUES: usize = 16;
 /// Step of the temperatures in `ln beta`.
@@ -68,6 +71,10 @@ pub struct SmoothPart {
     /// As in [`EnergyRecord::time_integral_factor`](super::EnergyRecord). `None` also where this
     /// part is zero.
     pub time_integral_factor: Option<f64>,
+    /// Estimated distance of `ln N(E)` from the exact one of the first pass of the crossing point.
+    /// It contains the factor of the integral over the time and, for a molecule that turns, the
+    /// change of its shape on the path.
+    pub ln_error: Option<f64>,
 }
 
 /// What a thermal path gives at one temperature.
@@ -78,8 +85,11 @@ pub(super) struct ThermalNode {
     /// Logarithm of the integral over the time of the hop over its leading order.
     pub log_factor: Option<f64>,
     pub error: f64,
-    /// Principal moments of inertia of the path, from the smallest one.
-    pub inertia: [f64; 3],
+    /// Principal moments of inertia of the path.
+    pub moments: [f64; 3],
+    pub linear: bool,
+    /// Logarithm of the classical rotation of the path over that of its hop.
+    pub change_of_shape: f64,
 }
 
 /// The thermal paths of one crossing at the temperatures that a separation needs.
@@ -132,7 +142,7 @@ struct Turning {
 }
 
 impl Turning {
-    fn new(inertia: &[f64; 3], rotation: Rotation) -> Result<Self, SiError> {
+    fn new(node: &ThermalNode, rotation: Rotation) -> Result<Self, SiError> {
         if rotation == Rotation::Without {
             return Ok(Self {
                 log_partition: Box::new(|_| 0.0),
@@ -140,7 +150,7 @@ impl Turning {
                 classical: None,
             });
         }
-        let rotor = Rotor::new(*inertia)?;
+        let rotor = Rotor::of_moments(node.moments, node.linear)?;
         let log_partition = rotor.log_partition(rotation)?;
         let power = rotor.classical_power(rotation);
         Ok(Self {
@@ -160,6 +170,38 @@ struct Exponential {
     energy: f64,
     log: f64,
     log_factor: Option<f64>,
+    /// Of `log`, without the integral over the time.
+    error: f64,
+}
+
+/// `N(E) / (2 pi)` of a part.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CountedPart {
+    pub leading: f64,
+    /// With the integral over the time.
+    pub whole: f64,
+    /// Of `leading`.
+    pub error: f64,
+}
+
+impl CountedPart {
+    fn new(log: f64, log_factor: f64, error: f64) -> Self {
+        let leading = exp_certified(log - log_factor);
+        Self {
+            leading,
+            whole: exp_certified(log),
+            error: leading * (error + log_factor.abs()),
+        }
+    }
+
+    /// The sum with `count` others.
+    pub fn plus(self, count: f64, other: Self) -> Self {
+        Self {
+            leading: self.leading + count * other.leading,
+            whole: self.whole + count * other.whole,
+            error: self.error + count * other.error,
+        }
+    }
 }
 
 /// `F` without its lowest level at temperatures from the coldest one on.
@@ -172,6 +214,8 @@ struct Rest {
     start: f64,
     logs: Vec<f64>,
     log_factors: Vec<f64>,
+    /// Of `logs`.
+    errors: Vec<f64>,
 }
 
 /// The smooth part at one temperature.
@@ -181,6 +225,8 @@ struct Smooth {
     /// `ln(N / (2 pi))`, with the integral over the time.
     log: f64,
     beta: f64,
+    /// Estimated size of what steepest descent leaves out of `log`.
+    remainder: f64,
 }
 
 impl Rest {
@@ -217,6 +263,7 @@ impl Rest {
             log: value - d1 + ln_certified(beta) - 0.5 * ln_certified(2.0 * PI * second)
                 + next_order.min(0.0),
             beta,
+            remainder: next_order.max(0.0) + next_order * next_order,
         })
     }
 
@@ -315,6 +362,7 @@ pub(super) struct LowestLevels {
     /// Whether every sample has its integral over the time.
     whole_time: bool,
     rest: Result<Rest, String>,
+    change_of_shape: f64,
     /// The largest one from the coldest temperature to about three times the one where the rest
     /// begins.
     pub misfit: Option<Misfit>,
@@ -322,7 +370,7 @@ pub(super) struct LowestLevels {
 
 impl LowestLevels {
     pub fn separate(nodes: &mut ThermalNodes<'_>, rotation: Rotation) -> Result<Self, String> {
-        let (coldest, [colder, cold]) = settled(nodes)?;
+        let (coldest, change, [colder, cold]) = settled(nodes)?;
         let whole_time = (coldest - 2..=coldest)
             .all(|step| nodes.at(step).is_ok_and(|node| node.log_factor.is_some()));
         let factor = |node: &ThermalNode| node.log_factor.filter(|_| whole_time).unwrap_or(0.0);
@@ -333,14 +381,15 @@ impl LowestLevels {
             energy,
             log: vibrational(&colder) + energy * cold_beta,
             log_factor: colder.log_factor.filter(|_| whole_time),
+            error: colder.error.max(cold.error) + change,
         };
         let turn =
-            |inertia: &[f64; 3]| Turning::new(inertia, rotation).map_err(|error| error.to_string());
-        let turning = turn(&colder.inertia)?;
+            |node: &ThermalNode| Turning::new(node, rotation).map_err(|error| error.to_string());
+        let turning = turn(&colder)?;
         // ln F at a temperature, the logarithm of the factor of the integral over the time, and ln F
         // without the rotation.
         let mut held = lowest.log_factor.unwrap_or(0.0);
-        let mut sample = |nodes: &mut ThermalNodes<'_>, step: i32| -> Result<[f64; 3], String> {
+        let mut sample = |nodes: &mut ThermalNodes<'_>, step: i32| -> Result<[f64; 4], String> {
             let beta = nodes.beta(step);
             let node = nodes.at(step)?;
             if whole_time {
@@ -348,15 +397,16 @@ impl LowestLevels {
             }
             let still = node.log + held;
             Ok([
-                still + (turn(&node.inertia)?.log_partition)(beta),
+                still + (turn(node)?.log_partition)(beta),
                 held,
                 still,
+                node.error,
             ])
         };
         let level = |beta: f64, one: &Exponential| {
             one.log - beta * one.energy + (turning.log_partition)(beta)
         };
-        let mut found: Vec<(i32, [f64; 2])> = Vec::new();
+        let mut found: Vec<(i32, [f64; 3])> = Vec::new();
         let mut step = coldest - 1;
         let rest = loop {
             let beta = nodes.beta(step);
@@ -373,7 +423,8 @@ impl LowestLevels {
             // The inertia of the paths rises slowly with the temperature, which is no level.
             let vibrating = -expm1_certified(lowest.log - beta * lowest.energy - values[2]);
             if above.min(vibrating) > SEPARATE {
-                found.push((step, [values[0] + ln_certified(above), values[1]]));
+                let error = (values[3] + (1.0 - above) * lowest.error) / above;
+                found.push((step, [values[0] + ln_certified(above), values[1], error]));
             } else {
                 found.clear();
             }
@@ -383,8 +434,9 @@ impl LowestLevels {
                     end,
                     beta: nodes.beta(end),
                     start: 0.0,
-                    logs: found.iter().map(|(_, [log, _])| *log).collect(),
-                    log_factors: found.iter().map(|(_, [_, factor])| *factor).collect(),
+                    logs: found.iter().map(|(_, [log, ..])| *log).collect(),
+                    log_factors: found.iter().map(|(_, [_, factor, _])| *factor).collect(),
+                    errors: found.iter().map(|(_, [.., error])| *error).collect(),
                 };
                 break rest.begin(lowest.energy);
             }
@@ -422,6 +474,8 @@ impl LowestLevels {
                         energy,
                         log: one.1 + energy * one.0,
                         log_factor: whole_time.then(|| rest.log_factors[0]),
+                        // It stands for a part of several levels.
+                        error: 1.0,
                     });
                 }
             }
@@ -442,6 +496,11 @@ impl LowestLevels {
             levels,
             whole_time,
             rest,
+            change_of_shape: if rotation == Rotation::Without {
+                0.0
+            } else {
+                colder.change_of_shape.abs()
+            },
             misfit,
         })
     }
@@ -465,14 +524,13 @@ impl LowestLevels {
         self.levels.iter().flat_map(of_level).collect()
     }
 
-    /// `N(E)` without the separate levels, first with the integral over the time in leading order
-    /// and then with the whole one.
+    /// `N(E)` without the separate levels.
     pub fn smooth_part(
         &mut self,
         nodes: &mut ThermalNodes<'_>,
         energy: f64,
-    ) -> Result<[f64; 2], String> {
-        let mut parts = self.rest_at(nodes, energy)?;
+    ) -> Result<CountedPart, String> {
+        let mut sum = self.rest_at(nodes, energy)?;
         if let Some((scale, power)) = self.turning.classical {
             for one in &self.levels {
                 let above = energy - one.energy;
@@ -481,21 +539,21 @@ impl LowestLevels {
                         * exp_certified(
                             (power - 1.0) * ln_certified(above) - ln_gamma_certified(power),
                         );
-                    let whole = density * exp_certified(one.log);
-                    parts[0] += whole * exp_certified(-one.log_factor.unwrap_or(0.0));
-                    parts[1] += whole;
+                    let error = one.error + self.change_of_shape;
+                    let part = CountedPart::new(one.log, one.log_factor.unwrap_or(0.0), error);
+                    sum = sum.plus(density, part);
                 }
             }
         }
-        Ok(parts.map(|part| 2.0 * PI * part))
+        Ok(CountedPart::default().plus(2.0 * PI, sum))
     }
 
     /// The distance to the lowest level when a classical rotation has so little energy only below
-    /// `coldest` kelvin.
-    pub fn too_close(&self, energy: f64, coldest: f64) -> Option<f64> {
+    /// [`COLDEST_PATH`].
+    pub fn too_close(&self, energy: f64) -> Option<f64> {
         let (_, power) = self.turning.classical?;
         let above = energy - self.levels[0].energy;
-        (0.0..power * KB_HARTREE * coldest)
+        (0.0..power * KB_HARTREE * COLDEST_PATH)
             .contains(&above)
             .then_some(above)
     }
@@ -505,7 +563,11 @@ impl LowestLevels {
         self.whole_time
     }
 
-    fn rest_at(&mut self, nodes: &mut ThermalNodes<'_>, energy: f64) -> Result<[f64; 2], String> {
+    fn rest_at(
+        &mut self,
+        nodes: &mut ThermalNodes<'_>,
+        energy: f64,
+    ) -> Result<CountedPart, String> {
         let rest = self.rest.as_mut().map_err(|reason| reason.clone())?;
         let no_value = || "the rate has no smooth part at this energy".to_string();
         let mut segment = rest.start as usize;
@@ -515,7 +577,7 @@ impl LowestLevels {
                 .ok_or_else(no_value)?
                 .energy
         {
-            return Ok([0.0; 2]);
+            return Ok(CountedPart::default());
         }
         let count = loop {
             let count = (segment.max(2) - 2 + WINDOW).max(NODES);
@@ -526,8 +588,9 @@ impl LowestLevels {
                     return Err(format!("the energy needs a path above {HOTTEST:.0} K"));
                 }
                 let node = nodes.at(step)?;
-                let turning = Turning::new(&node.inertia, self.rotation)
-                    .map_err(|error| error.to_string())?;
+                let turning =
+                    Turning::new(node, self.rotation).map_err(|error| error.to_string())?;
+                let node_error = node.error;
                 let last = *rest.log_factors.last().ok_or_else(no_value)?;
                 let factor = node.log_factor.filter(|_| self.whole_time).unwrap_or(last);
                 let whole = node.log + factor + (turning.log_partition)(beta);
@@ -538,6 +601,8 @@ impl LowestLevels {
                     return Err(no_value());
                 }
                 rest.logs.push(whole + ln_certified(above));
+                rest.errors
+                    .push((node_error + (1.0 - above) * lowest.error) / above);
                 rest.log_factors.push(factor);
             }
             let hot = rest
@@ -563,13 +628,17 @@ impl LowestLevels {
         let factor = rest.log_factor(found.beta);
         // At the energy itself, also next to a change of the polynomial.
         let log = found.log + found.beta * (energy - found.energy);
-        Ok([exp_certified(log - factor), exp_certified(log)])
+        // Other energies of the run can have added hotter temperatures.
+        let of_paths = rest.errors[..count].iter().copied().fold(0.0, f64::max);
+        let error = of_paths + found.remainder + self.change_of_shape;
+        Ok(CountedPart::new(log, factor, error))
     }
 }
 
 /// The coldest temperature and the nodes at it and at the one before it, from the first
-/// temperatures where the mean energy no longer changes.
-fn settled(nodes: &mut ThermalNodes<'_>) -> Result<(i32, [ThermalNode; 2]), String> {
+/// temperatures where the mean energy no longer changes, and what is left of its change over
+/// `k_B T`.
+fn settled(nodes: &mut ThermalNodes<'_>) -> Result<(i32, f64, [ThermalNode; 2]), String> {
     for step in 2..=COLDEST {
         let [a, b, c] = [step - 2, step - 1, step].map(|step| nodes.beta(step));
         let [hot, middle, cold] = [step - 2, step - 1, step].map(|step| nodes.at(step).cloned());
@@ -587,8 +656,9 @@ fn settled(nodes: &mut ThermalNodes<'_>) -> Result<(i32, [ThermalNode; 2]), Stri
             .into_iter()
             .filter(|error| error.is_finite());
         let allowed = (SETTLED + errors.sum::<f64>()).min(SETTLED_AT_MOST);
-        if (energies[0] - energies[1]).abs() * b < allowed {
-            return Ok((step, [cold, middle]));
+        let change = (energies[0] - energies[1]).abs() * b;
+        if change < allowed {
+            return Ok((step, change, [cold, middle]));
         }
     }
     let kelvin = 1.0 / (KB_HARTREE * nodes.beta(COLDEST));
@@ -637,7 +707,9 @@ mod tests {
                 log: log(beta),
                 log_factor: None,
                 error: 1e-6,
-                inertia: [0.0; 3],
+                moments: [0.0; 3],
+                linear: false,
+                change_of_shape: 0.0,
             })
         })
     }
@@ -653,7 +725,7 @@ mod tests {
         let step = 1e-4;
         let smooth: Vec<(f64, f64)> = (0..600)
             .map(|k| LEVEL + step * k as f64)
-            .map(|energy| (energy, apart.smooth_part(&mut nodes, energy).unwrap()[1]))
+            .map(|energy| (energy, apart.smooth_part(&mut nodes, energy).unwrap().whole))
             .collect();
         for kelvin in [100.0, 200.0, 400.0, 800.0, 1_500.0] {
             let beta = 1.0 / (KB_HARTREE * kelvin);
@@ -666,6 +738,48 @@ mod tests {
             let sum = sharp.chain(rest).sum::<f64>() / (2.0 * PI);
             let ratio = sum / ladder(beta).exp();
             assert!((ratio - 1.0).abs() < 0.05, "{kelvin} K: {ratio}");
+        }
+    }
+
+    #[test]
+    fn the_error_does_not_depend_on_the_energies_before_it() {
+        let errors = |energies: [f64; 2]| {
+            let mut nodes = ThermalNodes::new(QUANTA[0], |beta| {
+                Ok(ThermalNode {
+                    log: ladder(beta),
+                    log_factor: None,
+                    error: 1e-3 / (beta * QUANTA[0]).powi(2),
+                    moments: [0.0; 3],
+                    linear: false,
+                    change_of_shape: 0.0,
+                })
+            });
+            let mut apart = LowestLevels::separate(&mut nodes, Rotation::Without).unwrap();
+            energies.map(|energy| apart.smooth_part(&mut nodes, energy).unwrap().error)
+        };
+        let (low, high) = (LEVEL + 0.01, LEVEL + 0.06);
+        let [first, hot] = errors([low, high]);
+        let [hot_first, second] = errors([high, low]);
+        assert_eq!((first, hot), (second, hot_first));
+    }
+
+    #[test]
+    fn only_a_level_that_turns_can_be_too_close_for_a_path() {
+        let kelvin = |above: f64| LEVEL + 1.5 * KB_HARTREE * above;
+        for (rotation, close) in [(Rotation::Whole, true), (Rotation::Without, false)] {
+            let mut nodes = ThermalNodes::new(QUANTA[0], |beta| {
+                Ok(ThermalNode {
+                    log: WEIGHT.ln() - beta * LEVEL,
+                    log_factor: None,
+                    error: 1e-6,
+                    moments: [2e4, 3e4, 4e4],
+                    linear: false,
+                    change_of_shape: 0.0,
+                })
+            });
+            let apart = LowestLevels::separate(&mut nodes, rotation).unwrap();
+            assert_eq!(apart.too_close(kelvin(0.9)).is_some(), close);
+            assert_eq!(apart.too_close(kelvin(1.1)), None);
         }
     }
 

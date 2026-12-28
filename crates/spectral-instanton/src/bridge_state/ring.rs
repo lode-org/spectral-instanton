@@ -12,7 +12,6 @@ use crate::linalg;
 use crate::lower_adiabatic::Local;
 use crate::quad::{gauss_lobatto_rule, legendre_p_and_deriv};
 
-const NEWTON_STEPS: usize = 60;
 /// Size of the last step over the reach of the path, and of the time over `beta`.
 const CONVERGED: f64 = 1e-9;
 /// Largest phase of the fastest vibration in the element at the end of a piece.
@@ -23,7 +22,10 @@ const GROWTH: f64 = 1.6;
 /// A surface in mass-weighted coordinates.
 pub(crate) trait Surface {
     fn local(&self, x: &[f64]) -> Local;
+}
 
+/// A surface whose higher derivatives are known too.
+pub(crate) trait Smooth: Surface {
     /// Third and fourth derivatives, with the index of the first one running slowest.
     fn higher(&self, x: &[f64]) -> [Vec<f64>; 2];
 }
@@ -36,6 +38,16 @@ pub(crate) const PRODUCT: usize = 2;
 /// Path without a time on the bridge, and with it.
 pub(crate) const DIRECT: [usize; 2] = [REACTANT, PRODUCT];
 pub(crate) const THROUGH_BRIDGE: [usize; 4] = [REACTANT, BRIDGE, PRODUCT, BRIDGE];
+
+/// How fine the paths and the integral over the times on the bridge are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Grid {
+    /// Degree of an element.
+    pub degree: usize,
+    /// Nodes over the total time on the bridge, and over the difference of its two parts.
+    pub nodes: [usize; 2],
+    pub newton_steps: usize,
+}
 
 pub(crate) struct Ring<'a, S> {
     pub surfaces: [&'a S; 3],
@@ -50,6 +62,8 @@ pub(crate) struct Ring<'a, S> {
     shares: [Vec<f64>; 3],
     /// Largest step of a point.
     pub reach: f64,
+    /// Newton steps after which a path is lost.
+    pub newton_steps: usize,
 }
 
 /// One element of a solved path.
@@ -86,11 +100,12 @@ impl<'a, S: Surface> Ring<'a, S> {
     pub fn new(
         surfaces: [&'a S; 3],
         dimension: usize,
-        degree: usize,
+        grid: Grid,
         fastest: [f64; 2],
         beta: f64,
         reach: f64,
     ) -> Result<Self, SiError> {
+        let degree = grid.degree;
         let rule = gauss_lobatto_rule(degree + 1)?;
         let n = degree + 1;
         let values: Vec<f64> = (rule.nodes.iter())
@@ -123,6 +138,7 @@ impl<'a, S: Surface> Ring<'a, S> {
                 shares(fastest[1] * beta),
             ],
             reach,
+            newton_steps: grid.newton_steps,
         })
     }
 
@@ -170,7 +186,7 @@ impl<'a, S: Surface> Ring<'a, S> {
         let elements = self.elements(pieces);
         let mut x = start.to_vec();
         let mut times = times.to_vec();
-        for _ in 0..NEWTON_STEPS {
+        for _ in 0..self.newton_steps {
             if !times.iter().all(|time| *time > 0.0) {
                 break;
             }

@@ -13,7 +13,7 @@ use super::{
     refined_crossing, refined_minimum, Polynomial, StateEntry, StatesFile, Term, REFINED,
     REFINING_STEPS,
 };
-use crate::bridge_state::ring::Surface;
+use crate::bridge_state::ring::{Smooth, Surface};
 use crate::dft::AMU_TO_AU;
 use crate::error::SiError;
 use crate::linalg;
@@ -173,8 +173,16 @@ impl BridgedStates {
             let mut found: Vec<Vec<f64>> = points
                 .iter()
                 .map(|near| {
-                    refined_crossing(states, near, &masses)
-                        .or_else(|_| closest_approach(states, near, &minimum))
+                    refined_crossing(states, near, &masses).or_else(|_| {
+                        let local = states.map(|state| {
+                            |x: &[f64]| Local {
+                                energy: state.energy(x),
+                                gradient: state.gradient(x),
+                                hessian: state.hessian(x),
+                            }
+                        });
+                        closest_approach(local.each_ref(), near, &minimum)
+                    })
                 })
                 .collect::<Result<_, _>>()?;
             let height = |x: &[f64]| states[0].energy(x).max(states[1].energy(x));
@@ -251,8 +259,8 @@ const FLAT: f64 = 1e-13;
 /// Where two states come close that do not cross around `near`: the Newton steps to a crossing
 /// without the directions that have no solution. A bridge that stays above the reactant has no
 /// crossing with it, and its path in imaginary time still needs a start.
-fn closest_approach(
-    states: [&Polynomial; 2],
+pub(crate) fn closest_approach<S: Fn(&[f64]) -> Local>(
+    states: [&S; 2],
     near: &[f64],
     minimum: &[f64],
 ) -> Result<Vec<f64>, SiError> {
@@ -263,21 +271,20 @@ fn closest_approach(
     let mut x = near.to_vec();
     let mut share = 0.5;
     for _ in 0..REFINING_STEPS {
-        let gradients = states.map(|state| state.gradient(&x));
-        let hessians = states.map(|state| state.hessian(&x));
+        let [first, second] = states.map(|state| state(&x));
         let mut matrix = vec![0.0; n * n];
         let mut force = vec![0.0; n];
         for i in 0..d {
             for j in 0..d {
                 let k = i * d + j;
-                matrix[i * n + j] = (1.0 - share) * hessians[0][k] + share * hessians[1][k];
+                matrix[i * n + j] = (1.0 - share) * first.hessian[k] + share * second.hessian[k];
             }
-            let difference = gradients[1][i] - gradients[0][i];
+            let difference = second.gradient[i] - first.gradient[i];
             matrix[i * n + d] = difference;
             matrix[d * n + i] = difference;
-            force[i] = (1.0 - share) * gradients[0][i] + share * gradients[1][i];
+            force[i] = (1.0 - share) * first.gradient[i] + share * second.gradient[i];
         }
-        force[d] = states[1].energy(&x) - states[0].energy(&x);
+        force[d] = second.energy - first.energy;
         let (values, vectors) = linalg::eigh(&matrix, n)?;
         let largest = values
             .iter()
@@ -374,7 +381,9 @@ impl Surface for MassWeighted<'_> {
             hessian: self.derivatives(&x, 2),
         }
     }
+}
 
+impl Smooth for MassWeighted<'_> {
     fn higher(&self, y: &[f64]) -> [Vec<f64>; 2] {
         let x = self.unweighted(y);
         [3, 4].map(|order| self.derivatives(&x, order))

@@ -64,7 +64,6 @@ use std::sync::Arc;
 
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
-use crate::line::different_rigid_motions;
 use crate::pes::{Pes, Phase};
 use crate::quad::lobatto_shapes_at;
 
@@ -90,8 +89,9 @@ pub(crate) use dense::{mass_weighted, row_major};
 pub(crate) use guided::lobatto_golden_rule_guided_rate;
 pub(crate) use mesh::PanelSamples;
 pub(crate) use partition::{
-    harmonic_minimum, height_of_minimum, largest_component, log_rigid_factor, minimum_offset,
-    per_root_mass, raised_by_noise, reactant_partition, rigid_part, RigidSplit, RIGID_FORCE,
+    harmonic_minimum, height_of_minimum, largest_component, log_extra_turn, log_rigid_factor,
+    minimum_offset, per_root_mass, raised_by_noise, reactant_partition, rigid_part, RigidSplit,
+    RIGID_FORCE,
 };
 pub use mesh::SurfaceCalls;
 pub use partition::{na_tst_and_wc_rate, CrossingPoint, NaTstWcRate, ReactantCheck, ReactantWell};
@@ -1075,9 +1075,7 @@ impl PathFactor {
         reactant: ReactantFactor,
         calls: SurfaceCalls,
     ) -> Result<LobattoGoldenRate, SiError> {
-        if !reactant.has_rigid_modes(self.dtn.rigid_modes) {
-            return Err(different_rigid_motions("the hop"));
-        }
+        let extra_turn = reactant.log_extra_turn(self.dtn.rigid_modes)?;
         let log_rate_times_zr = log_unnormalized_rate(
             pair,
             orbit.hop(),
@@ -1085,7 +1083,7 @@ impl PathFactor {
             self.time.value,
             self.dtn.log_prefactor_ratio,
         )?;
-        let log_rate = log_rate_times_zr - reactant.log_partition;
+        let log_rate = log_rate_times_zr - reactant.log_partition + extra_turn;
         let everywhere = self.hessian_source == [HessianSource::Surface; 2];
         let error = LogRateError {
             path: f64::INFINITY,

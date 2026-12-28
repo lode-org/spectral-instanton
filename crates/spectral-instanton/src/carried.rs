@@ -122,6 +122,47 @@ impl NodalCurvature {
         (q, f)
     }
 
+    /// The nodes 0, 2, 4 and so on.
+    pub(crate) fn every_second(&self) -> Self {
+        let half = |values: &[f64]| {
+            let nodes = values.chunks_exact(self.d).step_by(2);
+            nodes.flatten().copied().collect()
+        };
+        Self {
+            d: self.d,
+            q: half(&self.q),
+            f: half(&self.f),
+            hessians: self.hessians.iter().step_by(2).cloned().collect(),
+            provenance: self.provenance.clone(),
+        }
+    }
+
+    /// These nodes with one of `others` between each two of them, the inverse of
+    /// [`Self::every_second`].
+    pub(crate) fn interleaved(&self, others: &Self) -> Self {
+        let d = self.d;
+        let between = |own: &[f64], others: &[f64]| {
+            let mut all = Vec::with_capacity(own.len() + others.len());
+            for (t, node) in own.chunks_exact(d).enumerate() {
+                all.extend_from_slice(node);
+                all.extend(others.iter().skip(t * d).take(d));
+            }
+            all
+        };
+        let mut hessians = Vec::with_capacity(self.hessians.len() + others.hessians.len());
+        for (t, hessian) in self.hessians.iter().enumerate() {
+            hessians.push(hessian.clone());
+            hessians.extend(others.hessians.get(t).cloned());
+        }
+        Self {
+            d,
+            q: between(&self.q, &others.q),
+            f: between(&self.f, &others.f),
+            hessians,
+            provenance: self.provenance.clone(),
+        }
+    }
+
     /// Surface Hessians at every node, one product per column, or the
     /// products of [`invariant_hessian`] for a molecule. Bitwise-identical
     /// geometries share one evaluation.
@@ -896,6 +937,27 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_nodes_between_every_second_one_complete_them() {
+        let nodes = |first: usize, step: usize, count: usize| {
+            let at: Vec<f64> = (0..count).map(|t| (first + step * t) as f64).collect();
+            NodalCurvature {
+                d: 2,
+                q: at.iter().flat_map(|t| [*t, -t]).collect(),
+                f: at.iter().flat_map(|t| [0.5 * t, 2.0 * t]).collect(),
+                hessians: at.iter().map(|t| vec![*t; 4]).collect(),
+                provenance: Provenance::Surface,
+            }
+        };
+        let all = nodes(0, 1, 9);
+        let (even, odd) = (nodes(0, 2, 5), nodes(1, 2, 4));
+        for (made, expected) in [(even.interleaved(&odd), &all), (all.every_second(), &even)] {
+            assert_eq!(made.q, expected.q);
+            assert_eq!(made.f, expected.f);
+            assert_eq!(made.hessians, expected.hessians);
+        }
     }
 
     #[test]

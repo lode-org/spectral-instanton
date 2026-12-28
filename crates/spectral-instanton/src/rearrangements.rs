@@ -346,4 +346,52 @@ mod tests {
         assert_eq!(counts, (6, 2));
         assert!((DOUBTFUL_WELL..SAME_WELL).contains(&energy.unwrap()));
     }
+
+    /// Molecules along `z`, each atom with its height, its distance from the axis and its angle.
+    fn around_a_line(names: &[&str], line: &[f64], crossing: &[(f64, f64, f64)]) -> usize {
+        let elements: Vec<String> = names.iter().map(ToString::to_string).collect();
+        let minimum: Vec<f64> = line.iter().flat_map(|height| [0.0, 0.0, *height]).collect();
+        let bent: Vec<f64> = (crossing.iter())
+            .flat_map(|(height, away, degrees)| {
+                let (sin, cos) = degrees.to_radians().sin_cos();
+                [away * cos, away * sin, *height]
+            })
+            .collect();
+        let n = minimum.len();
+        let hessian: Vec<f64> = (0..n * n)
+            .map(|k| if k % (n + 1) == 0 { 0.3 } else { 0.0 })
+            .collect();
+        let masses = vec![LIGHT; names.len()];
+        let well = (&minimum[..], &minimum[..], &hessian[..]);
+        let found = equivalent_crossings(&elements, &masses, well, &bent).unwrap();
+        assert_eq!(found.kinds.len(), 1);
+        found.kinds[0].count
+    }
+
+    /// A turn about the axis is no other crossing, in contrast to an exchange of two different
+    /// bonds and to a mirror image without a mirror plane.
+    #[test]
+    fn a_linear_minimum_has_one_crossing_for_all_turns_about_its_axis() {
+        let hcn = [-2.0, 0.0, 2.2];
+        let tilted = [(-1.7, 1.0, 0.0), (0.0, 0.0, 0.0), (2.2, 0.0, 0.0)];
+        assert_eq!(around_a_line(&["H", "C", "N"], &hcn, &tilted), 1);
+
+        let co2 = |right: f64| {
+            let crossing = [(-2.1, 0.8, 0.0), (0.0, 0.0, 0.0), (right, 0.8, 0.0)];
+            around_a_line(&["O", "C", "O"], &[-2.2, 0.0, 2.2], &crossing)
+        };
+        assert_eq!((co2(2.1), co2(2.9)), (1, 2));
+
+        let acetylene = |degrees: f64| {
+            let carbon = [(-1.2, 0.0, 0.0), (1.2, 0.0, 0.0)];
+            let hydrogen = [(-2.5, 1.5, 0.0), (2.5, 1.5, degrees)];
+            let crossing = [carbon, hydrogen].concat();
+            around_a_line(
+                &["C", "C", "H", "H"],
+                &[-1.15, 1.15, -3.15, 3.15],
+                &crossing,
+            )
+        };
+        assert_eq!([0.0, 180.0, 90.0].map(acetylene), [1, 1, 2]);
+    }
 }

@@ -40,7 +40,6 @@ use super::{
     KCAL_MOL,
 };
 use crate::dft::AU_TIME_S;
-use crate::diabatic_states::StatesConfig;
 use crate::error::SiError;
 use crate::fast_modes::{Modes, Slow};
 use crate::golden::DiabaticPair;
@@ -170,13 +169,6 @@ impl JoinedConfig {
         }
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
-            ModelConfig::Diabatic {
-                states: StatesConfig::Potlibc(_),
-                ..
-            } => return Err(SiError::value(
-                "any-coupling has no rate for states from potlibc: their coupling changes with \
-                     the geometry, and the smooth states of a molecule have a constant one",
-            )),
             ModelConfig::Diabatic { states, .. } => states.resolve(base),
             ModelConfig::Molecule {
                 surfaces,
@@ -323,6 +315,9 @@ pub struct JoinedErrors {
     /// The smooth states of a molecule: their golden rule against that of the engine, and what
     /// is left between them and the engine.
     pub effective_states: f64,
+    /// Change of the coupling over the thermal widths in the crossing. The golden rule has the
+    /// coupling at the hop only.
+    pub coupling_change: f64,
 }
 
 impl JoinedErrors {
@@ -336,6 +331,7 @@ impl JoinedErrors {
             self.growth,
             self.fast_modes,
             self.effective_states,
+            self.coupling_change,
         ])
     }
 
@@ -365,6 +361,10 @@ impl JoinedErrors {
                 self.effective_states,
                 "the smooth states between the Hessians of the engine",
             ),
+            (
+                self.coupling_change,
+                "the change of the coupling with the geometry",
+            ),
         ];
         let first = parts[0];
         let largest = parts[1..].iter().fold(
@@ -389,6 +389,7 @@ impl JoinedErrors {
             growth: of(self.growth, other.growth),
             fast_modes: of(self.fast_modes, other.fast_modes),
             effective_states: of(self.effective_states, other.effective_states),
+            coupling_change: of(self.coupling_change, other.coupling_change),
         }
     }
 }
@@ -890,6 +891,11 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         // Without a coupling the states change nothing, because the golden rule is not theirs.
         let grown = (lower.ln_rate - lower.limit).abs().min(1.0);
         errors.effective_states = hypot_certified(golden.apart, golden.misfit) * weight.max(grown);
+        if golden.method != "exact" {
+            let coupling = self.states.coupling(&self.crossing);
+            let spread = modes.spread(&coupling, self.states.masses(), beta);
+            errors.coupling_change = (1.0 - weight) * ln_certified(1.0 + spread);
+        }
         let error = errors.total() / LN_10;
         if error > LARGEST_ERROR {
             return Err(SiError::value(format!(
@@ -960,6 +966,7 @@ fn join(ln_golden: f64, golden_error: f64, lower: LowerRate) -> Joined {
         growth: (ln_certified(without_growth) - ln_upper).abs(),
         fast_modes: 0.0,
         effective_states: 0.0,
+        coupling_change: 0.0,
     };
     Joined {
         ln_rate: lower.ln_rate + ln_certified(weight) + ln_upper,
@@ -1033,6 +1040,10 @@ fn molecule_rows(
         let after = molecule.engine_calls()?;
         Some([between? - before?, after - between?])
     };
+    let left_out = record.reach.as_ref().map(|reach| &reach.not_covered[..]);
+    let warnings = record.warning.iter().chain(left_out.unwrap_or_default());
+    let warnings: Vec<&str> = warnings.map(String::as_str).collect();
+    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     let rates = crossings.iter().map(|crossed| crossed.log_rate);
     let golden = rates.reduce(ln_sum);
     let mut rows = sum_of_kinds(kinds);
@@ -1044,7 +1055,7 @@ fn molecule_rows(
         row.golden_rule_method = golden.map(|_| "instanton");
         row.engine_calls = calls();
         row.correlation_return = record.correlation_return;
-        row.warning = record.warning.clone();
+        row.warning = warning.clone();
     }
     rows
 }
@@ -1185,6 +1196,7 @@ const CSV_COLUMNS: &[&str] = &[
     "error_growth",
     "error_fast_modes",
     "error_effective_states",
+    "error_coupling_change",
     "barrier_kcal_mol",
     "crossover_ratio",
     "log10_thermal_growth",
@@ -1243,6 +1255,7 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             part(|errors| errors.growth),
             part(|errors| errors.fast_modes),
             part(|errors| errors.effective_states),
+            part(|errors| errors.coupling_change),
             optional(row.barrier_kcal_mol),
             optional(row.crossover_ratio),
             optional(row.log10_thermal_growth),

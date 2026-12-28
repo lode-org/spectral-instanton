@@ -21,7 +21,7 @@ use super::{
 use crate::dft::AMU_TO_AU;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{mass_weighted, per_root_mass, row_major, RigidSplit};
-use crate::workflow::{read_xyz, resolve_path, FOUR_CALL_STEP_BOHR};
+use crate::workflow::{fourth_order, read_xyz, resolve_path, FOUR_CALL_STEP_BOHR};
 use crate::{RgpotGate, SiError};
 
 /// `POTLIBC_CAP_DIABATIC_STATES` of potlibc.h.
@@ -119,6 +119,29 @@ impl StatesReader {
         let mut recent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         recent.energy_and_gradient(part, x)
     }
+
+    /// `H v` from the gradients at four places along `v`.
+    fn product(&self, part: Part, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let length = blue_norm2(v);
+        if length == 0.0 {
+            return Ok(vec![0.0; x.len()]);
+        }
+        let along = |step: f64| -> Result<Vec<f64>, SiError> {
+            let at = |side: f64| -> Vec<f64> {
+                let moved = x.iter().zip(v);
+                moved.map(|(x, v)| x + side * step / length * v).collect()
+            };
+            let (_, plus) = self.energy_and_gradient(part, &at(1.0))?;
+            let (_, minus) = self.energy_and_gradient(part, &at(-1.0))?;
+            let differences = plus.iter().zip(&minus);
+            Ok(differences
+                .map(|(a, b)| (a - b) * length / (2.0 * step))
+                .collect())
+        };
+        let near = along(FOUR_CALL_STEP_BOHR)?;
+        let far = along(2.0 * FOUR_CALL_STEP_BOHR)?;
+        Ok(fourth_order(&near, &far))
+    }
 }
 
 impl PotlibcStates {
@@ -149,8 +172,11 @@ impl PotlibcStates {
         })));
         let gate = |part: Part| {
             let reader = reader.clone();
+            let differences = reader.clone();
             let evaluation: Evaluation = Box::new(move |x| reader.energy_and_gradient(part, x));
-            RgpotGate::new(evaluation)
+            let mut gate = RgpotGate::new(evaluation);
+            gate.set_product(move |x, v| differences.product(part, x, v));
+            gate
         };
         let parts = [Part::Reactant, Part::Product, Part::Coupling].map(gate);
         let atoms = masses_amu.iter();

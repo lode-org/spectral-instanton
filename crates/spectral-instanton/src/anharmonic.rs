@@ -162,7 +162,8 @@ impl Diagrams {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PathSum {
     pub gamma: f64,
-    /// Change of the extrapolated value at the last doubling of the beads.
+    /// Change of the extrapolated value at the last doubling of the beads, and
+    /// what noise in the forces leaves open in the rings.
     pub beads_bar: f64,
     /// Change under a doubling of the difference step. Zero for a surface that
     /// gives its third and fourth derivatives itself.
@@ -253,6 +254,8 @@ pub(crate) fn path_sum<P: Pes>(
     let mut last: Option<(Diagrams, f64)> = None;
     let mut previous: Option<f64> = None;
     let mut out = PathSum::default();
+    // Largest change by the last step of a search that noise ended.
+    let mut noise = 0.0_f64;
     let extrapolated = |a: f64, b: f64| b + (b - a) / 3.0;
     let saddle = matches!(path, Path::Saddle(..));
     loop {
@@ -273,8 +276,16 @@ pub(crate) fn path_sum<P: Pes>(
                 (out.push, out.push_at_energy) = ring.push(&tensors)?.unzip();
             }
         }
-        out.hvps += ring.hvps + ring.ring.hvps;
-        out.forces += ring.ring.forces;
+        let mut hvps = ring.hvps;
+        let (mut products, mut forces) = (ring.ring.hvps, ring.ring.forces);
+        if let Some(before) = ring.before_last_step(path) {
+            let mut before = before?;
+            noise = noise.max((before.sum()?.0.total() - now.total()).abs());
+            hvps += before.hvps;
+            (products, forces) = (before.ring.hvps, before.ring.forces);
+        }
+        out.hvps += hvps + products;
+        out.forces += forces;
         out.beads = 2 * n;
         if let Some((before, whole)) = last {
             out.diagrams = Diagrams {
@@ -289,6 +300,8 @@ pub(crate) fn path_sum<P: Pes>(
             if let Some(previous) = previous {
                 out.beads_bar = (value - previous).abs();
                 if out.beads_bar <= settings.settled {
+                    // The weights of both rings in the extrapolated value.
+                    out.beads_bar += 5.0 / 3.0 * noise;
                     return Ok(out);
                 }
             }
@@ -398,6 +411,28 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
                 (relax(&mut ring, y, motions)?, *held)
             }
         };
+        Self::about(ring, y, held, motions, path)
+    }
+
+    /// The path before the last step of its search, where noise ended it.
+    fn before_last_step(self, path: &'m Path<'_>) -> Option<Result<Self, SiError>> {
+        let (y, _) = self.ring.before_last_step(&self.y)?;
+        let held = match path {
+            Path::Orbit { held, .. } => *held,
+            _ => Held::Nothing,
+        };
+        Some(Self::about(self.ring, y, held, self.motions, path))
+    }
+
+    /// The sum about the ring `y`.
+    fn about(
+        mut ring: Ring<'p, P>,
+        y: Vec<f64>,
+        held: Held<'m>,
+        motions: &'m [Generator],
+        path: &Path<'_>,
+    ) -> Result<Self, SiError> {
+        let (n, d) = (ring.n, ring.d);
         let (rest, expected) = match path {
             Path::Rest(_) => (true, 0),
             Path::Saddle(_, expected) => (true, *expected),
@@ -1353,7 +1388,11 @@ fn relax<P: Pes>(
         for (v, s) in y.iter_mut().zip(&step) {
             *v += scale * s;
         }
-        if largest < STATIONARY || steps.end_in_noise(step, largest) {
+        if largest < STATIONARY {
+            return Ok(y);
+        }
+        if steps.end_in_noise(step, largest) {
+            ring.at_rest.push(steps.unsettled(&y, 0.0));
             return Ok(y);
         }
     }

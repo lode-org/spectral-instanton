@@ -2334,7 +2334,7 @@ impl Molecule {
                 channel.needed = needed(channel.planes(), harmonic.beta);
             }
             let bends = |beta: f64| channels[0].log_bends(0, beta);
-            let density = match channels[0].has_bends(0) {
+            let density = match channels[0].has_bends() {
                 true => thermal_density(self.modes(), energy, &|beta| {
                     log_vibrational_partition(&self.frequencies, beta) + turning(beta) + bends(beta)
                 })?,
@@ -3753,8 +3753,8 @@ impl<'a> Channel<'a> {
         self.rotation == Rotation::Without && (in_a_bend || self.log_extra_turn() != 0.0)
     }
 
-    /// Whether [`Self::log_bends`] is more than zero for the reactant (0) or the crossing (1).
-    fn has_bends(&self, place: usize) -> bool {
+    /// Whether [`Self::log_bends`] can be more than zero.
+    fn has_bends(&self) -> bool {
         !matches!(self.rotation, Rotation::Momentum(_)) && (self.needed || self.turns_alone())
     }
 
@@ -3762,7 +3762,7 @@ impl<'a> Channel<'a> {
     /// for its bends, beside the harmonic vibrations and the part of the rotation that an energy
     /// contains.
     fn log_bends(&self, place: usize, beta: f64) -> f64 {
-        if !self.has_bends(place) {
+        if !self.has_bends() {
             return 0.0;
         }
         self.log_bends_with(place, self.turns_alone(), self.needed, beta)

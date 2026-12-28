@@ -6783,6 +6783,34 @@ impl NodeRow<'_> {
                 })
             })
     }
+
+    /// The span and the first node of every interval that a jump can lie in.
+    /// Force differences give a node very close to a jump a value between its
+    /// two sides. The jump then shows across that node.
+    fn intervals(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let count = self.values.len();
+        [1, 2]
+            .into_iter()
+            .flat_map(move |span| (0..count.saturating_sub(span)).map(move |at| (span, at)))
+    }
+
+    /// The sides of a jump that matters at `tol`, and what it costs for each
+    /// step that it is off.
+    fn jump_beyond(
+        &self,
+        at: usize,
+        span: usize,
+        response: &Response,
+        tol: f64,
+    ) -> Result<Option<(Sides<'_>, f64)>, SiError> {
+        let Some(sides) = self.sides_of_a_jump(at, span) else {
+            return Ok(None);
+        };
+        // Half a step of the finest level is the largest shift of a node sum.
+        let step = difference(&sides.predicted(1, 0.5), &sides.predicted(0, 0.5));
+        let whole = CURVATURE_DEFECT_MARGIN * self.spacing * response.of(&step)?;
+        Ok((0.5 * whole > JUMP_SHARE * tol).then_some((sides, whole)))
+    }
 }
 
 /// The nodes next to an interval, the nearest ones first.
@@ -6840,23 +6868,98 @@ where
         let Some(response) = Response::to(sums, self.problem.dim, half)? else {
             return Ok(Vec::new());
         };
-        let mirrored: Vec<Vec<f64>> = match (self.quarter_reflection, &stretches[..]) {
-            (Some(reflection), [forward]) => {
-                let dim = self.problem.dim;
-                let inner = forward.values.iter().rev().skip(1);
-                inner
-                    .map(|value| {
-                        let mut out = vec![0.0; dim * dim];
-                        add_turned(&mut out, value, reflection, dim)?;
-                        Ok(out)
-                    })
-                    .collect::<Result<_, SiError>>()?
+        let mirrored = self.mirrored_nodes(stretches)?;
+        let rows = self.node_rows(stretches, &mirrored);
+        let mut jumps = Vec::new();
+        let (mut looked, mut misses) = (0, 0);
+        'rows: for row in &rows {
+            let steps = row.values.len() - 1;
+            let mut found = vec![false; steps];
+            for (span, at) in row.intervals() {
+                let from = row.start + row.spacing * at as f64;
+                if self.quarter_reflection.is_some() && from >= self.problem.tau_star {
+                    continue;
+                }
+                if found[at..at + span].contains(&true) {
+                    continue;
+                }
+                let Some((sides, whole)) = row.jump_beyond(at, span, &response, tol)? else {
+                    continue;
+                };
+                looked += 1;
+                if looked > MOST_JUMPS {
+                    return Ok(Vec::new());
+                }
+                if misses > MOST_MISSES {
+                    break 'rows;
+                }
+                let length = row.spacing * sides.span;
+                let whole = whole * sides.span;
+                let jump = self.locate_jump(from, length, &sides, &response, whole, tol)?;
+                found[at] = jump.is_some();
+                misses += usize::from(jump.is_none());
+                // The mirrored half repeats the jumps of the other one.
+                jumps.extend(jump.filter(|jump| {
+                    self.quarter_reflection.is_none() || jump.at <= self.problem.tau_star
+                }));
             }
-            _ => Vec::new(),
+        }
+        jumps.sort_by(|a, b| a.at.total_cmp(&b.at));
+        Ok(jumps)
+    }
+
+    /// Whether some interval between the recorded nodes looks like a jump that
+    /// matters at `tol`. This takes no products, and [`Self::find_jumps`] can
+    /// still find the surface smooth there.
+    fn jump_shows(
+        &mut self,
+        record: Option<&CurvatureRecord>,
+        sums: &[Vec<f64>],
+        half: f64,
+        tol: f64,
+    ) -> Result<bool, SiError> {
+        let Some(stretches) = record.and_then(|record| record.nodes.as_ref()) else {
+            return Ok(false);
         };
+        let Some(response) = Response::to(sums, self.problem.dim, half)? else {
+            return Ok(false);
+        };
+        let mirrored = self.mirrored_nodes(stretches)?;
+        for row in &self.node_rows(stretches, &mirrored) {
+            for (span, at) in row.intervals() {
+                if row.jump_beyond(at, span, &response, tol)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The nodes of the half that a reflection repeats, in the order of time.
+    fn mirrored_nodes(&self, stretches: &[StretchNodes]) -> Result<Vec<Vec<f64>>, SiError> {
+        let (Some(reflection), [forward]) = (self.quarter_reflection, stretches) else {
+            return Ok(Vec::new());
+        };
+        let dim = self.problem.dim;
+        let inner = forward.values.iter().rev().skip(1);
+        inner
+            .map(|value| {
+                let mut out = vec![0.0; dim * dim];
+                add_turned(&mut out, value, reflection, dim)?;
+                Ok(out)
+            })
+            .collect()
+    }
+
+    /// The recorded nodes as rows of equal spacing, with their noise.
+    fn node_rows<'r>(
+        &mut self,
+        stretches: &'r [StretchNodes],
+        mirrored: &'r [Vec<f64>],
+    ) -> Vec<NodeRow<'r>> {
         let values = |stretch: &'_ StretchNodes| stretch.values.len();
         let mut rows: Vec<NodeRow<'_>> = Vec::with_capacity(stretches.len());
-        if let [forward, backward] = &stretches[..] {
+        if let [forward, backward] = stretches {
             if forward.stretch.h == -backward.stretch.h && self.quarter_reflection.is_none() {
                 let ahead = forward.values.iter();
                 let behind = backward.values.iter().rev().skip(1);
@@ -6869,14 +6972,14 @@ where
                 });
             }
         }
-        if let ([forward], false) = (&stretches[..], mirrored.is_empty()) {
+        if let ([forward], false) = (stretches, mirrored.is_empty()) {
             rows.push(NodeRow {
                 start: 0.0,
                 spacing: forward.stretch.h,
                 values: forward
                     .values
                     .iter()
-                    .chain(&mirrored)
+                    .chain(mirrored)
                     .map(Vec::as_slice)
                     .collect(),
                 even: true,
@@ -6904,54 +7007,7 @@ where
         if self.pes.redraw_noise(1) {
             rows.iter_mut().for_each(NodeRow::read_noise);
         }
-        let mut jumps = Vec::new();
-        let (mut looked, mut misses) = (0, 0);
-        'rows: for row in &rows {
-            let steps = row.values.len() - 1;
-            let mut found = vec![false; steps];
-            // Force differences give a node very close to a jump a value
-            // between its two sides. The jump then shows across that node.
-            for (span, at) in [1, 2]
-                .into_iter()
-                .flat_map(|span| (0..(steps + 1).saturating_sub(span)).map(move |at| (span, at)))
-            {
-                let from = row.start + row.spacing * at as f64;
-                if self.quarter_reflection.is_some() && from >= self.problem.tau_star {
-                    continue;
-                }
-                if found[at..at + span].contains(&true) {
-                    continue;
-                }
-                let Some(sides) = row.sides_of_a_jump(at, span) else {
-                    continue;
-                };
-                // Half a step of the finest level is the largest shift of a
-                // node sum.
-                let step = difference(&sides.predicted(1, 0.5), &sides.predicted(0, 0.5));
-                let whole = CURVATURE_DEFECT_MARGIN * row.spacing * response.of(&step)?;
-                if 0.5 * whole <= JUMP_SHARE * tol {
-                    continue;
-                }
-                looked += 1;
-                if looked > MOST_JUMPS {
-                    return Ok(Vec::new());
-                }
-                if misses > MOST_MISSES {
-                    break 'rows;
-                }
-                let length = row.spacing * sides.span;
-                let whole = whole * sides.span;
-                let jump = self.locate_jump(from, length, &sides, &response, whole, tol)?;
-                found[at] = jump.is_some();
-                misses += usize::from(jump.is_none());
-                // The mirrored half repeats the jumps of the other one.
-                jumps.extend(jump.filter(|jump| {
-                    self.quarter_reflection.is_none() || jump.at <= self.problem.tau_star
-                }));
-            }
-        }
-        jumps.sort_by(|a, b| a.at.total_cmp(&b.at));
-        Ok(jumps)
+        rows
     }
 
     /// Place of the jump in the interval of length `h` behind `from`, whose
@@ -8243,6 +8299,7 @@ where
         prop.first_legs.clear();
         let mut product_noise: Option<Option<ProductNoise>> = None;
         let mut searched = 0usize;
+        let mut jump_shows = false;
         let mut along_axes: Option<AlongAxes> = None;
         let mut passed: Option<(usize, f64)> = None;
         let mut of_this_grid = false;
@@ -8470,16 +8527,36 @@ where
                 // that is not finite stays so.
                 let past = match roundoff {
                     Some(roundoff) if bar.is_none() => {
-                        // The gap after a dip is large by chance and the next one
-                        // falls again. Noise grows with every level. In stored
-                        // Hessians a corner of the curvature passes for noise until
-                        // the levels have enough points.
-                        let rises = levels[1..].windows(2).rev().take(2);
-                        if rises.filter(|pair| pair[1].gap > pair[0].gap).count() == 2
-                            && fallback.is_none()
-                            && passed.is_none()
-                            && !prop.pes.redraw_noise(1)
-                        {
+                        // Other draws of stored Hessians cost no products, so the
+                        // first rise asks for their noise. A jump of the curvature
+                        // that the grid does not know passes for noise there. Where
+                        // one shows, the table goes on, because finer levels place
+                        // it better. Elsewhere the draws cost products: the gap
+                        // after a dip is large by chance and the next one falls
+                        // again, while noise grows with every level. A strict table
+                        // is refused for noise, so it goes on.
+                        let rises = |gaps: usize| {
+                            let pairs = levels[1..].windows(2).rev().take(gaps);
+                            pairs.filter(|pair| pair[1].gap > pair[0].gap).count() == gaps
+                        };
+                        let stored = prop.pes.redraw_noise(1);
+                        let asks = fallback.is_none()
+                            && if stored {
+                                !problem.precise && !jump_shows && rises(1)
+                            } else {
+                                passed.is_none() && rises(2)
+                            };
+                        if asks && stored {
+                            let periodic = periodic_sums(
+                                &sums,
+                                newest.as_ref(),
+                                divided,
+                                quarter_reflection,
+                                problem,
+                            )?;
+                            jump_shows = prop.jump_shows(newest.as_ref(), &periodic, half, tol)?;
+                        }
+                        if asks && !jump_shows {
                             let table = NoisyTable {
                                 levels: &levels,
                                 nodes: &nodes,
@@ -14294,6 +14371,75 @@ mod tests {
             self.draw = draw;
             true
         }
+    }
+
+    /// Hessians that are kept, so other draws of their noise cost nothing.
+    struct Stored {
+        surface: NoisyPair,
+        draw: u64,
+    }
+
+    impl Pes for Stored {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::pes::PesDeriv {
+            self.surface.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.surface.product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            Ok(Some(self.surface.differenced(x, v, 0xa7 ^ self.draw << 32)))
+        }
+
+        fn redraw_noise(&mut self, draw: u64) -> bool {
+            self.draw = draw;
+            true
+        }
+    }
+
+    /// Noise alone ends the table of stored Hessians earlier. A jump makes the
+    /// gaps rise in the same way, and the grid is still divided at it.
+    #[test]
+    fn stored_hessians_ask_for_their_noise_at_the_first_rise() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let exact = sector_ratio(&problem, &mut NoisyPair::quiet(), 5.0e-5)?;
+        let (mut products, mut kept) = (0, 0);
+        for seed in 0..40 {
+            let surface = |jump| NoisyPair {
+                seed,
+                noise: if jump > 0.0 { 1.0e-6 } else { 3.0e-3 },
+                jump,
+                place: 0.03 + 0.0043 * seed as f64,
+                independent: true,
+                ..NoisyPair::quiet()
+            };
+            let stored = |jump| Stored {
+                surface: surface(jump),
+                draw: 0,
+            };
+            let (mut every, mut early) = (surface(0.0), stored(0.0));
+            sector_ratio(&problem, &mut every, 5.0e-5)?;
+            let det = sector_ratio(&problem, &mut early, 5.0e-5)?;
+            assert!((det.raw - exact.raw).abs() <= det.bar, "{seed}");
+            products += every.products;
+            kept += early.surface.products;
+            let split = sector_ratio(&problem, &mut stored(5.0e-2), 5.0e-5)?;
+            let quiet = NoisyPair {
+                noise: 0.0,
+                ..surface(5.0e-2)
+            };
+            let known = sector_ratio(&problem, &mut { quiet }, 5.0e-5)?;
+            assert!(split.bar < 5.0e-4, "{seed}: {:e}", split.bar);
+            assert!((split.raw - known.raw).abs() <= split.bar + known.bar);
+        }
+        println!("{kept} products against {products}");
+        assert!(10 * kept < 9 * products, "{kept} against {products}");
+        Ok(())
     }
 
     /// The levels share a draw of the noise, so what one draw moves all of them by

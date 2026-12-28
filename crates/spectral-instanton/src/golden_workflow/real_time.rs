@@ -84,7 +84,7 @@ const MOST_TIMES: usize = 1500;
 /// Size of `C` over its value at the start where the integral ends, relative to the integral.
 const DECAYED: f64 = 1e-6;
 /// Change of the integral with every second time only. That with all times is much better.
-const SUMMED: f64 = 1e-3;
+pub(super) const SUMMED: f64 = 1e-3;
 /// Largest `|C|` on a straight line over that at its start. It is one for the exact `C`.
 const BOUND: f64 = 2.0;
 /// Change of `ln (k Z)` on finer elements that is accepted.
@@ -110,6 +110,10 @@ const CANCELS: f64 = 0.02;
 const ALONE: f64 = 0.05;
 /// Share in the mean above which finer elements have to confirm a contour.
 const SMALL_SHARE: f64 = 0.01;
+/// Difference of `ln k` between line and curve from which their shares follow fitted surfaces, and
+/// the product of the shares below which no such surface makes the smaller one count.
+const FOLLOWED_DIFFERENCE: f64 = 0.05;
+const FOLLOWED_SHARES: f64 = 1e-4;
 /// `int |C q| dt` over the integral of the contour that is taken above which the next order is as
 /// large as the leading one. The error then has to hold every contour and the instanton.
 const LARGE: f64 = 1.0;
@@ -477,6 +481,9 @@ pub(super) struct Followed {
     contours: Vec<(f64, Contour, usize)>,
     /// What a contour with a very small share adds to the mean.
     rest: f64,
+    /// Whether a line and a curve give different rates, so that their shares have to follow the
+    /// surfaces too.
+    shares_vary: bool,
 }
 
 /// A node of a path of the integral.
@@ -589,6 +596,13 @@ impl Chosen {
     }
 }
 
+impl Followed {
+    /// Whether the shares follow the surfaces for both or for none.
+    pub fn is_followed_like(&self, other: &Self) -> bool {
+        self.shares_vary == other.shares_vary
+    }
+}
+
 impl TimeIntegral {
     /// The mean of `ln (k Z)`, with `share` for the curve.
     fn mean(line: &Self, curve: &Self, share: f64) -> Self {
@@ -597,8 +611,13 @@ impl TimeIntegral {
         let [of_line, of_curve] = [line, curve].map(Self::log_rate_times_z);
         let more = mean(of_line, of_curve) - log;
         let hops = line.hop.iter().zip(&curve.hop);
+        let difference = (of_line - of_curve).abs();
+        let shares_vary =
+            difference > FOLLOWED_DIFFERENCE && share * (1.0 - share) > FOLLOWED_SHARES;
         let counted = [(1.0 - share, line), (share, curve)];
-        let counted = counted.iter().filter(|(share, _)| *share > SMALL_SHARE);
+        let counted = counted
+            .iter()
+            .filter(|(share, _)| shares_vary || *share > SMALL_SHARE);
         let all: f64 = counted.clone().map(|(share, _)| share).sum();
         let counted = counted.map(|(share, own)| (share / all, *own));
         let contours = counted.clone().flat_map(|(share, own)| {
@@ -612,6 +631,7 @@ impl TimeIntegral {
             followed: Followed {
                 contours,
                 rest: log - most,
+                shares_vary,
             },
             nodes,
             start: mean(line.start, curve.start),
@@ -619,7 +639,7 @@ impl TimeIntegral {
             next_order: more.abs().exp_m1().copysign(more),
             size: mean(line.size.min(1.0), curve.size),
             cancels: mean(line.cancels, curve.cancels),
-            difference: (of_line - of_curve).abs(),
+            difference,
             share: Some(share),
             large: None,
             skip: line.skip,
@@ -642,6 +662,25 @@ impl TimeIntegral {
     /// About zero on a curve whose next order is negative everywhere and on which nothing cancels.
     fn excess(&self) -> f64 {
         self.size + self.next_order + 1.6 * ln_certified(self.cancels)
+    }
+
+    /// `ln (k Z)` that draws of fitted surfaces change: the leading order, and with shares that vary
+    /// the next one too, because the shares belong to both.
+    pub fn followed_log(&self) -> f64 {
+        match self.followed.shares_vary {
+            true => self.log_rate_times_z(),
+            false => self.log,
+        }
+    }
+
+    /// This integral as one that says nothing about its error.
+    pub fn unsure(&self, reason: &str) -> Unsure {
+        let own = self.log_rate_times_z();
+        Unsure {
+            reason: SiError::runtime(reason),
+            best: Some([own, self.size]).filter(|[own, _]| own.is_finite()),
+            near: vec![own],
+        }
     }
 
     /// `ln (k Z)` with the next order.
@@ -1491,15 +1530,31 @@ impl<'a> RealTime<'a> {
             followed: Followed {
                 contours: vec![(1.0, contour, skip)],
                 rest: 0.0,
+                shares_vary: false,
             },
             nodes: self.nodes(taken(skip), integral),
         })
     }
 
-    /// The leading order on contours that were taken on surfaces next to these, with the same shares.
-    /// Only `log`, `nodes` and `followed` are those of the mean. `None` where these surfaces do not
-    /// have one of the contours.
+    /// The integral on contours that were taken on surfaces next to these. `None` where these
+    /// surfaces do not have one of the contours.
+    ///
+    /// With shares that vary it has all of the mean. Without, it has the leading order with the same
+    /// shares, and only `log`, `nodes` and `followed` are those of the mean.
     pub fn again(&self, followed: &Followed) -> Option<TimeIntegral> {
+        if followed.shares_vary {
+            let on = |straight: bool| {
+                let mut contours = followed.contours.iter();
+                let (_, contour, skip) =
+                    contours.find(|(_, contour, _)| contour.is_straight() == straight)?;
+                let integrals = self.along(*contour, 0, true).ok()?;
+                integrals.into_iter().find(|own| own.skip == *skip)
+            };
+            let (line, curve) = (on(true)?, on(false)?);
+            let mut mean = TimeIntegral::mean(&line, &curve, share_of_curve(&line, &curve));
+            mean.followed = followed.clone();
+            return Some(mean);
+        }
         let mut parts = Vec::new();
         for (share, contour, skip) in &followed.contours {
             let integrals = self.along(*contour, 0, false).ok()?;

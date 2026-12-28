@@ -2060,7 +2060,7 @@ impl Molecule {
             classical.map(|rates| exact_sum_f64(&rates) * exp_certified(shift - per_second));
         let found = total.as_ref().ok();
         let best = unknown.as_ref().filter(|_| found.is_none());
-        if let Some(best) = best.and_then(|unsure| Self::best_contour(unsure, beta)) {
+        if let Some(best) = best.and_then(|unsure| self.best_contour(unsure, beta)) {
             let best = best.with_return(held(&mut cost));
             return (
                 self.inverted_row(best, classical, started, temperature, calls_before),
@@ -2069,7 +2069,7 @@ impl Molecule {
         }
         // The integral says how far an instanton can be off.
         let error = found.and_then(|total| match &unknown {
-            Some(unsure) => total.error.map(|own| own.max(unsure.error(total.log))),
+            Some(unsure) => Some(unsure.error(total.log).max(total.error.unwrap_or(0.0))),
             None => total.error,
         });
         let single = self.single(&solved);

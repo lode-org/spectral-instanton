@@ -9,7 +9,7 @@ use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
     surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
-    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, REFUSED_TOO,
+    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, FORCE_NOISE, REFUSED_TOO,
 };
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
@@ -257,7 +257,7 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
 pub(super) fn counted<P: Pes, T>(
     pes: &mut P,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-    work: impl FnOnce(&mut CountedPes<'_, P>) -> Result<T, SiError>,
+    work: impl FnOnce(&mut CountedPes<'_>) -> Result<T, SiError>,
 ) -> (Result<T, SiError>, UniformCalls) {
     let before = monitor(pes);
     let mut surface = CountedPes::new(pes);
@@ -299,7 +299,8 @@ pub(super) fn integrated_formula(row: &RateRecord) -> Option<Formula> {
 }
 
 /// `ln κ` integrated over the soft mode of the row, with its formula and bar.
-fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, f64)> {
+/// The bar is `None` where a part of it is unknown.
+fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, Option<f64>)> {
     let bend = row.bend.as_ref().map(|bend| {
         let rate = &bend.integrated;
         (Formula::BendIntegrated, rate.ln_kappa, rate.bar.total)
@@ -309,7 +310,7 @@ fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, f64)> {
         (Formula::RotationIntegrated, rate.ln_kappa, rate.bar.total)
     });
     let (formula, ln_kappa, bar) = bend.or(turn)?;
-    Some((formula, ln_kappa?, bar?))
+    Some((formula, ln_kappa?, bar))
 }
 
 /// One `ln κ` of a row with its two errors.
@@ -335,21 +336,24 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
             (row.recommended.as_ref()?.ln_kappa, uniform.bar.numerical)
         }
         (Some(Formula::BendIntegratedFromReactantLevel), _, Some((_, _, bar))) => {
-            (row.recommended.as_ref()?.ln_kappa, Some(bar))
+            (row.recommended.as_ref()?.ln_kappa, bar)
         }
         (
             Some(Formula::UniformBendIntegrated | Formula::UniformRotationIntegrated),
             Some(uniform),
             soft,
         ) => {
-            let (_, bar) = shift_at_rest(row).or(soft.map(|(_, _, bar)| (0.0, bar)))?;
+            let bar = match shift_at_rest(row) {
+                Some((_, bar)) => Some(bar),
+                None => soft?.2,
+            };
             (
                 row.recommended.as_ref()?.ln_kappa,
-                uniform.bar.numerical.map(|own| own + bar),
+                uniform.bar.numerical.zip(bar).map(|(own, bar)| own + bar),
             )
         }
         (Some(formula), _, Some((integrated, ln_kappa, bar))) if formula == integrated => {
-            (ln_kappa, Some(bar))
+            (ln_kappa, bar)
         }
         _ => (row.ln_kappa?, row.stopping_bar.total),
     };
@@ -422,7 +426,7 @@ pub(super) fn add_uniform<P: Pes>(
     let family = report
         .results
         .iter()
-        .filter(|row| integrated_formula(row).is_none())
+        .filter(|row| integrated_formula(row).is_none() && !has_noisy_forces(row))
         .any(|row| {
             let ratio = beta_of(row) / beta_c;
             ratio < CrossoverFamily::OWN_ORBIT_FROM
@@ -455,6 +459,8 @@ pub(super) fn add_uniform<P: Pes>(
                 "the plain orbit is unstable against the integrated mode at this temperature"
                     .to_string(),
             )
+        } else if has_noisy_forces(row) {
+            Err("the forces of the surface are too noisy for an orbit".to_string())
         } else {
             let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
             // The errors of the products and of the saddle, together where the
@@ -535,6 +541,11 @@ pub(super) fn add_uniform<P: Pes>(
     report.crossover = Some(summary);
 }
 
+/// A refusal for noise holds for the orbits of the crossover too.
+fn has_noisy_forces(row: &RateRecord) -> bool {
+    (row.refusal.as_ref()).is_some_and(|refusal| refusal.kind == FORCE_NOISE)
+}
+
 fn apply(
     row: &mut RateRecord,
     rate: Result<CrossoverRate, String>,
@@ -611,6 +622,26 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
         row.recommended = Some(best);
     }
     row.warning = soft_mode_warning(config, row);
+    forget_bars(row);
+}
+
+/// Without the size of one error there is no bar.
+fn forget_bars(row: &mut RateRecord) {
+    row.forget_bars();
+    let Some(reason) = &row.stopping_bar.products_failure else {
+        return;
+    };
+    if let Some(best) = &mut row.recommended {
+        best.bar = None;
+    }
+    let unknown = format!(
+        "the rate has no error bar, because the noise and the error of the Hessian-vector \
+         products are unknown: {reason}"
+    );
+    row.warning = Some(match row.warning.take() {
+        Some(other) => format!("{unknown}. {other}"),
+        None => unknown,
+    });
 }
 
 /// How far the integral over the soft mode of the row moves its plain rate.
@@ -637,7 +668,7 @@ fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
     if gap <= allowed(Some(&best)) {
         return best;
     }
-    let bar = best.bar.map(|bar| bar + own);
+    let bar = best.bar.zip(own).map(|(bar, own)| bar + own);
     let zero_point_push = best.zero_point_push;
     let pushed = (row.uniform.as_ref())
         .and_then(|uniform| uniform.zero_point_push)
@@ -987,6 +1018,19 @@ pub(super) mod tests {
             reason: String::new(),
             zero_point_push: 0.0,
         }
+    }
+
+    #[test]
+    fn only_a_refusal_for_noise_keeps_the_crossover_orbits_from_being_searched() {
+        let noise = SiError::ForceNoise {
+            noise: 1.0e-4,
+            allowed: 1.0e-7,
+            target: 0.2,
+        };
+        assert!(has_noisy_forces(&refused(60.0, noise, Instant::now())));
+        let limit = SiError::cosine_limit(6144);
+        assert!(!has_noisy_forces(&refused(60.0, limit, Instant::now())));
+        assert!(!has_noisy_forces(&row(80.0, 80.0)));
     }
 
     #[test]

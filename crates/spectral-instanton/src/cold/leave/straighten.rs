@@ -597,4 +597,20 @@ mod tests {
         assert_eq!((same.1, any.1), (None, None));
         Ok(())
     }
+
+    /// Noise bends the orbit by more than a linear molecule may be bent. The rate
+    /// keeps the two rotations of the straight one, and nothing moves it.
+    #[test]
+    fn noise_does_not_give_a_straight_orbit_another_shape() -> Result<(), SiError> {
+        let (quiet, _) = Row::BENDS.rate(1.2, ColdRotors::Any)?;
+        let noisy = Row {
+            noise: 1.0e-6,
+            ..Row::BENDS
+        };
+        let (rate, moved) = noisy.rate(1.2, ColdRotors::Any)?;
+        assert_eq!(moved, None);
+        let apart = (rate.log_kappa - quiet.log_kappa).abs();
+        assert!(apart <= rate.bar, "{apart:e} {:e}", rate.bar);
+        Ok(())
+    }
 }

@@ -2692,8 +2692,8 @@ fn run_rows<P: Pes>(
                 row.stopping_bar.add_products(products.clone());
                 row.stopping_bar.add_force_jump(jump);
                 row.orbit.turning_points = turning(orbit.as_ref());
-                row.orbit.course = (orbit.clone())
-                    .filter(|_| config.rate_constant.is_some() && free.is_none());
+                row.orbit.course =
+                    (orbit.clone()).filter(|_| config.rate_constant.is_some() && free.is_none());
                 row
             }
             (Err(error), None) => {

@@ -9,13 +9,15 @@ use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
     surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
-    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, FORCE_NOISE, REFUSED_TOO,
+    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, FORCE_JUMP_SHARE, FORCE_NOISE,
+    REFUSED_TOO,
 };
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
+use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
 use crate::loose_modes::LooseModes;
-use crate::uniform_rate::{crossover_beta_of, known_saddle};
+use crate::uniform_rate::{crossover_beta_of, known_saddle, SolvedOrbit};
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
     OwnOrbit, Pes, SiError, KB_DEFAULT,
@@ -109,6 +111,10 @@ pub struct UniformSummary {
     /// across the path. A correction that holds that term has to take it off.
     pub zero_point_push: Option<f64>,
     pub bar: UniformBar,
+    /// Part of `bar.numerical` for a jump of the force at the neighbouring orbits,
+    /// where the row has no plain rate whose own orbit was searched for one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub force_jump: Option<f64>,
     /// Temperature over the crossover temperature.
     pub temperature_ratio: f64,
     /// Surface calls of this row beyond `evaluations` and `crossover`.
@@ -123,6 +129,9 @@ pub struct UniformSummary {
     /// would be where the measurement of that error fails.
     #[serde(skip)]
     pub products: f64,
+    /// What [`settle`] has put into the bars of [`Self::products`].
+    #[serde(skip)]
+    pub charged: f64,
     /// The orbit of the row, where it has one.
     #[serde(skip)]
     pub own: Option<OwnOrbit>,
@@ -327,6 +336,18 @@ fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, Option<f64>)> {
     Some((formula, ln_kappa?, bar))
 }
 
+/// The error of the plain orbit that the bar of the uniform rate and that of the
+/// integral over the soft mode both hold. A sum of the two counts it once.
+fn shared_error(row: &RateRecord) -> f64 {
+    let bend = row.bend.as_ref().map(|bend| bend.integrated.bar.gaussian);
+    let turn = (row.internal_rotation.as_ref()).map(|turn| turn.integrated.bar.gaussian);
+    let of_orbit = bend.or(turn).flatten().unwrap_or(0.0);
+    let of_uniform = (row.uniform.as_ref())
+        .and_then(|uniform| Some(uniform.bar.numerical? + uniform.products))
+        .unwrap_or(0.0);
+    of_orbit.min(of_uniform)
+}
+
 /// One `ln κ` of a row with its two errors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Estimate {
@@ -372,7 +393,7 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         ) => {
             let bar = match shift_at_rest(row) {
                 Some((_, bar)) => Some(bar),
-                None => soft?.2,
+                None => soft?.2.map(|bar| bar - shared_error(row)),
             };
             (
                 row.recommended.as_ref()?.ln_kappa,
@@ -410,6 +431,59 @@ pub(super) fn plain(row: &RateRecord) -> Option<Estimate> {
         bar: best.and_then(|best| Some((ln_kappa - best.ln_kappa).abs() + best.bar?)),
         numerical: row.stopping_bar.total,
     })
+}
+
+/// The orbits behind the rate of a family, and what a jump of the force does to
+/// each. Their rates leave it out, and so does every rate read off them.
+#[derive(Default)]
+struct Neighbours {
+    orbits: Vec<(SolvedOrbit, Option<Result<f64, String>>)>,
+    saddle: Option<Vec<f64>>,
+}
+
+impl Neighbours {
+    fn add(&mut self, family: &CrossoverFamily) {
+        let solved = family.paths.iter().map(|solved| (solved.clone(), None));
+        self.orbits.extend(solved);
+        self.orbits
+            .sort_by(|(a, _), (b, _)| a.ratio.total_cmp(&b.ratio));
+    }
+
+    /// The larger of the parts at the orbits on either side of `ratio`, that of
+    /// the warmest orbit above it. Only these two orbits are searched, once each.
+    fn jump<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta_c: f64,
+        ratio: f64,
+        monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+        mut count: impl FnMut(UniformCalls),
+    ) -> Result<f64, String> {
+        let colder = self.orbits.partition_point(|(at, _)| at.ratio < ratio);
+        let end = self.orbits.len().min(colder + 1);
+        let mut part = 0.0_f64;
+        for (at, known) in &mut self.orbits[colder.saturating_sub(1)..end] {
+            let found = known.get_or_insert_with(|| {
+                let budget = (FORCE_JUMP_SHARE * at.hvps as f64) as u64;
+                let saddle = &mut self.saddle;
+                let (found, calls) = counted(pes, monitor, |pes| {
+                    let beta = beta_c * at.ratio;
+                    ln_kappa_force_jump(pes, system, beta, &at.orbit, budget, saddle).0
+                });
+                count(calls);
+                found.map_err(|error| {
+                    format!(
+                        "what a jump of the force does to the rate of the orbit at β/β_c = {} is \
+                         unknown: {error}",
+                        at.ratio
+                    )
+                })
+            });
+            part = part.max(found.clone()?);
+        }
+        Ok(part)
+    }
 }
 
 /// Put the uniform rate and the recommendation in every row, without the rate
@@ -482,8 +556,12 @@ pub(super) fn add_uniform<P: Pes>(
             summary.count(calls);
             family.map_err(|error| error.to_string())
         });
+    let mut neighbours = Neighbours::default();
     match &family {
-        Some(Ok(family)) => summary.list(family),
+        Some(Ok(family)) => {
+            summary.list(family);
+            neighbours.add(family);
+        }
         Some(Err(reason)) => summary.refusal = Some(reason.clone()),
         None => {}
     }
@@ -547,15 +625,13 @@ pub(super) fn add_uniform<P: Pes>(
                 // force jump is already known, and the bar of the orbit has the
                 // error of the energies.
                 let (alone, spent) = counted(pes, monitor, |pes| {
-                    let orbit = match orbit {
-                        Some(mut orbit) => {
-                            orbit.bar += jump;
-                            // It moves ln κ and not the size of the orbit.
-                            orbit.orbit_bar += jump;
-                            orbit
-                        }
+                    let mut orbit = match orbit {
+                        Some(orbit) => orbit,
                         None => cold_ln_kappa_with_options(pes, system, beta, options())?,
                     };
+                    orbit.bar += jump;
+                    // It moves ln κ and not the size of the orbit.
+                    orbit.orbit_bar += jump;
                     own.insert(OwnOrbit::new(pes, system, beta, beta_c, &orbit)?)
                         .uniform()
                 });
@@ -576,6 +652,7 @@ pub(super) fn add_uniform<P: Pes>(
                     let closer = closer.ok();
                     if let Some(closer) = &closer {
                         summary.list(closer);
+                        neighbours.add(closer);
                         summary.refusal = None;
                     }
                     closer
@@ -595,9 +672,24 @@ pub(super) fn add_uniform<P: Pes>(
             }
             rate
         };
+        // A row without a plain rate had no orbit to search for a jump.
+        let mut force_jump = None;
+        let rate = match rate {
+            Ok((mut rate, products)) if row.ln_kappa.is_none() => {
+                let count = |calls| summary.count(calls);
+                let part = neighbours.jump(pes, system, beta_c, ratio, monitor, count);
+                part.map(|part| {
+                    rate.bar.numerical += part;
+                    force_jump = Some(part).filter(|part| *part > 0.0);
+                    (rate, products)
+                })
+            }
+            rate => rate,
+        };
         apply(row, rate, ratio, calls);
         if let Some(uniform) = &mut row.uniform {
             uniform.own = own;
+            uniform.force_jump = force_jump;
         }
     }
     // Behind every rate, so that none depends on it on a surface that learns.
@@ -699,8 +791,9 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     settle_counts(config, row, 0.0);
     if let Some(uniform) = &mut row.uniform {
         let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
+        uniform.charged = std::mem::take(&mut uniform.products);
         for bar in bars.into_iter().flatten() {
-            *bar += uniform.products;
+            *bar += uniform.charged;
         }
         if let Some(size) = &uniform.soft_modes {
             let part = size.as_ref().ok().copied();
@@ -730,7 +823,8 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     });
     row.warning = soft_mode_warning(config, row, counts);
     charge_soft_modes(row);
-    let products = row.uniform.as_ref().map_or(0.0, |uniform| uniform.products);
+    let uniform = row.uniform.as_ref();
+    let products = uniform.map_or(0.0, |uniform| uniform.products + uniform.charged);
     if let Some(bar) = row.recommended.as_mut().and_then(|best| best.bar.as_mut()) {
         *bar += products;
     }
@@ -879,7 +973,7 @@ fn or_integrated(row: &RateRecord, best: Recommendation, counts: f64) -> Recomme
     if gap <= allowed(Some(&best)) {
         return best;
     }
-    let bar = best.bar.zip(own).map(|(bar, own)| bar + own);
+    let bar = (best.bar.zip(own)).map(|(bar, own)| bar + (own - shared_error(row)));
     let zero_point_push = best.zero_point_push;
     let pushed = (row.uniform.as_ref())
         .and_then(|uniform| uniform.zero_point_push)
@@ -1382,6 +1476,43 @@ pub(super) mod tests {
         let warning = warning.expect("the shift is left out");
         assert!(warning.contains("by -1.00"), "{warning}");
         assert!(settled(1.95, true).2.is_none());
+    }
+
+    /// The integral and the uniform rate start from one orbit, whose error stays
+    /// one error in their sum.
+    #[test]
+    fn the_error_of_the_orbit_is_in_the_bar_of_a_soft_mode_once() {
+        const ORBIT: f64 = 0.5;
+        let config = turning();
+        for formula in [Formula::Plain, Formula::Uniform] {
+            let mut row = row(8.0, 4.0);
+            row.stopping_bar.total = Some(ORBIT);
+            let bend = row.bend.as_mut().expect("bend");
+            bend.integrated.bar.gaussian = Some(ORBIT);
+            bend.integrated.bar.total = Some(ORBIT + 0.125);
+            // A part of the error is that of the products, which come later.
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(8.0),
+                bar: UniformBar {
+                    next_order: Some(0.25),
+                    numerical: Some(ORBIT - 0.0625),
+                    total: Some(ORBIT - 0.0625 + 0.25),
+                    ..UniformBar::default()
+                },
+                products: 0.0625,
+                ..UniformSummary::default()
+            });
+            let start = Recommendation {
+                bar: Some(ORBIT - 0.0625 + 0.25),
+                ..best(formula, 8.0)
+            };
+            row.recommended = Some(start);
+            settle(&config, &mut row);
+            let rate = super::best(&row).expect("a rate");
+            assert_eq!(rate.ln_kappa, 4.0);
+            assert_eq!(rate.bar, Some(ORBIT + 0.125 + 0.25), "{formula:?}");
+            assert_eq!(rate.numerical, Some(ORBIT + 0.125), "{formula:?}");
+        }
     }
 
     #[test]

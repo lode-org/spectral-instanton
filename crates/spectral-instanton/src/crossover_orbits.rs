@@ -33,7 +33,7 @@ use crate::cbe::{saddle_modes, SaddleModes};
 use crate::chirp::{cosine_coefficients, ChirpMap};
 use crate::cold::{
     cold_ln_kappa_from_uniform, rigid_motions_of_orbit, system_motion, ColdCurvature,
-    ColdDeterminant, ColdFluctuation, ColdMap, ColdOptions, ColdSystem,
+    ColdDeterminant, ColdFluctuation, ColdMap, ColdOptions, ColdRate, ColdSystem,
 };
 use crate::dct::cc_synthesize;
 use crate::error::SiError;
@@ -42,7 +42,7 @@ use crate::linalg;
 use crate::node_hessians::{rigid_motions_are_free, NodeHessians};
 use crate::orbit_hessians::follow_the_gradient;
 use crate::pes::{Pes, PesDeriv, Phase};
-use crate::uniform_rate::OwnOrbit;
+use crate::uniform_rate::{OwnOrbit, SolvedOrbit};
 
 /// Panels of the half period that a path may have. Its nodes are the ends of
 /// them, and it has as many cosines.
@@ -256,20 +256,20 @@ impl<'s> Ladder<'s> {
     }
 
     /// The orbit at `1 + delta`, which is farther from the crossover than the
-    /// ones before, and what the uniform rate reads from it.
+    /// ones before: what the uniform rate reads from it, and its path.
     pub(crate) fn climb<P: Pes>(
         &mut self,
         pes: &mut P,
         delta: f64,
         options: ColdOptions<'_>,
-    ) -> Result<OwnOrbit, SiError> {
+    ) -> Result<(OwnOrbit, SolvedOrbit), SiError> {
         pes.set_phase(Phase::Orbit);
         let start = match self.predict(delta) {
             Some(start) => start,
             None => self.leave_the_saddle(pes, delta)?,
         };
         let (path, left) = self.settle(pes, delta, start)?;
-        let own = self.rate(pes, delta, &path, left, options)?;
+        let found = self.rate(pes, delta, &path, left, options)?;
         // With the Hessians of the surface in place of the model.
         let slope = self
             .newton(&path, &self.model, self.stiffness(1.0 + delta), None)?
@@ -279,7 +279,7 @@ impl<'s> Ladder<'s> {
             coeff: path.coeff,
             slope,
         });
-        Ok(own)
+        Ok(found)
     }
 
     /// Hermite extrapolation in `v = δ/(1 + δ)` through the last two orbits.
@@ -633,7 +633,7 @@ impl<'s> Ladder<'s> {
         path: &Path,
         left: f64,
         options: ColdOptions<'_>,
-    ) -> Result<OwnOrbit, SiError> {
+    ) -> Result<(OwnOrbit, SolvedOrbit), SiError> {
         let beta = (1.0 + delta) * self.beta_c;
         let centre = Centre::new(self, path)?;
         let mut measured = Measured::default();
@@ -663,9 +663,9 @@ impl<'s> Ladder<'s> {
                 }
             }
             let tube = Tube::new(&mut *pes, &centre, measured.table(&points, None)?);
-            let mut own =
+            let (mut own, rate) =
                 match tube.own_orbit(self.system, beta, self.beta_c, options.reborrow(true)) {
-                    Ok(own) => own,
+                    Ok(found) => found,
                     Err(error) => {
                         refusal = Some(error);
                         continue;
@@ -673,7 +673,10 @@ impl<'s> Ladder<'s> {
                 };
             own.bar += UNSEEN * change + NOISE * noise.sqrt() + ORBIT_FACTOR * left;
             self.model = measured.along(&centre, path, &points)?;
-            return Ok(own);
+            // The rate itself asks the tube and not the surface.
+            let products = (points.len() * self.d()) as u64;
+            let solved = SolvedOrbit::new(own.ratio, &rate, products)?;
+            return Ok((own, solved));
         }
         Err(refusal.unwrap_or_else(|| {
             SiError::runtime(
@@ -1089,7 +1092,7 @@ impl<'p, P: Pes> Tube<'p, P> {
         beta: f64,
         beta_c: f64,
         options: ColdOptions<'_>,
-    ) -> Result<OwnOrbit, SiError> {
+    ) -> Result<(OwnOrbit, ColdRate), SiError> {
         let d = self.centre.root.len();
         let seed: Vec<f64> = (self.centre.coeff.iter())
             .zip(self.centre.root.iter().cycle())
@@ -1099,7 +1102,8 @@ impl<'p, P: Pes> Tube<'p, P> {
         let ignore = |_: &[f64], _: usize, _: ChirpMap| Ok(());
         let rate =
             cold_ln_kappa_from_uniform(&mut self, system, beta, options, &seed, count, ignore)?;
-        OwnOrbit::new(&mut self, system, beta, beta_c, &rate)
+        let own = OwnOrbit::new(&mut self, system, beta, beta_c, &rate)?;
+        Ok((own, rate))
     }
 
     /// Energy above the saddle, gradient and Hessian at `x`, mass weighted.

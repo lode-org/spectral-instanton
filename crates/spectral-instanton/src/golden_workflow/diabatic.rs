@@ -658,21 +658,29 @@ impl Diabatic {
         )
     }
 
-    /// Whether an inverted crossing lies between this well and another one.
+    /// Whether an inverted crossing lies between this well and another one, with no well in between.
     fn is_at_barrier(&self, well: usize) -> bool {
-        let away = |point: &[f64]| -> Vec<f64> {
-            let parts = point.iter().zip(self.minimum(well)).zip(&self.masses);
-            parts.map(|((x, x0), m)| (x - x0) * m.sqrt()).collect()
+        // With mass weights, `(to - from) . (end - from)`.
+        let dot = |from: &[f64], to: &[f64], end: &[f64]| {
+            let parts = from.iter().zip(to).zip(end).zip(&self.masses);
+            let parts = parts.map(|(((x0, x), x1), m)| m * (x - x0) * (x1 - x0));
+            exact_sum_f64(&parts.collect::<Vec<_>>())
         };
+        let is_between = |point: &[f64], from: &[f64], to: &[f64]| {
+            let along = dot(from, point, to) / dot(from, to, to);
+            along > BETWEEN && along < 1.0 - BETWEEN
+        };
+        let own = self.minimum(well);
         let inverted = self.crossings.iter();
         let mut inverted = inverted.filter(|point| Crossing::new(self, point).share > 1.0);
         inverted.any(|point| {
-            let point = away(point);
-            let mut others = self.minima().map(|other| away(other));
-            others.any(|other| {
-                let along = exact_dot_f64(&point, &other) / exact_dot_f64(&other, &other);
-                along > BETWEEN && along < 1.0 - BETWEEN
-            })
+            let away = |minimum: &[f64]| dot(minimum, point, point);
+            let has_nearer = |other: &[f64]| {
+                let mut wells = self.minima();
+                wells.any(|third| away(third) < away(own) && is_between(point, third, other))
+            };
+            let mut others = self.minima();
+            others.any(|other| is_between(point, own, other) && !has_nearer(other))
         })
     }
 
@@ -682,8 +690,9 @@ impl Diabatic {
     /// function has its lowest value at a negative time. The integral has every crossing. A reactant
     /// without an inverted crossing keeps its paths, and so does a well whose correlation function
     /// does not decay. The integral leaves out what passes over a barrier. So a well with the inverted
-    /// crossing at the barrier keeps its paths too when every crossing has one, unless the integral is
-    /// larger by more than its error. The first error is that of a well about which nothing is known.
+    /// crossing at the barrier keeps its paths too when every crossing has one, unless it has none itself
+    /// or the integral is larger by more than its error. Where a path is refused, the integral takes
+    /// its place when it is certain to a factor of 2. The first error is that of a well about which nothing is known.
     fn wells_over_time(
         &self,
         lines: &[Vec<CrossingLines<'_>>],
@@ -714,9 +723,13 @@ impl Diabatic {
             let own = paths.iter().filter(|path| path.well == well);
             let path = log_of_paths(own.filter(|path| !behind[path.crossing] && !path.repeats));
             if all_paths && self.is_at_barrier(well) {
-                let lowest = found.as_ref().ok();
-                let lowest = lowest.map(|own| own.log_rate_times_z() - own.error());
-                if !lowest.zip(path).is_some_and(|(lowest, path)| lowest > path) {
+                let mut own = paths.iter().filter(|path| path.well == well);
+                let has_none = own.all(|path| path.rate.is_none());
+                let is_better = |found: &TimeIntegral| match path {
+                    Some(path) => found.log_rate_times_z() - found.error() > path,
+                    None => has_none || found.error() < ln_certified(APPROXIMATE),
+                };
+                if !found.as_ref().is_ok_and(is_better) {
                     continue;
                 }
             }
@@ -747,7 +760,9 @@ impl Diabatic {
         by_paths: &[bool],
         beta: f64,
     ) -> Result<Vec<f64>, SiError> {
-        let without = paths.iter().filter(|path| path.rate.is_none());
+        let without = paths
+            .iter()
+            .filter(|path| path.rate.is_none() && !path.repeats);
         let own = without.filter(|path| by_paths[path.well] && !left_out[path.crossing]);
         own.map(|path| self.along_lines(&lines[path.crossing], path.crossing, path.well, beta))
             .collect()

@@ -337,6 +337,12 @@ pub enum PathCurvatureRefusal {
     },
 }
 
+/// How the text of [`SectorRefusal::Stalled`] begins.
+pub(crate) const DETERMINANT_STALLED: &str = "sector_refusal:stalled:";
+
+/// How the text of [`SectorRefusal::ProductNoise`] begins.
+pub(crate) const PRODUCT_NOISE: &str = "sector_refusal:product_noise:";
+
 /// The sector-determinant extrapolation refused to certify a gap.
 ///
 /// [`SiError::Sector`] carries this type, so it is re-exported at the crate root.
@@ -2205,7 +2211,7 @@ impl fmt::Display for SectorRefusal {
                 tol,
             } => write!(
                 f,
-                "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}: the determinant does not converge with the time step. A corner in the curvature along the orbit can do that, and noise of the forces can hide one from the search. If the products are differences of forces, converge the forces more tightly or make hvp_step_bohr larger",
+                "{DETERMINANT_STALLED}level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}: the determinant does not converge with the time step. A corner in the curvature along the orbit can do that, and noise of the forces can hide one from the search",
                 fmt_optional_tolerance(*roundoff)
             ),
             SectorRefusal::FormsApart {
@@ -2222,7 +2228,7 @@ impl fmt::Display for SectorRefusal {
             ),
             SectorRefusal::ProductNoise { level, bar, limit } => write!(
                 f,
-                "sector_refusal:product_noise:level={level}:bar={bar:.6e}:limit={limit:.6e}: the noise of the forces in the Hessian-vector products leaves ln kappa uncertain by up to {bar:.1e}. Converge the self-consistent field of the engine more tightly, or make hvp_step_bohr larger, which divides the noise by the step"
+                "{PRODUCT_NOISE}level={level}:bar={bar:.6e}:limit={limit:.6e}: the noise of the forces in the Hessian-vector products leaves ln kappa uncertain by up to {bar:.1e}"
             ),
             SectorRefusal::LevelLimit { level, gap, tol } => write!(
                 f,
@@ -3151,6 +3157,13 @@ mod tests {
         assert!(matches!(SiError::from(detail), SiError::Spectral(error) if error == detail));
     }
 
+    /// The solver does not know which surface it has.
+    fn assert_names_no_setting(text: &str) {
+        for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
+            assert!(!text.contains(setting), "{text}");
+        }
+    }
+
     #[test]
     fn sector_refusals_keep_their_log_keys() {
         let non_finite = SiError::sector(SectorRefusal::NonFiniteGap { level: 4 });
@@ -3183,10 +3196,8 @@ mod tests {
                 "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff={printed}:tol=5.000000e-5: "
             );
             assert!(text.starts_with(&key), "{text}");
-            assert!(
-                text.contains("corner") && text.contains("hvp_step_bohr"),
-                "{text}"
-            );
+            assert!(text.contains("corner"), "{text}");
+            assert_names_no_setting(&text);
         }
         let unresolved = SiError::sector(SectorRefusal::CurvatureUnresolved {
             level: 5,
@@ -3207,7 +3218,7 @@ mod tests {
         assert!(noise.starts_with(
             "sector_refusal:product_noise:level=4:bar=2.500000e-2:limit=1.000000e-2: "
         ));
-        assert!(noise.contains("hvp_step_bohr"), "{noise}");
+        assert_names_no_setting(&noise);
         let limit = SiError::sector(SectorRefusal::LevelLimit {
             level: 24,
             gap: 2.5e-5,

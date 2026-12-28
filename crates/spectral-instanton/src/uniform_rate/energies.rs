@@ -81,7 +81,8 @@ pub struct Threshold {
     pub barrier: f64,
     /// Vibrations of the saddle, without the unstable one.
     pub frequencies: Vec<f64>,
-    /// Half the number of rotations of the saddle.
+    /// Half the number of rotations of the saddle whose energy is there for the
+    /// reaction.
     pub half_rotations: f64,
 }
 
@@ -378,7 +379,7 @@ fn widest(all: Factors) -> f64 {
 }
 
 /// `ln` of the part of a Gaussian above `-z` spreads from its mean.
-fn ln_share(z: f64) -> Result<f64, SiError> {
+pub(crate) fn ln_share(z: f64) -> Result<f64, SiError> {
     let x = z / 2.0_f64.sqrt();
     if x > 0.0 {
         let missing = 0.5 * (ln_erfcx(x)? - x * x).exp();

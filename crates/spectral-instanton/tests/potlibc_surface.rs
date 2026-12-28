@@ -200,6 +200,18 @@ fn every_option_of_the_rate_takes_a_named_surface() {
     }
 }
 
+/// `[pes]` of a named surface has no key for the products or for the forces.
+#[test]
+fn noise_in_the_products_names_no_setting_that_a_surface_does_not_have() {
+    for row in rows(&barrier("noisy")) {
+        let reason = row["plain_refusal"]["reason"].as_str().expect("reason");
+        assert!(reason.contains("product_noise"), "{reason}");
+        for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
+            assert!(!reason.contains(setting), "{reason}");
+        }
+    }
+}
+
 /// The Hessians on the points of an orbit do not settle on this surface.
 #[test]
 fn the_direct_determinant_follows_an_interpolated_one_that_gives_no_rate() {
@@ -316,6 +328,11 @@ fn turn_on(
 /// rate is in the bar of the integral once, over the orbit from the saddle and over
 /// the turned one. The recommended bar has the error of the orbit once as well, where
 /// the integral and the uniform rate both start from it.
+///
+/// The part of the uniform bar for the soft modes is nearly all for the turn here. The
+/// uniform rate has the turn harmonic. The integral has its potential, and the path
+/// relaxed at each angle, so that part is no error of it. What is left is that of the
+/// other soft modes, which are harmonic in both.
 #[test]
 fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
     let number = |value: &serde_json::Value| value.as_f64().unwrap_or(0.0);
@@ -348,9 +365,15 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
     assert_eq!(row["recommended"]["formula"], "rotation-integrated");
     let uniform = &row["uniform"]["bar"];
     let gap = number(&row["uniform"]["ln_kappa"]) - number(&row["ln_kappa"]);
+    let (every, others) = (
+        number(&uniform["soft_modes"]),
+        number(&row["internal_rotation"]["other_soft_modes"]),
+    );
+    assert!(others > 0.0 && others < 0.1 * every, "{others} of {every}");
     let once = number(&row["internal_rotation"]["integrated"]["bar"]["total"])
         + number(&uniform["total"])
         - number(&uniform["numerical"])
+        - (every - others)
         + gap.abs();
     let bar = number(&row["recommended"]["bar"]);
     assert!((bar - once).abs() < 1e-6, "{bar} and {once}");
@@ -676,7 +699,7 @@ fn an_unknown_name_lists_the_closest_ones() {
     let message = refusal(library, "Watter", "O H H", "");
     assert!(message.contains("no surface `Watter`"), "{message}");
     assert!(
-        message.contains("closest of its 4 names are water"),
+        message.contains("closest of its 5 names are water"),
         "{message}"
     );
     let library = refusal(Path::new("/no/libpotlibc.so"), "water", "O H H", "");

@@ -180,9 +180,9 @@ pub(crate) struct PathSum {
     /// the sum at the last doubling of the times at which the surface is
     /// differentiated.
     pub beads_bar: f64,
-    /// Change under a doubling of the difference step. Zero for a surface that
-    /// gives its third and fourth derivatives itself.
-    pub step_bar: f64,
+    /// Change of `gamma` when the shorter difference step is taken alone. Zero for a
+    /// surface that gives its third and fourth derivatives itself.
+    pub step: f64,
     /// Change of `gamma` by each draw of the noise of the products, through the
     /// third and fourth derivatives. Zero for a surface that gives those itself.
     pub noise: [f64; NOISE_DRAWS],
@@ -348,7 +348,7 @@ pub(crate) fn path_sum_with<P: Pes>(
                 sunset: extrapolated(before.sunset, now.sunset),
                 jacobian: extrapolated(before.jacobian, now.jacobian),
             };
-            out.step_bar = coarse.map_or(0.0, |coarse| (coarse - now.total()).abs());
+            out.step = coarse.map_or(0.0, |coarse| coarse - now.total());
             let value = extrapolated(whole, now.total());
             out.gamma = value + out.flux;
             if let Some(previous) = previous {
@@ -1462,7 +1462,7 @@ mod tests {
                 let noisy = sum(1e-5, 1000 + draw);
                 let error = noisy.gamma - quiet.gamma;
                 let of_noise = noise_bar(&noisy.noise);
-                let bar = of_noise + noisy.step_bar + noisy.beads_bar;
+                let bar = of_noise + noisy.step.abs() + noisy.beads_bar;
                 assert!(error.abs() < bar, "{noisy:?} {quiet:?}");
                 squares += error * error;
                 bars += of_noise;

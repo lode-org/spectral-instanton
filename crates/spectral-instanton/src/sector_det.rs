@@ -8413,13 +8413,8 @@ where
                                 expanded: options.fairgrieve_jepson,
                                 last: false,
                             };
-                            if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)?
-                            {
-                                within_noise_limit(
-                                    det.levels,
-                                    det.noise,
-                                    options.noise_limit(),
-                                )?;
+                            if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
+                                within_noise_limit(det.levels, det.noise, options.noise_limit())?;
                                 return Ok(det);
                             }
                         }
@@ -14234,7 +14229,9 @@ mod tests {
                 conditions: [1.0; 3],
             });
         }
-        let noise = prop.product_noise(&levels, &[], None).expect("a second way");
+        let noise = prop
+            .product_noise(&levels, &[], None)
+            .expect("a second way");
         assert!(noise.offset > 1.0e-3, "{noise:?}");
         assert!(noise.scatter < 0.1 * noise.offset, "{noise:?}");
         Ok(())

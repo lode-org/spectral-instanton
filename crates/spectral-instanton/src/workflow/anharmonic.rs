@@ -514,11 +514,17 @@ impl Rigid {
         // The Hessians of the determinant are as smooth along the path as the
         // derivatives of the sum.
         let mut between = None;
-        let interpolated =
-            interpolated_with_orbit(pes, system, beta, options(), Missed::Searched, |coeff, k_count, map| {
+        let interpolated = interpolated_with_orbit(
+            pes,
+            system,
+            beta,
+            options(),
+            Missed::Searched,
+            |coeff, k_count, map| {
                 between = Some(Orbit::new(coeff, k_count, map));
                 Ok(())
-            });
+            },
+        );
         let mut orbit = None;
         let mut solve = |options: ColdOptions<'_>| {
             cold_ln_kappa_with_orbit(pes, system, beta, options, |coeff, k_count, map| {

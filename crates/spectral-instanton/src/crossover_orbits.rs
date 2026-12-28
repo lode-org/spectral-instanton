@@ -422,7 +422,10 @@ impl<'s> Ladder<'s> {
             let shrinks = size / before;
             // Noise of the forces ends the search early.
             let noisy = shrinks > STALLED && !grew && size < NOISY;
-            if shrinks > STALLED && size > NOISY {
+            // More panels change what a step is measured on.
+            if shrinks <= STALLED || grew {
+                stalled = 0;
+            } else if size > NOISY {
                 stalled += 1;
                 if stalled > 2 {
                     return Err(SiError::runtime(

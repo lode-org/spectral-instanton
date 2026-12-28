@@ -235,6 +235,10 @@ struct Noisy {
     barrier: Barrier,
     /// Largest noise of one product, relative to the direction.
     noise: f64,
+    /// Whether a Hessian cannot stand for the products at its geometry. The
+    /// determinant then measures the noise with products of the second way, and
+    /// finds it in the Hessians that it stores where it can.
+    by_phase: bool,
     /// Whether some products took another step than the rest.
     mixed: bool,
     /// Products of both ways since a table was refused and asked for a shorter step.
@@ -258,6 +262,10 @@ impl Pes for Noisy {
 
     fn has_directional_second_derivative(&self) -> bool {
         false
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.by_phase
     }
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
@@ -582,11 +590,12 @@ fn assert_no_part_of_the_mode(profile: Profile, ratio: f64, direction: [f64; 2],
 }
 
 /// The rate at `1.4 β_c`, and the products after its last refused table.
-fn with_noise(profile: Profile, noise: f64) -> (Result<ColdRate, SiError>, usize) {
+fn with_noise(profile: Profile, noise: f64, by_phase: bool) -> (Result<ColdRate, SiError>, usize) {
     let case = Case::new(profile, 0.0, 0.0, 12.0);
     let mut surface = Noisy {
         barrier: Barrier::line(profile),
         noise,
+        by_phase,
         mixed: false,
         asked: 0,
     };
@@ -598,13 +607,15 @@ fn with_noise(profile: Profile, noise: f64) -> (Result<ColdRate, SiError>, usize
 /// search for a corner follows the measurement of the noise.
 #[test]
 fn noise_of_the_products_starts_no_search_for_a_corner() {
-    let (refused, asked) = with_noise(narrow, 1e-2);
-    let refusal = refused.expect_err("noise above the limit").to_string();
-    assert!(
-        refusal.starts_with("sector_refusal:product_noise:"),
-        "{refusal}"
-    );
-    assert_eq!(asked, 0, "products after the noise was known");
+    for by_phase in [false, true] {
+        let (refused, asked) = with_noise(narrow, 1e-2, by_phase);
+        let refusal = refused.expect_err("noise above the limit").to_string();
+        assert!(
+            refusal.starts_with("sector_refusal:product_noise:"),
+            "{by_phase}: {refusal}"
+        );
+        assert_eq!(asked, 0, "{by_phase}: products after the noise was known");
+    }
 }
 
 /// Small noise does not hide a corner. The rate gives what the noise does as the
@@ -612,10 +623,12 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
 /// as a node does not converge beside it.
 #[test]
 fn small_noise_of_the_products_does_not_hide_a_corner() {
-    let quiet = with_noise(ridge::<10>, 0.0).0.expect("quiet corner");
+    let quiet = with_noise(ridge::<10>, 0.0, false).0.expect("quiet corner");
     assert_eq!(quiet.product_change, Some(Ok(0.0)));
     for (noise, converges) in [(1e-5, true), (1e-4, false)] {
-        let noisy = with_noise(ridge::<10>, noise).0.expect("noisy corner");
+        let noisy = with_noise(ridge::<10>, noise, false)
+            .0
+            .expect("noisy corner");
         let change = (noisy.log_kappa - quiet.log_kappa).abs();
         let found = noisy.product_change.clone().expect("a second measurement");
         let measured = found.expect("no product fails");
@@ -630,6 +643,23 @@ fn small_noise_of_the_products_does_not_hide_a_corner() {
     }
 }
 
+/// The same corner where the determinant measures the noise with products of the
+/// second way: it keeps its rate, and the bar holds the change.
+#[test]
+fn noise_from_a_second_way_to_the_products_does_not_hide_a_corner() {
+    let run = |noise| with_noise(ridge::<10>, noise, true).0.expect("a corner");
+    let quiet = run(0.0);
+    for noise in [1e-5, 1e-4] {
+        let noisy = run(noise);
+        let change = (noisy.log_kappa - quiet.log_kappa).abs();
+        let found = noisy.product_change.clone();
+        let measured = found.map_or(0.0, |change| change.expect("no product fails"));
+        let place = format!("{noise:e}: {change:e} {:e} {measured:e}", noisy.bar);
+        assert!(change < noisy.bar + measured, "{place}");
+        assert!(noisy.bar < 3e-3, "{place}");
+    }
+}
+
 /// Products with different steps leave a table without a series, as a corner does,
 /// or pass for noise. The row starts again with one step, so a search for the corner
 /// is of no use, and neither is another form of the determinant.
@@ -640,11 +670,13 @@ fn products_with_different_steps_start_no_search_for_a_corner() {
         (narrow, 1e-2, false),
         (narrow, 1e-5, true),
     ];
-    for (profile, noise, strict) in cases {
+    let both = |case| [(case, false), (case, true)];
+    for ((profile, noise, strict), by_phase) in cases.into_iter().flat_map(both) {
         let case = Case::new(profile, 0.0, 0.0, 12.0);
         let mut surface = Noisy {
             barrier: Barrier::line(profile),
             noise,
+            by_phase,
             mixed: true,
             asked: 0,
         };
@@ -677,6 +709,7 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
         let mut surface = Noisy {
             barrier: Barrier::line(gaussian),
             noise,
+            by_phase: false,
             mixed: false,
             asked: 0,
         };
@@ -719,6 +752,7 @@ fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
         let mut surface = Noisy {
             barrier: Barrier::line(gaussian),
             noise,
+            by_phase: false,
             mixed: false,
             asked: 0,
         };

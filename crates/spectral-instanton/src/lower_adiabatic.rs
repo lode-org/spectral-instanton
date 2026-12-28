@@ -32,10 +32,10 @@ const PARABOLIC: f64 = 0.3;
 /// Coupling over `k_B T` below which no orbit is sought. The rate hardly differs from its limit
 /// there, and the barrier is so narrow that the search takes minutes.
 const WEAK: f64 = 0.5;
-/// What the limit leaves open in `ln k` below which the lower surface needs no orbit of its own.
-/// The cusp is then so sharp that the orbit takes thousands of cosines, and the noise of its
-/// determinant is larger than all that it could tell. In a double well with three times this value
-/// both rates were 0.001 apart.
+/// What the limit leaves open in `ln k`, for particles that tunnel far below the crossing, below
+/// which the lower surface needs no orbit of its own. The cusp is then so sharp that the orbit
+/// takes thousands of cosines, and the noise of its determinant is larger than all that it could
+/// tell. In a double well with three times this value both rates were 0.001 apart.
 const SETTLED: f64 = 0.01;
 /// The largest anharmonic correction of the barrier that enters the error. A larger one says
 /// that the expansion does not converge, and not how large the error is.
@@ -629,7 +629,8 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             crossover_ratio: ratio,
             barrier,
         };
-        let transmission = if beta * coupling < WEAK || spread < SETTLED {
+        let settled = weight < 0.5 && spread < SETTLED;
+        let transmission = if beta * coupling < WEAK || settled {
             None
         } else {
             self.transmission(&system, beta, crossover)

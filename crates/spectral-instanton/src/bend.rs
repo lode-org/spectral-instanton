@@ -389,10 +389,23 @@ impl Steps {
         self.taken.len() == NOISE_STEPS && dot(&sum, &sum) <= longest && 4.0 * length > longest
     }
 
-    /// The last step.
-    pub(crate) fn last(mut self) -> Option<Vec<f64>> {
-        self.taken.pop()
+    /// `ring`, where the search ended, as it was before its last step. That step
+    /// also moved the multiplier of a constraint by `multiplier`.
+    pub(crate) fn unsettled(mut self, ring: &[f64], multiplier: f64) -> Unsettled {
+        let step = self.taken.pop().unwrap_or_else(|| vec![0.0; ring.len()]);
+        Unsettled {
+            ring: ring.to_vec(),
+            before: ring.iter().zip(&step).map(|(y, s)| y - s).collect(),
+            multiplier,
+        }
     }
+}
+
+/// A ring at which noise ended the search, and how its last step changed it.
+pub(crate) struct Unsettled {
+    ring: Vec<f64>,
+    pub(crate) before: Vec<f64>,
+    pub(crate) multiplier: f64,
 }
 
 /// A ring that is even in imaginary time, stored as its `n` distinct beads at
@@ -412,9 +425,13 @@ pub(crate) struct Ring<'p, P: Pes> {
     pub(crate) hvps: u64,
     /// No Hessian is taken once `hvps` has reached this.
     most_hvps: u64,
-    /// Last step of the last search, when noise ended it.
-    pub(crate) unsettled: Option<Vec<f64>>,
-    /// Largest change of the logarithm of a weight by such a step.
+    /// Stationary rings at which noise ended the search. Each is weighed more
+    /// than once, with other searches in between.
+    pub(crate) at_rest: Vec<Unsettled>,
+    /// The last ring held at a bend or an angle at which noise ended the search.
+    /// It is weighed before the next search.
+    pub(crate) unsettled: Option<Unsettled>,
+    /// Largest change of the logarithm of a weight by a last step.
     pub(crate) noise: f64,
 }
 
@@ -514,6 +531,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             forces: 0,
             hvps: 0,
             most_hvps: u64::MAX,
+            at_rest: Vec::new(),
             unsettled: None,
             noise: 0.0,
         }
@@ -672,7 +690,6 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Stationary ring near `y`.
     pub(crate) fn relax(&mut self, mut y: Vec<f64>) -> Result<Vec<f64>, SiError> {
-        self.unsettled = None;
         let mut steps = Steps::default();
         for _ in 0..40 {
             let (_, g) = self.gradient(&y)?;
@@ -690,7 +707,7 @@ impl<'p, P: Pes> Ring<'p, P> {
                 return Ok(y);
             }
             if steps.end_in_noise(step, largest) {
-                self.unsettled = steps.last();
+                self.at_rest.push(steps.unsettled(&y, 0.0));
                 return Ok(y);
             }
         }
@@ -710,17 +727,25 @@ impl<'p, P: Pes> Ring<'p, P> {
         bend_of(&self.sector(&blocks, -1.0, rigid, rigid.len() / y.len()))
     }
 
+    /// The ring `y` before the last step of its search, where noise ended it, and
+    /// what that step changed in its multiplier.
+    pub(crate) fn before_last_step(&self, y: &[f64]) -> Option<(Vec<f64>, f64)> {
+        self.unsettled
+            .iter()
+            .chain(self.at_rest.iter().rev())
+            .find(|found| found.ring == y)
+            .map(|found| (found.before.clone(), found.multiplier))
+    }
+
     /// The bend is held at its value when `held`, and is one of the Gaussian
     /// modes otherwise.
     ///
     /// Where noise ended the search for `y`, `noise` takes in what its last step
     /// changed.
     fn weight(&mut self, y: &[f64], frame: &Frame, held: bool) -> Result<Weight, SiError> {
-        let unsettled = self.unsettled.take();
         let weight = self.weight_of(y, frame, held)?;
-        if let Some(step) = unsettled {
+        if let Some((before, _)) = self.before_last_step(y) {
             let kept = self.kept.take();
-            let before: Vec<f64> = y.iter().zip(&step).map(|(y, s)| y - s).collect();
             let change = self.weight_of(&before, frame, held)?.over(&weight).abs();
             self.noise = self.noise.max(change);
             self.kept = kept;
@@ -854,7 +879,6 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Stationary ring near `y` in the slice of `frame`, with a free bend.
     fn release(&mut self, frame: &Frame, mut y: Vec<f64>) -> Result<Vec<f64>, SiError> {
-        self.unsettled = None;
         let mut steps = Steps::default();
         for _ in 0..40 {
             let (_, g) = self.gradient(&y)?;
@@ -876,7 +900,7 @@ impl<'p, P: Pes> Ring<'p, P> {
                 return Ok(y);
             }
             if steps.end_in_noise(step, largest) {
-                self.unsettled = steps.last();
+                self.at_rest.push(steps.unsettled(&y, 0.0));
                 return Ok(y);
             }
         }
@@ -903,7 +927,6 @@ impl<'p, P: Pes> Ring<'p, P> {
         let mut factored = self.kept.take();
         let mut fresh = false;
         let mut before = f64::INFINITY;
-        self.unsettled = None;
         let mut steps = Steps::default();
         for _ in 0..40 {
             let (_, g) = self.gradient(&y)?;
@@ -942,7 +965,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
             if largest < 1e-7 || noisy {
                 if noisy {
-                    self.unsettled = steps.last();
+                    self.unsettled = Some(steps.unsettled(&y, 0.0));
                 }
                 let slope = -2.0 * self.step;
                 self.kept = Some((sector, factor));
@@ -1878,7 +1901,10 @@ mod tests {
         let y = ring.relax(start)?;
         let x = ring.cartesian(&y);
         let gap = [0, 1, 2].map(|k| x[k] - x[3 + k]);
-        Ok((dot(&gap, &gap).sqrt() - SIDE, ring.unsettled.is_some()))
+        Ok((
+            dot(&gap, &gap).sqrt() - SIDE,
+            ring.before_last_step(&y).is_some(),
+        ))
     }
 
     #[test]
@@ -1932,6 +1958,62 @@ mod tests {
             calls: 0,
         };
         assert!(stretch_at_rest(&mut surface, 0.01).is_err());
+    }
+
+    /// The noise that each of two weights counts, of the ring of a noisy search
+    /// or of one that was found before it without noise.
+    fn noise_of_two_weights(of_the_noisy_ring: bool) -> [f64; 2] {
+        let x = [
+            [0.0; 3],
+            [SIDE, 0.0, 0.0],
+            [0.5 * SIDE, 0.75_f64.sqrt() * SIDE, 0.0],
+        ]
+        .concat();
+        let masses = [1837.0; 9];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        // A saddle, unstable along the first spring.
+        let mut surface = Triangle {
+            slope: |u| [-0.1 * u, -0.1],
+            noise: 0.0,
+            calls: 0,
+        };
+        let mut ring = Ring::new(&mut surface, &system, 1000.0, 1);
+        let start: Vec<f64> = x.iter().zip(&ring.root).map(|(x, r)| x * r).collect();
+        let quiet = ring.relax(start.clone()).expect("a saddle");
+        let block = ring.blocks(&quiet).expect("block").remove(0);
+        let (_, vectors) = linalg::eigh(&block, 9).expect("modes");
+        // The two vibrations above the rigid motions.
+        let plane: Vec<f64> = vectors
+            .chunks_exact(9)
+            .flat_map(|row| row[7..].iter().copied())
+            .collect();
+        let frame = ring.frame(quiet.clone(), plane).expect("frame");
+
+        ring.surface().noise = 1e-7;
+        let noisy = ring.relax(start).expect("a saddle");
+        let y = if of_the_noisy_ring { noisy } else { quiet };
+        [true, false].map(|held| {
+            ring.noise = 0.0;
+            ring.weight(&y, &frame, held).expect("weight");
+            ring.noise
+        })
+    }
+
+    #[test]
+    fn the_last_step_of_a_noisy_search_counts_in_every_weight_of_its_ring() {
+        let noise = noise_of_two_weights(true);
+        assert!(noise.iter().all(|noise| *noise > 1e-12), "{noise:?}");
+    }
+
+    #[test]
+    fn the_last_step_of_a_noisy_search_does_not_count_for_another_ring() {
+        assert_eq!(noise_of_two_weights(false), [0.0; 2]);
     }
 
     #[test]

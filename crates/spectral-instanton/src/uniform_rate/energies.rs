@@ -144,6 +144,9 @@ pub struct Energies {
     /// Added to `ln κ` for the energies from the level up alone.
     pub shift: f64,
     pub rest: Rest,
+    /// Part of `rest.threshold` for a mode that turns soft beside the barrier,
+    /// see [`SOFT_LOSS`].
+    pub soft: f64,
     /// An orbit of the integral lies below the level, so there is a well on
     /// both sides.
     pub below: bool,
@@ -153,7 +156,20 @@ pub struct Energies {
     pub refusal: Option<String>,
 }
 
+/// What a mode that turns soft beside the barrier can take from `ln κ`. A part of
+/// the wave is reflected there into states of that mode that have no energy to
+/// leave, and one curve along the path does not have them. Close coupling on models
+/// of an atom and a rotor gave 0.15 to 0.36 at 60 and 40 K.
+const SOFT_LOSS: f64 = 0.4;
+
 impl Energies {
+    fn may_reflect(&mut self, outside: Option<&Outside>, weight: f64) {
+        if outside.is_some_and(|outside| outside.soft) {
+            self.soft = weight * SOFT_LOSS;
+            self.rest.threshold += self.soft;
+        }
+    }
+
     /// What a level higher by `bar` changes, for a normal distribution of the
     /// energies. That is close, because `bar` is small against the spread.
     pub fn if_level_moves(&self, bar: f64) -> Result<f64, SiError> {
@@ -495,6 +511,7 @@ impl Threshold {
             spread,
             shift: 0.0,
             rest: Rest::default(),
+            soft: 0.0,
             below: mean < self.heat(beta),
             orbits_at: Vec::new(),
             refusal: None,
@@ -504,7 +521,10 @@ impl Threshold {
         }
         if !known || z < reach.integrated() {
             match self.integrate(orbit, outside, solve, &mut energies) {
-                Ok(()) => return Ok(energies),
+                Ok(()) => {
+                    energies.may_reflect(outside, 1.0);
+                    return Ok(energies);
+                }
                 Err(error) if known => energies.refusal = Some(error.to_string()),
                 Err(error) => return Err(error),
             }
@@ -526,6 +546,7 @@ impl Threshold {
         };
         energies.shift = part * (share + factor);
         energies.rest.threshold += (1.0 - part) * factor.abs();
+        energies.may_reflect(outside, part);
         Ok(energies)
     }
 

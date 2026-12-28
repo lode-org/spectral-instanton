@@ -450,7 +450,13 @@ fn apply(
     let below = "orbits lie below the lowest level of the reactants, so there is a well on both \
                  sides of the barrier, or a mode across the orbit is soft. The energies below that \
                  level are left out";
+    let soft = energies.soft;
     let warning = match (energies.below, path) {
+        (_, true) if soft > 0.0 => Some(format!(
+            "a mode across the path turns soft beside the barrier, as a bend that becomes a \
+             rotation does. That reflects a part of the wave, which this rate leaves out, so it can \
+             be too high. The bar has {soft:.2} for it, from models with an exact rate"
+        )),
         (true, false) => Some(format!(
             "{below}. A level of a well close to it can still raise or lower ln kappa by up to \
              {part:.2}, which the bar contains"

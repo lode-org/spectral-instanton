@@ -8004,6 +8004,8 @@ fn with_own_rotor<P: Pes>(
                 && options.curvature != ColdCurvature::Interpolated =>
         {
             orbit_kind(&orbit.local.eval.path, system.masses)? != rotor.kind
+                && !(rotor.kind == RotorKind::Linear
+                    && straight_behind_noise(&orbit.local, &orbit.saddle, system.masses)?)
         }
         _ => false,
     };
@@ -12611,6 +12613,17 @@ fn finish_with_hill<P: Pes>(
     let nat = d / 3;
     let m_atom: Vec<f64> = (0..nat).map(|a| masses[3 * a]).collect();
     let aside = noise::Aside::of_noise(&local.eval.gradient, masses, &saddle.values)?;
+    // The determinant would leave out three rotations and the rotational term two.
+    if let (Some(transition), Some(own)) = (rotor, &local.rotor) {
+        if transition.kind == RotorKind::Linear
+            && own.kind == RotorKind::Nonlinear
+            && straight_behind_noise(local, saddle, masses)?
+        {
+            return Err(SiError::runtime(
+                "the noise of the forces hides whether the orbit is straight or bent",
+            ));
+        }
+    }
     let log_rot = if let Some(transition) = rotor {
         molecular_log_rot(
             &local.eval.path,
@@ -13612,6 +13625,27 @@ fn nearly_straight(about_the_line: f64, largest: f64) -> bool {
     about_the_line <= STRAIGHT * largest
 }
 
+/// Whether noise of the forces can have moved `path`, with the `moments` of inertia
+/// averaged over it, as far off a line as it is.
+fn bent_by_noise(path: &[f64], moments: &[f64], aside: noise::Aside) -> Result<bool, SiError> {
+    Ok(nearly_straight(moments[0], moments[2])
+        && shape_behind_noise(path, aside.distance, &[aside.bend])? == Shape::Straight)
+}
+
+/// [`bent_by_noise`] for the orbit at `local`. Next to a straight `saddle` it then
+/// counts as straight.
+fn straight_behind_noise(
+    local: &Local,
+    saddle: &SaddleModes,
+    masses: &[f64],
+) -> Result<bool, SiError> {
+    let aside = noise::Aside::of_noise(&local.eval.gradient, masses, &saddle.values)?;
+    let half = 0.5 * local.grid.beta;
+    let (inertia, _) = averaged_inertia(&local.eval.path, &local.grid, masses, half)?;
+    let (moments, _) = linalg::eigh(&inertia, 3)?;
+    bent_by_noise(&local.eval.path, &moments, aside)
+}
+
 /// The rotational piece of the inertia averaged over the orbit. An orbit of a
 /// linear transition state that is bent by no more than noise of the forces can
 /// make it, which `aside` says, stays a line. A moment no larger than that noise
@@ -13637,8 +13671,7 @@ fn molecular_log_rot(
     let (moments, axes) = linalg::eigh(&avg, 3)?;
     let by_noise = kind != transition.kind
         && transition.kind == RotorKind::Linear
-        && nearly_straight(moments[0], moments[2])
-        && shape_behind_noise(path, aside.distance, &[aside.bend])? == Shape::Straight;
+        && bent_by_noise(path, &moments, aside)?;
     // A moment below the noise is a line, including next to a bent saddle.
     let rounding = moments[0] <= aside.moment && nearly_straight(moments[0], moments[2]);
     if by_noise || rounding {

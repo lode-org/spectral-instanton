@@ -18,7 +18,7 @@
 
 use std::f64::consts::PI;
 
-use super::super::{averaged_inertia, orbit_kind, ColdRotors, RotorKind};
+use super::super::{averaged_inertia, orbit_kind, straight_behind_noise, ColdRotors, RotorKind};
 use super::*;
 
 /// Smallest share of a mode across the line of a straight orbit that makes it a
@@ -53,7 +53,8 @@ pub(crate) fn has_another_shape<P: Pes>(
 }
 
 /// What the integral over the bend adds to the harmonic `ln κ` of the orbit at
-/// `coeff`, which [`has_another_shape`].
+/// `coeff`, which [`has_another_shape`]. Zero where only noise of the forces bends
+/// the orbit.
 pub(crate) fn straightening_shift<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -87,6 +88,9 @@ pub(crate) fn straightening_shift<P: Pes>(
         beta_exact: None,
     };
     let local = machine.local(&point)?;
+    if kind == RotorKind::Nonlinear && straight_behind_noise(&local, &found.saddle, masses)? {
+        return Ok(0.0);
+    }
     let mut search = Search {
         machine: &mut machine,
         point,

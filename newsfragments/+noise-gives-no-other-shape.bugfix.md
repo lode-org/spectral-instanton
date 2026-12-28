@@ -1,0 +1,1 @@
+Noise of the forces no longer gives the orbit of a linear molecule another shape. The search for the rotations of a bent orbit took a straight orbit that the noise moves a little off its line for a bent one, and ended in a refusal. Such an orbit now keeps the rotations of its saddle, by the same limit that the rotational term has.

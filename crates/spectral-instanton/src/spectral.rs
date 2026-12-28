@@ -1,5 +1,7 @@
 //! Cosine path, mass-weighted mode, and the fluctuation samples of the orbit.
 
+use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
+
 use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::linalg::{self, orthonormal_span};
@@ -426,6 +428,8 @@ pub fn moment_floor(moments: &[f64], laboratory: f64, radius: f64) -> Result<f64
 }
 
 pub struct PrincipalInertia {
+    /// Each is the sum of the masses times their squared distances from its axis, so the small one
+    /// of an almost linear molecule is as accurate as the others.
     pub moments: Vec<f64>,
     pub axes: Vec<[f64; 3]>,
     /// Moments at or below this value are roundoff. See [`moment_floor`].
@@ -440,6 +444,28 @@ fn present_moments(inertia: &PrincipalInertia, linear: bool) -> Vec<usize> {
     (0..moments.len())
         .filter(|index| !linear || (Some(*index) != line && moments[*index] > inertia.floor))
         .collect()
+}
+
+/// Moments about `axes` through the centre of mass of atoms at `r`, which is close to the origin.
+///
+/// The eigenvalues of the tensor have the rounding error of the largest one. That hides the moment
+/// of an almost linear molecule about its line, or makes it negative.
+fn moments_about(r: &[f64], m_atom: &[f64], axes: &[[f64; 3]]) -> Vec<f64> {
+    let total = exact_sum_f64(m_atom);
+    let centre = [0, 1, 2].map(|k| {
+        let along: Vec<f64> = r.iter().skip(k).step_by(3).copied().collect();
+        exact_dot_f64(m_atom, &along) / total
+    });
+    let about = |axis: &[f64; 3]| {
+        let terms: Vec<f64> = (r.chunks_exact(3).zip(m_atom))
+            .map(|(atom, mass)| {
+                let arm = cross(*axis, [0, 1, 2].map(|k| atom[k] - centre[k]));
+                mass * arm.iter().map(|part| part * part).sum::<f64>()
+            })
+            .collect();
+        exact_sum_f64(&terms)
+    };
+    axes.iter().map(about).collect()
 }
 
 /// Principal moments and axes. A non-finite moment is a refusal.
@@ -494,15 +520,13 @@ pub fn principal_inertia(x: &[f64], masses: &[f64]) -> Result<PrincipalInertia, 
             }
         }
     }
-    let (moments, ivec) = linalg::eigh(&sym(&inertia, 3), 3)?;
-    for moment in &moments {
-        if !moment.is_finite() {
-            return Err(SiError::value("a principal moment is not finite"));
-        }
-    }
-    let mut axes = Vec::with_capacity(3);
-    for k in 0..3 {
-        axes.push([ivec[k], ivec[3 + k], ivec[6 + k]]);
+    let (_, ivec) = linalg::eigh(&sym(&inertia, 3), 3)?;
+    let axes: Vec<[f64; 3]> = (0..3)
+        .map(|k| [ivec[k], ivec[3 + k], ivec[6 + k]])
+        .collect();
+    let moments = moments_about(&r, &m_atom, &axes);
+    if moments.iter().any(|moment| !moment.is_finite()) {
+        return Err(SiError::value("a principal moment is not finite"));
     }
     let mut laboratory = 0.0;
     for value in x {
@@ -1971,15 +1995,16 @@ mod rigid_count {
         let inertia = principal_inertia(&frame, &masses).expect("inertia");
         let mut moments = inertia.moments.clone();
         moments.sort_by(|left, right| left.total_cmp(right));
-        assert_eq!(
-            moments,
-            vec![
-                9.520101337378414e-9,
-                0.14001608467928045,
-                0.14001609419938182,
-            ]
+        // The last digits of these coordinates are 1e-4.
+        assert!((0.0..1e-12).contains(&moments[0]), "{moments:?}");
+        for moment in &moments[1..] {
+            assert!((moment - 0.14001609).abs() < 1e-7, "{moments:?}");
+        }
+        assert!(
+            (inertia.floor - 0.00049475675).abs() < 1e-9,
+            "{}",
+            inertia.floor
         );
-        assert_eq!(inertia.floor, 0.0004947567540004205);
         assert_eq!(
             moments
                 .iter()

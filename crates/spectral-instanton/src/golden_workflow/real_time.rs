@@ -27,9 +27,10 @@
 //! ```
 //! with the third and fourth derivatives of the surfaces, the first and second ones of `ln D` at
 //! the hops, and the Green's functions of the path. That of the partition function is taken off.
-//! `int |C q| dt` over the integral is large on a contour where the leading order fails. The
-//! contour is taken where it is smallest, with a part for what cancels on the contour. It gives the
-//! error of the rate too, together with the distance to the other contours that could be right.
+//! `int |C q| dt` over the integral is large on a contour where the leading order fails. The best
+//! straight line and the best curve are those where it is smallest, and `ln k` is their mean. The
+//! curve counts more the less cancels on it and the more its next order is negative everywhere. The
+//! error comes from the next order and from the distance between the two.
 //!
 //! The path is complex, so the surfaces have to be known at complex coordinates, as polynomials
 //! are.
@@ -47,7 +48,7 @@ use std::f64::consts::PI;
 use faer::linalg::solvers::Solve;
 use faer::{c64, Mat};
 use rayon::prelude::*;
-use rgsafemath_core::exp_certified;
+use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
 use crate::diabatic_states::Polynomial;
@@ -75,8 +76,9 @@ const PHASE_STEP: f64 = 1.0;
 const START: f64 = 1e-5;
 /// Steps of the first sum over the time, in inverse widths of the energy gap.
 const TIME_STEP: f64 = 0.25;
-/// Longest time of a line, in inverse widths of the energy gap, and most steps to it.
-const LONGEST: f64 = 100.0;
+/// Longest time of a line, in inverse widths of the energy gap, and most steps to it. A product that
+/// falls slowly next to a vibration needs more than 100 widths.
+const LONGEST: f64 = 250.0;
 const MOST_TIMES: usize = 1500;
 /// Size of `C` over its value at the start where the integral ends, relative to the integral.
 const DECAYED: f64 = 1e-6;
@@ -98,17 +100,23 @@ const FALL_STEP: f64 = 0.25;
 const FALL_STEPS: usize = 15;
 /// Smallest part of the integral, relative to the largest one, whose next order counts.
 const COUNTED: f64 = 1e-3;
-/// Weight of what cancels on a contour next to the size of its next order.
-const CANCELS: f64 = 0.1;
+/// Weight of what cancels on a straight line next to the size of its next order.
+const CANCELS: f64 = 0.02;
+/// Largest logarithm of `int |C| dt` over the integral on a curve that no straight line checks.
+const ALONE: f64 = 0.05;
+/// Share in the mean above which finer elements have to confirm a contour.
+const SMALL_SHARE: f64 = 0.01;
 /// `int |C q| dt` over the integral of the contour that is taken above which the next order is as
 /// large as the leading one. The error then has to hold every contour and the instanton.
 const LARGE: f64 = 1.0;
 /// The same above which a contour says nothing about the rate.
 const USELESS: f64 = 5.0;
-/// The same for a contour that could be right too, and how often it can be that of the contour that
-/// is taken.
+/// The same up to which the error of an instanton still has to hold the contour.
+const FARTHEST: f64 = 100.0;
+/// Factor that holds the instanton rate in 99.5 % of 3468 rows of models with an inverted crossing.
+const INSTANTON: f64 = 5.0;
+/// The same above which the instanton has the better rate.
 const RIVAL: f64 = 1.5;
-const RIVAL_RATIO: f64 = 6.0;
 /// Green's function between two nodes, relative to the largest one, below which it is left out.
 /// It counts with its third power.
 const FAR: f64 = 1e-3;
@@ -271,10 +279,14 @@ pub struct TimeIntegralRecord {
     /// Integral of the size of the next order over that of the leading one. It is larger than
     /// `next_order` where parts of the integral cancel.
     pub next_order_size: Option<f64>,
-    /// Largest difference in `ln k` to another contour that could be the right one.
+    /// Difference `d` in `ln k` between the best straight line and the best curve. With a next order
+    /// as large as the leading one it is the largest one to any contour.
     pub ln_contour_difference: Option<f64>,
+    /// Share `p` of the curve in the mean of `ln k`. `None` where only one contour counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curve_share: Option<f64>,
     /// Estimated distance of `ln k` to the exact golden-rule rate,
-    /// `1.75 next_order_size + 0.01 + ln_contour_difference`.
+    /// `1.75 next_order_size + 0.01 + sqrt(p (1 - p)) d + 0.2 min(d, 1)`.
     pub ln_error: Option<f64>,
     /// Share of `beta hbar` on the product where the contour starts.
     pub start_time_fraction: Option<f64>,
@@ -301,6 +313,7 @@ impl TimeIntegralRecord {
             next_order: own.map(|own| own.next_order),
             next_order_size: own.map(|own| own.size),
             ln_contour_difference: own.map(|own| own.difference),
+            curve_share: own.and_then(|own| own.share),
             ln_error: own.map(TimeIntegral::error),
             start_time_fraction: own.map(|own| own.start / beta),
             hop_bohr: own.map(|own| own.hop.clone()),
@@ -324,24 +337,53 @@ pub(super) struct TimeIntegral {
     pub size: f64,
     /// `int |C| dt` over the integral.
     pub cancels: f64,
-    /// Largest difference of `ln (k Z)` to another contour that could be the right one.
+    /// Difference of `ln (k Z)` between the best line and the best curve. With a large next order it
+    /// is the largest one to any contour.
     pub difference: f64,
+    /// Share of the curve, for the mean of a line and a curve.
+    pub share: Option<f64>,
     /// Lowest and highest `ln (k Z)` of all contours, where the next order is as large as the
     /// leading one.
     pub large: Option<[f64; 2]>,
+    /// Every how many points of the contour the sum has.
+    skip: usize,
 }
 
 /// Why no contour gives a rate with an error.
 #[derive(Clone, Debug)]
 pub(super) struct Unsure {
     pub reason: SiError,
-    /// `ln (k Z)` of the best contour, for a row without an instanton.
-    pub log: Option<f64>,
+    /// `ln (k Z)` of the best contour, for a row without an instanton, and the size of its next
+    /// order.
+    best: Option<[f64; 2]>,
+    /// `ln (k Z)` of all contours whose next order is below [`FARTHEST`].
+    near: Vec<f64>,
+}
+
+impl Unsure {
+    /// The error of a rate with `ln (k Z)` of `log` that is not from these contours.
+    pub fn error(&self, log: f64) -> f64 {
+        let away = self.near.iter().map(|near| (near - log).abs());
+        ln_certified(INSTANTON) + away.fold(0.0, f64::max)
+    }
+
+    /// The best contour in place of an instanton. Without an error when its next order is too large.
+    pub fn best(&self) -> Option<Taken> {
+        self.best.map(|[log, size]| Taken {
+            log,
+            error: (size < USELESS).then(|| 1.75 * size + 0.01 + self.error(log)),
+            of_path: false,
+        })
+    }
 }
 
 impl From<SiError> for Unsure {
     fn from(reason: SiError) -> Self {
-        Self { reason, log: None }
+        Self {
+            reason,
+            best: None,
+            near: Vec::new(),
+        }
     }
 }
 
@@ -353,7 +395,134 @@ pub(super) struct Taken {
     pub of_path: bool,
 }
 
+/// Share of the curve in the mean of `ln (k Z)`, next to the best straight line.
+///
+/// Lines and curve can be on two sides of a pair of times where the path is not unique. The next
+/// order of the right curve is negative along all of it and nothing cancels there, so
+/// [`TimeIntegral::excess`] is about zero. The three numbers are fitted to exact rates of models.
+fn share_of_curve(line: &TimeIntegral, curve: &TimeIntegral) -> f64 {
+    let z = 10.0 * (line.next_order.abs().min(1.0) - curve.excess()) + 2.0;
+    1.0 / (1.0 + exp_certified(-z.clamp(-50.0, 50.0)))
+}
+
+/// The integral of a row and the contours that it is the mean of.
+struct Chosen {
+    integral: TimeIntegral,
+    counted: Vec<(Contour, TimeIntegral)>,
+}
+
+impl Chosen {
+    /// `None` without any contour. `last` is why a contour is no longer in `known`.
+    fn of(
+        known: &[(Contour, TimeIntegral)],
+        last: Option<&Unsure>,
+    ) -> Result<Option<Self>, Unsure> {
+        let unsure = |reason: String, own: &TimeIntegral| Unsure {
+            reason: SiError::runtime(reason),
+            best: Some([own.log_rate_times_z(), own.size]).filter(|[own, _]| own.is_finite()),
+            near: Vec::new(),
+        };
+        let least = |straight: bool, value: fn(&TimeIntegral) -> f64| {
+            let own = known
+                .iter()
+                .filter(|(contour, own)| contour.is_straight() == straight && own.size < USELESS);
+            own.min_by(|(_, a), (_, b)| value(a).total_cmp(&value(b)))
+        };
+        let line = least(true, |own| own.size + CANCELS * ln_certified(own.cancels));
+        let curve = least(false, TimeIntegral::excess);
+        let (contour, best) = match (line, curve) {
+            (Some(line), Some(curve)) => match curve.1.size < line.1.size {
+                true => curve,
+                false => line,
+            },
+            (Some(only), None) | (None, Some(only)) => only,
+            (None, None) => {
+                if let Some(last) = last {
+                    return Err(last.clone());
+                }
+                let best = known
+                    .iter()
+                    .min_by(|(_, a), (_, b)| a.size.total_cmp(&b.size));
+                let Some((_, best)) = best else {
+                    return Ok(None);
+                };
+                let reason = format!(
+                    "the next order in hbar is {:.1e} times the integral over real time or more on \
+                     every contour",
+                    best.size
+                );
+                return Err(unsure(reason, best));
+            }
+        };
+        if line.is_none() {
+            let reason =
+                "no straight line checks the only curve of the integral over real time, and";
+            if best.size >= LARGE {
+                let why = "the next order in hbar is as large as the integral";
+                return Err(unsure(format!("{reason} {why}"), best));
+            }
+            if ln_certified(best.cancels) > ALONE {
+                return Err(unsure(format!("{reason} parts of the curve cancel"), best));
+            }
+        }
+        if best.size >= LARGE {
+            let logs = known.iter().filter(|(_, own)| own.size < USELESS);
+            let logs = logs.map(|(_, own)| own.log_rate_times_z());
+            let own = best.log_rate_times_z();
+            let [lowest, highest] =
+                logs.fold([own; 2], |[low, high], log| [low.min(log), high.max(log)]);
+            return Ok(Some(Self {
+                integral: TimeIntegral {
+                    difference: (highest - own).max(own - lowest),
+                    large: Some([lowest, highest]),
+                    ..best.clone()
+                },
+                counted: vec![(*contour, best.clone())],
+            }));
+        }
+        let (Some(line), Some(curve)) = (line, curve) else {
+            return Ok(Some(Self {
+                integral: best.clone(),
+                counted: vec![(*contour, best.clone())],
+            }));
+        };
+        let share = share_of_curve(&line.1, &curve.1);
+        let counts = [(1.0 - share, line), (share, curve)];
+        let counted = counts.iter().filter(|(share, _)| *share > SMALL_SHARE);
+        Ok(Some(Self {
+            integral: TimeIntegral::mean(&line.1, &curve.1, share),
+            counted: counted.map(|(_, own)| (*own).clone()).collect(),
+        }))
+    }
+}
+
 impl TimeIntegral {
+    /// The mean of `ln (k Z)`, with `share` for the curve.
+    fn mean(line: &Self, curve: &Self, share: f64) -> Self {
+        let mean = |line: f64, curve: f64| (1.0 - share) * line + share * curve;
+        let log = mean(line.log, curve.log);
+        let [of_line, of_curve] = [line, curve].map(Self::log_rate_times_z);
+        let more = mean(of_line, of_curve) - log;
+        let hops = line.hop.iter().zip(&curve.hop);
+        Self {
+            log,
+            start: mean(line.start, curve.start),
+            hop: hops.map(|(line, curve)| mean(*line, *curve)).collect(),
+            next_order: more.abs().exp_m1().copysign(more),
+            size: mean(line.size.min(1.0), curve.size),
+            cancels: mean(line.cancels, curve.cancels),
+            difference: (of_line - of_curve).abs(),
+            share: Some(share),
+            large: None,
+            skip: line.skip,
+        }
+    }
+
+    /// About zero on a curve whose next order is negative everywhere and on which nothing cancels.
+    fn excess(&self) -> f64 {
+        self.size + self.next_order + 1.6 * ln_certified(self.cancels)
+    }
+
     /// `ln (k Z)` with the next order.
     pub fn log_rate_times_z(&self) -> f64 {
         self.log + self.next_order.abs().ln_1p().copysign(self.next_order)
@@ -361,13 +530,15 @@ impl TimeIntegral {
 
     /// Error of `ln k`, with the distance to the exact rate.
     pub fn error(&self) -> f64 {
-        1.75 * self.size + 0.01 + self.difference
+        let other = self.share.map_or(0.0, |share| {
+            (share * (1.0 - share)).sqrt() * self.difference + 0.2 * self.difference.min(1.0)
+        });
+        1.75 * self.size + 0.01 + other
     }
 
     /// The rate next to an instanton with `ln (k Z)` of `path`. Where the next order is as large as
-    /// the leading one the error holds the instanton and every contour, and there is none without an
-    /// instanton. The rate is that of the
-    /// instanton when no contour could be the right one.
+    /// the leading one the error holds the instanton and every contour, and it is larger without an
+    /// instanton. The rate is that of the instanton when no contour could be the right one.
     pub fn next_to(&self, path: Option<f64>) -> Taken {
         let own = self.log_rate_times_z();
         let Some([lowest, highest]) = self.large else {
@@ -381,16 +552,12 @@ impl TimeIntegral {
         let log = instead.unwrap_or(own);
         let ends = [Some(lowest), Some(highest), path].into_iter().flatten();
         let difference = ends.map(|end| (end - log).abs()).fold(0.0, f64::max);
+        let unchecked = path.map_or(ln_certified(INSTANTON), |_| 0.0);
         Taken {
             log,
-            error: path.map(|_| 1.75 * self.size + 0.01 + difference),
+            error: Some(1.75 * self.size + 0.01 + difference + unchecked),
             of_path: instead.is_some(),
         }
-    }
-
-    /// The contour with the smallest value is taken.
-    fn doubt(&self) -> f64 {
-        self.size + CANCELS * (self.cancels - 1.0)
     }
 }
 
@@ -421,13 +588,19 @@ impl Points {
 }
 
 /// Where a contour starts, and how it goes on.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Contour {
     /// `start + i t`.
     Straight(f64),
     /// The curve from the minimum next to `near` on which `C` falls and keeps its phase. `width` is
     /// the scale of the time there.
     Falling { near: f64, width: f64 },
+}
+
+impl Contour {
+    fn is_straight(self) -> bool {
+        matches!(self, Self::Straight(_))
+    }
 }
 
 pub(super) struct RealTime<'a> {
@@ -734,10 +907,10 @@ impl<'a> RealTime<'a> {
         path.log_factor * 0.5 - path.action + (coupling * coupling).ln()
     }
 
-    /// The integral on the contour that is most likely the right one, see [`TimeIntegral::doubt`].
-    /// An error when no contour says anything about the rate.
-    /// Finer elements have to give the same. `None` when the correlation function does not decay on
-    /// the straight lines, as for a product that is bound.
+    /// The mean of the best straight line and the best curve, see [`share_of_curve`]. An error when
+    /// no contour says anything about the rate. Finer elements have to give the same on each contour
+    /// that counts. `None` when the correlation function does not decay on the straight lines, as
+    /// for a product that is bound.
     pub fn integral(&self) -> Result<Option<TimeIntegral>, Unsure> {
         let found: Vec<_> = self
             .contours()?
@@ -757,67 +930,62 @@ impl<'a> RealTime<'a> {
                 }
             }
         }
-        let straight = |(contour, _): &(_, _)| matches!(contour, Contour::Straight(_));
-        if endless && !known.iter().any(straight) {
+        if endless && !known.iter().any(|(contour, _)| contour.is_straight()) {
             return Ok(None);
         }
-        let doubt = |own: &&(Contour, TimeIntegral)| own.1.doubt();
-        let best = known.iter().min_by(|a, b| doubt(a).total_cmp(&doubt(b)));
-        let Some((contour, best)) = best else {
-            return failure.map_or(Ok(None), |error| Err(error.into()));
-        };
-        let own = best.log_rate_times_z();
-        let unsure = |reason: SiError| Unsure {
-            reason,
-            log: Some(own).filter(|own| own.is_finite()),
-        };
-        let is_large = !(best.size < LARGE);
-        if is_large && !(best.size < USELESS) {
-            return Err(unsure(SiError::runtime(format!(
-                "the next order in hbar is {:.1e} times the integral over real time or more on every \
-                 contour",
-                best.size
-            ))));
+        let near = known.iter().filter(|(_, own)| own.size < FARTHEST);
+        let near: Vec<f64> = near.map(|(_, own)| own.log_rate_times_z()).collect();
+        let mut last = None;
+        loop {
+            let chosen = Chosen::of(&known, last.as_ref()).map_err(|unsure| Unsure {
+                near: near.clone(),
+                ..unsure
+            })?;
+            let Some(chosen) = chosen else {
+                return failure.map_or(Ok(None), |error| Err(error.into()));
+            };
+            let mut counted = chosen.counted.iter();
+            let worse = counted.find_map(|(contour, own)| {
+                let reason = self.changes_on_finer_elements(*contour, own).err()?;
+                Some((*contour, reason))
+            });
+            let Some((contour, reason)) = worse else {
+                return Ok(Some(chosen.integral));
+            };
+            // The other contours are still there.
+            known.retain(|(other, _)| *other != contour);
+            let own = &chosen.integral;
+            last = Some(Unsure {
+                reason,
+                best: Some([own.log_rate_times_z(), own.size]).filter(|[own, _]| own.is_finite()),
+                near: Vec::new(),
+            });
         }
-        if is_large && !known.iter().any(straight) {
-            return Err(unsure(SiError::runtime(
-                "the next order in hbar is as large as the integral over real time on the only \
-                 contour, and no other one can check it",
-            )));
-        }
-        let limit = match is_large {
-            true => USELESS,
-            false => RIVAL.min(RIVAL_RATIO * best.size),
-        };
-        let others = known.iter().filter(|(_, other)| other.size < limit);
-        let [lowest, highest] = others.fold([own; 2], |[lowest, highest], (_, other)| {
-            let other = other.log_rate_times_z();
-            [other.min(lowest), other.max(highest)]
-        });
-        let difference = (highest - own).max(own - lowest);
+    }
+
+    /// An error when finer elements change the integral `own` on `contour`.
+    fn changes_on_finer_elements(
+        &self,
+        contour: Contour,
+        own: &TimeIntegral,
+    ) -> Result<(), SiError> {
         let finer = self
-            .along(*contour, 1, false)
+            .along(contour, 1, false)
             .map_err(|failure| match failure {
                 Failure::Endless => SiError::runtime(
                     "the correlation function does not decay in the real time on finer elements",
                 ),
                 Failure::Other(error) => error,
-            })
-            .map_err(unsure)?;
-        let change = finer
-            .iter()
-            .map(|finer| (best.log - finer.log).abs())
-            .fold(f64::INFINITY, f64::min);
+            })?;
+        let same = finer.iter().filter(|finer| finer.skip == own.skip);
+        let changes = same.map(|finer| (own.log - finer.log).abs());
+        let change = changes.fold(f64::INFINITY, f64::min);
         if change < SAME {
-            return Ok(Some(TimeIntegral {
-                difference,
-                large: is_large.then_some([lowest, highest]),
-                ..best.clone()
-            }));
+            return Ok(());
         }
-        Err(unsure(SiError::runtime(format!(
+        Err(SiError::runtime(format!(
             "ln k from the integral over real time changes by {change:.1e} on finer elements"
-        ))))
+        )))
     }
 
     /// A curve from each minimum of `ln C` on the real axis below time zero, and straight lines
@@ -1173,7 +1341,9 @@ impl<'a> RealTime<'a> {
             size,
             cancels: taken(skip).map(|(size, _)| size.norm()).sum::<f64>() / integral,
             difference: 0.0,
+            share: None,
             large: None,
+            skip,
         })
     }
 

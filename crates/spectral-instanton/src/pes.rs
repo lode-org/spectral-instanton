@@ -354,6 +354,10 @@ pub trait Pes {
         None
     }
 
+    /// Takes the part of [`crate::cold::ColdRate::det_bar`] that is charged for
+    /// noise in the products of the determinant and the saddle.
+    fn charge_noise(&mut self, _noise: f64) {}
+
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
     ///
     /// A surface implements this by evaluating its force on dual numbers.

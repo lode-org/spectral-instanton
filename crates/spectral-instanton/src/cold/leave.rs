@@ -1168,10 +1168,20 @@ pub(crate) fn rate_again<P: Pes>(
     beta: f64,
     options: &mut ColdOptions<'_>,
     orbit: &NearOrbit,
+    sector_options: sector_det::SectorOptions,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    let (sector, symmetry) = (Default::default(), symmetry_of(system, options));
-    rate_beside(pes, system, beta, options, orbit, sector, symmetry, observe)
+    let symmetry = symmetry_of(system, options);
+    rate_beside(
+        pes,
+        system,
+        beta,
+        options,
+        orbit,
+        sector_options,
+        symmetry,
+        observe,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

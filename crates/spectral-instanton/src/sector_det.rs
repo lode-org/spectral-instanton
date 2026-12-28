@@ -248,6 +248,12 @@ pub struct SectorOptions {
     /// [`crate::CrossoverFamily`]. Noise of the products may then take up to 0.1
     /// of `ln κ` and not 0.01, because the fit changes by more without the orbit.
     pub behind_a_fit: bool,
+    /// Ask the surface for a product for each propagated column, in place of one
+    /// stored Hessian for each geometry.
+    ///
+    /// That takes several times the products. Their noise then averages over the
+    /// columns, which can settle a table that shares the noise of the Hessians.
+    pub one_product_per_column: bool,
 }
 
 impl SectorOptions {

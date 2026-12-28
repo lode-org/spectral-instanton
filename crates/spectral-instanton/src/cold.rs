@@ -39,12 +39,12 @@ use crate::chirp::{self, ChirpEval, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
 use crate::energy_fit;
 use crate::error::{
-    Acc1xRefusal, BudgetRefusal, CheckpointRefusal, CollectiveGenerator, ContinuationFailure,
-    CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal, GoldenRefusal, InertiaStage,
-    KrylovRefusal, MorseIndexRefusal, NextOrderRefusal, NodalRefusal, NumericRefusal,
-    PathCurvatureRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal,
-    ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal, TwoLoopRefusal, Uncertified,
-    MissingBound, CertifiedQuantity,
+    ABOVE_THE_BAR, Acc1xRefusal, BudgetRefusal, CheckpointRefusal, CollectiveGenerator,
+    ContinuationFailure, CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal,
+    GoldenRefusal, InertiaStage, KrylovRefusal, MorseIndexRefusal, NextOrderRefusal, NodalRefusal,
+    NumericRefusal, PathCurvatureRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal,
+    SectorRefusal, ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal,
+    TwoLoopRefusal, Uncertified, MissingBound, CertifiedQuantity,
 };
 use crate::hvp_cheb::HillHessian;
 use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
@@ -12569,6 +12569,7 @@ fn finish_with_hill<P: Pes>(
     let reads_nodes = fluctuation == ColdFluctuation::Shooting
         && determinant == ColdDeterminant::UniformStormer
         && curvature != ColdCurvature::Carried
+        && !sector_options.one_product_per_column
         && NodeHessians::pays(pes);
     let mut turns_freely = NodeHessians::<P>::turns_freely(pes, system.molecule);
     let mut at_nodes: Option<(NodalCurvature, Vec<f64>)> = None;
@@ -13558,7 +13559,7 @@ fn finish_with_hill<P: Pes>(
     let refuse_total = |total: f64| -> Result<(), SiError> {
         if !total.is_finite() || exceeds_share || total - noise_bar > limit {
             Err(SiError::runtime(format!(
-                "cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}"
+                "cold ln kappa bar {total:.6e} {ABOVE_THE_BAR} {limit:.6e}"
             )))
         } else {
             Ok(())
@@ -13936,7 +13937,7 @@ fn summed_certification_bar(
     let bar = crate::bound::add_bar(validated, crate::bound::widen_bar(spectrum_bar));
     if bar - noise_bar > limit {
         return Err(SiError::runtime(format!(
-            "cold ln kappa bar {bar:.6e} exceeds certification bar {limit:.6e}"
+            "cold ln kappa bar {bar:.6e} {ABOVE_THE_BAR} {limit:.6e}"
         )));
     }
     Ok(bar)

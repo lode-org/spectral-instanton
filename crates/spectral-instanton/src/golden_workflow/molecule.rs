@@ -917,6 +917,8 @@ struct Engines {
     states: [RefCell<EngineGate>; 2],
     /// A coupling that depends on the geometry, in place of the constant one.
     coupling: Option<StatesReader>,
+    /// The same coupling as an engine, for its second derivatives.
+    coupling_engine: Option<RefCell<EngineGate>>,
     /// Energy of the reactant minimum.
     zero: f64,
     /// The minimum where it is not the geometry of the file, and what noise leaves of the way
@@ -941,6 +943,7 @@ impl Engines {
         Self {
             states,
             coupling: None,
+            coupling_engine: None,
             zero,
             minimum: None,
             crossing: None,
@@ -1357,9 +1360,10 @@ impl Molecule {
             coupling_at_minimum_cm1: couplings[0] / INVERSE_CM,
             coupling_at_crossing_cm1: couplings[1] / INVERSE_CM,
         };
-        let [first, second, _] = read.parts;
+        let [first, second, third] = read.parts;
         let engines = Engines {
             coupling: Some(reader),
+            coupling_engine: Some(RefCell::new(third)),
             ..Engines::new([first, second].map(RefCell::new), well.energy, 0)
         };
         let mut molecule = Self::new(
@@ -1659,6 +1663,22 @@ impl Molecule {
         let engines = self.engines.as_ref().ok_or_else(no_engine)?;
         let (energy, gradient) = engines.states[which].borrow_mut().settled(x)?;
         Ok((energy - engines.zero, gradient))
+    }
+
+    /// The coupling at `x` with its derivatives, or `None` when it is one number.
+    pub fn coupling_second_order(&self, x: &[f64]) -> Result<Option<State>, SiError> {
+        let engines = self.engines.as_ref();
+        let engine = engines.and_then(|engines| engines.coupling_engine.as_ref());
+        engine.map(|engine| State::of_engine(engine, x)).transpose()
+    }
+
+    /// The same without the second derivatives.
+    pub fn coupling_slope(&self, x: &[f64]) -> Result<Option<(f64, Vec<f64>)>, SiError> {
+        let engines = self.engines.as_ref();
+        let reader = engines.and_then(|engines| engines.coupling.as_ref());
+        reader
+            .map(|reader| reader.energy_and_gradient(Part::Coupling, x))
+            .transpose()
     }
 
     fn channels(&self, rotation: Rotation) -> Result<Vec<Channel<'_>>, SiError> {

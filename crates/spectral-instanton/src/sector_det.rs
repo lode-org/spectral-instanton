@@ -8414,13 +8414,8 @@ where
                                 expanded: options.fairgrieve_jepson,
                                 last: false,
                             };
-                            if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)?
-                            {
-                                within_noise_limit(
-                                    det.levels,
-                                    det.noise,
-                                    options.noise_limit(),
-                                )?;
+                            if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
+                                within_noise_limit(det.levels, det.noise, options.noise_limit())?;
                                 return Ok(det);
                             }
                         }
@@ -8514,16 +8509,6 @@ where
                 });
             }
         }
-        if let Some(det) = fallback {
-            return prop.with_noise(det, &levels, tol);
-        }
-        if let Some(newest_level) = levels.last() {
-            for finer in FINER_COURSE {
-                if prop.pes.noise_is_open() {
-                    prop.expect_level(&newest_level.legs.refined(finer))?;
-                }
-            }
-        }
         let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
         let table = NoisyTable {
             levels: &levels,
@@ -8536,6 +8521,35 @@ where
             expanded: options.fairgrieve_jepson,
             last: true,
         };
+        if let Some(det) = fallback {
+            // Noise of the products shifts the node sums as an unresolved
+            // curvature does, but it has a limit of its own. A strict table
+            // would be refused for it.
+            let unclear = of_this_grid && more.is_empty() && !problem.precise && det.bar > tol;
+            let noisy = match unclear.then(|| prop.noisy_ratio(&table, &mut product_noise, tol)) {
+                None | Some(Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))) => None,
+                Some(noisy) => noisy?,
+            };
+            return match noisy {
+                Some(noisy) if noisy.bar < det.bar => Ok(noisy),
+                explained => {
+                    let mut det = prop.with_noise(det, &levels, tol)?;
+                    if explained.is_some() {
+                        // The rounding along the columns is no noise.
+                        let rounding = levels[det.levels - 1].column_bar;
+                        det.noise = det.noise.max(det.bar - rounding);
+                    }
+                    Ok(det)
+                }
+            };
+        }
+        if let Some(newest_level) = levels.last() {
+            for finer in FINER_COURSE {
+                if prop.pes.noise_is_open() {
+                    prop.expect_level(&newest_level.legs.refined(finer))?;
+                }
+            }
+        }
         if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
             within_noise_limit(det.levels, det.noise, options.noise_limit())?;
             return Ok(det);
@@ -14221,7 +14235,9 @@ mod tests {
                 conditions: [1.0; 3],
             });
         }
-        let noise = prop.product_noise(&levels, &[], None).expect("a second way");
+        let noise = prop
+            .product_noise(&levels, &[], None)
+            .expect("a second way");
         assert!(noise.offset > 1.0e-3, "{noise:?}");
         assert!(noise.scatter < 0.1 * noise.offset, "{noise:?}");
         Ok(())
@@ -14306,6 +14322,76 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// The noise of a surface that is known only once it was asked for finer
+    /// points.
+    struct OpenNoise {
+        surface: NoisyPair,
+        asked: std::cell::Cell<bool>,
+        open: bool,
+    }
+
+    impl Pes for OpenNoise {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::pes::PesDeriv {
+            self.surface.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.surface.product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.surface.independent_product(x, v)
+        }
+
+        fn expect_hessians(
+            &mut self,
+            _: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+            _: f64,
+        ) -> Result<(), SiError> {
+            self.open &= !self.asked.get();
+            Ok(())
+        }
+
+        fn noise_is_open(&self) -> bool {
+            self.asked.set(true);
+            self.open
+        }
+    }
+
+    /// Node sums that move by more than the tolerance and less than the limit
+    /// of a rate, which the noise explains.
+    #[test]
+    fn a_kept_value_says_what_noise_leaves_of_its_bar() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let tol = 5.0e-5;
+        let exact = sector_ratio(&problem, &mut NoisyPair::quiet(), 5.0e-7)?;
+        let pair = || NoisyPair {
+            seed: 2,
+            noise: 1.0e-4,
+            independent: true,
+            ..NoisyPair::quiet()
+        };
+        let kept = sector_ratio(&problem, &mut pair(), tol)?;
+        assert!(kept.bar > tol && kept.bar < 1.0e-4, "{:e}", kept.bar);
+        assert!((kept.raw - exact.raw).abs() < kept.bar);
+        // No mode is removed, so the columns leave no rounding.
+        assert_eq!(kept.noise, kept.bar);
+        let mut open = OpenNoise {
+            surface: pair(),
+            asked: std::cell::Cell::new(false),
+            open: true,
+        };
+        let known = sector_ratio(&problem, &mut open, tol)?;
+        assert!(!open.open);
+        assert_eq!(known.raw.to_bits(), kept.raw.to_bits());
+        assert_eq!(known.noise, kept.noise);
+        Ok(())
     }
 
     #[test]

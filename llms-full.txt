@@ -1207,7 +1207,7 @@ The levels of a real bond come closer together as the energy rises. Two atoms wi
 \[
 \rho(E) = \frac{1}{\pi \hbar} \int \sqrt{\frac{\mu}{2 \left( E - V(r) \right)}}\, dr ,
 \]
-the time of a round trip on the surface $V$ of the reactant between its two turning points, over $2 \pi \hbar$. An angular momentum is in $V$, and the whole rotation is classical with the length of the bond on its way. This takes about 50 calls of the reactant's engine. For OH on a Morse curve with a depth of 107 kcal/mol the levels are 4 % closer at 3 kcal/mol than harmonic ones, 12 % at 19.5 and 18 % at 30, and a rate with the harmonic $\rho$ is too high by about as much. Where the bond is not held on both sides, as above the energy that breaks it, $\rho$ is harmonic, =ln_error= is null and the row has a =warning=.
+the time of a round trip on the surface $V$ of the reactant between its two turning points, over $2 \pi \hbar$. An angular momentum is in $V$, and the whole rotation is classical with the length of the bond on its way. This takes about 80 calls of the reactant's engine. For OH on a Morse curve with a depth of 107 kcal/mol the levels are 4 % closer at 3 kcal/mol than harmonic ones, 12 % at 19.5 and 18 % at 30, and a rate with the harmonic $\rho$ is too high by about as much. Where the bond is not held on both sides, as above the energy that breaks it, $\rho$ is harmonic, =ln_error= is null and the row has a =warning=.
 
 A larger molecule keeps harmonic vibrations in $\rho$, and so do two atoms from files, whose surfaces are quadratic. For a larger molecule =ln_error= does not contain what this leaves out. The rate is then too high where the real levels are closer, and most so for a stiff bond far above its lowest level.
 

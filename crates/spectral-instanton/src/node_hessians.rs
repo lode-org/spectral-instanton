@@ -176,13 +176,6 @@ const TIMES: usize = 9;
 /// all noise, and noise never fits so well.
 const CLEAR_CORNER: f64 = 100.0;
 
-/// How far the largest difference across a corner stands out from the largest one
-/// beside it where the noise is not even.
-const ABOVE_UNEVEN_NOISE: f64 = 1000.0;
-
-/// How much larger than the median the largest difference of even noise may be.
-const EVEN: f64 = 10.0;
-
 /// Most corners that are looked for.
 const MOST_CORNERS: usize = 2;
 
@@ -258,37 +251,6 @@ impl Differences {
         }
         least
     }
-
-    /// Whether `corners` are more than the worst places of noise that is not even.
-    ///
-    /// The answers of an engine that iterates to a tolerance are much worse on some
-    /// pieces of an orbit than on the rest. Without the worst of them the noise is
-    /// smaller too, but what is left is as uneven as before. A difference across a
-    /// `known` jump says nothing about them.
-    fn stand_out(&self, corners: &[(f64, f64)], known: &[(f64, f64)]) -> bool {
-        (self.orders.iter())
-            .filter_map(|order| {
-                let (mut across, mut beside) = (0.0_f64, Vec::new());
-                for (first, last, square) in order {
-                    if self.crosses(*first, *last, known) {
-                        continue;
-                    }
-                    if self.crosses(*first, *last, corners) {
-                        across = across.max(*square);
-                    } else {
-                        beside.push(*square);
-                    }
-                }
-                beside.sort_by(f64::total_cmp);
-                let most = *beside.last()?;
-                let mean = beside.iter().sum::<f64>() / beside.len() as f64;
-                let even = most <= EVEN * EVEN * beside[beside.len() / 2];
-                let above = across > ABOVE_UNEVEN_NOISE * ABOVE_UNEVEN_NOISE * most;
-                (2 * beside.len() >= order.len()).then_some((mean, even || above))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .is_some_and(|(_, stands_out)| stands_out)
-    }
 }
 
 /// `course` and its next `count` points as the orbit runs back.
@@ -342,8 +304,7 @@ fn squared_difference(window: &[(f64, &[f64])]) -> f64 {
 /// gaps between the grids show what it does. Noise is everywhere and a corner is
 /// at one place: without the differences across it the rest is much smaller. So
 /// it is without the worst pieces of an engine that stops at a tolerance and is
-/// much less exact on some of an orbit. It is even, or the corner stands far
-/// above it ([`Differences::stand_out`]), and a corner needs its shape as well
+/// much less exact on some of an orbit, so a corner needs its shape as well
 /// ([`with_the_shape`]).
 ///
 /// A wrong Hessian is at one place too, and the grids may share it, so it stays
@@ -361,17 +322,19 @@ fn corners_in(
     while corners.len() < MOST_CORNERS {
         let with = |place| [corners.as_slice(), &[place]].concat();
         let (beside, found) = (course.windows(2))
-            .map(|pair| with((pair[0].0, pair[1].0)))
+            .map(|pair| (pair[0].0, pair[1].0))
+            .filter(|(first, last)| !differences.crosses(*first, *last, known))
+            .map(with)
             .map(|places| (differences.least(&[known, &places].concat()), places))
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
         corners = found;
-        if far * beside >= everywhere || !differences.stand_out(&corners, known) {
+        if far * beside >= everywhere {
             continue;
         }
-        let Some(shaped) = with_the_shape(course, differences, &corners, exact) else {
+        let Some(shaped) = with_the_shape(course, differences, &corners, known, exact) else {
             continue;
         };
-        let beside = differences.least(&shaped);
+        let beside = differences.least(&[known, &shaped].concat());
         if far * beside >= everywhere {
             continue;
         }
@@ -396,6 +359,7 @@ fn with_the_shape(
     course: &[(f64, &[f64])],
     differences: &Differences,
     corners: &[(f64, f64)],
+    known: &[(f64, f64)],
     exact: f64,
 ) -> Option<Vec<(f64, f64)>> {
     let half = differences.half;
@@ -412,18 +376,22 @@ fn with_the_shape(
         let found = pieces.iter().position(|piece| *piece == corners[n])?;
         let mut near: Vec<usize> = (0..pieces.len())
             .filter(|at| at.abs_diff(found) <= NEAR)
+            .filter(|at| !differences.crosses(pieces[*at].0, pieces[*at].1, known))
             .collect();
         near.sort_by_key(|at| at.abs_diff(found));
         let place = near.into_iter().map(|at| pieces[at]).find(|place| {
             shaped[n] = *place;
-            let images: Vec<(f64, f64)> = (shaped.iter())
-                .flat_map(|(a, b)| [(*a, *b), (-b, -a), (2.0 * half - b, 2.0 * half - a)])
-                .collect();
-            let noise = differences.least(&shaped).max(exact);
+            let images = |places: &[(f64, f64)]| -> Vec<(f64, f64)> {
+                (places.iter())
+                    .flat_map(|(a, b)| [(*a, *b), (-b, -a), (2.0 * half - b, 2.0 * half - a)])
+                    .collect()
+            };
+            let (others, steps) = (images(&shaped), images(known));
+            let noise = differences.least(&[known, &shaped].concat()).max(exact);
             let after = points.partition_point(|(time, _)| *time < place.1);
             let around = |(side, degree): &(usize, usize)| {
                 let window = points.get(after.checked_sub(*side)?..after + side)?;
-                Window::new(window, *degree, place, &images)
+                Window::new(window, *degree, place, &others, &steps)
             };
             WINDOWS.iter().filter_map(around).any(|w| w.jumps_explain())
                 && SIDES
@@ -440,8 +408,9 @@ fn with_the_shape(
 struct Window<'c> {
     points: &'c [(f64, &'c [f64])],
     degree: usize,
-    /// Between which times the corner is, and one more of them or of their images.
-    corners: Vec<(f64, f64)>,
+    /// Between which times the corner is, and one more of them or of their images,
+    /// each with the lowest derivative that jumps there.
+    corners: Vec<((f64, f64), i32)>,
     /// Orthonormal polynomials up to `degree`.
     smooth: Vec<Vec<f64>>,
     /// What they leave of each entry.
@@ -449,20 +418,21 @@ struct Window<'c> {
 }
 
 impl<'c> Window<'c> {
-    /// `None` with more than one of `images` beside `corner`.
+    /// `None` with more than one of `images` and `steps` beside `corner`. The
+    /// Hessians themselves may jump at `steps`.
     fn new(
         points: &'c [(f64, &'c [f64])],
         degree: usize,
         corner: &(f64, f64),
         images: &[(f64, f64)],
+        steps: &[(f64, f64)],
     ) -> Option<Self> {
         let (first, last) = (points.first()?.0, points.last()?.0);
-        let mut corners = vec![*corner];
-        corners.extend(
-            (images.iter())
-                .filter(|other| *other != corner && other.0 < last && other.1 > first)
-                .copied(),
-        );
+        let mut corners = vec![(*corner, 1)];
+        let others = (images.iter().map(|place| (*place, 1)))
+            .chain(steps.iter().map(|place| (*place, 0)))
+            .filter(|(other, _)| other != corner && other.0 < last && other.1 > first);
+        corners.extend(others);
         if corners.len() > 2 {
             return None;
         }
@@ -522,10 +492,19 @@ impl<'c> Window<'c> {
     /// Whether jumps of the first derivatives leave [`SHAPE_OF_A_CORNER`] times
     /// less than one course does alone.
     fn jumps_explain(&self) -> bool {
-        let jumps = |(a, b): &(f64, f64), at: usize| -> Vec<Vec<f64>> {
+        let jumps = |((a, b), lowest): &((f64, f64), i32), at: usize| -> Vec<Vec<f64>> {
             let corner = self.along(a + (b - a) * at as f64 / (TIMES - 1) as f64);
-            (1..=JUMPS)
-                .map(|power| self.column(|time| (self.along(time) - corner).max(0.0).powi(power)))
+            (*lowest..=JUMPS)
+                .map(|power| {
+                    self.column(|time| {
+                        let beyond = self.along(time) - corner;
+                        if beyond > 0.0 {
+                            beyond.powi(power)
+                        } else {
+                            0.0
+                        }
+                    })
+                })
                 .collect()
         };
         let with_jumps = |at: usize, there: usize| {
@@ -553,7 +532,9 @@ impl<'c> Window<'c> {
     /// Whether a course of its own on each side of the corner leaves no more than
     /// `noise`, or [`CLEAR_CORNER`] times less than one course does alone.
     fn sides_explain(&self, noise: f64) -> bool {
-        let mut middles: Vec<f64> = self.corners.iter().map(|(a, b)| 0.5 * (a + b)).collect();
+        let mut middles: Vec<f64> = (self.corners.iter())
+            .map(|((a, b), _)| 0.5 * (a + b))
+            .collect();
         middles.sort_by(f64::total_cmp);
         let beyond = |middle: f64, k: usize| {
             self.column(|time| {
@@ -1755,6 +1736,36 @@ mod tests {
             assert!(
                 !seen.open && 0.5e-6 < seen.size && seen.size < 2e-6,
                 "{at}: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_known_jump_is_no_corner_and_hides_none() {
+        let (at, near) = (20.3, 1e-6);
+        let known = [(at - near, at + near)];
+        let mut times = times_of(&[30, 45, 60, 75, 90]);
+        times.extend([at - near, at + near]);
+        times.sort_by(f64::total_cmp);
+        for (corner, jump) in [(30.0, 0.0), (22.7, 1e-2), (30.7, 1e-2), (47.1, 1e-3)] {
+            let mut hessians = cornered(&times, corner, jump);
+            for (time, h) in times.iter().zip(&mut hessians) {
+                h[3] += if *time < at { 0.0 } else { 0.01 };
+            }
+            let course: Vec<(f64, &[f64])> = (times.iter().copied())
+                .zip(hessians.iter().map(Vec::as_slice))
+                .collect();
+            let found = corners_in(&course, &Differences::new(&course, 60.0), &known, 1e-28);
+            for (first, last) in found.into_iter().flatten() {
+                assert!(
+                    first <= corner && corner <= last,
+                    "{corner}: {first} {last}"
+                );
+            }
+            let noise = noise_in(&course, &known, 60.0, 2, 2).map_or(0.0, |noise| noise.size);
+            assert!(
+                noise < 1e-4 * jump.max(1e-6),
+                "{corner} {jump}: {noise:.3e}"
             );
         }
     }

@@ -52,6 +52,7 @@ const AT_REST: f64 = 1e-14;
 const DISPLACEMENT: f64 = 0.05;
 
 /// Energy with its gradient and its Hessian, which is row-major.
+#[derive(Clone)]
 pub(crate) struct Local {
     pub energy: f64,
     pub gradient: Vec<f64>,

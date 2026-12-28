@@ -211,6 +211,15 @@ pub trait Pes {
         Ok(())
     }
 
+    /// Makes the products from now on with a shorter step where some of those
+    /// before took another step than the rest. They scatter as noise does.
+    ///
+    /// `true` where it did. The products before and after do not belong to one
+    /// rate, so the caller refuses and the row starts again.
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        Ok(false)
+    }
+
     /// The whole Hessian at `x`, row-major, from a surface that makes one for
     /// less than its products along every coordinate. `None` from any other.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -581,6 +590,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).check_orbit(at)
     }
 
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        (**self).shorten_a_mixed_step()
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         (**self).whole_hessian(x)
     }
@@ -794,6 +807,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.check_orbit(at)
     }
 
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.surface.shorten_a_mixed_step()
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.surface.product(x, v)
     }
@@ -980,6 +997,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         self.surface.check_orbit(at)
+    }
+
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.surface.shorten_a_mixed_step()
     }
 
     fn try_evaluate(
@@ -1972,6 +1993,11 @@ mod tests {
             self.hear("expect_jumps");
         }
 
+        fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+            self.hear("shorten_a_mixed_step");
+            Ok(false)
+        }
+
         fn noise_is_open(&self) -> bool {
             self.hear("noise_is_open");
             true
@@ -2108,6 +2134,7 @@ mod tests {
         pes.expect_products(&mut std::iter::empty());
         pes.expect_independent_products(&mut std::iter::empty());
         pes.expect_jumps(&[]);
+        let _ = pes.shorten_a_mixed_step();
         pes.noise_is_open();
         pes.product_noise();
         pes.charge_noise(1.0);
@@ -2134,7 +2161,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 33);
+        assert_eq!(methods.len(), 34);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

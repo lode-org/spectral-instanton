@@ -9,8 +9,10 @@
 use std::f64::consts::PI;
 
 use faer::linalg::triangular_solve::{solve_lower_triangular_in_place, solve_upper_triangular_in_place};
+use faer::linalg::solvers::Llt;
 use faer::{Mat, MatRef, Par, Side};
 
+use crate::cbe::rounding_gamma;
 use crate::chirp::{self, AmplitudeMode, ChirpGrid};
 use crate::error::SiError;
 use crate::{dct, linalg};
@@ -20,6 +22,9 @@ const ALL: usize = 192;
 
 /// Fewest cosines that are kept where the others are eliminated.
 const KEPT: usize = 96;
+
+/// Most shifts in the search for the lowest eigenvalue.
+const SHIFTS: usize = 12;
 
 /// `∂²S/∂c∂c` in `k_count` cosines, row by row. `hessians` has the Hessian of the
 /// surface at each node of `grid`, without masses.
@@ -130,34 +135,14 @@ pub(super) fn deciding_eigenvalues(
     d: usize,
 ) -> Result<Vec<f64>, SiError> {
     let n = k_count * d;
-    if k_count > ALL {
-        let mut kept = KEPT;
-        while 2 * kept <= k_count {
-            if let Some(mut values) = without_high(matrix, n, kept * d)? {
-                let rows = matrix.chunks_exact(n);
-                let largest = rows.map(|row| row.iter().map(|value| value.abs()).sum::<f64>());
-                values.push(largest.fold(0.0, f64::max));
-                return Ok(values);
-            }
-            kept *= 2;
-        }
-    }
-    linalg::eigvalsh_values(matrix, n)
-}
-
-/// The values of [`deciding_eigenvalues`] with the first `low` rows kept, or
-/// nothing where the block of the others is not positive definite.
-fn without_high(matrix: &[f64], n: usize, low: usize) -> Result<Option<Vec<f64>>, SiError> {
-    if matrix.len() != n * n || matrix.iter().any(|value| !value.is_finite()) {
-        return Err(SiError::runtime("the second variation is not finite"));
-    }
-    let whole = MatRef::from_row_major_slice(matrix, n, n);
-    let Ok(high) = whole.submatrix(low, low, n - low, n - low).llt(Side::Lower) else {
-        return Ok(None);
+    let Some(Eliminated {
+        high, half, kept, ..
+    }) = eliminated(matrix, k_count, d)?
+    else {
+        return linalg::eigvalsh_values(matrix, n);
     };
-    let mut half = whole.submatrix(low, 0, n - low, low).to_owned();
-    solve_lower_triangular_in_place(high.L(), half.as_mut(), Par::Seq);
-    let kept = whole.submatrix(0, 0, low, low) - half.transpose() * &half;
+    let low = kept.nrows();
+    let mut half = half;
     solve_upper_triangular_in_place(high.L().transpose(), half.as_mut(), Par::Seq);
     let slope = Mat::<f64>::identity(low, low) + half.transpose() * &half;
     let slope = slope
@@ -167,13 +152,174 @@ fn without_high(matrix: &[f64], n: usize, low: usize) -> Result<Option<Vec<f64>>
     solve_lower_triangular_in_place(slope.L(), scaled.as_mut(), Par::Seq);
     let mut scaled = scaled.transpose().to_owned();
     solve_lower_triangular_in_place(slope.L(), scaled.as_mut(), Par::Seq);
-    let mut reduced = vec![0.0; low * low];
-    for row in 0..low {
-        for column in 0..low {
-            reduced[row * low + column] = scaled[(row, column)].midpoint(scaled[(column, row)]);
+    let mut values = symmetric_values(&scaled)?;
+    let rows = matrix.chunks_exact(n);
+    let largest = rows.map(|row| row.iter().map(|value| value.abs()).sum::<f64>());
+    values.push(largest.fold(0.0, f64::max));
+    Ok(values)
+}
+
+/// The lowest eigenvalue of the symmetric `matrix`, within `bar`.
+///
+/// The lowest value of [`deciding_eigenvalues`] is a Rayleigh quotient, and so
+/// lies above the eigenvalue by the square of the error of its vector. With the
+/// matrix shifted by it the next one is a correction, and these converge
+/// quadratically.
+pub(super) fn lowest_eigenvalue(
+    matrix: &[f64],
+    k_count: usize,
+    d: usize,
+    bar: f64,
+) -> Result<f64, SiError> {
+    let n = k_count * d;
+    let mut shifted = matrix.to_vec();
+    let mut lowest = 0.0;
+    for _ in 0..SHIFTS {
+        let change = deciding_eigenvalues(&shifted, k_count, d)?[0];
+        lowest += change;
+        if k_count <= ALL || change.abs() <= bar {
+            return Ok(lowest);
+        }
+        for row in 0..n {
+            shifted[row * n + row] = matrix[row * n + row] - lowest;
         }
     }
-    linalg::eigvalsh_values(&reduced, low).map(Some)
+    Err(SiError::runtime(
+        "the lowest eigenvalue of the second variation did not settle",
+    ))
+}
+
+/// The number of negative eigenvalues of the symmetric `matrix`, and a distance
+/// from zero inside which it has none.
+///
+/// Up to [`ALL`] cosines the distance is that of the nearest computed
+/// eigenvalue, whose rounding the caller adds. In more, the matrix is shifted by
+/// `±σ`. Both eliminations are exact for a matrix within `ε` of the shifted one
+/// (N. J. Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed.,
+/// theorems 8.5 and 10.3). When both count the same, no eigenvalue lies closer to
+/// zero than `σ − ε`. The distance is zero where the counts differ or a sign is
+/// open.
+pub(super) fn enclosed_count(
+    matrix: &[f64],
+    k_count: usize,
+    d: usize,
+) -> Result<(usize, f64), SiError> {
+    let n = k_count * d;
+    let values = deciding_eigenvalues(matrix, k_count, d)?;
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::runtime(
+            "a second-variation eigenvalue was not finite",
+        ));
+    }
+    let negative = values.iter().filter(|value| **value < 0.0).count();
+    let nearest = values.iter().fold(f64::INFINITY, |a, v| a.min(v.abs()));
+    if values.len() == n {
+        return Ok((negative, nearest));
+    }
+    for part in [0.99, 0.9, 0.5] {
+        let shift = part * nearest;
+        let mut allowance = 0.0_f64;
+        let mut same = true;
+        for signed in [shift, -shift] {
+            let mut shifted = matrix.to_vec();
+            for row in 0..n {
+                shifted[row * n + row] -= signed;
+            }
+            let counted = match eliminated(&shifted, k_count, d)? {
+                Some(eliminated) => eliminated.inertia()?,
+                None => None,
+            };
+            match counted {
+                Some((count, rounding)) if count == negative => {
+                    allowance = allowance.max(rounding);
+                }
+                _ => {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if same {
+            return Ok((negative, (shift - allowance).max(0.0)));
+        }
+    }
+    Ok((negative, 0.0))
+}
+
+/// A symmetric matrix with its high cosines eliminated.
+struct Eliminated {
+    /// `H = L Lᵀ`.
+    high: Llt<f64>,
+    /// `L⁻¹ B`.
+    half: Mat<f64>,
+    /// `S = A − Bᵀ H⁻¹ B`.
+    kept: Mat<f64>,
+    /// Largest entry on the diagonal of the matrix.
+    largest: f64,
+}
+
+/// Nothing up to [`ALL`] cosines, and where the block of the upper half of the
+/// cosines is not positive definite.
+fn eliminated(matrix: &[f64], k_count: usize, d: usize) -> Result<Option<Eliminated>, SiError> {
+    let n = k_count * d;
+    if matrix.len() != n * n || matrix.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::runtime("the second variation is not finite"));
+    }
+    if k_count <= ALL {
+        return Ok(None);
+    }
+    let whole = MatRef::from_row_major_slice(matrix, n, n);
+    let mut cosines = KEPT;
+    while 2 * cosines <= k_count {
+        let low = cosines * d;
+        if let Ok(high) = whole.submatrix(low, low, n - low, n - low).llt(Side::Lower) {
+            let mut half = whole.submatrix(low, 0, n - low, low).to_owned();
+            solve_lower_triangular_in_place(high.L(), half.as_mut(), Par::Seq);
+            let kept = whole.submatrix(0, 0, low, low) - half.transpose() * &half;
+            let largest = (0..n).fold(0.0, |most: f64, row| most.max(whole[(row, row)].abs()));
+            return Ok(Some(Eliminated {
+                high,
+                half,
+                kept,
+                largest,
+            }));
+        }
+        cosines *= 2;
+    }
+    Ok(None)
+}
+
+impl Eliminated {
+    /// The negative eigenvalues of the matrix, and a bound of the change of the
+    /// matrix that makes this count exact. Nothing where rounding leaves the
+    /// sign of an eigenvalue of `S` open.
+    fn inertia(&self) -> Result<Option<(usize, f64)>, SiError> {
+        let low = self.kept.nrows();
+        let rows = low + self.half.nrows();
+        let values = symmetric_values(&self.kept)?;
+        let own = rounding_gamma(low * low)? * self.kept.norm_l2();
+        if values.iter().any(|value| value.abs() <= own) {
+            return Ok(None);
+        }
+        // An entry of `L Lᵀ`, `L (L⁻¹B)` or `BᵀH⁻¹B` is a sum of at most `rows`
+        // products, in any order.
+        let factors = self.high.L().norm_l2() + self.half.norm_l2();
+        let rounding = rounding_gamma(rows + 2)? * factors * factors
+            + rounding_gamma(2)? * (self.kept.norm_l2() + self.largest)
+            + own;
+        let negative = values.iter().filter(|value| **value < 0.0).count();
+        Ok(Some((negative, rounding)))
+    }
+}
+
+/// Eigenvalues of the symmetric part of `matrix`.
+fn symmetric_values(matrix: &Mat<f64>) -> Result<Vec<f64>, SiError> {
+    let n = matrix.nrows();
+    let mut rows = Vec::with_capacity(n * n);
+    for row in 0..n {
+        rows.extend((0..n).map(|column| matrix[(row, column)].midpoint(matrix[(column, row)])));
+    }
+    linalg::eigvalsh_values(&rows, n)
 }
 
 #[cfg(test)]
@@ -238,6 +384,13 @@ mod tests {
             assert!(kept.len() < n);
             assert_eq!(negative(&kept), negative(&all), "{depth}");
             assert!(kept.last() >= all.last(), "{depth}");
+            let nearest = all
+                .iter()
+                .fold(f64::INFINITY, |a, value| a.min(value.abs()));
+            let (count, margin) = enclosed_count(&matrix, k_count, d).expect("a count");
+            assert_eq!(count, negative(&all), "{depth}");
+            let part = margin / nearest;
+            assert!(part > 0.9 && part <= 1.0, "{depth}: {part}");
             seen.push(negative(&all));
 
             let mut moved = 0.0;
@@ -250,6 +403,14 @@ mod tests {
                 let kept = deciding_eigenvalues(&matrix, k_count, d).expect("deciding eigenvalues");
                 assert_eq!(negative(&kept), if soft < 0.0 { 2 } else { 1 }, "{depth}");
                 assert!((kept[1] / soft - 1.0).abs() < 1e-3, "{depth}: {}", kept[1]);
+                let (count, margin) = enclosed_count(&matrix, k_count, d).expect("a count");
+                assert_eq!(count, if soft < 0.0 { 2 } else { 1 }, "{depth}");
+                assert!(margin < 1e-7, "{depth}: {margin:e}");
+                let lowest = lowest_eigenvalue(&matrix, k_count, d, 1e-11).expect("the lowest");
+                assert!(
+                    (lowest - (all[0] - moved)).abs() < 1e-10,
+                    "{depth}: {lowest}"
+                );
             }
         }
         assert_eq!(seen[0], 1);

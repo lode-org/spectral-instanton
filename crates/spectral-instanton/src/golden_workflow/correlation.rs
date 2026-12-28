@@ -754,6 +754,35 @@ mod tests {
         }
     }
 
+    /// The stationary point of the action alone is at a singularity here, so the line has to start
+    /// where the whole function is smallest. The integral is from a sum over the time with numpy.
+    #[test]
+    fn the_first_pass_starts_where_the_function_is_smallest() {
+        let mass = 8.0 * crate::dft::AMU_TO_AU;
+        let over = |k: [f64; 9]| k.map(|k| k / mass);
+        let (x, y, z) = (0.026_296_258, 0.042_315_287_3, -0.048_339_227_1);
+        let reactant = [0.566_213_243_4, 0.324_972_712_8, 0.468_332_116_4];
+        let [a, b, c] = reactant;
+        let own = over([a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c]);
+        let [a, b, c] = [0.275_782_627, 0.195_941_518_8, 0.504_997_549_2];
+        let product = over([a, x, y, x, b, z, y, z, c]);
+        let force = [-0.027_734_411_6, 0.095_909_033_2, -0.006_580_125_2];
+        let force = force.map(|f: f64| f / mass.sqrt());
+        let surfaces = [
+            (0.0, &[0.0; 3][..], &own[..]),
+            (-0.071_808_357_6, &force[..], &product[..]),
+        ];
+        let beta = 1.0 / (crate::units::KB_HARTREE * 300.0);
+        let correlation = Correlation::new(surfaces, beta).unwrap();
+        let levels = reactant.map(|k| (2.0 * (0.5 * beta * (k / mass).sqrt()).sinh()).ln());
+        let log_partition = -levels.iter().sum::<f64>();
+        let coupling = 1e-5_f64;
+        let log_rate = correlation.log_first_pass(-0.44 * beta).unwrap() - log_partition
+            + 2.0 * coupling.ln()
+            - crate::dft::AU_TIME_S.ln();
+        assert!((log_rate - 0.4582_f64.ln()).abs() < 2e-3, "{log_rate}");
+    }
+
     /// A row of three atoms that vibrates in a well of the product just below the crossing. The
     /// two stretches are those of a surface of potlibc, and the values are from an independent
     /// program. The bend curves down on the product and has no force.

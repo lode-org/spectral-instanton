@@ -11,9 +11,7 @@ use serde::Serialize;
 
 use crate::cbe::{saddle_modes, SaddleModes};
 use crate::held::FreeCoordinates;
-use crate::line::{
-    shape_behind_noise, straighten, MolecularLine, Shape, BENT_DISTANCE, NOISE_ASIDE,
-};
+use crate::line::{shape_behind_noise, straighten, MolecularLine, Shape, BENT_DISTANCE, NOISE_ASIDE};
 use crate::spectral::{self, ExternalMotion};
 use crate::units::BOHR_TO_ANGSTROM;
 use crate::{Pes, Phase, SiError};

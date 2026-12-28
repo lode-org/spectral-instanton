@@ -161,7 +161,8 @@ pub struct BridgeRecord {
     pub rate_per_s: Option<f64>,
     /// `ln k` with `k` in inverse seconds.
     pub ln_rate: Option<f64>,
-    /// Distance of `ln_rate` to the farther end of `ln_rate_range`.
+    /// Distance of `ln_rate` to the farther end of `ln_rate_range`. A molecule has neither where
+    /// the error of its outer two states alone is not known.
     pub ln_rate_error: Option<f64>,
     /// Where the exact `ln k` is expected.
     pub ln_rate_range: Option<[f64; 2]>,
@@ -190,8 +191,10 @@ pub struct BridgeRecord {
 /// and [`Self::two_steps`]. That of an `approximate` one also reaches over the two mechanisms.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct BridgeErrors {
-    /// Resolution of the paths and of the integral over the times on the bridge.
-    pub numerical: f64,
+    /// Resolution of the paths and of the integral over the times on the bridge, or for a molecule
+    /// the error of the outer two states alone. `None` where that is not known, and then the row
+    /// has no error.
+    pub numerical: Option<f64>,
     /// Half of the next order in `hbar`, which is in the rate, and the squares of its parts.
     pub next_order: f64,
     /// The orders after the second one in each coupling.
@@ -207,10 +210,11 @@ pub struct BridgeErrors {
 }
 
 impl BridgeErrors {
-    fn through_bridge(&self) -> f64 {
-        exact_dot_f64(
+    /// `None` where a part is not known.
+    pub(super) fn through_bridge(&self) -> Option<f64> {
+        let sum = exact_dot_f64(
             &[
-                self.numerical,
+                self.numerical?,
                 self.next_order,
                 self.coupling,
                 self.coupling_change,
@@ -218,7 +222,8 @@ impl BridgeErrors {
                 self.other_crossings,
             ],
             &[1.0; 6],
-        )
+        );
+        Some(sum)
     }
 }
 
@@ -234,6 +239,8 @@ pub(super) struct Mechanisms {
     pub has_path: bool,
     /// Reasons against `ok` that the caller has.
     pub reasons: Vec<String>,
+    /// What else the warning says.
+    pub notes: Vec<&'static str>,
     /// What the upper end of an `approximate` row has more.
     pub above: f64,
     pub gap: Option<f64>,
@@ -263,11 +270,29 @@ impl Mechanisms {
         let own = self.errors.through_bridge();
         let missing = exp_certified(self.left.min(0.0));
         let mut reasons = std::mem::take(&mut self.reasons);
+        let notes = std::mem::take(&mut self.notes)
+            .into_iter()
+            .map(String::from);
+        if own.is_none() && self.through_bridge.is_some() {
+            reasons.push(
+                "the error of the rate of the reactant and the product alone is not known, so \
+                 there is none for the rate through the bridge"
+                    .to_string(),
+            );
+        }
+        if self.through_bridge.is_some() && self.first_step.is_none() {
+            reasons.push(
+                "the first step to the bridge has no rate here, so it is not known whether the \
+                 bridge is populated"
+                    .to_string(),
+            );
+        }
         if self.errors.two_steps >= PASSED {
             reasons.push(format!(
                 "the bridge is populated: its first step has {:.1e} times the rate through the \
-                 bridge, so the rate is between that of a bridge that is only passed and that of \
-                 two steps",
+                 bridge. ln_rate is for a bridge in thermal equilibrium, through_bridge_per_s for \
+                 a molecule that nothing disturbs, where heat does not fill the bridge, and \
+                 first_step_rate_per_s for a first step without return",
                 exp_certified(self.errors.two_steps) - 1.0
             ));
         }
@@ -280,8 +305,8 @@ impl Mechanisms {
         }
         let found = match (self.through_bridge, two_steps) {
             (Some(v), _) if reasons.is_empty() => {
-                let error = own + self.errors.two_steps + 2.0 * missing;
-                Some(("ok", v, [v - error, v + error]))
+                let error = own.map(|own| own + self.errors.two_steps + 2.0 * missing);
+                Some(("ok", v, error.map(|error| [v - error, v + error])))
             }
             (Some(v), steps) => {
                 let steps = steps.unwrap_or(v);
@@ -295,7 +320,7 @@ impl Mechanisms {
                     } else {
                         v
                     },
-                    [lowest - own - BELOW, log_add(v, first) + own + self.above],
+                    own.map(|own| [lowest - own - BELOW, log_add(v, first) + own + self.above]),
                 ))
             }
             (None, Some(steps)) => {
@@ -304,14 +329,15 @@ impl Mechanisms {
                 Some((
                     "approximate",
                     steps,
-                    [steps - WITHOUT_PATH, first + WITHOUT_PATH],
+                    Some([steps - WITHOUT_PATH, first + WITHOUT_PATH]),
                 ))
             }
             (None, None) => None,
         };
         let found = found.filter(|(_, value, range)| {
-            value.is_finite() && range.iter().all(|end| end.is_finite())
+            value.is_finite() && range.iter().flatten().all(|end| end.is_finite())
         });
+        let range = found.and_then(|(.., range)| range);
         let rate = |log: Option<f64>| log.map(exp_certified).filter(|rate| rate.is_finite());
         let value = found.map(|(_, value, _)| value);
         BridgeRecord {
@@ -319,8 +345,10 @@ impl Mechanisms {
             status: found.map_or("refused", |(status, ..)| status),
             rate_per_s: rate(value),
             ln_rate: value,
-            ln_rate_error: found.map(|(_, value, [low, high])| (value - low).max(high - value)),
-            ln_rate_range: found.map(|(.., range)| range),
+            ln_rate_error: value
+                .zip(range)
+                .map(|(value, [low, high])| (value - low).max(high - value)),
+            ln_rate_range: range,
             through_bridge_per_s: rate(self.through_bridge),
             two_step_rate_per_s: rate(two_steps),
             first_step_rate_per_s: rate(self.first_step),
@@ -329,7 +357,7 @@ impl Mechanisms {
             mean_bridge_time_fs: self.mean_time.map(|time| time * FEMTOSECONDS),
             error_parts: found.map(|_| self.errors),
             engine_calls,
-            warning: joined(reasons).filter(|_| found.is_some()),
+            warning: joined(reasons.into_iter().chain(notes)).filter(|_| found.is_some()),
             refusal: found.is_none().then(no_number),
             wall_seconds: started.elapsed().as_secs_f64(),
         }
@@ -461,17 +489,21 @@ impl BridgeModel {
         };
         let shift = -log_partition(&self.frequencies, beta) - ln_certified(AU_TIME_S);
         let steps = [false, true].map(|second| {
-            let log = model.log_step(second, beta).ok()?;
-            Some(log + shift).filter(|log| log.is_finite())
+            let (log, from) = model.log_step(second, beta).ok()?;
+            Some((log + shift, from)).filter(|(log, _)| log.is_finite())
         });
         let mut found = Mechanisms {
             through_bridge: None,
-            first_step: steps[0],
-            second_step: steps[1],
-            errors: BridgeErrors::default(),
+            first_step: steps[0].map(|(log, _)| log),
+            second_step: steps[1].map(|(log, _)| log),
+            errors: BridgeErrors {
+                numerical: Some(0.0),
+                ..BridgeErrors::default()
+            },
             left: f64::NEG_INFINITY,
             has_path: false,
             reasons: Vec::new(),
+            notes: (steps[0].and_then(|(_, from)| from.note()).into_iter()).collect(),
             above: ABOVE,
             gap: None,
             effective_coupling: None,
@@ -486,10 +518,10 @@ impl BridgeModel {
         match model.through(beta) {
             Ok(through) => {
                 found.errors = BridgeErrors {
-                    numerical: match through.numerical {
+                    numerical: Some(match through.numerical {
                         Some(difference) => difference.max(NUMERICAL),
                         None => UNCHECKED,
-                    },
+                    }),
                     next_order: next_order(
                         &[through.time_order, through.point_order],
                         through.beyond,
@@ -523,7 +555,7 @@ impl BridgeModel {
                 if let Ok((log, gap)) = model.at_crossing(beta) {
                     found.through_bridge = Some(log + shift).filter(|log| log.is_finite());
                     found.gap = Some(gap);
-                    found.errors.numerical = WITHOUT_PATH;
+                    found.errors.numerical = Some(WITHOUT_PATH);
                     found.reasons.push(
                         "no path through the bridge is found at this temperature, so its rate is \
                          that of the crossing with the coupling D_RB D_BP / gap"
@@ -576,4 +608,58 @@ pub(super) fn csv_cells(row: &BridgeRecord) -> Vec<String> {
         row.engine_calls.map(|n| n.to_string()).unwrap_or_default(),
     ];
     cells.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row with a small error and a first step at this distance from the rate, in `ln k`.
+    fn row(first: Option<f64>) -> BridgeRecord {
+        let found = Mechanisms {
+            through_bridge: Some(10.0),
+            first_step: first.map(|first| 10.0 + first),
+            second_step: Some(30.0),
+            errors: BridgeErrors {
+                numerical: Some(0.01),
+                ..BridgeErrors::default()
+            },
+            left: f64::NEG_INFINITY,
+            has_path: true,
+            reasons: Vec::new(),
+            notes: Vec::new(),
+            above: ABOVE,
+            gap: Some(-0.01),
+            effective_coupling: None,
+            mean_time: None,
+        };
+        found.row(300.0, None, Instant::now())
+    }
+
+    #[test]
+    fn a_populated_bridge_is_never_ok() {
+        assert_eq!(row(Some(-10.0)).status, "ok");
+        for first in [-2.0, 0.0, 5.0] {
+            let row = row(Some(first));
+            assert_eq!(row.status, "approximate");
+            let [low, high] = row.ln_rate_range.unwrap();
+            // From an undisturbed molecule to a first step without return.
+            assert!(low < 10.0 && high > log_add(10.0, 10.0 + first));
+            let warning = row.warning.unwrap();
+            for text in [
+                "is populated",
+                "through_bridge_per_s",
+                "first_step_rate_per_s",
+            ] {
+                assert!(warning.contains(text), "{warning}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bridge_whose_population_is_not_known_is_not_ok() {
+        let row = row(None);
+        assert_eq!(row.status, "approximate");
+        assert!(row.warning.unwrap().contains("not known"));
+    }
 }

@@ -196,6 +196,11 @@ pub trait Pes {
         false
     }
 
+    /// Takes the next answers of [`Self::independent_product`] from evaluations,
+    /// also where [`Self::redraw_noise`] made them from known ones. They then
+    /// show the error of a difference step, which redrawn noise does not.
+    fn measure_again(&mut self) {}
+
     /// Refuse an orbit on which the energy or the gradient jumps.
     ///
     /// `at(φ)` is the geometry at the mapped angle `φ` of the orbit, which goes
@@ -334,6 +339,17 @@ pub trait Pes {
     fn noise_is_open(&self) -> bool {
         false
     }
+
+    /// Noise of one component of [`Self::product`] along a unit vector, where
+    /// the surface has measured it and the saddle spectrum is to be charged with
+    /// it.
+    fn product_noise(&self) -> Option<f64> {
+        None
+    }
+
+    /// Takes the part of [`crate::cold::ColdRate::det_bar`] that is charged for
+    /// noise in the products of the determinant and the saddle.
+    fn charge_noise(&mut self, _noise: f64) {}
 
     /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
     ///
@@ -515,6 +531,172 @@ pub trait Pes {
     }
 }
 
+/// A borrowed surface is one too, so a caller can pass any surface to a generic
+/// solver without a copy of that solver for its type. Every method goes on: a
+/// default in its place would answer for the surface.
+#[deny(clippy::missing_trait_methods)]
+impl Pes for &mut (dyn Pes + '_) {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        (**self).evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        (**self).try_evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        (**self).settled(x)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        (**self).product(x, v)
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        (**self).independent_product(x, v)
+    }
+
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        (**self).redraw_noise(draw)
+    }
+
+    fn measure_again(&mut self) {
+        (**self).measure_again()
+    }
+
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        (**self).check_orbit(at)
+    }
+
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        (**self).whole_hessian(x)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        (**self).products(points, directions, n_points, n_dof, n_directions)
+    }
+
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        (**self).expect_hessians(points, half)
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        (**self).expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        (**self).expect_independent_products(pairs)
+    }
+
+    fn noise_is_open(&self) -> bool {
+        (**self).noise_is_open()
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        (**self).product_noise()
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        (**self).directional(x, v)
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        (**self).curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        (**self).curvature_depends_on_phase()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        (**self).values_without_surface_calls()
+    }
+
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<EnclosedProduct, SiError> {
+        (**self).enclosed_product(x, v)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        (**self).has_directional_second_derivative()
+    }
+
+    fn taylor_jet(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        order: usize,
+    ) -> Result<Vec<maryada::Interval>, TaylorRefusal> {
+        (**self).taylor_jet(x, v, order)
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        (**self).set_phase(phase)
+    }
+
+    fn generation(&self) -> u64 {
+        (**self).generation()
+    }
+
+    fn linear_product(&self) -> bool {
+        (**self).linear_product()
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        (**self).spatial_dimension()
+    }
+
+    fn periodic(&self) -> bool {
+        (**self).periodic()
+    }
+
+    fn rigid_symmetry(
+        &self,
+        x: &[f64],
+        masses: &[f64],
+    ) -> Result<crate::rigid::RigidSymmetry, SiError> {
+        (**self).rigid_symmetry(x, masses)
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        (**self).certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(&mut self, orbit: &BernsteinOrbit<'_>) -> Result<f64, SiError> {
+        (**self).certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        (**self).coupled_well_mpfr_v0()
+    }
+}
+
 pub use crate::rigid::{cartesian_rigid_symmetry, RigidSymmetry};
 
 /// A surface whose coordinates are a free Cartesian molecule or a periodic cell.
@@ -650,7 +832,7 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
 /// The calls that a surface receives, also from a calculation that ends in a
 /// refusal and returns no counts.
-pub(crate) struct CallTally<'a, P> {
+pub(crate) struct CallTally<'a, P: ?Sized> {
     surface: &'a mut P,
     /// Geometries at which an energy was asked for, alone or with derivatives.
     pub geometries: u64,
@@ -660,7 +842,7 @@ pub(crate) struct CallTally<'a, P> {
     pub products: u64,
 }
 
-impl<'a, P> CallTally<'a, P> {
+impl<'a, P: ?Sized> CallTally<'a, P> {
     pub fn new(surface: &'a mut P) -> Self {
         Self {
             surface,
@@ -678,7 +860,7 @@ impl<'a, P> CallTally<'a, P> {
     }
 }
 
-impl<P: Pes> Pes for CallTally<'_, P> {
+impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.count(n_geom, deriv);
         self.surface.evaluate(xs, n_geom, n_dof, deriv)

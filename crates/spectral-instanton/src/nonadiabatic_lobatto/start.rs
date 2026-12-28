@@ -103,6 +103,10 @@ impl<A: DiscreteAction> DiscreteAction for FixedSplit<'_, A> {
     fn rigid_basis(&self, z: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
         self.0.rigid_basis(z)
     }
+
+    fn has_exact_hessian(&self) -> bool {
+        self.0.has_exact_hessian()
+    }
 }
 
 /// Slope and curvature of `S / hbar` by `x = tau / (beta hbar)` with the path relaxed.

@@ -268,14 +268,12 @@ impl Molecule {
                 format!("the rate is approximate: its error bar is a factor of {factor:.1}")
             });
         let target_met = found.error.is_some() && wide.is_none();
-        let warning = joined([found.doubt, wide].into_iter().flatten());
+        let is_doubtful = found.doubt.is_some() || wide.is_some();
+        let warnings = [found.doubt, wide, self.almost_linear.clone()];
+        let warning = joined(warnings.into_iter().flatten());
         GoldenRecord {
             temperature_k: temperature,
-            status: if warning.is_some() {
-                "approximate"
-            } else {
-                "ok"
-            },
+            status: if is_doubtful { "approximate" } else { "ok" },
             integral_over_leading: None,
             correlation_return: None,
             harmonic_ratio_to_exact: None,

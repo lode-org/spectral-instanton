@@ -94,7 +94,7 @@ impl FreeMotion {
     /// a linear saddle that small motion is a bend. A linear molecule bends as
     /// easily in every plane, while one that is bent for good turns freely and
     /// resists only a change of its angle. Such a rotation is therefore one of
-    /// these motions only when its curvature is small against that of the bend
+    /// these motions only when its curvature is below that of the bend
     /// in the plane of the atoms.
     fn directions(
         self,
@@ -104,9 +104,9 @@ impl FreeMotion {
         // Shortest and longest motion of an orthonormal rotation, as a ratio.
         const NEAR_A_LINE: f64 = 0.05;
         const ON_A_LINE: f64 = 1e-5;
-        // Curvature of a free rotation against that of the bend. The ratio is 1
-        // next to a linear saddle.
-        const FREE: f64 = 0.5;
+        // Curvature of a free rotation against that of the bend. The ratio is at
+        // least 1 next to a linear saddle, and 0 at a bent one.
+        const FREE: f64 = 0.75;
         // Shortest bend by the longest rotation, for errors in the gradient.
         const LEAST_BEND: f64 = 0.01;
         let n = x.len();
@@ -168,14 +168,18 @@ impl FreeMotion {
                 if length < NEAR_A_LINE * longest {
                     // Both are a curvature times the square of `length`.
                     let across = |vector: &Array1<f64>| combined(&turned(vector), column);
-                    let turning = norm(&across(&gradient(x)?)) * length;
-                    let share = (LEAST_BEND * longest / length).max(0.5);
+                    let force = gradient(x)?;
+                    let turning = norm(&across(&force)) * length;
                     let off = -across(&across(&centred));
-                    let slope = |scale: f64| -> Result<f64, SaddleError> {
-                        let (bent, along) = bent_line(x, off.view(), scale, dimension);
-                        Ok(gradient(bent.view())?.dot(&along))
-                    };
-                    let bending = (slope(1.0 + share)? - slope(1.0 - share)?).abs() / (2.0 * share);
+                    // Half a turn about the line reverses the bend, so the energy is
+                    // even in its size. The force by the size is then linear in the
+                    // square of the size, and two sizes give the curvature at `x`.
+                    let size = 1.0 + (LEAST_BEND * longest / length).max(0.5);
+                    let (_, along) = bent_line(x, off.view(), 1.0, dimension);
+                    let here = force.dot(&along);
+                    let (bent, along) = bent_line(x, off.view(), size, dimension);
+                    let further = gradient(bent.view())?.dot(&along) / size;
+                    let bending = (here + 2.0 * (further - here) / (size * size - 1.0)).abs();
                     if turning > FREE * bending {
                         continue;
                     }
@@ -1103,6 +1107,63 @@ mod tests {
                     report.values
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stiff_springs_past_neighbours_do_not_hide_a_falling_bend() -> Result<(), SiError> {
+        // Eight atoms on a line with every bend falling, and stiff springs between
+        // second and third neighbours that are at rest on the line.
+        const ATOMS: usize = 8;
+        let springs: Vec<(usize, usize, f64)> = (1..=3)
+            .flat_map(|apart| (apart..ATOMS).map(move |b| (b - apart, b)))
+            .map(|(a, b)| (a, b, if b - a == 1 { 20.0 } else { 60.0 }))
+            .collect();
+        for size in [1e-4, 1e-3, 3e-3] {
+            let springs = springs.clone();
+            let evaluate: Evaluate = Box::new(move |x: &[f64]| {
+                let between = |a: usize, b: usize| -> ([f64; 3], f64) {
+                    let u: [f64; 3] = std::array::from_fn(|k| x[3 * b + k] - x[3 * a + k]);
+                    (u, u.iter().map(|u| u * u).sum::<f64>().sqrt())
+                };
+                let (mut energy, mut gradient) = (0.0, vec![0.0; 3 * ATOMS]);
+                for &(a, b, spring) in &springs {
+                    let (u, r) = between(a, b);
+                    let away = r - 1.3 * (b - a) as f64;
+                    energy += 0.5 * spring * away * away;
+                    for k in 0..3 {
+                        gradient[3 * b + k] += spring * away * u[k] / r;
+                        gradient[3 * a + k] -= spring * away * u[k] / r;
+                    }
+                }
+                for middle in 1..ATOMS - 1 {
+                    let ((u, r), (v, s)) =
+                        (between(middle - 1, middle), between(middle, middle + 1));
+                    let cosine = u.iter().zip(&v).map(|(u, v)| u * v).sum::<f64>() / (r * s);
+                    energy += 0.05 * cosine;
+                    for k in 0..3 {
+                        let first = 0.05 * (v[k] / (r * s) - cosine * u[k] / (r * r));
+                        let last = 0.05 * (u[k] / (r * s) - cosine * v[k] / (s * s));
+                        gradient[3 * (middle - 1) + k] -= first;
+                        gradient[3 * middle + k] += first - last;
+                        gradient[3 * (middle + 1) + k] += last;
+                    }
+                }
+                Ok((energy, gradient))
+            });
+            let mut x = [0.0; 3 * ATOMS];
+            for atom in 0..ATOMS {
+                let turn = 2.0 * atom as f64;
+                (x[3 * atom + 1], x[3 * atom + 2]) = (size * turn.sin(), size * (3.0 * turn).cos());
+                if atom > 0 {
+                    let wide = (1..3).map(|k| (x[3 * atom + k] - x[3 * atom - 3 + k]).powi(2));
+                    x[3 * atom] = x[3 * atom - 3] + (1.69 - wide.sum::<f64>()).sqrt();
+                }
+            }
+            let gate = RgpotGate::new(evaluate).with_layout(Some(3), false);
+            let (_, report) = saddle_index(gate, &x)?;
+            assert_eq!(report.negative, 12, "{size}: {:?}", report.values);
         }
         Ok(())
     }

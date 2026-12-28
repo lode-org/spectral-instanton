@@ -750,6 +750,7 @@ pub(crate) fn locate_within<P: Pes>(
     let mut again = false;
     let mut converged = false;
     let mut at_rest = false;
+    let mut turn = 0.0;
     for _ in 0..STEPS {
         // A step can put a molecule on its axis, and its bend is no rotation from there on.
         let onto_axis = frame == ExternalMotion::Molecule { linear: false }
@@ -785,6 +786,21 @@ pub(crate) fn locate_within<P: Pes>(
             )));
         }
         if newton && flat {
+            if frame == (ExternalMotion::Molecule { linear: false }) {
+                if let Some(seen) = shape(target, pes, &x, masses, &[step])? {
+                    forces += seen.forces;
+                    hvps += seen.products;
+                    if let Shape::Bent { error } = seen.shape {
+                        turn = error;
+                    } else {
+                        x = seen.on_line;
+                        forces += 1;
+                        (energy, gradient) = answer(pes, &x)?;
+                        again = true;
+                        continue;
+                    }
+                }
+            }
             best = (offset, x.clone(), energy);
             at_rest = true;
             break;
@@ -870,7 +886,6 @@ pub(crate) fn locate_within<P: Pes>(
     }
     let mut left = Left::default();
     if stalled {
-        let mut turn = 0.0;
         if matches!(frame, ExternalMotion::Molecule { .. }) {
             let steps = [&[from_best], &stall.steps[..]].concat();
             if let Some(seen) = shape(target, pes, &x, masses, &steps)? {
@@ -935,7 +950,7 @@ pub(crate) fn locate_within<P: Pes>(
                 noise,
             }),
             offset,
-            turn: 0.0,
+            turn,
         });
         left.known = whole.filter(|_| x == of_modes).map(|hessian| Point {
             x: x.clone(),
@@ -1801,6 +1816,17 @@ mod tests {
     /// Whether the molecule that a search ends at is linear, how often, and how often it
     /// is refused because of the noise.
     fn seen_as(target: Target, curvature: f64, off_axis: Option<f64>, noise: f64) -> [usize; 3] {
+        seen_with(target, curvature, off_axis, noise, 0.0)
+    }
+
+    /// [`seen_as`] where the search is told the standard deviation `known` of the noise.
+    fn seen_with(
+        target: Target,
+        curvature: f64,
+        off_axis: Option<f64>,
+        noise: f64,
+        known: f64,
+    ) -> [usize; 3] {
         let masses = [AMU; 9];
         let mut seen = [0; 3];
         for draw in 0..100 {
@@ -1808,6 +1834,10 @@ mod tests {
             let bent = off_axis.map_or(0.0, |off| 3.0 * off / Bending::LENGTH);
             let mut start = Bending::start(bent);
             start[0] += 1.0e-3 + 1.0e-5 * f64::from(draw);
+            if known > 0.0 {
+                // The digits of a file.
+                start[4] += 1.0e-3;
+            }
             let found = locate(
                 target,
                 &mut surface,
@@ -1817,7 +1847,7 @@ mod tests {
                 false,
                 None,
                 WARM,
-                0.0,
+                known,
             );
             let place = match found.map(|search| (search.left.error(1.0e3), search.found)) {
                 Ok((Ok(_), found)) => found.map_or(start.to_vec(), |found| found.x),
@@ -1845,6 +1875,23 @@ mod tests {
                 let seen = seen_as(target, 0.016, None, noise);
                 assert_eq!(seen[1], 0, "{noise}: {seen:?}");
                 assert!(noise > 1.0e-6 || seen[0] == 100, "{noise}: {seen:?}");
+            }
+        }
+    }
+
+    /// A search that stops at a known noise asks for the shape too.
+    #[test]
+    fn a_known_noise_neither_bends_nor_straightens_a_molecule() {
+        for noise in [1.0e-7, 1.0e-6, 3.0e-6] {
+            let known = noise / 3.0_f64.sqrt();
+            let seen = |off_axis| seen_with(Target::Saddle, 0.016, off_axis, noise, known);
+            let linear = seen(None);
+            assert_eq!(linear[1], 0, "{noise}: {linear:?}");
+            assert!(noise > 1.0e-7 || linear[0] > 90, "{noise}: {linear:?}");
+            let limit = NOISE_ASIDE * noise * Bending::LENGTH.powi(2) / 0.016;
+            for times in [0.3, 1.0, 3.0, 10.0] {
+                let seen = seen(Some(times * limit));
+                assert_eq!(seen[0], 0, "{noise} {times}: {seen:?}");
             }
         }
     }

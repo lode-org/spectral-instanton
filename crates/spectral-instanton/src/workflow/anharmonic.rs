@@ -1313,9 +1313,9 @@ mod tests {
         }
     }
 
-    /// Products only, with a random sign of an error of the size `noise` for a direction
-    /// of length one. Differences of forces divide their noise by a step in length, so
-    /// that the error grows with the direction.
+    /// Products only, with an error of the size `noise` and a random sign for a
+    /// vector of length one. As in a difference of forces along the unit vector, the
+    /// error is as long as the vector.
     struct Noisy {
         surface: AsymmetricEckart,
         noise: f64,
@@ -1335,8 +1335,11 @@ mod tests {
         }
     }
 
-    /// The fit through the orbits and the barrier tops magnifies the noise. The bar is
-    /// that of the corrected rate: the correction also has the noise of the plain one.
+    /// The fit through the orbits and the barrier tops magnifies the noise. Next to
+    /// the crossover the value of the uniform formula cancels in the corrected rate,
+    /// so the bar is that of the corrected rate. The correction alone also has the
+    /// noise of that formula, which was large with the last seed. The test fails
+    /// when the noise part of the bar is a third too small.
     #[test]
     fn noise_in_the_products_is_in_the_bar_next_to_the_crossover() {
         let barrier = Asymmetric::new(22.0, -3.0);
@@ -1354,18 +1357,22 @@ mod tests {
                 .collect()
         };
         let quiet = rows(0.0, 0);
-        let count = 8;
-        let draws: Vec<_> = (0..count).map(|draw| rows(1e-8, 1000 + draw)).collect();
+        let draws: Vec<_> = (1000..1016)
+            .chain([500_023])
+            .map(|random| rows(1e-8, random))
+            .collect();
+        let count = draws.len() as f64;
         for (k, (value, still)) in quiet.iter().enumerate() {
             let (mut squares, mut bars) = (0.0, 0.0);
             for (noisy, bar) in draws.iter().map(|rows| rows[k]) {
                 let numerical = bar.numerical.unwrap() + still.numerical.unwrap();
                 assert!((noisy - value).abs() < numerical, "{noisy} {value} {bar:?}");
                 squares += (noisy - value).powi(2);
-                bars += bar.noise.unwrap() / count as f64;
+                bars += bar.noise.unwrap() / count;
             }
-            let typical = (squares / count as f64).sqrt();
-            assert!(bars > typical, "{} {bars} {typical}", ratios[k]);
+            let typical = (squares / count).sqrt();
+            // By its construction the part is four times the typical error.
+            assert!(bars > 2.5 * typical, "{} {bars} {typical}", ratios[k]);
         }
     }
 

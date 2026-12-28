@@ -189,6 +189,8 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - The surfaces are taken as harmonic for the classical rate. The other parts use them as they are, but the vibrations of the reactant are harmonic in both limits.
 - The mean-field rate has no estimate of the error of its theory. In its published form it divides by the reactant without the coupling and is too large at a strong coupling, by up to three decades for a double well. It has no value above its own crossover temperature.
 - One crossing is allowed. The rate has the coupling at the hop in the golden rule and at the crossing in the classical rate.
+- Where vibrations move the coupling and not the gap, the golden rule is too small by the mean square of this change. It is in the error as =coupling_change= and is not corrected.
+- A molecule whose reactant is bound very weakly has no rate, as for the potlibc surface =mch-wl=. The smooth state of the reactant is a parabola from the crossing far from its Hessians, and can fall without an end there.
 - For a molecule the change of the inertia between the minimum and the crossing is in the golden rule and not in how the rate grows with the coupling. A bond with exact rates had a growth that is 1.76 times too small at 4.8 $k_B T$, inside the error bar. A molecule of several atoms with an exact rate has been tested on harmonic surfaces only. The coupling is one number for all geometries.
 
 * The soft-doublet factor is local

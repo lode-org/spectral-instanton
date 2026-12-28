@@ -35,7 +35,7 @@ The integral takes some hundred thousand gradients and up to about two million H
 
 Where the straight orbit is unstable against the bend, as on the =cbe= surface below 57.52 K, a run with =false= refuses the row. Above that temperature it gives a rate that can be far too high, with a =warning=. [[file:method.org][The method page]] has the formula and [[file:output.org][the output page]] the fields.
 
-Wherever the bend is integrated or estimated, the command also looks once for a resonance of the bend, which no orbit shows. That takes 100 gradients and about 1,800 products for H + CH4, and some ten seconds of its own. [[file:output.org][=resonance=]] has the fields.
+Wherever the bend is integrated or estimated, the command also looks once for a resonance of the bend, which no orbit shows. That takes 100 gradients and about 1,800 products for H + CH4, and some ten seconds of its own. [[file:output.org][=resonance=]] has the fields. The same path has the lowest level on both sides of the barrier, and the recommended rate leaves out the energies below the higher one.
 
 ** =[internal_rotation]=
 Names one part of a molecule that turns against the rest about a bond that forms or breaks. The rate is then integrated over the turn and printed beside the Gaussian rate. It needs a free nonlinear molecule on a =cbe=, =rgpot= or =potlibc= surface, and cannot be combined with =bend_integral=. With =route = "uniform"= an orbit that is unstable against the turn is refused; the chirped route integrates there too.
@@ -67,7 +67,7 @@ A row whose =ln_kappa= is integrated over a soft bend or an internal rotation ha
 ** =reactant_level_hartree=
 The energy of the lowest level of the separate reactants, zero-point energy included, on the scale of the surface. Two free reactants have no energies below it. Where both sides of the barrier have a well, orbits below it exist, and the plain rate counts them. With this key the recommended rate has only the energies from there up, see [[file:output.org][=reactant_level=]].
 
-With =[rate_constant]= and two reactants the command finds the level itself, and the key is refused. With one reactant the rate is left as it is, because the reactant is bound. The key needs the uniform rate, and =kind = "eckart"= refuses it because that barrier has no wells.
+With =[rate_constant]= and two reactants the command finds the level itself, and the key is refused. With one reactant only a product that lies higher changes the rate, because the reactant is bound. Without the key and without =[rate_constant]= the higher side of the barrier is the level wherever the command follows the path to both sides, see [[file:output.org][=reactant_level=]]. That needs a saddle with a degenerate bend and =bend_integral=. The key needs the uniform rate, and =kind = "eckart"= refuses it because that barrier has no wells.
 
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.

@@ -2329,9 +2329,10 @@ fn run_generic_monitored<P: Pes + Send>(
     if let Some(reaction) = found {
         reaction.settle_counts(config, geometry, &mut report.results);
     }
-    let given = |energy| reactant_level::Level { energy, bar: 0.0 };
-    let level = (config.reactant_level_hartree.map(given))
-        .or_else(|| found.and_then(|reaction| reaction.lowest_level(saddle_energy)));
+    let given = |energy| reactant_level::Level::of_reactants(energy, 0.0);
+    let known = (config.reactant_level_hartree.map(given))
+        .or_else(|| found.map(|reaction| reaction.lowest_level(saddle_energy)));
+    let level = reactant_level::highest(known, &report.results);
     if let Some(level) = level {
         let system = cold_system(config, geometry, free.as_ref(), saddle_energy);
         match &free {
@@ -2346,6 +2347,7 @@ fn run_generic_monitored<P: Pes + Send>(
             ),
         }
     }
+    reactant_level::name_unknown_side(config, known.is_some(), &mut report.results);
     resonance::charge(report);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {

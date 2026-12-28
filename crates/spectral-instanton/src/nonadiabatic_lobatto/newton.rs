@@ -10,15 +10,23 @@
 //! one that makes the step as long as the trust radius (Moré and Sorensen, SIAM J.
 //! Sci. Stat. Comput. 4, 553 (1983), doi:10.1137/0904038), and zero for a Newton step
 //! that is shorter.
+//!
+//! A free molecule that turns along its path keeps its bonds on a curve in Cartesian
+//! coordinates. A straight step leaves this curve, and the stiff bonds then make `|g|` larger
+//! although the path has come closer. With `|g|` alone the iteration creeps along the curve. Such
+//! a step is measured by the next step with the same matrix, which takes the bonds back at once
+//! (the natural monotonicity test of Deuflhard, Newton Methods for Nonlinear Problems, 2011,
+//! doi:10.1007/978-3-642-23899-4).
 
-use ndarray::{s, Array2, Axis};
+use ndarray::{s, Array1, Array2, Axis};
 use rgsafemath_core::blue_norm2;
 
 use super::dense::symmetrize_in_place;
+use super::element_hessian::ElementSpectrum;
 use super::mesh::split_allowed;
 use super::path_hessian::{PathHessian, SeparateSpectrum};
 use crate::error::{GoldenRefusal, SiError};
-use crate::linalg;
+use crate::linalg::{self, SymFactor};
 
 /// The largest coordinate change of a free molecule in one step.
 const MOLECULE_STEP: f64 = 0.75;
@@ -26,6 +34,15 @@ const MOLECULE_STEP: f64 = 0.75;
 const SPLIT_STEP: f64 = 0.45;
 const SMALLEST_RADIUS: f64 = 1e-12;
 const RADIUS_TRIES: usize = 20;
+/// Largest part of the residual that a step of [`improve`] leaves. A Newton step close to the
+/// path leaves far less, unless the noise of the surfaces is as large as the residual.
+const IMPROVED: f64 = 0.5;
+
+/// Largest length of the next step with the same matrix over that of a step that makes `|g|`
+/// larger and is still a good one. Newton's iteration converges from there.
+const NEXT_STEP: f64 = 0.5;
+/// Largest rest of a linear system over its right side, for a solution that counts.
+const SOLVED: f64 = 1e-8;
 /// The largest residual of a path that counts as stationary. The component by
 /// `tau / (beta hbar)` is the mismatch of the energies at the hop over `k_B T`.
 pub(super) const LARGEST_TOLERANCE: f64 = 0.1;
@@ -55,6 +72,10 @@ pub(super) trait DiscreteAction {
     /// Without anything to learn the next step has the same Hessian and is shorter.
     fn learn_from_refused(&mut self, _samples: &Self::Samples) -> bool {
         false
+    }
+    /// Whether [`Self::hessian`] is that of the surfaces, and not a model of it.
+    fn has_exact_hessian(&self) -> bool {
+        true
     }
 }
 
@@ -148,12 +169,16 @@ impl Units {
         }
     }
 
-    /// `P D H D P / hbar` with the projector `P` off the rigid motions.
+    /// `P D H D P / hbar` with the projector `P` off the rigid motions. The form by elements
+    /// has it only in its [`ElementSpectrum`].
     fn hessian(self, hessian: PathHessian, gauge: Option<&Array2<f64>>) -> PathHessian {
         let mut scaled = match hessian {
             PathHessian::Whole(whole) => whole,
             PathHessian::Separate(separate) => {
                 return PathHessian::Separate(separate.scaled(self.period, self.hbar));
+            }
+            PathHessian::Elements(elements) => {
+                return PathHessian::Elements(elements.scaled(self.period, self.hbar));
             }
         };
         let n = scaled.nrows() - 1;
@@ -250,6 +275,40 @@ fn trust_damping(
     high
 }
 
+/// Factor of the scaled Hessian of a free molecule, for steps without a damping. The
+/// eigenvectors that the others need cost far more.
+struct Undamped(SymFactor);
+
+impl Undamped {
+    /// `None` for a matrix that has no such factor.
+    fn new(hessian: &PathHessian, gauge: &Array2<f64>) -> Option<Self> {
+        let PathHessian::Whole(whole) = hessian else {
+            return None;
+        };
+        let n = gauge.nrows();
+        let scale = whole.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        // The Hessian is zero along the rigid motions.
+        let mut regular = whole.clone();
+        let mut block = regular.slice_mut(s![..n, ..n]);
+        block += &(gauge.dot(&gauge.t()) * scale);
+        let factor = linalg::factor_symmetric(&linalg::into_row_major(regular), n + 1);
+        factor.ok().map(Self)
+    }
+
+    /// The Newton step from this gradient with the `hessian` of the factor, when that is
+    /// regular enough for it.
+    fn step(&self, hessian: &PathHessian, gradient: &[f64]) -> Option<Vec<f64>> {
+        let PathHessian::Whole(whole) = hessian else {
+            return None;
+        };
+        let right: Vec<f64> = gradient.iter().map(|value| -value).collect();
+        let step = Array1::from(linalg::solve_symmetric(&self.0, &right).ok()?);
+        let rest = whole.dot(&step) - Array1::from(right);
+        let solved = blue_norm2(&rest.to_vec()) <= SOLVED * blue_norm2(gradient);
+        solved.then(|| step.to_vec())
+    }
+}
+
 /// Eigenvectors of the scaled Hessian, and the scaled gradient along them.
 enum Spectrum {
     Whole {
@@ -260,6 +319,7 @@ enum Spectrum {
         n: usize,
     },
     Separate(SeparateSpectrum),
+    Elements(Box<ElementSpectrum>),
 }
 
 impl Spectrum {
@@ -280,6 +340,8 @@ impl Spectrum {
             PathHessian::Separate(separate) => {
                 SeparateSpectrum::new(&separate, gradient).map(Self::Separate)
             }
+            PathHessian::Elements(elements) => ElementSpectrum::new(elements, gradient, gauge)
+                .map(|spectrum| Self::Elements(Box::new(spectrum))),
         }
     }
 
@@ -293,6 +355,7 @@ impl Spectrum {
                     .collect::<Vec<_>>(),
             ),
             Self::Separate(separate) => separate.slope(),
+            Self::Elements(elements) => elements.slope(),
         }
     }
 
@@ -302,7 +365,24 @@ impl Spectrum {
                 .iter()
                 .fold(0.0_f64, |m, mode| m.max(mode.value.abs())),
             Self::Separate(separate) => separate.largest(),
+            Self::Elements(elements) => elements.largest(),
         }
+    }
+
+    /// What the surfaces add to a step with this `damping`, when they have the gradient `there`
+    /// at its end: the step from there with the same matrix and damping, without the part that
+    /// the damping has left. `None` for a separate Hessian.
+    fn correction(&self, step: &[f64], there: &[f64], damping: f64) -> Option<Vec<f64>> {
+        let Self::Whole { modes, vectors, n } = self else {
+            return None;
+        };
+        let [step, there] = [step, there].map(|vector| linalg::apply_qt(vectors, *n, *n, vector));
+        let mut along = vec![0.0; *n];
+        for Mode { value, column, .. } in modes {
+            along[*column] =
+                -(value * there[*column] + damping * step[*column]) / (value.powi(2) + damping);
+        }
+        Some(linalg::apply_q(vectors, *n, *n, &along))
     }
 
     /// The minimizer of the linear model of `|g|` inside the trust radius,
@@ -352,6 +432,18 @@ impl Spectrum {
                     length: blue_norm2(&response.step),
                     damping,
                     predicted: separate.predicted(&response),
+                }
+            }
+            Self::Elements(elements) => {
+                let length = |damping: f64| blue_norm2(&elements.response(damping).step);
+                let regular = elements.is_regular();
+                let damping = trust_damping(radius, largest, slope, regular, length);
+                let response = elements.response(damping);
+                TrustStep {
+                    length: blue_norm2(&response.step),
+                    damping,
+                    predicted: elements.predicted(&response),
+                    values: response.step,
                 }
             }
         }
@@ -411,7 +503,11 @@ pub(super) fn lowest_fluctuation<A: DiscreteAction>(
         hbar: action.hbar(),
     };
     let gauge = action.rigid_basis(z)?;
-    let matrix = units.hessian(action.hessian(z, samples)?, gauge.as_ref());
+    let matrix = match action.hessian(z, samples)? {
+        PathHessian::Elements(elements) => elements.whole()?.into(),
+        other => other,
+    };
+    let matrix = units.hessian(matrix, gauge.as_ref());
     let (curvature, mut direction) = match matrix {
         PathHessian::Whole(whole) => {
             let at_fixed_tau = whole.slice(s![..n, ..n]).to_owned();
@@ -426,6 +522,11 @@ pub(super) fn lowest_fluctuation<A: DiscreteAction>(
         }
         PathHessian::Separate(separate) => {
             SeparateSpectrum::new(&separate, &vec![0.0; n + 1])?.lowest()
+        }
+        PathHessian::Elements(_) => {
+            return Err(SiError::runtime(
+                "the lowest fluctuation needs the whole matrix",
+            ));
         }
     };
     let largest = direction.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
@@ -448,6 +549,9 @@ pub(super) fn lowest_fluctuation<A: DiscreteAction>(
 /// at `z` when the caller already has them. The rigid motions of the starting path
 /// stay the gauge of the iteration, and the final residual uses those of the final
 /// path.
+///
+/// With exact Hessians, a free molecule also takes a step that makes `|g|` larger when the next
+/// one with the same matrix is at most [`NEXT_STEP`] as long.
 pub(super) fn find_stationary_path<A: DiscreteAction>(
     action: &mut A,
     z: &mut [f64],
@@ -500,17 +604,22 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
         if at_rounding {
             continue;
         }
-        let spectrum = Spectrum::new(
-            units.hessian(hessian, gauge.as_ref()),
-            &scaled.values,
-            gauge.as_ref(),
-        )?;
+        let hessian = units.hessian(hessian, gauge.as_ref());
         let merit = blue_norm2(&scaled.values);
-        let (slope, largest) = (spectrum.slope(), spectrum.largest());
-        let descends = slope > f64::EPSILON * largest * merit;
-        if !descends {
-            break; // a minimum of |g| that is not a stationary path
-        }
+        let exact = gauge.as_ref().filter(|_| action.has_exact_hessian());
+        let undamped = exact.and_then(|gauge| Undamped::new(&hessian, gauge));
+        let whole_step = undamped.as_ref().and_then(|undamped| {
+            let values = undamped.step(&hessian, &scaled.values)?;
+            Some(TrustStep {
+                length: blue_norm2(&values),
+                values,
+                damping: 0.0,
+                predicted: 0.5 * merit.powi(2),
+            })
+        });
+        let mut whole_step = whole_step.filter(|step| step.length <= radius);
+        let mut hessian = Some(hessian);
+        let mut spectrum = None;
 
         let mut accepted = None;
         let mut learned = false;
@@ -518,10 +627,24 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
             if radius < SMALLEST_RADIUS {
                 break;
             }
-            let step = spectrum.step(radius);
+            let step = if let Some(step) = whole_step.take() {
+                step
+            } else {
+                if let Some(hessian) = hessian.take() {
+                    spectrum = Some(Spectrum::new(hessian, &scaled.values, gauge.as_ref())?);
+                }
+                let descending = spectrum.as_ref().filter(|spectrum| {
+                    spectrum.slope() > f64::EPSILON * spectrum.largest() * merit
+                });
+                let Some(spectrum) = descending else {
+                    break; // a minimum of |g| that is not a stationary path
+                };
+                spectrum.step(radius)
+            };
             let mut change = step.values;
             remove_rigid(gauge.as_ref(), &mut change[..n - 1]);
             let split_change = change[n - 1];
+            let scaled_change = exact.map(|_| change.clone());
             change[n - 1] *= period;
             let reach = change[..n - 1].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
             let trial: Vec<f64> = z.iter().zip(&change).map(|(a, b)| a + b).collect();
@@ -537,7 +660,17 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
             let trial_scaled = units.gradient(&trial_state.gradient, gauge.as_ref());
             let trial_merit = blue_norm2(&trial_scaled.values);
             let ratio = 0.5 * (merit - trial_merit) * (merit + trial_merit) / step.predicted;
-            let better = ratio > 1e-4 || trial_scaled.residual <= options.tolerance.max(rounding);
+            let smaller = ratio > 1e-4 || trial_scaled.residual <= options.tolerance.max(rounding);
+            let correction = scaled_change.filter(|_| !smaller).and_then(|change| {
+                let there = &trial_scaled.values;
+                let next = match &spectrum {
+                    Some(spectrum) => spectrum.correction(&change, there, step.damping),
+                    None => undamped.as_ref()?.step(hessian.as_ref()?, there),
+                };
+                Some(blue_norm2(&next?))
+            });
+            let closer = correction.is_some_and(|next| next <= NEXT_STEP * step.length);
+            let better = smaller || closer;
             if let Some(label) = options.trace {
                 let rejected = if better { "" } else { " rejected" };
                 eprintln!(
@@ -551,12 +684,12 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
                 );
             }
             if better {
-                if ratio < 0.1 {
+                if ratio < 0.1 && !closer {
                     good_steps = 0;
                     radius = 0.5 * step.length.min(radius);
                 } else {
                     good_steps += 1;
-                    if ratio >= 0.5 || good_steps > 1 {
+                    if closer || ratio >= 0.5 || good_steps > 1 {
                         radius = radius.max(2.0 * step.length).min(largest_radius);
                     }
                 }
@@ -594,4 +727,81 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
         tolerance,
         iterations,
     })
+}
+
+/// Newton steps from a converged `path` at `z` to a residual of `goal`.
+///
+/// They end where the noise of the gradient keeps the residual from falling. A step that
+/// cannot be taken leaves the path as it is, so no converged path is refused here.
+pub(super) fn improve<A: DiscreteAction>(
+    action: &mut A,
+    z: &mut [f64],
+    mut path: StationaryPath<A::Samples>,
+    goal: f64,
+    min_split: f64,
+) -> StationaryPath<A::Samples> {
+    while path.converged() && path.residual > goal {
+        let Ok(Some((trial, next))) = newton_step(action, z, &path, min_split) else {
+            break;
+        };
+        let improved = next.residual <= IMPROVED * path.residual;
+        if next.residual < path.residual {
+            z.copy_from_slice(&trial);
+            path = next;
+        }
+        if !improved {
+            break;
+        }
+    }
+    path
+}
+
+/// The path one whole Newton step from `path`. `None` where the residual is one of rounding,
+/// and where the step is too long for a path that is close to the stationary one.
+fn newton_step<A: DiscreteAction>(
+    action: &mut A,
+    z: &[f64],
+    path: &StationaryPath<A::Samples>,
+    min_split: f64,
+) -> Result<Option<(Vec<f64>, StationaryPath<A::Samples>)>, SiError> {
+    let (n, period) = (z.len(), action.period());
+    let units = Units {
+        period,
+        hbar: action.hbar(),
+    };
+    let gauge = action.rigid_basis(z)?;
+    let state = action.gradient(z, &path.samples);
+    let scaled = units.gradient(&state.gradient, gauge.as_ref());
+    let hessian = action.hessian(z, &path.samples)?;
+    if scaled.residual <= units.rounding(&hessian, z, &state) {
+        return Ok(None);
+    }
+    let spectrum = Spectrum::new(
+        units.hessian(hessian, gauge.as_ref()),
+        &scaled.values,
+        gauge.as_ref(),
+    )?;
+    let mut change = spectrum.step(f64::MAX).values;
+    remove_rigid(gauge.as_ref(), &mut change[..n - 1]);
+    let split_change = change[n - 1];
+    change[n - 1] *= period;
+    let trial: Vec<f64> = z.iter().zip(&change).map(|(a, b)| a + b).collect();
+    let near = change[..n - 1].iter().all(|v| v.abs() <= MOLECULE_STEP)
+        && split_change.abs() <= SPLIT_STEP
+        && split_allowed(trial[n - 1], period, min_split);
+    if !near {
+        return Ok(None);
+    }
+    let samples = action.sample(&trial)?;
+    let state = action.gradient(&trial, &samples);
+    let scaled = units.gradient(&state.gradient, action.rigid_basis(&trial)?.as_ref());
+    let next = StationaryPath {
+        samples,
+        action: state.action,
+        residual: scaled.residual,
+        at_tau: scaled.largest + 1 == n,
+        tolerance: path.tolerance,
+        iterations: path.iterations + 1,
+    };
+    Ok(Some((trial, next)))
 }

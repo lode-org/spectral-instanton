@@ -539,6 +539,8 @@ pub struct ChirpEval {
     pub path: Vec<f64>,
     /// `∇V` at every node of `path`, `nodes × d`.
     pub gradient: Vec<f64>,
+    /// `V` at every node of `path`.
+    pub energy: Vec<f64>,
     /// Absolute error of reporting `action`, from the one chirp boundary.
     pub action_width: f64,
 }
@@ -605,6 +607,7 @@ pub fn evaluate<P: Pes>(
         b_int,
         path,
         gradient,
+        energy: got.energy,
         action_width,
     })
 }

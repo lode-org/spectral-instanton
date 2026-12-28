@@ -149,6 +149,8 @@ pub struct EquivalentCrossings {
     /// Masses of the atoms in the order of the atoms of the crossing point.
     pub masses: Vec<f64>,
     pub count: usize,
+    /// Those of them that the minimum has for certain. See [`Crossings::undecided_minimum`].
+    pub certain: usize,
 }
 
 /// The crossing points around one minimum.
@@ -159,18 +161,10 @@ pub struct Crossings {
     /// [`rearrangements`] does not take it for it. Between these two limits it is open whether
     /// there are two.
     pub undecided_image: Option<f64>,
-    /// Set when the minimum may be one without the symmetry that the count is for.
-    pub undecided_minimum: Option<UndecidedMinimum>,
-}
-
-/// A minimum that is not quite as symmetric as the count of its crossings takes it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct UndecidedMinimum {
-    /// Largest energy of an image that adds a crossing, on the harmonic surface of the minimum,
-    /// in hartree.
-    pub energy: f64,
-    /// All crossings over those of the images that are certain.
-    pub excess: f64,
+    /// Set when the minimum may be one without the symmetry that the count is for: the largest
+    /// energy of an image that adds a crossing, on the harmonic surface of the minimum, in
+    /// hartree. Infinite when only the structure beside the minimum has the symmetry.
+    pub undecided_minimum: Option<f64>,
 }
 
 /// The crossing points around one minimum that are rearrangements of the one at `crossing`.
@@ -178,29 +172,39 @@ pub struct UndecidedMinimum {
 /// A rearrangement that keeps the minimum takes the crossing point to one that the same well
 /// reaches as well. It is another one unless it also keeps the crossing point. Isotopes can sit
 /// on different places of it, and those crossing points are listed apart. `hessian` is that of
-/// the reactant at the minimum, row-major.
+/// the reactant, row-major, at `structure`, and `minimum` is the minimum of its harmonic surface.
+/// That can be far away along a soft turn, where the surface is not harmonic. So a rearrangement
+/// that keeps only `structure` counts too, but it is not certain.
 pub fn equivalent_crossings(
     elements: &[String],
     masses: &[f64],
-    (minimum, hessian): (&[f64], &[f64]),
+    (structure, minimum, hessian): (&[f64], &[f64], &[f64]),
     crossing: &[f64],
 ) -> Result<Crossings, SiError> {
     let own = rearrangements(elements, None, crossing);
-    let mut images: Vec<(Vec<f64>, f64)> = Vec::new();
+    let mut images: Vec<(Vec<f64>, f64, usize)> = Vec::new();
     let mut found: Vec<EquivalentCrossings> = Vec::new();
     let mut undecided_image: Option<f64> = None;
-    for (operation, energy) in rearrangements_of_well(elements, minimum, hessian) {
+    let mut kept = rearrangements_of_well(elements, minimum, hessian);
+    if structure != minimum {
+        for (operation, _) in rearrangements_of_well(elements, structure, hessian) {
+            if kept.iter().all(|(other, _)| *other != operation) {
+                kept.push((operation, f64::INFINITY));
+            }
+        }
+    }
+    for (operation, energy) in kept {
         let image = operation.apply(crossing, None);
         let away = distance(&image, crossing);
         if (SAME_PLACE..2.0 * SAME_PLACE).contains(&away) {
             undecided_image = Some(undecided_image.map_or(away, |nearest| nearest.min(away)));
         }
-        let known = images.iter_mut().find(|(other, _)| {
+        let known = images.iter_mut().find(|(other, ..)| {
             let mut turned = image.clone();
             rgmin::align_rigid(&mut turned, other, None, [false; 3]);
             distance(&turned, other) < 2.0 * SAME_PLACE
         });
-        if let Some((_, least)) = known {
+        if let Some((_, least, _)) = known {
             *least = least.min(energy);
             continue;
         }
@@ -214,25 +218,32 @@ pub fn equivalent_crossings(
                 pairs.all(|(place, mass)| there[*place] == *mass)
             })
         };
-        match found.iter_mut().find(|other| same(other)) {
-            Some(other) => other.count += 1,
-            None => found.push(EquivalentCrossings {
+        let kind = found.iter().position(same).unwrap_or(found.len());
+        if kind == found.len() {
+            found.push(EquivalentCrossings {
                 masses: there,
-                count: 1,
-            }),
+                count: 0,
+                certain: 0,
+            });
         }
-        images.push((image, energy));
+        found[kind].count += 1;
+        images.push((image, energy, kind));
     }
     if found.is_empty() {
         return Err(SiError::value("the structures have no atoms"));
     }
-    let energy = images.iter().map(|(_, energy)| *energy).fold(0.0, f64::max);
-    let certain = images.iter().filter(|(_, energy)| *energy < DOUBTFUL_WELL);
-    let excess = images.len() as f64 / certain.count() as f64;
+    for (_, _, kind) in images
+        .iter()
+        .filter(|(_, energy, _)| *energy < DOUBTFUL_WELL)
+    {
+        found[*kind].certain += 1;
+    }
+    let energy = images.iter().map(|(_, energy, _)| *energy);
+    let energy = energy.fold(0.0, f64::max);
     Ok(Crossings {
         kinds: found,
         undecided_image,
-        undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(UndecidedMinimum { energy, excess }),
+        undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(energy),
     })
 }
 
@@ -263,7 +274,7 @@ mod tests {
         let hessian: Vec<f64> = (0..n * n)
             .map(|k| if k % (n + 1) == 0 { spring } else { 0.0 })
             .collect();
-        equivalent_crossings(&elements(), masses, (minimum, &hessian), crossing).unwrap()
+        equivalent_crossings(&elements(), masses, (minimum, minimum, &hessian), crossing).unwrap()
     }
 
     fn all_around(hydrogen: [f64; 3], crossing: &[f64]) -> Crossings {
@@ -325,14 +336,14 @@ mod tests {
             let minimum = methoxy([(-0.7 + height, 0.0), (-0.7, 120.0), (-0.7, 240.0)]);
             let masses = [12.0, 16.0, LIGHT, LIGHT, LIGHT];
             let found = around(&minimum, spring, &masses, &skew);
-            (found.kinds[0].count, found.undecided_minimum)
+            let kind = &found.kinds[0];
+            ((kind.count, kind.certain), found.undecided_minimum)
         };
-        assert_eq!(count(0.001, 0.3), (6, None));
-        assert_eq!(count(0.09, 0.8), (2, None));
-        assert_eq!(count(0.25, 1e-3), (6, None));
-        let (all, doubt) = count(0.03, 0.8);
-        let doubt = doubt.unwrap();
-        assert_eq!((all, doubt.excess), (6, 3.0));
-        assert!((DOUBTFUL_WELL..SAME_WELL).contains(&doubt.energy));
+        assert_eq!(count(0.001, 0.3), ((6, 6), None));
+        assert_eq!(count(0.09, 0.8), ((2, 2), None));
+        assert_eq!(count(0.25, 1e-3), ((6, 6), None));
+        let (counts, energy) = count(0.03, 0.8);
+        assert_eq!(counts, (6, 2));
+        assert!((DOUBTFUL_WELL..SAME_WELL).contains(&energy.unwrap()));
     }
 }

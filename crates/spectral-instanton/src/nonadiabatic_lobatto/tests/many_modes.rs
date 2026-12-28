@@ -1,40 +1,31 @@
-//! Coordinates that are not coupled, all in one matrix and one by one.
+//! Second derivatives of a path in one matrix, by coordinates and by elements.
 
 use ndarray::Array1;
 
 use super::super::dtn::{sweep_path, SurfacePart};
-use super::super::mesh::{total_time_derivatives, LobattoAction, OrbitSamples, TimeCurvature};
+use super::super::element_hessian::ElementHessian;
+use super::super::mesh::{assemble, total_time_derivatives, LobattoAction, OrbitSamples, TimeCurvature};
 use super::super::newton::{find_stationary_path, lowest_fluctuation, NewtonOptions};
-use super::super::path_hessian::{all_diagonal, only_diagonal, Entries, SeparateHessian};
+use super::super::path_curvature::orbit_hessians;
+use super::super::path_hessian::{all_diagonal, only_diagonal, SeparateHessian};
 use super::super::start::search_split;
 use super::starts::{bath, classical_seed};
 use super::*;
 
 const LAMBDA: f64 = 27.98;
 
-/// The same action with the second derivatives of each coordinate on their own.
-struct OneByOne<'a, R, P>(LobattoAction<'a, R, P>);
-
-fn separated(hessian: PathHessian, d: usize) -> PathHessian {
-    let PathHessian::Whole(whole) = hessian else {
-        panic!("a small path is solved in one matrix");
-    };
-    let n = whole.nrows() - 1;
-    let mut separate = SeparateHessian::new(d, n);
-    for row in 0..n {
-        for column in 0..n {
-            if row % d == column % d {
-                separate.add(row, column, whole[[row, column]]);
-            } else {
-                assert_eq!(whole[[row, column]], 0.0);
-            }
-        }
-        separate.add_time(row, whole[[row, n]]);
-    }
-    separate.finish(whole[[n, n]])
+/// How the second derivatives of a path are stored.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    Whole,
+    ByCoordinate,
+    ByElement,
 }
 
-impl<R: Pes, P: Pes> DiscreteAction for OneByOne<'_, R, P> {
+/// The same action with its second derivatives in another form.
+struct InForm<'a, R, P>(LobattoAction<'a, R, P>, Form);
+
+impl<R: Pes, P: Pes> DiscreteAction for InForm<'_, R, P> {
     type Samples = OrbitSamples;
 
     fn period(&self) -> f64 {
@@ -54,18 +45,39 @@ impl<R: Pes, P: Pes> DiscreteAction for OneByOne<'_, R, P> {
     }
 
     fn hessian(&mut self, z: &[f64], samples: &OrbitSamples) -> Result<PathHessian, SiError> {
-        let d = self.0.mesh.layout.dim;
-        Ok(separated(self.0.hessian(z, samples)?, d))
+        let action = &mut self.0;
+        let mesh = action.mesh;
+        if self.1 == Form::Whole {
+            return action.hessian(z, samples);
+        }
+        let curvatures = orbit_hessians(
+            action.pair,
+            mesh,
+            z,
+            samples,
+            action.curvature,
+            false,
+            &mut action.calls,
+        )?;
+        let (masses, period) = (&action.pair.masses, action.pair.period);
+        let layout = &mesh.layout;
+        Ok(if self.1 == Form::ByElement {
+            let blocks = ElementHessian::new(layout);
+            assemble(blocks, masses, period, mesh, z, samples, &curvatures)
+        } else {
+            let blocks = SeparateHessian::new(layout.dim, layout.n_coord);
+            assemble(blocks, masses, period, mesh, z, samples, &curvatures)
+        })
     }
 
-    fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
-        Ok(None)
+    fn rigid_basis(&self, z: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
+        self.0.rigid_basis(z)
     }
 }
 
 /// Path from the split search and the iteration, their steps, the first two derivatives by
-/// `tau`, `S''` with the hop held if it is a maximum, and the softest fluctuation.
-type Solved = (Vec<f64>, usize, [f64; 2], Option<TimeCurvature>, Vec<f64>);
+/// `tau`, `S''` with the hop held, and the softest fluctuation.
+type Solved = (Vec<f64>, usize, [f64; 2], TimeCurvature, Vec<f64>);
 
 fn solved<A: DiscreteAction<Samples = OrbitSamples>>(
     action: &mut A,
@@ -86,8 +98,9 @@ fn solved<A: DiscreteAction<Samples = OrbitSamples>>(
     assert!(path.converged());
     let state = action.gradient(&z, &path.samples);
     let hessian = action.hessian(&z, &path.samples).unwrap();
-    let derivatives = total_time_derivatives(&state.gradient, &hessian, None).unwrap();
-    let held = TimeCurvature::with_hop_held(&hessian, d).ok();
+    let rigid = action.rigid_basis(&z).unwrap();
+    let derivatives = total_time_derivatives(&state.gradient, &hessian, rigid.as_ref()).unwrap();
+    let held = TimeCurvature::with_hop_held(&hessian, d).unwrap();
     let softest = lowest_fluctuation(action, &z, &path.samples).unwrap();
     let iterations = search.iterations + path.iterations;
     // Its sign is that of the eigensolver.
@@ -105,6 +118,20 @@ fn assert_all_close(what: &str, got: &[f64], expected: &[f64], tolerance: f64) {
     assert!(error < tolerance, "{what}: {error:e}");
 }
 
+fn assert_same_path(got: &Solved, expected: &Solved) {
+    assert_all_close("path", &got.0, &expected.0, 1e-9);
+    assert_eq!(got.1, expected.1, "iterations");
+    assert_close("S''", got.2[1], expected.2[1], 1e-9 * expected.2[1].abs());
+    assert!((got.2[0] - expected.2[0]).abs() < 1e-9);
+    let (own, exact) = (&got.3, &expected.3);
+    let [coupling, exact_coupling] = [own, exact].map(|time| time.hop_coupling.as_deref().unwrap());
+    assert_all_close("S'' of a held hop", &[own.value], &[exact.value], 1e-9);
+    assert_all_close("its coupling", coupling, exact_coupling, 1e-9);
+    let last = got.4.len() - 1;
+    assert_close("curvature", got.4[last], expected.4[last], 1e-9);
+    assert_all_close("fluctuation", &got.4, &expected.4, 1e-6);
+}
+
 #[test]
 fn a_path_does_not_depend_on_how_its_modes_are_solved() {
     // The second bath is in the inverted regime.
@@ -116,36 +143,52 @@ fn a_path_does_not_depend_on_how_its_modes_are_solved() {
             .unwrap();
         // The larger one is far enough for steps at the trust radius.
         for (whole_steps, kick) in [(false, if bias < 1.0 { 9.0 } else { 0.01 }), (true, 0.01)] {
-            let mut pairs = [wells.pair(), wells.pair()];
-            let [mut whole, separate] = pairs.each_mut().map(|pair| LobattoAction {
-                pair,
+            let solve = |form| {
+                let mut pair = wells.pair();
+                let action = LobattoAction {
+                    pair: &mut pair,
+                    mesh: &mesh,
+                    free_cartesian: false,
+                    curvature: Curvature::Surface,
+                    calls: SurfaceCalls::default(),
+                };
+                let mut action = InForm(action, form);
+                solved(&mut action, start.clone(), 5, whole_steps, kick)
+            };
+            let expected = solve(Form::Whole);
+            assert_eq!(expected.3.value < 0.0, bias < 1.0);
+            for form in [Form::ByCoordinate, Form::ByElement] {
+                assert_same_path(&solve(form), &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_free_molecule_does_not_depend_on_how_its_path_is_solved() {
+    for (elements, whole_steps, kick) in [([1, 2], false, 0.3), ([2, 2], true, 0.01)] {
+        let options = LobattoGoldenOptions {
+            elements_reactant: elements[0],
+            elements_product: elements[1],
+            degree: 5,
+            ..free_molecule()
+        };
+        let mesh = options.mesh(9).unwrap();
+        let [expected, got] = [Form::Whole, Form::ByElement].map(|form| {
+            let mut pair = triangle_pair();
+            let start = mesh
+                .seed(&triangle_seed(), pair.period, options.min_split)
+                .unwrap();
+            let action = LobattoAction {
+                pair: &mut pair,
                 mesh: &mesh,
-                free_cartesian: false,
+                free_cartesian: true,
                 curvature: Curvature::Surface,
                 calls: SurfaceCalls::default(),
-            });
-            let expected = solved(&mut whole, start.clone(), 5, whole_steps, kick);
-            let got = solved(&mut OneByOne(separate), start.clone(), 5, whole_steps, kick);
-            assert_all_close("path", &got.0, &expected.0, 1e-9);
-            assert_eq!(got.1, expected.1, "iterations at bias {bias}");
-            assert_close("S''", got.2[1], expected.2[1], 1e-9 * expected.2[1].abs());
-            assert!((got.2[0] - expected.2[0]).abs() < 1e-9);
-            assert_eq!(got.3.is_some(), bias < 1.0);
-            assert_eq!(expected.3.is_some(), bias < 1.0);
-            if let (Some(own), Some(exact)) = (got.3, expected.3) {
-                let [coupling, exact_coupling] =
-                    [&own, &exact].map(|time| time.hop_coupling.as_deref().unwrap());
-                assert_all_close("S'' of a held hop", &[own.value], &[exact.value], 1e-9);
-                assert_all_close("its coupling", coupling, exact_coupling, 1e-9);
-            }
-            assert_close(
-                "curvature",
-                got.4[got.4.len() - 1],
-                expected.4[got.4.len() - 1],
-                1e-9,
-            );
-            assert_all_close("fluctuation", &got.4, &expected.4, 1e-6);
-        }
+            };
+            solved(&mut InForm(action, form), start, 9, whole_steps, kick)
+        });
+        assert_same_path(&got, &expected);
     }
 }
 

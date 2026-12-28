@@ -17,13 +17,14 @@ use rgsafemath_core::{exact_sum_f64, gamma};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
-use super::saddle::{newton_step, straighten, strain, Left};
+use super::saddle::{newton_step, strain, Left};
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
     WorkflowConfig, WorkflowReport,
 };
 use crate::cartesian::canonical_minimum;
 use crate::cbe::{saddle_log_2sinh, saddle_modes};
+use crate::line::{self, straighten};
 use crate::outward::{add_up, sub_down};
 use crate::pbc::face_distances;
 use crate::spectral::{self, ExternalMotion};
@@ -163,14 +164,14 @@ pub struct RateConstant {
     /// `value e^{∓bar}`, rounded outward.
     pub lower: Option<f64>,
     pub upper: Option<f64>,
-    /// Error of the calculation alone.
-    pub numerical_bar: f64,
+    /// Error of the calculation alone. `None` where a part of it is unknown.
+    pub numerical_bar: Option<f64>,
 }
 
 impl RateConstant {
-    fn new(ln_value: f64, bar: Option<f64>, numerical_bar: f64) -> Result<Self, SiError> {
-        let valid = |bar: f64| bar.is_finite() && bar >= 0.0;
-        if !ln_value.is_finite() || !valid(numerical_bar) || !bar.is_none_or(valid) {
+    fn new(ln_value: f64, bar: Option<f64>, numerical_bar: Option<f64>) -> Result<Self, SiError> {
+        let valid = |bar: Option<f64>| bar.is_none_or(|bar| bar.is_finite() && bar >= 0.0);
+        if !ln_value.is_finite() || !valid(numerical_bar) || !valid(bar) {
             return Err(SiError::runtime("a rate constant was not finite"));
         }
         let range =
@@ -187,13 +188,10 @@ impl RateConstant {
 
     /// `κ k_TST`, with the numerical error of the reactants in both bars.
     fn from_kappa(ln_tst: f64, reactants: f64, kappa: Estimate) -> Result<Self, SiError> {
-        let numerical = kappa
-            .numerical
-            .ok_or_else(|| SiError::runtime("a row returned ln kappa without an error bar"))?;
         Self::new(
             ln_tst + kappa.ln_kappa,
             kappa.bar.map(|bar| add_up(reactants, bar)),
-            add_up(reactants, numerical),
+            kappa.numerical.map(|bar| add_up(reactants, bar)),
         )
     }
 }
@@ -430,12 +428,21 @@ pub(super) fn attach<P: Pes + Send>(
                 (reaction.rate_constants(unit, beta, left.error(beta)?, kappas)).map(Some)
             })
             .collect::<Result<Vec<_>, SiError>>()?;
-        Ok((reaction.summary, rows))
+        let names = (settings.reactants.iter()).map(|one| format!("the reactant {}", one.name));
+        let names: Vec<String> = names.collect();
+        let places: Vec<_> = (names.iter().zip(&reaction.reactants))
+            .map(|(name, body)| (name.as_str(), &body.x))
+            .collect();
+        let almost_linear = line::warning(&places);
+        Ok((reaction.summary, rows, almost_linear))
     });
     let (reaction, refusal) = match constants {
-        Ok((summary, rows)) => {
+        Ok((summary, rows, almost_linear)) => {
             for (row, constants) in report.results.iter_mut().zip(rows) {
                 row.rate_constant = constants;
+                if let Some(text) = &almost_linear {
+                    row.warn(text);
+                }
             }
             (Some(summary), None)
         }
@@ -732,7 +739,7 @@ impl Reaction {
         });
         Ok(RowRateConstants {
             unit,
-            harmonic_tst: RateConstant::new(ln_tst, None, tst_bar)?,
+            harmonic_tst: RateConstant::new(ln_tst, None, Some(tst_bar))?,
             recommended: recommended?,
             plain_instanton: plain_instanton?,
         })
@@ -1295,7 +1302,7 @@ fn relax<P: Pes + Send>(
     let mut x = held.moved_back(&found.coords.to_vec());
     let mut best: Option<Body> = None;
     for _ in 0..NEWTON_STEPS {
-        straighten(&mut x, masses)?;
+        straighten(&mut x)?;
         let (body, step) = harmonic(part, &x, masses)?;
         let scale = body.curvatures.iter().fold(0.0_f64, |a, c| a.max(c.abs()));
         let floor = gamma(body.curvatures.len()) * scale;
@@ -1377,7 +1384,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
             record.push_field(&number(k.and_then(|k| k.upper)));
             record.push_field(&number(k.map(|k| k.ln_value)));
             record.push_field(&number(k.and_then(|k| k.bar)));
-            record.push_field(&number(k.map(|k| k.numerical_bar)));
+            record.push_field(&number(k.and_then(|k| k.numerical_bar)));
         }
         let reaction = constants.reaction.as_ref();
         record.push_field(&number(reaction.map(|r| r.barrier_hartree)));

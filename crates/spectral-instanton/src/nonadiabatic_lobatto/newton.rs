@@ -15,6 +15,7 @@ use ndarray::{s, Array2, Axis};
 use rgsafemath_core::blue_norm2;
 
 use super::dense::symmetrize_in_place;
+use super::element_hessian::ElementSpectrum;
 use super::mesh::split_allowed;
 use super::path_hessian::{PathHessian, SeparateSpectrum};
 use crate::error::{GoldenRefusal, SiError};
@@ -151,12 +152,16 @@ impl Units {
         }
     }
 
-    /// `P D H D P / hbar` with the projector `P` off the rigid motions.
+    /// `P D H D P / hbar` with the projector `P` off the rigid motions. The form by elements
+    /// has it only in its [`ElementSpectrum`].
     fn hessian(self, hessian: PathHessian, gauge: Option<&Array2<f64>>) -> PathHessian {
         let mut scaled = match hessian {
             PathHessian::Whole(whole) => whole,
             PathHessian::Separate(separate) => {
                 return PathHessian::Separate(separate.scaled(self.period, self.hbar));
+            }
+            PathHessian::Elements(elements) => {
+                return PathHessian::Elements(elements.scaled(self.period, self.hbar));
             }
         };
         let n = scaled.nrows() - 1;
@@ -263,6 +268,7 @@ enum Spectrum {
         n: usize,
     },
     Separate(SeparateSpectrum),
+    Elements(Box<ElementSpectrum>),
 }
 
 impl Spectrum {
@@ -283,6 +289,8 @@ impl Spectrum {
             PathHessian::Separate(separate) => {
                 SeparateSpectrum::new(&separate, gradient).map(Self::Separate)
             }
+            PathHessian::Elements(elements) => ElementSpectrum::new(elements, gradient, gauge)
+                .map(|spectrum| Self::Elements(Box::new(spectrum))),
         }
     }
 
@@ -296,6 +304,7 @@ impl Spectrum {
                     .collect::<Vec<_>>(),
             ),
             Self::Separate(separate) => separate.slope(),
+            Self::Elements(elements) => elements.slope(),
         }
     }
 
@@ -305,6 +314,7 @@ impl Spectrum {
                 .iter()
                 .fold(0.0_f64, |m, mode| m.max(mode.value.abs())),
             Self::Separate(separate) => separate.largest(),
+            Self::Elements(elements) => elements.largest(),
         }
     }
 
@@ -355,6 +365,18 @@ impl Spectrum {
                     length: blue_norm2(&response.step),
                     damping,
                     predicted: separate.predicted(&response),
+                }
+            }
+            Self::Elements(elements) => {
+                let length = |damping: f64| blue_norm2(&elements.response(damping).step);
+                let regular = elements.is_regular();
+                let damping = trust_damping(radius, largest, slope, regular, length);
+                let response = elements.response(damping);
+                TrustStep {
+                    length: blue_norm2(&response.step),
+                    damping,
+                    predicted: elements.predicted(&response),
+                    values: response.step,
                 }
             }
         }
@@ -414,7 +436,11 @@ pub(super) fn lowest_fluctuation<A: DiscreteAction>(
         hbar: action.hbar(),
     };
     let gauge = action.rigid_basis(z)?;
-    let matrix = units.hessian(action.hessian(z, samples)?, gauge.as_ref());
+    let matrix = match action.hessian(z, samples)? {
+        PathHessian::Elements(elements) => elements.whole()?.into(),
+        other => other,
+    };
+    let matrix = units.hessian(matrix, gauge.as_ref());
     let (curvature, mut direction) = match matrix {
         PathHessian::Whole(whole) => {
             let at_fixed_tau = whole.slice(s![..n, ..n]).to_owned();
@@ -429,6 +455,11 @@ pub(super) fn lowest_fluctuation<A: DiscreteAction>(
         }
         PathHessian::Separate(separate) => {
             SeparateSpectrum::new(&separate, &vec![0.0; n + 1])?.lowest()
+        }
+        PathHessian::Elements(_) => {
+            return Err(SiError::runtime(
+                "the lowest fluctuation needs the whole matrix",
+            ));
         }
     };
     let largest = direction.iter().fold(0.0_f64, |m, v| m.max(v.abs()));

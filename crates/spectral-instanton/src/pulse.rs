@@ -660,6 +660,7 @@ pub fn evaluate<P: Pes>(
         b_int,
         path,
         gradient,
+        energy: got.energy,
         action_width,
     })
 }
@@ -1575,6 +1576,7 @@ mod tests {
             b_int: 4.0,
             path: vec![0.0; coarse_grid.nodes()],
             gradient: vec![0.0; coarse_grid.nodes()],
+            energy: Vec::new(),
             action_width: 0.0,
         };
         let fine_eval = chirp::ChirpEval {
@@ -1584,6 +1586,7 @@ mod tests {
             b_int: 4.0 + 2.0e-7,
             path: vec![0.0; 4 * k + 1],
             gradient: vec![0.0; 4 * k + 1],
+            energy: Vec::new(),
             action_width: 0.0,
         };
         let mut fine_rq = vec![0.0; 2 * k];
@@ -1979,6 +1982,7 @@ mod tests {
             b_int: 1.0,
             path: vec![0.0; 1],
             gradient: vec![0.0; 1],
+            energy: Vec::new(),
             action_width: 0.0,
         };
         assert_value(

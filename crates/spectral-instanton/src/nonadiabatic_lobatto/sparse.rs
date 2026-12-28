@@ -83,11 +83,18 @@ struct ModelAction<'a, 'p, R, P> {
     noise: f64,
     roots: Vec<f64>,
     nodes: Option<[Vec<NodeModel>; 2]>,
+    /// Gradients at every node that the search can take, and what is left of them.
+    samples: usize,
     samples_left: usize,
 }
 
 impl<'a, 'p, R: Pes, P: Pes> ModelAction<'a, 'p, R, P> {
-    fn new(action: LobattoAction<'a, R, P>, start: &'p NearbyHessians, noise: f64) -> Self {
+    fn new(
+        action: LobattoAction<'a, R, P>,
+        start: &'p NearbyHessians,
+        noise: f64,
+        samples: usize,
+    ) -> Self {
         let roots = action.pair.masses.iter().map(|m| m.sqrt()).collect();
         Self {
             action,
@@ -95,7 +102,8 @@ impl<'a, 'p, R: Pes, P: Pes> ModelAction<'a, 'p, R, P> {
             noise,
             roots,
             nodes: None,
-            samples_left: MODEL_SAMPLES,
+            samples,
+            samples_left: samples,
         }
     }
 
@@ -212,7 +220,8 @@ impl<R: Pes, P: Pes> DiscreteAction for ModelAction<'_, '_, R, P> {
     fn sample(&mut self, z: &[f64]) -> Result<OrbitSamples, SiError> {
         self.samples_left = self.samples_left.checked_sub(1).ok_or_else(|| {
             SiError::runtime(format!(
-                "no path after {MODEL_SAMPLES} gradients at every node"
+                "no path after {} gradients at every node",
+                self.samples
             ))
         })?;
         self.action.sample(z)
@@ -311,6 +320,8 @@ struct Sparse<'a> {
     options: &'a LobattoGoldenOptions,
     refinement: &'a PathCurvatureOptions,
     noise: f64,
+    /// Gradients at every node that one search on a model can take.
+    samples: usize,
     mesh: PanelMesh,
     start: Vec<f64>,
 }
@@ -341,7 +352,8 @@ impl Sparse<'_> {
     ) -> Result<LobattoGoldenOrbit, SiError> {
         let mut newton = self.options.newton();
         let mut z = self.start.clone();
-        let mut model = ModelAction::new(self.action(pair, *calls), nearby, self.noise);
+        let mut model =
+            ModelAction::new(self.action(pair, *calls), nearby, self.noise, self.samples);
         let mut solve = || {
             let mut search = SplitSearch::default();
             if along_split {
@@ -441,7 +453,8 @@ impl Sparse<'_> {
     ) -> Result<LobattoGoldenOrbit, SiError> {
         let mut newton = self.options.newton();
         let mut z = orbit.dofs.clone();
-        let mut model = ModelAction::new(self.action(pair, *calls), along, self.noise);
+        let mut model =
+            ModelAction::new(self.action(pair, *calls), along, self.noise, MODEL_SAMPLES);
         let search = search_split(&mut model, &mut z, self.options.near_seed, &newton);
         let beside_stop = matches!(&search, Ok(search) if search.at_stop.is_some());
         newton.max_iterations = if beside_stop { 0 } else { LAST_STEPS };
@@ -516,7 +529,9 @@ impl Sparse<'_> {
 /// [`lobatto_golden_rule_rate`] with few Hessians of the surfaces.
 ///
 /// `nearby` are Hessians close to the path, and those along the path replace them. `noise`
-/// is the error of a component of a gradient of the surfaces.
+/// is the error of a component of a gradient of the surfaces. With `short` there is only one
+/// search, with at most this number of gradients at every node.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     seed: &LobattoGoldenSeed,
@@ -524,6 +539,7 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     refinement: &PathCurvatureOptions,
     nearby: &mut NearbyHessians,
     noise: f64,
+    short: Option<usize>,
 ) -> Result<LobattoGoldenRate, SiError> {
     options.validate()?;
     let mesh = options.mesh(pair.masses.len())?;
@@ -532,6 +548,7 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
         options,
         refinement,
         noise,
+        samples: short.unwrap_or(MODEL_SAMPLES),
         start: mesh.seed(seed, pair.period, 0.0)?,
         mesh,
     };
@@ -569,6 +586,9 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
                 if let Some(label) = trace {
                     eprintln!("[{label}] no path on the model: {error}");
                 }
+                if short.is_some() {
+                    return Err(error);
+                }
                 if matches!(error, SiError::Golden(GoldenRefusal::CoarsePath { .. })) {
                     break;
                 }
@@ -578,4 +598,28 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     let mut rate = lobatto_golden_rule_rate(pair, seed, options)?;
     rate.calls += calls;
     Ok(rate)
+}
+
+/// The path that one search from `seed` finds with at most `samples` gradients at every node, on
+/// a model that begins with `nearby`. It takes no Hessians.
+pub(crate) fn lobatto_golden_rule_short_path<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoGoldenOptions,
+    nearby: &NearbyHessians,
+    noise: f64,
+    samples: usize,
+) -> Result<LobattoGoldenOrbit, SiError> {
+    options.validate()?;
+    let mesh = options.mesh(pair.masses.len())?;
+    let sparse = Sparse {
+        seed,
+        options,
+        refinement: &PathCurvatureOptions::default(),
+        noise,
+        samples,
+        start: mesh.seed(seed, pair.period, 0.0)?,
+        mesh,
+    };
+    sparse.orbit(pair, nearby, false, &mut SurfaceCalls::default())
 }

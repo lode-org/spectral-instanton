@@ -8,11 +8,12 @@ use serde::Serialize;
 use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, row_is_refused, surface_takes_bend,
-    BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, WorkflowCommand,
-    WorkflowConfig, WorkflowReport, REFUSED_TOO,
+    BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, SystemConfig,
+    WorkflowCommand, WorkflowConfig, WorkflowReport, FORCE_NOISE, REFUSED_TOO,
 };
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
+use crate::held::FreeCoordinates;
 use crate::uniform_rate::crossover_beta_of;
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
@@ -231,7 +232,7 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
 pub(super) fn counted<P: Pes, T>(
     pes: &mut P,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-    work: impl FnOnce(&mut CountedPes<'_, P>) -> Result<T, SiError>,
+    work: impl FnOnce(&mut CountedPes<'_>) -> Result<T, SiError>,
 ) -> (Result<T, SiError>, UniformCalls) {
     let before = monitor(pes);
     let mut surface = CountedPes::new(pes);
@@ -273,7 +274,8 @@ pub(super) fn integrated_formula(row: &RateRecord) -> Option<Formula> {
 }
 
 /// `ln κ` integrated over the soft mode of the row, with its formula and bar.
-fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, f64)> {
+/// The bar is `None` where a part of it is unknown.
+fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, Option<f64>)> {
     let bend = row.bend.as_ref().map(|bend| {
         let rate = &bend.integrated;
         (Formula::BendIntegrated, rate.ln_kappa, rate.bar.total)
@@ -283,7 +285,7 @@ fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, f64)> {
         (Formula::RotationIntegrated, rate.ln_kappa, rate.bar.total)
     });
     let (formula, ln_kappa, bar) = bend.or(turn)?;
-    Some((formula, ln_kappa?, bar?))
+    Some((formula, ln_kappa?, bar))
 }
 
 /// One `ln κ` of a row with its two errors.
@@ -310,14 +312,17 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
             Some(uniform),
             soft,
         ) => {
-            let (_, bar) = shift_at_rest(row).or(soft.map(|(_, _, bar)| (0.0, bar)))?;
+            let bar = match shift_at_rest(row) {
+                Some((_, bar)) => Some(bar),
+                None => soft?.2,
+            };
             (
                 row.recommended.as_ref()?.ln_kappa,
-                uniform.bar.numerical.map(|own| own + bar),
+                uniform.bar.numerical.zip(bar).map(|(own, bar)| own + bar),
             )
         }
         (Some(formula), _, Some((integrated, ln_kappa, bar))) if formula == integrated => {
-            (ln_kappa, Some(bar))
+            (ln_kappa, bar)
         }
         _ => (row.ln_kappa?, row.stopping_bar.total),
     };
@@ -390,7 +395,7 @@ pub(super) fn add_uniform<P: Pes>(
     let family = report
         .results
         .iter()
-        .filter(|row| integrated_formula(row).is_none())
+        .filter(|row| integrated_formula(row).is_none() && !has_noisy_forces(row))
         .any(|row| {
             let ratio = beta_of(row) / beta_c;
             ratio < CrossoverFamily::OWN_ORBIT_FROM
@@ -422,6 +427,8 @@ pub(super) fn add_uniform<P: Pes>(
                 "the plain orbit is unstable against the integrated mode at this temperature"
                     .to_string(),
             )
+        } else if has_noisy_forces(row) {
+            Err("the forces of the surface are too noisy for an orbit".to_string())
         } else {
             let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
             // The errors of the products and of the saddle, together where the
@@ -496,6 +503,11 @@ pub(super) fn add_uniform<P: Pes>(
     }
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
+}
+
+/// A refusal for noise holds for the orbits of the crossover too.
+fn has_noisy_forces(row: &RateRecord) -> bool {
+    (row.refusal.as_ref()).is_some_and(|refusal| refusal.kind == FORCE_NOISE)
 }
 
 fn apply(
@@ -574,6 +586,26 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
         row.recommended = Some(best);
     }
     row.warning = soft_mode_warning(config, row);
+    forget_bars(row);
+}
+
+/// Without the size of one error there is no bar.
+fn forget_bars(row: &mut RateRecord) {
+    row.forget_bars();
+    let Some(reason) = &row.stopping_bar.products_failure else {
+        return;
+    };
+    if let Some(best) = &mut row.recommended {
+        best.bar = None;
+    }
+    let unknown = format!(
+        "the rate has no error bar, because the noise and the error of the Hessian-vector \
+         products are unknown: {reason}"
+    );
+    row.warning = Some(match row.warning.take() {
+        Some(other) => format!("{unknown}. {other}"),
+        None => unknown,
+    });
 }
 
 /// How far the integral over the soft mode of the row moves its plain rate.
@@ -600,7 +632,7 @@ fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
     if gap <= allowed(Some(&best)) {
         return best;
     }
-    let bar = best.bar.map(|bar| bar + own);
+    let bar = best.bar.zip(own).map(|(bar, own)| bar + own);
     let zero_point_push = best.zero_point_push;
     let pushed = (row.uniform.as_ref())
         .and_then(|uniform| uniform.zero_point_push)
@@ -814,6 +846,21 @@ fn left_out(bend: &BendEstimate, allowed: f64) -> Option<String> {
     ))
 }
 
+/// Whether anything can move but the path itself.
+pub(super) fn has_modes_across(
+    system: &SystemConfig,
+    coordinates: usize,
+    free: Option<&FreeCoordinates>,
+) -> bool {
+    let (moving, rigid) = match free {
+        Some(free) => (free.masses().len(), 0),
+        None if system.molecule => (coordinates, 6),
+        None if system.periodic => (coordinates, 3),
+        None => (coordinates, 0),
+    };
+    moving > rigid + 1
+}
+
 /// The rate of a row whose uniform rate was refused for `reason`.
 fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
     if let Some(formula) = integrated_formula(row) {
@@ -938,6 +985,19 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn only_a_refusal_for_noise_keeps_the_crossover_orbits_from_being_searched() {
+        let noise = SiError::ForceNoise {
+            noise: 1.0e-4,
+            allowed: 1.0e-7,
+            target: 0.2,
+        };
+        assert!(has_noisy_forces(&refused(60.0, noise, Instant::now())));
+        let limit = SiError::cosine_limit(6144);
+        assert!(!has_noisy_forces(&refused(60.0, limit, Instant::now())));
+        assert!(!has_noisy_forces(&row(80.0, 80.0)));
+    }
+
+    #[test]
     fn a_soft_bend_replaces_the_plain_rate_it_leaves_behind() {
         let near = or_integrated(&row(80.0, 79.95), best(Formula::Plain, 80.0));
         assert_eq!((near.formula, near.ln_kappa), (Formula::Plain, 80.0));
@@ -955,6 +1015,25 @@ pub(super) mod tests {
         let soft = alone(78.0);
         assert_eq!((soft.formula, soft.bar), (Formula::BendIntegrated, None));
         assert!(soft.reason.contains("why"), "{}", soft.reason);
+    }
+
+    #[test]
+    fn only_a_system_with_another_mode_has_one_across_the_path() {
+        let system = |rigid: &str| -> SystemConfig {
+            toml::from_str(&format!("name = \"s\"\n{rigid}")).expect("system")
+        };
+        let has = |rigid, coordinates| has_modes_across(&system(rigid), coordinates, None);
+        assert!(!has("", 1) && has("", 2));
+        assert!(!has("molecule = true", 6) && has("molecule = true", 9));
+        assert!(has("periodic = true", 6));
+        let x = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+        let line = |atoms: usize| {
+            let held: Vec<bool> = (0..3 * atoms).map(|dof| dof % 3 > 0).collect();
+            let axes = FreeCoordinates::open_axes(&held);
+            let free = FreeCoordinates::new(&x[..3 * atoms], &[1.0; 9][..3 * atoms], &held, axes);
+            has_modes_across(&system("molecule = true"), 3 * atoms, Some(&free))
+        };
+        assert!(!line(2) && line(3));
     }
 
     #[test]

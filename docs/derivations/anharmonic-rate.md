@@ -133,6 +133,11 @@ integral is taken again.
 which the last term takes off. What is left is the barrier top with its own first
 order.
 
+The error of the difference step is systematic: it moves every orbit and every barrier
+top at once, and every row has them with weights of its own. So the integral is taken
+again with \(\Gamma\) of the shorter step alone in all of them, and the bar of a row has
+the change of its own \(\ln\kappa\).
+
 *At \(T_c\)* the poles of the last two terms cancel. This is used to read
 \(W''(0)\), \(h'(0)\) and \(g(0)\) from the poles of \(\Gamma_\mathrm{top}\), and
 they are the values at \(\varepsilon=0\) of the functions that the orbits give

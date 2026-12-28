@@ -634,7 +634,7 @@ mod tests {
             let (report, _) = soft_bend_report_from(geometry, &[160.0], settings);
             let row = &report.results[0];
             let best = row.recommended.as_ref().expect("rate");
-            assert_eq!(best.formula, Formula::BendIntegrated);
+            assert_eq!(best.formula, Formula::UniformBendIntegrated);
             let bend = row.bend.as_ref().expect("bend");
             let values = [
                 bend.integrated.ln_kappa.expect("integrated"),
@@ -657,7 +657,9 @@ mod tests {
         }
     }
 
-    /// The integral corrects the plain rate at 160 K and the uniform one at 200 K.
+    /// The bend keeps 0.49 of its curvature on the orbit at 1.36 times the crossover, so
+    /// it is held straight at all three temperatures. The crossover lies between 200 K
+    /// and 300 K. The colder two rows have their integral along the orbit.
     #[test]
     fn the_bend_is_integrated_where_the_recommended_rate_uses_it() {
         let temperatures = [160.0, 200.0, 300.0];
@@ -669,39 +671,54 @@ mod tests {
         };
         for (row, full) in used.results.iter().zip(&full.results) {
             assert_eq!(value(row), value(full), "{} K", row.temperature_k);
-            // An orbit that is integrated in any case needs no estimate.
-            assert_eq!(full.bend_estimate.is_some(), row.temperature_k > 250.0);
+            assert_eq!(value(row).0, Formula::UniformBendIntegrated);
+            assert!(row.warning.is_none());
+            assert_eq!(row.bend.is_some(), row.temperature_k < 250.0);
+            let own = row.uniform.as_ref().and_then(|rate| rate.ln_kappa);
+            let shift = row.bend_estimate.as_ref().and_then(|bend| bend.shift);
+            let moved = own
+                .zip(shift)
+                .map(|(own, shift)| own + shift)
+                .expect("both");
+            assert!((value(row).1 - moved).abs() < 1.0e-12);
         }
         let [soft, uniform, hot] = &used.results[..] else {
             panic!("three rows");
         };
-        assert_eq!(value(soft).0, Formula::BendIntegrated);
-        assert!(soft.bend.is_some() && soft.warning.is_none());
-        assert_eq!(value(uniform).0, Formula::UniformBendIntegrated);
-        assert!(uniform.warning.is_none());
-        let own = uniform.uniform.as_ref().and_then(|rate| rate.ln_kappa);
-        let bend = &uniform.bend.as_ref().expect("bend").integrated;
-        let moved = own.zip(bend.ln_kappa).zip(uniform.ln_kappa);
-        let moved = moved.map(|((own, integrated), plain)| own + (integrated - plain));
-        assert_eq!(Some(value(uniform).1), moved);
+        // The harmonic bend on the orbits, each moved by its integral, gives nearly the
+        // same rate. The plain rate is 8.973 and 4.230 at the colder two.
+        for (row, harmonic) in [(soft, 7.4286), (uniform, 3.3530), (hot, 0.7008)] {
+            let (_, ln_kappa, bar) = value(row);
+            assert!((ln_kappa - harmonic).abs() < 0.04, "{ln_kappa} {harmonic}");
+            assert!(bar.expect("a bar") > 0.1);
+        }
+        // Far below the crossover nothing is left beside the integral along the orbit.
+        let along = &soft.bend.as_ref().expect("bend").integrated;
+        let beyond = value(soft).1 - along.ln_kappa.expect("integrated");
+        assert!(beyond.abs() < 5.0e-3, "{beyond}");
 
         // Without the integral the row says that it is missing.
         let (off, _) = soft_bend_report(&temperatures[1..2], "bend_integral = false");
         assert_eq!(value(&off.results[0]).0, Formula::Uniform);
         let warning = off.results[0].warning.as_ref().expect("no integral");
         assert!(warning.contains("bend_integral = true"), "{warning}");
-        // Above the crossover the saddle takes the place of the orbit. A separate
-        // program gave -0.5782 for the shift.
-        assert_eq!(value(hot).0, Formula::UniformBendIntegrated);
-        assert!(hot.warning.is_none());
-        let bend = hot.bend_estimate.as_ref().expect("an estimate");
-        let (shift, error) = bend.shift.zip(bend.bar).expect("a shift");
+        // A separate program gave -0.5782 at 300 K for the integral over the potential of
+        // the bend at the saddle alone.
+        let geometry = SoftBend::geometry();
+        let system = ColdSystem {
+            masses: &geometry.masses_au,
+            x_ts: &geometry.coordinates_bohr,
+            e_ts: SoftBend::at(&geometry.coordinates_bohr).0,
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 300.0);
+        let (shift, error) =
+            crate::bend::shift_at_rest(&mut SoftBend, &system, beta).expect("a shift");
         assert!(
             (shift + 0.5782).abs() < 5.0e-4 && error < 1.0e-3,
             "{shift} {error}"
         );
-        let own = hot.uniform.as_ref().and_then(|rate| rate.ln_kappa);
-        assert_eq!(Some(value(hot).1), own.map(|own| own + shift));
 
         let shared = used.crossover.expect("crossover").evaluations;
         let totals = used.results.iter().filter_map(|row| row.total_evaluations);

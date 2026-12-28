@@ -492,6 +492,23 @@ fn too_noisy(size: f64, allowed: f64, asked: &str) -> String {
 }
 
 impl RateRecord {
+    /// Say that the bar of the plain rate is smaller than what a jump of the force
+    /// does at the order that the bar leaves out.
+    fn warn_of_a_jump(&mut self) {
+        let bar = &self.stopping_bar;
+        let (Some(next), Some(total)) = (bar.jump_next_order, bar.total) else {
+            return;
+        };
+        if self.ln_kappa.is_some() && next > total {
+            self.warn(&format!(
+                "the force of the surface jumps on the orbit, and ln_kappa takes that at the \
+                 order of the other fluctuations. The next order in hbar of the jump is expected \
+                 to be about {next:.1e}, more than the bar {total:.1e} of ln_kappa, so that bar \
+                 is no distance from the exact rate. recommended.bar has this order"
+            ));
+        }
+    }
+
     /// Adds a reason to the warning, unless it is there from an earlier pass.
     fn warn(&mut self, text: &str) {
         match &mut self.warning {
@@ -979,6 +996,11 @@ pub struct StoppingBar {
     /// are wide. `force_jump` is at least as large.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kicks_left_out: Option<f64>,
+    /// Expected size of what the jumps in the determinant do to `ln κ` at the
+    /// next order in `ħ`, which it leaves out. It is no part of `total`:
+    /// no bar of a plain rate has that order. `recommended.bar` has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jump_next_order: Option<f64>,
     /// Why the search for a jump of the force ended without an answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_jump_refusal: Option<String>,
@@ -2919,6 +2941,7 @@ fn run_rows<P: Pes>(
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);
+        row.warn_of_a_jump();
         match (noisy, &worst) {
             (Some(noisy), _) => noisy.mark(asked, row),
             (None, Some(worst)) if crossover::shares_orbits(row) => worst.mark_shared(row),
@@ -3184,6 +3207,7 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
             record.ln_kappa = Some(rate.log_kappa);
             record.stopping_bar.total = Some(rate.bar.total());
             record.stopping_bar.kicks_left_out = gaussian.kicks_left_out;
+            record.stopping_bar.jump_next_order = gaussian.jump_next_order();
             record.stopping_bar.force_noise = gaussian.force_noise.map(|noise| noise.size);
             record.stopping_bar.force_noise_allowed =
                 gaussian.force_noise.map(|noise| noise.allowed);
@@ -3240,6 +3264,7 @@ fn apply_rotation(record: &mut RateRecord, rate: Result<RotationRate, SiError>) 
             stopping_bar: StoppingBar {
                 total: Some(rate.bar.total()),
                 kicks_left_out: turned.stopping_bar.kicks_left_out,
+                jump_next_order: turned.stopping_bar.jump_next_order,
                 force_noise: turned.stopping_bar.force_noise,
                 force_noise_allowed: turned.stopping_bar.force_noise_allowed,
                 ..StoppingBar::default()
@@ -3353,6 +3378,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             symmetry: Some(rate.symmetry_bar),
             force_jump: rate.kicks_left_out,
             kicks_left_out: rate.kicks_left_out,
+            jump_next_order: rate.jump_next_order(),
             energies: rate.energy_bar,
             force_noise: rate.force_noise.map(|noise| noise.size),
             force_noise_allowed: rate.force_noise.map(|noise| noise.allowed),
@@ -7279,8 +7305,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_row_says_that_its_bar_leaves_out_the_next_order_of_a_jump() {
+        let mut row = gaussian_row(8.0);
+        row.stopping_bar.total = Some(2.0e-3);
+        for next in [None, Some(1.0e-3)] {
+            row.stopping_bar.jump_next_order = next;
+            row.warn_of_a_jump();
+            assert_eq!(row.warning, None);
+        }
+        row.stopping_bar.jump_next_order = Some(5.0e-2);
+        row.warn_of_a_jump();
+        let warning = row.warning.as_ref().expect("a warning");
+        assert!(
+            warning.contains("5.0e-2, more than the bar 2.0e-3"),
+            "{warning}"
+        );
+        row.ln_kappa = None;
+        row.warning = None;
+        row.warn_of_a_jump();
+        assert_eq!(row.warning, None);
+    }
+
     /// The bar of the row holds a left-out kick already, and every formula has its
-    /// error, so the recommended rate takes it once and stays the same.
+    /// error, so the recommended rate takes it once and stays the same. The next
+    /// order of a jump that is taken chooses no formula either.
     #[test]
     fn a_kick_left_out_is_counted_once_and_chooses_no_formula() {
         let config: WorkflowConfig = toml::from_str(
@@ -7311,12 +7360,13 @@ mod tests {
                 crate::cold_ln_kappa(&mut barrier.clone(), &system, beta).ok()
             })
             .collect();
-        let recommended = |held: Option<f64>, found: Option<f64>| {
+        let recommended = |held: Option<f64>, found: Option<f64>, next: Option<f64>| {
             let (mut report, mut orbits) = (plain.clone(), orbits.clone());
             for (row, orbit) in report.results.iter_mut().zip(&mut orbits) {
                 (row.uniform, row.recommended) = (None, None);
                 let bar = &mut row.stopping_bar;
                 bar.kicks_left_out = held;
+                bar.jump_next_order = next;
                 bar.total = bar.total.map(|total| total + held.unwrap_or(0.0));
                 bar.add_force_jump(Jump {
                     part: found,
@@ -7345,16 +7395,21 @@ mod tests {
             });
             best.collect::<Vec<_>>()
         };
-        let smooth = recommended(None, None);
+        let smooth = recommended(None, None, None);
         assert!(smooth.iter().any(|best| best.formula == Formula::Plain));
         assert!(smooth.iter().any(|best| best.formula == Formula::Uniform));
         for found in [None, Some(0.25), Some(0.5)] {
-            for (best, smooth) in recommended(Some(0.5), found).iter().zip(&smooth) {
+            for (best, smooth) in recommended(Some(0.5), found, None).iter().zip(&smooth) {
                 assert_eq!(best.formula, smooth.formula);
                 assert!((best.ln_kappa - smooth.ln_kappa).abs() < 1.0e-12);
                 let more = best.bar.expect("bar") - smooth.bar.expect("bar");
                 assert!((more - 0.5).abs() < 1.0e-12, "{more}");
             }
+        }
+        for (best, smooth) in recommended(None, None, Some(0.125)).iter().zip(&smooth) {
+            assert_eq!(best.formula, smooth.formula);
+            let more = best.bar.expect("bar") - smooth.bar.expect("bar");
+            assert!((more - 0.5).abs() < 1.0e-12, "{more}");
         }
     }
 
@@ -7449,6 +7504,7 @@ mod tests {
                 products_failure: None,
                 force_jump: None,
                 kicks_left_out: None,
+                jump_next_order: None,
                 force_jump_refusal: None,
                 interpolation: None,
                 energies: None,

@@ -25964,6 +25964,8 @@ pub(crate) mod tests {
             assert_eq!(found.len(), 1, "{ratio}");
             assert_eq!(found[0].taken, taken, "{ratio}");
             assert_eq!(rate.kicks_left_out, (!taken).then_some(found[0].change));
+            let next = taken.then(|| found[0].change * (6.0 / rate.b_int).min(0.5));
+            assert_eq!(rate.jump_next_order(), next);
             assert!(rate.bar >= rate.kicks_left_out.unwrap_or(0.0));
             if let Some((_, before, bar)) = last.filter(|(before, ..)| *before != taken) {
                 steps += 1;

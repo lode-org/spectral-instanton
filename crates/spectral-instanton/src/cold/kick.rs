@@ -82,6 +82,29 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
+/// Median of the next order in `ħ` of a kick over its change of `ln κ`, times the
+/// action `∮p dx` of the orbit in units of `ħ`, and the most that is expected of
+/// that ratio. On 75 one-dimensional barriers whose orbit crossed a crease the
+/// exact quantum rate, less the error of the barrier without the crease, was off
+/// the rate with the kick by 1.0 to 22.7 over the action, at most 1.54 times the
+/// kick. The ratio falls with the action also where the orbit turns round at a
+/// fixed number of widths from the crease, so it is no error of the crossing.
+const NEXT_ORDER: f64 = 6.0;
+const MOST_NEXT_ORDER: f64 = 0.5;
+
+impl super::ColdRate {
+    /// Expected size of what the jumps of the force that `log_det` holds do to
+    /// `ln κ` at the next order in `ħ`, which `log_kappa` leaves out and `bar`
+    /// does not hold. `None` where it holds none, and for a rate from a
+    /// checkpoint. One case can be four times larger.
+    pub fn jump_next_order(&self) -> Option<f64> {
+        let taken = || self.kicks.iter().flatten().filter(|kick| kick.taken);
+        taken().next()?;
+        let change: f64 = taken().map(|kick| kick.change).sum();
+        Some(change * (NEXT_ORDER / self.b_int).clamp(0.0, MOST_NEXT_ORDER))
+    }
+}
+
 impl Kicks {
     /// Look for the crossings of the orbit. A smooth surface is asked nothing.
     pub fn find<P: Pes>(

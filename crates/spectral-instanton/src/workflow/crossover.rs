@@ -88,6 +88,11 @@ pub struct UniformCalls {
     pub hessians: Option<u64>,
 }
 
+/// Multiple of the expected next order of a jump of the force that the bar of the
+/// uniform and of the recommended rate holds. It covers the largest of the 75
+/// cases behind [`crate::ColdRate::jump_next_order`].
+const JUMP_MARGIN: f64 = 4.0;
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UniformSummary {
     pub ln_kappa: Option<f64>,
@@ -105,10 +110,15 @@ pub struct UniformSummary {
     #[serde(skip)]
     pub plain_is_wrong: bool,
     /// The error of the products, of the saddle and of the kicks that the
-    /// determinant left out, until [`settle`] puts it into the bars. No formula is chosen by it: the row could not tell which one it
-    /// would be where the measurement of that error fails.
+    /// determinant left out, until [`settle`] puts it into the bars. No formula
+    /// is chosen by it: the row could not tell which one it would be where the
+    /// measurement of that error fails.
     #[serde(skip)]
     pub products: f64,
+    /// The bar for the next order in `ħ` of a jump of the force, until [`settle`]
+    /// puts it into the bars. Every formula has that error.
+    #[serde(skip)]
+    pub jump_next_order: f64,
 }
 
 /// An estimate, not a bound. Of the anharmonicity of the modes across the path
@@ -571,6 +581,8 @@ fn apply(
     match rate {
         Ok((rate, products)) => {
             summary.products = products;
+            let jump = row.stopping_bar.jump_next_order.unwrap_or(0.0);
+            summary.jump_next_order = JUMP_MARGIN * rate.jump_next_order.max(jump);
             summary.ln_kappa = Some(rate.ln_kappa);
             summary.zero_point_push = Some(rate.zero_point_push);
             summary.bar = UniformBar {
@@ -646,17 +658,25 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     forget_bars(row);
 }
 
-/// Put [`UniformSummary::products`] into the bars of the uniform and of the
-/// recommended rate.
+/// Put [`UniformSummary::products`] and the next order of a jump into the bars of
+/// the uniform and of the recommended rate.
 fn charge_products(row: &mut RateRecord) {
     let Some(uniform) = &mut row.uniform else {
         return;
     };
     let products = std::mem::take(&mut uniform.products);
-    let best = row.recommended.as_mut().map(|best| &mut best.bar);
-    let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
-    for bar in bars.into_iter().chain(best).flatten() {
-        *bar += products;
+    let jump = std::mem::take(&mut uniform.jump_next_order);
+    let best = row.recommended.as_mut().and_then(|best| best.bar.as_mut());
+    let parts = [
+        (uniform.bar.total.as_mut(), products + jump),
+        (best, products + jump),
+        (uniform.bar.numerical.as_mut(), products),
+        (uniform.bar.next_order.as_mut(), jump),
+    ];
+    for (bar, more) in parts {
+        if let Some(bar) = bar {
+            *bar += more;
+        }
     }
 }
 

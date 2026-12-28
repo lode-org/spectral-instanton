@@ -88,6 +88,8 @@ pub struct OwnOrbit {
     /// The part of `bar` for the jumps of the force that the determinant left
     /// out, [`ColdRate::kicks_left_out`].
     pub kicks_left_out: f64,
+    /// [`ColdRate::jump_next_order`]. No bar here holds it.
+    pub jump_next_order: f64,
     /// Action of the path resting at the saddle minus that of the orbit.
     pub action_gap: f64,
     /// `ln A`.
@@ -176,6 +178,9 @@ pub struct CrossoverRate {
     /// it. `None` at and above the crossover, and where the orbit itself was
     /// used.
     pub neighbours_plain: Option<f64>,
+    /// Expected size of the next order in `ħ` of the jumps of the force on the
+    /// orbit or orbits, [`ColdRate::jump_next_order`]. `bar` does not hold it.
+    pub jump_next_order: f64,
 }
 
 impl CrossoverRate {
@@ -638,6 +643,7 @@ impl OwnOrbit {
             ln_kappa: rate.log_kappa,
             bar: rate.bar,
             kicks_left_out: rate.kicks_left_out.unwrap_or(0.0),
+            jump_next_order: rate.jump_next_order().unwrap_or(0.0),
             action_gap,
             ln_a,
             slope: beta_c * depth / action_gap - (1.0 + ratio) / (ratio * delta),
@@ -729,6 +735,7 @@ impl OwnOrbit {
             bar: part(change, open).checked(change)?,
             zero_point_push: (1.0 - kept) * share,
             neighbours_plain: None,
+            jump_next_order: self.jump_next_order,
         })
     }
 }
@@ -984,6 +991,7 @@ impl CrossoverFamily {
             },
             zero_point_push: 0.0,
             neighbours_plain: (delta > 0.0).then(|| self.fit.plain(ratio)),
+            jump_next_order: largest(|orbit| orbit.jump_next_order),
         }
     }
 

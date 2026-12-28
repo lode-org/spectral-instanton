@@ -677,6 +677,13 @@ impl Rigid {
     }
 }
 
+/// Whether the row integrates over a mode at the saddle and [`crate::bend`] has the
+/// first order of that integral. It has it only for a degenerate bend.
+fn has_known_first_order(row: &RateRecord) -> bool {
+    crossover::shift_at_rest(row).is_some()
+        && (row.bend_estimate.as_ref()).is_some_and(|bend| !bend.of_one_mode)
+}
+
 /// Give the rows next to the crossover the orbits that they share. The surface
 /// is the one of the rows, and `failure` tells whether it failed since.
 pub(super) fn near_crossover<P: Pes>(
@@ -701,7 +708,7 @@ pub(super) fn near_crossover<P: Pes>(
     let mut first = true;
     for row in &mut report.results {
         let Some(ratio) = near(row) else { continue };
-        let at_rest = crossover::shift_at_rest(row).is_some();
+        let at_rest = has_known_first_order(row);
         let pair = (row.bend_estimate.as_ref()).and_then(|bend| bend.pair.clone());
         let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
         let Some(summary) = &mut row.anharmonic else {
@@ -1373,6 +1380,48 @@ mod tests {
         }
     }
 
+    /// The first order of the correction has the soft modes of the saddle, so the
+    /// integral over one of them must not come on top.
+    #[test]
+    fn the_integral_over_a_soft_mode_of_the_saddle_is_not_added_to_the_correction() {
+        let corrected = |of_one_mode: bool, first_order: Option<f64>| {
+            let mut row = crossover::tests::row(1.0, 0.8);
+            row.bend = None;
+            row.uniform = Some(crossover::UniformSummary {
+                ln_kappa: Some(2.0),
+                temperature_ratio: 1.1,
+                ..Default::default()
+            });
+            row.bend_estimate = Some(crate::workflow::BendEstimate {
+                shift: Some(-0.4),
+                bar: Some(0.1),
+                of_one_mode,
+                ..Default::default()
+            });
+            assert_eq!(has_known_first_order(&row), !of_one_mode);
+            row.anharmonic = Some(AnharmonicSummary {
+                path_of_integrated_mode: first_order,
+                integrates: first_order.map(|_| "bend"),
+                parts: Parts {
+                    orbit: Some(PathSum {
+                        gamma: -0.25,
+                        ..PathSum::default()
+                    }),
+                    ..Parts::default()
+                },
+                ..AnharmonicSummary::default()
+            });
+            finish(&mut row, 1.0, &mut |_| Ok(Vec::new()));
+            row.anharmonic.expect("a correction")
+        };
+        let one = corrected(true, None);
+        assert_eq!((one.integrates, one.integrated_mode), (None, None));
+        assert!((one.ln_kappa.expect("a rate") - 1.75).abs() < 1e-12);
+        let pair = corrected(false, Some(-0.3));
+        assert_eq!(pair.integrates, Some("bend"));
+        assert!((pair.ln_kappa.expect("a rate") - (2.0 - 0.4 + 0.05)).abs() < 1e-12);
+    }
+
     /// The barrier `y/(1+y) V∞ + 4 V0 y/(1+y)²` with the given `V1/kTc` and
     /// `V∞/V1`, in atomic units.
     struct Asymmetric {
@@ -1624,7 +1673,11 @@ mod tests {
                 let error = own.ln_kappa.unwrap() - exact;
                 let before = own.formula_ln_kappa.unwrap() - exact;
                 assert!(error.abs() < limit, "{error} {at}");
-                assert!(error.abs() < 0.2 * before.abs(), "{error} {before} {at}");
+                // The barrier top can be right to the error of the calculation alone.
+                assert!(
+                    error.abs() < 0.2 * before.abs() || before.abs() < 1.0e-3,
+                    "{error} {before} {at}"
+                );
                 let bar = own.bar.numerical.unwrap() + own.bar.next_order.unwrap();
                 assert!(error.abs() < bar, "{error} {bar} {at}");
                 let step = last.map_or(0.0, |last| (error - last).abs());

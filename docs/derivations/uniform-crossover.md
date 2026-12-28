@@ -720,3 +720,93 @@ therefore gets
 
 for the two sides, as a mean over the energies of the rate. This is an estimate, not a
 bound.
+
+## The barrier top itself
+
+Above \(T_c\) the formula needs only the energies close to the top. Orbits just below \(T_c\) give them by extrapolation. A barrier close to a parabola has no such orbit within reach of its surface, so there the derivatives at the saddle give them.
+
+Take mass-weighted normal modes at the saddle with \(\hbar = 1\): \(F\) is the unstable one with \(V_{FF} = -\omega^2\), and \(k, l, m\) are the others with \(\lambda_k = \omega_k^2\). Let \(W\) be the action below the top, \(\rho = \beta/\beta_c\) and \(y = 1 - \rho\). To second order the energy at the action \(W\), counted from the zero-point level of the harmonic saddle, is
+
+\[
+\varepsilon = -\frac{W}{\beta_c}\left(1 + \tau\right) + \frac{W^2}{4 \beta_c A} - g .
+\]
+
+**The shape.** \(A\) is the opacity of the Eckart barrier with the same narrowing,
+
+\[
+\frac{1}{A} = -\frac{\beta_c a}{\pi^2} , \qquad
+a = -\frac{1}{16\omega^2}\left[V_{FFFF} - \sum_{l} \frac{V_{FFl}^2\,(8\omega^2 + 3\lambda_l)}{\lambda_l\,(4\omega^2 + \lambda_l)}\right] ,
+\]
+
+where the sum has \(l = F\) with \(\lambda_F = -\omega^2\).
+
+**The push.** \(\tau\) is what the modes across the path and the rotation do to the time that the path needs:
+
+\[
+\tau = \beta_c \left[\sum_{k \ne F} \frac{u_k}{2} \coth\frac{\beta\omega_k}{2} + \frac{r}{\beta}\right] ,
+\]
+
+\[
+u_k = -\frac{1}{8\pi\omega\omega_k}\left[V_{FFkk} - \sum_l \frac{V_{FFl} V_{lkk}}{\lambda_l} + \frac{2V_{FFk}^2}{\lambda_k + 4\omega^2}
++ \sum_{m \ne F} \frac{2 V_{Fkm}^2 (\lambda_k - \omega^2 - \lambda_m)}{D_{km}} + \sum_b \frac{2 \zeta_{bk}^2 (\lambda_k - \omega^2)}{I_b}\right] ,
+\]
+
+with \(D_{km} = (\lambda_k - \lambda_m)^2 + 2\omega^2(\lambda_k + \lambda_m) + \omega^4\). \(I_b\) are the principal moments, \(\zeta_{bk}\) is the Coriolis constant between \(F\) and \(k\), and \(I'_s\) is the derivative of the inertia with the mode \(s\). The classical rotation gives
+
+\[
+r = -\frac{1}{4\pi\omega} \sum_b \frac{1}{I_b} \left[\frac{3}{4} \sum_x \frac{(I'_F)_{bx}^2}{I_x} + \sum_{s \ne F} \zeta_{bs}^2 \frac{3\omega^2 - \lambda_s}{\omega^2 + \lambda_s} + \sum_s \frac{V_{FFs} (I'_s)_{bb}}{2 \lambda_s}\right] .
+\]
+
+**The lift.** \(g\) is how much the anharmonicity that \(F\) takes part in lowers the top,
+
+\[
+g = \frac{V_{FFFF}}{64\omega^2} + \frac{7 V_{FFF}^2}{576\,\omega^4}
+- \frac{3}{64}\sum_{l \ne F}\left[\frac{V_{FFl}^2}{\omega^2 (4\omega^2 + \lambda_l)} + \frac{V_{Fll}^2}{\lambda_l (4\lambda_l + \omega^2)}\right]
++ \frac14 \sum_{m < l} \frac{V_{Flm}^2}{D_{lm}} .
+\]
+
+**The rate.** With \(J(\rho) = \pi/\sin\pi\rho - 1/(1-\rho)\), which is smooth at the crossover,
+
+\[
+\kappa = S\, e^{\beta g} + \rho J (1 + \beta g) + \rho\tau (J + \rho J') - \frac{\rho}{4A} (2 J' + \rho J'') ,
+\]
+
+\[
+S = \int_0^{W_e} (1 + E') e^{E(W)}\,\mathrm{d}W , \qquad E(W) = -\beta(\varepsilon + g) - W = -(y - \rho\tau) W - \frac{\rho W^2}{4A} , \qquad W_e = 2A(1 + \tau) .
+\]
+
+For \(A > 0\) this \(S\) is a difference of two scaled error functions and stays finite at \(T_c\). A parabola has \(1/A = \tau = g = 0\), and then \(\kappa = \pi\rho/\sin\pi\rho\).
+
+**The error.** The bar adds up:
+
+- the distance of the energy along \(F\) from its polynomial of fourth order, measured with two energies at each action \(W = 1/16, 1/4, 1, \dots\) and integrated with the weight of the rate,
+- half of the mean of \(W^3\) over \(A^2\), for the next order in the energy, and for a barrier that is flatter than its parabola \(1/(A^2 y^4)\),
+- \(\tau^2\) and a quarter of the sum of the squares of its parts,
+- 1.25 times the second order of the third derivatives between modes across the path, which the harmonic partition function at the saddle leaves out,
+- the change with other steps of the differences.
+
+The numbers one half, one quarter and 1.25 were set on 605 rates of barriers along a line and on 12 barriers with a coupled mode, all with an exact rate. A bar above 3 is a refusal, except for a parabola, whose shape is known. Such a row can be `uncertain`.
+
+**Noise.** The derivatives are differences of products over displacements with the actions \(\pi\omega s^2 = 1/16\) and \(1/4\). Where the surface makes its products from forces, their noise over so short a way is too large, and near \(T_c\) it enters with \(1/y^2\). The products are then replaced by differences of forces over the same way, at up to six actions from \(1/16\) to 64. Two neighbours give an estimate without the error of second order in the step. Noise falls with the step and the higher orders grow with it, so for each derivative the estimate is taken that is closest to the next one, and twice that distance is its error. The Hessian at the saddle is measured again in the same way, and its modes and curvatures replace those of the products. Where the search for the saddle of a noisy surface stalls, the change of \(\ln\kappa\) over its last steps is part of the bar.
+
+**Soft modes.** For a free molecule a mode with \(\beta_c\omega_k < 2\) can be far from harmonic at the saddle. The one whose second order is the largest is integrated over its own potential if that order is above 0.02, and every other one if it is above 0.2. The mode is held at each value \(q\) and all other modes relax fully in the plane across the way back to the saddle, or for a linear molecule across the bend itself. With \(\kappa_u(\beta, \omega)\) as the formula above for a barrier of the frequency \(\omega\),
+
+\[
+\kappa = \frac{\displaystyle\int \mathrm{d}q\; v(q)\, e^{-\beta V(q)}\, \frac{\omega(q)}{\omega}\prod_{l}\frac{f_l(q)}{f_l(0)}\; \kappa_u\bigl(\beta, \omega(q)\bigr)}{\displaystyle\int \mathrm{d}q\; e^{-\beta\lambda_k q^2/2}} .
+\]
+
+\(V(q)\) is the energy of the relaxed molecule, \(\omega(q)\) its barrier frequency, \(v(q)\) the volume of the rotations over that at the saddle, and \(f_l\) the quantum partition function of the other modes in the plane. For the bend of a linear molecule the integral has the weight \(q\,\mathrm{d}q\) and goes over both directions. The path ends where \(\beta V = 14\), where the molecule is straight, or at the last maximum before another well. Where the relaxed molecule falls apart, its weight grows without end, and the path stops at the lowest weight before that.
+
+Several soft modes are integrated one after the other, the slowest first. Its path has every other mode relaxed. Each later path holds the modes before it at the saddle, with their curvature there and coupled to nothing. Were they relaxed as well, both integrals would have the energy that couples the two modes, and \(\ln\kappa\) would have it twice. The smallest moment on a later path starts from its mean over the paths before. In a molecule that is almost straight at the saddle that moment is far smaller there than at a typical bend, and a stretch would seem to change the rotations by large factors. The mode whose barrier frequency varies most has its whole distribution in \(\kappa_u\), the others their mean.
+
+The barrier at each \(q\) and the relaxed modes are then exact functions of \(q\), so what the first order says about the same motion must be left out of \(\kappa_u\). The sum for \(1/A\) has
+
+\[
+\frac{8\omega^2 + 3\lambda_k}{\lambda_k (4\omega^2 + \lambda_k)} = \frac{2}{\lambda_k} + \frac{1}{4\omega^2 + \lambda_k} .
+\]
+
+The first part is the static response: the mode \(k\) goes to its new minimum \(-V_{FFk} s^2/2\lambda_k\) while \(F\) is displaced by \(s\). In the integral over \(q\) every such place is already there with its own energy, so only the second part stays, the response at twice the barrier frequency. The terms of \(\tau\) and \(g\) that belong to \(k\) alone go for the same reason, and so does its share in the shift \(-V_{FFl}/\lambda_l\) that the other modes feel.
+
+The error of the integral is a quarter of what it changes, 1.5 times the second order of the modes that stay harmonic, the error of the interpolation, and all that may lie beyond the end of the path. A later mode is integrated at one place of the modes before it only, so \(1.5\, s/(1+s)\) of its second order \(s\) stays in the error. Where one of several soft modes cannot be followed, the one with the largest second order is integrated alone and the others go into the error. Without any, the harmonic rate stays and the report says why.
+
+A rate from orbits has the soft mode to first order. To integrate over the mode there, that first order is taken out again, and it has no bound as \(\lambda_k \to 0\). What this changes beyond the same step at the barrier top is therefore an error of the rate from orbits. Just below \(T_c\) the rate keeps the mode harmonic, and its bar grows by the distance from the integrated \(\kappa\) and the error of that. This part falls in a straight line from the whole at \(T_c\) to zero at \(\beta = 1.1\,\beta_c\), because farther below the first order at the saddle fails itself.

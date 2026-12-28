@@ -393,6 +393,13 @@ impl LooseModes {
         finite(sum)
     }
 
+    /// The same for a rate from the barrier top. The third derivatives that let a mode
+    /// follow the path are in its value already.
+    pub fn size_at_top(&self, beta: f64) -> Result<f64, SiError> {
+        let own = |mode: &Mode| mode.shift(beta).abs() * mode.classical(beta);
+        finite(self.modes.iter().map(own).sum())
+    }
+
     /// The same for a plain rate with an integral over a coordinate, without what
     /// that integral holds. `slope` is the gradient of the coordinate at the saddle.
     ///

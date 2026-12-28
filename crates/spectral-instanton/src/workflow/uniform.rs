@@ -743,10 +743,51 @@ mod tests {
         )
         .expect("a rate");
         let orbit = found.expect("an orbit");
-        let estimate = |beta| crate::bend::estimated_shift(&mut SoftBend, &system, beta, &orbit);
-        assert!(estimate(beta).expect("an estimate") < -0.3);
+        let mut saddle = None;
+        let mut estimate =
+            |beta| crate::bend::estimated_shift(&mut SoftBend, &system, beta, &orbit, &mut saddle);
+        let measured = estimate(beta).expect("an estimate");
+        assert!(measured < -0.3);
+        // The second one takes the saddle of the first.
+        assert!((estimate(beta).expect("an estimate") - measured).abs() < 1.0e-8);
         // The ring of a colder orbit is unstable or lost.
         assert!(estimate(beta * 200.0 / 120.0).is_err());
+    }
+
+    #[test]
+    fn a_saddle_is_measured_once() {
+        let geometry = SoftBend::geometry();
+        let system = ColdSystem {
+            masses: &geometry.masses_au,
+            x_ts: &geometry.coordinates_bohr,
+            e_ts: SoftBend::at(&geometry.coordinates_bohr).0,
+            molecule: true,
+            periodic: false,
+        };
+        let mut known = None;
+        let mut saddle = || {
+            crate::uniform_rate::known_saddle(&mut SoftBend, &system, &mut known).expect("a saddle")
+        };
+        let (measured, again) = (saddle(), saddle());
+        assert!(measured.products > 0 && again.products == 0);
+        let sorted = |modes: &crate::cbe::SaddleModes| {
+            let mut values = modes.values.clone();
+            values.sort_by(f64::total_cmp);
+            values
+        };
+        let (first, second) = (sorted(&measured), sorted(&again));
+        assert_eq!(first.len(), second.len());
+        let largest = first.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        for (a, b) in first.iter().zip(&second) {
+            assert!((a - b).abs() < 1.0e-10 * largest, "{a} {b}");
+        }
+        let overlap: f64 = measured
+            .mode
+            .iter()
+            .zip(&again.mode)
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!((overlap.abs() - 1.0).abs() < 1.0e-9, "{overlap}");
     }
 
     #[test]

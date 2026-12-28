@@ -135,6 +135,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
           "next_order": 0.40948638268222237,
           "numerical": 9.887012964251888e-8,
           "orbits": 0.0,
+          "soft_modes": null,
           "total": 0.409486481552352,
           "zero_point_push": 6.242497295688075e-22
         },
@@ -220,6 +221,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
           "next_order": 0.41507812404087185,
           "numerical": 9.312649006196618e-8,
           "orbits": 0.0,
+          "soft_modes": null,
           "total": 0.41507821716736193,
           "zero_point_push": 1.4832388670386095e-21
         },

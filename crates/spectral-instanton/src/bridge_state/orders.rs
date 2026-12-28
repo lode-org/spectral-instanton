@@ -3,7 +3,7 @@
 
 use rgsafemath_core::exact_sum_f64;
 
-use super::ring::{ClosedPath, Ring, Surface};
+use super::ring::{ClosedPath, Ring, Smooth, Surface};
 use crate::error::SiError;
 use crate::linalg;
 
@@ -98,7 +98,7 @@ pub(crate) fn covariance<S: Surface>(
 
 /// The terms with two loops from the third and the fourth derivatives of the surfaces, at fixed
 /// times. Zero for quadratic surfaces.
-pub(crate) fn over_points<S: Surface>(
+pub(crate) fn over_points<S: Smooth>(
     ring: &Ring<'_, S>,
     pieces: &[usize],
     path: &ClosedPath,

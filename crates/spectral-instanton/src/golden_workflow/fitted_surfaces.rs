@@ -5,6 +5,8 @@
 //! mostly nearer than the crossing point. So both surfaces are fitted there by polynomials in the
 //! normal coordinates of the minimum, and the paths run on the polynomials.
 //!
+//! The order is four, and eight in the coordinates that change most on the way to the crossing.
+//!
 //! The coefficients have a normal prior, in units of the zero-point widths. That of order `p` has
 //! the size `w A kappa^(p - 2) / sqrt(p!)`, and the data set `A` and `kappa`. Orders above the last
 //! one count as noise that grows with the distance. The fit starts from a Hessian of each state at
@@ -19,14 +21,20 @@ use std::sync::Arc;
 
 use faer::c64;
 use rayon::prelude::*;
+use rgsafemath_core::ln_certified;
 
 use super::noise::Signs;
-use super::real_time::{ComplexSurface, Followed, RealTime, TimeIntegral, Unsure};
+use super::real_time::{ComplexSurface, Followed, RealTime, TimeIntegral, Unsure, INSTANTON, SUMMED};
 use crate::error::SiError;
 use crate::linalg;
 
-/// Order of the polynomials. The tests with 6 have the same errors for the same number of calls.
+/// Order of the polynomials, and that in the coordinates which change most towards the crossing. A
+/// curve in complex time goes far along these, and what the highest orders leave open is part of the
+/// error there.
 const ORDER: usize = 4;
+const HIGHER: usize = 8;
+/// Number of these coordinates.
+const LEADING: usize = 4;
 /// Largest number of vibrations of a molecule whose surfaces are fitted.
 pub(super) const MOST_MODES: usize = 12;
 /// Displacement of an atom for a Hessian from differences of gradients, in bohr.
@@ -39,11 +47,14 @@ const ENERGY_NOISE: f64 = 0.1;
 const ROUNDING: f64 = 1e-7;
 /// Size of the coefficients up to the second order, in the same unit.
 const HARMONIC: f64 = 20.0;
-/// Values of `A` and `kappa` that are tried, and how much less likely than the best ones the data
-/// may be with the largest of them.
-const SIZES: [f64; 5] = [0.12, 0.25, 0.5, 1.0, 2.0];
-const GROWTHS: (f64, f64, usize) = (0.04, 1.2, 14);
+/// `A` and `kappa` are tried on a grid of powers, and this is where it starts: the value at zero, the
+/// ratio of two neighbours, and the first and the last power. How much less likely than the best
+/// values the data may be with the largest ones that count.
+const SIZES: (f64, f64, [i32; 2]) = (0.5, 2.0, [-2, 2]);
+const GROWTHS: (f64, f64, [i32; 2]) = (1.2, 1.3, [-13, 0]);
 const LIKELY: f64 = 2.0;
+/// Times that the grid gets wider before the fit fails.
+const WIDER: usize = 40;
 /// Error of `ln k` by its derivatives along the paths where the draws start, and spread of the
 /// draws that is enough.
 const LINEAR_ERROR: f64 = 0.03;
@@ -53,6 +64,8 @@ const AGAIN: f64 = 1.4;
 /// Pairs of draws that choose a geometry, and those of the error.
 const PAIRS: usize = 8;
 const FINAL_PAIRS: usize = 16;
+/// Final draws that may be without the contour: one in sixteen of both draws of each pair.
+const FINAL_LOST: usize = 2 * FINAL_PAIRS / 16;
 /// Largest number of gradients for one temperature.
 const MOST_GRADIENTS: usize = 60;
 /// Gradients on each surface, besides those at the minimum, that a rate needs.
@@ -85,11 +98,13 @@ struct Monomials {
 }
 
 impl Monomials {
-    fn new(d: usize) -> Self {
+    /// `leads` says which coordinates have the orders up to [`HIGHER`].
+    fn new(leads: &[bool]) -> Self {
+        let d = leads.len();
         let mut powers: Vec<Vec<u8>> = vec![vec![0; d]];
         let mut parents = vec![(0, 0)];
         let mut first = 0;
-        for _ in 0..ORDER {
+        for order in 1..=HIGHER {
             let last = powers.len();
             for parent in first..last {
                 // One way to each monomial: the coordinates come in order.
@@ -97,6 +112,9 @@ impl Monomials {
                 for i in from..d {
                     let mut own = powers[parent].clone();
                     own[i] += 1;
+                    if order > ORDER && own.iter().zip(leads).any(|(n, leads)| *n > 0 && !leads) {
+                        continue;
+                    }
                     powers.push(own);
                     parents.push((parent, i));
                 }
@@ -253,14 +271,24 @@ fn log_quantum(x: f64) -> f64 {
     0.5 * x + (-(-x).exp()).ln_1p()
 }
 
+/// What the noise of a number by the orders above those of the fit depends on.
+struct Place {
+    /// Order of the derivative.
+    order: usize,
+    /// Squared distance from the minimum.
+    square: f64,
+    /// The part of it in the coordinates with the higher orders. Zero for a derivative by another
+    /// coordinate.
+    leading: f64,
+}
+
 /// The data of one surface and what they say about its coefficients.
 struct State {
     /// One row of the values of the monomials, or of their derivatives, for each number.
     rows: Vec<Vec<f64>>,
     values: Vec<f64>,
     noise: Vec<f64>,
-    /// Order of the derivative, and squared distance from the minimum.
-    places: Vec<(usize, f64)>,
+    places: Vec<Place>,
     /// Sums over the coefficients of one order, `rows prior^2 rows^T` without the part of `A` and
     /// `kappa`.
     shares: Vec<Vec<f64>>,
@@ -278,6 +306,17 @@ struct State {
 pub(super) struct Curvature {
     pub hessian: Vec<f64>,
     pub noise: f64,
+    /// Error of an entry that is no noise, over the root of the two diagonal entries.
+    pub share: f64,
+    /// The differences of gradients that it is made of. Without any it has the second derivatives.
+    pub differences: Vec<Difference>,
+}
+
+/// Half of the change of the gradient from `-by` to `by`, and how much of it the row of each
+/// coordinate has.
+pub(super) struct Difference {
+    pub by: Vec<f64>,
+    pub weights: Vec<f64>,
 }
 
 /// What an engine says at one geometry, in the normal coordinates.
@@ -293,7 +332,7 @@ impl State {
             values: Vec::new(),
             noise: Vec::new(),
             places: Vec::new(),
-            shares: vec![Vec::new(); ORDER + 1],
+            shares: vec![Vec::new(); HIGHER + 1],
             mean: Vec::new(),
             prior: Vec::new(),
             known: Vec::new(),
@@ -341,9 +380,63 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 /// Solution for a symmetric positive matrix, and half of the logarithm of its determinant.
 fn solve_positive(matrix: &[f64], right: &[f64]) -> Result<(Vec<f64>, f64), SiError> {
     let failed = |error| SiError::runtime(format!("the fit of the surfaces: {error:?}"));
-    let factor = linalg::factor_spd(matrix, right.len()).map_err(failed)?;
-    let solution = linalg::solve_spd(&factor, right).map_err(failed)?;
-    Ok((solution, 0.5 * factor.log_det()))
+    let n = right.len();
+    // With a diagonal of one the rounding is the same for large and for small numbers.
+    let sizes: Vec<f64> = matrix.iter().step_by(n + 1).map(|v| v.sqrt()).collect();
+    let mut scaled: Vec<f64> = (0..n * n)
+        .map(|k| matrix[k] / (sizes[k / n] * sizes[k % n]))
+        .collect();
+    let rounding = 10.0 * n as f64 * f64::EPSILON;
+    scaled
+        .iter_mut()
+        .step_by(n + 1)
+        .for_each(|v| *v += rounding);
+    let right: Vec<f64> = right.iter().zip(&sizes).map(|(v, s)| v / s).collect();
+    let factor = linalg::factor_spd(&scaled, n).map_err(failed)?;
+    let solution = linalg::solve_spd(&factor, &right).map_err(failed)?;
+    let solution = solution.iter().zip(&sizes).map(|(v, s)| v / s).collect();
+    let half_log: f64 = sizes.iter().map(|s| s.ln()).sum();
+    Ok((solution, 0.5 * factor.log_det() + half_log))
+}
+
+/// The largest `A` and `kappa` that are almost as likely as the best ones. The grid gets wider until
+/// all of the likely values are inside, because one on an edge says that the best can be outside.
+fn likely_sizes(
+    likelihood: impl Fn([f64; 2]) -> Result<f64, SiError> + Sync,
+) -> Result<[f64; 2], SiError> {
+    let axes = [SIZES, GROWTHS];
+    let sizes = |place: &[i32; 2]| [0, 1].map(|k| axes[k].0 * axes[k].1.powi(place[k]));
+    let mut ends = axes.map(|(.., ends)| ends);
+    let mut found: Vec<([i32; 2], f64)> = Vec::new();
+    for _ in 0..WIDER {
+        let [first, second] = ends.map(|[low, high]| low..=high);
+        let places = first.flat_map(|a| second.clone().map(move |b| [a, b]));
+        let new: Vec<_> = places
+            .filter(|place| found.iter().all(|(known, _)| known != place))
+            .collect();
+        let new = new
+            .par_iter()
+            .map(|place| Ok((*place, likelihood(sizes(place))?)));
+        found.extend(new.collect::<Result<Vec<_>, SiError>>()?);
+        let best = (found.iter()).fold(f64::MIN, |best, (_, value)| best.max(*value));
+        let likely = || found.iter().filter(|(_, value)| *value > best - LIKELY);
+        let mut wider = ends;
+        for (k, [low, high]) in ends.into_iter().enumerate() {
+            wider[k][0] -= i32::from(likely().any(|(place, _)| place[k] == low));
+            wider[k][1] += i32::from(likely().any(|(place, _)| place[k] == high));
+        }
+        if wider == ends {
+            let fourth = |[size, growth]: [f64; 2]| size * growth.powi(2);
+            return likely()
+                .map(|(place, _)| sizes(place))
+                .max_by(|a, b| fourth(*a).total_cmp(&fourth(*b)))
+                .ok_or_else(|| SiError::runtime("the surfaces of the engine have no fit"));
+        }
+        ends = wider;
+    }
+    Err(SiError::runtime(
+        "the coefficients of the surfaces of the engine have no likely size",
+    ))
 }
 
 /// The rate on the fitted surfaces.
@@ -355,6 +448,8 @@ pub(super) struct FittedRate {
     pub spread: f64,
     /// Miss of the last geometries over its expected size.
     pub miss: f64,
+    /// Whether too many of the surfaces next to the fit lose the contour for `spread` to say much.
+    pub contour_is_lost: bool,
     /// Mean of the hop in the normal coordinates.
     pub hop: Vec<f64>,
 }
@@ -362,7 +457,12 @@ pub(super) struct FittedRate {
 impl FittedRate {
     /// Part of the error of `ln k` that comes from the fit.
     pub fn fit_error(&self) -> f64 {
-        2.0 * self.spread * self.miss.max(1.0)
+        // Two integrals that differ by less than their sums over the time are the same.
+        let own = 2.0 * (self.spread * self.miss.max(1.0) + SUMMED);
+        match self.contour_is_lost {
+            true => own.max(ln_certified(INSTANTON)),
+            false => own,
+        }
     }
 }
 
@@ -382,6 +482,8 @@ pub(super) struct FittedSurfaces {
     masses: Vec<f64>,
     /// Distance that the atoms move for one zero-point width, for each coordinate in bohr.
     lengths: Vec<f64>,
+    /// Which coordinates have the orders above four.
+    leads: Vec<bool>,
     /// Size of the coefficients without `A` and `kappa`.
     sizes: Vec<f64>,
     noise: f64,
@@ -410,7 +512,7 @@ struct Paths {
 
 impl Paths {
     fn log(&self) -> f64 {
-        self.integral.log - self.log_partition
+        self.integral.followed_log() - self.log_partition
     }
 }
 
@@ -432,15 +534,22 @@ impl Draws {
 
     fn spread(&self) -> f64 {
         let known: Vec<f64> = self.changes.iter().flatten().flatten().copied().collect();
-        (dot(&known, &known) / known.len() as f64).sqrt()
+        match known.len() {
+            0 => f64::INFINITY,
+            count => (dot(&known, &known) / count as f64).sqrt(),
+        }
     }
 }
 
 impl FittedSurfaces {
     /// `noise` is that of a component of a force, `lengths` has the distance that all atoms move for
-    /// one zero-point width.
-    pub fn new(frequencies: Vec<f64>, lengths: Vec<f64>, noise: f64) -> Self {
-        let monomials = Arc::new(Monomials::new(frequencies.len()));
+    /// one zero-point width, `towards` that of the crossing point in these widths.
+    pub fn new(frequencies: Vec<f64>, lengths: Vec<f64>, noise: f64, towards: &[f64]) -> Self {
+        let mut order: Vec<usize> = (0..frequencies.len()).collect();
+        order.sort_by(|a, b| towards[*b].abs().total_cmp(&towards[*a].abs()));
+        let mut leads = vec![false; frequencies.len()];
+        order.iter().take(LEADING).for_each(|k| leads[*k] = true);
+        let monomials = Arc::new(Monomials::new(&leads));
         let fastest = frequencies.iter().fold(0.0_f64, |most, w| most.max(*w));
         let stiffest = frequencies.iter().position(|w| *w == fastest).unwrap_or(0);
         // A coordinate whose atoms move farther has larger high orders in its own width.
@@ -462,6 +571,7 @@ impl FittedSurfaces {
             sizes,
             noise,
             states: [State::new(), State::new()],
+            leads,
             misses: Vec::new(),
             random: Signs::new(4),
         }
@@ -492,8 +602,14 @@ impl FittedSurfaces {
         self.add(0, &origin, &Measured { energy, gradient }, Some(&curvature))?;
         let (energy, gradient) = engine.at(1, &origin)?;
         let mut hessian = vec![0.0; d * d];
+        let mut differences = Vec::new();
         for (i, length) in self.lengths.iter().enumerate() {
             let step = STEP / length;
+            let along = |size: f64| (0..d).map(|k| if k == i { size } else { 0.0 }).collect();
+            differences.push(Difference {
+                by: along(step),
+                weights: along(1.0 / step),
+            });
             let mut slope = |step: f64| -> Result<Vec<f64>, SiError> {
                 let mut x = origin.clone();
                 x[i] = step;
@@ -508,6 +624,8 @@ impl FittedSurfaces {
         let curvature = Curvature {
             hessian,
             noise: DIFFERENCED * self.noise / STEP,
+            share: 0.0,
+            differences,
         };
         self.add(1, &origin, &Measured { energy, gradient }, Some(&curvature))
     }
@@ -553,27 +671,72 @@ impl FittedSurfaces {
         if let Some(curvature) = curvature {
             let places = d + 1..self.monomials.powers.len();
             let second = places.take_while(|k| self.monomials.order(*k) == 2);
+            let measured = self.differenced(&curvature.differences);
             for place in second {
-                rows.extend(self.rows(x, place..place + 1));
                 let (parent, j) = self.monomials.parents[place];
                 let (_, i) = self.monomials.parents[parent];
+                rows.push(match measured.is_empty() {
+                    true => self.rows(x, place..place + 1).concat(),
+                    false => {
+                        let both = measured[i * d + j].iter().zip(&measured[j * d + i]);
+                        both.map(|(a, b)| 0.5 * (a + b)).collect()
+                    }
+                });
                 values.push(curvature.hessian[i * d + j]);
-                noise.push(curvature.noise * self.lengths[i] * self.lengths[j]);
+                let size = curvature.hessian[i * d + i] * curvature.hessian[j * d + j];
+                let left = curvature.share * size.abs().sqrt();
+                noise.push((curvature.noise * self.lengths[i] * self.lengths[j]).hypot(left));
             }
         } else {
             self.states[state].geometries += 1;
         }
         let far = self.lengths[self.stiffest()];
-        let square = x.iter().zip(&self.lengths);
-        let square: f64 = square.map(|(x, l)| (x * l / far).powi(2)).sum();
-        let orders = (0..rows.len()).map(|k| self.monomials.order(k));
-        let places: Vec<_> = orders.map(|order| (order, square)).collect();
+        let squares = x.iter().zip(&self.lengths);
+        let squares: Vec<f64> = squares.map(|(x, l)| (x * l / far).powi(2)).collect();
+        let square = squares.iter().sum();
+        let along = squares.iter().zip(&self.leads);
+        let leading: f64 = along.filter(|(_, leads)| **leads).map(|(x, _)| x).sum();
+        let place = |k: usize| {
+            let mut by = self.monomials.powers[k].iter().zip(&self.leads);
+            Place {
+                order: self.monomials.order(k),
+                square,
+                leading: match by.all(|(n, leads)| *n == 0 || *leads) {
+                    true => leading,
+                    false => 0.0,
+                },
+            }
+        };
+        let places: Vec<_> = (0..rows.len()).map(place).collect();
         let own = &mut self.states[state];
         own.values.extend(values);
         own.noise.extend(noise);
         own.places.extend(places);
         own.rows.extend(rows);
         self.fit(state)
+    }
+
+    /// What a Hessian from differences has at each place, as rows of the monomials. The change of
+    /// the gradient over a finite step has the orders above the second one too.
+    fn differenced(&self, differences: &[Difference]) -> Vec<Vec<f64>> {
+        let d = self.d();
+        if differences.is_empty() {
+            return Vec::new();
+        }
+        let mut sums = vec![vec![0.0; self.sizes.len()]; d * d];
+        for Difference { by, weights } in differences {
+            let back: Vec<f64> = by.iter().map(|x| -x).collect();
+            let [up, down] = [by, &back].map(|x| self.rows(x, 1..d + 1));
+            for (i, (up, down)) in up.iter().zip(&down).enumerate() {
+                for (j, weight) in weights.iter().enumerate() {
+                    let sum = sums[i * d + j].iter_mut();
+                    let change = up.iter().zip(down);
+                    sum.zip(change)
+                        .for_each(|(sum, (up, down))| *sum += 0.5 * weight * (up - down));
+                }
+            }
+        }
+        sums
     }
 
     fn stiffest(&self) -> usize {
@@ -592,15 +755,21 @@ impl FittedSurfaces {
         }
     }
 
-    /// Variance of each number by the noise, by rounding and by the first order above the last one.
+    /// Variance of each number by the noise, by rounding and by the first orders that the fit does
+    /// not have.
     fn variances(&self, state: &State, sizes: [f64; 2]) -> Vec<f64> {
-        let above = ORDER + 1;
         let fastest = self.fastest();
-        let next = fastest * Self::scale(above, sizes);
-        let of = |((order, square), noise): (&(usize, f64), &f64)| {
-            let falling: f64 = (0..*order).map(|k| (above - k) as f64).product();
-            let distance = square.max(1e-30).sqrt().powi((above - order) as i32);
-            noise.powi(2) + (ROUNDING * fastest).powi(2) + (next * falling * distance).powi(2)
+        let next = [ORDER + 1, HIGHER + 1].map(|above| fastest * Self::scale(above, sizes));
+        let of = |(place, noise): (&Place, &f64)| {
+            let part = |above: usize, square: f64| {
+                let falling: f64 = (0..place.order).map(|k| (above - k) as f64).product();
+                falling.powi(2) * square.powi((above - place.order) as i32)
+            };
+            let missing = part(ORDER + 1, place.square) - part(ORDER + 1, place.leading);
+            noise.powi(2)
+                + (ROUNDING * fastest).powi(2)
+                + next[0].powi(2) * missing.max(0.0)
+                + next[1].powi(2) * part(HIGHER + 1, place.leading)
         };
         state.places.iter().zip(&state.noise).map(of).collect()
     }
@@ -610,43 +779,24 @@ impl FittedSurfaces {
         self.extend_shares(state);
         let own = &self.states[state];
         let n = own.values.len();
-        let (low, high, count) = GROWTHS;
-        let growths = (0..count).map(|k| low * (high / low).powf(k as f64 / (count - 1) as f64));
-        let tried: Vec<[f64; 2]> = growths
-            .flat_map(|growth| SIZES.map(|size| [size, growth]))
-            .collect();
-        let likelihood = |sizes: &[f64; 2]| -> Result<f64, SiError> {
+        let likelihood = |sizes: [f64; 2]| -> Result<f64, SiError> {
             let mut matrix = vec![0.0; n * n];
             for (order, share) in own.shares.iter().enumerate() {
-                let scale = Self::scale(order, *sizes).powi(2);
+                let scale = Self::scale(order, sizes).powi(2);
                 matrix
                     .iter_mut()
                     .zip(share)
                     .for_each(|(sum, part)| *sum += scale * part);
             }
-            for (k, variance) in self.variances(own, *sizes).iter().enumerate() {
+            for (k, variance) in self.variances(own, sizes).iter().enumerate() {
                 matrix[k * n + k] += variance;
             }
-            let trace: f64 = matrix.iter().step_by(n + 1).sum();
-            matrix
-                .iter_mut()
-                .step_by(n + 1)
-                .for_each(|v| *v += 1e-14 * trace / n as f64);
             let (solved, half_log) = solve_positive(&matrix, &own.values)?;
             let [size, growth] = sizes;
             let hyper = ((growth / 0.3).ln() / 0.7).powi(2) + ((size / 0.5).ln() / 0.7).powi(2);
             Ok(-0.5 * dot(&own.values, &solved) - half_log - 0.5 * hyper)
         };
-        let found: Vec<f64> = tried.par_iter().map(likelihood).collect::<Result<_, _>>()?;
-        let best = found.iter().fold(f64::MIN, |best, value| best.max(*value));
-        let fourth = |[size, growth]: &[f64; 2]| size * growth.powi(2);
-        let sizes = tried
-            .iter()
-            .zip(&found)
-            .filter(|(_, value)| **value > best - LIKELY)
-            .map(|(sizes, _)| *sizes)
-            .max_by(|a, b| fourth(a).total_cmp(&fourth(b)))
-            .ok_or_else(|| SiError::runtime("the surfaces of the engine have no fit"))?;
+        let sizes = likely_sizes(likelihood)?;
         let prior: Vec<f64> = (self.sizes.iter().enumerate())
             .map(|(k, size)| size * Self::scale(self.monomials.order(k), sizes))
             .collect();
@@ -690,7 +840,7 @@ impl FittedSurfaces {
     fn extend_shares(&mut self, state: usize) {
         let own = &mut self.states[state];
         let n = own.rows.len();
-        for order in 0..=ORDER {
+        for order in 0..=HIGHER {
             let places: Vec<usize> = (0..self.sizes.len())
                 .filter(|k| self.monomials.order(*k) == order)
                 .collect();
@@ -825,7 +975,7 @@ impl FittedSurfaces {
             let placed = self.placed(coefficients, beta).ok()?;
             let again = |time: &RealTime<'_>| Ok(time.again(&paths.integral.followed));
             let found = self.on(&placed, beta, coupling, again).ok()??;
-            Some(found.log - placed.log_partition - paths.log())
+            Some(found.followed_log() - placed.log_partition - paths.log())
         };
         let changes = numbers
             .par_iter()
@@ -936,16 +1086,16 @@ impl FittedSurfaces {
         both.into_iter().map(|(point, _)| point).collect()
     }
 
-    /// Takes the first of the geometries that the engine can do.
+    /// Takes the first of the geometries that the engine can do, and gives its place.
     fn measure(
         &mut self,
         engine: &mut impl Engine,
-        geometries: Vec<(usize, Vec<f64>)>,
-    ) -> Result<(), SiError> {
+        geometries: impl IntoIterator<Item = (usize, Vec<f64>)>,
+    ) -> Result<usize, SiError> {
         /// Failures of an engine in a row that are no accident.
         const FAILURES: usize = 4;
         let mut failure = SiError::runtime("the fit of the surfaces has no geometry to go on");
-        for (state, x) in geometries.into_iter().take(FAILURES) {
+        for (place, (state, x)) in geometries.into_iter().take(FAILURES).enumerate() {
             let (energy, gradient) = match engine.at(state, &x) {
                 Ok(found) => found,
                 Err(error) => {
@@ -965,7 +1115,8 @@ impl FittedSurfaces {
             let (solved, _) = solve_positive(&self.expected(&spreads), &misses)?;
             self.misses
                 .push(dot(&misses, &solved) / misses.len() as f64);
-            return self.add(state, &x, &Measured { energy, gradient }, None);
+            self.add(state, &x, &Measured { energy, gradient }, None)?;
+            return Ok(place);
         }
         Err(failure)
     }
@@ -988,6 +1139,8 @@ impl FittedSurfaces {
     ) -> Result<Option<FittedRate>, Unsure> {
         let mut followed: Option<Followed> = None;
         let mut without = 0;
+        // Number of the steps from the minimum that were tried.
+        let mut stepped = 0;
         let mut failure = None;
         // Number of gradients when the spread was small for the first time.
         let mut held = None;
@@ -1008,9 +1161,13 @@ impl FittedSurfaces {
                     return failure.map_or(Ok(None), Err);
                 }
                 // A step along each coordinate, on both surfaces and in both directions.
-                let mut x = vec![0.0; self.d()];
-                x[n / 4 % self.d()] = if n / 2 % 2 == 0 { 1.2 } else { -1.2 };
-                self.measure(engine, vec![(n % 2, x)])?;
+                let d = self.d();
+                let steps = (stepped..).map(|k| {
+                    let mut x = vec![0.0; d];
+                    x[k / 4 % d] = if k / 2 % 2 == 0 { 1.2 } else { -1.2 };
+                    (k % 2, x)
+                });
+                stepped += self.measure(engine, steps)? + 1;
                 continue;
             };
             followed = Some(paths.integral.followed.clone());
@@ -1043,21 +1200,24 @@ impl FittedSurfaces {
                             continue;
                         }
                     };
-                    let same = (new.log() - paths.log()).abs() < SAME_CONTOUR;
+                    let same = (new.integral.followed).is_followed_like(&paths.integral.followed)
+                        && (new.log() - paths.log()).abs() < SAME_CONTOUR;
                     paths = new;
                     followed = Some(paths.integral.followed.clone());
                     let again = self.draws(&paths, FINAL_PAIRS, beta, coupling);
                     let done =
-                        same && again.spread() < AGAIN * SPREAD && again.lost() <= FINAL_PAIRS / 8;
+                        same && again.spread() < AGAIN * SPREAD && again.lost() <= FINAL_LOST;
                     if done && held.is_none() {
                         held = Some(n);
                     }
+                    if last && again.lost() == 2 * FINAL_PAIRS {
+                        let reason = "no surface next to the last ones has the contour of the \
+                                      integral over real time";
+                        return Err(paths.integral.unsure(reason).less(paths.log_partition));
+                    }
                     if last || (done && self.miss() < MISS) {
-                        let spread = if same {
-                            own.spread().max(again.spread())
-                        } else {
-                            again.spread()
-                        };
+                        let own = Some(own.spread()).filter(|own| same && own.is_finite());
+                        let spread = again.spread().max(own.unwrap_or(0.0));
                         let hop = paths.integral.hop.iter().zip(&paths.minimum);
                         return Ok(Some(FittedRate {
                             hop: hop.map(|(x, by)| x + by).collect(),
@@ -1065,6 +1225,7 @@ impl FittedSurfaces {
                             integral: paths.integral,
                             spread,
                             miss: self.miss(),
+                            contour_is_lost: again.lost() > FINAL_LOST,
                         }));
                     }
                 }
@@ -1110,7 +1271,7 @@ mod tests {
 
     #[test]
     fn derivatives_are_those_of_the_polynomial() {
-        let monomials = Arc::new(Monomials::new(2));
+        let monomials = Arc::new(Monomials::new(&[true; 2]));
         // 3 x^2 y^2 - 2 x y + y^3 at (1 + i, 2)
         let own = polynomial(
             &monomials,
@@ -1130,6 +1291,115 @@ mod tests {
         near(shifted.derivatives(&moved, 0..1)[0][0], found[0][0]);
     }
 
+    #[test]
+    fn a_hessian_from_differences_has_the_fourth_order_too() {
+        let towards = [1.0, 0.0];
+        let surfaces = FittedSurfaces::new(vec![0.01; 2], vec![0.1; 2], 1e-9, &towards);
+        let own = polynomial(
+            &surfaces.monomials,
+            &[(&[2, 0], 2.0), (&[1, 1], 0.3), (&[0, 2], 1.0)],
+        );
+        let curved = polynomial(
+            &surfaces.monomials,
+            &[
+                (&[2, 0], 2.0),
+                (&[1, 1], 0.3),
+                (&[0, 2], 1.0),
+                (&[4, 0], 5.0),
+                (&[1, 3], 0.7),
+            ],
+        );
+        // Steps of two atoms that are no steps along the coordinates.
+        let differences = [[0.06_f64, 0.08_f64], [-0.08, 0.06]].map(|by| Difference {
+            by: by.to_vec(),
+            weights: by.map(|x| x / 0.01).to_vec(),
+        });
+        let mut hessian = [0.0; 4];
+        for Difference { by, weights } in &differences {
+            let back = by.iter().map(|x| -x).collect::<Vec<_>>();
+            let [up, down] = [by, &back].map(|x| curved.slopes(x)[0].clone());
+            for (k, entry) in hessian.iter_mut().enumerate() {
+                *entry += 0.5 * weights[k % 2] * (up[k / 2] - down[k / 2]);
+            }
+        }
+        let rows = surfaces.differenced(&differences);
+        for (row, entry) in rows.iter().zip(hessian) {
+            let found = dot(row, &curved.coefficients);
+            assert!((found - entry).abs() < 1e-12, "{found} is not {entry}");
+        }
+        // The second derivatives are far from it.
+        let second = own.slopes(&[0.0, 0.0])[1][0];
+        assert!((hessian[0] - second).abs() > 0.1);
+    }
+
+    #[test]
+    fn a_likely_size_on_the_edge_makes_the_grid_wider() {
+        for [size, growth] in [[0.01_f64, 0.002_f64], [0.5, 0.3], [30.0, 6.0]] {
+            let found = likely_sizes(|tried| {
+                let away = [(tried[0] / size).ln(), (tried[1] / growth).ln()];
+                Ok(-2.0 * dot(&away, &away))
+            });
+            let [a, b] = found.expect("the likelihood has a maximum");
+            // Two less than the largest likelihood is a factor of e away.
+            assert!((a / size).ln().abs() < 1.0, "{a} is far from {size}");
+            assert!((b / growth).ln().abs() < 1.0, "{b} is far from {growth}");
+            assert!(a * b * b >= 0.9 * size * growth * growth);
+        }
+        for side in [-1.0, 1.0] {
+            let found = likely_sizes(|tried| Ok(side * tried[1].ln()));
+            assert!(found.is_err(), "{found:?} is on the edge");
+        }
+    }
+
+    /// An engine that has no energy at a coordinate above one.
+    struct Partial(Known);
+
+    impl Engine for Partial {
+        fn at(&mut self, state: usize, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+            if x[0] > 1.0 {
+                return Err(SiError::runtime("no convergence"));
+            }
+            self.0.at(state, x)
+        }
+    }
+
+    #[test]
+    fn the_next_geometry_takes_the_place_of_one_that_fails() {
+        let monomials = Arc::new(Monomials::new(&[true]));
+        let well = polynomial(&monomials, &[(&[2], 0.002)]);
+        let line = polynomial(&monomials, &[(&[1], -0.01)]);
+        let [_, hessian] = well.slopes(&[0.0]);
+        let states = [well, line];
+        let mut engine = Partial(Known { states, calls: 0 });
+        let mut surfaces = FittedSurfaces::new(vec![0.008], vec![0.2], 0.0, &[-2.0]);
+        let curvature = Curvature {
+            hessian,
+            noise: 0.0,
+            share: 0.0,
+            differences: Vec::new(),
+        };
+        let reactant = (0.0, vec![0.0], curvature);
+        surfaces.start(&mut engine, reactant).unwrap();
+        let steps = [1.2, 1.2, -1.2, 0.5].map(|x| (0, vec![x]));
+        let before = surfaces.geometries();
+        assert_eq!(surfaces.measure(&mut engine, steps.clone()).unwrap(), 2);
+        assert_eq!(surfaces.geometries(), before + 1);
+        assert!(surfaces
+            .measure(&mut engine, steps[..2].iter().cloned())
+            .is_err());
+    }
+
+    #[test]
+    fn a_spread_without_any_draw_is_not_zero() {
+        let mut draws = Draws {
+            numbers: Vec::new(),
+            changes: vec![[None, None]; 4],
+        };
+        assert_eq!((draws.lost(), draws.spread()), (8, f64::INFINITY));
+        draws.changes[1] = [Some(0.1), None];
+        assert_eq!((draws.lost(), draws.spread()), (7, 0.1));
+    }
+
     /// The bond gets wider towards the crossing, and a second vibration follows it.
     #[test]
     fn the_error_of_the_fit_holds_the_rate_of_the_surfaces_themselves() {
@@ -1138,7 +1408,7 @@ mod tests {
         const NOISE: f64 = 3e-6;
         let (mass, stiff, soft) = (1836.0, 0.0067, 0.004);
         let lengths = [stiff, soft].map(|w: f64| (2.0 * mass * w).sqrt().recip());
-        let monomials = Arc::new(Monomials::new(2));
+        let monomials = Arc::new(Monomials::new(&[true; 2]));
         let [a, b] = lengths;
         let well = polynomial(
             &monomials,
@@ -1160,7 +1430,8 @@ mod tests {
             ],
         );
         let exact = {
-            let surfaces = FittedSurfaces::new(vec![stiff, soft], lengths.to_vec(), NOISE);
+            let surfaces =
+                FittedSurfaces::new(vec![stiff, soft], lengths.to_vec(), NOISE, &[-3.0, 0.0]);
             let coefficients = [&well, &line].map(|own| own.coefficients.clone());
             let placed = surfaces.placed(coefficients, BETA).unwrap();
             let integral = surfaces.on(&placed, BETA, COUPLING, |time| time.integral());
@@ -1172,10 +1443,13 @@ mod tests {
             states: [well, line],
             calls: 0,
         };
-        let mut surfaces = FittedSurfaces::new(vec![stiff, soft], lengths.to_vec(), NOISE);
+        let mut surfaces =
+            FittedSurfaces::new(vec![stiff, soft], lengths.to_vec(), NOISE, &[-3.0, 0.0]);
         let curvature = Curvature {
             hessian,
             noise: DIFFERENCED * NOISE / STEP,
+            share: 0.0,
+            differences: Vec::new(),
         };
         let reactant = (0.0, vec![0.0; 2], curvature);
         surfaces.start(&mut engine, reactant).unwrap();

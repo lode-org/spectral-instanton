@@ -31,7 +31,7 @@ use super::fixed_energy::{
 use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
 };
-use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
+use super::noise::{bar_from_samples, deviation_of, noise_bar, HessianNoise, Signs, DIRECTIONS, DRAWS};
 use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
 use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
@@ -2335,9 +2335,9 @@ impl Molecule {
                     flux.take_noise_out(along, harmonic)
                 });
                 let minimum = self.deviation_at_energy(*above, rotation, flux.at.beta)?;
-                let noise = along
-                    .zip(minimum)
-                    .map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
+                let noise = along.zip(minimum).map(|(along, minimum)| {
+                    bar_from_samples(DIRECTIONS, &[flux.at.noise(along), minimum])
+                });
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
                 let mut solved = Solved {
@@ -3971,7 +3971,8 @@ impl<'a> Channel<'a> {
         let noise = zero_point.map(|deviation| {
             let of_slopes =
                 noise_bar(&[self.deviation_by_slopes(&bond, &found, |b| on(b, energy))]);
-            blue_norm2(&[change(noise_bar(&[deviation])), of_slopes])
+            let of_minimum = change(bar_from_samples(DIRECTIONS, &[deviation]));
+            blue_norm2(&[of_minimum, of_slopes])
         });
         let remainder = found.error - known;
         let parts = [remainder, loose, change(molecule.zero_point_noise())];

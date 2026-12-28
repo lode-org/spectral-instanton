@@ -3635,7 +3635,7 @@ mod tests {
     use crate::spin_boson::log_vibrational_partition;
     use crate::workflow::EngineEval;
 
-    const LIGHT: f64 = 1.007_825_03;
+    pub(super) const LIGHT: f64 = 1.007_825_03;
     const HEAVY: f64 = 2.014_101_78;
     const PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
 
@@ -3701,7 +3701,7 @@ mod tests {
         })
     }
 
-    fn pyramid(hydrogen: [f64; 3], engines: bool) -> Molecule {
+    pub(super) fn pyramid(hydrogen: [f64; 3], engines: bool) -> Molecule {
         let [minimum, reactant, product] = ["minimum", "reactant", "product"].map(shipped);
         let engine = |product: bool| {
             let surface: EngineEval = Box::new(move |x: &[f64]| Ok(springs(x, product)));
@@ -4566,13 +4566,7 @@ mod tests {
     }
 
     /// Only the measurement of the noise asks for these products.
-    #[test]
-    fn a_failed_measurement_of_the_noise_leaves_the_rate_unconfirmed() {
-        let mut molecule = pyramid([LIGHT; 3], true);
-        let expected = molecule.thermal_row(4_000.0, 1e-4);
-        let at_energy = molecule.energy_row(9.0, None, 1e-4);
-        assert!(expected.noise_bar.is_none() && expected.ln_rate_error.is_some());
-        assert_eq!(expected.status, "ok");
+    pub(super) fn lose_the_noise(molecule: &mut Molecule) {
         let engines = molecule.engines.as_mut().unwrap();
         for state in &mut engines.states {
             let fail = |_: &[f64], _: &[f64]| Err(SiError::runtime("the engine gave no forces"));
@@ -4581,6 +4575,16 @@ mod tests {
         let points = ["minimum", "reactant"].map(|state| shipped(state).coordinates_bohr);
         engines.noise = EngineNoise::measure(&engines.states, &points[0], &points[1]);
         assert!(engines.noise.is_err());
+    }
+
+    #[test]
+    fn a_failed_measurement_of_the_noise_leaves_the_rate_unconfirmed() {
+        let mut molecule = pyramid([LIGHT; 3], true);
+        let expected = molecule.thermal_row(4_000.0, 1e-4);
+        let at_energy = molecule.energy_row(9.0, None, 1e-4);
+        assert!(expected.noise_bar.is_none() && expected.ln_rate_error.is_some());
+        assert_eq!(expected.status, "ok");
+        lose_the_noise(&mut molecule);
         let says_why = |text: &str| {
             text.contains("could not be measured, so no error")
                 && text.contains("the engine gave no forces")

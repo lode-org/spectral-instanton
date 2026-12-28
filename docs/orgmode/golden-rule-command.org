@@ -1133,7 +1133,7 @@ The path is the one between the reactant and the product. The bridge changes its
 | =status=                                | =ok=, =approximate= or =refused=, see above.                                               |
 | =rate_per_s=, =ln_rate=                 | The rate.                                                                                  |
 | =ln_rate_range=                         | Where the exact $\ln k$ is expected. An =approximate= row has a range that is not symmetric. |
-| =ln_rate_error=                         | Distance of =ln_rate= to the farther end of this range.                                    |
+| =ln_rate_error=                         | Distance of =ln_rate= to the farther end of this range. Both are =null= where the outer two states of a molecule alone have no error; =warning= then says why. |
 | =through_bridge_per_s=                  | The rate as if the bridge had no population.                                               |
 | =two_step_rate_per_s=                   | The rate of the two steps, with the way back.                                              |
 | =first_step_rate_per_s=                 | The first step alone.                                                                      |

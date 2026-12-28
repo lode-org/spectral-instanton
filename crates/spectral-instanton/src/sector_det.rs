@@ -8513,16 +8513,6 @@ where
                 });
             }
         }
-        if let Some(det) = fallback {
-            return prop.with_noise(det, &levels, tol);
-        }
-        if let Some(newest_level) = levels.last() {
-            for finer in FINER_COURSE {
-                if prop.pes.noise_is_open() {
-                    prop.expect_level(&newest_level.legs.refined(finer))?;
-                }
-            }
-        }
         let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
         let table = NoisyTable {
             levels: &levels,
@@ -8533,8 +8523,35 @@ where
             jumps: &jumps,
             coarse,
             expanded: options.fairgrieve_jepson,
-            last: true,
+            last: fallback.is_none(),
         };
+        if let Some(det) = fallback {
+            // Noise of the products shifts the node sums as an unresolved
+            // curvature does, but it has a limit of its own. A strict table
+            // would be refused for it.
+            let unclear = of_this_grid && more.is_empty() && !problem.precise && det.bar > tol;
+            let noisy = match unclear.then(|| prop.noisy_ratio(&table, &mut product_noise, tol)) {
+                None | Some(Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))) => None,
+                Some(noisy) => noisy?,
+            };
+            return match noisy {
+                Some(noisy) if noisy.bar < det.bar => Ok(noisy),
+                explained => {
+                    let mut det = prop.with_noise(det, &levels, tol)?;
+                    if explained.is_some() {
+                        det.noise = det.bar;
+                    }
+                    Ok(det)
+                }
+            };
+        }
+        if let Some(newest_level) = levels.last() {
+            for finer in FINER_COURSE {
+                if prop.pes.noise_is_open() {
+                    prop.expect_level(&newest_level.legs.refined(finer))?;
+                }
+            }
+        }
         if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
             within_noise_limit(det.levels, det.noise, options.noise_limit())?;
             return Ok(det);

@@ -1031,7 +1031,11 @@ impl StoppingBar {
             return;
         };
         self.target_met = Some(total <= target && status != NOISE_LIMITED);
-        self.above_target = above_target(target, total, formula, self, status);
+        let reason = above_target(target, total, formula, self, status);
+        // Noise of unknown size has left its own reason, also below the target.
+        if reason.is_some() || status != NOISE_LIMITED {
+            self.above_target = reason;
+        }
     }
 }
 
@@ -8628,6 +8632,15 @@ mod tests {
         assert!(row.stopping_bar.total.expect("a bar") >= 5.2e-7);
         assert_eq!(noisy.charge(None), Some(5.2e-7));
         assert_eq!(noisy.charge(Some(2.0e-6)), Some(2.0e-6));
+
+        // The bar can still be within the target of a `production` run.
+        let marked = row.stopping_bar.above_target.clone();
+        assert!(row.stopping_bar.total.expect("a bar") < 1.0e-4);
+        row.stopping_bar.compare(1.0e-4, row.formula, row.status);
+        assert_eq!(row.stopping_bar.above_target, marked);
+        let text = render(&report_of(row), OutputFormat::Text).expect("text");
+        assert!(text.contains("(noise-limited)"), "{text}");
+        assert!(text.contains(&marked.expect("a reason")), "{text}");
     }
 
     /// A row with only the uniform rate, from orbits that a colder and noisier

@@ -765,8 +765,8 @@ impl Reaction {
         })
     }
 
-    /// Compare the plain rate of each row with the one over the internal rotation
-    /// again, with the orbits that either counts.
+    /// Compare the plain rate of each row with the one over its soft mode again,
+    /// with the orbits that either counts.
     pub(super) fn settle_counts(
         &self,
         config: &WorkflowConfig,
@@ -774,9 +774,16 @@ impl Reaction {
         rows: &mut [RateRecord],
     ) {
         for row in rows {
-            if let (Some(own), Some(turned)) = self.own_counts(config, geometry, row) {
-                if own != turned {
-                    crossover::settle_counts(row, (turned / own).ln());
+            let (own, turned) = self.own_counts(config, geometry, row);
+            let integrated = match crossover::soft_formula(row) {
+                Some(Formula::RotationIntegrated) => turned,
+                // It holds every orbit around the straight one.
+                Some(_) => Some(1.0),
+                None => None,
+            };
+            if let (Some(own), Some(integrated)) = (own, integrated) {
+                if own != integrated {
+                    crossover::settle_counts(row, (integrated / own).ln());
                 }
             }
         }
@@ -870,9 +877,15 @@ impl Reaction {
                 (colder, colder.map_or(0.0, |count| count.ln().abs()))
             }
         };
+        // The bar of the plain rate holds its distance from the recommended one,
+        // without the counts.
+        let kappas = crossover::plain(row).zip(crossover::recommended(row));
+        let apart = kappas.map_or(0.0, |(plain, best)| plain.ln_kappa - best.ln_kappa);
+        let counts = (own.zip(recommended)).map_or(0.0, |(own, best)| (own / best).ln());
+        let farther = (apart + counts).abs() - apart.abs();
         Counted {
             orbits: [recommended, own],
-            bars: [bar, excess],
+            bars: [bar, excess + farther],
             soft_mirror_mode: soft_mirror_mode.filter(|excess| excess.is_finite()),
         }
     }

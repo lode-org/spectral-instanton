@@ -666,7 +666,9 @@ pub(super) fn shares_orbits(row: &RateRecord) -> bool {
 /// Finish the recommendation of a row whose integrals are done, and its warning.
 pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     if let Some(best) = row.recommended.take() {
+        let single = best.clone();
         let mut best = or_integrated(row, best, 0.0);
+        row.single = Some(single).filter(|single| single.formula != best.formula);
         let skipped = row.bend_estimate.as_ref().filter(|_| row.bend.is_none());
         let shift = skipped.and_then(|bend| bend.shift);
         if let (Formula::Plain, Some(shift)) = (best.formula, shift) {
@@ -686,11 +688,18 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
 /// Compare the rates of a settled row again, now that `counts` is known, see
 /// [`or_integrated`].
 pub(super) fn settle_counts(row: &mut RateRecord, counts: f64) {
-    let single = (row.recommended.as_ref())
-        .is_some_and(|best| matches!(best.formula, Formula::Plain | Formula::Uniform));
-    if let Some(best) = row.recommended.take_if(|_| single) {
-        row.recommended = Some(or_integrated(row, best, counts));
+    let is_single =
+        |best: &mut Recommendation| matches!(best.formula, Formula::Plain | Formula::Uniform);
+    let single = (row.single.take()).or_else(|| row.recommended.take_if(is_single));
+    if let Some(single) = single {
+        row.recommended = Some(or_integrated(row, single, counts));
     }
+}
+
+/// The formula of the integral over the soft mode of the row, whatever the row
+/// recommends.
+pub(super) fn soft_formula(row: &RateRecord) -> Option<Formula> {
+    over_soft_mode(row).map(|(formula, ..)| formula)
 }
 
 /// Put the error of the products and of the saddle into the bars of the uniform
@@ -700,9 +709,11 @@ fn charge_products(row: &mut RateRecord) {
         return;
     };
     let products = std::mem::take(&mut uniform.products);
-    let best = row.recommended.as_mut().map(|best| &mut best.bar);
+    let best = [&mut row.recommended, &mut row.single]
+        .into_iter()
+        .flatten();
     let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
-    for bar in bars.into_iter().chain(best).flatten() {
+    for bar in (bars.into_iter().chain(best.map(|best| &mut best.bar))).flatten() {
         *bar += products;
     }
 }
@@ -713,7 +724,10 @@ fn forget_bars(row: &mut RateRecord) {
     let Some(reason) = &row.stopping_bar.products_failure else {
         return;
     };
-    if let Some(best) = &mut row.recommended {
+    for best in [&mut row.recommended, &mut row.single]
+        .into_iter()
+        .flatten()
+    {
         best.bar = None;
     }
     let unknown = format!(
@@ -1338,6 +1352,39 @@ pub(super) mod tests {
         let soft = row.recommended.as_ref().unwrap();
         assert_eq!(soft.formula, Formula::BendIntegrated);
         assert!(soft.reason.contains("either counts"), "{}", soft.reason);
+    }
+
+    #[test]
+    fn an_integral_over_both_images_does_not_replace_the_rate_it_agrees_with() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [300.0]
+                [system]
+                name = "turn"
+                molecule = true
+                [pes]
+                kind = "cbe"
+                library = "libcbe.so"
+            "#,
+        )
+        .expect("config");
+        let both = 2.0_f64.ln();
+        for formula in [Formula::Plain, Formula::Uniform] {
+            let settled = |integrated| {
+                let mut row = row(80.0, integrated);
+                row.recommended = Some(best(formula, 80.0));
+                settle(&config, &mut row);
+                let first = row.recommended.as_ref().unwrap().formula;
+                assert_ne!(first, formula);
+                settle_counts(&mut row, -both);
+                (first, row.recommended.unwrap())
+            };
+            let (_, alike) = settled(80.0 + both);
+            assert_eq!((alike.formula, alike.ln_kappa), (formula, 80.0));
+            assert_eq!(alike.bar, best(formula, 80.0).bar);
+            let (first, apart) = settled(82.0);
+            assert_eq!((apart.formula, apart.ln_kappa), (first, 82.0));
+        }
     }
 
     #[test]

@@ -1171,7 +1171,7 @@ impl Molecule {
             Some(_) => minimum.clone(),
             None => harmonic_minimum(&minimum, &reactant.gradient, &reactant.hessian, &masses)?,
         };
-        let well = (&bottom[..], &reactant.hessian[..]);
+        let well = (&minimum[..], &bottom[..], &reactant.hessian[..]);
         let crossings = equivalent_crossings(&elements, masses_amu, well, &crossing)?;
         let mut molecule = Self {
             elements,
@@ -1816,6 +1816,23 @@ impl Molecule {
         Some(exact_sum_f64(&rates) / exact_sum_f64(&exact))
     }
 
+    /// Rate of all crossings over that of those which the minimum has for certain. Isotopes have
+    /// rates of their own, so this is not the ratio of the counts. Infinite when only the others
+    /// have an open product.
+    fn excess_of_symmetry(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> f64 {
+        let channels = solved.iter().flatten().zip(&self.crossings.kinds);
+        let open: Vec<(f64, &EquivalentCrossings)> = channels
+            .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?.log, kind)))
+            .collect();
+        let largest = open.iter().fold(f64::MIN, |most, (log, _)| most.max(*log));
+        let rate = |count: fn(&EquivalentCrossings) -> usize| {
+            let rates = open.iter();
+            let rates = rates.map(|(log, kind)| count(kind) as f64 * exp_certified(log - largest));
+            exact_sum_f64(&rates.collect::<Vec<_>>())
+        };
+        rate(|kind| kind.count) / rate(|kind| kind.certain)
+    }
+
     /// What makes the rate of a row less certain than its status says.
     fn warning(
         &self,
@@ -1963,14 +1980,29 @@ impl Molecule {
                 ));
             }
         }
-        if let Some(minimum) = self.crossings.undecided_minimum {
-            warnings.push(format!(
-                "an image of the minimum is {:.1} kcal/mol higher on its harmonic surface and \
-                 counts as the same one: if the minimum is not symmetric, the rate is up to {:.0} \
-                 times too large",
-                minimum.energy / KCAL_MOL,
-                minimum.excess.ceil()
-            ));
+        if let Some(energy) = self.crossings.undecided_minimum {
+            let doubt = if energy.is_finite() {
+                format!(
+                    "an image of the minimum is {:.1} kcal/mol higher on its harmonic surface and \
+                     counts as the same one",
+                    energy / KCAL_MOL
+                )
+            } else {
+                "the structure in the file of the minimum is symmetric and counts as such, but the \
+                 minimum of its harmonic surface is not"
+                    .to_string()
+            };
+            let excess = self.excess_of_symmetry(solved);
+            let error = if excess.is_finite() {
+                // Rounded up, but not for the rounding error of the sums.
+                let excess = (10.0 * excess - 1e-6).ceil() / 10.0;
+                format!("the rate is up to {excess} times too large")
+            } else {
+                "the molecule may have no rate, because the crossings that are left have a closed \
+                 product"
+                    .to_string()
+            };
+            warnings.push(format!("{doubt}: if the minimum is not symmetric, {error}"));
         }
         joined(warnings)
     }
@@ -4058,17 +4090,12 @@ mod tests {
         assert_eq!(row(0.1), (1, None));
     }
 
-    /// The structure is on the harmonic surface of the symmetric minimum, 0.8 kcal/mol above it.
+    /// The deuterium atom is on the long bond, so only the crossing where it leaves is certain. The
+    /// light atoms are faster: the rate falls by more than the count.
     #[test]
-    fn a_structure_beside_a_symmetric_minimum_keeps_all_crossings() {
+    fn the_warning_of_a_minimum_in_doubt_has_the_rates_of_the_isotopes() {
         let mut minimum = shipped("minimum");
-        let mut step = vec![0.0; 12];
-        step[3] = 0.088;
-        let rows = minimum.hessian_hartree_bohr2.chunks_exact(12);
-        minimum.gradient_hartree_bohr = rows.map(|row| exact_dot_f64(row, &step)).collect();
-        let energy = 0.5 * exact_dot_f64(&minimum.gradient_hartree_bohr, &step);
-        assert!((0.8..1.0).contains(&(energy / KCAL_MOL)), "{energy}");
-        minimum.coordinates_bohr[3] += step[3];
+        minimum.coordinates_bohr[3] += 0.05;
         let [reactant, product] = ["reactant", "product"].map(shipped);
         let at_minimum = (
             minimum.elements.clone(),
@@ -4080,12 +4107,64 @@ mod tests {
             reactant.coordinates_bohr.clone(),
             [reactant, product].map(State::of_point),
         );
-        let masses = [14.003_074, LIGHT, LIGHT, LIGHT];
-        let crossings = Molecule::new(&masses, at_minimum, at_crossing, None)
-            .unwrap()
-            .crossings;
-        assert_eq!(crossings.kinds[0].count, 3);
-        assert_eq!(crossings.undecided_minimum, None);
+        let masses = [14.003_074, HEAVY, LIGHT, LIGHT];
+        let molecule = Molecule::new(&masses, at_minimum, at_crossing, None).unwrap();
+        let counts: Vec<_> = (molecule.crossings.kinds.iter())
+            .map(|kind| (kind.masses[1], kind.count, kind.certain))
+            .collect();
+        assert_eq!(counts, [(HEAVY, 1, 1), (LIGHT, 2, 0)]);
+        let row = molecule.thermal_row(600.0, 1e-4);
+        let certain = row.channels.unwrap()[0].rate_per_s.unwrap();
+        let excess = row.rate_per_s.unwrap() / certain;
+        assert!(excess > 3.1, "{excess}");
+        let warning = row.warning.unwrap();
+        let (_, factor) = warning
+            .split_once("not symmetric, the rate is up to ")
+            .unwrap();
+        let factor: f64 = factor.split_once(' ').unwrap().0.parse().unwrap();
+        assert!(
+            (0.0..=0.1).contains(&(factor - excess)),
+            "{warning} {excess}"
+        );
+    }
+
+    /// One bond is stretched in the structure of the file, in the minimum of its harmonic surface
+    /// 0.8 kcal/mol below it, or in both.
+    #[test]
+    fn a_structure_beside_its_minimum_has_the_crossings_of_the_more_symmetric_one() {
+        let row = |structure: f64, bottom: f64| {
+            let mut minimum = shipped("minimum");
+            let mut step = vec![0.0; 12];
+            step[3] = structure - bottom;
+            let rows = minimum.hessian_hartree_bohr2.chunks_exact(12);
+            minimum.gradient_hartree_bohr = rows.map(|row| exact_dot_f64(row, &step)).collect();
+            minimum.coordinates_bohr[3] += structure;
+            let [reactant, product] = ["reactant", "product"].map(shipped);
+            let at_minimum = (
+                minimum.elements.clone(),
+                minimum.coordinates_bohr.clone(),
+                State::of_point(minimum),
+            );
+            let at_crossing = (
+                reactant.elements.clone(),
+                reactant.coordinates_bohr.clone(),
+                [reactant, product].map(State::of_point),
+            );
+            let masses = [14.003_074, LIGHT, LIGHT, LIGHT];
+            let molecule = Molecule::new(&masses, at_minimum, at_crossing, None).unwrap();
+            let count = molecule.crossings.kinds[0].count;
+            let warning = molecule.thermal_row(8_000.0, 1e-4).warning;
+            (count, warning.unwrap_or_default())
+        };
+        for (structure, bottom, crossings) in [(0.088, 0.0, 3), (0.088, 0.088, 1)] {
+            let (count, warning) = row(structure, bottom);
+            assert_eq!(count, crossings);
+            assert!(!warning.contains("not symmetric"), "{warning}");
+        }
+        let (count, warning) = row(0.0, 0.088);
+        assert_eq!(count, 3);
+        assert!(warning.contains("harmonic surface is not"), "{warning}");
+        assert!(warning.contains("up to 3 times too large"), "{warning}");
     }
 
     /// The return is that of one kind of crossing, and the missing integral that of the other.

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::spin_boson::log_vibrational_partition;
 
-use super::bond::{unknown_interference, Bond, Level, Probability};
+use super::bond::{unknown_interference, BondStates, Level, Probability};
 use super::correlation::{without_free_bends, Correlation};
 use super::fixed_energy::{
     BondLevel, BondOverlap, descends, flux, level_scatter, log_rate, near_the_lowest_level,
@@ -2650,7 +2650,7 @@ impl<'a> Channel<'a> {
         } else {
             energy
         };
-        let bond = Bond::new(
+        let bond = BondStates::new(
             &mut states,
             molecule.frequencies[0],
             energy,

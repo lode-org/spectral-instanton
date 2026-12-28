@@ -54,6 +54,7 @@ mod partition;
 mod path_curvature;
 mod path_hessian;
 mod refine;
+mod refused;
 mod ring;
 mod sparse;
 mod start;
@@ -100,6 +101,7 @@ pub use path_curvature::{
     OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
 };
 pub(crate) use refine::{path_error, StoredPath};
+pub(crate) use refused::RefusedPaths;
 pub(crate) use sparse::{lobatto_golden_rule_sparse_rate, NearbyHessians, PlacedHessian};
 pub use ring::{rpi_golden_rule_rate, RpiGoldenRate};
 

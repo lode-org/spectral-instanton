@@ -219,9 +219,13 @@ impl<'s> Ladder<'s> {
         pes: &mut P,
         system: &'s ColdSystem<'s>,
         beta_c: f64,
+        saddle: Option<&SaddleModes>,
     ) -> Result<Self, SiError> {
         pes.set_phase(Phase::Saddle);
-        let saddle = saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
+        let saddle = match saddle {
+            Some(saddle) => saddle.clone(),
+            None => saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?,
+        };
         let model = NodalCurvature::at_saddle(&saddle, system.x_ts, system.masses, true)
             .ok_or_else(|| SiError::runtime("the saddle has no Hessian to start from"))?;
         let turns = NodeHessians::turns_freely(pes, system.molecule);

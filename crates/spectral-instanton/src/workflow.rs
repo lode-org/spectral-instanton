@@ -1475,6 +1475,7 @@ fn run_surface(
                 || eckart_options(config),
                 vec![],
                 &[],
+                &mut None,
                 report,
                 &mut |_| SurfaceSnapshot::default(),
             );
@@ -2951,6 +2952,7 @@ fn run_rows<P: Pes>(
         },
         orbits,
         &lost_to_noise,
+        &mut saddle_hessian,
         report,
         &mut monitor,
     );
@@ -2966,7 +2968,7 @@ fn run_rows<P: Pes>(
             let kelvin = effective_temperature(config, row.temperature_k);
             let beta = 1.0 / (KB_DEFAULT * kelvin);
             let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
-                crate::bend::estimated_shift(pes, &system, beta, &orbit)
+                crate::bend::estimated_shift(pes, &system, beta, &orbit, &mut saddle_hessian)
             });
             row.bend_estimate = Some(BendEstimate {
                 shift: shift.as_ref().ok().copied(),
@@ -7225,6 +7227,7 @@ mod tests {
             || eckart_options(&config),
             vec![],
             &[],
+            &mut None,
             &mut report,
             &mut |_| SurfaceSnapshot::default(),
         );
@@ -7284,6 +7287,7 @@ mod tests {
                 || eckart_options(&config),
                 vec![],
                 &[],
+                &mut None,
                 &mut report,
                 &mut |_| SurfaceSnapshot::default(),
             );
@@ -7368,6 +7372,7 @@ mod tests {
             || eckart_options(&config),
             vec![],
             &[],
+            &mut None,
             &mut report,
             &mut |_| SurfaceSnapshot::default(),
         );
@@ -8922,6 +8927,7 @@ mod tests {
                 || cold_options(&config),
                 vec![],
                 &[lost],
+                &mut None,
                 &mut report,
                 &mut |_| SurfaceSnapshot::default(),
             );

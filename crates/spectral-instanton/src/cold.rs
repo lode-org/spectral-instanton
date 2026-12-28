@@ -7607,6 +7607,10 @@ impl Pes for CountedPes<'_> {
         self.inner.check_orbit(at)
     }
 
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.inner.shorten_a_mixed_step()
+    }
+
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let product = self.inner.independent_product(x, v);
         if !matches!(product, Ok(None)) {
@@ -12212,6 +12216,25 @@ fn finish<P: Pes>(pes: &mut P, params: FinishParams<'_, '_>) -> Result<ColdRate,
     Ok(finish_with_hill(pes, params, HillHessian::SectorProducts)?.0)
 }
 
+/// Whether the expanded form of the determinant can do better than `removed`.
+///
+/// Both forms are of one matrix and sample the same curvature, so noise of the
+/// products is the same in them. The expanded one lowers only rounding. Where the
+/// time steps set the bar it gives nothing, and products from differences of
+/// forces have another error along its columns. It asks for further levels,
+/// though, and at the `strict` tolerance those can still certify beside noise.
+fn expanded_may_help(
+    removed: &Result<sector_det::SectorDet, SiError>,
+    tol: f64,
+    strict: bool,
+) -> bool {
+    match removed {
+        Ok(det) => det.bar - det.noise > tol.max(2.0 * det.continuum_estimate),
+        Err(SiError::Sector(SectorRefusal::CurvatureUnresolved { .. })) => false,
+        Err(error) => strict || !error.is_product_noise(),
+    }
+}
+
 /// The kink-removed determinant with the smaller error bar.
 ///
 /// Both forms are of one matrix, the Neumann Wronskian less its Dirichlet
@@ -13006,6 +13029,17 @@ fn finish_with_hill<P: Pes>(
                     let at_corner = |pes: &mut NodeHessians<'_, dyn Pes>, options, tau: f64| {
                         sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
                     };
+                    // Products with different steps leave a table without a series,
+                    // or pass for noise. A row without a determinant then starts
+                    // again, and nothing measured before that counts.
+                    let starts_again = Cell::new(false);
+                    let has_one = Cell::new(false);
+                    let shortens = |pes: &mut NodeHessians<'_, dyn Pes>, error: &SiError| {
+                        let scatters = error.has_no_series() || error.is_product_noise();
+                        let asks = scatters && !has_one.get();
+                        starts_again.set(asks && pes.shorten_a_mixed_step()?);
+                        Ok::<_, SiError>(starts_again.get())
+                    };
                     let mut reflected = reflection.as_deref();
                     // The certificate of the Lobatto route and the reflection
                     // are those of the uniform mesh.
@@ -13024,9 +13058,14 @@ fn finish_with_hill<P: Pes>(
                                     "sector determinant: the reflection moves ln kappa by {:.1e}, taking both halves",
                                     det.reflection_error
                                 ),
-                                Err(error) => eprintln!(
-                                    "sector determinant: taking both halves, the reflected one gave: {error}"
-                                ),
+                                Err(error) => {
+                                    if shortens(&mut *pes, error)? {
+                                        return found;
+                                    }
+                                    eprintln!(
+                                        "sector determinant: taking both halves, the reflected one gave: {error}"
+                                    );
+                                }
                             }
                             reflected = None;
                         }
@@ -13038,6 +13077,11 @@ fn finish_with_hill<P: Pes>(
                         // A corner of the curvature between two nodes leaves a
                         // table without a series in h².
                         let without_series = found.as_ref().is_err_and(SiError::has_no_series);
+                        if let Err(error) = &found {
+                            if shortens(&mut *pes, error)? {
+                                return found;
+                            }
+                        }
                         if !(without_series && matches!(hill, HillHessian::SectorProducts)) {
                             return found;
                         }
@@ -13052,19 +13096,8 @@ fn finish_with_hill<P: Pes>(
                         at_corner(&mut *pes, options, tau)
                     };
                     let removed = ratio(sector_options);
-                    // Both forms are of one matrix and sample the same curvature,
-                    // so noise of the products is the same in them. The expanded
-                    // one lowers only rounding. Where the time steps set the bar
-                    // it gives nothing, and products from differences of forces
-                    // have another error along its columns.
-                    let limited = match &removed {
-                        Ok(det) => det.bar - det.noise > tol.max(2.0 * det.continuum_estimate),
-                        Err(SiError::Sector(
-                            SectorRefusal::ProductNoise { .. }
-                            | SectorRefusal::CurvatureUnresolved { .. },
-                        )) => false,
-                        Err(_) => true,
-                    };
+                    has_one.set(removed.is_ok());
+                    let limited = !starts_again.get() && expanded_may_help(&removed, tol, strict);
                     let mut det = if limited && !sector_options.fairgrieve_jepson {
                         let expanded = ratio(sector_options.with_fairgrieve_jepson(true));
                         better_determinant(removed, expanded)?
@@ -30729,6 +30762,19 @@ pub(crate) mod tests {
             Some(3.0)
         );
         assert!(better_determinant(refused(), refused()).is_err());
+    }
+
+    #[test]
+    fn noise_asks_for_the_expanded_form_only_at_the_strict_tolerance() {
+        let noise = Err(SiError::sector(SectorRefusal::ProductNoise {
+            level: 9,
+            bar: 8.0e-8,
+            limit: 5.0e-8,
+        }));
+        assert!(expanded_may_help(&noise, 5.0e-8, true));
+        assert!(!expanded_may_help(&noise, 5.0e-8, false));
+        let other = Err(SiError::runtime("refused"));
+        assert!(expanded_may_help(&other, 5.0e-8, false));
     }
 
     #[test]

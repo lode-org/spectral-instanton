@@ -5825,12 +5825,13 @@ impl DiagonalGaps {
     /// A periodic determinant, `strict` at the strict tolerance and `expanded`
     /// in the form that a refused table is computed again in.
     ///
-    /// The plain form at the usual tolerance is not persistent: a rate that the
-    /// expanded one gives keeps its digits.
+    /// The plain form is not persistent: a rate that the expanded one gives keeps
+    /// its digits, and at the strict tolerance the levels past the spare ones find
+    /// noise of the products that the gaps are inside of by chance.
     fn periodic(strict: bool, expanded: bool) -> Self {
         Self {
             growth: if strict { STRICT_GROWTH } else { 1.0 },
-            persistent: strict || expanded,
+            persistent: expanded,
             ..Self::new()
         }
     }
@@ -9554,7 +9555,7 @@ mod tests {
         // The gaps before level 9 predict a larger error there than `tol`.
         let plain = decide(&gaps, roundoff, tol);
         assert!(plain.is_none_or(|(level, _)| level > 9), "{plain:?}");
-        let strict = DiagonalGaps::periodic(true, false);
+        let strict = DiagonalGaps::periodic(true, true);
         let (level, bar) = decide_with(strict, &gaps, roundoff, tol).expect("a certificate");
         let left: f64 = gaps[level - 1..].iter().sum();
         assert!(
@@ -9571,9 +9572,12 @@ mod tests {
             1.2, 0.24, 9.5e-3, 1.4e-2, 2.4e-3, 2.9e-5, 7.2e-5, 1.1e-5, 9.6e-8, 2.8e-7, 4.2e-8,
             4.8e-10, 8.8e-10, 1.8e-10,
         ];
-        assert_eq!(decide(&gaps, 2.5e-11, 5e-8), None);
-        let strict = DiagonalGaps::periodic(true, false);
-        let (level, bar) = decide_with(strict, &gaps, 2.5e-11, 5e-8).expect("a certificate");
+        let strict = |expanded| {
+            let table = DiagonalGaps::periodic(true, expanded);
+            decide_with(table, &gaps, 2.5e-11, 5e-8)
+        };
+        assert_eq!(strict(false), None);
+        let (level, bar) = strict(true).expect("a certificate");
         let left: f64 = gaps[level - 1..].iter().sum();
         assert!(
             level <= 14 && 0.5 * left <= bar && bar <= 5e-8,
@@ -9589,7 +9593,7 @@ mod tests {
             let mut watch = DiagonalGaps {
                 previous: vec![1.086e-4, 1.167e-4, 4.044e-5, 7.828e-6, 7.999e-7, 5.404e-8],
                 spare_levels: 0,
-                ..DiagonalGaps::periodic(persistent, false)
+                ..DiagonalGaps::periodic(true, persistent)
             };
             let past = watch.refine_past(4.369e-8, 4.5e-10, 5e-8);
             assert_eq!(past == PastGap::Refine, persistent);

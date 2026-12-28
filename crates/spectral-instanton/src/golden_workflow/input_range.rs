@@ -233,10 +233,11 @@ pub(super) fn require_warm(temperatures: &[f64], model: &Model) -> Result<(), Si
         ),
         Model::Diabatic(model) => {
             let summary = model.summary();
-            let others = summary.other_wells.into_iter();
-            let wavenumbers = std::iter::once(summary.reactant_frequencies_cm1)
-                .chain(others.map(|well| well.frequencies_cm1));
-            (wavenumbers.flatten().collect(), model.crossing_hessians())
+            let mut wavenumbers = summary.reactant_frequencies_cm1;
+            for well in summary.other_wells {
+                wavenumbers.extend(well.frequencies_cm1);
+            }
+            (wavenumbers, model.crossing_hessians())
         }
         Model::CrossingPoint(crossing) => (crossing.wavenumbers(), Vec::new()),
         // The path of two lines has a closed form.

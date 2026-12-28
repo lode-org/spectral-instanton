@@ -685,7 +685,7 @@ impl States<'_> {
         };
         let less = less.each_ref().map(|(one, _)| one);
         let mut later = Self::later(&full, less, &moved, numerical);
-        if let (3, Ok(later)) = (self.channel.masses.len(), &mut later) {
+        if let (3, Ok(later)) = (self.channel.molecule.masses_amu.len(), &mut later) {
             later.error = later.error.max(FEW_LEVELS);
         }
         Ok(AllPasses { first, later })

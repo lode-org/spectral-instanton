@@ -4977,10 +4977,7 @@ mod tests {
             assert!(row.product_time_fraction.unwrap() < 0.3);
             assert!(row.integral_over_leading.is_none());
             let warning = row.warning.unwrap();
-            assert!(
-                warning.contains("has the first pass only"),
-                "{warning}"
-            );
+            assert!(warning.contains("has the first pass only"), "{warning}");
             assert!(row.gradients.unwrap() < 2_000, "{:?}", row.gradients);
         }
         let [hot_first, cold_first] = [[1_000.0, 800.0], [800.0, 1_000.0]].map(|temperatures| {

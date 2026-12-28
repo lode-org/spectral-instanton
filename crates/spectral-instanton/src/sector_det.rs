@@ -6897,7 +6897,7 @@ where
                 let length = row.spacing * sides.span;
                 let whole = whole * sides.span;
                 let jump = self.locate_jump(from, length, &sides, &response, whole, tol)?;
-                found[at] = jump.is_some();
+                found[at..at + span].fill(jump.is_some());
                 misses += usize::from(jump.is_none());
                 // The mirrored half repeats the jumps of the other one.
                 jumps.extend(jump.filter(|jump| {
@@ -6949,10 +6949,6 @@ where
         tol: f64,
     ) -> Result<Option<Jump>, SiError> {
         let close = 0.01 * JUMP_SHARE * tol;
-        let step = norm(&difference(
-            &sides.predicted(1, 0.5),
-            &sides.predicted(0, 0.5),
-        ));
         let (mut low, mut high) = (0.0_f64, 1.0_f64);
         while whole * (high - low) > close {
             let middle = 0.5 * (low + high);
@@ -6970,6 +6966,12 @@ where
         // A product from a difference of forces is smeared around the jump, by
         // the same length on both sides. The surface is read beyond that.
         let place = 0.5 * (low + high);
+        // A bend at the same place parts the two courses everywhere else.
+        let jump = difference(&sides.predicted(1, place), &sides.predicted(0, place));
+        if 0.5 * CURVATURE_DEFECT_MARGIN * h * response.of(&jump)? <= JUMP_SHARE * tol {
+            return Ok(None);
+        }
+        let step = norm(&jump);
         let mut error = close;
         let mut beside = [(0.0, Vec::new()), (0.0, Vec::new())];
         let mut outside = 0.0;
@@ -7004,9 +7006,10 @@ where
             *found = (there, value);
         }
         let [(before, left), (after, right)] = beside;
-        // A smooth curvature changes as much beside the place as across it.
-        let across = norm(&difference(&right, &left));
-        if across < 0.5 * step || across < 4.0 * outside {
+        // A smooth curvature changes as much beside the place as across it. The
+        // interval next to a jump sees it at its end, but not as large as it is.
+        let across = difference(&right, &left);
+        if norm(&difference(&across, &jump)) > 0.5 * step || norm(&across) < 4.0 * outside {
             return Ok(None);
         }
         let mut place = place;
@@ -7017,7 +7020,6 @@ where
             // The determinant depends in first order on the integral of the
             // curvature, so the jump goes where it keeps the integral over the
             // smear.
-            let jump = difference(&sides.predicted(1, place), &sides.predicted(0, place));
             let mut mean = vec![0.0; jump.len()];
             for i in 0..=SMEAR_PANELS {
                 let t = before + width * i as f64 / SMEAR_PANELS as f64;
@@ -8692,11 +8694,12 @@ where
             SectorRefusal::CurvatureUnresolved { defect, .. } => {
                 Some(defect_before.map_or(*defect, |before| defect.min(before)))
             }
-            // A small jump also keeps small gaps from falling.
+            // A small jump also keeps small gaps from falling. The weights of the
+            // extrapolation make them grow again.
             SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. } => {
                 (levels.last().filter(|_| fallback.is_none()))
                     .filter(|level| level.gap > 4.0 * level.roundoff)
-                    .map(|level| level.gap)
+                    .and(levels.iter().map(|level| level.gap).min_by(f64::total_cmp))
                     .filter(|gap| *gap <= HALF_STEP_GAIN * limit)
             }
             _ => None,

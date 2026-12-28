@@ -311,6 +311,8 @@ struct Problem {
     directions: Vec<Direction>,
     tau_star: f64,
     omega_max: f64,
+    /// Whether the propagated determinant is a certified one.
+    precise: bool,
     /// Factor on the reported zero modes.
     scale: f64,
     /// Angle by which the reported rotations lean into the first direction
@@ -454,6 +456,7 @@ impl Problem {
             directions,
             tau_star: 0.25 * beta,
             omega_max,
+            precise: true,
             scale: 1.0,
             lean: 0.0,
             offset: 0.0,
@@ -576,7 +579,7 @@ impl Problem {
             dirichlet: modes(&posed.kinks),
             neumann: modes(&posed.rotations),
             removed: posed.kinks.len() + posed.rotations.len() + free,
-            precise: true,
+            precise: self.precise,
         };
         run(&problem, &mut posed.surface())
     }
@@ -1439,6 +1442,27 @@ fn half_the_step_gives_no_value_outside_its_bar() {
     }
     println!("{halved:?}");
     assert!(halved[..3].iter().all(|count| *count > 0), "{halved:?}");
+}
+
+/// The bend parts the courses of the two sides by more than the jump does, except
+/// at the jump. In the third case the gaps of the table grow before it shows, and in
+/// the last one it shows only across two steps.
+#[test]
+fn a_small_jump_is_found_where_the_curvature_bends_too() -> Result<(), SiError> {
+    let beta = 16.0;
+    for (jump, at, precise) in [
+        (1e-4, 5.4555, true),
+        (3e-4, 5.4555, true),
+        (1e-4, 5.0136, true),
+        (1e-4, 2.2149, false),
+    ] {
+        let direction = bent([1.0, 1.0 + jump], [0.3, 0.0], at, beta);
+        let mut problem = Problem::new(beta, 3.5, vec![direction]);
+        problem.precise = precise;
+        let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+        problem.covered_by(&format!("{jump} at {at}"), &det);
+    }
+    Ok(())
 }
 
 #[test]

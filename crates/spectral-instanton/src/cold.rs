@@ -11820,6 +11820,22 @@ fn finish<P: Pes>(pes: &mut P, params: FinishParams<'_, '_>) -> Result<ColdRate,
     Ok(finish_with_hill(pes, params, HillHessian::SectorProducts)?.0)
 }
 
+/// Whether the expanded form of the determinant can do better than `removed`.
+///
+/// Both forms are of one matrix, so noise of the products is the same in them, and
+/// the expanded one lowers only rounding. It asks for further levels, though, and
+/// at the `strict` tolerance those can still certify beside noise.
+fn expanded_may_help(
+    removed: &Result<sector_det::SectorDet, SiError>,
+    tol: f64,
+    strict: bool,
+) -> bool {
+    match removed {
+        Ok(det) => det.bar - det.noise > tol,
+        Err(error) => strict || !error.is_product_noise(),
+    }
+}
+
 /// The kink-removed determinant with the smaller error bar.
 ///
 /// Both forms are of one matrix, the Neumann Wronskian less its Dirichlet
@@ -12682,13 +12698,7 @@ fn finish_with_hill<P: Pes>(
                     };
                     let removed = ratio(sector_options);
                     has_one.set(removed.is_ok());
-                    // Both forms are of one matrix, so noise of the products is
-                    // the same in them. The expanded one lowers only rounding.
-                    let limited = match &removed {
-                        Ok(det) => det.bar - det.noise > tol,
-                        Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => false,
-                        Err(_) => !starts_again.get(),
-                    };
+                    let limited = !starts_again.get() && expanded_may_help(&removed, tol, strict);
                     let mut det = if limited && !sector_options.fairgrieve_jepson {
                         let expanded = ratio(sector_options.with_fairgrieve_jepson(true));
                         better_determinant(removed, expanded)?
@@ -30053,6 +30063,19 @@ pub(crate) mod tests {
             Some(3.0)
         );
         assert!(better_determinant(refused(), refused()).is_err());
+    }
+
+    #[test]
+    fn noise_asks_for_the_expanded_form_only_at_the_strict_tolerance() {
+        let noise = Err(SiError::sector(SectorRefusal::ProductNoise {
+            level: 9,
+            bar: 8.0e-8,
+            limit: 5.0e-8,
+        }));
+        assert!(expanded_may_help(&noise, 5.0e-8, true));
+        assert!(!expanded_may_help(&noise, 5.0e-8, false));
+        let other = Err(SiError::runtime("refused"));
+        assert!(expanded_may_help(&other, 5.0e-8, false));
     }
 
     #[test]

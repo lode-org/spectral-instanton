@@ -7159,12 +7159,7 @@ mod tests {
                 }
                 let refusal = row.plain_refusal.or(row.refusal).expect("a refusal");
                 let reason = refusal.reason;
-                let cause = if wider > 1.0 {
-                    "product_noise"
-                } else {
-                    "Set a shorter hvp_step_bohr"
-                };
-                assert!(reason.contains(cause), "{reason}");
+                assert!(reason.contains("Set a shorter hvp_step_bohr"), "{reason}");
             }
             let (rows, calls) = run(true);
             assert_eq!(rows.len(), 2);
@@ -7193,7 +7188,7 @@ mod tests {
             (row.ln_kappa, row.plain_refusal.or(row.refusal))
         };
         let reason = colder(false).1.expect("a refusal").reason;
-        assert!(reason.contains("product_noise"), "{reason}");
+        assert!(reason.contains("Set a shorter hvp_step_bohr"), "{reason}");
         let value = colder(true).0.expect("a rate");
         let known = known(1.0 / (KB_DEFAULT * 700.0));
         assert!((value - known).abs() < 6.0e-5, "{value} {known}");

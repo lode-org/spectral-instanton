@@ -13417,6 +13417,21 @@ fn finish_with_hill<P: Pes>(
                         starts_again.set(asks && pes.shorten_a_mixed_step()?);
                         Ok::<_, SiError>(starts_again.get())
                     };
+                    // The bar has room for the scatter of different steps, too, and one step
+                    // leaves less.
+                    let quiet = sector_det::SectorOptions {
+                        noise_in_bar: false,
+                        last_try: false,
+                        ..sector_options
+                    }
+                    .noise_limit();
+                    let of_one_step =
+                        |pes: &mut NodeHessians<'_, dyn Pes>, det: &sector_det::SectorDet| {
+                            match sector_det::within_noise_limit(det.levels, det.noise, quiet) {
+                                Err(error) if shortens(pes, &error)? => Err(error),
+                                _ => Ok(()),
+                            }
+                        };
                     let mut reflected = reflection.as_deref();
                     // The certificate of the Lobatto route and the reflection
                     // are those of the uniform mesh.
@@ -13430,7 +13445,10 @@ fn finish_with_hill<P: Pes>(
                             );
                             let allowed = reflection::ERROR_SHARE * tol;
                             match &found {
-                                Ok(det) if det.reflection_error <= allowed => return found,
+                                Ok(det) if det.reflection_error <= allowed => {
+                                    of_one_step(&mut *pes, det)?;
+                                    return found;
+                                }
                                 Ok(det) => eprintln!(
                                     "sector determinant: the reflection moves ln kappa by {:.1e}, taking both halves",
                                     det.reflection_error
@@ -13454,9 +13472,12 @@ fn finish_with_hill<P: Pes>(
                         // A corner of the curvature between two nodes leaves a
                         // table without a series in h².
                         let without_series = found.as_ref().is_err_and(SiError::has_no_series);
-                        if let Err(error) = &found {
-                            if shortens(&mut *pes, error)? {
-                                return found;
+                        match &found {
+                            Ok(det) => of_one_step(&mut *pes, det)?,
+                            Err(error) => {
+                                if shortens(&mut *pes, error)? {
+                                    return found;
+                                }
                             }
                         }
                         if !(without_series && matches!(hill, HillHessian::SectorProducts)) {

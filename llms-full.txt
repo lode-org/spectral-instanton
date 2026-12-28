@@ -698,6 +698,8 @@ The integral takes some hundred thousand gradients and up to about two million H
 
 Where the straight orbit is unstable against the bend, as on the =cbe= surface below 57.52 K, a run with =false= refuses the row. Above that temperature it gives a rate that can be far too high, with a =warning=. [[file:method.org][The method page]] has the formula and [[file:output.org][the output page]] the fields.
 
+Wherever the bend is integrated or estimated, the command also looks once for a resonance of the bend, which no orbit shows. That takes 100 gradients and about 1,800 products for H + CH4, and some ten seconds of its own. [[file:output.org][=resonance=]] has the fields.
+
 ** =[internal_rotation]=
 Names one part of a molecule that turns against the rest about a bond that forms or breaks. The rate is then integrated over the turn and printed beside the Gaussian rate. It needs a free nonlinear molecule on a =cbe=, =rgpot= or =potlibc= surface, and cannot be combined with =bend_integral=. With =route = "uniform"= an orbit that is unstable against the turn is refused; the chirped route integrates there too.
 
@@ -2896,6 +2898,12 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - The forces of the CBE surface jump by about 1e-5 to 2e-5 hartree/bohr where the CH_3 group turns through its plane. The energy has no jump. At low temperature the widest rings of the bend integral reach that place. Exact products do not see the jump, and no part of the bar says what the jump itself does to the integral. The part =stopping_bar.force_jump= belongs to the Gaussian rate that the integral refers to, see [[file:method.org][the method page]]. Differenced products divide it by their step, which can lose the bend and refuse the row, or put a false peak into the integrand. At 40 K with four-call products at a step of 2e-3 bohr one such peak moves the integrated =ln κ= by 0.05, and with a slightly smaller largest bend by 0.17. The =radial= part of the bar shows it.
 - For D + CH4 at 36 K the bent orbit itself crosses that place, by 0.003 bohr, with a jump of 7e-5 hartree/bohr over all coordinates. The search then stops doubling the cosines once a doubling moves the orbit by less than its tolerance, although the residual still falls slowly. The determinant leaves the jump out, and =stopping_bar.force_jump= holds what that does to =ln κ=. A sampling of the fluctuations about the orbit puts it at about 0.9. They are 0.2 bohr wide there and reach places of the crease where the jump is much larger than where the orbit crosses it. As a sharp fold of the surface in the harmonic determinant the jump would be worth 0.34, which is not meaningful, because the orbit stays so close to the fold.
 - The cubic term lets the bent orbits exist slightly above the split. On the CBE surface this window is about 1e-5 K wide. The integral contains these orbits.
+- *A rate that a resonance carries is approximate.* A bend that is soft at the barrier and stiff on both sides of it can hold a level between two barriers. No orbit shows that level, and the rate over the orbits was too low by up to 4.7 in =ln κ=. The command finds such rows, warns, and widens the bar by the distance to a rate over the states of the bend. It does not correct the rate, because those states leave out the curvature of the path. See [[file:output.org][=resonance=]].
+- That warning was tested on 24 models with an exact rate, by a rule that was fixed before any rate was known, from 200 to 60 K. It marked 121 of the 168 temperatures. The command had a rate at 100 of these, the bar contained the exact rate at all of them and was at most 0.8 wider than the error. Without the resonance the bar missed the exact rate at 85. No temperature with more than a fifth of the rate in one resonance was without a warning, and none with less than a twentieth had one. H + CH4 has no resonance from 200 to 60 K on the CBE surface.
+- An earlier form of that bar had one more part and failed the same test on another 24 models: at two temperatures it was up to 1.9 wider than the error, where 1.5 was allowed.
+- Only one of the 24 models had both a curved path and a resonance, at three temperatures. There the bar is hardly tested. Resonances of other modes than a degenerate bend have no check.
+- The check needs a bend whose quartic term is positive along the whole path. Where it is negative the states of the bend are not known, and the row says in =resonance.refusal= that it was not checked. This happens on real surfaces: on another surface of H + CH4 the quartic is negative just before the bend turns unstable, on the side of the reactants. The quartic is taken at one displacement, about twice the zero-point length of the bend at the saddle. A smaller displacement gives other values on a short part of the path, also on the CBE surface.
+- The check finds no other error. On one of these models, with a curved path and no resonance, the rate at 60 K was 2.3 too high in =ln κ= beside a bar of 0.3.
 
 * The rate integrated over an internal rotation
 - One rotation is integrated, and you name its atoms. The program does not look for soft rotations: a small =action_range= tells you that the one you named is soft, and nothing warns you about one that you did not name.
@@ -3244,6 +3252,14 @@ At the temperature where the orbit straightens, the harmonic rate is infinite fr
 For a bent orbit $D$ is the action that the bend saves, an eighth of the curvature along the bend times the squared amplitude. For a straight one $b$ comes from the force on a path that is held at the bend where the action has risen by one.
 
 This leaves out how the determinant of the other modes changes along the bend, so the recommended rate adds the size of the shift to its bar. For twelve such pairs of random three-atom molecules it was compared with an integral on a ring of 64 beads that has the determinant at every bend. The harmonic rates are up to 6.1 above that integral, and the moved ones lie within 0.33 of it. Where a second bend is almost as soft as the first the error can be larger than the shift: on a model surface the moved rate was 1.1 too low, with a shift of $-0.3$. A bend whose action falls below the harmonic one ($b < 0$) by more than a first order of 0.3 has no such integral and is refused.
+
+*A resonance of the bend.* A bend that is soft at the barrier and stiff on both sides of it makes two barriers with a well between them in the energy of its states. A level in that well lets the reaction pass at one energy, and no orbit shows it. The =rate= command therefore solves the scattering along the steepest-descent path once. The potential is the one on the path with half the frequency of every other mode, the bend is quadratic plus quartic at each point, and its lowest states of each angular momentum are the channels. They are coupled by their overlaps from one point to the next, and states are added until $\ln\kappa$ changes by less than 0.05. A path on which the quartic term is negative is refused. Where 2 cm^{-1} hold more than a tenth of the rate over the channels, a resonance carries it. The bar of the recommended rate then grows by
+
+\[
+|\ln\kappa - \ln\kappa_\mathrm{channels}| + \delta ,
+\]
+
+with $\delta$ the change by the last channel. The recommended rate has none of the resonance and the rate over the channels all of it, so the distance holds what the orbit misses. The channels leave out the curvature of the path, which the distance then holds too. So it widens the bar and does not correct the rate.
 
 * A rate integrated over an internal rotation
 In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.
@@ -3697,6 +3713,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =bend_estimate= | object or null | How far the bend would move the plain rate.     |
 | =straightening= | object         | Only where one of the orbit and the saddle is straight and the other bent: how far the bend moves the plain rate. |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
+| =resonance=     | object or null | Whether a resonance of the bend carries the rate. |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
 | =rate_constant= | object         | The rate constants of this row. See below.      |
@@ -3790,6 +3807,25 @@ A saddle can be straight while its orbit is bent, or bent while its orbit is str
 
 =recommended= has the shift and adds its size to the bar. [[file:method.org][The method page]] has the formula and its error. Such a pair has a rate with =route = "chirped"= only, and only where neither =bend_integral= nor =[internal_rotation]= is on. =anharmonic= is refused there.
 
+** =resonance=
+A bend that is stiff on both sides of a soft place of the barrier can hold a level between two barriers. The rate then passes at the energy of that level. No orbit shows it, and =ln_kappa= can be too low by several units.
+
+The check runs once per command where the bend is integrated. It follows the steepest-descent path and solves the coupled states of the bend along it with waves. Null at and above the crossover temperature, without a degenerate bend at the saddle, with =bend_integral = false=, with =[internal_rotation]=, and on a surface or route that leaves the bend out by default.
+
+| Field          | Meaning                                                                                                             |
+|----------------+---------------------------------------------------------------------------------------------------------------------|
+| =approximate=  | Whether one resonance carries more than a tenth of the rate. The row then has a =warning=, and =recommended.bar= contains =bar=. |
+| =share=        | Largest part of the rate in a window of 2 cm⁻¹.                                                                     |
+| =energy_cm1=   | Middle of that window above the lowest open level.                                                                  |
+| =ln_kappa=     | The rate over the states of the bend. It leaves out the curvature of the path, so it is not recommended.             |
+| =channels=     | States of the bend for each angular momentum.                                                                       |
+| =channel_step= | Change of =ln_kappa= by the last of them.                                                                           |
+| =bar=          | What the resonance adds to the bar: the distance of the recommended rate from =ln_kappa=, and =channel_step=. Null where no resonance carries the rate, and on a refused row. |
+| =evaluations=  | Surface calls of the path, on the first row that has the check.                                                     |
+| =refusal=      | Why there is no check. The text output has it too.                                                                  |
+
+The rate itself does not change. A row whose =recommended.bar= is null keeps none, and its =warning= has the size of =bar=. [[file:limitations.org][Limitations]] has the test of this bar.
+
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -3815,7 +3851,7 @@ This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar
 =from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below. =bend-integrated-from-reactant-level= is the same for the rate integrated over the bend.
 
 ** =warning=
-A saddle or a reactant that is almost linear has a warning too, see [[file:limitations.org][the limitations]].
+A row whose rate a resonance carries has a warning, see [[*=resonance=][resonance]]. A saddle or a reactant that is almost linear has a warning too, see [[file:limitations.org][the limitations]].
 
 Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set where the error of the products is unknown, see [[*=stopping_bar=][stopping_bar]]. It is also set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
 
@@ -3957,7 +3993,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 Where the plain rate was refused every field in this object is null.
 
 ** =total_evaluations=
-The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening= and =internal_rotation=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
+The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening=, =internal_rotation= and =resonance=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
 
 | Field                    | Meaning                                                                                                                                       |
 |--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|

@@ -64,7 +64,7 @@ use crate::pes::{
 use crate::quad::gauss_jacobi_rule;
 use crate::rigid::RigidSymmetry;
 use crate::step_error::Orbit;
-use crate::uniform_rate::OwnOrbit;
+use crate::uniform_rate::{known_saddle, OwnOrbit};
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 
 /// Start of every refusal of an integral over a soft mode next to the
@@ -1620,15 +1620,17 @@ fn turns_freely<P: Pes>(
 /// The bend goes along one direction of a small ring, at the points of a
 /// Gauss-Laguerre rule for its own Gaussian. This takes about a hundredth of
 /// the calls of the integral. A softer bend reaches further out, so a bend that
-/// is about to split gives an error.
+/// is about to split gives an error. `saddle` keeps the mass-weighted Hessian of
+/// the saddle.
 pub(crate) fn estimated_shift<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     orbit: &Orbit,
+    saddle: &mut Option<Vec<f64>>,
 ) -> Result<f64, SiError> {
     require_molecule(system)?;
-    let saddle = cbe::saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
+    let saddle = known_saddle(pes, system, saddle)?;
     let stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v)).sqrt();
     let n = (0.5 * beta * stiffest / ESTIMATE_STEP).ceil().max(8.0) as usize;
     let mut ring = Ring::new(pes, system, beta, n);

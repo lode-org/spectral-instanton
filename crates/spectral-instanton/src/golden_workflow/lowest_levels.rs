@@ -214,8 +214,8 @@ struct Rest {
     start: f64,
     logs: Vec<f64>,
     log_factors: Vec<f64>,
-    /// Largest error of `logs`.
-    error: f64,
+    /// Of `logs`.
+    errors: Vec<f64>,
 }
 
 /// The smooth part at one temperature.
@@ -436,7 +436,7 @@ impl LowestLevels {
                     start: 0.0,
                     logs: found.iter().map(|(_, [log, ..])| *log).collect(),
                     log_factors: found.iter().map(|(_, [_, factor, _])| *factor).collect(),
-                    error: (found.iter()).fold(0.0, |most, (_, [.., error])| most.max(*error)),
+                    errors: found.iter().map(|(_, [.., error])| *error).collect(),
                 };
                 break rest.begin(lowest.energy);
             }
@@ -598,8 +598,8 @@ impl LowestLevels {
                     return Err(no_value());
                 }
                 rest.logs.push(whole + ln_certified(above));
-                let error = (node_error + (1.0 - above) * lowest.error) / above;
-                rest.error = rest.error.max(error);
+                rest.errors
+                    .push((node_error + (1.0 - above) * lowest.error) / above);
                 rest.log_factors.push(factor);
             }
             let hot = rest
@@ -625,7 +625,9 @@ impl LowestLevels {
         let factor = rest.log_factor(found.beta);
         // At the energy itself, also next to a change of the polynomial.
         let log = found.log + found.beta * (energy - found.energy);
-        let error = rest.error + found.remainder + self.change_of_shape;
+        // Other energies of the run can have added hotter temperatures.
+        let of_paths = rest.errors[..count].iter().copied().fold(0.0, f64::max);
+        let error = of_paths + found.remainder + self.change_of_shape;
         Ok(CountedPart::new(log, factor, error))
     }
 }
@@ -734,6 +736,28 @@ mod tests {
             let ratio = sum / ladder(beta).exp();
             assert!((ratio - 1.0).abs() < 0.05, "{kelvin} K: {ratio}");
         }
+    }
+
+    #[test]
+    fn the_error_does_not_depend_on_the_energies_before_it() {
+        let errors = |energies: [f64; 2]| {
+            let mut nodes = ThermalNodes::new(QUANTA[0], |beta| {
+                Ok(ThermalNode {
+                    log: ladder(beta),
+                    log_factor: None,
+                    error: 1e-3 / (beta * QUANTA[0]).powi(2),
+                    moments: [0.0; 3],
+                    linear: false,
+                    change_of_shape: 0.0,
+                })
+            });
+            let mut apart = LowestLevels::separate(&mut nodes, Rotation::Without).unwrap();
+            energies.map(|energy| apart.smooth_part(&mut nodes, energy).unwrap().error)
+        };
+        let (low, high) = (LEVEL + 0.01, LEVEL + 0.06);
+        let [first, hot] = errors([low, high]);
+        let [hot_first, second] = errors([high, low]);
+        assert_eq!((first, hot), (second, hot_first));
     }
 
     #[test]

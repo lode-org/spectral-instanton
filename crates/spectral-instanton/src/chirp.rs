@@ -23,6 +23,9 @@ use crate::error::SiError;
 use crate::pes::{rows, Pes};
 use crate::spectral::PI;
 
+/// Refusal of a path that does not move.
+pub(crate) const PATH_AT_REST: &str = "the orbit has no kinetic density to place the chirp";
+
 pub use gauss_jacobi_quad::MapPoint;
 
 /// How an orbit-derived amplitude profile enters the cold basis.
@@ -796,12 +799,13 @@ pub fn kink_moments(
         first += rho * grid.tau[t] * dtau;
         second += rho * rho * dtau;
     }
-    if !(zeroth > 0.0 && second > 0.0) {
-        return Err(SiError::runtime(
-            "the orbit has no kinetic density to place the chirp",
-        ));
+    // A path that fell back to the saddle can leave a density whose square is
+    // below the smallest number.
+    let square = zeroth * zeroth;
+    if !(square > 0.0 && second > 0.0) {
+        return Err(SiError::runtime(PATH_AT_REST));
     }
-    Ok((first / zeroth, zeroth * zeroth / second))
+    Ok((first / zeroth, square / second))
 }
 
 /// The map whose band `|u − u*| ≤ σ` is the kink of `coeff`:

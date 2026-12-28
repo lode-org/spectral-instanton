@@ -3100,6 +3100,13 @@ fn run_rows<P: Pes>(
             row.status = NOISE_LIMITED;
             row.stopping_bar.force_noise = Some(noise.size);
             row.stopping_bar.force_noise_allowed = Some(noise.allowed);
+            // Without a plain rate there is no bar to compare with the target.
+            if let (None, Some(shown)) = (row.stopping_bar.total, numerical_of_uniform(row)) {
+                let (formula, status) = (row.formula, row.status);
+                let bar = &mut row.stopping_bar;
+                bar.target_met = Some(false);
+                bar.above_target = above_target(target(config), shown, formula, bar, status);
+            }
         }
     }
     resonance::check(config, pes, &system, report, &mut monitor);
@@ -3830,6 +3837,9 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
             publish_cell(refused, value.map(|n| n.to_string()).unwrap_or_default())
         };
         let number = |value: Option<f64>| publish_cell(refused, optional(value));
+        // These say something of a row with the uniform rate alone, too.
+        let no_rate = row_is_refused(row.status, refusal.is_some());
+        let of_any_rate = |value: Option<f64>| publish_cell(no_rate, optional(value));
         writer
             .write_record(
                 with_uniform([
@@ -3974,7 +3984,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                     ),
                     report.target.to_string(),
                     publish_cell(
-                        refused,
+                        no_rate,
                         row.stopping_bar
                             .target_met
                             .map(|met| met.to_string())
@@ -3992,9 +4002,9 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                         .and_then(|charge| charge.note.clone())
                         .unwrap_or_default(),
                     number(row.stopping_bar.energies),
-                    number(row.stopping_bar.force_noise),
-                    number(row.stopping_bar.force_noise_allowed),
-                    number(crossover::soft_modes(row)),
+                    of_any_rate(row.stopping_bar.force_noise),
+                    of_any_rate(row.stopping_bar.force_noise_allowed),
+                    of_any_rate(crossover::soft_modes(row)),
                 ]),
             )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
@@ -9436,12 +9446,12 @@ mod tests {
         let mut row = measurement_row("ok", None);
         assert!(!crossover::shares_orbits(&row));
         row.uniform = Some(crossover::UniformSummary {
-            temperature_ratio: 0.5,
+            temperature_ratio: 0.95,
             ln_kappa: Some(1.0),
             ..Default::default()
         });
         assert!(!crossover::shares_orbits(&row), "it has its own orbit");
-        row.uniform.as_mut().unwrap().temperature_ratio = 0.95;
+        row.uniform.as_mut().unwrap().shared = true;
         assert!(crossover::shares_orbits(&row));
         row.ln_kappa = None;
         row.plain_refusal = Some(Refusal {
@@ -9451,7 +9461,19 @@ mod tests {
         noisy.mark_shared(&mut row);
         assert_eq!(row.status, NOISE_LIMITED);
 
-        let json = render(&report_of(row), OutputFormat::Json).expect("JSON");
+        row.uniform.as_mut().unwrap().bar.soft_modes = Some(0.25);
+        let report = report_of(row);
+        let csv = render(&report, OutputFormat::Csv).expect("CSV");
+        let mut csv = csv.lines().map(|line| line.split(',').collect::<Vec<_>>());
+        let (names, cells) = (csv.next().expect("names"), csv.next().expect("a row"));
+        let cell = |name: &str| cells[names.iter().position(|n| *n == name).expect("a column")];
+        assert_eq!(cell("target_met"), "false");
+        assert_eq!(cell("force_noise").parse(), Ok(2.0e-9));
+        assert!(!cell("force_noise_allowed").is_empty());
+        assert_eq!(cell("uniform_bar_soft_modes").parse(), Ok(0.25));
+        assert_eq!(cell("ln_kappa"), "");
+
+        let json = render(&report, OutputFormat::Json).expect("JSON");
         let json: serde_json::Value = serde_json::from_str(&json).expect("JSON");
         let bar = &json["results"][0]["stopping_bar"];
         assert_eq!(bar["target_met"], false);

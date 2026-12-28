@@ -6828,6 +6828,19 @@ mod tests {
         config
     }
 
+    /// The logarithm of the rate over the narrow barrier in the limit of its orbit.
+    fn known_narrow(beta: f64) -> f64 {
+        let [height, width] = quartic::NARROW;
+        let mass = 200.0 * AMU;
+        let (height, width) = (height * EV_TO_HARTREE, width * ANGSTROM_TO_BOHR);
+        // The orbit of period `beta` has the energy `(a / beta)²`.
+        let a = std::f64::consts::PI * quartic::WIDER.get() * width * (2.0 * mass).sqrt();
+        let energy = (a / beta).powi(2);
+        let action = 2.0 * a * (height.sqrt() - energy.sqrt()) + beta * energy;
+        let slope = 0.5 * a * energy.powf(-1.5);
+        0.5 * (std::f64::consts::TAU / slope).ln() + beta.ln() - action + beta * height
+    }
+
     /// The rows of the narrow barrier and the calls of its engine. The engine fails at
     /// question `stops` of the monitor.
     fn narrow_rows(
@@ -6882,9 +6895,6 @@ mod tests {
     #[test]
     fn a_row_starts_again_with_a_shorter_step() {
         let config = narrow_config(&[900.0, 700.0], Strictness::Production);
-        let mass = 200.0 * AMU;
-        let [height, width] = quartic::NARROW;
-        let (height, width) = (height * EV_TO_HARTREE, width * ANGSTROM_TO_BOHR);
         let run = |own_step| narrow_rows(&config, own_step, 0);
 
         // A jump on the orbit, out of reach of the displacements at the saddle.
@@ -6901,21 +6911,13 @@ mod tests {
             }
         }
         quartic::JUMP.set([0.0; 3]);
-        let known = |beta: f64| {
-            // The orbit of period `beta` has the energy `(a / beta)²`.
-            let a = std::f64::consts::PI * quartic::WIDER.get() * width * (2.0 * mass).sqrt();
-            let energy = (a / beta).powi(2);
-            let action = 2.0 * a * (height.sqrt() - energy.sqrt()) + beta * energy;
-            let slope = 0.5 * a * energy.powf(-1.5);
-            0.5 * (std::f64::consts::TAU / slope).ln() + beta.ln() - action + beta * height
-        };
         // On the wider one no product fails, but some need another step than the rest.
         for wider in [1.0, 1.5] {
             quartic::WIDER.set(wider);
             for row in run(false).0 {
                 // The uniform rate can hold where the plain one is refused.
                 if let Some(rate) = &row.recommended {
-                    let known = known(1.0 / (KB_DEFAULT * row.temperature_k));
+                    let known = known_narrow(1.0 / (KB_DEFAULT * row.temperature_k));
                     let bar = rate.bar.expect("a bar");
                     assert!((rate.ln_kappa - known).abs() <= bar, "{known}");
                 }
@@ -6934,7 +6936,7 @@ mod tests {
             for row in rows {
                 let step = row.evaluations.hvp_step_bohr.expect("a shorter step");
                 assert_eq!(step, 0.25 * FOUR_CALL_STEP_BOHR);
-                let known = known(1.0 / (KB_DEFAULT * row.temperature_k));
+                let known = known_narrow(1.0 / (KB_DEFAULT * row.temperature_k));
                 let (value, bar) = (
                     row.ln_kappa.expect("a rate"),
                     row.stopping_bar.total.expect("a bar"),
@@ -6957,7 +6959,7 @@ mod tests {
         let reason = colder(false).1.expect("a refusal").reason;
         assert!(reason.contains("product_noise"), "{reason}");
         let value = colder(true).0.expect("a rate");
-        let known = known(1.0 / (KB_DEFAULT * 700.0));
+        let known = known_narrow(1.0 / (KB_DEFAULT * 700.0));
         assert!((value - known).abs() < 6.0e-5, "{value} {known}");
         quartic::WIDER.set(1.0);
     }
@@ -7111,8 +7113,14 @@ mod tests {
         // A failure that is found where a certified row is refused for noise. Three
         // questions come before the rows.
         let row = narrow_rows(&certified, false, 4).0.pop().expect("a row");
-        let reason = row.refusal.expect("a refusal").reason;
+        let reason = row.plain_refusal.expect("a refusal").reason;
         assert!(reason.contains("the engine stopped"), "{reason}");
+        // The monitor gives a failure once, and the engine answers the orbits at the
+        // crossover after it. They have the rate of the row.
+        let rate = row.recommended.expect("the uniform rate");
+        let known = known_narrow(1.0 / (KB_DEFAULT * 700.0));
+        assert_eq!(rate.formula, Formula::Uniform);
+        assert!((rate.ln_kappa - known).abs() <= rate.bar.expect("a bar"));
         let row = narrow_rows(&certified, true, 0).0.pop().expect("a row");
         assert_eq!(row.status, "ok");
         assert!(row.evaluations.hvp_step_bohr.is_some());
@@ -7156,6 +7164,29 @@ mod tests {
         }
         assert!(stepped > 0);
         quartic::WIDER.set(1.0);
+    }
+
+    #[test]
+    fn a_certified_run_takes_the_default_orbits_at_the_crossover() {
+        let run = |strictness: &str| {
+            let config: WorkflowConfig = toml::from_str(&format!(
+                "temperatures = [440.0]\nstrictness = \"{strictness}\"\n\
+                 [system]\nname = \"p\"\n[pes]\nkind = \"proton\"\n"
+            ))
+            .expect("config");
+            let mut report = execute(&config, WorkflowCommand::Rate).expect("a report");
+            let row = report.results.pop().expect("a row");
+            let calls = report.crossover.expect("a crossover").evaluations;
+            (row, calls.forces, calls.hvps)
+        };
+        let (certified, default) = (run("certified"), run("production"));
+        assert_eq!((certified.1, certified.2), (default.1, default.2));
+        // The row itself keeps its own tolerances.
+        assert_eq!(certified.0.status, "ok");
+        let bar = |row: &RateRecord| row.stopping_bar.total.expect("a bar");
+        assert!(bar(&certified.0) < 1e-6, "{:e}", bar(&certified.0));
+        assert!(bar(&default.0) > 1e-5, "{:e}", bar(&default.0));
+        assert!(certified.0.evaluations.forces > default.0.evaluations.forces);
     }
 
     #[test]

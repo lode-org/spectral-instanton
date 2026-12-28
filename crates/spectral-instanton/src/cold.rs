@@ -29751,6 +29751,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_rate_reports_the_products_that_the_surface_was_asked_for() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let e_ts = CoupledWell::new(1.0).evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        for temperature in [150.0, 250.0, 350.0] {
+            for strict in [false, true] {
+                let mut well = CoupledWell::new(1.0);
+                let mut counted = CountedPes::new(&mut well);
+                let options = ColdOptions {
+                    certify: CertifyOptions {
+                        strict,
+                        jacobi_flow: false,
+                    },
+                    ..ColdOptions::default()
+                };
+                let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
+                let rate = cold_ln_kappa_with_options(&mut counted, &system, beta, options)?;
+                assert_eq!(
+                    rate.saddle_hvps + rate.orbit_hvps + rate.det_hvps,
+                    counted.counter.hessian,
+                    "{temperature} K, strict {strict}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn default_proton_rates_reach_the_independent_ones() -> Result<(), SiError> {
         // Pure-mpmath rates of docs/measurements/hill-oracle.md, 2014 k_B.
         for (temperature, referee) in [

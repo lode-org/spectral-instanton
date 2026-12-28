@@ -963,6 +963,33 @@ fn a_fixed_energy_can_contain_the_rotation() {
     assert!(turning.get("angular_momentum").is_none());
 }
 
+/// The exact values are the first pass of the golden rule of these surfaces with the kinetic
+/// energy of the atoms in space, which has the coupling of the vibrations to the rotation. The
+/// rate has the counted levels of the reactant. The molecule comes back to the crossing point, so
+/// the row itself has no error.
+#[test]
+fn a_turning_molecule_has_the_exact_rate_just_above_its_lowest_level() {
+    let change = [
+        ("temperatures = [600.0]", "energies_kcal_mol = [1.65, 1.8]"),
+        (
+            "coupling_cm1 = 10.0",
+            "coupling_cm1 = 10.0\nrotation = true",
+        ),
+    ];
+    let output = golden_rule(&molecule("just-above", &change), &[]);
+    let found = report(&output);
+    let row = &found["results"][0];
+    let off = (number(row, "rate_per_s") / 9.76e7).ln();
+    let error = number(&row["without_lowest_levels"], "ln_error");
+    assert!(off.abs() < error, "{row:#}");
+    for (row, exact) in [(0, 0.006_10), (1, 0.015_71)] {
+        let smooth = &found["results"][row]["without_lowest_levels"];
+        let error = number(smooth, "ln_error");
+        let off = (number(smooth, "cumulative_probability") / exact).ln();
+        assert!(off.abs() < error && error < 0.6, "{smooth}");
+    }
+}
+
 #[test]
 fn an_energy_just_above_the_lowest_level_is_too_low_for_a_path() {
     // The quadratic surface of the reactant has its lowest level at 1.622 kcal/mol,

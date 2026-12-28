@@ -299,7 +299,9 @@ pub(super) fn of_path<P: Pes>(
         .flatten();
     let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
     let mut sum = || -> Result<AnharmonicSummary, SiError> {
-        let angle = turn.map(|turn| Turn::new(turn, pes, system)).transpose()?;
+        let angle = turn
+            .map(|turn| Turn::new(turn, pes, system, beta))
+            .transpose()?;
         let rigid = Rigid::of(pes, system)?;
         let mut summary = AnharmonicSummary::default();
         let held = match (&angle, bend) {

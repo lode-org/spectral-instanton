@@ -555,14 +555,15 @@ impl Diabatic {
     }
 
     /// The crossings behind an inverted one, where the product is again below the reactant and the
-    /// time on the reactant is negative. Such a path has the rate of the one through the inverted
-    /// crossing once more.
+    /// time on the reactant is negative. With one well such a path has the rate of the one through
+    /// the inverted crossing once more. With several it can come from another well, and it counts.
     fn behind(&self) -> Vec<bool> {
         let shares = self.crossings.iter();
         let shares: Vec<f64> = shares
             .map(|point| Crossing::new(self, point).share)
             .collect();
-        let inverted = shares.iter().any(|share| *share > 1.0);
+        let one_well = self.other_minima.is_empty();
+        let inverted = one_well && shares.iter().any(|share| *share > 1.0);
         shares
             .iter()
             .map(|share| inverted && *share < 0.0)

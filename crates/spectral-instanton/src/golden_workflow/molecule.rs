@@ -24,6 +24,7 @@ use super::fixed_energy::{
 };
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::reach::{ReachRecord, Vibrations};
+use super::three_atoms::{StateSum, ThreeAtoms};
 use super::turning::{Frame, Turning};
 use super::{
     instanton, instanton_within, is_normal, joined, start_share, GoldenRecord, ThermalPaths,
@@ -34,6 +35,7 @@ use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
+use crate::hpc::BlasThreadScope;
 use crate::laplace_inversion::AtEnergy;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{
@@ -791,6 +793,8 @@ struct Engines {
     states: [RefCell<EngineGate>; 2],
     /// A coupling that depends on the geometry, in place of the constant one.
     coupling: Option<StatesReader>,
+    /// Whether three atoms get the sum over their quantum states.
+    sums_states: bool,
     /// Energy of the reactant minimum.
     zero: f64,
     /// The minimum where it is not the geometry of the file, and what noise leaves of the way
@@ -813,6 +817,7 @@ impl Engines {
         Self {
             states,
             coupling: None,
+            sums_states: false,
             zero,
             minimum: None,
             left: saddle::Left::default(),
@@ -1128,6 +1133,7 @@ impl Molecule {
         let [first, second, _] = read.parts;
         let engines = Engines {
             coupling: Some(reader),
+            sums_states: config.state_sum,
             ..Engines::new([first, second].map(RefCell::new), well.energy, 0)
         };
         let mut molecule = Self::new(
@@ -1541,9 +1547,31 @@ impl Molecule {
             channels: Some(self.records(&solved, |solved| solved.log)),
             paths: None,
             reach,
+            state_sum: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
         .with_a_number()
+        .with_state_sum(self.state_sum(beta), started)
+    }
+
+    /// The sum over the quantum states of three atoms.
+    fn state_sum(&self, beta: f64) -> Option<Result<StateSum, SiError>> {
+        let engines = self.engines.as_ref()?;
+        let (coupling, true) = (engines.coupling.as_ref()?, engines.sums_states) else {
+            return None;
+        };
+        let masses = <[f64; 3]>::try_from(&self.masses_amu[..]).ok()?;
+        let molecule = ThreeAtoms {
+            elements: &self.elements,
+            masses: masses.map(|mass| mass * AMU_TO_AU),
+            minimum: &self.minimum,
+            crossing: &self.crossing,
+            frequencies: &self.frequencies,
+            zero: engines.zero,
+            states: &|geometries| coupling.energies(geometries),
+        };
+        let _one_thread = BlasThreadScope::new(1);
+        Some(molecule.rate(beta))
     }
 
     pub fn energy_row(

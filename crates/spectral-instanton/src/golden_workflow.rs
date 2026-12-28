@@ -23,6 +23,7 @@ mod line_paths;
 mod molecule;
 mod noise;
 mod reach;
+mod three_atoms;
 mod turning;
 
 use std::fs;
@@ -54,6 +55,7 @@ pub use fixed_energy::EnergyRecord;
 use fixed_energy::FixedEnergy;
 pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
+pub use three_atoms::{StateSum, StateSumError};
 use molecule::Molecule;
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
@@ -642,7 +644,8 @@ pub struct GoldenRecord {
     pub ln_rate: Option<f64>,
     /// Estimated error of `ln_rate` as a solution of the instanton equations. The
     /// distance of the instanton from the exact rate is not part of it. With an integral over
-    /// a bend it has the error of the sum over its steps.
+    /// a bend it has the error of the sum over its steps. With a sum over quantum states it is
+    /// the error of that sum, and nothing is left out but what [`StateSumRecord`] names.
     pub ln_rate_error: Option<f64>,
     /// Part of `ln_rate_error` that the noise of the forces of an engine sets.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -675,6 +678,10 @@ pub struct GoldenRecord {
     /// What the rate leaves out, for the states of a potlibc surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<ReachRecord>,
+    /// For three atoms with the states of a potlibc surface, the sum over their quantum states.
+    /// Where it has a rate, that is the rate of the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_sum: Option<StateSumRecord>,
     pub wall_seconds: f64,
 }
 
@@ -708,6 +715,115 @@ impl GoldenRecord {
             ..self
         }
     }
+}
+
+/// The sum over quantum states in a row, or why it has none.
+#[derive(Clone, Debug, Serialize)]
+pub struct StateSumRecord {
+    #[serde(flatten)]
+    pub sum: Option<StateSum>,
+    /// The row then has the rate of the instanton.
+    pub refusal: Option<Refusal>,
+    /// The instanton that the sum takes the place of. The path, `reach` and the other numbers of
+    /// the row are its own.
+    pub instanton: Option<InstantonRecord>,
+}
+
+/// What a row without the sum has.
+#[derive(Clone, Debug, Serialize)]
+pub struct InstantonRecord {
+    pub status: &'static str,
+    pub rate_per_s: Option<f64>,
+    pub ln_rate: Option<f64>,
+    pub ln_rate_error: Option<f64>,
+    pub warning: Option<String>,
+    pub refusal: Option<Refusal>,
+}
+
+impl GoldenRecord {
+    /// Puts the sum over quantum states in the place of the instanton. A sum without a rate
+    /// leaves the row as it is.
+    fn with_state_sum(self, sum: Option<Result<StateSum, SiError>>, started: Instant) -> Self {
+        let wall_seconds = started.elapsed().as_secs_f64();
+        let sum = match sum {
+            None => return self,
+            Some(Ok(sum)) => sum,
+            Some(Err(error)) => {
+                let refusal = Refusal {
+                    kind: refusal_kind(&error).to_string(),
+                    reason: error.to_string(),
+                };
+                return Self {
+                    state_sum: Some(StateSumRecord {
+                        sum: None,
+                        refusal: Some(refusal),
+                        instanton: None,
+                    }),
+                    wall_seconds,
+                    ..self
+                };
+            }
+        };
+        let rate = exp_certified(sum.ln_rate);
+        let error = (!sum.is_sure()).then(|| {
+            format!(
+                "the sum over quantum states has an error of {:.2} in ln k",
+                sum.ln_rate_error
+            )
+        });
+        let warning = joined(
+            error
+                .into_iter()
+                .chain(self.reach.as_ref().and_then(harmonic_reactant)),
+        );
+        Self {
+            status: if warning.is_none() {
+                "ok"
+            } else {
+                "approximate"
+            },
+            rate_per_s: Some(rate),
+            ln_rate: Some(sum.ln_rate),
+            ln_rate_error: Some(sum.ln_rate_error),
+            ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
+            warning,
+            refusal: None,
+            state_sum: Some(StateSumRecord {
+                sum: Some(sum),
+                refusal: None,
+                instanton: Some(InstantonRecord {
+                    status: self.status,
+                    rate_per_s: self.rate_per_s,
+                    ln_rate: self.ln_rate,
+                    ln_rate_error: self.ln_rate_error,
+                    warning: self.warning,
+                    refusal: self.refusal,
+                }),
+            }),
+            wall_seconds,
+            ..self
+        }
+    }
+}
+
+/// Largest departure of a vibration of the reactant from the harmonic one over `k_B T`, at its
+/// thermal width, for a harmonic partition function.
+const HARMONIC: f64 = 0.25;
+
+/// Why the partition function of the reactant is not the harmonic one that a sum over quantum
+/// states is divided by.
+fn harmonic_reactant(reach: &ReachRecord) -> Option<String> {
+    let found = reach.reactant.as_ref()?;
+    let harmonic = found
+        .excess_over_kt
+        .is_some_and(|excess| excess.abs() <= HARMONIC);
+    (!harmonic).then(|| {
+        format!(
+            "the rate is over the harmonic partition function of the reactant, and its vibration \
+             of {:.0} cm^-1 is not harmonic",
+            found.wavenumber_cm1
+        )
+    })
 }
 
 /// Error of `ln k` that needs no finer path. The instanton itself is not better than one
@@ -927,6 +1043,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         channels: None,
         paths: None,
         reach: None,
+        state_sum: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()

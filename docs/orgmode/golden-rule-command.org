@@ -141,7 +141,8 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =refusal=                         | Null, or the kind and the reason of a missing instanton rate. A rate above 10³⁰⁸ s⁻¹ is missing with the kind =no-number=. |
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
-| =reach=                           | For states from potlibc only: [[*What the rate leaves out][what the rate leaves out]].            |
+| =reach=                           | For states from potlibc only: [[*What the instanton leaves out][what the instanton leaves out]].  |
+| =state_sum=                       | For three atoms with states from potlibc: [[*Three atoms: the sum over the quantum states][the sum over the quantum states]], which is the rate of the row then. |
 
 CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time.
 
@@ -855,13 +856,43 @@ crossing = "../../testdata/mch_wl_crossing.xyz"
 | =reactant=, =product= | Numbers of the two states in the order of potlibc, from 1 on. The first is not always the lowest.           |
 | =minimum=             | XYZ file in ångström of a point near the minimum of the reactant.                                           |
 | =crossing=            | XYZ file of a point near the lowest crossing, with the same atoms in the same order.                        |
+| =state_sum=           | Optional. =false= turns off [[*Three atoms: the sum over the quantum states][the sum over the quantum states]] of three atoms. |
 
 The atoms and their order must be those of the surface. A model atom goes by the letter that potlibc gives it, here M, H and X. A surface with a group of atoms in place of one is refused. potlibc has no masses, so =masses_amu= decides them.
 
 The command moves both points to the minimum and to the lowest crossing next to it. =molecule.source= in the report has where they end in bohr, the names and numbers of the states, the charge, and the coupling at both points. The coupling of the rate is the one at the hop. There are no rows for fixed energies.
 
-** What the rate leaves out
-The instanton takes the vibrations as harmonic, apart from [[*The bend of a linear crossing][the bend of a linear crossing]], the coupling at the hop only, and one path. The command looks on the surface how far this holds, and =reach= in a row has what it finds:
+** Three atoms: the sum over the quantum states
+For three atoms the rate of a row is the golden-rule sum over the quantum states of both surfaces in all coordinates of the molecule. It has the coupling at every geometry, every pass over the crossing, bends of any size and the rotation. So it holds where the coupling is zero near the hop and where the molecule vibrates in a well of the product, which an instanton does not have.
+
+The command calculates the two stretches at fixed angles of the bend first. Their states are the basis of the bend and of the rotation. The rate is the sum over the pairs of states at the same energy. A Gaussian of 15, 25 and 35 meV stands for the equal energy, and the logarithm of the sum is taken to the width zero.
+
+=state_sum= in a row has these fields:
+
+| Field                         | Meaning                                                                                       |
+|-------------------------------+-----------------------------------------------------------------------------------------------|
+| =ln_rate=, =ln_rate_error=    | The same as in the row. The error is the sum of the parts below.                              |
+| =error.windows=               | Change of the limit of narrow Gaussians without the widest one.                               |
+| =error.grid=                  | Change with a coarser grid that ends earlier, fewer angles and a lower cutoff.                 |
+| =error.cutoff=                | A quarter of the classical estimate for the states above the cutoff, which is in the rate.     |
+| =error.rotation=              | Interpolation between the angular momenta that are calculated.                                |
+| =error.projections=           | What a rate without the coupled projections of the angular momentum leaves open, see below.    |
+| =basis=, =cutoff_ev=          | Stretch states of the reactant and of the product, and the highest one above the minimum of the reactant. |
+| =coupled_projections=         | Whether the states have the coupling between the projections of the angular momentum.          |
+| =largest_projection=, =geometries= | How far the sum goes, and how many geometries the surface has calculated.                |
+| =refusal=                     | Null, or why there is no sum. The row then has the rate of the instanton.                      |
+| =instanton=                   | Status, rate, error and warning that the row has without the sum.                             |
+
+=action=, =channels=, =reach= and the other numbers of the row are those of the instanton. The row is =ok= when the error of the sum is at most 0.3 in $\ln k$ and the reactant is harmonic. The rate is over the harmonic partition function of the reactant, so =warning= says where a vibration of the reactant departs from that by more than a quarter of $k_B T$. The error does not contain this, and also not the error of the surface.
+
+Rotation couples the projections of the angular momentum on the line from the third atom to the other two. In the tests this coupling raised the rate by @COUPLING@. The states have it as long as there are at most 2200 stretch states, and 2400 levels of one surface. Above that each geometry has a factor for its classical average. =error.projections= is then the larger of the factor and of its difference from the coupled states in a smaller basis.
+
+@TEST@
+
+@COST@
+
+** What the instanton leaves out
+Molecules with two or with more than three atoms have the rate of the instanton, and so have three atoms where the sum over the states is refused. The instanton takes the vibrations as harmonic, apart from [[*The bend of a linear crossing][the bend of a linear crossing]], the coupling at the hop only, and one path. The command looks on the surface how far this holds, and =reach= in a row has what it finds:
 
 | Field                   | Meaning                                                                                                      |
 |-------------------------+--------------------------------------------------------------------------------------------------------------|
@@ -869,9 +900,9 @@ The instanton takes the vibrations as harmonic, apart from [[*The bend of a line
 | =coupling=              | The vibration in the crossing that changes the coupling most. =ratio= is the coupling at the thermal width over the one at the crossing. |
 | =bend=                  | The integral over the softest bend of a linear crossing. =ln_factor= is its logarithm over the harmonic bend, and =ln_error= the error of the sum over its steps. Null without such a bend. |
 | =product_level_over_kt= | The lowest level of the product above the lowest one in the crossing, over $k_B T$. Null when the product has no minimum below the crossing. |
-| =not_covered=           | The reasons why the rate is approximate, in words. The last entry is there always: minima and crossings that are not in the configuration are not in the rate. |
+| =not_covered=           | The reasons why the instanton is approximate, in words. The last entry is there always: minima and crossings that are not in the configuration are not in the rate. |
 
-A row is =approximate= when an energy departs by more than a quarter of $k_B T$, when the square of the coupling changes by more than a quarter, or when the lowest level of the product is above the one in the crossing. These are signs and not an estimate of the error.
+A row with the rate of the instanton is =approximate= when an energy departs by more than a quarter of $k_B T$, when the square of the coupling changes by more than a quarter, or when the lowest level of the product is above the one in the crossing. These are signs and not an estimate of the error.
 
 ** The bend of a linear crossing
 A linear molecule has pairs of bends. When the softest vibration in the crossing is such a pair, the rate has an integral over it in place of the harmonic bend. A harmonic bend with a low wavenumber turns the molecule further than its bonds allow, and the coupling changes on the way. In the example the wavenumber is 53 cm⁻¹. The energy stays flat up to a bend of about 70° and is then a wall, and the coupling doubles up to there.
@@ -884,23 +915,16 @@ The command walks along the floor of the valley, with all stiff vibrations relax
 - The reactant keeps its harmonic vibrations. In the example its bend leads out of the well, so there is no integral over it, and =reactant= marks the row.
 - A crossing that is not linear, and surfaces that are not from potlibc, keep the harmonic bend.
 
-** How far off the example is
-All rows of the example are =approximate=, and the rate at low temperature is too high. The comparison is with the golden-rule sum over the quantum states of both surfaces in all coordinates of the molecule, with the coupling at every geometry and the same harmonic partition function of the reactant. The sum comes from a calculation of this project and not from the literature. It is exact in the coordinates for a molecule that does not rotate, and approximate in how the rotation couples to the bend, so it holds within a factor of about 1.5:
-
-| Temperature | Instanton, s⁻¹ | Quantum sum, s⁻¹ | Ratio | Ratio with a harmonic bend |
-|-------------+----------------+------------------+-------+----------------------------|
-| 300 K       | $7.1 \times 10^{4}$ | $1.6 \times 10^{4}$ | 4.5 | 20  |
-| 500 K       | $9.3 \times 10^{6}$ | $3.1 \times 10^{6}$ | 3.0 | 14  |
-| 1000 K      | $3.1 \times 10^{8}$ | $2.6 \times 10^{8}$ | 1.2 | 6.5 |
-| 2000 K      | $1.7 \times 10^{9}$ | $2.7 \times 10^{9}$ | 0.6 | 4.1 |
+** How far off the instanton is in the example
+@TABLE@
 
 Two causes are left:
 
 - The product has a well of its own just below the crossing, and the molecule vibrates in it. The path has the first pass from one surface to the other and not the later ones, in which the vibration comes back to the crossing. Here they cancel most of the first pass. In energies: at 300 K the rate goes through the lowest level of the two stretches of the product, and the coupling between this level and the reactant is close to a zero. For a molecule that does not rotate, the first pass alone is above the sum over the states by a factor of 4.5 at 300 K, 3.4 at 500 K, 1.7 at 1000 K and 1.2 at 2000 K. =not_covered= names this one.
-- The coupling is the one at the hop, and it has a zero about one thermal width away along the stretch. The stretch is not harmonic either. With the molecule held straight, the rate over the exact first pass is 1.10, 1.00, 0.74 and 0.48 at 300, 500, 1000 and 2000 K, and about half of the last one is the stretch that is not harmonic. At 300 K the errors cancel, so it is partly luck that the rate has the same factor of 4.5 as the first pass.
+- The coupling is the one at the hop, and it has a zero about one thermal width away along the stretch. The stretch is not harmonic either. With the molecule held straight, the rate over the exact first pass is 1.10, 1.00, 0.74 and 0.48 at 300, 500, 1000 and 2000 K, and about half of the last one is the stretch that is not harmonic. At 300 K the errors cancel, so it is partly luck that the instanton is about as far above the sum as the first pass.
 
 The energy of the lowest product level is in the rate already, so a rate without the energies below it would not be better. Such an error can also go the other way. In the two stretches alone at 300 K, with the well of the product up to 8 kcal/mol deeper, the first pass is between 100 times above the sum and half of it.
 
-The harmonic partition function of the reactant is wrong too, which the ratios do not show. A classical integral over the well gives 0.74 of it at 300 K, so the instanton is about 3.4 times above the rate there. The well is only 1.3 kcal/mol deep. At 1000 K and above this is less than $k_B T$, and a rate out of the well has little meaning.
+The harmonic partition function of the reactant is wrong too, which the ratios do not show. A classical integral over the well gives 0.74 of it at 300 K. The rate is then 1.35 times the sum, and the instanton about 3.6 times above it. The well is only 1.3 kcal/mol deep. At 1000 K and above this is less than $k_B T$, and a rate out of the well has little meaning.
 
-Do not use such a rate as a number.
+For a larger molecule with such a coupling or such a product there is no sum over the states. Do not use the rate of its instanton as a number.

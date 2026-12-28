@@ -601,6 +601,7 @@ impl Diabatic {
             channels: None,
             paths: Some(self.records(&paths, found, beta)),
             reach: None,
+            state_sum: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
         .with_a_number()

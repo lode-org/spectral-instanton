@@ -727,6 +727,19 @@ pub(crate) fn invariant_hessian<P: Pes>(
     gradient: &[f64],
     products: &mut u64,
 ) -> Result<Vec<f64>, SiError> {
+    let mut hessian = invariant_columns(pes, x, gradient, products)?;
+    symmetrize(&mut hessian, x.len());
+    Ok(hessian)
+}
+
+/// [`invariant_hessian`] before its symmetric part is taken. The rest is the
+/// error of the products.
+pub(crate) fn invariant_columns<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    gradient: &[f64],
+    products: &mut u64,
+) -> Result<Vec<f64>, SiError> {
     let d = x.len();
     let (basis, mut images) = invariant_directions(x, gradient)?;
     let asked = basis.iter().skip(images.len());
@@ -749,7 +762,6 @@ pub(crate) fn invariant_hessian<P: Pes>(
             }
         }
     }
-    symmetrize(&mut hessian, d);
     Ok(hessian)
 }
 

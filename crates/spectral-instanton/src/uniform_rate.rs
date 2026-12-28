@@ -29,6 +29,7 @@ use crate::cold::{
     cold_ln_kappa_with_options, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
     ColdSystem,
 };
+use crate::crossover_orbits::Ladder;
 use crate::error::SiError;
 use crate::goswami_factor::orbit_moments;
 use crate::pes::{Pes, Phase};
@@ -178,6 +179,8 @@ pub struct CrossoverFamily {
     pub refused: Vec<(f64, String)>,
     fit: Shape,
     dropped: Vec<Shape>,
+    /// The fit with the rate of one orbit moved by its bar.
+    moved: Vec<Shape>,
     next_order: Vec<f64>,
 }
 
@@ -754,17 +757,32 @@ impl CrossoverFamily {
     ) -> Result<Self, SiError> {
         let mut orbits = vec![];
         let mut refused = vec![];
+        let mut ladder = None;
         for delta in family {
             if let Some(orbit) = known.iter().find(|orbit| orbit.ratio == 1.0 + delta) {
                 orbits.push(*orbit);
                 continue;
             }
             let beta = beta_c * (1.0 + delta);
+            let mut first = options();
+            let ladder = ladder.get_or_insert_with(|| {
+                Ladder::takes(pes, &first)
+                    .then(|| Ladder::new(pes, system, beta_c).ok())
+                    .flatten()
+            });
+            // What the ladder refuses is left to the march from the saddle.
+            if let Some(Ok(orbit)) = ladder
+                .as_mut()
+                .map(|ladder| ladder.climb(pes, *delta, first.reborrow(true)))
+            {
+                orbits.push(orbit);
+                continue;
+            }
             let mut solve = |options: ColdOptions<'_>| {
                 let rate = cold_ln_kappa_with_options(pes, system, beta, options)?;
                 OwnOrbit::new(pes, system, beta, beta_c, &rate)
             };
-            let orbit = solve(options()).or_else(|error| {
+            let orbit = solve(first).or_else(|error| {
                 // The basis of a tighter orbit grows without a limit where the
                 // surface is rough.
                 if error.stays_on_a_tighter_orbit() {
@@ -806,6 +824,13 @@ impl CrossoverFamily {
                 Shape::through(&rest)
             })
             .collect::<Result<_, _>>()?;
+        let moved = (0..orbits.len())
+            .map(|which| {
+                let mut moved = orbits.clone();
+                moved[which].h += moved[which].bar / (moved[which].ratio - 1.0);
+                Shape::through(&moved)
+            })
+            .collect::<Result<_, _>>()?;
         let next_order = fit_polynomial(
             1,
             &orbits
@@ -820,6 +845,7 @@ impl CrossoverFamily {
             refused,
             fit,
             dropped,
+            moved,
             next_order,
         })
     }
@@ -901,6 +927,7 @@ impl CrossoverFamily {
         for shape in &self.dropped {
             orbits = orbits.max(change(shape, 1.0)?);
         }
+        let numerical = self.numerical(|shape| change(shape, 1.0))?;
         // The integral does not cure what the slope of `ln A` leaves open. That
         // keeps a barrier refused that narrows too fast.
         // Without modes across the path `h` is that slope.
@@ -909,7 +936,7 @@ impl CrossoverFamily {
         barrier.h[0] = barrier.ln_a[1];
         let slope = (barrier.uniform(ratio)? - barrier.flat().uniform(ratio)?).abs();
         let push = self.fit.push(ratio);
-        self.rate(ratio, ln_kappa, flat + classical, orbits, push)
+        self.rate(ratio, ln_kappa, [flat + classical, orbits, numerical], push)
             .checked(flat.max(classical).max(slope))
     }
 
@@ -922,22 +949,32 @@ impl CrossoverFamily {
         for shape in &self.dropped {
             orbits = orbits.max(change(shape)?);
         }
+        let numerical = self.numerical(change)?;
         let push = if ratio > 1.0 {
             (self.fit.pushed(ratio))
                 .map_or(self.fit.push(ratio), |(other, _)| (other - ln_kappa).abs())
         } else {
             0.0
         };
-        self.rate(ratio, ln_kappa, continuation, orbits, push)
+        self.rate(ratio, ln_kappa, [continuation, orbits, numerical], push)
             .checked(continuation)
+    }
+
+    /// The bars of the orbits in a rate of the fit, all with their worst sign.
+    fn numerical(&self, change: impl Fn(&Shape) -> Result<f64, SiError>) -> Result<f64, SiError> {
+        let largest = self.orbits.iter().map(|o| o.bar).fold(0.0, f64::max);
+        let mut sum = 0.0;
+        for shape in &self.moved {
+            sum += change(shape)?;
+        }
+        Ok(sum.max(largest))
     }
 
     fn rate(
         &self,
         ratio: f64,
         ln_kappa: f64,
-        continuation: f64,
-        orbits: f64,
+        [continuation, orbits, numerical]: [f64; 3],
         push: f64,
     ) -> CrossoverRate {
         let delta = ratio - 1.0;
@@ -953,7 +990,7 @@ impl CrossoverFamily {
                 // None above the crossover, all of it where a row has its own
                 // orbit, and no step between them.
                 zero_point_push: push * (delta / FAMILY[0]).clamp(0.0, 1.0),
-                numerical: self.orbits.iter().map(|o| o.bar).fold(0.0, f64::max),
+                numerical,
             },
             zero_point_push: 0.0,
             neighbours_plain: (delta > 0.0).then(|| self.fit.plain(ratio)),

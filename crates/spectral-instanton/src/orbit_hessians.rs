@@ -206,7 +206,7 @@ fn nearest_nodes(places: &[f64], points: usize) -> Vec<usize> {
 ///
 /// At a turning point `q' = 0` and the second derivatives obey the same
 /// relation.
-fn follow_the_gradient(curvature: &mut NodalCurvature) -> Result<(), SiError> {
+pub(crate) fn follow_the_gradient(curvature: &mut NodalCurvature) -> Result<(), SiError> {
     let d = curvature.d;
     let panels = curvature.nodes() - 1;
     let derivatives = |values: &[f64]| -> Result<(Vec<f64>, Vec<f64>), SiError> {

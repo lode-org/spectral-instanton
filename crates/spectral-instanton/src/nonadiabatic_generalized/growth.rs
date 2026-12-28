@@ -21,7 +21,7 @@
 //! of the lower surface, or so close below it that the orbit is short, and
 //! [`Growth::uncertain`] is the size of this part.
 //!
-//! [`any_coupling_na_rate`] multiplies the golden rule of the solver by the growth.
+//! [`path_rate`] multiplies the golden rule of the solver by the growth.
 
 use super::model::{GeneralizedNaModel, Reduced};
 use super::surface::WEAKER;
@@ -70,7 +70,7 @@ const LEAST_GROWTH: f64 = 1e-3;
 /// computed, so that the step from one to the other is in the error on both sides of it.
 const CLOSE_GROWTH: [f64; 2] = [3e-4, 3e-3];
 const CLOSE_UNCERTAIN: [f64; 2] = [0.2, 0.5];
-const CLOSE_ENERGY_RATIO: [f64; 2] = [1.8, 2.6];
+pub(super) const CLOSE_ENERGY_RATIO: [f64; 2] = [1.8, 2.6];
 
 /// Part of the error for [`Growth::uncertain`].
 ///
@@ -107,26 +107,58 @@ struct Orbit {
 }
 
 /// The lower adiabatic surface with a barrier between two wells, in reduced units.
-struct Barrier<'a> {
+pub(super) struct Barrier<'a> {
     system: Reduced<'a>,
     /// Coupling, zero for the crossing of the diabatic states.
     coupling: f64,
     /// Whether the factor of the hop is the one at weak coupling.
     weak: bool,
+    /// Half of the gap at the two wells, when the diabatic states are [`lowered`].
+    lowered: Option<[f64; 2]>,
     /// Coupling for the factor of the hop.
     hop: f64,
     crossing: f64,
     slopes: f64,
     top: f64,
-    height: f64,
+    pub(super) height: f64,
     /// Higher one of the two wells.
     floor: f64,
     /// Points of a half of an orbit from the turning point at 0 to the top at 1.
     rule: &'a [(f64, f64)],
 }
 
+/// Value and slope of a diabatic potential whose well is lowered as on the lower adiabatic surface
+/// by the `other` state above it, with half of their gap at the well.
+///
+/// The lowering ends between the well and the crossing, where the coupling belongs to the hop. How
+/// it does so is in the action of the diabatic states and in their wave functions, and cancels.
+pub(super) fn lowered(own: [f64; 3], other: [f64; 3], at_well: f64, coupling: f64) -> [f64; 2] {
+    let half_gap = 0.5 * (other[0] - own[0]);
+    if half_gap <= 0.0 {
+        return [own[0], own[1]];
+    }
+    let root = half_gap.hypot(coupling);
+    let depth = coupling * (coupling / (half_gap + root));
+    let place = (half_gap / at_well).min(1.0);
+    let rest = 1.0 - place * place;
+    let share = 1.0 - rest.powi(4);
+    let slope = 8.0 * rest.powi(3) * place / at_well * depth - share * depth / root;
+    [
+        own[0] - share * depth,
+        own[1] - 0.5 * (other[1] - own[1]) * slope,
+    ]
+}
+
+/// Half of the gap between the diabatic states at the well of each.
+pub(super) fn half_gaps(system: &Reduced) -> [f64; 2] {
+    system.wells.map(|x| {
+        let [reactant, product] = system.states(x);
+        0.5 * (reactant[0] - product[0]).abs()
+    })
+}
+
 /// Nodes and weights on `[0, 1]`, graded towards both ends.
-fn graded() -> Result<Vec<(f64, f64)>, SiError> {
+pub(super) fn graded() -> Result<Vec<(f64, f64)>, SiError> {
     let gauss = gauss_legendre_rule(NODES)?;
     let mut ends: Vec<f64> = vec![0.0];
     ends.extend((1..=HALVINGS).rev().map(|k| 0.5_f64.powi(k)));
@@ -147,12 +179,13 @@ fn graded() -> Result<Vec<(f64, f64)>, SiError> {
 
 impl<'a> Barrier<'a> {
     /// `None` when the surface has no barrier.
-    fn new(system: Reduced<'a>, weak: bool, rule: &'a [(f64, f64)]) -> Option<Self> {
+    pub(super) fn new(system: Reduced<'a>, weak: bool, rule: &'a [(f64, f64)]) -> Option<Self> {
         let [[crossing, ds0, _], [_, ds1, _]] = system.states(0.0);
         let mut out = Self {
             system,
             coupling: if weak { 0.0 } else { system.coupling },
             weak,
+            lowered: None,
             hop: system.coupling,
             crossing,
             slopes: (ds0 - ds1).abs(),
@@ -169,9 +202,22 @@ impl<'a> Barrier<'a> {
         (out.height > out.floor).then_some(out)
     }
 
+    /// The diabatic states with wells that are [`lowered`].
+    pub(super) fn with_lowered_wells(self) -> Self {
+        Self {
+            lowered: Some(half_gaps(&self.system)),
+            ..self
+        }
+    }
+
     /// Value and slope of the lower surface.
     fn surface(&self, x: f64) -> [f64; 2] {
-        let [[v0, dv0, _], [v1, dv1, _]] = self.system.states(x);
+        let states = self.system.states(x);
+        let [[v0, dv0, _], [v1, dv1, _]] = states;
+        if let Some(gaps) = self.lowered {
+            let (lower, upper) = if v0 < v1 { (0, 1) } else { (1, 0) };
+            return lowered(states[lower], states[upper], gaps[lower], self.hop);
+        }
         if self.coupling == 0.0 {
             return if v0 < v1 { [v0, dv0] } else { [v1, dv1] };
         }
@@ -197,22 +243,32 @@ impl<'a> Barrier<'a> {
         Some(halve(end - step, end, uphill))
     }
 
-    /// Lowest value on one side of the top.
-    ///
-    /// A repulsive potential has no minimum and goes to its limit, for which its value at the end
-    /// of the search stands.
-    fn lowest(&self, side: f64) -> f64 {
+    /// Minimum on one side of the top. A repulsive potential has none.
+    pub(super) fn minimum(&self, side: f64) -> Option<f64> {
         let step = side * self.step();
         let downhill = |x: f64| self.surface(x)[1] * side < 0.0;
         let mut x = self.top;
         for _ in 0..(FARTHEST / STEP) as usize {
             let next = x + step;
             if !downhill(next) {
-                return self.surface(halve(x, next, downhill))[0];
+                return Some(halve(x, next, downhill));
             }
             x = next;
         }
-        self.surface(x)[0]
+        None
+    }
+
+    /// Lowest place on one side of the top.
+    ///
+    /// A repulsive potential goes to its limit, for which its value at the end of the search
+    /// stands.
+    fn lowest_place(&self, side: f64) -> f64 {
+        let end = || (0..(FARTHEST / STEP) as usize).fold(self.top, |x, _| x + side * self.step());
+        self.minimum(side).unwrap_or_else(end)
+    }
+
+    fn lowest(&self, side: f64) -> f64 {
+        self.surface(self.lowest_place(side))[0]
     }
 
     /// Turning point of an orbit on one side of the top, and `None` when it is too far away.
@@ -239,9 +295,23 @@ impl<'a> Barrier<'a> {
 
     /// Action of the closed orbit with this energy and its period.
     fn orbit(&self, energy: f64) -> Option<[f64; 2]> {
+        let [left, right] = [-1.0, 1.0].map(|side| self.turn(energy, side));
+        Some(self.integrals(energy, [left?, right?]))
+    }
+
+    /// Action of the closed orbit with this energy. Where the surface stays above the energy, the
+    /// orbit ends at its lowest place.
+    pub(super) fn action(&self, energy: f64) -> f64 {
+        let turn = |side| {
+            self.turn(energy, side)
+                .unwrap_or_else(|| self.lowest_place(side))
+        };
+        self.integrals(energy, [-1.0, 1.0].map(turn))[0]
+    }
+
+    fn integrals(&self, energy: f64, turns: [f64; 2]) -> [f64; 2] {
         let mut sums = [0.0; 2];
-        for side in [-1.0, 1.0] {
-            let turn = self.turn(energy, side)?;
+        for turn in turns {
             let length = self.top - turn;
             for &(u, w) in self.rule {
                 // The momentum is linear in `u` at the turning point.
@@ -252,11 +322,11 @@ impl<'a> Barrier<'a> {
                 sums[1] += part / momentum;
             }
         }
-        Some(sums.map(|sum| 2.0 * sum))
+        sums.map(|sum| 2.0 * sum)
     }
 
     /// `ln` of the factor of the hop and its derivative by the energy.
-    fn factor(&self, energy: f64) -> (f64, f64) {
+    pub(super) fn factor(&self, energy: f64) -> (f64, f64) {
         let below = self.crossing - energy;
         let d = self.hop * self.hop / ((2.0 * below).sqrt() * self.slopes);
         let (value, slope) = if self.weak {
@@ -265,6 +335,13 @@ impl<'a> Barrier<'a> {
             hop(d)
         };
         (value, slope * 0.5 / below)
+    }
+
+    /// How far a passage of the crossing at this energy is from the golden rule, at most 1. The
+    /// probability of a hop differs from its first order `2 pi d` by about this part.
+    pub(super) fn strength(&self, energy: f64) -> f64 {
+        let speed = (2.0 * (self.crossing - energy).abs()).sqrt();
+        (2.0 * PI * self.hop * self.hop / (speed * self.slopes)).min(1.0)
     }
 
     /// Orbit at the largest value of the integrand, with a Gaussian around it.
@@ -338,8 +415,8 @@ pub(super) fn growth(system: &Reduced) -> Result<Option<Growth>, SiError> {
     }))
 }
 
-/// Rate of a two-state model for any diabatic coupling `delta`: the golden rule times its growth
-/// with the coupling, and [`lobatto_generalized_na_rate`] where this does not hold.
+/// The golden rule times its growth with the coupling, and [`lobatto_generalized_na_rate`] where
+/// this does not hold.
 ///
 /// The golden rule is that of the solver at a thousandth of the coupling, with all of its limits.
 /// The growth is a ratio of two rates of one orbit each, on the lower adiabatic surface and on
@@ -349,46 +426,79 @@ pub(super) fn growth(system: &Reduced) -> Result<Option<Growth>, SiError> {
 ///   at most [`LARGEST_UNCERTAIN_GROWTH`],
 /// - the growth changes the rate by more than 0.1 %,
 /// - the golden rule holds, and its path has an energy of at least [`LEAST_ENERGY_RATIO`] above
-///   the reactant or the product. With less energy the golden rule is up to 30 % too small,
+///   the reactant or the product,
 /// - no position of the dividing surface is given.
 ///
 /// Close to these limits both rates are computed, and their difference is
 /// [`GeneralizedNaRate::other_change`].
-///
-/// # Errors
-///
-/// As for [`lobatto_generalized_na_rate`], when the growth does not hold either.
-pub fn any_coupling_na_rate(
+pub(super) fn path_rate(
     model: &dyn GeneralizedNaModel,
     beta: f64,
     delta: f64,
     opts: &GeneralizedLobattoOptions,
-) -> Result<GeneralizedNaRate, GeneralizedNaRefusal> {
+) -> PathRate {
     let of_surface = || lobatto_generalized_na_rate(model, beta, delta, opts);
-    let Some(grown) = grown_rate(model, beta, delta, opts)? else {
-        return of_surface();
+    let grown = match grown_rate(model, beta, delta, opts) {
+        Ok(Some(grown)) => grown,
+        Ok(None) => return of_surface().into(),
+        Err(error) => return Err(error.into()).into(),
     };
-    let Grown { holds, close, .. } = grown;
+    let Grown {
+        holds,
+        close,
+        low_barrier,
+        ..
+    } = grown;
     let mut grown = grown.rate;
     if holds && !close {
-        return Ok(grown);
+        return Ok(grown).into();
     }
     let compare = |rate: &mut GeneralizedNaRate, other: &GeneralizedNaRate| {
-        rate.other_change = close.then(|| other.rate_zr / rate.rate_zr - 1.0);
+        if close {
+            rate.compare(other);
+        }
         rate.pot_evals += other.pot_evals;
         rate.hess_evals += other.hess_evals;
     };
     match of_surface() {
-        Ok(other) if holds => {
-            compare(&mut grown, &other);
-            Ok(grown)
-        }
-        Ok(mut rate) => {
+        Ok(mut rate) if !holds => {
             compare(&mut rate, &grown);
-            Ok(rate)
+            Ok(rate).into()
         }
-        Err(_) if holds => Ok(grown),
-        Err(refusal) => Err(refusal),
+        Err(refusal) if !holds => PathRate {
+            rate: Err(refusal),
+            beyond: close.then_some(grown),
+            low_barrier: false,
+        },
+        other => {
+            if let Ok(other) = other {
+                compare(&mut grown, &other);
+            }
+            PathRate {
+                rate: Ok(grown),
+                beyond: None,
+                low_barrier,
+            }
+        }
+    }
+}
+
+/// What [`path_rate`] found.
+pub(super) struct PathRate {
+    pub(super) rate: Result<GeneralizedNaRate, GeneralizedNaRefusal>,
+    /// Without a rate, the golden rule times its growth when it is just beyond its limits.
+    pub(super) beyond: Option<GeneralizedNaRate>,
+    /// Whether the rate has a growth that is close to its limit for the reaction over the top.
+    pub(super) low_barrier: bool,
+}
+
+impl From<Result<GeneralizedNaRate, GeneralizedNaRefusal>> for PathRate {
+    fn from(rate: Result<GeneralizedNaRate, GeneralizedNaRefusal>) -> Self {
+        Self {
+            rate,
+            beyond: None,
+            low_barrier: false,
+        }
     }
 }
 
@@ -399,6 +509,8 @@ struct Grown {
     holds: bool,
     /// Whether it is close to one of them, on either side.
     close: bool,
+    /// Whether this is the one for the reaction over the top.
+    low_barrier: bool,
 }
 
 /// `None` far beyond the limits of the growth and without a golden rule.
@@ -448,6 +560,7 @@ fn grown_rate(
             && (size < CLOSE_GROWTH[1]
                 || uncertain > CLOSE_UNCERTAIN[0]
                 || energy < CLOSE_ENERGY_RATIO[1]),
+        low_barrier: uncertain > CLOSE_UNCERTAIN[0],
     }))
 }
 
@@ -482,6 +595,29 @@ mod tests {
     }
 
     #[test]
+    fn a_weak_hop_is_the_golden_rule_at_every_energy() {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0: 4.0,
+            bias: 6.0,
+        };
+        let rule = graded().unwrap();
+        let strength = |coupling: f64, above: f64| {
+            let system = Reduced::new(&model, 6.0, coupling).unwrap();
+            let barrier = Barrier::new(system, false, &rule).unwrap();
+            barrier.strength(barrier.crossing + above)
+        };
+        for above in [-1.0, 1.0] {
+            assert!(strength(1e-4, above) < 1e-7);
+            assert!((strength(0.2, above) / strength(0.1, above) - 4.0).abs() < 1e-9);
+        }
+        assert_eq!(strength(1e-4, 0.0), 1.0);
+        assert_eq!(strength(3.0, 1.0), 1.0);
+    }
+
+    #[test]
     fn the_growth_starts_at_one_and_ends_with_the_barrier() {
         let growths = [1e-5, 0.1, 0.5, 1.0].map(|coupling| found(coupling, 6.0).unwrap().factor);
         assert!((growths[0] - 1.0).abs() < 1e-6, "{growths:?}");
@@ -490,6 +626,28 @@ mod tests {
             "{growths:?}"
         );
         assert!(found(12.0, 6.0).is_none());
+    }
+
+    /// At its own well it is the lower adiabatic surface, and at the crossing the diabatic state.
+    #[test]
+    fn a_lowered_well_ends_at_the_crossing() {
+        let states = |x: f64| {
+            let state = |from: f64| [0.5 * (x - from).powi(2), x - from, 1.0];
+            [state(-3.0), state(3.0)]
+        };
+        let coupling = 0.7;
+        let at = |x: f64| {
+            let [own, other] = states(x);
+            lowered(own, other, 9.0, coupling)
+        };
+        let depth = 9.0_f64.hypot(coupling) - 9.0;
+        assert!((at(-3.0)[0] + depth).abs() < 1e-14);
+        assert!((at(-1e-9)[0] - 4.5).abs() < 1e-8 && at(0.5)[0] == states(0.5)[0][0]);
+        for x in [-4.0, -2.5, -1.0, -0.1] {
+            let h = 1e-5;
+            let slope = (at(x + h)[0] - at(x - h)[0]) / (2.0 * h);
+            assert!((slope - at(x)[1]).abs() < 1e-8, "{x}: {slope} {}", at(x)[1]);
+        }
     }
 
     /// More of the reaction goes over the top at a higher temperature.

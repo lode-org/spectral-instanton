@@ -20,7 +20,7 @@ use crate::nonadiabatic_generalized::{
     projected_two_channel_flux_side_rate, BiasedDoubleHarmonic, BoundCurve, ExactFluxSideOptions,
     ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
     GeneralizedNaRate, GeneralizedNaRefusal, DecayWidthRate, Predissociation,
-    ProjectedFluxSideRate, RepulsiveCurve, ZarotiadisDoubleHarmonic, CLEAR_OF_CROSSOVER,
+    ProjectedFluxSideRate, RateWay, RepulsiveCurve, ZarotiadisDoubleHarmonic, CLEAR_OF_CROSSOVER,
     LARGEST_DRIFT, LEAST_ENERGY_RATIO,
 };
 use crate::workflow::{
@@ -30,10 +30,9 @@ use crate::workflow::{
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
-    close to the crossover temperature the rate is up to 30 % too large, and at low \
-    temperature it is up to 40 % too small; rate_error estimates the whole error and is no \
-    bound, so compare the rate with the exact or the projected rate of the row, and with the \
-    golden rule where a biased model has neither";
+    close to the crossover temperature the rate is up to 30 % too large; rate_error estimates \
+    the whole error and is no bound, so compare the rate with the exact or the projected rate \
+    of the row, and with the golden rule where a biased model has neither";
 
 /// What the two exact rates of a report are, and which one is the reference of the solver.
 /// They differ in what the product does. An instanton rate has a reactant in thermal
@@ -381,6 +380,10 @@ pub struct AnyCouplingRecord {
     /// rule times this. The fields about the surface and its path are those of the golden rule
     /// then. Absent for the rate of a surface at the coupling of the row.
     pub growth: Option<f64>,
+    /// Number of levels of the reactant with an equal share that would give `rate_zr`, when it is
+    /// the sum over their decays. The fields about the surface and its path are then those of the
+    /// rate that this one replaces, and absent when no path has one.
+    pub levels: Option<f64>,
     /// Relative change that is already in `rate_zr`, from the sum over the paths towards the
     /// golden rule with its next order. Absent unless the coupling is weak and no path with two
     /// nuclear flux operators matters.
@@ -705,7 +708,9 @@ const NO_EXACT_RATE: &str =
 
 fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String> {
     let excess = rate.return_excess.filter(|&x| x > LARGE_RETURN_EXCESS);
+    // A sum over levels has no error from the energy of a path.
     let energies = rate.energy_ratio.zip(rate.product_energy_ratio);
+    let energies = energies.filter(|_| rate.levels.is_none());
     // With less energy the rate can be too small although the next order is negative.
     let clear = energies.is_some_and(|(r, p)| r.min(p) >= LEAST_ENERGY_RATIO);
     let surplus = rate.next_order.filter(|_| clear).map_or(0.0, |size| -size);
@@ -713,7 +718,6 @@ fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String>
         .surface_change
         .filter(|change| change.abs() > LARGE_SURFACE_CHANGE);
     let too_large = change.is_some_and(|change| change < 0.0);
-    // This says that the rate is too small.
     let low = |&(reactant, product): &(f64, f64)| {
         reactant.max(product) < LEAST_ENERGY_RATIO
             && rate.action_margin >= CLEAR_OF_CROSSOVER
@@ -724,7 +728,7 @@ fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String>
         format!(
             "the energy of the path is {reactant:.2} times the zero-point energy above the \
              reactant and {product:.2} times above the product, and with both below \
-             {LEAST_ENERGY_RATIO} the rate is up to 40 % too small"
+             {LEAST_ENERGY_RATIO} the rate is 0.55 to 1.4 times the exact one"
         )
     });
     let large_order = rate.next_order.filter(|t| t.abs() > LARGE_NEXT_ORDER);
@@ -748,14 +752,15 @@ fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String>
             if too_large { "large" } else { "small" },
         )
     });
+    // Beside a sum over levels the difference is the error of the path. It is in `rate_error`.
     let other = rate
         .other_change
-        .filter(|change| change.abs() > LARGE_SURFACE_CHANGE);
+        .filter(|change| rate.levels.is_none() && change.abs() > LARGE_SURFACE_CHANGE);
     let other = other.map(|change| {
-        let way = if rate.growth.is_some() {
-            "a dividing surface at this coupling"
-        } else {
-            "the golden rule times its growth with the coupling"
+        let way = match rate.other_way {
+            Some(RateWay::Levels) => "the sum over the levels of the reactant",
+            Some(RateWay::Growth) => "the golden rule times its growth with the coupling",
+            _ => "a dividing surface at this coupling",
         };
         format!(
             "{way} gives a rate that is {:.0} % {}, and the row is close to where the two change \
@@ -797,6 +802,7 @@ fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String>
 
 fn unresolved_branches(found: &Result<GeneralizedNaRate, GeneralizedNaRefusal>) -> Option<usize> {
     let refused = match found {
+        Ok(rate) if rate.path_refusal.is_some() => return None,
         Ok(rate) => &rate.refused,
         Err(GeneralizedNaRefusal::Unresolved { refused, .. }) => refused,
         Err(_) => return None,
@@ -824,14 +830,23 @@ fn row(
     let scattering = scattering.as_ref().map(Result::as_ref);
     let projected_rate = projected.as_ref().and_then(|rate| rate.as_ref().ok());
     let solved = found.as_ref().ok();
+    let with_path = solved.filter(|rate| rate.path_refusal.is_none());
+    let of_path = |value: fn(&GeneralizedNaRate) -> f64| {
+        with_path.map(value).filter(|value| value.is_finite())
+    };
     // Its formula has the same Gaussian without an end.
-    let undamped = matches!(found, Err(GeneralizedNaRefusal::NoDecay { .. }));
+    let refused = match &found {
+        Ok(rate) => rate.path_refusal.as_deref(),
+        Err(refused) => Some(refused),
+    };
+    let undamped = matches!(refused, Some(GeneralizedNaRefusal::NoDecay { .. }));
     AnyCouplingRecord {
         beta,
         coupling: delta,
         status: if solved.is_some() { "ok" } else { "refused" },
         rate_zr: solved.map(|rate| rate.rate_zr),
         growth: solved.and_then(|rate| rate.growth),
+        levels: solved.and_then(|rate| rate.levels),
         correction: solved.and_then(|rate| rate.correction),
         exact_rate_zr: exact.map(|exact| exact.rate_zr),
         ratio_to_exact: solved
@@ -857,13 +872,11 @@ fn row(
         flux_side_plateau_error: flux_side.as_ref().ok().map(|rate| rate.plateau_error),
         flux_side_rounding_error: flux_side.as_ref().ok().map(|rate| rate.rounding_error),
         golden_rule_rate_zr: golden_rule.filter(|_| !undamped),
-        surface_position: solved.map(|rate| rate.x_alpha_star),
-        nuclear_share: solved.map(|rate| rate.frac_nn),
-        mixed_share: solved.map(|rate| rate.frac_ne_en),
-        electronic_share: solved.map(|rate| rate.frac_ee),
-        action_margin: solved
-            .map(|rate| rate.action_margin)
-            .filter(|margin| margin.is_finite()),
+        surface_position: of_path(|rate| rate.x_alpha_star),
+        nuclear_share: of_path(|rate| rate.frac_nn),
+        mixed_share: of_path(|rate| rate.frac_ne_en),
+        electronic_share: of_path(|rate| rate.frac_ee),
+        action_margin: of_path(|rate| rate.action_margin),
         expansion_change: solved.and_then(|rate| rate.expansion_change),
         energy_ratio: solved.and_then(|rate| rate.energy_ratio),
         product_energy_ratio: solved.and_then(|rate| rate.product_energy_ratio),
@@ -876,8 +889,8 @@ fn row(
             let all: Vec<_> = own.into_iter().chain(alone).collect();
             (!all.is_empty()).then(|| all.join("; "))
         }),
-        elements_per_panel: solved.map(|rate| rate.elems_per_panel),
-        potential_evaluations: solved.map(|rate| rate.pot_evals),
+        elements_per_panel: with_path.map(|rate| rate.elems_per_panel),
+        potential_evaluations: with_path.map(|rate| rate.pot_evals),
         refusal: found.as_ref().err().map(solver_refusal),
         exact_refusal,
         projected_refusal: projected
@@ -913,7 +926,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 49] = [
+const CSV_COLUMNS: [&str; 50] = [
     "system",
     "command",
     "model",
@@ -922,6 +935,7 @@ const CSV_COLUMNS: [&str; 49] = [
     "status",
     "rate_zr",
     "growth",
+    "levels",
     "correction",
     "exact_rate_zr",
     "ratio_to_exact",
@@ -982,6 +996,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             row.status.to_string(),
             optional(row.rate_zr),
             optional(row.growth),
+            optional(row.levels),
             optional(row.correction),
             optional(row.exact_rate_zr),
             optional(row.ratio_to_exact),

@@ -456,7 +456,7 @@ On both sides of such a step, up to an =action_margin= of 3, the solver evaluate
 Over a barrier below 2 $k_B T$ most of the reaction goes over the top, and no path is clear of it. =rate_method= is then =transmission=, for a model with one coordinate. The solver computes the probability $N(E)$ that a particle passes, exactly, with both states and every order of the coupling:
 
 - *Between two equal wells* the rate is $\int N(E)\, e^{-\beta E} dE / 2 \pi \hbar$.
-- *With another product* the levels of the reactant are emptied within a few vibrations, and the result depends on how one counts. The slowest count is the first passage, and the fastest is the time after which $1/e$ of the reactant is left. They differ by up to a factor of 2.5. =rate_zr= is their geometric mean, and =rate_error= reaches both.
+- *With another product* the levels of the reactant are emptied within a few vibrations, and the result depends on how one counts. The slowest count is the first passage, and the fastest is the time after which $1/e$ of the reactant is left. They differ by up to a factor of 2.5. =rate_zr= is their geometric mean, and =rate_error= reaches both. It is the error of $\ln k$ here, so an error of 0.7 is a factor of 2 on each side.
 
 The [[file:nonadiabatic.org][page of the theory]] has the formulas. The row has this rate where the higher orders of the coupling change the golden rule by more than 5 %, and where no other way has a rate. With a weaker coupling it has the rate with the smaller error, and =rate_error= is at least the distance of the two. A =warning= says when the two differ by more than both errors. With =solver.surface_position= there is no transmission.
 

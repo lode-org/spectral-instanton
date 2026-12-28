@@ -143,7 +143,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =wall_seconds=                    | Wall time of the row.                                                                            |
 | =reach=                           | For states from potlibc only: [[*What the rate leaves out][what the rate leaves out]].            |
 | =target_met=                      | Only with =time_integral=: whether =ln_rate_error= is at most a factor of 2. It is false too when there is no error bar. |
-| =time_integral=                   | For states from a file only: the [[*The integral over real time][integral over real time]] of an inverted crossing. |
+| =time_integral=                   | For states from a file and for a molecule with engines: the [[*The integral over real time][integral over real time]] of an inverted crossing. |
 
 CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time.
 
@@ -648,7 +648,7 @@ The example is =approximate= for this reason: it has only six vibrations, and 99
 
 The integral needs no engine calls, also where the path on the quadratic surfaces needs a finer mesh, except for a [[*A second crossing][second crossing]] and for a product that bends down without a force. For a molecule of five atoms it takes about 0.01 to 0.02 s for each crossing point and temperature. The time grows with the number of vibrations and with the span of their frequencies. With quadratic surfaces and vibrations from 30 to 3300 cm⁻¹ it is about 30 % of the run: 2 of 7 s for 30 vibrations, and 13 of 46 s for 66, on one thread.
 
-A molecule can be in the inverted regime too. Both surfaces then rise in the same direction at the crossing point, and =product_time_fraction= is below 0, or above 1 where the reactant is the steeper one. A rate at a fixed energy is refused there, because it needs slopes of opposite sign.
+A molecule can be in the inverted regime too. Both surfaces then rise in the same direction at the crossing point, and =product_time_fraction= is below 0, or above 1 where the reactant is the steeper one. A rate at a fixed energy is refused there, because it needs slopes of opposite sign. With engines a thermal rate has the [[*A molecule with engines][integral over real time]] in place of the instanton.
 
 ** A second crossing
 A product that bends down at the crossing point has a harmonic surface that falls on both sides. On the side of the reactant it can meet the reactant again, often close to its minimum. The integral over the time then belongs to the path of that second crossing, and says nothing about the path of the first one. The two rates can differ by many orders of magnitude. A singularity of the correlation function lies between the paths.
@@ -848,6 +848,28 @@ For the well above this gives, relative to the exact rates:
 | =refusal=                | Null, or why no contour gives a rate.                                                    |
 
 The instantons stay in =paths= for comparison, and the row has no =action= and no =product_time_fraction= of its own.
+
+*** A molecule with engines
+The contour goes through complex geometries, and an engine has energies at real ones only. The command therefore fits a polynomial of order 4 in the vibrations to each state around the minimum of the reactant, and takes the integral on it.
+
+- *Where it is used.* The molecule needs two engines with a constant coupling, at most 12 vibrations, and one crossing point that is inverted and has no equivalent ones. The product has to fall without end near the minimum. Every other molecule keeps the instanton, and so does a rate at a fixed energy.
+- *Calls.* The fit starts from the Hessians of both states at the minimum. After that every gradient is taken where it lowers the uncertainty of $\ln k$ most, and the fit stops when this uncertainty is small. The next temperature starts from the fit of the one before.
+- *Error bar.* =ln_rate_error= has the parts of the integral and what the fit leaves open, with the shares of line and curve held. That is twice the standard deviation of $\ln k$ over the polynomials that agree with the gradients and their noise, and more when the last gradients are further from their predicted values than expected.
+- *A large next order.* The rate is that of the integral, =approximate= and with =target_met= false. No instanton checks it, because that would take many thousand calls, so the bar has a factor of 5 more.
+- *No result.* The row has the rate of the instanton with a bar of a factor of 5 or more, as for states from a file. It is =approximate=, and =warning= has the reason. A call that fails at one geometry is replaced by another geometry. The next order takes at most 1200 unknowns, which are the coordinates of all nodes of a path. At a low temperature that can be fewer than 12 vibrations.
+
+=time_integral.surface_fit= in the report has these fields:
+
+| Field          | Meaning                                                                                         |
+|----------------+-------------------------------------------------------------------------------------------------|
+| =gradients=    | Gradients in the fit besides the two Hessians, with those of the rows before.                   |
+| =ln_deviation= | Standard deviation of $\ln k$ that the fit leaves open.                                         |
+| =miss=         | Distance of the last gradients from the prediction of the fit, over its expected size.          |
+| =ln_error=     | The part of =ln_rate_error= that the fit makes.                                                 |
+
+In a molecule with six vibrations whose reactant gets wider towards the crossing as in the well above, the rate at 526 K is 0.97 times the exact one with a bar of 0.23 in $\ln k$, for 26 calls in the row after 78 before the first one. The instanton has 0.21 times the exact rate there and takes 30640.
+
+The fit was tested in a prototype of this code, with 50 random models of two and three coordinates at 200 to 1000 K. It changes $\ln k$ by at most 0.11 against the integral on the model's own surfaces, and its part of the bar holds this in all 720 rows. The median number of gradients after the Hessians is 4 to 7. One model with three coordinates takes 31, and 60 with noise of 3e-6 hartree/bohr in the forces.
 
 ** The exact rate
 With one coordinate, a reactant that is bound on both sides and a product that is open on one side the row has the exact rate

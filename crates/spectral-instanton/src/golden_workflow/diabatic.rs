@@ -69,7 +69,7 @@ const SAME_PATH: f64 = 1e-6;
 const FASTEST: f64 = 1.3;
 
 /// Error of a rate, as a factor, above which it is approximate.
-const APPROXIMATE: f64 = 2.0;
+pub(super) const APPROXIMATE: f64 = 2.0;
 
 /// What the file of the states was read as.
 #[derive(Clone, Debug, Serialize)]

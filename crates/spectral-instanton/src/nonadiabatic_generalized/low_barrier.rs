@@ -9,21 +9,23 @@
 //! Both sides are open. The lower adiabatic surface is constant beyond its minima, or beyond the
 //! place where a repulsive product is constant, so a particle that has passed does not come back.
 //! The upper surface goes on as it is and stays closed. `N(E)` has every order of the coupling,
-//! the tunnelling and the reflection above the top. Nothing is fitted.
+//! the tunnelling and the reflection above the top.
 //!
 //! Between two equal wells this integral is the rate. Each level has a partner on the other side
 //! and none is emptied, so the reactant stays as it is at equilibrium. Another product keeps what
-//! it gets. The
-//! levels `E_n = U + (n + 1/2) hbar omega` of the reactant, with `omega` that of the lower
+//! it gets. The levels
+//! `E_n = U + (n + 1/2) hbar omega` of the reactant, with `omega` that of the lower
 //! surface, are then emptied within a few vibrations, and the rate is
 //! ```text
 //! k Z_R = omega / (2 pi) sum_n f(N(E_n)) exp(-beta E_n).
 //! ```
 //! `f(N) = N` is the rate at which a thermal reactant passes for the first time. The inverse time
 //! at which `1/e` of a level is left, when the part `N` of it leaves in each vibration, has
-//! `f(N) = -ln(1 - N)` for a small `N` and `f(1) = 1 / (1 - 1/e)`. The two differ by at most a
-//! factor of 1.6. Both are a rate of such a reactant, so the result is their geometric mean and its
-//! error holds both.
+//! `f(N) = -ln(1 - N)` for a small `N` and `f(1) = 1 / (1 - 1/e)`. Wave packets show that a
+//! reactant leaves faster than this when most of it is above the barrier from the start, because
+//! it is no level then: up to 1.6 times for the mean `N` of one. This factor is the only number
+//! in the rate that comes from a comparison. The two rates differ by at most a factor of 2.5. Both are a
+//! rate of such a reactant, so the result is their geometric mean and its error holds both.
 
 use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
 
@@ -53,6 +55,10 @@ const LOWEST: [f64; 2] = [0.5, 0.4];
 /// Parts of the error by the place of the levels: of the change between the two places, with the
 /// product another one than the reactant and with two equal wells.
 const PLACE_ERROR: [f64; 2] = [1.5, 0.5];
+
+/// Part by which the reactant leaves faster than its levels when all of it is above the barrier. It
+/// goes with the square of the mean probability to pass.
+const ABOVE: f64 = 0.6;
 
 /// Least distance of two levels in units of `k_B T`. A sum with a smaller one is the integral.
 const LEAST_QUANTUM: f64 = 0.05;
@@ -182,7 +188,7 @@ struct Passage<'a> {
 struct Sums {
     /// Every particle that passes for the first time.
     passed: f64,
-    /// The inverse time after which `1/e` of a level is left.
+    /// The inverse time after which `1/e` of a level is left, with [`ABOVE`].
     emptied: f64,
 }
 
@@ -211,7 +217,7 @@ impl Passage<'_> {
         let open = OpenEnds::new(&self.channels, ends, sector);
         let quantum = self.quantum.max(LEAST_QUANTUM / self.beta);
         let end = self.top - self.bottom + TAIL / self.beta;
-        let (mut passed, mut emptied) = (Vec::new(), Vec::new());
+        let (mut all, mut passed, mut emptied) = (Vec::new(), Vec::new(), Vec::new());
         for n in 0.. {
             let above = (n as f64 + lowest) * quantum;
             if above > end {
@@ -219,15 +225,17 @@ impl Passage<'_> {
             }
             let weight = quantum * exp_certified(-self.beta * above);
             let probability = open.probability(self.bottom + above)?;
+            all.push(weight);
             passed.push(weight * probability);
             emptied.push(weight * inverse_time(probability));
         }
         let ln_sum = |terms: &[f64]| {
             ln_certified(exact_sum_f64(terms) / (2.0 * PI)) - self.beta * self.bottom
         };
+        let mean = exact_sum_f64(&passed) / exact_sum_f64(&all);
         Ok(Sums {
             passed: ln_sum(&passed),
-            emptied: ln_sum(&emptied),
+            emptied: ln_sum(&emptied) + ln_certified(1.0 + ABOVE * mean * mean),
         })
     }
 

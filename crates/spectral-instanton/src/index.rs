@@ -1,13 +1,14 @@
 //! Saddle index and the lowest mode, from rgsaddle.
 //!
-//! [`index_at`] is the Lanczos index check added in `c0838c9e`. The lowest
+//! [`index_at`] is the Lanczos index check added in `c0838c9e`. An index
+//! that it cannot settle is refused, never returned as a count. The lowest
 //! mode is a Lanczos estimate from [`MinModeSession`], with the Hessian
 //! action supplied by the rgpot gate. Neither call diagonalises a dense
 //! finite-difference Hessian.
 
 use std::sync::Mutex;
 
-use ndarray::{Array1, ArrayView1};
+use ndarray::{Array1, Array2, ArrayView1};
 use rgsaddle::{
     index_at, IndexCheck, IndexReport, MinModeConfig, MinModeKind, MinModeSession, PointSurface,
     SaddleError,
@@ -18,6 +19,7 @@ use crate::forcegate::RgpotGate;
 use crate::galerkin::reorthogonalize;
 use crate::linalg::{self, EPS};
 use crate::pes::Pes;
+use crate::spectral::ExternalMotion;
 
 struct GateSurface<F> {
     gate: Mutex<RgpotGate<F>>,
@@ -64,7 +66,218 @@ fn take<F>(surface: GateSurface<F>) -> RgpotGate<F> {
         .unwrap_or_else(|err| err.into_inner())
 }
 
-/// Projected index at `x`, using [`IndexCheck::first_order`].
+/// Motions of all atoms together that leave the energy as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FreeMotion {
+    /// Something holds the atoms in place.
+    Held,
+    /// A periodic cell with this many coordinates per atom: it moves, but does
+    /// not turn.
+    Cell(usize),
+    /// A free molecule with this many coordinates per atom.
+    Molecule(usize),
+}
+
+impl FreeMotion {
+    /// The motion that [`Pes::spatial_dimension`] and [`Pes::periodic`] declare.
+    pub(crate) fn declared(spatial_dimension: Option<usize>, periodic: bool) -> Self {
+        match spatial_dimension {
+            None => Self::Held,
+            Some(dimension) if periodic => Self::Cell(dimension),
+            Some(dimension) => Self::Molecule(dimension),
+        }
+    }
+
+    /// Orthonormal directions of these motions at `x`, one in each row.
+    ///
+    /// Atoms close to one line hardly move when they turn about it, and next to
+    /// a linear saddle that small motion is a bend. A linear molecule bends as
+    /// easily in every plane, while one that is bent for good turns freely and
+    /// resists only a change of its angle. Such a rotation is therefore one of
+    /// these motions only when its curvature is small against that of the bend
+    /// in the plane of the atoms. `step` is the displacement of the difference
+    /// of gradients for the latter.
+    fn directions(
+        self,
+        x: ArrayView1<f64>,
+        step: f64,
+        gradient: impl Fn(ArrayView1<f64>) -> Result<Array1<f64>, SaddleError>,
+    ) -> Result<Array2<f64>, SaddleError> {
+        // Shortest and longest motion of an orthonormal rotation, as a ratio.
+        const NEAR_A_LINE: f64 = 0.05;
+        const ON_A_LINE: f64 = 1e-5;
+        // Curvature of a free rotation against that of the bend.
+        const FREE: f64 = 0.1;
+        let n = x.len();
+        let (dimension, turns) = match self {
+            Self::Held => return Ok(Array2::zeros((0, n))),
+            Self::Cell(dimension) => (dimension, false),
+            Self::Molecule(dimension) => (dimension, true),
+        };
+        let atoms = n / dimension;
+        let mut rows: Vec<Array1<f64>> = (0..dimension)
+            .map(|axis| {
+                let size = (atoms as f64).sqrt().recip();
+                Array1::from_shape_fn(n, |dof| if dof % dimension == axis { size } else { 0.0 })
+            })
+            .collect();
+        let planes: Vec<(usize, usize)> = (0..dimension)
+            .flat_map(|a| (0..a).map(move |b| (a, b)))
+            .collect();
+        if turns && !planes.is_empty() {
+            let mut centred = x.to_owned();
+            for row in &rows {
+                centred.scaled_add(-row.dot(&x), row);
+            }
+            let turned = |vector: &Array1<f64>| -> Vec<Array1<f64>> {
+                (planes.iter())
+                    .map(|&(a, b)| {
+                        Array1::from_shape_fn(n, |dof| match dof % dimension {
+                            axis if axis == a => -vector[dof - a + b],
+                            axis if axis == b => vector[dof - b + a],
+                            _ => 0.0,
+                        })
+                    })
+                    .collect()
+            };
+            let moved = turned(&centred);
+            let count = planes.len();
+            let gram: Vec<f64> = (moved.iter())
+                .flat_map(|one| moved.iter().map(|other| one.dot(other)))
+                .collect();
+            let (squares, weights) =
+                linalg::eigh(&gram, count).map_err(|err| SaddleError::Invalid(err.to_string()))?;
+            let longest = squares[count - 1].max(0.0).sqrt();
+            let combined = |vectors: &[Array1<f64>], column: usize| {
+                let mut sum = Array1::<f64>::zeros(n);
+                for (row, vector) in vectors.iter().enumerate() {
+                    sum.scaled_add(weights[count * row + column], vector);
+                }
+                sum
+            };
+            let lengths: Vec<f64> = squares
+                .iter()
+                .map(|square| square.max(0.0).sqrt())
+                .collect();
+            let norm = |vector: &Array1<f64>| vector.dot(vector).sqrt();
+            for (column, &length) in lengths.iter().enumerate() {
+                if length <= ON_A_LINE * longest {
+                    continue;
+                }
+                if length < NEAR_A_LINE * longest {
+                    // The Hessian takes the rotation to the turned gradient.
+                    let turning = norm(&combined(&turned(&gradient(x)?), column)) / length;
+                    // The rotation, turned once more, moves the atoms to the line.
+                    let motion = combined(&moved, column);
+                    let bend = combined(&turned(&motion), column) * (step / length);
+                    let ahead = gradient((&x + &bend).view())?;
+                    let behind = gradient((&x - &bend).view())?;
+                    let bending = norm(&(ahead - behind)) / (2.0 * step);
+                    if turning > FREE * bending {
+                        continue;
+                    }
+                }
+                rows.push(combined(&moved, column) / length);
+            }
+        }
+        let mut directions = Array2::zeros((rows.len(), n));
+        for (mut slot, row) in directions.rows_mut().into_iter().zip(&rows) {
+            slot.assign(row);
+        }
+        Ok(directions)
+    }
+}
+
+impl From<ExternalMotion> for FreeMotion {
+    fn from(motion: ExternalMotion) -> Self {
+        match motion {
+            ExternalMotion::None => Self::Held,
+            ExternalMotion::Periodic => Self::Cell(3),
+            ExternalMotion::Molecule { .. } => Self::Molecule(3),
+        }
+    }
+}
+
+/// A surface that names its free motions, which an index check leaves out.
+struct Loose<'a, S> {
+    surface: &'a S,
+    motion: FreeMotion,
+    /// Displacement for a difference of gradients.
+    step: f64,
+}
+
+impl<S: PointSurface> PointSurface for Loose<'_, S> {
+    fn eval(&self, x: ArrayView1<f64>) -> Result<(f64, Array1<f64>), SaddleError> {
+        self.surface.eval(x)
+    }
+
+    fn hessian_vector(
+        &self,
+        x: ArrayView1<f64>,
+        v: ArrayView1<f64>,
+    ) -> Result<Option<Array1<f64>>, SaddleError> {
+        self.surface.hessian_vector(x, v)
+    }
+
+    fn excluded_modes(&self, x: ArrayView1<f64>) -> Result<Array2<f64>, SaddleError> {
+        (self.motion).directions(x, self.step, |x| Ok(self.surface.eval(x)?.1))
+    }
+}
+
+/// [`index_at`] with a count that is certain. The modes of `motion` are left
+/// out before the count: their curvature is zero, so noise in the gradient
+/// alone would decide their sign. A report with modes whose sign
+/// is open is [`SiError::UnresolvedMorse`], since its count is a lower bound
+/// only: a second-order point can look like a first-order saddle there. The
+/// error names the listed mode that is the hardest to place.
+pub(crate) fn settled_index<S: PointSurface>(
+    surface: &S,
+    x: ArrayView1<f64>,
+    check: IndexCheck,
+    motion: FreeMotion,
+) -> Result<IndexReport, SiError> {
+    if let FreeMotion::Cell(dimension) | FreeMotion::Molecule(dimension) = motion {
+        if dimension == 0 || x.len() % dimension != 0 {
+            return Err(SiError::value(format!(
+                "{} coordinates are not {dimension} for each atom",
+                x.len()
+            )));
+        }
+    }
+    let surface = Loose {
+        surface,
+        motion,
+        step: check.step,
+    };
+    let report = index_at(&surface, x, check)
+        .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
+    if report.unresolved == 0 {
+        return Ok(report);
+    }
+    let overlap = |&(value, residual): &(f64, f64)| residual - (value - check.negative).abs();
+    let (value, residual) = report
+        .values
+        .iter()
+        .copied()
+        .zip(report.residuals.iter().copied())
+        .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
+        .unwrap_or((f64::NAN, f64::NAN));
+    Err(SiError::unresolved_morse(
+        report.negative,
+        report.unresolved,
+        residual,
+        value.abs(),
+    ))
+}
+
+/// Projected index at `x`, using [`IndexCheck::first_order`]. An index that
+/// stays open within its limit of Hessian products is refused with
+/// [`SiError::UnresolvedMorse`].
+///
+/// Declare a free molecule or a periodic cell with
+/// [`RgpotGate::with_layout`]. Its translations and rotations are then left
+/// out of the count. Without that they are modes without curvature, and an
+/// engine whose forces are noisy by 1e-8 leaves their signs open.
 pub fn saddle_index<F>(
     gate: RgpotGate<F>,
     x: &[f64],
@@ -72,11 +285,16 @@ pub fn saddle_index<F>(
 where
     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send,
 {
+    let motion = FreeMotion::declared(gate.spatial_dimension(), gate.periodic());
     let surface = GateSurface {
         gate: Mutex::new(gate),
     };
-    let report = index_at(&surface, ArrayView1::from(x), IndexCheck::first_order())
-        .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
+    let report = settled_index(
+        &surface,
+        ArrayView1::from(x),
+        IndexCheck::first_order(),
+        motion,
+    )?;
     Ok((take(surface), report))
 }
 
@@ -313,6 +531,244 @@ mod tests {
         for (got, want) in spec.eigenvalues.iter().zip(&expected) {
             assert!((got - want).abs() < 1e-12, "{got} != {want}");
         }
+        Ok(())
+    }
+
+    type Evaluate = Box<dyn FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send>;
+
+    /// `x . H x / 2` with the eigenvalues -3, -0.05 and the rest from 0.1 to
+    /// 60 on the discrete sine vectors.
+    fn soft_index_two(n: usize) -> RgpotGate<Evaluate> {
+        let width = n as f64 + 1.0;
+        let sine = move |i: usize, j: usize| {
+            (2.0 / width).sqrt() * (std::f64::consts::PI * ((i + 1) * (j + 1)) as f64 / width).sin()
+        };
+        let vectors: Vec<Vec<f64>> = (0..n)
+            .map(|j| (0..n).map(|i| sine(i, j)).collect())
+            .collect();
+        let values: Vec<f64> = (0..n)
+            .map(|j| match (j * 37 + 11) % n {
+                0 => -3.0,
+                1 => -0.05,
+                k => 0.1 * 600f64.powf((k - 2) as f64 / (n - 3) as f64),
+            })
+            .collect();
+        let evaluate: Evaluate = Box::new(move |x: &[f64]| {
+            let mut gradient = vec![0.0; n];
+            for (vector, value) in vectors.iter().zip(&values) {
+                let part = value * vector.iter().zip(x).map(|(v, x)| v * x).sum::<f64>();
+                for (g, v) in gradient.iter_mut().zip(vector) {
+                    *g += part * v;
+                }
+            }
+            let energy = 0.5 * x.iter().zip(&gradient).map(|(x, g)| x * g).sum::<f64>();
+            Ok((energy, gradient))
+        });
+        RgpotGate::new(evaluate)
+    }
+
+    #[test]
+    fn a_soft_second_negative_mode_is_counted() -> Result<(), SiError> {
+        let (_, report) = saddle_index(soft_index_two(480), &[0.0; 480])?;
+        assert_eq!(report.negative, 2, "{:?}", report.values);
+        assert!(!report.is_first_order());
+        Ok(())
+    }
+
+    #[test]
+    fn an_index_that_stays_open_is_refused() {
+        let surface = GateSurface {
+            gate: Mutex::new(soft_index_two(240)),
+        };
+        let check = IndexCheck::first_order().with_max_actions(20);
+        match settled_index(
+            &surface,
+            ArrayView1::from(&[0.0; 240]),
+            check,
+            FreeMotion::Held,
+        ) {
+            Err(SiError::UnresolvedMorse {
+                certified_negative,
+                unresolved,
+                tolerance,
+                smallest_abs,
+            }) => {
+                assert!(certified_negative <= 2);
+                assert!(unresolved > 0);
+                assert!(tolerance > (smallest_abs - 1.0e-4).abs());
+            }
+            other => panic!("the open index gave {other:?}"),
+        }
+    }
+
+    /// Errors of `noise` in a gradient, the same ones at each call with `x`.
+    fn add_noise(noise: f64, x: &[f64], gradient: &mut [f64]) {
+        let mut word = 7u64;
+        for value in x {
+            word = (word ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            word ^= word >> 29;
+        }
+        for slot in gradient {
+            word = word.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(1);
+            word ^= word >> 31;
+            *slot += noise * ((word >> 11) as f64 / (1u64 << 52) as f64 - 1.0);
+        }
+    }
+
+    /// Three atoms on a triangle with free motions and one negative mode, and
+    /// errors of `noise` in the gradient.
+    fn noisy_triangle(noise: f64) -> (RgpotGate<Evaluate>, [f64; 9]) {
+        let x = [0.0, 0.0, 0.0, 1.0, 0.9, 0.0, 2.1, 0.0, 0.0];
+        let springs = [(0, 1, -0.6), (1, 2, 0.5), (0, 2, 0.8)];
+        let bond = |x: &[f64], a: usize, b: usize| -> ([f64; 3], f64) {
+            let u: [f64; 3] = std::array::from_fn(|k| x[3 * b + k] - x[3 * a + k]);
+            (u, u.iter().map(|u| u * u).sum::<f64>().sqrt())
+        };
+        let rest = springs.map(|(a, b, _)| bond(&x, a, b).1);
+        let evaluate: Evaluate = Box::new(move |x: &[f64]| {
+            let (mut energy, mut gradient) = (0.0, vec![0.0; 9]);
+            for (&(a, b, spring), rest) in springs.iter().zip(rest) {
+                let (u, r) = bond(x, a, b);
+                energy += 0.5 * spring * (r - rest).powi(2);
+                for k in 0..3 {
+                    let slope = spring * (r - rest) * u[k] / r;
+                    gradient[3 * b + k] += slope;
+                    gradient[3 * a + k] -= slope;
+                }
+            }
+            add_noise(noise, x, &mut gradient);
+            Ok((energy, gradient))
+        });
+        (RgpotGate::new(evaluate), x)
+    }
+
+    #[test]
+    fn a_declared_molecule_has_an_index_with_noisy_forces() -> Result<(), SiError> {
+        for noise in [0.0, 5e-7, 5e-6] {
+            let (gate, x) = noisy_triangle(noise);
+            let (_, report) = saddle_index(gate.with_layout(Some(3), false), &x)?;
+            assert!(report.is_first_order(), "{noise}: {:?}", report.values);
+            assert_eq!(report.values.len(), 3, "{noise}: {:?}", report.values);
+        }
+        let (gate, x) = noisy_triangle(5e-7);
+        assert!(matches!(
+            saddle_index(gate, &x),
+            Err(SiError::UnresolvedMorse { .. })
+        ));
+        Ok(())
+    }
+
+    /// Three atoms with two bonds and an energy `of` the bond lengths and the
+    /// cosine between them, which gives the value and its three slopes. The
+    /// gradient has errors of `noise`.
+    fn two_bonds(
+        noise: f64,
+        of: impl Fn(f64, f64, f64) -> (f64, [f64; 3]) + Send + 'static,
+    ) -> RgpotGate<Evaluate> {
+        RgpotGate::new(Box::new(move |x: &[f64]| {
+            let u: [f64; 3] = std::array::from_fn(|k| x[k] - x[3 + k]);
+            let v: [f64; 3] = std::array::from_fn(|k| x[6 + k] - x[3 + k]);
+            let dot =
+                |a: &[f64; 3], b: &[f64; 3]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+            let (r, s) = (dot(&u, &u).sqrt(), dot(&v, &v).sqrt());
+            let cosine = dot(&u, &v) / (r * s);
+            let (energy, [by_r, by_s, by_cosine]) = of(r, s, cosine);
+            let mut gradient = vec![0.0; 9];
+            for k in 0..3 {
+                let first =
+                    by_r * u[k] / r + by_cosine * (v[k] / (r * s) - cosine * u[k] / (r * r));
+                let last = by_s * v[k] / s + by_cosine * (u[k] / (r * s) - cosine * v[k] / (s * s));
+                gradient[k] = first;
+                gradient[6 + k] = last;
+                gradient[3 + k] = -first - last;
+            }
+            add_noise(noise, x, &mut gradient);
+            Ok((energy, gradient))
+        }))
+    }
+
+    #[test]
+    fn a_bend_of_atoms_close_to_a_line_is_counted() -> Result<(), SiError> {
+        // Two stiff bonds, and an energy that falls as the angle opens to a line.
+        for (off, noise) in [0.0, 1e-12, 1e-7, 1e-3, 0.03]
+            .into_iter()
+            .flat_map(|off| [(off, 0.0), (off, 5e-7)])
+        {
+            let gate = two_bonds(noise, |r, s, cosine| {
+                let energy =
+                    0.5 * (r - 1.0).powi(2) + 0.5 * (s - 1.2).powi(2) - 0.3 * (1.0 + cosine);
+                (energy, [r - 1.0, s - 1.2, -0.3])
+            });
+            let x = [-1.0, 0.0, 0.0, 0.0, off, 0.0, 1.2, 0.0, 0.0];
+            let (_, report) = saddle_index(gate.with_layout(Some(3), false), &x)?;
+            assert_eq!(report.negative, 2, "{off}, {noise}: {:?}", report.values);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_molecule_bent_by_a_few_degrees_turns_about_its_long_axis() -> Result<(), SiError> {
+        // A saddle with 175 degrees between its bonds, and geometries that miss
+        // it by what an optimizer leaves.
+        let bent = 175f64.to_radians();
+        for miss in [-1e-4, 0.0, 1e-4] {
+            for noise in [0.0, 5e-7, 5e-6] {
+                let gate = two_bonds(noise, move |r, s, cosine| {
+                    let (sum, difference, bend) = (r + s - 2.7, r - s, cosine - bent.cos());
+                    let energy =
+                        0.5 * sum.powi(2) - 0.25 * difference.powi(2) + 50.0 * bend.powi(2);
+                    let slopes = [sum - 0.5 * difference, sum + 0.5 * difference, 100.0 * bend];
+                    (energy, slopes)
+                });
+                let (along, off) = (1.35 * (0.5 * bent).sin(), 1.35 * (0.5 * bent).cos() + miss);
+                let x = [-along, 0.0, 0.0, 0.0, off, 0.0, along, 0.0, 0.0];
+                let (_, report) = saddle_index(gate.with_layout(Some(3), false), &x)?;
+                assert!(
+                    report.is_first_order() && report.values.len() == 3,
+                    "{miss}, {noise}: {:?}",
+                    report.values
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_layout_has_its_free_motions() -> Result<(), SiError> {
+        let bent = [0.0, 0.0, 0.0, 1.0, 0.9, 0.0, 2.1, 0.0, 0.0, 0.3, 0.2, 1.0];
+        let line = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0];
+        let count = |motion: FreeMotion, x: &[f64]| -> Result<usize, SaddleError> {
+            let still = |x: ArrayView1<f64>| Ok(Array1::zeros(x.len()));
+            let rows = motion.directions(ArrayView1::from(x), 1e-4, still)?;
+            for (i, one) in rows.rows().into_iter().enumerate() {
+                for (j, other) in rows.rows().into_iter().enumerate() {
+                    let expected = f64::from(u8::from(i == j));
+                    assert!((one.dot(&other) - expected).abs() < 1e-12);
+                }
+            }
+            Ok(rows.nrows())
+        };
+        for (motion, x, expected) in [
+            (FreeMotion::declared(None, false), &bent[..], 0),
+            (FreeMotion::declared(Some(3), true), &bent[..], 3),
+            (FreeMotion::declared(Some(3), false), &bent[..], 6),
+            (FreeMotion::declared(Some(3), false), &line[..], 5),
+            (FreeMotion::declared(Some(3), false), &bent[..3], 3),
+            (FreeMotion::declared(Some(2), false), &bent[..], 3),
+            (FreeMotion::declared(Some(1), false), &bent[..], 1),
+            (ExternalMotion::None.into(), &bent[..], 0),
+            (ExternalMotion::Periodic.into(), &bent[..], 3),
+            (
+                ExternalMotion::Molecule { linear: false }.into(),
+                &bent[..],
+                6,
+            ),
+        ] {
+            let found = count(motion, x).map_err(|err| SiError::runtime(err.to_string()))?;
+            assert_eq!(found, expected, "{motion:?}");
+        }
+        let gate = RgpotGate::new(|x: &[f64]| Ok((0.0, vec![0.0; x.len()])));
+        assert!(saddle_index(gate.with_layout(Some(3), false), &bent[..4]).is_err());
         Ok(())
     }
 

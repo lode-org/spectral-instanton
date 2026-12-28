@@ -1118,6 +1118,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
         newton_steps: steps,
         newton,
         rung_lams,
+        force_noise: None,
     };
     let at_orbit = finish(
         pes,

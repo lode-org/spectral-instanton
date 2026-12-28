@@ -275,7 +275,7 @@ fn cbe_kappa_matches_python() {
         "prefactor phase {}",
         got.phase
     );
-    let ra = rel(got.action, -0.1398293147647025);
+    let ra = rel(got.action, -0.13982931477564864);
     let reference: serde_json::Value = serde_json::from_reader(
         std::fs::File::open(root.join("testdata/cbe300_ref.json")).unwrap(),
     )

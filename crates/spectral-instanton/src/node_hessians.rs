@@ -706,7 +706,7 @@ impl<P: Pes + ?Sized> Pes for SecondWay<'_, P> {
 }
 
 /// `size` with a sign that `state` gives.
-fn random_sign(state: &mut u64, size: f64) -> f64 {
+pub(crate) fn random_sign(state: &mut u64, size: f64) -> f64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut bits = *state;
     bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

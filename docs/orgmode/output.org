@@ -295,8 +295,9 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 
 | Field | Meaning |
 |-------+---------|
-| =numerical= | Numerical error of the correction, the sum of =beads=, =step= and =orbits=. |
-| =beads= | Change at the last doubling of the beads, and at the last doubling of the times along the path at which the surface is differentiated. It also holds what noise in the forces leaves open in the rings. Noise in the products of an engine that takes them from differences of forces is not in it as a part of its own. |
+| =numerical= | Numerical error of the correction, the sum of =beads=, =step=, =noise= and =orbits=. |
+| =beads= | Change at the last doubling of the beads, and at the last doubling of the times along the path at which the surface is differentiated. |
+| =noise= | What noise in the forces leaves open where the Hessian-vector products are differences of forces: four times its typical effect on the correction. The noise is measured at every time along the path. Zero where the surface gives its third and fourth derivatives itself. |
 | =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction. |
 | =resummation= | Next to the crossover, what =e^g= differs from =1 + g=. |
 | =zero_point_push= | How much of the first order is the push of the zero-point energy across the path on the path. |

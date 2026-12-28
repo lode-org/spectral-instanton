@@ -40,7 +40,7 @@ use rgsafemath_core::Neumaier;
 use crate::bend::{bend_of, beside, combine, dot, gram, is_pair, orthonormal, softest, Ring};
 use crate::cbe_ring::{Factor, Sector};
 use crate::error::SiError;
-use crate::path_derivatives::{blend, PathDerivatives};
+use crate::path_derivatives::{blend, PathDerivatives, REDRAWN};
 use crate::pes::Pes;
 use crate::rotation::Turn;
 use crate::spectral::{self, ExternalMotion};
@@ -52,6 +52,16 @@ use crate::{linalg, ColdSystem};
 const MOST_OF_STEP: f64 = 5.0;
 /// Displacement in bohr for the third derivative of a held angle.
 const ANGLE_STEP: f64 = 1e-3;
+/// Draws of the noise of the products, and how many times their typical effect the
+/// bar takes. With so few, one normal error in 250 is larger.
+pub(crate) const NOISE_DRAWS: usize = 8;
+const NOISE_ROOM: f64 = 4.0;
+
+/// The bar for what each draw of the noise changes a value by.
+pub(crate) fn noise_bar(changes: &[f64; NOISE_DRAWS]) -> f64 {
+    let squares: f64 = changes.iter().map(|change| change * change).sum();
+    NOISE_ROOM * (squares / NOISE_DRAWS as f64).sqrt()
+}
 
 /// A motion of the whole system, `y ↦ y + ε (shift + turn y)` for every bead in
 /// mass-weighted coordinates.
@@ -166,13 +176,16 @@ impl Diagrams {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PathSum {
     pub gamma: f64,
-    /// Change of the extrapolated value at the last doubling of the beads, of
+    /// Change of the extrapolated value at the last doubling of the beads, and of
     /// the sum at the last doubling of the times at which the surface is
-    /// differentiated, and what noise in the forces leaves open in the rings.
+    /// differentiated.
     pub beads_bar: f64,
     /// Change under a doubling of the difference step. Zero for a surface that
     /// gives its third and fourth derivatives itself.
     pub step_bar: f64,
+    /// Change of `gamma` by each draw of the noise of the products, through the
+    /// third and fourth derivatives. Zero for a surface that gives those itself.
+    pub noise: [f64; NOISE_DRAWS],
     pub beads: usize,
     pub diagrams: Diagrams,
     /// The part of `Γ` with the largest size that comes from the propagators
@@ -251,6 +264,29 @@ pub(crate) fn path_sum<P: Pes>(
     path: &Path<'_>,
     settings: &PathSettings,
 ) -> Result<PathSum, SiError> {
+    let root = system.masses.iter().map(|m| m.sqrt()).collect();
+    let mut along = match path {
+        Path::Rest(x) | Path::Saddle(x, _) => PathDerivatives::at_rest(x, root, motions),
+        Path::Orbit { orbit, .. } => PathDerivatives::along(orbit, root, motions),
+    };
+    path_sum_with(
+        pes, system, beta, stiffest, motions, path, settings, &mut along,
+    )
+}
+
+/// [`path_sum`] with the derivatives in `along`, which takes those that are
+/// missing. At rest they are the same at every temperature.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn path_sum_with<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    stiffest: f64,
+    motions: &[Generator],
+    path: &Path<'_>,
+    settings: &PathSettings,
+    along: &mut PathDerivatives<'_>,
+) -> Result<PathSum, SiError> {
     let d = system.masses.len();
     let mut n = settings.minimum_beads;
     while beta * stiffest / (2 * n) as f64 > settings.stiffest_step {
@@ -260,16 +296,8 @@ pub(crate) fn path_sum<P: Pes>(
     let mut previous: Option<f64> = None;
     let mut of_times = 0.0;
     let mut out = PathSum::default();
-    // Change by the last step of the search for the first ring, where noise
-    // ended it.
-    let mut noise = 0.0_f64;
     let extrapolated = |a: f64, b: f64| b + (b - a) / 3.0;
     let saddle = matches!(path, Path::Saddle(..));
-    let root = system.masses.iter().map(|m| m.sqrt()).collect();
-    let mut along = match path {
-        Path::Rest(x) | Path::Saddle(x, _) => PathDerivatives::at_rest(x, root, motions),
-        Path::Orbit { orbit, .. } => PathDerivatives::along(orbit, root, motions),
-    };
     loop {
         if n * d > settings.largest {
             return Err(SiError::coarse(format!(
@@ -285,38 +313,33 @@ pub(crate) fn path_sum<P: Pes>(
                 n,
                 motions,
                 path,
-                &mut along,
+                along,
                 settings,
                 &mut out.hvps,
                 &mut of_times,
             )?
         } else {
-            let mut ring = Loop::new(pes, system, beta, n, motions, path, &mut along)?;
-            let sums = ring.sum(&mut along)?;
+            let mut ring = Loop::new(pes, system, beta, n, motions, path, along)?;
+            let sums = ring.sum(along)?;
             (ring, sums)
         };
         if last.is_none() {
             if saddle {
-                let modes = ring.modes_at_rest(&mut along)?;
-                out.flux = ring.frequency_shift(beta, &along, &modes)?;
+                let modes = ring.modes_at_rest(along)?;
+                out.flux = ring.frequency_shift(beta, along, &modes, 0)?;
+                out.noise = ring.noise(along, now.total() + out.flux, |along| {
+                    ring.frequency_shift(beta, along, &modes, REDRAWN)
+                })?;
             } else {
-                out.largest_mode = ring.largest_mode(&mut along, &tensors, now.total())?;
+                // Every ring takes the same derivatives, so their noise is not in
+                // the change with the beads.
+                out.noise = ring.noise(along, now.total(), |_| Ok(0.0))?;
+                out.largest_mode = ring.largest_mode(along, &tensors, now.total())?;
                 (out.push, out.push_at_energy) = ring.push(&tensors)?.unzip();
             }
         }
         out.hvps += ring.ring.hvps;
         out.forces += ring.ring.forces;
-        // The steps are as long on every ring, and the first one costs least.
-        let before = if last.is_none() {
-            ring.before_last_step(path, &mut along).transpose()?
-        } else {
-            None
-        };
-        if let Some(mut before) = before {
-            noise = (before.sum(&mut along)?.0.total() - now.total()).abs();
-            out.hvps += before.ring.hvps;
-            out.forces += before.ring.forces;
-        }
         out.beads = 2 * n;
         if let Some((before, whole)) = last {
             out.diagrams = Diagrams {
@@ -330,8 +353,7 @@ pub(crate) fn path_sum<P: Pes>(
             out.gamma = value + out.flux;
             if let Some(previous) = previous {
                 let change = (value - previous).abs();
-                // The weights of both rings in the extrapolated value.
-                out.beads_bar = change + of_times + 5.0 / 3.0 * noise;
+                out.beads_bar = change + of_times;
                 if change <= settings.settled {
                     return Ok(out);
                 }
@@ -480,38 +502,12 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         along: &mut PathDerivatives<'_>,
     ) -> Result<Self, SiError> {
         let mut ring = Ring::new(pes, system, beta, n);
+        let d = ring.d;
         let y = along.beads(n)?;
         let held = match path {
             Path::Orbit { held, .. } => *held,
             Path::Rest(_) | Path::Saddle(..) => Held::Nothing,
         };
-        Self::about(ring, y, held, motions, path, along)
-    }
-
-    /// The path before the last step of its search, where noise ended it.
-    fn before_last_step(
-        self,
-        path: &'m Path<'_>,
-        along: &mut PathDerivatives<'_>,
-    ) -> Option<Result<Self, SiError>> {
-        let (y, _) = self.ring.before_last_step(&self.y)?;
-        let held = match path {
-            Path::Orbit { held, .. } => *held,
-            _ => Held::Nothing,
-        };
-        Some(Self::about(self.ring, y, held, self.motions, path, along))
-    }
-
-    /// The sum about the ring `y`.
-    fn about(
-        mut ring: Ring<'p, P>,
-        y: Vec<f64>,
-        held: Held<'m>,
-        motions: &'m [Generator],
-        path: &Path<'_>,
-        along: &mut PathDerivatives<'_>,
-    ) -> Result<Self, SiError> {
-        let (n, d) = (ring.n, ring.d);
         let (rest, expected) = match path {
             Path::Rest(_) => (true, 0),
             Path::Saddle(_, expected) => (true, *expected),
@@ -658,24 +654,61 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         let green = self.green(&even, &odd);
         let own = self.own_at_times(along, &green)?;
         along.measure(&mut self.ring, &own)?;
-        let of_times = along.mean_over_time()?;
-        let tensors = |which: usize| -> Vec<Tensors> {
-            let third = blend(&self.to_beads, &along.third(which));
-            let fourth = dot(&of_times, &along.fourth(which, &own, &own));
-            (third.into_iter().enumerate())
-                .map(|(k, third)| {
-                    let mut out = Tensors { third, fourth };
-                    self.add_turn(&mut out, &green, k);
-                    out
-                })
-                .collect()
-        };
-        let best = tensors(0);
+        let best = self.tensors(along, 0, &own, &green)?;
         let result = self.evaluate(&best, &green)?;
         let shorter = (along.has_shorter())
-            .then(|| self.evaluate(&tensors(1), &green).map(|sum| sum.total()))
+            .then(|| self.total(along, 1, &own, &green))
             .transpose()?;
         Ok((result, shorter, best))
+    }
+
+    fn tensors(
+        &self,
+        along: &PathDerivatives<'_>,
+        which: usize,
+        own: &[Vec<f64>],
+        green: &Green,
+    ) -> Result<Vec<Tensors>, SiError> {
+        let third = blend(&self.to_beads, &along.third(which));
+        let fourth = dot(&along.mean_over_time()?, &along.fourth(which, own, own));
+        Ok((third.into_iter().enumerate())
+            .map(|(k, third)| {
+                let mut out = Tensors { third, fourth };
+                self.add_turn(&mut out, green, k);
+                out
+            })
+            .collect())
+    }
+
+    fn total(
+        &self,
+        along: &PathDerivatives<'_>,
+        which: usize,
+        own: &[Vec<f64>],
+        green: &Green,
+    ) -> Result<f64, SiError> {
+        let tensors = self.tensors(along, which, own, green)?;
+        Ok(self.evaluate(&tensors, green)?.total())
+    }
+
+    /// What each draw of the noise changes the sum by. `more` is added to it, and
+    /// `all` is the whole sum as measured.
+    fn noise(
+        &self,
+        along: &mut PathDerivatives<'_>,
+        all: f64,
+        more: impl Fn(&PathDerivatives<'_>) -> Result<f64, SiError>,
+    ) -> Result<[f64; NOISE_DRAWS], SiError> {
+        let green = self.green(&self.even.factor()?, &self.odd.factor()?);
+        let own = self.own_at_times(along, &green)?;
+        let mut changes = [0.0; NOISE_DRAWS];
+        for (draw, change) in changes.iter_mut().enumerate() {
+            if !along.redraw(draw as u64) {
+                break;
+            }
+            *change = self.total(along, REDRAWN, &own, &green)? + more(along)? - all;
+        }
+        Ok(changes)
     }
 
     /// Put the derivatives of the held angle beside those of the surface, with
@@ -1151,9 +1184,10 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         beta: f64,
         along: &PathDerivatives<'_>,
         modes: &RestModes,
+        which: usize,
     ) -> Result<f64, SiError> {
         let d = self.ring.d;
-        let third = along.third(0)[0];
+        let third = along.third(which)[0];
         let y = self.y[..d].to_vec();
         let (lambda, vectors, vibrations) = (&modes.values, &modes.vectors, modes.vibrations);
         let column = |a: usize| modes.column(a);
@@ -1219,7 +1253,7 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
             }
         }
         let own: Vec<f64> = (0..d * d).map(|i| mode[i / d] * mode[i % d]).collect();
-        sum.add(0.5 * along.fourth(0, &[own], &[green])[0]);
+        sum.add(0.5 * along.fourth(which, &[own], &[green])[0]);
         Ok(sum.total() / (2.0 * lambda[0]))
     }
 
@@ -1296,13 +1330,17 @@ fn rigid_border(y: &[f64], d: usize, motions: &[Generator]) -> Result<(Vec<f64>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chirp::ChirpMap;
+    use crate::node_hessians::random_sign;
     use crate::pes::PesDeriv;
 
     /// A spring between every two atoms.
+    #[derive(Default)]
     struct Springs {
         stiffness: f64,
         rest: Vec<f64>,
+        /// Error of every component of a product, with a random sign.
+        noise: f64,
+        random: u64,
     }
 
     impl Springs {
@@ -1349,124 +1387,25 @@ mod tests {
                     out[3 * j + k] -= pull;
                 }
             }
+            for o in &mut out {
+                *o += random_sign(&mut self.random, self.noise);
+            }
             Ok(out)
         }
     }
 
-    /// `V sech²(x/a)`, with noise in its first `noisy` forces.
-    struct Barrier {
-        noise: f64,
-        noisy: u64,
-        calls: u64,
-    }
-
-    const TOP: f64 = 0.02;
-    const WIDTH: f64 = 0.7;
-    const MASS: f64 = 1837.0;
-
-    impl Pes for Barrier {
-        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
-            let energy = xs.iter().map(|x| TOP / (x / WIDTH).cosh().powi(2));
-            let gradient = xs.iter().map(|x| {
-                let u = x / WIDTH;
-                self.calls += 1;
-                let error = if self.calls <= self.noisy {
-                    self.noise * (2.3 * (self.calls as f64).powi(2)).sin()
-                } else {
-                    0.0
-                };
-                -2.0 * TOP / WIDTH * u.tanh() / u.cosh().powi(2) + error
-            });
-            PesDeriv {
-                energy: energy.collect(),
-                gradient: Some(gradient.collect()),
-                hessian: None,
-            }
-        }
-
-        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-            let (u, s) = (x[0] / WIDTH, (x[0] / WIDTH).cosh().powi(-2));
-            let second = 2.0 * TOP / (WIDTH * WIDTH) * s * (2.0 * u.tanh().powi(2) - s);
-            Ok(vec![second * v[0]])
-        }
-    }
-
-    #[test]
-    fn the_last_step_of_a_noisy_search_is_in_the_bar_of_the_sum() {
-        let system = ColdSystem {
-            masses: &[MASS],
-            x_ts: &[0.0],
-            e_ts: TOP,
-            molecule: false,
-            periodic: false,
-        };
-        let top = (2.0 * TOP / MASS).sqrt() / WIDTH;
-        let beta = 1.5 * 2.0 * std::f64::consts::PI / top;
-        // `sinh(x/a) = sqrt(V/E − 1) cos(2πτ/β)` with `V/E = (β/β_c)²`.
-        let size = (1.5_f64.powi(2) - 1.0).sqrt();
-        let modes = 12;
-        let points = 64;
-        let mut coeff = vec![0.0; modes];
-        for j in 0..points {
-            let theta = std::f64::consts::PI * (j as f64 + 0.5) / points as f64;
-            let x = WIDTH * (size * theta.cos()).asinh();
-            for (k, c) in coeff.iter_mut().enumerate() {
-                let scale = if k == 0 { 1.0 } else { 2.0 } / points as f64;
-                *c += scale * x * (k as f64 * theta).cos();
-            }
-        }
-        let orbit = Orbit::new(
-            &coeff,
-            modes,
-            ChirpMap::plain(std::f64::consts::FRAC_PI_2).expect("map"),
-        );
-        let path = Path::Orbit {
-            orbit: &orbit,
-            held: Held::Nothing,
-        };
-        let settings = PathSettings {
-            minimum_beads: 64,
-            ..PathSettings::default()
-        };
-        let surface = |noisy| Barrier {
-            noise: 1e-7,
-            noisy,
-            calls: 0,
-        };
-        let first = |surface: &mut Barrier| {
-            let root = vec![MASS.sqrt()];
-            let mut along = PathDerivatives::along(&orbit, root, &[]);
-            let mut ring =
-                Loop::new(surface, &system, beta, 64, &[], &path, &mut along).expect("ring");
-            let forces = ring.ring.forces;
-            let sum = ring.sum(&mut along).expect("sum").0.total();
-            let before = ring.before_last_step(&path, &mut along).map(|before| {
-                let before = before.expect("ring").sum(&mut along).expect("sum").0.total();
-                (before - sum).abs()
-            });
-            (sum, forces, before)
-        };
-        let (still, _, none) = first(&mut surface(0));
-        assert!(none.is_none());
-        let (sum, forces, change) = first(&mut surface(u64::MAX));
-        let change = change.expect("noise ends the search");
-        assert!(change > 0.0);
-
-        // Noise only in the search for the first ring.
-        let sum_of = |noisy| {
-            let mut surface = surface(noisy);
-            path_sum(&mut surface, &system, beta, top, &[], &path, &settings).expect("sum")
-        };
-        let (quiet, noisy) = (sum_of(0), sum_of(forces));
-        let doubling = quiet.beads_bar - (sum - still).abs() / 3.0;
-        let expected = doubling + 5.0 / 3.0 * change;
-        assert!(
-            noisy.beads_bar >= expected - 1e-3 * change,
-            "{noisy:?} {quiet:?} {change:e}"
-        );
-    }
-
     fn at_rest(stiffness: f64, x: &[f64], masses: &[f64], beta: f64) -> PathSum {
+        at_rest_with(stiffness, x, masses, beta, 0.0, 0)
+    }
+
+    fn at_rest_with(
+        stiffness: f64,
+        x: &[f64],
+        masses: &[f64],
+        beta: f64,
+        noise: f64,
+        random: u64,
+    ) -> PathSum {
         let masses: Vec<f64> = masses.iter().flat_map(|m| [*m; 3]).collect();
         let rest = Springs::pairs(x.len() / 3)
             .map(|(i, j)| {
@@ -1487,7 +1426,12 @@ mod tests {
         };
         let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
         path_sum(
-            &mut Springs { stiffness, rest },
+            &mut Springs {
+                stiffness,
+                rest,
+                noise,
+                random,
+            },
             &system,
             beta,
             (3.0 * stiffness / lightest).sqrt(),
@@ -1496,6 +1440,36 @@ mod tests {
             &PathSettings::default(),
         )
         .expect("sum")
+    }
+
+    #[test]
+    fn noise_in_the_products_is_in_the_bar() {
+        let bent = [0.0, 0.0, 0.0, 1.8, 0.0, 0.0, -0.4, 1.7, 0.0];
+        let straight = [0.0, 0.0, 0.0, 1.4, 0.0, 0.0];
+        for (x, masses) in [
+            (&bent[..], &[29000.0, 1837.0, 1837.0][..]),
+            (&straight[..], &[1837.0, 1837.0][..]),
+        ] {
+            let sum = |noise, random| at_rest_with(0.3, x, masses, 2000.0, noise, random);
+            let quiet = sum(0.0, 0);
+            assert!(
+                noise_bar(&quiet.noise) < 1e-3 * quiet.gamma.abs(),
+                "{quiet:?}"
+            );
+            let (mut squares, mut bars) = (0.0, 0.0);
+            let count = 40;
+            for draw in 0..count {
+                let noisy = sum(1e-5, 1000 + draw);
+                let error = noisy.gamma - quiet.gamma;
+                let of_noise = noise_bar(&noisy.noise);
+                let bar = of_noise + noisy.step_bar + noisy.beads_bar;
+                assert!(error.abs() < bar, "{noisy:?} {quiet:?}");
+                squares += error * error;
+                bars += of_noise;
+            }
+            let ratio = bars / count as f64 / (squares / count as f64).sqrt();
+            assert!((2.0..6.0).contains(&ratio), "{ratio}");
+        }
     }
 
     /// `V‴` and `V⁗ : G ⊗ G` at the bead `y` with `own = G`, from the Hessians at
@@ -1631,6 +1605,7 @@ mod tests {
         let mut springs = Springs {
             stiffness: 0.2,
             rest: lengths,
+            ..Default::default()
         };
         assert_close(both_ways(&mut springs, &system, 900.0, y, 1), 2e-4);
     }
@@ -1733,6 +1708,7 @@ mod tests {
         let mut springs = Springs {
             stiffness: k,
             rest: vec![r],
+            ..Default::default()
         };
         for beta in [200.0, 1500.0] {
             let path = Path::Rest(&x);
@@ -1743,7 +1719,7 @@ mod tests {
             along.measure(&mut ring.ring, &[linalg::eye(6)]).unwrap();
             let found = ring
                 .modes_at_rest(&mut along)
-                .and_then(|modes| ring.frequency_shift(beta, &along, &modes))
+                .and_then(|modes| ring.frequency_shift(beta, &along, &modes, 0))
                 .unwrap();
             let exact = 6.0 * b / (beta * w * w);
             println!("{beta} {found} {exact}");

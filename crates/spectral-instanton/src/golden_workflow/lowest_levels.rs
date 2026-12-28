@@ -78,8 +78,8 @@ pub(super) struct ThermalNode {
     /// Logarithm of the integral over the time of the hop over its leading order.
     pub log_factor: Option<f64>,
     pub error: f64,
-    /// Tensor of inertia of the path.
-    pub inertia: [f64; 9],
+    /// Principal moments of inertia of the path, from the smallest one.
+    pub inertia: [f64; 3],
 }
 
 /// The thermal paths of one crossing at the temperatures that a separation needs.
@@ -132,7 +132,7 @@ struct Turning {
 }
 
 impl Turning {
-    fn new(inertia: &[f64; 9], rotation: Rotation) -> Result<Self, SiError> {
+    fn new(inertia: &[f64; 3], rotation: Rotation) -> Result<Self, SiError> {
         if rotation == Rotation::Without {
             return Ok(Self {
                 log_partition: Box::new(|_| 0.0),
@@ -140,7 +140,7 @@ impl Turning {
                 classical: None,
             });
         }
-        let rotor = Rotor::of_inertia(inertia)?;
+        let rotor = Rotor::new(*inertia)?;
         let log_partition = rotor.log_partition(rotation)?;
         let power = rotor.classical_power(rotation);
         Ok(Self {
@@ -335,7 +335,7 @@ impl LowestLevels {
             log_factor: colder.log_factor.filter(|_| whole_time),
         };
         let turn =
-            |inertia: &[f64; 9]| Turning::new(inertia, rotation).map_err(|error| error.to_string());
+            |inertia: &[f64; 3]| Turning::new(inertia, rotation).map_err(|error| error.to_string());
         let turning = turn(&colder.inertia)?;
         // ln F at a temperature, the logarithm of the factor of the integral over the time, and ln F
         // without the rotation.
@@ -634,7 +634,7 @@ mod tests {
                 log: log(beta),
                 log_factor: None,
                 error: 1e-6,
-                inertia: [0.0; 9],
+                inertia: [0.0; 3],
             })
         })
     }

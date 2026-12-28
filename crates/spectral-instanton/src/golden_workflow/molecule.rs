@@ -2494,7 +2494,7 @@ fn cold_paths<'a>(
             log: channel.log_internal_flux(&path, beta) + beta * zero_point,
             log_factor: channel.log_time_factor(&path, beta, coupling),
             error: path.error.total().unwrap_or(f64::INFINITY),
-            inertia: path.dtn.inertia_path,
+            inertia: path.dtn.moments_path,
         })
     });
     Ok((nodes, cost))

@@ -16,6 +16,7 @@ use crate::cbe::saddle_modes;
 use crate::cold::cold_ln_kappa_with_orbit;
 use crate::held::{FreeCoordinates, FreeSurface};
 use crate::interpolated::interpolated_with_orbit;
+use crate::orbit_hessians::Missed;
 use crate::orbit_energy::{Sample, Table, Terms, Top, COLDEST, LEAST_ORBITS, ORBITS, TOPS};
 use crate::rotation::Turn;
 use crate::step_error::Orbit;
@@ -514,7 +515,7 @@ impl Rigid {
         // derivatives of the sum.
         let mut between = None;
         let interpolated =
-            interpolated_with_orbit(pes, system, beta, options(), |coeff, k_count, map| {
+            interpolated_with_orbit(pes, system, beta, options(), Missed::Searched, |coeff, k_count, map| {
                 between = Some(Orbit::new(coeff, k_count, map));
                 Ok(())
             });

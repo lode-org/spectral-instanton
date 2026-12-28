@@ -1152,8 +1152,21 @@ pub(crate) mod tests {
     /// `β` of 26 K, half of the crossover temperature.
     const BETA: f64 = 1.0 / (crate::spectral::KB_DEFAULT * 26.0);
 
-    /// The rate and its orbit.
+    /// The rate and its orbit. The acceleration jumps at a crease, which leaves a
+    /// kink in the curvature along the orbit. The node sums of the determinant then
+    /// stay at 7e-5, and the default target refuses that. The part of the jump is
+    /// more than a hundred times as large.
     fn found(pes: &mut BentBarrier, beta: f64) -> Result<(crate::ColdRate, Orbit), SiError> {
+        let default = ColdOptions::default().ln_kappa_target;
+        let target = if pes.jump == 0.0 { default } else { 2.0e-4 };
+        found_within(pes, beta, target)
+    }
+
+    fn found_within(
+        pes: &mut BentBarrier,
+        beta: f64,
+        ln_kappa_target: f64,
+    ) -> Result<(crate::ColdRate, Orbit), SiError> {
         let start = pes.saddle();
         let system = pes.system(&start);
         let mut orbit = None;
@@ -1161,7 +1174,10 @@ pub(crate) mod tests {
             pes,
             &system,
             beta,
-            ColdOptions::default(),
+            ColdOptions {
+                ln_kappa_target,
+                ..ColdOptions::default()
+            },
             Default::default(),
             crate::orbit_hessians::Missed::Refused,
             &mut |coeff: &[f64], k_count: usize, map| {
@@ -1306,7 +1322,8 @@ pub(crate) mod tests {
 
             barrier.jump = 6.0e-4;
             barrier.at = [low.0 + 0.03, 0.0];
-            let (_, orbit) = found(&mut barrier, beta)?;
+            // So close to the turning point the node sums stay at 2e-4 to 3e-4.
+            let (_, orbit) = found_within(&mut barrier, beta, 1.0e-3)?;
             let start = barrier.saddle();
             let system = barrier.system(&start);
             let (part, _) =

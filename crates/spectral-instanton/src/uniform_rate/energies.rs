@@ -81,7 +81,8 @@ pub struct Threshold {
     pub barrier: f64,
     /// Vibrations of the saddle, without the unstable one.
     pub frequencies: Vec<f64>,
-    /// Half the number of rotations of the saddle.
+    /// Half the number of rotations of the saddle whose energy is there for the
+    /// reaction.
     pub half_rotations: f64,
 }
 
@@ -156,14 +157,15 @@ pub struct Energies {
     pub refusal: Option<String>,
 }
 
-/// What a mode that turns soft beside the barrier can take from `ln κ`. A part of
-/// the wave is reflected there into states of that mode that have no energy to
-/// leave, and one curve along the path does not have them. Close coupling on models
-/// of an atom and a rotor gave 0.15 to 0.36 at 60 and 40 K.
+/// What is left of the error of `ln κ` for a mode that turns soft beside the
+/// barrier. Such a mode is far from harmonic on the barrier, and the integral over
+/// it takes only a part of that. The wave beside the barrier is not the reason: the
+/// error is as large where every reactant is fast. Close coupling on models of an
+/// atom and a rotor gave 0.15 to 0.36 at 60 and 40 K.
 const SOFT_LOSS: f64 = 0.4;
 
 impl Energies {
-    fn may_reflect(&mut self, outside: Option<&Outside>, weight: f64) {
+    fn allow_for_soft_mode(&mut self, outside: Option<&Outside>, weight: f64) {
         if outside.is_some_and(|outside| outside.soft) {
             self.soft = weight * SOFT_LOSS;
             self.rest.threshold += self.soft;
@@ -377,7 +379,7 @@ fn widest(all: Factors) -> f64 {
 }
 
 /// `ln` of the part of a Gaussian above `-z` spreads from its mean.
-fn ln_share(z: f64) -> Result<f64, SiError> {
+pub(crate) fn ln_share(z: f64) -> Result<f64, SiError> {
     let x = z / 2.0_f64.sqrt();
     if x > 0.0 {
         let missing = 0.5 * (ln_erfcx(x)? - x * x).exp();
@@ -522,7 +524,7 @@ impl Threshold {
         if !known || z < reach.integrated() {
             match self.integrate(orbit, outside, solve, &mut energies) {
                 Ok(()) => {
-                    energies.may_reflect(outside, 1.0);
+                    energies.allow_for_soft_mode(outside, 1.0);
                     return Ok(energies);
                 }
                 Err(error) if known => energies.refusal = Some(error.to_string()),
@@ -546,7 +548,7 @@ impl Threshold {
         };
         energies.shift = part * (share + factor);
         energies.rest.threshold += (1.0 - part) * factor.abs();
-        energies.may_reflect(outside, part);
+        energies.allow_for_soft_mode(outside, part);
         Ok(energies)
     }
 

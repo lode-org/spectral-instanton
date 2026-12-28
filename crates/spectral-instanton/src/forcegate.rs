@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::error::SiError;
 use crate::pes::{Pes, PesDeriv};
+use crate::workflow::remedy::Remedies;
 use rgpot_core::potential::{PotentialCallback, PotentialImpl};
 use rgpot_core::status::rgpot_status_t;
 use rgpot_core::tensor::{
@@ -51,8 +52,8 @@ const NEIGHBOUR: f64 = 1.0e-3;
 /// state depends, and not the energy.
 const NUDGE: f64 = 1.0e-9;
 
-/// What to do about gradients that do not belong to one surface.
-pub(crate) const WRONG_STATE: &str = "Either the self-consistent field settles on another electronic state at some geometries, or the forces are not the derivatives of the energy. Another convergence tolerance or another start of the self-consistent field in the settings of the engine can help";
+/// What gradients mean that do not belong to one surface.
+pub(crate) const WRONG_STATE: &str = "Either the surface goes over to another electronic state at some geometries, or the forces are not the derivatives of the energy";
 
 /// Steps of [`RgpotGate::checked_hessian`] after the first one, by that one.
 const OTHER_STEPS: [f64; 3] = [0.9, 1.1, 0.8];
@@ -117,6 +118,7 @@ pub struct RgpotGate<F> {
     roundoff: Arc<AtomicU64>,
     spatial_dimension: Option<usize>,
     periodic: bool,
+    remedies: Remedies,
 }
 
 impl<F> RgpotGate<F>
@@ -151,7 +153,21 @@ where
             roundoff: Arc::new(AtomicU64::new(0)),
             spatial_dimension: None,
             periodic: false,
+            remedies: Remedies::default(),
         }
+    }
+
+    /// Which settings its surface has. A new gate has none.
+    pub(crate) fn set_remedies(&mut self, remedies: Remedies) {
+        self.remedies = remedies;
+    }
+
+    fn refused(&self, reason: String) -> SiError {
+        SiError::runtime(self.remedies.added_to(reason))
+    }
+
+    pub(crate) fn remedies(&self) -> Remedies {
+        self.remedies
     }
 
     /// Declare a free molecule or a periodic cell.
@@ -361,7 +377,7 @@ where
                 return Ok(here);
             }
         }
-        Err(SiError::runtime(format!(
+        Err(self.refused(format!(
             "the energies of the engine at two geometries {NEIGHBOUR} bohr apart do not fit its gradients there, after {} attempts. {WRONG_STATE}",
             1 + OTHER_STEPS.len(),
         )))
@@ -417,7 +433,7 @@ where
                 calls.iter().filter(same).count() >= 3
             };
             let Some(value) = calls.iter().find(|point| agree(point)) else {
-                return Err(SiError::runtime(format!(
+                return Err(self.refused(format!(
                     "the energy or the gradient of the engine at one geometry on the path changes from call to call. {WRONG_STATE}"
                 )));
             };
@@ -643,7 +659,7 @@ where
         if asymmetric_columns(&hess, d).is_empty() {
             return self.symmetric_hessian(d, hess);
         }
-        Err(SiError::runtime(format!(
+        Err(self.refused(format!(
             "the gradients of the engine near one geometry do not belong to one smooth surface: the second derivatives of two coordinates depend on their order by more than {:.0} % of the largest one, with {} different steps. {WRONG_STATE}",
             100.0 * LARGEST_ASYMMETRY,
             1 + OTHER_STEPS.len(),

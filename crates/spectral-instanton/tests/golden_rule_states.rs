@@ -1014,6 +1014,124 @@ fn a_crossing_behind_an_inverted_one_does_not_count_again_with_two_wells() {
     assert!(holds(row, exact), "{row}");
 }
 
+/// Both states share a coordinate with two wells and a low barrier, so the rate is that of the first
+/// coordinate. The line falls through each well at two places. A path from one well can end in the
+/// other one, and no path behind an inverted crossing counts again.
+#[test]
+fn no_well_counts_a_crossing_behind_an_inverted_one_again() {
+    let square = (0.003_f64 / 0.05).sqrt();
+    let side = square.sqrt();
+    let shared = |well: Vec<Value>| -> Vec<Value> {
+        let barrier = [
+            constant(0.003),
+            term(-0.1 * square, "y", 2),
+            term(0.05, "y", 4),
+        ];
+        well.into_iter().chain(barrier).collect()
+    };
+    let [near, far] = [0.423_982_782, 0.881_853_611];
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: shared(vec![
+            term(0.389_269_394_489_447_2, "x", 2),
+            term(-0.683_653_660_399_093_6, "x", 3),
+            term(0.710_572_360_198_231_8, "x", 4),
+            term(-0.439_558_965_097_994_36, "x", 5),
+            term(0.350_283_438_103_792_7, "x", 6),
+        ]),
+        product: shared(vec![
+            constant(-0.108_611_265_743_674_32),
+            term(0.343_069_958_085_117_75, "x", 1),
+        ]),
+        coupling: vec![constant(0.000_4)],
+        minima: json!([[0.0, -side], [0.0, side]]),
+        crossings: json!([[near, -side], [near, side], [far, -side], [far, side]]),
+    };
+    let one = Model {
+        coordinates: json!(["x"]),
+        reactant: model.reactant[..5].to_vec(),
+        product: model.product[..2].to_vec(),
+        coupling: model.coupling.clone(),
+        minima: json!([[0.0]]),
+        crossings: json!([[near], [far]]),
+    };
+    let one = one.run("one-well-crossed-twice", &[1.007_825_03], &[1000.0]);
+    let exact = number(&one["results"][0], "exact_rate_per_s");
+    let report = model.run("low-barrier", &[1.007_825_03, 2.014_101_78], &[1000.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    let ratio = number(row, "rate_per_s") / exact;
+    assert!((ratio - 1.0).abs() < 0.05, "{ratio} {row}");
+    assert!(holds(row, exact), "{row}");
+    let others = row["time_integral"]["other_wells"].as_array().unwrap();
+    assert_eq!(others.len(), 1, "{row}");
+}
+
+/// The inverted crossing is at the barrier between the left well and the middle one. The right well is
+/// on the far side of the middle one, so it is not at that barrier and has its integral.
+#[test]
+fn a_well_behind_another_one_is_not_at_the_barrier() {
+    let model = Model {
+        reactant: vec![
+            constant(1.049_885_894_449_97e-5),
+            term(0.002_046_676_960_063_355, "x", 1),
+            term(0.099_761_849_416_566_78, "x", 2),
+            term(-0.148_336_369_622_172_86, "x", 4),
+            term(0.056_689_440_956_295_07, "x", 6),
+        ],
+        product: vec![
+            constant(-0.004_389_979_722_373_66),
+            term(-0.062_128_890_867_885_714, "x", 1),
+        ],
+        coupling: vec![constant(0.000_4)],
+        minima: json!([[-0.010_261_026], [-1.138_345_334], [1.132_753_614]]),
+        crossings: json!([[-0.077_923_466]]),
+        ..Model::shipped()
+    };
+    let report = model.run("three-wells", &[2.014_101_78], &[1000.0, 300.0]);
+    for row in report["results"].as_array().unwrap() {
+        let ratio = number(row, "rate_per_s") / number(row, "exact_rate_per_s");
+        assert!((ratio - 1.0).abs() < 0.15, "{ratio} {row}");
+        assert_eq!(row["status"], "ok", "{row}");
+    }
+}
+
+/// The right well is at the barrier with the inverted crossing. Its path is refused, and its integral
+/// has a small error. The outer crossing that the second file adds changes little.
+#[test]
+fn a_well_at_the_barrier_with_a_refused_path_has_its_integral() {
+    let model = |crossings: Value| Model {
+        reactant: vec![
+            constant(1.746_055_442_677_186_6e-6),
+            term(0.000_976_628_170_222_636, "x", 1),
+            term(0.136_569_422_833_253_1, "x", 2),
+            term(-0.319_750_278_026_463_44, "x", 4),
+            term(0.190_752_247_744_383_68, "x", 6),
+        ],
+        product: vec![
+            constant(0.067_368_154_712_831_32),
+            term(-0.107_190_334_544_150_65, "x", 1),
+            term(0.034_082_929_537_913_35, "x", 2),
+        ],
+        coupling: vec![constant(0.000_4)],
+        minima: json!([[-0.003_575_788], [-0.911_966_064], [0.910_070_530]]),
+        crossings,
+        ..Model::shipped()
+    };
+    let rate = |name: &str, crossings: Value| {
+        let report = model(crossings).run(name, &[2.014_101_78], &[1000.0]);
+        let row = &report["results"][0];
+        assert_eq!(row["status"], "ok", "{row}");
+        number(row, "rate_per_s")
+    };
+    let one = rate("barrier-well-alone", json!([[0.563_564_502]]));
+    let all = rate(
+        "barrier-well-all",
+        json!([[-1.316_234_513], [0.563_564_502]]),
+    );
+    assert!((one / all - 1.0).abs() < 0.02, "{one} {all}");
+}
+
 /// The correlation function comes back in the real time, so its integral has no end.
 #[test]
 fn an_inverted_crossing_to_a_bound_product_keeps_the_rate_of_its_path() {

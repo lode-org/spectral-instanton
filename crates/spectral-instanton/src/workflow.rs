@@ -1,5 +1,6 @@
 //! Configuration-driven command surface shared by the CLI and Python module.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs;
 use std::num::NonZeroUsize;
@@ -2514,9 +2515,9 @@ fn run_rows<P: Pes>(
         let mut solved = None;
         // The integral over a rotation starts from this orbit, on the chirped
         // route also when its Morse index refuses the rate.
-        let mut orbit = None;
+        let orbit = RefCell::new(None);
         let mut found_orbit = |coeff: &[f64], k_count: usize, map| {
-            orbit = Some(Orbit::new(coeff, k_count, map));
+            orbit.replace(Some(Orbit::new(coeff, k_count, map)));
             Ok(())
         };
         let mut interpolation = None;
@@ -2631,6 +2632,17 @@ fn run_rows<P: Pes>(
             let Some(found) = met else {
                 break result;
             };
+            if result.as_ref().is_err_and(SiError::is_product_noise) {
+                if let Some(orbit) = orbit.borrow().as_ref() {
+                    let limiting = Differenced::Limiting {
+                        orbit,
+                        refused: shorter_step,
+                    };
+                    if let Err(error) = step_error(&system, beta, limiting, 0, free) {
+                        eprintln!("no shorter step of the products was looked for: {error}");
+                    }
+                }
+            }
             let after = monitor(pes);
             stopped = after.failure;
             // With a shorter step the row starts again below, and its products
@@ -2640,6 +2652,7 @@ fn run_rows<P: Pes>(
             }
             loosened = Some(announce(noisy.insert(found)));
         };
+        let orbit = orbit.into_inner();
         let config = loosened.as_ref().unwrap_or(config);
         let lost = noisy.is_some() && result.as_ref().is_err_and(SiError::can_be_noise);
         lost_to_noise.push(lost);
@@ -4242,9 +4255,21 @@ pub(crate) fn read_xyz(path: &Path, masses: Option<&[f64]>) -> Result<Geometry, 
     })
 }
 
-/// What [`EngineSurface::shorten_step`] multiplies the step of the four-call products by. The
-/// second one gives the default step of the two-call products.
-const SHORTER_STEPS: [f64; 2] = [1.0 / 4.0, 1.0 / 16.0];
+/// The last search of [`seek_step`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sought {
+    No,
+    /// For the row of this `beta`.
+    For(f64),
+    /// The row was refused again with the step that was found. What limits it is noise, and the
+    /// run looks for no other step.
+    InVain,
+}
+
+/// What [`EngineSurface::shorten`] multiplies the step of the four-call products by.
+const SHORTER_STEP: f64 = 1.0 / 4.0;
+/// The shortest step in parts of the first one, about the default of the two-call products.
+const SHORTEST_STEP: f64 = 1.0 / 16.0;
 
 /// Intervals that [`EngineSurface::jumps`] cuts the displacements of a product into, one after
 /// the other.
@@ -4284,8 +4309,10 @@ pub(crate) struct EngineSurface {
     alone: Vec<(Asked, Vec<f64>)>,
     /// Whether the run chose the step of the four-call products, and may then shorten it.
     own_step: bool,
-    /// How many of [`SHORTER_STEPS`] the run went through.
-    shortened: usize,
+    /// The step that the run chose, in parts of the first one.
+    shortened: f64,
+    /// Whether a row that noise kept from `certified` made the run look for a shorter step.
+    sought: Sought,
     /// A jump was seen where products disagreed or on an orbit. The run then keeps the first
     /// step, which is less likely to miss one.
     jumped: bool,
@@ -4354,7 +4381,8 @@ impl EngineSurface {
                 ready: VecDeque::new(),
                 alone: Vec::new(),
                 own_step: false,
-                shortened: 0,
+                shortened: 1.0,
+                sought: Sought::No,
                 jumped: false,
                 other_steps: 0,
                 mixed: None,
@@ -4747,22 +4775,35 @@ impl EngineSurface {
                 self.shorten();
             }
         }
-        Ok(self.shortened > before)
+        Ok(self.shortened < before)
+    }
+
+    /// The step of the products where it is not the first one, in bohr.
+    fn shorter_step(&self) -> Option<f64> {
+        (self.shortened < 1.0 && !self.jumped).then(|| self.step_factor() * FOUR_CALL_STEP_BOHR)
+    }
+
+    fn can_be_shorter(&self) -> bool {
+        self.own_step && self.shortened > SHORTEST_STEP
     }
 
     fn shorten(&mut self) {
-        if self.own_step && self.shortened < SHORTER_STEPS.len() {
-            self.shortened += 1;
-            self.ready.clear();
-            self.alone.clear();
+        if self.can_be_shorter() {
+            self.take_step((SHORTER_STEP * self.shortened).max(SHORTEST_STEP));
         }
+    }
+
+    fn take_step(&mut self, share: f64) {
+        self.shortened = share;
+        self.ready.clear();
+        self.alone.clear();
     }
 
     /// Refuse an orbit on which the surface jumps, where the products have a shorter step. The
     /// step was too long where a product failed first, and the jump can be at another place that
     /// the shorter displacements do not reach.
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
-        if self.shortened == 0 || self.jumped {
+        if self.shortened == 1.0 || self.jumped {
             return Ok(());
         }
         self.jumped = self.jumps(&ORBIT_INTERVALS, |share| at(share * std::f64::consts::PI))?;
@@ -4778,7 +4819,7 @@ impl EngineSurface {
     /// smooth surface. Where the run chose the step, it is shorter from here on, and the caller
     /// starts again.
     fn shorten_step(&mut self, failed: f64) -> SiError {
-        if self.own_step && self.shortened < SHORTER_STEPS.len() {
+        if self.can_be_shorter() {
             self.shorten();
         } else {
             self.too_long = true;
@@ -4803,8 +4844,11 @@ impl EngineSurface {
 
     /// Factor of the step of the differenced products.
     fn step_factor(&self) -> f64 {
-        (self.shortened.checked_sub(1).filter(|_| !self.jumped))
-            .map_or(1.0, |last| SHORTER_STEPS[last])
+        if self.jumped {
+            1.0
+        } else {
+            self.shortened
+        }
     }
 
     /// Whether the central differences with `step` and with twice of it belong to one smooth
@@ -5126,6 +5170,12 @@ enum Differenced<'a> {
     Saddle { noise: Option<ForceNoise> },
     /// The determinant did not settle with them, and some had another step.
     Scattered,
+    /// Their error keeps the determinant along this orbit from `certified`, with this shorter
+    /// step or with the first one.
+    Limiting {
+        orbit: &'a Orbit,
+        refused: Option<f64>,
+    },
 }
 
 impl<'a> Differenced<'a> {
@@ -5144,7 +5194,7 @@ impl<'a> Differenced<'a> {
             Self::Along { noise, .. } | Self::Saddle { noise } => {
                 noise.map_or(0.0, |noise| noise.size)
             }
-            Self::Scattered => 0.0,
+            Self::Scattered | Self::Limiting { .. } => 0.0,
         }
     }
 }
@@ -5223,6 +5273,13 @@ fn compared_step_error(
     let failed = |error: SiError| {
         SiError::runtime(format!("the comparison with half the step failed: {error}"))
     };
+    if let Differenced::Limiting { orbit, refused } = products {
+        seek_step(handle, beta, refused, |points| {
+            ln_kappa_step_error(system, beta, orbit, order, points, 0.0, &pairs)
+        })
+        .map_err(failed)?;
+        return Ok(0.0);
+    }
     let noise = products.noise() * product_noise(order) / step;
     let Differenced::Along { orbit, change, .. } = products else {
         return saddle_step_error(system, beta, order, noise, pairs).map_err(failed);
@@ -5245,6 +5302,64 @@ fn compared_step_error(
     Ok(sampled.max(measured))
 }
 
+/// A certified row starts again with a shorter step when the error that this step leaves in
+/// `ln κ` is below this. The tables of the determinant see only a part of that error. All of 95
+/// rows on model surfaces that noise had refused are certified with this limit.
+const SMALL_STEP_ERROR: f64 = 1e-6;
+
+/// Halve the step of the products until the error that `error` measures in `ln κ` is small. The
+/// row was refused with the step `refused`, and its last products can have a shorter one already.
+/// The step stays as it is where no step certifies the row: the error of the step falls by 16
+/// each time and the noise of the forces doubles, so what differs from a sixteenth is noise.
+fn seek_step(
+    handle: &EngineHandle,
+    beta: f64,
+    refused: Option<f64>,
+    mut error: impl FnMut(usize) -> Result<f64, SiError>,
+) -> Result<(), SiError> {
+    let (first, refused) = {
+        let mut engine = lock_engine(handle)?;
+        if engine.jumped || !engine.can_be_shorter() {
+            return Ok(());
+        }
+        engine.sought = match engine.sought {
+            Sought::No => Sought::For(beta),
+            Sought::For(last) if last != beta => Sought::For(beta),
+            _ => Sought::InVain,
+        };
+        if engine.sought == Sought::InVain {
+            return Ok(());
+        }
+        (engine.shortened, engine.shorter_step() == refused)
+    };
+    let mut at = |share: f64| {
+        lock_engine(handle)?.take_step(share);
+        error(*STEP_ERROR_POINTS.start())
+    };
+    let mut seek = || {
+        let (mut share, mut last) = (first, at(first)?);
+        if last <= SMALL_STEP_ERROR && !refused {
+            return Ok(first);
+        }
+        while share > SHORTEST_STEP {
+            share *= 0.5;
+            let next = at(share)?;
+            let noise = (next - last / 16.0).abs();
+            if next <= SMALL_STEP_ERROR && noise <= crate::hill::action_tolerance() {
+                return Ok(share);
+            }
+            if next.is_nan() || next >= last {
+                break;
+            }
+            last = next;
+        }
+        Ok::<_, SiError>(first)
+    };
+    let found = seek();
+    lock_engine(handle)?.take_step(*found.as_ref().unwrap_or(&first));
+    found.map(|_| ())
+}
+
 fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot {
     let engine = lock_engine(handle).ok();
     let counts = engine.as_ref().map(|engine| {
@@ -5252,9 +5367,9 @@ fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot
         (forces.0, forces.1, engine.exact_products, engine.hessians)
     });
     let other_steps = engine.as_ref().map_or(0, |engine| engine.other_steps);
-    let step = engine.filter(|engine| engine.shortened > 0 && !engine.jumped);
+    let shorter_step = engine.and_then(|engine| engine.shorter_step());
     SurfaceSnapshot {
-        shorter_step: step.map(|engine| engine.step_factor() * FOUR_CALL_STEP_BOHR),
+        shorter_step,
         other_steps,
         force_calls: counts.map(|(calls, ..)| calls),
         engine_calls: counts.map(|(_, rounds, ..)| rounds),
@@ -5990,6 +6105,8 @@ mod tests {
             pub static JUMP: Cell<[f64; 3]> = const { Cell::new([0.0; 3]) };
             /// How much wider the barrier is than [`NARROW`].
             pub static WIDER: Cell<f64> = const { Cell::new(1.0) };
+            /// Size of the noise of the slope in eV/Angstrom.
+            pub static NOISE: Cell<f64> = const { Cell::new(0.0) };
         }
 
         /// A barrier along x that is narrower than the displacements of a four-call product,
@@ -6021,6 +6138,10 @@ mod tests {
                     };
                 let slope = -2.0 / width * (x / width).tanh() * top;
                 let step = if beyond { slope_jump } else { 0.0 };
+                // The same at the same place, as in an engine.
+                let bits = x.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let noise = (bits >> 32) as f64 / f64::from(u32::MAX) - 0.5;
+                let step = step + NOISE.get() * noise;
                 *forces.cast::<[f64; 3]>() = [-slope - step, -20.0 * y, -40.0 * z];
             }
             0
@@ -6155,7 +6276,8 @@ mod tests {
                 ready: std::collections::VecDeque::new(),
                 alone: Vec::new(),
                 own_step: false,
-                shortened: 0,
+                shortened: 1.0,
+                sought: super::Sought::No,
                 jumped: false,
                 other_steps: 0,
                 mixed: None,
@@ -6438,7 +6560,7 @@ mod tests {
         assert!(matches!(later, ProductError::Unknown(_)), "{later:?}");
 
         // After a shorter step the orbit is searched for a jump.
-        lock_engine(&handle).expect("engine").shortened = 1;
+        lock_engine(&handle).expect("engine").shortened = 0.25;
         quartic::NO_ANSWER.set(true);
         let failed = ask(None).expect("rate");
         quartic::NO_ANSWER.set(false);
@@ -6508,7 +6630,7 @@ mod tests {
         assert!(error.contains("no jump"), "{error}");
         assert!(engine.calls < 3 * 160, "{}", engine.calls);
         let shorter = product(&mut engine).expect("a shorter step");
-        assert_eq!(engine.shortened, 1);
+        assert_eq!(engine.shortened, 0.25);
         assert!((shorter[0] / exact - 1.0).abs() < 1e-2, "{shorter:?}");
 
         // Jumps of the slope or of the energy at random places and of random sizes, from the
@@ -6537,7 +6659,7 @@ mod tests {
                 let error = error.to_string();
                 assert!(error.contains("one smooth surface"), "{jump:?}: {error}");
             }
-            assert_eq!(engine.shortened, 0);
+            assert_eq!(engine.shortened, 1.0);
             let line = |share: f64| vec![0.01 * (2.0 * share - 1.0), 0.0, 0.0];
             assert!(
                 engine.jumps(&LINE_INTERVALS, line).expect("line"),
@@ -6713,6 +6835,77 @@ mod tests {
         assert_eq!(row.status, "ok");
         assert!(row.evaluations.hvp_step_bohr.is_some());
         quartic::WIDER.set(1.0);
+    }
+
+    #[test]
+    fn a_certified_row_takes_its_step_from_its_own_orbit() {
+        let row = |wider: f64, noise: f64| {
+            quartic::WIDER.set(wider);
+            quartic::NOISE.set(noise);
+            let config = narrow_config(&[700.0 / wider], Strictness::Certified);
+            narrow_rows(&config, true, 0).0.pop().expect("a row")
+        };
+        // The narrower barrier needs the shorter step.
+        for (wider, step) in [(1.6, 1.0 / 16.0), (2.2, 1.0 / 8.0), (3.2, 1.0 / 4.0)] {
+            let row = row(wider, 0.0);
+            assert_eq!(row.status, "ok");
+            let taken = row.evaluations.hvp_step_bohr;
+            assert_eq!(taken, Some(step * FOUR_CALL_STEP_BOHR), "{wider}");
+        }
+        // No step certifies a row whose forces are noisy.
+        let noisy = row(4.0, 1e-4);
+        assert_eq!(noisy.status, "noise-limited");
+        assert_eq!(noisy.evaluations.hvp_step_bohr, None);
+        quartic::WIDER.set(1.0);
+        quartic::NOISE.set(0.0);
+    }
+
+    #[test]
+    fn the_step_is_halved_until_its_error_is_small() {
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        // Rows whose step leaves the error `bend` and whose noise adds `noise`, both at the
+        // first step.
+        let run = |own_step: bool, rows: &[(f64, f64, f64)]| {
+            let mut surface = quartic::narrow_barrier();
+            surface.own_step = own_step;
+            let (_, handle) = surface_gate(surface, source);
+            let share = || lock_engine(&handle).expect("engine").shortened;
+            let mut steps = Vec::new();
+            for &(beta, bend, noise) in rows {
+                let error = |_| Ok(bend * share().powi(4) + noise / share());
+                seek_step(&handle, beta, None, error).expect("a search");
+                steps.push(share());
+            }
+            steps
+        };
+        for (bend, step) in [(4e-7, 0.5), (1e-4, 0.25), (1e-3, 0.125), (1e-2, 0.0625)] {
+            assert_eq!(run(true, &[(1.0, bend, 0.0)]), [step], "{bend}");
+            assert_eq!(run(false, &[(1.0, bend, 0.0)]), [1.0], "{bend}");
+        }
+        // No step leaves a small error, or noise makes the most of it.
+        for (bend, noise) in [(1.0, 0.0), (4e-5, 1e-6), (4e-5, 5e-8), (0.0, 1e-5)] {
+            assert_eq!(run(true, &[(1.0, bend, noise)]), [1.0], "{bend} {noise}");
+        }
+        // A colder row can need a shorter step. A row that is refused again with the step that
+        // was found for it ends the search.
+        let rows = [(1.0, 4e-5, 0.0), (2.0, 1e-3, 0.0)];
+        assert_eq!(run(true, &rows), [0.25, 0.125]);
+        let rows = [(1.0, 4e-5, 0.0), (1.0, 1e-3, 0.0), (2.0, 1e-3, 0.0)];
+        assert_eq!(run(true, &rows), [0.25; 3]);
+
+        let (_, handle) = surface_gate(quartic::narrow_barrier(), source);
+        lock_engine(&handle).expect("engine").own_step = true;
+        let failed = seek_step(&handle, 1.0, None, |_| Err(SiError::runtime("no answer")));
+        assert!(failed.is_err());
+        // The row has not been tried with the shorter step that it has by now.
+        for (refused, share) in [(None, 0.25), (Some(0.25 * FOUR_CALL_STEP_BOHR), 0.125)] {
+            let (_, handle) = surface_gate(quartic::narrow_barrier(), source);
+            lock_engine(&handle).expect("engine").own_step = true;
+            lock_engine(&handle).expect("engine").take_step(0.25);
+            seek_step(&handle, 1.0, refused, |_| Ok(1e-9)).expect("a search");
+            assert_eq!(lock_engine(&handle).expect("engine").shortened, share);
+        }
+        assert_eq!(lock_engine(&handle).expect("engine").shortened, 1.0);
     }
 
     #[test]

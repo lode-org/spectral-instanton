@@ -200,6 +200,20 @@ fn every_option_of_the_rate_takes_a_named_surface() {
     }
 }
 
+/// The integral has the first word on an orbit with a second negative mode.
+/// Where it gives no rate, the search for an orbit of index one follows.
+#[test]
+fn an_integral_that_gives_no_rate_does_not_end_the_search() {
+    let plain = rows(&barrier_with("softens", ""));
+    let asked = rows(&barrier_with("softens", "bend_integral = true"));
+    assert!(plain[1]["evaluations"]["orbit_fallback"].is_string());
+    for (asked, plain) in asked.iter().zip(&plain) {
+        assert_eq!(asked["formula"], "gaussian", "{asked}");
+        assert_eq!(asked["ln_kappa"], plain["ln_kappa"]);
+        assert!(asked["bend"]["refusal"].is_string());
+    }
+}
+
 /// The rows of the molecule with a turn, in the order of `temperatures`.
 fn turn(name: &str, temperatures: &str, options: &str) -> Vec<serde_json::Value> {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("potlibc-{name}"));

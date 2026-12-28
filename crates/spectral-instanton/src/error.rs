@@ -382,6 +382,12 @@ pub enum SectorRefusal {
         removed: f64,
         expanded: f64,
     },
+    /// The curvature along the orbit has no expansion in the square of the
+    /// time step: it jumps, has a cusp, or changes within less than a step.
+    ///
+    /// `defect` estimates what this does to the logarithm of the ratio, from
+    /// the sums of the curvature over the nodes of the levels up to `level`.
+    CurvatureUnresolved { level: usize, defect: f64, tol: f64 },
     /// The Hessian-vector products carry noise that leaves the logarithm of
     /// the ratio uncertain by up to `bar`, more than a rate may carry.
     ProductNoise { level: usize, bar: f64, limit: f64 },
@@ -1401,6 +1407,15 @@ pub enum SiError {
         allowed: f64,
         target: f64,
     },
+    /// The last corrections of a strict orbit stop getting smaller at `size`,
+    /// above `target`. `size` is the root mean square of the last
+    /// `corrections`. The error of the forces moves the orbit by that much
+    /// along the softest direction of its Jacobian.
+    OrbitFloor {
+        size: f64,
+        target: f64,
+        corrections: usize,
+    },
     /// A kink-tail reactant is not a minimum.
     ///
     /// `eigenvalue` is a curvature of `M^{-1/2} H M^{-1/2}` that is not
@@ -1636,6 +1651,7 @@ impl SiError {
                 SectorRefusal::Stalled { .. }
                     | SectorRefusal::UnboundedGap { .. }
                     | SectorRefusal::LevelLimit { .. }
+                    | SectorRefusal::CurvatureUnresolved { .. }
             )
         )
     }
@@ -1646,7 +1662,9 @@ impl SiError {
         self.has_no_series()
             || matches!(
                 self,
-                Self::ForceNoise { .. } | Self::Sector(SectorRefusal::ProductNoise { .. })
+                Self::ForceNoise { .. }
+                    | Self::OrbitFloor { .. }
+                    | Self::Sector(SectorRefusal::ProductNoise { .. })
             )
     }
 
@@ -1656,6 +1674,8 @@ impl SiError {
             self,
             Self::ColdContinuation(_)
                 | Self::Continuation(_)
+                | Self::ForceNoise { .. }
+                | Self::OrbitFloor { .. }
                 | Self::Sector(SectorRefusal::ProductNoise { .. })
         )
     }
@@ -2194,6 +2214,10 @@ impl fmt::Display for SectorRefusal {
             } => write!(
                 f,
                 "sector_refusal:forms_apart:apart={apart:.6e}:removed={removed:.6e}:expanded={expanded:.6e}: two forms of the kink-removed determinant are further apart than their error bars allow"
+            ),
+            SectorRefusal::CurvatureUnresolved { level, defect, tol } => write!(
+                f,
+                "sector_refusal:curvature_unresolved:level={level}:defect={defect:.6e}:tol={tol:.6e}"
             ),
             SectorRefusal::ProductNoise { level, bar, limit } => write!(
                 f,
@@ -2739,6 +2763,14 @@ impl fmt::Display for SiError {
                 f,
                 "force_noise:noise={noise:.1e}:allowed={allowed:.1e}:target={target:.1e}"
             ),
+            SiError::OrbitFloor {
+                size,
+                target,
+                corrections,
+            } => write!(
+                f,
+                "the fixed-beta corrections of the orbit stop falling at {size:.3e}, the root mean square of the last {corrections}, above the target {target:.3e}: the error of the forces over the softest eigenvalue of the Jacobian"
+            ),
             SiError::UnstableReactant { eigenvalue, cutoff } => write!(
                 f,
                 "unstable_reactant:eigenvalue={eigenvalue:.8e}:cutoff={cutoff:.8e}"
@@ -3155,6 +3187,15 @@ mod tests {
                 "{text}"
             );
         }
+        let unresolved = SiError::sector(SectorRefusal::CurvatureUnresolved {
+            level: 5,
+            defect: 2.5e-3,
+            tol: 5.0e-5,
+        });
+        assert_eq!(
+            unresolved.to_string(),
+            "sector_refusal:curvature_unresolved:level=5:defect=2.500000e-3:tol=5.000000e-5"
+        );
         let noise = SiError::sector(SectorRefusal::ProductNoise {
             level: 4,
             bar: 0.025,

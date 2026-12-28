@@ -273,8 +273,11 @@ fn rate_from_or_found<P: Pes>(
     measure: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     match start {
-        Some(start) => leave::rate_from(surface, system, beta, options, start, measure),
-        None => orbit_rate(surface, system, beta, options, measure),
+        Some(start) => {
+            let sector = Default::default();
+            leave::rate_from(surface, system, beta, options, start, sector, measure)
+        }
+        None => orbit_rate(surface, system, beta, options, Default::default(), measure),
     }
 }
 
@@ -365,6 +368,7 @@ fn charged_noise<P: Pes>(
         system,
         beta,
         &mut options.reborrow(false),
+        Default::default(),
         |_, _, _| {
             session.borrow_mut().on_orbit = true;
             Ok(())
@@ -717,7 +721,7 @@ impl HessianFit {
             .map(|(j, hessian)| (j as f64, hessian.as_slice()))
             .collect();
         let d = self.measured.first()?.len().isqrt();
-        noise_in(&course, (course.len() - 1) as f64, d, d)
+        noise_in(&course, &[], (course.len() - 1) as f64, d, d)
     }
 
     /// The noise of a product from Hessians close to the points on both sides.
@@ -942,9 +946,21 @@ fn question(kind: u8, shape: [usize; 2], arrays: [&[f64]; 2]) -> u64 {
 
 /// The surface that the cold solver sees: the recorded one, with the products
 /// on the orbit answered from the fit once the orbit is found.
+///
+/// It draws other noise for [`Pes::independent_product`] itself and asks the
+/// surface for none, so [`Pes::measure_again`], [`Pes::noise_is_open`],
+/// [`Pes::expect_hessians`] and [`Pes::expect_jumps`] keep their defaults.
 struct Interpolating<'s, 'p, P>(&'s RefCell<Session<'p, P>>);
 
 impl<P: Pes> Pes for Interpolating<'_, '_, P> {
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.0.borrow_mut().surface.settled(x)
+    }
+
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.0.borrow_mut().surface.check_orbit(at)
+    }
+
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         let asked = question(deriv, [n_geom, n_dof], [xs, &[]]);
         let answer = self.0.borrow_mut().answer(asked, |surface| {

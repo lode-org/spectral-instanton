@@ -275,6 +275,26 @@ with the same limit on what they may leave open. For D + D\(_2\) at twice the
 crossover temperature they give \(0.63\pm0.53\), where exact scattering gives 0.38.
 Barriers that narrow fast stay refused.
 
+**How the orbits are found.** With \(v=\delta/(1+\delta)\) the cosines of the orbit
+at \(\delta\) are \(c_k=v^{k/2}y_k(v)\), with \(v\) for \(k=0\), and \(y_k\) is smooth
+through the crossover. The first orbit is solved for a given amplitude of the
+unstable mode, with \(\omega^2\) unknown, because at a given temperature the path
+at rest is a solution too. Each later one starts from the cubic in \(v\) through
+the last two orbits and their derivatives. Newton's method then takes two or three
+steps with model Hessians and the forces of the surface.
+
+The Hessians of the surface are measured at 9 and 17 Chebyshev--Lobatto points of
+the length of the finished path, and at 33 or 65 where \(\ln\kappa\) still changes by
+more than \(5\times10^{-3}\). The bar of the orbit has twice the last change. On H +
+CH4, H + H\(_2\), D + D\(_2\) and seven barriers of one dimension the error against
+129 points was at most 0.9 of the change, and mostly far less. A few extra points
+between those of one level are no replacement: on H + H\(_2\) they changed
+\(\ln\kappa\) by less than \(10^{-6}\) where the error was \(1.3\times10^{-3}\).
+
+For H + CH4 the four orbits cost 1,909 gradients, with two for a product, and
+29,123 when each is solved from the saddle. The uniform rate at 300 K changes by
+\(3\times10^{-4}\).
+
 **A third derivative that jumps.** \(A\) is smooth only where the potential is.
 A surface written with an odd power of \(|q|\), such as BKMP2 for H + H\(_2\),
 has a jump of \(V'''\) where \(q=0\), and a symmetric orbit crosses this place at
@@ -412,7 +432,19 @@ at the orbit, at the top, and halfway up along the path of the orbit, which need
 no further call to the surface. The bar of the four orbits carries \(2|W_2|\),
 scaled with \(\rho\) above the crossover. The bar adds the change when
 \(\ln A\) is continued without its slope, three times for one orbit alone, the
-largest change when one orbit is left out, and the numerical bar of the orbits.
+largest change when one orbit is left out, and the numerical error of the orbits.
+
+An error \(\varepsilon_i\) of \(\ln\kappa\) of one orbit changes \(h\) there by
+\(\varepsilon_i/\delta_i\), and the fit runs through the four values of \(h\).
+Noise of the surface is therefore magnified next to the crossover. For H + CH4
+the four changes of the rate are \(2.13\), \(-1.52\), \(0.32\) and \(-0.02\)
+times \(\varepsilon_i\) at the crossover, and \(-0.14\), \(1.00\), \(-0.27\) and
+\(0.02\) times at 300 K. The bar takes the errors as independent and adds their
+squares. The tolerance of the orbit search, which all orbits share, is added once.
+The bar is not below the largest one of the orbits. An orbit of the four may carry
+noise of up to 0.1 and not 0.01 as a single one: without one of them the rate at
+300 K moves by 0.005, and with the orbit of the temperature alone by 0.04.
+
 Where a model changes \(\ln\kappa\) by more than 0.3 the rate is refused. Of the
 anharmonicity of the modes across the path the bar has only \(s\).
 
@@ -480,3 +512,94 @@ in cm³/s:
 On the same surface D + D\(_2\), H + DH and H + HD \(\to\) H\(_2\) + D were
 compared at ten temperatures each from 200 K to 1000 K. Every exact value lies
 inside the bar, and the largest difference in \(\ln\kappa\) is 0.22.
+
+## Energies from the reactant level up
+
+A thermal rate is \(\beta\int N(E)\,e^{-\beta E}\,\mathrm dE\), and the plain rate is
+that integral by steepest descent over all \(E\). Two free reactants have no total
+energy below their lowest level \(E_0\). A barrier with a well on both sides has orbits
+below \(E_0\), and in the cold the plain rate is made of them.
+
+Let \(E\) be the total energy above \(E_0\) and write the plain rate as
+\(\sqrt{2\pi}\,s(b)\,e^{G(b)}\), with \(s^2=\mathrm d^2\Delta S/\mathrm db^2\). Then
+
+\[
+E(b)=-G'(b),\qquad \sigma^2(b)=G''(b),\qquad
+N(E)\,e^{-bE}=\frac{s}{\sigma}\,e^{G(b)} .
+\]
+
+Without modes across the path \(s=\sigma\) and \(N=e^{-W(E)}\). With
+\(\mathrm dE=-\sigma^2\,\mathrm db\) the rate from the level up is
+
+\[
+\kappa_{E>0}=\int^{b_0} e^{G(b)+(b-\beta)E(b)}\,s(b)\,\sigma(b)\,\mathrm db,
+\qquad E(b_0)=0 .
+\]
+
+\(G\) comes from the orbit of the temperature and from orbits at
+\(\beta/\beta_c=1.06\times1.25^j\), through polynomials for \(\ln A\) and \(h\) in
+\(1/\beta\). Both go to a constant in the cold. Up to two more orbits lie between the
+last one above the level and the first one below it. The energies beyond the warmest
+orbit are bounded by their tangent. Those between the coldest one and the level are a
+Gaussian with the curvature there, and the bar has the difference to the tangent.
+
+\(G\) has \(-\ln s\), so its second derivative has the fourth derivative of
+\(\Delta S\). Along one coordinate the prefactor is \(\sqrt{2\pi}\,s\) and the two
+cancel, but not where the polynomial for \(\ln A\) misses \(s\). Where one degree less
+changes \(\ln s\) by more than 0.003 at an orbit, the difference of the prefactor and
+\(\ln\sqrt{2\pi}\,s\) is therefore a parabola in \(1/\beta\) through all orbits. It keeps
+the change with the modes across the path and leaves out the error of \(s\). A parabola
+that misses an orbit by 0.1 or more is not used.
+
+\(E/\sigma\) at the temperature itself decides. From 3 on nothing changes, and below 2
+the integral replaces the steepest descent. In between the change is that of a Gaussian
+of energies, with a weight that falls from one to zero.
+
+**Next to the level** the wave outside the barrier is not semiclassical, and no orbit
+shows that. The wave that grows out of the barrier on one side ends as a sine of wave
+number \(k\) and amplitude \(a\) where the potential is flat. With
+\(q=2(V-E)\) the flux through that side, against the semiclassical one, is
+
+\[
+f(E)=\frac{4\sqrt{q(0)}}{k\,a^2}\,\exp\Bigl(2\int\!\sqrt q\,\mathrm ds\Bigr),
+\]
+
+from the saddle to the turning point. It is small where slow particles are reflected and
+large where the well is about to get a level or just has one. If both wells are at that
+point, \(N\) goes as \(1/E\) almost to zero, and every decade of the energy counts.
+
+The potential \(V\) comes from the path: steepest descent from the saddle into the well,
+from there on the two species move apart and everything else relaxes. It has the
+zero-point energy of the modes across the path. Far out, the modes that turn one species
+against the other become free rotations. Their zero-point energy is then the smaller one
+of the harmonic value and the mean of the potential over all orientations, with a smooth
+change between them. Where a mode falls below three quarters of its last frequency, its
+zero-point energy makes a well of its own. One curve has no coupling to the excited
+states of that mode, which weakens this well. The value leaves such a well out, and the
+bar has the changes with half of it and with all of it.
+
+Two species meet with every angular momentum \(l\), and \(l(l+1)B\) with \(B=1/2I\)
+along the path is part of \(V\). The energy \(E\) of all of them starts at the level.
+The factor of the two sides is
+
+\[
+M(E)=\frac{\sum_l(2l+1)\,f_l(E)\,f'_l(E)\,e^{-W(E)}}
+{\sum_l(2l+1)\,e^{-W(E-\bar B\,l(l+1))}},
+\]
+
+where \(f_l f'_l\) is the product for one \(l\), taken against \(e^{-W(E)}\) of
+\(l=0\), and \(\bar B\) the mean of \(B\) under the barrier. The product has to be inside
+the sum: both sides have the same \(l\) and \(E\).
+
+Without such a path the value takes the factor as one. For a \(\operatorname{sech}^2\)
+barrier of width \(a\) and particle mass \(m\) equal to \(\hbar^2/2ma^2\), with
+\(Q=\hbar^2\omega_c^2/4V\), it lies between about \((1+Q/\varepsilon)^{-1/2}\) and
+\((1+Q/\varepsilon)^{1/2}\) at the energy \(\varepsilon\) above the level. The bar
+therefore gets
+
+\[
+2\ln\bigl\langle\sqrt{1+Q/\varepsilon}\,\bigr\rangle
+\]
+
+for the two sides, as a mean over the energies of the rate. This is an estimate, not a
+bound.

@@ -201,7 +201,7 @@ fn the_factor_of_the_path_fades_without_a_step() {
     }
 }
 
-/// The reflection at a mode that turns soft is in the bar, not in the value, and
+/// What a mode that turns soft leaves open is in the bar, not in the value, and
 /// fades with the factors.
 #[test]
 fn a_mode_that_turns_soft_widens_the_bar() {

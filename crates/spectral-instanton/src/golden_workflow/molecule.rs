@@ -23,8 +23,8 @@ use crate::spin_boson::log_vibrational_partition;
 use super::bond::{unknown_interference, BondStates, Level, Probability};
 use super::correlation::{without_free_bends, Correlation};
 use super::fixed_energy::{
-    BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter, log_rate,
-    near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
+    counted_density, BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter,
+    log_rate, near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
     separate_levels, settles, thermal_density, too_close_for_a_path, Cost, Density, EnergyRecord,
     NoResult,
 };
@@ -171,6 +171,10 @@ const REST_REACH: f64 = 10.0;
 const LOST_ACTION: f64 = 0.3;
 /// Difference of the actions of two paths below which a rate has a warning.
 const CLOSE_ACTIONS: f64 = 3.0;
+/// Largest distance of the logarithms of the smooth density of states and of the counted levels where
+/// the smooth one holds. The smooth one is an average over the quanta of all vibrations. The energy
+/// often does not reach that of a fast one, which then has only its lowest level.
+const SAME_COUNT: f64 = 0.02;
 /// Largest difference of the Hessians of one state from two sources, by the largest entry.
 const SAME_CURVATURE: f64 = 1e-3;
 /// Largest slope in hartree/bohr along the seam at the lowest crossing of two engines.
@@ -1320,7 +1324,8 @@ fn relaxed_reactant(
         false,
         None,
         f64::INFINITY,
-    )?;
+    )
+    .map_err(|error| engine.remedies().added_to_error(error))?;
     let forces = engine.calls() - before;
     let Some(found) = search.found else {
         return Ok((None, file.to_vec(), search.left));
@@ -1773,7 +1778,12 @@ impl Molecule {
         } = &self.reactant;
         let masses = coordinate_masses(&self.masses_amu);
         minimum_offset(&self.minimum, gradient, hessian, &masses, beta, true)?;
-        Ok(engines.left.error(beta)? + onto_line)
+        let remedies = engines.states[0].borrow().remedies();
+        engines
+            .left
+            .error(beta)
+            .map(|error| error + onto_line)
+            .map_err(|error| remedies.added_to_error(error))
     }
 
     /// Error of the logarithm of the rate from structures of files that are not optimized well,
@@ -2446,21 +2456,40 @@ impl Molecule {
                         .map_err(NoResult::closed),
                 );
             }
-            let mut states =
-                match log_smooth_density(&self.frequencies, (&rotor, rotation), energy)? {
-                    Some((log, error)) => Density {
-                        log: log + of_bends,
-                        error: error + noise,
-                        next_order: None,
-                        remainder: (log - harmonic.log).abs(),
-                    },
-                    None => Density {
-                        log: density.log,
-                        error: density.total_error() + noise,
-                        next_order: Some(density.next_order),
-                        remainder: density.remainder,
-                    },
-                };
+            let smooth = log_smooth_density(&self.frequencies, (&rotor, rotation), energy)?;
+            let counted = || -> Result<Option<f64>, SiError> {
+                let decay = rotor.decay(rotation, harmonic.beta)?;
+                Ok(counted_density(
+                    &self.frequencies,
+                    (rotor.classical_power(rotation), &decay),
+                    log_vibrational_partition(&self.frequencies, harmonic.beta)
+                        + turning(harmonic.beta),
+                    harmonic.beta,
+                    energy,
+                ))
+            };
+            // One vibration has one level in a quantum at every energy.
+            let known = match (smooth, self.modes()) {
+                (smooth, 1) => smooth,
+                (smooth, _) => counted()?.map_or(smooth, |count| {
+                    let close = |(log, _): &(f64, f64)| (log - count).abs() < SAME_COUNT;
+                    Some(smooth.filter(close).unwrap_or((count, 0.0)))
+                }),
+            };
+            let mut states = match known {
+                Some((log, error)) => Density {
+                    log: log + of_bends,
+                    error: error + noise,
+                    next_order: None,
+                    remainder: (log - harmonic.log).abs(),
+                },
+                None => Density {
+                    log: density.log,
+                    error: density.total_error() + noise,
+                    next_order: Some(density.next_order),
+                    remainder: density.remainder,
+                },
+            };
             if let Some(found) = self.real_bond(rotation, energy + zero_point, &mut cost) {
                 (states.log, states.error) = match found {
                     Some((log, error)) => (log, states.error + error),
@@ -2510,12 +2539,12 @@ impl Molecule {
                 if let Some(certain) = &certain {
                     flux.at.remainder = certain.remainder;
                 }
-                let noise = along.zip(self.deviation_at_energy(*above, rotation, flux.at.beta)?);
-                let noise =
-                    noise.map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
+                let minimum = self.deviation_at_energy(*above, rotation, flux.at.beta)?;
+                let noise = along
+                    .zip(minimum)
+                    .map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
-                let check = channel.check(&flux.path, flux.at.beta, coupling, &mut cost);
                 let mut solved = Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
                     error: flux
@@ -2538,9 +2567,12 @@ impl Molecule {
                     beyond: None,
                     path: flux.path,
                 };
+                // The overlap has no Hessians along a path. The noise of the forces there moves it
+                // far less than that of the zero-point energy.
+                let of_minimum = minimum.map(|minimum| noise_bar(&[minimum]));
                 if self.modes() == 1 {
                     // Noise that was not measured is infinite. The value stays the best one.
-                    let loose: f64 = loose.iter().sum();
+                    let loose = at_minimum + left + of_minimum.unwrap_or(0.0);
                     let known = loose.is_finite();
                     let finite = if known { loose } else { 0.0 };
                     let mut overlap = channel.overlap(energy, finite, &mut cost);
@@ -2555,6 +2587,12 @@ impl Molecule {
                     let twice = energy > channel.bond_crossing();
                     solved.take_overlap(overlap, left, coupling, twice);
                 }
+                solved.noise = if solved.passages.is_overlap() {
+                    of_minimum
+                } else {
+                    // `flux.error` has this part already.
+                    noise.map(|noise| noise + flux.at.error_by_width())
+                };
                 Ok(solved)
             };
             channels.into_iter().map(&mut solve).collect::<Vec<_>>()
@@ -3534,13 +3572,10 @@ fn cold_paths<'a>(
     coupling: f64,
 ) -> Result<ColdPaths<'a>, SiError> {
     let channel = Channel::new(molecule, kind, Rotation::Without)?;
-    let surfaces = channel.internal.iter().filter_map(Quadratic::frequencies);
-    let frequencies = surfaces
-        .flatten()
-        .chain(molecule.frequencies.iter().copied());
-    let softest = softest_vibration(frequencies);
     let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
-    let cost = Rc::new(Cell::new(Cost::default()));
+    let mut searched = Cost::default();
+    let [softest, resting] = channel.softest_vibrations(zero_point, &mut searched);
+    let cost = Rc::new(Cell::new(searched));
     let paid = Rc::clone(&cost);
     let nodes = ThermalNodes::new(softest, move |beta| {
         let path = instanton(&channel, beta, coupling)?;
@@ -3565,7 +3600,7 @@ fn cold_paths<'a>(
                 - turning(Rotor::of_atoms(path.orbit.hop(), &channel.masses)),
         })
     });
-    Ok((nodes, cost))
+    Ok((nodes.starting_from(resting), cost))
 }
 
 /// The crossing points of one kind with their golden-rule path.
@@ -3967,6 +4002,30 @@ impl<'a> Channel<'a> {
         let product =
             product.and_then(|well| level(well.coordinates.clone(), well.energy, &well.hessian));
         (None, product)
+    }
+
+    /// The softest vibration of both states, and that of the state in which the path rests in the
+    /// cold. `zero_point` is the energy of the lowest level at the minimum of the reactant.
+    ///
+    /// The path rests in the state whose lowest level is higher, and only the time there grows with
+    /// `beta`. The time in the other state stays that of the hop. A soft vibration of that state
+    /// separates no levels of the rate, unless both lowest levels are so close that the hop takes as
+    /// long as this vibration.
+    fn softest_vibrations(&self, zero_point: f64, cost: &mut Cost) -> [f64; 2] {
+        let (reactant, product) = self.lowest_levels(cost);
+        let product_is_higher =
+            product.is_some_and(|(_, level)| level > reactant.unwrap_or(zero_point));
+        let [reactant, product] = self
+            .internal
+            .each_ref()
+            .map(|surface| softest_vibration(surface.frequencies().into_iter().flatten()));
+        let minimum = softest_vibration(self.molecule.frequencies.iter().copied());
+        let reactant = reactant.min(minimum);
+        let softest = reactant.min(product);
+        // An engine can have a product minimum without having one next to the crossing point.
+        let resting = Some(if product_is_higher { product } else { reactant });
+        let resting = resting.filter(|one| one.is_finite());
+        [softest, resting.unwrap_or(softest)]
     }
 
     /// The states of the quadratic surface of the reactant at the crossing point, at an energy
@@ -6554,22 +6613,24 @@ mod tests {
         let mut molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), true);
         let mut row = |size: f64| {
             set_noise(&mut molecule, 0.0, size);
-            molecule.energy_row(9.0, None, 1e-4)
+            molecule.energy_row(12.0, None, 1e-4)
         };
-        let [exact, little, much] = [0.0, 1e-12, 1e-5].map(&mut row);
+        let [exact, little, much] = [0.0, 1e-12, 1e-6].map(&mut row);
         assert_eq!(little.rate_per_s, exact.rate_per_s);
         assert_eq!(little.thermal_paths, exact.thermal_paths);
         assert_eq!(much.thermal_paths, exact.thermal_paths + 2);
         let distance = (much.rate_per_s.unwrap() / exact.rate_per_s.unwrap()).ln();
         assert!(distance.abs() < much.ln_error.unwrap(), "{distance}");
         let bars = [&little, &much].map(|row| row.noise_bar.unwrap());
-        assert!(bars[1] < 1e7 * bars[0], "{bars:?}");
+        // The surfaces have no noise, so the whole distance comes from the wider range.
+        assert!(distance.abs() < bars[1], "{distance} {bars:?}");
     }
 
-    /// The distance to harmonic surfaces is zero, so the noise can hide only that of others.
+    /// The distance to harmonic surfaces is zero, so the noise can hide only that of others. The
+    /// product falls apart: a molecule that comes back is approximate without noise too.
     #[test]
     fn noise_that_hides_what_steepest_descent_leaves_is_said_in_words() {
-        let mut molecule = flattening_pyramid(0.5, 0.3);
+        let mut molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), true);
         let expected = molecule.energy_row(12.0, None, 1e-4);
         assert_eq!(expected.status, "ok");
         let says_why = |text: &str| text.contains("less noise may show that it is less");
@@ -7567,6 +7628,28 @@ mod tests {
         let bond = 1.05e-2;
         assert_eq!(softest_vibration([bond, 7.8e-10].into_iter()), bond);
         assert_eq!(softest_vibration([bond, 2e-6].into_iter()), 2e-6);
+    }
+
+    /// The path rests in the state with the higher lowest level.
+    #[test]
+    fn the_cold_paths_start_from_the_state_with_the_higher_level() {
+        let mut molecule = pyramid([LIGHT; 3], false);
+        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let of = |frequencies: &[f64]| softest_vibration(frequencies.iter().copied());
+        for (product_is_higher, energy) in [(false, -1.0), (true, 1.0)] {
+            molecule.crossed[1].energy = molecule.crossed[0].energy + energy;
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let [reactant, product] =
+                [0, 1].map(|k| of(&channel.internal[k].frequencies().unwrap()));
+            let reactant = reactant.min(of(&molecule.frequencies));
+            assert!(
+                (reactant / product - 1.0).abs() > 1e-3,
+                "{reactant} {product}"
+            );
+            let resting = if product_is_higher { product } else { reactant };
+            let found = channel.softest_vibrations(zero_point, &mut Cost::default());
+            assert_eq!(found, [reactant.min(product), resting]);
+        }
     }
 
     #[test]

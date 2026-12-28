@@ -1,6 +1,9 @@
+mod h_ch4;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use h_ch4::h_ch4_cbe_example;
 use readcon_core::iterators::ConFrameIterator;
 use readcon_core::types::ConFrame;
 use spectral_instanton::AMU;
@@ -91,14 +94,13 @@ fn one_file_cannot_hold_the_report_and_the_orbit() {
 }
 
 #[test]
-#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+#[cfg_attr(
+    not(feature = "cbe-surface"),
+    ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+)]
 fn every_route_writes_its_orbit() {
     let directory = temporary_directory("spectral-instanton-orbit-routes");
-    let shipped = manifest().join("examples/config");
-    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml"))
-        .expect("read config")
-        .replace("\"certified\"", "\"production\"")
-        .replace("\"../", &format!("\"{}/../", shipped.display()));
+    let text = h_ch4_cbe_example().replace("\"certified\"", "\"production\"");
     for (name, setting) in [
         ("interpolated", "determinant = \"interpolated\""),
         ("uniform", "route = \"uniform\""),
@@ -133,14 +135,14 @@ fn every_route_writes_its_orbit() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+#[cfg_attr(
+    not(feature = "cbe-surface"),
+    ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+)]
 fn a_link_to_the_new_report_does_not_replace_it() {
     let directory = temporary_directory("spectral-instanton-new-report");
     std::os::unix::fs::symlink("report.json", directory.join("orbit.con")).expect("link");
-    let shipped = manifest().join("examples/config");
-    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml"))
-        .expect("read config")
-        .replace("\"../", &format!("\"{}/../", shipped.display()));
+    let text = h_ch4_cbe_example();
     let run = |temperature: &str| {
         let _ = std::fs::remove_file(directory.join("report.json"));
         std::fs::write(
@@ -185,11 +187,7 @@ fn number(frame: &ConFrame, key: &str) -> f64 {
 fn h_ch4_orbit(temperature: &str) -> (serde_json::Value, Vec<ConFrame>) {
     let directory = temporary_directory(&format!("spectral-instanton-orbit-cbe-{temperature}"));
     let config = directory.join("cbe.toml");
-    let shipped = manifest().join("examples/config");
-    let text = std::fs::read_to_string(shipped.join("h-ch4-cbe.toml"))
-        .expect("read config")
-        .replace("[300.0]", &format!("[{temperature}]"))
-        .replace("\"../", &format!("\"{}/../", shipped.display()));
+    let text = h_ch4_cbe_example().replace("[300.0]", &format!("[{temperature}]"));
     std::fs::write(&config, text).expect("write config");
     let path = directory.join("orbit.con");
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
@@ -278,7 +276,10 @@ fn largest_bend(frames: &[ConFrame]) -> f64 {
 }
 
 #[test]
-#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+#[cfg_attr(
+    not(feature = "cbe-surface"),
+    ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+)]
 fn h_ch4_cbe_orbit_file_gives_the_printed_action() {
     let (report, frames) = h_ch4_orbit("300.0");
     let printed = report["results"][0]["components"]["action"]
@@ -293,7 +294,10 @@ fn h_ch4_cbe_orbit_file_gives_the_printed_action() {
 }
 
 #[test]
-#[ignore = "requires the real CBE shared library and runs the real H + CH4 system"]
+#[cfg_attr(
+    not(feature = "cbe-surface"),
+    ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+)]
 fn h_ch4_below_the_split_writes_the_bent_orbit() {
     let (report, frames) = h_ch4_orbit("50.0");
     let row = &report["results"][0];

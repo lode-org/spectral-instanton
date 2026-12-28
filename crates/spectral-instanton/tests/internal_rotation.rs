@@ -346,7 +346,8 @@ impl Pes for Tallied {
 
 /// The gradient gives the Hessian of a free molecule along its six rigid
 /// motions, so a point of the interpolated determinant takes twelve products
-/// for six atoms. One more shows that they are free.
+/// for six atoms. One more shows that they are free, and two points beside the
+/// measured ones show the noise of the products.
 #[test]
 fn the_interpolated_determinant_asks_no_product_for_a_rigid_motion() {
     let mut top = Top::new(0.2, 0.0);
@@ -365,7 +366,7 @@ fn the_interpolated_determinant_asks_no_product_for_a_rigid_motion() {
     let mut top = Tallied(top, 0);
     let found = cold_ln_kappa_interpolated(&mut top, &system, beta, ColdOptions::default())
         .expect("interpolated rate");
-    assert_eq!(found.rate.det_hvps, 12 * found.nodes as u64 + 1);
+    assert_eq!(found.rate.det_hvps, 12 * (found.nodes as u64 + 2) + 1);
     assert_eq!(found.rate.forces, top.1);
     let miss = (found.rate.log_kappa - direct.log_kappa).abs();
     assert!(

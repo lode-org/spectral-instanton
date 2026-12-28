@@ -681,7 +681,7 @@ fn quieter_rate<P: Pes>(
     })
 }
 
-fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
+pub(crate) fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
     let map = ChirpMap::from_parts(
         rate.map == ColdMap::Plain,
         rate.theta_star,
@@ -742,6 +742,42 @@ impl OwnOrbit {
             [gap, depth],
             [ln_kappa, bar, 0.0],
         )
+    }
+
+    /// A path that is not the orbit of one saddle, with its own crossover. `gap` is
+    /// the action of its path at rest minus that of the path, and `depth` the
+    /// derivative of it by `β`.
+    pub(crate) fn of_values(
+        [beta, beta_c]: [f64; 2],
+        [gap, depth]: [f64; 2],
+        [ln_kappa, bar]: [f64; 2],
+        next_order: f64,
+    ) -> Result<Self, SiError> {
+        let ratio = beta / beta_c;
+        let delta = ratio - 1.0;
+        if !(delta > 0.0 && gap > 0.0 && depth > 0.0) {
+            return Err(SiError::runtime(
+                "the path does not lie below the barrier on the cold side of its crossover",
+            ));
+        }
+        let ln_a = gap.ln() + ratio.ln() - 2.0 * delta.ln();
+        let own = Self {
+            ratio,
+            ln_kappa,
+            bar,
+            tolerance: 0.0,
+            action_gap: gap,
+            ln_a,
+            slope: beta_c * depth / gap - (1.0 + ratio) / (ratio * delta),
+            h: (ln_kappa - gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
+            next_order,
+            next_order_here: next_order,
+        };
+        if [own.ln_a, own.slope, own.h, own.next_order].iter().all(|value| value.is_finite()) {
+            Ok(own)
+        } else {
+            Err(SiError::runtime("the path gave a value that is not finite"))
+        }
     }
 
     fn read<P: Pes>(

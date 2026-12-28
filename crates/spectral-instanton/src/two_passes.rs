@@ -1,0 +1,1883 @@
+//! One rate for two passes that lie next to each other.
+//!
+//! The rate of an orbit takes every mode across it as harmonic. Where the surface
+//! has a second pass beside the first, one of these modes leads over a ridge into
+//! the other valley. The orbits over the two passes then belong to one motion, and
+//! neither their rates nor the sum of them is the rate.
+//!
+//! Here the coordinate `y` from pass to pass is quantum mechanical, and the steepest
+//! descent is left for all others, `z`:
+//!
+//! ```text
+//! S[z] = ½ ∮ |ż|² dτ − ln Tr T exp(−∮ H_y[z(τ)] dτ)
+//! ```
+//!
+//! One path `z(τ)` serves both passes. Its second variation has the force of the mean
+//! over `y` and the correlation of that force between two times. For a harmonic `y`
+//! this is the rate of the orbit, and it stays finite where that orbit ends.
+//!
+//! The rigid motions are among the `z`. Only their mean over the period is fixed, so
+//! what the molecule turns along the path is in the rate.
+//!
+//! The surface is asked at a few times and places of `y`. Between them it is a
+//! polynomial, and across them it is of second order in the step of the path.
+
+use std::f64::consts::PI;
+
+use ndarray::{Array1, Array2, ArrayView2, Axis};
+
+use crate::carried::{bofill, NodalCurvature};
+use crate::cold::{system_motion, ColdSystem};
+use crate::spectral::ExternalMotion;
+use crate::step_error::{saddle_modes, Orbit};
+use crate::uniform_rate::OwnOrbit;
+use crate::{linalg, CallCounter, Pes, SiError};
+
+/// Places of `y` where the surface is asked.
+const PLACES: usize = 6;
+/// Time steps of the coarser and of the finer of the two paths.
+const STEPS: [usize; 2] = [48, 96];
+/// Spacing of `y` in units of the thermal length of one time step.
+const SPACING: f64 = 0.6;
+/// How far the places go beyond either pass, in units of the distance of the two.
+const MARGIN: f64 = 0.55;
+/// Longest step of a component of the mass-weighted path, in `√m_e` bohr.
+const LONGEST: f64 = 8.0;
+/// Step at which the path counts as found, and that at which the small strip has done
+/// its part.
+const FOUND: f64 = 0.05;
+const NEAR: f64 = 1.0;
+/// Times and places of the small strip that brings the path near its place.
+const SMALL: [usize; 2] = [5, 4];
+/// Rounds with the surface, and Newton steps between two of them.
+const ROUNDS: usize = 14;
+const NEWTON: usize = 60;
+/// Largest weight of the ends of the range of `y`. What lies beyond has about this part
+/// in the rate.
+const END_WEIGHT: f64 = 1.0e-4;
+/// Error of `ln κ` for the choice of the straight line between the passes as `y`. A
+/// line that is turned by the bend of one pass moved the rates of the test case by
+/// 0.01 to 0.05.
+const DIRECTION: f64 = 0.05;
+/// Farthest and nearest an atom moves from one pass to the other, in bohr.
+const REACH: [f64; 2] = [0.1, 3.0];
+/// Energy of a second pass above the first from which it has no part in the rate that
+/// would show, in units of the temperature and the zero-point energy of the motion to it.
+const TOO_HIGH: f64 = 2.5;
+/// Share of the way to a second minimum of the quartic from which the pointer looks for
+/// one. The quartic follows from the orbit alone, and next to a high second pass it only
+/// has a shoulder. Of 120 test molecules every second pass had 0.90 or more.
+const SHOULDER: f64 = 0.88;
+/// Steps of the search for the second valley to the place that the pointer names, how far
+/// it goes in units of that way, and the most gradients at one place.
+const TO_POINTER: f64 = 4.0;
+const VALLEY_REACH: f64 = 3.5;
+const VALLEY_GRADIENTS: usize = 8;
+/// Distance from the floor of the valley at which the search goes on, that at which it
+/// stands next to the saddle, and the slope that counts as none.
+const ON_FLOOR: f64 = 0.3;
+const ON_SADDLE: f64 = 0.03;
+const LEVEL: f64 = 1.0e-6;
+/// Difference in energy below which two passes are images of each other, in hartree.
+const SAME_ENERGY: f64 = 1.0e-7;
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+fn longest_move(shift: &[f64], roots: &[f64]) -> f64 {
+    (shift.iter().zip(roots)).fold(0.0, |most, (v, root)| (v / root).abs().max(most))
+}
+
+fn weighted(x: &[f64], roots: &[f64]) -> Vec<f64> {
+    x.iter().zip(roots).map(|(x, root)| x * root).collect()
+}
+
+fn roots_of(masses: &[f64]) -> Vec<f64> {
+    masses.iter().map(|mass| mass.sqrt()).collect()
+}
+
+/// Mass-weighted displacements of the rigid motions of `x`, a row for each.
+fn rigid_motions(x: &[f64], roots: &[f64], motion: ExternalMotion) -> Vec<Vec<f64>> {
+    let mut out = Vec::new();
+    if motion == ExternalMotion::None {
+        return out;
+    }
+    for axis in 0..3 {
+        let row = roots.iter().enumerate();
+        out.push(
+            row.map(|(i, m)| if i % 3 == axis { *m } else { 0.0 })
+                .collect(),
+        );
+    }
+    if matches!(motion, ExternalMotion::Molecule { .. }) {
+        for axis in 0..3 {
+            let (next, last) = ((axis + 1) % 3, (axis + 2) % 3);
+            let mut row = vec![0.0; x.len()];
+            for (atom, at) in x.chunks_exact(3).enumerate() {
+                row[3 * atom + last] = roots[3 * atom] * at[next];
+                row[3 * atom + next] = -roots[3 * atom] * at[last];
+            }
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// Adds the part of `v` across `basis` to it, at unit length. Returns the length.
+fn extend(basis: &mut Vec<Vec<f64>>, mut v: Vec<f64>) -> f64 {
+    for _pass in 0..2 {
+        for q in basis.iter() {
+            let c = dot(q, &v);
+            v.iter_mut().zip(q).for_each(|(v, q)| *v -= c * q);
+        }
+    }
+    let length = dot(&v, &v).sqrt();
+    if length > 0.0 {
+        v.iter_mut().for_each(|v| *v /= length);
+        basis.push(v);
+    }
+    length
+}
+
+/// The rotation, by rows, that brings `x` closest to `onto` in mass-weighted
+/// distance, with both centres of mass.
+struct Placement {
+    turn: [f64; 9],
+    from: [f64; 3],
+    to: [f64; 3],
+}
+
+impl Placement {
+    fn new(
+        x: &[f64],
+        onto: &[f64],
+        masses: &[f64],
+        motion: ExternalMotion,
+    ) -> Result<Self, SiError> {
+        let mut own = Self {
+            turn: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            from: [0.0; 3],
+            to: [0.0; 3],
+        };
+        if motion == ExternalMotion::None {
+            return Ok(own);
+        }
+        let total: f64 = masses.iter().step_by(3).sum();
+        for (i, mass) in masses.iter().enumerate() {
+            own.from[i % 3] += mass * x[i] / total;
+            own.to[i % 3] += mass * onto[i] / total;
+        }
+        if motion == ExternalMotion::Periodic {
+            return Ok(own);
+        }
+        let mut s = [0.0; 9];
+        for (i, mass) in masses.iter().enumerate().step_by(3) {
+            for a in 0..3 {
+                for b in 0..3 {
+                    s[3 * a + b] += mass * (x[i + a] - own.from[a]) * (onto[i + b] - own.to[b]);
+                }
+            }
+        }
+        // Horn's quaternion: the eigenvector of the largest eigenvalue.
+        let [xx, xy, xz, yx, yy, yz, zx, zy, zz] = s;
+        #[rustfmt::skip]
+        let k = [
+            xx + yy + zz, yz - zy, zx - xz, xy - yx,
+            yz - zy, xx - yy - zz, xy + yx, zx + xz,
+            zx - xz, xy + yx, yy - xx - zz, yz + zy,
+            xy - yx, zx + xz, yz + zy, zz - xx - yy,
+        ];
+        let (_, vectors) = linalg::eigh(&k, 4)?;
+        let [w, a, b, c] = [0, 1, 2, 3].map(|row| vectors[row * 4 + 3]);
+        own.turn = [
+            w * w + a * a - b * b - c * c,
+            2.0 * (a * b - w * c),
+            2.0 * (a * c + w * b),
+            2.0 * (a * b + w * c),
+            w * w - a * a + b * b - c * c,
+            2.0 * (b * c - w * a),
+            2.0 * (a * c - w * b),
+            2.0 * (b * c + w * a),
+            w * w - a * a - b * b + c * c,
+        ];
+        Ok(own)
+    }
+
+    fn turned(&self, v: &[f64]) -> Vec<f64> {
+        if self.turn[0] == 1.0 && self.turn[4] == 1.0 && self.turn[8] == 1.0 {
+            return v.to_vec();
+        }
+        (v.chunks_exact(3))
+            .flat_map(|v| [0, 1, 2].map(|a| dot(&self.turn[3 * a..3 * a + 3], v)))
+            .collect()
+    }
+
+    fn placed(&self, x: &[f64]) -> Vec<f64> {
+        if self.from == self.to && self.from == [0.0; 3] {
+            return x.to_vec();
+        }
+        let centred: Vec<f64> = (x.iter().enumerate())
+            .map(|(i, x)| x - self.from[i % 3])
+            .collect();
+        (self.turned(&centred).iter().enumerate())
+            .map(|(i, x)| x + self.to[i % 3])
+            .collect()
+    }
+}
+
+/// The orbit of a row, with what its rate says about its energy.
+pub(crate) struct Probe {
+    pub orbit: Orbit,
+    /// Energy of the saddle above that of the orbit, in hartree.
+    pub depth: f64,
+}
+
+/// Where the surface around an orbit says that a second pass lies.
+#[derive(Clone, Debug)]
+pub(crate) struct Pointer {
+    pub start: Vec<f64>,
+    /// Farthest move of an atom from the first pass, in bohr.
+    pub distance: f64,
+    /// Energy above the first pass, in hartree.
+    pub energy: f64,
+    /// Place of the ridge between the two in the same measure, and its energy.
+    pub ridge: [f64; 2],
+}
+
+/// Looks for a second pass beside the saddle, without a call of the surface.
+///
+/// The energy along the orbit is that of the orbit and the kinetic energy, and its
+/// equation of motion has the force. On the line from the saddle to the place where
+/// the orbit crosses the barrier the potential, its slope and the Hessian at the
+/// saddle give a polynomial of fourth order. It points to a second pass where it has
+/// a second minimum behind a ridge.
+pub(crate) fn pointer(
+    system: &ColdSystem<'_>,
+    hessian: &[f64],
+    beta: f64,
+    probe: &Probe,
+) -> Result<Option<Pointer>, SiError> {
+    const POINTS: usize = 400;
+    let motion = system_motion(system)?;
+    let roots = roots_of(system.masses);
+    let speed = |phi: f64| -> Result<(f64, Vec<f64>), SiError> {
+        let map = probe.orbit.map.inverse(phi)?;
+        let scale = 2.0 * PI / (beta * map.g);
+        let v: Vec<f64> = (probe.orbit.derivative_mapped(phi, 1).iter().zip(&roots))
+            .map(|(v, root)| v * root * scale)
+            .collect();
+        Ok((0.5 * dot(&v, &v), v))
+    };
+    let mut top = (0.0, 0.0);
+    for i in 1..POINTS {
+        let phi = PI * i as f64 / POINTS as f64;
+        let kinetic = speed(phi)?.0;
+        if kinetic > top.1 {
+            top = (phi, kinetic);
+        }
+    }
+    let (phi, kinetic) = top;
+    if kinetic <= 0.0 {
+        return Ok(None);
+    }
+    let map = probe.orbit.map.inverse(phi)?;
+    let rate = 2.0 * PI / beta;
+    let first = probe.orbit.derivative_mapped(phi, 1);
+    let second = probe.orbit.derivative_mapped(phi, 2);
+    let force: Vec<f64> = (0..first.len())
+        .map(|i| roots[i] * (second[i] - first[i] * map.g_phi / map.g) * (rate / map.g).powi(2))
+        .collect();
+    let here = probe.orbit.at_mapped(phi);
+    let place = Placement::new(&here, system.x_ts, system.masses, motion)?;
+    let force = place.turned(&force);
+    let shift: Vec<f64> = (place.placed(&here).iter().zip(system.x_ts))
+        .map(|(x, own)| x - own)
+        .collect();
+    let mut shift = weighted(&shift, &roots);
+    let mut basis = Vec::new();
+    for v in rigid_motions(system.x_ts, &roots, motion) {
+        extend(&mut basis, v);
+    }
+    for q in &basis {
+        let c = dot(q, &shift);
+        shift.iter_mut().zip(q).for_each(|(v, q)| *v -= c * q);
+    }
+    let modes = saddle_modes(system, motion, hessian)?;
+    let Some((curvature, unstable)) = modes.iter().min_by(|(a, _), (b, _)| a.total_cmp(b)) else {
+        return Ok(None);
+    };
+    // The path crosses the barrier a little beside its highest line.
+    let along = dot(unstable, &shift);
+    shift
+        .iter_mut()
+        .zip(unstable)
+        .for_each(|(v, u)| *v -= along * u);
+    let energy =
+        kinetic - probe.depth - along * dot(unstable, &force) + 0.5 * along * along * curvature;
+    let slope = dot(&force, &shift);
+    let d = shift.len();
+    let bent: f64 = (hessian.chunks_exact(d).zip(&shift))
+        .map(|(row, v)| v * dot(row, &shift))
+        .sum();
+    let a2 = 0.5 * bent;
+    let a3 = 4.0 * (energy - a2) - (slope - bent);
+    let a4 = (slope - bent) - 3.0 * (energy - a2);
+    if !(a2 > 0.0 && a4 > 0.0 && 9.0 * a3 * a3 > SHOULDER * 32.0 * a2 * a4) {
+        return Ok(None);
+    }
+    let inside = (9.0 * a3 * a3 - 32.0 * a2 * a4).max(0.0);
+    let value = |t: f64| t * t * (a2 + t * (a3 + t * a4));
+    // Both have the sign of `-a3`. The nearer one is the ridge.
+    let far = -a3.signum() * (3.0 * a3.abs() + inside.sqrt()) / (8.0 * a4);
+    let near = if inside > 0.0 {
+        0.5 * a2 / (a4 * far)
+    } else {
+        far
+    };
+    let own = longest_move(&shift, &roots);
+    let distance = far.abs() * own;
+    let zero_point = 0.5 * (bent / dot(&shift, &shift)).sqrt();
+    if !(REACH[0]..=REACH[1]).contains(&distance)
+        || value(far) > TOO_HIGH * (beta.recip() + zero_point)
+    {
+        return Ok(None);
+    }
+    Ok(Some(Pointer {
+        start: (system.x_ts.iter().zip(&shift).zip(&roots))
+            .map(|((x, v), root)| x + far * v / root)
+            .collect(),
+        distance,
+        energy: value(far),
+        ridge: [near.abs() * own, value(near)],
+    }))
+}
+
+/// What a saddle found from a [`Pointer`] is.
+pub(crate) enum Other {
+    /// The first pass again, or one that a symmetry makes of it.
+    Same,
+    Second(Pass),
+}
+
+/// The second pass, turned onto the first.
+#[derive(Clone, Debug)]
+pub(crate) struct Pass {
+    pub x: Vec<f64>,
+    /// Energy above the first pass, in hartree.
+    pub energy: f64,
+    /// Farthest move of an atom from the first pass, in bohr.
+    pub distance: f64,
+}
+
+pub(crate) fn compare(
+    system: &ColdSystem<'_>,
+    x: &[f64],
+    energy: f64,
+    pointer: &Pointer,
+) -> Result<Other, SiError> {
+    let motion = system_motion(system)?;
+    let x = Placement::new(x, system.x_ts, system.masses, motion)?.placed(x);
+    let distance =
+        (x.iter().zip(system.x_ts)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+    let energy = energy - system.e_ts;
+    if distance < 0.25 * pointer.distance || energy.abs() < SAME_ENERGY {
+        return Ok(Other::Same);
+    }
+    Ok(Other::Second(Pass {
+        x,
+        energy,
+        distance,
+    }))
+}
+
+/// Maps the value and the first `given` derivatives at the nodes to the values on the
+/// grid, by one polynomial. Outside `range` it is the Taylor series at the end of that.
+fn hermite(
+    nodes: &[f64],
+    grid: &[f64],
+    given: usize,
+    range: [f64; 2],
+) -> Result<Array2<f64>, SiError> {
+    let (first, last) = (nodes[0], nodes[nodes.len() - 1]);
+    let (middle, half) = (0.5 * (first + last), 0.5 * (last - first));
+    let size = nodes.len() * (given + 1);
+    // Chebyshev polynomials with two derivatives in the scaled coordinate.
+    let series = |x: f64| -> Vec<[f64; 3]> {
+        let mut out: Vec<[f64; 3]> = vec![[1.0, 0.0, 0.0], [x, 1.0, 0.0]];
+        for k in 2..size {
+            let ([a, a1, a2], [b, b1, b2]) = (out[k - 1], out[k - 2]);
+            out.push([
+                2.0 * x * a - b,
+                2.0 * a + 2.0 * x * a1 - b1,
+                4.0 * a1 + 2.0 * x * a2 - b2,
+            ]);
+        }
+        out.truncate(size);
+        out
+    };
+    // The transposed system gives the map without an inverse.
+    let mut transposed = vec![0.0; size * size];
+    for (j, y) in nodes.iter().enumerate() {
+        let at = series((y - middle) / half);
+        for order in 0..=given {
+            for (k, value) in at.iter().enumerate() {
+                transposed[k * size + order * nodes.len() + j] = value[order];
+            }
+        }
+    }
+    let mut wanted = vec![0.0; size * grid.len()];
+    for (g, y) in grid.iter().enumerate() {
+        let inside = y.clamp(range[0], range[1]);
+        let out = (y - inside) / half;
+        let at = series((inside - middle) / half);
+        for (k, value) in at.iter().enumerate() {
+            let mut sum = value[0];
+            if given > 0 {
+                sum += out * value[1];
+            }
+            if given > 1 {
+                sum += 0.5 * out * out * value[2];
+            }
+            wanted[k * grid.len() + g] = sum;
+        }
+    }
+    let map = linalg::solve_columns(&transposed, size, &wanted, grid.len())?;
+    let mut map = Array2::from_shape_vec((size, grid.len()), map)
+        .map_err(|error| SiError::runtime(error.to_string()))?;
+    for (row, mut entries) in map.outer_iter_mut().enumerate() {
+        let scale = half.powi((row / nodes.len()) as i32);
+        entries.iter_mut().for_each(|value| *value *= scale);
+    }
+    Ok(map.reversed_axes().as_standard_layout().into_owned())
+}
+
+/// The coordinates `y` and `z` about the middle between the passes.
+struct Frame {
+    middle: Vec<f64>,
+    roots: Vec<f64>,
+    along: Vec<f64>,
+    /// Unit vectors of `z`, a row for each, the rigid motions first.
+    across: Vec<Vec<f64>>,
+    rigid: usize,
+    motion: ExternalMotion,
+    /// Mass-weighted distance of the passes.
+    length: f64,
+}
+
+impl Frame {
+    fn new(system: &ColdSystem<'_>, second: &[f64]) -> Result<Self, SiError> {
+        let motion = system_motion(system)?;
+        if motion == (ExternalMotion::Molecule { linear: true }) {
+            return Err(SiError::runtime(
+                "the rate over two passes needs a saddle that is not linear",
+            ));
+        }
+        let roots = roots_of(system.masses);
+        let middle: Vec<f64> = (system.x_ts.iter().zip(second))
+            .map(|(a, b)| 0.5 * (a + b))
+            .collect();
+        let mut basis = Vec::new();
+        for v in rigid_motions(&middle, &roots, motion) {
+            extend(&mut basis, v);
+        }
+        let rigid = basis.len();
+        let way: Vec<f64> = second.iter().zip(system.x_ts).map(|(b, a)| b - a).collect();
+        let length = extend(&mut basis, weighted(&way, &roots));
+        let d = roots.len();
+        while basis.len() < d {
+            let across = |axis: usize| 1.0 - basis.iter().map(|q| q[axis] * q[axis]).sum::<f64>();
+            let axis = (0..d)
+                .max_by(|a, b| across(*a).total_cmp(&across(*b)))
+                .unwrap_or(0);
+            let mut unit = vec![0.0; d];
+            unit[axis] = 1.0;
+            extend(&mut basis, unit);
+        }
+        let along = basis.remove(rigid);
+        Ok(Self {
+            middle: weighted(&middle, &roots),
+            roots,
+            along,
+            across: basis,
+            rigid,
+            motion,
+            length,
+        })
+    }
+
+    fn width(&self) -> usize {
+        self.across.len()
+    }
+
+    /// Cartesian coordinates at `y` and `z`.
+    fn at(&self, y: f64, z: &[f64]) -> Vec<f64> {
+        let mut q: Vec<f64> = (self.middle.iter().zip(&self.along))
+            .map(|(q, e)| q + y * e)
+            .collect();
+        for (z, u) in z.iter().zip(&self.across) {
+            q.iter_mut().zip(u).for_each(|(q, u)| *q += z * u);
+        }
+        q.iter()
+            .zip(&self.roots)
+            .map(|(q, root)| q / root)
+            .collect()
+    }
+
+    fn z_of(&self, x: &[f64]) -> Vec<f64> {
+        let shift: Vec<f64> = (weighted(x, &self.roots).iter().zip(&self.middle))
+            .map(|(q, middle)| q - middle)
+            .collect();
+        self.across.iter().map(|u| dot(u, &shift)).collect()
+    }
+}
+
+/// The way between the valleys along a direction: at each place on it the coordinates
+/// across are where their force is zero.
+struct Floor {
+    frame: Frame,
+    /// Mass-weighted, that of the saddle with the changes that the gradients give it.
+    hessian: Vec<f64>,
+    /// Coordinates and gradient of the last call, mass-weighted.
+    last: (Vec<f64>, Vec<f64>),
+}
+
+/// A place on the floor.
+struct OnFloor {
+    y: f64,
+    z: Vec<f64>,
+    slope: f64,
+    /// Whether the surface still falls to both sides, as next to a saddle.
+    barrier: bool,
+}
+
+impl Floor {
+    /// The place at `y`, from `z`. `None` where it was not found.
+    fn at<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        y: f64,
+        mut z: Vec<f64>,
+        close: f64,
+    ) -> Result<Option<OnFloor>, SiError> {
+        let frame = &self.frame;
+        let (d, free) = (frame.roots.len(), &frame.across[frame.rigid..]);
+        for _ in 0..VALLEY_GRADIENTS {
+            let x = frame.at(y, &z);
+            let gradient = pes.try_evaluate(&x, 1, d, 1)?.gradient.unwrap_or_default();
+            if gradient.len() != d || gradient.iter().any(|value| !value.is_finite()) {
+                return Err(SiError::runtime(
+                    "the surface returned no finite gradient on the way to the second pass",
+                ));
+            }
+            let gradient: Vec<f64> = gradient
+                .iter()
+                .zip(&frame.roots)
+                .map(|(g, root)| g / root)
+                .collect();
+            let q = weighted(&x, &frame.roots);
+            let step: Vec<f64> = q.iter().zip(&self.last.0).map(|(a, b)| a - b).collect();
+            let change: Vec<f64> = gradient
+                .iter()
+                .zip(&self.last.1)
+                .map(|(a, b)| a - b)
+                .collect();
+            let sizes = [&self.last.1, &gradient].map(|g| dot(g, g).sqrt());
+            bofill(&mut self.hessian, &step, &change, sizes[0], sizes[1]);
+            let images: Vec<Vec<f64>> = (free.iter())
+                .map(|u| {
+                    self.hessian
+                        .chunks_exact(d)
+                        .map(|row| dot(row, u))
+                        .collect()
+                })
+                .collect();
+            let across: Vec<f64> = (free.iter())
+                .flat_map(|u| images.iter().map(|image| dot(u, image)))
+                .collect();
+            let force: Vec<f64> = free.iter().map(|u| -dot(u, &gradient)).collect();
+            let step = linalg::solve(&across, free.len(), &force)?;
+            let largest = step.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+            let slope = dot(&frame.along, &gradient)
+                + (step.iter().zip(&images))
+                    .map(|(v, image)| v * dot(&frame.along, image))
+                    .sum::<f64>();
+            self.last = (q, gradient);
+            if !largest.is_finite() {
+                break;
+            }
+            let part = (LONGEST / largest).min(1.0);
+            z[frame.rigid..]
+                .iter_mut()
+                .zip(&step)
+                .for_each(|(z, step)| *z += part * step);
+            if largest < close {
+                let barrier = linalg::eigvalsh(&across, free.len())?[0] < 0.0;
+                return Ok(Some(OnFloor {
+                    y,
+                    z,
+                    slope,
+                    barrier,
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Follows the floor in the direction of `pointer` to the place where it stops falling
+/// behind a ridge. `None` where it only rises, or runs down from the barrier.
+pub(crate) fn second_valley<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    hessian: &[f64],
+    pointer: &Pointer,
+) -> Result<Option<Vec<f64>>, SiError> {
+    let frame = Frame::new(system, &pointer.start)?;
+    let (length, width) = (frame.length, frame.width());
+    let start = (
+        weighted(system.x_ts, &frame.roots),
+        vec![0.0; frame.roots.len()],
+    );
+    let mut floor = Floor {
+        frame,
+        hessian: hessian.to_vec(),
+        last: start,
+    };
+    let start = |y: f64, z: Vec<f64>| OnFloor {
+        y,
+        z,
+        slope: 0.0,
+        barrier: true,
+    };
+    let mut before = start(-1.5 * length, vec![0.0; width]);
+    let mut last = start(-0.5 * length, vec![0.0; width]);
+    let mut fell = false;
+    let between = |a: &OnFloor, b: &OnFloor, y: f64| -> Vec<f64> {
+        let part = (y - a.y) / (b.y - a.y);
+        a.z.iter()
+            .zip(&b.z)
+            .map(|(a, b)| a + part * (b - a))
+            .collect()
+    };
+    let end = (VALLEY_REACH - 0.5) * length;
+    let mut stride = length / TO_POINTER;
+    while last.y < end {
+        let y = last.y + stride;
+        let Some(here) = floor.at(pes, y, between(&before, &last, y), ON_FLOOR)? else {
+            stride *= 0.5;
+            if stride < 0.2 * length / TO_POINTER {
+                return Err(SiError::runtime("the way to the second pass was lost"));
+            }
+            continue;
+        };
+        if !here.barrier {
+            return Ok(None);
+        }
+        if fell && here.slope > 0.0 {
+            // Onto the place where the slope is zero, from both sides.
+            let mut sides = [last, here];
+            for _ in 0..VALLEY_GRADIENTS {
+                let [low, high] = &sides;
+                let y = (low.y * high.slope - high.y * low.slope) / (high.slope - low.slope);
+                let z = between(low, high, y);
+                let Some(found) = floor.at(pes, y, z.clone(), ON_SADDLE)? else {
+                    return Ok(Some(floor.frame.at(y, &z)));
+                };
+                let done = found.slope.abs() < LEVEL;
+                let side = usize::from(found.slope > 0.0);
+                if done {
+                    return Ok(Some(floor.frame.at(y, &found.z)));
+                }
+                sides[side] = found;
+            }
+            let [low, high] = &sides;
+            let nearer = if low.slope.abs() < high.slope {
+                low
+            } else {
+                high
+            };
+            return Ok(Some(floor.frame.at(nearer.y, &nearer.z)));
+        }
+        fell |= here.slope < 0.0;
+        (before, last) = (last, here);
+    }
+    Ok(None)
+}
+
+/// The surface at the nodes: a row of places of `y` for each time.
+///
+/// The Hessians are measured wherever the path goes. The unstable mode of a cold path is
+/// as soft as the error of Hessians that an update carries there.
+struct Strip<'a> {
+    frame: &'a Frame,
+    system: &'a ColdSystem<'a>,
+    /// Energies count from here.
+    zero: f64,
+    times: usize,
+    places: Vec<f64>,
+    /// The path in half the period in equal steps, and at the times.
+    path: Array2<f64>,
+    z: Vec<Vec<f64>>,
+    energy: Vec<f64>,
+    /// Mass-weighted gradients and Hessians.
+    gradient: Vec<Vec<f64>>,
+    hessian: Vec<Vec<f64>>,
+    /// Hessians that were asked for.
+    asked: u64,
+}
+
+impl<'a> Strip<'a> {
+    fn new(system: &'a ColdSystem<'a>, frame: &'a Frame, [times, places]: [usize; 2]) -> Self {
+        let half = (0.5 + MARGIN) * frame.length;
+        let places = (0..places)
+            .map(|k| -half * (PI * (k as f64 + 0.5) / places as f64).cos())
+            .collect();
+        Self {
+            frame,
+            system,
+            zero: system.e_ts,
+            times,
+            places,
+            path: Array2::zeros((0, 0)),
+            z: Vec::new(),
+            energy: Vec::new(),
+            gradient: Vec::new(),
+            hessian: Vec::new(),
+            asked: 0,
+        }
+    }
+
+    /// The angles of the period at which the surface is asked.
+    fn angles(&self) -> impl DoubleEndedIterator<Item = f64> + '_ {
+        (0..self.times).map(|j| PI * (j as f64 + 0.5) / self.times as f64)
+    }
+
+    /// Asks the surface along `path` at the times.
+    fn ask<P: Pes>(&mut self, pes: &mut P, path: Array2<f64>) -> Result<(), SiError> {
+        let z = cosines_at(&path, self.angles());
+        let d = self.frame.roots.len();
+        let count = self.times * self.places.len();
+        let points: Vec<f64> = (z.iter())
+            .flat_map(|z| self.places.iter().flat_map(|y| self.frame.at(*y, z)))
+            .collect();
+        let answer = pes.try_evaluate(&points, count, d, 1)?;
+        let gradient = answer.gradient.unwrap_or_default();
+        if answer.energy.len() != count || gradient.len() != points.len() {
+            return Err(SiError::runtime(
+                "the surface returned no energies and gradients between the two passes",
+            ));
+        }
+        if (answer.energy.iter().chain(&gradient)).any(|value| !value.is_finite()) {
+            return Err(SiError::runtime(
+                "the surface returned an energy or a gradient between the two passes that is not \
+                 finite",
+            ));
+        }
+        let (_, f) = NodalCurvature::weigh(&points, &gradient, self.system.masses);
+        let f = f.chunks_exact(d).map(<[f64]>::to_vec).collect();
+        let mut counter = CallCounter::default();
+        let free = matches!(self.frame.motion, ExternalMotion::Molecule { .. });
+        let masses = self.system.masses;
+        let found = NodalCurvature::measured(pes, masses, free, &points, &gradient, &mut counter)?;
+        self.hessian = found.hessians;
+        self.asked += count as u64;
+        self.energy = answer.energy.iter().map(|e| e - self.zero).collect();
+        (self.path, self.z, self.gradient) = (path, z, f);
+        Ok(())
+    }
+
+    /// Curvature along `y` at the first and the last place, the largest of all times.
+    fn ends(&self) -> [f64; 2] {
+        [0, self.places.len() - 1].map(|place| {
+            let nodes = self.hessian.iter().skip(place).step_by(self.places.len());
+            nodes
+                .map(|h| {
+                    let e = &self.frame.along;
+                    let d = e.len();
+                    (h.chunks_exact(d).zip(e))
+                        .map(|(row, e_a)| e_a * dot(row, e))
+                        .sum()
+                })
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+    }
+}
+
+/// The surface on a grid of `y` at the steps of half the period, to second order in
+/// the step of the path from `z`.
+struct Table {
+    beta: f64,
+    steps: usize,
+    y: Vec<f64>,
+    z: Array2<f64>,
+    /// Rows are the steps, columns the grid, and then the components of `z`.
+    v: Array2<f64>,
+    g: Vec<Array2<f64>>,
+    h: Vec<Array2<f64>>,
+    kinetic: Array2<f64>,
+}
+
+impl Table {
+    /// With `coarse` the potential leaves out the curvature along `y` at the places and
+    /// the force its slope. What this changes is the error of the interpolation.
+    fn new(
+        strip: &Strip<'_>,
+        beta: f64,
+        steps: usize,
+        y: &[f64],
+        coarse: bool,
+    ) -> Result<Self, SiError> {
+        let k = strip.frame.width();
+        let (times, places) = (strip.times, strip.places.len());
+        let order = usize::from(!coarse);
+        let range = [strip.places[0], strip.places[places - 1]];
+        let maps = [
+            hermite(&strip.places, y, 1 + order, range)?,
+            hermite(&strip.places, y, order, range)?,
+            hermite(&strip.places, y, 0, range)?,
+        ];
+        let half = steps / 2;
+        let theta = |i: usize| PI * i as f64 / half as f64;
+        let z = Array2::from_shape_vec(
+            (half + 1, k),
+            cosines_at(&strip.path, (0..=half).map(theta)).concat(),
+        )
+        .map_err(|error| SiError::runtime(error.to_string()))?;
+        let frame = strip.frame;
+        let d = frame.roots.len();
+        // Along `y`, across it, and mixed, of the Hessian at each node.
+        let parts: Vec<(f64, Vec<f64>, Vec<f64>)> = (strip.hessian.iter())
+            .map(|h| {
+                let times =
+                    |v: &[f64]| -> Vec<f64> { h.chunks_exact(d).map(|row| dot(row, v)).collect() };
+                let along = times(&frame.along);
+                let mixed = frame.across.iter().map(|u| dot(u, &along)).collect();
+                let images: Vec<Vec<f64>> = frame.across.iter().map(|u| times(u)).collect();
+                let across = (frame.across.iter())
+                    .flat_map(|u| images.iter().map(|image| dot(u, image)))
+                    .collect();
+                (dot(&frame.along, &along), mixed, across)
+            })
+            .collect();
+        // `value` gives the entries of one node, for each derivative along `y`.
+        let on_grid =
+            |map: &Array2<f64>, width: usize, value: &dyn Fn(usize, usize) -> Vec<f64>| {
+                let given = map.ncols() / places;
+                (0..times)
+                    .map(|time| {
+                        let mut nodes = Array2::zeros((map.ncols(), width));
+                        for order in 0..given {
+                            for place in 0..places {
+                                let row = value(order, time * places + place);
+                                let mut entries = nodes.row_mut(order * places + place);
+                                entries.assign(&Array1::from_vec(row));
+                            }
+                        }
+                        map.dot(&nodes)
+                    })
+                    .collect::<Vec<Array2<f64>>>()
+            };
+        let project = |v: &[f64]| -> Vec<f64> { frame.across.iter().map(|u| dot(u, v)).collect() };
+        let v = on_grid(&maps[0], 1, &|order, node| {
+            vec![match order {
+                0 => strip.energy[node],
+                1 => dot(&frame.along, &strip.gradient[node]),
+                _ => parts[node].0,
+            }]
+        });
+        let g = on_grid(&maps[1], k, &|order, node| match order {
+            0 => project(&strip.gradient[node]),
+            _ => parts[node].1.clone(),
+        });
+        let h = on_grid(&maps[2], k * k, &|_, node| parts[node].2.clone());
+        let (v, g, h) = if times == 1 {
+            let same = |a: &[Array2<f64>]| vec![a[0].clone(); half + 1];
+            (same(&v), same(&g), same(&h))
+        } else {
+            let [v, g, h] = in_time(strip, [&v, &g, &h], &z, !coarse)?;
+            (v, g, h)
+        };
+        let mut table = Array2::zeros((half + 1, y.len()));
+        for (mut row, v) in table.outer_iter_mut().zip(&v) {
+            row.assign(&v.column(0));
+        }
+        Ok(Self {
+            beta,
+            steps,
+            y: y.to_vec(),
+            z,
+            v: table,
+            g,
+            h,
+            kinetic: kinetic(y, beta / steps as f64),
+        })
+    }
+
+    fn step(&self) -> f64 {
+        self.beta / self.steps as f64
+    }
+
+    /// Potential and force across `y` at step `i` of half the period.
+    fn at(&self, i: usize, z: ArrayView2<'_, f64>) -> (Array1<f64>, Array2<f64>) {
+        let k = z.ncols();
+        let shift = &z.row(i) - &self.z.row(i);
+        let mut v = self.v.row(i).to_owned();
+        let mut g = self.g[i].clone();
+        for (n, h) in self.h[i].outer_iter().enumerate() {
+            for a in 0..k {
+                let bent: f64 = (0..k).map(|b| h[a * k + b] * shift[b]).sum();
+                v[n] += shift[a] * (g[[n, a]] + 0.5 * bent);
+            }
+            for a in 0..k {
+                let bent: f64 = (0..k).map(|b| h[a * k + b] * shift[b]).sum();
+                g[[n, a]] += bent;
+            }
+        }
+        (v, g)
+    }
+}
+
+/// First and second derivatives of an even function of the angle at equal steps of half
+/// the period, from its values there.
+fn slopes(half: usize) -> [Array2<f64>; 2] {
+    let at = |i: usize| PI * i as f64 / half as f64;
+    let share = |i: usize| if i == 0 || i == half { 0.5 } else { 1.0 };
+    [1, 2].map(|order| {
+        Array2::from_shape_fn((half + 1, half + 1), |(i, j)| {
+            let sum: f64 = (1..=half)
+                .map(|m| {
+                    let wave = m as f64;
+                    let own = share(m) * (wave * at(j)).cos();
+                    if order == 1 {
+                        -wave * own * (wave * at(i)).sin()
+                    } else {
+                        -wave * wave * own * (wave * at(i)).cos()
+                    }
+                })
+                .sum();
+            2.0 * share(j) * sum / half as f64
+        })
+    })
+}
+
+/// Potential, force and curvature across `y` at the steps of half the period, from those
+/// at the times of the strip. `sloped` takes the slopes along the path from the force and
+/// the curvature.
+fn in_time(
+    strip: &Strip<'_>,
+    [v, g, h]: [&[Array2<f64>]; 3],
+    z: &Array2<f64>,
+    sloped: bool,
+) -> Result<[Vec<Array2<f64>>; 3], SiError> {
+    let (times, half, k, n) = (strip.times, z.nrows() - 1, z.ncols(), v[0].nrows());
+    let cosines: Vec<f64> = strip.angles().map(f64::cos).rev().collect();
+    let grid: Vec<f64> = (0..=half)
+        .map(|i| (PI * i as f64 / half as f64).cos())
+        .collect();
+    let map = |given| hermite(&cosines, &grid, given, [-1.0, 1.0]);
+    let [first, second] = slopes(strip.path.nrows() - 1);
+    let bent = first.dot(&strip.path);
+    // The speed of the path is odd in time, so over the sine it is even.
+    let mut even = second.dot(&strip.path);
+    let last = even.nrows() - 1;
+    for i in 1..last {
+        let sine = (PI * i as f64 / last as f64).sin();
+        even.row_mut(i).assign(&(&bent.row(i) / sine));
+    }
+    let end = -&even.row(last);
+    even.row_mut(last).assign(&end);
+    let speed = cosines_at(&even, strip.angles());
+    let summed = |map: &Array2<f64>, of: &dyn Fn(usize) -> Array2<f64>| -> Vec<Array2<f64>> {
+        let nodes: Vec<Array2<f64>> = (0..map.ncols()).map(of).collect();
+        (map.outer_iter())
+            .map(|row| {
+                let mut sum = Array2::zeros(nodes[0].raw_dim());
+                row.iter()
+                    .zip(&nodes)
+                    .for_each(|(w, node)| sum.scaled_add(*w, node));
+                sum
+            })
+            .collect()
+    };
+    let (plain, twice) = (map(0)?, map(usize::from(sloped))?);
+    // The nodes go up in the cosine, and the times go down.
+    let time = |column: usize| times - 1 - column % times;
+    let v = summed(&twice, &|column| {
+        let j = time(column);
+        if column < times {
+            v[j].clone()
+        } else {
+            let slope = g[j].dot(&Array1::from_vec(speed[j].clone()));
+            -slope.insert_axis(Axis(1))
+        }
+    });
+    let g = summed(&twice, &|column| {
+        let j = time(column);
+        if column < times {
+            g[j].clone()
+        } else {
+            Array2::from_shape_fn((n, k), |(a, b)| {
+                -(0..k)
+                    .map(|c| h[j][[a, b * k + c]] * speed[j][c])
+                    .sum::<f64>()
+            })
+        }
+    });
+    let h = summed(&plain, &|column| h[time(column)].clone());
+    Ok([v, g, h])
+}
+
+/// `exp(−dτ p²/2)` between the points of an even grid with walls beyond its ends.
+fn kinetic(y: &[f64], step: f64) -> Array2<f64> {
+    let n = y.len();
+    let spacing = y[1] - y[0];
+    let waves = Array2::from_shape_fn((n, n), |(a, k)| {
+        (2.0 / (n as f64 + 1.0)).sqrt() * (PI * ((a + 1) * (k + 1)) as f64 / (n as f64 + 1.0)).sin()
+    });
+    let mut damped = waves.clone();
+    for (k, mut column) in damped.axis_iter_mut(Axis(1)).enumerate() {
+        let momentum = PI * (k as f64 + 1.0) / ((n as f64 + 1.0) * spacing);
+        let factor = (-0.5 * step * momentum * momentum).exp();
+        column.iter_mut().for_each(|value| *value *= factor);
+    }
+    damped.dot(&waves.t())
+}
+
+/// A product of positive matrices with the logarithm of what was taken out of it.
+#[derive(Clone)]
+struct Scaled {
+    matrix: Array2<f64>,
+    log: f64,
+}
+
+impl Scaled {
+    fn one(n: usize) -> Self {
+        Self {
+            matrix: Array2::eye(n),
+            log: 0.0,
+        }
+    }
+
+    fn new(matrix: Array2<f64>, log: f64) -> Self {
+        let largest = matrix.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        Self {
+            matrix: matrix / largest,
+            log: log + largest.ln(),
+        }
+    }
+}
+
+/// The action of a path with its derivatives.
+struct Variation {
+    action: f64,
+    /// Over the steps and components of the full period.
+    gradient: Array2<f64>,
+    /// Rows of the second variation for the steps of half the period, by the
+    /// difference to a step of the full period.
+    second: Vec<Vec<Array2<f64>>>,
+    /// Weight of the places of `y` at the steps of half the period.
+    weight: Array2<f64>,
+    /// Mean of the curvature across `y` at these steps.
+    curvature: Vec<Array2<f64>>,
+}
+
+/// Index of a step of the full period in the half one.
+fn folded(i: usize, steps: usize) -> usize {
+    let i = i % steps;
+    i.min(steps - i)
+}
+
+impl Table {
+    /// The factors `exp(−dτ V/2) K exp(−dτ V/2)` from each step to the next.
+    fn factors(&self, v: &[Array1<f64>]) -> Vec<Array2<f64>> {
+        let damp: Vec<Array1<f64>> = v
+            .iter()
+            .map(|v| v.mapv(|v| (-0.5 * self.step() * v).exp()))
+            .collect();
+        (0..self.steps)
+            .map(|i| {
+                let left = &damp[folded(i, self.steps)];
+                let right = &damp[folded(i + 1, self.steps)];
+                let mut out = self.kinetic.clone();
+                for (a, mut row) in out.outer_iter_mut().enumerate() {
+                    row.iter_mut()
+                        .zip(right)
+                        .for_each(|(v, right)| *v *= left[a] * right);
+                }
+                out
+            })
+            .collect()
+    }
+
+    fn stretch(&self, z: ArrayView2<'_, f64>) -> f64 {
+        // Both halves of the period.
+        2.0 * (0..self.steps / 2)
+            .map(|i| (&z.row(i + 1) - &z.row(i)).mapv(|v| v * v).sum())
+            .sum::<f64>()
+    }
+
+    /// The action of `z`, the path of half the period, at another period with the same
+    /// course.
+    fn action(&self, z: ArrayView2<'_, f64>, beta: f64) -> f64 {
+        let step = beta / self.steps as f64;
+        let other = Self {
+            beta,
+            kinetic: kinetic(&self.y, step),
+            v: self.v.clone(),
+            g: Vec::new(),
+            h: Vec::new(),
+            z: self.z.clone(),
+            y: self.y.clone(),
+            steps: self.steps,
+        };
+        let v: Vec<Array1<f64>> = (0..=self.steps / 2).map(|i| self.at(i, z).0).collect();
+        let factors = other.factors(&v);
+        let mut product = Scaled::one(self.y.len());
+        for factor in &factors {
+            product = Scaled::new(product.matrix.dot(factor), product.log);
+        }
+        self.stretch(z) / (2.0 * step) - product.matrix.diag().sum().ln() - product.log
+    }
+
+    fn vary(&self, z: ArrayView2<'_, f64>) -> Variation {
+        let (steps, half, k, n) = (self.steps, self.steps / 2, z.ncols(), self.y.len());
+        let step = self.step();
+        let (v, g): (Vec<_>, Vec<_>) = (0..=half).map(|i| self.at(i, z)).unzip();
+        let factors = self.factors(&v);
+        let mut before = vec![Scaled::one(n)];
+        for (i, factor) in factors.iter().enumerate() {
+            let last = &before[i];
+            before.push(Scaled::new(last.matrix.dot(factor), last.log));
+        }
+        let mut after = vec![Scaled::one(n)];
+        for factor in factors.iter().rev() {
+            let last = &after[after.len() - 1];
+            after.push(Scaled::new(factor.dot(&last.matrix), last.log));
+        }
+        after.reverse();
+        let whole = &before[steps];
+        let trace = whole.matrix.diag().sum();
+        let log_trace = trace.ln() + whole.log;
+        let mut weight = Array2::zeros((half + 1, n));
+        for i in 0..=half {
+            let scale = (after[i].log + before[i].log - log_trace).exp();
+            for a in 0..n {
+                weight[[i, a]] = scale * after[i].matrix.row(a).dot(&before[i].matrix.column(a));
+            }
+        }
+        let force: Vec<Array1<f64>> = (0..=half).map(|i| weight.row(i).dot(&g[i])).collect();
+        let curvature: Vec<Array2<f64>> = (0..=half)
+            .map(|i| {
+                let mean = weight.row(i).dot(&self.h[i]).to_vec();
+                Array2::from_shape_vec((k, k), mean).unwrap_or_else(|_| Array2::zeros((k, k)))
+            })
+            .collect();
+        let path = |i: usize| z.row(folded(i, steps));
+        let mut gradient = Array2::zeros((steps, k));
+        for i in 0..steps {
+            let bend = &path(i) * 2.0 - &path(i + 1) - &path(i + steps - 1);
+            let row = bend / step + &force[folded(i, steps)] * step;
+            gradient.row_mut(i).assign(&row);
+        }
+        let mut second = vec![vec![Array2::zeros((k, k)); steps]; half + 1];
+        for i in 0..=half {
+            let mut own = &curvature[i] * step;
+            for a in 0..n {
+                let g = g[i].row(a);
+                for b in 0..k {
+                    for c in 0..k {
+                        own[[b, c]] -= step * step * weight[[i, a]] * g[b] * g[c];
+                    }
+                }
+            }
+            for b in 0..k {
+                own[[b, b]] += 2.0 / step;
+                for c in 0..k {
+                    own[[b, c]] += step * step * force[i][b] * force[i][c];
+                }
+            }
+            second[i][0] = own;
+            // From this step on, through the end of the period.
+            let mut between = Scaled::one(n);
+            for j in i + 1..steps {
+                between = Scaled::new(between.matrix.dot(&factors[j - 1]), between.log);
+                let scale = (between.log + after[j].log + before[i].log - log_trace).exp();
+                let back = after[j].matrix.dot(&before[i].matrix);
+                let mut both = &back.t() * &between.matrix;
+                both *= scale;
+                let other = folded(j, steps);
+                let mut found = g[i].t().dot(&both).dot(&g[other]);
+                for b in 0..k {
+                    for c in 0..k {
+                        found[[b, c]] -= force[i][b] * force[other][c];
+                    }
+                }
+                found *= -step * step;
+                if j == i + 1 || j + 1 == steps + i {
+                    let twice = if steps == 2 { 2.0 } else { 1.0 };
+                    (0..k).for_each(|b| found[[b, b]] -= twice / step);
+                }
+                if j <= half {
+                    second[j][steps - (j - i)] = found.t().to_owned();
+                }
+                second[i][j - i] = found;
+            }
+        }
+        // The rows of the second half are those of the first in the other direction, so
+        // what is still missing is the part from a step back over the start.
+        Variation {
+            action: self.stretch(z) / (2.0 * step) - log_trace,
+            gradient,
+            second,
+            weight,
+            curvature,
+        }
+    }
+}
+
+impl Variation {
+    fn width(&self) -> usize {
+        self.gradient.ncols()
+    }
+
+    fn steps(&self) -> usize {
+        self.gradient.nrows()
+    }
+
+    /// The second variation for paths that are even or odd in time, row-major over the
+    /// steps of half the period and the components, with orthonormal waves.
+    fn sector(&self, even: bool) -> (Vec<f64>, Vec<usize>) {
+        let (steps, k) = (self.steps(), self.width());
+        let half = steps / 2;
+        let places: Vec<usize> = if even {
+            (0..=half).collect()
+        } else {
+            (1..half).collect()
+        };
+        let size = places.len() * k;
+        let mut out = vec![0.0; size * size];
+        let ends = |i: usize| i == 0 || i == half;
+        for (row, &i) in places.iter().enumerate() {
+            for (column, &j) in places.iter().enumerate() {
+                let forth = &self.second[i][(j + steps - i) % steps];
+                let back = &self.second[i][(2 * steps - j - i) % steps];
+                let (forth_part, back_part) = match (even, ends(i), ends(j)) {
+                    (true, true, true) => (1.0, 0.0),
+                    (true, false, false) => (1.0, 1.0),
+                    (true, ..) => (0.5_f64.sqrt(), 0.5_f64.sqrt()),
+                    (false, ..) => (1.0, -1.0),
+                };
+                for a in 0..k {
+                    for b in 0..k {
+                        out[(row * k + a) * size + column * k + b] =
+                            forth_part * forth[[a, b]] + back_part * back[[a, b]];
+                    }
+                }
+            }
+        }
+        for a in 0..size {
+            for b in 0..a {
+                let mean = 0.5 * (out[a * size + b] + out[b * size + a]);
+                out[a * size + b] = mean;
+                out[b * size + a] = mean;
+            }
+        }
+        (out, places)
+    }
+}
+
+/// Weights of the steps of half the period in the orthonormal even waves.
+fn even_weight(i: usize, steps: usize) -> f64 {
+    if i == 0 || 2 * i == steps {
+        1.0
+    } else {
+        std::f64::consts::SQRT_2
+    }
+}
+
+/// Unit vectors of the mean of each rigid motion over the period, in the even waves.
+fn fixed_means(rigid: usize, k: usize, steps: usize) -> Vec<Vec<f64>> {
+    (0..rigid)
+        .map(|axis| {
+            let mut v = vec![0.0; (steps / 2 + 1) * k];
+            for i in 0..=steps / 2 {
+                v[i * k + axis] = even_weight(i, steps) / (steps as f64).sqrt();
+            }
+            v
+        })
+        .collect()
+}
+
+/// Takes the unit vectors `fixed` out of the symmetric `a` and gives them the value
+/// `shift`.
+fn hold(a: &mut [f64], fixed: &[Vec<f64>], shift: f64) {
+    for v in fixed {
+        let n = v.len();
+        let image: Vec<f64> = a.chunks_exact(n).map(|row| dot(row, v)).collect();
+        let own = dot(v, &image);
+        for i in 0..n {
+            for j in 0..n {
+                a[i * n + j] += (own + shift) * v[i] * v[j] - v[i] * image[j] - image[i] * v[j];
+            }
+        }
+    }
+}
+
+/// Newton's method for the path in half the period, on the table alone. Returns the
+/// path and the variation there.
+fn newton(table: &Table, start: &Array2<f64>, rigid: usize) -> Result<Array2<f64>, SiError> {
+    let (steps, k) = (table.steps, start.ncols());
+    let fixed = fixed_means(rigid, k, steps);
+    let mut z = start.clone();
+    for axis in 0..rigid {
+        let mean: f64 = (0..steps).map(|i| z[[folded(i, steps), axis]]).sum::<f64>() / steps as f64;
+        z.column_mut(axis).iter_mut().for_each(|v| *v -= mean);
+    }
+    for _ in 0..NEWTON {
+        let here = table.vary(z.view());
+        let (mut second, places) = here.sector(true);
+        let size = places.len() * k;
+        let mut force: Vec<f64> = (places.iter())
+            .flat_map(|&i| {
+                let weight = even_weight(i, steps);
+                here.gradient
+                    .row(i)
+                    .to_vec()
+                    .into_iter()
+                    .map(move |g| -weight * g)
+            })
+            .collect();
+        let scale = (0..size).map(|i| second[i * size + i]).sum::<f64>() / size as f64;
+        hold(&mut second, &fixed, scale);
+        for v in &fixed {
+            let c = dot(v, &force);
+            force.iter_mut().zip(v).for_each(|(f, v)| *f -= c * v);
+        }
+        let mut step = linalg::solve(&second, size, &force)?;
+        for (i, row) in step.chunks_exact_mut(k).enumerate() {
+            let weight = even_weight(i, steps);
+            row.iter_mut().for_each(|v| *v /= weight);
+        }
+        let largest = step.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        if !largest.is_finite() {
+            break;
+        }
+        let share = (LONGEST / largest).min(1.0);
+        z.iter_mut()
+            .zip(&step)
+            .for_each(|(z, step)| *z += share * step);
+        if largest < 1.0e-6 {
+            return Ok(z);
+        }
+    }
+    Err(SiError::runtime(
+        "the path that serves both passes was not found",
+    ))
+}
+
+/// The path at the angles `theta`, from half the period in equal steps.
+fn cosines_at(z: &Array2<f64>, theta: impl Iterator<Item = f64>) -> Vec<Vec<f64>> {
+    let half = z.nrows() - 1;
+    let waves: Vec<Array1<f64>> = (0..=half)
+        .map(|m| {
+            let mut sum = Array1::zeros(z.ncols());
+            for (i, row) in z.outer_iter().enumerate() {
+                let ends = if i == 0 || i == half { 0.5 } else { 1.0 };
+                sum.scaled_add(ends * (PI * (m * i) as f64 / half as f64).cos(), &row);
+            }
+            let scale = if m == 0 || m == half { 1.0 } else { 2.0 };
+            sum * (scale / half as f64)
+        })
+        .collect();
+    theta
+        .map(|theta| {
+            let mut out = Array1::<f64>::zeros(z.ncols());
+            for (m, wave) in waves.iter().enumerate() {
+                out.scaled_add((m as f64 * theta).cos(), wave);
+            }
+            out.to_vec()
+        })
+        .collect()
+}
+
+/// The path at rest between the times of the crossover.
+struct Rest {
+    action: f64,
+    /// Derivative of the action by `β`.
+    energy: f64,
+    /// Inverse of the temperature where the path begins to move.
+    beta_c: f64,
+    /// Mean curvature along the unstable direction, times `β_c`.
+    along: f64,
+    /// Logarithm of the classical rate over it, over that of the first pass. All of
+    /// this is in the rate of the path as well, and none of it grows below the crossover.
+    level: f64,
+}
+
+/// What the passes and the path that serves both of them give at one temperature.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shared {
+    pub ln_kappa: f64,
+    /// Error of the time steps, of the interpolation and of the straight line.
+    pub numerical: f64,
+    /// Error of the uniform formula on this path, without `numerical`.
+    pub model: f64,
+    /// Whole Hessians between the passes.
+    pub hessians: u64,
+    /// Weight of the side of the second pass where the path crosses the barrier.
+    pub second_side: f64,
+    /// Highest energy between the passes there, above the first pass.
+    pub ridge: f64,
+}
+
+/// Grid of `y` from one end to the other, `reach` beyond the places.
+fn grid(strip: &Strip<'_>, reach: [f64; 2], beta: f64) -> Vec<f64> {
+    let step = beta / STEPS[1] as f64;
+    let first = strip.places[0] - reach[0];
+    let last = strip.places[strip.places.len() - 1] + reach[1];
+    let count = ((last - first) / (SPACING * step.sqrt())).ceil().max(16.0);
+    let spacing = (last - first) / count;
+    (0..=count as usize)
+        .map(|i| first + spacing * i as f64)
+        .collect()
+}
+
+/// How far the motion along `y` goes beyond a place with this curvature.
+fn reach(curvature: f64, beta: f64, length: f64) -> f64 {
+    let frequency = curvature.max(0.0).sqrt();
+    let spread = if frequency * beta < 1.0e-3 {
+        f64::INFINITY
+    } else {
+        (2.0 * frequency * (0.5 * beta * frequency).tanh())
+            .recip()
+            .sqrt()
+    };
+    // The potential has risen up to there already.
+    (3.5 * spread).min(4.0 * length)
+}
+
+struct Solver<'a> {
+    system: &'a ColdSystem<'a>,
+    frame: &'a Frame,
+    /// Squared frequencies of the first pass without the unstable one.
+    vibrations: Vec<f64>,
+    beta: f64,
+}
+
+impl<'a> Solver<'a> {
+    /// Rounds of the surface and of [`newton`] until the path moves by less than `found`
+    /// between two of them. The surface is then known around the path that comes with it.
+    fn path<P: Pes>(
+        &self,
+        pes: &mut P,
+        start: Array2<f64>,
+        nodes: [usize; 2],
+        steps: usize,
+        found: f64,
+    ) -> Result<(Strip<'a>, Vec<f64>, Array2<f64>), SiError> {
+        let mut strip = Strip::new(self.system, self.frame, nodes);
+        strip.ask(pes, start)?;
+        let ends = strip.ends();
+        if ends.iter().any(|end| *end <= 0.0) {
+            return Err(SiError::runtime(
+                "the potential does not rise beyond the two passes: a third one may follow",
+            ));
+        }
+        let y = grid(
+            &strip,
+            ends.map(|end| reach(end, self.beta, self.frame.length)),
+            self.beta,
+        );
+        for _ in 0..ROUNDS {
+            let table = Table::new(&strip, self.beta, steps, &y, false)?;
+            let z = if strip.times > 1 {
+                newton(&table, &table.z, self.frame.rigid)?
+            } else {
+                rest(&table, self.frame.rigid)?
+            };
+            let at_nodes = cosines_at(&z, strip.angles());
+            let step = (at_nodes.iter().flatten().zip(strip.z.iter().flatten()))
+                .fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+            if step < found {
+                return Ok((strip, y, z));
+            }
+            strip.ask(pes, z)?;
+        }
+        Err(SiError::runtime(
+            "the path that serves both passes was not found in the calls it may take",
+        ))
+    }
+
+    fn at_rest<P: Pes>(&self, pes: &mut P) -> Result<(Rest, u64), SiError> {
+        let start = Array2::zeros((STEPS[0] / 2 + 1, self.frame.width()));
+        let (strip, y, z) = self.path(pes, start, [1, PLACES], STEPS[0], FOUND)?;
+        let table = Table::new(&strip, self.beta, STEPS[0], &y, false)?;
+        let here = table.vary(z.view());
+        let k = self.frame.width();
+        let steps = STEPS[0];
+        let mut first = vec![0.0; k * k];
+        for (m, block) in here.second[0].iter().enumerate() {
+            let wave = (2.0 * PI * m as f64 / steps as f64).cos();
+            first
+                .iter_mut()
+                .zip(block)
+                .for_each(|(a, b)| *a += wave * b);
+        }
+        let fixed: Vec<Vec<f64>> = (0..self.frame.rigid)
+            .map(|axis| (0..k).map(|a| f64::from(a == axis)).collect())
+            .collect();
+        hold(&mut first, &fixed, 1.0e3 / table.step());
+        let (values, vectors) = linalg::eigh(&first, k)?;
+        let step = table.step();
+        let free = (2.0 / step * (PI / steps as f64).sin()).powi(2);
+        let curvature = values[0] / step - free;
+        if curvature >= 0.0 {
+            return Err(SiError::runtime(
+                "the motion between the passes takes the barrier away",
+            ));
+        }
+        let beta_c = 2.0 * PI / (-curvature).sqrt();
+        let u: Vec<f64> = (0..k).map(|a| vectors[a * k]).collect();
+        let along = dot(
+            &u,
+            &here.curvature[0].dot(&Array1::from_vec(u.clone())).to_vec(),
+        );
+        let change = 1.0e-3 * self.beta;
+        let energy = (table.action(z.view(), self.beta + change)
+            - table.action(z.view(), self.beta - change))
+            / (2.0 * change);
+        let rest = Rest {
+            action: here.action,
+            energy,
+            beta_c,
+            along: along * beta_c,
+            level: self.level(&table, &z, &here, -curvature)?,
+        };
+        Ok((rest, strip.asked))
+    }
+
+    /// Logarithm of the rate over the path at rest as a parabola of the curvature
+    /// `-unstable` is classical, over that of the first pass.
+    fn level(
+        &self,
+        table: &Table,
+        z: &Array2<f64>,
+        here: &Variation,
+        unstable: f64,
+    ) -> Result<f64, SiError> {
+        let (steps, k, rigid) = (table.steps, z.ncols(), self.frame.rigid);
+        let step = table.step();
+        let fixed: Vec<Vec<f64>> = (0..rigid)
+            .map(|axis| (0..k).map(|a| f64::from(a == axis)).collect())
+            .collect();
+        let mut log_det = 0.0;
+        for j in 0..=steps / 2 {
+            let mut block = vec![0.0; k * k];
+            for (m, part) in here.second[0].iter().enumerate() {
+                let wave = (2.0 * PI * (m * j) as f64 / steps as f64).cos();
+                block
+                    .iter_mut()
+                    .zip(part)
+                    .for_each(|(a, b)| *a += wave * b / step);
+            }
+            let free = (2.0 / step * (PI * j as f64 / steps as f64).sin()).powi(2);
+            let mut held = 0;
+            if j == 0 {
+                hold(&mut block, &fixed, 1.0e6 / (step * step));
+                held = rigid;
+            }
+            let values = linalg::eigvalsh(&block, k)?;
+            let mut sum: f64 = values[1..k - held]
+                .iter()
+                .map(|value| value.abs().ln())
+                .sum();
+            // The unstable one goes through zero at the crossover for `j = 1`.
+            if j != 1 {
+                sum += (values[0] / (free - unstable)).abs().ln();
+            }
+            if j > 0 {
+                sum -= rigid as f64 * free.ln();
+            }
+            let count = if j == 0 || 2 * j == steps { 1.0 } else { 2.0 };
+            log_det += count * sum;
+        }
+        let stable = (k - rigid - 1) as f64 * steps as f64 * step.ln();
+        let saddle = self.vibrations(steps, step);
+        Ok(-here.action - 0.5 * log_det - stable + saddle + self.rotation(table, z, here)?)
+    }
+
+    /// Minus the logarithm of the partition function of the vibrations of the first pass.
+    fn vibrations(&self, steps: usize, step: f64) -> f64 {
+        (self.vibrations.iter())
+            .map(|curvature| {
+                let sum: f64 = (0..steps)
+                    .map(|j| {
+                        let wave = (2.0 / step * (PI * j as f64 / steps as f64).sin()).powi(2);
+                        (wave + curvature).ln()
+                    })
+                    .sum();
+                0.5 * sum + steps as f64 * step.ln()
+            })
+            .sum()
+    }
+
+    /// Logarithm of the rate of the path `z` over that of the first pass as a classical
+    /// barrier, with the same time steps for both, and its error for the strip in time.
+    fn ln_kappa(
+        &self,
+        table: &Table,
+        z: &Array2<f64>,
+        here: &Variation,
+    ) -> Result<[f64; 2], SiError> {
+        let (steps, k, rigid) = (table.steps, z.ncols(), self.frame.rigid);
+        let step = table.step();
+        let (mut even, _) = here.sector(true);
+        let size = (steps / 2 + 1) * k;
+        let scale = (0..size).map(|i| even[i * size + i]).fold(0.0, f64::max);
+        let held = 1.0e3 * scale;
+        hold(&mut even, &fixed_means(rigid, k, steps), held);
+        let even = linalg::eigvalsh(&even, size)?;
+        let (odd, places) = here.sector(false);
+        let odd = linalg::eigvalsh(&odd, places.len() * k)?;
+        // The highest values are the fixed means, and that next to zero shifts the time.
+        let still = (0..odd.len())
+            .min_by(|a, b| odd[*a].abs().total_cmp(&odd[*b].abs()))
+            .unwrap_or(0);
+        let even = even[..size - rigid].to_vec();
+        let index = even.iter().chain(&odd).enumerate();
+        let index = index
+            .filter(|(at, value)| **value < 0.0 && *at != even.len() + still)
+            .count();
+        if index != 1 {
+            return Err(SiError::runtime(format!(
+                "the path that serves both passes has {index} unstable modes and not one"
+            )));
+        }
+        let modes = (even.iter()).chain(
+            odd.iter()
+                .enumerate()
+                .filter(|(at, _)| *at != still)
+                .map(|(_, v)| v),
+        );
+        // That one is zero for a potential that does not depend on time. The strip does a
+        // little, between its times. The unstable mode of a cold path has the same weight
+        // at every time as the shift, so it takes the same error, and is as soft.
+        let still = 0.5 * (odd[still] / even[0]).abs();
+        let log_det: f64 = modes.map(|value| (value.abs() / step).ln()).sum();
+        let stretch = table.stretch(z.view());
+        let count = (steps * k - 1 - rigid) as f64;
+        let path = -step.ln() + 0.5 * (stretch / (2.0 * PI * step)).ln()
+            - here.action
+            - 0.5 * log_det
+            - count * step.ln();
+        let waves: Vec<f64> = (0..steps)
+            .map(|j| (2.0 / step * (PI * j as f64 / steps as f64).sin()).powi(2))
+            .collect();
+        let harmonic = self.vibrations(steps, step);
+        let free: f64 = 0.5 * waves.iter().skip(1).map(|wave| wave.ln()).sum::<f64>()
+            + (steps - 1) as f64 * step.ln();
+        let saddle = -(2.0 * PI * self.beta).ln() - harmonic - rigid as f64 * free;
+        Ok([path - saddle + self.rotation(table, z, here)?, still])
+    }
+
+    /// Volume of the rigid motions of the mean of the path over that of the first pass.
+    fn rotation(&self, table: &Table, z: &Array2<f64>, here: &Variation) -> Result<f64, SiError> {
+        let frame = self.frame;
+        if frame.rigid == 0 {
+            return Ok(0.0);
+        }
+        let mut mean = Array1::<f64>::zeros(z.ncols());
+        let mut y = 0.0;
+        for i in 0..table.steps {
+            let at = folded(i, table.steps);
+            mean += &z.row(at);
+            y += (here.weight.row(at).iter().zip(&table.y))
+                .map(|(w, y)| w * y)
+                .sum::<f64>();
+        }
+        let steps = table.steps as f64;
+        let mean = frame.at(y / steps, &(mean / steps).to_vec());
+        let n = frame.rigid;
+        let motions = rigid_motions(&mean, &frame.roots, frame.motion);
+        let overlap: Vec<f64> = (0..n * n)
+            .map(|e| dot(&frame.across[e / n], &motions[e % n]))
+            .collect();
+        let own = rigid_motions(self.system.x_ts, &frame.roots, frame.motion);
+        let gram: Vec<f64> = (0..n * n).map(|e| dot(&own[e / n], &own[e % n])).collect();
+        Ok(linalg::lu_logabs(&overlap, n)? - 0.5 * linalg::lu_logabs(&gram, n)?)
+    }
+}
+
+/// The stationary point of a path at rest.
+fn rest(table: &Table, rigid: usize) -> Result<Array2<f64>, SiError> {
+    let k = table.z.ncols();
+    let fixed: Vec<Vec<f64>> = (0..rigid)
+        .map(|axis| (0..k).map(|a| f64::from(a == axis)).collect())
+        .collect();
+    let mut z = table.z.clone();
+    for _ in 0..NEWTON {
+        let here = table.vary(z.view());
+        let mut second = vec![0.0; k * k];
+        for block in &here.second[0] {
+            second.iter_mut().zip(block).for_each(|(a, b)| *a += b);
+        }
+        let scale = (0..k).map(|a| second[a * k + a].abs()).fold(0.0, f64::max);
+        hold(&mut second, &fixed, scale);
+        let mut force: Vec<f64> = here.gradient.row(0).iter().map(|g| -g).collect();
+        force.iter_mut().take(rigid).for_each(|f| *f = 0.0);
+        let step = linalg::solve(&second, k, &force)?;
+        let largest = step.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        if !largest.is_finite() {
+            break;
+        }
+        let share = (LONGEST / largest).min(1.0);
+        for mut row in z.outer_iter_mut() {
+            row.iter_mut()
+                .zip(&step)
+                .for_each(|(z, step)| *z += share * step);
+        }
+        if largest < 1.0e-6 {
+            return Ok(z);
+        }
+    }
+    Err(SiError::runtime(
+        "the place where the path that serves both passes rests was not found",
+    ))
+}
+
+/// Mean curvature along the path over the period, in the time of the path.
+fn curvature_along(table: &Table, z: &Array2<f64>, here: &Variation) -> f64 {
+    let half = table.steps / 2;
+    let sum: f64 = (0..=half)
+        .map(|i| {
+            let way = match i {
+                0 => &z.row(1) - &z.row(0),
+                i if i == half => &z.row(half) - &z.row(half - 1),
+                i => &z.row(i + 1) - &z.row(i - 1),
+            };
+            let square = way.dot(&way);
+            let ends = if i == 0 || i == half { 1.0 } else { 2.0 };
+            ends * way.dot(&here.curvature[i].dot(&way)) / square
+        })
+        .sum();
+    sum * table.step()
+}
+
+/// Times at which the surface is asked. A colder path stays longer at its ends.
+fn times(ratio: f64) -> usize {
+    match ratio {
+        ratio if ratio < 1.8 => 8,
+        ratio if ratio < 2.4 => 10,
+        ratio if ratio < 3.2 => 12,
+        _ => 16,
+    }
+}
+
+/// The rate over both passes at `β`. `orbit` is that of the row and starts the search.
+pub(crate) fn shared_rate<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    hessian: &[f64],
+    beta: f64,
+    orbit: &Orbit,
+    second: &Pass,
+) -> Result<Shared, SiError> {
+    let frame = Frame::new(system, &second.x)?;
+    let vibrations = saddle_modes(system, frame.motion, hessian)?;
+    let vibrations: Vec<f64> = vibrations.iter().map(|(value, _)| *value).collect();
+    let unstable = vibrations.iter().filter(|value| **value <= 0.0).count();
+    if unstable != 1 {
+        return Err(SiError::runtime(
+            "the first of the two passes has no single unstable mode",
+        ));
+    }
+    let solver = Solver {
+        system,
+        frame: &frame,
+        vibrations: vibrations
+            .into_iter()
+            .filter(|value| *value > 0.0)
+            .collect(),
+        beta,
+    };
+    let (still, at_rest) = solver.at_rest(pes)?;
+    let ratio = beta / still.beta_c;
+    if ratio <= 1.0 {
+        return Err(SiError::runtime(
+            "the temperature is above the crossover of the path that serves both passes",
+        ));
+    }
+    let times = times(ratio);
+    let place = {
+        let mean = orbit.at(0.5 * PI)?;
+        Placement::new(&mean, system.x_ts, system.masses, frame.motion)?
+    };
+    let half = STEPS[0] / 2;
+    let start = (0..=half)
+        .map(|i| {
+            let x = orbit.at(PI * i as f64 / half as f64)?;
+            Ok(frame.z_of(&place.placed(&x)))
+        })
+        .collect::<Result<Vec<_>, SiError>>()?;
+    let start = Array2::from_shape_vec((half + 1, frame.width()), start.concat())
+        .map_err(|error| SiError::runtime(error.to_string()))?;
+    let (small, _, start) = solver.path(pes, start, SMALL, STEPS[0], NEAR)?;
+    let (strip, y, z) = solver.path(pes, start, [times, PLACES], STEPS[1], FOUND)?;
+    let table = Table::new(&strip, beta, STEPS[1], &y, false)?;
+    let here = table.vary(z.view());
+    let [fine, still_error] = solver.ln_kappa(&table, &z, &here)?;
+    let coarse = Table::new(&strip, beta, STEPS[0], &y, false)?;
+    let coarse_z = newton(&coarse, &coarse.z, frame.rigid)?;
+    let coarse_here = coarse.vary(coarse_z.view());
+    let [rough, _] = solver.ln_kappa(&coarse, &coarse_z, &coarse_here)?;
+    let simple = Table::new(&strip, beta, STEPS[0], &y, true)?;
+    let [simple, _] = solver.ln_kappa(&simple, &coarse_z, &simple.vary(coarse_z.view()))?;
+    let ends = here
+        .weight
+        .column(0)
+        .iter()
+        .chain(here.weight.column(y.len() - 1))
+        .fold(0.0_f64, |most, w| most.max(*w));
+    if ends > END_WEIGHT {
+        return Err(SiError::runtime(
+            "the motion between the two passes goes on beyond them",
+        ));
+    }
+    let ln_kappa = fine + (fine - rough) / 3.0;
+    let interpolated = (simple - rough).abs();
+    let numerical = (fine - rough).abs() / 3.0 + interpolated + still_error + DIRECTION;
+
+    let change = 1.0e-3 * beta;
+    let energy = (coarse.action(coarse_z.view(), beta + change)
+        - coarse.action(coarse_z.view(), beta - change))
+        / (2.0 * change);
+    let depth = still.energy - energy;
+    let gap = still.action - coarse_here.action;
+    let next_order = (still.along - curvature_along(&table, &z, &here)) / depth / 24.0;
+    let own = OwnOrbit::of_values(
+        [beta, still.beta_c],
+        [gap, depth],
+        [ln_kappa - still.level, numerical],
+        next_order,
+    )?;
+    let uniform = own.uniform()?;
+    let top = here.weight.nrows() / 2;
+    let on = |second: bool| -> f64 {
+        (here.weight.row(top).iter().zip(&y))
+            .filter(|(_, y)| (**y > 0.0) == second)
+            .map(|(w, _)| w)
+            .sum()
+    };
+    let ridge = (table.v.row(top).iter().zip(&y))
+        .filter(|(_, y)| y.abs() < 0.5 * frame.length)
+        .fold(f64::NEG_INFINITY, |most, (v, _)| most.max(*v));
+    Ok(Shared {
+        ln_kappa: still.level + uniform.ln_kappa,
+        numerical,
+        model: uniform.bar.total() - uniform.bar.numerical,
+        hessians: strip.asked + small.asked + at_rest,
+        second_side: on(true),
+        ridge,
+    })
+}

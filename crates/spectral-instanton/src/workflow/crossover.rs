@@ -167,6 +167,9 @@ pub enum Formula {
     /// The uniform rate with the shift that the integral over the bend gives.
     UniformBendIntegrated,
     UniformRotationIntegrated,
+    /// One path for the pass of the saddle and a second one next to it, with the
+    /// motion between them exact.
+    TwoPasses,
     /// The plain or the uniform rate without the energies below the lowest
     /// level of the reactants.
     FromReactantLevel,
@@ -183,6 +186,7 @@ impl Formula {
             Self::RotationIntegrated => "rotation-integrated",
             Self::UniformBendIntegrated => "uniform-bend-integrated",
             Self::UniformRotationIntegrated => "uniform-rotation-integrated",
+            Self::TwoPasses => "two-passes",
             Self::FromReactantLevel => "from-reactant-level",
             Self::BendIntegratedFromReactantLevel => "bend-integrated-from-reactant-level",
         }
@@ -365,6 +369,15 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         return None;
     }
     let formula = row.recommended.as_ref().map(|best| best.formula);
+    if let (Some(best), Some(Formula::TwoPasses)) = (&row.recommended, formula) {
+        let own = row.second_pass.as_ref().and_then(|second| second.bar.numerical);
+        let products = row.uniform.as_ref().map_or(0.0, |uniform| uniform.products + uniform.charged);
+        return Some(Estimate {
+            ln_kappa: best.ln_kappa,
+            bar: best.bar,
+            numerical: own.map(|own| own + products),
+        });
+    }
     if let (Some(best), Some(_)) = (&row.recommended, straightening_shift(row)) {
         let numerical = match (best.formula, &row.uniform) {
             (Formula::Uniform | Formula::UniformBendIntegrated, Some(uniform)) => {
@@ -819,7 +832,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
                  {shift:.2} here; bend_integral = true gives that rate"
             );
         }
-        or_straightened(row, best)
+        or_two_passes(row, or_straightened(row, best))
     });
     row.warning = soft_mode_warning(config, row, counts);
     charge_soft_modes(row);
@@ -935,6 +948,39 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
              diverges at the temperature where the orbit straightens, and the integral over the \
              bend moves it by {shift:.2}, which the bar contains. Without that, {}",
             best.reason
+        ),
+    }
+}
+
+/// Next to a second pass neither orbit has the rate, and the one over both passes takes
+/// its place. Where the second pass or that rate was not found, nothing measures how
+/// far the rate of the one orbit is off.
+fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
+    let Some(second) = &row.second_pass else {
+        return best;
+    };
+    let Some(ln_kappa) = second.ln_kappa else {
+        let reason = second.refusal.as_deref().unwrap_or("");
+        return Recommendation {
+            bar: None,
+            reason: format!(
+                "{}. The saddle has a second pass next to it, and nothing measures how far that \
+                 moves this rate: {reason}",
+                best.reason
+            ),
+            ..best
+        };
+    };
+    Recommendation {
+        formula: Formula::TwoPasses,
+        ln_kappa,
+        bar: second.bar.total,
+        zero_point_push: 0.0,
+        reason: format!(
+            "a second pass lies next to the saddle, and the motion from one to the other is one \
+             with a single rate. The {} rate of the orbit over one of them lies {:.2} from it",
+            best.formula.name(),
+            (best.ln_kappa - ln_kappa).abs()
         ),
     }
 }

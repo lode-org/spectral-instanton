@@ -564,6 +564,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
             thread_policy: String::new(),
         },
         crossover: None,
+        second_pass: None,
         results: Vec::new(),
         bar_leaves_out: None,
         rate_constant: None,

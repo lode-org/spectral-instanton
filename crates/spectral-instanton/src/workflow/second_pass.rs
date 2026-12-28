@@ -1,0 +1,228 @@
+//! A second pass beside the saddle of the input, and the rate over both.
+
+use std::time::Instant;
+
+use serde::Serialize;
+
+use super::crossover::{counted, integrated_formula, is_asked, UniformCalls};
+use super::rate_constant::HARTREE_TO_KCAL_MOL;
+use super::saddle::{locate_within, Target};
+use super::{
+    effective_temperature, AnharmonicSummary, SurfaceSnapshot, WorkflowCommand, WorkflowConfig,
+    WorkflowReport,
+};
+use crate::two_passes::{compare, pointer, second_valley, shared_rate, Other, Pass, Pointer, Probe};
+use crate::units::BOHR_TO_ANGSTROM;
+use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
+
+/// The second pass, or why the one that the orbits point to was not found. Absent
+/// where nothing points to one.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SecondPassReport {
+    /// Energy of its saddle above that of the rates.
+    pub energy_kcal_mol: Option<f64>,
+    /// Farthest that an atom moves from one saddle to the other.
+    pub distance_angstrom: Option<f64>,
+    pub coordinates_angstrom: Option<Vec<[f64; 3]>>,
+    /// Surface calls of the search. The rows leave them out.
+    pub evaluations: UniformCalls,
+    pub wall_seconds: f64,
+    pub refusal: Option<String>,
+}
+
+/// The rate over both passes at the temperature of a row.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SecondPassSummary {
+    pub ln_kappa: Option<f64>,
+    pub bar: SecondPassBar,
+    /// Weight of the side of the second pass where the path crosses the barrier.
+    pub weight: Option<f64>,
+    /// Highest energy between the passes there, above the saddle of the rates.
+    pub ridge_kcal_mol: Option<f64>,
+    /// Second derivatives measured on the strip between the passes.
+    pub hessians: u64,
+    pub evaluations: UniformCalls,
+    pub refusal: Option<String>,
+}
+
+/// An estimate, not a bound.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SecondPassBar {
+    pub total: Option<f64>,
+    /// What the steepest descent in every other coordinate leaves out.
+    pub model: Option<f64>,
+    pub numerical: Option<f64>,
+}
+
+/// Follows the pointers of the rows to a second pass, and puts the rate over both
+/// passes into every row that has an orbit. A run whose rows point to none asks the
+/// surface for nothing here and reports nothing.
+pub(super) fn add<P: Pes>(
+    config: &WorkflowConfig,
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    probes: &[Option<Probe>],
+    saddle: &Option<Vec<f64>>,
+    report: &mut WorkflowReport,
+    monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+) {
+    let Some(hessian) = saddle else {
+        return;
+    };
+    if !is_asked(config)
+        || report.command == WorkflowCommand::Orbit
+        || config.internal_rotation.is_some()
+    {
+        return;
+    }
+    let beta_of = |kelvin: f64| 1.0 / (KB_DEFAULT * effective_temperature(config, kelvin));
+    let betas: Vec<f64> = (report.results.iter())
+        .map(|row| beta_of(row.temperature_k))
+        .collect();
+    let mut pointers: Vec<(f64, Pointer)> = (probes.iter().zip(&betas))
+        .filter_map(|(probe, beta)| {
+            let probe = probe.as_ref()?;
+            // The pointer is a look at numbers that are there. Where they do not allow
+            // it, the row stays as it is.
+            let found = pointer(system, hessian, *beta, probe).ok()??;
+            Some((probe.depth, found))
+        })
+        .collect();
+    // The orbit that leads farthest away from the saddle knows most of the rest.
+    pointers.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+    if pointers.is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    let slowest = betas.iter().fold(0.0_f64, |most, beta| most.max(*beta));
+    let slowest = 2.0 * std::f64::consts::PI / slowest;
+    let (found, evaluations) = counted(pes, monitor, |pes| {
+        search(pes, system, hessian, &pointers[0].1, slowest)
+    });
+    let mut summary = SecondPassReport {
+        evaluations,
+        ..SecondPassReport::default()
+    };
+    let second = match found {
+        Ok(Some(second)) => second,
+        Ok(None) => {
+            summary.refusal = Some(
+                "the orbits pointed to a second pass, and there is none on this surface"
+                    .to_string(),
+            );
+            summary.wall_seconds = started.elapsed().as_secs_f64();
+            report.second_pass = Some(summary);
+            return;
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            for (row, probe) in report.results.iter_mut().zip(probes) {
+                if probe.is_some() && row.ln_kappa.is_some() {
+                    row.second_pass = Some(SecondPassSummary {
+                        refusal: Some(reason.clone()),
+                        ..SecondPassSummary::default()
+                    });
+                }
+            }
+            summary.refusal = Some(reason);
+            summary.wall_seconds = started.elapsed().as_secs_f64();
+            report.second_pass = Some(summary);
+            return;
+        }
+    };
+    summary.energy_kcal_mol = Some(second.energy * HARTREE_TO_KCAL_MOL);
+    summary.distance_angstrom = Some(second.distance * BOHR_TO_ANGSTROM);
+    summary.coordinates_angstrom = system.molecule.then(|| {
+        (second.x.chunks_exact(3))
+            .map(|atom| [0, 1, 2].map(|i| atom[i] * BOHR_TO_ANGSTROM))
+            .collect()
+    });
+    summary.wall_seconds = started.elapsed().as_secs_f64();
+    report.second_pass = Some(summary);
+    for ((row, probe), beta) in report.results.iter_mut().zip(probes).zip(betas) {
+        if row.ln_kappa.is_none() || integrated_formula(row).is_some() {
+            continue;
+        }
+        let Some(probe) = probe else {
+            continue;
+        };
+        let started = Instant::now();
+        let (rate, evaluations) = counted(pes, monitor, |pes| {
+            shared_rate(pes, system, hessian, beta, &probe.orbit, &second)
+        });
+        row.second_pass = Some(match rate {
+            Ok(rate) => {
+                if row.anharmonic.is_some() {
+                    row.anharmonic = Some(AnharmonicSummary::refused(
+                        "the correction is that of one orbit, and the rate is over two passes"
+                            .to_string(),
+                    ));
+                }
+                SecondPassSummary {
+                    ln_kappa: Some(rate.ln_kappa),
+                    bar: SecondPassBar {
+                        total: Some(rate.model + rate.numerical),
+                        model: Some(rate.model),
+                        numerical: Some(rate.numerical),
+                    },
+                    weight: Some(rate.second_side),
+                    ridge_kcal_mol: Some(rate.ridge * HARTREE_TO_KCAL_MOL),
+                    hessians: rate.hessians,
+                    evaluations,
+                    refusal: None,
+                }
+            }
+            Err(error) => SecondPassSummary {
+                evaluations,
+                refusal: Some(error.to_string()),
+                ..SecondPassSummary::default()
+            },
+        });
+        row.wall_seconds += started.elapsed().as_secs_f64();
+    }
+}
+
+/// The second pass, or `None` where nothing falls behind a ridge. An error says that there
+/// is a valley and that no search found its saddle.
+fn search<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    hessian: &[f64],
+    pointer: &Pointer,
+    slowest: f64,
+) -> Result<Option<Pass>, SiError> {
+    let Some(start) = second_valley(pes, system, hessian, pointer)? else {
+        return Ok(None);
+    };
+    let found = locate_within(
+        pointer.distance.max(0.5),
+        Target::Saddle,
+        pes,
+        &start,
+        system.masses,
+        system.molecule,
+        system.periodic,
+        None,
+        slowest,
+    );
+    let why = match found {
+        Ok(search) => {
+            let (x, energy) = match search.found {
+                Some(found) => (found.x, found.energy),
+                None => (start.clone(), pes.settled(&start)?.0),
+            };
+            match compare(system, &x, energy, pointer)? {
+                Other::Second(pass) => return Ok(Some(pass)),
+                Other::Same => "the search led back to the first one".to_string(),
+            }
+        }
+        Err(error) => error.to_string(),
+    };
+    let distance =
+        (start.iter().zip(system.x_ts)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+    Err(SiError::runtime(format!(
+        "the potential has a second valley beside the saddle, about {:.2} angstrom away, and no \
+         saddle was found there: {why}",
+        distance * BOHR_TO_ANGSTROM
+    )))
+}

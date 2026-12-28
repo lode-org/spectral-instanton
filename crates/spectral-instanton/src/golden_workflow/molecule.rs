@@ -33,6 +33,7 @@ use super::lowest_levels::{
 };
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
+use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
 use super::turning::{turned_hessian, turned_vector, Frame, Turning};
 use super::valence::{self, point_behind, vibrations_without_point, Behind, Doubted};
@@ -666,6 +667,9 @@ pub struct ChannelRecord {
     /// What the rate has for the bends of the two structures where they are close to a line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub near_line: Option<NearLine>,
+    /// Which of the two structures of a linear molecule were a little off their line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_onto_line: Option<OntoLine>,
     pub refusal: Option<Refusal>,
 }
 
@@ -1072,6 +1076,8 @@ pub(super) struct Molecule {
     source: Option<StatesSource>,
     /// The minimum of the reactant and the crossing point.
     found: [Found; 2],
+    /// Those of them that a linear molecule had a little off its line.
+    moved: [Option<Moved>; 2],
     /// The bends at the minimum of the reactant.
     bends: Option<BendPlane>,
 }
@@ -1591,9 +1597,9 @@ impl Molecule {
 
     fn new(
         masses_amu: &[f64],
-        (elements, minimum, mut reactant): (Vec<String>, Vec<f64>, State),
-        (at_crossing, crossing, mut crossed): (Vec<String>, Vec<f64>, [State; 2]),
-        engines: Option<Engines>,
+        (elements, mut minimum, mut reactant): (Vec<String>, Vec<f64>, State),
+        (at_crossing, mut crossing, mut crossed): (Vec<String>, Vec<f64>, [State; 2]),
+        mut engines: Option<Engines>,
     ) -> Result<Self, SiError> {
         if elements != at_crossing {
             return Err(SiError::value(
@@ -1609,11 +1615,25 @@ impl Molecule {
                  crossing point, so they are one state or do not cross",
             ));
         }
+        let masses = coordinate_masses(masses_amu);
+        let plane = plane_of_minimum(&minimum, &reactant, &masses)?;
+        let at_minimum = (plane.and_then(|plane| plane.off_line()))
+            .map(|pair| {
+                let states = std::slice::from_mut(&mut reactant);
+                Moved::onto_line(&mut minimum, states, &[1.0], pair)
+            })
+            .transpose()?;
+        if let (Some(engines), Some(moved)) = (&mut engines, &at_minimum) {
+            engines.zero += moved.energy;
+        }
+        let (plane, share) = plane_of_crossing(&crossing, &crossed, &masses)?;
+        let at_crossing = (plane.and_then(|plane| plane.off_line()))
+            .map(|pair| Moved::onto_line(&mut crossing, &mut crossed, &[share, 1.0 - share], pair))
+            .transpose()?;
         for state in &mut crossed {
             state.energy -= reactant.energy;
         }
         reactant.energy = 0.0;
-        let masses = coordinate_masses(masses_amu);
         // A structure that is not quite optimized has less symmetry than its minimum. That of an
         // engine is already relaxed.
         let bottom = match engines {
@@ -1636,11 +1656,10 @@ impl Molecule {
             rotates: false,
             source: None,
             found: [Found::There, Found::There],
+            moved: [at_minimum, at_crossing],
             bends: None,
         };
-        let split = RigidSplit::new(&molecule.minimum, &masses, true)?;
-        let weighted = mass_weighted(&molecule.reactant.hessian, &masses)?;
-        molecule.bends = BendPlane::new(&molecule.minimum, &masses, &split, &weighted, None)?;
+        molecule.bends = plane_of_minimum(&molecule.minimum, &molecule.reactant, &masses)?;
         // The frequencies do not depend on the temperature.
         let (partition, _) = reactant_partition(&molecule.well(), &masses, 1.0, 1.0, true)?;
         molecule.frequencies = partition.frequencies;
@@ -1718,15 +1737,17 @@ impl Molecule {
     /// is already the one of its minimum, and the error is that of the vibrations there and at the
     /// crossing point.
     fn minimum_error(&self, beta: f64) -> Result<f64, SiError> {
+        let moved = self.moved.iter().flatten();
+        let onto_line: f64 = moved.map(|moved| moved.log_error(beta)).sum();
         let Some(engines) = &self.engines else {
-            return Ok(self.file_error(beta));
+            return Ok(self.file_error(beta) + onto_line);
         };
         let State {
             gradient, hessian, ..
         } = &self.reactant;
         let masses = coordinate_masses(&self.masses_amu);
         minimum_offset(&self.minimum, gradient, hessian, &masses, beta, true)?;
-        engines.left.error(beta)
+        Ok(engines.left.error(beta)? + onto_line)
     }
 
     /// Error of the logarithm of the rate from structures of files that are not optimized well,
@@ -2080,6 +2101,7 @@ impl Molecule {
                     let near_line = channel.near_line(beta, self.has_coupling())?;
                     let extra_turn = channel.log_extra_turn();
                     let path = instanton(channel, beta, coupling)?;
+                    let near_line = channel.along_path(near_line, &path, beta);
                     let excess = channel.excess(&path, beta, coupling);
                     excess.require_states()?;
                     cost.gradients += path.calls.gradients;
@@ -2321,7 +2343,7 @@ impl Molecule {
                 channel.needed = needed(channel.planes(), harmonic.beta);
             }
             let bends = |beta: f64| channels[0].log_bends(0, beta);
-            let density = match channels[0].has_bends(0) {
+            let density = match channels[0].has_bends() {
                 true => thermal_density(self.modes(), energy, &|beta| {
                     log_vibrational_partition(&self.frequencies, beta) + turning(beta) + bends(beta)
                 })?,
@@ -2415,6 +2437,7 @@ impl Molecule {
                 excess.require_states()?;
                 let near_line =
                     channel.near_line_at([beta, flux.at.beta], channel.needed, false)?;
+                let near_line = channel.along_path(near_line, &flux.path, flux.at.beta);
                 // The vibrations of the minimum are in the density of states too, with at most the
                 // weight that they have here.
                 let left = 2.0 * self.minimum_error(flux.at.beta)?;
@@ -2806,15 +2829,7 @@ impl Molecule {
                 None => UNKNOWN_ERROR.to_string(),
             });
         }
-        warnings.extend(open_bends(solved).map(|(open, near_line)| {
-            format!(
-                "the reactant or the crossing point is almost straight. The rate has the fourth \
-                 order of its bend from the second derivatives, which gives the factor {:.2} and \
-                 can be wrong by a factor of {:.1}",
-                exp_certified(near_line.ln_factor()),
-                exp_certified(open)
-            )
-        }));
+        warnings.extend(open_bends(solved).map(|near_line| near_line.warning()));
         if comes_back(solved) {
             warnings.push(COMES_BACK.to_string());
         }
@@ -3078,6 +3093,7 @@ impl Molecule {
                 near_line: found
                     .map(|solved| solved.near_line)
                     .filter(|near_line| !near_line.is_empty()),
+                moved_onto_line: found.and_then(|found| OntoLine::at(&self.moved, found.beta)),
                 refusal: own
                     .and_then(|own| own.as_ref().err())
                     .map(NoResult::refusal),
@@ -3105,12 +3121,11 @@ fn largest_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> O
 }
 
 /// The largest error of a rate for bends close to a line, where it needs a warning.
-fn open_bends(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<(f64, NearLine)> {
+fn open_bends(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<NearLine> {
     let near_lines = solved.iter().flatten().flatten().map(|own| own.near_line);
     near_lines
-        .map(|near_line| (near_line.ln_error(), near_line))
-        .filter(|(open, _)| *open > ln_certified(DOUBTFUL_FACTOR))
-        .max_by(|(a, _), (b, _)| a.total_cmp(b))
+        .filter(|near_line| near_line.ln_error() > ln_certified(DOUBTFUL_FACTOR))
+        .max_by(|a, b| a.ln_error().total_cmp(&b.ln_error()))
 }
 
 /// Whether so much comes back in one of the channels that the first pass is no rate.
@@ -3442,8 +3457,8 @@ pub(super) struct Channel<'a> {
     bends: [Option<BendPlane>; 2],
     /// Their moments of inertia about the long axis, where they are not linear.
     moments: [Option<f64>; 2],
-    /// Which of them have a factor in a rate at one energy.
-    needed: [bool; 2],
+    /// Whether both have a factor in a rate at one energy.
+    needed: bool,
     /// The turn of the states to second order at the crossing point.
     frame: Frame,
     /// These states in the mass-weighted internal coordinates of the crossing point, with the
@@ -3594,6 +3609,50 @@ impl Start {
     }
 }
 
+fn plane_of_minimum(
+    x: &[f64],
+    state: &State,
+    masses: &[f64],
+) -> Result<Option<BendPlane>, SiError> {
+    let split = RigidSplit::new(x, masses, true)?;
+    BendPlane::new(
+        x,
+        masses,
+        &split,
+        &mass_weighted(&state.hessian, masses)?,
+        None,
+    )
+}
+
+/// The plane of the bends of the two states at the crossing point `x`, and the share of the
+/// reactant in its energy.
+fn plane_of_crossing(
+    x: &[f64],
+    crossed: &[State; 2],
+    masses: &[f64],
+) -> Result<(Option<BendPlane>, f64), SiError> {
+    let split = RigidSplit::new(x, masses, true)?;
+    let slopes = [0, 1].map(|k| per_root_mass(&crossed[k].gradient, masses));
+    let normal: Vec<f64> = slopes[0]
+        .iter()
+        .zip(&slopes[1])
+        .map(|(r, p)| r - p)
+        .collect();
+    let share = -exact_dot_f64(&slopes[1], &normal) / exact_dot_f64(&normal, &normal);
+    let hessians = [
+        mass_weighted(&crossed[0].hessian, masses)?,
+        mass_weighted(&crossed[1].hessian, masses)?,
+    ];
+    let seam = &hessians[0] * share + &hessians[1] * (1.0 - share);
+    let states = States {
+        hessians: hessians.each_ref(),
+        normal: &normal,
+        share,
+    };
+    let plane = BendPlane::new(x, masses, &split, &seam, Some(&states))?;
+    Ok((plane, share))
+}
+
 impl<'a> Channel<'a> {
     fn new(
         molecule: &'a Molecule,
@@ -3612,24 +3671,7 @@ impl<'a> Channel<'a> {
                  rate with all of them",
             ));
         }
-        let slopes = [0, 1].map(|k| per_root_mass(&molecule.crossed[k].gradient, &masses));
-        let normal: Vec<f64> = slopes[0]
-            .iter()
-            .zip(&slopes[1])
-            .map(|(r, p)| r - p)
-            .collect();
-        let share = -exact_dot_f64(&slopes[1], &normal) / exact_dot_f64(&normal, &normal);
-        let hessians = [
-            mass_weighted(&molecule.crossed[0].hessian, &masses)?,
-            mass_weighted(&molecule.crossed[1].hessian, &masses)?,
-        ];
-        let seam = &hessians[0] * share + &hessians[1] * (1.0 - share);
-        let states = States {
-            hessians: hessians.each_ref(),
-            normal: &normal,
-            share,
-        };
-        let crossing = BendPlane::new(&molecule.crossing, &masses, &split, &seam, Some(&states))?;
+        let (crossing, _) = plane_of_crossing(&molecule.crossing, &molecule.crossed, &masses)?;
         let reduce = |state: &State| -> Result<Quadratic, SiError> {
             let slope = per_root_mass(&state.gradient, &masses);
             let columns = split.internal.columns().into_iter();
@@ -3656,7 +3698,7 @@ impl<'a> Channel<'a> {
             split,
             bends: [molecule.bends, crossing],
             moments,
-            needed: [false; 2],
+            needed: false,
             frame,
             internal,
             rotation,
@@ -3692,21 +3734,29 @@ impl<'a> Channel<'a> {
     fn near_line_at(
         &self,
         betas: [f64; 2],
-        needed: [bool; 2],
+        needed: bool,
         may_follow: bool,
     ) -> Result<NearLine, SiError> {
         if let Rotation::Momentum(_) = self.rotation {
             return Ok(NearLine::default());
         }
-        let unknown = (0..2).any(|k| self.moments[k].is_some() && self.bends[k].is_none());
-        if unknown && self.log_extra_turn() != 0.0 {
+        // Only a crossing on a line can have an integral over its bend.
+        let may_follow = may_follow && self.moments[1].is_none();
+        let unknown = |k: usize| self.bends[k].is_none() && !(k == 1 && may_follow);
+        if self.log_extra_turn() != 0.0 && (0..2).any(unknown) {
             return Err(SiError::value(
                 "one of the crossing point and the reactant minimum is linear, and the energy of \
-                 the bent one falls along one of its vibrations. Its second derivatives do not \
-                 tell how far it is from a straight line",
+                 the crossing point falls along its bend. Its second derivatives do not tell how \
+                 far it is from a straight line",
             ));
         }
         NearLine::new(self.planes(), needed, betas, may_follow)
+    }
+
+    /// `near_line` with the error of the bend of the crossing along `path`.
+    fn along_path(&self, near_line: NearLine, path: &LobattoGoldenRate, beta: f64) -> NearLine {
+        let on_reactant = path.orbit.tau();
+        near_line.along_path(self.planes()[1], [on_reactant, beta - on_reactant])
     }
 
     /// Whether the turn about the long axis is a bend in one of the two structures, and an energy
@@ -3716,17 +3766,16 @@ impl<'a> Channel<'a> {
         self.rotation == Rotation::Without && (in_a_bend || self.log_extra_turn() != 0.0)
     }
 
-    /// Whether [`Self::log_bends`] is more than zero for the reactant (0) or the crossing (1).
-    fn has_bends(&self, place: usize) -> bool {
-        !matches!(self.rotation, Rotation::Momentum(_))
-            && (self.needed[place] || self.turns_alone())
+    /// Whether [`Self::log_bends`] can be more than zero.
+    fn has_bends(&self) -> bool {
+        !matches!(self.rotation, Rotation::Momentum(_)) && (self.needed || self.turns_alone())
     }
 
     /// Logarithm of what the partition function of the reactant (0) or of the crossing (1) has
     /// for its bends, beside the harmonic vibrations and the part of the rotation that an energy
     /// contains.
     fn log_bends(&self, place: usize, beta: f64) -> f64 {
-        if !self.has_bends(place) {
+        if !self.has_bends() {
             return 0.0;
         }
         self.log_bends_with(place, self.turns_alone(), self.needed, beta)
@@ -3741,9 +3790,9 @@ impl<'a> Channel<'a> {
         self.log_bends_with(1, turns, needed, beta) - self.log_bends_with(0, turns, needed, beta)
     }
 
-    fn log_bends_with(&self, place: usize, turns: bool, needed: [bool; 2], beta: f64) -> f64 {
+    fn log_bends_with(&self, place: usize, turns: bool, needed: bool, beta: f64) -> f64 {
         let turn = self.moments[place].filter(|_| turns);
-        let bend = self.bends[place].as_ref().filter(|_| needed[place]);
+        let bend = self.bends[place].as_ref().filter(|_| needed);
         turn.map_or(0.0, |moment| log_turn(moment, beta))
             + bend.map_or(0.0, |own| {
                 own.ln_factor(self.bends[1 - place].as_ref(), beta)
@@ -7447,7 +7496,7 @@ mod tests {
                 false => Rotation::Without,
             };
             let mut channels = molecule.channels(rotation).unwrap();
-            channels[0].needed = [true; 2];
+            channels[0].needed = true;
             let rotor =
                 Rotor::of_atoms(&molecule.minimum, &coordinate_masses(&molecule.masses_amu))
                     .unwrap();
@@ -7489,45 +7538,19 @@ mod tests {
         );
     }
 
-    /// A step to a third state has a rate from the vibrations alone. The reactant on its line has
-    /// one of them more than a little off it.
-    #[test]
-    fn the_bends_make_up_for_the_vibration_of_a_linear_reactant() {
-        let beta = 1.0 / (KB_HARTREE * 1000.0);
-        let of = |molecule: &Molecule| {
-            let channels = molecule.channels(Rotation::Without).unwrap();
-            channels[0].log_bends_over_reactant(beta)
-                - crate::bridge_state::path::log_partition(&molecule.frequencies, beta)
-        };
-        let linear = one_is_linear(true);
-        let off_line = moved_off_line(&linear, 1e-7);
-        assert_ne!(linear.modes(), off_line.modes());
-        let (expected, found) = (of(&linear), of(&off_line));
-        assert!((found - expected).abs() < 1e-3, "{found} {expected}");
-    }
-
     /// A crossing whose energy falls along a vibration has no plane for its bend, and the turn
     /// about its axis stays.
     #[test]
     fn a_crossing_without_a_plane_for_its_bend_keeps_its_turn() {
         let beta = 1.0 / (KB_HARTREE * 1000.0);
-        let linear = one_is_linear(true);
-        let off_line = moved_off_line(&linear, 1e-7);
-        let [expected, found] = [&linear, &off_line].map(|molecule| {
-            let mut channels = molecule.channels(Rotation::Without).unwrap();
-            let channel = &mut channels[0];
-            channel.bends[1] = None;
-            let moment = channel.moments[1].unwrap();
-            channel.needed = needed(channel.planes(), beta);
-            assert_eq!(channel.log_bends(1, beta), log_turn(moment, beta));
-            assert_eq!(
-                channel.near_line(beta, false).is_err(),
-                molecule.modes() == linear.modes()
-            );
-            channel.log_bends_over_reactant(beta)
-                - crate::bridge_state::path::log_partition(&molecule.frequencies, beta)
-        });
-        assert!((found - expected).abs() < 1e-3, "{found} {expected}");
+        let molecule = one_is_linear(true);
+        let mut channels = molecule.channels(Rotation::Without).unwrap();
+        let channel = &mut channels[0];
+        channel.bends[1] = None;
+        let moment = channel.moments[1].unwrap();
+        channel.needed = needed(channel.planes(), beta);
+        assert_eq!(channel.log_bends(1, beta), log_turn(moment, beta));
+        assert!(channel.near_line(beta, false).is_err());
     }
 
     /// `molecule` of [`one_is_linear`] with the cosine of its linear reactant higher by `turned`.
@@ -7558,7 +7581,8 @@ mod tests {
         let (expected, _) = rate(&molecule);
         for turned in [1e-10, 1e-9, 1e-7] {
             let off_line = moved_off_line(&molecule, turned);
-            assert!(off_line.almost_linear(&Ok(Vec::new())).is_some());
+            assert_eq!(off_line.modes(), molecule.modes());
+            assert!(off_line.moved[0].is_some() && off_line.moved[1].is_none());
             let (found, warning) = rate(&off_line);
             assert!(
                 (found / expected - 1.0).abs() < 0.02,

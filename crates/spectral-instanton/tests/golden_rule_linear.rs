@@ -78,13 +78,9 @@ fn run(name: &str, rows: &str, place: &dyn Fn(usize, [f64; 3]) -> [f64; 3]) -> V
          product = \"product.json\"\n"
     );
     std::fs::write(&config, text).unwrap();
-    golden_rule(&config)
-}
-
-fn golden_rule(config: &Path) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("golden-rule")
-        .arg(config)
+        .arg(&config)
         .output()
         .unwrap();
     let errors = String::from_utf8_lossy(&output.stderr);
@@ -96,7 +92,6 @@ fn first(report: &Value) -> &Value {
 }
 
 const THERMAL: &str = "temperatures = [1000.0]";
-const TURNING: &str = "energies_kcal_mol = [40.0]\nangular_momenta = [0]";
 
 #[test]
 fn an_atom_next_to_the_line_changes_no_rate() {
@@ -126,69 +121,68 @@ fn an_atom_next_to_the_line_changes_no_rate() {
     }
 }
 
-/// How far the rate at a temperature is from the one of the molecule on its line.
-fn off_the_straight_rate(name: &str, row: &Value) -> f64 {
-    let straight = run(&format!("{name}-straight"), THERMAL, &|_, x| x);
-    let rate = |row: &Value| row["rate_per_s"].as_f64().unwrap();
-    (rate(row) / rate(first(&straight)) - 1.0).abs()
+/// `found` has the rates of `straight` within its errors, and says which structures were moved.
+fn has_the_rates_of_the_line(found: &Value, straight: &Value, moved: [Option<f64>; 2]) {
+    assert_eq!(found["modes"], 4);
+    let rows = |report: &Value| report["results"].as_array().unwrap().clone();
+    let rate = |row: &Value| {
+        row["rate_per_s"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{row}"))
+    };
+    for (row, expected) in rows(found).iter().zip(&rows(straight)) {
+        let off = (rate(row) / rate(expected)).ln().abs();
+        let error = row["ln_rate_error"].as_f64().unwrap();
+        assert!(off < error && off < 1e-3, "{off} {error}");
+        assert_eq!(row["status"], expected["status"], "{row}");
+        // The product is flat along its bond, and 1e-3 bohr off the line give it 0.01 per cm there,
+        // which is too slow to follow until it comes back.
+        let said = row["warning"].as_str();
+        let said =
+            said.filter(|text| !text.starts_with("the integral over the time on the harmonic"));
+        assert_eq!(said, expected["warning"].as_str());
+        assert!(expected["channels"][0]["moved_onto_line"].is_null());
+        for (name, distance) in ["reactant", "crossing"].into_iter().zip(moved) {
+            let place = &row["channels"][0]["moved_onto_line"][name];
+            let said = place["distance_bohr"].as_f64();
+            match (said, distance) {
+                (Some(said), Some(distance)) => {
+                    assert!(said > 0.3 * distance && said < distance, "{said}");
+                    assert!(place["ln_error"].as_f64().unwrap() <= error, "{place}");
+                }
+                (said, distance) => assert_eq!(said, distance),
+            }
+        }
+    }
 }
 
-/// The turn about the axis is in the bends of a rate at a temperature. One angular momentum has
-/// it as a rotation, so only that row depends on the count.
+const DOWN_TO_THE_COLD: &str = "temperatures = [1000.0, 300.0, 150.0]";
+
+/// The bends of the two states differ, so a bend that is counted as a turn shows in the cold.
 #[test]
-fn an_almost_linear_molecule_says_how_it_was_counted() {
+fn an_almost_linear_molecule_is_put_onto_its_line() {
+    let straight = run("cold", DOWN_TO_THE_COLD, &|_, x| x);
     let place = |atom: usize, [x, y, z]: [f64; 3]| [x + if atom == 1 { 1e-4 } else { 0.0 }, y, z];
-    let found = run("almost", THERMAL, &place);
-    let row = first(&found);
-    assert_eq!(row["status"], "ok", "{row}");
-    assert!(row["warning"].is_null(), "{row}");
-    let off = off_the_straight_rate("almost", row);
-    assert!(off < 5e-3, "{off}");
-    let found = run("almost-turning", TURNING, &place);
-    assert_eq!(found["modes"], 3);
-    let warning = first(&found)["warning"].as_str().unwrap();
-    for part in [
-        "e-5 bohr in the reactant minimum and",
-        "e-5 bohr in the crossing point",
-        "almost linear",
-    ] {
-        assert!(warning.contains(part), "{warning}");
-    }
-    assert!(
-        warning.contains("counted as bent, with 3 rotations"),
-        "{warning}"
-    );
+    let found = run("almost", DOWN_TO_THE_COLD, &place);
+    has_the_rates_of_the_line(&found, &straight, [Some(1e-4); 2]);
 }
 
 /// The minimum has more decimals than the crossing point.
 #[test]
-fn a_linear_minimum_with_an_almost_linear_crossing_point_has_the_rate_of_the_line() {
+fn a_crossing_point_off_the_line_of_a_linear_minimum_is_put_onto_it() {
+    let straight = run("cold-too", DOWN_TO_THE_COLD, &|_, x| x);
     let place = |atom: usize, [x, y, z]: [f64; 3]| {
         [x + if atom == 1 && z > 0.0 { 1e-3 } else { 0.0 }, y, z]
     };
-    let mixed = |name: &str, rows: &str| -> Value {
-        run(name, rows, &place);
-        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("linear-{name}"));
-        let straight = state(0.0, false, &|_, x| x).to_string();
-        std::fs::write(folder.join("minimum.json"), straight).unwrap();
-        golden_rule(&folder.join("linear.toml"))
-    };
-    let found = mixed("mixed", THERMAL);
-    let row = first(&found);
-    assert_eq!(row["status"], "ok", "{row}");
-    let off = off_the_straight_rate("mixed", row);
-    assert!(off < 5e-3, "{off}");
-    let found = mixed("mixed-turning", TURNING);
-    let row = first(&found);
-    assert_eq!(row["status"], "refused");
-    let warning = row["warning"].as_str().unwrap();
-    assert!(
-        warning.contains("bohr in the crossing point. This is almost linear"),
-        "{warning}"
-    );
-    let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("is linear, and the turn about its axis"),
-        "{reason}"
-    );
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("linear-mixed");
+    run("mixed", DOWN_TO_THE_COLD, &place);
+    let minimum = state(0.0, false, &|_, x| x).to_string();
+    std::fs::write(folder.join("minimum.json"), minimum).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("golden-rule")
+        .arg(folder.join("linear.toml"))
+        .output()
+        .unwrap();
+    let found: Value = serde_json::from_slice(&output.stdout).unwrap();
+    has_the_rates_of_the_line(&found, &straight, [None, Some(1e-3)]);
 }

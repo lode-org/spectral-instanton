@@ -213,17 +213,13 @@ fn a_file_without_a_minimum_near_it_is_refused_with_the_reason() {
     }
 }
 
-/// The exact rates per second are those of the levels without rotation, from numerical bound and
-/// free wave functions of the same two curves in an independent program. The fifth one of the
-/// light bond is next to a zero, where only its size is known.
-///
-/// The limit of 4 % is for the third level of the light bond, which is 3.3 % too low here and
-/// 3.5 % with the angular momentum 1. With 12, the fourth one is 3.4 % too high. All other levels
-/// of the independent program, up to the angular momentum 12, are within 2.6 %.
+/// The logarithms of the exact rates per second are those of the levels without rotation, from
+/// finite differences and the Green's function of the product in an independent program. The fifth
+/// level of the light bond is next to a zero of the rate.
 #[test]
 fn a_single_bond_has_every_level_with_its_exact_rate() {
-    let light = [6.3606e7, 7.1360e9, 6.3585e7, 2.1772e8, f64::NAN, 2.9204e8];
-    let heavy = [3.9328e6, 1.6341e9, 1.0930e10, 4.5685e9, 2.7452e9, 2.9465e9];
+    let light = [17.96799, 22.68815, 17.96514, 19.19613, 12.68278, 19.49513];
+    let heavy = [15.18442, 21.21396, 23.11414, 22.24225, 21.73349, 21.80432];
     for (name, hydrogen, exact) in [("light", LIGHT, light), ("heavy", HEAVY, heavy)] {
         let engines = [String::new(), String::new()];
         let rows = "energies_kcal_mol = [5.0, 130.0]";
@@ -236,8 +232,9 @@ fn a_single_bond_has_every_level_with_its_exact_rate() {
             // Planck's constant in kcal/mol times seconds.
             let rate = number(level, "weight_kcal_mol") / 9.537_076e-14;
             assert!(
-                exact.is_nan() || (rate / exact - 1.0).abs() < 0.04,
-                "{name}: {rate} {exact}"
+                (rate.ln() - exact).abs() < 2e-3,
+                "{name}: {} {exact}",
+                rate.ln()
             );
         }
         let smooth = &row["without_lowest_levels"];

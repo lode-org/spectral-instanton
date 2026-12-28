@@ -1,4 +1,7 @@
-//! `N(E)` of a molecule of two atoms from the overlap of two wave functions along the bond.
+//! `N(E)` of a molecule of two atoms from the overlap of two approximate wave functions along the
+//! bond. A row takes the exact functions of [`level_rates`] wherever they exist. This overlap is
+//! for the rest: a harmonic product that holds the atoms together, and an energy that breaks the
+//! bond of the reactant.
 //!
 //! Above the crossing the bond passes it on the way out and on the way back, and both passages
 //! interfere. One instanton has only their mean. With one vibration the golden rule is
@@ -6,7 +9,8 @@
 //! N(E) = V^2 a(E)^2,    a = 2 pi int dq psi_R(q) psi_P(q),
 //! ```
 //! where both functions are normalised per energy, and the semiclassical functions are close to
-//! the exact ones in all of space:
+//! the exact ones in all of space for a smooth curve. A bump of the length of a wave can make them
+//! wrong by more than the error of the overlap:
 //! - The reactant has the function of the oscillator with the same number of nodes, at the place
 //!   where the oscillator has the same action from the turning point.
 //! - The product has the Airy function, at the place with the same action from its turning point.
@@ -214,15 +218,6 @@ pub(super) struct Level {
     pub energy: f64,
 }
 
-/// A level of the reactant, and `ln(N(E) / rho(E))` at it for a coupling of one. This is `2 pi`
-/// times the rate of the level, with the error of `ln N(E)` as the second value. `None` where the
-/// wave functions do not give it.
-#[derive(Clone, Copy)]
-pub(super) struct LevelWeight {
-    pub level: Level,
-    pub log: Option<(f64, f64)>,
-}
-
 /// The amplitude at one energy.
 struct Amplitude {
     value: f64,
@@ -376,32 +371,6 @@ impl BondStates {
     /// The highest energy for which the samples are far enough.
     pub fn highest(&self) -> f64 {
         self.highest * self.omega
-    }
-
-    /// The levels with the square of the angular momentum `square`, from the lowest one to the
-    /// highest one whose wave function ends within the samples. The samples are the same for every
-    /// angular momentum. `loose` is as in [`Self::probability`].
-    pub fn levels(&self, square: f64, loose: f64) -> Option<Vec<LevelWeight>> {
-        let rules = Rules::new()?;
-        let turned = self.turned(square);
-        let weight = |level: Level| {
-            let ends = [-DIFFERENCE, DIFFERENCE].map(|step| level.energy + step);
-            let [below, above] = ends.map(|energy| turned.number(energy, &rules));
-            let density = (above? - below?) / (2.0 * DIFFERENCE * self.omega);
-            let found = self.probability(level.energy * self.omega, square, loose)?;
-            Some((found.log - ln_certified(density), found.error))
-        };
-        let levels = (0..MOST_NODES)
-            .map_while(|number| turned.level(number, &rules))
-            .take_while(|level| level.energy <= self.highest)
-            .map(|level| LevelWeight {
-                level: Level {
-                    energy: level.energy * self.omega,
-                    ..level
-                },
-                log: weight(level),
-            });
-        Some(levels.collect())
     }
 
     /// `N(E)` summed over all angular momenta. With a classical rotation each vibrational level
@@ -961,30 +930,6 @@ mod tests {
             let found = at(&mut oscillator(2.2, 1.2, 0.0), level as f64 + 0.5).unwrap();
             assert_holds(&found, exact, 0.08);
             assert!(!found.vanishes && found.between.is_none());
-        }
-    }
-
-    #[test]
-    fn the_levels_are_those_of_the_bond_with_their_rates() {
-        let bond =
-            BondStates::new(&mut oscillator(2.2, 1.2, 0.0), 1.0, 4.5, 0.5, [1.0, 0.0]).unwrap();
-        let levels = bond.levels(0.0, 0.0).unwrap();
-        // The samples go 1.3 quanta above the energy.
-        assert_eq!(levels.len(), 6);
-        for (number, found) in levels.iter().enumerate() {
-            let energy = number as f64 + 0.5;
-            assert_eq!(found.level.number, number);
-            assert!((found.level.energy - energy).abs() < 1e-6);
-            let row = bond.probability(energy, 0.0, 0.0).unwrap();
-            // The oscillator has one level for each quantum.
-            assert!((found.log.unwrap().0 - row.log).abs() < 1e-5);
-        }
-        // The rotation raises every level.
-        let turning = hydroxyl_bond(3.0 * HYDROXYL, 0.5 * HYDROXYL);
-        let [still, turned] = [0.0, 12.0 * 13.0].map(|square| turning.levels(square, 0.0).unwrap());
-        assert!(still[0].level.energy < 0.5 * HYDROXYL);
-        for (still, turned) in still.iter().zip(&turned) {
-            assert!(turned.level.energy > still.level.energy);
         }
     }
 

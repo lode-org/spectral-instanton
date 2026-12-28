@@ -135,7 +135,9 @@ pub struct EnergyRecord {
 #[derive(Clone, Debug, Serialize)]
 pub struct BondOverlap {
     /// `ln N(E)` of the instanton, which above the crossing is the mean over the interference.
-    pub ln_instanton_probability: f64,
+    /// Absent where there is no instanton.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_instanton_probability: Option<f64>,
     /// The two levels that `N(E)` is interpolated between. Absent at a level, and for a sum over
     /// the angular momenta.
     #[serde(skip_serializing_if = "Option::is_none")]

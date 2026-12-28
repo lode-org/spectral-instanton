@@ -14,26 +14,21 @@
 //! The error of a level is the difference to the same with every second sample and twice the step.
 //! It shows a curve that has too few samples and a function that has too few steps.
 //!
-//! Between two levels the bond has no state. The amplitude there is that of the one crossing in
-//! [`super`], corrected by what it misses at the two levels.
+//! Between two levels the bond has no state. See [`moved_wall`] for the rate there.
 //!
 //! The coupling is the same at every place. Units are those of [`BondStates`]. Places count in the
 //! direction in which the bond gets longer.
-
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the rows of two atoms take it next")
-)]
 
 use std::cell::OnceCell;
 use std::f64::consts::PI;
 
 use rgsafemath_core::{exact_sum_f64, ln_certified};
 
-use super::{
-    Curve, BondStates, Level, Passage, Probability, Rules, AMPLITUDE_ERROR, AT_A_LEVEL, FLOOR,
-    LINE_ERROR,
-};
+use super::{BondStates, Curve, Level, Probability, AT_A_LEVEL, FLOOR};
+
+mod moved_wall;
+
+use moved_wall::rate_between;
 
 /// Largest distance in quanta of a sample from the curve through its neighbours. It grows with the
 /// height above the levels, where the functions are small.
@@ -51,6 +46,8 @@ const WALL: f64 = 30.0;
 /// The same up to the first sample, which has to be this much, because the wall goes on from there
 /// as its tangent.
 const DEEP: f64 = 6.0;
+/// The least of it that a function can start from. The place of the wall is a part of its error.
+const LEAST_DEEP: f64 = 1.5;
 /// The samples of the wall end at this share of the bond at the crossing.
 const CLOSEST: f64 = 0.25;
 /// Growth of the distance between two samples of the product behind those of the reactant.
@@ -80,8 +77,6 @@ const SETTLED: f64 = 1e-11;
 const LARGE: f64 = 1e100;
 /// Largest value next to the end of the samples of a normalized function that ends within them.
 const CUT: f64 = 1e-4;
-/// `z` below which the amplitude of one crossing has no zero.
-const BEFORE_A_ZERO: f64 = 1.5;
 /// Smallest relative error of an overlap. The results of two steps can be close by chance.
 const LEAST: f64 = 3e-4;
 /// Rounding error of an overlap, over the integral of the size of both functions.
@@ -102,6 +97,7 @@ pub(in super::super) enum Product {
 pub(in super::super) struct LevelRate {
     pub level: Level,
     /// Estimated error of the energy of the level.
+    #[expect(dead_code, reason = "a sum over the levels needs it")]
     pub energy_error: f64,
     pub product: Product,
     /// `int phi psi dq` with the function of the product normalized in energy. Both functions are
@@ -145,14 +141,32 @@ fn in_logarithms(weight: f64, error: f64) -> Option<Probability> {
     })
 }
 
+/// The mean of the weights of levels that have one energy at different angular momenta.
+fn mean_weight(levels: &[TurningLevel]) -> Option<Probability> {
+    let mean = |of: &dyn Fn(&LevelRate) -> f64| {
+        let parts: Vec<f64> = levels
+            .iter()
+            .map(|own| of(&own.rate) / own.change)
+            .collect();
+        let shares: Vec<f64> = levels.iter().map(|own| 1.0 / own.change).collect();
+        2.0 * PI * exact_sum_f64(&parts) / exact_sum_f64(&shares)
+    };
+    in_logarithms(mean(&LevelRate::rate), mean(&LevelRate::rate_error))
+}
+
 /// What the bond has at an energy.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a sum over the levels needs the energies")
+)]
 pub(in super::super) enum AtAnEnergy {
     /// No level: this is the lowest one, and it is higher.
     BelowTheLevels(Level),
     /// Levels, and no state of the product, which starts at this limit. The rate is zero.
     Closed { limit: f64 },
-    /// `ln(N(E) / rho(E))` for a coupling of one, which is `2 pi` times the rate.
-    Open(Probability),
+    /// `ln(N(E) / rho(E))` for a coupling of one, which is `2 pi` times the rate, and `ln rho(E)`
+    /// of the levels with this angular momentum. `None` for the mean over all of them.
+    Open(Probability, Option<f64>),
     /// No number: the samples end below this energy, or an integration did not end.
     Failed,
 }
@@ -161,19 +175,20 @@ pub(in super::super) enum AtAnEnergy {
 #[derive(Clone, Copy, Debug)]
 pub(in super::super) struct TurningLevel {
     /// Square of this angular momentum.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "a sum over the levels needs it")
+    )]
     pub square: f64,
     /// Change of the energy with `square`.
     pub change: f64,
     pub rate: LevelRate,
 }
 
-/// A level with the energy and the amplitude in quanta. The square of the amplitude is
-/// `N(E) / rho(E)`, and its sign is that of [`Passage`].
+/// A level with the energy in quanta.
 struct Signed {
     level: LevelRate,
     energy: f64,
-    amplitude: f64,
-    error: f64,
 }
 
 /// Energies and slopes of a curve at places of any distance, with cubic polynomials between them.
@@ -205,6 +220,14 @@ impl Samples {
         let i = after.clamp(1, pieces) - 1;
         let at = |i: usize| (self.places[i], [self.values[i], self.slopes[i]]);
         between(at(i), at(i + 1), place)
+    }
+
+    /// Energy and its slope, with the tangents outside.
+    fn with_tangents(&self, place: f64) -> [f64; 2] {
+        let last = self.places.len() - 1;
+        let end = place.clamp(self.places[0], self.places[last]);
+        let [value, slope, _] = self.along(end);
+        [value + slope * (place - end), slope]
     }
 }
 
@@ -262,6 +285,8 @@ pub(super) struct Steps {
     wall: Vec<f64>,
     /// Square root of the moment of inertia.
     arms: Vec<f64>,
+    /// The samples of the reactant.
+    near: Samples,
     far: Samples,
     beyond: Beyond,
     /// The length of the bond, mass-weighted, is `arm + change * place`.
@@ -273,9 +298,19 @@ pub(super) struct Steps {
 struct Turned<'a> {
     steps: &'a Steps,
     square: f64,
+    /// Steps of `reactant` and `product` before the first one of `steps`.
+    before: usize,
     reactant: Vec<f64>,
     product: Vec<f64>,
     wall: Vec<f64>,
+}
+
+/// How the product goes on before its first sample.
+#[derive(Clone, Copy)]
+enum WallEnd {
+    Tangent,
+    /// Its function is zero there.
+    Hard,
 }
 
 /// Energy of a level and its function.
@@ -548,6 +583,7 @@ impl BondStates {
     }
 
     /// The harmonic quantum of the reactant.
+    #[expect(dead_code, reason = "a sum over the levels needs it")]
     pub fn quantum(&self) -> f64 {
         self.omega
     }
@@ -596,6 +632,22 @@ impl BondStates {
             .unwrap_or(AtAnEnergy::Failed)
     }
 
+    /// What the bond has at an energy with any angular momentum. For a classical rotation the weight
+    /// is the mean of [`Self::turning_levels`].
+    pub fn at_energy_of_any_rotation(&self, energy: f64) -> AtAnEnergy {
+        let closed = self.product_limit().filter(|limit| energy <= *limit);
+        match self.turning_levels(energy) {
+            None => AtAnEnergy::Failed,
+            // The lowest level, or nothing.
+            Some(levels) if levels.is_empty() => self.at_energy(energy, 0.0),
+            Some(levels) => match closed {
+                Some(limit) => AtAnEnergy::Closed { limit },
+                None => mean_weight(&levels)
+                    .map_or(AtAnEnergy::Failed, |mean| AtAnEnergy::Open(mean, None)),
+            },
+        }
+    }
+
     fn found_at(&self, energy: f64, square: f64) -> Option<AtAnEnergy> {
         let grids = self.grids(square);
         if energy > self.highest {
@@ -626,98 +678,21 @@ impl BondStates {
                 limit: limit * self.omega,
             });
         }
-        let found = if is_at_it {
-            closest.level.log_weight()
-        } else {
-            self.between_levels(energy, square, &levels, spacing)
-        };
-        found.map(AtAnEnergy::Open)
-    }
-
-    /// The square of the amplitude between two levels, or above the only one.
-    fn between_levels(
-        &self,
-        energy: f64,
-        square: f64,
-        levels: &[Option<Signed>; 2],
-        spacing: f64,
-    ) -> Option<Probability> {
-        let rules = Rules::new()?;
-        let turned = self.turned(square);
-        let passage = |energy: f64| -> Option<Passage> {
-            let found = turned.passage(energy, &rules)?;
-            // Of the weight, with one level in every `spacing`.
-            Some(Passage {
-                amplitude: found.amplitude * spacing.sqrt(),
-                mean: found.mean * spacing.sqrt(),
-                ..found
-            })
-        };
-        let own = passage(energy)?;
-        // A closed level has no amplitude, and says nothing about the one crossing.
-        let known: Vec<(f64, &Signed, Passage)> = (levels.iter().flatten())
-            .filter(|one| one.level.product == Product::Open && one.error.is_finite())
-            .filter_map(|one| {
-                let share = 1.0 - ((one.energy - energy) / spacing).abs();
-                Some((share.max(0.0), one, passage(one.energy)?))
-            })
-            .collect();
-        let away = match &known[..] {
-            [] => return None,
-            [_] => 1.0,
-            [(share, ..), ..] => 2.0 * share.min(1.0 - share),
-        };
-        let shares = exact_sum_f64(&known.iter().map(|(share, ..)| *share).collect::<Vec<_>>());
-        let mean = |values: &[f64]| {
-            let parts = known.iter().zip(values);
-            let parts: Vec<f64> = parts.map(|((share, ..), value)| share * value).collect();
-            exact_sum_f64(&parts) / shares
-        };
-        let largest = |values: &[f64]| values.iter().fold(0.0_f64, |most, x| most.max(x.abs()));
-        let between = match levels {
-            [Some(lower), Some(upper)] => Some([lower.level.level, upper.level.level]),
-            _ => None,
-        };
-        let ratios: Vec<f64> = (known.iter())
-            .map(|(_, one, passage)| one.amplitude / passage.amplitude)
-            .collect();
-        let is_before_a_zero = known.iter().all(|(.., passage)| passage.z < BEFORE_A_ZERO);
         let scale = -ln_certified(self.omega);
-        // Far below the crossing the amplitudes of two levels differ by orders of magnitude.
-        if is_before_a_zero && own.amplitude > 0.0 && ratios.iter().all(|ratio| *ratio > 0.0) {
-            let logs: Vec<f64> = ratios.iter().map(|ratio| ln_certified(*ratio)).collect();
-            let errors: Vec<f64> = (known.iter())
-                .map(|(_, one, _)| one.error / one.amplitude.abs())
-                .collect();
-            return Some(Probability {
-                log: 2.0 * (ln_certified(own.amplitude) + mean(&logs)) + scale,
-                error: 2.0
-                    * (away * (LINE_ERROR * largest(&logs) + AMPLITUDE_ERROR) + largest(&errors)),
-                vanishes: false,
-                between,
-            });
-        }
-        let corrections: Vec<f64> = (known.iter())
-            .map(|(_, one, passage)| one.amplitude - passage.amplitude)
-            .collect();
-        let errors: Vec<f64> = known.iter().map(|(_, one, _)| one.error).collect();
-        let value = own.amplitude + mean(&corrections);
-        let line = LINE_ERROR * largest(&corrections) + AMPLITUDE_ERROR * own.mean;
-        let error = away * line + largest(&errors);
-        let found = in_logarithms(
-            value * value
-                + if value.abs() > error {
-                    0.0
-                } else {
-                    error * error / 3.0
-                },
-            (2.0 * value.abs() + error) * error,
-        )?;
-        Some(Probability {
-            log: found.log + scale,
-            between,
-            ..found
-        })
+        let (found, density) = match &levels {
+            _ if is_at_it => {
+                let density = grids[0].density(closest.level.level.number, closest.energy)?;
+                (closest.level.log_weight()?, ln_certified(density))
+            }
+            [Some(lower), Some(upper)] => {
+                let levels = [lower, upper];
+                let (row, density) = rate_between(&grids, energy, levels, self.crosses_outward())?;
+                let log = row.log + scale;
+                (Probability { log, ..row }, density)
+            }
+            _ => return None,
+        };
+        Some(AtAnEnergy::Open(found, Some(density + scale)))
     }
 
     /// Both states with this rotation, with all samples and with half of them.
@@ -757,11 +732,6 @@ impl BondStates {
                 None => (Product::Failed, 0.0, f64::INFINITY),
             }
         };
-        // [`Passage`] has the function of the level positive on the side of the crossing.
-        let crossed = self.turned(0.0);
-        let rises = (crossed.crossing())
-            .is_some_and(|at| crossed.reactant.slope(at) * self.turning[1] > 0.0);
-        let sign = if rises && number % 2 == 1 { -1.0 } else { 1.0 };
         let scale = self.omega.sqrt().recip();
         Some(Signed {
             level: LevelRate {
@@ -775,9 +745,13 @@ impl BondStates {
                 overlap_error: scale * error,
             },
             energy: found.energy,
-            amplitude: 2.0 * PI * sign * overlap,
-            error: 2.0 * PI * error,
         })
+    }
+
+    /// Whether the states cross at a bond longer than that of the minimum.
+    fn crosses_outward(&self) -> bool {
+        let still = self.turned(0.0);
+        (still.crossing()).is_some_and(|at| still.reactant.slope(at) * self.turning[1] > 0.0)
     }
 
     /// Steps of the integration between two samples of the same distance.
@@ -829,6 +803,7 @@ impl Steps {
             wall,
             arms: places.iter().map(|q| length[0] + length[1] * q).collect(),
             beyond: beyond(&far, length),
+            near: chosen(&samples.near, 0),
             far,
             length,
             omega: bond.omega,
@@ -845,6 +820,7 @@ impl Steps {
         Turned {
             steps: self,
             square,
+            before: 0,
             reactant: raised(&self.reactant),
             product: raised(&self.product),
             wall: (self.wall.iter().enumerate())
@@ -1071,52 +1047,71 @@ impl Turned<'_> {
         0.5 * self.steps.step * exact_sum_f64(&parts) / self.steps.omega
     }
 
-    /// Overlap of a level with the product and its rounding error. `None` where the integration of
-    /// the product does not end.
+    /// Overlap of a level with the product and its error from the rounding and from the wall of
+    /// the product. `None` where the integration of the product does not end.
     fn overlap(&self, bound: &Bound) -> Option<[f64; 2]> {
-        let wave = self.wave(bound.energy)?;
-        let pairs = bound.function.iter().zip(&wave);
-        let parts: Vec<f64> = pairs.map(|(level, wave)| level * wave).collect();
-        let sizes: Vec<f64> = parts.iter().map(|part| part.abs()).collect();
-        let [overlap, size] = [parts, sizes].map(|parts| self.steps.step * exact_sum_f64(&parts));
-        (overlap.is_finite() && size.is_finite()).then_some([overlap, ROUNDING * size])
+        let deep = self.behind_the_wall(bound.energy);
+        if deep < LEAST_DEEP {
+            return None;
+        }
+        let with = |end: WallEnd| {
+            let wave = self.wave(bound.energy, end)?;
+            let pairs = bound.function.iter().zip(&wave);
+            let parts: Vec<f64> = pairs.map(|(level, wave)| level * wave).collect();
+            let sizes: Vec<f64> = parts.iter().map(|part| part.abs()).collect();
+            let sums = [parts, sizes].map(|parts| self.steps.step * exact_sum_f64(&parts));
+            sums.iter().all(|sum| sum.is_finite()).then_some(sums)
+        };
+        let [overlap, size] = with(WallEnd::Tangent)?;
+        // The curve gets steeper than its tangent, and no wall is steeper than the hard one.
+        let wall = if deep < DEEP - 0.5 {
+            (with(WallEnd::Hard)?[0] - overlap).abs()
+        } else {
+            0.0
+        };
+        Some([overlap, ROUNDING * size + wall])
     }
 
-    /// The product at `energy` on the steps of the reactant, normalized in energy.
-    fn wave(&self, energy: f64) -> Option<Vec<f64>> {
-        let (step, count) = (self.steps.step, self.product.len());
-        let steepest = 12.0 * STEEPEST / (step * step);
-        let gap = |value: f64| (2.0 * (value - energy)).min(steepest);
+    /// The product before the first step, where its wall goes on as its tangent before the first
+    /// sample.
+    fn before_samples(&self, back: usize) -> f64 {
         let known = self.wall.len();
         let sampled = |back: usize| match back {
             0 => self.product[0],
             _ => self.wall[back - 1],
         };
-        // The wall goes on as its tangent before the first sample.
-        let wall = match known {
-            0 => self.product[1] - self.product[0],
-            _ => sampled(known - 1) - sampled(known),
-        } / step;
-        let before_samples = |back: usize| match back <= known {
-            true => sampled(back),
-            false => sampled(known) - wall * step * (back - known) as f64,
-        };
-        // How far the samples go behind the wall. With less the phase of the function depends on
-        // where the wall is.
-        let behind = |value: &f64| gap(*value).max(0.0).sqrt() * step;
-        let samples = self.wall.iter().rev().chain(&self.product);
-        let deep = samples.map(behind).take_while(|part| *part > 0.0);
-        if deep
-            .scan(0.0, |sum, part| {
-                *sum += part;
-                Some(*sum)
-            })
-            .all(|sum| sum < DEEP - 0.5)
-        {
-            return None;
+        if back <= known {
+            sampled(back)
+        } else {
+            sampled(known) + self.rise_of_the_wall() * (back - known) as f64
         }
+    }
+
+    /// Of the product in the step at its first sample.
+    fn rise_of_the_wall(&self) -> f64 {
+        match self.wall.len() {
+            0 => self.product[0] - self.product[1],
+            1 => self.wall[0] - self.product[0],
+            known => self.wall[known - 1] - self.wall[known - 2],
+        }
+    }
+
+    /// `int |p| dq` from the first sample of the product to its wall.
+    fn behind_the_wall(&self, energy: f64) -> f64 {
+        let samples = self.wall.iter().rev().chain(&self.product);
+        let parts = samples.map(|value| (2.0 * (value - energy)).max(0.0).sqrt() * self.steps.step);
+        parts.take_while(|part| *part > 0.0).sum()
+    }
+
+    /// The product at `energy` on the steps of the reactant, normalized in energy.
+    fn wave(&self, energy: f64, end: WallEnd) -> Option<Vec<f64>> {
+        let (step, count) = (self.steps.step, self.product.len());
+        let steepest = 12.0 * STEEPEST / (step * step);
+        let gap = |value: f64| (2.0 * (value - energy)).min(steepest);
+        let known = self.wall.len();
+        let before_samples = |back: usize| self.before_samples(back);
         let (mut back, mut decay) = (0, 0.0);
-        while decay < WALL {
+        while decay < WALL && !(matches!(end, WallEnd::Hard) && back > known) {
             let inside = gap(before_samples(back));
             decay = if inside > 0.0 {
                 decay + inside.sqrt() * step
@@ -1124,7 +1119,9 @@ impl Turned<'_> {
                 0.0
             };
             back += 1;
-            if back > MOST_STEPS || (back > known + 1 && wall >= 0.0 && inside <= 0.0) {
+            if back > MOST_STEPS
+                || (back > known + 1 && self.rise_of_the_wall() <= 0.0 && inside <= 0.0)
+            {
                 return None;
             }
         }
@@ -1159,7 +1156,8 @@ impl Turned<'_> {
     /// The function goes on from its `last` two steps to where it is `A w sin(int w^-2 dq)` with
     /// a wave number that changes slowly, and `A` is read there. `wave` is scaled with it.
     fn amplitude(&self, energy: f64, last: [[f64; 2]; 2], wave: &mut [f64]) -> Option<f64> {
-        let end = self.steps.start + (self.product.len() - 1) as f64 * self.steps.step;
+        let steps = (self.product.len() - 1 - self.before) as f64;
+        let end = self.steps.start + steps * self.steps.step;
         let (mut place, mut step) = (end, self.steps.step);
         let mut path = last.to_vec();
         for _ in 0..MOST_STEPS {
@@ -1414,7 +1412,7 @@ mod tests {
 
     fn open(row: AtAnEnergy) -> Probability {
         match row {
-            AtAnEnergy::Open(found) => found,
+            AtAnEnergy::Open(found, _) => found,
             _ => panic!("the product is open"),
         }
     }
@@ -1446,6 +1444,103 @@ mod tests {
             }
         }
         assert!(matches!(bond.at_energy(0.2, 0.0), AtAnEnergy::Failed));
+    }
+
+    /// `ln N(E)` at a coupling of 10 per cm, 0.3 and 0.6 of the way between two levels. The levels
+    /// were moved there with a hard inner wall and with a flat piece at the minimum.
+    #[test]
+    fn a_row_between_two_levels_is_that_of_a_bond_with_a_moved_wall() {
+        let exact = [
+            (0.0, 1, 0.011_101_635, [-35.250, -35.246]),
+            (0.0, 1, 0.014_896_715, [-31.019, -31.016]),
+            (0.0, 2, 0.023_659_793, [-10.826, -10.831]),
+            (0.0, 2, 0.027_362_764, [-17.115, -17.117]),
+            (0.0, 3, 0.035_849_874, [-11.329, -11.328]),
+            (12.0, 0, 0.005_289_448, [-45.608, -45.586]),
+            (12.0, 0, 0.009_031_320, [-41.075, -41.064]),
+            (12.0, 2, 0.033_753_491, [-13.902, -13.904]),
+        ];
+        for outward in [1.0, -1.0] {
+            let (bond, _) = bond(WIDE, outward);
+            for (momentum, number, energy, logs) in exact {
+                let energy = limit(&bond) + energy;
+                let row = bond.at_energy(energy, momentum * (momentum + 1.0));
+                let AtAnEnergy::Open(found, Some(density)) = row else {
+                    panic!("{number}: the product is open");
+                };
+                assert_eq!(found.between.unwrap()[0].number, number);
+                let log = found.log + density - 2.0 * (HARTREE_CM / 10.0).ln();
+                assert!(found.error < 0.05, "{number}: {}", found.error);
+                for exact in logs {
+                    let miss = (log - exact).abs();
+                    assert!(miss < found.error + 2e-3, "{number}: {log} {exact}");
+                }
+            }
+        }
+    }
+
+    /// The samples end before the wall of the product is high enough for the upper levels, and the
+    /// error has what the missing part can change. The product is an exponential, so the test knows
+    /// how it goes on.
+    #[test]
+    fn a_low_wall_is_a_part_of_the_error() {
+        let shape = [0.237_758_57, 0.855_724_2, 0.029_937_639, 0.892_591_78];
+        let (bond, _) = bond_of(shape, [NONE; 2], 1.0, 0.2);
+        let mut grids = bond.grids(0.0);
+        let fine = &mut grids[0];
+        assert!(fine.wall.is_empty());
+        let ends = [fine.bottom(), bond.highest];
+        let levels: Vec<Bound> = [9, 13, 14, 15]
+            .map(|number| fine.level(number, ends, ends[0]).unwrap())
+            .into();
+        let sampled: Vec<[f64; 2]> = levels
+            .iter()
+            .map(|level| fine.overlap(level).unwrap())
+            .collect();
+        let deep: Vec<f64> = levels
+            .iter()
+            .map(|level| fine.behind_the_wall(level.energy))
+            .collect();
+        let [first, second, third] = [0, 1, 2].map(|k| fine.product[k]);
+        let ratio = (first - second) / (second - third);
+        let (mut value, mut rise) = (first, first - second);
+        while fine.wall.len() < 200 {
+            rise *= ratio;
+            value += rise;
+            fine.wall.push(value);
+        }
+        for ((level, [found, error]), deep) in levels.iter().zip(sampled).zip(deep) {
+            let [exact, _] = fine.overlap(level).unwrap();
+            assert!(
+                (found - exact).abs() <= error + 1e-9,
+                "{found} {error} {exact}"
+            );
+            assert_eq!(deep < DEEP - 0.5, error > 1e-9, "{deep} {error}");
+        }
+    }
+
+    #[test]
+    fn the_rate_of_any_rotation_is_the_mean_of_its_levels() {
+        let (bond, _) = bond(WIDE, 1.0);
+        let energy = limit(&bond) + 0.04;
+        let levels = bond.turning_levels(energy).unwrap();
+        let [mut rate, mut sum] = [0.0; 2];
+        for own in &levels {
+            rate += own.rate.rate() / own.change;
+            sum += 1.0 / own.change;
+        }
+        let found = open(bond.at_energy_of_any_rotation(energy));
+        assert!((found.log - (2.0 * PI * rate / sum).ln()).abs() < 1e-9);
+        assert!(found.error < 1e-2);
+        let lowest = bond.level_rates(0.0).unwrap()[0].level.energy;
+        assert!(matches!(
+            bond.at_energy_of_any_rotation(0.9 * lowest),
+            AtAnEnergy::BelowTheLevels(_)
+        ));
+        assert!(matches!(
+            bond.at_energy_of_any_rotation(1.001 * lowest),
+            AtAnEnergy::Closed { .. }
+        ));
     }
 
     #[test]

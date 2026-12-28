@@ -243,7 +243,7 @@ pub(crate) fn at_crossing(
     } = &principal;
     let first = between([reactant, bridge], beta, None)
         .map(|(log, _)| log)
-        .or_else(|| log_population_rate(surfaces[1], beta));
+        .or_else(|| log_step_from_levels(surfaces[1], beta));
     let second = between([bridge, product], beta, None).map(|(log, _)| log);
     let factor = between([reactant, product], beta, product_time).and_then(|direct| {
         let mut found = over_bridge_times(&mut principal, beta, gap, NODES, direct).ok()?;
@@ -256,9 +256,10 @@ pub(crate) fn at_crossing(
     })
 }
 
-/// `ln(k Z)` of a bridge that is populated as in equilibrium and left in the thermal time, for a
-/// surface with a minimum.
-fn log_population_rate(bridge: &Local, beta: f64) -> Option<f64> {
+/// `ln(k Z)` at a coupling of 1, as from `between`, for a first step without a path. It is the
+/// golden rule `2 pi D^2 beta Z_B`: the levels of a bridge with a minimum, populated as in
+/// equilibrium, each with one level of the reactant within the thermal energy.
+fn log_step_from_levels(bridge: &Local, beta: f64) -> Option<f64> {
     let d = bridge.gradient.len();
     let curvatures = linalg::eigvalsh_values(&bridge.hessian, d).ok()?;
     if !curvatures.iter().all(|curvature| *curvature > 0.0) {

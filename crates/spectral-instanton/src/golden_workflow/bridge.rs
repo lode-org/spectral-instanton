@@ -486,7 +486,10 @@ impl BridgeModel {
         match model.through(beta) {
             Ok(through) => {
                 found.errors = BridgeErrors {
-                    numerical: NUMERICAL.max(through.numerical.min(UNCHECKED)),
+                    numerical: match through.numerical {
+                        Some(difference) => difference.max(NUMERICAL),
+                        None => UNCHECKED,
+                    },
                     next_order: next_order(
                         &[through.time_order, through.point_order],
                         through.beyond,
@@ -503,6 +506,11 @@ impl BridgeModel {
                 let without_orders = through.log - through.time_order - through.point_order;
                 found.effective_coupling =
                     Some(exp_certified(0.5 * (without_orders - through.log_direct)));
+                if let Some(difference) = through.numerical.filter(|one| *one > UNCHECKED) {
+                    found.reasons.push(format!(
+                        "two resolutions of the paths differ by {difference:.2} in ln k"
+                    ));
+                }
                 if through.end == End::Rises && through.left >= COMPLETE {
                     found.reasons.push(
                         "the paths with a long time on the bridge do not die out, which is the \

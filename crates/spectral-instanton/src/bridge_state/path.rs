@@ -127,8 +127,8 @@ pub(crate) struct Through {
     pub mean_time: f64,
     pub end: End,
     pub left: f64,
-    /// Change of `ln k` by the finer one of two resolutions.
-    pub numerical: f64,
+    /// Change of `ln k` between two resolutions, if the second one has a result.
+    pub numerical: Option<f64>,
     pub time_order: f64,
     pub point_order: f64,
     /// Half of the squares of the sizes of both orders.
@@ -359,10 +359,9 @@ impl<S: Surface> ThreeStates<'_, S> {
     /// The rate through the bridge with a path for each time on it.
     pub fn through(&self, beta: f64) -> Result<Through, SiError> {
         let (ring, path, gap, found) = self.integral(RESOLUTION[0], beta)?;
-        let numerical = match self.integral(RESOLUTION[1], beta) {
-            Ok((_, _, _, other)) => (other.log - found.log).abs(),
-            Err(_) => f64::INFINITY,
-        };
+        let numerical = (self.integral(RESOLUTION[1], beta).ok())
+            .map(|(_, _, _, other)| (other.log - found.log).abs())
+            .filter(|difference| difference.is_finite());
         let d = self.minimum.len();
         let paths = Paths {
             ring: &ring,

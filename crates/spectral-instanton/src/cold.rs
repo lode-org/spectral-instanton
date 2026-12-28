@@ -10266,6 +10266,8 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
             shift_before,
             rough_step_limit(tol),
         )? {
+            let beyond = TAIL_BEHIND_A_JUMP;
+            corrected = machine.take_tail(corrected, lifted, fine, shift, beyond, tol, false)?;
             break;
         }
         shift_before = shift;
@@ -10600,7 +10602,10 @@ fn cold_ln_kappa_tangent<P: Pes>(
                     rough_step_limit(tol),
                 )?
             {
-                break Some(corrected);
+                let beyond = TAIL_BEHIND_A_JUMP;
+                break Some(
+                    machine.take_tail(corrected, lifted, fine, shift, beyond, tol, false)?,
+                );
             }
             shift_before = shift;
             doublings += 1;
@@ -11041,6 +11046,11 @@ fn march_to<P: Pes>(
     let mut overshot = false;
     let mut rung_lams: Vec<f64> = Vec::new();
     let mut last_energy = stop;
+    // The basis on which a rung ended although a jump of the force kept its
+    // residual above the target, with the shift of the doubling that led to it.
+    // The next rung starts there and would double again only to learn the same,
+    // and so reach the limit of the basis after a few rungs.
+    let mut rough_basis: Option<(usize, f64)> = None;
     let (solved_coeff, solved_count, final_local, residual_norm, contraction_diagnostic) = loop {
         // The largest useful step lands on the target along the tangent;
         // on a tangent that does not advance in λ the bound stays.
@@ -11125,7 +11135,10 @@ fn march_to<P: Pes>(
         let mut resume = false;
         let mut carried_diagnostic: Option<f64> = None;
         let mut stalled = false;
-        let mut shift_before = f64::INFINITY;
+        let mut shift_before = match rough_basis {
+            Some((basis, before)) if basis == start.k_count => before,
+            _ => f64::INFINITY,
+        };
         let corrected =
             loop {
                 let constraint = if terminal {
@@ -11270,6 +11283,13 @@ fn march_to<P: Pes>(
                         rough_step_limit(share),
                     )?
                 {
+                    if terminal {
+                        let beyond = TAIL_BEHIND_A_JUMP;
+                        break Some(
+                            machine.take_tail(c, lifted, fine, shift, beyond, share, strict)?,
+                        );
+                    }
+                    rough_basis = Some((c.point.k_count, shift_before));
                     break Some(c);
                 }
                 shift_before = shift;
@@ -34116,6 +34136,29 @@ pub(crate) mod tests {
         assert!(jacobi.at_orbit.k_count <= 384);
         let off = (jacobi.transfer.log_kappa - fine[0].log_kappa).abs();
         assert!(off < 5.0e-5, "fixed energy: {off:.2e}");
+        Ok(())
+    }
+
+    /// Each rung of the search ends on the basis of the one before. It doubled
+    /// it once more each time and reached the limit after a few rungs.
+    #[test]
+    fn a_long_search_keeps_its_basis_where_the_force_jumps() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts: CoupledWell::new(1.0).evaluate(&[0.0, 0.0], 1, 2, 0).energy[0],
+            molecule: false,
+            periodic: false,
+        };
+        let mut surface = JumpingForce {
+            well: CoupledWell::new(1.0),
+            jump: 1.0e-4,
+        };
+        let rate = cold_ln_kappa(&mut surface, &system, beta_at_pre_codata(80.0))?;
+        println!("KCOUNT {} rungs {}", rate.k_count, rate.rungs);
+        assert!(rate.rungs > 6);
+        assert!(rate.k_count <= 384, "{} cosines", rate.k_count);
         Ok(())
     }
 

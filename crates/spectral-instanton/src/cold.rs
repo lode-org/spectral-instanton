@@ -33140,6 +33140,7 @@ pub(crate) mod tests {
                 rq: Vec::new(),
                 rq_lam: Vec::new(),
                 rigid: Vec::new(),
+                rotor: None,
                 curvature: None,
                 whole: OnceCell::new(),
                 symmetry: None,

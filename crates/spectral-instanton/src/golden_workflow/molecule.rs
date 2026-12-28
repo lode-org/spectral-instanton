@@ -1755,7 +1755,7 @@ impl Molecule {
         let remedies = engines.states[0].borrow().remedies();
         engines
             .left
-            .error(beta)
+            .small_error(beta)
             .map(|error| error + onto_line)
             .map_err(|error| remedies.added_to_error(error))
     }

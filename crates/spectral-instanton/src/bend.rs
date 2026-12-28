@@ -354,6 +354,10 @@ impl Pes for Counted<'_> {
         self.pes.check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.pes.lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.pes.shorten_a_mixed_step()
     }

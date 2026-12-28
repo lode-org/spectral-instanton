@@ -58,6 +58,7 @@ pub(crate) const WRONG_STATE: &str = "Either the surface goes over to another el
 /// Steps of [`RgpotGate::checked_hessian`] after the first one, by that one.
 const OTHER_STEPS: [f64; 3] = [0.9, 1.1, 0.8];
 
+type Lengthen = Box<dyn FnMut(&[f64], &[f64]) -> Result<bool, SiError> + Send>;
 type OrbitCheck = Box<dyn FnMut(&dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> + Send>;
 
 fn geometry_key(x: &[f64]) -> Vec<u64> {
@@ -108,6 +109,7 @@ pub struct RgpotGate<F> {
     product: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     independent: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     orbit_check: Option<OrbitCheck>,
+    lengthen: Option<Lengthen>,
     mixed_step: Option<Box<dyn FnMut() -> Result<bool, SiError> + Send>>,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     batch: Option<Batch>,
@@ -144,6 +146,7 @@ where
             product: None,
             independent: None,
             orbit_check: None,
+            lengthen: None,
             mixed_step: None,
             hessian: None,
             batch: None,
@@ -215,6 +218,14 @@ where
         H: FnMut(&dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> + Send + 'static,
     {
         self.orbit_check = Some(Box::new(check));
+    }
+
+    /// Closure for [`Pes::lengthen_steps`]. A later call replaces the one stored here.
+    pub(crate) fn set_lengthen<H>(&mut self, lengthen: H)
+    where
+        H: FnMut(&[f64], &[f64]) -> Result<bool, SiError> + Send + 'static,
+    {
+        self.lengthen = Some(Box::new(lengthen));
     }
 
     /// Closure for [`Pes::shorten_a_mixed_step`]. A later call replaces the one stored here.
@@ -481,6 +492,10 @@ where
 
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         self.orbit_check.as_mut().map_or(Ok(()), |check| check(at))
+    }
+
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        (self.lengthen.as_mut()).map_or(Ok(false), |lengthen| lengthen(x, v))
     }
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {

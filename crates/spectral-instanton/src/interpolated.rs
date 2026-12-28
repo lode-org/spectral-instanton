@@ -1829,17 +1829,22 @@ mod tests {
     }
 
     #[test]
-    fn noise_above_its_limit_is_refused() {
+    fn noise_far_above_the_target_is_in_the_bar() {
         proton(|system, beta| {
-            let mut surface = Noisy {
-                well: CoupledWell::new(1.0),
-                size: 1.0e-3,
-                seed: 1,
+            let rate = |size: f64| {
+                let mut surface = Noisy {
+                    well: CoupledWell::new(1.0),
+                    size,
+                    seed: 1,
+                };
+                cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default())
+                    .expect("interpolated rate")
+                    .rate
             };
-            let refused =
-                cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default());
-            let refused = refused.expect_err("too much noise").to_string();
-            assert!(refused.contains("product_noise"), "{refused}");
+            let (quiet, noisy) = (rate(0.0), rate(1.0e-3));
+            let error = (noisy.log_kappa - quiet.log_kappa).abs();
+            assert!(error < noisy.bar, "{error:e} {:e}", noisy.bar);
+            assert!(noisy.bar > 100.0 * quiet.bar, "{:e}", noisy.bar);
         });
     }
 

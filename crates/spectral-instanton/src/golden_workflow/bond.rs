@@ -27,6 +27,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 
+use super::noise::Signs;
 use crate::crossed_lines::airy;
 use crate::quad::{gauss_legendre_rule, QuadratureRule};
 
@@ -426,6 +427,21 @@ impl BondStates {
             })
         });
         Some(2.0 * self.omega / PI * exact_sum_f64(&terms.collect::<Vec<_>>()))
+    }
+
+    /// The same samples with noise of this standard deviation on every slope.
+    pub fn with_noise(&self, slope: f64, signs: &mut Signs) -> Self {
+        let scale = slope / (self.omega * self.omega.sqrt());
+        Self {
+            curves: (self.curves.each_ref()).map(|curve| Curve {
+                slopes: (curve.slopes.iter())
+                    .map(|slope| slope + scale * signs.normal())
+                    .collect(),
+                values: curve.values.clone(),
+                ..*curve
+            }),
+            ..*self
+        }
     }
 
     /// Both states with the energy of the rotation.

@@ -12,6 +12,7 @@
 
 pub mod any_coupling;
 mod bound_to_free;
+mod bridge;
 mod correlation;
 mod crossing_point;
 mod diabatic;
@@ -47,7 +48,10 @@ use crate::workflow::{
     Provenance, Refusal,
 };
 
+pub use crate::diabatic_states::bridged::BridgedStatesConfig;
 pub use crate::diabatic_states::StatesConfig;
+pub use bridge::{BridgeConfig, BridgeErrors, BridgeRecord, BridgeSummary, BridgeSurfaceConfig};
+use bridge::Bridged;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
 use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
 use diabatic::Diabatic;
@@ -67,8 +71,12 @@ const INVERSE_CM: f64 = 4.556_335_252_912e-6;
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "weak coupling only: the rate is of second order in the coupling";
+const BRIDGE_VALIDITY: &str =
+    "weak couplings only: the rate is of second order in each of the two \
+    couplings of the bridge";
 
 const DIABATIC_ENERGIES: &str = "diabatic has rates at temperatures only; give temperatures";
+const BRIDGE_ENERGIES: &str = "bridge has rates at temperatures only; give temperatures";
 
 fn schema_version() -> u32 {
     1
@@ -145,6 +153,8 @@ pub enum ModelConfig {
         masses_amu: Vec<f64>,
         states: StatesConfig,
     },
+    /// Two states without a coupling of their own, and a third one that both couple to.
+    Bridge(BridgeConfig),
     /// A crossing point with its vibrations, its rotation and two straight lines through it.
     CrossingPoint {
         /// Mass of the coordinate that crosses. The gradients give it when it is missing.
@@ -194,6 +204,7 @@ enum Model {
     Molecule(Box<Molecule>),
     CrossingPoint(Box<StatisticalCrossing>),
     Diabatic(Box<Diabatic>),
+    Bridge(Bridged),
 }
 
 struct Lines {
@@ -210,15 +221,18 @@ impl Model {
             Self::Molecule(molecule) => molecule.modes(),
             Self::CrossingPoint(crossing) => crossing.modes(),
             Self::Diabatic(model) => model.modes(),
+            Self::Bridge(model) => model.modes(),
         }
     }
 
     /// What the energies of the configuration count from.
     fn energy_reference(&self) -> &'static str {
         match self {
-            Self::SpinBoson(_) | Self::Molecule(_) | Self::CrossingPoint(_) | Self::Diabatic(_) => {
-                "lowest vibrational level of the reactant"
-            }
+            Self::SpinBoson(_)
+            | Self::Molecule(_)
+            | Self::CrossingPoint(_)
+            | Self::Diabatic(_)
+            | Self::Bridge(_) => "lowest vibrational level of the reactant",
             Self::CrossedLines(_) => "crossing of the two lines",
         }
     }
@@ -317,14 +331,16 @@ impl ModelConfig {
             Self::Molecule { .. } => "molecule",
             Self::CrossingPoint { .. } => "crossing-point",
             Self::Diabatic { .. } => "diabatic",
+            Self::Bridge(_) => "bridge",
         }
     }
 
     /// The model and its coupling in atomic units. The file of diabatic states has a coupling
-    /// of its own, and the one here is 1. That of a potlibc surface is the one at the crossing
-    /// point.
+    /// of its own, as has a bridge, and the one here is 1. That of a potlibc surface is the one at
+    /// the crossing point.
     fn build(&self) -> Result<(Model, f64), SiError> {
         let (model, coupling_cm1) = match *self {
+            Self::Bridge(ref bridge) => return Ok((Model::Bridge(bridge.build()?), 1.0)),
             Self::Diabatic {
                 ref masses_amu,
                 states: StatesConfig::Potlibc(ref states),
@@ -483,6 +499,7 @@ impl GoldenConfig {
             // The files are read once, for the report.
             ModelConfig::Molecule { surfaces, .. } => surfaces.resolve(base),
             ModelConfig::Diabatic { states, .. } => states.resolve(base),
+            ModelConfig::Bridge(bridge) => bridge.resolve(base),
             model => {
                 model.build()?;
             }
@@ -525,6 +542,9 @@ impl GoldenConfig {
             }
             if matches!(self.model, ModelConfig::Diabatic { .. }) {
                 return Err(SiError::value(DIABATIC_ENERGIES));
+            }
+            if matches!(self.model, ModelConfig::Bridge(_)) {
+                return Err(SiError::value(BRIDGE_ENERGIES));
             }
         }
         if scales.temperatures.is_none() && scales.energies.is_none() {
@@ -587,6 +607,9 @@ pub struct GoldenReport {
     /// What the file of the diabatic states contains.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub states: Option<StatesSummary>,
+    /// The three states of a bridge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<BridgeSummary>,
     pub results: GoldenResults,
     /// Thermal rates next to rows at fixed energies.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -601,6 +624,7 @@ pub enum GoldenResults {
     Energies(Vec<EnergyRecord>),
     CrossingTemperatures(Vec<CrossingThermalRecord>),
     CrossingEnergies(Vec<CrossingEnergyRecord>),
+    BridgeTemperatures(Vec<BridgeRecord>),
 }
 
 impl GoldenResults {
@@ -610,6 +634,7 @@ impl GoldenResults {
             Self::Energies(rows) => rows.iter().all(|row| row.refusal.is_some()),
             Self::CrossingTemperatures(rows) => rows.iter().all(|row| row.refusal.is_some()),
             Self::CrossingEnergies(rows) => rows.iter().all(|row| row.refusal.is_some()),
+            Self::BridgeTemperatures(rows) => rows.iter().all(|row| row.refusal.is_some()),
         }
     }
 }
@@ -978,6 +1003,9 @@ fn thermal_rows(
         Model::Diabatic(model) => {
             GoldenResults::Temperatures(kelvin.map(|at| model.thermal_row(at)).collect())
         }
+        Model::Bridge(model) => {
+            GoldenResults::BridgeTemperatures(kelvin.map(|at| model.thermal_row(at)).collect())
+        }
         Model::CrossedLines(_) => {
             return Err(SiError::value(
                 "crossing-lines has no rate at a temperature",
@@ -1011,6 +1039,7 @@ fn energy_rows(
             GoldenResults::Energies(molecule.energy_rows(energies, coupling))
         }
         Model::Diabatic(_) => return Err(SiError::value(DIABATIC_ENERGIES)),
+        Model::Bridge(_) => return Err(SiError::value(BRIDGE_ENERGIES)),
     })
 }
 
@@ -1036,7 +1065,10 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     Ok(GoldenReport {
         schema_version: 1,
         command: "golden-rule",
-        validity: VALIDITY,
+        validity: match &model {
+            Model::Bridge(_) => BRIDGE_VALIDITY,
+            _ => VALIDITY,
+        },
         system: config.system.name.clone(),
         model: config.model.kind(),
         modes: model.modes(),
@@ -1044,6 +1076,7 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
         energy_reference,
         molecule: match &model {
             Model::Molecule(molecule) => Some(molecule.summary()),
+            Model::Bridge(Bridged::Molecule(bridged)) => Some(bridged.molecule().summary()),
             _ => None,
         },
         crossing_point: match &model {
@@ -1052,6 +1085,10 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
         },
         states: match &model {
             Model::Diabatic(model) => Some(model.summary()),
+            _ => None,
+        },
+        bridge: match &model {
+            Model::Bridge(model) => Some(model.summary()),
             _ => None,
         },
         results,
@@ -1140,6 +1177,10 @@ impl Table {
             GoldenResults::CrossingEnergies(rows) => (
                 crossing_point::ENERGY_COLUMNS.into(),
                 rows.iter().map(crossing_point::energy_cells).collect(),
+            ),
+            GoldenResults::BridgeTemperatures(rows) => (
+                bridge::CSV_COLUMNS.into(),
+                rows.iter().map(bridge::csv_cells).collect(),
             ),
         };
         let mut table = Self { columns, rows };

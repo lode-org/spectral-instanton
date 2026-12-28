@@ -5,6 +5,8 @@
 //! minimum often reaches several crossing points that are rearrangements of the one in the
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
+pub(super) mod third_state;
+
 use std::cell::{Cell, OnceCell, RefCell};
 use std::f64::consts::PI;
 use std::fs;

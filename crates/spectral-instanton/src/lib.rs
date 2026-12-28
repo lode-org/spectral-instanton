@@ -197,6 +197,7 @@ pub use pinned_flux::{
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
 mod diabatic_states;
+mod bridge_state;
 mod golden;
 pub mod quad;
 pub mod nonadiabatic_lobatto;

@@ -1997,8 +1997,8 @@ impl Molecule {
         }
         if factors().any(|one| one.beyond.is_some_and(|beyond| beyond.error.is_none())) {
             warnings.push(
-                "how far the instanton is from the rate is not known, because the integral over \
-                 the time was not found from paths at other times, or the later passes do not settle"
+                "how far this is from the rate with all later passes is not known, because on the \
+                 harmonic surfaces their integral over the time does not settle"
                     .to_string(),
             );
         }

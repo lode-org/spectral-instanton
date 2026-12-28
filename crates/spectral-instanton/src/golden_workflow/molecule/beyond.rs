@@ -52,22 +52,19 @@ pub(super) struct Beyond {
 }
 
 impl Beyond {
-    /// The instanton alone.
-    fn unknown(calls: SurfaceCalls) -> Self {
-        Self {
-            log: 0.0,
-            error: None,
-            returned: None,
-            settled: false,
-            apart: false,
-            deviation: None,
-            calls,
-        }
-    }
-
     pub fn is_certain(&self) -> bool {
         self.error.is_some_and(|error| error < LARGE_ERROR)
     }
+}
+
+/// The instanton alone can be wrong by any factor, so it is no rate.
+fn no_time_integral() -> NoResult {
+    NoResult::new(
+        "no-time-integral",
+        "no path at another time on the product leads to the smallest value of the whole \
+         integrand, so the integral over the time is not known, and without it the rate of the \
+         instanton can be wrong by any factor",
+    )
 }
 
 /// The integral over the time of quadratic surfaces that turn.
@@ -173,7 +170,7 @@ impl Channel<'_> {
         let log_coupling = ln_certified(coupling.abs());
         let mut calls = SurfaceCalls::default();
         let Some(first) = Lifted::of_path(path, 0.0, beta, log_coupling) else {
-            return Ok(Beyond::unknown(calls));
+            return Err(no_time_integral());
         };
         let fixed = self.fixed_correlation(beta);
         // The whole integral of the surfaces themselves, where it belongs to this path.
@@ -265,7 +262,7 @@ impl Channel<'_> {
             });
         }
         let Some(found) = found else {
-            return Ok(Beyond::unknown(calls));
+            return Err(no_time_integral());
         };
         let numerical = found.error + change + left;
         let log = found.log - first.log;
@@ -301,13 +298,13 @@ impl Channel<'_> {
             });
         }
         let (Some(carried), Some((correlation, time))) = (carried(points), own) else {
-            return Ok(Beyond::unknown(calls));
+            return Err(no_time_integral());
         };
         // The files do not say how the second order turns, so the difference is a part of the
         // error.
         let still = Carried::new(correlation, *time, None);
         let Some((still, fixed)) = still.and_then(|still| Some((still.log()?, still))) else {
-            return Ok(Beyond::unknown(calls));
+            return Err(no_time_integral());
         };
         let rigid = log_rigid_factor(self.split.modes, self.split.log_det, beta);
         let turned = (found.log - still - rigid).abs();

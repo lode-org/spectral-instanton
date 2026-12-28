@@ -56,7 +56,7 @@ use crate::nonadiabatic_lobatto::{
     minimum_offset, na_tst_and_wc_rate, per_root_mass, raised_by_noise, reactant_partition,
     rigid_part, row_major, CrossingPoint, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate,
     LobattoGoldenSeed, NaTstWcRate, NearbyHessians, PathCurvatureOptions, PlacedHessian,
-    ReactantCheck, ReactantWell, RigidSplit, RIGID_FORCE,
+    ReactantCheck, ReactantWell, RefusedPaths, RigidSplit, RIGID_FORCE,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
@@ -3448,6 +3448,8 @@ pub(super) struct Channel<'a> {
     nearby: RefCell<NearbyHessians>,
     /// The last temperature, as `beta`, whose first path was not the lowest one.
     second: RefCell<Option<(f64, SecondPath)>>,
+    /// Paths of the engines that have unstable fluctuations.
+    refused: RefCell<RefusedPaths>,
 }
 
 /// What came of a path that is not the lowest one.
@@ -3653,6 +3655,7 @@ impl<'a> Channel<'a> {
                 }]
             })),
             second: RefCell::new(None),
+            refused: RefCell::default(),
         })
     }
 
@@ -4438,6 +4441,7 @@ impl<'a> Channel<'a> {
                     &PATH_HESSIANS,
                     &mut self.nearby.borrow_mut(),
                     GRADIENT_ERROR,
+                    &mut self.refused.borrow_mut(),
                     thorough,
                 );
                 if near_seed && found.is_err() {
@@ -4448,6 +4452,7 @@ impl<'a> Channel<'a> {
                         &PATH_HESSIANS,
                         &mut self.nearby.borrow_mut(),
                         GRADIENT_ERROR,
+                        &mut self.refused.borrow_mut(),
                         thorough,
                     )
                 } else {
@@ -4851,6 +4856,10 @@ impl ThermalPaths for Channel<'_> {
         }
         let same = |last: &Option<(f64, Start)>| matches!(last, Some((known, _)) if *known == beta);
         let mut checked = same(&self.last.borrow());
+        if let Some(refusal) = self.refused.borrow().settled(beta) {
+            return Err(refusal);
+        }
+        self.refused.borrow_mut().begin();
         let last = self.next_start(beta);
         let first = || self.solve(self.first_start(beta), beta, coupling, options);
         let alone = last.is_none();
@@ -4861,6 +4870,11 @@ impl ThermalPaths for Channel<'_> {
             }),
             None => first(),
         };
+        if let Err(refusal) = &found {
+            if self.refused.borrow_mut().settle(beta, refusal) {
+                return found;
+            }
+        }
         // A first path that is hard to find from the crossing point is close to one at a
         // higher temperature.
         if alone && found.is_err() {
@@ -4885,6 +4899,10 @@ impl ThermalPaths for Channel<'_> {
         }
         self.require_symmetry(&found)?;
         Ok(found)
+    }
+
+    fn is_settled(&self, beta: f64) -> bool {
+        self.refused.borrow().settled(beta).is_some()
     }
 
     fn log_internal_flux(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {

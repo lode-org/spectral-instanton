@@ -1512,7 +1512,7 @@ At low temperature the path stays at the minimum for most of the time and leaves
 
 At 30 K and 100 kcal/mol six elements give an =ln_rate_error= of $1.3 \times 10^{-4}$. At 40 K and 120 kcal/mol it is $1.2 \times 10^{-5}$. The instanton itself is 4.7 % and 3.9 % above the exact rate there.
 
-A row without a rate on the largest mesh is refused, and =refusal= says how many elements were tried and why the last path did not count. With six modes and 10 kcal/mol this happens at 1 K. The row keeps the exact and the classical rate.
+A row without a rate on the largest mesh is refused, and =refusal= says how many elements were tried and why the last path did not count. A path of a molecule that has an unstable fluctuation is remembered. When every search on a finer mesh comes back to it, the row is refused at once, because more elements give the same path. Another path that counts still gives the rate. With six modes and 10 kcal/mol this happens at 1 K. The row keeps the exact and the classical rate.
 
 * Distance to the exact rate
 The instanton takes the correlation function for a Gaussian in real time. In the example this is good to 10 %, also in the inverted regime where the driving force $\epsilon$ is above the reorganization energy $\lambda$. In a bath with stiffer modes or a smaller $\lambda$ it is not. There the product takes up the energy in quanta of the stiff modes. The exact rate therefore rises and falls with $\epsilon$, and the instanton only falls. With $\lambda = 25$ kcal/mol and =cutoff_cm1 = 1000.0= at 300 K:

@@ -121,51 +121,63 @@ fn an_atom_next_to_the_line_changes_no_rate() {
     }
 }
 
-#[test]
-fn an_almost_linear_molecule_says_how_it_was_counted() {
-    let place = |atom: usize, [x, y, z]: [f64; 3]| [x + if atom == 1 { 1e-4 } else { 0.0 }, y, z];
-    let found = run("almost", THERMAL, &place);
-    assert_eq!(found["modes"], 3);
-    let warning = first(&found)["warning"].as_str().unwrap();
-    for part in [
-        "e-5 bohr in the reactant minimum and",
-        "e-5 bohr in the crossing point",
-        "almost linear",
-    ] {
-        assert!(warning.contains(part), "{warning}");
+/// `found` has the rates of `straight` within its errors, and says which structures were moved.
+fn has_the_rates_of_the_line(found: &Value, straight: &Value, moved: [Option<f64>; 2]) {
+    assert_eq!(found["modes"], 4);
+    let rows = |report: &Value| report["results"].as_array().unwrap().clone();
+    let rate = |row: &Value| {
+        row["rate_per_s"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{row}"))
+    };
+    for (row, expected) in rows(found).iter().zip(&rows(straight)) {
+        let off = (rate(row) / rate(expected)).ln().abs();
+        let error = row["ln_rate_error"].as_f64().unwrap();
+        assert!(off < error && off < 1e-3, "{off} {error}");
+        assert_eq!(row["status"], expected["status"], "{row}");
+        assert_eq!(row["warning"], expected["warning"]);
+        assert!(expected["channels"][0]["moved_onto_line"].is_null());
+        for (name, distance) in ["reactant", "crossing"].into_iter().zip(moved) {
+            let place = &row["channels"][0]["moved_onto_line"][name];
+            let said = place["distance_bohr"].as_f64();
+            match (said, distance) {
+                (Some(said), Some(distance)) => {
+                    assert!(said > 0.3 * distance && said < distance, "{said}");
+                    assert!(place["ln_error"].as_f64().unwrap() <= error, "{place}");
+                }
+                (said, distance) => assert_eq!(said, distance),
+            }
+        }
     }
-    assert!(
-        warning.contains("counted as bent, with 3 rotations"),
-        "{warning}"
-    );
+}
+
+const DOWN_TO_THE_COLD: &str = "temperatures = [1000.0, 300.0, 150.0]";
+
+/// The bends of the two states differ, so a bend that is counted as a turn shows in the cold.
+#[test]
+fn an_almost_linear_molecule_is_put_onto_its_line() {
+    let straight = run("cold", DOWN_TO_THE_COLD, &|_, x| x);
+    let place = |atom: usize, [x, y, z]: [f64; 3]| [x + if atom == 1 { 1e-4 } else { 0.0 }, y, z];
+    let found = run("almost", DOWN_TO_THE_COLD, &place);
+    has_the_rates_of_the_line(&found, &straight, [Some(1e-4); 2]);
 }
 
 /// The minimum has more decimals than the crossing point.
 #[test]
-fn a_linear_minimum_with_a_bent_crossing_point_is_refused_with_the_reason() {
+fn a_crossing_point_off_the_line_of_a_linear_minimum_is_put_onto_it() {
+    let straight = run("cold-too", DOWN_TO_THE_COLD, &|_, x| x);
     let place = |atom: usize, [x, y, z]: [f64; 3]| {
         [x + if atom == 1 && z > 0.0 { 1e-3 } else { 0.0 }, y, z]
     };
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("linear-mixed");
-    run("mixed", THERMAL, &place);
-    let straight = state(0.0, false, &|_, x| x).to_string();
-    std::fs::write(folder.join("minimum.json"), straight).unwrap();
+    run("mixed", DOWN_TO_THE_COLD, &place);
+    let minimum = state(0.0, false, &|_, x| x).to_string();
+    std::fs::write(folder.join("minimum.json"), minimum).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("golden-rule")
         .arg(folder.join("linear.toml"))
         .output()
         .unwrap();
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let row = first(&report);
-    assert_eq!(row["status"], "refused");
-    let warning = row["warning"].as_str().unwrap();
-    assert!(
-        warning.contains("bohr in the crossing point. This is almost linear"),
-        "{warning}"
-    );
-    let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("give its coordinates with six decimals"),
-        "{reason}"
-    );
+    let found: Value = serde_json::from_slice(&output.stdout).unwrap();
+    has_the_rates_of_the_line(&found, &straight, [None, Some(1e-3)]);
 }

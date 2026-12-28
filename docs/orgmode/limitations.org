@@ -244,6 +244,8 @@ A linear molecule has two rotations, and one vibration more than a bent one. The
 
 The first limit is what a file with six decimals in ångström needs: rounding moves an atom by up to 1.6e-6 bohr, and the best line can leave one atom of a long chain up to three times as far away. The masses do not count, and neither does the distance from the origin. At the second limit a molecule like water has an angle of about 179 degrees.
 
+=golden-rule= asks the Hessian too: a structure whose two curvatures across the line agree to 1 % is linear at any distance. It goes onto its line, and the row has =moved_onto_line= in place of the warning.
+
 The warning names the distance. When the molecule is really linear, its rate is wrong: the third rotation takes the place of a bend. Give the coordinates with six decimals, or put the atoms on one line. When it is really bent by this little, it turns about its long axis so easily that a rigid rotor is a poor model in either count.
 
 Noise in the forces bends a linear molecule by more than the first limit: with 3e-6 hartree/bohr the saddle of H + H_2 ends about 1e-3 bohr off its line. The commands therefore measure how far noise moves the atoms. On a line the force across it is zero by symmetry, so what the engine gives there is noise, and the curvature of the bend turns it into a distance.

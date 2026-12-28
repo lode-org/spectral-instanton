@@ -3055,16 +3055,24 @@ fn run_rows<P: Pes>(
             let started = Instant::now();
             let kelvin = effective_temperature(config, row.temperature_k);
             let beta = 1.0 / (KB_DEFAULT * kelvin);
-            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
-                crate::bend::estimated_shift(pes, &system, beta, &orbit, &mut saddle_hessian)
-            });
-            row.bend_estimate = Some(BendEstimate {
-                shift: shift.as_ref().ok().copied(),
-                bar: None,
-                evaluations,
-                refusal: shift.err().map(|error| error.to_string()),
-            });
-            if crossover::needs_bend(row) {
+            let is_soft = crossover::over_bend(row).is_some();
+            if !is_soft {
+                let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                    crate::bend::estimated_shift(pes, &system, beta, &orbit, &mut saddle_hessian)
+                });
+                row.bend_estimate = Some(BendEstimate {
+                    shift: shift.as_ref().ok().copied(),
+                    bar: None,
+                    evaluations,
+                    refusal: shift.err().map(|error| error.to_string()),
+                });
+            }
+            let needed = if is_soft {
+                crossover::needs_bend_along_orbit(row)
+            } else {
+                crossover::needs_bend(row)
+            };
+            if needed {
                 let before = monitor(pes);
                 integrate_bend(
                     pes,

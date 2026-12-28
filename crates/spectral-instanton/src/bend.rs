@@ -116,6 +116,20 @@ const REST_RAYS: [[f64; 2]; 4] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.
 /// bend has fallen by one natural logarithm. The second is twice the first.
 const FIRST_ORDER_STEPS: [f64; 2] = [0.25, 0.5];
 
+/// Largest `β_N ω` of the stiffest saddle mode on the ring of [`SaddleBend::along`],
+/// which is doubled once.
+const CENTROID_STEP: f64 = 0.9;
+/// Largest difference between the two directions of a bend, over their mean, on an
+/// orbit that counts as straight.
+const EVEN_BEND: f64 = 1e-2;
+/// Bends of [`SaddleBend::held`] on each ray.
+pub(crate) const HELD_BENDS: usize = 5;
+/// Two opposite rays of [`SaddleBend::held`]. The third harmonic of the direction
+/// drops out of their mean.
+const HELD_RAYS: [[f64; 2]; 2] = [[1.0, 0.0], [-1.0, 0.0]];
+/// Least part of the distance `β/β_c - 1` of the straight orbit that a bent one has.
+const LEAST_HELD: f64 = 0.5;
+
 /// Discretization of the bend integral.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -602,6 +616,9 @@ struct Weight {
     log_prefactor: f64,
     /// Negative modes among those outside the border, even and odd.
     index: (usize, usize),
+    /// Curvature along the barrier of a molecule at rest, in atomic units of a
+    /// squared frequency. Not a number for a ring.
+    barrier: f64,
 }
 
 impl Weight {
@@ -987,6 +1004,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             action,
             log_prefactor,
             index,
+            barrier: f64::NAN,
         })
     }
 
@@ -1044,6 +1062,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             action,
             log_prefactor,
             index: (negative, 0),
+            barrier: values[0],
         })
     }
 
@@ -1073,6 +1092,7 @@ impl<'p, P: Pes> Ring<'p, P> {
                 action: 0.0,
                 log_prefactor: 0.0,
                 index: (1, 0),
+                barrier: f64::NAN,
             },
         };
         frame.centre = self.weight(&frame.y, &frame, true)?;
@@ -1313,6 +1333,10 @@ impl Held {
         &self.trail[self.trail.len() - 1].1
     }
 
+    fn radius(&self) -> f64 {
+        self.trail[self.trail.len() - 1].0
+    }
+
     /// Lagrange extrapolation of the trail.
     fn predict(&self, r: f64) -> Vec<f64> {
         let mut out = vec![0.0; self.ring().len()];
@@ -1396,6 +1420,22 @@ impl<P: Pes> Ray<'_, '_, P> {
         radius: f64,
         orders: [usize; N],
     ) -> Result<[f64; N], SiError> {
+        let mut sums = [0.0; N];
+        self.at_nodes(radius, orders, |ray, held, w, which| {
+            sums[which] += w * ray.log_weight(held)?.exp();
+            Ok(())
+        })?;
+        Ok(sums.map(f64::ln))
+    }
+
+    /// Calls `take` with the ring at every node of [`Self::integrate`], the
+    /// weight of the node and the place of its rule in `orders`.
+    fn at_nodes<const N: usize>(
+        &mut self,
+        radius: f64,
+        orders: [usize; N],
+        mut take: impl FnMut(&mut Self, &Held, f64, usize) -> Result<(), SiError>,
+    ) -> Result<(), SiError> {
         let mut nodes = Vec::new();
         for (which, &order) in orders.iter().enumerate() {
             let rule = gauss_jacobi_rule(order, 0.0, 1.0)?;
@@ -1408,16 +1448,38 @@ impl<P: Pes> Ray<'_, '_, P> {
         // another ring.
         self.ring.kept = None;
         let mut held = Held::start(self.frame);
-        let mut sums = [0.0; N];
         for (r, w, which) in nodes {
             held = self.follow(held, r)?;
-            sums[which] += w * self.log_weight(&held)?.exp();
+            take(self, &held, w, which)?;
         }
-        Ok(sums.map(f64::ln))
+        Ok(())
+    }
+
+    /// [`Self::log_weight`] of a molecule at rest, and the frequency over the
+    /// barrier over that at the saddle.
+    fn log_weight_at_rest(&mut self, held: &Held) -> Result<(f64, f64), SiError> {
+        let weight = self.ring.weight(held.ring(), self.frame, true)?;
+        weight.require_index_one()?;
+        let softer = weight.barrier / self.frame.centre.barrier;
+        if !(softer > 0.0) {
+            return Err(SiError::runtime(
+                "the barrier vanishes where the bend is large",
+            ));
+        }
+        Ok((weight.over(&self.frame.centre), softer.sqrt()))
     }
 
     /// [`end_of`] the integrand on this ray.
     fn end(&mut self, fall: f64) -> Result<End, SiError> {
+        self.end_with(fall, Self::log_weight)
+    }
+
+    /// [`Self::end`] for another logarithm of the integrand.
+    fn end_with(
+        &mut self,
+        fall: f64,
+        mut log_weight: impl FnMut(&mut Self, &Held) -> Result<f64, SiError>,
+    ) -> Result<End, SiError> {
         let across: Vec<f64> = self
             .frame
             .plane
@@ -1430,7 +1492,7 @@ impl<P: Pes> Ray<'_, '_, P> {
         self.ring.kept = None;
         end_of(Held::start(self.frame), unit, fall, |from, r| {
             let held = self.follow(from.clone(), r)?;
-            let here = r.ln() + self.log_weight(&held)?;
+            let here = r.ln() + log_weight(self, &held)?;
             Ok((held, here))
         })
     }
@@ -1789,6 +1851,370 @@ pub(crate) fn first_order_at_rest<P: Pes>(
         change.abs() + noise,
         [ring.hvps, ring.forces],
     ))
+}
+
+/// The bend at the saddle, for a rate that holds it straight and integrates over it.
+#[derive(Clone, Debug)]
+pub(crate) struct SaddleBend {
+    /// The two directions in mass-weighted coordinates, in columns.
+    plane: Vec<f64>,
+    /// Curvature of the bend, in atomic units of a squared frequency.
+    pub curvature: f64,
+}
+
+impl SaddleBend {
+    /// The bend does not depend on `beta`, which only sets the scale of the steps.
+    pub(crate) fn new<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+    ) -> Result<Self, SiError> {
+        require_molecule(system)?;
+        let mut ring = Ring::new(pes, system, beta, 1);
+        let (frame, curvature) = rest_frame(&mut ring, system)?;
+        Ok(Self {
+            plane: frame.plane,
+            curvature: curvature / beta,
+        })
+    }
+
+    /// Curvature of the action of the straight `orbit` along the mean of the bend
+    /// over the imaginary time, with every other mode relaxed, over the one at the
+    /// saddle. It is negative where the orbit is unstable against the bend. The second
+    /// number is its error.
+    pub(crate) fn along<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        stiffest: f64,
+        orbit: &Orbit,
+    ) -> Result<(f64, f64), SiError> {
+        let mut n = 16;
+        while beta * stiffest > CENTROID_STEP * (2 * n) as f64 {
+            n *= 2;
+        }
+        let mut at = |n: usize| -> Result<f64, SiError> {
+            let mut ring = Ring::new(pes, system, beta, n);
+            let mut start = Vec::with_capacity(n * ring.d);
+            for j in 0..n {
+                let x = orbit.at(PI * (j as f64 + 0.5) / n as f64)?;
+                start.extend(x.iter().zip(&ring.root).map(|(x, r)| x * r));
+            }
+            let y = ring.relax(start)?;
+            let rigid = orthonormal(&ring.generators(&y), RIGID)?;
+            let blocks = ring.blocks(&y)?;
+            let sector = ring.sector(&blocks, -1.0, &rigid, RIGID);
+            let factor = sector.factor()?;
+            // The mean of the bend is all that may be unstable. Lower down the bend also
+            // loses its first vibration in imaginary time, which nothing here holds.
+            let velocity = orthonormal(&ring.velocity(&y), 1)?;
+            let odd = ring.sector(&blocks, 1.0, &velocity, 1).factor()?;
+            if factor.negative > RIGID + 3 || odd.negative != 1 {
+                return Err(SiError::runtime(
+                    "more than the mean of the bend is unstable on the orbit",
+                ));
+            }
+            let mut answers = [0.0; 3];
+            for which in 0..2 {
+                let push: Vec<f64> = (self.plane.repeat(n).chunks_exact(2))
+                    .map(|row| row[which] / (n as f64).sqrt())
+                    .collect();
+                let (moved, _) = sector.solve(&factor, &push, &[0.0; RIGID]);
+                for moved in moved.chunks_exact(ring.d) {
+                    for (row, m) in self.plane.chunks_exact(2).zip(moved) {
+                        let share = m / (n as f64).sqrt();
+                        answers[which] += share * row[which];
+                        if which == 0 {
+                            answers[2] += share * row[1];
+                        }
+                    }
+                }
+            }
+            let [first, second, mixed] = answers;
+            let mean = 0.5 * (first + second);
+            if !((first - second).abs().max(mixed.abs()) < EVEN_BEND * mean.abs()) {
+                return Err(SiError::runtime(
+                    "the orbit is not straight: its bend is not the same in both directions",
+                ));
+            }
+            Ok(1.0 / (mean * self.curvature))
+        };
+        let (coarse, fine) = (at(n)?, at(2 * n)?);
+        let change = (fine - coarse) * RICHARDSON;
+        Ok((fine + change, change.abs()))
+    }
+
+    /// How the action gap and `h` of the straight `orbit` at `β/β_c = ratio` change where
+    /// the mean of the bend is held away from zero. `h` is that of the straight orbit.
+    pub(crate) fn held<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        (beta, ratio, h): (f64, f64, f64),
+        stiffest: f64,
+        orbit: &Orbit,
+    ) -> Result<HeldBends, SiError> {
+        let mut rest = Ring::new(pes, system, beta, 1);
+        let start = (system.x_ts.iter().zip(&rest.root)).map(|(x, r)| x * r);
+        let y = rest.relax(start.collect())?;
+        let frame = rest.frame(y, self.plane.clone())?;
+        let mut radius = f64::INFINITY;
+        for direction in HELD_RAYS {
+            let mut ray = Ray {
+                ring: &mut rest,
+                frame: &frame,
+                direction,
+            };
+            let end = ray.end_with(REST_FALL, |ray, held| Ok(ray.log_weight_at_rest(held)?.0))?;
+            radius = radius.min(end.radius);
+        }
+        // Energy, prefactor and `β/β_c` of the saddle at each bend.
+        let mut at_rest = Vec::new();
+        let enough = |own: f64| own - 1.0 >= LEAST_HELD * (ratio - 1.0);
+        loop {
+            at_rest.clear();
+            for direction in HELD_RAYS {
+                rest.kept = None;
+                let mut held = Held::start(&frame);
+                for r in HeldBends::radii(radius) {
+                    let mut ray = Ray {
+                        ring: &mut rest,
+                        frame: &frame,
+                        direction,
+                    };
+                    held = ray.follow(held, r)?;
+                    let (_, faster) = ray.log_weight_at_rest(&held)?;
+                    let weight = rest.weight(held.ring(), &frame, true)?;
+                    at_rest.push((
+                        weight.action - frame.centre.action,
+                        weight.log_prefactor - frame.centre.log_prefactor,
+                        ratio * faster,
+                    ));
+                }
+            }
+            if at_rest.iter().all(|(.., own)| enough(*own)) {
+                break;
+            }
+            // A barrier that widens with the bend has no orbit at a strong one.
+            radius *= 0.8;
+        }
+
+        let mut n = 16;
+        while beta * stiffest > CENTROID_STEP * (2 * n) as f64 {
+            n *= 2;
+        }
+        let mut on_rings = |n: usize| -> Result<Vec<[f64; 2]>, SiError> {
+            let mut ring = Ring::new(pes, system, beta, n);
+            let mut start = Vec::with_capacity(n * ring.d);
+            for j in 0..n {
+                let x = orbit.at(PI * (j as f64 + 0.5) / n as f64)?;
+                start.extend(x.iter().zip(&ring.root).map(|(x, r)| x * r));
+            }
+            let y = ring.relax(start)?;
+            let unit = 1.0 / (n as f64).sqrt();
+            let plane = self.plane.repeat(n).iter().map(|v| v * unit).collect();
+            let frame = ring.frame(y, plane)?;
+            let ln_gap = |gap: f64, own: f64| (gap * own).ln() - 2.0 * (own - 1.0).ln();
+            let straight = ln_gap(-frame.centre.action, ratio);
+            let mut out = vec![[0.0; 2]; HELD_BENDS];
+            let mut bent = at_rest.iter();
+            for direction in HELD_RAYS {
+                ring.kept = None;
+                let mut held = Held::start(&frame);
+                for (r, out) in HeldBends::radii(radius).into_iter().zip(&mut out) {
+                    let mut ray = Ray {
+                        ring: &mut ring,
+                        frame: &frame,
+                        direction,
+                    };
+                    held = ray.follow(held, r / unit)?;
+                    let weight = ring.weight(held.ring(), &frame, true)?;
+                    weight.require_index_one()?;
+                    let Some((energy, prefactor, own)) = bent.next() else {
+                        return Err(SiError::runtime("a held bend has no saddle"));
+                    };
+                    let ln_a = ln_gap(energy - weight.action, *own) - straight;
+                    let rest = weight.log_prefactor - frame.centre.log_prefactor - prefactor;
+                    let slope = rest - 0.5 * (ln_a - (own / ratio).ln()) + (ratio - 1.0) * h;
+                    out[0] += ln_a / HELD_RAYS.len() as f64;
+                    out[1] += (slope / (own - 1.0) - h) / HELD_RAYS.len() as f64;
+                }
+            }
+            Ok(out)
+        };
+        let (coarse, mut changes) = (on_rings(n)?, on_rings(2 * n)?);
+        let mut beads = coarse;
+        for (fine, beads) in changes.iter_mut().zip(&mut beads) {
+            for (fine, beads) in fine.iter_mut().zip(beads) {
+                *beads = (*fine - *beads) * RICHARDSON;
+                *fine += *beads;
+            }
+        }
+        if changes.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(SiError::runtime(
+                "a ring with a held bend lies above the barrier",
+            ));
+        }
+        Ok(HeldBends {
+            radius,
+            squares: HeldBends::radii(1.0).map(|x| x * x).to_vec(),
+            changes,
+            beads,
+        })
+    }
+}
+
+/// How `ln A` and `h` of an orbit change with its bend.
+#[derive(Clone, Debug)]
+pub(crate) struct HeldBends {
+    /// The largest bend, in mass-weighted coordinates.
+    radius: f64,
+    /// Squares of the other bends over the largest one.
+    squares: Vec<f64>,
+    changes: Vec<[f64; 2]>,
+    /// What the step to an infinite number of beads added to the changes.
+    beads: Vec<[f64; 2]>,
+}
+
+impl HeldBends {
+    /// Chebyshev points, for a polynomial in the square of the bend.
+    fn radii(radius: f64) -> [f64; HELD_BENDS] {
+        std::array::from_fn(|k| radius * (0.5 * PI * (k + 1) as f64 / HELD_BENDS as f64).sin())
+    }
+
+    /// The changes at the bend `r`, zero for the straight molecule. Past the largest
+    /// bend they stay as they are there.
+    pub(crate) fn at(&self, r: f64) -> [f64; 2] {
+        let u = (r / self.radius).min(1.0).powi(2);
+        let nodes = &self.squares;
+        let mut sums = [0.0; 2];
+        for (k, changes) in self.changes.iter().enumerate() {
+            let mut share = u / nodes[k];
+            for (_, other) in nodes.iter().enumerate().filter(|(j, _)| *j != k) {
+                share *= (u - other) / (nodes[k] - other);
+            }
+            for (sum, change) in sums.iter_mut().zip(changes) {
+                *sum += share * change;
+            }
+        }
+        sums
+    }
+
+    /// The changes of the finer ring alone.
+    pub(crate) fn on_beads(&self) -> Self {
+        let mut own = self.clone();
+        for (change, beads) in own.changes.iter_mut().zip(&self.beads) {
+            for (change, beads) in change.iter_mut().zip(beads) {
+                *change -= beads;
+            }
+        }
+        own
+    }
+
+    /// The changes without one of the bends, which differ by as much as that bend is
+    /// off a smooth line through the others. The largest one stays.
+    pub(crate) fn without(&self, bend: usize) -> Self {
+        let mut own = self.clone();
+        own.squares.remove(bend);
+        own.changes.remove(bend);
+        own.beads.remove(bend);
+        own
+    }
+}
+
+/// A point of the integral over the bend of a molecule at rest.
+#[derive(Clone, Copy, Debug)]
+struct RestNode {
+    weight: f64,
+    /// Which order of the radial rule it belongs to.
+    rule: usize,
+    /// Logarithm of the density over that of the straight molecule.
+    ln_density: f64,
+    /// The bend, in mass-weighted coordinates.
+    bend: f64,
+    /// Frequency over the barrier over that at the saddle.
+    faster: f64,
+}
+
+/// The integral over the bend of a molecule at rest, whose barrier changes with it.
+#[derive(Clone, Debug)]
+pub(crate) struct RestIntegral {
+    nodes: Vec<RestNode>,
+    /// The integral of a harmonic bend.
+    harmonic: f64,
+    /// The integral past the ends of the rays.
+    beyond: f64,
+}
+
+impl RestIntegral {
+    /// `ln_factor` is the logarithm of the part of the rate that depends on the
+    /// barrier, by the bend and the frequency over the barrier over that at the saddle.
+    /// It decides where the integral ends.
+    pub(crate) fn new<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        ln_factor: impl Fn(f64, f64) -> Result<f64, SiError>,
+    ) -> Result<Self, SiError> {
+        require_molecule(system)?;
+        let straight = ln_factor(0.0, 1.0)?;
+        let mut ring = Ring::new(pes, system, beta, 1);
+        let (frame, curvature) = rest_frame(&mut ring, system)?;
+        let mut nodes = Vec::new();
+        let mut beyond = 0.0;
+        for direction in REST_RAYS {
+            let mut ray = Ray {
+                ring: &mut ring,
+                frame: &frame,
+                direction,
+            };
+            let end = ray.end_with(REST_FALL, |ray, held| {
+                let (ln_density, faster) = ray.log_weight_at_rest(held)?;
+                Ok(ln_density + ln_factor(held.radius(), faster)? - straight)
+            })?;
+            beyond += end.beyond.exp();
+            ray.at_nodes(end.radius, REST_ORDERS, |ray, held, weight, rule| {
+                let (ln_density, faster) = ray.log_weight_at_rest(held)?;
+                nodes.push(RestNode {
+                    weight,
+                    rule,
+                    ln_density,
+                    bend: held.radius(),
+                    faster,
+                });
+                Ok(())
+            })?;
+        }
+        Ok(Self {
+            nodes,
+            harmonic: REST_RAYS.len() as f64 / curvature,
+            beyond,
+        })
+    }
+
+    /// Logarithm of the mean of the factor over the bend, over a harmonic bend. The
+    /// second number is the error of the quadrature.
+    pub(crate) fn ln_mean(
+        &self,
+        ln_factor: impl Fn(f64, f64) -> Result<f64, SiError>,
+    ) -> Result<(f64, f64), SiError> {
+        let largest = ln_factor(0.0, 1.0)?;
+        let mut sums = [0.0; 2];
+        for node in &self.nodes {
+            let ln = node.ln_density + ln_factor(node.bend, node.faster)? - largest;
+            sums[node.rule] += node.weight * ln.exp();
+        }
+        let [coarse, fine] = sums;
+        let mean = largest + (fine / self.harmonic).ln();
+        let error = (coarse / fine).ln().abs() + self.beyond / fine;
+        if !(mean + error).is_finite() {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
+            });
+        }
+        Ok((mean, error))
+    }
 }
 
 /// Rate at `temperature` integrated over the soft bend of the straight orbit,
@@ -2372,6 +2798,147 @@ mod tests {
         };
         let error = end_of((), 1.0, 10.0, |(), r| Ok(((), log(r)))).expect_err("no tail");
         assert!(error.to_string().contains("rises again"), "{error}");
+    }
+
+    /// `ln F` of the orbit at `β/β_c` times `faster`, for a barrier with `A = 9`.
+    fn ln_factor(ratio: f64, faster: f64) -> f64 {
+        let own = ratio * faster;
+        9.0 * (own - 1.0).powi(2) / own + 0.5 * (4.0 * PI * 9.0 / own).ln()
+    }
+
+    /// The bend has a mean only while its energy grows faster than the rate does by the
+    /// barrier that the bend makes thinner. The curvature of the integrand at the straight
+    /// path does not decide that.
+    #[test]
+    fn the_bend_has_no_mean_once_the_barrier_thins_too_fast() {
+        let end = |ln_faster: &dyn Fn(f64) -> f64| {
+            let ln = |r: f64| {
+                let energy = 0.5 * r * r;
+                r.ln() - energy + ln_factor(1.36, ln_faster(energy).exp()) - ln_factor(1.36, 1.0)
+            };
+            end_of((), 0.1, REST_FALL, |(), r| Ok(((), ln(r)))).map(|end| end.radius)
+        };
+        // `ω²` or `ln ω` in proportion to the energy, by `s = d ln ω / d(βV)` at the saddle.
+        let square = |s: f64| move |energy: f64| 0.5 * (2.0 * s * energy).ln_1p();
+        let exponential = |s: f64| move |energy: f64| s * energy;
+        let harmonic = end(&square(0.0)).expect("a harmonic bend");
+        let soft = end(&square(0.2)).expect("a bend that the barrier makes softer");
+        assert!(soft > 1.5 * harmonic, "{soft} {harmonic}");
+        end(&exponential(0.03)).expect("a barrier that thins slowly");
+        let error = end(&exponential(0.15)).expect_err("no mean");
+        assert!(error.to_string().contains("has no end"), "{error}");
+        // Here the curvature at the straight path is negative and the mean exists.
+        let bounded = |energy: f64| 0.5 * (0.6 * energy / (1.0 + energy)).ln_1p();
+        let slope = 9.0 * (1.36_f64.powi(2) - 1.0) / 1.36 * 0.3;
+        assert!(slope > 1.0, "{slope}");
+        end(&bounded).expect("a barrier that stops to thin");
+    }
+
+    #[test]
+    fn the_shape_of_a_bent_orbit_is_a_polynomial_up_to_the_largest_bend() {
+        let shape = |r: f64| {
+            let u = r * r;
+            [0.3 * u - 0.05 * u.powi(3), -u + 0.2 * u.powi(5)]
+        };
+        let held = held_bends(1.3, shape);
+        let close = |found: [f64; 2], wanted: [f64; 2]| {
+            let far = (found.iter().zip(wanted)).any(|(a, b)| (a - b).abs() > 1.0e-12);
+            assert!(!far, "{found:?} {wanted:?}");
+        };
+        close(held.at(0.0), [0.0; 2]);
+        for r in [0.1, 0.77, 1.25] {
+            close(held.at(r), shape(r));
+        }
+        close(held.at(4.0), shape(1.3));
+    }
+
+    fn held_bends(radius: f64, shape: impl Fn(f64) -> [f64; 2]) -> HeldBends {
+        HeldBends {
+            radius,
+            squares: HeldBends::radii(1.0).map(|x| x * x).to_vec(),
+            changes: HeldBends::radii(radius).map(shape).to_vec(),
+            beads: vec![[0.0; 2]; HELD_BENDS],
+        }
+    }
+
+    /// The shape without one bend and the one of the finer ring give the error of the
+    /// integral over the bend. A smooth shape has none.
+    #[test]
+    fn a_rough_bend_and_a_coarse_ring_move_the_shape() {
+        let smooth = held_bends(1.3, |r| [0.3 * r * r - 0.05 * r.powi(6), -r * r]);
+        let mut rough = smooth.clone();
+        rough.changes[1][0] += 0.1;
+        let bend = HeldBends::radii(1.3)[1];
+        for left_out in 0..HELD_BENDS - 1 {
+            let change = |held: &HeldBends, r: f64| held.without(left_out).at(r)[0] - held.at(r)[0];
+            for r in [0.4, bend, 1.2, 1.5] {
+                assert!(change(&smooth, r).abs() < 1.0e-12);
+            }
+            if left_out == 1 {
+                assert!((change(&rough, bend) + 0.1).abs() < 1.0e-12);
+            }
+        }
+        let mut coarse = smooth.clone();
+        coarse.beads = vec![[0.02, -0.03]; HELD_BENDS];
+        let (own, limit) = (coarse.on_beads().at(1.3), coarse.at(1.3));
+        assert!((limit[0] - own[0] - 0.02).abs() < 1.0e-12, "{own:?}");
+        assert!((limit[1] - own[1] + 0.03).abs() < 1.0e-12, "{own:?}");
+    }
+
+    /// Few points on a rough integrand give two orders that differ.
+    #[test]
+    fn a_rough_integrand_over_the_bend_has_an_error() {
+        let node = |rule: usize, bend: f64, weight: f64| RestNode {
+            weight,
+            rule,
+            ln_density: 0.0,
+            bend,
+            faster: 1.0,
+        };
+        let rest = RestIntegral {
+            nodes: vec![node(0, 0.5, 1.0), node(1, 0.3, 0.5), node(1, 0.7, 0.5)],
+            harmonic: 1.0,
+            beyond: 0.01,
+        };
+        let error = |factor: &dyn Fn(f64) -> f64| {
+            let mean = rest.ln_mean(|bend, _| Ok(factor(bend)));
+            mean.expect("a mean").1
+        };
+        assert!((error(&|_| 0.0) - 0.01).abs() < 1.0e-12);
+        assert!(error(&|bend| 0.4 * (20.0 * bend).sin()) > 0.2);
+    }
+
+    /// In the harmonic limit the mean over the bend of what the barrier frequency
+    /// changes is the softer curvature of the bend on the orbit.
+    #[test]
+    fn the_mean_over_a_harmonic_bend_is_that_of_its_softer_curvature() {
+        let rest = |rule: usize| {
+            let n = 4000;
+            let width = 40.0 / n as f64;
+            (0..n).map(move |i| {
+                let energy = width * (i as f64 + 0.5);
+                RestNode {
+                    weight: width,
+                    rule,
+                    ln_density: -energy,
+                    bend: energy.sqrt(),
+                    faster: (0.02 * energy).exp(),
+                }
+            })
+        };
+        let rest = RestIntegral {
+            nodes: rest(0).chain(rest(1)).collect(),
+            harmonic: 1.0,
+            beyond: 0.0,
+        };
+        for slope in [-8.0, 0.0, 8.0_f64] {
+            let (mean, error) = rest
+                .ln_mean(|_, faster| Ok(1.7 + slope * faster.ln()))
+                .expect("a mean");
+            let left = 1.0 - 0.02 * slope;
+            assert!((mean - 1.7 + left.ln()).abs() < 1.0e-4, "{mean} {left}");
+            assert!(error < 1.0e-12, "{error}");
+        }
     }
 
     /// Neither ray may be cut off early, in either order.

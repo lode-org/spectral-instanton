@@ -43,6 +43,7 @@ use rgsafemath_core::exact_sum_f64;
 
 mod energies;
 mod outside;
+pub(crate) mod straight;
 pub(crate) use energies::{Energies, Reach, Threshold, UNTOUCHED};
 pub(crate) use outside::Outside;
 
@@ -692,6 +693,16 @@ fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
     Ok(Orbit::new(&rate.coeff, rate.k_count, map))
 }
 
+/// `ln A` of an orbit.
+fn ln_opening(ratio: f64, action_gap: f64) -> f64 {
+    action_gap.ln() + ratio.ln() - 2.0 * (ratio - 1.0).ln()
+}
+
+/// `δh` of an orbit: what the modes across the path add to `ln κ`.
+pub(crate) fn transverse_share(ratio: f64, ln_kappa: f64, action_gap: f64) -> f64 {
+    ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_opening(ratio, action_gap))
+}
+
 impl OwnOrbit {
     /// Hessian products that [`OwnOrbit::with_rate`] takes, each with an energy.
     pub(crate) const PRODUCTS: u64 = CURVATURE_NODES as u64;
@@ -759,7 +770,7 @@ impl OwnOrbit {
                 "the orbit does not lie below the barrier on the cold side of the crossover",
             ));
         }
-        let ln_a = action_gap.ln() + ratio.ln() - 2.0 * delta.ln();
+        let ln_a = ln_opening(ratio, action_gap);
         pes.check_orbit(&|angle| orbit.at_mapped(angle))?;
         let mut products = 0;
         pes.set_phase(Phase::Orbit);
@@ -794,7 +805,7 @@ impl OwnOrbit {
             action_gap,
             ln_a,
             slope: beta_c * depth / action_gap - (1.0 + ratio) / (ratio * delta),
-            h: (ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
+            h: transverse_share(ratio, ln_kappa, action_gap) / delta,
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
         };
@@ -1041,6 +1052,15 @@ impl CrossoverFamily {
                 reasons.join("; ")
             )));
         }
+        Self::of(beta_c, orbits, refused, paths)
+    }
+
+    fn of(
+        beta_c: f64,
+        orbits: Vec<OwnOrbit>,
+        refused: Vec<(f64, String)>,
+        paths: Vec<SolvedOrbit>,
+    ) -> Result<Self, SiError> {
         let fit = Shape::through(&orbits)?;
         let dropped = (0..orbits.len())
             .map(|skip| {

@@ -7631,6 +7631,23 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
     orbit_rate(pes, system, beta, &mut options, sector_options, observe)
 }
 
+/// [`cold_ln_kappa_with_orbit`] that also takes an orbit with three negative
+/// modes. Its `ln κ` has the absolute value of the determinant, and is a rate only
+/// after the pair is integrated in another way.
+pub(crate) fn cold_ln_kappa_with_unstable_pair<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    mut options: ColdOptions<'_>,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    let sector_options = sector_det::SectorOptions {
+        unstable_pair: true,
+        ..Default::default()
+    };
+    orbit_rate(pes, system, beta, &mut options, sector_options, observe)
+}
+
 /// [`cold_ln_kappa_with_orbit`], which leaves [`ColdCurvature::Surface`] in the
 /// options when the search fell back to it.
 pub(crate) fn orbit_rate<P: Pes>(
@@ -12742,7 +12759,8 @@ fn finish_with_hill<P: Pes>(
                 flow_index = Some(flow);
                 flow_hvps = Some(products);
             }
-            if index_one_count != 1 {
+            let pair = sector_options.unstable_pair && index_one_count == 3;
+            if index_one_count != 1 && !pair {
                 return Err(if flow_gate {
                     SiError::Index {
                         expected: 1,

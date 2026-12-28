@@ -7,10 +7,10 @@ use serde::Serialize;
 
 use super::saddle::Left;
 use super::{
-    effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
-    surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
-    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, FORCE_JUMP_SHARE, FORCE_NOISE,
-    REFUSED_TOO,
+    bend_may_apply, effective_temperature, integrates_bend, optional, reactant_level,
+    row_is_refused, surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal,
+    SurfaceSnapshot, SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_SKIPPED,
+    FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO,
 };
 use crate::bend::NEAR_SPLIT;
 use crate::cold::CountedPes;
@@ -19,6 +19,7 @@ use crate::held::FreeCoordinates;
 use crate::loose_modes::LooseModes;
 use crate::rotation::angle_slope;
 use crate::uniform_rate::{crossover_beta_of, known_saddle, SolvedOrbit};
+use crate::uniform_rate::straight::{may_be_soft, OverBend, StraightFamily};
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
     OwnOrbit, Pes, SiError, KB_DEFAULT,
@@ -133,6 +134,13 @@ pub struct UniformSummary {
     /// What [`settle`] has put into the bars of [`Self::products`].
     #[serde(skip)]
     pub charged: f64,
+    /// The integral over a bend that is too soft for a harmonic one. `ln_kappa` is
+    /// then the rate of the straight path.
+    #[serde(skip)]
+    pub(super) over_bend: Option<OverBend>,
+    /// Why a bend that is too soft for a harmonic one has no `over_bend`.
+    #[serde(skip)]
+    pub(super) too_soft: Option<String>,
     /// The orbit of the row, where it has one.
     #[serde(skip)]
     pub own: Option<OwnOrbit>,
@@ -563,7 +571,17 @@ pub(super) fn add_uniform<P: Pes>(
                 CrossoverFamily::of_saddle(pes, system, &modes, &options, None)
             });
             summary.count(calls);
-            family.map_err(|error| error.to_string())
+            family.map_err(|error| {
+                let mut reason = error.to_string();
+                let unstable = SiError::index(1, 3);
+                if reason.contains(&unstable.to_string())
+                    && !integrates_bend(config)
+                    && bend_may_apply(config, system, &unstable)
+                {
+                    reason.push_str(BEND_SKIPPED);
+                }
+                reason
+            })
         });
     let mut neighbours = Neighbours::default();
     match &family {
@@ -574,6 +592,37 @@ pub(super) fn add_uniform<P: Pes>(
         Some(Err(reason)) => summary.refusal = Some(reason.clone()),
         None => {}
     }
+    let allows_soft: Vec<bool> = (report.results.iter())
+        .map(|row| may_have_soft_bend(row, beta_of(row) / beta_c))
+        .collect();
+    let mut too_soft = None;
+    let known = match &family {
+        Some(Ok(family)) => Some(family),
+        _ => None,
+    };
+    let straight = (looks_at_bends(config) && allows_soft.contains(&true))
+        .then(|| {
+            let (straight, calls) = counted(pes, monitor, |pes| {
+                StraightFamily::where_soft(pes, system, &modes, &options, known)
+            });
+            summary.count(calls);
+            straight.transpose()
+        })
+        .flatten();
+    let mut straight = match straight {
+        Some(Ok(straight)) => {
+            summary.list(straight.family());
+            summary.refusal = None;
+            let mut orbits = Neighbours::default();
+            orbits.add(straight.family());
+            Some((straight, orbits))
+        }
+        Some(Err(error)) => {
+            too_soft = Some(error.to_string());
+            None
+        }
+        None => None,
+    };
     let mut closer: Option<Option<CrossoverFamily>> = None;
     for (at, (row, orbit)) in report.results.iter_mut().zip(orbits).enumerate() {
         let beta = beta_of(row);
@@ -583,6 +632,57 @@ pub(super) fn add_uniform<P: Pes>(
             hessians: summary.evaluations.hessians.map(|_| 0),
             ..UniformCalls::default()
         };
+        let mut left_soft = too_soft.clone().filter(|_| allows_soft[at]);
+        if let Some((straight, neighbours)) = straight.as_mut().filter(|(straight, _)| {
+            allows_soft[at]
+                && ratio <= straight.coldest()
+                && !is_lost(at, ratio)
+                && !has_noisy_forces(row)
+        }) {
+            let started = Instant::now();
+            let (rate, calls) = counted(pes, monitor, |pes| straight.rate(pes, system, beta));
+            let products = match &row.stopping_bar.products_failure {
+                Some(_) => Ok(0.0),
+                None => row
+                    .stopping_bar
+                    .products
+                    .map_or_else(|| left.error(beta), Ok),
+            };
+            let with_errors = rate.and_then(|rate| Ok((rate, products?)));
+            let with_errors = with_errors.map_err(|error| error.to_string());
+            let count = |calls| summary.count(calls);
+            let with_errors = with_errors.and_then(|(rate, products)| {
+                let jump = match (row.ln_kappa, row.stopping_bar.force_jump) {
+                    (None, _) => neighbours.jump(pes, system, beta_c, ratio, monitor, count)?,
+                    (Some(_), jump) => jump.unwrap_or(0.0),
+                };
+                Ok((rate, products, jump))
+            });
+            match with_errors {
+                Ok((mut rate, products, jump)) => {
+                    rate.straight.bar.numerical += jump;
+                    let of_path = CrossoverRate {
+                        neighbours_plain: None,
+                        ..rate.straight
+                    };
+                    apply(row, Ok((of_path, products)), ratio, UniformCalls::default());
+                    row.bend_estimate = Some(BendEstimate {
+                        shift: Some(rate.shift.0),
+                        bar: Some(rate.shift.1),
+                        evaluations: calls,
+                        refusal: None,
+                    });
+                    if let Some(uniform) = &mut row.uniform {
+                        uniform.over_bend = Some(rate);
+                        uniform.force_jump =
+                            Some(jump).filter(|jump| row.ln_kappa.is_none() && *jump > 0.0);
+                    }
+                    row.wall_seconds += started.elapsed().as_secs_f64();
+                    continue;
+                }
+                Err(error) => left_soft = Some(error),
+            }
+        }
         let mut own = None;
         let rate = if integrated_formula(row).is_some() {
             Err(
@@ -699,6 +799,7 @@ pub(super) fn add_uniform<P: Pes>(
         if let Some(uniform) = &mut row.uniform {
             uniform.own = own;
             uniform.force_jump = force_jump;
+            uniform.too_soft = left_soft;
         }
     }
     // Behind every rate, so that none depends on it on a surface that learns.
@@ -710,12 +811,16 @@ pub(super) fn add_uniform<P: Pes>(
         let slope = turn.and_then(|turn| angle_slope(turn, system.x_ts));
         for row in report.results.iter_mut().filter(|row| wants(row)) {
             let beta = beta_of(row);
+            let integrated = over_bend(row).map(|rate| rate.curvature);
             let read = |size: &dyn Fn(&LooseModes) -> Result<f64, SiError>| {
                 let loose = loose.as_ref().map_err(|error| error.to_string())?;
                 size(loose).map_err(|error| error.to_string())
             };
             if let Some(uniform) = &mut row.uniform {
-                uniform.soft_modes = Some(read(&|loose| loose.size(beta)));
+                uniform.soft_modes = Some(read(&|loose| match integrated {
+                    Some(bend) => loose.without_bend(bend).size(beta),
+                    None => loose.size(beta),
+                }));
                 uniform.beside_rotation =
                     (slope.as_ref()).map(|slope| read(&|loose| loose.size_beside(beta, slope)));
             }
@@ -723,6 +828,26 @@ pub(super) fn add_uniform<P: Pes>(
     }
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
+}
+
+/// Whether a bend that is too soft for a harmonic one gets a rate of its own.
+fn looks_at_bends(config: &WorkflowConfig) -> bool {
+    config.system.molecule && config.internal_rotation.is_none() && integrates_bend(config)
+}
+
+/// Whether the row can take the rate with the bend held straight. This looks at the
+/// row alone, so its value does not depend on the other temperatures of the input.
+fn may_have_soft_bend(row: &RateRecord, ratio: f64) -> bool {
+    if ratio > CrossoverFamily::COLDEST {
+        return false;
+    }
+    if ratio < CrossoverFamily::OWN_ORBIT_FROM || integrated_formula(row).is_some() {
+        return true;
+    }
+    match (row.ln_kappa, row.components.action) {
+        (Some(ln_kappa), Some(action)) => may_be_soft(ratio, ln_kappa, -action),
+        _ => true,
+    }
 }
 
 /// A refusal for noise holds for the orbits of the crossover too.
@@ -801,6 +926,59 @@ pub(super) fn shares_orbits(row: &RateRecord) -> bool {
     })
 }
 
+/// The integral over a soft bend in the row, with the uniform rate of the straight path.
+pub(super) fn over_bend(row: &RateRecord) -> Option<&OverBend> {
+    row.uniform.as_ref()?.over_bend.as_ref()
+}
+
+/// Whether the row needs the integral over the bend along its orbit whatever the
+/// estimate of its size.
+pub(super) fn needs_bend_along_orbit(row: &RateRecord) -> bool {
+    let ratio = row
+        .uniform
+        .as_ref()
+        .map(|uniform| 1.0 / uniform.temperature_ratio);
+    over_bend(row).is_some_and(|rate| rate.beyond_orbit.is_some())
+        && ratio.is_some_and(StraightFamily::has_orbit)
+}
+
+/// The rate of a row whose bend is too soft for a harmonic one. The integral along the
+/// orbit takes the place of the one at the saddle where the row has it, and what the
+/// uniform rate has beyond the orbit is added to it.
+fn settled_over_bend(row: &mut RateRecord) -> Option<Recommendation> {
+    let rate = over_bend(row)?;
+    let along = over_soft_mode(row)
+        .filter(|_| needs_bend_along_orbit(row))
+        .and_then(|(_, integrated, bar)| Some((integrated, bar?, rate.beyond_orbit?)));
+    let straight = rate.straight.ln_kappa;
+    let ((shift, own), path) = match along {
+        Some((integrated, bar, (beyond, error))) => (
+            (integrated + beyond - straight, bar + error),
+            "the bend is integrated along the orbit, and the uniform rate gives what the orbit \
+             leaves out next to the crossover temperature",
+        ),
+        None => (
+            rate.shift,
+            "the bend is integrated at the saddle, with the barrier that every bent geometry has",
+        ),
+    };
+    let best = Recommendation {
+        formula: Formula::UniformBendIntegrated,
+        ln_kappa: straight + shift,
+        bar: Some(rate.straight.bar.total() + own),
+        zero_point_push: rate.straight.bar.zero_point_push,
+        numerical: rate.straight.bar.numerical,
+        reason: format!(
+            "the bend is so soft next to the crossover temperature that no harmonic one \
+             describes it: {path}. That moves the uniform rate of the straight path by {shift:.2}"
+        ),
+    };
+    if let Some(bend) = &mut row.bend_estimate {
+        (bend.shift, bend.bar) = (Some(shift), Some(own));
+    }
+    Some(best)
+}
+
 /// Finish the recommendation of a row whose integrals are done, and its warning.
 pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     row.unsettled = row.recommended.take();
@@ -828,7 +1006,10 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
 /// [`or_integrated`]. The comparison starts from the bar without the error of
 /// the products, which must not choose the formula.
 pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, counts: f64) {
-    row.recommended = row.unsettled.clone().map(|best| {
+    let over_bend = settled_over_bend(row);
+    let is_soft = over_bend.is_some();
+    row.recommended = over_bend.or_else(|| {
+        let best = row.unsettled.clone()?;
         let mut best = or_integrated(row, best, counts);
         let skipped = row.bend_estimate.as_ref().filter(|_| row.bend.is_none());
         let shift = skipped.and_then(|bend| bend.shift);
@@ -839,12 +1020,12 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
                  {shift:.2} here; bend_integral = true gives that rate"
             );
         }
-        or_straightened(row, best)
+        Some(or_too_soft(row, or_straightened(row, best)))
     });
-    let warnings = [
-        determinant_warning(row),
-        soft_mode_warning(config, row, counts),
-    ];
+    let of_soft_modes = (!is_soft)
+        .then(|| soft_mode_warning(config, row, counts))
+        .flatten();
+    let warnings = [determinant_warning(row), of_soft_modes];
     let warnings: Vec<String> = warnings.into_iter().flatten().collect();
     row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     charge_soft_modes(row);
@@ -948,6 +1129,24 @@ fn forget_bar(row: &mut RateRecord) {
 
 fn straightening_shift(row: &RateRecord) -> Option<f64> {
     row.straightening.as_ref()?.shift
+}
+
+/// Without the rate that holds a soft bend straight, nothing tells how wrong the
+/// harmonic one is.
+fn or_too_soft(row: &RateRecord, best: Recommendation) -> Recommendation {
+    let Some(reason) = (row.uniform.as_ref()).and_then(|uniform| uniform.too_soft.as_ref()) else {
+        return best;
+    };
+    Recommendation {
+        bar: None,
+        reason: format!(
+            "{}. Next to the crossover temperature the bend is too soft for a harmonic one, and \
+             nothing measures how far that moves this rate, because the one with the bend held \
+             straight was refused: {reason}",
+            best.reason
+        ),
+        ..best
+    }
 }
 
 /// Beside a saddle of another shape both harmonic rates diverge where the orbit
@@ -1121,6 +1320,7 @@ fn or_integrated_at_rest(best: Recommendation, shift: f64, own: f64) -> Recommen
 /// Whether to look at the potential of the bend at the saddle.
 pub(super) fn needs_bend_at_rest(config: &WorkflowConfig, row: &RateRecord) -> bool {
     is_at_rest(row)
+        && over_bend(row).is_none()
         && config.system.molecule
         && config.internal_rotation.is_none()
         && integrates_bend(config)
@@ -1428,6 +1628,7 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::{refused, BendSummary, RotationSummary, StraighteningSummary};
+    use crate::uniform_rate::CrossoverBar;
     use super::*;
 
     pub(in crate::workflow) fn row(plain: f64, integrated: f64) -> RateRecord {
@@ -1594,6 +1795,158 @@ pub(super) mod tests {
                 assert_eq!(rate.bar, Some(ORBIT + 0.125 + 0.25), "{formula:?}");
                 assert_eq!(rate.numerical, Some(ORBIT + 0.125), "{formula:?}");
                 settle_counts(&config, &mut row, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_alone_says_whether_its_bend_may_be_soft() {
+        let at = |share: f64| {
+            let (ratio, gap) = (1.36, 1.2_f64);
+            let mut row = row(0.0, 0.0);
+            row.components.action = Some(-gap);
+            let ln_a = (gap * ratio / 0.36_f64.powi(2)).ln();
+            let one_dimensional = gap + 0.5 * ((4.0 * std::f64::consts::PI / ratio).ln() + ln_a);
+            row.ln_kappa = Some(one_dimensional + share);
+            row
+        };
+        assert!(!may_have_soft_bend(&at(0.3), 1.36));
+        assert!(may_have_soft_bend(&at(0.4), 1.36));
+        // Close to the crossover and above it the shared orbits decide.
+        assert!(may_have_soft_bend(&at(0.3), 1.1));
+        assert!(may_have_soft_bend(&at(0.3), 0.8));
+        assert!(!may_have_soft_bend(&at(0.4), 2.1));
+        let mut integrated = at(0.3);
+        integrated.formula = Some(RateFormula::BendIntegrated);
+        assert!(may_have_soft_bend(&integrated, 1.36));
+        let mut none = at(0.3);
+        none.ln_kappa = None;
+        assert!(may_have_soft_bend(&none, 1.36));
+    }
+
+    #[test]
+    fn a_soft_bend_without_its_rate_leaves_no_bar() {
+        let mut row = row(2.0, 1.95);
+        let kept = or_too_soft(&row, best(Formula::Uniform, 1.5));
+        assert_eq!((kept.ln_kappa, kept.bar), (1.5, Some(0.1)));
+        row.uniform = Some(UniformSummary {
+            too_soft: Some("no orbits".to_string()),
+            ..UniformSummary::default()
+        });
+        let left = or_too_soft(&row, best(Formula::Uniform, 1.5));
+        assert_eq!((left.ln_kappa, left.bar), (1.5, None));
+        assert!(left.reason.contains("no orbits"), "{}", left.reason);
+    }
+
+    /// A row at `T/T_c` with the bend held straight, and with the integral along the
+    /// orbit at `ln κ = 1`.
+    fn held_straight(temperature_ratio: f64, beyond_orbit: Option<(f64, f64)>) -> RateRecord {
+        let mut row = row(2.0, 1.0);
+        row.uniform = Some(UniformSummary {
+            ln_kappa: Some(1.5),
+            temperature_ratio,
+            over_bend: Some(OverBend {
+                straight: CrossoverRate {
+                    ln_kappa: 1.5,
+                    bar: CrossoverBar {
+                        numerical: 0.1,
+                        ..CrossoverBar::default()
+                    },
+                    zero_point_push: 0.0,
+                    neighbours_plain: None,
+                },
+                shift: (-0.3, 0.02),
+                beyond_orbit,
+                curvature: 1.0,
+            }),
+            ..UniformSummary::default()
+        });
+        row.bend_estimate = Some(BendEstimate {
+            shift: Some(-0.3),
+            bar: Some(0.02),
+            ..BendEstimate::default()
+        });
+        row
+    }
+
+    #[test]
+    fn a_bend_held_straight_is_integrated_where_the_row_can() {
+        let settled = |mut row: RateRecord| {
+            let best = settled_over_bend(&mut row).expect("a rate");
+            let bend = row.bend_estimate.expect("a shift");
+            assert_eq!(best.formula, Formula::UniformBendIntegrated);
+            (best.ln_kappa, best.bar.expect("a bar"), bend.shift)
+        };
+        let close = |found: (f64, f64, Option<f64>), wanted: (f64, f64, f64)| {
+            let gaps = [
+                found.0 - wanted.0,
+                found.1 - wanted.1,
+                found.2.unwrap_or(9.9) - wanted.2,
+            ];
+            assert!(
+                gaps.iter().all(|gap| gap.abs() < 1.0e-12),
+                "{found:?} {wanted:?}"
+            );
+        };
+        // At the saddle: above the crossover, next to it, and where a bend has no orbit.
+        close(settled(held_straight(1.2, None)), (1.2, 0.12, -0.3));
+        close(
+            settled(held_straight(0.97, Some((0.2, 0.03)))),
+            (1.2, 0.12, -0.3),
+        );
+        close(settled(held_straight(0.8, None)), (1.2, 0.12, -0.3));
+        // Along the orbit, with what the uniform rate has beyond it.
+        close(
+            settled(held_straight(0.8, Some((0.2, 0.03)))),
+            (1.2, 0.14, -0.3),
+        );
+        assert!(needs_bend_along_orbit(&held_straight(
+            0.8,
+            Some((0.2, 0.03))
+        )));
+        assert!(!needs_bend_along_orbit(&held_straight(
+            0.97,
+            Some((0.2, 0.03))
+        )));
+        assert!(settled_over_bend(&mut row(2.0, 1.0)).is_none());
+    }
+
+    /// The soft bend itself is in no other part of the bar once the rate is integrated
+    /// over it. The error of that integral stays, for a rough integrand too, and so do
+    /// the other soft modes.
+    #[test]
+    fn the_error_of_an_integrated_bend_stays_in_the_bar() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [300.0]
+                bend_integral = true
+                [system]
+                name = "bend"
+                molecule = true
+                [pes]
+                kind = "cbe"
+                library = "libcbe.so"
+            "#,
+        )
+        .expect("config");
+        let bar = |ratio: f64, own: f64, others: f64| {
+            let mut row = held_straight(ratio, None);
+            let uniform = row.uniform.as_mut().expect("a uniform rate");
+            uniform.over_bend.as_mut().expect("a bend").shift.1 = own;
+            uniform.soft_modes = Some(Ok(others));
+            uniform.products = 0.005;
+            settle(&config, &mut row);
+            let once = row.recommended.clone().and_then(|best| best.bar);
+            settle_counts(&config, &mut row, 0.0);
+            let again = row.recommended.and_then(|best| best.bar);
+            assert_eq!(once, again);
+            assert_eq!(row.bend_estimate.expect("a bend").bar, Some(own));
+            once.expect("a bar")
+        };
+        for ratio in [1.2, 0.97, 0.8] {
+            for (own, others) in [(0.02, 0.0), (0.4, 0.0), (0.4, 0.07)] {
+                let found = bar(ratio, own, others);
+                assert!((found - 0.105 - own - others).abs() < 1.0e-12, "{found}");
             }
         }
     }

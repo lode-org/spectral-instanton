@@ -104,9 +104,10 @@ pub struct UniformSummary {
     /// crossover.
     #[serde(skip)]
     pub plain_is_wrong: bool,
-    /// The error of the products and of the saddle, until [`settle`] puts it into
-    /// the bars. No formula is chosen by it: the row could not tell which one it
-    /// would be where the measurement of that error fails.
+    /// The error of the products and of the saddle, and that of a jump of the
+    /// force, until [`settle`] puts them into the bars. No formula is chosen by
+    /// them: the row could not tell which one it would be where the measurement
+    /// of the products fails, and the jump moves every formula alike.
     #[serde(skip)]
     pub products: f64,
 }
@@ -443,6 +444,7 @@ pub(super) fn add_uniform<P: Pes>(
                 None => row.stopping_bar.products,
             };
             let products = products.map_or_else(|| left.error(beta), Ok);
+            let jump = row.stopping_bar.force_jump.unwrap_or(0.0);
             let of_family = |family: &CrossoverFamily, bounded: bool| {
                 let rate = if bounded {
                     family.bounded(beta)?
@@ -450,7 +452,8 @@ pub(super) fn add_uniform<P: Pes>(
                     family.uniform(beta)?
                 };
                 let products = products.as_ref().map_err(|error| error.to_string());
-                Ok::<_, SiError>((rate, *products.map_err(SiError::runtime)?))
+                let products = *products.map_err(SiError::runtime)?;
+                Ok::<_, SiError>((rate, products + jump))
             };
             let mut rate = match &family {
                 Some(Ok(family)) => of_family(family, false).map_err(|error| error.to_string()),
@@ -470,7 +473,7 @@ pub(super) fn add_uniform<P: Pes>(
                     OwnOrbit::new(pes, system, beta, beta_c, &orbit)?.uniform()
                 });
                 calls = spent;
-                let measured = row.stopping_bar.products.unwrap_or(0.0);
+                let measured = row.stopping_bar.products.unwrap_or(0.0) + jump;
                 rate = (alone.map(|rate| (rate, measured))).map_err(|error| error.to_string());
             }
             if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER {
@@ -597,8 +600,8 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     forget_bars(row);
 }
 
-/// Put the error of the products and of the saddle into the bars of the uniform
-/// and of the recommended rate.
+/// Put the error of the products and of the saddle, and that of a jump of the
+/// force, into the bars of the uniform and of the recommended rate.
 fn charge_products(row: &mut RateRecord) {
     let Some(uniform) = &mut row.uniform else {
         return;

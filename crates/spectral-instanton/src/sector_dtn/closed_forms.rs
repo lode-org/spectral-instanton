@@ -1395,13 +1395,23 @@ fn a_gap_that_is_small_by_chance_is_followed_to_a_certificate() -> Result<(), Si
 }
 
 #[test]
-fn a_finer_grid_certifies_a_table_that_began_outside_its_series() -> Result<(), SiError> {
+fn later_levels_certify_a_table_that_began_outside_its_series() -> Result<(), SiError> {
     // Four panels are a third of what the kink asks for. At level 7 the last
     // three ratios fit the tolerance, and the value is off by 1.6e-4.
     let (kink, beta) = pendulum(1.0, 0.03);
     let problem = Problem::new(beta, 1.3, vec![kink, harmonic(1.3, beta), free()]);
-    let panels = 4;
-    let refused = problem.shoot(panels, 5e-5, 0);
+    let det = problem.shoot(4, 5e-5, 0)?;
+    problem.covered_by("four panels", &det);
+    assert!(det.levels > 8 && det.bar <= 5e-5);
+    Ok(())
+}
+
+#[test]
+fn a_finer_grid_certifies_a_table_without_levels_to_spare() -> Result<(), SiError> {
+    let (kink, beta) = pendulum(1.0, 0.1);
+    let problem = Problem::new(beta, 1.3, vec![kink, harmonic(1.3, beta), free()]);
+    let panels = 2;
+    let refused = problem.shoot(panels, 5e-8, 0);
     assert!(
         matches!(
             refused,
@@ -1409,9 +1419,9 @@ fn a_finer_grid_certifies_a_table_that_began_outside_its_series() -> Result<(), 
         ),
         "{refused:?}"
     );
-    let det = problem.shoot(panels, 5e-5, 1)?;
+    let det = problem.shoot(panels, 5e-8, 1)?;
     problem.covered_by("twice the panels", &det);
-    assert!(det.coarse_steps == 2 * panels && det.bar <= 5e-5);
+    assert!(det.coarse_steps == 2 * panels && det.bar <= 5e-8);
     Ok(())
 }
 

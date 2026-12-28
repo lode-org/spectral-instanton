@@ -190,7 +190,10 @@ fn the_weak_limit_is_the_golden_rule_of_all_crossings() {
         let golden = folder.join(format!("{name}-golden.toml"));
         std::fs::write(&golden, &text).unwrap();
         let any = folder.join(format!("{name}-any.toml"));
-        let text = text.replace("[system]", "coupling_factors = [0.001, 1.0]\n[system]");
+        let text = text.replace(
+            "[system]",
+            "coupling_factors = [0.001, 1.0, 1000.0]\n[system]",
+        );
         std::fs::write(&any, text).unwrap();
         let golden = number(&rows("golden-rule", &golden)[0], "rate_per_s");
         let found = rows("any-coupling", &any);
@@ -202,5 +205,29 @@ fn the_weak_limit_is_the_golden_rule_of_all_crossings() {
         let weak = number(&found[0], "rate_per_s") * 1e6;
         assert!((weak / golden - 1.0).abs() < 1e-4, "{name} {weak} {golden}");
         assert!(found[0]["engine_calls"].is_null(), "{}", found[0]);
+        for row in &found[..2] {
+            let parts = row["errors"].as_object().unwrap().values();
+            let squares: f64 = parts.map(|part| part.as_f64().unwrap().powi(2)).sum();
+            let error = number(row, "log10_error");
+            assert!((squares.sqrt() / error - 1.0).abs() < 1e-9, "{name} {row}");
+        }
+        // The golden rule of a row without a barrier is still that of all crossings.
+        assert_eq!(found[2]["status"], "refused", "{}", found[2]);
+        let rise = number(&found[2], "log10_golden_rule") - number(&found[1], "log10_golden_rule");
+        assert!((rise - 6.0).abs() < 1e-9, "{name} {rise}");
     }
+}
+
+#[test]
+fn a_coupling_that_changes_with_the_geometry_is_refused() {
+    let output = run(
+        "any-coupling",
+        &own_file("examples/config/golden-rule-potlibc.toml"),
+    );
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{said}");
+    assert!(
+        said.contains("coupling changes with the geometry"),
+        "{said}"
+    );
 }

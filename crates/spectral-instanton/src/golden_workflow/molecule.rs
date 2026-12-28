@@ -2304,7 +2304,11 @@ impl Molecule {
                 // At one temperature a path has more energy than the reactant, since the rate rises
                 // with the temperature. So it has this energy at a lower temperature.
                 let start = channel.start_beta(energy)?.max(*coldest);
-                let mut flux = flux(channel, energy, start, coupling, &mut cost)?;
+                let mut flux =
+                    flux(channel, energy, start, coupling, &mut cost).map_err(|error| {
+                        let missing = channel.require_path(start).err();
+                        missing.unwrap_or_else(|| error.into())
+                    })?;
                 let excess = channel.excess_at_energy(&flux.path, flux.at.beta);
                 excess.require_states()?;
                 let near_line =
@@ -4238,15 +4242,22 @@ impl<'a> Channel<'a> {
         }
     }
 
-    /// Refuses quadratic surfaces without an instanton. Those of an engine are only a model of
-    /// the molecule.
-    fn require_path(&self, beta: f64) -> Result<(), NoResult> {
-        if self.molecule.engines.is_none() {
-            self.correlation(beta)
-                .and_then(|correlation| self.harmonic_path(&correlation))
-                .map_err(|error| NoResult::new("no-rate", error.to_string()))?;
+    /// Why quadratic surfaces have no instanton. Those of an engine are only a model of the
+    /// molecule.
+    fn missing_path(&self, beta: f64) -> Option<SiError> {
+        if self.molecule.engines.is_some() {
+            return None;
         }
-        Ok(())
+        let correlation = self.correlation(beta);
+        let path = correlation.and_then(|correlation| self.harmonic_path(&correlation));
+        path.err()
+    }
+
+    fn require_path(&self, beta: f64) -> Result<(), NoResult> {
+        match self.missing_path(beta) {
+            Some(error) => Err(NoResult::new("no-rate", error.to_string())),
+            None => Ok(()),
+        }
     }
 
     /// Starts of the first path of the engines at `beta`: one next to it, and one for a search.
@@ -4775,6 +4786,9 @@ impl ThermalPaths for Channel<'_> {
         if let Some(refusal) = self.refused.borrow().settled(beta) {
             return Err(refusal);
         }
+        if let Some(refusal) = self.missing_path(beta) {
+            return Err(refusal);
+        }
         self.refused.borrow_mut().begin();
         // A finer mesh does not change which path is the right one.
         if let Some(SecondPath::Missing(error)) = self.second(beta) {
@@ -4824,7 +4838,7 @@ impl ThermalPaths for Channel<'_> {
     }
 
     fn is_settled(&self, beta: f64) -> bool {
-        self.refused.borrow().settled(beta).is_some()
+        self.refused.borrow().settled(beta).is_some() || self.missing_path(beta).is_some()
     }
 
     fn log_internal_flux(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {
@@ -5551,15 +5565,21 @@ mod tests {
     /// before. It turns the other two hydrogens against each other, so nothing pulls along it.
     fn without_instanton() -> [State; 2] {
         let mut molecule = pyramid_with([LIGHT; 3], |step| pulled(step, 0.3, 0.15), false);
+        let along = opposite_stretch(&molecule.crossing);
+        bend(&mut molecule.crossed[1], &along, 2.0);
+        molecule.crossed
+    }
+
+    /// One of the two bonds that stay gets longer and the other one shorter.
+    fn opposite_stretch(crossing: &[f64]) -> [f64; 12] {
         let mut along = [0.0; 12];
         for (atom, sign) in [(2, 1.0), (3, -1.0)] {
-            let bond = [0, 1, 2].map(|k| molecule.crossing[3 * atom + k] - molecule.crossing[k]);
+            let bond = [0, 1, 2].map(|k| crossing[3 * atom + k] - crossing[k]);
             for k in 0..3 {
                 along[3 * atom + k] = sign * bond[k] / blue_norm2(&bond);
             }
         }
-        bend(&mut molecule.crossed[1], &along, 2.0);
-        molecule.crossed
+        along
     }
 
     /// Adds `constant` to the curvature of a state along a direction.
@@ -5582,6 +5602,29 @@ mod tests {
             "{}",
             refusal.reason
         );
+        // The paths of the lowest level end there too.
+        let warning = molecule.energy_row(5.0, None, 1e-4).warning.unwrap();
+        assert!(warning.contains("have no instanton"), "{warning}");
+    }
+
+    /// Slopes of opposite sign, where both states bend down across them.
+    #[test]
+    fn a_molecule_without_an_instanton_is_refused_at_an_energy_too() {
+        let mut molecule = pyramid([LIGHT; 3], false);
+        let along = opposite_stretch(&molecule.crossing);
+        for state in &mut molecule.crossed {
+            bend(state, &along, -2.0);
+        }
+        let row = molecule.energy_row(5.0, None, 1e-4);
+        for refusal in [molecule.thermal_row(300.0, 1e-4).refusal, row.refusal] {
+            let refusal = refusal.expect("a refusal");
+            assert_eq!(refusal.kind, "no-rate", "{}", refusal.reason);
+            assert!(
+                refusal.reason.contains("have no instanton"),
+                "{}",
+                refusal.reason
+            );
+        }
     }
 
     /// The engines have a path, and the quadratic surfaces that it is compared with have none.

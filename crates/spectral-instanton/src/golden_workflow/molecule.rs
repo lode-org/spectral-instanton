@@ -2460,6 +2460,11 @@ impl Molecule {
                     let twice = energy > channel.bond_crossing();
                     solved.take_overlap(overlap, left, coupling, twice);
                 }
+                if !solved.passages.is_overlap() {
+                    // `flux.error` has this part already. The overlap needs no temperatures.
+                    let by_width = flux.at.error_by_width();
+                    solved.noise = solved.noise.map(|noise| noise + by_width);
+                }
                 Ok(solved)
             };
             channels.into_iter().map(&mut solve).collect::<Vec<_>>()

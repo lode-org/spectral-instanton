@@ -33,7 +33,7 @@ format = "json"
 The instanton gives 36.3 times the classical rate and the exact golden rule 36.6 times, as in the paper. The paper leaves the coupling open; 10 cm⁻¹ is an arbitrary choice.
 
 * Configuration
-Unknown keys are an error. =temperatures=, =schema_version= and =[output]= are those of the [[file:config.org][other commands]]. =energies_kcal_mol= takes the place of =temperatures= for rates at a fixed energy. With both, =results= has the rows at the energies and =averages= the thermal rates. This is only for JSON, because they are two tables. =angular_momenta= is an optional list of whole numbers for a molecule or a crossing point, and each energy then has a row for each of them. =[system]= has the key =name= and no other. =β= uses the Boltzmann constant of CODATA 2018.
+Unknown keys are an error. =temperatures=, =schema_version= and =[output]= are those of the [[file:config.org][other commands]]. =energies_kcal_mol= takes the place of =temperatures= for rates at a fixed energy. With both, =results= has the rows at the energies and =averages= the thermal rates. CSV has them in one table, with the averages below the rows at the energies. =angular_momenta= is an optional list of whole numbers for a molecule or a crossing point, and each energy then has a row for each of them. =[system]= has the key =name= and no other. =β= uses the Boltzmann constant of CODATA 2018.
 
 ** =[model]= with =kind = "spin-boson"=
 | Key                              | Type    | Meaning                                                                                           |
@@ -143,7 +143,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =wall_seconds=                    | Wall time of the row.                                                                            |
 | =reach=                           | For states from potlibc only: [[*What the rate leaves out][what the rate leaves out]].            |
 
-CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time.
+CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
 
 =ln_rate_error= says how well the instanton equations are solved. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example.
 
@@ -403,7 +403,7 @@ Energies count from the lowest vibrational level of the reactant. $E_n$ is the e
 \[
 k(\beta) = \frac{\int k(E)\, \rho(E)\, e^{-\beta E}\, dE}{\int \rho(E)\, e^{-\beta E}\, dE} ,
 \]
-from the partition functions and not from the rows, so they do not depend on the energies in the file. The example has 1.15 × 10⁵ s⁻¹ at 295 K with weak coupling and 20.4 s⁻¹ with Landau-Zener. At fixed energies it has:
+from the partition functions and not from the rows, so they do not depend on the energies in the file. When only one of the first two rates has a value, the row has that one, and =weak_coupling_refusal= or =landau_zener_refusal= says why the other is missing. =refusal= is for a row with neither. This also holds at a fixed energy. The example has 1.15 × 10⁵ s⁻¹ at 295 K with weak coupling and 20.4 s⁻¹ with Landau-Zener. At fixed energies it has:
 
 | Energy, kcal/mol | Weak coupling, s⁻¹ | Landau-Zener, s⁻¹ | Instanton of the lines, s⁻¹ |
 |------------------+--------------------+-------------------+-----------------------------|
@@ -434,7 +434,7 @@ Above the crossing the system passes it on the way in and on the way out, and th
 
 The swing is fast for shallow slopes and heavy atoms. With $\mu$ = 56 u, $F$ = 0.002 and $\delta F$ = 0.05 hartree/bohr one period is 0.002 kcal/mol at 20 kcal/mol above the crossing. No experiment has such a sharp energy, so compare an experiment with an average of the rates over a small range of energies that has several periods. =landau_zener_rate_per_s= is close to this average well above the crossing.
 
-No probability is above 1. When that of the golden rule is, for one state of the crossing point, the coupling is too strong for second order. The row then has no weak-coupling rate and no instanton, and =instanton_refusal= has the kind =strong-coupling= with the probability. =landau_zener_rate_per_s= stays, because it holds at any coupling. At a temperature this is decided by the mean probability at the energies that carry the rate. $N(E)$ is a sum over states and can be above 1.
+No probability is above 1. When that of the golden rule is, for one state of the crossing point, the coupling is too strong for second order. The row then has no weak-coupling rate and no instanton, and =weak_coupling_refusal= and =instanton_refusal= have the kind =strong-coupling= with the probability. =landau_zener_rate_per_s= stays, because it holds at any coupling. At a temperature this is decided by the mean probability at the energies that carry the rate. $N(E)$ is a sum over states and can be above 1.
 
 ** The mass belongs to the slopes
 The slopes have to be derivatives by the coordinate that has the mass $\mu$. The rates depend on $\delta F^2 / \mu$ and $F^2 / \mu$ only. With the Cartesian gradients $g_0$ and $g_1$ and the mass $m_i$ of each coordinate, $\delta F^2 / \mu$ is $\sum_i (g_0 - g_1)_i^2 / m_i$. Two pairs of a slope and a mass have this value:
@@ -462,7 +462,8 @@ The masses are the same when all atoms that move have the same mass. Otherwise t
 | =warning=                                          | Null, or how many times as large the weak-coupling rate is from the bottom of the well, or how many times the weak-coupling rate the instanton rate is, each when it is more than a factor of 1.1. Without the first warning the weak-coupling rate is the exact one here. |
 | =next_order=, =reactant_next_order=, =stationary_temperature_k= | As above, for the instanton.                                     |
 | =instanton_path_energy_kcal_mol=                   | Energy of the instanton in the coordinate that crosses, from the lowest level of the reactant. |
-| =instanton_refusal=                                | Null, or why there is no instanton. With the kind =strong-coupling= the weak-coupling rate is missing too. |
+| =weak_coupling_refusal=, =landau_zener_refusal=    | Null, or why the row has only the other of the two rates.                     |
+| =instanton_refusal=                                | Null, or why there is no instanton.                                           |
 | =refusal=                                          | Null, or why the row has no rate at all. The exit status is 3 when every row has one. |
 
 An instanton with a path energy at or below zero is refused with the kind =below-lowest-level=: the straight lines go on below the reactant, and a molecule does not. The counted rates stay in the row, see [[*The end at the lowest level][the end at the lowest level]].

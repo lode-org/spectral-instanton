@@ -371,6 +371,13 @@ pub enum SectorRefusal {
         roundoff: Option<f64>,
         tol: f64,
     },
+    /// Two forms of one determinant are `apart`, more than their error bars
+    /// `removed` and `expanded` allow, so one of the bars is wrong.
+    FormsApart {
+        apart: f64,
+        removed: f64,
+        expanded: f64,
+    },
     /// The Hessian-vector products carry noise that leaves the logarithm of
     /// the ratio uncertain by up to `bar`, more than a rate may carry.
     ProductNoise { level: usize, bar: f64, limit: f64 },
@@ -2166,6 +2173,14 @@ impl fmt::Display for SectorRefusal {
                 f,
                 "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}",
                 fmt_optional_tolerance(*roundoff)
+            ),
+            SectorRefusal::FormsApart {
+                apart,
+                removed,
+                expanded,
+            } => write!(
+                f,
+                "sector_refusal:forms_apart:apart={apart:.6e}:removed={removed:.6e}:expanded={expanded:.6e}: two forms of the kink-removed determinant are further apart than their error bars allow"
             ),
             SectorRefusal::ProductNoise { level, bar, limit } => write!(
                 f,

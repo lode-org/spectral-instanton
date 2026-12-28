@@ -12334,10 +12334,11 @@ fn better_determinant(
     };
     let apart = (removed.raw - expanded.raw).abs();
     if apart > removed.bar + expanded.bar {
-        return Err(SiError::runtime(format!(
-            "two forms of the kink-removed determinant are {apart:.3e} apart, more than their bars {:.3e} and {:.3e}",
-            removed.bar, expanded.bar
-        )));
+        return Err(SiError::sector(SectorRefusal::FormsApart {
+            apart,
+            removed: removed.bar,
+            expanded: expanded.bar,
+        }));
     }
     Ok(if expanded.bar < removed.bar {
         expanded
@@ -17185,6 +17186,16 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
                     out.opt_f64(*roundoff);
                     out.f64(*tol);
                 }
+                SectorRefusal::FormsApart {
+                    apart,
+                    removed,
+                    expanded,
+                } => {
+                    out.u8(8);
+                    out.f64(*apart);
+                    out.f64(*removed);
+                    out.f64(*expanded);
+                }
                 SectorRefusal::ProductNoise { level, bar, limit } => {
                     out.u8(6);
                     put_usize(out, *level)?;
@@ -18302,6 +18313,11 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
                 roundoff: inp.opt_f64()?,
                 tol: inp.f64()?,
             })),
+            8 => Ok(SiError::sector(SectorRefusal::FormsApart {
+                apart: inp.f64()?,
+                removed: inp.f64()?,
+                expanded: inp.f64()?,
+            })),
             6 => Ok(SiError::sector(SectorRefusal::ProductNoise {
                 level: get_usize(inp)?,
                 bar: inp.f64()?,
@@ -19378,6 +19394,7 @@ pub(crate) mod tests {
             SectorRefusal::NonFiniteGap { .. }
             | SectorRefusal::UnboundedGap { .. }
             | SectorRefusal::Stalled { .. }
+            | SectorRefusal::FormsApart { .. }
             | SectorRefusal::ProductNoise { .. }
             | SectorRefusal::Uncertified { .. } => {}
         }
@@ -20042,6 +20059,11 @@ pub(crate) mod tests {
                 previous: 1.0e-3,
                 roundoff: None,
                 tol: 5.0e-5,
+            }),
+            SiError::sector(SectorRefusal::FormsApart {
+                apart: 5.2e-7,
+                removed: 5.2e-8,
+                expanded: 5.6e-9,
             }),
             SiError::sector(SectorRefusal::ProductNoise {
                 level: 4,
@@ -30209,7 +30231,14 @@ pub(crate) mod tests {
         let kept = better_determinant(Ok(det(1.0, 1.0e-9)), Ok(det(1.0, 1.0e-6)))
             .expect("the bars overlap");
         assert_eq!(kept.bar, 1.0e-9);
-        assert!(better_determinant(Ok(det(1.0, 1.0e-9)), Ok(det(1.1, 1.0e-9))).is_err());
+        assert!(matches!(
+            better_determinant(Ok(det(1.0, 1.0e-9)), Ok(det(1.5, 2.0e-9))),
+            Err(SiError::Sector(SectorRefusal::FormsApart {
+                apart: 0.5,
+                removed: 1.0e-9,
+                expanded: 2.0e-9,
+            }))
+        ));
         let noise = SiError::sector(SectorRefusal::ProductNoise {
             level: 4,
             bar: 2.5e-2,

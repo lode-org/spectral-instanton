@@ -96,6 +96,9 @@ const SEARCH_STEP: f64 = 0.0025;
 const AXIS_END: f64 = 2.0;
 /// Starts of the straight lines, relative to the first minimum or the first concave part.
 const STARTS: [f64; 3] = [0.25, 0.5, 0.75];
+/// The same for an upper limit of the rate, and the largest next order of `|C|` for it.
+const LIMIT_STARTS: [f64; 6] = [0.05, 0.1, 0.2, 0.35, 0.5, 0.75];
+const LIMIT_ORDER: f64 = 0.5;
 /// Step of `sqrt(ln C_0 - ln C)` on a curve, and the number of steps.
 const FALL_STEP: f64 = 0.25;
 const FALL_STEPS: usize = 15;
@@ -115,7 +118,7 @@ const USELESS: f64 = 5.0;
 /// The same up to which the error of an instanton still has to hold the contour.
 const FARTHEST: f64 = 100.0;
 /// Factor that holds the instanton rate in 99.5 % of 3468 rows of models with an inverted crossing.
-const INSTANTON: f64 = 5.0;
+pub(super) const INSTANTON: f64 = 5.0;
 /// The same above which the instanton has the better rate.
 const RIVAL: f64 = 1.5;
 /// Green's function between two nodes, relative to the largest one, below which it is left out.
@@ -327,6 +330,16 @@ pub struct TimeIntegralRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface_fit: Option<SurfaceFitRecord>,
     pub refusal: Option<Refusal>,
+    /// The well of the integral, for a reactant with several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_bohr: Option<Vec<f64>>,
+    /// `ln` of the largest rate that this well can add, where its integral fails and it counts in
+    /// the error only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_rate_limit: Option<f64>,
+    /// The integrals of the wells that add less.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_wells: Vec<TimeIntegralRecord>,
 }
 
 impl TimeIntegralRecord {
@@ -353,6 +366,9 @@ impl TimeIntegralRecord {
             hop_bohr: own.map(|own| own.hop.clone()),
             surface_fit: None,
             refusal: found.as_ref().err().map(|unsure| refused(&unsure.reason)),
+            minimum_bohr: None,
+            ln_rate_limit: None,
+            other_wells: Vec::new(),
         }
     }
 }
@@ -1052,6 +1068,26 @@ impl<'a> RealTime<'a> {
                 near: Vec::new(),
             });
         }
+    }
+
+    /// Upper limit of `ln (k Z)`, for a well whose integral has no error.
+    ///
+    /// The exact `|C|` on a straight line is nowhere larger than at its start, and its integral is an
+    /// upper limit of the rate. Close to time zero the leading order of `C` is good enough for it
+    /// where the one at the end of the axis is not. `None` when no line has a small next order.
+    pub fn limit(&self) -> Option<f64> {
+        let logs = self.contours().ok()?;
+        let first = logs.iter().find_map(|contour| match contour {
+            Contour::Straight(start) => Some(start / STARTS[0]),
+            Contour::Falling { .. } => None,
+        })?;
+        let lines = LIMIT_STARTS.map(|share| Contour::Straight(share * first));
+        let limits = lines.into_par_iter().filter_map(|line| {
+            let own = self.along(line, 0, true).ok()?.pop()?;
+            let relative = own.size / own.cancels;
+            (relative < LIMIT_ORDER).then(|| own.log + ln_certified(own.cancels * (1.0 + relative)))
+        });
+        limits.min_by(f64::total_cmp)
     }
 
     /// An error when finer elements change the integral `own` on `contour`.

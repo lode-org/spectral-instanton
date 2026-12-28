@@ -1,11 +1,12 @@
 //! The estimate of the whole error against exact rates.
 
 use super::super::*;
-use super::predissociation::{hydride, instanton, DEUTERIUM, HYDROGEN};
+use super::predissociation::{hydride, instanton, HYDROGEN};
 
 /// Cases whose exact rate is only just inside the estimate, with the exact rate and its own
-/// error. The margin is the least in the first one of all with a `next_order` above its limit
-/// in the estimate, 0.045.
+/// error. The margin is 0.10 in the first one, which has a `next_order` above its limit in the
+/// estimate, and 0.01 in the second one. The exact rates of these two are from complex scaling
+/// of the bond length.
 #[test]
 fn the_whole_error_holds_the_exact_rate() {
     let well = |x0: f64, beta: f64, delta: f64| {
@@ -32,14 +33,14 @@ fn the_whole_error_holds_the_exact_rate() {
         (
             "SH, 250 K, 10",
             bond(HYDROGEN, 250.0, 10.0),
-            8.563_890_8e-13,
-            0.0112,
+            9.519_36e-13,
+            0.0001,
         ),
         (
-            "SD, 270 K, 100",
-            bond(DEUTERIUM, 270.0, 100.0),
-            2.527_555_2e-11,
-            0.0078,
+            "SH, 336 K, 30",
+            bond(HYDROGEN, 336.0, 30.0),
+            4.346_87e-11,
+            0.0001,
         ),
         (
             "wells 4, 12, 0.01",

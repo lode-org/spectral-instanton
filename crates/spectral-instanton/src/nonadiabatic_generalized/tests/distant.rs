@@ -1,7 +1,7 @@
 //! A distant dividing surface, where no closer one has a reliable rate.
 
 use super::super::*;
-use super::predissociation::{hydride, instanton, DEUTERIUM};
+use super::predissociation::{hydride, instanton, TRITIUM};
 use super::{assert_close, BiasedHarmonic};
 
 fn solve(
@@ -463,11 +463,11 @@ fn a_rate_that_stays_undecided_is_refused() {
     }
 }
 
-/// The S--D bond close to the crossover, where the rate was 1.23 times the exact one and no distant
-/// surface holds. The next order is negative and has its limit from the energy above both wells.
+/// The S--T bond close to the crossover at a strong coupling, where no distant surface
+/// holds. The next order is negative and has its limit from the energy above both wells.
 #[test]
 fn a_rate_that_the_next_order_shows_to_be_too_large_is_refused() {
-    let error = instanton(&hydride(DEUTERIUM), 256.95, 500.0).unwrap_err();
+    let error = instanton(&hydride(TRITIUM), 220.0, 500.0).unwrap_err();
     assert!(
         matches!(error, GeneralizedNaRefusal::TimeIntegral { next_order }
             if next_order < -LARGEST_SURPLUS && next_order > -LARGEST_NEXT_ORDER),

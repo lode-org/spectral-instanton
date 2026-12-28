@@ -8,6 +8,7 @@ pub(super) const WAVENUMBER: f64 = 1.0 / 219474.6313632;
 pub(super) const KELVIN: f64 = 1.0 / 315775.02480407;
 pub(super) const HYDROGEN: f64 = 1.00782503;
 pub(super) const DEUTERIUM: f64 = 2.01410178;
+pub(super) const TRITIUM: f64 = 3.0160492;
 
 fn curves() -> (BoundCurve, RepulsiveCurve) {
     (
@@ -22,14 +23,15 @@ fn curves() -> (BoundCurve, RepulsiveCurve) {
             height: 4626.17 * WAVENUMBER,
             position: 1.68 / BOHR,
             steepness: 3.26 * BOHR,
-            quadratic: 0.13 * BOHR * BOHR,
+            quadratic: -0.13 * BOHR * BOHR,
         },
     )
 }
 
 /// The A state of SH and the repulsive state that breaks its bond, in atomic units, for a
 /// hydrogen isotope. The curves are those of Wheeler, Orr-Ewing and Ashfold, J. Chem. Phys.
-/// 107, 7591 (1997), doi:10.1063/1.475108.
+/// 107, 7591 (1997), doi:10.1063/1.475108. Their repulsive curve has `exp(-(b1 y + b2 y^2))`,
+/// so `b2` changes its sign here.
 pub(super) fn hydride(isotope: f64) -> Predissociation {
     let mass = 31.9720707 * isotope / (31.9720707 + isotope) * 1822.888486;
     let (bound, repulsive) = curves();
@@ -50,7 +52,7 @@ pub(super) fn instanton(
 fn the_curves_have_their_derivatives_and_cross_at_zero() {
     let model = hydride(HYDROGEN);
     assert!((model.v0_jet(0.0).0 - model.v1_jet(0.0).0).abs() < 1e-14);
-    assert!((model.crossing() - 3.31944).abs() < 1e-5);
+    assert!((model.crossing() - 3.31900).abs() < 1e-5);
     assert!(model.v0_jet(model.x_reactant_guess()).1.abs() < 1e-14);
     let h = 1e-4;
     for x in [-1.0, -0.3, 0.2, 1.5] {
@@ -97,17 +99,108 @@ fn curves_that_do_not_cross_are_an_error() {
     }
 }
 
+/// Lifetime of the lowest level in nanoseconds, from the golden rule with Numerov wave functions
+/// and the coupling of Wheeler and co-workers, which depends on the distance.
+fn lifetime_of_the_lowest_level(isotope: f64) -> f64 {
+    const FIRST: f64 = 1.7;
+    const STEP: f64 = 0.004;
+    const NANOSECONDS: f64 = 2.4188843265857e-8;
+    let model = hydride(isotope);
+    let mass = model.mass();
+    let distance = |i: usize| FIRST + STEP * i as f64;
+    let bound = |i: usize| model.v0_jet(distance(i) - model.crossing()).0;
+    let repulsive = |i: usize| model.v1_jet(distance(i) - model.crossing()).0;
+    let numerov = |energy: f64, curve: &dyn Fn(usize) -> f64, points: &[usize]| {
+        let f = |i: usize| 1.0 + STEP * STEP / 6.0 * mass * (energy - curve(points[i]));
+        let mut wave = vec![0.0, 1e-30];
+        for i in 1..points.len() - 1 {
+            wave.push(((12.0 - 10.0 * f(i)) * wave[i] - f(i - 1) * wave[i - 1]) / f(i + 1));
+        }
+        wave
+    };
+
+    let points: Vec<usize> = (0..1100).collect();
+    let (mut low, mut high) = (0.0, 2000.0 * WAVENUMBER);
+    for _ in 0..60 {
+        let energy = 0.5 * (low + high);
+        if numerov(energy, &bound, &points).iter().any(|&y| y < 0.0) {
+            high = energy;
+        } else {
+            low = energy;
+        }
+    }
+    let energy = 0.5 * (low + high);
+    let turn = points.iter().rposition(|&i| bound(i) < energy).unwrap();
+    let mut level = numerov(energy, &bound, &points[..=turn]);
+    let inward: Vec<usize> = points[turn..].iter().rev().copied().collect();
+    let mut outer = numerov(energy, &bound, &inward);
+    let scale = level[turn] / outer.pop().unwrap();
+    level.extend(outer.iter().rev().map(|y| y * scale));
+    let norm = STEP * level.iter().map(|y| y * y).sum::<f64>();
+
+    let points: Vec<usize> = (0..4600).collect();
+    let free = numerov(energy, &repulsive, &points);
+    let last = points.len() - 2;
+    let wavenumber = (2.0 * mass * (energy - repulsive(last))).sqrt();
+    let slope = (free[last + 1] - free[last - 1]) / (2.0 * STEP * wavenumber);
+    let amplitude = free[last].powi(2) + slope.powi(2);
+    let density = 2.0 * mass / (std::f64::consts::PI * wavenumber * amplitude);
+
+    let coupling = |i: usize| {
+        let y = distance(i) * BOHR - 1.68;
+        (44.0 + 140.0 * y + 60.0 * y * y) * WAVENUMBER
+    };
+    let overlap: f64 = (0..level.len())
+        .map(|i| STEP * level[i] * coupling(i) * free[i])
+        .sum();
+    let width = std::f64::consts::TAU * overlap * overlap * density / norm;
+    NANOSECONDS / width
+}
+
+/// Wheeler's own lifetimes, read from figures 3.11 and 3.13 of his thesis (Bristol, 1997). They
+/// are 1.7 % above the ones here. His printed distance of the crossing has two decimals, which
+/// alone can change them by 14 and 20 %. With the other sign of `b2` they come out 9 and 21 %
+/// too long, while levels near the crossing hardly change.
+#[test]
+fn the_lowest_levels_live_as_long_as_in_the_source_of_the_curves() {
+    for (isotope, nanoseconds) in [(HYDROGEN, 2.98), (DEUTERIUM, 265.0)] {
+        let found = lifetime_of_the_lowest_level(isotope);
+        assert_close(found / nanoseconds, 1.0, 0.04, "lifetime");
+    }
+}
+
+#[test]
+fn the_example_has_the_same_curves() {
+    let text = include_str!("../../../examples/config/any-coupling-predissociation.toml");
+    let example: toml::Table = text.parse().unwrap();
+    let (bound, repulsive) = curves();
+    for (table, key, expected) in [
+        ("bound", "depth", bound.depth),
+        ("bound", "position", bound.position),
+        ("bound", "steepness", bound.steepness),
+        ("bound", "quadratic", bound.quadratic),
+        ("repulsive", "asymptote", repulsive.asymptote),
+        ("repulsive", "height", repulsive.height),
+        ("repulsive", "position", repulsive.position),
+        ("repulsive", "steepness", repulsive.steepness),
+        ("repulsive", "quadratic", repulsive.quadratic),
+    ] {
+        let found = example["model"][table][key].as_float().unwrap();
+        assert_close(found / expected, 1.0, 1e-6, key);
+    }
+}
+
 /// The expected values are thermal averages of the widths of the levels, from another
 /// calculation with complex scaling of the bond length.
 #[test]
 fn the_exact_rate_is_that_of_the_widths_of_the_levels() {
     for (isotope, kelvin, coupling, expected) in [
-        (HYDROGEN, 150.0, 100.0, 2.113e-12),
-        (HYDROGEN, 325.0, 1.0, 3.664e-14),
-        (HYDROGEN, 325.0, 200.0, 1.5301e-09),
-        (DEUTERIUM, 200.0, 200.0, 8.2544e-12),
-        (DEUTERIUM, 275.0, 5.0, 7.4217e-14),
-        (DEUTERIUM, 275.0, 100.0, 3.0164e-11),
+        (HYDROGEN, 160.0, 100.0, 4.1908e-12),
+        (HYDROGEN, 325.0, 1.0, 4.0088e-14),
+        (HYDROGEN, 325.0, 200.0, 1.6728e-09),
+        (DEUTERIUM, 200.0, 200.0, 9.8095e-12),
+        (DEUTERIUM, 275.0, 5.0, 7.9491e-14),
+        (DEUTERIUM, 275.0, 100.0, 3.2302e-11),
     ] {
         let opts = ExactFluxSideOptions::for_a_bound_state();
         let beta = 1.0 / (kelvin * KELVIN);
@@ -121,8 +214,8 @@ fn the_exact_rate_is_that_of_the_widths_of_the_levels() {
     }
 }
 
-/// The rates were 1.45 and 1.27 times the exact ones, from pairs of nuclear flux operators
-/// with a flat maximum in `tau`.
+/// Near the crossing the pairs of nuclear flux operators have a flat maximum in `tau` at these
+/// temperatures, or none, and give no good rate.
 #[test]
 fn a_distant_surface_repairs_the_rate_close_to_the_crossover() {
     let opts = ExactFluxSideOptions::for_a_bound_state();
@@ -130,8 +223,8 @@ fn a_distant_surface_repairs_the_rate_close_to_the_crossover() {
         (DEUTERIUM, 275.0, 5.0),
         (DEUTERIUM, 275.0, 100.0),
         (DEUTERIUM, 275.0, 200.0),
-        (HYDROGEN, 325.0, 100.0),
-        (HYDROGEN, 325.0, 200.0),
+        (HYDROGEN, 340.0, 100.0),
+        (HYDROGEN, 340.0, 200.0),
     ] {
         let model = hydride(isotope);
         let rate = instanton(&model, kelvin, coupling).unwrap();
@@ -147,13 +240,13 @@ fn a_distant_surface_repairs_the_rate_close_to_the_crossover() {
 }
 
 /// One of the four branches of a pair of nuclear flux operators has no decay in time at
-/// 320 K. With a Gaussian of its own the rate was 1.67 times the exact one there and 1.25
-/// times at 318 K.
+/// 325 K, and another one at 328 K. A Gaussian for each of them would give the rate a narrow
+/// peak there.
 #[test]
 fn a_branch_that_is_flat_in_time_gives_no_peak() {
     let model = hydride(HYDROGEN);
     let opts = ExactFluxSideOptions::for_a_bound_state();
-    let ratios = [316.0, 318.0, 320.0].map(|kelvin| {
+    let ratios = [325.0, 328.0, 330.0].map(|kelvin| {
         let rate = instanton(&model, kelvin, 100.0).unwrap();
         assert!(rate.x_alpha_star < 0.2, "{}", rate.x_alpha_star);
         let beta = 1.0 / (kelvin * KELVIN);

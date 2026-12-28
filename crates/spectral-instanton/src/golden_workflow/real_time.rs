@@ -347,6 +347,16 @@ pub struct TimeIntegralRecord {
 }
 
 impl TimeIntegralRecord {
+    /// Takes the rates out of a row that is refused after the integral was found.
+    pub(super) fn refuse(&mut self, refusal: &Refusal) {
+        self.rate_per_s = None;
+        self.leading_rate_per_s = None;
+        self.refusal.get_or_insert_with(|| refusal.clone());
+        for well in &mut self.other_wells {
+            well.refuse(refusal);
+        }
+    }
+
     /// `log_unit` is `ln Z` and that of the unit of time.
     pub(super) fn new(
         found: &Result<TimeIntegral, Unsure>,

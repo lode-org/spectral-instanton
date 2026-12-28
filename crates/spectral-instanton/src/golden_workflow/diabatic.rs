@@ -53,6 +53,8 @@ const STEEPEST_DESCENT: RangeInclusive<f64> = 0.9..=1.2;
 /// Factor to the exact rate on the line, in either direction, above which an inverted rate is not
 /// `ok`. It is smaller than [`WRONG`], since coupled coordinates add an error of their own.
 const WRONG_ON_LINE: f64 = 1.35;
+/// Factor to the exact rate, in either direction, above which an inverted rate is refused.
+const USELESS_RATE: f64 = 100.0;
 
 /// The warning where the integral over the energy cannot be compared.
 const UNCHECKED: &str = "the crossing is next to a barrier of the reactant, and the straight \
@@ -994,9 +996,11 @@ impl Diabatic {
             Some(ratio) if exact_lines && warning.is_some() => ln_certified(ratio),
             _ => 0.0,
         };
+        // Those whose rate is in the row. The others are there to compare with.
+        let counts = |path: &Found| !inverted[path.crossing] && by_paths[path.well];
         let solved: Vec<&LobattoGoldenRate> = paths
             .iter()
-            .filter(|path| !inverted[path.crossing] && by_paths[path.well] && !path.repeats)
+            .filter(|path| counts(path) && !path.repeats)
             .filter_map(Found::solved)
             .collect();
         let error = found.and_then(|total| match (useless, any_inverted) {
@@ -1082,26 +1086,31 @@ impl Diabatic {
             };
             far_from_exact(rate, log_ratio)
         });
-        // The check judges the instanton. The row can already have replaced it by the integral
-        // over real time, so the comparison uses the sum of the paths.
-        let checked = match (found.is_some(), &exact) {
-            (true, Err(_)) => {
-                let direct = vec![false; self.crossings.len()];
-                match partitions
-                    .as_ref()
-                    .ok()
-                    .and_then(|[_, all]| Total::of(&paths, &direct, None, *all).ok())
-                {
-                    Some(total) => self.inverted_check(&paths, &total, beta),
-                    None => InvertedCheck::default(),
-                }
-            }
+        // The integral over real time has an error bar of its own, and all crossings of its well.
+        let checked = match (found, &exact) {
+            (Some(total), Err(_)) => self.inverted_check(&paths, counts, total, beta),
             _ => InvertedCheck::default(),
         };
-        let lower = self.lower_crossing();
-        let close = log_ratio.map_or(checked.good && lower.is_none(), |log_ratio| {
-            within(WRONG, log_ratio)
+        let known = log_ratio.is_some_and(|log_ratio| within(WRONG, log_ratio));
+        let closed = (is_inverted || from_time) && !known;
+        let closed = closed.then(|| self.closed_product(beta)).flatten();
+        // With more coordinates the way out can lead around the barrier.
+        let (refuses, closed) = match exact_lines {
+            true => (closed, None),
+            false => (None, closed),
+        };
+        let refuses = refuses.or_else(|| {
+            let far = log_ratio.filter(|log_ratio| !within(USELESS_RATE, *log_ratio));
+            let ratio = exp_certified(far.filter(|_| is_inverted || from_time)?);
+            Some(format!("the rate is {ratio:.1e} times the exact one"))
         });
+        let lower = (of_path || paths.iter().any(counts))
+            .then(|| self.lower_crossing())
+            .flatten();
+        let close = match log_ratio {
+            Some(log_ratio) => within(WRONG, log_ratio),
+            None => checked.good && lower.is_none() && closed.is_none(),
+        };
         let shown = partitions.as_ref().ok().map(|[_, all]| *all);
         let shown = shown.filter(|_| from_time || found.is_some());
         let exact_rate = exact.as_ref().ok();
@@ -1113,7 +1122,7 @@ impl Diabatic {
             let some = found.filter(|_| !(any_inverted && solved.is_empty()));
             some.map(|_| solved.iter().map(|path| of(path)).sum::<usize>())
         };
-        GoldenRecord {
+        let record = GoldenRecord {
             temperature_k: temperature,
             status: match found {
                 None => "refused",
@@ -1152,6 +1161,7 @@ impl Diabatic {
                     wide,
                     far,
                     checked.warning,
+                    closed,
                     lower,
                 ]
                 .into_iter()
@@ -1171,8 +1181,18 @@ impl Diabatic {
             },
             reach: None,
             wall_seconds: started.elapsed().as_secs_f64(),
+        };
+        match refuses.filter(|_| found.is_some()) {
+            Some(reason) => {
+                let refusal = refused(&SiError::runtime(reason));
+                let mut record = record.without_rate(refusal.clone());
+                if let Some(integral) = &mut record.time_integral {
+                    integral.refuse(&refusal);
+                }
+                record
+            }
+            None => record.with_a_number(),
         }
-        .with_a_number()
     }
 
     /// `ln` of the rate over the exact one, when both states are quadratic and the coupling does
@@ -1197,9 +1217,17 @@ impl Diabatic {
     }
 
     /// Compares the inverted paths with the exact rate of quadratic states, or each of them with
-    /// the exact rate on a line, see [`Line`].
-    fn inverted_check(&self, paths: &[Found], total: &Total, beta: f64) -> InvertedCheck {
-        let solved = paths.iter().filter_map(Found::solved);
+    /// the exact rate on a line, see [`Line`]. Only the paths that `counts` holds for are in the
+    /// rate.
+    fn inverted_check(
+        &self,
+        paths: &[Found],
+        counts: impl Fn(&Found) -> bool,
+        total: &Total,
+        beta: f64,
+    ) -> InvertedCheck {
+        let solved = paths.iter().filter(|path| counts(path));
+        let solved = solved.filter_map(Found::solved);
         let inverted = solved.filter(|path| !(0.0..=beta).contains(&path.orbit.tau()));
         let Some(largest) =
             inverted.max_by(|a, b| a.log_rate_times_zr.total_cmp(&b.log_rate_times_zr))
@@ -1221,7 +1249,7 @@ impl Diabatic {
                 warning: Some(
                     "the rate is in the inverted regime, where it can be far from the exact one, \
                      and the check with the integral over the time was not possible: the \
-                     correlation function of the quadratic states does not die out"
+                     correlation function of the quadratic states has no integral over its first decay"
                         .to_string(),
                 ),
                 ..InvertedCheck::default()
@@ -1232,13 +1260,16 @@ impl Diabatic {
             ..InvertedCheck::default()
         };
         // The exact rate over the instanton rate, with the paths of the normal regime as exact.
-        let mut parts = Vec::with_capacity(paths.len());
+        let mut parts = Vec::with_capacity(paths.len() + 1);
+        // What is left is the integral over real time of other wells.
+        let mut rest = 1.0;
         let mut unchecked = 0.0;
         for (place, path) in paths.iter().enumerate() {
-            let Some(rate) = path.solved().filter(|_| !path.repeats) else {
+            let Some(rate) = path.solved().filter(|_| counts(path) && !path.repeats) else {
                 continue;
             };
             let share = exp_certified(rate.log_rate_times_zr - total.log_partition - total.log);
+            rest -= share;
             if (0.0..=beta).contains(&rate.orbit.tau()) {
                 parts.push(share);
                 continue;
@@ -1263,6 +1294,7 @@ impl Diabatic {
                 }
             }
         }
+        parts.push(rest.max(0.0));
         let log_ratio = -ln_certified(exact_sum_f64(&parts));
         check.good = within(WRONG_ON_LINE, log_ratio);
         check.warning = (!within(FAR_FROM_EXACT, log_ratio)).then(|| {
@@ -1273,6 +1305,27 @@ impl Diabatic {
             )
         });
         check
+    }
+
+    /// Why neither the integral over real time nor the instanton is the rate into a product that a
+    /// barrier closes at the lowest level of the reactant. The lines go from the minima to the inverted crossings.
+    fn closed_product(&self, beta: f64) -> Option<String> {
+        let crossings = self.crossings.iter();
+        let inverted = crossings.filter(|point| Crossing::new(self, point).share > 1.0);
+        let ways = inverted.flat_map(|point| self.minima().map(move |well| (well, point)));
+        let barriers = ways.filter_map(|(well, point)| {
+            let line = Line::new(self, well, point).ok()?;
+            line.closing_barrier()
+        });
+        let highest = barriers.max_by(f64::total_cmp)?;
+        (highest * beta > 1.0).then(|| {
+            format!(
+                "on the line from the minimum through the crossing, a barrier of {:.1} kcal/mol \
+                 above the lowest level of the reactant closes the product. The rate leaves out \
+                 what comes back from the barrier, so it can be wrong by many powers of ten",
+                highest / KCAL_MOL
+            )
+        })
     }
 
     /// The warning for a crossing that the file does not have and that is lower than its lowest

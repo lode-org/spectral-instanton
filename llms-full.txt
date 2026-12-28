@@ -3240,7 +3240,16 @@ The first limit is what a file with six decimals in ångström needs: rounding m
 
 The warning names the distance. When the molecule is really linear, its rate is wrong: the third rotation takes the place of a bend. Give the coordinates with six decimals, or put the atoms on one line. When it is really bent by this little, it turns about its long axis so easily that a rigid rotor is a poor model in either count.
 
-Noise in the forces of an engine moves the atoms of a straight molecule further off their line than this. So the search for a saddle or a minimum keeps a molecule that is linear by the table on its line: the forces of a straight molecule have no part across it. An orbit is also straight when its moment of inertia about its line is no larger than the measured noise of its own forces can make it, and at most one millionth of the largest moment. An orbit that is bent by more is a bent one, however large the noise is. A straight orbit with a bent saddle, or the reverse, has no rate here, because the two have a different number of rotations.
+Noise in the forces bends a linear molecule by more than the first limit: with 3e-6 hartree/bohr the saddle of H + H_2 ends about 1e-3 bohr off its line. The commands therefore measure how far noise moves the atoms. On a line the force across it is zero by symmetry, so what the engine gives there is noise, and the curvature of the bend turns it into a distance.
+
+| Distance over that of the noise | Bend on the line | Counted as                          |
+|---------------------------------+------------------+-------------------------------------|
+| up to 10                        | rises            | linear, with the atoms on the line   |
+| 3 to 10                         | falls            | bent, with the difference in the bar |
+| above 10                        | any              | bent, with the difference in the bar |
+| everything else                 |                  | refused, with both distances         |
+
+The bend rises when the force at 5 and at 10 times the distance of the noise agrees with its curvature to half of it. A molecule that is really bent by less than the step of a differenced product fails that and is refused. An orbit has the same rule with the softest vibration of the saddle for its bend, and without those two forces. Without noise only the first limit counts. A moment about the line no larger than that noise, and no larger than one millionth of the largest moment, is not a bend either. Where the command allows either count, a straight orbit beside a bent saddle, or the reverse, uses the ratio of the two rotational partition functions.
 
 The commands =rate= and =golden-rule= with an engine first move the atoms to the saddle or to the minimum, so a file of theirs can have fewer decimals. A crossing point stays where the file has it. A model of the kind =crossing-point= has moments of inertia and no coordinates, and that of =generic-pes-rate= says itself whether a molecule is linear.
 

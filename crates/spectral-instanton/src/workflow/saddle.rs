@@ -11,7 +11,9 @@ use serde::Serialize;
 
 use crate::cbe::{saddle_modes, SaddleModes};
 use crate::held::FreeCoordinates;
-use crate::line::{onto_line, straighten};
+use crate::line::{
+    shape_behind_noise, straighten, MolecularLine, Shape, BENT_DISTANCE, NOISE_ASIDE,
+};
 use crate::spectral::{self, ExternalMotion};
 use crate::units::BOHR_TO_ANGSTROM;
 use crate::{Pes, Phase, SiError};
@@ -38,13 +40,22 @@ pub(crate) const FARTHEST: f64 = 0.5;
 const STALLS: usize = 6;
 /// The error of `ln κ` by the largest change that one of these steps makes. Few
 /// steps show the noise, and all of them can be small by chance.
-const NOISE_FACTOR: f64 = 2.0;
+pub(super) const NOISE_FACTOR: f64 = 2.0;
 /// Largest error of `ln κ` from a saddle that noisy forces leave uncertain.
 const LARGEST_LEFT: f64 = 0.05;
 /// Largest component of the gradient, in hartree per bohr, with which a
 /// curvature that is not that of a saddle is left to the solver to refuse.
 const NEARLY_STATIONARY: f64 = 1.0e-4;
 const STEPS: usize = 100;
+/// Curvature of the third rotation of a molecule next to a line, over that of
+/// the bend, from which on the rotation is a bend too. The ratio is 1 next to
+/// the stationary point of a linear molecule and 0 at that of a bent one.
+const NO_ROTATION: f64 = 0.75;
+
+/// Largest difference of the force beside the line of a linear molecule from what
+/// the curvature of its bend says, as a part of it. In a double well the ratio of
+/// the two forces that are compared is 4 instead of 1.
+const AS_THE_CURVATURE: f64 = 0.5;
 
 /// What a search looks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,6 +145,9 @@ struct Remainder {
     beyond: Vec<(Vec<f64>, f64)>,
     /// Largest distance in energy from the stationary point, in hartree.
     offset: f64,
+    /// Error of the logarithm of the rotation about the long axis of a molecule
+    /// that is bent by a little.
+    turn: f64,
 }
 
 impl Left {
@@ -160,7 +174,7 @@ impl Left {
         for (there, share) in &left.beyond {
             vibrations = vibrations.max((sum(there)? - here).abs() * share);
         }
-        let error = NOISE_FACTOR * (vibrations + beta * left.offset);
+        let error = NOISE_FACTOR * (vibrations + beta * left.offset + left.turn);
         if error <= LARGEST_LEFT {
             return Ok(error);
         }
@@ -327,6 +341,123 @@ fn room(modes: &SaddleModes, masses: &[f64], longest: impl Fn(&[f64]) -> f64) ->
     (longest(&state) / ORDINARY_WIDTH).max(1.0)
 }
 
+/// The place on the line next to `x` where the bends of a linear molecule fall
+/// from there to `x`. The third rotation is then no free motion: the force leads
+/// away from the line in every direction.
+fn place_on_line<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    gradient: &[f64],
+) -> Result<Option<Vec<f64>>, SiError> {
+    let line = MolecularLine::through(x)?;
+    if line.is_linear() || line.off_axis > BENT_DISTANCE {
+        return Ok(None);
+    }
+    let mut on_line = x.to_vec();
+    line.collect(&mut on_line);
+    let aside = difference(x, &on_line);
+    let along = |v: &[f64]| -> f64 { aside.iter().zip(v).map(|(a, v)| a * v).sum() };
+    let bend = along(&pes.product(x, &aside)?);
+    Ok((bend < 0.0 && along(gradient) < NO_ROTATION * bend).then_some(on_line))
+}
+
+/// What a search with noise found next to a line.
+pub(super) struct Seen {
+    /// Not [`Shape::Hidden`].
+    pub shape: Shape,
+    /// The place on the line, and its energy.
+    pub on_line: Vec<f64>,
+    energy: f64,
+    forces: u64,
+    products: u64,
+}
+
+/// Whether the stationary point that a search with noise found at `x`, next to a
+/// line, is that of a linear molecule. `steps` are the one from there and those
+/// after it, which came no closer. `None` where the atoms are clearly off a line.
+///
+/// Atoms on one line feel no force away from it, whatever the surface is. What
+/// the engine gives there is an error, and with the curvature of the bends it
+/// says how far errors move the atoms.
+pub(super) fn shape<P: Pes>(
+    target: Target,
+    pes: &mut P,
+    x: &[f64],
+    masses: &[f64],
+    steps: &[Vec<f64>],
+) -> Result<Option<Seen>, SiError> {
+    let line = MolecularLine::through(x)?;
+    let mut on_line = x.to_vec();
+    line.collect(&mut on_line);
+    let aside = |step: &[f64]| -> Result<f64, SiError> {
+        let step = line.across(step);
+        let moved: Vec<f64> = on_line.iter().zip(&step).map(|(x, s)| x + s).collect();
+        Ok(MolecularLine::through(&moved)?.off_axis)
+    };
+    let mut noise = 0.0_f64;
+    for step in steps {
+        noise = noise.max(aside(step)?);
+    }
+    if line.is_linear() || line.off_axis > BENT_DISTANCE.max(NOISE_ASIDE * noise) {
+        return Ok(None);
+    }
+    let (energy, gradient) = pes.settled(&on_line)?;
+    let modes = saddle_modes(
+        pes,
+        &on_line,
+        masses,
+        ExternalMotion::Molecule { linear: true },
+    )?;
+    let (step, _) = newton_step(&modes, &line.across(&gradient), masses);
+    noise = noise.max(aside(&step)?);
+    let square = |v: &[f64]| v.iter().map(|part| part * part).sum::<f64>();
+    let bends: Vec<f64> = (modes.vectors.iter().zip(&modes.values))
+        .filter(|(mode, _)| square(&line.across(mode)) > 0.5 * square(mode))
+        .map(|(_, value)| *value)
+        .collect();
+    let mut shape = shape_behind_noise(x, noise, &bends)?;
+    if shape == Shape::Straight {
+        // A well beside the line that is narrower than the step of a differenced product
+        // looks like a bend that rises. The force this close to the line shows it.
+        let off = difference(x, &on_line);
+        let weighted: Vec<f64> = off.iter().zip(masses).map(|(x, m)| x * m.sqrt()).collect();
+        let expected: f64 = (modes.vectors.iter().zip(&modes.values))
+            .map(|(mode, value)| {
+                let part: f64 = mode.iter().zip(&weighted).map(|(a, b)| a * b).sum();
+                value * part * part
+            })
+            .sum();
+        for times in [0.5 * NOISE_ASIDE, NOISE_ASIDE] {
+            let scale = times * noise / line.off_axis;
+            let there: Vec<f64> = (on_line.iter().zip(&off))
+                .map(|(x, off)| x + scale * off)
+                .collect();
+            let force = pes.settled(&there)?.1;
+            let found: f64 = force.iter().zip(&off).map(|(f, off)| f * off).sum::<f64>() / scale;
+            if !((found - expected).abs() <= AS_THE_CURVATURE * expected) {
+                shape = Shape::Hidden;
+            }
+        }
+    }
+    if shape != Shape::Hidden {
+        return Ok(Some(Seen {
+            shape,
+            on_line,
+            energy,
+            forces: if shape == Shape::Straight { 3 } else { 1 },
+            products: modes.products,
+        }));
+    }
+    let name = target.name();
+    Err(SiError::runtime(format!(
+        "the forces of this surface are too noisy to tell whether the {name} is linear: its atoms \
+         are {:.0e} bohr from one line, and the noise can move them by {noise:.0e} bohr. A linear \
+         molecule has one rotation less and one vibration more. Tighter convergence of the engine \
+         can help. If the {name} is linear, give its atoms on one line",
+        line.off_axis
+    )))
+}
+
 fn difference(x: &[f64], y: &[f64]) -> Vec<f64> {
     x.iter().zip(y).map(|(x, y)| x - y).collect()
 }
@@ -428,9 +559,23 @@ pub(crate) fn locate_within<P: Pes>(
     let longest = |step: &[f64]| longest(step) / room;
     let farthest = |x: &[f64], y: &[f64]| longest(&difference(x, y));
     let accepted = FARTHEST * room * BOHR_TO_ANGSTROM;
+    let mut top = None;
+    if unstable(&modes) != target.unstable()
+        && frame == (ExternalMotion::Molecule { linear: false })
+    {
+        hvps += 1;
+        if let Some(on_line) = place_on_line(pes, &x, &gradient)? {
+            forces += 1;
+            let there = pes.settled(&on_line)?.0;
+            top = Some((on_line, there));
+        }
+    }
     if unstable(&modes) != target.unstable() && given <= NEARLY_STATIONARY {
         // Off its axis a linear molecule with two unstable bends has one, for
         // the other one counts as a rotation there.
+        if let Some((on_line, there)) = top {
+            (x, energy) = (on_line, there);
+        }
         let on_axis = Found {
             x,
             energy,
@@ -448,6 +593,7 @@ pub(crate) fn locate_within<P: Pes>(
     }
     let mut of_modes = x.clone();
     let mut best = (f64::INFINITY, x.clone(), energy);
+    let mut from_best = Vec::new();
     let mut stall = Stall::default();
     let mut again = false;
     let mut converged = false;
@@ -486,6 +632,7 @@ pub(crate) fn locate_within<P: Pes>(
         if newton {
             if offset < 0.5 * best.0 {
                 best = (offset, x.clone(), energy);
+                from_best.clone_from(&step);
                 stall = Stall::default();
             } else if !stall.fresh && x != of_modes {
                 // The modes of another geometry can be the reason.
@@ -507,15 +654,31 @@ pub(crate) fn locate_within<P: Pes>(
         for (value, moved) in x.iter_mut().zip(&step) {
             *value += moved;
         }
-        if frame == (ExternalMotion::Molecule { linear: true }) {
-            // No force bends a line of atoms, so only noise can have done it.
-            onto_line(&mut x)?;
+        if frame == (ExternalMotion::Molecule { linear: true })
+            && !spectral::molecule_is_linear(&x, masses)?
+        {
+            // Only an error of the forces leads away from the line.
+            MolecularLine::through(&x)?.collect(&mut x);
         }
         if converged {
             best = (offset, x.clone(), energy);
             break;
         }
         if farthest(&x, start) > 2.0 * most {
+            if let Some((x, energy)) = top {
+                // The search left the top of the bends, and the solver says what that is.
+                let on_axis = Found {
+                    x,
+                    energy,
+                    gradient: given,
+                    forces,
+                    hvps,
+                };
+                return Ok(Search {
+                    found: on_axis.unless_at(start),
+                    left: Left::default(),
+                });
+            }
             return Err(missed(format!(
                 "The search for one went {:.2} angstrom away from it",
                 2.0 * accepted
@@ -525,12 +688,18 @@ pub(crate) fn locate_within<P: Pes>(
         (energy, gradient) = pes.settled(&x)?;
     }
     let stalled = stall.steps.len() == STALLS;
+    if !converged && !stalled && farthest(&x, &of_modes) <= SAME_MODES {
+        return Err(SiError::runtime(format!(
+            "the forces of this surface are too noisy to find the {name}: their noise hides the \
+             sign of its softest curvature. Tighter convergence of the engine can help"
+        )));
+    }
     if !converged && !stalled {
         return Err(missed(format!(
             "The search for one had no end after {STEPS} steps"
         )));
     }
-    let (_, mut x, energy) = best;
+    let (_, mut x, mut energy) = best;
     let distance = farthest(&x, start);
     if distance > most {
         return Err(missed(format!(
@@ -541,6 +710,26 @@ pub(crate) fn locate_within<P: Pes>(
     }
     let mut left = Left::default();
     if stalled {
+        let mut turn = 0.0;
+        if matches!(frame, ExternalMotion::Molecule { .. }) {
+            let steps = [&[from_best], &stall.steps[..]].concat();
+            if let Some(seen) = shape(target, pes, &x, masses, &steps)? {
+                forces += seen.forces;
+                hvps += seen.products;
+                match seen.shape {
+                    Shape::Bent { error } => turn = error,
+                    _ => (x, energy) = (seen.on_line, seen.energy),
+                }
+            }
+            let line = MolecularLine::through(&x)?;
+            if line.is_linear() {
+                // The part of a step away from the line is an error that does not count.
+                for step in &mut stall.steps {
+                    let across = line.across(step);
+                    step.iter_mut().zip(across).for_each(|(s, a)| *s -= a);
+                }
+            }
+        }
         let mut curvatures = |x: &[f64]| -> Result<Vec<f64>, SiError> {
             let modes = saddle_modes(pes, x, masses, frame)?;
             hvps += modes.products;
@@ -550,6 +739,9 @@ pub(crate) fn locate_within<P: Pes>(
         let mut beyond = Vec::with_capacity(STALLS);
         for step in &stall.steps {
             let share = longest(step) / SAME_MODES;
+            if share == 0.0 {
+                continue;
+            }
             let there: Vec<f64> = (x.iter().zip(step))
                 .map(|(x, step)| x + step / share)
                 .collect();
@@ -560,6 +752,7 @@ pub(crate) fn locate_within<P: Pes>(
             here,
             beyond,
             offset: stall.offset,
+            turn,
         }));
     }
     motion(&mut x)?;
@@ -1241,6 +1434,171 @@ mod tests {
                         assert!(linear(&x), "{off_axis}: {x:?}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Three atoms with `½ s (r₁+r₂−2b)² ± ½ a (r₁−r₂)²` and a bend `k w + c w²` in
+    /// `w = 1 + cos θ`, with errors in the forces. A negative `k` bends it for good.
+    struct Bending {
+        across: f64,
+        k: f64,
+        c: f64,
+        noise: f64,
+    }
+
+    impl Bending {
+        const LENGTH: f64 = 1.75;
+
+        /// With the stationary point `off_axis` from one line, or on it without that.
+        fn new(target: Target, curvature: f64, off_axis: Option<f64>, noise: f64) -> Self {
+            let across = match target {
+                Target::Saddle => -0.1,
+                Target::Minimum => 0.3,
+            };
+            let (k, c) = match off_axis {
+                None => (curvature, 0.0),
+                Some(off_axis) => {
+                    // The middle atom is 2/3 of the height from the best line.
+                    let half = 1.5 * off_axis / Self::LENGTH;
+                    (-curvature, curvature / (4.0 * half * half))
+                }
+            };
+            Self {
+                across,
+                k,
+                c,
+                noise,
+            }
+        }
+
+        fn start(angle: f64) -> [f64; 9] {
+            let (sin, cos) = (0.5 * angle).sin_cos();
+            let (x, y) = (Self::LENGTH * cos, Self::LENGTH * sin);
+            [-x, y, 0.0, 0.0, 0.0, 0.0, x, y, 0.0]
+        }
+    }
+
+    impl Pes for Bending {
+        fn evaluate(&mut self, x: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            let arm = |i: usize| {
+                let arm = difference(&x[3 * i..3 * i + 3], &x[3..6]);
+                let length = longest(&arm);
+                (arm.iter().map(|a| a / length).collect::<Vec<_>>(), length)
+            };
+            let ((u, r), (v, s)) = (arm(0), arm(2));
+            let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+            let both: Vec<f64> = u.iter().zip(&v).map(|(u, v)| u + v).collect();
+            let (w, cosine) = (0.5 * dot(&both, &both), dot(&u, &v));
+            let (sum, apart) = (r + s - 2.0 * Self::LENGTH, r - s);
+            let energy =
+                0.5 * (0.4 * sum * sum + self.across * apart * apart) + self.k * w + self.c * w * w;
+            let bend = self.k + 2.0 * self.c * w;
+            let mut gradient = vec![0.0; 9];
+            for i in 0..3 {
+                let first =
+                    (0.4 * sum + self.across * apart) * u[i] + bend * (v[i] - cosine * u[i]) / r;
+                let last =
+                    (0.4 * sum - self.across * apart) * v[i] + bend * (u[i] - cosine * v[i]) / s;
+                gradient[i] = first;
+                gradient[6 + i] = last;
+                gradient[3 + i] = -first - last;
+            }
+            let rough = Rough { noise: self.noise };
+            for (i, value) in gradient.iter_mut().enumerate() {
+                *value += rough.error(x, i as u64);
+            }
+            PesDeriv {
+                energy: vec![energy],
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let step = if self.noise > 0.0 { 3.0e-3 } else { 1.0e-5 };
+            let mut at = |step: f64| {
+                let x: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + step * v).collect();
+                self.evaluate(&x, 1, 9, 1).gradient.expect("gradient")
+            };
+            let (plus, minus) = (at(step), at(-step));
+            Ok(difference(&plus, &minus)
+                .iter()
+                .map(|change| change / (2.0 * step))
+                .collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// Whether the molecule that a search ends at is linear, how often, and how often it
+    /// is refused because of the noise.
+    fn seen_as(target: Target, curvature: f64, off_axis: Option<f64>, noise: f64) -> [usize; 3] {
+        let masses = [AMU; 9];
+        let mut seen = [0; 3];
+        for draw in 0..100 {
+            let mut surface = Bending::new(target, curvature, off_axis, noise);
+            let bent = off_axis.map_or(0.0, |off| 3.0 * off / Bending::LENGTH);
+            let mut start = Bending::start(bent);
+            start[0] += 1.0e-3 + 1.0e-5 * f64::from(draw);
+            let found = locate(
+                target,
+                &mut surface,
+                &start,
+                &masses,
+                true,
+                false,
+                None,
+                WARM,
+            );
+            let place = match found.map(|search| (search.left.error(1.0e3), search.found)) {
+                Ok((Ok(_), found)) => found.map_or(start.to_vec(), |found| found.x),
+                Ok((Err(refusal), _)) | Err(refusal) => {
+                    let reason = refusal.to_string();
+                    assert!(
+                        reason.contains("too noisy"),
+                        "{off_axis:?} {noise}: {reason}"
+                    );
+                    seen[2] += 1;
+                    continue;
+                }
+            };
+            let linear = spectral::molecule_is_linear(&place, &masses).expect("rank");
+            seen[usize::from(!linear)] += 1;
+        }
+        seen
+    }
+
+    #[test]
+    fn noise_does_not_bend_a_linear_molecule() {
+        for target in [Target::Saddle, Target::Minimum] {
+            assert_eq!(seen_as(target, 0.016, None, 0.0), [100, 0, 0]);
+            for noise in [1.0e-7, 1.0e-6, 3.0e-6, 1.0e-5] {
+                let seen = seen_as(target, 0.016, None, noise);
+                assert_eq!(seen[1], 0, "{noise}: {seen:?}");
+                assert!(noise > 1.0e-6 || seen[0] == 100, "{noise}: {seen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn noise_does_not_straighten_a_bent_molecule() {
+        for target in [Target::Saddle, Target::Minimum] {
+            for noise in [1.0e-7, 1.0e-6, 3.0e-6, 1.0e-5] {
+                for curvature in [0.004, 0.016, 0.06] {
+                    // How far this noise moves an atom off the line, times the limit.
+                    let limit = NOISE_ASIDE * noise * Bending::LENGTH.powi(2) / curvature;
+                    for times in [0.1, 0.3, 0.5, 1.0, 3.0, 10.0] {
+                        let off_axis = times * limit;
+                        let seen = seen_as(target, curvature, Some(off_axis), noise);
+                        assert_eq!(seen[0], 0, "{noise} {off_axis}: {seen:?}");
+                    }
+                }
+            }
+            for off_axis in [1.0e-5, 1.0e-4, 1.0e-3] {
+                assert_eq!(seen_as(target, 0.016, Some(off_axis), 0.0), [0, 100, 0]);
             }
         }
     }

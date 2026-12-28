@@ -153,6 +153,18 @@ fn a_state_that_keeps_changing_is_refused_with_the_reason() {
     assert_eq!(row["status"], "refused");
     let reason = row["refusal"]["reason"].as_str().expect("reason");
     assert!(reason.contains("another electronic state"), "{reason}");
+    assert!(reason.contains("another start of it can help"), "{reason}");
+}
+
+/// So short a step leaves mostly rounding in the differences of the forces.
+#[test]
+fn noise_in_the_products_names_the_two_settings_of_an_engine() {
+    let row = row("noise", "", "chirped", "hvp_step_bohr = 5.0e-15");
+    let reason = row["plain_refusal"]["reason"].as_str().expect("reason");
+    assert!(reason.contains("product_noise"), "{reason}");
+    for setting in ["a tighter convergence of it", "A larger hvp_step_bohr"] {
+        assert_eq!(reason.matches(setting).count(), 1, "{reason}");
+    }
 }
 
 /// The second measurement of the products gives only their error. When the engine fails there,

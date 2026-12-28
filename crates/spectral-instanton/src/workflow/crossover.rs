@@ -727,7 +727,7 @@ pub(super) fn add_uniform<P: Pes>(
             let drop = row.components.action.map(|action| -action);
             let read = |size: &dyn Fn(&LooseModes) -> Result<f64, SiError>| {
                 let loose = loose.as_ref().map_err(|error| error.to_string())?;
-                size(loose).map_err(|error| error.to_string())
+                loose.larger(size).map_err(|error| error.to_string())
             };
             if let Some(uniform) = &mut row.uniform {
                 if uniform.ln_kappa.is_some() {

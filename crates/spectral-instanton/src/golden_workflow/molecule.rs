@@ -2414,7 +2414,7 @@ impl Molecule {
                     log_time_factor: flux.log_time_factor,
                     passages: Passages::Averaged,
                     near_line,
-                    check,
+                    check: channel.check(&flux.path, flux.at.beta, coupling, &mut cost),
                     excess,
                     path: flux.path,
                 };

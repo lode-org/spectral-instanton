@@ -35871,9 +35871,13 @@ pub(crate) mod tests {
             };
             molecular_log_rot(path, &grid, 0.5 * beta, &masses, &x_ts, &transition, aside)
         };
-        assert!(piece(&orbit(1.0e-4), 1.0e-10)?.value < -6.0);
-        let refusal = piece(&orbit(1.0e-4), 1.0e-7).expect_err("the moment is noise");
-        assert!(refusal.to_string().contains("rotor rank"), "{refusal}");
+        assert!(piece(&orbit(2.0e-4), 1.0e-10)?.value < -6.0);
+        // The first is hidden by noise. The second has less than a millionth of
+        // the saddle's moment, as a search leaves it beside a straight orbit.
+        for (by, moment) in [(2.0e-4, 1.0e-7), (6.0e-5, 1.0e-10)] {
+            let refusal = piece(&orbit(by), moment).expect_err("the orbit is straight");
+            assert!(refusal.to_string().contains("rotor rank"), "{refusal}");
+        }
         let visible = orbit(0.1);
         assert_eq!(piece(&visible, 1.0)?.value, piece(&visible, 0.0)?.value);
         Ok(())

@@ -1968,18 +1968,19 @@ impl Molecule {
             ));
         }
         let mut unknown = false;
+        let mut only_quadratic = false;
         let mut other: Option<(f64, &OtherCrossing)> = None;
         for check in quadratic() {
             match &check.integral {
                 Integral::OfOtherCrossing(crossing) => {
                     let ratio = crossing.log_integral - check.leading.log_integral;
-                    let most = other.map_or(ln_certified(FAR_FROM_EXACT), |(most, _)| most.abs());
-                    if ratio.abs() > most {
+                    if other.is_none_or(|(most, _)| ratio.abs() > most.abs()) {
                         other = Some((ratio, crossing));
                     }
                 }
                 Integral::Unknown => unknown = true,
-                Integral::OfPath(_) | Integral::OfQuadraticSurfacesOnly => {}
+                Integral::OfQuadraticSurfacesOnly => only_quadratic = true,
+                Integral::OfPath(_) => {}
             }
         }
         if let Some((ratio, crossing)) = other {
@@ -1993,6 +1994,14 @@ impl Molecule {
                 if energy < 0.0 { "lower" } else { "higher" },
                 ratio / ln_certified(10.0),
             ));
+        }
+        if only_quadratic {
+            warnings.push(
+                "the rate is not checked against the integral over the time, because on the \
+                 harmonic surfaces this integral belongs to a second crossing that the engines do \
+                 not have"
+                    .to_string(),
+            );
         }
         if unknown {
             warnings.push(
@@ -4405,9 +4414,19 @@ mod tests {
             assert!(warning.contains("10^"), "{warning}");
             assert_eq!(row.harmonic_ratio_to_exact, None);
         }
-        assert_eq!(only.warning, None);
-        let [second, only] = [second, only].map(|row| row.ln_rate.unwrap());
+        assert_eq!(only.status, "ok", "{:?}", only.refusal);
+        assert_eq!(only.harmonic_ratio_to_exact, None);
+        assert_eq!(only.correlation_return, None);
+        let warning = only.warning.unwrap();
+        assert!(warning.contains("engines do not have"), "{warning}");
+        let [second, only] = [second.ln_rate, only.ln_rate].map(Option::unwrap);
         assert!((second - only).abs() < 1e-3, "{second} {only}");
+
+        let energy = pyramid_with([LIGHT; 3], closed, true).energy_row(5.0, None, 1e-4);
+        assert_ne!(energy.status, "refused", "{:?}", energy.refusal);
+        assert_eq!(energy.ln_error, None);
+        let warning = energy.warning.unwrap();
+        assert!(warning.contains("engines do not have"), "{warning}");
     }
 
     /// The integral at the temperature of the path is not the one of a row at an energy.

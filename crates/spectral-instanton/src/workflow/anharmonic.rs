@@ -794,7 +794,7 @@ pub(super) fn finish(
         summary.path_of_integrated_mode = None;
         summary.integrates = None;
     }
-    let (integral, integral_bar) = integral.unwrap_or_default();
+    let (integral, integral_bar) = integral.unwrap_or((0.0, Some(0.0)));
     let terms = match reactants(beta) {
         Ok(terms) => terms,
         Err(reason) => {
@@ -892,7 +892,7 @@ pub(super) fn finish(
     summary.ln_kappa = Some(base.ln_kappa + integral + correction);
     // Next to the crossover the value of the formula cancels, and with it its bar.
     let formula_bar = parts.crossing.as_ref().map_or(base.bar, |_| Some(0.0));
-    summary.ln_kappa_bar = formula_bar.map(|bar| bar + integral_bar + numerical);
+    summary.ln_kappa_bar = (formula_bar.zip(integral_bar)).map(|(bar, own)| bar + own + numerical);
 }
 
 /// The rate that the correction belongs to.
@@ -906,8 +906,9 @@ struct Base {
     /// unstable against it.
     holds_mode: bool,
     /// Change of `ln κ` by the integral over a soft mode that `formula` keeps
-    /// harmonic, and its own error. The recommended rate can hold it already.
-    integral: Option<(f64, f64)>,
+    /// harmonic, and its own error where that is known. The recommended rate can
+    /// hold it already.
+    integral: Option<(f64, Option<f64>)>,
 }
 
 impl Base {
@@ -947,14 +948,15 @@ impl Base {
         let of_orbit = || {
             let shift = crossover::soft_shift(row).filter(|_| !crossover::plain_is_wrong(row))?;
             let (total, own) = bend.or(turn)?;
-            Some((shift, total? - own?))
+            Some((shift, total.zip(own).map(|(total, own)| total - own)))
         };
         Some(Self {
             formula: formula.name(),
             ln_kappa,
             bar,
             holds_mode: false,
-            integral: crossover::shift_at_rest(row).or_else(of_orbit),
+            integral: (crossover::shift_at_rest(row).map(|(shift, bar)| (shift, Some(bar))))
+                .or_else(of_orbit),
         })
     }
 }
@@ -1079,6 +1081,20 @@ mod tests {
         assert_eq!(Base::of(&row).unwrap().ln_kappa, 2.0);
     }
 
+    /// Without an error bar the integral over the soft mode still belongs to the
+    /// corrected rate.
+    #[test]
+    fn an_unknown_bar_keeps_the_integral_over_the_soft_mode() {
+        let mut row = crossover::tests::row(1.0, 0.8);
+        let bar = &mut row.bend.as_mut().unwrap().integrated.bar;
+        (bar.total, bar.gaussian) = (Some(0.03), Some(0.01));
+        let (shift, bar) = Base::of(&row).unwrap().integral.unwrap();
+        assert!((bar.unwrap() - 0.02).abs() < 1.0e-15);
+        row.stopping_bar.products_failure = Some("no answer".to_string());
+        row.forget_bars();
+        assert_eq!(Base::of(&row).unwrap().integral, Some((shift, None)));
+    }
+
     /// The barrier `y/(1+y) V∞ + 4 V0 y/(1+y)²` with the given `V1/kTc` and
     /// `V∞/V1`, in atomic units.
     struct Asymmetric {
@@ -1176,7 +1192,7 @@ mod tests {
                 &mut self.surface,
                 &mut report,
                 monitor,
-                |_, _, _, _, _| Ok(Some(0.0)),
+                |_, _, _, _, _| Ok(crate::workflow::ProductError::Estimate(Some(0.0))),
             );
             for row in &mut report.results {
                 finish(row, 1.0 / (KB_DEFAULT * row.temperature_k), &mut |_| {

@@ -735,8 +735,9 @@ pub struct ColdRate {
     /// Size of the change of `ln κ` when its products come from
     /// [`Pes::independent_product`], with a margin for what a part of them
     /// leaves open. It is no part of `bar`. `None` where it was not measured,
-    /// and on a rate read from a checkpoint.
-    pub product_change: Option<f64>,
+    /// and on a rate read from a checkpoint. The error says why the measurement
+    /// failed: `bar` then leaves out an error of unknown size.
+    pub product_change: Option<Result<f64, String>>,
     /// Estimate of what energies along the orbit that do not fit its gradients
     /// do to the action. `bar` contains it, and the target does not limit it.
     /// `None` where it is below one hundredth of the rest of `bar`, and on a
@@ -13190,7 +13191,7 @@ fn finish_with_hill<P: Pes>(
                         removed?
                     };
                     det.products = pes.products - asked;
-                    product_change = det.product_change;
+                    product_change = det.product_change.clone();
                     symmetry_bar = det.reflection_error;
                     det
                 }
@@ -13244,26 +13245,28 @@ fn finish_with_hill<P: Pes>(
     let mut saddle_again = 0;
     let product_change = match product_change {
         None => None,
-        Some(determinant) => {
+        Some(Err(reason)) => Some(Err(reason)),
+        Some(Ok(determinant)) => {
             pes.set_phase(Phase::Saddle);
+            let mut counted = CountedPes::new(pes);
             let again = modes_of(
-                &mut IndependentPes(pes),
+                &mut IndependentPes(&mut counted),
                 system.x_ts,
                 masses,
                 declared,
                 system,
             );
+            saddle_again = counted.counter.hessian;
             pes.set_phase(Phase::Hill);
-            let saddle = match again {
-                Ok(again) => {
-                    saddle_again = again.products;
-                    saddle_log_2sinh(&again.values, beta)? - log_2sinh
-                }
+            let saddle = match again.and_then(|again| saddle_log_2sinh(&again.values, beta)) {
+                Ok(again) => Ok(again - log_2sinh),
                 // The saddle had its products from elsewhere.
-                Err(SiError::NoDirectional) => 0.0,
-                Err(error) => return Err(error),
+                Err(SiError::NoDirectional) => Ok(0.0),
+                Err(error) => Err(format!(
+                    "the second measurement of the saddle failed: {error}"
+                )),
             };
-            Some(determinant.size(saddle))
+            Some(saddle.map(|saddle| determinant.size(saddle)))
         }
     };
     let det_hvps = det_products
@@ -13351,7 +13354,12 @@ fn finish_with_hill<P: Pes>(
     // Products from noisy forces have an error of their own, and the measured
     // error of the orbit holds it as well. Below it the two cannot be told
     // apart, and moving the orbit would only draw the noise again.
-    let products_error = noise_bar.max(product_change.unwrap_or(0.0));
+    let products_error = match &product_change {
+        Some(Ok(change)) => noise_bar.max(*change),
+        // With their error unknown the orbit stays where it is.
+        Some(Err(_)) => f64::INFINITY,
+        None => noise_bar,
+    };
     // A path with a verified reflection stays. The linear solve for the
     // correction stops before it resolves the shift of the kink, which is an
     // asymmetry of the path. The parity tolerance follows the residual, which
@@ -25941,11 +25949,16 @@ pub(crate) mod tests {
     /// A steep barrier with a second way to its products.
     struct TwiceMeasuredBarrier {
         barrier: SteepGaussian,
-        /// Relative difference of the two ways.
-        apart: f64,
+        /// Relative difference of the two ways. `None` where the second one fails.
+        apart: Option<f64>,
     }
 
     impl Pes for TwiceMeasuredBarrier {
+        // So that the determinant asks for the second way itself.
+        fn linear_product(&self) -> bool {
+            true
+        }
+
         fn evaluate(&mut self, xs: &[f64], n: usize, dof: usize, deriv: u8) -> PesDeriv {
             self.barrier.evaluate(xs, n, dof, deriv)
         }
@@ -25963,10 +25976,11 @@ pub(crate) mod tests {
             x: &[f64],
             v: &[f64],
         ) -> Result<Option<Vec<f64>>, SiError> {
+            let Some(apart) = self.apart else {
+                return Err(SiError::runtime("no answer"));
+            };
             let mut product = self.barrier.product(x, v)?;
-            product
-                .iter_mut()
-                .for_each(|value| *value *= 1.0 + self.apart);
+            product.iter_mut().for_each(|value| *value *= 1.0 + apart);
             Ok(Some(product))
         }
     }
@@ -25981,6 +25995,7 @@ pub(crate) mod tests {
         for (apart, moves) in [(0.0, true), (1.0e-2, false)] {
             let (barrier, beta) = steep_barrier_at(59.6, 2.0);
             let system = barrier.system();
+            let apart = Some(apart);
             let mut pes = TwiceMeasuredBarrier { barrier, apart };
             let orbit = cold_orbit(
                 &mut pes,
@@ -25991,10 +26006,61 @@ pub(crate) mod tests {
             )?;
             let rate = cold_ln_kappa(&mut pes, &system, beta)?;
             let error = (rate.log_kappa - 7.064_836_795).abs();
-            assert_eq!(rate.forces > orbit.forces, moves, "{apart}");
-            assert_eq!(error < 1.0e-5, moves, "{apart}: {error:e}");
-            assert!(error <= rate.bar, "{apart}: {error:e}");
+            assert_eq!(rate.forces > orbit.forces, moves, "{apart:?}");
+            assert_eq!(error < 1.0e-5, moves, "{apart:?}: {error:e}");
+            assert!(error <= rate.bar, "{apart:?}: {error:e}");
         }
+        Ok(())
+    }
+
+    /// An orbit takes its last correction, but not where the second way to the
+    /// products failed.
+    #[test]
+    fn products_of_unknown_error_do_not_move_the_orbit() -> Result<(), SiError> {
+        let rate = |apart: Option<f64>| {
+            let (barrier, beta) = steep_barrier_at(59.6, 2.0);
+            let system = barrier.system();
+            let mut pes = TwiceMeasuredBarrier { barrier, apart };
+            let orbit = cold_orbit(
+                &mut pes,
+                &system,
+                beta,
+                ColdOptions::default(),
+                ColdPreconditioner::Saddle,
+            )?;
+            finish(
+                &mut pes,
+                FinishParams {
+                    system: &system,
+                    orbit: &orbit,
+                    beta,
+                    tol: 0.5 * cold_budget_half(),
+                    strict: false,
+                    limit: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+                    principal_axes: false,
+                    sector_options: sector_det::SectorOptions::default(),
+                    symmetry: QuarterSymmetry::HalfPeriod,
+                    determinant: ColdDeterminant::UniformStormer,
+                    fluctuation: ColdFluctuation::Shooting,
+                    curvature: ColdCurvature::Surface,
+                    flow_gate: false,
+                },
+            )
+        };
+        let (moved, stays) = (rate(Some(0.0))?, rate(None)?);
+        let error = |rate: &ColdRate| (rate.log_kappa - 7.064_836_795).abs();
+        let both = format!(
+            "{:e} {:e} {} and {:e} {:e} {}",
+            error(&moved),
+            moved.bar,
+            moved.forces,
+            error(&stays),
+            stays.bar,
+            stays.forces
+        );
+        assert!(stays.forces < moved.forces, "{both}");
+        assert!(error(&stays) > error(&moved), "{both}");
+        assert!(error(&stays) <= stays.bar, "{both}");
         Ok(())
     }
 
@@ -30197,6 +30263,8 @@ pub(crate) mod tests {
         well: CoupledWell,
         /// Relative difference of the two ways.
         apart: f64,
+        /// Products of the second way before the one that fails.
+        fails_after: Option<usize>,
     }
 
     impl Pes for TwiceMeasured {
@@ -30229,6 +30297,13 @@ pub(crate) mod tests {
             x: &[f64],
             v: &[f64],
         ) -> Result<Option<Vec<f64>>, SiError> {
+            if let Some(left) = self.fails_after.as_mut() {
+                let failed = *left == 0;
+                *left = left.wrapping_sub(1);
+                if failed {
+                    return Err(SiError::runtime("no answer"));
+                }
+            }
             let product = self.well.product(x, v)?;
             Ok(Some(
                 product
@@ -30248,6 +30323,7 @@ pub(crate) mod tests {
         let mut pes = TwiceMeasured {
             well: CoupledWell::new(1.0),
             apart: 1.0e-9,
+            fails_after: None,
         };
         let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
         let system = ColdSystem {
@@ -30277,6 +30353,7 @@ pub(crate) mod tests {
         let mut pes = TwiceMeasured {
             well: CoupledWell::new(1.0),
             apart,
+            fails_after: None,
         };
         let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
         let system = ColdSystem {
@@ -30297,11 +30374,35 @@ pub(crate) mod tests {
             cold_ln_kappa_with_options(&mut IndependentPes(&mut pes), &system, beta, strict())?;
         assert_eq!(second.product_change, None);
         let change = (second.log_kappa - rate.log_kappa).abs();
-        let found = rate.product_change.expect("a second way");
+        let found = rate.product_change.clone().expect("a second way");
+        let found = found.expect("no product fails");
         assert!(
             change > 10.0 * rate.bar && change <= found && found < 3.0 * change,
             "{change:.3e} {found:.3e} {:.3e}",
             rate.bar
+        );
+
+        // One failure at any of these products leaves the rate as it is.
+        let mut places = Vec::new();
+        for at in 0.. {
+            pes.fails_after = Some(at);
+            let failed = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
+            assert_eq!(failed.log_kappa.to_bits(), rate.log_kappa.to_bits());
+            assert_eq!(failed.bar.to_bits(), rate.bar.to_bits());
+            match failed.product_change.expect("a second way") {
+                Ok(change) => {
+                    assert_eq!(change.to_bits(), found.to_bits());
+                    break;
+                }
+                Err(reason) => {
+                    assert!(reason.contains("no answer"), "{reason}");
+                    places.push(reason.contains("saddle"));
+                }
+            }
+        }
+        // The two products at the saddle are the last ones.
+        assert!(
+            places.len() > 3 && places.iter().rposition(|saddle| !saddle) == Some(places.len() - 3)
         );
         Ok(())
     }

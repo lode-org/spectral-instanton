@@ -163,14 +163,14 @@ pub struct RateConstant {
     /// `value e^{∓bar}`, rounded outward.
     pub lower: Option<f64>,
     pub upper: Option<f64>,
-    /// Error of the calculation alone.
-    pub numerical_bar: f64,
+    /// Error of the calculation alone. `None` where a part of it is unknown.
+    pub numerical_bar: Option<f64>,
 }
 
 impl RateConstant {
-    fn new(ln_value: f64, bar: Option<f64>, numerical_bar: f64) -> Result<Self, SiError> {
-        let valid = |bar: f64| bar.is_finite() && bar >= 0.0;
-        if !ln_value.is_finite() || !valid(numerical_bar) || !bar.is_none_or(valid) {
+    fn new(ln_value: f64, bar: Option<f64>, numerical_bar: Option<f64>) -> Result<Self, SiError> {
+        let valid = |bar: Option<f64>| bar.is_none_or(|bar| bar.is_finite() && bar >= 0.0);
+        if !ln_value.is_finite() || !valid(numerical_bar) || !valid(bar) {
             return Err(SiError::runtime("a rate constant was not finite"));
         }
         let range =
@@ -187,13 +187,10 @@ impl RateConstant {
 
     /// `κ k_TST`, with the numerical error of the reactants in both bars.
     fn from_kappa(ln_tst: f64, reactants: f64, kappa: Estimate) -> Result<Self, SiError> {
-        let numerical = kappa
-            .numerical
-            .ok_or_else(|| SiError::runtime("a row returned ln kappa without an error bar"))?;
         Self::new(
             ln_tst + kappa.ln_kappa,
             kappa.bar.map(|bar| add_up(reactants, bar)),
-            add_up(reactants, numerical),
+            kappa.numerical.map(|bar| add_up(reactants, bar)),
         )
     }
 }
@@ -732,7 +729,7 @@ impl Reaction {
         });
         Ok(RowRateConstants {
             unit,
-            harmonic_tst: RateConstant::new(ln_tst, None, tst_bar)?,
+            harmonic_tst: RateConstant::new(ln_tst, None, Some(tst_bar))?,
             recommended: recommended?,
             plain_instanton: plain_instanton?,
         })
@@ -1377,7 +1374,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
             record.push_field(&number(k.and_then(|k| k.upper)));
             record.push_field(&number(k.map(|k| k.ln_value)));
             record.push_field(&number(k.and_then(|k| k.bar)));
-            record.push_field(&number(k.map(|k| k.numerical_bar)));
+            record.push_field(&number(k.and_then(|k| k.numerical_bar)));
         }
         let reaction = constants.reaction.as_ref();
         record.push_field(&number(reaction.map(|r| r.barrier_hartree)));

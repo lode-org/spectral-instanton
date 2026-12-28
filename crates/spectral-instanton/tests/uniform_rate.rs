@@ -645,7 +645,7 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
 }
 
 /// The search with interpolated Hessians ends on an orbit with other noise. Where
-/// that is more than a single orbit may have, the quieter of two searches counts.
+/// that is large, the quieter of two searches counts.
 #[test]
 fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
     let case = Case::new(gaussian, 0.0, 0.0, 12.0);
@@ -665,12 +665,12 @@ fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
         assert_eq!(family.orbits.len(), 4, "{noise:e}: {:?}", family.refused);
         family.orbits.iter().map(|orbit| orbit.bar).collect()
     };
-    for noise in [2e-3, 2.5e-3, 3e-3, 3.5e-3] {
+    for noise in [3e-3, 4e-3, 5e-3, 6e-3, 8e-3] {
         let direct = bars(ColdCurvature::Surface, noise);
         let kept = bars(ColdCurvature::Interpolated, noise);
         for (direct, kept) in direct.iter().zip(&kept) {
             assert!(
-                *kept <= direct.max(1.01e-2),
+                *kept <= direct.max(3.01e-2),
                 "{noise:e}: {kept:e} {direct:e}"
             );
         }

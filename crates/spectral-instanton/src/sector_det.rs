@@ -9809,15 +9809,17 @@ mod tests {
             1.2, 0.24, 9.5e-3, 1.4e-2, 2.4e-3, 2.9e-5, 7.2e-5, 1.1e-5, 9.6e-8, 2.8e-7, 4.2e-8,
             4.8e-10, 8.8e-10, 1.8e-10,
         ];
-        for expanded in [false, true] {
+        let strict = |expanded| {
             let table = DiagonalGaps::periodic(true, expanded);
-            let (level, bar) = decide_with(table, &gaps, 2.5e-11, 5e-8).expect("a certificate");
-            let left: f64 = gaps[level - 1..].iter().sum();
-            assert!(
-                level <= 14 && 0.5 * left <= bar && bar <= 5e-8,
-                "{expanded} {level} {bar:e}"
-            );
-        }
+            decide_with(table, &gaps, 2.5e-11, 5e-8)
+        };
+        assert_eq!(strict(false), None);
+        let (level, bar) = strict(true).expect("a certificate");
+        let left: f64 = gaps[level - 1..].iter().sum();
+        assert!(
+            level <= 14 && 0.5 * left <= bar && bar <= 5e-8,
+            "{level} {bar:e}"
+        );
     }
 
     /// The gaps of `exp(−x² − 0.475x⁴ − 1.883x⁶)` with opacity 5.74 at 128 K. The

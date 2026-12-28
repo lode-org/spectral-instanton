@@ -789,7 +789,15 @@ pub struct ForceKick {
     pub taken: bool,
     /// Size of the change of `ln κ` by both passes of the crossing. It is
     /// measured where the route can take kicks, and an upper estimate otherwise.
+    /// Several kicks that are left out change it together by at most their sum.
     pub change: f64,
+    /// How far the orbit goes past the crease, in widths of the fluctuations
+    /// there, on the side where that is less. Zero where no width is known.
+    pub reach: f64,
+    /// Width of the fluctuations across the crease before and behind the
+    /// crossing: that at the crossing or that where the orbit is furthest from
+    /// the crease, the larger one. Zero where it is not known.
+    pub widths: [f64; 2],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3719,6 +3727,24 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         }
         local.curvature = measured;
         Ok(())
+    }
+
+    /// What the modes beyond a doubled basis move the orbit at `point`, in units
+    /// of what the doubling moved it, where the series falls slowly. A jump of
+    /// the curvature makes it fall slowly as well, but the later doublings are
+    /// small there. Only a jump of the force leaves [`TAIL_BEHIND_A_JUMP`].
+    fn beyond_doubling(&mut self, point: &Point, tol: f64) -> f64 {
+        let orbit = crate::step_error::Orbit::new(&point.coeff, point.k_count, point.map);
+        let (found, calls) =
+            kick::crossings_that_matter(self.pes, self.system.masses, &orbit, point.beta(), tol);
+        self.counter.gradient += calls.forces;
+        self.counter.hessian += calls.products;
+        // Without an answer the larger of the two is kept.
+        if found.is_ok_and(|crossings| crossings.is_empty()) {
+            0.0
+        } else {
+            TAIL_BEHIND_A_JUMP
+        }
     }
 
     /// Whether an orbit whose doubled basis is `fine` is converged although the
@@ -9132,7 +9158,7 @@ fn correct_seeded_orbit<P: Pes>(
             break;
         }
         if !strict && machine.rough_doubling_holds(&fine, &coarse, shift, shift_before, tol)? {
-            let beyond = TAIL_BEHIND_A_JUMP;
+            let beyond = machine.beyond_doubling(&corrected.point, tol);
             corrected = machine.take_tail(corrected, lifted, fine, shift, beyond, tol, strict)?;
             break;
         }
@@ -9201,8 +9227,9 @@ const SMOOTH_FALL: f64 = 0.25;
 
 /// What the modes beyond a doubled basis move an orbit whose force jumps, in
 /// units of what the doubling moved it. A doubling halves the residual that is
-/// left out, so all later ones add as much as the last.
-const TAIL_BEHIND_A_JUMP: f64 = 1.0;
+/// left out, so all later ones add as much as the last on average. A single one
+/// can add less, because the modes of a jump have the phase of its place.
+const TAIL_BEHIND_A_JUMP: f64 = 2.0;
 
 /// Whether the residual that the doubling to `k_new` cosines adds, `shift`,
 /// falls too slowly against `before`, that of the doubling before, for a force
@@ -10689,7 +10716,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
             shift_before,
             rough_step_limit(tol),
         )? {
-            let beyond = TAIL_BEHIND_A_JUMP;
+            let beyond = machine.beyond_doubling(&corrected.point, tol);
             corrected = machine.take_tail(corrected, lifted, fine, shift, beyond, tol, false)?;
             break;
         }
@@ -11025,7 +11052,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
                     rough_step_limit(tol),
                 )?
             {
-                let beyond = TAIL_BEHIND_A_JUMP;
+                let beyond = machine.beyond_doubling(&corrected.point, tol);
                 break Some(machine.take_tail(corrected, lifted, fine, shift, beyond, tol, false)?);
             }
             shift_before = shift;
@@ -11557,7 +11584,13 @@ fn march_to<P: Pes>(
         let mut carried_diagnostic: Option<f64> = None;
         let mut stalled = false;
         let mut shift_before = match rough_basis {
-            Some((basis, before)) if basis == start.k_count => before,
+            // Without a jump of the force one more doubling costs little and
+            // shows more.
+            Some((basis, before))
+                if basis == start.k_count && machine.beyond_doubling(&point, tol) > 0.0 =>
+            {
+                before
+            }
             _ => f64::INFINITY,
         };
         let corrected = loop {
@@ -11704,7 +11737,7 @@ fn march_to<P: Pes>(
                 )?
             {
                 if terminal {
-                    let beyond = TAIL_BEHIND_A_JUMP;
+                    let beyond = machine.beyond_doubling(&c.point, share);
                     break Some(machine.take_tail(c, lifted, fine, shift, beyond, share, strict)?);
                 }
                 rough_basis = Some((c.point.k_count, shift_before));
@@ -13131,11 +13164,11 @@ fn finish_with_hill<P: Pes>(
             precise: strict,
         })
     };
-    let kicks_on = |coeff: &[f64], but: Option<usize>| {
-        kicks.on(coeff, k_count, map, omega, masses, but, to_basis)
-    };
-    let kicks_here = kicks_on(coeff, None)?;
+    let kicks_on =
+        |coeff: &[f64], but: &[usize]| kicks.on(coeff, k_count, map, omega, masses, but, to_basis);
+    let kicks_here = kicks_on(coeff, &[])?;
     let mut kick_changes = Vec::new();
+    let mut left_out_together = None;
     // A corner of the curvature at which the determinant was matched.
     let mut corner = None;
     let panel_determinant = |pes: &mut NodeHessians<'_, dyn Pes>,
@@ -13222,13 +13255,16 @@ fn finish_with_hill<P: Pes>(
                     // are those of the uniform mesh.
                     let mut ratio = |options| {
                         if !kicks_here.is_empty() {
-                            return sector_det::sector_ratio_with_kicks(
+                            let found = sector_det::sector_ratio_with_kicks(
                                 &problem,
                                 &mut *pes,
                                 tol,
                                 options,
                                 &kicks_here,
                             );
+                            if found.is_ok() || kicks.any(true) {
+                                return found;
+                            }
                         }
                         if let Some(tau) = corner {
                             return at_corner(&mut *pes, options, tau);
@@ -13291,8 +13327,8 @@ fn finish_with_hill<P: Pes>(
                     } else {
                         removed?
                     };
-                    for but in 0..kicks.len() {
-                        let other = kicks_on(coeff, Some(but)).and_then(|kicks| {
+                    let mut change = |but: &[usize]| {
+                        let other = kicks_on(coeff, but).and_then(|kicks| {
                             sector_det::sector_ratio_with_kicks(
                                 &problem,
                                 &mut *pes,
@@ -13301,7 +13337,14 @@ fn finish_with_hill<P: Pes>(
                                 &kicks,
                             )
                         });
-                        kick_changes.push(other.ok().map(|other| (other.raw - det.raw).abs()));
+                        other.ok().map(|other| (other.raw - det.raw).abs())
+                    };
+                    kick_changes = (0..kicks.len()).map(|at| change(&[at])).collect();
+                    // Where the force falls at two creases, each kick makes the
+                    // other one larger.
+                    let left_out = kicks.left_out();
+                    if left_out.len() > 1 {
+                        left_out_together = change(&left_out);
                     }
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
@@ -13474,7 +13517,7 @@ fn finish_with_hill<P: Pes>(
                     pes,
                     panels,
                     sector_options,
-                    [&kicks_here, &kicks_on(&before, None)?],
+                    [&kicks_here, &kicks_on(&before, &[])?],
                 )?
             };
             (orbit_error(change + rest, correction.distance())?, products)
@@ -13566,7 +13609,8 @@ fn finish_with_hill<P: Pes>(
         rot_roundoff,
         saddle_roundoff,
     ]);
-    let exceeds_share = strict && orbit_bar.max(det_bar) > 0.5 * limit;
+    let own_orbit_bar = if behind_a_jump { tol } else { orbit_bar };
+    let exceeds_share = strict && own_orbit_bar.max(det_bar) > 0.5 * limit;
     // The noise of the products has a limit of its own, and `noise_bar` also
     // holds what a jump of the force leaves out of the orbit.
     let refuse_total = |total: f64| -> Result<(), SiError> {
@@ -13614,7 +13658,7 @@ fn finish_with_hill<P: Pes>(
     };
     // The value steps by this much where the orbit starts to take the kick, and
     // the bars on both sides of the step have to meet. It refuses no rate.
-    let force_kicks = kicks.measured(&kick_changes, masses, beta);
+    let force_kicks = kicks.measured(&kick_changes, left_out_together, masses, beta);
     let left_out = force_kicks.iter().filter(|kick| !kick.taken);
     let kicks_left_out =
         (left_out.clone().count() > 0).then(|| left_out.map(|kick| kick.change).sum::<f64>());
@@ -26483,13 +26527,15 @@ pub(crate) mod tests {
             assert_eq!(found.len(), 1, "{ratio}");
             assert_eq!(found[0].taken, taken, "{ratio}");
             assert_eq!(rate.kicks_left_out, (!taken).then_some(found[0].change));
-            let next = taken.then(|| found[0].change * (6.0 / rate.b_int).min(0.5));
+            let share = (6.0 / rate.b_int).max(0.15 / found[0].reach.powi(2));
+            let next = taken.then(|| found[0].change * share.min(0.5));
+            assert_eq!(found[0].reach >= 1.0, taken, "{ratio}: {}", found[0].reach);
             assert_eq!(rate.jump_next_order(), next);
             assert!(rate.bar >= rate.kicks_left_out.unwrap_or(0.0));
             if let Some((_, before, bar)) = last.filter(|(before, ..)| *before != taken) {
                 steps += 1;
                 let step = (error - before).abs();
-                assert!(step > 10.0 * rate.bar, "no step: {step:e}");
+                assert!(step > 4.0 * rate.bar, "no step: {step:e}");
                 assert!(step <= bar + rate.bar, "{step:e} against {bar:e}");
             }
             last = Some((taken, error, rate.bar));
@@ -26512,7 +26558,7 @@ pub(crate) mod tests {
             barrier,
         };
         let system = surface.barrier.system();
-        let (beta, exact) = (1.7 * opacity, 3.999_927_0);
+        let (beta, exact) = (1.5 * opacity, 3.235_324_7);
         let options = |curvature| ColdOptions {
             curvature,
             ln_kappa_target: 1e-3,
@@ -26531,7 +26577,6 @@ pub(crate) mod tests {
             rates.push(found.rate);
         }
         for rate in rates {
-            println!("KCOUNT {}", rate.k_count);
             let kicks = rate.kicks.as_deref().unwrap_or(&[]);
             assert!(matches!(kicks, [kick] if kick.taken), "{kicks:?}");
             let error = (rate.log_kappa - exact).abs();
@@ -34728,7 +34773,6 @@ pub(crate) mod tests {
             jump: 1.0e-4,
         };
         let rate = cold_ln_kappa(&mut surface, &system, beta_at_pre_codata(80.0))?;
-        println!("KCOUNT {} rungs {}", rate.k_count, rate.rungs);
         assert!(rate.rungs > 6);
         assert!(rate.k_count <= 384, "{} cosines", rate.k_count);
         Ok(())

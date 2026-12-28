@@ -7,5 +7,5 @@ correction for what the added cosines had shown. The orbit now takes that
 correction, and what all later cosines would add is part of the bar. Close to
 the crossover temperature this bar can be above the target. The rate is then
 returned with it and not refused. A single temperature that searches its own
-orbit was never affected. The jump itself is still missing from the determinant
-and from the bar of every rate, which is usually a much larger error.
+orbit was affected only where its search went behind a jump of the force. It
+could stop at few cosines there, with `ln κ` off by up to 4e-4.

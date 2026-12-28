@@ -396,27 +396,11 @@ impl Path {
     }
 
     /// Relative error of the first order of a kick at `phi`, for the part of the
-    /// path between there and `to`. It is that of a fluctuation which keeps the
-    /// `width` that it has where the path is furthest from the `crease`. The
-    /// kick takes the path straight, at the speed `speed` across the crease.
-    fn bent(
-        &self,
-        crease: &Crease,
-        speed: f64,
-        phi: f64,
-        to: f64,
-        width: impl Fn(f64) -> f64,
-    ) -> f64 {
+    /// path between there and `to`. It is that of a fluctuation which keeps its
+    /// `width`. The kick takes the path straight, at the speed `speed` across the
+    /// `crease`.
+    fn bent(&self, crease: &Crease, speed: f64, phi: f64, to: f64, width: f64) -> f64 {
         let part = self.between(phi.min(to), phi.max(to));
-        let d = part.x.len() / part.phi.len();
-        let distance = |at: usize| crease.distance(&part.x[d * at..d * (at + 1)]).abs();
-        let turn = (0..part.phi.len())
-            .filter(|at| part.time[*at] > 0.0)
-            .max_by(|a, b| distance(*a).total_cmp(&distance(*b)));
-        let Some(turn) = turn else {
-            return 1.0;
-        };
-        let width = width(part.phi[turn]);
         let flat = Crease {
             order: 0.0,
             ..crease.clone()
@@ -550,11 +534,17 @@ impl<'a, P: Pes> Surface<'a, P> {
             }
             *found = kept;
         };
-        peaks(&mut found, widest);
         let mut gradients: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
-        for finer in 1..=FINER {
+        // The series of an orbit whose force jumps swings around it at all nodes,
+        // and only the gradients there tell the jump from that. They come first,
+        // because a finer grid around every node would cost several times as many.
+        for finer in 0..=FINER {
             let step = widest >> finer;
-            let beside = if finer == 1 { 4 } else { 2 };
+            let beside = match finer {
+                0 => 0,
+                1 => 4,
+                _ => 2,
+            };
             let places: BTreeSet<i64> = (found.iter())
                 .flat_map(|(at, _)| (-beside..=beside).map(move |i| at + i * step))
                 .filter(|place| (0..=last).contains(place))
@@ -988,6 +978,14 @@ fn part_of_the_jumps<P: Pes>(
         .map(|found| Crease::new(found.phi, found.at, &found.jump, &found.velocity, masses))
         .collect();
 
+    // An orbit can cross one crease twice, and the lines take each off once.
+    let mut apart: Vec<Crease> = Vec::with_capacity(creases.len());
+    for crease in &creases {
+        let width = follow.width(&crease.normal);
+        if !apart.iter().any(|other| crease.is_one_with(other, width)) {
+            apart.push(crease.clone());
+        }
+    }
     let modes = vibrations.all().count();
     let rays = (products as usize / RAY_COST)
         .max(RAYS)
@@ -1010,17 +1008,14 @@ fn part_of_the_jumps<P: Pes>(
                 let x: Vec<f64> = start.iter().zip(&along).map(|(x, a)| x + t * a).collect();
                 (x, along.clone())
             };
-            let found = surface.jump_on(line, centre.clone(), |jump| small(phi, jump), &creases)?;
+            let found = surface.jump_on(line, centre.clone(), |jump| small(phi, jump), &apart)?;
             if let Some((t, jump)) = found {
                 let (place, along) = line(t);
-                creases.push(Crease::new(phi, place, &jump, &along, masses));
+                let crease = Crease::new(phi, place, &jump, &along, masses);
+                apart.push(crease.clone());
+                creases.push(crease);
             }
         }
-    }
-    // What a kick leaves for the bar beside no crease that was found.
-    let alone = |kick: &ForceKick| kick.change * if kick.taken { SMALLEST_REST } else { 1.0 };
-    if creases.is_empty() {
-        return Ok(kicks.iter().map(alone).sum());
     }
 
     let mut sheets: Vec<Vec<Crease>> = Vec::new();
@@ -1037,18 +1032,23 @@ fn part_of_the_jumps<P: Pes>(
         }
     }
 
-    let points = (products as usize / masses.len()).clamp(*POINTS.start(), *POINTS.end());
-    let hessians = surface.hessians_along(orbit, masses, points)?;
-    let normals: Vec<&[f64]> = (sheets.iter().flatten())
-        .map(|crease| &crease.normal[..])
-        .collect();
-    let phis: Vec<f64> = (0..WIDTHS)
-        .map(|i| PI * (i as f64 + 0.5) / WIDTHS as f64)
-        .collect();
-    let widths = widths_across(system, beta, orbit, &hessians, hessian, &normals, &phis)?;
-    // Each kick belongs to the closest crease that it can be a crossing of.
+    let widths = if sheets.is_empty() {
+        Vec::new()
+    } else {
+        let points = (products as usize / masses.len()).clamp(*POINTS.start(), *POINTS.end());
+        let hessians = surface.hessians_along(orbit, masses, points)?;
+        let normals: Vec<&[f64]> = (sheets.iter().flatten())
+            .map(|crease| &crease.normal[..])
+            .collect();
+        let phis: Vec<f64> = (0..WIDTHS)
+            .map(|i| PI * (i as f64 + 0.5) / WIDTHS as f64)
+            .collect();
+        widths_across(system, beta, orbit, &hessians, hessian, &normals, &phis)?
+    };
+    // Each kick belongs to the closest crease that it can be a crossing of. Where
+    // none was found, the plane at its place stands for the crease.
+    let found = sheets.len();
     let mut held: Vec<Vec<(&ForceKick, Crease)>> = sheets.iter().map(|_| Vec::new()).collect();
-    let mut part = 0.0;
     for kick in kicks {
         let along = orbit.derivative_mapped(kick.phi, 1);
         let place = Crease::new(
@@ -1066,14 +1066,24 @@ fn part_of_the_jumps<P: Pes>(
                 let [a, b] = [a, b].map(|crease| crease.distance(&place.at).abs());
                 a.total_cmp(&b)
             });
-        match closest {
-            Some((at, _)) => held[at].push((kick, place)),
-            None => part += alone(kick),
+        match closest.map(|(at, _)| at) {
+            Some(at) => held[at].push((kick, place)),
+            None => {
+                sheets.push(vec![place.clone()]);
+                held.push(vec![(kick, place)]);
+            }
         }
     }
+    let mut part = 0.0;
     let mut row = 0;
-    for (sheet, held) in sheets.iter().zip(&mut held) {
+    for (number, (sheet, held)) in sheets.iter().zip(&mut held).enumerate() {
+        let of_kicks = (held.iter())
+            .flat_map(|(kick, _)| kick.widths)
+            .fold(0.0, f64::max);
         let width = |find: usize, phi: f64| {
+            if number >= found {
+                return of_kicks;
+            }
             let at = ((phi / PI * WIDTHS as f64) as usize).min(WIDTHS - 1);
             widths[row + find][at]
         };
@@ -1089,10 +1099,10 @@ fn part_of_the_jumps<P: Pes>(
                 let along = orbit.derivative_mapped(kick.phi, 1);
                 let speed: f64 = along.iter().zip(&place.normal).map(|(a, n)| a * n).sum();
                 let speed = (rate * speed).abs();
-                let find = |phi: f64| width(nearest(sheet, phi), phi);
                 let bent: f64 = [from, to]
-                    .map(|end| path.bent(place, speed, kick.phi, end, find))
                     .iter()
+                    .zip(kick.widths)
+                    .map(|(end, width)| path.bent(place, speed, kick.phi, *end, width))
                     .sum();
                 part += kick.change * (MARGIN * 0.5 * bent + SMALLEST_REST);
             } else {
@@ -1410,10 +1420,13 @@ mod tests {
             let (crossings, calls) = crossings(&mut barrier, &orbit, BETA, &MASSES, small);
             let crossings = crossings?;
             assert_eq!(crossings.len(), count, "{jump} at {at:?}: {crossings:?}");
-            assert!(
-                calls.forces <= 20 * count as u64,
-                "{jump} at {at:?}: {calls:?}"
-            );
+            // The gradients at the nodes, and those around each place.
+            let most = if count == 0 {
+                0
+            } else {
+                orbit.k_count + 45 * count
+            };
+            assert!(calls.forces <= most as u64, "{jump} at {at:?}: {calls:?}");
             for found in crossings {
                 assert!((found.at[1] - at[1]).abs() < 1.0e-4, "{found:?}");
                 let energy: f64 = (found.velocity.iter().zip(&MASSES))
@@ -1661,21 +1674,13 @@ mod tests {
         }
     }
 
-    /// The kicks of the crossings of `pes`, each of which changes `ln κ` by
-    /// `change`.
-    fn kicks_on(pes: &mut impl Pes, orbit: &Orbit, change: f64) -> Result<Vec<ForceKick>, SiError> {
-        let small = |_: f64, jump: &[f64]| norm(jump) < 5.0e-5;
-        let crossings = crossings(pes, orbit, BETA, &MASSES, small).0?;
-        let mut kicks: Vec<ForceKick> = (crossings.into_iter())
-            .map(|found| ForceKick {
-                phi: found.phi,
-                jump: found.jump,
-                taken: true,
-                change,
-            })
-            .collect();
+    /// The kicks of `rate` as if the determinant took them and each changed
+    /// `ln κ` by `change`.
+    fn kicks_of(rate: &crate::ColdRate, change: f64) -> Vec<ForceKick> {
+        let mut kicks = rate.kicks.clone().unwrap_or_default();
+        (kicks.iter_mut()).for_each(|kick| (kick.taken, kick.change) = (true, change));
         kicks.sort_by(|a, b| a.phi.total_cmp(&b.phi));
-        Ok(kicks)
+        kicks
     }
 
     fn part_with<P: Pes>(
@@ -1691,12 +1696,12 @@ mod tests {
     fn a_kick_leaves_its_error_of_its_crease() -> Result<(), SiError> {
         for jump in [1.2e-3, -1.2e-3] {
             let mut barrier = BentBarrier::new(jump, [0.7, 0.16], [0.0, 1.0]);
-            let (_, orbit) = found(&mut barrier, BETA)?;
+            let (rate, orbit) = found(&mut barrier, BETA)?;
             let start = barrier.saddle();
             let system = barrier.system(&start);
             let whole = part_with(&mut barrier, &system, &orbit, &[])?;
             let change = 0.5 * whole;
-            let kicks = kicks_on(&mut barrier, &orbit, change)?;
+            let kicks = kicks_of(&rate, change);
             assert_eq!(kicks.len(), 2);
             let mut part = |kicks: &[ForceKick]| part_with(&mut barrier, &system, &orbit, kicks);
             let left = part(&kicks)?;
@@ -1724,21 +1729,18 @@ mod tests {
             assert!(mixed > 3.0 * whole + 0.5 * least, "{mixed} {left} {whole}");
             assert!(mixed < 3.0 * whole + left, "{mixed} {left} {whole}");
 
-            // A kick across another direction, and one beside the crease.
+            // Kicks across another direction are none of the crease that was
+            // found. Each has the error of a plane at its place.
             let mut turned = kicks.clone();
             turned.iter_mut().for_each(|kick| kick.jump.swap(0, 1));
-            let mut beside = kicks.clone();
-            beside.iter_mut().for_each(|kick| kick.phi = 0.5 * PI);
-            for mut kicks in [turned, beside] {
-                let part_taken = part(&kicks)?;
-                assert!(
-                    (part_taken - whole - least).abs() < 1.0e-9 * whole,
-                    "{jump}: {part_taken} of {whole} and {least}"
-                );
-                kicks.iter_mut().for_each(|kick| kick.taken = false);
-                let part = part(&kicks)?;
-                assert!((part - whole - 2.0 * change).abs() < 1.0e-9 * whole);
-            }
+            let own = part(&turned)? - whole;
+            assert!(
+                own > least && own < 2.0 * MARGIN * change + least,
+                "{jump}: {own}"
+            );
+            turned.iter_mut().for_each(|kick| kick.taken = false);
+            let own = part(&turned)? - whole;
+            assert!(own > (2.0 - 1.0e-9) * change, "{jump}: {own}");
         }
         Ok(())
     }
@@ -1747,11 +1749,11 @@ mod tests {
     fn a_kick_leaves_another_crease_alone() -> Result<(), SiError> {
         let mut crossed = BentBarrier::new(1.2e-3, [0.7, 0.16], [0.0, 1.0]);
         let mut other = BentBarrier::new(1.2e-3, [1.3, 0.0], [1.0, 0.0]);
-        let (_, orbit) = found(&mut crossed, BETA)?;
+        let (rate, orbit) = found(&mut crossed, BETA)?;
         let start = crossed.saddle();
         let system = crossed.system(&start);
         let first = part_with(&mut crossed, &system, &orbit, &[])?;
-        let kicks = kicks_on(&mut crossed, &orbit, 0.5 * first)?;
+        let kicks = kicks_of(&rate, 0.5 * first);
         let first_left = part_with(&mut crossed, &system, &orbit, &kicks)?;
         let second = part_with(&mut other, &system, &orbit, &[])?;
         let mut both = TwoCreases(crossed, other);

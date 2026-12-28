@@ -40,6 +40,35 @@ const PLACE_ERROR: f64 = 1.0e-3;
 struct Found {
     crossing: Crossing,
     taken: bool,
+    /// [`ForceKick::reach`] and [`ForceKick::widths`].
+    reach: f64,
+    widths: [f64; 2],
+}
+
+/// Where the force jumps on the orbit by enough to matter for `tol` of `ln κ`,
+/// and the calls that it took to find out.
+pub fn crossings_that_matter<P: Pes>(
+    pes: &mut P,
+    masses: &[f64],
+    orbit: &Orbit,
+    beta: f64,
+    tol: f64,
+) -> (Result<Vec<Crossing>, SiError>, Calls) {
+    // A fitted surface is smooth, and to ask it can cost calls of the true one.
+    if pes.gradient_is_smooth() {
+        return (Ok(Vec::new()), Calls::default());
+    }
+    let small = |phi: f64, jump: &[f64]| {
+        let (size, normal) = across(jump);
+        let Ok(at) = orbit.map.inverse(phi) else {
+            return true;
+        };
+        let rate = 2.0 * PI / beta / at.g;
+        let speed = (rate * dot(&normal, &orbit.derivative_mapped(phi, 1))).abs();
+        let square = free_square(masses, beta, &normal);
+        !(first_order(size, square, speed, beta) > SMALLEST_KICK * tol)
+    };
+    crossings(pes, orbit, beta, masses, small)
 }
 
 /// The crossings of one orbit.
@@ -82,14 +111,19 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
-/// Median of the next order in `ħ` of a kick over its change of `ln κ`, times the
-/// action `∮p dx` of the orbit in units of `ħ`, and the most that is expected of
-/// that ratio. On 75 one-dimensional barriers whose orbit crossed a crease the
-/// exact quantum rate, less the error of the barrier without the crease, was off
-/// the rate with the kick by 1.0 to 22.7 over the action, at most 1.54 times the
-/// kick. The ratio falls with the action also where the orbit turns round at a
-/// fixed number of widths from the crease, so it is no error of the crossing.
+/// The next order in `ħ` of a kick as a share of its change of `ln κ`: this over
+/// the action `B = ∮p dx` of the orbit in units of `ħ`, the median on 75
+/// one-dimensional barriers whose orbit crossed a crease. There the exact quantum
+/// rate, less the error of the barrier without the crease, was off the rate with
+/// the kick by 1.0 to 22.7 over `B`, at most 1.54 times the kick.
 const NEXT_ORDER: f64 = 6.0;
+/// The same over the square of the smaller [`ForceKick::reach`]. Where the orbit
+/// turns round close to the crease, the share stops falling with `B`: at a reach
+/// of 1.2 to 1.4 it was 0.117, 0.117 and 0.107 for `B` of 61, 87 and 124. The
+/// number puts the median of 15 barriers with a reach of 1 to 1.5 at the
+/// expected size. For `B` of 120 the share was up to twice as large.
+const NEXT_ORDER_OF_THE_TURN: f64 = 0.15;
+/// The most that is expected of the share.
 const MOST_NEXT_ORDER: f64 = 0.5;
 
 impl super::ColdRate {
@@ -100,8 +134,13 @@ impl super::ColdRate {
     pub fn jump_next_order(&self) -> Option<f64> {
         let taken = || self.kicks.iter().flatten().filter(|kick| kick.taken);
         taken().next()?;
-        let change: f64 = taken().map(|kick| kick.change).sum();
-        Some(change * (NEXT_ORDER / self.b_int).clamp(0.0, MOST_NEXT_ORDER))
+        let share = |kick: &ForceKick| {
+            let turn = NEXT_ORDER_OF_THE_TURN / kick.reach.powi(2);
+            (NEXT_ORDER / self.b_int)
+                .max(turn)
+                .clamp(0.0, MOST_NEXT_ORDER)
+        };
+        Some(taken().map(|kick| share(kick) * kick.change).sum())
     }
 }
 
@@ -114,22 +153,8 @@ impl Kicks {
         beta: f64,
         tol: f64,
     ) -> Self {
-        // A fitted surface is smooth, and to ask it can cost calls of the true one.
-        if pes.gradient_is_smooth() {
-            return Self::default();
-        }
         let masses = system.masses;
-        let small = |phi: f64, jump: &[f64]| {
-            let (size, normal) = across(jump);
-            let Ok(at) = orbit.map.inverse(phi) else {
-                return true;
-            };
-            let rate = 2.0 * PI / beta / at.g;
-            let speed = (rate * dot(&normal, &orbit.derivative_mapped(phi, 1))).abs();
-            let square = free_square(masses, beta, &normal);
-            !(first_order(size, square, speed, beta) > SMALLEST_KICK * tol)
-        };
-        let (crossings, mut calls) = crossings(pes, orbit, beta, masses, small);
+        let (crossings, mut calls) = crossings_that_matter(pes, masses, orbit, beta, tol);
         // Without an answer the determinant takes no kick, and the search for the
         // error bar says why.
         let crossings = crossings.unwrap_or_default();
@@ -139,62 +164,80 @@ impl Kicks {
                 calls,
             };
         }
+        // Where the path is furthest from the crease before and behind the
+        // crossing, and how far.
+        let furthest: Vec<[(f64, f64); 2]> = (crossings.iter())
+            .map(|crossing| {
+                let (_, normal) = across(&crossing.jump);
+                let side = dot(&normal, &crossing.velocity).signum();
+                let origin = dot(&normal, &crossing.at);
+                let mut furthest = [(0.0, 0.0), (PI, 0.0)];
+                for step in 0..=DISTANCES {
+                    let phi = PI * step as f64 / DISTANCES as f64;
+                    let past = side * (dot(&normal, &orbit.at_mapped(phi)) - origin);
+                    let ahead = usize::from(phi > crossing.phi);
+                    let past = if ahead == 1 { past } else { -past };
+                    if past > furthest[ahead].1 {
+                        furthest[ahead] = (phi, past);
+                    }
+                }
+                furthest
+            })
+            .collect();
         let mut surface = Surface::new(pes);
-        let widths = Self::widths(&mut surface, system, orbit, beta, &crossings);
+        let widths = Self::widths(&mut surface, system, orbit, beta, &crossings, &furthest);
         calls.forces += surface.calls.forces;
         calls.products += surface.calls.products;
         let found = crossings
             .into_iter()
             .enumerate()
             .map(|(i, crossing)| {
-                let (_, normal) = across(&crossing.jump);
-                let side = dot(&normal, &crossing.velocity).signum();
-                let origin = dot(&normal, &crossing.at);
-                // How far each half gets from the crease, in widths at the place
-                // where it turns round.
-                let mut reach = [0.0_f64; 2];
-                for step in 0..=DISTANCES {
-                    let phi = PI * step as f64 / DISTANCES as f64;
-                    let past = side * (dot(&normal, &orbit.at_mapped(phi)) - origin);
-                    let ahead = usize::from(phi > crossing.phi);
-                    reach[ahead] = reach[ahead].max(if ahead == 1 { past } else { -past });
-                }
+                let mut found = Found {
+                    crossing,
+                    taken: false,
+                    reach: 0.0,
+                    widths: [0.0; 2],
+                };
                 // A width of zero belongs to fluctuations without a bound.
-                let taken = (widths.as_ref()).is_ok_and(|widths| {
-                    (reach.iter().zip(&widths[i]))
-                        .all(|(reach, width)| *width > 0.0 && *reach >= NEAREST_TURN * width)
-                });
-                Found { crossing, taken }
+                let known =
+                    (widths.as_ref().ok()).filter(|widths| widths[i].iter().all(|w| *w > 0.0));
+                if let Some(widths) = known {
+                    let [before, behind, here] = widths[i];
+                    let [first, second] = [0, 1].map(|end| furthest[i][end].1);
+                    found.reach = (first / before).min(second / behind);
+                    found.widths = [before.max(here), behind.max(here)];
+                    found.taken = found.reach >= NEAREST_TURN;
+                }
+                found
             })
             .collect();
         Self { found, calls }
     }
 
-    /// Widths of the fluctuations across the crease of each crossing, at the two
-    /// ends of the half period.
+    /// Widths of the fluctuations across the crease of each crossing: at the two
+    /// places of `furthest` and at the crossing.
     fn widths<P: Pes>(
         surface: &mut Surface<'_, P>,
         system: &ColdSystem<'_>,
         orbit: &Orbit,
         beta: f64,
         crossings: &[Crossing],
-    ) -> Result<Vec<Vec<f64>>, SiError> {
+        furthest: &[[(f64, f64); 2]],
+    ) -> Result<Vec<[f64; 3]>, SiError> {
         let masses = system.masses;
         let normals: Vec<Vec<f64>> = (crossings.iter())
             .map(|crossing| across(&crossing.jump).1)
             .collect();
         let normals: Vec<&[f64]> = normals.iter().map(Vec::as_slice).collect();
+        let phis: Vec<f64> = (crossings.iter().zip(furthest))
+            .flat_map(|(crossing, [before, behind])| [before.0, behind.0, crossing.phi])
+            .collect();
         let hessians = surface.hessians_along(orbit, masses, HESSIANS)?;
         let saddle = surface.hessian(system.x_ts, masses)?;
-        widths_across(
-            system,
-            beta,
-            orbit,
-            &hessians,
-            &saddle,
-            &normals,
-            &[0.0, PI],
-        )
+        let widths = widths_across(system, beta, orbit, &hessians, &saddle, &normals, &phis)?;
+        Ok((widths.iter().enumerate())
+            .map(|(i, row)| [0, 1, 2].map(|at| row[3 * i + at]))
+            .collect())
     }
 
     /// Whether some crossing has its kick, or lacks it.
@@ -213,18 +256,45 @@ impl Kicks {
         self.found.len()
     }
 
-    /// Every crossing with the change of `ln κ` by its kick, where `changes` has
-    /// it, and an upper estimate otherwise.
-    pub fn measured(&self, changes: &[Option<f64>], masses: &[f64], beta: f64) -> Vec<ForceKick> {
+    /// The crossings whose kicks are left out.
+    pub fn left_out(&self) -> Vec<usize> {
         (self.found.iter().enumerate())
-            .map(|(at, Found { crossing, taken })| ForceKick {
-                phi: crossing.phi,
-                jump: crossing.jump.clone(),
-                taken: *taken,
-                change: (changes.get(at).copied().flatten())
-                    .unwrap_or_else(|| most(crossing, masses, beta)),
-            })
+            .filter(|(_, found)| !found.taken)
+            .map(|(at, _)| at)
             .collect()
+    }
+
+    /// Every crossing with the change of `ln κ` by its kick, where `changes` has
+    /// it, and an upper estimate otherwise. Those that are left out share the
+    /// change `together` by all of them where that is larger than their sum.
+    pub fn measured(
+        &self,
+        changes: &[Option<f64>],
+        together: Option<f64>,
+        masses: &[f64],
+        beta: f64,
+    ) -> Vec<ForceKick> {
+        let mut kicks: Vec<ForceKick> = (self.found.iter().enumerate())
+            .map(|(at, found)| ForceKick {
+                phi: found.crossing.phi,
+                jump: found.crossing.jump.clone(),
+                taken: found.taken,
+                change: (changes.get(at).copied().flatten())
+                    .unwrap_or_else(|| most(&found.crossing, masses, beta)),
+                reach: found.reach,
+                widths: found.widths,
+            })
+            .collect();
+        let sum: f64 = (kicks.iter().filter(|kick| !kick.taken))
+            .map(|kick| kick.change)
+            .sum();
+        let more = together.map_or(1.0, |together| together / sum);
+        if more > 1.0 && more.is_finite() {
+            for kick in kicks.iter_mut().filter(|kick| !kick.taken) {
+                kick.change *= more;
+            }
+        }
+        kicks
     }
 
     /// Where the slope of the energy along the orbit jumps, and by how much.
@@ -250,10 +320,12 @@ impl Kicks {
             .collect()
     }
 
-    /// The kicks on the path of `coeff`, in the order of their times: those that
-    /// are taken. The crossing `but` is there if it is not taken, and the other
-    /// way round. `to_basis` weights a Cartesian vector with the square roots of
-    /// the masses and projects it.
+    /// The kicks on the path of `coeff`, in the order of their times. Those that
+    /// are not taken have no weight, and a crossing of `but` has one if it is not
+    /// taken, and the other way round. The path has a kink at each of them, so
+    /// the grid of the determinant is divided there in any case. `to_basis`
+    /// weights a Cartesian vector with the square roots of the masses and
+    /// projects it.
     pub fn on(
         &self,
         coeff: &[f64],
@@ -261,15 +333,13 @@ impl Kicks {
         map: ChirpMap,
         omega: f64,
         masses: &[f64],
-        but: Option<usize>,
+        but: &[usize],
         to_basis: impl Fn(&[f64]) -> Vec<f64>,
     ) -> Result<Vec<Kick>, SiError> {
         let d = masses.len();
         let mut kicks = Vec::new();
-        for (at, found) in self.found.iter().enumerate() {
-            if found.taken == (but == Some(at)) {
-                continue;
-            }
+        'crossings: for (at, found) in self.found.iter().enumerate() {
+            let counts = found.taken != but.contains(&at);
             let Crossing { at, jump, .. } = &found.crossing;
             let mut phi = found.crossing.phi;
             let origin = dot(jump, at);
@@ -278,6 +348,9 @@ impl Kicks {
                 let slope = dot(jump, &cosine_series(coeff, k_count, d, map, phi, 1));
                 let step = off / slope;
                 if !step.is_finite() || !(phi - step > 0.0 && phi - step < PI) {
+                    if !counts {
+                        continue 'crossings;
+                    }
                     return Err(SiError::runtime(
                         "a path beside the orbit does not cross the jump of the force",
                     ));
@@ -293,7 +366,7 @@ impl Kicks {
             kicks.push(Kick {
                 tau: place.theta / omega,
                 vector: to_basis(&light),
-                weight: 1.0 / speed,
+                weight: if counts { 1.0 / speed } else { 0.0 },
                 beside: PLACE_ERROR * PI / k_count as f64 * place.g / omega,
             });
         }
@@ -330,6 +403,40 @@ impl Kicks {
                     matrix[i * n + j] += weight * left * right;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two close creases at which the force falls change `ln κ` together by more
+    /// than the sum of the two.
+    #[test]
+    fn kicks_that_are_left_out_count_together_where_that_is_more() {
+        let found = |phi: f64, taken: bool| Found {
+            crossing: Crossing {
+                phi,
+                at: vec![0.0],
+                jump: vec![1.0e-3],
+                velocity: vec![1.0],
+            },
+            taken,
+            reach: if taken { 2.0 } else { 0.5 },
+            widths: [0.1; 2],
+        };
+        let kicks = Kicks {
+            found: vec![found(0.1, false), found(1.0, true), found(0.2, false)],
+            calls: Calls::default(),
+        };
+        assert_eq!(kicks.left_out(), [0, 2]);
+        let changes = [Some(0.4), Some(0.3), Some(0.2)];
+        for (together, sum) in [(Some(0.9), 0.9), (Some(0.5), 0.6), (None, 0.6)] {
+            let kicks = kicks.measured(&changes, together, &[1.0], 1.0);
+            assert_eq!(kicks[1].change, 0.3);
+            let left_out = kicks[0].change + kicks[2].change;
+            assert!((left_out - sum).abs() < 1.0e-15, "{left_out}");
         }
     }
 }

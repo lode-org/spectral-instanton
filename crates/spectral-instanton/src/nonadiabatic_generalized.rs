@@ -76,6 +76,7 @@ mod growth;
 mod half_ring;
 mod levels;
 mod limits;
+mod low_barrier;
 mod mat2;
 mod model;
 mod nested;
@@ -115,6 +116,7 @@ pub use flux_side::{
 pub use limits::{eyring_tst_rate_zr, golden_rule_analytic_rate_zr, marcus_rate_zr};
 pub use growth::LARGEST_UNCERTAIN_GROWTH;
 pub use levels::any_coupling_na_rate;
+pub use low_barrier::{low_barrier_rate, LowBarrier, LowBarrierRate, LOW_BARRIER};
 pub use model::{GeneralizedNaModel, ZarotiadisDoubleHarmonic};
 pub use predissociation::{exact_predissociation_rate, BoundCurve, Predissociation, RepulsiveCurve};
 pub use refusal::{GeneralizedNaRefusal, NoRate, Place, Refusal};

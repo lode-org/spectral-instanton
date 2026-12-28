@@ -616,6 +616,69 @@ fn a_low_barrier_has_the_rate_of_the_levels_and_a_warning() {
     }
 }
 
+/// The barrier is 1.7 `k_B T` at the first coupling and none at the second one.
+#[test]
+fn a_barrier_below_two_thermal_energies_has_the_rate_of_the_transmission() {
+    let change = [
+        ("x0 = 4.0", "x0 = 3.0"),
+        ("[6.0]", "[1.5]"),
+        (COUPLINGS, "[4.5, 9.5]"),
+    ];
+    let output = any_coupling(&well("thermal-barrier", &change), &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    let [row, none] = [0, 1].map(|i| &report["results"][i]);
+    assert_eq!(row["rate_method"], "transmission", "{row}");
+    assert!(row["status"] == "ok" && row["growth"].is_null(), "{row}");
+    let distance = (number(row, "ratio_to_projected") - 1.0).abs();
+    assert!(distance < 0.05 && distance < number(row, "rate_error"));
+    assert!(number(row, "rate_error") < 0.3, "{row}");
+    let parts = ["theory_error", "numerical_error"].map(|key| number(row, key));
+    assert!(parts[0] + parts[1] < number(row, "rate_error") * (1.0 + 1e-12));
+    assert_eq!(none["refusal"]["kind"], "no-barrier", "{none}");
+}
+
+/// The levels of this well leave within about a vibration. Their widths give one exact rate, and
+/// wave packets that start from each state of the reactant another one.
+#[test]
+fn a_biased_well_with_a_low_barrier_holds_both_exact_rates() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 3.0"),
+        ("x0 = 4.0", "x0 = 4.5"),
+        ("[6.0]", "[4.0]"),
+        (COUPLINGS, "[14.0]"),
+    ];
+    let report = report(&any_coupling(&well("biased-low-barrier", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    for exact in [8.257e7, 1.226e8_f64] {
+        let distance = (exact / number(row, "rate_zr")).ln().abs();
+        assert!(distance < number(row, "rate_error"), "{exact:e}: {row}");
+    }
+    assert!(number(row, "rate_error") < 0.8, "{row}");
+}
+
+/// The states cross close to the minimum of the reactant, and no coupling of these leaves a
+/// barrier. The exact rate at the first one is the decay of the reactant state in wave packets.
+#[test]
+fn a_weak_coupling_without_a_barrier_keeps_its_rate() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 34.8"),
+        ("x0 = 4.0", "x0 = 4.2"),
+        ("[6.0]", "[1.1]"),
+        (COUPLINGS, "[0.35, 0.8]"),
+    ];
+    let report = report(&any_coupling(&well("weak-without-barrier", &change), &[]));
+    let [weak, strong] = [0, 1].map(|i| &report["results"][i]);
+    assert_eq!(weak["status"], "ok", "{weak}");
+    let distance = (number(weak, "rate_zr") / 3.140e-2 - 1.0).abs();
+    assert!(
+        distance < 0.12 && distance < number(weak, "rate_error"),
+        "{weak}"
+    );
+    assert_eq!(strong["refusal"]["kind"], "no-barrier", "{strong}");
+}
+
 /// At a weak coupling both rates are the golden rule.
 #[test]
 fn a_coupling_without_growth_keeps_the_rate_of_its_surface() {

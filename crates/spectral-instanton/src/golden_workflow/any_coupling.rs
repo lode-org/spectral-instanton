@@ -42,7 +42,7 @@ use crate::diabatic_states::StatesConfig;
 use crate::error::SiError;
 use crate::fast_modes::{Modes, Slow};
 use crate::golden::DiabaticPair;
-use crate::lower_adiabatic::{CuspOrbit, Local, LowerRate, LowerSurface, Side, TwoStates};
+use crate::lower_adiabatic::{CuspOrbit, Local, LowerRate, LowerSurface, Method, Side, TwoStates};
 use crate::mean_field::{MeanField, MeanFieldRate, Start};
 use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
@@ -233,6 +233,8 @@ pub struct JoinedReport {
 pub struct JoinedRecord {
     pub temperature_k: f64,
     pub coupling_factor: f64,
+    /// `ok`, `refused`, or `approximate` for a rate over a barrier below `2 k_B T` whose error is
+    /// larger than a factor of three.
     pub status: &'static str,
     /// The coupling where the golden-rule path changes the state.
     pub coupling_cm1: Option<f64>,
@@ -775,9 +777,8 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
             ..JoinedRecord::default()
         };
         if let Err(error) = self.fill(&mut row, factor, keep_fast_modes) {
+            row.status = "refused";
             row.refusal = Some(refused(&error));
-        } else {
-            row.status = "ok";
         }
         row.wall_seconds = started.elapsed().as_secs_f64();
         row
@@ -863,29 +864,37 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         row.crossover_ratio = Some(lower.crossover_ratio);
         row.log10_thermal_growth = Some(lower.thermal_growth() / LN_10);
         row.adiabatic_weight = Some(weight);
+        let low = lower.method == Method::LowBarrier;
         for (joined, moved) in moved.into_iter().zip(&lines[1..]) {
-            let joined = joined.map_err(|error| {
-                if keep_fast_modes {
-                    return SiError::value(format!(
+            let change = match joined {
+                Ok(joined) => (joined.ln_rate - ln_rate).abs(),
+                // The barrier that is lost there is all that keeps the rate below that of a
+                // surface without one.
+                Err(_) if low => lower.barrier.max(1.0),
+                Err(error) if keep_fast_modes => {
+                    return Err(SiError::value(format!(
                         "whether the fast modes are kept decides whether there is a rate. \
                          Without those above {:.0} cm^-1 {error}",
                         moved / INVERSE_CM
-                    ));
+                    )))
                 }
-                SiError::value(format!(
-                    "the line between fast and slow modes decides whether there is a rate. It is \
-                     at {:.0} cm^-1, and with a line at {:.0} cm^-1 {error}",
-                    line / INVERSE_CM,
-                    moved / INVERSE_CM
-                ))
-            })?;
-            errors.fast_modes = errors.fast_modes.max((joined.ln_rate - ln_rate).abs());
+                Err(error) => {
+                    return Err(SiError::value(format!(
+                        "the line between fast and slow modes decides whether there is a rate. It \
+                         is at {:.0} cm^-1, and with a line at {:.0} cm^-1 {error}",
+                        line / INVERSE_CM,
+                        moved / INVERSE_CM
+                    )))
+                }
+            };
+            errors.fast_modes = errors.fast_modes.max(change);
         }
         // Without a coupling the states change nothing, because the golden rule is not theirs.
         let grown = (lower.ln_rate - lower.limit).abs().min(1.0);
         errors.effective_states = golden.apart.hypot(golden.misfit) * weight.max(grown);
         let error = errors.total() / LN_10;
-        if error > LARGEST_ERROR {
+        row.status = status_of(error);
+        if error > LARGEST_ERROR && !low {
             return Err(SiError::value(format!(
                 "the estimated error of the log10 of the rate is {error:.2}, and above \
                  {LARGEST_ERROR} the rate would say too little. Its largest part is {}. A smaller \
@@ -922,6 +931,15 @@ impl<S: TwoStates> Reaction<'_, S> {
             ));
         }
         theory.rate(&Start { hop, sides }, &self.frequencies, self.beta)
+    }
+}
+
+/// A row over a low barrier keeps its rate with a larger error than this. Any other one is refused.
+fn status_of(log10_error: f64) -> &'static str {
+    if log10_error > LARGEST_ERROR {
+        "approximate"
+    } else {
+        "ok"
     }
 }
 
@@ -1080,6 +1098,7 @@ fn sum_of_rows(a: JoinedRecord, b: JoinedRecord) -> JoinedRecord {
     let errors = most.errors.zip(least.errors);
     most.errors = errors.map(|(a, b)| a.with(&b, |a, b| (1.0 - share) * a + share * b));
     most.log10_error = most.errors.as_ref().map(JoinedErrors::total);
+    most.status = most.log10_error.map_or("refused", status_of);
     most.log10_mean_field_coupled_reactant = sum(
         most.log10_mean_field_coupled_reactant,
         least.log10_mean_field_coupled_reactant,
@@ -1283,7 +1302,6 @@ pub fn write_or_print(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lower_adiabatic::Method;
 
     fn part_of_the_limit(ln_golden: f64, follows_limit: bool) -> f64 {
         let lower = LowerRate {

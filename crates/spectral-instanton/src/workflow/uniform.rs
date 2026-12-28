@@ -800,10 +800,11 @@ mod tests {
         let (rows, received) = soft_bend_rows(&[120.0], true);
         assert_eq!(rows[0].formula, Some(RateFormula::BendIntegrated));
         let bend = rows[0].bend.as_ref().expect("bend");
+        let resonance = rows[0].resonance.as_ref().expect("check");
         // `attempt` has the energy at the saddle, the search for the saddle and
         // the calls of the straight orbit. No row counts the last two.
         assert_eq!(
-            rows[0].evaluations.forces + bend.evaluations.forces,
+            rows[0].evaluations.forces + bend.evaluations.forces + resonance.evaluations.forces,
             received - (attempt - 1)
         );
         let (both, _) = soft_bend_rows(&[120.0, 200.0], true);

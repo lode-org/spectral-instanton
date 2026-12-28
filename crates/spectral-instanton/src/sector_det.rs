@@ -5710,9 +5710,6 @@ struct DiagonalGaps {
     moved: f64,
     /// Levels left for [`DiagonalGaps::refine_past`].
     spare_levels: usize,
-    /// How much larger a coefficient of the error series can be than the one
-    /// before, see [`DiagonalGaps::next_gap`].
-    growth: f64,
     /// Whether the table goes on past its spare levels while
     /// [`DiagonalGaps::falls_inside`] holds.
     persistent: bool,
@@ -5732,17 +5729,6 @@ struct DiagonalGaps {
 /// with the largest of them charged to every later level, is the evidence a
 /// certificate rests on.
 const CERTIFYING_RATIOS: usize = 3;
-
-/// Growth of the coefficients from level to level that a strict table allows
-/// for in [`DiagonalGaps::next_gap`].
-///
-/// The strict tolerance has no room for a gap that is small by chance. On 23,866
-/// tables of random one-dimensional barriers, coefficients that do not grow left
-/// 331 bars below the error of their determinant, by up to 19 times, and one
-/// rate outside its bar. With 20 there were 4 such bars, with 25 none. The
-/// coefficients of nine in ten tables grow by less than 24 a level. It is a
-/// measured number and no bound.
-const STRICT_GROWTH: f64 = 25.0;
 
 /// Last level of a table.
 ///
@@ -5815,22 +5801,20 @@ impl DiagonalGaps {
             held_index: 0,
             moved: 0.0,
             spare_levels: CERTIFYING_RATIOS,
-            growth: 1.0,
             persistent: false,
             spared_at: 0,
             passed: None,
         }
     }
 
-    /// A periodic determinant, `strict` at the strict tolerance and `expanded`
-    /// in the form that a refused table is computed again in.
+    /// A periodic determinant, `expanded` in the form that a refused table is
+    /// computed again in.
     ///
     /// The plain form is not persistent: a rate that the expanded one gives keeps
     /// its digits, and at the strict tolerance the levels past the spare ones find
     /// noise of the products that the gaps are inside of by chance.
-    fn periodic(strict: bool, expanded: bool) -> Self {
+    fn periodic(expanded: bool) -> Self {
         Self {
-            growth: if strict { STRICT_GROWTH } else { 1.0 },
             persistent: expanded,
             ..Self::new()
         }
@@ -5985,9 +5969,9 @@ impl DiagonalGaps {
     /// and from the barrier can cancel, for two levels in a row as well. Both
     /// gaps are then small, and their ratios with them, while the next gap has
     /// its full size. The next coefficient is taken as no larger than the
-    /// largest of the last [`CERTIFYING_RATIOS`] makes it when each is at most
-    /// `growth` times the one before. A growth of one says that they shrink on the
-    /// whole. They do not always: a strict table takes [`STRICT_GROWTH`].
+    /// largest of the last [`CERTIFYING_RATIOS`]. They can grow from level to
+    /// level, and [`DiagonalGaps::trend_of_earlier`] is for the tables where
+    /// this estimate is too small then.
     fn next_gap(&self, gap: f64) -> f64 {
         let level = self.previous.len() + 2;
         let mut factor = 1.0;
@@ -5996,7 +5980,7 @@ impl DiagonalGaps {
             .take(CERTIFYING_RATIOS)
             .enumerate()
             .map(|(back, gap)| {
-                factor *= self.growth / ((level - back) as f64).powi(2);
+                factor /= ((level - back) as f64).powi(2);
                 gap * factor
             })
             .fold(0.0, f64::max)
@@ -8157,7 +8141,7 @@ where
         }
         let mut h2: Vec<TwoFloat> = Vec::new();
         let mut table: Vec<TwoFloat> = Vec::new();
-        let mut gaps = DiagonalGaps::periodic(problem.precise, options.fairgrieve_jepson);
+        let mut gaps = DiagonalGaps::periodic(options.fairgrieve_jepson);
         let mut sums: Vec<Vec<f64>> = Vec::new();
         let mut defect_before: Option<f64> = None;
         let mut newest: Option<CurvatureRecord> = None;
@@ -9569,13 +9553,30 @@ mod tests {
         // The gaps before level 9 predict a larger error there than `tol`.
         let plain = decide(&gaps, roundoff, tol);
         assert!(plain.is_none_or(|(level, _)| level > 9), "{plain:?}");
-        let strict = DiagonalGaps::periodic(true, true);
+        let strict = DiagonalGaps::periodic(true);
         let (level, bar) = decide_with(strict, &gaps, roundoff, tol).expect("a certificate");
         let left: f64 = gaps[level - 1..].iter().sum();
         assert!(
             level > 9 && left <= bar && bar <= tol,
             "{level} {bar:e} {left:e}"
         );
+    }
+
+    /// The gaps of `exp(−x² − 0.018x⁴)` with opacity 15.2 at 218 K. What level 7
+    /// leaves is a thirtieth of the tolerance. Coefficients that grow by 25 a level
+    /// would ask for two levels more.
+    #[test]
+    fn a_strict_table_takes_no_level_for_coefficients_that_could_grow() {
+        let gaps = [
+            5.543e-2, 1.058e-3, 1.141e-4, 5.251e-6, 9.060e-7, 4.956e-8, 1.652e-9, 4.540e-11,
+        ];
+        for expanded in [false, true] {
+            let table = DiagonalGaps::periodic(expanded);
+            let (level, bar) = decide_with(table, &gaps, 1.651e-13, 5e-8).expect("a certificate");
+            let left: f64 = gaps[level - 1..].iter().sum();
+            assert_eq!(level, 7);
+            assert!(left <= bar && bar <= 5e-8, "{bar:e} {left:e}");
+        }
     }
 
     /// The gaps of `exp(−x² − 3.91x⁴)` with opacity 4.69 at 160 K. Three rises use up
@@ -9586,17 +9587,15 @@ mod tests {
             1.2, 0.24, 9.5e-3, 1.4e-2, 2.4e-3, 2.9e-5, 7.2e-5, 1.1e-5, 9.6e-8, 2.8e-7, 4.2e-8,
             4.8e-10, 8.8e-10, 1.8e-10,
         ];
-        let strict = |expanded| {
-            let table = DiagonalGaps::periodic(true, expanded);
-            decide_with(table, &gaps, 2.5e-11, 5e-8)
-        };
-        assert_eq!(strict(false), None);
-        let (level, bar) = strict(true).expect("a certificate");
-        let left: f64 = gaps[level - 1..].iter().sum();
-        assert!(
-            level <= 14 && 0.5 * left <= bar && bar <= 5e-8,
-            "{level} {bar:e}"
-        );
+        for expanded in [false, true] {
+            let table = DiagonalGaps::periodic(expanded);
+            let (level, bar) = decide_with(table, &gaps, 2.5e-11, 5e-8).expect("a certificate");
+            let left: f64 = gaps[level - 1..].iter().sum();
+            assert!(
+                level <= 14 && 0.5 * left <= bar && bar <= 5e-8,
+                "{level} {bar:e}"
+            );
+        }
     }
 
     /// The gaps of `exp(−x² − 0.475x⁴ − 1.883x⁶)` with opacity 5.74 at 128 K. The
@@ -9607,7 +9606,7 @@ mod tests {
             let mut watch = DiagonalGaps {
                 previous: vec![1.086e-4, 1.167e-4, 4.044e-5, 7.828e-6, 7.999e-7, 5.404e-8],
                 spare_levels: 0,
-                ..DiagonalGaps::periodic(true, persistent)
+                ..DiagonalGaps::periodic(persistent)
             };
             let past = watch.refine_past(4.369e-8, 4.5e-10, 5e-8);
             assert_eq!(past == PastGap::Refine, persistent);
@@ -9640,7 +9639,7 @@ mod tests {
     #[test]
     fn a_table_with_a_dip_at_every_second_level_ends_at_the_level_limit() {
         let tol = 5e-5;
-        let mut watch = DiagonalGaps::periodic(false, true);
+        let mut watch = DiagonalGaps::periodic(true);
         let end = (2..100_i32).find_map(|level| {
             let part = if level % 2 == 0 { 1.0 } else { 0.7 };
             let gap = 75.0 * tol * part * f64::from(level).powf(-2.1);
@@ -9817,12 +9816,11 @@ mod tests {
     /// levels, and the bar covers it in every table that is certified.
     #[test]
     fn the_bar_of_a_rise_covers_the_error_next_to_an_instability() {
-        cover_the_error_next_to_an_instability(5e-5, DiagonalGaps::new);
-        let strict = || DiagonalGaps::periodic(true, false);
-        cover_the_error_next_to_an_instability(5e-8, strict);
+        cover_the_error_next_to_an_instability(5e-5);
+        cover_the_error_next_to_an_instability(5e-8);
     }
 
-    fn cover_the_error_next_to_an_instability(tol: f64, table_of: fn() -> DiagonalGaps) {
+    fn cover_the_error_next_to_an_instability(tol: f64) {
         let (mut certified, mut refused, mut dips) = (0, 0, 0);
         for seed in 0..200_000 {
             let part = |k: f64| (k * (f64::from(seed) + 1.0)).fract();
@@ -9831,7 +9829,7 @@ mod tests {
             let (c, d) = (2.0 * part(0.569_840_291) - 1.0, part(0.438_579_021) - 0.5);
             let value = |x: f64| (lambda + c * x + d * x * x).abs().ln();
             let (mut h2, mut table): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-            let mut watch = table_of();
+            let mut watch = DiagonalGaps::new();
             let mut rose = false;
             let bar = loop {
                 let level = h2.len() + 1;

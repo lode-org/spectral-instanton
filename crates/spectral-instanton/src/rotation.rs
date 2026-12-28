@@ -727,24 +727,23 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             multiplier += shift;
             let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
             if largest < 1e-7 || noisy {
+                if self.is_point(&y) {
+                    return Err(SiError::runtime(
+                        "the ring shrinks to a point at a fixed angle of the rotation",
+                    ));
+                }
+                // Every ring on the branch has one negative mode at its angle.
+                // Newton's method can leave it for a ring that runs twice in one
+                // period, which has more.
+                if factor.negative != RIGID + 2 {
+                    return Err(SiError::runtime(
+                        "a mode besides the rotation turns unstable at a fixed angle",
+                    ));
+                }
                 let mut action = action;
                 if noisy {
                     self.ring.unsettled = Some(steps.unsettled(&y, shift));
                     action = self.ring.gradient(&y)?.0;
-                } else {
-                    if self.is_point(&y) {
-                        return Err(SiError::runtime(
-                            "the ring shrinks to a point at a fixed angle of the rotation",
-                        ));
-                    }
-                    // Every ring on the branch has one negative mode at its angle.
-                    // Newton's method can leave it for a ring that runs twice in one
-                    // period, which has more.
-                    if factor.negative != RIGID + 2 {
-                        return Err(SiError::runtime(
-                            "a mode besides the rotation turns unstable at a fixed angle",
-                        ));
-                    }
                 }
                 return Ok(Held {
                     angle: to,
@@ -1354,9 +1353,10 @@ mod tests {
     }
 
     /// Every atom on a spring of its own, and a barrier `−0.035 q² + 0.07 q⁴`
-    /// along the difference `q` of the first two atoms in `z`.
+    /// along the difference `q` of the first two atoms in `z`, or none in a `well`.
     struct Tethers {
         rest: Vec<f64>,
+        well: bool,
         /// Largest error of a force.
         noise: f64,
         calls: u64,
@@ -1381,6 +1381,19 @@ mod tests {
         fn from_rest(&self, x: &[f64]) -> Vec<f64> {
             x.iter().zip(&self.rest).map(|(x, r)| x - r).collect()
         }
+
+        /// The energy along `q` and its derivatives.
+        fn along(&self, q: f64) -> [f64; 3] {
+            if self.well {
+                let k = Self::SPRING;
+                return [0.5 * k * q * q, k * q, k];
+            }
+            [
+                -0.035 * q * q + 0.07 * q.powi(4),
+                -0.07 * q + 0.28 * q.powi(3),
+                -0.07 + 0.84 * q * q,
+            ]
+        }
     }
 
     impl Pes for Tethers {
@@ -1390,8 +1403,9 @@ mod tests {
                 let off = self.from_rest(x);
                 let q = Self::across(&off);
                 let apart: f64 = off.iter().map(|v| v * v).sum::<f64>() - q * q;
-                energy.push(0.5 * Self::SPRING * apart - 0.035 * q * q + 0.07 * q.powi(4));
-                for g in Self::with(&off, -0.07 * q + 0.28 * q.powi(3)) {
+                let [value, slope, _] = self.along(q);
+                energy.push(0.5 * Self::SPRING * apart + value);
+                for g in Self::with(&off, slope) {
                     self.calls += 1;
                     let call = self.calls as f64;
                     gradient.push(g + self.noise * (2.3 * call * call).sin());
@@ -1406,12 +1420,13 @@ mod tests {
 
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
             let q = Self::across(&self.from_rest(x));
-            Ok(Self::with(v, (-0.07 + 0.84 * q * q) * Self::across(v)))
+            Ok(Self::with(v, self.along(q)[2] * Self::across(v)))
         }
     }
 
-    #[test]
-    fn the_last_step_at_a_fixed_angle_counts_with_its_multiplier() {
+    /// Ask `then` about the circle of a ring of four beads that is `size` long, in
+    /// noisy forces.
+    fn on_tethers(well: bool, size: f64, then: impl FnOnce(&mut Circle<'_, '_, Tethers>)) {
         let rest = vec![0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 1.9, 0.0, -0.7, 0.9, 1.6, 4.4];
         let masses = [1837.0; 12];
         let rotation = Rotation {
@@ -1428,14 +1443,13 @@ mod tests {
         };
         let mut surface = Tethers {
             rest: rest.clone(),
+            well,
             noise: 1e-7,
             calls: 0,
         };
         let turn = Turn::new(&rotation, &mut surface, &system, 1e3).expect("turn");
         let mut ring = Ring::new(&mut surface, &system, 1000.0, 2);
         let root = ring.root.clone();
-        // The ring of these beads over the barrier.
-        let size = ((0.07 - 1837.0 * 3.2e-5) / 0.56_f64).sqrt();
         let y: Vec<f64> = [size, -size]
             .iter()
             .flat_map(|by| {
@@ -1449,22 +1463,41 @@ mod tests {
             })
             .collect();
         let mut circle = Circle::new(&mut ring, &turn, y, false).expect("circle");
-        let first = circle.held[0].clone();
-        let to = first.angle + 0.1;
-        let held = circle.hold(&first, to).expect("a ring at the angle");
-        let (_, shift) = circle.ring.before_last_step(&held.y).expect("noise");
-        assert!(shift != 0.0);
+        then(&mut circle);
+    }
 
-        // A step that moves only the multiplier.
-        let shift = 1e-3;
-        circle.ring.unsettled = Some(Steps::default().unsettled(&first.y, shift));
-        let mut moved = first.clone();
-        moved.multiplier -= shift;
-        let change = circle.weight_of(&moved, true).expect("weight").0
-            - circle.weight_of(&first, true).expect("weight").0;
-        circle.log_weight(&first, true).expect("weight");
-        assert!(change != 0.0);
-        assert!((circle.ring.noise - change.abs()).abs() < 1e-3 * change.abs());
+    #[test]
+    fn the_last_step_at_a_fixed_angle_counts_with_its_multiplier() {
+        // The ring of these beads over the barrier.
+        let size = ((0.07 - 1837.0 * 3.2e-5) / 0.56_f64).sqrt();
+        on_tethers(false, size, |circle| {
+            let first = circle.held[0].clone();
+            let to = first.angle + 0.1;
+            let held = circle.hold(&first, to).expect("a ring at the angle");
+            let (_, shift) = circle.ring.before_last_step(&held.y).expect("noise");
+            assert!(shift != 0.0);
+
+            // A step that moves only the multiplier.
+            let shift = 1e-3;
+            circle.ring.unsettled = Some(Steps::default().unsettled(&first.y, shift));
+            let mut moved = first.clone();
+            moved.multiplier -= shift;
+            let change = circle.weight_of(&moved, true).expect("weight").0
+                - circle.weight_of(&first, true).expect("weight").0;
+            circle.log_weight(&first, true).expect("weight");
+            assert!(change != 0.0);
+            assert!((circle.ring.noise - change.abs()).abs() < 1e-3 * change.abs());
+        });
+    }
+
+    #[test]
+    fn noise_does_not_make_a_ring_of_a_point() {
+        on_tethers(true, 0.0, |circle| {
+            let first = circle.held[0].clone();
+            let held = circle.hold(&first, first.angle + 0.1);
+            let error = held.err().expect("a refusal").to_string();
+            assert!(error.contains("shrinks to a point"), "{error}");
+        });
     }
 
     #[test]

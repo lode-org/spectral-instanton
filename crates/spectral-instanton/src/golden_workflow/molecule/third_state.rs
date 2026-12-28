@@ -155,8 +155,15 @@ impl BridgedMolecule {
             .map(|kind| kind.count)
             .sum();
         let partition = log_partition(&self.molecule.frequencies, beta);
+        // The steps have the vibrations alone.
+        let bends = channels
+            .iter()
+            .flatten()
+            .next()
+            .map_or(0.0, |channel| channel.log_bends_over_reactant(beta));
         let over_first_step = (row.ln_rate).map(|log| {
             log + partition + per_second
+                - bends
                 - ln_certified(count as f64)
                 - 2.0 * (ln_certified(over_gap) + ln_certified(first))
         });
@@ -172,11 +179,6 @@ impl BridgedMolecule {
                 place.find().ok()
             })
             .collect();
-        let bends = channels
-            .iter()
-            .flatten()
-            .next()
-            .map_or(0.0, |channel| channel.log_bends_over_reactant(beta));
         let step = |which: usize| {
             let log = all.first()?.steps[which]?;
             let log = log + 2.0 * ln_certified(self.couplings[which]) + ln_certified(count as f64);

@@ -1794,7 +1794,9 @@ Rows with the status =ok= were within 0.1. The large values belong to molecules 
 Sometimes the files do not show where the point is, because the surface in these coordinates curves down along a turn. Examples are methyl formate and pairs of molecules that a weak bond holds together. The row then has the rate with the vibrations of the structure and is always =approximate=. Its error lets each vibration that the files do not fix be as low as 10 cm⁻¹. When the Hessian of the file curves down too, there is no error, and for a reactant no rate.
 
 ** Linear molecules
-The command decides from the coordinates in the files whether the minimum and the crossing point are linear, and =modes= in the report has the number of vibrations. A molecule is linear when no atom is further than 5e-6 bohr from the best line through all atoms, and its atoms are then put on this line. Six decimals in ångström or bohr are enough. From there to 0.01 bohr the molecule counts as bent, and =warning= has the distance, unless the rate has a factor for its bend, see below. A wrong count changes the rate by several percent or more. [[file:limitations.org][The limitations]] have the reasons for these two numbers.
+The command decides from the coordinates in the files whether the minimum and the crossing point are linear, and =modes= in the report has the number of vibrations. A molecule is linear when no atom is further than 5e-6 bohr from the best line through all atoms, and its atoms are then put on this line. Six decimals in ångström or bohr are enough. From there to 0.01 bohr the molecule counts as bent, and =warning= has the distance, unless the rate has a factor for its bend, see below. A wrong count changes the rate by several percent or more.
+
+When the Hessian shows that a structure a little off its line is really linear, the command puts its atoms onto the line first, however far away they are. A linear molecule has two bends of the same curvature, and a bent one has next to none for the turn about its long axis, so the two curvatures must agree to 1 %. The structure then counts as linear. =moved_onto_line= in =channels= has =distance_bohr=, the largest distance of an atom from the line before, and =ln_error=, what the move adds to the error of the rate, for the =reactant= and the =crossing=. It is absent when nothing was moved, and null for the structure that was not. [[file:limitations.org][The limitations]] have the reasons for these two numbers.
 
 *** A linear and a bent structure in one rate
 Acetylene, CO₂ and HCN are linear and can have a bent crossing. The linear structure has one vibration more and one rotation less. One bend of its equal pair becomes the turn about the long axis of the bent one, and the rate has both.
@@ -1803,13 +1805,15 @@ The turn and a harmonic bend describe a bent molecule only when it is far from i
 
 $$V = \frac{c}{2} \rho^2 + a \rho^4 .$$
 
-- A bent structure has both numbers in its Hessian. The energy at the line is one eighth of the curvature of the bend times $\rho_0^2$. From five times the larger of $k_B T$ and the quantum of the bend on nothing changes.
+- A bent structure has both numbers in its Hessian. The energy at the line is one eighth of the curvature of the bend times $\rho_0^2$.
 - A linear structure has $c$ in its Hessian and not $a$. At a crossing the difference of the two states gives the larger part of $a$: a bend that costs one state more than the other moves the crossing to other bond lengths. The rest comes from the bent reactant.
-- The partition function is that of the quantum levels in the plane, or the classical one where $k_B T$ is above twice the quantum.
+- The partition function is that of the quantum levels in the plane, or the classical one where $k_B T$ is above twice the quantum. Where the energy at the line is above 12 quanta, the first order in $1/\rho_0^2$ takes the place of the levels.
 
-The same holds for two bent structures of which one is close to its line. Nothing changes for them when both energies at the line are above three times the larger of $k_B T$ and the quantum of the bend. The two factors nearly cancel, and so do their errors, so the rate has the difference of the two errors. A rate at one energy is an integral over temperatures. Whether it needs the factor is decided once, at the temperature that belongs to the energy. A rate at one energy without =rotation= still has the turn about the long axis when one of the two structures is linear, or when its energy at the line is below one quantum of the bend, because the turn is a part of the bends there.
+The reactant and the crossing both have this factor, or neither has. In the cold a path spends most of its time next to the reactant, so the zero-point levels of the two structures cancel in the rate. The factor of one of them alone would bring a shift back and make the rate at 80 K up to two times wrong.
 
-=near_line= in =channels= has what the rate got at the =reactant= and at the =crossing=. It is absent when nothing changed:
+The same holds for two bent structures of which one is close to its line. Nothing changes for them when both energies at the line are above three times the larger of $k_B T$ and the quantum of the bend. The two factors nearly cancel, and so do their errors, so the rate has the difference of the two errors. When the energy of a bent crossing falls along its bend, the crossing has no value for the factor. Neither structure has one then, and the error of the rate has the logarithm of the factor of the reactant. A crossing that falls along a vibration with less than 1 % of the softness of the bend keeps its factor. This is so for many products that a wall holds back. A rate at one energy is an integral over temperatures. Whether it needs the factor is decided once, at the temperature that belongs to the energy. A rate at one energy without =rotation= still has the turn about the long axis when one of the two structures is linear, or when its energy at the line is below one quantum of the bend, because the turn is a part of the bends there.
+
+=near_line= in =channels= has what the rate got at the =reactant= and at the =crossing=. It is absent when nothing changed, and null for a structure without a factor:
 
 | Field         | Meaning                                                                        |
 |---------------+--------------------------------------------------------------------------------|
@@ -1821,10 +1825,16 @@ The error has half of the logarithm at a bent structure, the part of $a$ that is
 
 - one of these parts changes the rate by more than a factor of 1.6, for example with a very soft bend at a linear structure
 - a structure is so close to its line that its Hessian does not tell whether it is linear or bent
-- one structure is linear and the energy of the bent one falls along a vibration, so its Hessian does not tell how far it is from its line
+- one structure is linear and the energy of the crossing falls along its bend, so its Hessian does not tell how far it is from its line
 - one angular momentum is asked for, because the turn about the axis is a part of the bends of the linear structure
 
-With the integral over [[*The bend of a linear crossing][the bend of a linear crossing]] the crossing has that factor and not this one.
+With the integral over [[*The bend of a linear crossing][the bend of a linear crossing]] the crossing has that factor and not this one, and the reactant keeps its own.
+
+Three parts of a row use this factor in a different way:
+
+- The [[*A molecule with engines][integral over real time]] of an inverted crossing has the bends to the next order in $\hbar$ already, so the rate is not multiplied by the factor. The error of the row has its whole logarithm, because it is not known which part of it the next order has. The integral is not used when only one of the two structures is linear, because the fit has the vibrations of the minimum. Such a row has the instanton with the factor.
+- =classical_rate_per_s= has the factor in every row, also in one with an integral over real time.
+- [[*The lowest level apart][The lowest levels]] come from vibrations alone. When one structure is linear and the other bent, or when the factor changes the rate by more than 1.2, the bend has no levels of its own. =without_lowest_levels= is then null, and =warning= has the reason. A smaller factor is in its =ln_error=.
 
 In a test, 48 random models of three atoms had a linear reactant and a bent crossing or the other way round, at 500, 1000 and 2000 K. With heavy atoms 133 of the 144 rows had a rate. All were within 20 % of the classical integral over the bonds and the angle, and the error of each row held it. The other 11 rows had a reason.
 
@@ -2121,6 +2131,7 @@ The contour goes through complex geometries, and an engine has energies at real 
 
 - *Where it is used.* The molecule needs two engines with a constant coupling, at most 12 vibrations, and one crossing point that is inverted and has no equivalent ones. The product has to fall without end near the minimum. A product that bends down at the crossing point, without a force along the bend, and holds the molecule together further out keeps the instanton, because the fit around the minimum of the reactant does not see the wall behind the bend. Every other molecule keeps the instanton, and so does a rate at a fixed energy.
 - *Calls.* The fit starts from the Hessians of both states at the minimum. After that every gradient is taken where it lowers the uncertainty of $\ln k$ most, and the fit stops when this uncertainty is small. The next temperature starts from the fit of the one before.
+- *Vibrations that no path has.* The bends of a linear molecule do not move on any path, for symmetry. Gradients on the paths then say nothing about how the bends change while the bonds do. So the fit takes one gradient of each state beside the mean geometry of the hop, with these vibrations out by their width at this temperature.
 - *Error bar.* =ln_rate_error= has the parts of the integral and what the fit leaves open, with the shares of line and curve held. That is twice the standard deviation of $\ln k$ over the polynomials that agree with the gradients and their noise, and more when the last gradients are further from their predicted values than expected. A part of 0.002 is for the sums over the time. Where line and curve differ by more than 0.05 in $\ln k$, their shares change with the polynomials too. When more than one in sixteen of the polynomials have no such integral, the row is =approximate= and this part is at least a factor of 5.
 - *A product that holds the molecule.* The integral has the first pass only, like an instanton. When the product bends down at the crossing point but holds the molecule further out, the molecule comes back, and the later passes are missing. The row keeps the rate of the integral, is =approximate= with the [[*Warnings of a molecule][warning of a return]] and has no =ln_rate_error=. For a bent molecule of three atoms at 1000 K the integral is 1.4 to 1.8 times the exact rate, depending on when the exact time integral ends.
 - *Hessians.* They come from differences of gradients over a finite step, which have some of the fourth order in them. The fit counts them as such differences.
@@ -2923,6 +2934,8 @@ A linear molecule has two rotations, and one vibration more than a bent one. The
 | from 0.01 bohr      | bent       | $3N - 6$                | no      |
 
 The first limit is what a file with six decimals in ångström needs: rounding moves an atom by up to 1.6e-6 bohr, and the best line can leave one atom of a long chain up to three times as far away. The masses do not count, and neither does the distance from the origin. At the second limit a molecule like water has an angle of about 179 degrees.
+
+=golden-rule= asks the Hessian too: a structure whose two curvatures across the line agree to 1 % is linear at any distance. It goes onto its line, and the row has =moved_onto_line= in place of the warning.
 
 The warning names the distance. When the molecule is really linear, its rate is wrong: the third rotation takes the place of a bend. Give the coordinates with six decimals, or put the atoms on one line. When it is really bent by this little, it turns about its long axis so easily that a rigid rotor is a poor model in either count.
 

@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use rgsafemath_core::{exp_certified, expm1_certified};
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SiError;
@@ -379,7 +379,8 @@ pub struct AnyCouplingRecord {
     pub beta: f64,
     pub coupling: f64,
     /// `ok`, `refused`, or `approximate` for the best rate over a low barrier when its error is
-    /// more than half of it.
+    /// more than half of it. When the transmission and the other rate differ by more than both
+    /// errors, the error reaches from one to the other.
     pub status: &'static str,
     pub rate_zr: Option<f64>,
     /// Where `rate_zr` is from: a `path`, the golden rule times its `growth`, the sum over the
@@ -830,49 +831,72 @@ fn unresolved_branches(found: &Result<GeneralizedNaRate, GeneralizedNaRefusal>) 
     Some(refused.iter().map(|branch| branch.multiplicity).sum())
 }
 
-/// The rate over a barrier below `2 k_B T` where it is more certain than `found`, and why the
-/// row has none when `found` has none either. A dividing surface at a given place keeps its own
-/// rate.
+/// What a barrier below `2 k_B T` changes in a row.
+#[derive(Default)]
+struct OverLowBarrier {
+    /// The rate from the transmission where it takes the place of the other one.
+    taken: Option<LowBarrierRate>,
+    /// The rate that is not taken over the one that is, when they differ by more than both errors.
+    other_ratio: Option<f64>,
+    /// Why the row has no rate.
+    refusal: Option<Refusal>,
+}
+
+/// Of the transmission and `found` the row takes the rate with the smaller error. A dividing
+/// surface at a given place keeps its own rate.
 fn over_a_low_barrier(
     model: &Model,
     beta: f64,
     delta: f64,
     options: &GeneralizedLobattoOptions,
     found: &Result<GeneralizedNaRate, GeneralizedNaRefusal>,
-) -> (Option<LowBarrierRate>, Option<Refusal>) {
+) -> OverLowBarrier {
     let refused = found.as_ref().err();
-    if !options.xa_grid.is_empty() || matches!(refused, Some(GeneralizedNaRefusal::Invalid(_))) {
-        return (None, refused.map(solver_refusal));
-    }
-    let (low, reason) = match low_barrier_rate(model.states(), beta, delta) {
-        Ok(LowBarrier::Rate(low)) => (Some(low), None),
-        Ok(LowBarrier::High(_)) => (None, None),
-        Ok(LowBarrier::Absent) => {
-            let refusal = refused.map(|_| Refusal {
-                kind: "no-barrier".to_string(),
-                reason: "the coupling leaves no barrier on the lower adiabatic surface, so the \
-                         reactant is no state with a rate constant. A smaller coupling has one"
-                    .to_string(),
-            });
-            return (None, refusal);
-        }
-        Err(error) => (None, Some(error)),
+    let without = |refusal| OverLowBarrier {
+        refusal,
+        ..OverLowBarrier::default()
     };
-    let better =
-        |rate: &GeneralizedNaRate| low.is_some_and(|low| low.error() < rate.relative_error());
-    match found {
-        Ok(rate) => (low.filter(|_| better(rate)), None),
-        Err(_) if low.is_some() => (low, None),
-        Err(refused) => {
-            let mut refusal = solver_refusal(refused);
-            if let Some(error) = reason {
-                refusal.reason = format!(
+    if !options.xa_grid.is_empty() || matches!(refused, Some(GeneralizedNaRefusal::Invalid(_))) {
+        return without(refused.map(solver_refusal));
+    }
+    let low = match low_barrier_rate(model.states(), beta, delta) {
+        Ok(LowBarrier::Rate(low)) => low,
+        Ok(LowBarrier::High(_)) => return without(refused.map(solver_refusal)),
+        Ok(LowBarrier::Absent) => {
+            return without(refused.map(|_| {
+                Refusal {
+                    kind: "no-barrier".to_string(),
+                    reason:
+                        "the coupling leaves no barrier on the lower adiabatic surface, so the \
+                         reactant is no state with a rate constant. A smaller coupling has one"
+                            .to_string(),
+                }
+            }))
+        }
+        Err(error) => {
+            return without(refused.map(|refused| {
+                let refusal = solver_refusal(refused);
+                let reason = format!(
                     "{}. No transmission over the low barrier: {error}",
                     refusal.reason
                 );
-            }
-            (None, Some(refusal))
+                Refusal { reason, ..refusal }
+            }))
         }
+    };
+    let Ok(rate) = found else {
+        return OverLowBarrier {
+            taken: Some(low),
+            ..OverLowBarrier::default()
+        };
+    };
+    let ratio = low.rate_zr / rate.rate_zr;
+    let apart = ln_certified(ratio).abs() > low.error() + rate.relative_error();
+    let better = low.error() < rate.relative_error();
+    OverLowBarrier {
+        taken: better.then_some(low),
+        other_ratio: apart.then_some(if better { 1.0 / ratio } else { ratio }),
+        refusal: None,
     }
 }
 
@@ -885,7 +909,11 @@ fn row(
 ) -> AnyCouplingRecord {
     let started = Instant::now();
     let found = any_coupling_na_rate(model.states(), beta, delta, options);
-    let (low, no_rate) = over_a_low_barrier(model, beta, delta, options, &found);
+    let OverLowBarrier {
+        taken: low,
+        other_ratio,
+        refusal: no_rate,
+    } = over_a_low_barrier(model, beta, delta, options, &found);
     let References {
         exact,
         exact_refusal,
@@ -902,7 +930,11 @@ fn row(
         .or(low.map(|low| low.rate_zr));
     let rate_error = solved.map(GeneralizedNaRate::relative_error);
     let rate_error = rate_error.or(low.map(|low| low.error()));
-    let doubtful = low.is_some_and(|low| low.error() > LARGE_ERROR);
+    // The error then reaches the other rate.
+    let apart = other_ratio.map(|ratio| ln_certified(ratio).abs());
+    let rate_error = rate_error.map(|error| apart.map_or(error, |apart| error.max(apart)));
+    let doubtful =
+        (low.is_some() || apart.is_some()) && rate_error.is_some_and(|error| error > LARGE_ERROR);
     let with_path = solved.filter(|rate| rate.path_refusal.is_none());
     let of_path = |value: fn(&GeneralizedNaRate) -> f64| {
         with_path.map(value).filter(|value| value.is_finite())
@@ -962,13 +994,21 @@ fn row(
         product_energy_ratio: solved.and_then(|rate| rate.product_energy_ratio),
         next_order: solved.and_then(|rate| rate.next_order),
         return_excess: solved.and_then(|rate| rate.return_excess),
-        warning: solved.and_then(|rate| {
-            let own = warning(rate, golden_rule);
-            let alone = matches!(model, Model::Bond(_)) && exact.is_none();
+        warning: {
+            let own = solved.and_then(|rate| warning(rate, golden_rule));
+            let differ = other_ratio.map(|ratio| {
+                let other = match found.as_ref().ok().filter(|_| low.is_some()) {
+                    Some(rate) if rate.levels.is_some() => "the sum over the levels",
+                    Some(_) => "the path",
+                    None => "the transmission over the low barrier",
+                };
+                format!("{other} gives {ratio:.2} times this rate, which is more than both errors")
+            });
+            let alone = rate_zr.is_some() && matches!(model, Model::Bond(_)) && exact.is_none();
             let alone = alone.then(|| NO_EXACT_RATE.to_string());
-            let all: Vec<_> = own.into_iter().chain(alone).collect();
+            let all: Vec<_> = own.into_iter().chain(differ).chain(alone).collect();
             (!all.is_empty()).then(|| all.join("; "))
-        }),
+        },
         elements_per_panel: with_path.map(|rate| rate.elems_per_panel),
         potential_evaluations: with_path.map(|rate| rate.pot_evals),
         refusal: no_rate,

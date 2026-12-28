@@ -5494,9 +5494,7 @@ fn learned_step_error(
             let mut engine = lock_engine(handle)?;
             // The directions of `invariant_hessian`, which made the Hessians.
             // Its rigid motions have no error without a gradient.
-            crate::carried::invariant_matrix(x, &vec![0.0; x.len()], |v| {
-                change(&mut engine, x, v)
-            })
+            crate::carried::invariant_matrix(x, &vec![0.0; x.len()], |v| change(&mut engine, x, v))
         })
     };
     let against = |everywhere, scale: f64, method, other_step| {
@@ -5536,9 +5534,7 @@ fn learned_step_error(
             let share = 1.0 / (2.0_f64.powi(order) - 1.0);
             against(false, share, source.method, 2.0 * step)?
         };
-        eprintln!(
-            "products: noise can change ln kappa by {noise:.1e}, and the step by {left:.1e}"
-        );
+        eprintln!("products: noise can change ln kappa by {noise:.1e}, and the step by {left:.1e}");
         return Ok(noise + left);
     }
     // The engine still knows every force behind these Hessians. Those

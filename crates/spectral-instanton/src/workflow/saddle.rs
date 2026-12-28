@@ -723,13 +723,11 @@ pub(crate) fn locate<P: Pes>(
             }),
             offset,
         });
-        left.known = whole.filter(|_| x == of_modes).map(|hessian| {
-            Point {
-                x: x.clone(),
-                energy,
-                gradient,
-                hessian: Some(hessian),
-            }
+        left.known = whole.filter(|_| x == of_modes).map(|hessian| Point {
+            x: x.clone(),
+            energy,
+            gradient,
+            hessian: Some(hessian),
         });
     }
     left.products = hvps;

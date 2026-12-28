@@ -1159,8 +1159,8 @@ The command therefore also has the golden rule for the first step $k_1$ from the
 \frac{k_1 k_2 Z_B}{k_1 Z_R + k_2 Z_B} .
 \]
 
-- *ok.* The first step is at most 0.1 times the rate through the bridge, and the integral over the time on the bridge ends. For a molecule the bridge is also above the crossing and the error at most 0.7. The rate is that of the formula.
-- *approximate.* In every other case the rate is the sum of the one through the bridge and that of the two steps. This sum is not in the paper. The exact rate is expected between that through the bridge alone and that with a first step from which nothing comes back. This can be a factor of 100 or more, and =warning= says why.
+- *ok.* The first step is at most 0.1 times the rate through the bridge, and the integral over the time on the bridge ends. For a molecule the error is also at most 0.7. The rate is that of the formula. A bridge below the crossing can be =ok=, a populated one never is.
+- *approximate.* In every other case the rate is the sum of the one through the bridge and that of the two steps. This sum is not in the paper. The exact rate is expected between that through the bridge alone and that with a first step from which nothing comes back. This can be a factor of 100 or more, and =warning= says why. For a molecule that you know to be isolated, take =through_bridge_per_s=, where heat does not fill the bridge, or =first_step_rate_per_s=, a first step without return.
 - *refused.* Only a row without any number, for example without a finite rate at the crossing.
 
 The first step is a rate into a continuum of levels. A small molecule in the gas phase has few levels on the bridge, and its rate is then closer to =through_bridge_per_s= than to =rate_per_s=. The error has both.
@@ -1168,13 +1168,14 @@ The first step is a rate into a continuum of levels. A small molecule in the gas
 ** How good it is
 Random models with one coordinate and anharmonic states, a bridge from 7 kcal/mol below to 30 above the crossing, 80 to 400 K and couplings of 5 to 300 cm⁻¹. The exact rates have both couplings to all orders. The rule and the models of each set were fixed before the comparison.
 
-| Set               | =ok= rows inside the error | Median and largest error of $\ln k$ | Median =ln_rate_error= | =approximate= rows inside |
-|-------------------+----------------------------+-------------------------------------+------------------------+---------------------------|
-| States, first     | 57 of 60                   | 0.010, 0.24                         | 0.04                   | 55 of 55                  |
-| States, second    | 61 of 63                   | 0.006, 0.16                         | 0.04                   | 49 of 49                  |
-| Molecules, second | 37 of 37                   | 0.004, 0.03                         | 0.21                   | 79 of 79                  |
+| Set                | =ok= rows inside the error | Median and largest error of $\ln k$ | Median =ln_rate_error= | =approximate= rows inside |
+|--------------------+----------------------------+-------------------------------------+------------------------+---------------------------|
+| States, first      | 57 of 60                   | 0.010, 0.24                         | 0.04                   | 55 of 55                  |
+| States, second     | 63 of 65                   | 0.009, 0.16                         | 0.04                   | 47 of 47                  |
+| Molecules, files   | 245 of 245                 | 0.006, 0.21                         | 0.15                   | 237 of 241                |
+| Molecules, engines | 216 of 219                 | 0.035, 0.42                         | 0.19                   | 268 of 271                |
 
-The median error of an =approximate= row is 5 in $\ln k$ for states and 10 for molecules. With two to six coordinates the exact rates of second order were inside the error in all 16 =ok= rows that have one. The models have no friction and no solvent, so there is no comparison for a bridge that relaxes.
+The molecules are 520 of each kind, and the bridge is below the crossing in half of them. About half of their rows are =ok=. The median error of an =approximate= row is 5 in $\ln k$. In one of the 1040 models the rate through the bridge is $10^4$ times too fast, and the range does not say so. It is at 80 K, with a bridge 6.5 kcal/mol below the crossing where the paths stay for most of the time. For states with two to six coordinates the exact rates of second order were inside the error in all 16 =ok= rows that have one. The models have no friction and no solvent, so there is no comparison for a bridge that relaxes.
 
 ** The states in a file
 The file has the form of that for [[*Diabatic states from a file][two states]], with three states and two couplings. The couplings are those of the bridge to the reactant and to the product.
@@ -1209,7 +1210,9 @@ config = "bridge.txt"
 
 With =kind = "quadratic"= it is =file= with the energy, the gradient and the Hessian of the bridge at the crossing point of the other two, in the form of =reactant= and =product=.
 
-The path is the one between the reactant and the product. The bridge changes its rate by the integral over the times on the bridge with the quadratic surfaces of all three states at the crossing point, relative to the same surfaces without the bridge. This needs one Hessian of the bridge for a run and no call for a temperature. The price is an error of at least 0.13 in $\ln k$, =quadratic_surfaces=, which grows as the bridge comes close to the crossing.
+The path is the one between the reactant and the product. The bridge changes its rate by the integral over the times on the bridge, relative to the same surfaces without the bridge. With files all three surfaces are the quadratic ones of the crossing point. With engines the reactant has five Hessians along that path and at its minimum, the product three, and between them each is a polynomial of fifth degree along the line. The bridge has one Hessian at the crossing point. The error =quadratic_surfaces= is 0.13 in $\ln k$ for the bridge. With engines it has in addition the distance to the result of the quadratic surfaces of the crossing point.
+
+The first step has a path of its own on the same surfaces. Where there is none, for example because the reactant and the bridge do not cross, =first_step_rate_per_s= is an upper limit from the levels of the bridge, and =warning= says so. It is this limit too where the path has a higher rate. The search for this path is left out where already the upper limit is less than 1/400 of the rate through the bridge.
 
 ** The rows
 =bridge= in the report has the minimum, the crossing, the energy of the bridge above it and the two couplings. A row has:
@@ -1220,9 +1223,9 @@ The path is the one between the reactant and the product. The bridge changes its
 | =rate_per_s=, =ln_rate=                 | The rate.                                                                                  |
 | =ln_rate_range=                         | Where the exact $\ln k$ is expected. An =approximate= row has a range that is not symmetric. |
 | =ln_rate_error=                         | Distance of =ln_rate= to the farther end of this range. Both are =null= where the outer two states of a molecule alone have no error; =warning= then says why. |
-| =through_bridge_per_s=                  | The rate as if the bridge had no population.                                               |
+| =through_bridge_per_s=                  | The rate of an undisturbed molecule, whose bridge has no population.                       |
 | =two_step_rate_per_s=                   | The rate of the two steps, with the way back.                                              |
-| =first_step_rate_per_s=                 | The first step alone.                                                                      |
+| =first_step_rate_per_s=                 | The first step without return.                                                             |
 | =bridge_gap_kcal_mol=                   | Energy of the bridge over that of the hop of the path between the outer states.            |
 | =effective_coupling_cm1=                | The direct coupling of the outer states that has the same rate.                            |
 | =mean_bridge_time_fs=                   | Mean of $\tau' + \tau''$.                                                                  |

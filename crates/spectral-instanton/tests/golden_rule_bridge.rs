@@ -187,6 +187,8 @@ fn an_input_that_cannot_be_used_exits_two_and_says_why() {
 /// `ln` of the exact rate through the bridge of the fixture over that of a direct coupling of
 /// 10 cm^-1, without rotation.
 const CURVES: [(f64, f64); 3] = [(200.0, -2.8469), (300.0, -2.8490), (500.0, -2.8485)];
+/// The same with the bridge 1.3 kcal/mol below the crossing.
+const LOW_BRIDGE: [f64; 3] = [-0.7356, -0.7396, -0.6376];
 const MASSES: &str = "[15.99491462, 1.00782503]";
 const LEVELS: &str = "reactant_bridge_coupling_cm1 = 100.0\nbridge_product_coupling_cm1 = 150.0";
 
@@ -206,7 +208,7 @@ fn curves(name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
         let [x, y, z] = [0.48, 0.6, 0.64].map(|part| part * bond * 0.529_177_210_903);
         std::fs::write(folder.join(file), format!("2\n\nO 0 0 0\nH {x} {y} {z}\n")).unwrap();
     }
-    for state in ["reactant", "product", "bridge"] {
+    for state in ["reactant", "product", "bridge", "low-bridge"] {
         std::fs::write(folder.join(format!("{state}.txt")), state).unwrap();
     }
     let temperatures = CURVES.map(|(temperature, _)| temperature);
@@ -280,6 +282,33 @@ fn a_molecule_needs_its_bridge_in_the_form_of_the_other_surfaces() {
         let errors = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{name}: {errors}");
         assert!(errors.contains(expected), "{name}: {errors}");
+    }
+}
+
+#[test]
+fn a_bridge_below_the_crossing_has_the_reactant_along_the_path() {
+    let bridge = "[model.bridge]\nengine = \"curves.so\"\nconfig = \"low-bridge.txt\"";
+    let alone = curves("low-direct", "molecule", "coupling_cm1 = 10.0", "");
+    let output = curves("low-bridge", "bridge", LEVELS, bridge);
+    let (direct, through) = (report(&alone), report(&output));
+    let direct = direct["results"].as_array().unwrap();
+    for ((row, alone), exact) in
+        (through["results"].as_array().unwrap().iter().zip(direct)).zip(LOW_BRIDGE)
+    {
+        assert!(number(row, "bridge_gap_kcal_mol") < 0.0);
+        let ratio = number(row, "through_bridge_per_s").ln() - number(alone, "ln_rate");
+        let surfaces = number(&row["error_parts"], "quadratic_surfaces");
+        assert!((ratio - exact).abs() < surfaces, "{ratio} {exact} {row:#}");
+        // The quadratic surfaces of the crossing point are off by 0.40 to 0.73.
+        assert!((ratio - exact).abs() < 0.2, "{ratio} {exact} {row:#}");
+    }
+    // Heat fills the bridge in the last row only.
+    let says = |row: &Value| row["warning"].as_str().unwrap().contains("is populated");
+    let rows = through["results"].as_array().unwrap();
+    assert_eq!([0, 1, 2].map(|k| says(&rows[k])), [false, false, true]);
+    let warning = rows[2]["warning"].as_str().unwrap();
+    for field in ["through_bridge_per_s", "first_step_rate_per_s"] {
+        assert!(warning.contains(field), "{warning}");
     }
 }
 

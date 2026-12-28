@@ -1968,8 +1968,9 @@ impl Molecule {
     }
 
     /// What the rate at this temperature leaves out. An engine without a coupling of its own
-    /// takes too long for the energies.
-    fn reach(&self, beta: f64) -> Option<ReachRecord> {
+    /// takes too long for the energies. `hop` is the geometry of the hop, or the crossing point
+    /// when there are several paths.
+    fn reach(&self, beta: f64, hop: &[f64]) -> Option<ReachRecord> {
         let engines = self.engines.as_ref()?;
         let coupling = engines.coupling.as_ref()?;
         let look = || {
@@ -1997,7 +1998,7 @@ impl Molecule {
             let covered = if matches!(bend, Ok(Some(_))) { 2 } else { 0 };
             let around = || {
                 let (reactant, _) = well.look(beta, None, 0)?;
-                let (crossing, coupling) = seam.look(beta, Some(&at), covered)?;
+                let (crossing, coupling) = seam.look(beta, Some((&at, at(hop)?)), covered)?;
                 Ok(Around {
                     reactant,
                     crossing,
@@ -2118,7 +2119,11 @@ impl Molecule {
             }
         };
         let total = self.total(&solved);
-        let reach = total.as_ref().ok().and_then(|_| self.reach(beta));
+        let hop = self
+            .single(&solved)
+            .map(|solved| solved.path.orbit.hop().to_vec());
+        let hop = hop.as_deref().unwrap_or(&self.crossing);
+        let reach = total.as_ref().ok().and_then(|_| self.reach(beta, hop));
         let bend = reach.as_ref().and_then(|reach| reach.bend);
         if bend.is_none() && self.has_coupling() && solved.is_ok() {
             if let Err(error) = self.require_bends(beta) {
@@ -2138,6 +2143,11 @@ impl Molecule {
             solved.log += factor;
             let error = error + solved.near_line.ln_error();
             solved.error = solved.error.map(|known| known + error);
+            // The error of a rate whose molecule comes back stays unknown.
+            if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
+                let known = solved.error.zip(reach.error_of_the_rate());
+                solved.error = known.map(|(error, left_out)| error + left_out);
+            }
         }
         let total = self.total(&solved);
         let classical = classical.map(|rates| {

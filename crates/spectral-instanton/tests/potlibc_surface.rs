@@ -789,6 +789,10 @@ fn two_states_give_the_rate_of_the_same_states_in_one_coordinate() {
         let error = ratio(field) / inertia - 1.0;
         assert!(error.abs() < 0.03, "{field}: {error}");
     }
+    // The product falls apart, so what the first pass leaves out is in the error of the rate.
+    let [left_out, error] = [&molecule["reach"]["ln_error"], &molecule["ln_rate_error"]]
+        .map(|value| value.as_f64().expect("error"));
+    assert!(left_out > 0.4 && error >= left_out, "{left_out} {error}");
 }
 
 /// Two surfaces with the same harmonic vibrations, one with less room for its bend. The bond
@@ -801,6 +805,9 @@ fn a_linear_crossing_has_the_integral_over_its_bend() {
         let found = golden_rule(&libraries()[1], surface, &["C", "O", "S"], [1, 2]);
         let row = rows(&found)[0].clone();
         let bend = row["reach"]["bend"]["ln_factor"].as_f64().expect("bend");
+        // The bend of the reactant is far from harmonic, so the error of the rate is not known.
+        assert!(row["reach"]["ln_error"].is_number(), "{row}");
+        assert!(row["ln_rate_error"].is_null(), "{row}");
         let step = 1e-4;
         let terms = (0..20_000).map(|k| {
             let u = (f64::from(k) + 0.5) * step;

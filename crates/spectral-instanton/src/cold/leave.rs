@@ -713,12 +713,18 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         }
     }
 
-    /// The force on this path that only the basis of `fine`, twice as large,
-    /// shows.
+    /// The length of the force on this path that only the basis of `fine`, twice
+    /// as large, shows.
     fn doubling_pulls(&mut self, fine: &Point) -> Result<f64, SiError> {
         let (k, d) = (self.point.k_count, self.machine.system.masses.len());
         let coarse = super::lift(&self.local.rq, k, d, fine.k_count);
-        super::sup_abs_diff(&self.path_at(fine)?.rq, &coarse)
+        let mut pull = self.path_at(fine)?.rq;
+        // The Hessians stay those of this path, where the search may go on.
+        self.machine.reference.clone_from(&self.local.curvature);
+        for (value, coarse) in pull.iter_mut().zip(&coarse) {
+            *value -= coarse;
+        }
+        Ok(norm(&pull))
     }
 
     /// How the action changes along `along` with the path stationary in all
@@ -1372,6 +1378,81 @@ mod tests {
         let rate = run(Missed::Searched).expect("orbit");
         assert_eq!(rate.index_one_count, 1);
         assert!((rate.action + 3.8809).abs() < 3e-4, "{}", rate.action);
+    }
+
+    /// Runs `judge` on a search at a bent path in few cosines, whose force has
+    /// parts in several of the cosines that it leaves out.
+    fn beside_a_doubled_basis(judge: impl FnOnce(&mut Search<'_, '_, '_, '_, Softening>)) {
+        let mut surface = Softening::ONE;
+        let system = ColdSystem {
+            masses: &[PROTON; 2],
+            x_ts: &[0.0; 2],
+            e_ts: surface.v,
+            molecule: false,
+            periodic: false,
+        };
+        let found = crossover(&mut surface, &system).expect("crossover");
+        let map = opening_map(&ColdOptions::default()).expect("map");
+        let mut machine = machine(&mut surface, &system, &found.saddle, None, found.omega_b);
+        let mut coeff = vec![0.0; 2 * COSINES];
+        coeff[2..4].copy_from_slice(&[0.6, 0.2]);
+        coeff[20..22].copy_from_slice(&[0.1, 0.1]);
+        let point = Point {
+            coeff,
+            k_count: COSINES,
+            lam: found.lam_c + COOLING,
+            map,
+            beta_exact: None,
+        };
+        let local = machine.local(&point).expect("path");
+        judge(&mut Search {
+            machine: &mut machine,
+            point,
+            local,
+            unit: 1.0,
+            bend: false,
+            paths: 0,
+        });
+    }
+
+    /// The stiffness of the shift turns the length of a force into the length of
+    /// a step. The largest entry alone lets a force through that is spread over
+    /// several cosines.
+    #[test]
+    fn the_force_that_a_basis_leaves_out_counts_with_its_whole_length() {
+        beside_a_doubled_basis(|search| {
+            let fine = search.doubled();
+            let pull = search.doubling_pulls(&fine).expect("force");
+            let mut left_out = search.path_at(&fine).expect("path").rq;
+            for (value, seen) in left_out.iter_mut().zip(&search.local.rq) {
+                *value -= seen;
+            }
+            let largest = left_out
+                .iter()
+                .fold(0.0, |most: f64, value| most.max(value.abs()));
+            assert!(norm(&left_out) > 1.1 * largest, "{largest:e}");
+            assert!((pull / norm(&left_out) - 1.0).abs() < 1e-12, "{pull:e}");
+        });
+    }
+
+    #[test]
+    fn a_look_at_twice_the_cosines_leaves_the_hessians_of_the_next_path() {
+        beside_a_doubled_basis(|search| {
+            search.measure().expect("Hessians");
+            let start = search.at();
+            let mut next = search.point.clone();
+            next.coeff[2] += 0.05;
+            let hessians = |search: &mut Search<'_, '_, '_, '_, Softening>| {
+                let local = search.path_at(&next).expect("path");
+                local.curvature.expect("Hessians").hessians
+            };
+            let expected = hessians(search);
+            search.back_to(&start).expect("path");
+            search.measure().expect("Hessians");
+            let fine = search.doubled();
+            search.doubling_pulls(&fine).expect("force");
+            assert_eq!(hessians(search), expected);
+        });
     }
 
     #[test]

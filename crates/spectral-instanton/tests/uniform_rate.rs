@@ -579,12 +579,11 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
         let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
         (rate, surface.since)
     };
-    let (refused, since) = run(narrow, 1e-2);
-    let refusal = refused.expect_err("noise above the limit").to_string();
-    assert!(
-        refusal.starts_with("sector_refusal:product_noise:"),
-        "{refusal}"
-    );
+    let exact = run(narrow, 0.0).0.expect("quiet forces");
+    let (noisy, since) = run(narrow, 2e-2);
+    let noisy = noisy.expect("noise within the limit");
+    let error = (noisy.log_kappa - exact.log_kappa).abs();
+    assert!(error < noisy.bar, "{error:e} {:e}", noisy.bar);
     assert_eq!(since, 0, "products after the noise was known");
     let quiet = run(ridge::<10>, 0.0).0.expect("quiet corner");
     assert_eq!(quiet.product_change, Some(Ok(0.0)));
@@ -1019,7 +1018,8 @@ fn an_orbit_whose_determinant_stalls_is_not_solved_again() {
     )
     .expect_err("the curvature has corners between the time steps");
     assert!(refusal.to_string().contains("stalled"), "{refusal}");
-    assert_eq!(solves.get(), 4, "{refusal}");
+    // Three orbits are the fewest that give a family, so two refusals end it.
+    assert_eq!(solves.get(), 2, "{refusal}");
 }
 
 /// The curvature of a `production` run cannot be certified, so the second try

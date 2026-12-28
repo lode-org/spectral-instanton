@@ -13701,7 +13701,11 @@ fn kind_behind_noise(
     }
     let by_noise = kind == RotorKind::Nonlinear;
     let by_a_soft_bend = aside.moment_of_a_soft_bend(saddle.least, masses);
-    let within = moments[0] <= aside.moment.max(by_a_soft_bend).max(STRAIGHT * saddle.least);
+    let by_noise_or_search = aside
+        .moment
+        .max(by_a_soft_bend)
+        .max(STRAIGHT * saddle.least);
+    let within = moments[0] <= by_noise_or_search;
     if by_noise
         && !within
         && shape_behind_noise(path, aside.distance, &[aside.bend])? != Shape::Straight
@@ -35854,8 +35858,10 @@ pub(crate) mod tests {
             molecular_log_rot(path, &grid, 0.5 * beta, &masses, &x_ts, &transition, aside)
         };
         let exact = piece(&straight, 0.0)?.value;
-        assert!((piece(&slightly, 1.0e-7)?.value - exact).abs() < 1.0e-7);
-        assert!(piece(&slightly, 1.0e-10).is_err());
+        for moment in [1.0e-7, 1.0e-10] {
+            assert!((piece(&slightly, moment)?.value - exact).abs() < 1.0e-7);
+        }
+        assert!(piece(&slightly, 1.0e-14).is_err());
         assert!(piece(&bent(1.0e-2), 1.0).is_err());
         Ok(())
     }
@@ -40016,7 +40022,9 @@ pub(crate) mod tests {
         };
         for saddle in [0, 1] {
             assert_eq!(counted(saddle, 1e-3, 0.0)?, (RotorKind::Nonlinear, false));
-            assert_eq!(counted(saddle, 1e-3, 1e-5)?, (RotorKind::Nonlinear, false));
+            assert_eq!(counted(saddle, 1e-3, 1e-11)?, (RotorKind::Nonlinear, false));
+            // Noise moves an orbit that is about to bend as far as that.
+            assert_eq!(counted(saddle, 1e-3, 1e-5)?, (RotorKind::Linear, true));
             assert_eq!(counted(saddle, 1e-3, 5e-4)?, (RotorKind::Linear, true));
             assert_eq!(counted(saddle, 0.1, 0.1)?, (RotorKind::Nonlinear, false));
         }

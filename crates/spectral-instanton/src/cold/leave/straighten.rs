@@ -548,7 +548,8 @@ mod tests {
                 };
                 let rate = noisy.rate(ratio, ColdRotors::Any)?.0;
                 let error = (rate.log_kappa - clean.log_kappa).abs();
-                assert!(error <= rate.bar, "{ratio}, {noise:e}: {error:.1e} {:.1e}", rate.bar);
+                let bar = rate.bar;
+                assert!(error <= bar, "{ratio}, {noise:e}: {error:.1e} {bar:.1e}");
             }
         }
         Ok(())

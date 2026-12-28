@@ -1547,11 +1547,11 @@ mod tests {
         }
     }
 
-    /// Here 17 points change `ln κ` by 7e-6 against 9 points and are still
+    /// Here 17 points change `ln κ` by 4e-7 against 9 points and are still
     /// 1.3e-4 off.
     #[test]
     fn a_change_that_is_small_by_chance_does_not_settle() {
-        let (opacity, crossover, kelvin) = (2.5906, 1132.66, 336.152227);
+        let (opacity, crossover, kelvin) = (2.5906, 1132.66, 336.24);
         let height = opacity * KB_DEFAULT * crossover;
         let mut barrier = Lorentzian {
             height,

@@ -831,6 +831,12 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         .all(|log_ratio| within(WRONG, log_ratio));
     let at_energy = at_energy.and_then(|ratio| far_from_exact("the instanton rate", ratio));
     let thermal = thermal.and_then(|(rate, log_ratio)| far_from_exact(&rate, log_ratio));
+    let descent = flux.and_then(|flux| {
+        descent_warning("N(E)", Some(flux.at.next_order), flux.at.remainder, None)
+    });
+    let states = density.and_then(|one| {
+        descent_warning("the density of states", one.next_order, one.remainder, None)
+    });
     let near = flux.and_then(|flux| near_the_lowest_level(energy / flux.at.spread));
     let next_order = flux.map(|flux| flux.at.next_order);
     let reactant_next_order = density.and_then(|density| density.next_order);
@@ -885,7 +891,14 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         gradients: cost.gradients,
         hessians: cost.hessians,
         engine_calls: None,
-        warning: joined(at_energy.into_iter().chain(thermal).chain(near)),
+        warning: joined(
+            at_energy
+                .into_iter()
+                .chain(thermal)
+                .chain(descent)
+                .chain(states)
+                .chain(near),
+        ),
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
         lowest_levels: None,
@@ -1194,6 +1207,10 @@ mod tests {
                 close,
                 "{energy}: {warning}"
             );
+            for of in ["N(E)", "the density of states"] {
+                let reason = format!("steepest descent for {of} makes the rate approximate");
+                assert_eq!(warning.contains(&reason), close, "{energy}: {warning}");
+            }
         }
     }
 

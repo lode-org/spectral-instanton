@@ -1158,6 +1158,9 @@ pub struct Evaluations {
     /// calls of both are in the counts above.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orbit_fallback: Option<String>,
+    /// Why the interpolated determinant was given up for the direct one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub determinant_fallback: Option<String>,
     pub gpridge: Option<GpridgeStats>,
 }
 
@@ -2647,7 +2650,7 @@ fn run_rows<P: Pes>(
                     )
                     .and_then(|mut found| {
                         keep_orbit(pes, &mut found.rate)?;
-                        interpolation = Some((found.nodes, found.change));
+                        interpolation = Some((found.nodes, found.change, found.direct));
                         Ok(record_from_cold(temperature, found.rate, started))
                     })
                 }
@@ -2764,9 +2767,10 @@ fn run_rows<P: Pes>(
                 row
             }
         };
-        if let Some((nodes, change)) = interpolation.filter(|_| record.refusal.is_none()) {
+        if let Some((nodes, change, direct)) = interpolation.filter(|_| record.refusal.is_none()) {
             record.evaluations.interpolation_nodes = Some(nodes);
-            record.stopping_bar.interpolation = Some(change);
+            record.stopping_bar.interpolation = direct.is_none().then_some(change);
+            record.evaluations.determinant_fallback = direct;
         }
         apply_surface_delta(&mut record, &previous, &current);
         if let (Some(requests), Some(asked)) =
@@ -3524,6 +3528,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             orbit_hvps: rate.orbit_hvps + abandoned_hvps,
             determinant_hvps: rate.det_hvps,
             orbit_fallback: rate.carried_fallback.map(|abandoned| abandoned.reason),
+            determinant_fallback: None,
             ..Evaluations::default()
         },
         components: RateComponents {
@@ -7992,6 +7997,7 @@ mod tests {
                 hessians: Some(5),
                 interpolation_nodes: None,
                 orbit_fallback: None,
+                determinant_fallback: None,
                 gpridge: Some(gp_stats([3, 4, 5, 5, 6, 7, 8])),
             },
             components: RateComponents {

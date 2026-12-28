@@ -165,11 +165,12 @@ pub(super) struct Around {
     pub coupling: Option<CouplingChange>,
 }
 
-/// Whether the valley of the least harmonic vibration goes on to its thermal width.
-fn is_whole(departure: &Option<Departure>) -> bool {
+/// Whether the least harmonic vibration departs so little that [`HARMONIC_ERROR`] was tested for
+/// it.
+fn is_harmonic(departure: &Option<Departure>) -> bool {
     departure
         .as_ref()
-        .is_none_or(|found| found.excess_over_kt.is_some())
+        .is_none_or(|found| found.excess_over_kt.is_some_and(|excess| !far(excess)))
 }
 
 impl ReachRecord {
@@ -224,7 +225,7 @@ impl ReachRecord {
         let ln_error = coupling
             .as_ref()
             .map(|change| change.ln_error + HARMONIC_ERROR)
-            .filter(|error| error.is_finite() && is_whole(&crossing));
+            .filter(|error| error.is_finite() && is_harmonic(&crossing));
         let approximate = !not_covered.is_empty();
         not_covered.push(OTHER_PLACES.to_string());
         Self {
@@ -240,9 +241,9 @@ impl ReachRecord {
     }
 
     /// What the error of a rate has to have besides that of its path, for a molecule that does not
-    /// come back. `None` when the vibrations of the reactant have no known size either.
+    /// come back. `None` when a vibration of the reactant is not harmonic either.
     pub(super) fn error_of_the_rate(&self) -> Option<f64> {
-        self.ln_error.filter(|_| is_whole(&self.reactant))
+        self.ln_error.filter(|_| is_harmonic(&self.reactant))
     }
 }
 
@@ -647,7 +648,7 @@ pub(super) mod tests {
     /// The error of a row has the part of the coupling and of the vibrations, and is not known
     /// when a valley ends before.
     #[test]
-    fn a_row_has_no_error_where_a_valley_ends() {
+    fn a_row_has_no_error_where_a_vibration_is_not_harmonic() {
         let record = |excess_over_kt, ln_error| {
             let around = Around {
                 crossing: Some(Departure {
@@ -668,13 +669,18 @@ pub(super) mod tests {
         assert_eq!(calm.error_of_the_rate(), calm.ln_error);
         assert!(!calm.approximate);
         assert!(record(Some(0.0), 0.5).approximate);
-        assert_eq!(record(None, 0.1).ln_error, None);
-        let reactant = Some(Departure {
-            wavenumber_cm1: 85.0,
-            excess_over_kt: None,
-        });
-        let open = ReachRecord { reactant, ..calm };
-        assert!(open.ln_error.is_some() && open.error_of_the_rate().is_none());
+        for excess_over_kt in [None, Some(3.0), Some(-3.0)] {
+            assert_eq!(record(excess_over_kt, 0.1).ln_error, None);
+            let reactant = Some(Departure {
+                wavenumber_cm1: 85.0,
+                excess_over_kt,
+            });
+            let open = ReachRecord {
+                reactant,
+                ..calm.clone()
+            };
+            assert!(open.ln_error.is_some() && open.error_of_the_rate().is_none());
+        }
         assert_eq!(record(Some(0.0), f64::NAN).ln_error, None);
         assert!(record(Some(0.0), f64::NAN).not_covered[0].contains("not known"));
     }

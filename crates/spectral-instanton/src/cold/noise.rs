@@ -150,6 +150,13 @@ fn weighted_noise(gradient: &[f64], masses: &[f64]) -> Result<f64, SiError> {
     path_noise(&mass_scaled(gradient, masses), masses.len())
 }
 
+/// The smallest positive one of `curvatures`.
+pub(super) fn softest_vibration(curvatures: &[f64]) -> f64 {
+    (curvatures.iter().copied())
+        .filter(|value| *value > 0.0)
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// How far noise in the forces on the path of an orbit moves its atoms away from
 /// the line of a linear molecule. Without noise that is rounding.
 #[derive(Clone, Copy, Default)]
@@ -170,9 +177,7 @@ impl Aside {
         masses: &[f64],
         vibrations: &[f64],
     ) -> Result<Self, SiError> {
-        let bend = (vibrations.iter().copied())
-            .filter(|value| *value > 0.0)
-            .fold(f64::INFINITY, f64::min);
+        let bend = softest_vibration(vibrations);
         let moved = weighted_noise(gradient, masses)? / bend;
         let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
         Ok(Self {

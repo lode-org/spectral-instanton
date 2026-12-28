@@ -55,7 +55,7 @@ use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
 
 mod straighten;
-pub(crate) use straighten::{has_another_shape, straightening_shift};
+pub(crate) use straighten::{can_have_another_shape, straightening_shift};
 
 /// Smallest cosine basis of the search. The corrector doubles it where the
 /// orbit needs more.
@@ -1017,12 +1017,14 @@ pub(crate) fn near_orbit<P: Pes>(
     beta: f64,
     options: &ColdOptions<'_>,
 ) -> Result<NearOrbit, SiError> {
-    let rotor = system_rotor_for(pes, system)?.map(|rotor| RotorModel {
-        allowed: options.rotors,
-        ..rotor
-    });
+    let rotor = system_rotor_for(pes, system)?;
     let found = crossover(pes, system)?;
     let (saddle, omega_b) = (&found.saddle, found.omega_b);
+    let rotor = rotor.map(|rotor| RotorModel {
+        allowed: options.rotors,
+        softest: super::noise::softest_vibration(&saddle.values),
+        ..rotor
+    });
     if !(beta.ln() > found.lam_c) {
         return Err(SiError::value("the target beta is not below the crossover"));
     }

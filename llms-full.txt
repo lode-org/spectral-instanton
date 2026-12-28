@@ -4310,7 +4310,7 @@ Below the crossover the estimate follows the bend in one direction on a ring of 
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
 ** =straightening=
-A saddle can be straight while its orbit is bent, or bent while its orbit is straight. The plain rate then has the rotations of each. It is infinite at the temperature where the orbit straightens, because the bend has no curvature there. The row has this object only in such a case.
+A saddle can be straight while its orbit is bent, or bent while its orbit is straight. An orbit that only noise of the forces bends is straight. The plain rate then has the rotations of each. It is infinite at the temperature where the orbit straightens, because the bend has no curvature there. The row has this object only in such a case.
 
 | Field         | Meaning                                                                                                                     |
 |---------------+-----------------------------------------------------------------------------------------------------------------------------|

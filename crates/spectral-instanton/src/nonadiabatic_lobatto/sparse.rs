@@ -270,6 +270,10 @@ impl<R: Pes, P: Pes> DiscreteAction for ModelAction<'_, '_, R, P> {
         self.nodes = Some(nodes);
         learned
     }
+
+    fn has_exact_hessian(&self) -> bool {
+        false
+    }
 }
 
 /// Hessians of the surfaces at points of a path.

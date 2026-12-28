@@ -152,6 +152,10 @@ pub(crate) enum StepFrom {
 }
 
 impl StepFrom {
+    pub fn is_limit(self) -> bool {
+        matches!(self, Self::Levels | Self::LevelsBelowPath)
+    }
+
     /// What a row says about its first step.
     pub fn note(self) -> Option<&'static str> {
         match self {
@@ -383,12 +387,16 @@ impl<S: Surface> ThreeStates<'_, S> {
             .flatten();
         // Where two states only come close, or touch, their slopes are nearly the same, and the
         // classical rate comes out as large as one likes. In the cold it is also too large for a
-        // crossing below the lowest level of the bridge.
+        // crossing below the lowest level of the bridge. A bridge that falls along a vibration
+        // there has no limit, and the first step is then not known without a path.
         let classical = (crossing.is_met(beta).then(|| crossing.log_classical(beta)))
             .unwrap_or_else(|| Err(SiError::value("the two states do not cross")))
             .and_then(|log| match levels {
                 Some(most) if log > most => Err(SiError::value(
                     "the classical rate is above the limit of the levels of the bridge",
+                )),
+                None if !second => Err(SiError::value(
+                    "the bridge has no levels that limit the classical rate",
                 )),
                 _ => Ok(log + 2.0 * at(place)),
             });

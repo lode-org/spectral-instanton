@@ -275,6 +275,15 @@ fn the_error_holds_the_noise_of_the_forces() {
             1e-6,
             12,
         ),
+        // So much noise takes the wide range of temperatures, which the overlap does not need.
+        (
+            "energy",
+            "energies_kcal_mol = [5.0]",
+            "ln_cumulative_probability",
+            "ln_error",
+            1e-5,
+            12,
+        ),
     ] {
         let row = |level: f64, seed: u64| {
             let name = format!("noise-{kind}-{level:e}-{seed}");
@@ -287,7 +296,7 @@ fn the_error_holds_the_noise_of_the_forces() {
         assert!(rounding < 1e-2 * narrow, "{kind}: {rounding:e} {narrow:e}");
         let found: Vec<[f64; 3]> = (1..=seeds).map(|seed| row(noise, seed)).collect();
         for [log, error, bar] in &found {
-            assert!((log - exact).abs() <= *error, "{kind}: {log} {error:e}");
+            assert!((log - exact).abs() <= *bar, "{kind}: {log} {bar:e}");
             assert!(bar < error, "{kind}: {bar:e} {error:e}");
         }
         let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {
@@ -295,6 +304,6 @@ fn the_error_holds_the_noise_of_the_forces() {
         };
         // The bar is three times the standard deviation.
         let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
-        assert!((1.5..8.0).contains(&ratio), "{kind}: {ratio}");
+        assert!((1.5..8.0).contains(&ratio), "{kind} {noise:e}: {ratio}");
     }
 }

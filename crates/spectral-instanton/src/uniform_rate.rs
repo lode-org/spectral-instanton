@@ -635,7 +635,7 @@ pub(crate) fn crossover_beta_of(modes: &SaddleModes) -> Result<f64, SiError> {
     if !(lowest < 0.0 && lowest.is_finite()) {
         return Err(SiError::runtime("the saddle has no unstable mode"));
     }
-    Ok((2.0 * PI / (-lowest).sqrt(), modes))
+    Ok(2.0 * PI / (-lowest).sqrt())
 }
 
 /// Noise of an orbit behind a fit that is worth a second search. For H + CH4 with

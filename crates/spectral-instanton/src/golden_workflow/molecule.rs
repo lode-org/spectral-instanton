@@ -36,7 +36,7 @@ use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine,
 use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
 use super::turning::{turned_hessian, turned_vector, Frame, Turning};
-use super::valence::{self, point_behind, vibrations_without_point, Behind, Doubted};
+use super::valence::{self, curved_hessians, point_behind, vibrations_without_point, Behind, Doubted};
 use super::{
     instanton, instanton_within, is_normal, joined, start_share, within, GoldenRecord,
     ThermalPaths, TimeIntegralRecord, FAR_FROM_EXACT, FINE_ENOUGH, INVERSE_CM, INVERTED_SHARE,
@@ -4731,6 +4731,33 @@ impl<'a> Channel<'a> {
             })
     }
 
+    /// The return with all vibrations, for a product that bends down only because a straight step
+    /// also stretches its bonds. `None` where its energy falls along the bend itself.
+    fn return_with_bends(&self, beta: f64) -> Option<f64> {
+        let molecule = self.molecule;
+        let hessians = curved_hessians(
+            &molecule.elements,
+            &molecule.crossing,
+            &molecule.crossed,
+            &self.masses,
+        );
+        let hessians = hessians.ok()??;
+        let (curvatures, _) = linalg::eigh(&hessians[1], self.internal[1].gradient.len()).ok()?;
+        if curvatures.iter().any(|curvature| *curvature < 0.0) {
+            return None;
+        }
+        let surface = |state: usize| {
+            let own = &self.internal[state];
+            (own.energy, &own.gradient[..], &hessians[state][..])
+        };
+        let correlation = Correlation::new([surface(0), surface(1)], beta).ok()?;
+        // A reactant that bends down there has no levels, and its line comes from the path.
+        correlation.returned_without_path().or_else(|| {
+            let time = self.quadratic_path(beta, 1.0).leading?.product_time;
+            correlation.behaviour(time)?.returned
+        })
+    }
+
     /// Whether the molecule can come back from a product that bends down at the crossing point.
     /// Its quadratic surface takes the molecule away for good along such a vibration, so only
     /// the other vibrations can show a return. `None` when nothing bends down, when the product
@@ -4745,14 +4772,20 @@ impl<'a> Channel<'a> {
             (*energy, &gradient[..], &hessian[..])
         });
         let held = without_free_bends(surfaces, self.molecule.engines.is_some()).ok()??;
+        let with_bends = self.return_with_bends(beta);
+        if with_bends.is_some_and(|share| share <= DOUBTFUL_RETURN) {
+            return None;
+        }
         if let Some(engines) = &self.molecule.engines {
             let masses = coordinate_masses(&self.molecule.masses_amu);
             if !engines.product_holds(&self.molecule.crossing, &masses, cost) {
                 return None;
             }
         }
-        if held[0].1.is_empty() {
-            return Some(Held { returned: None });
+        if with_bends.is_some() || held[0].1.is_empty() {
+            return Some(Held {
+                returned: with_bends,
+            });
         }
         let held = held.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
         let returned = Correlation::new(held, beta)
@@ -7457,19 +7490,58 @@ mod tests {
             };
             ([reactant, product], TILTED, -1.0)
         };
+        let places = [[2.1, 2.3, bottom], [2.3, 2.35, crossing]];
+        of_three_atoms(&[400.0, 4800.0, 6400.0], energies, places)
+    }
+
+    /// The two states with the minimum of the reactant and the crossing at `places`.
+    fn of_three_atoms(
+        masses_amu: &[f64],
+        energies: [Bent; 2],
+        [bottom, crossing]: [[f64; 3]; 2],
+    ) -> Molecule {
         let elements: Vec<String> = ["H", "C", "O"].map(String::from).into();
-        let (minimum, reactant) = three_atoms(energies[0], [2.1, 2.3, bottom]);
-        let place = [2.3, 2.35, crossing];
-        let (x, first) = three_atoms(energies[0], place);
-        let (_, second) = three_atoms(energies[1], place);
+        let (minimum, reactant) = three_atoms(energies[0], bottom);
+        let (x, first) = three_atoms(energies[0], crossing);
+        let (_, second) = three_atoms(energies[1], crossing);
         let well = (elements.clone(), minimum, reactant);
-        Molecule::new(
-            &[400.0, 4800.0, 6400.0],
-            well,
-            (elements, x, [first, second]),
-            None,
-        )
-        .unwrap()
+        Molecule::new(masses_amu, well, (elements, x, [first, second]), None).unwrap()
+    }
+
+    /// The product pulls on its bonds at the crossing, so a straight step of its bend goes down and
+    /// the bend itself goes up. All vibrations together die out. The rate is the integral over the
+    /// bonds and the angle from an independent program.
+    #[test]
+    fn a_bend_that_goes_down_only_in_straight_steps_counts_as_bound() {
+        let reactant: Bent = |[a, b, z]| {
+            let (a, b, z) = (a - 2.3016, b - 2.2755, z + 0.1864);
+            0.5 * (0.5075 * a * a + 0.4873 * b * b) + 0.0438 * z * z * (1.0 - 0.274 * z)
+        };
+        let product: Bent = |[a, b, z]| {
+            let (a, b, z) = (a - 2.6322, b - 2.4224, z + 0.194);
+            0.5 * (0.5029 * a * a + 0.5926 * b * b) + 0.010_86 * z * z * (1.0 - 0.1943 * z)
+                - 0.003_98
+        };
+        let crossing = [
+            2.445_386_517_758_085,
+            2.346_855_921_992_002_4,
+            -0.187_624_853_106_167_78,
+        ];
+        let molecule = of_three_atoms(
+            &[1600.0, 3000.0, 3480.0],
+            [reactant, product],
+            [[2.3016, 2.2755, -0.1864], crossing],
+        );
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let product = &channels[0].internal[1];
+        let (curvatures, _) = linalg::eigh(&product.hessian, product.gradient.len()).unwrap();
+        assert!(curvatures[0] < 0.0, "{curvatures:?}");
+        let row = molecule.thermal_row(1000.0, 1e-4);
+        let returned = row.correlation_return.unwrap();
+        assert!(returned < DOUBTFUL_RETURN, "{returned}");
+        assert!(row.ln_rate_error.is_some(), "{:?}", row.warning);
+        let off = (row.rate_per_s.unwrap() / 1.252_268e10).ln();
+        assert!(off.abs() < 0.07, "{off}");
     }
 
     /// The integral over the bonds and the angle, with the crossing as a delta function, from an

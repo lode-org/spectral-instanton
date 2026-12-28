@@ -138,7 +138,7 @@ impl Channel<'_> {
     /// The rate without paths at other times.
     ///
     /// The integral of the harmonic surfaces has what their own instanton misses, and in models
-    /// of bent molecules this is most of what the rate misses. The whole of it is the error.
+    /// of bent molecules this is most of what the first pass misses. The whole of it is the error.
     fn beyond_one_path(&self, first: Option<&Lifted>, check: &Check, beta: f64) -> Beyond {
         let belongs = check
             .quadratic

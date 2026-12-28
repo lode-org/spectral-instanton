@@ -506,6 +506,12 @@ pub(crate) fn settled_index<S: PointSurface>(
 /// [`RgpotGate::with_layout`]. Its translations and rotations are then left
 /// out of the count. Without that they are modes without curvature, and an
 /// engine whose forces are noisy by 1e-8 leaves their signs open.
+///
+/// The index is that of the curvatures at `x`, not at the stationary point next
+/// to it. A soft bend of atoms close to a line can fall at one and rise at the
+/// other: three atoms bent by 1.3 degrees did so with coordinates that missed
+/// the stationary point by up to 1e-4 angstrom. Relax the geometry further when
+/// a curvature is close to zero.
 pub fn saddle_index<F>(
     gate: RgpotGate<F>,
     x: &[f64],

@@ -2332,7 +2332,13 @@ impl Molecule {
             for channel in &mut channels {
                 channel.needed = needed(channel.planes(), harmonic.beta);
                 let bends = [0, 1].map(|place| channel.log_bends(place, harmonic.beta).abs());
-                without_bends = without_bends.max(bends[0] + bends[1]);
+                // No value of the factor leaves no value here either.
+                let open = channel.near_line_at([harmonic.beta; 2], channel.needed, false);
+                let open = open.map_or(f64::INFINITY, |near_line| near_line.ln_error());
+                without_bends = without_bends.max(match open.is_finite() {
+                    true => bends[0] + bends[1] + open,
+                    false => f64::INFINITY,
+                });
             }
             let bends = |beta: f64| channels[0].log_bends(0, beta);
             let density = match channels[0].has_bends(0) {

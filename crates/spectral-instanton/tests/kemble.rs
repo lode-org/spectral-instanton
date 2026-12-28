@@ -124,6 +124,63 @@ fn an_index_two_saddle_is_refused() {
     }
 }
 
+/// Independent coordinates: -3, -0.05, then 0.1 to 60 in equal ratios.
+struct SoftIndexTwo;
+
+fn soft_curvature(index: usize, n: usize) -> f64 {
+    match index {
+        0 => -3.0,
+        1 => -0.05,
+        k => 0.1 * 600f64.powf((k - 2) as f64 / (n - 3) as f64),
+    }
+}
+
+impl Pes for SoftIndexTwo {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, _deriv: u8) -> PesDeriv {
+        let mut energy = Vec::with_capacity(n_geom);
+        let mut gradient = Vec::with_capacity(n_geom * n_dof);
+        for x in xs.chunks(n_dof) {
+            let force: Vec<f64> = (0..n_dof)
+                .map(|i| soft_curvature(i, n_dof) * x[i])
+                .collect();
+            energy.push(1.0 + 0.5 * x.iter().zip(&force).map(|(x, g)| x * g).sum::<f64>());
+            gradient.extend(force);
+        }
+        PesDeriv {
+            energy,
+            gradient: Some(gradient),
+            hessian: None,
+        }
+    }
+}
+
+#[test]
+fn a_soft_second_negative_mode_is_refused_in_a_large_system() {
+    let err = kemble_ln_kappa(
+        SoftIndexTwo,
+        KembleQuery {
+            coordinate: &[0.0; 480],
+            masses: &[1.0; 480],
+            temperature: 300.0,
+            boltzmann: KB_DEFAULT,
+            hbar: 1.0,
+            reactant_energy: 0.0,
+        },
+    )
+    .expect_err("index");
+    assert!(
+        matches!(
+            err,
+            SiError::Index {
+                expected: 1,
+                found: 2,
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
+
 #[test]
 fn bad_scalars_are_refused() {
     let barrier = Eckart {

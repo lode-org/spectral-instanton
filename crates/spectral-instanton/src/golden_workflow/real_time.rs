@@ -11,15 +11,15 @@
 //! is not unique.
 //!
 //! The integral of the leading order has the same value on every contour, until the contour crosses
-//! a pair of complex times where the path is not unique. Such pairs can be close to the real axis
-//! on either side of a minimum of `ln C`, and then the contours fall into groups with different
-//! values. So `ln C` is followed on the real axis from time zero, where the path rests at the
-//! minimum of the reactant, to negative times. A curve starts at each minimum on the way, and on it
-//! `C` falls and keeps its phase. The curve is short, and nothing cancels on it. Straight lines
-//! before the first minimum are there because the curve can be on the wrong side of such a pair, or
-//! because there is no minimum. The exact `ln C` has no concave part on the real axis, and the
-//! exact `|C|` on a straight line is nowhere larger than at its start. So the straight lines start
-//! before the first concave part, and a line that breaks the second condition has no integral.
+//! a pair of complex times where the path is not unique. Such pairs can be close to the real axis on
+//! either side of a minimum of `ln C`, and then the contours fall into groups with different values.
+//! So `ln C` is followed on the real axis from time zero, where the path rests at the minimum of the
+//! reactant, to negative times. A curve starts at each minimum on the way, and on it `C` falls and
+//! keeps its phase. The curve is short, and nothing cancels on it. Straight lines before the first
+//! minimum are there because the curve can be on the wrong side of such a pair, or because there is
+//! no minimum. The exact `ln C` has no concave part on the real axis, and the exact `|C|` on a
+//! straight line is nowhere larger than at its start. So the straight lines start before the first
+//! concave part, and a line that breaks the second condition has no integral.
 //!
 //! The next order of `C` in `hbar` has two loops,
 //! ```text
@@ -77,8 +77,8 @@ const PHASE_STEP: f64 = 1.0;
 const START: f64 = 1e-5;
 /// Steps of the first sum over the time, in inverse widths of the energy gap.
 const TIME_STEP: f64 = 0.25;
-/// Longest time of a line, in inverse widths of the energy gap, and most steps to it. A product
-/// that falls slowly next to a vibration needs more than 100 widths.
+/// Longest time of a line, in inverse widths of the energy gap, and most steps to it. A product that
+/// falls slowly next to a vibration needs more than 100 widths.
 const LONGEST: f64 = 250.0;
 const MOST_TIMES: usize = 1500;
 /// Size of `C` over its value at the start where the integral ends, relative to the integral.
@@ -317,8 +317,8 @@ pub struct TimeIntegralRecord {
     /// Integral of the size of the next order over that of the leading one. It is larger than
     /// `next_order` where parts of the integral cancel.
     pub next_order_size: Option<f64>,
-    /// Difference `d` in `ln k` between the best straight line and the best curve. With a next
-    /// order as large as the leading one it is the largest one to any contour.
+    /// Difference `d` in `ln k` between the best straight line and the best curve. With a next order
+    /// as large as the leading one it is the largest one to any contour.
     pub ln_contour_difference: Option<f64>,
     /// Share `p` of the curve in the mean of `ln k`. `None` where only one contour counts.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -402,8 +402,8 @@ pub(super) struct TimeIntegral {
     pub size: f64,
     /// `int |C| dt` over the integral.
     pub cancels: f64,
-    /// Difference of `ln (k Z)` between the best line and the best curve. With a large next order
-    /// it is the largest one to any contour.
+    /// Difference of `ln (k Z)` between the best line and the best curve. With a large next order it
+    /// is the largest one to any contour.
     pub difference: f64,
     /// Share of the curve, for the mean of a line and a curve.
     pub share: Option<f64>,
@@ -445,8 +445,7 @@ impl Unsure {
         self
     }
 
-    /// The best contour in place of an instanton. Without an error when its next order is too
-    /// large.
+    /// The best contour in place of an instanton. Without an error when its next order is too large.
     pub fn best(&self) -> Option<Taken> {
         self.best.map(|[log, size]| Taken {
             log,
@@ -665,8 +664,8 @@ impl TimeIntegral {
         self.size + self.next_order + 1.6 * ln_certified(self.cancels)
     }
 
-    /// `ln (k Z)` that draws of fitted surfaces change: the leading order, and with shares that
-    /// vary the next one too, because the shares belong to both.
+    /// `ln (k Z)` that draws of fitted surfaces change: the leading order, and with shares that vary
+    /// the next one too, because the shares belong to both.
     pub fn followed_log(&self) -> f64 {
         match self.followed.shares_vary {
             true => self.log_rate_times_z(),
@@ -1065,9 +1064,9 @@ impl<'a> RealTime<'a> {
     }
 
     /// The mean of the best straight line and the best curve, see [`share_of_curve`]. An error when
-    /// no contour says anything about the rate. Finer elements have to give the same on each
-    /// contour that counts. `None` when the correlation function does not decay on the straight
-    /// lines, as for a product that is bound.
+    /// no contour says anything about the rate. Finer elements have to give the same on each contour
+    /// that counts. `None` when the correlation function does not decay on the straight lines, as
+    /// for a product that is bound.
     pub fn integral(&self) -> Result<Option<TimeIntegral>, Unsure> {
         let found: Vec<_> = self
             .contours()?
@@ -1122,9 +1121,9 @@ impl<'a> RealTime<'a> {
 
     /// Upper limit of `ln (k Z)`, for a well whose integral has no error.
     ///
-    /// The exact `|C|` on a straight line is nowhere larger than at its start, and its integral is
-    /// an upper limit of the rate. Close to time zero the leading order of `C` is good enough for
-    /// it where the one at the end of the axis is not. `None` when no line has a small next order.
+    /// The exact `|C|` on a straight line is nowhere larger than at its start, and its integral is an
+    /// upper limit of the rate. Close to time zero the leading order of `C` is good enough for it
+    /// where the one at the end of the axis is not. `None` when no line has a small next order.
     pub fn limit(&self) -> Option<f64> {
         let logs = self.contours().ok()?;
         let first = logs.iter().find_map(|contour| match contour {
@@ -1540,8 +1539,8 @@ impl<'a> RealTime<'a> {
     /// The integral on contours that were taken on surfaces next to these. `None` where these
     /// surfaces do not have one of the contours.
     ///
-    /// With shares that vary it has all of the mean. Without, it has the leading order with the
-    /// same shares, and only `log`, `nodes` and `followed` are those of the mean.
+    /// With shares that vary it has all of the mean. Without, it has the leading order with the same
+    /// shares, and only `log`, `nodes` and `followed` are those of the mean.
     pub fn again(&self, followed: &Followed) -> Option<TimeIntegral> {
         if followed.shares_vary {
             let on = |straight: bool| {

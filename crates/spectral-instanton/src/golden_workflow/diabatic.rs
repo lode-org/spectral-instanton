@@ -21,6 +21,7 @@ use super::line_check::Line;
 use super::line_integral::{beside_barrier, integral_over_leading, ln_over_classical};
 use super::line_paths::{CrossingLines, LinePath, OnLine};
 use super::real_time::{INSTANTON, RealTime, Taken, TimeIntegral, TimeIntegralRecord, Unsure};
+use super::unlisted_wells::unlisted_wells;
 use super::{
     far_from_exact, instanton, is_normal, joined, refused, start_share, within, GoldenRecord,
     ThermalPaths, FAR_FROM_EXACT, INVERSE_CM, KCAL_MOL, WRONG,
@@ -55,8 +56,13 @@ const STEEPEST_DESCENT: RangeInclusive<f64> = 0.9..=1.2;
 /// Factor to the exact rate on the line, in either direction, above which an inverted rate is not
 /// `ok`. It is smaller than [`WRONG`], since coupled coordinates add an error of their own.
 const WRONG_ON_LINE: f64 = 1.35;
-/// Factor to the exact rate, in either direction, above which an inverted rate is refused.
+/// Factor to the exact rate, in either direction, above which a rate is refused.
 const USELESS_RATE: f64 = 100.0;
+/// Factor of the error bar with several wells above which there is no rate.
+const USELESS_WELLS: f64 = 10.0;
+/// Smallest factor of the error bar with several wells and no exact rate. The checks do not see
+/// what steepest descent leaves out. In 54 rows of random models it was at most 1.32.
+const LEFT_OUT: f64 = 1.35;
 
 /// The warning where the integral over the energy cannot be compared.
 const UNCHECKED: &str = "the crossing is next to a barrier of the reactant, and the straight \
@@ -202,6 +208,10 @@ pub(super) struct Diabatic {
     model: DiabaticStates,
     /// Frequencies of each well of the reactant in atomic units.
     pub(super) frequencies: Vec<Vec<f64>>,
+    /// How many of the last wells the file does not list.
+    unlisted: usize,
+    /// Its minima without a level of their own that the file does not list.
+    flat: Vec<Vec<f64>>,
 }
 
 /// The path from one well through one crossing, by their places in the lists.
@@ -210,8 +220,7 @@ struct Found {
     crossing: usize,
     /// `None` when the well has no path at this temperature.
     rate: Option<Result<LobattoGoldenRate, SiError>>,
-    /// The well has an inverted crossing on the way to this one, and its path has this rate
-    /// already.
+    /// The well has an inverted crossing on the way to this one, and its path has this rate already.
     repeats: bool,
 }
 
@@ -330,13 +339,23 @@ impl Deref for Diabatic {
 
 impl Diabatic {
     pub fn read(masses_amu: &[f64], states: &StatesConfig) -> Result<Self, SiError> {
-        Self::of_states(DiabaticStates::read(masses_amu, states)?)
+        let mut states = DiabaticStates::read(masses_amu, states)?;
+        let unlisted = unlisted_wells(&states);
+        let count = unlisted.wells.len();
+        states.other_minima.extend(unlisted.wells);
+        Ok(Self {
+            unlisted: count,
+            flat: unlisted.flat,
+            ..Self::of_states(states)?
+        })
     }
 
     pub(super) fn of_states(model: DiabaticStates) -> Result<Self, SiError> {
         let mut read = Self {
             model,
             frequencies: Vec::new(),
+            unlisted: 0,
+            flat: Vec::new(),
         };
         // The frequencies do not depend on the temperature.
         for well in 0..=read.other_minima.len() {
@@ -801,8 +820,7 @@ impl Diabatic {
         )
     }
 
-    /// Whether an inverted crossing lies between this well and another one, with no well in
-    /// between.
+    /// Whether an inverted crossing lies between this well and another one, with no well in between.
     fn is_at_barrier(&self, well: usize) -> bool {
         // With mass weights, `(to - from) . (end - from)`.
         let dot = |from: &[f64], to: &[f64], end: &[f64]| {
@@ -971,8 +989,8 @@ impl Diabatic {
     /// time on the reactant is negative. Such a path has the rate of the one through the inverted
     /// crossing once more.
     ///
-    /// With several wells such a crossing can also lie between two of them, and its path then
-    /// counts. It is left out only when all of its `paths` repeat another one.
+    /// With several wells such a crossing can also lie between two of them, and its path then counts.
+    /// It is left out only when all of its `paths` repeat another one.
     fn behind(&self, paths: &[Found]) -> Vec<bool> {
         let shares = self.shares();
         let any_inverted = shares.iter().any(|share| *share > 1.0);
@@ -1010,8 +1028,8 @@ impl Diabatic {
         }
     }
 
-    /// Whether the line from the well comes to `crossing` from the side where the product is above
-    /// the reactant, although it is below at the minimum. Then an inverted crossing is on the way.
+    /// Whether the line from the well comes to `crossing` from the side where the product is above the
+    /// reactant, although it is below at the minimum. Then an inverted crossing is on the way.
     fn has_passed_inverted(&self, well: usize, crossing: usize) -> bool {
         let [reactant, product] = self.states.each_ref();
         let (minimum, point) = (self.minimum(well), &self.crossings[crossing]);
@@ -1030,6 +1048,36 @@ impl Diabatic {
         let paths = self.paths_through(0, &self.lines(0), beta);
         let direct = [false];
         Ok(Total::of(&paths, &direct, None, self.log_partition(beta)?)?.log)
+    }
+
+    /// The note on the wells that the file does not list.
+    fn wells_not_in_the_file(&self) -> Option<String> {
+        let first = self.other_minima.len() - self.unlisted;
+        let wells = self.places(&self.other_minima[first..])?;
+        Some(format!(
+            "the reactant also has a well at {wells}, which `minima_bohr` does not have, and the \
+             rate is that with it"
+        ))
+    }
+
+    /// The warning for a minimum that is too flat for a level. The rate through a crossing next to
+    /// it is larger than that of the paths.
+    fn flat_minima(&self) -> Option<String> {
+        let minima = self.places(&self.flat)?;
+        Some(format!(
+            "the reactant also has a minimum at {minima}, which has no level below the barrier \
+             around it, and the rate does not have its effect"
+        ))
+    }
+
+    fn places(&self, minima: &[Vec<f64>]) -> Option<String> {
+        let place = |x: &Vec<f64>| {
+            let height = self.states[0].energy(x) / KCAL_MOL;
+            let x: Vec<String> = x.iter().map(|value| format!("{value:.3}")).collect();
+            format!("[{}] bohr at {height:.2} kcal/mol", x.join(", "))
+        };
+        let places: Vec<String> = minima.iter().map(place).collect();
+        (!places.is_empty()).then(|| places.join(" and "))
     }
 
     /// The warning for two wells that a low barrier on the straight line between them hardly
@@ -1302,7 +1350,7 @@ impl Diabatic {
             + ratio.map_or(0.0, |ratio| ln_certified(ratio).abs())
             + lower.as_ref().map_or(0.0, |(depth, _)| beta * depth);
         let error = match several && exact.is_err() {
-            true => error.map(|error| error + more),
+            true => error.map(|error| (error + more).max(ln_certified(LEFT_OUT))),
             false => error,
         };
         let lower = lower.map(|(_, warning)| warning);
@@ -1389,7 +1437,7 @@ impl Diabatic {
             false => (None, closed),
         };
         let refuses = refuses.or_else(|| {
-            let error = error.filter(|error| several && *error > ln_certified(USELESS_RATE))?;
+            let error = error.filter(|error| several && *error > ln_certified(USELESS_WELLS))?;
             let factor = exp_certified(error);
             let own = format!("the error bar of the rate is a factor of {factor:.1e}");
             joined(
@@ -1400,7 +1448,7 @@ impl Diabatic {
         });
         let refuses = refuses.or_else(|| {
             let far = log_ratio.filter(|log_ratio| !within(USELESS_RATE, *log_ratio));
-            let ratio = exp_certified(far.filter(|_| is_inverted || from_time)?);
+            let ratio = exp_certified(far?);
             Some(format!("the rate is {ratio:.1e} times the exact one"))
         });
         let close = match log_ratio {
@@ -1412,6 +1460,10 @@ impl Diabatic {
         // An exact rate shows the error of the partition function itself.
         let one_well = match (found, &exact) {
             (Some(_), Err(_)) => self.wells_that_are_one(beta),
+            _ => None,
+        };
+        let flat = match (found, &exact) {
+            (Some(_), Err(_)) => self.flat_minima(),
             _ => None,
         };
         let far_off = one_well.as_ref().is_some_and(|(_, far)| *far);
@@ -1434,6 +1486,7 @@ impl Diabatic {
                     match missed.is_none()
                         && close
                         && !far_off
+                        && flat.is_none()
                         && doubts.into_iter().all(Option::is_none)
                     {
                         true => "ok",
@@ -1472,6 +1525,8 @@ impl Diabatic {
                     closed,
                     lower,
                     one_well,
+                    flat,
+                    self.wells_not_in_the_file(),
                 ]
                 .into_iter()
                 .flatten(),
@@ -1624,8 +1679,7 @@ impl Diabatic {
     }
 
     /// Why neither the integral over real time nor the instanton is the rate into a product that a
-    /// barrier closes at the lowest level of the reactant. The lines go from the minima to the
-    /// inverted crossings.
+    /// barrier closes at the lowest level of the reactant. The lines go from the minima to the inverted crossings.
     fn closed_product(&self, beta: f64) -> Option<String> {
         let crossings = self.crossings.iter();
         let inverted = crossings.filter(|point| Crossing::new(self, point).share > 1.0);

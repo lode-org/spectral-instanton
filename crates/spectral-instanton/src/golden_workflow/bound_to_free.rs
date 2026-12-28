@@ -37,6 +37,8 @@ const MOST_STEPS: usize = 20_000_000;
 /// Rounding error of the functions of the reactant, relative to their norm.
 const ROUNDING: f64 = 1e-15;
 /// Largest estimated error of `ln k`.
+/// Probability of a level in a well below which the well does not have it.
+const TAIL: f64 = 0.1;
 const LARGEST_ERROR: f64 = 0.01;
 
 /// The two states, their coupling and the mass.
@@ -116,24 +118,40 @@ impl BoundToFree<'_> {
         let part: Vec<usize> = (0..n)
             .map(|i| tops.partition_point(|top| *top < grid.at(i)))
             .collect();
-        let mut sums = vec![Vec::new(); tops.len() + 1];
+        let mut own = vec![Vec::new(); tops.len() + 1];
+        let mut with_tails = own.clone();
         for (level, energy) in levels.iter().enumerate() {
             if *energy > highest {
                 break;
             }
-            let mut within = vec![0.0; sums.len()];
+            let mut within = vec![0.0; tops.len() + 1];
             for (part, value) in part.iter().zip(functions.iter().skip(level).step_by(n)) {
                 within[*part] += value * value;
             }
-            let squares: Vec<f64> = within.iter().map(|own| own * own).collect();
-            let all = exact_sum_f64(&squares);
             let weight = exp_certified(-beta * (energy - levels[0]));
-            for (sum, square) in sums.iter_mut().zip(squares) {
-                sum.push(weight * square / all);
-            }
+            let add = |sums: &mut [Vec<f64>], least: f64| {
+                let square = |own: &f64| if *own < least { 0.0 } else { own * own };
+                let squares: Vec<f64> = within.iter().map(square).collect();
+                let all = exact_sum_f64(&squares);
+                for (sum, square) in sums.iter_mut().zip(squares) {
+                    sum.push(weight * square / all);
+                }
+            };
+            add(&mut own, TAIL);
+            add(&mut with_tails, 0.0);
         }
+        // The tail of a level from a far deeper well is not a level of this one, and its weight can
+        // be larger than those of all that are. A well without any level has only tails.
+        let sums = own.into_iter().zip(with_tails).map(|(own, with_tails)| {
+            let has_levels = own.iter().any(|part| *part > 0.0);
+            if has_levels {
+                own
+            } else {
+                with_tails
+            }
+        });
         let log = |sum: &Vec<f64>| ln_certified(exact_sum_f64(sum)) - beta * levels[0];
-        Ok(sums.iter().map(log).collect())
+        Ok(sums.map(|sum| log(&sum)).collect())
     }
 
     /// Energy above which no level counts.

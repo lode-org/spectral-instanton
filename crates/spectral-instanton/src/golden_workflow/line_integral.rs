@@ -114,6 +114,10 @@ pub(super) fn ln_over_classical(
     let order = nearest_first(wells, &vec![true; wells.len()]);
     let place = order.iter().position(|other| *other == well)?;
     let crossing = Integral::new(wells, &order, beta)?;
+    // Another well can stand for this one above the crossing, so that `above` does not see this.
+    if !wells[well].is_behind_barrier() {
+        crossing.slope_near_crossing(&wells[well])?;
+    }
     let mut points = Vec::new();
     crossing.below(place, &mut Vec::new(), &mut points)?;
     crossing.above(place, &mut points)?;
@@ -283,16 +287,19 @@ impl<'a> Integral<'a> {
         Some((Some(path.energy), log))
     }
 
+    /// Change of the argument of the Airy function with the energy, where the decay grows below the
+    /// crossing.
+    fn slope_near_crossing(&self, well: &CrossingLines<'_>) -> Option<f64> {
+        // The product falls along the first of its lines.
+        let path = well.path(0, NEAR_CROSSING)?;
+        let slope = uniform_argument(path.decay()) / (self.top - path.energy);
+        (slope > 0.0).then_some(slope)
+    }
+
     /// Energies above the crossing.
     fn above(&self, place: usize, points: &mut Vec<Point>) -> Option<()> {
         let well = self.wells[place];
-        // The product falls along the first of its lines.
-        let near = (!well.is_behind_barrier())
-            .then(|| {
-                let path = well.path(0, NEAR_CROSSING)?;
-                Some(uniform_argument(path.decay()) / (self.top - path.energy))
-            })
-            .map(|slope| slope.filter(|slope| *slope > 0.0));
+        let near = (!well.is_behind_barrier()).then(|| self.slope_near_crossing(well));
         let steps = ((LEVELS + HIGHEST) / STEP) as usize;
         for i in 0..=steps {
             let level = -LEVELS + i as f64 * STEP;

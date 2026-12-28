@@ -204,7 +204,7 @@ fn both_products_next_to_a_barrier_agree_with_the_exact_rate() {
 }
 
 #[test]
-fn a_well_without_a_path_adds_nothing_unless_it_is_the_only_one() {
+fn a_well_without_a_path_adds_nothing() {
     let mut model = beside_barrier(vec![constant(0.08), term(-0.08, "x", 1)]);
     let both = model.run("barrier-no-path", &[BARRIER_MASS], &[temperature(800.0)]);
     let row = &both["results"][0];
@@ -212,18 +212,13 @@ fn a_well_without_a_path_adds_nothing_unless_it_is_the_only_one() {
     assert_eq!(paths.len(), 2, "{row}");
     assert_eq!(paths[0]["refusal"]["kind"], "no-path");
     assert_eq!(row["rate_per_s"], paths[1]["rate_per_s"]);
+    // The well next to the barrier counts also when the file does not have it.
     model.minima = json!([[-2.0]]);
-    let config = states(
-        "barrier-far-well",
-        &model.file(),
-        &[BARRIER_MASS],
-        &[temperature(800.0)],
-    );
-    let output = golden_rule(&config, &[]);
-    assert_eq!(output.status.code(), Some(3));
-    let row = &report(&output)["results"][0];
-    assert!(row["rate_per_s"].is_null(), "{row}");
-    assert_eq!(row["paths"][0]["refusal"]["kind"], "no-path", "{row}");
+    let far = model.run("barrier-far-well", &[BARRIER_MASS], &[temperature(800.0)]);
+    let far = &far["results"][0];
+    assert_eq!(far["paths"][0]["refusal"]["kind"], "no-path", "{far}");
+    let ratio = number(far, "rate_per_s") / number(row, "rate_per_s");
+    assert!((ratio - 1.0).abs() < 1e-6, "{far}");
 }
 
 /// The wall of the product bends the hop as the barrier does. The leading rate is 4.6 times
@@ -864,9 +859,9 @@ fn contours_that_disagree_make_an_inverted_rate_approximate() {
     assert!(holds(row, number(row, "exact_rate_per_s")), "{row}");
 }
 
-/// The product falls slowly along `x` and vibrates along `y`, so the correlation function comes
-/// back after each vibration. The curve misses that and is 265 times too large, and each instanton
-/// 250 times. The surfaces are quadratic, so the exact rate is known.
+/// The product falls slowly along `x` and vibrates along `y`, so the correlation function comes back
+/// after each vibration. The curve misses that and is 265 times too large, and each instanton 250
+/// times. The surfaces are quadratic, so the exact rate is known.
 #[test]
 fn a_product_that_falls_slowly_next_to_a_vibration_has_a_rate_close_to_the_exact_one() {
     let model = Model {
@@ -1070,8 +1065,8 @@ fn two_equal_wells_in_a_shared_coordinate_change_no_rate() {
         let ratio = |key: &str| {
             (number(found, key) + number(&others[0], key)) / number(&one["time_integral"], key)
         };
-        // The next order of the shared coordinate is zero only as far as the elements resolve it,
-        // and the share of each contour depends on it.
+        // The next order of the shared coordinate is zero only as far as the elements resolve it, and
+        // the share of each contour depends on it.
         assert!((ratio("leading_rate_per_s") - 1.0).abs() < 0.005, "{two}");
         assert!((ratio("rate_per_s") - 1.0).abs() < 0.01, "{two}");
         assert!(
@@ -1119,9 +1114,9 @@ fn a_crossing_behind_an_inverted_one_does_not_count_again_with_two_wells() {
     assert!(holds(row, exact), "{row}");
 }
 
-/// Both states share a coordinate with two wells and a low barrier, so the rate is that of the
-/// first coordinate. The line falls through each well at two places. A path from one well can end
-/// in the other one, and no path behind an inverted crossing counts again.
+/// Both states share a coordinate with two wells and a low barrier, so the rate is that of the first
+/// coordinate. The line falls through each well at two places. A path from one well can end in the
+/// other one, and no path behind an inverted crossing counts again.
 #[test]
 fn no_well_counts_a_crossing_behind_an_inverted_one_again() {
     let square = (0.003_f64 / 0.05).sqrt();
@@ -1172,8 +1167,8 @@ fn no_well_counts_a_crossing_behind_an_inverted_one_again() {
     assert_eq!(others.len(), 1, "{row}");
 }
 
-/// The inverted crossing is at the barrier between the left well and the middle one. The right well
-/// is on the far side of the middle one, so it is not at that barrier and has its integral.
+/// The inverted crossing is at the barrier between the left well and the middle one. The right well is
+/// on the far side of the middle one, so it is not at that barrier and has its integral.
 #[test]
 fn a_well_behind_another_one_is_not_at_the_barrier() {
     let model = Model {
@@ -1201,8 +1196,8 @@ fn a_well_behind_another_one_is_not_at_the_barrier() {
     }
 }
 
-/// The right well is at the barrier with the inverted crossing. Its path is refused, and its
-/// integral has a small error. The outer crossing that the second file adds changes little.
+/// The right well is at the barrier with the inverted crossing. Its path is refused, and its integral
+/// has a small error. The outer crossing that the second file adds changes little.
 #[test]
 fn a_well_at_the_barrier_with_a_refused_path_has_its_integral() {
     let model = |crossings: Value| Model {
@@ -1352,6 +1347,176 @@ fn a_well_with_its_levels_above_the_crossing_keeps_the_rate_of_its_path() {
     let exact = number(row, "exact_rate_per_s");
     assert!(number(row, "rate_per_s") < 1.5 * exact, "{row}");
     assert!(holds(row, exact), "{row}");
+}
+
+/// Two wells in front of a barrier, which are in the file, and a third one behind it.
+fn one_barrier_more(reactant: [f64; 7], product: [f64; 2], minima: Value, crossing: f64) -> Model {
+    let polynomial = |powers: &[f64]| {
+        let term = |(c, n): (&f64, i32)| match n {
+            0 => constant(*c),
+            _ => term(*c, "x", n),
+        };
+        powers.iter().zip(0..).map(term).collect()
+    };
+    Model {
+        reactant: polynomial(&reactant),
+        product: polynomial(&product),
+        coupling: vec![constant(4e-4)],
+        minima,
+        crossings: json!([[crossing]]),
+        ..Model::shipped()
+    }
+}
+
+/// The third well is 14 kcal/mol above the first one and next to the crossing. Without it the rate
+/// is 0.045 times the exact one. In two coordinates it lies on the line through the crossing.
+#[test]
+fn a_well_that_the_file_does_not_list_has_its_rate() {
+    let mut model = one_barrier_more(
+        [
+            0.0,
+            0.031_564_240_746_090_745,
+            -0.013_162_779_140_612_99,
+            -0.018_494_492_757_045_213,
+            0.002_051_347_670_526_678,
+            0.004_131_691_907_646_869,
+            0.000_729_066_725_191_803_1,
+        ],
+        [0.068_741_071_923_303_14, -0.072_970_164_317_316_7],
+        json!([[-3.0], [-1.223_241_748_977_796_5]]),
+        0.810_056_103_649_281_9,
+    );
+    let config = [246.7];
+    let text = "which `minima_bohr` does not have";
+    let run = |model: &Model, name: &str, masses: &[f64]| {
+        let report = model.run(name, masses, &config);
+        let warning = report["results"][0]["warning"].as_str().unwrap_or_default();
+        (report["results"][0].clone(), warning.contains(text))
+    };
+    let (unlisted, says_so) = run(&model, "unlisted", &[2.014]);
+    assert!(says_so, "{unlisted}");
+    let exact = number(&unlisted, "exact_rate_per_s");
+    assert!(
+        (number(&unlisted, "rate_per_s") / exact).ln().abs() < 0.3,
+        "{unlisted}"
+    );
+    model
+        .minima
+        .as_array_mut()
+        .unwrap()
+        .push(json!([1.325_764_779_969_813_8]));
+    let (listed, says_so) = run(&model, "all-listed", &[2.014]);
+    assert!(!says_so, "{listed}");
+    model.minima.as_array_mut().unwrap().pop();
+    let (two, says_so) = run(&with_a_vibration(model, None), "unlisted-two", &[2.014; 2]);
+    assert!(says_so, "{two}");
+    // In two coordinates the shares come from the two-loop term and not from the levels.
+    for (row, tolerance) in [(&listed, 1e-3), (&two, 0.02)] {
+        let ratio = number(row, "rate_per_s") / number(&unlisted, "rate_per_s");
+        assert!((ratio - 1.0).abs() < tolerance, "{row}");
+    }
+}
+
+/// The other well is 24 kcal/mol deeper and 12 times as far away as the crossing. Without it the
+/// rate at 300 K is `10^17` times the exact one.
+#[test]
+fn a_well_far_behind_a_near_crossing_is_found() {
+    let model = Model {
+        reactant: vec![
+            term(0.04, "x", 2),
+            term(0.08 / 1.8, "x", 3),
+            term(0.08 / 7.68, "x", 4),
+        ],
+        product: vec![constant(0.011_972_222_222_222_2), term(-0.05, "x", 1)],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[0.0]]),
+        crossings: json!([[0.2]]),
+        ..Model::shipped()
+    };
+    let report = model.run("far-deep-well", &[2.0], &[300.0]);
+    let row = &report["results"][0];
+    assert!(log10_ratio_to_exact(row).abs() < 0.3, "{row}");
+}
+
+/// The well has almost no curvature at its minimum, and its harmonic partition function is far too
+/// large. The path is a normal one, and its rate is 0.0039 times the exact one.
+#[test]
+fn a_normal_rate_far_from_the_exact_one_is_refused() {
+    let model = Model {
+        reactant: vec![term(1e-7, "x", 2), term(0.02, "x", 4)],
+        product: vec![constant(0.020_592_036), term(-0.03, "x", 1)],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[0.0]]),
+        crossings: json!([[0.6]]),
+        ..Model::shipped()
+    };
+    let config = states("flat-well", &model.file(), &[2.0], &[300.0]);
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let row = &report(&output)["results"][0];
+    assert_eq!(row["status"], "refused", "{row}");
+    assert!(row["rate_per_s"].is_null(), "{row}");
+    assert!(number(row, "exact_rate_per_s") > 0.0, "{row}");
+    let time = number(&row["paths"][0], "product_time_fraction");
+    assert!((0.0..1.0).contains(&time), "{row}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("times the exact one"), "{reason}");
+}
+
+/// The first well is 17 kcal/mol deeper than the others. The tails of its levels counted as levels
+/// of the others and made the rate 21 times the exact one.
+#[test]
+fn a_deep_well_gives_no_levels_to_the_others() {
+    let mut model = one_barrier_more(
+        [
+            0.0,
+            -0.004_364_078_186_024_603,
+            -0.015_952_034_049_083_085,
+            0.003_805_422_885_137_931,
+            0.020_235_304_540_422_07,
+            0.010_933_903_953_997_752,
+            0.001_671_407_925_247_396_2,
+        ],
+        [-0.035_363_855_547_158_034, -0.135_293_892_266_002_22],
+        json!([[-3.0], [-1.137_327_972_411_765_5]]),
+        -0.261_850_095_784_402_66,
+    );
+    model
+        .minima
+        .as_array_mut()
+        .unwrap()
+        .push(json!([0.544_489_819_005_569_3]));
+    let report = model.run("deep-neighbour", &[1.007_192_7], &[157.3]);
+    // The program has no exact rate here. This one is from steps with 45 digits.
+    let ratio = number(&report["results"][0], "rate_per_s") / 2.9553e-09;
+    assert!(ratio.ln().abs() < 0.3, "{report}");
+}
+
+/// The third minimum has no level of its own. The rate is 1.35 times that of the exact levels.
+#[test]
+fn a_minimum_without_a_level_next_to_the_crossing_has_a_warning() {
+    let model = one_barrier_more(
+        [
+            0.0,
+            0.021_198_361_466_401_895,
+            -0.044_013_879_779_815_09,
+            -0.007_935_165_558_933_002,
+            0.035_576_405_678_756_49,
+            0.019_551_259_949_111_815,
+            0.002_844_335_141_384_557_6,
+        ],
+        [0.016_510_731_445_806_254, -0.042_187_209_899_109_845],
+        json!([[-3.0], [-1.282_566_185_888_697_4]]),
+        0.334_466_152_057_632_36,
+    );
+    let report = model.run("flat-minimum", &[2.014], &[226.2]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("has no level below the barrier"),
+        "{warning}"
+    );
 }
 
 /// The middle well is on the inverted side and has no path, and its integral has no error. Its part

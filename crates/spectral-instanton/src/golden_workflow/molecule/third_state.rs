@@ -210,13 +210,13 @@ impl BridgedMolecule {
         let main = factors.first().filter(|_| factors.len() == all.len());
         let away = |log: f64| (log - 2.0 * ln_certified(over_gap)).abs();
         let mut errors = BridgeErrors {
-            numerical: row.ln_rate_error.unwrap_or(0.0),
+            numerical: row.ln_rate_error,
             next_order: next_order(&[order.unwrap_or(0.0)], 0.0),
             quadratic_surfaces: SMALLEST_ERROR,
             ..BridgeErrors::default()
         };
         if row.refusal.is_some() {
-            errors.numerical = WITHOUT_INTEGRAL;
+            errors.numerical = Some(WITHOUT_INTEGRAL);
         }
         let factor = match main {
             Some(found) => {
@@ -244,12 +244,8 @@ impl BridgedMolecule {
                 2.0 * ln_certified(over_gap)
             }
         };
-        let own = errors.numerical
-            + errors.next_order
-            + errors.coupling
-            + errors.quadratic_surfaces
-            + errors.other_crossings;
-        if reasons.is_empty() && own >= LARGEST_ERROR {
+        let own = errors.through_bridge();
+        if let Some(own) = own.filter(|own| reasons.is_empty() && *own >= LARGEST_ERROR) {
             reasons.push(format!(
                 "the error of the rate through the bridge is {own:.2} in ln k, mostly because the \
                  surfaces of the bridge are quadratic here"
@@ -270,5 +266,46 @@ impl BridgedMolecule {
             mean_time: main.map(|found| found.mean_time),
         };
         found.row(temperature, row.engine_calls, started)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{lose_the_noise, pyramid, LIGHT};
+    use super::*;
+    use crate::golden_workflow::bridge::csv_cells;
+
+    /// The bridge has the shape of the reactant, 25 kcal/mol higher.
+    fn bridged(molecule: Molecule) -> BridgedMolecule {
+        let mut bridge = molecule.crossed[0].clone();
+        bridge.energy += 0.04;
+        BridgedMolecule {
+            molecule,
+            bridge,
+            couplings: [1e-3, 1e-3],
+        }
+    }
+
+    #[test]
+    fn a_rate_without_a_known_error_has_none_through_a_bridge() {
+        let known = bridged(pyramid([LIGHT; 3], true)).thermal_row(4_000.0);
+        let part = |row: &BridgeRecord| row.error_parts.unwrap().numerical;
+        assert!(known.ln_rate_error.is_some() && part(&known).is_some());
+
+        let mut molecule = pyramid([LIGHT; 3], true);
+        lose_the_noise(&mut molecule);
+        let row = bridged(molecule).thermal_row(4_000.0);
+        assert_eq!((row.status, row.ln_rate), ("approximate", known.ln_rate));
+        assert_eq!((row.ln_rate_error, row.ln_rate_range), (None, None));
+        assert_eq!(part(&row), None);
+        let warning = row.warning.clone().unwrap();
+        for text in [
+            "the engine gave no forces",
+            "is not known, so there is none",
+        ] {
+            assert!(warning.contains(text), "{warning}");
+        }
+        let cells = csv_cells(&row);
+        assert!(cells[4..7].iter().all(String::is_empty), "{cells:?}");
     }
 }

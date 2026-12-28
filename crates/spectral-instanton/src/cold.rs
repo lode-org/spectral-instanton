@@ -120,6 +120,19 @@ pub(crate) fn system_motion(system: &ColdSystem<'_>) -> Result<spectral::Externa
     Ok(spectral::ExternalMotion::Molecule { linear })
 }
 
+/// [`system_motion`] of a path whose rotor `own` is not that of the saddle.
+fn path_motion(
+    system: &ColdSystem<'_>,
+    own: Option<&RotorModel>,
+) -> Result<spectral::ExternalMotion, SiError> {
+    match own {
+        Some(rotor) => Ok(spectral::ExternalMotion::Molecule {
+            linear: rotor.kind == RotorKind::Linear,
+        }),
+        None => system_motion(system),
+    }
+}
+
 pub(crate) fn system_rigid_modes(system: &ColdSystem<'_>) -> Result<spectral::RigidModes, SiError> {
     let motion = system_motion(system)?;
     let atoms = spectral::frame_atoms(motion, system.masses.len())?;
@@ -399,6 +412,24 @@ pub struct ColdOptions<'trace> {
     /// target and takes only the default,
     /// [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`].
     pub ln_kappa_target: f64,
+    /// Whether the orbit may be straight beside a bent saddle, or bent beside a
+    /// straight one. The ladder checkpoints take only the default.
+    pub rotors: ColdRotors,
+}
+
+/// The rotations of an orbit beside those of its saddle.
+///
+/// A straight molecule has two rotations and one vibration more than a bent
+/// one. Where an orbit straightens or bends, a harmonic rate on either side of
+/// that temperature is infinite: the bend has no curvature there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColdRotors {
+    /// An orbit with other rotations than the saddle is refused.
+    #[default]
+    Same,
+    /// Such an orbit has a rate, with its own rotations in the rotational term
+    /// and in the determinant.
+    Any,
 }
 
 /// How the fluctuation step reads the second variation of the orbit.
@@ -581,6 +612,7 @@ impl Default for ColdOptions<'_> {
             amplitude: AmplitudeMode::None,
             amplitude_coefficient: 0.0,
             ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+            rotors: ColdRotors::Same,
         }
     }
 }
@@ -606,6 +638,7 @@ impl std::fmt::Debug for ColdOptions<'_> {
             .field("amplitude", &self.amplitude)
             .field("amplitude_coefficient", &self.amplitude_coefficient)
             .field("ln_kappa_target", &self.ln_kappa_target)
+            .field("rotors", &self.rotors)
             .finish()
     }
 }
@@ -625,6 +658,7 @@ impl<'trace> ColdOptions<'trace> {
             && self.amplitude == other.amplitude
             && self.amplitude_coefficient.to_bits() == other.amplitude_coefficient.to_bits()
             && self.ln_kappa_target.to_bits() == other.ln_kappa_target.to_bits()
+            && self.rotors == other.rotors
     }
 
     fn accuracy(&self) -> Result<Accuracy, SiError> {
@@ -665,6 +699,7 @@ impl<'trace> ColdOptions<'trace> {
             amplitude: self.amplitude,
             amplitude_coefficient: self.amplitude_coefficient,
             ln_kappa_target: self.ln_kappa_target,
+            rotors: self.rotors,
         }
     }
 }
@@ -1290,6 +1325,9 @@ struct RotorModel {
     axes: Vec<[f64; 3]>,
     log_inertia: f64,
     log_bar: f64,
+    /// [`ColdOptions::rotors`]. Under [`ColdRotors::Any`] each path has the
+    /// rotations of its own shape.
+    allowed: ColdRotors,
 }
 
 impl RotorModel {
@@ -1304,6 +1342,25 @@ impl RotorModel {
             RotorKind::Linear => &self.axes,
             RotorKind::Nonlinear => &Self::CARTESIAN_AXES,
         }
+    }
+
+    /// The rotor of a path that is straight where this one is bent, or bent
+    /// where this one is straight, if that is allowed.
+    fn of_path(
+        &self,
+        path: &[f64],
+        grid: &ChirpGrid,
+        masses: &[f64],
+    ) -> Result<Option<Self>, SiError> {
+        if self.allowed == ColdRotors::Same {
+            return Ok(None);
+        }
+        let kind = orbit_kind(path, masses)?;
+        if kind == self.kind {
+            return Ok(None);
+        }
+        let (average, bar) = averaged_inertia(path, grid, masses, 0.5 * grid.beta)?;
+        rotor_model_from_inertia(&average, bar, kind).map(Some)
     }
 }
 
@@ -1415,6 +1472,7 @@ fn rotor_model_from_inertia(
         axes,
         log_inertia,
         log_bar,
+        allowed: ColdRotors::Same,
     })
 }
 
@@ -1537,6 +1595,39 @@ fn rotational_piece(
             + averaged.log_inertia.abs()
             + transition.log_inertia.abs());
     let bar = 0.5 * (averaged.log_bar + transition.log_bar) + evaluation_gap + arithmetic;
+    if !value.is_finite() || !bar.is_finite() {
+        return Err(SiError::runtime(
+            "the rotational partition function was not finite",
+        ));
+    }
+    Ok(RotationalPiece { value, bar })
+}
+
+/// [`rotational_piece`] of a straight orbit beside a bent saddle, or of a bent
+/// one beside a straight saddle.
+///
+/// The classical partition function of a bent molecule is
+/// `8π² (2πβ)^{-3/2} √det I` and that of a straight one `4π I / (2πβ)`, so the
+/// ratio keeps a factor `√(2π/β)` for the rotation that only one of them has.
+/// On the straight side the bend has two vibrations in its place, one of them
+/// more than on the bent side.
+fn other_rotor_piece(
+    average: &[f64; 9],
+    average_bar: f64,
+    kind: RotorKind,
+    transition: &RotorModel,
+    beta: f64,
+) -> Result<RotationalPiece, SiError> {
+    let averaged = rotor_model_from_inertia(average, average_bar, kind)?;
+    let turn = 0.5 * (2.0 * PI / beta).ln();
+    let turn = match kind {
+        RotorKind::Nonlinear => turn,
+        RotorKind::Linear => -turn,
+    };
+    let value = 0.5 * (averaged.log_inertia - transition.log_inertia) + turn;
+    let arithmetic = rounding_gamma(8)?
+        * (value.abs() + turn.abs() + averaged.log_inertia.abs() + transition.log_inertia.abs());
+    let bar = 0.5 * (averaged.log_bar + transition.log_bar) + arithmetic;
     if !value.is_finite() || !bar.is_finite() {
         return Err(SiError::runtime(
             "the rotational partition function was not finite",
@@ -2586,6 +2677,8 @@ struct Local {
     /// `M^{-1/2} β∂R/∂β`, rigid part removed.
     rq_lam: Vec<f64>,
     rigid: Vec<Vec<f64>>,
+    /// The rotor behind `rigid` where it is not that of the saddle.
+    rotor: Option<RotorModel>,
     /// [`ColdCurvature::Carried`] and [`ColdCurvature::Interpolated`]: the
     /// nodal Hessians the Newton Jacobian reads. `None` on the surface route,
     /// whose Jacobian calls the surface.
@@ -3330,6 +3423,10 @@ fn local_at<P: Pes>(
         counter,
     )?;
     let symmetry = declared_symmetry(pes, system)?;
+    let own = match rotor {
+        Some(rotor) if !principal_axes => rotor.of_path(&eval.path, &grid, system.masses)?,
+        _ => None,
+    };
     let rigid = if let Some(symmetry) = symmetry {
         declared_orbit_basis(&point.coeff, point.k_count, system.masses, symmetry)?
     } else if principal_axes {
@@ -3346,8 +3443,8 @@ fn local_at<P: Pes>(
             &point.coeff,
             point.k_count,
             system.masses,
-            system_motion(system)?,
-            rotor,
+            path_motion(system, own.as_ref())?,
+            own.as_ref().or(rotor),
         )?
     };
     let mut rq = mass_scaled(&eval.residual, system.masses);
@@ -3360,6 +3457,7 @@ fn local_at<P: Pes>(
         rq,
         rq_lam,
         rigid,
+        rotor: own,
         curvature: None,
         whole: OnceCell::new(),
         symmetry,
@@ -7807,6 +7905,7 @@ fn observed_rate<P: Pes>(
     if let Some(noise) = orbit.force_noise {
         accuracy.target = noise.target;
     }
+    let orbit = with_own_rotor(pes, system, beta, options, orbit)?;
     let tol = accuracy.share();
     let mut sector_options = sector_options;
     if options.estimate.fairgrieve_jepson {
@@ -7832,6 +7931,55 @@ fn observed_rate<P: Pes>(
         },
         hill,
     )
+}
+
+/// `orbit` with the rotations of its own shape, where [`ColdOptions::rotors`]
+/// allows others than those of the saddle and it has them. The search knows the
+/// rotations of the saddle only, so the last steps are taken again. With
+/// [`ColdCurvature::Interpolated`] the orbit stays as it is: it is refused, and the
+/// search on the surface after that can still find one like the saddle.
+fn with_own_rotor<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &mut ColdOptions<'_>,
+    orbit: ColdOrbit,
+) -> Result<ColdOrbit, SiError> {
+    let other = match &orbit.rotor {
+        Some(rotor)
+            if options.rotors == ColdRotors::Any
+                && !options.principal_axes
+                && options.curvature != ColdCurvature::Interpolated =>
+        {
+            orbit_kind(&orbit.local.eval.path, system.masses)? != rotor.kind
+        }
+        _ => false,
+    };
+    if !other {
+        return Ok(orbit);
+    }
+    options.curvature = ColdCurvature::Surface;
+    let (own, _) = correct_seeded_orbit(
+        pes,
+        system,
+        beta,
+        &orbit.point.coeff,
+        orbit.point.k_count,
+        orbit.point.map,
+        beta,
+        options.accuracy()?,
+        SEEDED_RETRIES,
+        ColdRotors::Any,
+    )?;
+    let total = |a: u64, b: u64| {
+        a.checked_add(b)
+            .ok_or_else(|| SiError::runtime("the surface call count overflowed"))
+    };
+    Ok(ColdOrbit {
+        forces: total(orbit.forces, own.forces)?,
+        hvps: total(orbit.hvps, own.hvps)?,
+        ..own
+    })
 }
 
 /// [`cold_ln_kappa_with_options`] with the bordered corrector's linear
@@ -8628,6 +8776,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
         seed_beta,
         options.accuracy()?,
         SEEDED_RETRIES,
+        options.rotors,
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     Ok(ChirpedOrbit {
@@ -8655,7 +8804,16 @@ fn correct_seeded_rate<P: Pes>(
 ) -> Result<ColdRate, SiError> {
     // One attempt: the callers of the seeded rate fall back on its refusal.
     let (orbit, tol) = correct_seeded_orbit(
-        pes, system, beta, coeff, k_count, map, seed_beta, accuracy, 1,
+        pes,
+        system,
+        beta,
+        coeff,
+        k_count,
+        map,
+        seed_beta,
+        accuracy,
+        1,
+        ColdRotors::Same,
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     finish(
@@ -8692,6 +8850,7 @@ fn correct_seeded_orbit<P: Pes>(
     seed_beta: f64,
     accuracy: Accuracy,
     attempts: usize,
+    rotors: ColdRotors,
 ) -> Result<(ColdOrbit, f64), SiError> {
     let d = system.masses.len();
     if system.x_ts.len() != d || d == 0 {
@@ -8705,7 +8864,10 @@ fn correct_seeded_orbit<P: Pes>(
             "the recycled orbit coefficients have the wrong dimension",
         ));
     }
-    let rotor = system_rotor_for(pes, system)?;
+    let rotor = system_rotor_for(pes, system)?.map(|rotor| RotorModel {
+        allowed: rotors,
+        ..rotor
+    });
     let strict = accuracy.strict;
     let tol = accuracy.share();
     pes.set_phase(Phase::Saddle);
@@ -12317,7 +12479,7 @@ fn finish_with_hill<P: Pes>(
             let (index_one_count, _, _, index_hvps, morse_hessian_cond, morse_kink_schur) =
                 projected;
             if flow_gate {
-                let motion = system_motion(system)?;
+                let motion = path_motion(system, local.rotor.as_ref())?;
                 let atoms = spectral::frame_atoms(motion, masses.len())?;
                 let (flow, products) = jacobi_flow_on_point(
                     pes,
@@ -12390,7 +12552,8 @@ fn finish_with_hill<P: Pes>(
             rotations: symmetry.rotations,
         }
     } else {
-        system_rigid_modes(system)?
+        let motion = path_motion(system, local.rotor.as_ref())?;
+        spectral::rigid_modes(motion, spectral::frame_atoms(motion, d)?)
     };
     let nat = d / 3;
     let m_atom: Vec<f64> = (0..nat).map(|a| masses[3 * a]).collect();
@@ -12601,8 +12764,7 @@ fn finish_with_hill<P: Pes>(
         (axes, 1 + ts_rank)
     } else {
         (
-            rotor
-                .as_ref()
+            (local.rotor.as_ref().or(rotor.as_ref()))
                 .map(|model| model.generator_axes().to_vec())
                 .unwrap_or_default(),
             rigid.with_phase(),
@@ -13403,6 +13565,34 @@ fn molecular_log_rot(
     transition: &RotorModel,
     aside: f64,
 ) -> Result<RotationalPiece, SiError> {
+    let (avg, average_bar) = averaged_inertia(path, grid, masses, half)?;
+    let nonlinear_transition_log = match transition.kind {
+        RotorKind::Linear => transition.log_inertia,
+        RotorKind::Nonlinear => {
+            let (_, log_i_ts, _) = spectral::eckart_basis(x_ts, masses)?;
+            log_i_ts
+        }
+    };
+    let kind = orbit_kind(path, masses)?;
+    if transition.allowed == ColdRotors::Any && kind != transition.kind {
+        return other_rotor_piece(&avg, average_bar, kind, transition, 2.0 * half);
+    }
+    rotational_piece(
+        &avg,
+        average_bar,
+        kind,
+        transition,
+        nonlinear_transition_log,
+    )
+}
+
+/// The inertia of a path averaged over its time `half`, and the rounding of that.
+fn averaged_inertia(
+    path: &[f64],
+    grid: &ChirpGrid,
+    masses: &[f64],
+    half: f64,
+) -> Result<([f64; 9], f64), SiError> {
     let d = masses.len();
     let nat = d / 3;
     let m_atom: Vec<f64> = (0..nat).map(|a| masses[3 * a]).collect();
@@ -13426,29 +13616,7 @@ fn molecular_log_rot(
         .ok_or_else(|| SiError::runtime("the averaged-inertia operation count overflowed"))?;
     let average_bar =
         weighted_matrix_bar + rounding_gamma(operations)? * frobenius(&accumulation_scale);
-    let nonlinear_transition_log = match transition.kind {
-        RotorKind::Linear => transition.log_inertia,
-        RotorKind::Nonlinear => {
-            let (_, log_i_ts, _) = spectral::eckart_basis(x_ts, masses)?;
-            log_i_ts
-        }
-    };
-    let kind = orbit_kind(path, masses)?;
-    if kind == RotorKind::Linear {
-        let (moments, axes) = linalg::eigh(&avg, 3)?;
-        if moments[0] <= aside.min(STRAIGHT * moments[2]) {
-            for (at, value) in avg.iter_mut().enumerate() {
-                *value -= moments[0] * axes[3 * (at / 3)] * axes[3 * (at % 3)];
-            }
-        }
-    }
-    rotational_piece(
-        &avg,
-        average_bar,
-        kind,
-        transition,
-        nonlinear_transition_log,
-    )
+    Ok((avg, average_bar))
 }
 
 /// Add the saddle spectrum bar and refuse a total above `limit`. `noise_bar`,
@@ -13562,8 +13730,8 @@ pub struct LadderCheckpoint<'a> {
 /// the whole ladder, so a snapshot of the last station receives the same
 /// bytes. The file is replaced only after its new bytes are on disk.
 /// A path that cannot be written, a snapshot step past the last station, or a
-/// [`ColdOptions::ln_kappa_target`] besides the default is refused before the
-/// first solve.
+/// [`ColdOptions::ln_kappa_target`] or [`ColdOptions::rotors`] besides the default
+/// is refused before the first solve.
 pub fn cold_ladder_checkpoint<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -13572,7 +13740,7 @@ pub fn cold_ladder_checkpoint<P: Pes>(
     checkpoint: LadderCheckpoint<'_>,
 ) -> Result<Vec<Result<ColdRate, SiError>>, SiError> {
     checkpoint_path_ready(checkpoint.path)?;
-    checkpoint::refuse_target(&checkpoint.options)?;
+    checkpoint::refuse_unstored(&checkpoint.options)?;
     if let Some(path) = checkpoint.snapshot_path {
         checkpoint_path_ready(path)?;
     }
@@ -18445,6 +18613,7 @@ fn decode_ladder(
         amplitude,
         amplitude_coefficient,
         ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+        rotors: ColdRotors::Same,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
@@ -22813,6 +22982,7 @@ pub(crate) mod tests {
             amplitude: AmplitudeMode::None,
             amplitude_coefficient: 0.0,
             ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+            rotors: ColdRotors::Same,
         };
         let refused = cold_ladder_resume(
             &mut pes,
@@ -26328,6 +26498,7 @@ pub(crate) mod tests {
             axes: RotorModel::CARTESIAN_AXES.to_vec(),
             log_inertia: 0.0,
             log_bar: 0.0,
+            allowed: ColdRotors::Same,
         };
         let molecule = spectral::ExternalMotion::Molecule { linear: false };
         for line in 0..3 {
@@ -31488,6 +31659,7 @@ pub(crate) mod tests {
             rq: vec![0.0],
             rq_lam: vec![0.0],
             rigid: Vec::new(),
+            rotor: None,
             curvature: None,
             whole: OnceCell::new(),
             symmetry: None,
@@ -32938,6 +33110,7 @@ pub(crate) mod tests {
             rq: Vec::new(),
             rq_lam: Vec::new(),
             rigid: vec![direction],
+            rotor: None,
             curvature: None,
             whole: OnceCell::new(),
             symmetry: None,
@@ -36331,6 +36504,7 @@ pub(crate) mod tests {
             rq: vec![0.0; n],
             rq_lam: (0..n).map(|i| 0.2 + 0.03 * i as f64).collect(),
             rigid: Vec::new(),
+            rotor: None,
             curvature: None,
             whole: OnceCell::new(),
             symmetry: None,
@@ -37325,6 +37499,7 @@ pub(crate) mod tests {
                 rq: vec![0.0; 3],
                 rq_lam: vec![0.0; 3],
                 rigid: Vec::new(),
+                rotor: None,
                 curvature: None,
                 symmetry: None,
                 correction: None,
@@ -39166,6 +39341,7 @@ pub(crate) mod tests {
                 rq: vec![0.0; 3],
                 rq_lam: vec![0.0; 3],
                 rigid: Vec::new(),
+                rotor: None,
                 curvature: None,
                 symmetry: None,
                 correction: None,

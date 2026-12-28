@@ -204,6 +204,20 @@ $\kappa_G$ comes from the same solver as every other rate of the command. The tw
 
 The condition for bent stationary points, $9\gamma^2 \ge 16\kappa\lambda$, and the plane integral of the quartic form are those of the soft-doublet section of [[https://arxiv.org/abs/2612.20344][arXiv:2612.20344]].
 
+* An orbit that straightens
+A bent molecule has three rotations and a straight one has two, with one vibration more. Where the orbit has another shape than the saddle, each has its own rotations and vibrations in the rate, and the ratio of the rotational partition functions keeps a factor $\sqrt{2\pi/\beta}$ or its inverse.
+
+At the temperature where the orbit straightens, the harmonic rate is infinite from both sides: the bend has no curvature there. The integral over the bend is finite. With the amplitude $r$ of the bend in its two directions and all else relaxed, the action is $S_0 + a r^2/2 + b r^4$, and with $D = a^2/(16 b)$ the integral adds to $\ln\kappa$
+
+\[
+\ln\frac{1 + \operatorname{erf}\sqrt{D}}{2} \quad (a < 0,\ \text{bent orbit}), \qquad
+\ln\!\left[\sqrt{\pi D}\, e^{D} \operatorname{erfc}\sqrt{D}\right] \quad (a > 0,\ \text{straight orbit}).
+\]
+
+For a bent orbit $D$ is the action that the bend saves, an eighth of the curvature along the bend times the squared amplitude. For a straight one $b$ comes from the force on a path that is held at the bend where the action has risen by one.
+
+This leaves out how the determinant of the other modes changes along the bend, so the recommended rate adds the size of the shift to its bar. For twelve such pairs of random three-atom molecules it was compared with an integral on a ring of 64 beads that has the determinant at every bend. The harmonic rates are up to 6.1 above that integral, and the moved ones lie within 0.33 of it. Where a second bend is almost as soft as the first the error can be larger than the shift: on a model surface the moved rate was 1.1 too low, with a shift of $-0.3$. A bend whose action falls below the harmonic one ($b < 0$) by more than a first order of 0.3 has no such integral and is refused.
+
 * A rate integrated over an internal rotation
 In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.
 

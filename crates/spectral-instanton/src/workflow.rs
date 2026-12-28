@@ -28,9 +28,9 @@ use crate::step_error::{
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, BendRate, BendSettings, CbePes, CertifyOptions, ColdCurvature,
-    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, GaussianOrbit, OrbitRoute,
-    Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError, AMU,
-    KB_DEFAULT,
+    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdRotors, ColdSystem, GaussianOrbit,
+    OrbitRoute, Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError,
+    AMU, KB_DEFAULT,
 };
 use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
 use crate::orbit_hessians::Missed;
@@ -438,6 +438,10 @@ pub struct RateRecord {
     /// What decided whether the bend is integrated. `None` where the
     /// configuration or a refused orbit decides it.
     pub bend_estimate: Option<BendEstimate>,
+    /// How far the bend moves the rate where the orbit is bent beside a straight
+    /// saddle, or straight beside a bent one. `None` where both have one shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub straightening: Option<StraighteningSummary>,
     /// The rate integrated over an internal rotation and the Gaussian rate,
     /// side by side. `None` when the configuration names no rotation.
     pub internal_rotation: Option<RotationSummary>,
@@ -547,6 +551,16 @@ pub struct BendEstimate {
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
     /// Why there is no estimate. The bend then counts as soft.
+    pub refusal: Option<String>,
+}
+
+/// See [`crate::cold::leave::straightening_shift`].
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StraighteningSummary {
+    /// Integral over the bend less the harmonic one, in `ln κ`.
+    pub shift: Option<f64>,
+    pub evaluations: UniformCalls,
+    /// Why there is no shift.
     pub refusal: Option<String>,
 }
 
@@ -848,10 +862,11 @@ impl TotalEvaluations {
         let integrals = bend.into_iter().chain(turn);
         let uniform = row.uniform.as_ref().map(|uniform| uniform.evaluations);
         let estimate = (row.bend_estimate.as_ref()).map(|estimate| estimate.evaluations);
+        let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
-                (uniform.into_iter().chain(estimate))
+                (uniform.into_iter().chain(estimate).chain(straightening))
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1114,6 +1129,7 @@ fn run_surface(
                         plain_refusal: None,
                         bend: None,
                         bend_estimate: None,
+                        straightening: None,
                         total_evaluations: None,
                         internal_rotation: None,
                         anharmonic: None,
@@ -1980,7 +1996,22 @@ fn run_rows<P: Pes>(
         previous = first.clone();
         let effective = effective_temperature(config, temperature);
         let beta = 1.0 / (KB_DEFAULT * effective);
-        let options = cold_options(config);
+        let missed = if integrates_bend(config) || config.internal_rotation.is_some() {
+            Missed::Refused
+        } else {
+            Missed::Searched
+        };
+        // The uniform rate and its orbits keep the rotations of the saddle: a
+        // harmonic rate diverges where an orbit straightens, and a fit through such
+        // orbits would carry that to every temperature.
+        let options = ColdOptions {
+            rotors: match missed {
+                Missed::Searched => ColdRotors::Any,
+                Missed::Refused => ColdRotors::Same,
+            },
+            ..cold_options(config)
+        };
+        let own_rotor = options.rotors == ColdRotors::Any;
         let mut solved = None;
         // The integral over a rotation starts from this orbit, on the chirped
         // route also when its Morse index refuses the rate.
@@ -1988,11 +2019,6 @@ fn run_rows<P: Pes>(
         let mut found_orbit = |coeff: &[f64], k_count: usize, map| {
             orbit = Some(Orbit::new(coeff, k_count, map));
             Ok(())
-        };
-        let missed = if integrates_bend(config) || config.internal_rotation.is_some() {
-            Missed::Refused
-        } else {
-            Missed::Searched
         };
         let mut interpolation = None;
         // The uniform route also asks for energies alone, and counts them in
@@ -2248,7 +2274,38 @@ fn run_rows<P: Pes>(
         let undecided =
             integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
         straight.push(orbit.clone().filter(|_| undecided));
-        if !failed && command == WorkflowCommand::Rate {
+        let asks = own_rotor && !failed && record.refusal.is_none();
+        if let Some(Orbit {
+            coeff,
+            k_count,
+            map,
+        }) = orbit.as_ref().filter(|_| asks)
+        {
+            // A failure of this test is one of the shift too, which then says why.
+            if crate::cold::leave::has_another_shape(pes, &system, beta, coeff, *k_count, *map)
+                .unwrap_or(true)
+            {
+                let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                    crate::cold::leave::straightening_shift(
+                        pes, &system, beta, coeff, *k_count, *map,
+                    )
+                });
+                record.straightening = Some(StraighteningSummary {
+                    evaluations,
+                    refusal: shift.as_ref().err().map(ToString::to_string),
+                    shift: shift.ok(),
+                });
+                previous = monitor(pes);
+                record.wall_seconds = started.elapsed().as_secs_f64();
+            }
+        }
+        if config.anharmonic.is_some() && record.straightening.is_some() {
+            record.anharmonic = Some(AnharmonicSummary::refused(
+                "the orbit is bent and the saddle straight, or the other way round, and the \
+                 correction takes one count of rotations for both"
+                    .to_string(),
+            ));
+        } else if !failed && command == WorkflowCommand::Rate {
             record.anharmonic = anharmonic::of_path(config, pes, &system, &record, orbit.as_ref());
             if record.anharmonic.is_some() {
                 previous = monitor(pes);
@@ -2733,6 +2790,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         plain_refusal: None,
         bend: None,
         bend_estimate: None,
+        straightening: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -2758,6 +2816,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         plain_refusal: None,
         bend: None,
         bend_estimate: None,
+        straightening: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -6011,6 +6070,7 @@ mod tests {
             orbit: OrbitSummary::default(),
             bend: None,
             bend_estimate: None,
+            straightening: None,
             total_evaluations: None,
             internal_rotation: None,
             anharmonic: None,
@@ -6325,6 +6385,7 @@ mod tests {
                 above_target: Some("the bar is above the target".to_string()),
             },
             bend_estimate: None,
+            straightening: None,
             total_evaluations: None,
             evaluations: Evaluations {
                 hvp_step_bohr: None,

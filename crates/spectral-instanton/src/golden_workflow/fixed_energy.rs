@@ -444,14 +444,19 @@ pub(super) fn too_low(above: f64) -> NoResult {
     )
 }
 
-/// Refusal of an energy that only a path at a few kelvin has. The whole rotation then decides
-/// `N(E)`, and it is known without that path.
-pub(super) fn too_close_for_a_path(above: f64) -> NoResult {
+/// Refusal of an energy that only a path below about 1 K has. The whole rotation then decides
+/// `N(E)`, which mostly is `known` without that path.
+pub(super) fn too_close_for_a_path(above: f64, known: bool) -> NoResult {
+    let elsewhere = if known {
+        ". N(E) is in without_lowest_levels"
+    } else {
+        ""
+    };
     NoResult::new(
         "no-rate",
         format!(
-            "the energy is only {:.3} kcal/mol above the lowest level that is open, too close for a \
-             path. N(E) is in without_lowest_levels",
+            "the energy is only {:.4} kcal/mol above the lowest level that is open, too close for a \
+             path{elsewhere}",
             above / KCAL_MOL
         ),
     )
@@ -893,7 +898,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     .with_a_number()
 }
 
-pub(super) const CSV_COLUMNS: [&str; 31] = [
+pub(super) const CSV_COLUMNS: [&str; 32] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -925,6 +930,7 @@ pub(super) const CSV_COLUMNS: [&str; 31] = [
     "lowest_level_time_integral_factors",
     "probability_without_lowest_levels",
     "time_integral_factor_without_lowest_levels",
+    "ln_error_without_lowest_levels",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
@@ -968,6 +974,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         levels(&|level| level.time_integral_factor),
         optional(smooth.map(|part| part.cumulative_probability)),
         optional(smooth.and_then(|part| part.time_integral_factor)),
+        optional(smooth.and_then(|part| part.ln_error)),
     ];
     cells.into()
 }

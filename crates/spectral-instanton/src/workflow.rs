@@ -2941,7 +2941,7 @@ fn run_rows<P: Pes>(
         }) = orbit.as_ref().filter(|_| asks)
         {
             // A failure of this test is one of the shift too, which then says why.
-            if crate::cold::leave::can_have_another_shape(pes, &system, beta, coeff, *k_count, *map)
+            if crate::cold::leave::may_have_another_shape(pes, &system, beta, coeff, *k_count, *map)
                 .unwrap_or(true)
             {
                 let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {

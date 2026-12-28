@@ -64,6 +64,24 @@ impl<S: Surface> Crossing<'_, S> {
         (if share.is_finite() { share } else { 0.5 }, square.sqrt())
     }
 
+    /// Whether the difference of the two states has a zero next to this place, and not only a
+    /// small minimum. It is taken to second order along the difference of the slopes.
+    fn is_met(&self, beta: f64) -> bool {
+        let d = self.place.len();
+        let [first, second] = self.states.map(|state| state.local(self.place));
+        let gap = first.energy - second.energy;
+        let slope: Vec<f64> = (first.gradient.iter().zip(&second.gradient))
+            .map(|(a, b)| a - b)
+            .collect();
+        let bent: Vec<f64> = (first.hessian.chunks_exact(d))
+            .zip(second.hessian.chunks_exact(d))
+            .map(|(a, b)| exact_dot_f64(a, &slope) - exact_dot_f64(b, &slope))
+            .collect();
+        let square = exact_dot_f64(&slope, &slope);
+        let curvature = exact_dot_f64(&bent, &slope) / square;
+        beta * gap.abs() <= CROSSED && square > 2.0 * gap * curvature
+    }
+
     /// Largest frequency of the second state at the crossing.
     fn frequency(&self) -> Result<f64, SiError> {
         let hessian = self.states[1].local(self.place).hessian;
@@ -129,6 +147,8 @@ pub(crate) enum StepFrom {
     Crossing,
     /// The levels of the bridge, which is an upper limit.
     Levels,
+    /// The same, in place of a path with a higher rate.
+    LevelsBelowPath,
 }
 
 impl StepFrom {
@@ -143,6 +163,10 @@ impl StepFrom {
             Self::Levels => Some(
                 "the first step to the bridge has no path, so first_step_rate_per_s is an upper \
                  limit of it",
+            ),
+            Self::LevelsBelowPath => Some(
+                "the path of the first step to the bridge has a rate above the upper limit from \
+                 the levels of the bridge, so first_step_rate_per_s is this limit",
             ),
         }
     }
@@ -354,21 +378,26 @@ impl<S: Surface> ThreeStates<'_, S> {
             let log = log_weight(&path)? + hops[0] + hops[1];
             log.is_finite().then_some(log)
         });
-        let [one, other] = states.map(|state| state.local(place).energy);
-        // Where two states only come close their slopes are nearly the same, and the classical
-        // rate, which is zero, would come out as large as one likes.
-        let crossed = beta * (one - other).abs() <= CROSSED;
-        let classical = (crossed.then(|| crossing.log_classical(beta)))
+        let levels = (!second)
+            .then(|| log_step_from_levels(&self.bridge.local(place), beta))
+            .flatten();
+        // Where two states only come close, or touch, their slopes are nearly the same, and the
+        // classical rate comes out as large as one likes. In the cold it is also too large for a
+        // crossing below the lowest level of the bridge.
+        let classical = (crossing.is_met(beta).then(|| crossing.log_classical(beta)))
             .unwrap_or_else(|| Err(SiError::value("the two states do not cross")))
-            .map(|log| log + 2.0 * at(place));
+            .and_then(|log| match levels {
+                Some(most) if log > most => Err(SiError::value(
+                    "the classical rate is above the limit of the levels of the bridge",
+                )),
+                _ => Ok(log + 2.0 * at(place)),
+            });
         match (tunnelling, classical) {
             // Tunnelling does not make a rate smaller, so a path with less is another one.
             (Some(log), Ok(classical)) => Ok((log.max(classical), StepFrom::Path)),
             (Some(log), Err(_)) => Ok((log, StepFrom::Path)),
             (None, Ok(classical)) => Ok((classical, StepFrom::Crossing)),
-            (None, Err(error)) => (!second)
-                .then(|| log_step_from_levels(&self.bridge.local(place), beta))
-                .flatten()
+            (None, Err(error)) => levels
                 .map(|log| (log + 2.0 * at(place), StepFrom::Levels))
                 .ok_or(error),
         }
@@ -548,6 +577,22 @@ mod tests {
             let levels = log_step_from_levels(&bridge.local(&[place]), BETA).unwrap();
             assert_eq!(from, StepFrom::Levels);
             assert!((log - levels).abs() < 1e-9, "{log} {levels}");
+        }
+    }
+
+    #[test]
+    fn a_bridge_that_the_reactant_only_touches_has_at_most_the_limit_of_its_levels() {
+        // As above, but the states come within 1e-9 hartree at 9, or cross at 8.995 and 9.005.
+        for gap in [1e-9, -2.5e-9] {
+            let bridge = parabola(2.7e-3 + gap, 6.0, 3e-4);
+            for place in [9.0, 9.0 + 1e-6, 9.005] {
+                let (log, from) = first_step(&bridge, place);
+                let levels = log_step_from_levels(&bridge.local(&[place]), BETA).unwrap();
+                assert!(
+                    log <= levels + 1e-9,
+                    "{gap} {place} {from:?} {log} {levels}"
+                );
+            }
         }
     }
 

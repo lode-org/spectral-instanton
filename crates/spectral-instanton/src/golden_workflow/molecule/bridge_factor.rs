@@ -40,7 +40,7 @@ pub(super) struct BridgeFactor {
     pub left: f64,
     /// Error of `ln k` from the surfaces.
     pub error: f64,
-    /// The engines gave no states along the path.
+    /// There are engines, but no integral with their states along the path.
     pub only_crossing: bool,
 }
 
@@ -294,6 +294,7 @@ impl Place<'_, '_> {
         // The levels of the bridge bound the first step, and without a path that bound is all.
         let first = match (steps[0], levels) {
             (Some((log, StepFrom::Path)), most) if most.is_none_or(|most| log <= most) => steps[0],
+            (Some((_, StepFrom::Path)), Some(most)) => Some((most, StepFrom::LevelsBelowPath)),
             (_, Some(most)) => Some((most, StepFrom::Levels)),
             (first, None) => first,
         };

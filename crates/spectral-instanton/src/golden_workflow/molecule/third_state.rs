@@ -215,8 +215,9 @@ impl BridgedMolecule {
                 errors.quadratic_surfaces = found.error;
                 if found.only_crossing {
                     reasons.push(
-                        "the engines gave no states along the path, so the surfaces are the \
-                         quadratic ones of the crossing point"
+                        "the integral over the time on the bridge has no value with the states \
+                         along the path, so the surfaces are the quadratic ones of the crossing \
+                         point"
                             .to_string(),
                     );
                 }

@@ -8,6 +8,7 @@
 //! the change of the inertia on the way is left out.
 //!
 //! A state that is quadratic is the same everywhere, so a bath of oscillators stays what it is.
+//! A coupling that changes with the geometry is a third such function.
 
 use std::cell::RefCell;
 
@@ -41,6 +42,8 @@ const LENGTH: f64 = 1.0;
 const NOISE: [f64; 3] = [1e-10, 1e-8, 1e-6];
 /// Accepted gradient of the action of a path on these states. They are sums of many terms.
 const PATH_TOLERANCE: f64 = 1e-9;
+/// The coupling next to the states 0 and 1.
+const COUPLING: usize = 2;
 /// Anharmonicity below which a state is quadratic, in hartree.
 const QUADRATIC: f64 = 1e-12;
 
@@ -50,6 +53,7 @@ const QUADRATIC: f64 = 1e-12;
 /// Hessians and whose prior mean is the expansion at the crossing point. The kernel is
 /// `exp(-|x - x'|^2 / (2 l^2))` with the places `x` of all atoms and [`LENGTH`], so each place
 /// adds a Gaussian times a quadratic polynomial.
+#[derive(Clone)]
 struct Expansions {
     centre: Vec<f64>,
     mean: Local,
@@ -67,6 +71,7 @@ struct Scale {
 }
 
 /// `exp(-|d|^2 / 2) (constant + slope d + d bend d)` with `d` from `place` in a [`Scale`].
+#[derive(Clone)]
 struct Part {
     place: Vec<f64>,
     constant: f64,
@@ -338,6 +343,8 @@ fn fit(places: &[Vec<f64>], rests: &[Local]) -> Result<Vec<f64>, SiError> {
 #[derive(Default)]
 pub(super) struct Places {
     states: RefCell<[Vec<(Vec<f64>, State)>; 2]>,
+    /// The coupling where a state has a Hessian. Empty for a coupling that is one number.
+    coupling: RefCell<Vec<(Vec<f64>, State)>>,
 }
 
 /// What the engines say at one geometry, without Hessians.
@@ -345,6 +352,7 @@ struct Seen {
     x: Vec<f64>,
     q: Vec<f64>,
     states: [(f64, Vec<f64>); 2],
+    coupling: Option<f64>,
     /// The state of the path, or `None` between both.
     own: Option<usize>,
 }
@@ -352,6 +360,8 @@ struct Seen {
 /// The two states of a molecule for one kind of crossing.
 pub(super) struct Effective {
     states: [Expansions; 2],
+    /// Over its value at the crossing point. `None` when it is one number.
+    coupling: Option<Expansions>,
     masses: Vec<f64>,
     pub minimum: Vec<f64>,
     pub crossing: Vec<f64>,
@@ -402,6 +412,7 @@ impl Places {
                 x: x.to_vec(),
                 q: at(x)?,
                 states: [molecule.slope(0, x)?, molecule.slope(1, x)?],
+                coupling: molecule.coupling_slope(x)?.map(|(value, _)| value),
                 own,
             })
         };
@@ -454,6 +465,10 @@ impl Places {
                         worst = (off, index, state);
                     }
                 }
+                let off = found.coupling_off(seen, self.unit(), beta, largest);
+                if off > worst.0 {
+                    worst = (off, index, COUPLING);
+                }
             }
             let (left, index, state) = worst;
             found.left = left;
@@ -470,6 +485,9 @@ impl Places {
 
     /// Takes the Hessian of a state at `x`, or returns `false` where it is known.
     fn add(&self, molecule: &Molecule, state: usize, x: &[f64]) -> Result<bool, SiError> {
+        if state == COUPLING {
+            return self.add_coupling(molecule, x);
+        }
         if self.states.borrow()[state]
             .iter()
             .any(|(place, _)| place == x)
@@ -478,7 +496,28 @@ impl Places {
         }
         let there = molecule.second_order(state, x)?;
         self.states.borrow_mut()[state].push((x.to_vec(), there));
+        // The surface has just calculated it at the same geometries.
+        self.add_coupling(molecule, x)?;
         Ok(true)
+    }
+
+    fn add_coupling(&self, molecule: &Molecule, x: &[f64]) -> Result<bool, SiError> {
+        if self.coupling.borrow().iter().any(|(place, _)| place == x) {
+            return Ok(false);
+        }
+        let Some(there) = molecule.coupling_second_order(x)? else {
+            return Ok(false);
+        };
+        self.coupling.borrow_mut().push((x.to_vec(), there));
+        Ok(true)
+    }
+
+    /// The coupling at the crossing point, which comes first.
+    fn unit(&self) -> f64 {
+        self.coupling
+            .borrow()
+            .first()
+            .map_or(1.0, |(_, state)| state.energy)
     }
 
     /// The crossing point and the minimum of the reactant.
@@ -488,7 +527,12 @@ impl Places {
             if molecule.has_engines() {
                 reactant.push(molecule.reactant_below(turning_reactant)?);
             }
+            let crossing = reactant[0].0.clone();
+            let minimum = reactant.get(1).map(|(x, _)| x.clone());
             *self.states.borrow_mut() = [reactant, product];
+            for x in [Some(crossing), minimum].into_iter().flatten() {
+                self.add_coupling(molecule, &x)?;
+            }
         }
         Ok(())
     }
@@ -503,13 +547,25 @@ impl Effective {
         turning: &[Vec<f64>; 2],
     ) -> Result<Self, SiError> {
         let metric = channel.metric();
-        let places = places.states.borrow();
-        let state = |which: usize| -> Result<Expansions, SiError> {
-            let own = places[which].iter();
-            let reduced: Option<Vec<_>> = own.map(|(x, state)| channel.reduced(x, state)).collect();
+        let smooth = |own: &[(Vec<f64>, State)], unit: f64| -> Result<Expansions, SiError> {
+            let reduced = own.iter().map(|(x, state)| {
+                let (q, mut local) = channel.reduced(x, state)?;
+                local.energy /= unit;
+                let slopes = local.gradient.iter_mut().chain(&mut local.hessian);
+                slopes.for_each(|value| *value /= unit);
+                Some((q, local))
+            });
+            let reduced: Option<Vec<_>> = reduced.collect();
             Expansions::new(reduced.ok_or_else(lost)?, &metric)
         };
-        let states = [state(0)?, state(1)?];
+        let own = places.coupling.borrow();
+        let coupling = if own.is_empty() {
+            None
+        } else {
+            Some(smooth(&own, places.unit())?)
+        };
+        let places = places.states.borrow();
+        let states = [smooth(&places[0], 1.0)?, smooth(&places[1], 1.0)?];
         let masses = vec![1.0; states[0].centre.len()];
         // The second place of the reactant is its minimum.
         let start = match places[0].get(1) {
@@ -523,6 +579,7 @@ impl Effective {
         let mut found = Self {
             crossing: states[0].centre.clone(),
             states,
+            coupling,
             masses,
             minimum: start,
             frequencies: Vec::new(),
@@ -575,7 +632,26 @@ impl Effective {
         Some(share * off)
     }
 
-    /// `ln k` of the golden rule for a coupling of one, with its path.
+    /// By how much the coupling is off at a geometry: over `k_B T` with its share in the lower
+    /// surface, and at the hop also as the change of the golden rule. `unit` is the coupling at
+    /// the crossing point and `largest` that of the row with the strongest one.
+    fn coupling_off(&self, seen: &Seen, unit: f64, beta: f64, largest: f64) -> f64 {
+        let (Some(coupling), Some(value)) = (&self.coupling, seen.coupling) else {
+            return 0.0;
+        };
+        let value = value / unit;
+        let off = (coupling.at(&seen.q).energy - value).abs();
+        let half = 0.5 * (seen.states[1].0 - seen.states[0].0).abs();
+        let there = largest * value.abs();
+        let lower = beta * largest * off * there / half.hypot(there);
+        if seen.own.is_none() {
+            lower.max(2.0 * off / value.abs())
+        } else {
+            lower
+        }
+    }
+
+    /// `ln k` of the golden rule for a coupling of one at the crossing point, with its path.
     pub fn golden(&self, beta: f64) -> Result<(f64, LobattoGoldenRate), SiError> {
         let path = instanton(self, beta, 1.0)?;
         Ok((
@@ -595,6 +671,9 @@ impl TwoStates for Effective {
     }
 
     fn coupling(&self, x: &[f64]) -> Local {
+        if let Some(coupling) = &self.coupling {
+            return coupling.at(x);
+        }
         Local {
             energy: 1.0,
             gradient: vec![0.0; x.len()],
@@ -629,6 +708,9 @@ impl ThermalPaths for Effective {
         });
         let masses = self.masses.clone();
         let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
+        if let Some(field) = self.coupling.clone() {
+            pair = pair.with_coupling_field(move |hop| Ok(coupling * field.at(hop).energy));
+        }
         let [turning_reactant, turning_product] = self.turning.clone();
         let seed = LobattoGoldenSeed {
             hop: self.crossing.clone(),

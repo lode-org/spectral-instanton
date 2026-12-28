@@ -27,6 +27,7 @@ mod line_integral;
 mod line_paths;
 mod lowest_levels;
 mod molecule;
+mod near_line;
 mod noise;
 mod reach;
 mod real_time;
@@ -67,6 +68,7 @@ use fixed_energy::FixedEnergy;
 pub use molecule::{
     ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfaceFitRecord, SurfacesConfig,
 };
+pub use near_line::{AlmostStraight, NearLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use real_time::TimeIntegralRecord;
@@ -742,12 +744,16 @@ fn no_number() -> Refusal {
 impl GoldenRecord {
     /// Refuses a row whose rate is infinite or not a number, which a report has no value for.
     fn with_a_number(self) -> Self {
-        if self.rate_per_s.is_none_or(f64::is_finite) {
-            return self;
+        match self.rate_per_s.is_none_or(f64::is_finite) {
+            true => self,
+            false => self.without_rate(no_number()),
         }
+    }
+
+    fn without_rate(self, refusal: Refusal) -> Self {
         Self {
             status: "refused",
-            refusal: Some(no_number()),
+            refusal: Some(refusal),
             ratio_to_classical: None,
             rate_per_s: None,
             ln_rate: None,

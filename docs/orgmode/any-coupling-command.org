@@ -126,6 +126,7 @@ The error then has the whole change of the rate against that without the fast mo
 - =reactant=: the anharmonicity of the reactant.
 - =growth=: the formula lets the golden rule grow with the coupling, by the growth of the lower surface times $f$. This is the change of the rate when it does not grow.
 - =effective_states=: the difference of the smooth states of a [[*Molecule][molecule]] from the engine. It is zero for the other models.
+- =coupling_change=: $\ln (1 + c)$ with the weight of the golden rule, where $c$ is the mean square of the relative change of the coupling over the thermal widths of the vibrations. The golden rule has the coupling only at the hop. Vibrations that change the gap of the states do not count, because the gap is zero there. This part is zero for one coordinate and for a constant coupling.
 - =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the later sets did not change it. With =keep_fast_modes= it is the change when the fast modes are left out.
 
 The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.19, which is a factor of 1.5, and the largest one is 0.32. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
@@ -262,7 +263,7 @@ masses_amu = [12.0, 15.9949146, 1.00782503, 1.00782503, 1.00782503]
 coupling_cm1 = 40.8
 #+end_src
 
-$k_\mathrm{GR}$ is the rate of the golden-rule command, with the rotation of the molecule, all equivalent crossings and the noise of the forces. So the limit of a weak coupling is that rate. The coupling is the same at every geometry. States from potlibc have one that changes, and the command refuses them.
+$k_\mathrm{GR}$ is the rate of the golden-rule command, with the rotation of the molecule, all equivalent crossings and the noise of the forces. So the limit of a weak coupling is that rate. The coupling is the same at every geometry. States from potlibc have one that changes, see [[*A coupling that changes with the geometry][below]].
 
 The rate on the lower surface needs both states at thousands of geometries, too many for an engine. The command makes a smooth state from a few Hessians for it:
 
@@ -303,6 +304,51 @@ At a strong coupling the growth is too small here, by a factor of 1.76 in the ro
 
 The Hessians stay for the next temperature, so the first one takes the most calls.
 
+** A coupling that changes with the geometry
+The states of a file or of [[https://github.com/OmniPotentRPC/potlibc][potlibc]] can have a coupling that is a function of the geometry. A file has it as a polynomial. potlibc gives it with both states, with the keys of the [[file:golden-rule-command.org][golden-rule command]]:
+
+#+begin_src toml
+coupling_factors = [0.01, 1.0, 2.0]
+
+[model]
+kind = "diabatic"
+masses_amu = [6.04695, 1.00782503, 2.01565]
+
+[model.states]
+kind = "potlibc"
+surface = "mch-wl"
+reactant = 1
+product = 2
+minimum = "minimum.xyz"
+crossing = "crossing.xyz"
+#+end_src
+
+- The golden rule has the coupling at the hop, as in the golden-rule command.
+- The lower surface has the coupling of each geometry, with its slope and curvature.
+- For states from potlibc the coupling is a third smooth function beside the [[*Molecule][two states]]. potlibc gives it in the same call, so it needs no more calls. It is tested at the same places, with the same limit of 0.02 $k_B T$ for what it changes in the lower surface.
+- A =coupling_factor= multiplies the coupling at all geometries. =coupling_cm1= is the one at the hop.
+
+*A bath whose coupling changes has its exact rates.* The hierarchical equations of motion are exact when the coupling is linear in the same motion of the bath that opens the gap. Two baths have a reorganization energy of 40 $k_B T$ and a frequency of 2 $k_B T / \hbar$: A with a friction of 5 $k_B T / \hbar$ and no driving force, and B with a friction of 2 $k_B T / \hbar$ and a driving force of 5 $k_B T$. $s$ is the change of the coupling from the crossing to the minimum of the reactant, over its value in the crossing. With $s = 1$ the coupling is zero at the minimum. The couplings are 0.1, 1, 2 and 3 $k_B T$ in the crossing, and $s$ is -0.5, 0.5 and 1. All 24 rates have the exact one inside their error, and none is off by more than 0.07 in $\log_{10}$. The rates at 3 $k_B T$ are these, as $\log_{10}(k \beta \hbar)$ with an error of 0.20 to 0.22:
+
+| $s$  | Bath A | Exact | Bath B | Exact |
+|------+--------+-------+--------+-------|
+| -0.5 |  -3.91 | -3.92 |  -2.76 | -2.76 |
+| 0    |  -3.79 | -3.80 |  -2.65 | -2.64 |
+| 0.5  |  -3.72 | -3.73 |  -2.58 | -2.58 |
+| 1    |  -3.70 | -3.71 |  -2.58 | -2.58 |
+
+A test library serves both baths as two states of potlibc, a molecule of seven atoms that turns and moves. With $s$ of 0.5 and 1 its 16 rates are within 0.007 of those from the file. At a thousandth of the coupling the rate is the golden rule within $10^{-6}$.
+
+*A vibration can also move the coupling alone.* Bath B has one more vibration here, with a frequency of $k_B T / \hbar$. It changes the coupling by 0.4 of its value as the root of the mean square, and not the gap. This is what =coupling_change= is for. The golden rule at the hop is too small by the mean square of the coupling, which is 1.16 or 0.064 in $\log_{10}$. Without this part the row with 0.1 $k_B T$ would have an error of 0.044 and miss the exact rate.
+
+| Coupling over $k_B T$ | Rate  | Error | Exact | =coupling_change= |
+|-----------------------+-------+-------+-------+-------------------|
+|                   0.1 | -5.62 |  0.08 | -5.55 |             0.064 |
+|                     1 | -3.55 |  0.22 | -3.56 |             0.044 |
+|                     2 | -2.95 |  0.19 | -2.91 |             0.023 |
+|                     3 | -2.46 |  0.20 | -2.42 |             0.013 |
+
+*A weakly bound reactant has no rate.* For the surface =mch-wl= all rows from 300 to 2000 K are refused, at 0.01 to 2 times its coupling. The atom is bound so weakly that its valley ends within the thermal width of a vibration of 85 cm^{-1}. The smooth state of the reactant then has no usable minimum. The surface has a rate with the golden-rule command only.
 ** Refused rows
 A row has no rate when one of the limits is missing or the error is too large. =refusal_reason= has the reason with its numbers, and what gives a rate instead:
 
@@ -338,7 +384,7 @@ The exit status and the first fields are those of the other models below, and =s
 | =mean_field_error=                           | Error of both by the number of beads, without that of the theory.                              |
 | =mean_field_crossover_ratio=                 | Crossover temperature of the mean-field theory over the temperature.                           |
 | =mean_field_refusal=                         | Null or the reason of a missing mean-field rate. It does not refuse the row.                   |
-| =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth=, =fast_modes= and =effective_states=. |
+| =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth=, =fast_modes=, =effective_states= and =coupling_change=. |
 | =barrier_kcal_mol=                           | Barrier on the lower adiabatic surface.                                                        |
 | =crossover_ratio=                            | Crossover temperature of this barrier over the temperature.                                    |
 | =log10_thermal_growth=                       | $v / \ln 10$, the growth of the rate of the particles that cross by heat times their weight.    |

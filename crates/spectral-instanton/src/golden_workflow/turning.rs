@@ -262,6 +262,18 @@ impl Frame {
         }
     }
 
+    /// The displacements of the atoms that are left with a geometry turned onto the crossing
+    /// point. `None` where the atoms are too close to a line.
+    pub fn left(&self, x: &[f64]) -> Option<Vec<f64>> {
+        let turned = self.turned(x)?;
+        let atoms = turned.atoms.iter().zip(&self.reference);
+        Some(
+            atoms
+                .flat_map(|(u, r)| [0, 1, 2].map(|k| u[k] - r[k]))
+                .collect(),
+        )
+    }
+
     /// Whether a surface had to give no number since the last call, because the atoms were
     /// close to a line.
     pub fn was_lost(&self) -> bool {

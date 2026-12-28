@@ -471,9 +471,9 @@ fn the_report_gives_the_charge_or_why_it_is_not_known() {
     assert!(lines
         .next()
         .expect("header")
-        .ends_with(",charge,charge_note"));
+        .ends_with(",charge,charge_note,bar_energies,force_noise,force_noise_allowed"));
     for line in lines {
-        assert!(line.ends_with(&format!(",,{unknown}")), "{line}");
+        assert!(line.ends_with(&format!(",,{unknown},,,")), "{line}");
     }
 }
 

@@ -1,4 +1,4 @@
-use super::super::{run_generic_monitored, OutputFormat, RateRecord, SurfaceSnapshot};
+use super::super::{run_generic_monitored, OutputFormat, ProductError, RateRecord, SurfaceSnapshot};
 use super::*;
 
 /// A surface of the distances of three or four atoms, with its Hessian
@@ -219,7 +219,7 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
         let kappas = [kappa(1.5, Some(0.3)), kappa(2.0, None)];
         let k = reaction.rate_constants("cm3/s", beta, 0.0, kappas).unwrap();
         let tst = k.harmonic_tst;
-        close(tst.ln_value, reference, tst.numerical_bar);
+        close(tst.ln_value, reference, tst.numerical_bar.unwrap());
         assert_eq!((tst.bar, tst.lower, tst.upper), (None, None, None));
         let best = k.recommended.unwrap();
         assert_eq!(best.ln_value, tst.ln_value + 1.5);
@@ -229,7 +229,7 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
         assert_eq!(plain.ln_value, tst.ln_value + 2.0);
         assert_eq!((plain.bar, plain.lower, plain.upper), (None, None, None));
         for k in [best, plain] {
-            assert!((1.0e-3..1.1e-3).contains(&k.numerical_bar));
+            assert!((1.0e-3..1.1e-3).contains(&k.numerical_bar.unwrap()));
         }
     }
     let summary = &reaction.summary;
@@ -474,7 +474,7 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
             .rate_constants("1/s", beta, 0.0, [None; 2])
             .unwrap();
         let tst = k.harmonic_tst;
-        close(tst.ln_value, reference, tst.numerical_bar);
+        close(tst.ln_value, reference, tst.numerical_bar.unwrap());
         assert!(k.recommended.is_none() && k.plain_instanton.is_none());
     }
     assert_eq!(reaction.summary.assumed.len(), 1);
@@ -512,6 +512,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
         },
         crossover: None,
         results: Vec::new(),
+        bar_leaves_out: None,
         rate_constant: None,
         orbit_file: None,
     }
@@ -546,14 +547,14 @@ fn run_at(
         |_| {
             calls += 1;
             // Two calls around the search for the saddle, one before the rows,
-            // and two for each: after its rate and after the estimate of the
-            // step error.
+            // and three for each: after its rate, after the estimate of the
+            // step error, and after the search for a jump of the force.
             SurfaceSnapshot {
-                failure: (fail && calls > 7).then(|| "the engine stopped".to_string()),
+                failure: (fail && calls > 9).then(|| "the engine stopped".to_string()),
                 ..SurfaceSnapshot::default()
             }
         },
-        |_, _, _, _, _| Ok(Some(0.0)),
+        |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
     );
     report
 }
@@ -583,7 +584,7 @@ fn every_returned_row_has_the_constants_of_its_recommended_and_its_plain_ln_kapp
         assert_eq!(plain.ln_value, tst + row.ln_kappa.unwrap());
         let gap = (row.ln_kappa.unwrap() - best.ln_kappa).abs();
         assert!(plain.bar.unwrap() >= gap + best.bar.unwrap());
-        assert!(plain.numerical_bar >= row.stopping_bar.total.unwrap());
+        assert!(plain.numerical_bar.unwrap() >= row.stopping_bar.total.unwrap());
     }
 
     let text = super::super::render(&report, OutputFormat::Text).unwrap();
@@ -639,7 +640,7 @@ fn every_returned_row_has_the_constants_of_its_recommended_and_its_plain_ln_kapp
             assert_eq!(number(format!("ln_k_{name}_bar")), k.bar.unwrap());
             assert_eq!(
                 number(format!("ln_k_{name}_numerical_bar")),
-                k.numerical_bar
+                k.numerical_bar.unwrap()
             );
         }
         assert_eq!(&record[column("ln_k_tst_bar")], "");
@@ -768,7 +769,7 @@ fn a_rate_constant_out_of_range_keeps_its_logarithm() {
     let bar = 0.01;
     // The last one is in range, and its upper bound is not.
     for ln_value in [-800.0, 800.0, 709.7825] {
-        let k = RateConstant::new(ln_value, Some(bar), 1.0e-6).unwrap();
+        let k = RateConstant::new(ln_value, Some(bar), Some(1.0e-6)).unwrap();
         let constants = report.results[0].rate_constant.as_mut().unwrap();
         constants.recommended = Some(k);
         let text = super::super::render(&report, OutputFormat::Text).unwrap();
@@ -887,6 +888,92 @@ fn a_rounded_geometry_has_the_rate_of_the_saddle() {
     }
 }
 
+/// A harmonic saddle of three atoms that are almost in a row.
+struct AlmostLinear {
+    saddle: Vec<f64>,
+}
+
+impl AlmostLinear {
+    fn force(&self, moved: &[f64]) -> Vec<f64> {
+        let across = [1.0, -2.0, 1.0];
+        let mut force = vec![0.0; 9];
+        for axis in 0..3 {
+            let bend: f64 = (0..3).map(|a| across[a] * moved[3 * a + axis]).sum();
+            let curvature = if axis == 2 { -0.02 } else { 0.01 };
+            for a in 0..3 {
+                force[3 * a + axis] += curvature * bend * across[a];
+            }
+        }
+        let stretch = 0.2 * (moved[8] - moved[2]);
+        force[8] += stretch;
+        force[2] -= stretch;
+        force
+    }
+}
+
+impl Pes for AlmostLinear {
+    fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, _: u8) -> PesDeriv {
+        let mut energy = Vec::new();
+        let mut gradient = Vec::new();
+        for x in xs.chunks(n_dof) {
+            let moved: Vec<f64> = x.iter().zip(&self.saddle).map(|(x, s)| x - s).collect();
+            let force = self.force(&moved);
+            energy.push(0.5 * force.iter().zip(&moved).map(|(f, x)| f * x).sum::<f64>());
+            gradient.extend(force);
+        }
+        PesDeriv {
+            energy,
+            gradient: Some(gradient),
+            hessian: None,
+        }
+    }
+
+    fn product(&mut self, _: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        Ok(self.force(v))
+    }
+}
+
+#[test]
+fn an_almost_linear_saddle_has_one_warning_for_all_temperatures() {
+    let mut config = leps_config("", ATOM_AND_DIATOMIC);
+    config.rate_constant = None;
+    for (off, warned) in [(1.0e-6, false), (1.0e-4, true), (0.3, false)] {
+        let mut geometry = leps_geometry();
+        geometry.coordinates_bohr[3] = off;
+        let mut surface = AlmostLinear {
+            saddle: geometry.coordinates_bohr.clone(),
+        };
+        let mut report = empty_report(&config);
+        run_generic_monitored(
+            &config,
+            WorkflowCommand::Rate,
+            &geometry,
+            0.0,
+            &mut surface,
+            &mut report,
+            |_| SurfaceSnapshot::default(),
+            |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
+        );
+        assert_eq!(report.results.len(), 2);
+        for row in &report.results {
+            let text = row.warning.as_deref().unwrap_or_default();
+            assert_eq!(
+                text.contains("bohr in the saddle. This is almost linear"),
+                warned,
+                "{off} {text}"
+            );
+        }
+        let text = super::super::render(&report, OutputFormat::Text).unwrap();
+        let notes = text.matches("almost linear").count();
+        assert_eq!(notes, usize::from(warned), "{text}");
+        assert_eq!(
+            text.contains("250, 200 K warning: the largest distance"),
+            warned,
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn a_geometry_far_from_the_saddle_is_refused() {
     let mut config = leps_config("", ATOM_AND_DIATOMIC);
@@ -905,14 +992,14 @@ fn a_geometry_far_from_the_saddle_is_refused() {
 
 #[test]
 fn a_value_below_the_range_of_the_numbers_keeps_its_logarithm() {
-    let k = RateConstant::new(-1000.0, Some(0.1), 0.01).unwrap();
+    let k = RateConstant::new(-1000.0, Some(0.1), Some(0.01)).unwrap();
     assert_eq!(k.value, 0.0);
     assert_eq!(k.lower, Some(0.0));
     assert!(k.upper.unwrap() > 0.0);
     assert_eq!(k.ln_value, -1000.0);
-    assert!(RateConstant::new(f64::NAN, Some(0.1), 0.01).is_err());
-    assert!(RateConstant::new(0.0, Some(f64::NAN), 0.01).is_err());
-    assert!(RateConstant::new(0.0, None, f64::NAN).is_err());
+    assert!(RateConstant::new(f64::NAN, Some(0.1), Some(0.01)).is_err());
+    assert!(RateConstant::new(0.0, Some(f64::NAN), Some(0.01)).is_err());
+    assert!(RateConstant::new(0.0, None, Some(f64::NAN)).is_err());
 }
 
 mod cbe {
@@ -959,7 +1046,7 @@ mod cbe {
                     k.lower.unwrap() < exact && exact < k.upper.unwrap(),
                     "{k:?}"
                 );
-                assert!(k.numerical_bar < 1.0e-3);
+                assert!(k.numerical_bar.unwrap() < 1.0e-3);
             }
         }
         let shared = report.rate_constant.as_ref().unwrap();

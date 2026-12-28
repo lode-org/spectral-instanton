@@ -279,8 +279,9 @@ impl LastOrbit {
 ///
 /// A refusal is then the one of the surface route with the default target, or of
 /// [`ColdCurvature::Carried`] with that target, whose refusals at the final
-/// orbit stand. Strict certification does not accept the interpolated curvature, and
-/// that refusal stands. `run` leaves [`ColdCurvature::Surface`] in the options
+/// orbit stand, or that the forces are too noisy for every route. Strict
+/// certification does not accept the interpolated curvature, and that refusal
+/// stands. `run` leaves [`ColdCurvature::Surface`] in the options
 /// when it took that route already.
 ///
 /// A refusal that is left may come from an orbit with further negative modes, or
@@ -296,7 +297,7 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
     options: &mut ColdOptions<'_>,
     missed: Missed,
     mut run: impl FnMut(
-        &mut CountedPes<'_, P>,
+        &mut CountedPes<'_>,
         &mut ColdOptions<'_>,
         Option<&NearOrbit>,
     ) -> Result<R, SiError>,
@@ -310,6 +311,9 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
             Ok(rate) => return Ok((rate, abandoned)),
             Err(error) => error,
         };
+        if options.certify.strict || matches!(error, SiError::ForceNoise { .. }) {
+            return Err(error);
+        }
         if let Some((_, before)) = start {
             return Err(if may_have_missed(&error) {
                 before
@@ -861,7 +865,7 @@ mod tests {
         well: &mut CoupledWell,
         options: &mut ColdOptions<'_>,
         mut run: impl FnMut(
-            &mut CountedPes<'_, CoupledWell>,
+            &mut CountedPes<'_>,
             &mut ColdOptions<'_>,
         ) -> Result<R, SiError>,
     ) -> Result<(R, Option<CarriedFallback>), SiError> {

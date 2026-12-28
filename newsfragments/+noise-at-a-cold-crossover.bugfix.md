@@ -1,0 +1,1 @@
+A rate on noisy forces no longer fails with `step_below_branch_resolution` where the crossover temperature is low. The search for the orbit uses fewer cosines there. What they left of the path hid the noise, and the search waited for an accuracy that the forces do not allow.

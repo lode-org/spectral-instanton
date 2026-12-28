@@ -5597,7 +5597,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             // Inside the target the correction still has to meet it.
             let unsettled = g1 > target || (g <= target && dz > target);
             if !(g1 <= orbit_hessians::CONTRACTION * g) && (known || unsettled) {
-                let inside = known && g <= self.above_noise(target, limited);
+                let inside = self.linear.noise.found() && g <= self.above_noise(target, limited);
                 if inside || self.notice_noise(&point, &local, g)? {
                     target = self.above_noise(target, limited);
                     if g <= target {
@@ -5678,6 +5678,12 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     true
                 } else if carried {
                     false
+                } else if !strict && g <= target && dz <= target {
+                    // Nothing is left to correct. Noise of the forces or
+                    // rounding keeps the residual from falling.
+                    beside = Some(LastCorrection::untaken(dc, dz, 0.0, rel));
+                    excursion = None;
+                    continue;
                 } else {
                     // Along the softest direction the second-order term of a
                     // long correction can exceed a residual that meets the

@@ -55,6 +55,8 @@ use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
 
 mod straighten;
+#[cfg(test)]
+pub(crate) use straighten::tests::Row;
 pub(crate) use straighten::{may_have_another_shape, straightening_shift};
 
 /// Smallest cosine basis of the search. The corrector doubles it where the

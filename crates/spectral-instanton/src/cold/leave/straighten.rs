@@ -320,7 +320,7 @@ impl TimeMetric {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::super::found_or_on_the_surface;
     use super::*;
     use crate::orbit_hessians::Missed;
@@ -367,7 +367,7 @@ mod tests {
     /// force along the bend is `first + second tanh²` with the way of that atom,
     /// so the saddle can be straight where the orbit is bent, or the other way
     /// round.
-    struct Row {
+    pub(crate) struct Row {
         first: f64,
         second: f64,
         /// Largest error in a component of the force.
@@ -377,18 +377,22 @@ mod tests {
     const PAIRS: [(usize, usize); 3] = [(0, 1), (1, 2), (0, 2)];
 
     impl Row {
-        const BENDS: Self = Self {
+        pub const BENDS: Self = Self {
             first: 0.02,
             second: -0.046,
             noise: 0.0,
         };
-        const STRAIGHTENS: Self = Self {
+        pub const STRAIGHTENS: Self = Self {
             first: -0.01,
             second: 0.05,
             noise: 0.0,
         };
 
-        fn saddle(&self) -> [f64; 9] {
+        pub fn with_noise(self, noise: f64) -> Self {
+            Self { noise, ..self }
+        }
+
+        pub fn saddle(&self) -> [f64; 9] {
             // The bend at which its force and that of its stiffness are equal.
             let half = 0.5 * (5.0 - (-self.first / 0.1).max(0.0));
             let off = (6.25 - half * half).sqrt();
@@ -423,7 +427,7 @@ mod tests {
             (energy, slopes, curvatures)
         }
 
-        fn at(&self, x: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
+        pub fn at(&self, x: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
             let apart = |x: &[f64], (i, j): (usize, usize)| {
                 [0, 1, 2].map(|axis| x[3 * i + axis] - x[3 * j + axis])
             };

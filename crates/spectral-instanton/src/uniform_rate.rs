@@ -587,6 +587,17 @@ impl Shape {
     }
 }
 
+/// The uniform `ln κ` at `ratio` times `β_c` of a barrier whose orbits have the
+/// same `A` at every temperature and no modes across them.
+pub(crate) fn quartic_ln_kappa(ratio: f64, ln_a: f64) -> Result<f64, SiError> {
+    let shape = Shape {
+        ln_a: vec![ln_a],
+        h: vec![0.0],
+        flat: false,
+    };
+    shape.uniform(ratio)
+}
+
 /// Vibrations of the saddle from its mass-weighted Hessian `known`, which is
 /// measured only when no one has it yet.
 pub(crate) fn known_saddle<P: Pes>(

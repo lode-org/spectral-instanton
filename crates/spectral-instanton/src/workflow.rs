@@ -441,7 +441,9 @@ pub struct RateRecord {
     pub temperature_k: f64,
     /// `ok` when the row has a rate, plain or uniform, and `noise-limited` when
     /// noise of the forces keeps that rate from the `certified` that was asked
-    /// for. [`StoppingBar::above_target`] then has the reason.
+    /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
+    /// when the integral over the bend was begun and could not be finished, so the
+    /// bar of the rate does not hold what the bend does.
     pub status: &'static str,
     /// The value to use, and why.
     pub recommended: Option<Recommendation>,
@@ -496,6 +498,8 @@ pub struct RateRecord {
 /// `status` of a row with a rate that noise of the forces keeps from the
 /// `certified` that was asked for.
 const NOISE_LIMITED: &str = "noise-limited";
+/// `status` of a row with a rate that leaves out an unknown effect of the bend.
+const BEND_UNFINISHED: &str = "bend-unfinished";
 
 /// What noise of the forces keeps from the accuracy `asked`, and the way out.
 fn too_noisy(size: f64, allowed: f64, asked: &str) -> String {

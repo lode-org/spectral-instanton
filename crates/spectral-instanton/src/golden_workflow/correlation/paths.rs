@@ -30,6 +30,11 @@ const NEAR: [f64; 2] = [0.02, 0.05];
 /// Newton steps at the first temperature and at the later ones.
 const NEWTON: [usize; 2] = [25, 6];
 
+/// First step from a time at which the trace converges to the path, as a part of `beta`, and most
+/// steps, of which each is twice as long as the one before.
+const FIRST_STEP: f64 = 0.01;
+const OUTWARD_STEPS: usize = 40;
+
 /// A path with the same energy on both surfaces at its hop, in the coordinates of the surfaces.
 pub(in super::super) struct QuadraticPath {
     /// Time on the product.
@@ -84,26 +89,47 @@ impl Correlation {
                  the trace over them diverges at every time",
             )
         })?;
-        let [low, high] = [-self.beta, 2.0 * self.beta].map(|end| bisect(inside, end, converges));
         // The slope of the action with `s` is the gap between the surfaces at the hopping point.
-        // The logarithm of `C` is convex at every scale of the action, so the gap falls. At an
-        // end where only the fluctuations are singular the action is finite, and the gap can
-        // keep its sign up to there.
+        // The logarithm of `C` is convex at every scale of the action, so the gap falls, and its
+        // sign tells on which side the path is.
         let gap = |s: f64| self.hop(s).map(|hop| self.gap(&hop));
-        for (end, sign) in [(low, 1.0), (high, -1.0)] {
-            let left = gap(end)?;
-            if left * sign <= 0.0 {
+        let side = 1.0_f64.copysign(gap(inside)?);
+        let mut near = inside;
+        let mut step = side * FIRST_STEP * self.beta;
+        for _ in 0..OUTWARD_STEPS {
+            let mut far = near + step;
+            let ends = !converges(far);
+            if ends {
+                far = bisect(near, far, converges);
+            }
+            // Far outside the sums of stiff vibrations vanish to rounding.
+            let Ok(left) = gap(far) else {
+                step *= 0.5;
+                continue;
+            };
+            if left * side <= 0.0 {
+                let time = bisect(near, far, |s| gap(s).is_ok_and(|gap| gap * side > 0.0));
+                return Ok(self.whole(time, self.hop(time)?, false));
+            }
+            // At an end where only the fluctuations are singular the action is finite, and the gap
+            // can keep its sign up to there.
+            if ends {
                 return Err(SiError::runtime(format!(
                     "the harmonic surfaces have no instanton at this temperature: the trace over \
                      them diverges from a product time of {:.3} thermal times on, and until there \
                      the energies at the hop differ by at least {:.2} k_B T",
-                    end / self.beta,
+                    far / self.beta,
                     left.abs() * self.beta
                 )));
             }
+            near = far;
+            step *= 2.0;
         }
-        let time = bisect(low, high, |s| gap(s).is_ok_and(|gap| gap > 0.0));
-        Ok(self.whole(time, self.hop(time)?, false))
+        Err(SiError::runtime(format!(
+            "the harmonic surfaces have no instanton at this temperature: the energies at the hop \
+             do not meet up to a product time of {:.3} thermal times",
+            near / self.beta
+        )))
     }
 
     /// The path from the crossing at a high temperature, at the temperature of the rate. `None`

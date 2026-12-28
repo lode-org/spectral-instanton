@@ -904,6 +904,30 @@ mod tests {
         assert!(surfaces(2.0).convergent_path().is_ok());
     }
 
+    /// Between equal springs the trace converges at every time. The path can take longer than one
+    /// thermal time, and far outside the equations of stiff springs are singular to rounding.
+    #[test]
+    fn the_path_between_equal_springs_is_found_at_any_time() {
+        for (beta, part) in [(2.0, -1.2), (5.0, 3.0), (80.0, -0.05), (80.0, -0.2)] {
+            let time: f64 = part * beta;
+            let tanh = |time: f64| (0.5 * time).tanh();
+            let slopes = [1.0, 2.0];
+            let [reactant, product] = [tanh(beta - time), tanh(time)];
+            let hop = -(slopes[0] * reactant + slopes[1] * product) / (reactant + product);
+            let surfaces = [
+                (0.0, &slopes[..1], &[1.0][..]),
+                (-hop, &slopes[1..], &[1.0][..]),
+            ];
+            let correlation = Correlation::new(surfaces, beta).unwrap();
+            let path = correlation.convergent_path().unwrap();
+            assert!(
+                (path.time / time - 1.0).abs() < 1e-6,
+                "{part}: {}",
+                path.time
+            );
+        }
+    }
+
     /// The sums vanish at `s = -0.223_859`, see the test of the first singularity. The path is
     /// closer to it than the largest step of the second derivative.
     #[test]

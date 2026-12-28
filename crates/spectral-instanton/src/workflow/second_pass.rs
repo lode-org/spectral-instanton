@@ -190,11 +190,17 @@ pub(super) fn add<P: Pes>(
         let (rate, evaluations) = counted(pes, monitor, |pes| {
             let mut anchor = |pes: &mut _| {
                 let known = close.get_or_insert_with(|| {
-                    let start = (warmest.as_ref().or(start)).ok_or_else(|| {
-                        "no orbit leads to the path that serves both passes".to_string()
-                    })?;
-                    Anchor::new(pes, system, hessian, start.beta, &start.orbit, &second)
-                        .map_err(|error| error.to_string())
+                    let mut known =
+                        Err("no orbit leads to the path that serves both passes".to_string());
+                    for start in warmest.iter().chain(&coldest) {
+                        known =
+                            Anchor::new(pes, system, hessian, start.beta, &start.orbit, &second)
+                                .map_err(|error| error.to_string());
+                        if known.is_ok() {
+                            break;
+                        }
+                    }
+                    known
                 });
                 known.clone().map_err(SiError::runtime)
             };

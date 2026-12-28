@@ -61,10 +61,15 @@ const NEWTON: usize = 60;
 /// in the rate.
 const END_WEIGHT: f64 = 1.0e-4;
 /// `β/β_c` from which the rate over both passes comes from the path at that temperature.
-/// Below, it comes from the one at [`ANCHOR`], which is known at that to [`ANCHOR_CLOSE`]
-/// after so many rounds.
-const OWN_PATH_FROM: f64 = 1.35;
+/// Below, it comes from the one at this ratio, which is known at that to [`ANCHOR_CLOSE`]
+/// after so many rounds. Where that is not found, a row down to [`LEAST_OWN_PATH`] still
+/// tries its own.
 const ANCHOR: f64 = 1.35;
+const LEAST_OWN_PATH: f64 = 1.1;
+/// A second path closer to the crossover. The rate is the mean over both from there on,
+/// and half their difference is in the bar: it shows how far one path fixes the rates at
+/// other temperatures.
+const CLOSER_ANCHOR: f64 = 1.2;
 const ANCHOR_CLOSE: f64 = 0.01;
 const ANCHOR_ROUNDS: usize = 8;
 /// Error of `ln κ` for the choice of the straight line between the passes as `y`. A
@@ -101,7 +106,7 @@ const ON_FLOOR: f64 = 0.3;
 const ON_SADDLE: f64 = 0.03;
 const LEVEL: f64 = 1.0e-6;
 /// Energy, in hartree, below which a place counts as on the floor.
-const NO_ENERGY: f64 = 1.0e-9;
+const NO_ENERGY: f64 = 1.0e-8;
 /// Least curvature across the way that counts, in units of that along it at the saddle.
 const SOFTEST: f64 = 0.02;
 /// Difference in energy below which two passes are images of each other, in hartree.
@@ -936,13 +941,18 @@ fn shoulder<P: Pes>(
         let nodes: Vec<f64> = (0..AROUND)
             .map(|i| AROUND_REACH * (2.0 * i as f64 / (AROUND - 1) as f64 - 1.0))
             .collect();
-        let mut found = Vec::new();
-        for t in &nodes {
-            let y = (0.5 + t) * length;
-            let z = found
-                .last()
-                .map_or(vec![0.0; width], |on: &OnFloor| on.z.clone());
-            found.push(floor.at(pes, y, z, ON_SADDLE)?.ok_or_else(lost)?);
+        // From the middle, which is on the floor and has the Hessian, to both ends.
+        let mut found: Vec<OnFloor> = Vec::new();
+        for i in (0..=AROUND / 2).rev().chain(AROUND / 2 + 1..AROUND) {
+            let near = if i < AROUND / 2 {
+                found.first()
+            } else {
+                found.last()
+            };
+            let z = near.map_or(vec![0.0; width], |on| on.z.clone());
+            let y = (0.5 + nodes[i]) * length;
+            let on = floor.at(pes, y, z, ON_SADDLE)?.ok_or_else(lost)?;
+            found.insert(if i < AROUND / 2 { 0 } else { found.len() }, on);
         }
         if found.iter().any(|on| !on.barrier) {
             return Err(SiError::runtime(
@@ -2151,6 +2161,7 @@ fn sides(table: &Table, here: &Variation, step: usize, length: f64) -> [f64; 2] 
 #[derive(Clone, Debug)]
 pub(crate) struct Anchor {
     family: CrossoverFamily,
+    closer: Option<CrossoverFamily>,
 }
 
 impl Anchor {
@@ -2159,25 +2170,62 @@ impl Anchor {
         pes: &mut P,
         system: &ColdSystem<'_>,
         hessian: &[f64],
-        mut beta: f64,
+        beta: f64,
         orbit: &Orbit,
         second: &Pass,
     ) -> Result<Self, SiError> {
         let frame = Frame::new(system, &second.x)?;
+        let mut path = |ratio: f64| Self::path(pes, system, &frame, hessian, beta, orbit, ratio);
+        Ok(Self {
+            family: path(ANCHOR)?,
+            closer: path(CLOSER_ANCHOR).ok(),
+        })
+    }
+
+    fn path<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        frame: &Frame,
+        hessian: &[f64],
+        mut beta: f64,
+        orbit: &Orbit,
+        ratio: f64,
+    ) -> Result<CrossoverFamily, SiError> {
         for _ in 0..ANCHOR_ROUNDS {
-            let solver = Solver::new(system, &frame, hessian, beta)?;
+            let solver = Solver::new(system, frame, hessian, beta)?;
             let (still, asked) = solver.at_rest(pes)?;
-            let wanted = ANCHOR * still.beta_c;
+            let wanted = ratio * still.beta_c;
             if (wanted / beta - 1.0).abs() < ANCHOR_CLOSE {
                 let found = solver.shared(pes, &still, asked, orbit)?;
-                let family = CrossoverFamily::of_one(found.own, still.beta_c);
-                return Ok(Self { family });
+                return Ok(CrossoverFamily::of_one(found.own, still.beta_c));
             }
             beta = wanted;
         }
         Err(SiError::runtime(
             "the crossover of the path that serves both passes was not found",
         ))
+    }
+
+    /// `ln κ` over the path at rest at this `β/β_c`, with its numerical and its model error.
+    fn rate(&self, ratio: f64) -> Result<[f64; 3], SiError> {
+        let of = |family: &CrossoverFamily| {
+            let beta = ratio * family.beta_c;
+            family.uniform(beta).or_else(|_| family.bounded(beta))
+        };
+        let rate = of(&self.family)?;
+        let [mut ln_kappa, numerical, mut model] = [
+            rate.ln_kappa,
+            rate.bar.numerical,
+            rate.bar.total() - rate.bar.numerical,
+        ];
+        if let Some(closer) = self.closer.as_ref().and_then(|closer| of(closer).ok()) {
+            let part = 0.5 * ((ANCHOR - ratio) / (ANCHOR - CLOSER_ANCHOR)).clamp(0.0, 1.0);
+            let change = closer.ln_kappa - ln_kappa;
+            let other = closer.bar.total() - closer.bar.numerical;
+            ln_kappa += part * change;
+            model += part * ((other - model) + change.abs());
+        }
+        Ok([ln_kappa, numerical, model])
     }
 }
 
@@ -2206,14 +2254,20 @@ pub(crate) fn shared_rate<P: Pes>(
     let solver = Solver::new(system, &frame, hessian, beta)?;
     let (still, asked) = solver.at_rest(pes)?;
     let ratio = beta / still.beta_c;
-    if ratio < OWN_PATH_FROM {
-        let family = anchor(pes)?.family;
-        let beta = ratio * family.beta_c;
-        let rate = family.uniform(beta).or_else(|_| family.bounded(beta))?;
+    let close = if ratio < ANCHOR {
+        match anchor(pes) {
+            Err(error) if ratio < LEAST_OWN_PATH || orbit.is_none() => return Err(error),
+            known => known.ok(),
+        }
+    } else {
+        None
+    };
+    if let Some(anchor) = close {
+        let [ln_kappa, numerical, model] = anchor.rate(ratio)?;
         return Ok(Shared {
-            ln_kappa: still.level + rate.ln_kappa,
-            numerical: rate.bar.numerical,
-            model: rate.bar.total() - rate.bar.numerical,
+            ln_kappa: still.level + ln_kappa,
+            numerical,
+            model,
             hessians: asked,
             second_side: still.second_side,
             ridge: still.ridge,

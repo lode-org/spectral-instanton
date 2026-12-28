@@ -974,6 +974,9 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
     }
 }
 
+/// Bar from which the rate over two passes gives way to that of the orbit if both agree.
+const WIDE_BAR: f64 = 1.0;
+
 /// Next to a second pass or a shoulder the orbit does not have the rate, and the one over
 /// both takes its place, by its share. Where that place or that rate was not found,
 /// nothing measures how far the rate of the orbit is off.
@@ -1003,6 +1006,21 @@ fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
         Some(bar) => own.map(|own| share * own + rest * bar),
         None => own.map(|own| own + rest * gap.abs()),
     };
+    // Where the rate over both is known badly, and says no more than that the one of the
+    // orbit is right within its own smaller bar.
+    if let (Some(wide), Some(narrow)) = (bar, best.bar) {
+        if wide > WIDE_BAR && narrow < wide && (share * gap).abs() <= narrow {
+            return Recommendation {
+                reason: format!(
+                    "{}. The potential has a second pass or a shoulder next to the saddle, and the \
+                     rate over both agrees within this bar and has a larger one ({:.2} \u{b1} {wide:.2})",
+                    best.reason,
+                    ln_kappa + rest * gap,
+                ),
+                ..best
+            };
+        }
+    }
     let part = if rest > 0.0 {
         format!(", and has a share of {share:.2} here because that place is not flat for this temperature")
     } else {

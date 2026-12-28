@@ -31,6 +31,7 @@ use super::fixed_energy::{
 use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
 };
+use super::miss::Miss;
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
 use super::on_line::{Moved, OntoLine};
@@ -700,6 +701,8 @@ struct Solved {
     /// The factor of the rate or of the density of states has it already, and `error` too.
     near_line: NearLine,
     path: LobattoGoldenRate,
+    /// `None` where the harmonic surfaces say nothing about the rate, and for a fixed energy.
+    miss: Option<Miss>,
     check: Check,
     excess: Excess,
 }
@@ -881,6 +884,9 @@ struct QuadraticCheck {
     /// apart.
     falls_apart: bool,
     integral: Integral,
+    /// Logarithm of the integral to the first time where the function has died out, where the
+    /// whole integral is missing or depends on its end.
+    log_first_pass: Option<f64>,
     leading: Leading,
     reactant_bends_down: bool,
 }
@@ -935,6 +941,19 @@ impl QuadraticCheck {
 
     fn returns(&self) -> bool {
         self.returned.is_some_and(|share| share > DOUBTFUL_RETURN)
+    }
+
+    /// The ratio of [`Self::log_ratio_to_exact`], or that to the first pass where it is missing.
+    fn miss(&self) -> Miss {
+        let whole = self.log_ratio_to_exact();
+        let first = || {
+            let known = self.log_first_pass.filter(|_| !self.reactant_bends_down);
+            known.map(|first| self.leading.log_integral - first)
+        };
+        Miss {
+            log_ratio: whole.or_else(first),
+            of_first_pass: whole.is_none(),
+        }
     }
 
     /// The integral over the time divided by its leading order. `None` when the function
@@ -2112,6 +2131,12 @@ impl Molecule {
                     let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
                     // The crossing follows below, where its bend is known.
                     let of_bend = near_line.reactant.unwrap_or_default();
+                    let check = channel.check(&path, beta, coupling, &mut cost);
+                    let mut miss = channel.miss(&check);
+                    if self.engines.is_none() {
+                        miss = miss.map(Miss::require_rate).transpose()?;
+                    }
+                    let open = miss.map_or(0.0, Miss::log_error);
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
                     Ok(Solved {
                         log: path.log_rate_times_zr - partition.log - per_second + extra_turn
@@ -2119,7 +2144,7 @@ impl Molecule {
                         error: path
                             .error
                             .total()
-                            .map(|error| error + errors + self.partition_noise(beta))
+                            .map(|error| error + errors + self.partition_noise(beta) + open)
                             .filter(|error| error.is_finite()),
                         noise,
                         beta,
@@ -2130,7 +2155,8 @@ impl Molecule {
                         log_time_factor: None,
                         passages: Passages::Averaged,
                         near_line,
-                        check: channel.check(&path, beta, coupling, &mut cost),
+                        miss,
+                        check,
                         excess,
                         path,
                     })
@@ -2218,6 +2244,7 @@ impl Molecule {
                     "approximate"
                 }
                 Some(_) if open_bends(&solved).is_some() => "approximate",
+                Some(_) if misses(&solved) => "approximate",
                 Some(_) if self.is_doubtful(1.0, beta) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) => "ok",
@@ -2491,6 +2518,7 @@ impl Molecule {
                     log_time_factor: flux.log_time_factor,
                     passages: Passages::Averaged,
                     near_line,
+                    miss: None,
                     check: channel.check(&flux.path, flux.at.beta, coupling, &mut cost),
                     excess,
                     path: flux.path,
@@ -2911,6 +2939,17 @@ impl Molecule {
                 exp_certified(ratio)
             ));
         }
+        let first_pass = factors()
+            .filter_map(|solved| solved.miss.filter(|miss| miss.of_first_pass)?.log_ratio)
+            .max_by(furthest)
+            .filter(|ratio| ratio.abs() > ln_certified(FAR_FROM_EXACT));
+        if let Some(ratio) = first_pass {
+            warnings.push(format!(
+                "on the harmonic surfaces the instanton is {:.2} times the first pass of the \
+                 integral over the time",
+                exp_certified(ratio)
+            ));
+        }
         let mut unknown = false;
         let mut only_quadratic = false;
         let mut other: Option<(f64, &OtherCrossing)> = None;
@@ -3180,6 +3219,13 @@ fn no_exact_result() -> NoResult {
         "no-exact-result",
         "the exact golden-rule rate is known for the models only, not for a molecule",
     )
+}
+
+/// Whether the error with what an instanton misses is above a factor of 2.
+fn misses(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+    let far = |error: f64| error > valence::LARGEST_ERROR;
+    let mut solved = solved.iter().flatten().flatten();
+    solved.any(|own| own.miss.is_some() && own.error.is_some_and(far))
 }
 
 /// Whether a path is not the lowest one, and the product rests above the reactant.
@@ -4918,6 +4964,17 @@ impl<'a> Channel<'a> {
         Some(distance(path.orbit.hop(), &self.molecule.crossing))
     }
 
+    /// What the harmonic surfaces of the crossing point say about the rate. `None` for two atoms,
+    /// and when only one of the two structures is linear, because the harmonic surface of the
+    /// other one then has another number of bends.
+    fn miss(&self, check: &Check) -> Option<Miss> {
+        let [reactant, crossing] = self.moments.map(|moment| moment.is_some());
+        if self.molecule.elements.len() < 3 || reactant != crossing {
+            return None;
+        }
+        check.quadratic.as_ref().map(QuadraticCheck::miss)
+    }
+
     /// Compares the instanton with the integral over the real time on the quadratic surfaces.
     fn check(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64, cost: &mut Cost) -> Check {
         let held = self.held(beta, cost);
@@ -4943,10 +5000,13 @@ impl<'a> Channel<'a> {
                 let time = leading.product_time;
                 let behaviour = correlation.behaviour(time);
                 let returned = behaviour.as_ref().and_then(|behaviour| behaviour.returned);
+                let comes_back = returned.is_some_and(|share| share > DOUBTFUL_RETURN);
+                let of_path = behaviour.as_ref();
+                let open = of_path.filter(|own| comes_back || own.log_integral.is_none());
                 QuadraticCheck {
+                    log_first_pass: open.and_then(|_| correlation.log_first_pass(time)),
                     returned,
-                    falls_apart: returned.is_some_and(|share| share > DOUBTFUL_RETURN)
-                        && falls_apart(),
+                    falls_apart: comes_back && falls_apart(),
                     integral: match behaviour {
                         Some(behaviour) => Integral::OfPath(behaviour.log_integral),
                         None => self
@@ -7132,6 +7192,7 @@ mod tests {
                 log_time_factor: None,
                 passages: Passages::Averaged,
                 near_line: NearLine::default(),
+                miss: None,
                 check: channel.check(&path, beta, 1e-4, &mut Cost::default()),
                 excess: Excess::Small(0.0),
                 path,

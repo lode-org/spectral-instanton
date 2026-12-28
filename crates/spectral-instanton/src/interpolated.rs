@@ -137,7 +137,9 @@ fn converged<P: Pes>(
     options: &mut ColdOptions<'_>,
     mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
-    let session = RefCell::new(Session::new(pes, system.masses));
+    // One type for every surface, so that the solver is compiled once for them.
+    let mut surface: &mut dyn Pes = pes;
+    let session = RefCell::new(Session::new(&mut surface, system.masses));
     let mut previous: Option<f64> = None;
     let mut refusal: Option<SiError> = None;
     let mut searched = options.curvature;

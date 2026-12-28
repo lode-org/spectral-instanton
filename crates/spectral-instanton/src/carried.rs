@@ -721,7 +721,7 @@ fn invariant_directions(
 /// generator `L` and centre `c`. Only the orthogonal complement of those
 /// columns is asked of the surface. The rigid columns inherit the computed
 /// gradient's error, which the surface does not report.
-pub(crate) fn invariant_hessian<P: Pes>(
+pub(crate) fn invariant_hessian<P: Pes + ?Sized>(
     pes: &mut P,
     x: &[f64],
     gradient: &[f64],

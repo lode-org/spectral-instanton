@@ -119,7 +119,7 @@ Null on a refused row and where the bend is not integrated. Without =bend_integr
 | =integrated.ln_kappa=               | The rate integrated over the bend. It is the returned =ln_kappa= of a =bend-integrated= row.                                                             |
 | =integrated.bar.total=              | The sum of the parts below.                                                                                                                              |
 | =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to, with the error of its products.                                                       |
-| =integrated.bar.beads=              | Estimate: the change when the beads are doubled.                                                                                                         |
+| =integrated.bar.beads=              | Estimate: the change when the beads are doubled, and what noise in the forces leaves open in the rings.                                                  |
 | =integrated.bar.radial=             | Estimate: the change between two orders of the radial quadrature.                                                                                        |
 | =integrated.bar.angular=            | Estimate: the change between one and two directions of the bend.                                                                                         |
 | =integrated.bar.cut=                | Estimate: the integral beyond the largest bend, in the direction that falls most slowly.                                                                 |
@@ -145,7 +145,7 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =integrated.ln_kappa=               | The rate integrated over the rotation. It is the returned =ln_kappa= of a =rotation-integrated= row.                                                                  |
 | =integrated.bar.total=              | The sum of the parts below.                                                                                                                                           |
 | =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to, with the error of its products.                                                                                                    |
-| =integrated.bar.beads=              | Estimate: the change when the beads are doubled.                                                                                                                      |
+| =integrated.bar.beads=              | Estimate: the change when the beads are doubled, and what noise in the forces leaves open in the rings.                                                               |
 | =integrated.bar.angle=              | Estimate: the change when the angles are doubled.                                                                                                                     |
 | =integrated.bar.coordinate=         | Estimate: the change when the angle is averaged over the orbit with other weights. It shows part of what the Gaussian treatment of the other modes leaves out.        |
 | =integrated.bar.winding=            | Estimate: the share of the paths that turn once around the circle, for a free turn. The integral leaves them out.                                                     |

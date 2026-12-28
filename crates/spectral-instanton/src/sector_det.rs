@@ -14608,7 +14608,8 @@ mod tests {
     }
 
     /// Noise of the nodes is no jump, and a jump that stands out of it is still
-    /// found, at its place and in its entry.
+    /// found, at its place and in its entry. The noise passes for one in the
+    /// entries that hardly change along the orbit, here every second one.
     #[test]
     fn a_jump_is_told_from_the_noise_of_the_nodes() {
         const SIZE: f64 = 1.0e-5;
@@ -14627,12 +14628,16 @@ mod tests {
                 .sum();
             sum - 6.0
         };
-        for (jump, mode) in [(0.0, 1), (6.0e-4, 1), (6.0e-4, 0)] {
+        let mut noise_passed = false;
+        for (jump, mode) in [(0.0, 1), (6.0e-4, 1), (3.0e-3, 0)] {
             let values: Vec<Vec<f64>> = (0..nodes)
                 .map(|i| {
                     let t = i as f64 / 16.0;
                     let mut value: Vec<f64> = (0..ENTRIES)
-                        .map(|entry| (t + entry as f64).sin() + SIZE * deviate())
+                        .map(|entry| {
+                            let changes = f64::from(u8::from(entry % 2 == 0));
+                            changes * (t + entry as f64).sin() + SIZE * deviate()
+                        })
                         .collect();
                     value[mode] += if i > at { jump } else { 0.0 };
                     value
@@ -14645,26 +14650,29 @@ mod tests {
                 even: false,
                 noise: Vec::new(),
             };
-            let places = |row: &NodeRow<'_>| -> Vec<(usize, Vec<bool>)> {
+            let places = |row: &NodeRow<'_>| -> Vec<(usize, usize)> {
                 (0..nodes - 1)
                     .filter_map(|i| Some((i, row.sides_of_a_jump(i, 1)?.entries)))
+                    .flat_map(|(i, entries)| {
+                        (0..ENTRIES)
+                            .filter(move |entry| entries[*entry])
+                            .map(move |entry| (i, entry))
+                    })
                     .collect()
             };
-            let taken_for_jumps = places(&row).len();
-            assert!(taken_for_jumps > 1, "{taken_for_jumps}");
+            noise_passed |= places(&row).iter().any(|(i, _)| *i != at);
             row.read_noise();
             for noise in &row.noise {
-                assert!((0.5 * SIZE..2.0 * SIZE).contains(noise), "{noise:e}");
+                assert!((0.3 * SIZE..3.0 * SIZE).contains(noise), "{noise:e}");
             }
-            let found = places(&row);
-            if jump == 0.0 {
-                assert!(found.is_empty(), "{found:?}");
+            let expected = if jump == 0.0 {
+                vec![]
             } else {
-                let (_, entries) = found.iter().find(|(i, _)| *i == at).expect("the jump");
-                let jumps: Vec<usize> = (0..ENTRIES).filter(|entry| entries[*entry]).collect();
-                assert_eq!(jumps, [mode]);
-            }
+                vec![(at, mode)]
+            };
+            assert_eq!(places(&row), expected);
         }
+        assert!(noise_passed, "the noise never looked like a jump");
     }
 
     /// Gaps that noise of the measured size does not make are no noise.

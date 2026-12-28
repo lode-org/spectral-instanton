@@ -45,6 +45,7 @@ fn sparse<R: Pes, P: Pes>(
         nearby,
         1e-12,
         &mut refused,
+        true,
     );
     found.unwrap()
 }
@@ -205,6 +206,7 @@ fn a_nearly_free_split_does_not_change_the_rate() {
                 &mut nearby,
                 3e-6,
                 &mut RefusedPaths::default(),
+                true,
             );
             let what = format!("beta {beta} from {start}");
             curvatures.push(full.tau_curvature.abs());

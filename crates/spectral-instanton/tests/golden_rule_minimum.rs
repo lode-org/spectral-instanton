@@ -219,7 +219,7 @@ fn the_error_holds_the_noise_of_the_forces() {
             "ln_cumulative_probability",
             "ln_error",
             1e-6,
-            3,
+            12,
         ),
     ] {
         let row = |level: f64, seed: u64| {

@@ -67,9 +67,9 @@ pub struct EnergyRecord {
     pub ln_cumulative_probability: Option<f64>,
     /// Estimated distance of `ln k(E)` from the exact golden-rule rate over smooth densities of
     /// states: the errors of the equations, the logarithm of `time_integral_factor`, and what
-    /// steepest descent leaves of `N(E)` and of the density of states. The smooth density of a
-    /// molecule is exact for harmonic vibrations, and its distance from the one of steepest descent
-    /// takes the place of that. Two atoms with engines have the density of their real bond. That
+    /// steepest descent leaves of `N(E)`, also with the whole integral, and of the density of
+    /// states. The smooth density of a molecule is exact for harmonic vibrations, and its distance
+    /// from the one of steepest descent takes the place of that. Two atoms with engines have the density of their real bond. That
     /// the vibrations of a larger molecule are not harmonic is not in the error. `None` when one of
     /// them is not known. The separate levels of a small molecule are not in it, see
     /// `level_scatter`.
@@ -205,16 +205,23 @@ pub(super) struct Flux {
     /// Its errors leave out those of the Hessians, which finer elements do not make smaller.
     pub at: AtEnergy,
     pub path: LobattoGoldenRate,
-    /// Logarithm of [`EnergyRecord::time_integral_factor`].
-    pub log_time_factor: Option<f64>,
+    /// The same as `at` with the whole integral over the time of the hop.
+    whole: Option<AtEnergy>,
     /// Largest error of `ln k` from the Hessians between the points where they are known.
     of_hessians: f64,
 }
 
 impl Flux {
-    /// Estimated distance of the logarithm from the exact one.
+    /// Logarithm of [`EnergyRecord::time_integral_factor`].
+    pub fn log_time_factor(&self) -> Option<f64> {
+        Some(self.whole?.log - self.at.log)
+    }
+
+    /// Estimated distance of the logarithm from the exact one. The whole integral depends on the
+    /// temperature in another way than the instanton, and steepest descent can leave more of it.
     pub fn error(&self) -> Option<f64> {
-        let error = self.total_error() + self.at.remainder + self.log_time_factor?.abs();
+        let remainder = self.at.remainder.max(self.whole?.remainder);
+        let error = self.total_error() + remainder + self.log_time_factor()?.abs();
         Some(error).filter(|error| error.is_finite())
     }
 
@@ -640,7 +647,7 @@ pub(super) fn flux(
             Ok(Flux {
                 at,
                 path,
-                log_time_factor: log_time_factor(model, &at, &paths.borrow(), coupling),
+                whole: with_whole_integral(model, &at, &paths.borrow(), coupling),
                 of_hessians: of_hessians.get(),
             })
         });
@@ -671,20 +678,20 @@ fn sampled(paths: &[(f64, LobattoGoldenRate)], beta: f64) -> Option<&LobattoGold
         .map(|(_, path)| path)
 }
 
-/// The change of `ln N(E)` when each of its thermal instantons gets the whole integral over the
-/// time of the hop. `paths` are those of the samples.
-fn log_time_factor(
+/// `N(E)` when each of its thermal instantons gets the whole integral over the time of the hop.
+/// `paths` are those of the samples.
+fn with_whole_integral(
     model: &(impl ThermalPaths + ?Sized),
     at: &AtEnergy,
     paths: &[(f64, LobattoGoldenRate)],
     coupling: f64,
-) -> Option<f64> {
+) -> Option<AtEnergy> {
     let betas = at.betas();
     let mut factors = betas;
     for (factor, beta) in factors.iter_mut().zip(betas) {
         *factor = model.log_time_factor(sampled(paths, beta)?, beta, coupling)?;
     }
-    Some(at.log_with(factors)? - at.log)
+    at.with(factors)
 }
 
 /// `ln k` in inverse seconds from `ln N` and the density of states: `k = N / (2 pi hbar rho)`.
@@ -782,9 +789,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
             .and_then(Flux::error)
             .map(|error| error + density.map_or(0.0, |density| density.error + density.remainder)),
         level_scatter: None,
-        time_integral_factor: flux
-            .and_then(|flux| flux.log_time_factor)
-            .map(exp_certified),
+        time_integral_factor: flux.and_then(Flux::log_time_factor).map(exp_certified),
         noise_bar: None,
         next_order,
         reactant_next_order,
@@ -1041,6 +1046,24 @@ mod tests {
                 "{energy}: {found} and {exact}"
             );
         }
+    }
+
+    /// A factor of the whole integral that changes with the temperature adds to what steepest
+    /// descent leaves, and the error has to hold that too.
+    #[test]
+    fn the_error_has_what_is_left_of_the_whole_integral() {
+        let bath = SpinBoson::debye(12, 40.0 * KCAL_MOL, 2.278e-3, 10.0 * KCAL_MOL).unwrap();
+        let energy = 10.0 * KCAL_MOL;
+        let start = FixedEnergy::start(&bath, energy).unwrap();
+        let level = bath.surface_energy(energy);
+        let mut flux = flux(&bath, level, start, 5e-5, &mut Cost::default()).unwrap();
+        let bent = |beta: f64| 20.0 * ln_certified(beta / flux.at.beta).powi(4);
+        let whole = flux.at.with(flux.at.betas().map(bent)).unwrap();
+        assert!(whole.remainder > 3.0 * flux.at.remainder, "{whole:?}");
+        flux.whole = Some(whole);
+        let error = flux.error().unwrap();
+        let expected = whole.remainder + flux.log_time_factor().unwrap().abs();
+        assert!(error >= expected, "{error} {expected}");
     }
 
     /// The exact thermal rate of the bath has the same descent as the instanton, so only the

@@ -1538,7 +1538,7 @@ impl Molecule {
                     next_order: Some(flux.at.next_order),
                     remainder: flux.at.remainder,
                     widths: Some(above / flux.at.spread),
-                    log_time_factor: flux.log_time_factor,
+                    log_time_factor: flux.log_time_factor(),
                     check: channel.check(&flux.path, flux.at.beta, &mut cost),
                     excess,
                     path: flux.path,

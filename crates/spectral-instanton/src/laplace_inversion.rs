@@ -149,18 +149,15 @@ impl AtEnergy {
         std::array::from_fn(|j| self.interval.place(j))
     }
 
-    /// `ln f(E)` with `F` multiplied by a factor that changes little over the interval.
-    /// `log_factors` are its logarithms at [`Self::betas`].
-    pub fn log_with(&self, log_factors: [f64; INTERVALS + 1]) -> Option<f64> {
-        let values: Vec<f64> = (self.values.iter().zip(log_factors))
-            .map(|(value, factor)| value + factor)
-            .collect();
-        let fine = Interpolant::new(self.interval, self.energy, &values, INTERVALS);
-        let minimum = fine.minimum(1.0)?;
-        let smooth = Interpolant::new(self.interval, self.energy, &values, SMOOTH_DEGREE);
-        let next_order = smooth.next_order(minimum).min(0.0);
-        let log = fine.leading(minimum).ok()? + next_order;
-        log.is_finite().then_some(log)
+    /// The transform of `F` multiplied by a factor that changes little over the interval.
+    /// `log_factors` are its logarithms at [`Self::betas`], without an error.
+    pub fn with(&self, log_factors: [f64; INTERVALS + 1]) -> Option<Self> {
+        let samples = std::array::from_fn(|j| ThermalLog {
+            log: self.values[j] + log_factors[j],
+            error: 0.0,
+        });
+        let found = descend(self.interval, self.energy, &samples).ok()?;
+        found.log.is_finite().then_some(found)
     }
 
     /// Standard error of `log` when each sample has an independent error with the standard
@@ -692,9 +689,9 @@ mod tests {
             })
         })
         .unwrap();
-        let log = got.log_with(got.betas().map(|beta| -beta.ln())).unwrap();
+        let log = got.with(got.betas().map(|beta| -beta.ln())).unwrap().log;
         assert!((log - (64.0_f64 / 720.0).ln()).abs() < 1e-3, "{log}");
-        assert!((got.log_with([0.0; INTERVALS + 1]).unwrap() - got.log).abs() < 1e-12);
+        assert!((got.with([0.0; INTERVALS + 1]).unwrap().log - got.log).abs() < 1e-12);
     }
 
     /// Independent errors of the samples scatter the result as [`AtEnergy::noise`] says.

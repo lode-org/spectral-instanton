@@ -29,6 +29,7 @@ use super::lowest_levels::{LowestLevels, Misfit, SharpLevel, SmoothPart, Thermal
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::reach::{ReachRecord, Vibrations};
 use super::turning::{Frame, Turning};
+use super::valence::{self, point_behind, vibrations_without_point, Behind, Doubted};
 use super::{
     instanton, instanton_within, is_normal, joined, start_share, GoldenRecord, ThermalPaths,
     FAR_FROM_EXACT, FINE_ENOUGH, INVERSE_CM, INVERTED_SHARE, KCAL_MOL, START_SHARE,
@@ -57,7 +58,7 @@ use crate::potlibc::states::{Part, PotlibcStates, SecondOrder, StatesReader};
 use crate::potlibc::{PotlibcStatesConfig, SurfaceCharge};
 use crate::spectral::{molecule_is_linear, ExternalMotion};
 use crate::state_count::{log_smooth_density, Bond, Rotation, Rotor};
-use crate::units::KB_HARTREE;
+use crate::units::{BOHR_TO_ANGSTROM, KB_HARTREE};
 use crate::RgpotGate;
 use crate::workflow::saddle::{self, Target};
 use crate::workflow::{
@@ -127,6 +128,10 @@ const SHORT_COOLING: f64 = 2.0;
 const SHORT_COOLING_STEPS: i32 = 5;
 /// Largest difference of the Hessians of one state from two sources, by the largest entry.
 const SAME_CURVATURE: f64 = 1e-3;
+/// Largest slope in hartree/bohr along the seam at the lowest crossing of two engines.
+const LOWEST_CROSSING: f64 = 5e-6;
+/// Largest number of steps to it.
+const CROSSING_STEPS: usize = 10;
 /// Largest energy of the reactant geometry above the harmonic minimum of a quadratic surface.
 const LARGEST_DEPTH: f64 = 1.0 * KCAL_MOL;
 /// Largest difference of the two energies at a crossing point over `k_B T` in a classical rate.
@@ -497,6 +502,7 @@ impl Pes for EngineSide<'_> {
 }
 
 /// One state to second order at one geometry, in Cartesian coordinates.
+#[derive(Clone, Debug)]
 pub(super) struct State {
     pub energy: f64,
     pub gradient: Vec<f64>,
@@ -557,6 +563,9 @@ pub struct MoleculeSummary {
     /// The minimum of the reactant, where it is not the geometry of the file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum: Option<StationaryPoint>,
+    /// The lowest crossing, where it is not the geometry of the files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crossing: Option<StationaryPoint>,
     /// Vibrations of the reactant minimum as wavenumbers.
     pub reactant_frequencies_cm1: Vec<f64>,
     /// Energy of the reactant at the crossing point above the minimum.
@@ -796,6 +805,104 @@ struct Total {
     unknown_error: bool,
 }
 
+/// What is known about a structure that has to be the minimum of the reactant or the lowest
+/// crossing.
+enum Found {
+    /// It is there, or an engine shows how far it is from there.
+    There,
+    /// The point behind the structure of a file, from the gradients and the Hessians of the file.
+    Behind {
+        behind: Behind,
+        point: StationaryPoint,
+    },
+    /// The structure of a file is not the point, and the file does not show where that is. It can
+    /// show how much its vibrations may be wrong.
+    Hidden(Option<Doubted>),
+}
+
+impl Found {
+    /// The point behind the structure `x` of a file, which `x` and `states` become.
+    fn of_file(
+        elements: &[String],
+        x: &mut Vec<f64>,
+        states: &mut [State],
+        masses: &[f64],
+    ) -> Result<Self, SiError> {
+        if valence::is_there(states, masses) {
+            return Ok(Self::There);
+        }
+        let Some(behind) = point_behind(elements, x, states, masses)? else {
+            let vibrations = vibrations_without_point(elements, x, states, masses)?;
+            return Ok(Self::Hidden(vibrations));
+        };
+        let point = StationaryPoint {
+            moved_angstrom: behind.moved * BOHR_TO_ANGSTROM,
+            energy_change_hartree: behind.states[0].energy - states[0].energy,
+            gradient_hartree_per_bohr: valence::slope_left(states, masses),
+            coordinates_angstrom: (behind.coordinates.chunks_exact(3))
+                .map(|atom| [0, 1, 2].map(|axis| atom[axis] * BOHR_TO_ANGSTROM))
+                .collect(),
+            forces: 0,
+            hvps: 0,
+        };
+        x.clone_from(&behind.coordinates);
+        states.clone_from_slice(&behind.states);
+        Ok(Self::Behind { behind, point })
+    }
+
+    /// Error of the logarithm of the rate, infinite where it is not known.
+    fn log_error(&self, beta: f64) -> f64 {
+        match self {
+            Self::There => 0.0,
+            Self::Behind { behind, .. } => behind.vibrations.log_error(beta),
+            Self::Hidden(Some(vibrations)) => vibrations.log_error(beta),
+            Self::Hidden(None) => f64::INFINITY,
+        }
+    }
+
+    fn point(&self) -> Option<&StationaryPoint> {
+        match self {
+            Self::Behind { point, .. } => Some(point),
+            _ => None,
+        }
+    }
+
+    /// What to do where the structure `name` of a file leaves the rate uncertain.
+    fn warning(&self, name: &str, place: &str, beta: f64) -> Option<String> {
+        let error = self.log_error(beta);
+        let what = match self {
+            Self::Behind { point, .. } if error > ln_certified(DOUBTFUL_FACTOR) => format!(
+                "the structure of {name} is not optimized well enough: {place} is {:.3} angstrom \
+                 away, and what the gradients and the Hessians of the files leave open there can \
+                 change the rate by a factor of {:.1}",
+                point.moved_angstrom,
+                exp_certified(error)
+            ),
+            Self::Hidden(vibrations) => {
+                let known = match vibrations {
+                    Some(_) => format!(
+                        "the rate has the vibrations of the structure and can be wrong by a factor \
+                         of {:.1}",
+                        exp_certified(error)
+                    ),
+                    None => {
+                        "no error of the rate can be given and the rate is not confirmed".into()
+                    }
+                };
+                format!(
+                    "the structure of {name} is not {place}, and the gradients and the Hessians of \
+                     the files do not show where that is, so {known}"
+                )
+            }
+            _ => return None,
+        };
+        Some(format!(
+            "{what}. Optimize it with a tighter threshold and calculate the files there, or use \
+             engines"
+        ))
+    }
+}
+
 /// A molecule with the energies of both states from the minimum of the reactant.
 pub(super) struct Molecule {
     elements: Vec<String>,
@@ -817,6 +924,8 @@ pub(super) struct Molecule {
     source: Option<StatesSource>,
     /// What to know about a geometry that is almost linear.
     almost_linear: Option<String>,
+    /// The minimum of the reactant and the crossing point.
+    found: [Found; 2],
 }
 
 struct Engines {
@@ -828,6 +937,8 @@ struct Engines {
     /// The minimum where it is not the geometry of the file, and what noise leaves of the way
     /// to it.
     minimum: Option<StationaryPoint>,
+    /// The way from the crossing point of the file to the lowest one.
+    crossing: Option<StationaryPoint>,
     left: saddle::Left,
     /// `None` for an engine that knows no second way to a product, and the refusal of a call
     /// that only the measurement needs.
@@ -847,6 +958,7 @@ impl Engines {
             coupling: None,
             zero,
             minimum: None,
+            crossing: None,
             left: saddle::Left::default(),
             noise: Ok(None),
             product: OnceCell::new(),
@@ -986,6 +1098,69 @@ fn relaxed_reactant(
     Ok((Some(point), found.x, search.left))
 }
 
+/// The lowest crossing next to `file` with the way to it, its geometry and the states there. It
+/// is the point of the file where the slope along the seam does not get smaller.
+///
+/// The path finds its own way through the crossing. The rate of classical motion and the harmonic
+/// surfaces that check the path belong to the lowest point.
+fn lowest_crossing(
+    engines: &[RefCell<EngineGate>; 2],
+    elements: &[String],
+    file: &[f64],
+    masses: &[f64],
+) -> Result<(Option<StationaryPoint>, Vec<f64>, [State; 2]), SiError> {
+    let at = |x: &[f64]| -> Result<[State; 2], SiError> {
+        Ok([
+            State::of_engine(&engines[0], x)?,
+            State::of_engine(&engines[1], x)?,
+        ])
+    };
+    let calls = || -> u64 { engines.iter().map(|engine| engine.borrow().calls()).sum() };
+    let given = at(file)?;
+    let slope = valence::slope_left(&given, masses);
+    let off = valence::left(&given, masses);
+    if off <= LOWEST_CROSSING {
+        return Ok((None, file.to_vec(), given));
+    }
+    let before = calls();
+    let (mut x, mut states) = (file.to_vec(), given.to_vec());
+    let mut best = (off, None);
+    for _ in 0..CROSSING_STEPS {
+        let Some(behind) = point_behind(elements, &x, &states, masses)? else {
+            break;
+        };
+        (x, states) = (behind.coordinates, behind.states);
+        for (state, engine) in states.iter_mut().zip(engines) {
+            (state.energy, state.gradient) = engine.borrow_mut().settled(&x)?;
+        }
+        let left = valence::left(&states, masses);
+        let nearer = left < 0.5 * best.0;
+        if nearer {
+            best = (left, Some(x.clone()));
+        }
+        if !nearer || left <= LOWEST_CROSSING {
+            break;
+        }
+    }
+    let Some(x) = best.1 else {
+        return Ok((None, file.to_vec(), given));
+    };
+    let states = at(&x)?;
+    let apart = x.chunks_exact(3).zip(file.chunks_exact(3));
+    let apart = apart.map(|(a, b)| blue_norm2(&[a[0] - b[0], a[1] - b[1], a[2] - b[2]]));
+    let point = StationaryPoint {
+        moved_angstrom: apart.fold(0.0, f64::max) * BOHR_TO_ANGSTROM,
+        energy_change_hartree: states[0].energy - given[0].energy,
+        gradient_hartree_per_bohr: slope,
+        coordinates_angstrom: (x.chunks_exact(3))
+            .map(|atom| [0, 1, 2].map(|axis| atom[axis] * BOHR_TO_ANGSTROM))
+            .collect(),
+        forces: calls() - before,
+        hvps: 0,
+    };
+    Ok((Some(point), x, states))
+}
+
 impl Well {
     /// Curvature of the softest vibration in mass-weighted coordinates, and a push of the atoms
     /// along it.
@@ -1061,13 +1236,15 @@ impl Molecule {
                 let (moved, bottom, left) =
                     relaxed_reactant(&states[0], &minimum.coordinates_bohr, &masses)?;
                 let well = State::of_engine(&states[0], &bottom)?;
-                let at_crossing = |engine| State::of_engine(engine, &crossing.coordinates_bohr);
-                let crossed = [at_crossing(&states[0])?, at_crossing(&states[1])?];
+                let given = &crossing.coordinates_bohr;
+                let (lowest, at_crossing, crossed) =
+                    lowest_crossing(&states, &crossing.symbols, given, &masses)?;
                 let zero = well.energy;
-                let noise = EngineNoise::measure(&states, &bottom, &crossing.coordinates_bohr);
                 let first_calls = force_calls(&reactant.1)? + force_calls(&product.1)?;
+                let noise = EngineNoise::measure(&states, &bottom, &at_crossing);
                 let engines = Engines {
                     minimum: moved,
+                    crossing: lowest,
                     left,
                     noise,
                     ..Engines::new(states, zero, first_calls)
@@ -1075,7 +1252,7 @@ impl Molecule {
                 Self::new(
                     masses_amu,
                     (minimum.symbols, bottom, well),
-                    (crossing.symbols, crossing.coordinates_bohr, crossed),
+                    (crossing.symbols, at_crossing, crossed),
                     Some(engines),
                 )
             }
@@ -1087,7 +1264,7 @@ impl Molecule {
             } => {
                 let mut minimum = SurfacePoint::read(minimum)?;
                 let mut reactant = SurfacePoint::read(reactant)?;
-                let mut product = SurfacePoint::read(product)?;
+                let product = SurfacePoint::read(product)?;
                 if reactant.elements != product.elements
                     || distance(&reactant.coordinates_bohr, &product.coordinates_bohr) > SAME_POINT
                 {
@@ -1098,15 +1275,33 @@ impl Molecule {
                 if masses_amu.len() != minimum.elements.len() {
                     return Err(mass_count());
                 }
-                straighten(&mut minimum.coordinates_bohr)?;
-                straighten(&mut reactant.coordinates_bohr)?;
-                let (depth, _) = height_of_minimum(
-                    &minimum.coordinates_bohr,
-                    &minimum.gradient_hartree_bohr,
-                    &minimum.hessian_hartree_bohr2,
-                    &coordinate_masses(masses_amu),
-                    true,
-                )?;
+                let masses = coordinate_masses(masses_amu);
+                let mut well = [State::of_point(minimum.clone())];
+                let mut crossed = [reactant.clone(), product].map(State::of_point);
+                let crossing = &mut reactant.coordinates_bohr;
+                if crossing_height_kcal_mol.is_some() {
+                    crossed[1].energy = crossed[0].energy;
+                }
+                let elements = &minimum.elements;
+                let found = [
+                    Found::of_file(elements, &mut minimum.coordinates_bohr, &mut well, &masses)?,
+                    Found::of_file(elements, crossing, &mut crossed, &masses)?,
+                ];
+                let [mut well] = well;
+                let depth = match found[0].point() {
+                    Some(point) => -point.energy_change_hartree,
+                    None => {
+                        let (depth, _) = height_of_minimum(
+                            &minimum.coordinates_bohr,
+                            &well.gradient,
+                            &well.hessian,
+                            &masses,
+                            true,
+                        )?;
+                        well.energy -= depth;
+                        depth
+                    }
+                };
                 if depth.abs() > LARGEST_DEPTH {
                     return Err(SiError::value(format!(
                         "the geometry of the reactant is {:.2} kcal/mol above the minimum of its \
@@ -1115,11 +1310,10 @@ impl Molecule {
                         LARGEST_DEPTH / KCAL_MOL
                     )));
                 }
-                minimum.energy_hartree -= depth;
-                let in_files = (reactant.energy_hartree - minimum.energy_hartree) / KCAL_MOL;
+                let in_files = (crossed[0].energy - well.energy) / KCAL_MOL;
                 if let Some(height) = crossing_height_kcal_mol {
-                    let energy = minimum.energy_hartree + height * KCAL_MOL;
-                    (reactant.energy_hartree, product.energy_hartree) = (energy, energy);
+                    let energy = well.energy + height * KCAL_MOL;
+                    crossed.iter_mut().for_each(|state| state.energy = energy);
                 } else if in_files <= 0.0 {
                     return Err(SiError::value(format!(
                         "the crossing point is {in_files:.2} kcal/mol above the minimum of the \
@@ -1131,15 +1325,16 @@ impl Molecule {
                     (
                         minimum.elements.clone(),
                         minimum.coordinates_bohr.clone(),
-                        State::of_point(minimum),
+                        well,
                     ),
                     (
                         reactant.elements.clone(),
                         reactant.coordinates_bohr.clone(),
-                        [reactant, product].map(State::of_point),
+                        crossed,
                     ),
                     None,
                 )
+                .map(|molecule| Self { found, ..molecule })
             }
         }
     }
@@ -1239,6 +1434,7 @@ impl Molecule {
             crossings,
             rotates: false,
             source: None,
+            found: [Found::There, Found::There],
         };
         // The frequencies do not depend on the temperature.
         let (partition, _) = reactant_partition(&molecule.well(), &masses, 1.0, 1.0, true)?;
@@ -1284,10 +1480,16 @@ impl Molecule {
 
     pub fn summary(&self) -> MoleculeSummary {
         let [reactant, product] = [0, 1].map(|state| self.crossed[state].energy);
+        let engines = self.engines.as_ref();
         MoleculeSummary {
             elements: self.elements.clone(),
             masses_amu: self.masses_amu.clone(),
-            minimum: (self.engines.as_ref()).and_then(|engines| engines.minimum.clone()),
+            minimum: (self.found[0].point())
+                .or(engines.and_then(|engines| engines.minimum.as_ref()))
+                .cloned(),
+            crossing: (self.found[1].point())
+                .or(engines.and_then(|engines| engines.crossing.as_ref()))
+                .cloned(),
             reactant_frequencies_cm1: self.frequencies.iter().map(|w| w / INVERSE_CM).collect(),
             crossing_height_kcal_mol: reactant / KCAL_MOL,
             crossing_gap_kcal_mol: (product - reactant) / KCAL_MOL,
@@ -1308,10 +1510,11 @@ impl Molecule {
 
     /// Error of the logarithm of the rate from the minimum of an engine, or the refusal of a
     /// geometry that is not the minimum at this temperature. The energy of a quadratic surface
-    /// is already the one of its minimum.
+    /// is already the one of its minimum, and the error is that of the vibrations there and at the
+    /// crossing point.
     fn minimum_error(&self, beta: f64) -> Result<f64, SiError> {
         let Some(engines) = &self.engines else {
-            return Ok(0.0);
+            return Ok(self.file_error(beta));
         };
         let State {
             gradient, hessian, ..
@@ -1319,6 +1522,22 @@ impl Molecule {
         let masses = coordinate_masses(&self.masses_amu);
         minimum_offset(&self.minimum, gradient, hessian, &masses, beta, true)?;
         engines.left.error(beta)
+    }
+
+    /// Error of the logarithm of the rate from structures of files that are not optimized well,
+    /// infinite where the points behind them are not known.
+    fn file_error(&self, beta: f64) -> f64 {
+        self.found.iter().map(|found| found.log_error(beta)).sum()
+    }
+
+    /// Whether the structures of the files make the rate only approximate.
+    fn is_doubtful(&self, power: f64, beta: f64) -> bool {
+        let error = power * self.file_error(beta);
+        let hidden = self
+            .found
+            .iter()
+            .any(|found| matches!(found, Found::Hidden(_)));
+        hidden || error > valence::LARGEST_ERROR
     }
 
     /// Why the noise of the engines is not known.
@@ -1567,6 +1786,7 @@ impl Molecule {
                 Some(total) if total.unknown_error => "approximate",
                 Some(_) if reach.as_ref().is_some_and(|reach| reach.approximate) => "approximate",
                 Some(_) if comes_back(&solved) => "approximate",
+                Some(_) if self.is_doubtful(1.0, beta) => "approximate",
                 Some(_) => "ok",
             },
             integral_over_leading: None,
@@ -1794,7 +2014,8 @@ impl Molecule {
             found.and_then(|_| density.as_ref().and_then(|density| density.next_order));
         let settled = (density.as_ref())
             .is_none_or(|one| one.error.is_finite() && settles(one.remainder))
-            && (solved.iter().flatten().flatten()).all(|one| settles(one.remainder));
+            && (solved.iter().flatten().flatten()).all(|one| settles(one.remainder))
+            && (solved.iter().flatten().flatten()).all(|one| !self.is_doubtful(2.0, one.beta));
         // The coldest path has the narrowest window.
         let coldest = (solved.iter().flatten().flatten()).map(|one| one.beta);
         let width = 1.0 / coldest.fold(0.0, f64::max);
@@ -2078,6 +2299,13 @@ impl Molecule {
         let quadratic = || checks().filter_map(|check| check.quadratic.as_ref());
         let factors = || solved.iter().flatten().flatten();
         let mut warnings = Vec::new();
+        let coldest = factors().map(|solved| solved.beta).fold(0.0, f64::max);
+        warnings.extend(self.found[0].warning("the reactant", "its minimum", coldest));
+        warnings.extend(self.found[1].warning(
+            "the crossing point",
+            "the lowest crossing",
+            coldest,
+        ));
         if total.unknown_error {
             warnings.push(match self.unmeasured_noise() {
                 Some(error) => format!(
@@ -3699,6 +3927,63 @@ mod tests {
             engines.states[1] = RefCell::new(RgpotGate::new(surface));
         }
         molecule
+    }
+
+    /// The search starts at the shipped crossing point with every atom moved a little.
+    #[test]
+    fn engines_go_to_the_lowest_crossing_next_to_the_file() {
+        let engines = [false, true].map(|product| {
+            let surface: EngineEval = Box::new(move |x: &[f64]| Ok(springs(x, product)));
+            RefCell::new(RgpotGate::new(surface))
+        });
+        let masses = coordinate_masses(&[14.003_074, LIGHT, LIGHT, LIGHT]);
+        let shipped = shipped("reactant");
+        let search = |x: &[f64]| lowest_crossing(&engines, &shipped.elements, x, &masses).unwrap();
+        let (none, lowest, states) = search(&shipped.coordinates_bohr);
+        assert!(none.is_none());
+        assert_eq!(lowest, shipped.coordinates_bohr);
+        let mut loose = shipped.coordinates_bohr.clone();
+        for (i, value) in loose.iter_mut().enumerate() {
+            *value += 0.02 * (7.0 * i as f64).sin();
+        }
+        let (point, x, found) = search(&loose);
+        let point = point.unwrap();
+        assert!(valence::slope_left(&found, &masses) <= LOWEST_CROSSING);
+        assert!((found[0].energy - found[1].energy).abs() < 1e-8);
+        assert!((found[0].energy - states[0].energy).abs() < 1e-7);
+        assert!(point.forces > 0 && (0.001..0.05).contains(&point.moved_angstrom));
+        let apart = |x: &[f64], j: usize| blue_norm2(&[0, 1, 2].map(|k| x[3 * j + k] - x[k]));
+        assert!((1..4).all(|j| (apart(&x, j) - apart(&lowest, j)).abs() < 1e-3));
+
+        // Beside the seam, where no slope along it is left but the energies differ.
+        let normal: Vec<f64> = (states[0].gradient.iter().zip(&states[1].gradient))
+            .map(|(a, b)| b - a)
+            .collect();
+        let mut beside = lowest.clone();
+        let step = 0.01 / blue_norm2(&normal);
+        beside
+            .iter_mut()
+            .zip(&normal)
+            .for_each(|(x, n)| *x += step * n);
+        let mut slope = f64::INFINITY;
+        for _ in 0..2000 {
+            let at = |i: usize| State::of_engine(&engines[i], &beside).unwrap();
+            let given = [at(0), at(1)];
+            slope = valence::slope_left(&given, &masses);
+            assert!((given[0].energy - given[1].energy).abs() > 1e-5);
+            if slope <= LOWEST_CROSSING {
+                break;
+            }
+            let share = valence::seam_share(&given, &masses);
+            let force = (given[0].gradient.iter()).zip(&given[1].gradient);
+            let force = force.map(|(a, b)| (1.0 - share) * a + share * b);
+            beside.iter_mut().zip(force).for_each(|(x, f)| *x -= f);
+        }
+        assert!(slope <= LOWEST_CROSSING, "{slope:e}");
+        let (point, _, found) = search(&beside);
+        assert!((found[0].energy - found[1].energy).abs() < 1e-8);
+        assert!((found[0].energy - states[0].energy).abs() < 1e-7);
+        assert!(point.is_some());
     }
 
     #[test]

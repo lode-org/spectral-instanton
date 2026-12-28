@@ -27,6 +27,7 @@ mod noise;
 mod reach;
 mod real_time;
 mod turning;
+mod valence;
 
 use std::fs;
 use std::path::Path;

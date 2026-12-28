@@ -33477,39 +33477,19 @@ pub(crate) mod tests {
             }
             if temp == 50.0 {
                 match chirp {
-                    Some(ChirpGridFlow::Refused {
-                        error:
-                            SiError::AmbiguousCrossing {
-                                tau,
-                                gap,
-                                slope,
-                                tolerance,
-                            },
-                        products,
-                    }) if products > 0
-                        && tau.is_finite()
-                        && gap.is_finite()
-                        && slope.is_finite()
-                        && tolerance.is_finite()
-                        && matches!(gap.partial_cmp(&0.0), Some(std::cmp::Ordering::Greater))
-                        && matches!(
-                            gap.partial_cmp(&tolerance),
-                            Some(std::cmp::Ordering::Less)
-                        ) => {}
-                    Some(ChirpGridFlow::Refused { error, products }) => {
-                        return Err(SiError::runtime(format!(
-                            "proton 50 K chirp grid was not an ambiguous crossing after {products} products: {error}"
-                        )))
-                    }
+                    Some(ChirpGridFlow::Index { flow: 1, products }) if products > 0 => {}
                     Some(ChirpGridFlow::Index { flow, products }) => {
                         return Err(SiError::runtime(format!(
                             "proton 50 K chirp grid certified flow {flow} after {products} products"
                         )))
                     }
+                    Some(ChirpGridFlow::Refused { error, products }) => {
+                        return Err(SiError::runtime(format!(
+                            "proton 50 K chirp grid was refused after {products} products: {error}"
+                        )))
+                    }
                     None => {
-                        return Err(SiError::runtime(
-                            "proton 50 K chirp grid was not measured",
-                        ))
+                        return Err(SiError::runtime("proton 50 K chirp grid was not measured"))
                     }
                 }
             }

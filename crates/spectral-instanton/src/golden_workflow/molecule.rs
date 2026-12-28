@@ -2220,10 +2220,16 @@ impl Molecule {
     }
 }
 
-/// Largest return of the correlation function among the channels of a row.
+/// Largest return of the correlation function among the channels of a row, or `None` when one
+/// of them comes back by an unknown share.
 fn largest_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<f64> {
-    let solved = solved.iter().flatten().flatten();
-    solved.filter_map(Solved::returned).max_by(f64::total_cmp)
+    let channels = || solved.iter().flatten().flatten();
+    if channels().any(|channel| channel.comes_back() && channel.returned().is_none()) {
+        return None;
+    }
+    channels()
+        .filter_map(Solved::returned)
+        .max_by(f64::total_cmp)
 }
 
 /// Whether so much comes back in one of the channels that the first pass is no rate.

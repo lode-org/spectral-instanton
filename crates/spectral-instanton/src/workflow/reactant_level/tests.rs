@@ -227,3 +227,14 @@ fn a_mode_that_turns_soft_beside_the_barrier_has_a_warning() {
     );
     assert!(warning.contains("The bar has 0.40"), "{warning}");
 }
+
+#[test]
+fn a_soft_mode_names_no_part_of_a_bar_that_is_missing() {
+    let mut open = energies(-0.3, 0.45, true);
+    open.soft = 0.4;
+    let mut row = row(0.9);
+    row.recommended.as_mut().expect("rate").bar = None;
+    apply(&mut row, &mut LevelSummary::default(), open, 0.0, true);
+    let warning = row.warning.expect("a soft mode");
+    assert!(warning.ends_with("so it can be too high"), "{warning}");
+}

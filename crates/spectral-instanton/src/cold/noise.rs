@@ -29,9 +29,10 @@ const NOISE_LEFT: f64 = 0.7;
 /// leaves less.
 const UNRESOLVED_LEFT: f64 = 0.4;
 
-/// Most that a finer grid shows of noise. More of it is a narrow part of the
-/// surface that the coarse grid had missed.
-const NOISE_SHOWN: f64 = 2.0;
+/// Most that a finer grid shows of noise. NWChem ends some of its geometries
+/// much closer than others, and showed up to 3.9 with H + H2. A narrow part of
+/// the surface that the coarse grid had missed shows 27 and more.
+const NOISE_SHOWN: f64 = 5.0;
 
 /// Largest residual, in units of what [`path_noise`] leaves in one, that noise
 /// is asked about. The error of a self-consistent field is alike at neighbouring
@@ -241,6 +242,9 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             allowed: size * asked.unwrap_or_else(crate::hill::action_tolerance) / share,
             target,
         };
+        if asked.is_none() && found.allowed >= size {
+            return Ok(false);
+        }
         if asked.is_none() || !(target <= LARGEST_TARGET) {
             known.times += 1;
             if known.times == PATIENCE {
@@ -394,6 +398,27 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
         assert!(noisy.gradients < 10_000, "{}", noisy.gradients);
+    }
+
+    /// Noise that its own target allows refuses no certified search.
+    #[test]
+    fn a_strict_search_names_only_noise_above_what_it_allows() {
+        let strict = || ColdOptions {
+            certify: CertifyOptions {
+                strict: true,
+                ..CertifyOptions::default()
+            },
+            ..ColdOptions::default()
+        };
+        for size in [1.0e-16, 1.0e-14, 1.0e-13, 1.0e-12, 1.0e-11] {
+            match rate(&mut NoisyForces::new(size, 1), 150.0, strict()) {
+                Err(SiError::ForceNoise { noise, allowed, .. }) => {
+                    assert!(allowed < noise, "{size:e}: {allowed:e} {noise:e}");
+                }
+                Ok(rate) => assert_eq!(rate.force_noise, None, "{size:e}"),
+                Err(_) => {}
+            }
+        }
     }
 
     /// A bend that noise of the forces leaves in a linear molecule is no

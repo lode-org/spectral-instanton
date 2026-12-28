@@ -200,6 +200,9 @@ pub(crate) struct LowerRate {
     pub limit_error: f64,
     /// Whether `ln_rate` is the limit and a change from it, so that it moves with the limit.
     pub follows_limit: bool,
+    /// By how much the coupling raises `ln k` of the particles that cross by heat, times their
+    /// share.
+    pub thermal_rise: f64,
     /// `beta / beta_c`.
     pub crossover_ratio: f64,
     /// Barrier over `k_B T`, without zero-point energies.
@@ -228,6 +231,14 @@ impl Method {
             Self::SoftMode => "barrier-top",
             Self::Limit => "from-limit",
         }
+    }
+}
+
+impl LowerRate {
+    /// The part of the growth of `ln k` with the coupling that comes from particles that cross
+    /// by heat.
+    pub fn thermal_growth(&self) -> f64 {
+        self.thermal_rise.min(self.ln_rate - self.limit).max(0.0)
     }
 }
 
@@ -609,6 +620,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             limit,
             limit_error,
             follows_limit: true,
+            thermal_rise: weight * rise,
             crossover_ratio: ratio,
             barrier,
         };

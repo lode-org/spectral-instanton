@@ -43,7 +43,7 @@ use rgmin::continuation::{
 };
 use rgsafemath_core::{
     acos_certified, atan2_certified, cospi_certified, exp_certified, ln_certified,
-    log_sum_exp_certified,
+    log_sum_exp_certified, sinpi_certified,
 };
 
 use crate::bend::{beside, cosines_of, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
@@ -51,6 +51,7 @@ use crate::linalg::dot;
 use crate::cbe_ring::{Factor, Sector};
 use crate::dual::Dual;
 use crate::error::SiError;
+use crate::harmonics::half_turns;
 use crate::orbit_file::CosineOrbit;
 use crate::pes::Pes;
 use crate::quad::gauss_jacobi_rule;
@@ -59,10 +60,15 @@ use crate::{linalg, spectral, ColdOptions, ColdRate, ColdSystem, KB_DEFAULT};
 
 /// Smallest distance in bohr of a turning atom from the axis.
 const OFF_AXIS: f64 = 0.3;
-/// Displacement in bohr of the geometry on which an exchange of atoms is
-/// tested, and the largest energy change in hartree that counts as none.
+/// Displacement in bohr of the geometries on which an exchange of atoms is
+/// tested.
 const EXCHANGE_STEP: f64 = 0.05;
-const EXCHANGE_ENERGY: f64 = 1e-9;
+/// Energy change under an exchange that counts as none, in units of `k_B T`.
+const EXCHANGE_ENERGY: f64 = 1e-3;
+/// Geometries on which a larger change is asked for again, and how far apart
+/// they are in bohr.
+const EXCHANGE_NEARBY: usize = 8;
+const EXCHANGE_SHIFT: f64 = 1e-3;
 /// `1/3` of the change under a doubling is left of an error in `1/n²`.
 const RICHARDSON: f64 = 1.0 / 3.0;
 
@@ -260,6 +266,7 @@ impl Turn {
         rotation: &Rotation,
         pes: &mut P,
         system: &ColdSystem<'_>,
+        beta: f64,
     ) -> Result<Self, SiError> {
         let atoms = system.masses.len() / 3;
         let Rotation { axis, rotor, frame } = rotation;
@@ -293,7 +300,10 @@ impl Turn {
             Ok(out)
         };
         let (turning, fixed) = (azimuths(rotor)?, azimuths(frame)?);
-        let folds = [fold(&turning, pes, system)?, fold(&fixed, pes, system)?];
+        let folds = [
+            fold(&turning, *axis, pes, system, beta)?,
+            fold(&fixed, *axis, pes, system, beta)?,
+        ];
         let mut pairs = Vec::new();
         for &f in frame {
             for &r in rotor {
@@ -343,23 +353,28 @@ impl Turn {
 
     /// Turn the rotor of one geometry by `angle` about its axis.
     fn turned(&self, x: &mut [f64], angle: f64) {
-        let at = |i: usize| [x[3 * i], x[3 * i + 1], x[3 * i + 2]];
-        let (a, b) = (at(self.axis[0]), at(self.axis[1]));
-        let g = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let length = dot(&g, &g).sqrt();
-        let u = g.map(|v| v / length);
-        let (s, c) = angle.sin_cos();
-        for &atom in &self.rotor {
-            let p = at_offset(x, atom, b);
-            let along = dot(&p, &u);
-            let across = [
-                u[1] * p[2] - u[2] * p[1],
-                u[2] * p[0] - u[0] * p[2],
-                u[0] * p[1] - u[1] * p[0],
-            ];
-            for i in 0..3 {
-                x[3 * atom + i] = b[i] + c * p[i] + s * across[i] + (1.0 - c) * along * u[i];
-            }
+        turn_atoms(x, self.axis, self.rotor.iter().copied(), angle);
+    }
+}
+
+/// Turn `atoms` of one geometry by `angle` about `axis`.
+fn turn_atoms(x: &mut [f64], axis: [usize; 2], atoms: impl Iterator<Item = usize>, angle: f64) {
+    let at = |i: usize| [x[3 * i], x[3 * i + 1], x[3 * i + 2]];
+    let (a, b) = (at(axis[0]), at(axis[1]));
+    let g = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let length = dot(&g, &g).sqrt();
+    let u = g.map(|v| v / length);
+    let (s, c) = angle.sin_cos();
+    for atom in atoms {
+        let p = at_offset(x, atom, b);
+        let along = dot(&p, &u);
+        let across = [
+            u[1] * p[2] - u[2] * p[1],
+            u[2] * p[0] - u[0] * p[2],
+            u[0] * p[1] - u[1] * p[0],
+        ];
+        for i in 0..3 {
+            x[3 * atom + i] = b[i] + c * p[i] + s * across[i] + (1.0 - c) * along * u[i];
         }
     }
 }
@@ -408,20 +423,16 @@ fn greatest_common_divisor(a: usize, b: usize) -> usize {
 /// Largest `k` for which a turn of the group by `2π/k` only exchanges atoms
 /// that the masses and the surface do not tell apart. `group` is sorted by
 /// angle.
+///
+/// The surface is asked with the group as it is and turned to both sides.
 fn fold<P: Pes>(
     group: &[(f64, usize)],
+    axis: [usize; 2],
     pes: &mut P,
     system: &ColdSystem<'_>,
+    beta: f64,
 ) -> Result<usize, SiError> {
     let m = group.len();
-    let d = system.masses.len();
-    let moved: Vec<f64> = system
-        .x_ts
-        .iter()
-        .enumerate()
-        .map(|(i, x)| x + EXCHANGE_STEP * (1.0 + 2.3 * i as f64).sin())
-        .collect();
-    let mut energy = None;
     for k in (2..=m).rev().filter(|k| m.is_multiple_of(*k)) {
         let shift = m / k;
         let exchange = |i: usize| (group[i].1, group[(i + shift) % m]);
@@ -435,21 +446,78 @@ fn fold<P: Pes>(
         if !lands {
             continue;
         }
-        let mut exchanged = moved.clone();
-        for i in 0..m {
-            let (from, (_, to)) = exchange(i);
-            exchanged[3 * to..3 * to + 3].copy_from_slice(&moved[3 * from..3 * from + 3]);
+        let pairs: Vec<(usize, usize)> = (0..m)
+            .map(|i| {
+                let (from, (_, to)) = exchange(i);
+                (from, to)
+            })
+            .collect();
+        let mut unlike = false;
+        for side in [0.0, 1.0, -1.0] {
+            let mut x = system.x_ts.to_vec();
+            let atoms = group.iter().map(|&(_, atom)| atom);
+            turn_atoms(&mut x, axis, atoms, side * 0.5 * PI / m as f64);
+            for (i, x) in x.iter_mut().enumerate() {
+                *x += EXCHANGE_STEP * sinpi_certified(half_turns(1.0 + 2.3 * i as f64));
+            }
+            if tells_apart(&x, &pairs, pes, beta)? {
+                unlike = true;
+                break;
+            }
         }
-        let before = match energy {
-            Some(value) => value,
-            None => *energy.insert(pes.try_evaluate(&moved, 1, d, 0)?.energy[0]),
-        };
-        let after = pes.try_evaluate(&exchanged, 1, d, 0)?.energy[0];
-        if (after - before).abs() < EXCHANGE_ENERGY {
+        if !unlike {
             return Ok(k);
         }
     }
     Ok(1)
+}
+
+/// Whether the energy near `x` depends on which atom of each of `pairs` is
+/// where.
+///
+/// Noise in the energies changes them too. A difference between unlike atoms is
+/// smooth, so it has one sign and nearly one size on geometries close to each
+/// other. Noise has not.
+fn tells_apart<P: Pes>(
+    x: &[f64],
+    pairs: &[(usize, usize)],
+    pes: &mut P,
+    beta: f64,
+) -> Result<bool, SiError> {
+    let mut energy = |x: &[f64]| match pes.try_evaluate(x, 1, x.len(), 0)?.energy.first() {
+        Some(value) if value.is_finite() => Ok(*value),
+        _ => Err(SiError::runtime(
+            "the surface returned no finite energy where two atoms of the rotation were exchanged",
+        )),
+    };
+    let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+    for point in 0..EXCHANGE_NEARBY {
+        let mut moved = x.to_vec();
+        for (i, v) in moved.iter_mut().enumerate() {
+            *v += EXCHANGE_SHIFT * sinpi_certified(half_turns(point as f64 * (1.0 + i as f64)));
+        }
+        let mut exchanged = moved.clone();
+        for &(from, to) in pairs {
+            exchanged[3 * to..3 * to + 3].copy_from_slice(&moved[3 * from..3 * from + 3]);
+        }
+        // An engine that starts from its last answer favours the second of two
+        // points. The order alternates, so that this has no one sign.
+        let change = if point % 2 == 0 {
+            let before = energy(&moved)?;
+            energy(&exchanged)? - before
+        } else {
+            energy(&exchanged)? - energy(&moved)?
+        };
+        if point == 0 && beta * change.abs() < EXCHANGE_ENERGY {
+            return Ok(false);
+        }
+        (least, most) = (least.min(change), most.max(change));
+        // `least` and `most` have one sign and differ by less than twofold.
+        if !((least > 0.0 && least > 0.5 * most) || (most < 0.0 && most < 0.5 * least)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A ring that is stationary at a fixed angle.
@@ -964,7 +1032,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         ));
     }
     let beta = 1.0 / (KB_DEFAULT * temperature);
-    let turn = Turn::new(rotation, pes, system)?;
+    let turn = Turn::new(rotation, pes, system, beta)?;
     let stiffest = {
         let mut saddle = Ring::new(pes, system, beta, 1);
         let y: Vec<f64> = system
@@ -1178,7 +1246,7 @@ mod tests {
             molecule: true,
             periodic: false,
         };
-        let turn = Turn::new(&rotation, &mut Pairs, &system).expect("turn");
+        let turn = Turn::new(&rotation, &mut Pairs, &system, 1e3).expect("turn");
         assert_eq!(turn.symmetry, 3);
         assert!(turn.jet(&rest, 0.0).0.abs() < 1e-14);
         for angle in [0.4, 2.0 * PI / 3.0, -2.5, 6.0] {
@@ -1206,5 +1274,90 @@ mod tests {
                 assert!((hessian[j * 18 + i] - hessian[i * 18 + j]).abs() < 1e-12);
             }
         }
+    }
+
+    /// Repulsion of three atoms from a fourth, times `scale`. The first of the
+    /// three repels by `share` more, and the sum carries `noise` hartree.
+    struct Repulsion {
+        scale: f64,
+        share: f64,
+        noise: f64,
+    }
+
+    impl Pes for Repulsion {
+        fn evaluate(&mut self, x: &[f64], n: usize, _: usize, _: u8) -> PesDeriv {
+            assert_eq!(n, 1);
+            let distance = |i: usize| {
+                let gap: [f64; 3] = [0, 1, 2].map(|k| x[3 * i + k] - x[15 + k]);
+                dot(&gap, &gap).sqrt()
+            };
+            let sum = (1.0 + self.share) / distance(2) + 1.0 / distance(3) + 1.0 / distance(4);
+            let order: f64 = (x.iter().enumerate())
+                .map(|(i, v)| (1.0 + i as f64).sqrt() * v)
+                .sum();
+            PesDeriv {
+                energy: vec![1e-2 * self.scale * sum + self.noise * (1e6 * order).sin()],
+                gradient: None,
+                hessian: None,
+            }
+        }
+    }
+
+    #[test]
+    fn equal_atoms_are_told_from_unlike_ones_under_noise_and_in_every_unit() {
+        let mut rest = vec![0.0, 0.0, 0.0, 0.0, 0.0, 4.0];
+        for k in 0..3 {
+            let (s, c) = (2.0 * PI / 3.0 * k as f64).sin_cos();
+            rest.extend([1.9 * c, 1.9 * s, -0.7]);
+        }
+        rest.extend([1.8 * 0.5, 1.8 * 0.75_f64.sqrt(), 4.4]);
+        let masses = [1837.0; 18];
+        let rotation = Rotation {
+            axis: [0, 1],
+            rotor: vec![2, 3, 4],
+            frame: vec![5],
+        };
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &rest,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let symmetry = |scale: f64, share: f64, noise: f64, beta: f64| {
+            let mut pes = Repulsion {
+                scale,
+                share,
+                noise,
+            };
+            Turn::new(&rotation, &mut pes, &system, beta).map(|turn| turn.symmetry)
+        };
+        for noise in [0.0, 1e-9, 1e-8, 1e-6, 1e-5, 1e-3] {
+            assert_eq!(symmetry(1.0, 0.0, noise, 1e3).unwrap(), 3, "{noise:e}");
+        }
+        for share in [-0.5, 0.02, 0.1, 0.5] {
+            assert_eq!(symmetry(1.0, share, 0.0, 3e3).unwrap(), 1, "{share}");
+            assert_eq!(symmetry(1.0, share, 1e-8, 3e3).unwrap(), 1, "{share}");
+        }
+        // Energies and temperatures divided by one number are the same system.
+        for scale in [1.0, 1e-4, 1e-7] {
+            assert_eq!(symmetry(scale, 0.5, 0.0, 1e3 / scale).unwrap(), 1);
+            assert_eq!(symmetry(scale, 0.0, 0.0, 1e3 / scale).unwrap(), 3);
+        }
+        assert!(symmetry(f64::NAN, 0.0, 0.0, 1e3).is_err());
+        // Atoms of another mass are never equal, whatever the surface says.
+        let mut heavier = masses;
+        heavier[6..9].fill(3671.0);
+        let system = ColdSystem {
+            masses: &heavier,
+            ..system
+        };
+        let mut pes = Repulsion {
+            scale: 1.0,
+            share: 0.0,
+            noise: 1e-8,
+        };
+        let turn = Turn::new(&rotation, &mut pes, &system, 1e3).expect("turn");
+        assert_eq!(turn.symmetry, 1);
     }
 }

@@ -23,8 +23,8 @@ use crate::spin_boson::log_vibrational_partition;
 use super::bond::{unknown_interference, BondStates, Level, Probability};
 use super::correlation::{without_free_bends, Correlation};
 use super::fixed_energy::{
-    BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter, log_rate,
-    near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
+    counted_density, BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter,
+    log_rate, near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
     separate_levels, settles, thermal_density, too_close_for_a_path, Cost, Density, EnergyRecord,
     NoResult,
 };
@@ -168,6 +168,10 @@ const REST_REACH: f64 = 10.0;
 const LOST_ACTION: f64 = 0.3;
 /// Difference of the actions of two paths below which a rate has a warning.
 const CLOSE_ACTIONS: f64 = 3.0;
+/// Largest distance of the logarithms of the smooth density of states and of the counted levels where
+/// the smooth one holds. The smooth one is an average over the quanta of all vibrations. The energy
+/// often does not reach that of a fast one, which then has only its lowest level.
+const SAME_COUNT: f64 = 0.02;
 /// Largest difference of the Hessians of one state from two sources, by the largest entry.
 const SAME_CURVATURE: f64 = 1e-3;
 /// Largest slope in hartree/bohr along the seam at the lowest crossing of two engines.
@@ -2375,21 +2379,40 @@ impl Molecule {
                         .map_err(NoResult::closed),
                 );
             }
-            let mut states =
-                match log_smooth_density(&self.frequencies, (&rotor, rotation), energy)? {
-                    Some((log, error)) => Density {
-                        log: log + of_bends,
-                        error: error + noise,
-                        next_order: None,
-                        remainder: (log - harmonic.log).abs(),
-                    },
-                    None => Density {
-                        log: density.log,
-                        error: density.total_error() + noise,
-                        next_order: Some(density.next_order),
-                        remainder: density.remainder,
-                    },
-                };
+            let smooth = log_smooth_density(&self.frequencies, (&rotor, rotation), energy)?;
+            let counted = || -> Result<Option<f64>, SiError> {
+                let decay = rotor.decay(rotation, harmonic.beta)?;
+                Ok(counted_density(
+                    &self.frequencies,
+                    (rotor.classical_power(rotation), &decay),
+                    log_vibrational_partition(&self.frequencies, harmonic.beta)
+                        + turning(harmonic.beta),
+                    harmonic.beta,
+                    energy,
+                ))
+            };
+            // One vibration has one level in a quantum at every energy.
+            let known = match (smooth, self.modes()) {
+                (smooth, 1) => smooth,
+                (smooth, _) => counted()?.map_or(smooth, |count| {
+                    let close = |(log, _): &(f64, f64)| (log - count).abs() < SAME_COUNT;
+                    Some(smooth.filter(close).unwrap_or((count, 0.0)))
+                }),
+            };
+            let mut states = match known {
+                Some((log, error)) => Density {
+                    log: log + of_bends,
+                    error: error + noise,
+                    next_order: None,
+                    remainder: (log - harmonic.log).abs(),
+                },
+                None => Density {
+                    log: density.log,
+                    error: density.total_error() + noise,
+                    next_order: Some(density.next_order),
+                    remainder: density.remainder,
+                },
+            };
             if let Some(found) = self.real_bond(rotation, energy + zero_point, &mut cost) {
                 (states.log, states.error) = match found {
                     Some((log, error)) => (log, states.error + error),

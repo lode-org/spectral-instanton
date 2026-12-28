@@ -269,12 +269,14 @@ c = \frac{W''''}{8\, W''^2} - \frac{5\, W'''^2}{24\, W''^3} ,
 \]
 at the minimum of $W$. The thermal instanton gives $k Z$, and its prefactor is a part of $W$. The energy so decides the last free time of the path. The command solves the instanton at about ten temperatures around the minimum on one mesh and interpolates $\ln(k Z)$ in $\ln \beta$. $\rho(E)$ of the bath comes from its partition function in the same way, so it is a smooth function. With =attempt_frequency_cm1= the reactant of the two lines has $\rho = 1 / \hbar \omega_0$, and the rate is $N \omega_0 / 2 \pi$, as for predissociation.
 
-$\rho(E)$ of a molecule is the exact smooth density of its $s$ harmonic vibrations, the pole of the partition function at $\beta = 0$:
+$\rho(E)$ of a molecule is the smooth density of its $s$ harmonic vibrations, the pole of the partition function at $\beta = 0$:
 \[
 \rho(E) = \operatorname{Res}_{\beta = 0} \frac{e^{\beta E}}{\prod_i 2 \sinh(\beta \hbar \omega_i / 2)}
 = \frac{1}{\prod_i \hbar \omega_i} \left[ \frac{E^{s-1}}{(s-1)!} - \frac{\sum_i (\hbar \omega_i)^2}{24} \frac{E^{s-3}}{(s-3)!} + \dots \right] ,
 \]
 with $E$ from the minimum of the surface. The other poles are the separate levels, see =level_scatter=. For one vibration this is $1 / \hbar \omega$ at every energy, as the exact rate of a level needs it. Summed over a wide range of energies, it has the number of levels in that range. A rotation that the energy contains is in the same series. With very many vibrations close to the lowest level the terms cancel each other, and $\rho$ then comes from steepest descent.
+
+This $\rho(E)$ is an average over the quanta of all vibrations. At a low energy the fast ones stay in their lowest level, and the average over their quanta is then a number that the molecule does not have at $E$. It was up to 1.8 times too large for random molecules of five atoms at 3 kcal/mol. With two and more vibrations the command therefore also counts the levels in a window around $E$ with the thermal width $k_B T$ of $\rho(E)$. The window averages the levels with their Boltzmann factors and has no second moment, so that it keeps a density that rises steeply with the energy. Where the logarithms of both differ by more than 0.02, $\rho$ is the counted one.
 
 The order $c$ and its change with the energy need the fourth and fifth derivatives of $\ln(k Z)$. They enlarge what the solver leaves of each path, so the paths of an energy are solved to a residual of 1e-6, or to where noise of the forces keeps it from falling. This takes about a quarter more gradients. For the instanton of OH at 10 kcal/mol, just above its crossing, it brings the error from 6.6 to 0.87.
 
@@ -372,7 +374,7 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =without_lowest_levels=                                    | $N_r(E)$, as its own =cumulative_probability= with a =time_integral_factor= and a =ln_error=. |
 | =bond_overlap=                                             | Of two atoms, where $N(E)$ comes from the wave functions along the bond, see above. =ln_instanton_probability= is $\ln N$ of the instanton. =interpolated_between_levels= has the quantum number and the energy of the two levels that the row lies between. Absent in other rows and in the CSV file. |
 | =noise_bar=                                                | The part of =ln_error= that [[*Noise of the forces][noise of the forces]] makes, with its choice of the temperatures. Only for a molecule with engines. |
-| =next_order=, =reactant_next_order=                        | $c$ for $N$ and for $\rho$. A negative one is contained in them. The second is null for the exact $\rho$ of a molecule. |
+| =next_order=, =reactant_next_order=                        | $c$ for $N$ and for $\rho$. A negative one is contained in them. The second is null for the smooth or counted $\rho$ of a molecule. |
 | =stationary_temperature_k=                                 | Temperature of the minimum of $W$.                                                               |
 | =correlation_return=                                       | As above, for the bath or the molecule at this temperature.                                      |
 | =harmonic_ratio_to_exact=                                  | As above, at this temperature.                                                                   |

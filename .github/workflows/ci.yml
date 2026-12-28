@@ -94,13 +94,15 @@ jobs:
           cargo test --release --locked --no-fail-fast --features cbe-surface
           --lib --test prefactor_tail_mesh --test parity --
           orbit_response:: hill orbit:: galerkin:: cbe:: bend:: doublewell::
-          cbe_kappa_matches_python
+          300k 50k cbe_kappa_matches_python
       # No filter here: every test in these files runs.
       - name: Test the rates and the products with the surface
+        if: ${{ !cancelled() }}
         run: >-
           cargo test --release --locked --no-fail-fast --features cbe-surface
           --test siam_pc --test fairgrieve_jepson_cbe --test dense_hessian
-          --test resurgence_cells --test factorized
+          --test resurgence_cells --test factorized --test cli_workflows
+          --test orbit_file
 
   # No other job compiles the programs and the modules behind `gpridge`. Their
   # tests that call the gpridge library stay ignored, because it is a separate

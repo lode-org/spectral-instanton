@@ -40,14 +40,22 @@ use crate::ward::ward_project_hessian;
 pub(super) const LARGEST_ERROR: f64 = LN_2;
 /// Largest slope in hartree/bohr of a structure that is the point itself.
 const STATIONARY: f64 = 1e-9;
+/// Largest distance in bohr of such a structure from the seam of its two states.
+const ON_SEAM: f64 = 1e-6;
+/// Curvature in hartree/bohr^2 of a stretched bond, which makes a slope of a distance.
+const STRETCH: f64 = 0.5;
 /// Distance of two bound atoms over the sum of their radii.
 const BOUND: f64 = 1.3;
 /// Radius in angstrom of an element after radon or of no element.
 const OTHER_RADIUS: f64 = 1.5;
 /// Angle in degrees from which three atoms are on a line and a torsion about them has no meaning.
 const STRAIGHT: f64 = 170.0;
-/// The same for a molecule of which all atoms are on one line.
+/// The same for a molecule of which all atoms may be on one line. Below `ON_LINE` the forces decide
+/// about it: they pull a bent structure of a linear molecule onto the line, and by the Hessian not
+/// more than `OFF_LINE` of the pull is left there. A bent minimum has no such forces.
 const LINEAR: f64 = 160.0;
+const ON_LINE: f64 = 179.0;
+const OFF_LINE: f64 = 0.5;
 /// Exponent `a` in 1/bohr of `(1 - exp(-a (r - r0))) / a`, in which the energy of a bond is
 /// close to a parabola. Bonds between light atoms have about this one.
 const BOND_EXPONENT: f64 = 1.0;
@@ -431,7 +439,8 @@ fn coordinates(bound: &[Vec<usize>], x: &[f64]) -> Vec<Coordinate> {
     kinds.into_iter().map(of_kind).collect()
 }
 
-/// A structure with the gradients of its axis only, where all atoms are close to one line.
+/// The structure on a line, with the gradients of its axis only, for a molecule whose point has all
+/// atoms on one line.
 struct Straight {
     x: Vec<f64>,
     axis: Vector,
@@ -439,11 +448,16 @@ struct Straight {
 }
 
 impl Straight {
-    fn of(bound: &[Vec<usize>], x: &[f64], states: &[State]) -> Result<Option<Self>, SiError> {
-        let bent = |[i, middle, j]: [usize; 3]| {
-            angle([atom(x, i), atom(x, j)], atom(x, middle)) < LINEAR.to_radians()
-        };
-        if pairs(bound).any(bent) {
+    fn of(
+        bound: &[Vec<usize>],
+        x: &[f64],
+        states: &[State],
+        masses: &[f64],
+    ) -> Result<Option<Self>, SiError> {
+        let angles = pairs(bound)
+            .map(|[i, middle, j]| angle([atom(x, i), atom(x, j)], atom(x, middle)).to_degrees());
+        let smallest = angles.fold(180.0, f64::min);
+        if smallest < LINEAR {
             return Ok(None);
         }
         let n = bound.len();
@@ -457,16 +471,37 @@ impl Straight {
             .flat_map(|i| add(center, on_axis(sub(atom(x, i), center))))
             .collect();
         let step: Vec<f64> = straight.iter().zip(x).map(|(a, b)| a - b).collect();
-        let states = states.iter().map(|state| {
+        let pulls = states.iter().map(|state| {
             let hessian = dense(x.len(), x.len(), state.hessian.clone())?;
-            let pull = hessian.dot(&Array1::from(step.clone())).to_vec();
+            Ok(hessian.dot(&Array1::from(step.clone())))
+        });
+        let pulls: Vec<Array1<f64>> = pulls.collect::<Result<_, SiError>>()?;
+        if smallest < ON_LINE {
+            let share = seam_share(states, masses);
+            let off_axis = |of: [&Array1<f64>; 2]| {
+                let force = mixed(share, of[0], of[1]).to_vec();
+                let across = (0..n).flat_map(|i| {
+                    let own = atom(&force, i);
+                    sub(own, on_axis(own))
+                });
+                blue_norm2(&across.collect::<Vec<_>>())
+            };
+            let (first, last) = (0, states.len() - 1);
+            let left = |k: usize| Array1::from(states[k].gradient.clone()) + &pulls[k];
+            let pulled = off_axis([&pulls[first], &pulls[last]]);
+            if off_axis([&left(first), &left(last)]) > OFF_LINE * pulled {
+                return Ok(None);
+            }
+        }
+        let states = states.iter().zip(&pulls).map(|(state, pull)| {
+            let pull = pull.to_vec();
             let force: Vec<f64> = state
                 .gradient
                 .iter()
                 .zip(&pull)
                 .map(|(g, p)| g + p)
                 .collect();
-            Ok(State {
+            State {
                 energy: exact_sum_f64(&[
                     state.energy,
                     exact_dot_f64(&state.gradient, &step),
@@ -474,10 +509,10 @@ impl Straight {
                 ]),
                 gradient: (0..n).flat_map(|i| on_axis(atom(&force, i))).collect(),
                 hessian: state.hessian.clone(),
-            })
+            }
         });
         Ok(Some(Self {
-            states: states.collect::<Result<_, SiError>>()?,
+            states: states.collect(),
             x: straight,
             axis,
         }))
@@ -864,7 +899,7 @@ pub(super) fn point_behind(
     masses: &[f64],
 ) -> Result<Option<Behind>, SiError> {
     let bound = neighbours(elements, x);
-    let straight = Straight::of(&bound, x, states)?;
+    let straight = Straight::of(&bound, x, states, masses)?;
     let (start, bare, axis) = match &straight {
         Some(line) => (&line.x[..], &line.states[..], Some(line.axis)),
         None => (x, states, None),
@@ -970,6 +1005,34 @@ pub(super) fn vibrations_without_point(
     Ok(Some(vibrations))
 }
 
+/// Share of the second state in the mixture of two that has no slope across their seam.
+pub(super) fn seam_share(states: &[State], masses: &[f64]) -> f64 {
+    let [one, other] = states else {
+        return 0.0;
+    };
+    let [one, other] =
+        [one, other].map(|state| Array1::from(per_root_mass(&state.gradient, masses)));
+    let normal = &other - &one;
+    -one.dot(&normal) / normal.dot(&normal)
+}
+
+/// Distance of two states from their seam in bohr, by their energies and gradients.
+fn off_seam(states: &[State]) -> f64 {
+    let [one, other] = states else {
+        return 0.0;
+    };
+    let normal: Vec<f64> = (one.gradient.iter().zip(&other.gradient))
+        .map(|(a, b)| b - a)
+        .collect();
+    (other.energy - one.energy).abs() / blue_norm2(&normal)
+}
+
+/// What is left towards the point in hartree/bohr: the slope of [`slope_left`], or the way to the
+/// seam as the force that it stretches a bond with.
+pub(super) fn left(states: &[State], masses: &[f64]) -> f64 {
+    slope_left(states, masses).max(STRETCH * off_seam(states))
+}
+
 /// Largest slope in hartree/bohr towards the point that [`point_behind`] looks for. The slope of
 /// two states is the one along their seam.
 pub(super) fn slope_left(states: &[State], masses: &[f64]) -> f64 {
@@ -978,15 +1041,13 @@ pub(super) fn slope_left(states: &[State], masses: &[f64]) -> f64 {
     };
     let [one, other] =
         [one, other].map(|state| Array1::from(per_root_mass(&state.gradient, masses)));
-    let normal = &other - &one;
-    let share = -one.dot(&normal) / normal.dot(&normal);
-    let left = mixed(share, &one, &other);
+    let left = mixed(seam_share(states, masses), &one, &other);
     (left.iter().zip(masses)).fold(0.0, |most, (g, mass)| most.max((g * mass.sqrt()).abs()))
 }
 
 /// Whether a structure is the minimum of its state or the lowest crossing of its two states.
 pub(super) fn is_there(states: &[State], masses: &[f64]) -> bool {
-    slope_left(states, masses) <= STATIONARY
+    slope_left(states, masses) <= STATIONARY && off_seam(states) <= ON_SEAM
 }
 
 #[cfg(test)]
@@ -1217,6 +1278,43 @@ mod tests {
                 assert!((given / expected - 1.0).abs() < 1e-3, "{given} {expected}");
             }
             assert!((given[1] / given[0] - 1.0).abs() < 1e-10, "{given:?}");
+        }
+    }
+
+    /// The angle of the minimum is one that a loose file of a linear molecule can have too.
+    #[test]
+    fn a_nearly_straight_minimum_keeps_its_angle() {
+        let masses = coordinate_masses(&[15.999, 12.011, 15.999]);
+        for degrees in [163.0_f64, 168.0, 174.0] {
+            let bent = |angle: f64, a: f64, b: f64| {
+                let half = 0.5 * angle.to_radians();
+                let (sin, cos) = half.sin_cos();
+                [a * cos, -a * sin, 0.0, 0.0, 0.0, 0.0, b * cos, b * sin, 0.0]
+            };
+            let bottom = (PI - degrees.to_radians()).powi(2);
+            let energy = |x: &[f64]| {
+                let bond = |ends| 0.6 * (length(x, ends) - 2.2_f64).powi(2);
+                let off = PI - angle([atom(x, 0), atom(x, 2)], atom(x, 1));
+                bond([0, 1]) + bond([1, 2]) + 0.02 / bottom * (off * off - bottom).powi(2)
+            };
+            let truth = bent(degrees, 2.2, 2.2);
+            let (_, hessian) = derivatives(energy, &truth);
+            let expected = vibrations(&truth, &hessian, &masses);
+            let loose = bent(degrees + 0.3, 2.202, 2.199);
+            let found = behind(
+                &elements("OCO"),
+                &loose,
+                derivatives(energy, &loose),
+                &masses,
+            )
+            .unwrap();
+            assert_eq!(found.vibrations.omegas.len(), 3);
+            let ends = [0, 2].map(|i| atom(&found.coordinates, i));
+            let angle = angle(ends, atom(&found.coordinates, 1)).to_degrees();
+            assert!((angle - degrees).abs() < 0.1, "{degrees} {angle}");
+            for (found, expected) in found.vibrations.omegas.iter().zip(&expected) {
+                assert!((found / expected - 1.0).abs() < 0.1, "{found} {expected}");
+            }
         }
     }
 

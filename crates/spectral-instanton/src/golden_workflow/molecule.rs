@@ -1079,12 +1079,13 @@ fn lowest_crossing(
     let calls = || -> u64 { engines.iter().map(|engine| engine.borrow().calls()).sum() };
     let given = at(file)?;
     let slope = valence::slope_left(&given, masses);
-    if slope <= LOWEST_CROSSING {
+    let off = valence::left(&given, masses);
+    if off <= LOWEST_CROSSING {
         return Ok((None, file.to_vec(), given));
     }
     let before = calls();
     let (mut x, mut states) = (file.to_vec(), given.to_vec());
-    let mut best = (slope, None);
+    let mut best = (off, None);
     for _ in 0..CROSSING_STEPS {
         let Some(behind) = point_behind(elements, &x, &states, masses)? else {
             break;
@@ -1093,7 +1094,7 @@ fn lowest_crossing(
         for (state, engine) in states.iter_mut().zip(engines) {
             (state.energy, state.gradient) = engine.borrow_mut().settled(&x)?;
         }
-        let left = valence::slope_left(&states, masses);
+        let left = valence::left(&states, masses);
         let nearer = left < 0.5 * best.0;
         if nearer {
             best = (left, Some(x.clone()));
@@ -3323,6 +3324,36 @@ mod tests {
         assert!(point.forces > 0 && (0.001..0.05).contains(&point.moved_angstrom));
         let apart = |x: &[f64], j: usize| blue_norm2(&[0, 1, 2].map(|k| x[3 * j + k] - x[k]));
         assert!((1..4).all(|j| (apart(&x, j) - apart(&lowest, j)).abs() < 1e-3));
+
+        // Beside the seam, where no slope along it is left but the energies differ.
+        let normal: Vec<f64> = (states[0].gradient.iter().zip(&states[1].gradient))
+            .map(|(a, b)| b - a)
+            .collect();
+        let mut beside = lowest.clone();
+        let step = 0.01 / blue_norm2(&normal);
+        beside
+            .iter_mut()
+            .zip(&normal)
+            .for_each(|(x, n)| *x += step * n);
+        let mut slope = f64::INFINITY;
+        for _ in 0..2000 {
+            let at = |i: usize| State::of_engine(&engines[i], &beside).unwrap();
+            let given = [at(0), at(1)];
+            slope = valence::slope_left(&given, &masses);
+            assert!((given[0].energy - given[1].energy).abs() > 1e-5);
+            if slope <= LOWEST_CROSSING {
+                break;
+            }
+            let share = valence::seam_share(&given, &masses);
+            let force = (given[0].gradient.iter()).zip(&given[1].gradient);
+            let force = force.map(|(a, b)| (1.0 - share) * a + share * b);
+            beside.iter_mut().zip(force).for_each(|(x, f)| *x -= f);
+        }
+        assert!(slope <= LOWEST_CROSSING, "{slope:e}");
+        let (point, _, found) = search(&beside);
+        assert!((found[0].energy - found[1].energy).abs() < 1e-8);
+        assert!((found[0].energy - states[0].energy).abs() < 1e-7);
+        assert!(point.is_some());
     }
 
     #[test]

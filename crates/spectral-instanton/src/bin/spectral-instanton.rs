@@ -112,8 +112,8 @@ impl From<Format> for OutputFormat {
     }
 }
 
-/// Exit status when the report was written but every row in it is a refusal.
-const EVERY_ROW_REFUSED: i32 = 3;
+/// Exit status when the report was written but no row in it is `ok`.
+const NO_ROW_AS_ASKED: i32 = 3;
 
 /// Whether two paths name one file, which may not exist yet.
 fn same_file(first: &Path, second: &Path) -> bool {
@@ -168,8 +168,9 @@ fn destination<'a>(
     (format, path)
 }
 
-/// Run one command and write its report. `Ok(false)` means every row was
-/// refused, so no temperature produced a rate.
+/// Run one command and write its report. `Ok(false)` means that no temperature has the
+/// rate that was asked for: each was refused, or is less accurate than
+/// `strictness = "certified"`.
 fn run(
     command: WorkflowCommand,
     mut arguments: Arguments,
@@ -196,8 +197,12 @@ fn run(
         // A link to a file that did not exist before the report was written shows only now.
         different_files()?;
         spectral_instanton::write_orbit_file(&config, command, &report)?;
+        if report.results.iter().all(|row| row.status != "ok") {
+            eprintln!("spectral-instanton: no configured temperature reached the accuracy that was asked for");
+            std::process::exit(NO_ROW_AS_ASKED);
+        }
     }
-    Ok(accepted)
+    Ok(report.results.iter().any(|row| row.status == "ok"))
 }
 
 /// Before the calculation, for a command whose report has no text form.
@@ -215,7 +220,6 @@ fn run_golden_rule(arguments: Arguments) -> Result<bool, spectral_instanton::SiE
     let config = GoldenConfig::from_path(&arguments.config)?;
     refuse_text(&arguments, config.output.as_ref())?;
     let (format, output) = destination(&arguments, config.output.as_ref());
-    config.require_format(format)?;
     let report = golden_workflow::execute(&config)?;
     golden_workflow::write_or_print(&report, format, output)?;
     if let Some(warning) = report
@@ -262,8 +266,10 @@ fn main() {
     match result {
         Ok(true) => {}
         Ok(false) => {
-            eprintln!("spectral-instanton: every configured temperature or energy was refused");
-            std::process::exit(EVERY_ROW_REFUSED);
+            eprintln!(
+                "spectral-instanton: every configured temperature or energy was refused or is noise-limited"
+            );
+            std::process::exit(NO_ROW_AS_ASKED);
         }
         Err(error) => {
             eprintln!("spectral-instanton refusal: {error}");

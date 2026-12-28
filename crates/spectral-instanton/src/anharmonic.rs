@@ -1003,7 +1003,7 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         let mut hessian = self.ring.hessians(&x, 1)?.remove(0);
         self.hvps += d as u64;
         let (rigid, k) = rigid_border(&y, d, self.motions)?;
-        let stiff = 1.0 + hessian.iter().fold(0.0_f64, |most, v| most.max(v.abs())) * d as f64;
+        let stiff = hessian.iter().fold(0.0_f64, |most, v| most.max(v.abs())) * d as f64;
         // The rigid motions go to the end of the spectrum.
         let moved: Vec<f64> = combine(&hessian, d, &rigid, k);
         for a in 0..d {

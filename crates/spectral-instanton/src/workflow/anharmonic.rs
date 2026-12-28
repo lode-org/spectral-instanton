@@ -28,6 +28,10 @@ use crate::{CertifyOptions, ColdOptions, ColdSystem, Pes, SiError, KB_DEFAULT};
 const LARGEST_PART: f64 = 0.5;
 /// Largest numerical error with which `ln_kappa` is still given.
 const LARGEST_NUMERICAL: f64 = 0.1;
+/// Temperature over the crossover temperature below which the correction is not
+/// reliable. It was chosen after seeing 69 exact rates of fourteen models, of which
+/// eight lie above it.
+const COLDEST_RATIO: f64 = 0.6;
 /// Accepted change of the sum at the barrier top. The poles multiply it.
 const SADDLE_SETTLED: f64 = 2e-4;
 /// Displacement in bohr off the line of a linear run that is still rounding.
@@ -81,12 +85,12 @@ pub struct AnharmonicSummary {
     /// one is not looked at, nor motion along the path. Next to the crossover
     /// this and `zero_point_push` are those of the nearest orbit.
     pub largest_mode: Option<f64>,
-    /// The corrected value. Absent where `warning` is present.
+    /// The corrected value. Absent where a size is above its limit.
     pub ln_kappa: Option<f64>,
     /// Numerical bar of `ln_kappa`. The error of the theory is in `bar`.
     pub ln_kappa_bar: Option<f64>,
-    /// Which size is above its limit. Its absence does not mean that the first
-    /// order is enough.
+    /// Which size is above its limit, or that the row is too cold for the first
+    /// order. Its absence does not mean that the first order is enough.
     pub warning: Option<String>,
     /// Beads of the finest full ring.
     pub beads: Option<usize>,
@@ -95,6 +99,9 @@ pub struct AnharmonicSummary {
     pub refusal: Option<String>,
     #[serde(skip)]
     parts: Parts,
+    /// `β/β_c` of the row. [`finish`] takes `parts`, and the warning comes after it.
+    #[serde(skip)]
+    ratio: Option<f64>,
 }
 
 /// Sums of which those of the reactants are not taken off.
@@ -299,9 +306,14 @@ pub(super) fn of_path<P: Pes>(
         .flatten();
     let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
     let mut sum = || -> Result<AnharmonicSummary, SiError> {
-        let angle = turn.map(|turn| Turn::new(turn, pes, system)).transpose()?;
+        let angle = turn
+            .map(|turn| Turn::new(turn, pes, system, beta))
+            .transpose()?;
         let rigid = Rigid::of(pes, system)?;
-        let mut summary = AnharmonicSummary::default();
+        let mut summary = AnharmonicSummary {
+            ratio: Some(beta / rigid.beta_c),
+            ..AnharmonicSummary::default()
+        };
         let held = match (&angle, bend) {
             (Some(angle), _) => Some(Held::Turn(angle)),
             (None, true) => Some(Held::Bend),
@@ -649,6 +661,32 @@ pub(super) fn attach<P: Pes + Send>(
 
 type Reactants = Result<Vec<(String, PathSum)>, String>;
 
+/// Add to every corrected row far below the crossover that its correction is not
+/// reliable. No size of the row shows this, so the value stays.
+pub(super) fn warn_in_the_cold(results: &mut [RateRecord]) {
+    for row in results {
+        let Some(own) = &mut row.anharmonic else {
+            continue;
+        };
+        // The uniform rate has this ratio too, but a run can leave that rate out.
+        let Some(ratio) = own.ratio.map(|ratio| 1.0 / ratio) else {
+            continue;
+        };
+        if own.correction.is_none() || ratio >= COLDEST_RATIO {
+            continue;
+        }
+        let cold = format!(
+            "the correction is not reliable at {ratio:.2} of the crossover temperature. Below \
+             {COLDEST_RATIO} of it the first order failed against exact rates of models with a soft \
+             bend, by more than its bar, and the bar does not show it"
+        );
+        own.warning = Some(match own.warning.take() {
+            Some(size) => format!("{size}. Also, {cold}"),
+            None => cold,
+        });
+    }
+}
+
 fn reactant_sums<P: Pes>(
     settings: &RateConstantConfig,
     geometry: &Geometry,
@@ -756,7 +794,7 @@ pub(super) fn finish(
         summary.path_of_integrated_mode = None;
         summary.integrates = None;
     }
-    let (integral, integral_bar) = integral.unwrap_or_default();
+    let (integral, integral_bar) = integral.unwrap_or((0.0, Some(0.0)));
     let terms = match reactants(beta) {
         Ok(terms) => terms,
         Err(reason) => {
@@ -854,7 +892,7 @@ pub(super) fn finish(
     summary.ln_kappa = Some(base.ln_kappa + integral + correction);
     // Next to the crossover the value of the formula cancels, and with it its bar.
     let formula_bar = parts.crossing.as_ref().map_or(base.bar, |_| Some(0.0));
-    summary.ln_kappa_bar = formula_bar.map(|bar| bar + integral_bar + numerical);
+    summary.ln_kappa_bar = (formula_bar.zip(integral_bar)).map(|(bar, own)| bar + own + numerical);
 }
 
 /// The rate that the correction belongs to.
@@ -868,8 +906,9 @@ struct Base {
     /// unstable against it.
     holds_mode: bool,
     /// Change of `ln κ` by the integral over a soft mode that `formula` keeps
-    /// harmonic, and its own error. The recommended rate can hold it already.
-    integral: Option<(f64, f64)>,
+    /// harmonic, and its own error where that is known. The recommended rate can
+    /// hold it already.
+    integral: Option<(f64, Option<f64>)>,
 }
 
 impl Base {
@@ -909,14 +948,15 @@ impl Base {
         let of_orbit = || {
             let shift = crossover::soft_shift(row).filter(|_| !crossover::plain_is_wrong(row))?;
             let (total, own) = bend.or(turn)?;
-            Some((shift, total? - own?))
+            Some((shift, total.zip(own).map(|(total, own)| total - own)))
         };
         Some(Self {
             formula: formula.name(),
             ln_kappa,
             bar,
             holds_mode: false,
-            integral: crossover::shift_at_rest(row).or_else(of_orbit),
+            integral: (crossover::shift_at_rest(row).map(|(shift, bar)| (shift, Some(bar))))
+                .or_else(of_orbit),
         })
     }
 }
@@ -1000,6 +1040,35 @@ mod tests {
     const CROSSOVER: f64 = 300.0;
 
     #[test]
+    fn a_correction_far_below_the_crossover_keeps_its_value_and_has_a_warning() {
+        let settled = |ratio, correction, warning: Option<&str>| {
+            let mut row = RateRecord {
+                anharmonic: Some(AnharmonicSummary {
+                    correction,
+                    ratio: Some(1.0 / ratio),
+                    ln_kappa: correction,
+                    warning: warning.map(str::to_string),
+                    ..AnharmonicSummary::default()
+                }),
+                ..RateRecord::default()
+            };
+            warn_in_the_cold(std::slice::from_mut(&mut row));
+            let own = row.anharmonic.expect("correction");
+            assert_eq!(own.ln_kappa, correction);
+            own.warning
+        };
+        let cold = settled(0.587, Some(0.4), None).expect("a warning");
+        assert!(cold.contains("not reliable at 0.59"), "{cold}");
+        let both = settled(0.44, Some(0.6), Some("too large")).expect("a warning");
+        assert!(
+            both.starts_with("too large. Also, the correction is not reliable"),
+            "{both}"
+        );
+        assert_eq!(settled(0.6, Some(0.4), None), None);
+        assert_eq!(settled(0.44, None, None), None);
+    }
+
+    #[test]
     fn the_push_of_the_zero_point_energy_counts_once() {
         let mut row = crossover::tests::row(1.0, 0.8);
         row.uniform = Some(crossover::UniformSummary {
@@ -1010,6 +1079,20 @@ mod tests {
         assert_eq!(Base::of(&row).unwrap().ln_kappa, 1.7);
         row.uniform.as_mut().unwrap().zero_point_push = None;
         assert_eq!(Base::of(&row).unwrap().ln_kappa, 2.0);
+    }
+
+    /// Without an error bar the integral over the soft mode still belongs to the
+    /// corrected rate.
+    #[test]
+    fn an_unknown_bar_keeps_the_integral_over_the_soft_mode() {
+        let mut row = crossover::tests::row(1.0, 0.8);
+        let bar = &mut row.bend.as_mut().unwrap().integrated.bar;
+        (bar.total, bar.gaussian) = (Some(0.03), Some(0.01));
+        let (shift, bar) = Base::of(&row).unwrap().integral.unwrap();
+        assert!((bar.unwrap() - 0.02).abs() < 1.0e-15);
+        row.stopping_bar.products_failure = Some("no answer".to_string());
+        row.forget_bars();
+        assert_eq!(Base::of(&row).unwrap().integral, Some((shift, None)));
     }
 
     /// The barrier `y/(1+y) V∞ + 4 V0 y/(1+y)²` with the given `V1/kTc` and
@@ -1109,7 +1192,7 @@ mod tests {
                 &mut self.surface,
                 &mut report,
                 monitor,
-                |_, _, _, _, _| Ok(Some(0.0)),
+                |_, _, _, _, _| Ok(crate::workflow::ProductError::Estimate(Some(0.0))),
             );
             for row in &mut report.results {
                 finish(row, 1.0 / (KB_DEFAULT * row.temperature_k), &mut |_| {
@@ -1153,6 +1236,17 @@ mod tests {
                 last = Some(error);
             }
         }
+    }
+
+    #[test]
+    fn a_finished_row_still_knows_how_far_below_the_crossover_it_is() {
+        let mut rows = Asymmetric::new(12.0, -1.0).rows(&[1.6, 2.0]);
+        warn_in_the_cold(&mut rows);
+        let own = rows.into_iter().map(|row| row.anharmonic.unwrap());
+        let warnings: Vec<_> = own.map(|own| own.warning).collect();
+        assert_eq!(warnings[0], None);
+        let cold = warnings[1].as_ref().expect("a warning");
+        assert!(cold.contains("not reliable at 0.50"), "{cold}");
     }
 
     /// A surface can fail after any of its calls, also between the orbit of a row

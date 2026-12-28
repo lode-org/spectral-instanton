@@ -1,9 +1,9 @@
 //! The rate that holds through the crossover, against exact scattering.
 
 use spectral_instanton::{
-    cold_ln_kappa, converged_1d_scattering, exact_eckart_rate, ColdCurvature, ColdOptions,
-    ColdSystem, CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes, PesDeriv, SiError,
-    KB_DEFAULT,
+    cold_ln_kappa, cold_ln_kappa_with_options, converged_1d_scattering, exact_eckart_rate,
+    ColdCurvature, ColdOptions, ColdSystem, CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes,
+    PesDeriv, SiError, KB_DEFAULT,
 };
 
 const PI: f64 = std::f64::consts::PI;
@@ -451,6 +451,66 @@ fn ridge<const TENTHS: i32>(x: f64) -> [f64; 3] {
     ]
 }
 
+/// A barrier whose Hessian at a geometry cannot stand for the products there
+/// where `by_phase` is set.
+struct Asked {
+    barrier: Barrier,
+    by_phase: bool,
+}
+
+impl Pes for Asked {
+    fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
+        self.barrier.evaluate(points, count, width, order)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.by_phase
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.barrier.product(x, v)
+    }
+}
+
+#[test]
+fn one_hessian_a_geometry_serves_the_mesh_that_is_split_at_a_corner() {
+    for (profile, ratio) in [
+        (ridge::<1> as Profile, 1.3),
+        (ridge::<10>, 1.3),
+        (ridge::<1>, 2.0),
+    ] {
+        let mut case = Case::new(profile, 0.0, 0.0, 12.0);
+        case.masses = vec![case.masses[0]; 2];
+        case.top = vec![0.0; 2];
+        let [alone, kept] = [true, false].map(|by_phase| {
+            let mut asked = Asked {
+                barrier: Barrier {
+                    profile,
+                    direction: vec![0.8, 0.6],
+                    side: 3.0,
+                },
+                by_phase,
+            };
+            cold_ln_kappa(&mut asked, &case.system(), ratio * case.beta_c)
+                .unwrap_or_else(|error| panic!("{ratio} {by_phase}: {error}"))
+        });
+        let apart = (alone.log_kappa - kept.log_kappa).abs();
+        assert!(apart < 1e-9, "{ratio}: {apart:.3e} apart");
+        assert!(
+            kept.bar <= 1.01 * alone.bar,
+            "{ratio}: {} {}",
+            kept.bar,
+            alone.bar
+        );
+        let (once, every) = (kept.det_hvps, alone.det_hvps);
+        assert!(10 * once < 9 * every, "{ratio}: {once} against {every}");
+    }
+}
+
 #[test]
 fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
     for profile in [ridge::<1> as Profile, ridge::<6>, ridge::<10>] {
@@ -464,6 +524,40 @@ fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
                 .and_then(|orbit| orbit.uniform())
                 .expect("uniform");
             assert_covers(&rate, case.exact(0.0, ratio), &format!("β/βc {ratio}"));
+        }
+    }
+}
+
+/// The same with a harmonic mode across the orbit, which leaves the rate as it
+/// is. The two legs of the determinant then meet at a point that each reaches
+/// with other rounding, and its two Hessians are no noise.
+#[test]
+fn a_mode_across_an_orbit_through_a_corner_leaves_its_rate() {
+    for ratio in [1.22, 1.6] {
+        let case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);
+        let beta = ratio * case.beta_c;
+        let mut line = Barrier::line(ridge::<1>);
+        let alone = cold_ln_kappa(&mut line, &case.system(), beta).expect("one coordinate");
+        for (direction, side) in [
+            ([0.6, -0.8], 3.0),
+            ([0.8, 0.6], 3.0),
+            ([0.28, 0.96], 0.3),
+            ([1.0, 0.0], 12.0),
+        ] {
+            let mut case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);
+            case.masses = vec![case.masses[0]; 2];
+            case.top = vec![0.0; 2];
+            let mut barrier = Barrier {
+                profile: ridge::<1>,
+                direction: direction.to_vec(),
+                side,
+            };
+            let place = format!("{ratio} {direction:?} {side}");
+            let rate = cold_ln_kappa(&mut barrier, &case.system(), beta)
+                .unwrap_or_else(|error| panic!("{place}: {error}"));
+            assert!(rate.bar < 1e-4, "{place}: {}", rate.bar);
+            let apart = (rate.log_kappa - alone.log_kappa).abs();
+            assert!(apart < rate.bar + alone.bar, "{place}: {apart:e}");
         }
     }
 }
@@ -493,11 +587,12 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
     );
     assert_eq!(since, 0, "products after the noise was known");
     let quiet = run(ridge::<10>, 0.0).0.expect("quiet corner");
-    assert_eq!(quiet.product_change, Some(0.0));
+    assert_eq!(quiet.product_change, Some(Ok(0.0)));
     for (noise, converges) in [(1e-5, true), (1e-4, false)] {
         let noisy = run(ridge::<10>, noise).0.expect("noisy corner");
         let change = (noisy.log_kappa - quiet.log_kappa).abs();
-        let measured = noisy.product_change.unwrap_or(0.0);
+        let found = noisy.product_change.clone();
+        let measured = found.map_or(0.0, |change| change.expect("no product fails"));
         let place = format!("{noise:e}: {change:e} {:e} {measured:e}", noisy.bar);
         assert_eq!(noisy.product_change.is_some(), converges, "{place}");
         assert!(change < noisy.bar + measured, "{place}");
@@ -700,6 +795,71 @@ fn the_bar_of_one_orbit_covers_a_mode_that_is_stiffer_along_it() {
     assert!(shares[11] > 0.3, "{shares:?}");
 }
 
+/// Below two thirds of the crossover temperature the orbit that runs three times
+/// counts as well. The exact values at `β/β_c` 1.6, 1.8 and 2.1 are from
+/// scattering in both coordinates.
+#[test]
+fn the_bar_covers_a_stiffer_mode_where_an_orbit_runs_three_times() {
+    for (drop, exact) in [
+        (2.0, [4.556, 5.900, 8.185]),
+        (5.4, [3.629, 4.674, 6.472]),
+        (8.6, [2.848, 3.637, 5.004]),
+    ] {
+        for (ratio, exact) in [1.6, 1.8, 2.1].into_iter().zip(exact) {
+            let rate = Stiffer::new(12.0, 30.0, drop).alone(12.0, ratio);
+            assert_covers(&rate, exact, &format!("drop {drop}, β/βc {ratio}"));
+            assert!(rate.bar.total() < 1.0, "{drop}, {ratio}: {:?}", rate.bar);
+        }
+    }
+}
+
+/// Where the orbit of the temperature is refused, the four orbits stand in for
+/// it. Two forms of the rate cross here, and the push must stay in the bar.
+#[test]
+fn the_bar_of_the_usual_orbits_keeps_the_push_where_an_orbit_runs_three_times() {
+    let (beta_c, far, drop) = (12.0, 30.0, 10.0);
+    let [usual, _] = Stiffer::new(beta_c, far, drop).families(beta_c);
+    for ratio in [1.65, 1.75, 1.85] {
+        let family = usual.uniform(ratio * beta_c).expect("uniform");
+        let alone = Stiffer::new(beta_c, far, drop).alone(beta_c, ratio);
+        let [push, own] = [&family, &alone].map(|rate| rate.bar.zero_point_push);
+        assert!(
+            (family.ln_kappa - alone.ln_kappa).abs() < 1e-3,
+            "β/βc {ratio}: {} against {}",
+            family.ln_kappa,
+            alone.ln_kappa
+        );
+        assert!(
+            (push - own).abs() < 1e-3,
+            "β/βc {ratio}: {push} against {own}"
+        );
+    }
+}
+
+/// The term is not zero where it starts. What it changes there is small against
+/// the bar.
+#[test]
+fn the_orbit_that_runs_three_times_starts_with_a_small_step() {
+    for drop in [0.0, 5.4, 8.6] {
+        let [before, after] =
+            [1.4999, 1.5001].map(|ratio| Stiffer::new(12.0, 30.0, drop).alone(12.0, ratio));
+        let step = after.ln_kappa - before.ln_kappa;
+        assert!(step.abs() < 0.1 * after.bar.total(), "{drop}: {step}");
+        let wider = after.bar.total() - before.bar.total();
+        assert!(wider.abs() < 0.01, "{drop}: {wider}");
+    }
+}
+
+/// A mode that hardly stiffens leaves the rate where it is without one.
+#[test]
+fn the_orbit_that_runs_three_times_has_no_step_in_the_stiffening() {
+    for ratio in [1.6, 2.1, 3.2] {
+        let [without, with] =
+            [0.0, 1e-3].map(|drop| Stiffer::new(12.0, 30.0, drop).alone(12.0, ratio).ln_kappa);
+        assert!((with - without).abs() < 2e-3, "{ratio}: {with} {without}");
+    }
+}
+
 /// The zero-point energy has nothing to push where the mode keeps its frequency.
 #[test]
 fn a_mode_that_keeps_its_frequency_adds_nothing_to_the_bar_of_the_push() {
@@ -787,4 +947,31 @@ fn an_orbit_whose_determinant_stalls_is_not_solved_again() {
     .expect_err("the curvature has corners between the time steps");
     assert!(refusal.to_string().contains("stalled"), "{refusal}");
     assert_eq!(solves.get(), 4, "{refusal}");
+}
+
+/// The curvature of a `production` run cannot be certified, so the second try
+/// takes that of the surface. Its refusal does not replace the first one.
+#[test]
+fn an_orbit_that_is_solved_twice_is_refused_for_its_first_reason() {
+    let parabola: Profile = |x| [1.0 - 0.5 * x * x, -x, -1.0];
+    let case = Case::new(parabola, 0.0, 0.0, 12.0);
+    let options = || ColdOptions {
+        curvature: ColdCurvature::Interpolated,
+        ..ColdOptions::default()
+    };
+    let mut barrier = Barrier::line(parabola);
+    let refusal = CrossoverFamily::new(&mut barrier, &case.system(), case.beta_c, options)
+        .expect_err("a parabola has no orbit")
+        .to_string();
+    for ratio in [1.22, 1.36, 1.6, 2.0] {
+        let beta = ratio * case.beta_c;
+        let first = cold_ln_kappa_with_options(&mut barrier, &case.system(), beta, options())
+            .expect_err("a parabola has no orbit")
+            .to_string();
+        assert!(
+            refusal.contains(&first),
+            "{ratio}: {first} not in {refusal}"
+        );
+    }
+    assert!(!refusal.contains("strict"), "{refusal}");
 }

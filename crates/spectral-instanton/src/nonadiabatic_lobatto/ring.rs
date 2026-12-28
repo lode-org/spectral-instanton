@@ -20,6 +20,7 @@ use super::{LobattoGoldenOptions, LobattoGoldenSeed};
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
 use crate::linalg;
+use crate::line::different_rigid_motions;
 use crate::pes::Pes;
 
 /// Result of [`rpi_golden_rule_rate`].
@@ -354,9 +355,7 @@ pub fn rpi_golden_rule_rate<R: Pes, P: Pes>(
 
     let reactant = reactant_factor(pair, seed, options, &mut calls)?;
     if !reactant.has_rigid_modes(rigid.map_or(0, |basis| basis.ncols())) {
-        return Err(SiError::value(
-            "the hop and the reactant minimum have different rigid motions",
-        ));
+        return Err(different_rigid_motions("the hop"));
     }
     let hop = z[..ring.dim].to_vec();
     let log_rate_times_zr =

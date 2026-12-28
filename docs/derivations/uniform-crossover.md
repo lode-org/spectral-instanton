@@ -345,8 +345,7 @@ formula gave \(\ln\kappa=5.79\) where scattering gives 1.90.
 A second rate has neither fault. It takes the terms \(n=1\) and \(n=2\) of the
 formula as \(I_1\) and \(I_2\), and gives \(I_1\) the factor
 \(\exp[s-h^2\rho/(4A)]\). Far below the crossover \(I_1\) contains
-\(h^2\rho/(4A)\) by itself, so that exactly \(s\) is left. The orbits that run three
-times or more keep their terms.
+\(h^2\rho/(4A)\) by itself, so that exactly \(s\) is left.
 
 Where a row has its own orbit and \(\tilde h<0\), the formula stays the value as long
 as the two differ by no more than its bar without this part. From one to two bars the
@@ -360,6 +359,26 @@ An anharmonic correction of second order around the orbit contains \(s\).
 `CrossoverRate::zero_point_push` is what the value has of it, and such a correction has
 to take that off first. The integral over a soft bend contains it for the bend. Where a
 rate is moved by that integral, the share goes from the value into the bar.
+
+**The orbit that runs three times.** From \(\rho=3/2\) on the term with \(n=3\)
+counts, first as an orbit above its own crossover. The factor \(e^{3\delta_3h}\)
+of a mode that stiffens grows there with every repetition, and the sum does not
+converge. In collinear D + D2 the third term alone was larger than the rate, which
+was refused from 162 to 135 K. For \(n\ge3\) and \(\tilde h<0\) both rates therefore
+have
+
+\[
+I_n-\left[I_n-M_n\right]_{h=\mathrm{d}\ln A/\mathrm{d}\rho}
+\]
+
+in place of the term \(M_n\) of the formula, where the factor multiplies. The
+bracket is what the change would do to a barrier without modes across the path. It is
+taken off, so that such a barrier keeps its rate and nothing jumps at
+\(\tilde h=0\).
+
+The two rates can cross there, and their distance then says nothing. The part of the
+bar from it is at least \(s\,\min(1,2\rho-3)\). Far below the crossover the formula is
+the plain rate, which leaves all of \(s\) out.
 
 **Repetitions.** The \(n\)-fold orbit has the action \(n\,\Delta S(\beta/n)\).
 Its prefactor takes the ratio \(R\) of the transverse partition functions of

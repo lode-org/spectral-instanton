@@ -1352,7 +1352,8 @@ mod tests {
         }
     }
 
-    /// Every atom on a spring of its own.
+    /// Every atom on a spring of its own, and a barrier `−0.035 q² + 0.07 q⁴`
+    /// along the difference `q` of the first two atoms in `z`.
     struct Tethers {
         rest: Vec<f64>,
         /// Largest error of a force.
@@ -1360,20 +1361,41 @@ mod tests {
         calls: u64,
     }
 
+    impl Tethers {
+        const SPRING: f64 = 0.3;
+
+        fn across(v: &[f64]) -> f64 {
+            (v[2] - v[5]) / 2.0_f64.sqrt()
+        }
+
+        /// `spring · v` with another value along `q`.
+        fn with(v: &[f64], along: f64) -> Vec<f64> {
+            let more = (along - Self::SPRING * Self::across(v)) / 2.0_f64.sqrt();
+            let mut out: Vec<f64> = v.iter().map(|v| Self::SPRING * v).collect();
+            out[2] += more;
+            out[5] -= more;
+            out
+        }
+
+        fn from_rest(&self, x: &[f64]) -> Vec<f64> {
+            x.iter().zip(&self.rest).map(|(x, r)| x - r).collect()
+        }
+    }
+
     impl Pes for Tethers {
-        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, _: u8) -> PesDeriv {
-            let from_rest = |i: usize| xs[i] - self.rest[i % d];
-            let energy = (0..n)
-                .map(|k| (k * d..(k + 1) * d).map(|i| 0.15 * from_rest(i).powi(2)))
-                .map(Iterator::sum)
-                .collect();
-            let gradient = (0..n * d)
-                .map(|i| {
-                    let call = (self.calls + i as u64) as f64;
-                    0.3 * from_rest(i) + self.noise * (2.3 * call * call).sin()
-                })
-                .collect();
-            self.calls += (n * d) as u64;
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, _: u8) -> PesDeriv {
+            let (mut energy, mut gradient) = (Vec::new(), Vec::new());
+            for x in xs.chunks_exact(d) {
+                let off = self.from_rest(x);
+                let q = Self::across(&off);
+                let apart: f64 = off.iter().map(|v| v * v).sum::<f64>() - q * q;
+                energy.push(0.5 * Self::SPRING * apart - 0.035 * q * q + 0.07 * q.powi(4));
+                for g in Self::with(&off, -0.07 * q + 0.28 * q.powi(3)) {
+                    self.calls += 1;
+                    let call = self.calls as f64;
+                    gradient.push(g + self.noise * (2.3 * call * call).sin());
+                }
+            }
             PesDeriv {
                 energy,
                 gradient: Some(gradient),
@@ -1381,8 +1403,9 @@ mod tests {
             }
         }
 
-        fn product(&mut self, _: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-            Ok(v.iter().map(|v| 0.3 * v).collect())
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let q = Self::across(&self.from_rest(x));
+            Ok(Self::with(v, (-0.07 + 0.84 * q * q) * Self::across(v)))
         }
     }
 
@@ -1410,10 +1433,19 @@ mod tests {
         let turn = Turn::new(&rotation, &mut surface, &system, 1e3).expect("turn");
         let mut ring = Ring::new(&mut surface, &system, 1000.0, 2);
         let root = ring.root.clone();
-        // The beads differ, so that the ring has a phase.
-        let y: Vec<f64> = [0.98, 1.02]
+        // The ring of these beads over the barrier.
+        let size = ((0.07 - 1837.0 * 3.2e-5) / 0.56_f64).sqrt();
+        let y: Vec<f64> = [size, -size]
             .iter()
-            .flat_map(|by| rest.iter().zip(&root).map(move |(x, r)| by * x * r))
+            .flat_map(|by| {
+                let mut x = rest.clone();
+                x[2] += by;
+                x[5] -= by;
+                x.into_iter()
+                    .zip(&root)
+                    .map(|(x, r)| x * r)
+                    .collect::<Vec<_>>()
+            })
             .collect();
         let mut circle = Circle::new(&mut ring, &turn, y, false).expect("circle");
         let first = circle.held[0].clone();

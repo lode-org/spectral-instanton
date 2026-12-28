@@ -230,15 +230,17 @@ fn excess(s: f64, width: f64) -> f64 {
 /// `hessians` are the mass-weighted ones at the middles of equal parts of the
 /// mapped half period and `saddle` is that of the saddle. No surface is called.
 ///
-/// The fluctuation along the velocity is held at the time of the mean kinetic
-/// energy, in both halves of the period. The width across a crease that lies
-/// across the path is therefore that of one crossing with its time fixed. It
-/// says how far the fluctuations reach, and is not the Green's function of the
-/// determinant, which also has the change of the distance between the two.
+/// The fluctuation along the velocity is held once in each half of the period,
+/// see [`variances`]. The width across a crease that lies across the path is
+/// therefore that of one crossing with its time fixed. It says how far the
+/// fluctuations reach, and is not the Green's function of the determinant,
+/// which also has the change of the distance between the two.
 ///
 /// No width is below that of the vibrations of the saddle: a Hessian that is a
 /// difference of forces across the crease shows a false curvature, which would
-/// make the fluctuations narrow.
+/// make the fluctuations narrow. Where the fluctuations keep an unstable mode,
+/// as beside a bend that is too soft for the orbit, the least width also has
+/// the unstable direction of the saddle.
 pub(crate) fn widths_across(
     system: &ColdSystem<'_>,
     beta: f64,
@@ -263,12 +265,16 @@ pub(crate) fn widths_across(
     let places: Vec<f64> = (phis.iter())
         .map(|phi| orbit.map.inverse(*phi).map(|at| at.theta))
         .collect::<Result<_, _>>()?;
-    let mut table = variances(system, beta, orbit, hessians, star, &weighted, &places)?;
-    for (row, normal) in table.iter_mut().zip(normals) {
-        let least = Vibrations::width(vibrations.modes.iter(), masses, normal);
-        (row.iter_mut()).for_each(|width| *width = width.max(0.0).sqrt().max(least));
+    let mut spread = variances(system, beta, orbit, hessians, star, &weighted, &places)?;
+    for (row, normal) in spread.variances.iter_mut().zip(normals) {
+        let least = if spread.unstable {
+            Vibrations::width(vibrations.all(), masses, normal)
+        } else {
+            Vibrations::width(vibrations.modes.iter(), masses, normal)
+        };
+        (row.iter_mut()).for_each(|width| *width = width.sqrt().max(least));
     }
-    Ok(table)
+    Ok(spread.variances)
 }
 
 /// The orbit at [`SAMPLES`] points of its half period.
@@ -298,8 +304,7 @@ impl Path {
         })
     }
 
-    /// Mean angle of the kinetic energy, where the determinant matches its two
-    /// halves.
+    /// Mean angle of the kinetic energy.
     fn fastest(&self, orbit: &Orbit, masses: &[f64]) -> Result<f64, SiError> {
         let (mut sum, mut moment) = (0.0, 0.0);
         for (phi, time) in self.phi.iter().zip(&self.time) {
@@ -637,7 +642,8 @@ impl Follow<'_> {
     ///
     /// The jump changes along a crease. Each place gets the mean of three: at
     /// the point of the crease that is closest to the orbit and at two that the
-    /// vibrations reach from there.
+    /// vibrations reach from there. A place where no jump is found does not
+    /// count: the crease may have left the reach of the search.
     fn along<P: Pes>(
         &self,
         surface: &mut Surface<'_, P>,
@@ -669,16 +675,17 @@ impl Follow<'_> {
                 if at == first {
                     start = last.clone();
                 }
-                let mut mean = last.jump;
+                let mut jumps = vec![last.jump];
                 for sign in [1.0, -1.0] {
                     let x = self.shaken(&last, sign);
                     if let Some((_, jump)) = self.across(surface, &last, &x)? {
-                        mean += norm(&jump);
+                        jumps.push(norm(&jump));
                     }
                 }
+                let mean = jumps.iter().sum::<f64>() / jumps.len() as f64;
                 kept.push(Crease {
-                    jump: mean / 3.0,
-                    order: last.order * mean / (3.0 * last.jump),
+                    jump: mean,
+                    order: last.order * mean / last.jump,
                     ..last.clone()
                 });
             }
@@ -1013,6 +1020,8 @@ mod tests {
         normal: [f64; 2],
         /// `c`, zero for a straight path.
         ridge: f64,
+        /// Energy of the product side above the reactant side.
+        tilt: f64,
     }
 
     impl BentBarrier {
@@ -1028,6 +1037,7 @@ mod tests {
                 at,
                 normal,
                 ridge: Self::C,
+                tilt: 0.0,
             }
         }
 
@@ -1052,9 +1062,14 @@ mod tests {
             let across = fold * (1.0 - q) * s.signum();
             let along = rise * s.abs();
             (
-                Self::V0 * bell + 0.5 * Self::K * (off * off + r[2] * r[2]) + fold * s.abs(),
+                Self::V0 * bell
+                    + 0.5 * self.tilt * (1.0 + tanh)
+                    + 0.5 * Self::K * (off * off + r[2] * r[2])
+                    + fold * s.abs(),
                 [
-                    (Self::V0 - Self::K * self.ridge * off) * slope + across * self.normal[0]
+                    (Self::V0 - Self::K * self.ridge * off) * slope
+                        + 0.5 * self.tilt * bell
+                        + across * self.normal[0]
                         - along * self.normal[1],
                     Self::K * off + across * self.normal[1] + along * self.normal[0],
                     Self::K * r[2],
@@ -1074,7 +1089,8 @@ mod tests {
             let [a, b] = self.normal;
             let cross = -Self::K * self.ridge * slope + across * a * b + shear * (a * a - b * b);
             let along = (Self::V0 - Self::K * self.ridge * off) * bend
-                + Self::K * self.ridge * self.ridge * slope * slope;
+                + Self::K * self.ridge * self.ridge * slope * slope
+                + 0.5 * self.tilt * slope;
             #[rustfmt::skip]
             let hessian = [
                 along + (across * a - 2.0 * shear * b) * a, cross, 0.0,
@@ -1257,6 +1273,125 @@ mod tests {
         Ok(())
     }
 
+    /// The orbit is much slower on the high side, and the time of its mean kinetic
+    /// energy lies where the even fluctuations keep their unstable mode, or next
+    /// to it. Held there, their width at the low end was 1.36 on the first
+    /// barrier and zero on the second. The exact rates change by 0.005 and 0.02.
+    #[test]
+    fn a_barrier_with_unlike_sides_has_its_widths() -> Result<(), SiError> {
+        for (tilt, kelvin) in [(0.02, 20.1849), (0.04, 16.148)] {
+            let beta = 1.0 / (crate::spectral::KB_DEFAULT * kelvin);
+            let across: &[f64] = &[1.0, 0.0, 0.0];
+            let mut barrier = BentBarrier::new(0.0, [0.0; 2], [1.0, 0.0]);
+            (barrier.ridge, barrier.tilt) = (0.0, tilt);
+            let (_, orbit) = found(&mut barrier, beta)?;
+            let start = barrier.saddle();
+            let system = barrier.system(&start);
+            let mut surface = Surface::new(&mut barrier);
+            let saddle = surface.hessian(&start, &MASSES)?;
+            let along = surface.hessians_along(&orbit, &MASSES, 16)?;
+            let ends = [0.0, PI].map(|phi| (orbit.at_mapped(phi)[0], phi));
+            let (low, high) = if ends[0].0 < ends[1].0 {
+                (ends[0], ends[1])
+            } else {
+                (ends[1], ends[0])
+            };
+            let phis = [low.1, high.1];
+            let width = widths_across(&system, beta, &orbit, &along, &saddle, &[across], &phis)?;
+            let [low_width, high_width] = [width[0][0], width[0][1]];
+            assert!((0.1..0.2).contains(&low_width), "{tilt}: {low_width}");
+            assert!((0.17..0.27).contains(&high_width), "{tilt}: {high_width}");
+
+            barrier.jump = 6.0e-4;
+            barrier.at = [low.0 + 0.03, 0.0];
+            let (_, orbit) = found(&mut barrier, beta)?;
+            let start = barrier.saddle();
+            let system = barrier.system(&start);
+            let (part, _) =
+                ln_kappa_force_jump(&mut barrier, &system, beta, &orbit, 1000, &mut None);
+            let part = part?;
+            assert!((0.02..0.1).contains(&part), "{tilt}: {part}");
+        }
+        Ok(())
+    }
+
+    /// Hessians along the orbit that make a bend unstable everywhere, which no
+    /// held velocity takes out.
+    #[test]
+    fn an_unstable_mode_that_stays_makes_no_width_smaller() -> Result<(), SiError> {
+        let mut barrier = BentBarrier::new(0.0, [0.0; 2], [0.0, 1.0]);
+        let (_, orbit) = found(&mut barrier, BETA)?;
+        let start = barrier.saddle();
+        let system = barrier.system(&start);
+        let mut surface = Surface::new(&mut barrier);
+        let saddle = surface.hessian(&start, &MASSES)?;
+        let mut along = surface.hessians_along(&orbit, &MASSES, 8)?;
+        for hessian in &mut along {
+            hessian[8] = -hessian[8];
+        }
+        let normals: [&[f64]; 2] = [&[1.0, 0.0, 0.0], &[0.0, 0.0, 1.0]];
+        let phis = [0.0, 0.5 * PI, PI];
+        let widths = widths_across(&system, BETA, &orbit, &along, &saddle, &normals, &phis)?;
+        let omega = saddle[8].sqrt();
+        let bend = (0.5 / (omega * (0.5 * BETA * omega).tanh()) / MASSES[0]).sqrt();
+        let free = (BETA / 8.0 / MASSES[0]).sqrt();
+        for (row, least) in widths.iter().zip([free, bend]) {
+            assert!(row.iter().all(|width| *width > 0.99 * least), "{widths:?}");
+        }
+        Ok(())
+    }
+
+    /// The force jumps only close to the plane of the orbit, and the vibrations
+    /// reach beyond that.
+    #[test]
+    fn a_place_without_a_find_does_not_lower_the_jump() -> Result<(), SiError> {
+        struct Stripe {
+            at: f64,
+        }
+        impl Pes for Stripe {
+            fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+                let jumps = xs[1] > self.at && xs[2].abs() < 0.05;
+                PesDeriv {
+                    energy: vec![0.0],
+                    gradient: Some(vec![0.0, if jumps { 1.0e-3 } else { 0.0 }, 0.0]),
+                    hessian: None,
+                }
+            }
+
+            fn product(&mut self, _: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+                Ok(vec![0.0; v.len()])
+            }
+
+            fn has_directional_second_derivative(&self) -> bool {
+                false
+            }
+        }
+        let mut barrier = BentBarrier::new(0.0, [0.0; 2], [0.0, 1.0]);
+        let (_, orbit) = found(&mut barrier, BETA)?;
+        let start = barrier.saddle();
+        let system = barrier.system(&start);
+        let saddle = Surface::new(&mut barrier).hessian(&start, &MASSES)?;
+        let vibrations = Vibrations::new(&system, BETA, &saddle)?;
+        let path = Path::new(&orbit, BETA)?;
+        let follow = Follow {
+            orbit: &orbit,
+            path: &path,
+            masses: &MASSES,
+            vibrations: &vibrations,
+        };
+        let mut at = orbit.at_mapped(0.0);
+        at[1] -= 0.02;
+        let mut stripe = Stripe { at: at[1] };
+        let up = [0.0, 1.0e-3, 0.0];
+        let find = Crease::new(0.0, at, &up, &up, &MASSES);
+        let sheet = follow.along(&mut Surface::new(&mut stripe), find)?;
+        assert!(sheet.len() > 1, "{sheet:?}");
+        for crease in &sheet {
+            assert!((crease.jump - 1.0e-3).abs() < 1.0e-9, "{crease:?}");
+        }
+        Ok(())
+    }
+
     /// The orbit crosses the third to the fifth crease. The others lie up to
     /// 0.06 bohr beside its turning point.
     #[test]
@@ -1309,6 +1444,7 @@ mod tests {
     fn a_hessian_of_the_barrier_is_that_of_its_gradient() {
         let mut barrier = BentBarrier::new(1.0e-3, [1.3, 0.1], [0.6, 0.8]);
         barrier.growth = 2.0;
+        barrier.tilt = 0.02;
         let r = [0.9, 0.2, 0.05];
         let hessian = barrier.hessian(&r);
         for a in 0..3 {

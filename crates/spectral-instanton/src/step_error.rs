@@ -229,13 +229,27 @@ pub(crate) fn saddle_modes(
         .collect())
 }
 
+/// Fluctuations about an orbit along given directions.
+pub(crate) struct Spread {
+    /// Variance at each place, a row for each direction.
+    pub variances: Vec<Vec<f64>>,
+    /// Whether the fluctuations have an unstable mode, which has no variance and
+    /// is left out.
+    pub unstable: bool,
+}
+
 /// Variance of the fluctuations about the orbit along each mass-weighted
 /// direction at the angles `places`. The Hessians are those at the middles of
 /// equal parts of the mapped half period.
 ///
-/// The fluctuation along the velocity is held at zero at the angle `star`, where
-/// the determinant matches its two halves. That fixes the time of the crossing,
-/// which is no fluctuation, and leaves no unstable mode of a cold orbit.
+/// The fluctuation along the velocity is held at zero once in each half of the
+/// period. In the odd fluctuations, which shift both crossings of the barrier
+/// alike, that fixes the time, which is no fluctuation. It is held at the angle
+/// `star`. In the even ones, which change the time between the crossings, it
+/// takes out the unstable mode of a cold orbit. That needs a place where the
+/// even fluctuations answer a push along the velocity against its direction. On
+/// a barrier with unlike sides `star` can lie outside the stretch where they do.
+/// The even ones are held where that answer is strongest.
 pub(crate) fn variances(
     system: &ColdSystem<'_>,
     beta: f64,
@@ -244,49 +258,87 @@ pub(crate) fn variances(
     star: f64,
     directions: &[Vec<f64>],
     places: &[f64],
-) -> Result<Vec<Vec<f64>>, SiError> {
+) -> Result<Spread, SiError> {
     let d = system.masses.len();
     let hessians: Vec<&[f64]> = hessians.iter().map(Vec::as_slice).collect();
     let motion = system_motion(system)?;
     let field = Field::new(orbit, d, &hessians)?;
     let size = field.waves * d;
-    let velocity: Vec<f64> = orbit
-        .derivative_mapped(orbit.map.forward(star)?, 1)
-        .iter()
-        .zip(system.masses)
-        .map(|(v, m)| v * m.sqrt())
-        .collect();
-    let speed = dot(&velocity, &velocity).sqrt();
+    let course = |theta: f64| -> Result<Vec<f64>, SiError> {
+        let mut v = orbit.derivative_mapped(orbit.map.forward(theta)?, 1);
+        (v.iter_mut().zip(system.masses)).for_each(|(v, m)| *v *= m.sqrt());
+        let speed = dot(&v, &v).sqrt();
+        v.iter_mut().for_each(|v| *v /= speed);
+        Ok(v)
+    };
     // The waves that are left out have a stiffness of about `(2πk/β)²` each.
     let rest = beta / (2.0 * PI * PI * field.waves as f64);
     let mut out: Vec<Vec<f64>> = directions
         .iter()
         .map(|direction| vec![rest * dot(direction, direction); places.len()])
         .collect();
+    let mut unstable = false;
     for parity in [Parity::Even, Parity::Odd] {
         let mut a = fluctuations(parity, beta, d, field.waves, &field.harmonics);
         let stiffest = (0..size)
             .map(|i| a[i * (size + 1)].abs())
             .fold(0.0, f64::max);
-        let held: Vec<f64> = (0..size)
-            .map(|i| parity.at(i / d, star) * velocity[i % d] / speed)
-            .collect();
-        for (row, left) in a.chunks_exact_mut(size).zip(&held) {
-            for (a, right) in row.iter_mut().zip(&held) {
-                *a += 1e3 * stiffest * left * right;
-            }
-        }
         let rigid = match parity {
             Parity::Even => {
                 zero_modes(parity, system, motion, &field.x, &field.theta, field.waves)?
             }
             Parity::Odd => (Vec::new(), 0),
         };
+        let hold = match parity {
+            Parity::Even => {
+                let mut free = a.clone();
+                project_symmetric(&rigid.0, size, rigid.1, &mut free);
+                let (values, vectors) = linalg::eigh(&free, size)?;
+                let internal: Vec<usize> = (0..size)
+                    .filter(|mode| {
+                        let v: Vec<f64> = (0..size).map(|i| vectors[i * size + mode]).collect();
+                        overlap(&rigid.0, rigid.1, &v) <= 0.5
+                    })
+                    .collect();
+                let mut least = (0.0, star);
+                for theta in &field.theta {
+                    let push: Vec<f64> = course(*theta)?;
+                    let push: Vec<f64> = (0..size)
+                        .map(|i| parity.at(i / d, *theta) * push[i % d])
+                        .collect();
+                    let mut moved = vec![0.0; size];
+                    for (push, row) in push.iter().zip(vectors.chunks_exact(size)) {
+                        (moved.iter_mut().zip(row)).for_each(|(moved, v)| *moved += push * v);
+                    }
+                    let answer: f64 = (internal.iter())
+                        .map(|mode| moved[*mode] * moved[*mode] / values[*mode])
+                        .sum();
+                    if answer < least.0 {
+                        least = (answer, *theta);
+                    }
+                }
+                least.1
+            }
+            Parity::Odd => star,
+        };
+        let velocity = course(hold)?;
+        let held: Vec<f64> = (0..size)
+            .map(|i| parity.at(i / d, hold) * velocity[i % d])
+            .collect();
+        for (row, left) in a.chunks_exact_mut(size).zip(&held) {
+            for (a, right) in row.iter_mut().zip(&held) {
+                *a += 1e3 * stiffest * left * right;
+            }
+        }
         project_symmetric(&rigid.0, size, rigid.1, &mut a);
         let (values, vectors) = linalg::eigh(&a, size)?;
         for (mode, value) in values.iter().enumerate() {
             let v: Vec<f64> = (0..size).map(|i| vectors[i * size + mode]).collect();
             if overlap(&rigid.0, rigid.1, &v) > 0.5 {
+                continue;
+            }
+            if *value < 0.0 {
+                unstable = true;
                 continue;
             }
             for (direction, out) in directions.iter().zip(&mut out) {
@@ -300,7 +352,10 @@ pub(crate) fn variances(
             }
         }
     }
-    Ok(out)
+    Ok(Spread {
+        variances: out,
+        unstable,
+    })
 }
 
 /// Derivative of `Σ ln 2 sinh(β ω / 2)` over the vibrations of the saddle by

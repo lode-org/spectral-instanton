@@ -5,7 +5,7 @@
 //! minimum often reaches several crossing points that are rearrangements of the one in the
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -85,6 +85,9 @@ const UNKNOWN_ERROR: &str = "the noise of the forces of the engine is large enou
                              not confirmed";
 /// Return of the correlation function from which a rate has a warning.
 const DOUBTFUL_RETURN: f64 = 0.05;
+/// Growth of the longest link between the atoms from which on a relaxation of the product has
+/// taken the molecule apart.
+const APART: f64 = 2.0;
 /// Largest step of an atom that takes a product from a saddle, in bohr.
 const PUSH: f64 = 0.2;
 /// Saddles that a product can leave on its way to a minimum.
@@ -703,6 +706,9 @@ struct Held {
 
 struct QuadraticCheck {
     returned: Option<f64>,
+    /// The quadratic surface of the product brings the molecule back, but the engine takes it
+    /// apart.
+    falls_apart: bool,
     integral: Integral,
     leading: Leading,
     reactant_bends_down: bool,
@@ -826,6 +832,8 @@ struct Engines {
     first_calls: u64,
     /// Whether the product has a minimum where the molecule holds together, once it was asked.
     holds: OnceCell<bool>,
+    /// Whether a relaxation of the product took the molecule apart.
+    apart: Cell<bool>,
 }
 
 impl Engines {
@@ -840,6 +848,7 @@ impl Engines {
             product: OnceCell::new(),
             first_calls,
             holds: OnceCell::new(),
+            apart: Cell::new(false),
         }
     }
 
@@ -860,11 +869,19 @@ impl Engines {
     fn relax_product(&self, from: &[f64], linear: bool, cost: &mut Cost) -> Option<Well> {
         let engine = &mut *self.states[1].borrow_mut();
         let before = engine.calls();
-        let shared = RgpotGate::new(|x: &[f64]| engine.one(x));
+        let mut last = from.to_vec();
+        let shared = RgpotGate::new(|x: &[f64]| {
+            let found = engine.one(x)?;
+            last.copy_from_slice(x);
+            Ok(found)
+        });
         let motion = ExternalMotion::Molecule { linear };
         let relaxed = relax_minimum(shared, from, motion)
             .map(|(_, coordinates, report, _)| (coordinates, report));
         cost.gradients += (engine.calls() - before) as usize;
+        if longest_link(&last) > APART * longest_link(from) {
+            self.apart.set(true);
+        }
         let (coordinates, report) = relaxed.ok()?;
         if !(report.grad_norm <= rgmin::Control::default().gtol) {
             return None;
@@ -888,6 +905,12 @@ impl Engines {
             Some(self.holds_from(well, masses, PUSHES, cost))
         };
         *self.holds.get_or_init(|| look().unwrap_or(false))
+    }
+
+    /// Whether the product takes the molecule apart from the crossing point. `false` also when
+    /// the engine fails before this is seen.
+    fn product_falls_apart(&self, crossing: &[f64], masses: &[f64], cost: &mut Cost) -> bool {
+        !self.product_holds(crossing, masses, cost) && self.apart.get()
     }
 
     /// Whether the product is at a minimum, or reaches one with at most `pushes` along the softest
@@ -934,6 +957,24 @@ impl EngineNoise {
             minimum,
         }))
     }
+}
+
+/// Longest of the links between the atoms, when each part of the molecule is linked to the rest
+/// where they are closest.
+fn longest_link(coordinates: &[f64]) -> f64 {
+    let atoms: Vec<&[f64]> = coordinates.chunks(3).collect();
+    // The distance from the atoms that are linked.
+    let mut open: Vec<(usize, f64)> = (1..atoms.len()).map(|i| (i, f64::INFINITY)).collect();
+    let (mut last, mut longest) = (0, 0.0_f64);
+    while !open.is_empty() {
+        for (i, nearest) in &mut open {
+            *nearest = nearest.min(distance(atoms[*i], atoms[last]));
+        }
+        let closest = (0..open.len()).min_by(|a, b| open[*a].1.total_cmp(&open[*b].1));
+        let (next, link) = open.swap_remove(closest.unwrap_or(0));
+        (last, longest) = (next, longest.max(link));
+    }
+    longest
 }
 
 /// A minimum of an engine, with its energy from the minimum of the reactant.
@@ -2019,8 +2060,7 @@ impl Molecule {
         let furthest = |a: &f64, b: &f64| a.abs().total_cmp(&b.abs());
         let ratio = factors()
             .filter_map(|solved| {
-                let check = solved.check.quadratic.as_ref();
-                if check.is_some_and(QuadraticCheck::returns) {
+                if solved.comes_back() {
                     return None;
                 }
                 solved.log_factor().map(|factor| -factor)
@@ -2082,6 +2122,17 @@ impl Molecule {
             warnings.push(
                 "the rate is not checked against the integral over the time, because the harmonic \
                  surfaces have no path at this temperature"
+                    .to_string(),
+            );
+        }
+        let apart = |solved: &Solved| {
+            let quadratic = solved.check.quadratic.as_ref();
+            quadratic.is_some_and(|own| own.falls_apart) && solved.log_factor().is_none()
+        };
+        if factors().any(apart) {
+            warnings.push(
+                "the rate is not checked against the integral over the time, because the harmonic \
+                 surface of the product holds the molecule and the product itself takes it apart"
                     .to_string(),
             );
         }
@@ -2245,11 +2296,15 @@ fn no_exact_result() -> NoResult {
 }
 
 impl Solved {
-    /// Return of the correlation function.
+    /// Return of the correlation function. `None` also when the product of the engines takes
+    /// the molecule apart and only its quadratic surface does not.
     fn returned(&self) -> Option<f64> {
         match &self.check.held {
             Some(held) => held.returned,
-            None => self.check.quadratic.as_ref()?.returned,
+            None => {
+                let quadratic = self.check.quadratic.as_ref()?;
+                quadratic.returned.filter(|_| !quadratic.falls_apart)
+            }
         }
     }
 
@@ -3191,13 +3246,22 @@ impl<'a> Channel<'a> {
             };
         }
         let quadratic = self.correlation(path, beta, coupling);
+        let mut falls_apart = || {
+            self.molecule.engines.as_ref().is_some_and(|engines| {
+                let masses = coordinate_masses(&self.molecule.masses_amu);
+                engines.product_falls_apart(&self.molecule.crossing, &masses, cost)
+            })
+        };
         Check {
             held: None,
             quadratic: quadratic.map(|(correlation, leading)| {
                 let time = leading.product_time;
                 let behaviour = correlation.behaviour(time);
+                let returned = behaviour.as_ref().and_then(|behaviour| behaviour.returned);
                 QuadraticCheck {
-                    returned: behaviour.and_then(|behaviour| behaviour.returned),
+                    returned,
+                    falls_apart: returned.is_some_and(|share| share > DOUBTFUL_RETURN)
+                        && falls_apart(),
                     integral: match behaviour {
                         Some(behaviour) => Integral::OfPath(behaviour.log_integral),
                         None => self
@@ -4048,6 +4112,7 @@ mod tests {
     }
 
     /// A Morse bond with engines has the distance of its real levels, which falls with the energy.
+    /// Its product only pushes, but curves up at the crossing point like a well.
     #[test]
     fn a_bond_with_engines_has_the_density_of_its_real_levels() {
         let (deep, wide, rest, bond) = (0.17_f64, 1.2_f64, 1.83_f64, 2.2_f64);
@@ -4111,7 +4176,15 @@ mod tests {
             let found = row.reactant_states_per_kcal_mol.unwrap();
             assert!((found * spacing - 1.0).abs() < 1e-5, "{energy}: {row:?}");
             assert!(row.ln_error.is_some() && row.reactant_next_order.is_none());
+            assert_eq!(row.correlation_return, None);
+            assert!(!row.warning.unwrap_or_default().contains("comes back"));
         }
+        let row = molecule.thermal_row(200.0, 1e-4);
+        assert_eq!(row.status, "ok");
+        assert!(row.ln_rate_error.is_some() && row.correlation_return.is_none());
+        let warning = row.warning.unwrap();
+        assert!(warning.contains("takes it apart"), "{warning}");
+        assert!(!warning.contains("comes back"), "{warning}");
         // Above the energy where the bond breaks there are no levels to count.
         let broken = molecule.real_bond(Rotation::Without, 1.01 * deep, &mut Cost::default());
         assert_eq!(broken, Some(None));
@@ -4187,10 +4260,11 @@ mod tests {
             .any(|cell| says_why(cell)));
     }
 
-    /// More noise widens the range of the temperatures, and then takes less of the rate.
+    /// More noise widens the range of the temperatures, and then takes less of the rate. The
+    /// product falls apart: a molecule that comes back has no error, with noise or without it.
     #[test]
     fn noise_along_the_paths_widens_the_temperatures_of_an_energy() {
-        let mut molecule = pyramid([LIGHT; 3], true);
+        let mut molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), true);
         let mut row = |size: f64| {
             let noise = |size: f64| HessianNoise {
                 columns: vec![vec![size; 12]; 8],
@@ -4501,6 +4575,15 @@ mod tests {
             assert!(warning.contains("comes back"));
             assert!(!warning.contains("have no path"), "{warning}");
         }
+    }
+
+    /// The third atom is close to the second one and not to the first.
+    #[test]
+    fn the_longest_link_is_the_one_that_holds_the_parts_together() {
+        let row = |places: [f64; 4]| places.map(|z| [0.0, 0.0, z]).concat();
+        assert_eq!(longest_link(&row([0.0, 5.0, 2.0, 6.5])), 3.0);
+        assert_eq!(longest_link(&row([0.0, 1.0, 9.0, 8.0])), 7.0);
+        assert_eq!(longest_link(&[0.0; 3]), 0.0);
     }
 
     /// The saddle falls apart on one side and has a well on the other. The sign of a vibration

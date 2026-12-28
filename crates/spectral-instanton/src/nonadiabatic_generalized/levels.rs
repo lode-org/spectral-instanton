@@ -29,10 +29,7 @@
 
 use super::growth::{graded, half_gaps, lowered, path_rate, Barrier, PathRate, CLOSE_ENERGY_RATIO};
 use super::model::{GeneralizedNaModel, Reduced};
-use super::{
-    GeneralizedLobattoOptions, GeneralizedNaRate, GeneralizedNaRefusal, LARGEST_UNCERTAIN_GROWTH,
-    LEAST_ENERGY_RATIO,
-};
+use super::{GeneralizedLobattoOptions, GeneralizedNaRate, GeneralizedNaRefusal, LEAST_ENERGY_RATIO};
 
 /// Distances between the points of the meshes in units of `sqrt(hbar / (m omega))`. The error of
 /// the finite differences is of second order, and two meshes give its limit.
@@ -59,15 +56,21 @@ const CUT: f64 = 40.0;
 
 const MOST_LEVELS: usize = 400;
 
-/// Parts of the error for [`LevelSum::uncertain`] and for the logarithm of the growth, and the
-/// error of the energies and widths.
+/// Parts of the error for [`LevelSum::uncertain`], up to a largest one, and for the logarithm of
+/// the growth, and the error of the energies and widths.
 const UNCERTAIN_ERROR: f64 = 0.5;
+const LARGEST_UNCERTAIN_ERROR: f64 = 0.125;
 const GROWTH_ERROR: f64 = 0.04;
 const LEAST_ERROR: f64 = 0.01;
 
 /// Part of the error for the depth of the lowered well over `1 / beta`, times a quantum over the
 /// gap to the other state. The rate was up to 0.8 times the exact one in the cold by about this.
 const LOWERING_ERROR: f64 = 0.65;
+
+/// Part of the reaction over the top of the lower surface or close below it from which the levels
+/// replace a growth, and between which both are computed.
+const LOW_BARRIER: f64 = 0.2;
+const CLOSE_LOW_BARRIER: [f64; 2] = [0.1, 0.3];
 
 /// Iterations for the energy of a level in the open product.
 const SHIFTS: usize = 12;
@@ -309,14 +312,13 @@ impl<'a> Range<'a> {
                 mesh.shift(level, square)
             };
             let energy = level.energy + shift;
-            let hop = (level.energy < weak.height && energy < strong.height).then(|| {
-                let action = strong.action(energy);
-                let ln_strong = strong.factor(energy).0 - action;
-                let ln_weak = weak.factor(level.energy).0 - weak.action(level.energy);
-                ((ln_strong - ln_weak).exp(), (-action).exp())
-            });
-            let (growth, uncertain) = hop.unwrap_or((1.0, 1.0));
-            let uncertain = uncertain * strong.strength(energy);
+            let growth = (strong.ln_passage(energy) - weak.ln_passage(level.energy)).exp();
+            let over = if energy < strong.height {
+                (-strong.action(energy)).exp()
+            } else {
+                1.0
+            };
+            let uncertain = over * strong.strength(energy);
             let part = width * growth * (zero - energy).exp();
             golden += width * (zero - level.energy).exp();
             let values = [1.0, uncertain, part];
@@ -341,18 +343,19 @@ impl<'a> Range<'a> {
 /// There are three ways to it, see [`GeneralizedNaRate::way`]:
 ///
 /// - The golden rule of the solver times its growth with the coupling, a ratio of two rates of
-///   one orbit each. It holds at most up to [`LARGEST_UNCERTAIN_GROWTH`] for the reaction over the
-///   top of the lower adiabatic surface.
+///   one orbit each. It holds while the reaction over the top of the lower adiabatic surface is at
+///   most a fifth of the rate, and without the levels up to [`LARGEST_UNCERTAIN_GROWTH`].
 /// - The rate of a dividing surface, [`super::lobatto_generalized_na_rate`], where this does not
 ///   hold.
 /// - The sum over the decays of the levels of the reactant, where the path of the first two has an
 ///   energy of less than [`LEAST_ENERGY_RATIO`] above both the reactant and the product. An
-///   integral over its energy is 0.6 to 1.4 times this sum there. It also stands in for paths
-///   without a rate, with the same limit as the growth and an estimated error below 1.
+///   integral over its energy is 0.6 to 1.4 times this sum there. It also replaces a growth over a
+///   low barrier at any energy, and stands in for paths without a rate where its own estimated
+///   error is below 1.
 ///
 /// Close to the limits between them two ways are computed, and their difference is
-/// [`GeneralizedNaRate::other_change`]. Over a low barrier the growth is compared with the levels
-/// at every energy. A given position of the dividing surface always has the rate of this surface.
+/// [`GeneralizedNaRate::other_change`]. A given position of the dividing surface always has the
+/// rate of this surface.
 ///
 /// # Errors
 ///
@@ -365,10 +368,9 @@ pub fn any_coupling_na_rate(
 ) -> Result<GeneralizedNaRate, GeneralizedNaRefusal> {
     let PathRate {
         rate: found,
-        beyond,
-        low_barrier,
+        uncertain,
     } = path_rate(model, beta, delta, opts);
-    let clear = |energy: f64| energy >= CLOSE_ENERGY_RATIO[1] && !low_barrier;
+    let clear = |energy: f64| energy >= CLOSE_ENERGY_RATIO[1] && uncertain <= CLOSE_LOW_BARRIER[0];
     let holds = match &found {
         Ok(rate) => rate.path_energy().is_none_or(clear),
         Err(refusal) => matches!(refusal, GeneralizedNaRefusal::Invalid(_)),
@@ -386,24 +388,21 @@ pub fn any_coupling_na_rate(
                 return Ok(path);
             };
             let energy = path.path_energy().unwrap_or(0.0);
-            if energy >= LEAST_ENERGY_RATIO {
+            if energy >= LEAST_ENERGY_RATIO && uncertain <= LOW_BARRIER {
                 path.compare(&levels);
                 return Ok(path);
             }
-            if energy >= CLOSE_ENERGY_RATIO[0] {
+            if energy >= CLOSE_ENERGY_RATIO[0] && uncertain <= CLOSE_LOW_BARRIER[1] {
                 levels.compare(&path);
             }
             Ok(levels)
         }
         Err(refusal) => {
-            let holds = sum.uncertain <= LARGEST_UNCERTAIN_GROWTH && sum.error() < 1.0;
+            let holds = sum.error() < 1.0;
             let Some(mut rate) = holds.then(|| sum.rate(&system, None)).flatten() else {
                 return Err(refusal);
             };
             rate.path_refusal = Some(Box::new(refusal));
-            if let Some(growth) = beyond {
-                rate.compare(&growth);
-            }
             Ok(rate)
         }
     }
@@ -412,7 +411,7 @@ pub fn any_coupling_na_rate(
 impl LevelSum {
     /// Estimated relative error without that of the mesh.
     fn error(&self) -> f64 {
-        UNCERTAIN_ERROR * self.uncertain
+        (UNCERTAIN_ERROR * self.uncertain).min(LARGEST_UNCERTAIN_ERROR)
             + GROWTH_ERROR * self.growth.ln().abs()
             + self.lowering_error
             + LEAST_ERROR

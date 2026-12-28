@@ -2099,7 +2099,7 @@ impl Molecule {
         // The engines see the bend once, and only where there is a path.
         let looked = OnceCell::new();
         let look = || looked.get_or_init(|| self.reach(beta)).as_ref();
-        let has_free_bend = || look().is_some_and(|reach| reach.bend.is_some());
+        let ln_free_bend = || Some(look()?.bend.as_ref()?.ln_factor);
         let (mut solved, mut classical) = match &prepared {
             Err(error) => (Err(NoResult::from(error.clone())), Err(error.clone())),
             Ok((channels, partition, left, at_minimum)) => {
@@ -2107,14 +2107,14 @@ impl Molecule {
                     let near_line = channel.near_line(beta, self.has_coupling())?;
                     let extra_turn = channel.log_extra_turn();
                     let path = instanton(channel, beta, coupling)?;
-                    let has_bend = near_line.has_bend_of_crossing() || has_free_bend();
-                    let excess = channel.excess(&path, beta, coupling, has_bend);
+                    let ln_bend = near_line.ln_factor_of_crossing().or_else(ln_free_bend);
+                    let excess = channel.excess(&path, beta, coupling, ln_bend.is_some());
                     excess.require_states()?;
                     cost.gradients += path.calls.gradients;
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
                     let check = channel.check(&path, beta, coupling, &mut cost);
-                    let beyond = channel.beyond(&path, &check, beta, coupling, has_bend)?;
+                    let beyond = channel.beyond(&path, &check, beta, coupling, ln_bend)?;
                     let along = beyond.deviation.or_else(|| self.deviation_by_path(&path));
                     let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
                     // The crossing follows below, where its bend is known.
@@ -5266,12 +5266,12 @@ mod tests {
         let path = instanton(channel, beta, 1e-4).unwrap();
         let check = channel.check(&path, beta, 1e-4, &mut Cost::default());
         let with_paths = channel
-            .beyond(&path, &check, beta, 1e-4, false)
+            .beyond(&path, &check, beta, 1e-4, None)
             .ok()
             .unwrap();
         fails.store(true, Relaxed);
         let alone = channel
-            .beyond(&path, &check, beta, 1e-4, false)
+            .beyond(&path, &check, beta, 1e-4, None)
             .ok()
             .unwrap();
         assert_eq!(Some(alone.log), channel.fixed_factor(beta, false));
@@ -5299,7 +5299,7 @@ mod tests {
         let coupling = 10.0 * INVERSE_CM;
         let path = instanton(channel, beta, coupling).unwrap();
         let check = channel.check(&path, beta, coupling, &mut Cost::default());
-        let beyond = channel.beyond(&path, &check, beta, coupling, false);
+        let beyond = channel.beyond(&path, &check, beta, coupling, None);
         let beyond = beyond.ok().unwrap();
         let share = beyond.returned.unwrap();
         assert!(share > 1e-4 && share < 0.01, "{share:e}");
@@ -7234,7 +7234,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{:?}", row.refusal));
             let error = row.ln_rate_error.unwrap();
             let off = (rate / expected).ln().abs();
-            assert!(off < 0.05 && off < error && error < 0.4, "{rate:e} {error}");
+            assert!(off < 0.05 && off < error && error < 0.6, "{rate:e} {error}");
             let classical = row.classical_rate_per_s.unwrap();
             assert!((classical / expected - 1.0).abs() < 0.05, "{classical:e}");
             let near_line = row.channels.unwrap()[0].near_line.unwrap();
@@ -7245,12 +7245,15 @@ mod tests {
     }
 
     /// The rows at fixed energies give the rate at a temperature again, whether they have the
-    /// rotation or not.
+    /// rotation or not. The program of the test above has the exact rate with a rotation.
     #[test]
     fn rows_of_a_linear_and_a_bent_structure_average_to_the_thermal_rate() {
         let temperature = 1500.0;
         let beta = 1.0 / (KB_HARTREE * temperature);
-        for (linear_reactant, rotates) in [(true, true), (false, true), (true, false)] {
+        for (linear_reactant, exact) in
+            [(true, Some(7.187e9)), (false, Some(2.462e9)), (true, None)]
+        {
+            let rotates = exact.is_some();
             let molecule = one_is_linear(linear_reactant).rotating(rotates);
             let rotation = match rotates {
                 true => Rotation::Whole,
@@ -7277,7 +7280,17 @@ mod tests {
                 states += weight * density.unwrap().log.exp();
             }
             let average = flux / states / (2.0 * PI * AU_TIME_S);
-            let thermal = molecule.thermal_row(temperature, 1e-4).rate_per_s.unwrap();
+            // The rows at an energy have the instanton without the integral over the time.
+            let row = molecule.thermal_row(temperature, 1e-4);
+            let rate = row.rate_per_s.unwrap();
+            if let Some(exact) = exact {
+                let off = (rate / exact).ln().abs();
+                assert!(
+                    off < 0.2 && off < row.ln_rate_error.unwrap(),
+                    "{rate:e} {exact:e}"
+                );
+            }
+            let thermal = rate / row.integral_over_leading.unwrap();
             // An energy without the rotation leaves out the two large moments of inertia. This is
             // the root of their quotient, the minimum over the crossing.
             let expected = thermal * if rotates { 1.0 } else { 0.9624 };

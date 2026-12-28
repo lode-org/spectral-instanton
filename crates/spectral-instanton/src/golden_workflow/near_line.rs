@@ -181,10 +181,10 @@ impl NearLine {
         self.error
     }
 
-    /// Whether the rate has a factor from here in place of the harmonic bend of the crossing. Who
-    /// changes the bend in another way asks this, and not when a crossing needs a factor.
-    pub(super) fn has_bend_of_crossing(&self) -> bool {
-        self.crossing.is_some()
+    /// Logarithm of the factor that the rate has from here in place of the harmonic bend of the
+    /// crossing. Who changes the bend in another way asks this, and not when a crossing needs one.
+    pub(super) fn ln_factor_of_crossing(&self) -> Option<f64> {
+        self.crossing.map(|crossing| crossing.ln_factor)
     }
 
     pub(super) fn is_empty(&self) -> bool {

@@ -2505,13 +2505,7 @@ fn run_rows<P: Pes>(
                     let mut find = |pes: &mut P, options| {
                         let found = &mut found_orbit;
                         crate::cold::found_or_on_the_surface(
-                            pes,
-                            &system,
-                            beta,
-                            options,
-                            missed,
-                            Default::default(),
-                            found,
+                            pes, &system, beta, options, missed, found,
                         )
                     };
                     let strict = options.certify.strict;
@@ -6546,7 +6540,8 @@ mod tests {
         quartic::WIDER.set(1.9);
         let colder = |own_step| {
             let row = run(own_step).0.pop().expect("the colder row");
-            (row.ln_kappa, row.refusal)
+            // A row whose own orbit is refused can still have the uniform rate.
+            (row.ln_kappa, row.refusal.or(row.plain_refusal))
         };
         let reason = colder(false).1.expect("a refusal").reason;
         assert!(reason.contains("product_noise"), "{reason}");

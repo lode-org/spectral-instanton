@@ -204,7 +204,7 @@ fn a_file_without_a_minimum_near_it_is_refused_with_the_reason() {
 /// that of the path.
 #[test]
 fn the_error_holds_the_noise_of_the_forces() {
-    for (kind, rows, log, error, noise, seeds) in [
+    for (kind, rows, log, error, noise, seeds, least) in [
         (
             "thermal",
             "temperatures = [200.0]",
@@ -212,6 +212,7 @@ fn the_error_holds_the_noise_of_the_forces() {
             "ln_rate_error",
             1e-5,
             12,
+            0.5,
         ),
         (
             "energy",
@@ -220,6 +221,7 @@ fn the_error_holds_the_noise_of_the_forces() {
             "ln_error",
             1e-6,
             3,
+            1.5,
         ),
     ] {
         let row = |level: f64, seed: u64| {
@@ -239,8 +241,14 @@ fn the_error_holds_the_noise_of_the_forces() {
         let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {
             (found.iter().map(|row| values(row).powi(2)).sum::<f64>() / seeds as f64).sqrt()
         };
-        // The bar is three times the standard deviation.
+        // The bar is three times the standard deviation by the noise of the Hessians. At a
+        // temperature the forces also move the paths at other times, which only the error has.
         let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
-        assert!((1.5..8.0).contains(&ratio), "{kind}: {ratio}");
+        assert!((least..8.0).contains(&ratio), "{kind}: {ratio}");
+        let smallest = found.iter().map(|row| row[1]).fold(f64::INFINITY, f64::min);
+        assert!(
+            3.0 * mean(&|row| row[0] - exact) < smallest,
+            "{kind}: {smallest}"
+        );
     }
 }

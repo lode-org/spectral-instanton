@@ -193,12 +193,18 @@ pub(super) struct FreeRotation {
 impl FreeRotation {
     /// Logarithm of the classical trace for the times on both states.
     fn log_classical(ratios: &[f64], [reactant, product]: [c64; 2]) -> c64 {
-        let logs = ratios.iter().map(|ratio| (reactant + product * *ratio).ln());
+        let logs = ratios
+            .iter()
+            .map(|ratio| (reactant + product * *ratio).ln());
         logs.fold(c64::new(0.0, 0.0), |sum, log| sum - log * 0.5)
     }
 
     fn mean_ratio(&self) -> f64 {
-        let logs: Vec<f64> = self.ratios.iter().map(|ratio| ln_certified(*ratio)).collect();
+        let logs: Vec<f64> = self
+            .ratios
+            .iter()
+            .map(|ratio| ln_certified(*ratio))
+            .collect();
         exp_certified(exact_sum_f64(&logs) / logs.len() as f64)
     }
 
@@ -501,10 +507,7 @@ impl Correlation {
         let converges = |s: f64| self.log_start(s).is_some();
         let [mut low, mut high] =
             [-self.beta, 2.0 * self.beta].map(|end| bisect(from, end, converges));
-        let value = |s: f64| {
-            self.log_start(s)
-                .map_or(f64::INFINITY, |log| log + more(s))
-        };
+        let value = |s: f64| self.log_start(s).map_or(f64::INFINITY, |log| log + more(s));
         let step = 1e-6 * self.beta;
         for _ in 0..SMALLEST {
             let middle = 0.5 * (low + high);

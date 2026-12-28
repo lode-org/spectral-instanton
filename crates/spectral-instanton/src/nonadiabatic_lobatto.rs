@@ -84,6 +84,7 @@ pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub(crate) use dense::{mass_weighted, row_major};
 pub(crate) use guided::lobatto_golden_rule_guided_rate;
 pub(crate) use mesh::PanelSamples;
+pub(crate) use noise::HessianChange;
 pub(crate) use partition::{
     harmonic_minimum, height_of_minimum, largest_component, log_rigid_factor, minimum_offset,
     per_root_mass, raised_by_noise, reactant_partition, rigid_part, RigidSplit, RIGID_FORCE,

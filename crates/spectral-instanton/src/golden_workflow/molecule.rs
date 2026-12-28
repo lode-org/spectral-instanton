@@ -40,9 +40,9 @@ use crate::nonadiabatic_lobatto::{
     harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_rate,
     lobatto_golden_rule_sparse_rate, log_rigid_factor, mass_weighted, minimum_offset,
     na_tst_and_wc_rate, per_root_mass, raised_by_noise, reactant_partition, rigid_part, row_major,
-    CrossingPoint, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
-    NaTstWcRate, NearbyHessians, PathCurvatureOptions, PlacedHessian, ReactantCheck, ReactantWell,
-    RigidSplit, SurfaceCalls, RIGID_FORCE,
+    CrossingPoint, ElementLengths, HessianChange, LobattoGoldenOptions, LobattoGoldenRate,
+    LobattoGoldenSeed, NaTstWcRate, NearbyHessians, PathCurvatureOptions, PlacedHessian,
+    ReactantCheck, ReactantWell, RigidSplit, SurfaceCalls, RIGID_FORCE,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
@@ -95,7 +95,8 @@ const DOUBTFUL_RETURN: f64 = 0.05;
 const PUSH: f64 = 0.2;
 /// Saddles that a product can leave on its way to a minimum.
 const PUSHES: usize = 3;
-/// Distance between two parts of a product that has fallen apart, over that at the crossing point.
+/// Distance between the parts of a product that has fallen apart, over the longest bond at the
+/// crossing point.
 const APART: f64 = 2.0;
 /// A product whose softest vibration has a lower wavenumber is in pieces, in cm^-1.
 const SOFTEST_WELL: f64 = 20.0;
@@ -909,6 +910,12 @@ impl Engines {
         *self.holds.get_or_init(|| look().unwrap_or(false))
     }
 
+    /// Whether the product relaxes from the crossing point to separate parts. A relaxation that
+    /// only fails is no sign of it.
+    fn product_falls_apart(&self, crossing: &[f64], masses: &[f64], cost: &mut Cost) -> bool {
+        !self.product_holds(crossing, masses, cost) && is_apart(crossing, &self.ended.borrow())
+    }
+
     /// Whether the product is at a minimum, or reaches one with at most `pushes` along the softest
     /// vibration of a saddle. The two sides of a saddle can differ, and the molecule comes back
     /// from a minimum on either one.
@@ -926,45 +933,39 @@ impl Engines {
                 .is_some_and(|well| self.holds_from(&well, masses, pushes - 1, cost))
         })
     }
-
-    /// Whether the product relaxes from the crossing point to separate parts. A relaxation that
-    /// only fails is no sign of it.
-    fn product_falls_apart(&self, crossing: &[f64], masses: &[f64], cost: &mut Cost) -> bool {
-        !self.product_holds(crossing, masses, cost) && is_apart(crossing, &self.ended.borrow())
-    }
 }
 
-/// Whether two parts of the molecule that were next to each other are [`APART`] times as far from
-/// each other. The parts are those on both sides of a link of the shortest tree of all atoms.
+/// Whether the molecule is in separate parts. The longest link of the shortest tree of all atoms
+/// is then more than [`APART`] times that of the molecule before.
 fn is_apart(before: &[f64], after: &[f64]) -> bool {
-    let distance = |x: &[f64], a: usize, b: usize| {
-        let squares: Vec<f64> = (0..3).map(|k| (x[3 * a + k] - x[3 * b + k]).powi(2)).collect();
-        exact_sum_f64(&squares).sqrt()
+    longest_link(after) > APART * longest_link(before)
+}
+
+/// The smallest distance with which all atoms hang together.
+fn longest_link(x: &[f64]) -> f64 {
+    let atoms: Vec<&[f64]> = x.chunks_exact(3).collect();
+    let apart = |a: usize, b: usize| {
+        let difference: Vec<f64> = atoms[a].iter().zip(atoms[b]).map(|(p, q)| p - q).collect();
+        blue_norm2(&difference)
     };
-    let count = before.len() / 3;
-    let mut links: Vec<(f64, usize, usize)> = (0..count)
-        .flat_map(|a| (0..a).map(move |b| (a, b)))
-        .map(|(a, b)| (distance(before, a, b), a, b))
+    let mut free: Vec<(usize, f64)> = (1..atoms.len())
+        .map(|atom| (atom, apart(0, atom)))
         .collect();
-    links.sort_by(|one, other| one.0.total_cmp(&other.0));
-    let join = |parts: &mut Vec<usize>, a: usize, b: usize| {
-        let (kept, gone) = (parts[a], parts[b]);
-        parts.iter_mut().filter(|part| **part == gone).for_each(|part| *part = kept);
-        kept != gone
-    };
-    let mut parts: Vec<usize> = (0..count).collect();
-    links.retain(|(_, a, b)| join(&mut parts, *a, *b));
-    links.iter().enumerate().any(|(cut, (length, a, _))| {
-        let mut parts: Vec<usize> = (0..count).collect();
-        for (_, a, b) in links.iter().enumerate().filter(|(k, _)| *k != cut).map(|(_, link)| link) {
-            join(&mut parts, *a, *b);
+    let mut longest = 0.0_f64;
+    while let Some(next) = (0..free.len()).min_by(|a, b| free[*a].1.total_cmp(&free[*b].1)) {
+        let (atom, link) = free.swap_remove(next);
+        longest = longest.max(link);
+        for (other, distance) in &mut free {
+            *distance = distance.min(apart(atom, *other));
         }
-        let own = parts[*a];
-        let pairs = (0..count).flat_map(|i| (0..count).map(move |j| (i, j)));
-        pairs
-            .filter(|(i, j)| parts[*i] == own && parts[*j] != own)
-            .all(|(i, j)| distance(after, i, j) > APART * length)
-    })
+    }
+    longest
+}
+
+/// Changes of one path by noise that is `scale` times the measured one.
+struct DrawnChanges {
+    changes: Result<Vec<HessianChange>, SiError>,
+    scale: f64,
 }
 
 /// Noise of the Hessians that the forces of both engines give.
@@ -1409,18 +1410,28 @@ impl Molecule {
     /// Standard deviation of `ln(k Z)` by the noise of the Hessians along `path`, infinite and
     /// `None` as for [`Self::deviation_by_minimum`].
     fn deviation_by_path(&self, path: &LobattoGoldenRate) -> Option<f64> {
-        let Ok(noise) = &self.engines.as_ref()?.noise else {
+        if self.engines.as_ref()?.noise.is_err() {
             return Some(f64::INFINITY);
-        };
-        let noise = noise.as_ref()?;
+        }
+        let drawn = self.changes_by_noise(path, 0)?;
+        let logs = |changes: Vec<HessianChange>| changes.iter().map(|change| change.log).collect();
+        Some(deviation_of(drawn.changes.map(logs), drawn.scale))
+    }
+
+    /// What drawn noise changes in a path. Every path of one rate has noise of its own, by its
+    /// `number`. `None` where no noise was measured.
+    fn changes_by_noise(&self, path: &LobattoGoldenRate, number: usize) -> Option<DrawnChanges> {
+        let noise = self.engines.as_ref()?.noise.as_ref().ok()?.as_ref()?;
         let scale = [0, 1]
             .map(|state| noise.path[state].first_order(&self.crossed[state].hessian))
             .into_iter()
             .fold(1.0, f64::min);
-        let mut signs = Signs::new(3);
+        let mut signs = Signs::new(3 + number as u64);
         let mut draw = |state: usize| noise.path[state].draw(&mut signs, scale);
-        let changes = path.changes_by_hessian_noise(DRAWS, &mut draw);
-        Some(deviation_of(changes, scale))
+        Some(DrawnChanges {
+            changes: path.changes_by_hessian_noise(DRAWS, &mut draw),
+            scale,
+        })
     }
 
     /// Hessians of both states at every kind of crossing, with the masses of the coordinates.
@@ -1537,13 +1548,13 @@ impl Molecule {
                     cost.gradients += path.calls.gradients;
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
-                    let along = self.deviation_by_path(&path);
-                    let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
-                    let errors = partition.rounding + left + noise.unwrap_or(0.0);
                     let check = channel.check(&path, beta, coupling, &mut cost);
                     let all = channel.all_passes(beta, &mut cost);
                     let beyond =
                         channel.beyond(&path, &check, beta, coupling, all.as_ref(), &mut cost)?;
+                    let along = beyond.deviation.or_else(|| self.deviation_by_path(&path));
+                    let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
+                    let errors = partition.rounding + left + noise.unwrap_or(0.0);
                     cost.gradients += beyond.calls.gradients;
                     cost.hessians += beyond.calls.hessians;
                     let error = path.error.total().zip(beyond.error);
@@ -1901,9 +1912,9 @@ impl Molecule {
         let open: Vec<(&Solved, f64)> = channels
             .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?, kind.count as f64)))
             .collect();
-        let largest = open
-            .iter()
-            .fold(f64::MIN, |most, (solved, _)| most.max(solved.log_instanton()));
+        let largest = open.iter().fold(f64::MIN, |most, (solved, _)| {
+            most.max(solved.log_instanton())
+        });
         let mut rates = Vec::with_capacity(open.len());
         let mut exact = Vec::with_capacity(open.len());
         for (solved, count) in open {
@@ -2028,19 +2039,20 @@ impl Molecule {
                 exp_certified(ratio)
             ));
         }
-        let mut unknown = false;
+        // The harmonic surfaces of an engine still say whether the molecule comes back.
+        let integrated = |one: &Solved| self.engines.is_none() && one.has_the_integral();
+        let unknown = factors().any(|one| {
+            let integral = one.check.quadratic.as_ref().map(|own| &own.integral);
+            matches!(integral, Some(Integral::Unknown)) && !integrated(one)
+        });
         let mut other: Option<(f64, &OtherCrossing)> = None;
         for check in quadratic() {
-            match &check.integral {
-                Integral::OfOtherCrossing(crossing) => {
-                    let ratio = crossing.log_integral - check.leading.log_integral;
-                    let most = other.map_or(ln_certified(FAR_FROM_EXACT), |(most, _)| most.abs());
-                    if ratio.abs() > most {
-                        other = Some((ratio, crossing));
-                    }
+            if let Integral::OfOtherCrossing(crossing) = &check.integral {
+                let ratio = crossing.log_integral - check.leading.log_integral;
+                let most = other.map_or(ln_certified(FAR_FROM_EXACT), |(most, _)| most.abs());
+                if ratio.abs() > most {
+                    other = Some((ratio, crossing));
                 }
-                Integral::Unknown => unknown = true,
-                Integral::OfPath(_) | Integral::OfQuadraticSurfacesOnly => {}
             }
         }
         if let Some((ratio, crossing)) = other {
@@ -2064,7 +2076,9 @@ impl Molecule {
             );
         }
         warnings.extend(self.rigid_warning());
-        if checks().any(|check| check.held_return.is_none() && check.quadratic.is_none()) {
+        let unchecked =
+            |one: &Solved| one.check.held_return.is_none() && one.check.quadratic.is_none();
+        if factors().any(|one| unchecked(one) && !integrated(one)) {
             warnings.push(
                 "the rate is not checked against the integral over the time, because the harmonic \
                  surfaces have no path at this temperature"
@@ -2072,11 +2086,11 @@ impl Molecule {
             );
         }
         let partial = |solved: &Solved| {
-            let corrected = solved.beyond.is_some_and(|beyond| beyond.error.is_some());
-            !corrected && solved.check.quadratic.as_ref().is_some_and(|own| {
-                !matches!(own.integral, Integral::Unknown)
-                    && (own.returned.is_none() || solved.log_factor().is_none())
-            })
+            !solved.has_the_integral()
+                && solved.check.quadratic.as_ref().is_some_and(|own| {
+                    !matches!(own.integral, Integral::Unknown)
+                        && (own.returned.is_none() || solved.log_factor().is_none())
+                })
         };
         if factors().any(partial) {
             warnings.push(
@@ -2186,7 +2200,12 @@ fn largest_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> O
     checks
         .filter_map(|solved| {
             let on_the_line = solved.beyond.and_then(|beyond| beyond.returned);
-            solved.check.returned().into_iter().chain(on_the_line).max_by(f64::total_cmp)
+            solved
+                .check
+                .returned()
+                .into_iter()
+                .chain(on_the_line)
+                .max_by(f64::total_cmp)
         })
         .max_by(f64::total_cmp)
 }
@@ -2222,8 +2241,12 @@ impl Solved {
 
     /// [`Self::log_factor`] where the rate does not have it.
     fn missing_factor(&self) -> Option<f64> {
-        let corrected = self.beyond.is_some_and(|beyond| beyond.error.is_some());
-        self.log_factor().filter(|_| !corrected)
+        self.log_factor().filter(|_| !self.has_the_integral())
+    }
+
+    /// Whether the rate is the integral over the time and not that of the instanton alone.
+    fn has_the_integral(&self) -> bool {
+        self.beyond.is_some_and(|beyond| beyond.error.is_some())
     }
 
     fn log_instanton(&self) -> f64 {
@@ -3272,6 +3295,11 @@ mod tests {
         }
     }
 
+    /// Logarithm of the rate without the rest of the integral over the time.
+    fn of_instanton(row: &GoldenRecord) -> f64 {
+        row.ln_rate.unwrap() - row.integral_over_leading.unwrap().ln()
+    }
+
     /// The path of the engines is free in space and has the rigid motions in its determinant.
     /// On the quadratic surfaces they are taken out before. Both agree while the path is short.
     #[test]
@@ -3283,7 +3311,7 @@ mod tests {
             let [a, b] = [&quadratic, &engine].map(|molecule| {
                 let row = molecule.thermal_row(temperature, 1e-4);
                 assert_ne!(row.status, "refused", "{:?}", row.refusal);
-                (row.ln_rate.unwrap(), row.classical_rate_per_s.unwrap())
+                (of_instanton(&row), row.classical_rate_per_s.unwrap())
             });
             assert!((a.1 / b.1 - 1.0).abs() < 1e-12);
             let gap = (a.0 - b.0).abs();
@@ -3447,7 +3475,7 @@ mod tests {
     #[test]
     fn a_rate_that_is_no_number_is_refused() {
         let molecule = pyramid([LIGHT; 3], false);
-        let row = molecule.thermal_row(600.0, 1e200);
+        let row = molecule.thermal_row(2_000.0, 1e200);
         assert_eq!(
             (row.status, row.rate_per_s, row.ln_rate),
             ("refused", None, None)
@@ -3500,7 +3528,10 @@ mod tests {
     fn a_product_that_flattens_soon_costs_few_calls_of_its_engine() {
         let molecule = flattening_pyramid(1.3, 0.1);
         let row = molecule.thermal_row(800.0, 1e-4);
-        assert_eq!(row.status, "ok", "{:?}", row.refusal);
+        // The springs hold the product, so it comes back, but the time of the hop is found.
+        assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+        assert!(row.warning.unwrap().contains("comes back"));
+        assert_ne!(row.integral_over_leading, Some(1.0));
         // A search from the closed path of the quadratic surfaces takes 263 000 calls.
         assert!(
             molecule.engine_calls().unwrap() < 40_000,
@@ -3641,9 +3672,9 @@ mod tests {
                 let row = inverted_pyramid(engines).thermal_row(temperature, 1e-4);
                 assert_ne!(row.status, "refused", "{:?}", row.refusal);
                 assert!(row.product_time_fraction.unwrap() < 0.0);
-                let warning = row.warning.unwrap_or_default();
+                let warning = row.warning.clone().unwrap_or_default();
                 assert!(!warning.contains("singularity"), "{warning}");
-                row.ln_rate.unwrap()
+                of_instanton(&row)
             });
             let gap = (a - b).abs();
             assert!(gap < largest && gap < last, "{temperature}: {gap:e}");
@@ -3836,7 +3867,7 @@ mod tests {
         let changes = |size: f64| {
             let mut signs = Signs::new(1);
             let mut noise = |_| (0..144).map(|_| size * signs.next()).collect();
-            path.changes_by_hessian_noise(1, &mut noise).unwrap()[0]
+            path.changes_by_hessian_noise(1, &mut noise).unwrap()[0].log
         };
         assert!(changes(0.0).abs() < 1e-12, "{:e}", changes(0.0));
         let ratio = changes(2e-6) / changes(1e-6);
@@ -3977,8 +4008,16 @@ mod tests {
         let row = molecule.thermal_row(400.0, 1e-4);
         let changed = changed.load(std::sync::atomic::Ordering::Relaxed);
         assert!(changed > 2, "{changed}");
-        let (jumped, smooth) = (row.ln_rate.unwrap(), smooth.ln_rate.unwrap());
-        assert!((jumped - smooth).abs() < 1e-5, "{jumped} {smooth}");
+        let [jumped, smooth] = [row, smooth].map(|row| [of_instanton(&row), row.ln_rate.unwrap()]);
+        assert!(
+            (jumped[0] - smooth[0]).abs() < 1e-5,
+            "{jumped:?} {smooth:?}"
+        );
+        // The paths at other times have fewer digits.
+        assert!(
+            (jumped[1] - smooth[1]).abs() < 1e-3,
+            "{jumped:?} {smooth:?}"
+        );
     }
 
     /// With one deuterium the two kinds of crossing have different quadratic products. Only
@@ -4009,18 +4048,29 @@ mod tests {
     fn a_rate_whose_correlation_function_comes_back_has_a_warning() {
         let engine = pyramid([LIGHT; 3], true).thermal_row(600.0, 1e-4);
         assert_eq!(engine.status, "approximate");
-        assert_eq!(engine.ln_rate_error, None);
+        assert!(engine.ln_rate_error.is_none_or(|error| error > 0.2));
         assert!(engine.correlation_return.unwrap() > 0.9);
         let warning = engine.warning.unwrap();
         assert!(warning.contains("first pass only"), "{warning}");
-        let refusal = pyramid([LIGHT; 3], false).thermal_row(600.0, 1e-4).refusal.unwrap();
+        let refusal = pyramid([LIGHT; 3], false)
+            .thermal_row(600.0, 1e-4)
+            .refusal
+            .unwrap();
         assert_eq!(refusal.kind, "no-rate");
-        assert!(refusal.reason.contains("does not settle"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("does not settle"),
+            "{}",
+            refusal.reason
+        );
 
         let warm = pyramid([LIGHT; 3], false).thermal_row(2_000.0, 1e-4);
         assert_eq!(warm.status, "approximate", "{:?}", warm.refusal);
         assert!(warm.correlation_return.unwrap() > DOUBTFUL_RETURN);
-        assert!(warm.ln_rate_error.unwrap() < 0.2, "{:?}", warm.ln_rate_error);
+        assert!(
+            warm.ln_rate_error.unwrap() < 0.2,
+            "{:?}",
+            warm.ln_rate_error
+        );
         let warning = warm.warning.unwrap();
         assert!(warning.contains("has all later passes"), "{warning}");
         let energy = pyramid([LIGHT; 3], false).energy_row(4.0, None, 1e-4);
@@ -4101,7 +4151,7 @@ mod tests {
         let missing = ln_certified(row.integral_over_leading.unwrap())
             + ln_certified(row.harmonic_ratio_to_exact.unwrap());
         let error = row.ln_rate_error.unwrap();
-        assert!(missing.abs() < error && error < 0.05, "{missing} {error}");
+        assert!(missing.abs() < error && error < 0.2, "{missing} {error}");
         assert!(row.integral_over_leading.unwrap() > 1.05);
     }
 
@@ -4112,7 +4162,10 @@ mod tests {
         let (depth, range, rest, crossing) = (0.17, 1.2, 1.83, 2.2);
         let morse = move |r: f64| {
             let part = 1.0 - exp_certified(-range * (r - rest));
-            (depth * part * part, 2.0 * depth * range * part * (1.0 - part))
+            (
+                depth * part * part,
+                2.0 * depth * range * part * (1.0 - part),
+            )
         };
         let pushes = move |r: f64| (morse(crossing).0 + 0.3 / r - 0.3 / crossing, -0.3 / (r * r));
         let engine = |product: bool| -> RefCell<EngineGate> {
@@ -4128,7 +4181,8 @@ mod tests {
         let [reactant, product] = [engine(false), engine(true)];
         let place = |r: f64| vec![0.0, 0.0, 0.0, 0.48 * r, 0.6 * r, 0.64 * r];
         let elements = || vec!["O".to_string(), "H".to_string()];
-        let state = |engine: &RefCell<EngineGate>, r: f64| State::of_engine(engine, &place(r)).unwrap();
+        let state =
+            |engine: &RefCell<EngineGate>, r: f64| State::of_engine(engine, &place(r)).unwrap();
         let at_minimum = (elements(), place(rest), state(&reactant, rest));
         let crossed = [&reactant, &product].map(|engine| state(engine, crossing));
         let at_crossing = (elements(), place(crossing), crossed);
@@ -4280,15 +4334,21 @@ mod tests {
             (rate.unwrap(), ratio.unwrap())
         });
         let parts: Vec<(f64, f64)> = parts.collect();
-        assert!((parts[0].1 - 0.919).abs() < 2e-3 && (parts[1].1 - 0.888).abs() < 2e-3);
-        let exact: f64 = parts.iter().map(|(rate, ratio)| rate / ratio).sum();
+        assert!(
+            (parts[0].1 - 0.928).abs() < 2e-3 && (parts[1].1 - 0.886).abs() < 2e-3,
+            "{parts:?}"
+        );
         let ratio = row.harmonic_ratio_to_exact.unwrap();
-        assert!((ratio * exact / row.rate_per_s.unwrap() - 1.0).abs() < 1e-9);
-        // The limit is a factor of 1.1, and one of the two is beyond it.
-        let warning = row.warning.unwrap();
-        assert!(warning.contains("instanton is 0.89 times"), "{warning}");
+        assert!(
+            parts[1].1 < ratio && ratio < parts[0].1,
+            "{parts:?} {ratio}"
+        );
+        // The rate has the integral itself.
+        assert_eq!(row.warning, None);
+        let whole = row.integral_over_leading.unwrap();
+        assert!((whole * ratio - 1.0).abs() < 0.05, "{whole} {ratio}");
 
-        let returns = pyramid([LIGHT; 3], false).thermal_row(600.0, 1e-4);
+        let returns = pyramid([LIGHT; 3], false).thermal_row(1_000.0, 1e-4);
         assert_eq!(returns.harmonic_ratio_to_exact, None);
         let channels = returns.channels.unwrap();
         assert_eq!(channels[0].harmonic_ratio_to_exact, None);
@@ -4329,7 +4389,7 @@ mod tests {
         let warning = molecule.thermal_row(8_000.0, 1e-4).warning.unwrap();
         assert!(warning.contains("crossing point is 0.15 bohr"), "{warning}");
         assert!(warning.contains("twice"), "{warning}");
-        let both = molecule.thermal_row(600.0, 1e-4).warning.unwrap();
+        let both = molecule.thermal_row(1_000.0, 1e-4).warning.unwrap();
         assert!(both.contains("comes back"), "{both}");
         assert!(both.contains("; an image of the crossing point"), "{both}");
     }
@@ -4496,7 +4556,7 @@ mod tests {
         );
     }
 
-    /// The rows with the whole rotation give the rate at a temperature again:
+    /// The rows with the whole rotation give the instanton at a temperature again:
     /// `k Z = int N(E) exp(-beta E) dE / 2 pi`.
     #[test]
     fn the_rows_with_the_rotation_average_to_the_thermal_rate() {
@@ -4522,7 +4582,7 @@ mod tests {
             states += weight * density.unwrap().log.exp();
         }
         let average = flux / states / (2.0 * PI * AU_TIME_S);
-        let thermal = molecule.thermal_row(temperature, 1e-4).rate_per_s.unwrap();
+        let thermal = exp_certified(of_instanton(&molecule.thermal_row(temperature, 1e-4)));
         assert!(
             (average / thermal - 1.0).abs() < 0.03,
             "{average:e} {thermal:e}"

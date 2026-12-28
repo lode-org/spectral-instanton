@@ -28,36 +28,54 @@ pub(super) struct TakenHessians {
     pub hop_held: bool,
 }
 
+/// What noise in the Hessians of a path changes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HessianChange {
+    /// `ln(k Z_R)`.
+    pub log: f64,
+    /// [`LobattoGoldenRate::relaxed_time_curvature`].
+    pub time_curvature: f64,
+}
+
 impl LobattoGoldenRate {
     /// `S''` with the whole path relaxed. [`Self::tau_curvature`] is another number where the
     /// hop is held, and the determinant has the rest.
     pub(crate) fn relaxed_time_curvature(&self) -> Result<f64, SiError> {
-        let (orbit, taken) = (&self.orbit, &self.hessians);
+        self.relaxed_with(&self.hessians.path)
+    }
+
+    fn relaxed_with(&self, hessians: &[Vec<Vec<f64>>; 2]) -> Result<f64, SiError> {
+        let orbit = &self.orbit;
         let time = path_time_curvature(
             &orbit.masses,
             orbit.period,
             &orbit.mesh,
             &orbit.dofs,
             &orbit.samples,
-            &taken.path,
-            taken.free,
+            hessians,
+            self.hessians.free,
             false,
         )?;
         Ok(time.value)
     }
 
-    /// Changes of `ln(k Z_R)` for `draws` times new noise on every Hessian along the path.
+    /// Changes of the rate for `draws` times new noise on every Hessian along the path.
     /// `noise` draws that of one Cartesian Hessian on the reactant, `0`, or the product. It
     /// has to be small enough for a change of first order.
     pub(crate) fn changes_by_hessian_noise(
         &self,
         draws: usize,
         noise: &mut dyn FnMut(usize) -> Vec<f64>,
-    ) -> Result<Vec<f64>, SiError> {
-        (0..draws).map(|_| self.change_by(noise)).collect()
+    ) -> Result<Vec<HessianChange>, SiError> {
+        let relaxed = self.relaxed_time_curvature()?;
+        (0..draws).map(|_| self.change_by(noise, relaxed)).collect()
     }
 
-    fn change_by(&self, noise: &mut dyn FnMut(usize) -> Vec<f64>) -> Result<f64, SiError> {
+    fn change_by(
+        &self,
+        noise: &mut dyn FnMut(usize) -> Vec<f64>,
+        relaxed: f64,
+    ) -> Result<HessianChange, SiError> {
         let (orbit, taken) = (&self.orbit, &self.hessians);
         let (mesh, z, masses) = (&orbit.mesh, &orbit.dofs, &orbit.masses);
         let d = masses.len();
@@ -121,8 +139,11 @@ impl LobattoGoldenRate {
                 }
             },
         )?;
-        Ok(swept.log_prefactor_ratio
-            - self.dtn.log_prefactor_ratio
-            - 0.5 * (time.value / self.tau_curvature).ln())
+        Ok(HessianChange {
+            log: swept.log_prefactor_ratio
+                - self.dtn.log_prefactor_ratio
+                - 0.5 * (time.value / self.tau_curvature).ln(),
+            time_curvature: self.relaxed_with(&along)? - relaxed,
+        })
     }
 }

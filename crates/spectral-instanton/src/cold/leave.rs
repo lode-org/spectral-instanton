@@ -43,7 +43,7 @@ use super::{
     native_cosines, norm, finish, null_direction, opening_map, project_symmetric, sector_det,
     system_motion, system_rotor_for, BorderedSolver, ColdCurvature, ColdGridMap, ColdOptions,
     ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear, Local, Machine, Point,
-    QuarterSymmetry, DEPENDENT_GENERATORS, SEEDED_RETRIES,
+    QuarterSymmetry, RotorModel, SaddleModes, DEPENDENT_GENERATORS, SEEDED_RETRIES,
 };
 use crate::bend::is_pair;
 use crate::carried::NodalCurvature;
@@ -53,6 +53,9 @@ use crate::error::SiError;
 use crate::pes::{Pes, Phase};
 use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
+
+mod straighten;
+pub(crate) use straighten::{has_another_shape, straightening_shift};
 
 /// Smallest cosine basis of the search. The corrector doubles it where the
 /// orbit needs more.
@@ -927,8 +930,10 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
             }
             let further = modes.further_negative(&self.shift()?);
             // Three equivalent bent orbits lie around such a path, too close for
-            // a Gaussian factor of one of them.
-            if self.bend && further.len() == 2 && is_pair(&modes.values, further[0]) {
+            // a Gaussian factor of one of them. Around a straight path all
+            // directions of the bend lead to one orbit, turned about the line.
+            let straight = self.local.rotor.is_some();
+            if self.bend && !straight && further.len() == 2 && is_pair(&modes.values, further[0]) {
                 return Err(SiError::runtime(
                     "the further negative modes are one soft bend, over which the rate has to be \
                      integrated",
@@ -967,29 +972,20 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
     }
 }
 
-/// A path next to an orbit of index one at `beta`, found without a branch to
-/// follow.
-pub(crate) fn near_orbit<P: Pes>(
-    pes: &mut P,
-    system: &ColdSystem<'_>,
-    beta: f64,
-    options: &ColdOptions<'_>,
-) -> Result<NearOrbit, SiError> {
-    let rotor = system_rotor_for(pes, system)?;
-    let found = crossover(pes, system)?;
-    let (saddle, omega_b) = (&found.saddle, found.omega_b);
-    if !(beta.ln() > found.lam_c) {
-        return Err(SiError::value("the target beta is not below the crossover"));
-    }
-    pes.set_phase(Phase::Orbit);
-    let k = native_cosines(options.minimum_cosines.max(COSINES), system.masses.len())?;
-    let map = opening_map(options)?;
-    let mut machine = Machine {
+/// The machine of a search, which knows the Hessians of its paths.
+fn machine<'s, P: Pes>(
+    pes: &'s mut P,
+    system: &'s ColdSystem<'s>,
+    saddle: &'s SaddleModes,
+    rotor: Option<RotorModel>,
+    omega_b: f64,
+) -> Machine<'s, 's, 's, P> {
+    Machine {
         system,
         saddle,
         preconditioner: ColdPreconditioner::Saddle,
         rotor,
-        pes: &mut *pes,
+        pes,
         counter: CallCounter::default(),
         omega_b,
         newton_steps: 0,
@@ -1010,7 +1006,30 @@ pub(crate) fn near_orbit<P: Pes>(
         interpolation: None,
         shorten_overshoot: false,
         trace: None,
-    };
+    }
+}
+
+/// A path next to an orbit of index one at `beta`, found without a branch to
+/// follow.
+pub(crate) fn near_orbit<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &ColdOptions<'_>,
+) -> Result<NearOrbit, SiError> {
+    let rotor = system_rotor_for(pes, system)?.map(|rotor| RotorModel {
+        allowed: options.rotors,
+        ..rotor
+    });
+    let found = crossover(pes, system)?;
+    let (saddle, omega_b) = (&found.saddle, found.omega_b);
+    if !(beta.ln() > found.lam_c) {
+        return Err(SiError::value("the target beta is not below the crossover"));
+    }
+    pes.set_phase(Phase::Orbit);
+    let k = native_cosines(options.minimum_cosines.max(COSINES), system.masses.len())?;
+    let map = opening_map(options)?;
+    let mut machine = machine(&mut *pes, system, saddle, rotor, omega_b);
     let bend = matches!(
         system_motion(system),
         Ok(ExternalMotion::Molecule { linear: false })
@@ -1124,6 +1143,7 @@ pub(crate) fn rate_from<P: Pes>(
         beta,
         options.accuracy()?,
         SEEDED_RETRIES,
+        options.rotors,
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     finish(
@@ -1151,7 +1171,7 @@ pub(crate) fn rate_from<P: Pes>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::found_or_on_the_surface;
+    use super::super::{found_or_on_the_surface, CertifyOptions};
     use super::*;
     use crate::orbit_hessians::Missed;
     use crate::pes::{DirectionalProduct, PesDeriv};
@@ -1244,6 +1264,15 @@ mod tests {
 
         /// The rate at `ratio` times the crossover `β`.
         fn rate(&self, ratio: f64, missed: Missed) -> Result<ColdRate, SiError> {
+            self.rate_with(ratio, missed, ColdOptions::default())
+        }
+
+        fn rate_with(
+            &self,
+            ratio: f64,
+            missed: Missed,
+            options: ColdOptions<'_>,
+        ) -> Result<ColdRate, SiError> {
             let d = 1 + self.modes;
             let omega_b = (4.0 * self.v / (self.a * self.a * PROTON)).sqrt();
             let system = ColdSystem {
@@ -1257,7 +1286,7 @@ mod tests {
                 &mut Self { ..*self },
                 &system,
                 ratio * 2.0 * PI / omega_b,
-                ColdOptions::default(),
+                options,
                 missed,
                 Default::default(),
                 |_, _, _| Ok(()),
@@ -1326,6 +1355,23 @@ mod tests {
             assert_eq!(given_up.reason, refused.to_string());
             assert!(given_up.forces > 0 && given_up.hvps > 0);
         }
+    }
+
+    #[test]
+    fn a_strict_run_leaves_a_symmetric_path_too() {
+        let strict = || ColdOptions {
+            certify: CertifyOptions {
+                strict: true,
+                ..CertifyOptions::default()
+            },
+            ..ColdOptions::default()
+        };
+        let run = |missed| Softening::ONE.rate_with(1.3838, missed, strict());
+        let refused = run(Missed::Refused).expect_err("symmetric path");
+        assert!(may_have_missed(&refused), "{refused}");
+        let rate = run(Missed::Searched).expect("orbit");
+        assert_eq!(rate.index_one_count, 1);
+        assert!((rate.action + 3.8809).abs() < 3e-4, "{}", rate.action);
     }
 
     #[test]

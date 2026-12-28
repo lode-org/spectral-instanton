@@ -32,7 +32,8 @@ enum Command {
     ///
     /// Compares the instanton with the exact golden-rule rate of the same model, at the
     /// configured temperatures also with classical (Marcus) theory, or at fixed energies. A
-    /// crossing point with its frequencies also has the rate of Landau and Zener.
+    /// crossing point with its frequencies also has the rate of Landau and Zener. The two
+    /// states can also couple through a third one, with the model `bridge`.
     /// All of them are of second order in the diabatic coupling. They do not hold at strong coupling, and the command does not check how
     /// strong the coupling is.
     GoldenRule(Arguments),

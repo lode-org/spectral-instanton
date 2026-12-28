@@ -29,9 +29,9 @@ use crate::step_error::{
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE, KB_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, BendRate, BendSettings, CbePes, CertifyOptions, ColdCurvature,
-    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, ForceNoise, GaussianOrbit,
-    OrbitRoute, Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError,
-    AMU, KB_DEFAULT,
+    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdRotors, ColdSystem, ForceNoise,
+    GaussianOrbit, OrbitRoute, Pes, RgpotGate, Rotation, RotationOrbit, RotationRate,
+    RotationSettings, SiError, AMU, KB_DEFAULT,
 };
 use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
 use crate::orbit_hessians::Missed;
@@ -458,6 +458,10 @@ pub struct RateRecord {
     /// What decided whether the bend is integrated. `None` where the
     /// configuration or a refused orbit decides it.
     pub bend_estimate: Option<BendEstimate>,
+    /// How far the bend moves the rate where the orbit is bent beside a straight
+    /// saddle, or straight beside a bent one. `None` where both have one shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub straightening: Option<StraighteningSummary>,
     /// The rate integrated over an internal rotation and the Gaussian rate,
     /// side by side. `None` when the configuration names no rotation.
     pub internal_rotation: Option<RotationSummary>,
@@ -736,6 +740,16 @@ pub struct BendEstimate {
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
     /// Why there is no estimate. The bend then counts as soft.
+    pub refusal: Option<String>,
+}
+
+/// See [`crate::cold::leave::straightening_shift`].
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StraighteningSummary {
+    /// Integral over the bend less the harmonic one, in `ln κ`.
+    pub shift: Option<f64>,
+    pub evaluations: UniformCalls,
+    /// Why there is no shift.
     pub refusal: Option<String>,
 }
 
@@ -1031,7 +1045,11 @@ impl StoppingBar {
             return;
         };
         self.target_met = Some(total <= target && status != NOISE_LIMITED);
-        self.above_target = above_target(target, total, formula, self, status);
+        let reason = above_target(target, total, formula, self, status);
+        // Noise of unknown size has left its own reason, also below the target.
+        if reason.is_some() || status != NOISE_LIMITED {
+            self.above_target = reason;
+        }
     }
 }
 
@@ -1137,10 +1155,11 @@ impl TotalEvaluations {
         let integrals = bend.into_iter().chain(turn);
         let uniform = row.uniform.as_ref().map(|uniform| uniform.evaluations);
         let estimate = (row.bend_estimate.as_ref()).map(|estimate| estimate.evaluations);
+        let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
-                (uniform.into_iter().chain(estimate))
+                (uniform.into_iter().chain(estimate).chain(straightening))
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1404,6 +1423,7 @@ fn run_surface(
                         plain_refusal: None,
                         bend: None,
                         bend_estimate: None,
+                        straightening: None,
                         total_evaluations: None,
                         internal_rotation: None,
                         anharmonic: None,
@@ -2413,6 +2433,20 @@ fn run_rows<P: Pes>(
             })
         });
         let mut loosened = noisy.as_ref().map(announce);
+        let integrates = integrates_bend(config) || config.internal_rotation.is_some();
+        let missed = if integrates && !searches {
+            Missed::Refused
+        } else {
+            Missed::Searched
+        };
+        // The uniform rate and its orbits keep the rotations of the saddle: a
+        // harmonic rate diverges where an orbit straightens, and a fit through such
+        // orbits would carry that to every temperature.
+        let rotors = match missed {
+            Missed::Searched => ColdRotors::Any,
+            Missed::Refused => ColdRotors::Same,
+        };
+        let own_rotor = rotors == ColdRotors::Any;
         let mut solved = None;
         // The integral over a rotation starts from this orbit, on the chirped
         // route also when its Morse index refuses the rate.
@@ -2420,12 +2454,6 @@ fn run_rows<P: Pes>(
         let mut found_orbit = |coeff: &[f64], k_count: usize, map| {
             orbit = Some(Orbit::new(coeff, k_count, map));
             Ok(())
-        };
-        let integrates = integrates_bend(config) || config.internal_rotation.is_some();
-        let missed = if integrates && !searches {
-            Missed::Refused
-        } else {
-            Missed::Searched
         };
         let mut interpolation = None;
         // The uniform route also asks for energies alone, and counts them in
@@ -2446,7 +2474,8 @@ fn run_rows<P: Pes>(
                 report.orbit_file = sample_orbit(pes, rate)?;
                 Ok(())
             };
-            let options = cold_options(config);
+            let own_shape = |options| ColdOptions { rotors, ..options };
+            let options = own_shape(cold_options(config));
             let result = match (config.route, config.determinant) {
                 (RateRoute::Uniform, _) => {
                     let keep = |pes: &mut P, orbit: &CosineOrbit<'_>| {
@@ -2495,7 +2524,7 @@ fn run_rows<P: Pes>(
                                 too_noisy(noise.size, noise.allowed, "accuracy")
                             );
                                 too_noisy_for = Some(noise);
-                                find(pes, production_options(config))
+                                find(pes, own_shape(production_options(config)))
                             })
                         }
                         result => result,
@@ -2790,7 +2819,38 @@ fn run_rows<P: Pes>(
         let undecided =
             integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
         straight.push(orbit.clone().filter(|_| undecided));
-        if !failed && command == WorkflowCommand::Rate {
+        let asks = own_rotor && !failed && record.refusal.is_none();
+        if let Some(Orbit {
+            coeff,
+            k_count,
+            map,
+        }) = orbit.as_ref().filter(|_| asks)
+        {
+            // A failure of this test is one of the shift too, which then says why.
+            if crate::cold::leave::has_another_shape(pes, &system, beta, coeff, *k_count, *map)
+                .unwrap_or(true)
+            {
+                let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                    crate::cold::leave::straightening_shift(
+                        pes, &system, beta, coeff, *k_count, *map,
+                    )
+                });
+                record.straightening = Some(StraighteningSummary {
+                    evaluations,
+                    refusal: shift.as_ref().err().map(ToString::to_string),
+                    shift: shift.ok(),
+                });
+                previous = monitor(pes);
+                record.wall_seconds = started.elapsed().as_secs_f64();
+            }
+        }
+        if config.anharmonic.is_some() && record.straightening.is_some() {
+            record.anharmonic = Some(AnharmonicSummary::refused(
+                "the orbit is bent and the saddle straight, or the other way round, and the \
+                 correction takes one count of rotations for both"
+                    .to_string(),
+            ));
+        } else if !failed && command == WorkflowCommand::Rate {
             record.anharmonic = anharmonic::of_path(config, pes, &system, &record, orbit.as_ref());
             if record.anharmonic.is_some() {
                 previous = monitor(pes);
@@ -3347,6 +3407,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         plain_refusal: None,
         bend: None,
         bend_estimate: None,
+        straightening: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -3372,6 +3433,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         plain_refusal: None,
         bend: None,
         bend_estimate: None,
+        straightening: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -6883,6 +6945,7 @@ mod tests {
             orbit: OrbitSummary::default(),
             bend: None,
             bend_estimate: None,
+            straightening: None,
             total_evaluations: None,
             internal_rotation: None,
             anharmonic: None,
@@ -7285,6 +7348,7 @@ mod tests {
                 force_noise_allowed: Some(0.25),
             },
             bend_estimate: None,
+            straightening: None,
             total_evaluations: None,
             evaluations: Evaluations {
                 hvp_step_bohr: None,
@@ -8481,6 +8545,10 @@ mod tests {
     /// The report of a `certified` run at 150 K. `quiet` is the distance from
     /// the saddle within which the products have no noise.
     fn certified_run(noise: f64, quiet: f64) -> WorkflowReport {
+        run_with_noise(&proton("strictness = \"certified\""), noise, quiet)
+    }
+
+    fn run_with_noise(config: &WorkflowConfig, noise: f64, quiet: f64) -> WorkflowReport {
         let mut pes = NoisyWell {
             well: crate::CoupledWell::new(1.0),
             seed: 0,
@@ -8498,9 +8566,9 @@ mod tests {
         let saddle_energy = pes.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
         let mut report = report_of(measurement_row("ok", None));
         report.results.clear();
-        report.strictness = Strictness::Certified;
+        report.strictness = config.strictness;
         run_generic(
-            &proton("strictness = \"certified\""),
+            config,
             WorkflowCommand::Rate,
             &geometry,
             saddle_energy,
@@ -8624,6 +8692,15 @@ mod tests {
         assert!(row.stopping_bar.total.expect("a bar") >= 5.2e-7);
         assert_eq!(noisy.charge(None), Some(5.2e-7));
         assert_eq!(noisy.charge(Some(2.0e-6)), Some(2.0e-6));
+
+        // The bar can still be within the target of a `production` run.
+        let marked = row.stopping_bar.above_target.clone();
+        assert!(row.stopping_bar.total.expect("a bar") < 1.0e-4);
+        row.stopping_bar.compare(1.0e-4, row.formula, row.status);
+        assert_eq!(row.stopping_bar.above_target, marked);
+        let text = render(&report_of(row), OutputFormat::Text).expect("text");
+        assert!(text.contains("(noise-limited)"), "{text}");
+        assert!(text.contains(&marked.expect("a reason")), "{text}");
     }
 
     /// A row with only the uniform rate, from orbits that a colder and noisier
@@ -8671,6 +8748,38 @@ mod tests {
         assert!(bar["total"].is_null());
         let reason = bar["above_target"].as_str().expect("a reason");
         assert!(reason.contains("orbits near the crossover"), "{reason}");
+    }
+
+    /// The colder row alone has noise in its products, and the warmer one takes
+    /// its rate from orbits that the colder one made the run search for as
+    /// `production`.
+    #[test]
+    fn a_run_marks_the_row_that_shares_the_orbits_of_a_noisy_one() {
+        let mut config = proton("strictness = \"certified\"");
+        config.uniform = Some(true);
+        let quiet = run_with_noise(&config, 0.0, 0.0);
+        let ratio = quiet.results[0].uniform.as_ref().unwrap().temperature_ratio;
+        let warm = 1.02 * 150.0 / ratio;
+        for temperatures in [vec![150.0, warm], vec![warm, 150.0]] {
+            config.temperatures = temperatures;
+            let quiet = run_with_noise(&config, 0.0, 0.0);
+            assert!(quiet.results.iter().all(|row| row.status == "ok"));
+            let mut exact = quiet.results;
+
+            let noisy = run_with_noise(&config, 1.0e-6, 1.0e-2);
+            for (row, exact) in noisy.results.iter().zip(&mut exact) {
+                let kelvin = row.temperature_k;
+                assert_eq!(row.status, NOISE_LIMITED, "{kelvin} K");
+                assert_eq!(row.stopping_bar.target_met, Some(false), "{kelvin} K");
+                let shown = row.uniform.as_ref().unwrap();
+                let exact = exact.uniform.take().unwrap().ln_kappa.expect("a rate");
+                let error = (shown.ln_kappa.expect("a rate") - exact).abs();
+                assert!(error <= shown.bar.numerical.expect("a bar"), "{kelvin} K");
+                let reason = row.stopping_bar.above_target.as_ref().expect("a reason");
+                let shares = reason.contains("orbits near the crossover");
+                assert_eq!(shares, kelvin == warm, "{kelvin} K: {reason}");
+            }
+        }
     }
 
     /// Noise that ended the search of a row ends that of its neighbours too, but

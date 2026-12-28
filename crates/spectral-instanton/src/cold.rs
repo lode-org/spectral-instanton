@@ -4983,7 +4983,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         point: trial,
                         local: trial_local,
                         diagnostic,
-                    })
+                    });
                 }
                 CorrectionVerdict::Open => {}
                 CorrectionVerdict::Stalled { slope, .. } if slope >= 1.0 => {

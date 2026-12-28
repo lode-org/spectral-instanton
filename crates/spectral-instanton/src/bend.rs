@@ -867,7 +867,11 @@ impl<'p, P: Pes> Ring<'p, P> {
     /// Stationary ring near `y`.
     pub(crate) fn relax(&mut self, mut y: Vec<f64>) -> Result<Vec<f64>, SiError> {
         self.unsettled = None;
-        let settled = if self.thrift.is_some() { 1e-7 } else { STATIONARY };
+        let settled = if self.thrift.is_some() {
+            1e-7
+        } else {
+            STATIONARY
+        };
         let mut factored: Option<(Sector, Factor)> = None;
         let mut before = f64::INFINITY;
         let mut steps = Steps::default();

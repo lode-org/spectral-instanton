@@ -1441,7 +1441,12 @@ mod tests {
             let forces = ring.ring.forces;
             let sum = ring.sum(&mut along).expect("sum").0.total();
             let before = ring.before_last_step(&path, &mut along).map(|before| {
-                let before = before.expect("ring").sum(&mut along).expect("sum").0.total();
+                let before = before
+                    .expect("ring")
+                    .sum(&mut along)
+                    .expect("sum")
+                    .0
+                    .total();
                 (before - sum).abs()
             });
             (sum, forces, before)

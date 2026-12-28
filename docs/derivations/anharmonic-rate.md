@@ -28,6 +28,40 @@ The last two terms come from the volume of the free directions: translation and
 rotation, and on an orbit the origin of imaginary time. \(p\) and \(x_{ab}\) are
 the first derivatives of that volume. \(\Gamma\) is extrapolated in \(1/N^2\).
 
+**Derivatives at a few times.** The surface is differentiated at \(M+1\) equal steps
+of the mapped time of the orbit, and cosine series carry the second and third
+derivatives to the beads. The beads lie on the orbit and not on the stationary ring.
+The two differ by \(O(1/N^2)\), which the extrapolation removes. So a ring with more
+beads costs no surface call. \(M\) starts at 8 and doubles until \(\Gamma\) changes by
+less than \(2\times10^{-3}\). On a surface without third and fourth derivatives of its
+own a change below the error of the difference step is enough, up to \(10^{-2}\). The last
+change is part of the bar, so noise of the surface in these derivatives shows there.
+
+Of the fourth derivatives only \(V^{(4)}:G\otimes G\) enters, with the propagator
+\(G\) of a time to itself. In the eigenvectors \(q_s\) of \(G\) across the rigid
+motions this needs no term with four different vectors. With
+\(F(v)=V^{(4)}(v,v,v,\cdot)\),
+
+\[
+P_{st}=\tfrac13\,[F(q_s+q_t)-F(q_s)-F(q_t)]=V^{(4)}(s,s,t,\cdot)+V^{(4)}(s,t,t,\cdot),
+\]
+\[
+V^{(4)}(s,s,t,u)=\tfrac12\,[P_{st}(u)+P_{su}(t)-P_{tu}(s)],\qquad
+V^{(4)}(s,s,t,t)=P_{st}(s)-F(q_s)(t).
+\]
+
+The same \(m(m+1)/2\) directions give all third derivatives between \(m=3N_\mathrm{atoms}-6\)
+vibrations. Derivatives along a rigid motion \(g=s+Lx\) follow from
+\(V(x+\varepsilon g)=V(x)\):
+
+\[
+V^{(4)}(g,b,c,d)=-V^{(3)}(Lb,c,d)-V^{(3)}(b,Lc,d)-V^{(3)}(b,c,Ld),
+\]
+
+and in the same way for the third ones. The fourth-derivative term is the integral
+over the times by the trapezoidal rule. A fitted surface that joins two forms has a
+narrow peak in its fourth derivative there, which a few beads can miss.
+
 The correction of \(\ln\kappa\) is \(\Gamma\) of the orbit less that of the
 reactants, each a path at rest. The harmonic transition-state rate has no
 correction, because \(\kappa\) is a factor on it.

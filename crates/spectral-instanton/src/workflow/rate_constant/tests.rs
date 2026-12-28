@@ -239,6 +239,11 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     assert!(summary.assumed.is_empty());
     assert!(summary.left_out.contains(&UNREPORTED_PRODUCTS.to_string()));
     assert_eq!(summary.reactants[1].frequencies_cm1.len(), 1);
+    let zero_point = 0.5 * summary.reactants[1].frequencies_cm1[0] / 219_474.631_363_2;
+    let level = energy - summary.barrier_hartree + zero_point;
+    let found = reaction.lowest_level(energy).unwrap();
+    assert!((found.energy - level).abs() < 1.0e-9, "{found:?} {level}");
+    assert!(found.bar >= reaction.interaction && found.bar < 1.0e-5);
 }
 
 /// The two reactants with a tail between them, in a cubic box of this width.
@@ -420,6 +425,51 @@ fn a_jump_at_the_farthest_point_keeps_the_large_bar() {
     assert_eq!(reaction.summary.forces, before.summary.forces + 1);
 }
 
+/// A library can have exact products without a third and a fourth derivative.
+#[test]
+fn exact_products_without_higher_derivatives_give_the_same_reactants() {
+    struct Products(Distances);
+    impl Pes for Products {
+        fn evaluate(&mut self, xs: &[f64], beads: usize, n_dof: usize, order: u8) -> PesDeriv {
+            self.0.evaluate(xs, beads, n_dof, order)
+        }
+        fn has_directional_second_derivative(&self) -> bool {
+            true
+        }
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            Ok(DirectionalProduct {
+                value: self.0.product(x, v)?,
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 1,
+                scale: 1.0,
+            })
+        }
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.0.product(x, v)
+        }
+    }
+    let geometry = leps_geometry();
+    let config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
+    let mut pes = Products(Distances {
+        leps: true,
+        charges: 0.0,
+        nearer: 0.0,
+        power: 1,
+    });
+    let energy = pes.0.gradient(&geometry.coordinates_bohr).0;
+    let settings = config.rate_constant.as_ref().unwrap();
+    let reaction = Reaction::solve(settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
+    let differences = Reaction::solve(settings, &geometry, energy, ACCURACY, &mut pes.0).unwrap();
+    assert_eq!(
+        reaction.summary.barrier_hartree,
+        differences.summary.barrier_hartree
+    );
+    let curvatures = |reaction: &Reaction| reaction.reactants[1].curvatures[0];
+    let change = curvatures(&reaction) / curvatures(&differences) - 1.0;
+    assert!(change.abs() < 1.0e-9, "{change:e}");
+}
+
 #[test]
 fn one_reactant_gives_the_reference_rate_constant_per_second() {
     let (a, b) = (1.687_200_094_604_476_8, 2.906_477_649_196_757_5);
@@ -470,6 +520,7 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
     };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let reaction = Reaction::solve(&settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
+    assert!(reaction.lowest_level(energy).is_none());
     for (temperature, reference) in FOUR_ATOMS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
         let k = reaction

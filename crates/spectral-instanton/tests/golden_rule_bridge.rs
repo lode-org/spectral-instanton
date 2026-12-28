@@ -1,0 +1,328 @@
+//! `golden-rule` for two states that couple only through a third one.
+//!
+//! The exact rates are decay rates of the levels of the reactant with all three states and both
+//! couplings to all orders, on a grid with an absorbing end.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{json, Value};
+
+const SHIPPED: &str = include_str!("../examples/config/golden-rule-bridge.toml");
+const STATES: &str = include_str!("../testdata/model_well_bridge_and_line.json");
+
+fn golden_rule(config: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("golden-rule")
+        .arg(config)
+        .args(arguments)
+        .output()
+        .expect("run spectral-instanton")
+}
+
+fn report(output: &Output) -> Value {
+    let errors = String::from_utf8_lossy(&output.stderr);
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {errors}"))
+}
+
+fn number(row: &Value, key: &str) -> f64 {
+    row[key]
+        .as_f64()
+        .unwrap_or_else(|| panic!("{key} is {}", row[key]))
+}
+
+fn folder(name: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-bridge-{name}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+/// The shipped example with a change of its states and of its text.
+fn shipped(name: &str, change: impl Fn(&mut Value), text: &[(&str, &str)]) -> PathBuf {
+    let folder = folder(name);
+    let mut states: Value = serde_json::from_str(STATES).unwrap();
+    change(&mut states);
+    std::fs::write(folder.join("states.json"), states.to_string()).unwrap();
+    let mut config = SHIPPED.replace(
+        "../../testdata/model_well_bridge_and_line.json",
+        "states.json",
+    );
+    for (from, to) in text {
+        assert!(config.contains(from), "{from}");
+        config = config.replace(from, to);
+    }
+    let path = folder.join("config.toml");
+    std::fs::write(&path, config).unwrap();
+    path
+}
+
+fn assert_holds(row: &Value, exact: f64) {
+    let [low, high] = [0, 1].map(|end| row["ln_rate_range"][end].as_f64().expect("a range"));
+    assert!((low..=high).contains(&exact.ln()), "{exact}: {row:#}");
+    let error = number(row, "ln_rate_error");
+    assert!(
+        (number(row, "ln_rate") - exact.ln()).abs() <= error,
+        "{row:#}"
+    );
+}
+
+#[test]
+fn the_error_of_the_shipped_example_has_the_exact_rate() {
+    let config =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/config/golden-rule-bridge.toml");
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    assert_eq!(report["model"], "bridge");
+    assert!((number(&report["bridge"], "bridge_above_crossing_kcal_mol") - 10.793).abs() < 1e-3);
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, exact) in rows.iter().zip([4.801_138e-2, 2.442_2e-5]) {
+        assert_eq!(row["status"], "ok", "{row:#}");
+        assert_holds(row, exact);
+        assert!(number(row, "ln_rate_error") < 0.1, "{row:#}");
+        // The direct coupling with this rate is close to D_RB D_BP / gap = 5.10 cm^-1.
+        assert!(
+            (number(row, "effective_coupling_cm1") - 5.1).abs() < 0.8,
+            "{row:#}"
+        );
+    }
+}
+
+/// The bridge 16 kcal/mol lower, so that it is below the crossing.
+#[test]
+fn a_populated_bridge_ends_approximate_with_a_rate() {
+    let config = shipped(
+        "populated",
+        |states| states["states"][1]["energy_hartree"][0]["coefficient"] = json!(0.0317),
+        &[("300.0, 200.0", "600.0, 300.0")],
+    );
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    for (row, exact) in (report["results"].as_array().unwrap().iter()).zip([1.019_608e6, 67.2899]) {
+        assert_eq!(row["status"], "approximate", "{row:#}");
+        assert!(row["warning"].is_string() && row["refusal"].is_null());
+        assert_holds(row, exact);
+        assert!(number(row, "ln_rate_error") > 0.5, "{row:#}");
+        assert!(number(row, "first_step_rate_per_s") >= number(row, "two_step_rate_per_s"));
+    }
+}
+
+#[test]
+fn a_stronger_coupling_makes_the_rate_and_its_error_larger() {
+    let of = |name: &str, factor: f64| {
+        let config = shipped(
+            name,
+            |states| {
+                let coupling = &mut states["couplings"][1]["energy_hartree"][0]["coefficient"];
+                *coupling = json!(8e-4 * factor);
+            },
+            &[("300.0, 200.0", "300.0")],
+        );
+        report(&golden_rule(&config, &[]))["results"][0].clone()
+    };
+    let [one, three] = [of("one", 1.0), of("three", 3.0)];
+    let ratio = number(&three, "through_bridge_per_s") / number(&one, "through_bridge_per_s");
+    assert!((ratio - 9.0).abs() < 1e-6, "{ratio}");
+    let coupling = |row: &Value| number(&row["error_parts"], "coupling");
+    assert!(coupling(&three) > 5.0 * coupling(&one));
+}
+
+#[test]
+fn the_rows_have_a_table() {
+    let config = shipped("table", |_| {}, &[("\"json\"", "\"csv\"")]);
+    let output = golden_rule(&config, &[]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].contains("ln_rate_low,ln_rate_high,through_bridge_per_s"));
+    assert!(lines[1].contains(",ok,"));
+}
+
+#[test]
+fn an_input_that_cannot_be_used_exits_two_and_says_why() {
+    let keep = |_: &mut Value| {};
+    let direct = |states: &mut Value| {
+        states["couplings"][1]["between"] = json!(["bound", "repulsive"]);
+    };
+    let nowhere = |states: &mut Value| states["couplings"][0]["crossings_bohr"] = json!([]);
+    let two = |states: &mut Value| states["states"].as_array_mut().unwrap().truncate(2);
+    let cases: [(&str, &dyn Fn(&mut Value), &[(&str, &str)], &str); 7] = [
+        ("direct", &direct, &[], "a coupling of their own"),
+        ("nowhere", &nowhere, &[], "crossings_bohr"),
+        ("two", &two, &[], "three states"),
+        (
+            "name",
+            &keep,
+            &[("bridge = \"ion pair\"", "bridge = \"ion\"")],
+            "`ion`",
+        ),
+        (
+            "energies",
+            &keep,
+            &[("temperatures = [300.0, 200.0]", "energies_kcal_mol = [5.0]")],
+            "temperatures only",
+        ),
+        (
+            "numbers",
+            &keep,
+            &[(
+                "masses_amu",
+                "reactant_bridge_coupling_cm1 = 10.0\nmasses_amu",
+            )],
+            "either model.states",
+        ),
+        ("masses", &keep, &[("[12.0]", "[12.0, 1.0]")], "masses_amu"),
+    ];
+    for (name, change, text, expected) in cases {
+        let output = golden_rule(&shipped(name, change, text), &[]);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}: {errors}");
+        assert!(errors.contains(expected), "{name}: {errors}");
+        assert!(output.stdout.is_empty(), "{name}");
+    }
+}
+
+/// `ln` of the exact rate through the bridge of the fixture over that of a direct coupling of
+/// 10 cm^-1, without rotation.
+const CURVES: [(f64, f64); 3] = [(200.0, -2.8469), (300.0, -2.8490), (500.0, -2.8485)];
+const MASSES: &str = "[15.99491462, 1.00782503]";
+const LEVELS: &str = "reactant_bridge_coupling_cm1 = 100.0\nbridge_product_coupling_cm1 = 150.0";
+
+fn curves(name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
+    let folder = folder(name);
+    let library = folder.join("curves.so");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_two_curves.c");
+    let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&library)
+        .arg(&source)
+        .arg("-lm")
+        .status()
+        .expect("run the C compiler");
+    assert!(built.success());
+    for (file, bond) in [("minimum.xyz", 1.83), ("crossing.xyz", 2.2)] {
+        let [x, y, z] = [0.48, 0.6, 0.64].map(|part| part * bond * 0.529_177_210_903);
+        std::fs::write(folder.join(file), format!("2\n\nO 0 0 0\nH {x} {y} {z}\n")).unwrap();
+    }
+    for state in ["reactant", "product", "bridge"] {
+        std::fs::write(folder.join(format!("{state}.txt")), state).unwrap();
+    }
+    let temperatures = CURVES.map(|(temperature, _)| temperature);
+    let config = folder.join("config.toml");
+    let text = format!(
+        "schema_version = 1\ntemperatures = {temperatures:?}\n[system]\nname = \"curves\"\n\
+         [model]\nkind = \"{kind}\"\nmasses_amu = {MASSES}\n{couplings}\n\
+         [model.surfaces]\nkind = \"rgpot\"\n\
+         minimum = \"minimum.xyz\"\ncrossing = \"crossing.xyz\"\n\
+         reactant = {{ engine = \"curves.so\", config = \"reactant.txt\" }}\n\
+         product = {{ engine = \"curves.so\", config = \"product.txt\" }}\n{bridge}\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    golden_rule(&config, &[])
+}
+
+/// The calls that the engines counted themselves, and those that the report has.
+fn calls(output: &Output, report: &Value) -> [u64; 2] {
+    let counted = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter_map(|line| line.strip_prefix("engine calls: ")?.parse::<u64>().ok())
+        .sum();
+    let rows = report["results"].as_array().unwrap();
+    let told = (rows.iter().chain([&report["molecule"]]))
+        .map(|part| part["engine_calls"].as_u64().unwrap())
+        .sum();
+    [counted, told]
+}
+
+#[test]
+fn three_engines_give_the_exact_ratio_to_a_direct_coupling() {
+    let bridge = "[model.bridge]\nengine = \"curves.so\"\nconfig = \"bridge.txt\"";
+    let alone = curves("direct-engines", "molecule", "coupling_cm1 = 10.0", "");
+    let output = curves("three-engines", "bridge", LEVELS, bridge);
+    let (direct, through) = (report(&alone), report(&output));
+    let [before, after] = [calls(&alone, &direct), calls(&output, &through)];
+    assert!(after[0] > before[0]);
+    assert_eq!(after[0] - before[0], after[1] - before[1]);
+    let rows = through["results"].as_array().unwrap();
+    for ((row, alone), (temperature, exact)) in
+        (rows.iter().zip(direct["results"].as_array().unwrap())).zip(CURVES)
+    {
+        let ratio = number(row, "ln_rate") - number(alone, "ln_rate");
+        let surfaces = number(&row["error_parts"], "quadratic_surfaces");
+        assert!(
+            (ratio - exact).abs() < surfaces,
+            "{temperature}: {ratio} {exact} {row:#}"
+        );
+        assert!(surfaces < 0.7, "{row:#}");
+    }
+}
+
+#[test]
+fn a_molecule_needs_its_bridge_in_the_form_of_the_other_surfaces() {
+    for (name, couplings, bridge, expected) in [
+        (
+            "file",
+            LEVELS,
+            "[model.bridge]\nfile = \"b.json\"",
+            "next to surfaces from rgpot",
+        ),
+        ("none", LEVELS, "", "model.bridge"),
+        (
+            "coupling",
+            "reactant_bridge_coupling_cm1 = 100.0",
+            "[model.bridge]\nengine = \"curves.so\"\nconfig = \"bridge.txt\"",
+            "bridge_product_coupling_cm1",
+        ),
+    ] {
+        let output = curves(&format!("molecule-{name}"), "bridge", couplings, bridge);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}: {errors}");
+        assert!(errors.contains(expected), "{name}: {errors}");
+    }
+}
+
+/// A long molecule of two atoms with quadratic surfaces along its bond, at its minimum and at the
+/// crossing of the outer states.
+#[test]
+fn a_molecule_from_files_has_the_exact_rate_inside_its_error() {
+    let folder = folder("files");
+    let (length, stretch) = (400.0, 0.5);
+    let point = |bond: f64, energy: f64, slope: f64, curvature: f64| {
+        let mut hessian = vec![0.0; 36];
+        for (axis, value) in [(0, curvature), (1, slope / bond), (2, slope / bond)] {
+            for (row, column, sign) in [(0, 0, 1.0), (3, 3, 1.0), (0, 3, -1.0), (3, 0, -1.0)] {
+                hessian[(row + axis) * 6 + column + axis] = sign * value;
+            }
+        }
+        json!({
+            "elements": ["C", "C"],
+            "coordinates_bohr": [0.0, 0.0, 0.0, bond, 0.0, 0.0],
+            "energy_hartree": energy,
+            "gradient_hartree_bohr": [-slope, 0.0, 0.0, slope, 0.0, 0.0],
+            "hessian_hartree_bohr2": hessian,
+        })
+    };
+    let top = length + stretch;
+    for (file, value) in [
+        ("minimum", point(length, 0.0, 0.0, 0.22)),
+        ("reactant", point(top, 0.0275, 0.11, 0.22)),
+        ("bridge", point(top, 0.0525, 0.03, 0.26)),
+        ("product", point(top, 0.0275, -0.06, 0.0)),
+    ] {
+        std::fs::write(folder.join(format!("{file}.json")), value.to_string()).unwrap();
+    }
+    let config = folder.join("config.toml");
+    let text = "schema_version = 1\ntemperatures = [300.0]\n[system]\nname = \"files\"\n\
+         [model]\nkind = \"bridge\"\nmasses_amu = [24.0, 24.0]\n\
+         reactant_bridge_coupling_cm1 = 100.0\nbridge_product_coupling_cm1 = 150.0\n\
+         [model.surfaces]\nkind = \"quadratic\"\nminimum = \"minimum.json\"\n\
+         reactant = \"reactant.json\"\nproduct = \"product.json\"\n\
+         [model.bridge]\nfile = \"bridge.json\"\n";
+    std::fs::write(&config, text).unwrap();
+    let report = report(&golden_rule(&config, &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row:#}");
+    assert_holds(row, 1.210_815e-2);
+}

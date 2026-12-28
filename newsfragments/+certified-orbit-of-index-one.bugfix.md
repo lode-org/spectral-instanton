@@ -1,0 +1,1 @@
+A cold rate with `strictness = "certified"` is no longer refused with "Morse index 2", "Morse index 3", "the orbit's rigid generators are not independent" or a continuation that stops, where an orbit with one negative mode exists. The search that leaves a symmetric path ran only with `strictness = "production"`. Forces that are too noisy still end a certified run at once.

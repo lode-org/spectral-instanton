@@ -20,6 +20,7 @@ use rgsafemath_core::{exact_sum_f64, gamma};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
+use super::reactant_level::Level;
 use super::saddle::{newton_step, strain, Left};
 use super::symmetry::Path as Places;
 use super::{
@@ -39,7 +40,7 @@ use crate::{ColdSystem, DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, 
 /// CODATA 2018.
 const ATOMIC_UNIT_OF_TIME_S: f64 = 2.418_884_326_585_7e-17;
 /// CODATA 2018.
-const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_20;
+pub(super) const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_20;
 const HARTREE_TO_KCAL_MOL: f64 = 627.509_474;
 
 /// Default of `separation_angstrom`.
@@ -414,30 +415,26 @@ fn all_or_none(key: &str, values: &[(&str, Option<f64>)]) -> Result<bool, SiErro
     )))
 }
 
-/// Put the rate constants of `[rate_constant]` into the report.
+/// Relax the reactants of `[rate_constant]`. `None` where no row has a rate for
+/// them.
 ///
 /// `failure` names a failed surface call, which some surfaces answer with
 /// zeros.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn attach<P: Pes + Send>(
+pub(super) fn solve<P: Pes + Send>(
     config: &WorkflowConfig,
     command: WorkflowCommand,
     geometry: &Geometry,
     saddle_energy: f64,
-    left: &Left,
     pes: &mut P,
-    report: &mut WorkflowReport,
-    mut failure: impl FnMut(&mut P) -> Option<String>,
-) {
-    let Some(settings) = config.rate_constant.as_ref() else {
-        return;
-    };
+    report: &WorkflowReport,
+    failure: impl FnOnce(&mut P) -> Option<String>,
+) -> Option<Result<Reaction, SiError>> {
+    let settings = config.rate_constant.as_ref()?;
     if command == WorkflowCommand::Orbit
         || !(report.results.iter()).any(|row| crossover::best(row).is_some())
     {
-        return;
+        return None;
     }
-    let unit = settings.unit();
     let mut geometry = geometry.clone();
     if config.pes.kind() == "cbe" {
         // This surface never sees the box of a `.con` file.
@@ -448,22 +445,32 @@ pub(super) fn attach<P: Pes + Send>(
         .map(|row| effective_temperature(config, row.temperature_k))
         .fold(f64::INFINITY, f64::min);
     let accuracy = report.target * KB_DEFAULT * coldest;
-    let mut solved = Reaction::solve(settings, &geometry, saddle_energy, accuracy, pes);
-    if let Some(reason) = failure(pes) {
-        solved = Err(SiError::runtime(reason));
-    }
+    let solved = Reaction::solve(settings, &geometry, saddle_energy, accuracy, pes);
+    Some(match failure(pes) {
+        Some(reason) => Err(SiError::runtime(reason)),
+        None => solved,
+    })
+}
+
+/// Put the rate constants of the solved reactants in every row. `failure` is that
+/// of [`solve`].
+pub(super) fn attach<P: Pes>(
+    config: &WorkflowConfig,
+    geometry: &Geometry,
+    left: &Left,
+    solved: Result<Reaction, SiError>,
+    pes: &mut P,
+    report: &mut WorkflowReport,
+    mut failure: impl FnMut(&mut P) -> Option<String>,
+) {
+    let Some(settings) = config.rate_constant.as_ref() else {
+        return;
+    };
+    let unit = settings.unit();
     let constants = solved.and_then(|mut reaction| {
-        for i in 0..report.results.len() {
-            let (own, turned) = reaction.own_counts(config, &geometry, &report.results[i]);
-            if let (Some(own), Some(turned)) = (own, turned) {
-                if own != turned {
-                    crossover::settle_counts(&mut report.results[i], (turned / own).ln());
-                }
-            }
-        }
         let mut excess = Vec::new();
         for row in &mut report.results {
-            let mut found = reaction.excess(config, &geometry, row, pes);
+            let mut found = reaction.excess(config, geometry, row, pes);
             if let Some(reason) = failure(pes) {
                 found = Err(SiError::runtime(reason));
             }
@@ -480,7 +487,7 @@ pub(super) fn attach<P: Pes + Send>(
                 if crossover::best(row).is_none() {
                     return Ok(None);
                 }
-                let counted = reaction.counted(config, &geometry, row, &report.results, excess);
+                let counted = reaction.counted(config, geometry, row, &report.results, excess);
                 let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
                 let kappas = [crossover::recommended(row), crossover::plain(row)];
                 (reaction.rate_constants(unit, beta, left.error(beta)?, kappas, counted)).map(Some)
@@ -633,7 +640,7 @@ impl Body {
     }
 }
 
-struct Reaction {
+pub(super) struct Reaction {
     summary: ReactionSummary,
     saddle: Body,
     /// The saddle and a little of the way to both sides.
@@ -754,6 +761,23 @@ impl Reaction {
         })
     }
 
+    /// Compare the plain rate of each row with the one over the internal rotation
+    /// again, with the orbits that either counts.
+    pub(super) fn settle_counts(
+        &self,
+        config: &WorkflowConfig,
+        geometry: &Geometry,
+        rows: &mut [RateRecord],
+    ) {
+        for row in rows {
+            if let (Some(own), Some(turned)) = self.own_counts(config, geometry, row) {
+                if own != turned {
+                    crossover::settle_counts(row, (turned / own).ln());
+                }
+            }
+        }
+    }
+
     /// Whether the symmetry number of the configuration is that of the geometry.
     /// Any other one can hold a count of the orbits already.
     fn counts_saddles(&self) -> bool {
@@ -826,12 +850,14 @@ impl Reaction {
         let one = self.counts_saddles().then_some(1.0);
         let (recommended, bar) = match formula {
             _ if crossover::is_at_rest(row) => (one, 0.0),
-            Some(Formula::BendIntegrated | Formula::UniformBendIntegrated) => (one, 0.0),
+            Some(
+                Formula::BendIntegrated
+                | Formula::UniformBendIntegrated
+                | Formula::BendIntegratedFromReactantLevel,
+            ) => (one, 0.0),
             Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => (turned, 0.0),
-            Some(Formula::Plain | Formula::Uniform) | None if crossover::plain(row).is_some() => {
-                (own, excess)
-            }
-            Some(Formula::Plain | Formula::Uniform) | None => {
+            _ if crossover::plain(row).is_some() => (own, excess),
+            Some(Formula::Plain | Formula::Uniform | Formula::FromReactantLevel) | None => {
                 let colder = (rows.iter())
                     .filter(|other| other.temperature_k < row.temperature_k)
                     .filter(|other| crossover::plain(other).is_some())
@@ -845,6 +871,20 @@ impl Reaction {
             bars: [bar, excess],
             soft_mirror_mode: soft_mirror_mode.filter(|excess| excess.is_finite()),
         }
+    }
+
+    /// Energy of the lowest level of two separate reactants. One reactant is
+    /// bound, and its levels are not the energies from one of them up.
+    pub(super) fn lowest_level(&self, saddle_energy: f64) -> Option<Level> {
+        (self.reactants.len() == 2).then(|| {
+            let vibrations = self.reactants.iter().flat_map(|body| &body.curvatures);
+            let zero_point: f64 = vibrations.map(|curvature| 0.5 * curvature.sqrt()).sum();
+            let offsets: f64 = self.reactants.iter().map(|body| body.offset).sum();
+            Level {
+                energy: saddle_energy - self.summary.barrier_hartree + zero_point,
+                bar: self.interaction + offsets,
+            }
+        })
     }
 
     /// `left` is the error from the distance to the saddle that noisy forces
@@ -1239,10 +1279,15 @@ impl<P: Pes> Pes for Part<'_, P> {
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         self.calls.hvps += 1;
         let jet = self.pes.directional(&self.embed(x), &self.direction(v))?;
+        // A surface with exact products alone returns no higher derivatives.
+        let known = |series: &[f64]| match series {
+            [] => Vec::new(),
+            _ => take(series, self.atoms),
+        };
         Ok(DirectionalProduct {
             value: take(&jet.value, self.atoms),
-            cubic: take(&jet.cubic, self.atoms),
-            quartic: take(&jet.quartic, self.atoms),
+            cubic: known(&jet.cubic),
+            quartic: known(&jet.quartic),
             ..jet
         })
     }

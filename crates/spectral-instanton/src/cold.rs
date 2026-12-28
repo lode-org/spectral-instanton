@@ -30335,7 +30335,9 @@ pub(crate) mod tests {
             );
         }
 
-        // One failure at any of these products leaves the rate as it is.
+        // One failure at any of these products leaves the rate as it is. In the
+        // determinant the ordinary product takes the place of the failed one, and
+        // the change still covers the difference of the two ways.
         let mut pes = TwiceMeasured {
             well: CoupledWell::new(1.0),
             apart: 1.0e-4,
@@ -30347,11 +30349,9 @@ pub(crate) mod tests {
             options
         };
         let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
-        let found = rate
-            .product_change
-            .clone()
-            .expect("a second way")
-            .expect("no product fails");
+        let second =
+            cold_ln_kappa_with_options(&mut IndependentPes(&mut pes), &system, beta, strict())?;
+        let apart = (second.log_kappa - rate.log_kappa).abs();
         let mut places = Vec::new();
         for at in 0.. {
             pes.fails_after = Some(at);
@@ -30359,19 +30359,25 @@ pub(crate) mod tests {
             assert_eq!(failed.log_kappa.to_bits(), rate.log_kappa.to_bits());
             assert_eq!(failed.bar.to_bits(), rate.bar.to_bits());
             match failed.product_change.expect("a second way") {
-                Ok(change) => {
-                    assert_eq!(change.to_bits(), found.to_bits());
-                    break;
-                }
+                Ok(change) => assert!(
+                    apart <= change && change < 3.0 * apart,
+                    "{at}: {change:.3e} {apart:.3e}"
+                ),
                 Err(reason) => {
                     assert!(reason.contains("no answer"), "{reason}");
-                    places.push(reason.contains("saddle"));
+                    places.push((at, reason.contains("saddle")));
                 }
             }
+            // The count goes below zero once a product has failed.
+            if pes.fails_after.is_some_and(|left| left <= at) {
+                break;
+            }
         }
-        // The two products at the saddle are the last ones.
+        // The first product asks whether there is a second way, and the two at the
+        // saddle are the last ones.
         assert!(
-            places.len() > 3 && places.iter().rposition(|saddle| !saddle) == Some(places.len() - 3)
+            matches!(places[..], [(0, false), (one, true), (two, true)] if one > 100 && two == one + 1),
+            "{places:?}"
         );
         Ok(())
     }

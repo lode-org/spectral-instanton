@@ -511,6 +511,28 @@ mod tests {
     }
 
     #[test]
+    fn the_coupling_spreads_within_the_crossing_only() {
+        let modes = Modes::at(&Oscillators, &crossing()).unwrap();
+        let gap = [0, 1, 2, 3].map(|k| MASSES[k] * W[k] * W[k] * SHIFT[k]);
+        let spread = |slope: [f64; 4]| {
+            let coupling = Local {
+                energy: 0.3,
+                gradient: slope.to_vec(),
+                hessian: vec![0.0; 16],
+            };
+            modes.spread(&coupling, &MASSES, BETA)
+        };
+        let mean = |a: [f64; 4], b: [f64; 4]| -> f64 {
+            let width = |k: usize| 0.5 / (MASSES[k] * W[k] * (0.5 * BETA * W[k]).tanh());
+            (0..4).map(|k| width(k) * a[k] * b[k]).sum()
+        };
+        assert!(spread(gap) < 1e-12 * mean(gap, gap));
+        let slope = [0.2, -0.1, 0.4, 0.5];
+        let within = mean(slope, slope) - mean(slope, gap).powi(2) / mean(gap, gap);
+        close(spread(slope), within / 0.09);
+    }
+
+    #[test]
     fn the_line_agrees_with_itself_and_grows_with_the_coupling() {
         let modes = Modes::at(&Oscillators, &crossing()).unwrap();
         let mut last = 0.0;

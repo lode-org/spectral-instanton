@@ -71,9 +71,11 @@ pub struct EnergyRecord {
     /// Estimated distance of `ln k(E)` from the exact golden-rule rate over smooth densities of
     /// states: the errors of the equations, the logarithm of `time_integral_factor`, and what
     /// steepest descent leaves of `N(E)` and of the density of states. The smooth density of a
-    /// molecule is exact, and its distance from the one of steepest descent takes the place of
-    /// that. `None` when one of them is not known. The separate levels of a small molecule are not
-    /// in it, see `level_scatter`.
+    /// molecule is exact for harmonic vibrations, and its distance from the one of steepest descent
+    /// takes the place of that. Two atoms with engines have the density of their real bond. That
+    /// the vibrations of a larger molecule are not harmonic is not in the error. `None` when one of
+    /// them is not known. The separate levels of a small molecule are not in it, see
+    /// `level_scatter`.
     pub ln_error: Option<f64>,
     /// Of a molecule, the [`level_scatter`] of the reactant for a window of `k_B T` at the
     /// stationary temperature, over which `N(E)` changes by a factor of e.

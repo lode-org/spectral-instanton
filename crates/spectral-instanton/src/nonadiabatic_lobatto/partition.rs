@@ -15,6 +15,7 @@ use super::{LobattoGoldenOptions, LobattoGoldenSeed};
 use crate::error::{Gamma2Refusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
+use crate::line::different_rigid_motions;
 use crate::pes::Pes;
 use crate::rigid::cartesian_rigid_symmetry;
 use crate::ward::{ward_project_hessian, ward_rigid_basis};
@@ -656,9 +657,7 @@ pub fn na_tst_and_wc_rate(
 
     let split = RigidSplit::new(crossing.coordinates, masses, free_cartesian)?;
     if split.modes != reactant_modes {
-        return Err(SiError::value(
-            "the crossing point and the reactant minimum have different rigid motions",
-        ));
+        return Err(different_rigid_motions("the crossing point"));
     }
     let excluded = concatenate(
         Axis(1),

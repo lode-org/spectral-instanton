@@ -1,0 +1,1 @@
+The numerical error of the uniform rate that `rate` prints near the crossover temperature was too large where the force of the surface jumps. The formula magnifies the errors of its orbits, and the part for the jump was magnified too. That part moves the rate and not the size of the orbit, so it now counts once.

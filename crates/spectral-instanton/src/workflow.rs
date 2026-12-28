@@ -53,7 +53,9 @@ mod crossover;
 mod rate_constant;
 mod reactant_level;
 pub(crate) mod saddle;
+mod symmetry;
 mod text;
+mod torsion;
 mod uniform;
 
 pub use anharmonic::{
@@ -443,6 +445,10 @@ pub struct RateRecord {
     pub status: &'static str,
     /// The value to use, and why.
     pub recommended: Option<Recommendation>,
+    /// The recommendation before the integrals over a soft mode and the error of
+    /// the products.
+    #[serde(skip)]
+    pub unsettled: Option<Recommendation>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
     /// The plain rate of the single orbit at this temperature.
@@ -1233,6 +1239,9 @@ pub struct OrbitSummary {
     /// Positions of all atoms in Angstrom where the orbit turns round, one row
     /// per atom. `None` for a surface that is not one of atoms.
     pub turning_points: Option<[Vec<[f64; 3]>; 2]>,
+    /// The orbit itself, for `[rate_constant]`.
+    #[serde(skip)]
+    pub(crate) course: Option<Orbit>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1406,6 +1415,7 @@ fn run_surface(
                         temperature_k: temperature,
                         status: "ok",
                         recommended: None,
+                        unsettled: None,
                         warning: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
@@ -2272,6 +2282,9 @@ fn run_generic_monitored<P: Pes + Send>(
         step = shorter_step;
     };
     let found = reaction.as_ref().and_then(|solved| solved.as_ref().ok());
+    if let Some(reaction) = found {
+        reaction.settle_counts(config, geometry, &mut report.results);
+    }
     let given = |energy| reactant_level::Level { energy, bar: 0.0 };
     let level = (config.reactant_level_hartree.map(given))
         .or_else(|| found.and_then(|reaction| reaction.lowest_level(saddle_energy)));
@@ -2290,7 +2303,9 @@ fn run_generic_monitored<P: Pes + Send>(
         }
     }
     if let Some(reaction) = reaction {
-        rate_constant::attach(config, &left, reaction, report);
+        rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
+            monitor(pes).failure
+        });
     }
     if config.system.molecule && !config.system.periodic && free.is_none() {
         let saddle = [("the saddle", &geometry.coordinates_bohr[..])];
@@ -2682,6 +2697,8 @@ fn run_rows<P: Pes>(
                 row.stopping_bar.add_products(products.clone());
                 row.stopping_bar.add_force_jump(jump);
                 row.orbit.turning_points = turning(orbit.as_ref());
+                row.orbit.course =
+                    (orbit.clone()).filter(|_| config.rate_constant.is_some() && free.is_none());
                 row
             }
             (Err(error), None) => {
@@ -3419,6 +3436,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         temperature_k: temperature,
         status: "ok",
         recommended: None,
+        unsettled: None,
         warning: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
@@ -3458,6 +3476,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             residual_norm: Some(rate.residual_norm),
             morse_index: Some(rate.index_one_count),
             turning_points: None,
+            course: None,
         },
         uniform: None,
         plain_refusal: None,
@@ -3479,6 +3498,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         temperature_k: temperature,
         status: "refused",
         recommended: None,
+        unsettled: None,
         warning: None,
         formula: None,
         ln_kappa: None,
@@ -7009,6 +7029,7 @@ mod tests {
             anharmonic: None,
             refusal: None,
             recommended: None,
+            unsettled: None,
             warning: None,
             uniform: None,
             plain_refusal: None,
@@ -7439,6 +7460,7 @@ mod tests {
                 residual_norm: Some(0.25),
                 morse_index: Some(1),
                 turning_points: None,
+                course: None,
             },
             bend: Some(BendSummary {
                 integrated: BendIntegrated {
@@ -7451,6 +7473,7 @@ mod tests {
             anharmonic: None,
             refusal,
             recommended: None,
+            unsettled: None,
             warning: None,
             uniform: None,
             plain_refusal: None,

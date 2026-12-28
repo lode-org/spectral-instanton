@@ -38,6 +38,7 @@ use super::{
     KCAL_MOL,
 };
 use crate::dft::AU_TIME_S;
+use crate::diabatic_states::StatesConfig;
 use crate::error::SiError;
 use crate::fast_modes::{Modes, Slow};
 use crate::golden::DiabaticPair;
@@ -158,6 +159,13 @@ impl JoinedConfig {
         }
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
+            ModelConfig::Diabatic {
+                states: StatesConfig::Potlibc(_),
+                ..
+            } => return Err(SiError::value(
+                "any-coupling has no rate for states from potlibc: their coupling changes with \
+                     the geometry, and the smooth states of a molecule have a constant one",
+            )),
             ModelConfig::Diabatic { states, .. } => states.resolve(base),
             ModelConfig::Molecule {
                 surfaces,
@@ -348,15 +356,20 @@ impl JoinedErrors {
     }
 
     fn scaled(self, factor: f64) -> Self {
+        self.with(&self, |own, _| factor * own)
+    }
+
+    /// Each part from the same part of both.
+    fn with(&self, other: &Self, of: impl Fn(f64, f64) -> f64) -> Self {
         Self {
-            formula: factor * self.formula,
-            golden_rule: factor * self.golden_rule,
-            lower_surface: factor * self.lower_surface,
-            lower_surface_limit: factor * self.lower_surface_limit,
-            reactant: factor * self.reactant,
-            growth: factor * self.growth,
-            fast_modes: factor * self.fast_modes,
-            effective_states: factor * self.effective_states,
+            formula: of(self.formula, other.formula),
+            golden_rule: of(self.golden_rule, other.golden_rule),
+            lower_surface: of(self.lower_surface, other.lower_surface),
+            lower_surface_limit: of(self.lower_surface_limit, other.lower_surface_limit),
+            reactant: of(self.reactant, other.reactant),
+            growth: of(self.growth, other.growth),
+            fast_modes: of(self.fast_modes, other.fast_modes),
+            effective_states: of(self.effective_states, other.effective_states),
         }
     }
 }
@@ -974,8 +987,15 @@ fn molecule_rows(
         let after = molecule.engine_calls()?;
         Some([between? - before?, after - between?])
     };
+    let rates = crossings.iter().map(|crossed| crossed.log_rate);
+    let golden = rates.reduce(ln_sum);
     let mut rows = sum_of_kinds(kinds);
     for row in &mut rows {
+        // Of all kinds of crossings, also where the row has no other rate.
+        row.log10_golden_rule = golden.map(|golden| {
+            (golden + ln_certified(beta)) / LN_10 + 2.0 * row.coupling_factor.log10()
+        });
+        row.golden_rule_method = golden.map(|_| "instanton");
         row.engine_calls = calls();
         row.correlation_return = record.correlation_return;
         row.warning = record.warning.clone();
@@ -994,6 +1014,11 @@ fn sum_of_kinds(kinds: Vec<Vec<JoinedRecord>>) -> Vec<JoinedRecord> {
     })
 }
 
+/// `ln(e^a + e^b)`.
+fn ln_sum(a: f64, b: f64) -> f64 {
+    a.max(b) + ln_certified(1.0 + exp_certified(-(a - b).abs()))
+}
+
 fn sum_of_rows(a: JoinedRecord, b: JoinedRecord) -> JoinedRecord {
     if a.refusal.is_some() {
         return a;
@@ -1007,20 +1032,19 @@ fn sum_of_rows(a: JoinedRecord, b: JoinedRecord) -> JoinedRecord {
         (b, a)
     };
     let sum = |a: Option<f64>, b: Option<f64>| -> Option<f64> {
-        let (a, b) = (a?, b?);
-        Some(a.max(b) + ln_certified(1.0 + exp_certified(-LN_10 * (a - b).abs())) / LN_10)
+        Some(ln_sum(LN_10 * a?, LN_10 * b?) / LN_10)
     };
     let parts = [most.rate_per_s, least.rate_per_s].map(Option::unwrap_or_default);
     let share = parts[1] / (parts[0] + parts[1]);
-    // The kinds have the same states, so their errors are not independent.
-    let mean = |a: Option<f64>, b: Option<f64>| Some((1.0 - share) * a? + share * b?);
-    most.log10_error = mean(most.log10_error, least.log10_error);
+    // The kinds have the same states, so the same part of their errors is not independent.
+    let errors = most.errors.zip(least.errors);
+    most.errors = errors.map(|(a, b)| a.with(&b, |a, b| (1.0 - share) * a + share * b));
+    most.log10_error = most.errors.as_ref().map(JoinedErrors::total);
     most.log10_mean_field_coupled_reactant = sum(
         most.log10_mean_field_coupled_reactant,
         least.log10_mean_field_coupled_reactant,
     );
     most.log10_mean_field = sum(most.log10_mean_field, least.log10_mean_field);
-    most.log10_golden_rule = sum(most.log10_golden_rule, least.log10_golden_rule);
     most.log10_lower_surface = sum(most.log10_lower_surface, least.log10_lower_surface);
     most.log10_lower_surface_limit = sum(
         most.log10_lower_surface_limit,

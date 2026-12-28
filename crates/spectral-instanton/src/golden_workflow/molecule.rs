@@ -2439,9 +2439,10 @@ impl Molecule {
                 if let Some(certain) = &certain {
                     flux.at.remainder = certain.remainder;
                 }
-                let noise = along.zip(self.deviation_at_energy(*above, rotation, flux.at.beta)?);
-                let noise =
-                    noise.map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
+                let minimum = self.deviation_at_energy(*above, rotation, flux.at.beta)?;
+                let noise = along
+                    .zip(minimum)
+                    .map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
                 let check = channel.check(&flux.path, flux.at.beta, coupling, &mut cost);
@@ -2466,9 +2467,12 @@ impl Molecule {
                     excess,
                     path: flux.path,
                 };
+                // The overlap has no Hessians along a path. The noise of the forces there moves it
+                // far less than that of the zero-point energy.
+                let of_minimum = minimum.map(|minimum| noise_bar(&[minimum]));
                 if self.modes() == 1 {
                     // Noise that was not measured is infinite. The value stays the best one.
-                    let loose: f64 = loose.iter().sum();
+                    let loose = at_minimum + left + of_minimum.unwrap_or(0.0);
                     let known = loose.is_finite();
                     let finite = if known { loose } else { 0.0 };
                     let mut overlap = channel.overlap(energy, finite, &mut cost);
@@ -2483,11 +2487,12 @@ impl Molecule {
                     let twice = energy > channel.bond_crossing();
                     solved.take_overlap(overlap, left, coupling, twice);
                 }
-                if !solved.passages.is_overlap() {
-                    // `flux.error` has this part already. The overlap needs no temperatures.
-                    let by_width = flux.at.error_by_width();
-                    solved.noise = solved.noise.map(|noise| noise + by_width);
-                }
+                solved.noise = if solved.passages.is_overlap() {
+                    of_minimum
+                } else {
+                    // `flux.error` has this part already.
+                    noise.map(|noise| noise + flux.at.error_by_width())
+                };
                 Ok(solved)
             };
             channels.into_iter().map(&mut solve).collect::<Vec<_>>()
@@ -6292,16 +6297,17 @@ mod tests {
         let mut molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), true);
         let mut row = |size: f64| {
             set_noise(&mut molecule, 0.0, size);
-            molecule.energy_row(9.0, None, 1e-4)
+            molecule.energy_row(12.0, None, 1e-4)
         };
-        let [exact, little, much] = [0.0, 1e-12, 1e-5].map(&mut row);
+        let [exact, little, much] = [0.0, 1e-12, 1e-6].map(&mut row);
         assert_eq!(little.rate_per_s, exact.rate_per_s);
         assert_eq!(little.thermal_paths, exact.thermal_paths);
         assert_eq!(much.thermal_paths, exact.thermal_paths + 2);
         let distance = (much.rate_per_s.unwrap() / exact.rate_per_s.unwrap()).ln();
         assert!(distance.abs() < much.ln_error.unwrap(), "{distance}");
         let bars = [&little, &much].map(|row| row.noise_bar.unwrap());
-        assert!(bars[1] < 1e7 * bars[0], "{bars:?}");
+        // The surfaces have no noise, so the whole distance comes from the wider range.
+        assert!(distance.abs() < bars[1], "{distance} {bars:?}");
     }
 
     /// The distance to harmonic surfaces is zero, so the noise can hide only that of others. The

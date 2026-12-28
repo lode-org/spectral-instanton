@@ -19,17 +19,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::bend::NEAR_SPLIT;
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
+use crate::line;
 use crate::pes::unit_directions;
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
 use crate::step_error::{
-    extrapolation, ln_kappa_step_error, saddle_step_error, step_error_products, Orbit, Row,
+    extrapolation, ln_kappa_step_error, product_noise, saddle_step_error, step_error_products,
+    Orbit, Row,
 };
-use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
+use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE, KB_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, BendRate, BendSettings, CbePes, CertifyOptions, ColdCurvature,
-    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, GaussianOrbit, OrbitRoute,
-    Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError, AMU,
-    KB_DEFAULT,
+    ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdSystem, ForceNoise, GaussianOrbit,
+    OrbitRoute, Pes, RgpotGate, Rotation, RotationOrbit, RotationRate, RotationSettings, SiError,
+    AMU, KB_DEFAULT,
 };
 use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
 use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile, RowOrbit};
@@ -273,6 +275,19 @@ pub struct HvpSource {
 }
 
 impl HvpSource {
+    /// Typical distance of a product along a unit vector from the one with half
+    /// the step, per unit of independent noise in a force component.
+    fn noise_per_force(&self) -> Option<f64> {
+        // The weights of the points at half the step, the step and twice the step.
+        let weights: &[f64] = match self.method {
+            HvpMethod::FourCall => &[4.0 / 3.0, 5.0 / 6.0, 1.0 / 12.0],
+            HvpMethod::TwoCall => &[1.0, 0.5],
+            HvpMethod::Exact => return None,
+        };
+        let squares: f64 = weights.iter().map(|weight| 2.0 * weight * weight).sum();
+        self.step_bohr.map(|step| squares.sqrt() / step)
+    }
+
     /// The exact product where the engine reports one and the four-call
     /// difference elsewhere, unless `method` names another. A step asks for a
     /// difference.
@@ -447,6 +462,10 @@ pub struct WorkflowReport {
     /// or the configuration does not ask for the uniform rate.
     pub crossover: Option<CrossoverSummary>,
     pub results: Vec<RateRecord>,
+    /// What no bar of `recommended`, `uniform` or a rate constant has a part for.
+    /// Absent where nothing is across the path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_leaves_out: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_constant: Option<RateConstantReport>,
     /// The orbit of an `orbit` run whose configuration names a file for it. See
@@ -470,7 +489,9 @@ pub struct Provenance {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RateRecord {
     pub temperature_k: f64,
-    /// `ok` when the row has a rate, plain or uniform.
+    /// `ok` when the row has a rate, plain or uniform, and `noise-limited` when
+    /// noise of the forces keeps that rate from the `certified` that was asked
+    /// for. [`StoppingBar::above_target`] then has the reason.
     pub status: &'static str,
     /// The value to use, and why.
     pub recommended: Option<Recommendation>,
@@ -510,30 +531,154 @@ pub struct RateRecord {
     pub rate_constant: Option<RowRateConstants>,
 }
 
+/// `status` of a row with a rate that noise of the forces keeps from the
+/// `certified` that was asked for.
+const NOISE_LIMITED: &str = "noise-limited";
+
+/// What noise of the forces keeps from the accuracy `asked`, and the way out.
+fn too_noisy(size: f64, allowed: f64, asked: &str) -> String {
+    // To one digit, on the side that is certain to be enough.
+    let digit = |value: f64, round: fn(f64) -> f64| {
+        let power = 10.0_f64.powf(value.log10().floor());
+        round(value / power) * power
+    };
+    format!(
+        "the forces carry an error of about {size:.0e} hartree/bohr that jumps from one geometry \
+         to the next. The {asked} needs {:.0e} or less: make the SCF limit of the engine at least \
+         {:.0} times smaller, in NWChem to thresh 1e-7",
+        digit(allowed, f64::floor),
+        digit(size / allowed, f64::ceil),
+    )
+}
+
+impl RateRecord {
+    /// Adds a reason to the warning, unless it is there from an earlier pass.
+    fn warn(&mut self, text: &str) {
+        match &mut self.warning {
+            Some(before) if before.contains(text) => {}
+            Some(before) => *before += &format!("; {text}"),
+            None => self.warning = Some(text.to_string()),
+        }
+    }
+}
+
+/// Noise of the forces that keeps a determinant from `certified`.
+struct NoisyForces {
+    /// What it leaves uncertain in `ln κ`.
+    ln_kappa_error: f64,
+    /// Typical error of one component in hartree/bohr, where that was measured.
+    force: Option<f64>,
+}
+
+impl NoisyForces {
+    /// The settings that the noise leaves room for. A gap of the determinant
+    /// may show three times the noise, and half of the target is for the orbit.
+    fn loosen(&self, config: &WorkflowConfig) -> WorkflowConfig {
+        let target = (6.0 * self.ln_kappa_error).min(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        WorkflowConfig {
+            strictness: Strictness::Production,
+            target: Some(target),
+            ..config.clone()
+        }
+    }
+
+    /// Error of the forces at which `certified` can be reached.
+    fn allowed(&self) -> Option<f64> {
+        let ratio = crate::hill::action_tolerance() / self.ln_kappa_error;
+        self.force.map(|force| force * ratio)
+    }
+
+    fn reason(&self) -> String {
+        let size = self.force.zip(self.allowed()).map_or_else(
+            || {
+                let times = self.ln_kappa_error / crate::hill::action_tolerance();
+                format!(
+                    "the forces carry an error that jumps from one geometry to the next. The \
+                     determinant needs one that is {times:.0} times smaller"
+                )
+            },
+            |(force, allowed)| {
+                format!(
+                    "the forces carry an error of about {force:.0e} hartree/bohr that jumps from \
+                     one geometry to the next. The determinant needs {allowed:.0e} or less"
+                )
+            },
+        );
+        format!(
+            "{size}. A lower SCF limit of the engine gives a smaller bar, although GFN2-xTB did not \
+             reach the accuracy that was asked for with any"
+        )
+    }
+
+    /// Mark a row that was calculated with [`Self::loosen`].
+    fn mark(&self, asked: &WorkflowConfig, row: &mut RateRecord) {
+        if row_is_refused(row.status, row.refusal.is_some()) {
+            return;
+        }
+        row.status = NOISE_LIMITED;
+        let bar = &mut row.stopping_bar;
+        bar.target_met = Some(false);
+        bar.force_noise = self.force;
+        bar.force_noise_allowed = self.allowed();
+        let shown = (bar.total).map_or("the bar".to_string(), |total| {
+            format!("the bar {total:.1e}")
+        });
+        bar.above_target = Some(format!(
+            "{shown} is above the accuracy that was asked for: {}. The row was calculated with \
+             strictness = \"production\" and target = {:.1e} instead",
+            self.reason(),
+            target(&self.loosen(asked))
+        ));
+    }
+}
+
 /// Why the bar of an accepted rate is above the target. `None` when it is not.
 fn above_target(
     target: f64,
     bar: f64,
     formula: Option<RateFormula>,
-    products: Option<f64>,
+    parts: &StoppingBar,
+    status: &str,
 ) -> Option<String> {
+    let noise = parts.force_noise.zip(parts.force_noise_allowed);
+    if let (NOISE_LIMITED, Some((size, allowed))) = (status, noise) {
+        return Some(format!(
+            "the bar {bar:.1e} is above the accuracy that was asked for: {}. The row was calculated \
+             with strictness = \"production\" instead",
+            too_noisy(size, allowed, "accuracy")
+        ));
+    }
     if bar <= target {
         return None;
     }
+    if let Some((size, allowed)) = noise {
+        return Some(format!(
+            "the bar {bar:.1e} is above the target {target:.1e}: {}",
+            too_noisy(size, allowed, "target")
+        ));
+    }
+    let products = parts.products.unwrap_or(0.0);
+    let energies = parts.energies.unwrap_or(0.0);
     // A rate is refused above the target, except for what the noise of the
     // products adds to the determinant.
-    let noisy = bar - products.unwrap_or(0.0) > target;
-    let source = match (formula, products) {
-        (Some(RateFormula::Gaussian), _) if noisy => {
+    let noisy = bar - products - energies > target;
+    let source = match formula {
+        Some(RateFormula::Gaussian) if noisy => {
             "the forces are noisy, and what that does to the determinant is not limited by the \
              target"
                 .to_string()
         }
-        (Some(RateFormula::Gaussian), Some(products)) if products > 0.0 => format!(
+        Some(RateFormula::Gaussian) if energies > products => format!(
+            "the energies along the orbit do not quite fit its gradients, which leaves an \
+             estimated error of {energies:.1e} and is added after the target was checked. \
+             Tighter convergence of the engine makes it smaller. On a fitted surface no setting \
+             does; the bar of this row holds the error"
+        ),
+        Some(RateFormula::Gaussian) if products > 0.0 => format!(
             "products that are differences of forces, or noise of the forces at the saddle, leave \
              an estimated error of {products:.1e}, which is added after the target was checked"
         ),
-        (Some(RateFormula::BendIntegrated | RateFormula::RotationIntegrated), _) => {
+        Some(RateFormula::BendIntegrated | RateFormula::RotationIntegrated) => {
             "the target does not limit the error of the integral over the soft mode".to_string()
         }
         _ => "the target does not limit every part of it".to_string(),
@@ -813,27 +958,100 @@ pub struct StoppingBar {
     /// and from what noisy forces leave of the distance to the saddle. `None`
     /// where it is not estimated.
     pub products: Option<f64>,
+    /// Estimated error of the action from energies along the orbit that do not
+    /// fit its gradients. Absent where it is less than one hundredth of the rest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energies: Option<f64>,
+    /// Why the error in `products` is unknown although the surface has a way to
+    /// measure it. Every bar of the row that would contain it is then `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub products_failure: Option<String>,
     /// Whether `total` is at most the target. It can be more in a row that has
-    /// a rate, because the target does not limit three errors:
-    /// [`Self::products`], that of noisy forces in the determinant, and that
-    /// of the integral over a soft mode.
+    /// a rate, because the target does not limit four errors:
+    /// [`Self::products`], [`Self::energies`], that of noisy forces in the
+    /// determinant, and that of the integral over a soft mode.
     pub target_met: Option<bool>,
     /// Why `total` is above the target.
     pub above_target: Option<String>,
+    /// Typical error of one force component in hartree/bohr that jumps from one
+    /// geometry to the next. Set where that noise kept the orbit from the target,
+    /// or where a limit was lifted because `certified` was out of reach.
+    pub force_noise: Option<f64>,
+    /// The `force_noise` at which the accuracy that was asked for can be reached.
+    /// The orbit then has the smallest target that this noise allows.
+    pub force_noise_allowed: Option<f64>,
 }
 
 impl StoppingBar {
-    fn add_products(&mut self, error: Option<f64>) {
-        self.products = error;
-        self.total = self.total.map(|total| total + error.unwrap_or(0.0));
+    /// `total` keeps the parts that are known until [`RateRecord::forget_bars`].
+    fn add_products(&mut self, error: ProductError) {
+        self.total = self.total.map(|total| total + error.known());
+        self.set_products(error);
     }
 
-    fn compare(&mut self, target: f64, formula: Option<RateFormula>) {
+    fn set_products(&mut self, error: ProductError) {
+        (self.products, self.products_failure) = match error {
+            ProductError::Estimate(size) => (size, None),
+            ProductError::Unknown(reason) => (None, Some(reason)),
+        };
+    }
+
+    fn product_error(&self) -> ProductError {
+        match &self.products_failure {
+            Some(reason) => ProductError::Unknown(reason.clone()),
+            None => ProductError::Estimate(self.products),
+        }
+    }
+
+    fn compare(&mut self, target: f64, formula: Option<RateFormula>, status: &str) {
         let Some(total) = self.total else {
             return;
         };
-        self.target_met = Some(total <= target);
-        self.above_target = above_target(target, total, formula, self.products);
+        self.target_met = Some(total <= target && status != NOISE_LIMITED);
+        self.above_target = above_target(target, total, formula, self, status);
+    }
+}
+
+/// What the products and the place of the saddle leave uncertain in `ln κ`.
+#[derive(Clone, Debug)]
+enum ProductError {
+    /// `None` where the surface has no estimate.
+    Estimate(Option<f64>),
+    /// Why the measurement failed.
+    Unknown(String),
+}
+
+impl ProductError {
+    fn known(&self) -> f64 {
+        match self {
+            Self::Estimate(size) => size.unwrap_or(0.0),
+            Self::Unknown(_) => 0.0,
+        }
+    }
+}
+
+impl RateRecord {
+    /// Take away the bars of all rates of the row where a part of them is
+    /// unknown.
+    fn forget_bars(&mut self) {
+        if self.stopping_bar.products_failure.is_none() {
+            return;
+        }
+        self.stopping_bar.total = None;
+        if let Some(bend) = &mut self.bend {
+            bend.integrated.bar.total = None;
+            bend.integrated.bar.gaussian = None;
+            bend.gaussian.bar = None;
+        }
+        if let Some(turn) = &mut self.internal_rotation {
+            turn.integrated.bar.total = None;
+            turn.integrated.bar.gaussian = None;
+            turn.gaussian.bar = None;
+        }
+        if let Some(uniform) = &mut self.uniform {
+            uniform.bar.total = None;
+            uniform.bar.numerical = None;
+        }
     }
 }
 
@@ -1129,6 +1347,7 @@ pub fn execute(
         host: config.host.as_ref().and_then(|host| host.record.clone()),
         crossover: None,
         results: Vec::new(),
+        bar_leaves_out: None,
         rate_constant: None,
         orbit_file: None,
         orbits: Vec::new(),
@@ -1136,7 +1355,7 @@ pub fn execute(
     run_surface(config, command, geometry.as_ref(), &mut report)?;
     let target = report.target;
     for row in &mut report.results {
-        row.stopping_bar.compare(target, row.formula);
+        row.stopping_bar.compare(target, row.formula, row.status);
     }
     Ok(report)
 }
@@ -1312,7 +1531,8 @@ fn run_surface(
                 .first()
                 .copied()
                 .ok_or_else(|| SiError::runtime("CBE returned no saddle energy"))?;
-            check_translation(&config.system, geometry, |x| {
+            let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+            check_translation(&config.system, geometry, softest, |x| {
                 let point = pes.evaluate(x, 1, x.len(), 1);
                 point
                     .gradient
@@ -1343,7 +1563,8 @@ fn run_surface(
                 use_whole_hessians(&mut pes, &stats)?;
             }
             let energy = pes.settled(&geometry.coordinates_bohr)?.0;
-            check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
+            let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+            check_translation(&config.system, geometry, softest, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
                 command,
@@ -1353,7 +1574,7 @@ fn run_surface(
                 report,
                 |gate| engine_stats(gate, &stats),
                 |system, beta, products, calls, free| {
-                    engine_step_error(&stats, source, system, beta, products, calls, free).map(Some)
+                    engine_step_error(&stats, source, system, beta, products, calls, free)
                 },
             );
         }
@@ -1390,7 +1611,8 @@ fn run_surface(
             report.charge = Some(opened.charge);
             let (mut pes, surface) = (opened.gate, opened.handle);
             let energy = pes.one(&geometry.coordinates_bohr)?.0;
-            check_translation(&config.system, geometry, |x| Ok(pes.one(x)?.1))?;
+            let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+            check_translation(&config.system, geometry, softest, |x| Ok(pes.one(x)?.1))?;
             run_generic_monitored(
                 config,
                 command,
@@ -1402,6 +1624,7 @@ fn run_surface(
                     let latched = gate.take_failure();
                     SurfaceSnapshot {
                         shorter_step: None,
+                        other_steps: 0,
                         force_calls: Some(gate.calls()),
                         engine_calls: None,
                         exact_hvps: None,
@@ -1413,7 +1636,7 @@ fn run_surface(
                         gp: None,
                     }
                 },
-                |_, _, _, _, _| Ok(Some(0.0)),
+                |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
             );
         }
         PesConfig::Gpridge {
@@ -1428,7 +1651,8 @@ fn run_surface(
                 let (mut oracle, oracle_stats, source) = build_oracle(oracle, geometry)?;
                 report.hvp = source;
                 let energy = oracle.saddle_energy(&geometry.coordinates_bohr)?;
-                check_translation(&config.system, geometry, |x| oracle.gradient(x))?;
+                let softest = softest_hold(&config.temperatures, &geometry.masses_au);
+                check_translation(&config.system, geometry, softest, |x| oracle.gradient(x))?;
                 let hessian = read_f64_inline(saddle_hessian)?;
                 let policy = if *hill_true {
                     crate::HillPolicy::True
@@ -1452,7 +1676,7 @@ fn run_surface(
                     &mut pes,
                     report,
                     move |gp| gpridge_stats(gp, &oracle_stats),
-                    |_, _, _, _, _| Ok(None),
+                    |_, _, _, _, _| Ok(ProductError::Estimate(None)),
                 );
             }
             #[cfg(not(feature = "gpridge"))]
@@ -1660,11 +1884,23 @@ fn orbit_atoms<'a>(config: &'a WorkflowConfig, geometry: &'a Geometry) -> OrbitA
     }
 }
 
+/// Force constant of the weakest hold of the whole system that matters at the
+/// lowest of the temperatures. A crossover there has a barrier with the
+/// frequency `2π k T`, and a hold far below it does not differ from none.
+fn softest_hold(temperatures: &[f64], masses_au: &[f64]) -> f64 {
+    const SHARE: f64 = 1e-3;
+    let lowest = temperatures.iter().copied().fold(f64::INFINITY, f64::min);
+    let total: f64 = masses_au.iter().step_by(3).sum();
+    SHARE * total * (std::f64::consts::TAU * KB_HARTREE * lowest).powi(2)
+}
+
 /// Hold `system.periodic` against the surface: free translations must be left
 /// out of the rate, and the vibrations of a held system must stay in it.
+/// `softest` is that of [`translation`].
 fn check_translation(
     system: &SystemConfig,
     geometry: &Geometry,
+    softest: f64,
     mut gradient: impl FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
 ) -> Result<(), SiError> {
     if geometry.has_fixed() {
@@ -1675,7 +1911,7 @@ fn check_translation(
         return Ok(());
     }
     match (
-        translation(&geometry.coordinates_bohr, &mut gradient)?,
+        translation(&geometry.coordinates_bohr, softest, &mut gradient)?,
         system.periodic,
     ) {
         (Translation::Free, false) => Err(SiError::value(
@@ -1809,7 +2045,7 @@ fn run_generic<P: Pes + Send>(
         pes,
         report,
         |_| SurfaceSnapshot::default(),
-        |_, _, _, _, _| Ok(Some(0.0)),
+        |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
     );
 }
 
@@ -1830,6 +2066,8 @@ struct SurfaceSnapshot {
     gp: Option<GpridgeStats>,
     /// Step in bohr of the differenced products, where the run made it shorter.
     shorter_step: Option<f64>,
+    /// Differenced products that needed another step than the rest.
+    other_steps: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1847,7 +2085,7 @@ fn run_generic_monitored<P: Pes + Send>(
         Differenced<'_>,
         u64,
         Option<&FreeCoordinates>,
-    ) -> Result<Option<f64>, SiError>,
+    ) -> Result<ProductError, SiError>,
 ) {
     let before = monitor(pes);
     let mut step = before.shorter_step;
@@ -1921,6 +2159,25 @@ fn run_generic_monitored<P: Pes + Send>(
     anharmonic::attach(config, command, geometry, pes, report, |pes| {
         monitor(pes).failure
     });
+    let coordinates = geometry.coordinates_bohr.len();
+    if crossover::has_modes_across(&config.system, coordinates, free.as_ref()) {
+        anharmonic::warn_in_the_cold(&mut report.results);
+        let corrected = |row: &RateRecord| {
+            (row.anharmonic.as_ref()).is_some_and(|own| own.correction.is_some())
+        };
+        if report.results.iter().any(corrected) {
+            report.bar_leaves_out = Some(
+                "the anharmonicity of the modes across the path, other than how their zero-point \
+                 energy moves the path. The first-order correction estimates it",
+            );
+        } else if (report.results.iter()).any(|row| crossover::best(row).is_some()) {
+            report.bar_leaves_out = Some(
+                "the anharmonicity of the modes across the path, other than how their zero-point \
+                 energy moves the path. For a molecule the table [anharmonic] estimates it with \
+                 the rate command",
+            );
+        }
+    }
     let mut step = monitor(pes).shorter_step;
     loop {
         rate_constant::attach(
@@ -1938,6 +2195,12 @@ fn run_generic_monitored<P: Pes + Send>(
             break;
         }
         step = shorter_step;
+    }
+    if config.system.molecule && !config.system.periodic && free.is_none() {
+        let saddle = [("the saddle", &geometry.coordinates_bohr[..])];
+        if let Some(text) = line::warning(&saddle) {
+            report.results.iter_mut().for_each(|row| row.warn(&text));
+        }
     }
 }
 
@@ -2013,19 +2276,21 @@ fn run_rows<P: Pes>(
         Differenced<'_>,
         u64,
         Option<&FreeCoordinates>,
-    ) -> Result<Option<f64>, SiError>,
+    ) -> Result<ProductError, SiError>,
     sample: impl Fn(&mut P, f64, &CosineOrbit<'_>) -> Result<(OrbitFile, u64), SiError>,
 ) {
     // The noise that shows in the products also leaves the saddle uncertain.
     let mut step_error =
         |system: &ColdSystem<'_>, beta: f64, products: Differenced<'_>, calls: u64, free| {
-            let error = step_error(system, beta, products, calls, free)?;
             let left = left.error(beta)?;
-            Ok::<_, SiError>(
-                error
-                    .map(|error| error + left)
-                    .or((left > 0.0).then_some(left)),
-            )
+            Ok::<_, SiError>(match step_error(system, beta, products, calls, free)? {
+                ProductError::Estimate(error) => ProductError::Estimate(
+                    error
+                        .map(|error| error + left)
+                        .or((left > 0.0).then_some(left)),
+                ),
+                unknown => unknown,
+            })
         };
     let collects = config.orbit_corpus().is_some();
     let writes_orbit = collects || config.orbit_file(command).is_some();
@@ -2051,6 +2316,19 @@ fn run_rows<P: Pes>(
         molecule: moves(config.system.molecule),
         periodic: moves(config.system.periodic),
     };
+    let noise = match config.strictness {
+        Strictness::Certified => crate::saddle_noise::measure(pes, &system),
+        Strictness::Production => Ok(None),
+    }
+    .unwrap_or_else(|error| {
+        eprintln!(
+            "spectral-instanton: the noise of the forces was not measured at the saddle: {error}"
+        );
+        None
+    });
+    let source = report.hvp;
+    let mut certified_limit: Vec<Option<NoisyForces>> = Vec::new();
+    let mut orbit_limit: Vec<Option<ForceNoise>> = Vec::new();
     let mut orbits = Vec::new();
     let mut straight = Vec::new();
     // `execute` asked for the energy at the saddle before this loop. The first
@@ -2064,6 +2342,7 @@ fn run_rows<P: Pes>(
             .take()
             .unwrap_or_else(|| (Instant::now(), previous.clone()));
         let shorter_step = previous.shorter_step;
+        let other_steps = previous.other_steps;
         previous = first.clone();
         if collects {
             // The orbit of another row does not stand in for the orbit of this one.
@@ -2071,7 +2350,23 @@ fn run_rows<P: Pes>(
         }
         let effective = effective_temperature(config, temperature);
         let beta = 1.0 / (KB_DEFAULT * effective);
-        let options = cold_options(config);
+        let mut too_noisy_for = None;
+        let announce = |noisy: &NoisyForces| {
+            eprintln!(
+                "spectral-instanton: strictness = \"certified\" is out of reach at {temperature} K: {}. The noise leaves ln kappa uncertain by about {:.1e}, and the run goes on with strictness = \"production\"",
+                noisy.reason(),
+                noisy.ln_kappa_error
+            );
+            noisy.loosen(config)
+        };
+        let mut noisy = noise.as_ref().and_then(|noise| {
+            let error = noise.above(beta, crate::hill::action_tolerance())?;
+            Some(NoisyForces {
+                ln_kappa_error: error,
+                force: source.and_then(|source| Some(noise.product / source.noise_per_force()?)),
+            })
+        });
+        let mut loosened = noisy.as_ref().map(announce);
         let mut solved = None;
         // The integral over a rotation starts from this orbit, on the chirped
         // route also when its Morse index refuses the rate.
@@ -2092,67 +2387,102 @@ fn run_rows<P: Pes>(
             rate.forces += forces;
             Ok::<_, SiError>(Some(file))
         };
-        let mut keep_orbit = |pes: &mut P, rate: &mut ColdRate| -> Result<(), SiError> {
-            solved = Some(rate.clone());
-            report.orbit_file = sample_orbit(pes, rate)?;
-            Ok(())
-        };
-        let result = match (config.route, config.determinant) {
-            (RateRoute::Uniform, _) => {
-                let keep = |pes: &mut P, orbit: &CosineOrbit<'_>| {
-                    if !writes_orbit {
-                        return Ok(0);
+        let result = loop {
+            let config = loosened.as_ref().unwrap_or(config);
+            let mut keep_orbit = |pes: &mut P, rate: &mut ColdRate| -> Result<(), SiError> {
+                solved = Some(rate.clone());
+                report.orbit_file = sample_orbit(pes, rate)?;
+                Ok(())
+            };
+            let options = cold_options(config);
+            let result = match (config.route, config.determinant) {
+                (RateRoute::Uniform, _) => {
+                    let keep = |pes: &mut P, orbit: &CosineOrbit<'_>| {
+                        if !writes_orbit {
+                            return Ok(0);
+                        }
+                        let (file, forces) = sample(pes, effective, orbit)?;
+                        report.orbit_file = Some(file);
+                        Ok(forces)
+                    };
+                    uniform::record(
+                        pes,
+                        &system,
+                        target(config),
+                        temperature,
+                        effective,
+                        started,
+                        &mut found_orbit,
+                        keep,
+                    )
+                    .map(|(row, asked)| {
+                        gradients = Some(asked);
+                        row
+                    })
+                }
+                (RateRoute::Chirped, crate::DeterminantRoute::Direct) => {
+                    let mut find = |pes: &mut P, options| {
+                        let found = &mut found_orbit;
+                        crate::cold::found_or_on_the_surface(pes, &system, beta, options, found)
+                    };
+                    let strict = options.certify.strict;
+                    match find(pes, options) {
+                        Err(error) if strict => ForceNoise::of(&error).map_or(Err(error), |noise| {
+                            eprintln!(
+                                "spectral-instanton: strictness = \"certified\" is out of reach at \
+                                 {temperature} K: {}",
+                                too_noisy(noise.size, noise.allowed, "accuracy")
+                            );
+                            too_noisy_for = Some(noise);
+                            find(pes, production_options(config))
+                        }),
+                        result => result,
                     }
-                    let (file, forces) = sample(pes, effective, orbit)?;
-                    report.orbit_file = Some(file);
-                    Ok(forces)
-                };
-                uniform::record(
-                    pes,
-                    &system,
-                    target(config),
-                    temperature,
-                    effective,
-                    started,
-                    &mut found_orbit,
-                    keep,
-                )
-                .map(|(row, asked)| {
-                    gradients = Some(asked);
-                    row
-                })
-            }
-            (RateRoute::Chirped, crate::DeterminantRoute::Direct) => {
-                crate::cold::found_or_on_the_surface(pes, &system, beta, options, &mut found_orbit)
                     .and_then(|mut rate| {
                         keep_orbit(pes, &mut rate)?;
                         Ok(record_from_cold(temperature, rate, started))
                     })
-            }
-            (RateRoute::Chirped, crate::DeterminantRoute::Interpolated) => {
-                crate::interpolated::interpolated_with_orbit(
-                    pes,
-                    &system,
-                    beta,
-                    options,
-                    &mut found_orbit,
-                )
-                .and_then(|mut found| {
-                    keep_orbit(pes, &mut found.rate)?;
-                    interpolation = Some((found.nodes, found.change));
-                    Ok(record_from_cold(temperature, found.rate, started))
-                })
+                }
+                (RateRoute::Chirped, crate::DeterminantRoute::Interpolated) => {
+                    crate::interpolated::interpolated_with_orbit(
+                        pes,
+                        &system,
+                        beta,
+                        options,
+                        &mut found_orbit,
+                    )
+                    .and_then(|mut found| {
+                        keep_orbit(pes, &mut found.rate)?;
+                        interpolation = Some((found.nodes, found.change));
+                        Ok(record_from_cold(temperature, found.rate, started))
+                    })
+                }
+            };
+            match &result {
+                Err(SiError::Sector(crate::SectorRefusal::ProductNoise { bar, .. }))
+                    if config.strictness == Strictness::Certified =>
+                {
+                    let found = noisy.insert(NoisyForces {
+                        ln_kappa_error: *bar,
+                        force: None,
+                    });
+                    loosened = Some(announce(found));
+                }
+                _ => break result,
             }
         };
+        let config = loosened.as_ref().unwrap_or(config);
         let mut current = monitor(pes);
-        let mut products = None;
+        let mut products = ProductError::Estimate(None);
         let result = match (result, &orbit) {
             (Ok(row), Some(orbit)) if current.failure.is_none() => {
                 let calls = calls_between(&previous, &current);
                 // The interpolated determinant takes whole Hessians where the
                 // surface makes them. The integrals below never do.
                 let differenced = if current.hessians > previous.hessians {
-                    Differenced::Saddle
+                    Differenced::Saddle {
+                        noise: solved.as_ref().and_then(|rate| rate.force_noise),
+                    }
                 } else {
                     Differenced::of(solved.as_ref(), orbit)
                 };
@@ -2163,17 +2493,18 @@ fn run_rows<P: Pes>(
             }
             // Above the crossover there is no orbit.
             (Ok(row), None) => left.error(beta).map(|error| {
-                products = (error > 0.0).then_some(error);
+                products = ProductError::Estimate((error > 0.0).then_some(error));
                 row
             }),
             (result, _) => result,
         };
         let surface_failure = current.failure.as_deref();
         let failed = surface_failure.is_some();
+        let scattered = matches!(&result, Err(error) if error.stays_on_a_tighter_orbit());
         let mut record = match (result, surface_failure) {
             (_, Some(reason)) => refused(temperature, SiError::runtime(reason), started),
             (Ok(mut row), None) => {
-                row.stopping_bar.add_products(products);
+                row.stopping_bar.add_products(products.clone());
                 row.orbit.turning_points = turning(orbit.as_ref());
                 row
             }
@@ -2199,6 +2530,17 @@ fn run_rows<P: Pes>(
             *requests = asked;
         }
         previous = current;
+        // Products with different steps on one orbit scatter as noise does.
+        if scattered && !failed && previous.other_steps > other_steps {
+            if let Err(error) = step_error(&system, beta, Differenced::Scattered, 0, free) {
+                eprintln!("the step of the products was not judged: {error}");
+            }
+            previous = monitor(pes);
+            if previous.shorter_step != shorter_step {
+                again = Some((started, first));
+                continue;
+            }
+        }
         // The rate over the bend of a row that has a rate is integrated below, once
         // it is known whether the recommended one needs it.
         // The correction needs the integral while the orbit is at hand.
@@ -2253,7 +2595,11 @@ fn run_rows<P: Pes>(
                 record.ln_kappa.zip(record.stopping_bar.total),
                 ColdOptions {
                     curvature: ColdCurvature::Surface,
-                    ..cold_options(config)
+                    ..if too_noisy_for.is_some() {
+                        production_options(config)
+                    } else {
+                        cold_options(config)
+                    }
                 },
                 |pes| before_turned = Some(monitor(pes)),
             );
@@ -2275,9 +2621,9 @@ fn run_rows<P: Pes>(
                     )
                 }) {
                     Some(Ok(error)) => {
+                        turn.gaussian_bar += error.known();
+                        turn.bar.gaussian += error.known();
                         products = error;
-                        turn.gaussian_bar += error.unwrap_or(0.0);
-                        turn.bar.gaussian += error.unwrap_or(0.0);
                     }
                     Some(Err(error)) => rate = Err(error),
                     None => {}
@@ -2306,7 +2652,7 @@ fn run_rows<P: Pes>(
             apply_rotation(&mut record, rate);
             if record.formula == Some(RateFormula::RotationIntegrated) {
                 record.orbit.turning_points = turned_points;
-                record.stopping_bar.products = products;
+                record.stopping_bar.set_products(products);
             }
             apply_integral_delta(&mut record, &previous, before_turned.as_ref(), &current);
             previous = current;
@@ -2349,19 +2695,42 @@ fn run_rows<P: Pes>(
                 });
             }
         }
+        certified_limit.push(noisy);
+        orbit_limit.push(too_noisy_for);
         report.results.push(record);
     }
+    let any_limited = certified_limit.iter().any(Option::is_some)
+        || orbit_limit.iter().any(Option::is_some);
+    // The orbits of the family belong to no single row.
+    let loosened = WorkflowConfig {
+        strictness: Strictness::Production,
+        ..config.clone()
+    };
+    let asked = config;
+    let config = if any_limited { &loosened } else { config };
     crossover::add_uniform(
         config,
         pes,
         &system,
         left,
-        || cold_options(config),
+        || {
+            if any_limited {
+                production_options(config)
+            } else {
+                cold_options(config)
+            }
+        },
         orbits,
         report,
         &mut monitor,
     );
-    for (row, orbit) in report.results.iter_mut().zip(straight) {
+    for (((row, orbit), noisy), orbit_noise) in report
+        .results
+        .iter_mut()
+        .zip(straight)
+        .zip(&certified_limit)
+        .zip(&orbit_limit)
+    {
         if let Some(orbit) = orbit {
             let started = Instant::now();
             let kelvin = effective_temperature(config, row.temperature_k);
@@ -2406,6 +2775,14 @@ fn run_rows<P: Pes>(
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);
+        if let Some(noisy) = noisy {
+            noisy.mark(asked, row);
+        }
+        if let Some(noise) = orbit_noise.filter(|_| row.refusal.is_none()) {
+            row.status = NOISE_LIMITED;
+            row.stopping_bar.force_noise = Some(noise.size);
+            row.stopping_bar.force_noise_allowed = Some(noise.allowed);
+        }
         let coordinates = geometry.coordinates_bohr.len();
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
     }
@@ -2430,11 +2807,11 @@ fn integrate_bend<P: Pes>(
     record: &mut RateRecord,
     before: &SurfaceSnapshot,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-    mut step_error: impl FnMut(Differenced<'_>, u64) -> Result<Option<f64>, SiError>,
+    mut step_error: impl FnMut(Differenced<'_>, u64) -> Result<ProductError, SiError>,
     mut keep: impl FnMut(&mut P, &mut ColdRate) -> Result<(), SiError>,
     turning: impl Fn(Option<&Orbit>) -> Option<[Vec<[f64; 3]>; 2]>,
 ) -> SurfaceSnapshot {
-    let mut products = record.stopping_bar.products;
+    let mut products = record.stopping_bar.product_error();
     let mut before_bent = None;
     let mut rate = crate::bend::integrated_rate_watched(
         pes,
@@ -2479,7 +2856,7 @@ fn integrate_bend<P: Pes>(
         rate = Err(SiError::runtime(reason));
     }
     if let Ok(bend) = &mut rate {
-        let error = products.unwrap_or(0.0);
+        let error = products.known();
         bend.gaussian.bar += error;
         bend.bar.gaussian += error;
     }
@@ -2487,7 +2864,7 @@ fn integrate_bend<P: Pes>(
     apply_bend(record, rate);
     if record.formula == Some(RateFormula::BendIntegrated) {
         record.orbit.turning_points = bent;
-        record.stopping_bar.products = products;
+        record.stopping_bar.set_products(products);
     }
     apply_integral_delta(record, before, before_bent.as_ref(), &current);
     current
@@ -2531,6 +2908,13 @@ fn cold_options(config: &WorkflowConfig) -> ColdOptions<'static> {
         ln_kappa_target: target(config),
         ..ColdOptions::default()
     }
+}
+
+/// [`cold_options`] with `strictness = "production"`.
+fn production_options(config: &WorkflowConfig) -> ColdOptions<'static> {
+    let mut options = cold_options(config);
+    options.certify.strict = false;
+    options
 }
 
 fn integrates_bend(config: &WorkflowConfig) -> bool {
@@ -2628,6 +3012,9 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
             record.formula = Some(RateFormula::BendIntegrated);
             record.ln_kappa = Some(rate.log_kappa);
             record.stopping_bar.total = Some(rate.bar.total());
+            record.stopping_bar.force_noise = gaussian.force_noise.map(|noise| noise.size);
+            record.stopping_bar.force_noise_allowed =
+                gaussian.force_noise.map(|noise| noise.allowed);
             record.evaluations = Evaluations {
                 forces: gaussian.forces,
                 hvps: gaussian.hvps,
@@ -2680,6 +3067,8 @@ fn apply_rotation(record: &mut RateRecord, rate: Result<RotationRate, SiError>) 
             ln_kappa: Some(rate.log_kappa),
             stopping_bar: StoppingBar {
                 total: Some(rate.bar.total()),
+                force_noise: turned.stopping_bar.force_noise,
+                force_noise_allowed: turned.stopping_bar.force_noise_allowed,
                 ..StoppingBar::default()
             },
             components: RateComponents::default(),
@@ -2789,6 +3178,9 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
+            energies: rate.energy_bar,
+            force_noise: rate.force_noise.map(|noise| noise.size),
+            force_noise_allowed: rate.force_noise.map(|noise| noise.allowed),
             ..StoppingBar::default()
         },
         evaluations: Evaluations {
@@ -2871,9 +3263,21 @@ fn refusal_reason(error: &SiError) -> String {
             "{error}: the orbit does not reach the tolerance with the largest basis that can be checked; the limit is {} cosines",
             crate::orbit::COSINE_LIMIT
         ),
+        SiError::ForceNoise {
+            noise,
+            allowed,
+            target,
+        } => format!(
+            "{error}: {}. With this noise no target below {target:.0e} can be reached",
+            too_noisy(*noise, *allowed, "accuracy that was asked for")
+        ),
         _ => error.to_string(),
     }
 }
+
+/// The kind of a refusal that no other temperature of the run can avoid,
+/// because all have the same forces.
+const FORCE_NOISE: &str = "force-noise";
 
 pub(crate) fn refusal_kind(error: &SiError) -> &'static str {
     match error {
@@ -2888,6 +3292,7 @@ pub(crate) fn refusal_kind(error: &SiError) -> &'static str {
         SiError::Coarse(_) | SiError::CosineLimit { .. } => "insufficient-resolution",
         SiError::RouteUnavailable { .. } => "route-unavailable",
         SiError::Memory { .. } => "insufficient-memory",
+        SiError::ForceNoise { .. } => FORCE_NOISE,
         _ => "numerical-refusal",
     }
 }
@@ -3041,7 +3446,13 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 "target_met",
             ])
             .into_iter()
-            .chain(["charge", "charge_note"]),
+            .chain([
+                "charge",
+                "charge_note",
+                "bar_energies",
+                "force_noise",
+                "force_noise_allowed",
+            ]),
         )
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
     let charge = report.charge.as_ref();
@@ -3062,7 +3473,11 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 with_uniform([
                     report.system.clone(),
                     format!("{:?}", report.command).to_lowercase(),
-                    format!("{:?}", report.strictness).to_lowercase(),
+                    if row.status == NOISE_LIMITED {
+                        "production".to_string()
+                    } else {
+                        format!("{:?}", report.strictness).to_lowercase()
+                    },
                     match report.kb_convention {
                         KbConvention::Codata2018 => "codata2018".to_string(),
                         KbConvention::PreCodata => "pre_codata".to_string(),
@@ -3213,6 +3628,9 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                     charge
                         .and_then(|charge| charge.note.clone())
                         .unwrap_or_default(),
+                    number(row.stopping_bar.energies),
+                    number(row.stopping_bar.force_noise),
+                    number(row.stopping_bar.force_noise_allowed),
                 ]),
             )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
@@ -3557,6 +3975,31 @@ pub(crate) struct EngineSurface {
     /// A jump was seen where products disagreed or on an orbit. The run then keeps the first
     /// step, which is less likely to miss one.
     jumped: bool,
+    /// Differenced products that were in order only with one of [`OTHER_PRODUCT_STEPS`].
+    other_steps: u64,
+    /// The line of the last one of them.
+    mixed: Option<Line>,
+    /// Differences disagreed on a smooth surface, and the step cannot be shortened.
+    too_long: bool,
+}
+
+/// The displacements of a differenced product.
+struct Line {
+    x: Vec<f64>,
+    unit: Vec<f64>,
+    /// The longest one with the first step.
+    longest: f64,
+}
+
+impl Line {
+    /// From one end of the displacements with any step to the other.
+    fn at(&self, share: f64) -> Vec<f64> {
+        let reach = (OTHER_PRODUCT_STEPS.into_iter()).fold(1.0_f64, |far, f| far.max(f));
+        let place = reach * self.longest * (2.0 * share - 1.0);
+        (self.x.iter().zip(&self.unit))
+            .map(|(point, direction)| point + place * direction)
+            .collect()
+    }
 }
 
 impl EngineSurface {
@@ -3597,6 +4040,9 @@ impl EngineSurface {
                 own_step: false,
                 shortened: 0,
                 jumped: false,
+                other_steps: 0,
+                mixed: None,
+                too_long: false,
             })
         };
         if let Some(angles) = skew_angles(&geometry.cell_angstrom) {
@@ -3877,6 +4323,11 @@ impl EngineSurface {
                 continue;
             };
             let mut sides: Vec<_> = answers.by_ref().take(2 * widths.len()).collect();
+            let line = || Line {
+                x: x.clone(),
+                unit: unit.clone(),
+                longest: widths.iter().copied().fold(0.0, f64::max),
+            };
             let mut factor = 1.0;
             let mut others = OTHER_PRODUCT_STEPS.into_iter();
             loop {
@@ -3888,22 +4339,15 @@ impl EngineSurface {
                     })
                     .collect();
                 if fit(self, &differences, factor) {
+                    if factor != 1.0 {
+                        self.other_steps += 1;
+                        self.mixed = Some(line());
+                    }
                     found.push(differences.into_iter().map(|(along, _)| along).collect());
                     break;
                 }
                 let Some(next) = others.next() else {
-                    let longest = widths.iter().copied().fold(0.0, f64::max);
-                    let reach = OTHER_PRODUCT_STEPS
-                        .into_iter()
-                        .fold(1.0_f64, |far, f| far.max(f));
-                    let line = |share: f64| -> Vec<f64> {
-                        let place = reach * longest * (2.0 * share - 1.0);
-                        (x.iter().zip(unit))
-                            .map(|(point, direction)| point + place * direction)
-                            .collect()
-                    };
-                    self.jumped = self.jumped || self.jumps(&LINE_INTERVALS, line)?;
-                    if !self.jumped {
+                    if !self.jumps_along(&line())? {
                         return Err(self.shorten_step(nominal));
                     }
                     return Err(SiError::runtime(format!(
@@ -3971,6 +4415,31 @@ impl EngineSurface {
         Ok(true)
     }
 
+    /// Whether the surface jumps on `line`, or did before.
+    fn jumps_along(&mut self, line: &Line) -> Result<bool, SiError> {
+        self.jumped = self.jumped || self.jumps(&LINE_INTERVALS, |share| line.at(share))?;
+        Ok(self.jumped)
+    }
+
+    /// A step that fits everywhere, in place of one that some products could not take. The
+    /// surface has no jump where the last one of them was.
+    fn shorten_a_mixed_step(&mut self) -> Result<(), SiError> {
+        if let Some(line) = self.mixed.take().filter(|_| self.own_step) {
+            if !self.jumps_along(&line)? {
+                self.shorten();
+            }
+        }
+        Ok(())
+    }
+
+    fn shorten(&mut self) {
+        if self.own_step && self.shortened < SHORTER_STEPS.len() {
+            self.shortened += 1;
+            self.ready.clear();
+            self.alone.clear();
+        }
+    }
+
     /// Refuse an orbit on which the surface jumps, where the products have a shorter step. The
     /// step was too long where a product failed first, and the jump can be at another place that
     /// the shorter displacements do not reach.
@@ -3992,14 +4461,19 @@ impl EngineSurface {
     /// starts again.
     fn shorten_step(&mut self, failed: f64) -> SiError {
         if self.own_step && self.shortened < SHORTER_STEPS.len() {
-            self.shortened += 1;
-            self.ready.clear();
-            self.alone.clear();
+            self.shorten();
+        } else {
+            self.too_long = true;
         }
         SiError::runtime(format!(
             "the displacements of {failed:.1e} bohr in a differenced Hessian-vector product are too long for this surface: near one geometry the product changes by more than {:.0} % with the displacement, and the gradients between show no jump. Set a shorter hvp_step_bohr",
             100.0 * LARGEST_STEP_CHANGE,
         ))
+    }
+
+    /// Whether products disagreed because of the surface or the step, and not of a failed call.
+    fn misfit(&self) -> bool {
+        self.jumped || self.too_long
     }
 
     /// Factor of the step of the differenced products.
@@ -4318,22 +4792,65 @@ enum Differenced<'a> {
         orbit: &'a Orbit,
         /// What half the step changes, where the rate measured it:
         /// [`ColdRate::product_change`].
-        change: Option<f64>,
+        change: Option<&'a Result<f64, String>>,
+        noise: Option<ForceNoise>,
     },
     /// At the saddle only. The determinant had whole Hessians.
-    Saddle,
+    Saddle { noise: Option<ForceNoise> },
+    /// The determinant did not settle with them, and some had another step.
+    Scattered,
 }
 
 impl<'a> Differenced<'a> {
-    fn of(rate: Option<&ColdRate>, orbit: &'a Orbit) -> Self {
-        let change = rate.and_then(|rate| rate.product_change);
-        Self::Along { orbit, change }
+    fn of(rate: Option<&'a ColdRate>, orbit: &'a Orbit) -> Self {
+        let change = rate.and_then(|rate| rate.product_change.as_ref());
+        Self::Along {
+            orbit,
+            change,
+            noise: rate.and_then(|rate| rate.force_noise),
+        }
+    }
+
+    /// Error of one component of a force, where it kept the orbit from the target.
+    fn noise(self) -> f64 {
+        match self {
+            Self::Along { noise, .. } | Self::Saddle { noise } => {
+                noise.map_or(0.0, |noise| noise.size)
+            }
+            Self::Scattered => 0.0,
+        }
     }
 }
 
 /// Error of `ln κ` from the step of differenced products. Zero with exact
 /// products. `calls` is what the rate took.
+///
+/// The rate stands without this error, so a call that fails here leaves it unknown. An
+/// `Err` is what the comparison finds about the surface: no rate holds where it jumps, or
+/// where the step is too long for it.
 fn engine_step_error(
+    handle: &EngineHandle,
+    source: HvpSource,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    products: Differenced<'_>,
+    calls: u64,
+    free: Option<&FreeCoordinates>,
+) -> Result<ProductError, SiError> {
+    if let (Some(_), Differenced::Along { orbit, .. }) = (source.step_bohr, &products) {
+        lock_engine(handle)?.check_orbit(&|angle| {
+            let x = orbit.at_mapped(angle);
+            free.map_or_else(|| x.clone(), |free| free.point(&x))
+        })?;
+    }
+    match compared_step_error(handle, source, system, beta, products, calls, free) {
+        Ok(error) => Ok(ProductError::Estimate(Some(error))),
+        Err(error) if lock_engine(handle)?.misfit() => Err(error),
+        Err(error) => Ok(ProductError::Unknown(error.to_string())),
+    }
+}
+
+fn compared_step_error(
     handle: &EngineHandle,
     source: HvpSource,
     system: &ColdSystem<'_>,
@@ -4350,6 +4867,10 @@ fn engine_step_error(
         HvpMethod::TwoCall => (2, 4),
         HvpMethod::Exact => return Ok(0.0),
     };
+    if let Differenced::Scattered = products {
+        lock_engine(handle)?.shorten_a_mixed_step()?;
+        return Ok(0.0);
+    }
     let pairs = |asked: &[Row]| {
         let mut engine = lock_engine(handle)?;
         let Some(free) = free else {
@@ -4362,19 +4883,23 @@ fn engine_step_error(
         let kept = |(run, half): &Row| (free.gradient(run), free.gradient(half));
         Ok(products.iter().map(kept).collect())
     };
-    let Differenced::Along { orbit, change } = products else {
-        return saddle_step_error(system, beta, order, pairs);
+    let failed = |error: SiError| {
+        SiError::runtime(format!("the comparison with half the step failed: {error}"))
     };
-    lock_engine(handle)?.check_orbit(&|angle| {
-        let x = orbit.at_mapped(angle);
-        free.map_or_else(|| x.clone(), |free| free.point(&x))
-    })?;
+    let noise = products.noise() * product_noise(order) / step;
+    let Differenced::Along { orbit, change, .. } = products else {
+        return saddle_step_error(system, beta, order, noise, pairs).map_err(failed);
+    };
+    // The samples below can miss most of what the failed measurement was for.
+    let change = change
+        .map(|change| change.as_ref().map_err(SiError::runtime))
+        .transpose()?;
     let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
     let points = STEP_ERROR_POINTS
         .rev()
         .find(|points| step_error_products(system.masses.len(), *points) <= budget)
         .unwrap_or(*STEP_ERROR_POINTS.start());
-    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, pairs)?;
+    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, noise, pairs).map_err(failed)?;
     // The samples miss how errors add up along the propagated columns, and the
     // first grids of the determinant can cancel by accident. Neither has been
     // seen where the other failed.
@@ -4388,9 +4913,11 @@ fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot
         let forces = (engine.calls, engine.rounds);
         (forces.0, forces.1, engine.exact_products, engine.hessians)
     });
+    let other_steps = engine.as_ref().map_or(0, |engine| engine.other_steps);
     let step = engine.filter(|engine| engine.shortened > 0 && !engine.jumped);
     SurfaceSnapshot {
         shorter_step: step.map(|engine| engine.step_factor() * FOUR_CALL_STEP_BOHR),
+        other_steps,
         force_calls: counts.map(|(calls, ..)| calls),
         engine_calls: counts.map(|(_, rounds, ..)| rounds),
         exact_hvps: counts.map(|(_, _, products, _)| products),
@@ -4595,6 +5122,7 @@ fn gpridge_stats(
         });
     SurfaceSnapshot {
         shorter_step: None,
+        other_steps: 0,
         force_calls: counts.map(|(calls, ..)| calls),
         engine_calls: counts.map(|(_, rounds, ..)| rounds),
         exact_hvps: counts.map(|(_, _, products, _)| products),
@@ -4677,6 +5205,7 @@ fn blas_provenance() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cold::noise::tests::NoisyForces;
 
     /// The wrapper of the gpridge route hands on both ways to a product.
     #[cfg(feature = "gpridge")]
@@ -4979,6 +5508,7 @@ mod tests {
     fn engine_calls_are_split_between_the_row_and_the_bend() {
         let counted = |force_calls| SurfaceSnapshot {
             shorter_step: None,
+            other_steps: 0,
             force_calls: Some(force_calls),
             engine_calls: Some(force_calls / 50),
             exact_hvps: Some(3 * force_calls),
@@ -5107,6 +5637,8 @@ mod tests {
             /// Where [`narrow`] jumps, in Angstrom, by how much its slope does in eV/Angstrom,
             /// and by how much its energy in eV.
             pub static JUMP: Cell<[f64; 3]> = const { Cell::new([0.0; 3]) };
+            /// How much wider the barrier is than [`NARROW`].
+            pub static WIDER: Cell<f64> = const { Cell::new(1.0) };
         }
 
         /// A barrier along x that is narrower than the displacements of a four-call product,
@@ -5126,6 +5658,7 @@ mod tests {
             unsafe {
                 let [x, y, z] = *r.cast::<[f64; 3]>();
                 let ([height, width], [place, slope_jump, energy_jump]) = (NARROW, JUMP.get());
+                let width = width * WIDER.get();
                 let top = height / (x / width).cosh().powi(2);
                 let beyond = x > place;
                 *energy = top
@@ -5273,6 +5806,9 @@ mod tests {
                 own_step: false,
                 shortened: 0,
                 jumped: false,
+                other_steps: 0,
+                mixed: None,
+                too_long: false,
             }
         }
     }
@@ -5473,22 +6009,29 @@ mod tests {
         };
         let error = |method| {
             let source = HvpSource::new(method, None).expect("source");
-            engine_step_error(
+            let error = engine_step_error(
                 &handle,
                 source,
                 &system,
                 1000.0,
-                Differenced::Saddle,
+                Differenced::Saddle { noise: None },
                 1_000_000,
                 None,
-            )
-            .expect("step error")
+            );
+            size(error.expect("step error"))
         };
         // Six calls for each coordinate, however many the rate took.
         assert!(error(HvpMethod::FourCall) < 1e-6);
         assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
         assert_eq!(error(HvpMethod::Exact), 0.0);
         assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
+    }
+
+    fn size(error: ProductError) -> f64 {
+        match error {
+            ProductError::Estimate(Some(size)) => size,
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The larger of what the samples along the orbit show and what the rate
@@ -5509,19 +6052,33 @@ mod tests {
         coeff[..3].copy_from_slice(system.x_ts);
         coeff[3] = 0.1;
         let orbit = Orbit::new(&coeff, 8, crate::chirp::ChirpMap::plain(1.0).expect("map"));
-        let error = |change| {
+        let ask = |change: Option<Result<f64, String>>| {
             let along = Differenced::Along {
                 orbit: &orbit,
-                change,
+                change: change.as_ref(),
+                noise: None,
             };
             engine_step_error(&handle, source, &system, 1000.0, along, 1000, None)
-                .expect("step error")
         };
+        let error = |change: Option<f64>| size(ask(change.map(Ok)).expect("step error"));
         let sampled = error(None);
         assert!(sampled > 0.0 && sampled.is_finite(), "{sampled}");
         assert_eq!(error(Some(0.5 * sampled)), sampled);
         let measured = error(Some(3.0 * sampled));
         assert!((measured / (3.2 * sampled) - 1.0).abs() < 1e-12);
+        // The samples do not stand in for a measurement that failed.
+        let calls = || lock_engine(&handle).expect("engine").calls;
+        let before = calls();
+        let ProductError::Unknown(unknown) = ask(Some(Err("no answer".into()))).expect("rate")
+        else {
+            panic!("the error is not known");
+        };
+        assert!(unknown.contains("no answer"), "{unknown}");
+        assert_eq!(calls(), before);
+        // What the measurement found about the surface does.
+        lock_engine(&handle).expect("engine").jumped = true;
+        let refused = ask(Some(Err("a jump".into()))).expect_err("a jump");
+        assert!(refused.to_string().contains("a jump"), "{refused}");
     }
 
     #[test]
@@ -5666,17 +6223,12 @@ mod tests {
                 |gate| engine_stats(gate, &handle),
                 |system, beta, products, calls, free| {
                     engine_step_error(&handle, source, system, beta, products, calls, free)
-                        .map(Some)
                 },
             );
             let calls = lock_engine(&handle).expect("engine").calls;
             (report.results, calls)
         };
 
-        for row in run(false).0 {
-            let reason = row.refusal.expect("a refusal").reason;
-            assert!(reason.contains("Set a shorter hvp_step_bohr"), "{reason}");
-        }
         // A jump on the orbit, out of reach of the displacements at the saddle.
         for jump in [
             [0.0065, 0.0, 0.01],
@@ -5691,27 +6243,58 @@ mod tests {
             }
         }
         quartic::JUMP.set([0.0; 3]);
-        let (rows, calls) = run(true);
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().map(|row| row.evaluations.forces).sum::<u64>() <= calls);
-        for row in rows {
-            let step = row.evaluations.hvp_step_bohr.expect("a shorter step");
-            assert_eq!(step, 0.25 * FOUR_CALL_STEP_BOHR);
-            let beta = 1.0 / (KB_DEFAULT * row.temperature_k);
+        let known = |beta: f64| {
             // The orbit of period `beta` has the energy `(a / beta)²`.
-            let a = std::f64::consts::PI * width * (2.0 * mass).sqrt();
+            let a = std::f64::consts::PI * quartic::WIDER.get() * width * (2.0 * mass).sqrt();
             let energy = (a / beta).powi(2);
             let action = 2.0 * a * (height.sqrt() - energy.sqrt()) + beta * energy;
             let slope = 0.5 * a * energy.powf(-1.5);
-            let known =
-                0.5 * (std::f64::consts::TAU / slope).ln() + beta.ln() - action + beta * height;
-            let (value, bar) = (
-                row.ln_kappa.expect("a rate"),
-                row.stopping_bar.total.expect("a bar"),
-            );
-            assert!((value - known).abs() <= bar, "{value} {known} {bar:e}");
-            assert!(bar < 5.0e-2, "{bar:e}");
+            0.5 * (std::f64::consts::TAU / slope).ln() + beta.ln() - action + beta * height
+        };
+        // On the wider one no product fails, but some need another step than the rest.
+        for wider in [1.0, 1.5] {
+            quartic::WIDER.set(wider);
+            for row in run(false).0 {
+                let reason = row.refusal.expect("a refusal").reason;
+                let cause = if wider > 1.0 {
+                    "product_noise"
+                } else {
+                    "Set a shorter hvp_step_bohr"
+                };
+                assert!(reason.contains(cause), "{reason}");
+            }
+            let (rows, calls) = run(true);
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().map(|row| row.evaluations.forces).sum::<u64>() <= calls);
+            for row in rows {
+                let step = row.evaluations.hvp_step_bohr.expect("a shorter step");
+                assert_eq!(step, 0.25 * FOUR_CALL_STEP_BOHR);
+                let known = known(1.0 / (KB_DEFAULT * row.temperature_k));
+                let (value, bar) = (
+                    row.ln_kappa.expect("a rate"),
+                    row.stopping_bar.total.expect("a bar"),
+                );
+                assert!((value - known).abs() <= bar, "{value} {known} {bar:e}");
+                assert!(bar < 5.0e-2, "{bar:e}");
+            }
         }
+        quartic::JUMP.set([0.0065, 0.0, 0.01]);
+        for row in run(true).0 {
+            row.refusal.expect("a refusal");
+            assert!(row.evaluations.hvp_step_bohr.is_none());
+        }
+        quartic::JUMP.set([0.0; 3]);
+        quartic::WIDER.set(1.9);
+        let stalled = |own_step| {
+            let row = run(own_step).0.pop().expect("the colder row");
+            (row.ln_kappa, row.refusal)
+        };
+        let reason = stalled(false).1.expect("a refusal").reason;
+        assert!(reason.contains("stalled"), "{reason}");
+        let value = stalled(true).0.expect("a rate");
+        let known = known(1.0 / (KB_DEFAULT * 700.0));
+        assert!((value - known).abs() < 6.0e-5, "{value} {known}");
+        quartic::WIDER.set(1.0);
     }
 
     #[test]
@@ -5834,11 +6417,14 @@ mod tests {
         };
         let (expected, clean, calls) = ask(0);
         assert_eq!((expected, calls), (true, 12));
-        // The last product fails with every step. Then the first one meets the
-        // wrong state when it is taken alone.
+        // The last product fails with every step, and a search along it finds no
+        // jump. Then the first one meets the wrong state when it is taken alone.
         let last = 1 << 8 | 1 << 12 | 1 << 16 | 1 << 20;
-        let (expected, again, calls) = ask(last | 1 << 26);
-        assert_eq!((expected, calls), (false, 32));
+        let (expected, _, calls) = ask(last);
+        let batch = calls - 4;
+        assert!(!expected && (25..61).contains(&batch), "{batch}");
+        let (expected, again, calls) = ask(last | 1 << (batch + 2));
+        assert_eq!((expected, calls), (false, batch + 8));
         for (again, clean) in again.iter().zip(&clean) {
             assert!((again - clean).abs() < 1e-7, "{again} {clean}");
         }
@@ -6039,6 +6625,7 @@ mod tests {
     fn a_refused_row_takes_no_surface_delta() {
         let before = SurfaceSnapshot {
             shorter_step: None,
+            other_steps: 0,
             force_calls: Some(10),
             engine_calls: Some(2),
             exact_hvps: Some(3),
@@ -6048,6 +6635,7 @@ mod tests {
         };
         let after = SurfaceSnapshot {
             shorter_step: None,
+            other_steps: 0,
             force_calls: Some(18),
             engine_calls: Some(3),
             exact_hvps: Some(7),
@@ -6171,6 +6759,18 @@ mod tests {
             reason: "bad geometry".to_string(),
         };
         assert_eq!(invalid.kind, "invalid-input");
+        let noise = SiError::ForceNoise {
+            noise: 3.1e-4,
+            allowed: 2.4e-7,
+            target: 0.13,
+        };
+        let noisy = refused(200.0, noise, Instant::now())
+            .refusal
+            .expect("refusal");
+        assert_eq!(noisy.kind, "force-noise");
+        for part in ["about 3e-4 hartree/bohr", "thresh 1e-7", "below 1e-1"] {
+            assert!(noisy.reason.contains(part), "{}", noisy.reason);
+        }
         let truncated = refused(200.0, SiError::cosine_limit(6144), Instant::now());
         let truncated = truncated.refusal.expect("typed refusal");
         assert_eq!(truncated.kind, "insufficient-resolution");
@@ -6181,6 +6781,7 @@ mod tests {
 
         let before = SurfaceSnapshot {
             shorter_step: None,
+            other_steps: 0,
             force_calls: Some(10),
             engine_calls: Some(2),
             exact_hvps: Some(3),
@@ -6190,6 +6791,7 @@ mod tests {
         };
         let after = SurfaceSnapshot {
             shorter_step: None,
+            other_steps: 0,
             force_calls: Some(18),
             engine_calls: Some(3),
             exact_hvps: Some(7),
@@ -6225,11 +6827,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,charge,charge_note"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,charge,charge_note,bar_energies,force_noise,force_noise_allowed"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -6407,9 +7009,13 @@ mod tests {
                 roundoff: Some(0.0),
                 symmetry: Some(1.25),
                 products: Some(0.0),
+                products_failure: None,
                 interpolation: None,
+                energies: None,
                 target_met: Some(false),
                 above_target: Some("the bar is above the target".to_string()),
+                force_noise: Some(0.5),
+                force_noise_allowed: Some(0.25),
             },
             bend_estimate: None,
             total_evaluations: None,
@@ -6623,6 +7229,7 @@ mod tests {
             host: None,
             crossover: None,
             results: vec![row],
+            bar_leaves_out: None,
             rate_constant: None,
             orbit_file: None,
             orbits: Vec::new(),
@@ -7129,6 +7736,14 @@ mod tests {
     }
 
     #[test]
+    fn the_softest_hold_follows_the_lowest_temperature() {
+        // Hydrogen: 2.9e-10 hartree/bohr^2 has its crossover at 0.02 K.
+        let hold = softest_hold(&[300.0, 0.02], &[1837.15; 3]);
+        assert!((hold / 2.9e-13 - 1.0).abs() < 0.01, "{hold:e}");
+        assert_eq!(softest_hold(&[], &[1837.15; 3]), f64::INFINITY);
+    }
+
+    #[test]
     fn a_periodic_system_needs_a_surface_that_repeats_its_atoms() {
         let version = r#"{"con_spec_version":2}"#;
         let crystal = con_with_cell("repeats", version, "8.0 8.0 8.0", "90.0 90.0 90.0");
@@ -7162,8 +7777,9 @@ mod tests {
         let held = [true, true, true, false, false, false];
         for fixed in [[false; 6], held] {
             geometry.fixed = fixed.to_vec();
-            check_translation(&system, &geometry, pair(true)).expect("a crystal");
-            let error = check_translation(&system, &geometry, pair(false)).expect_err("isolated");
+            check_translation(&system, &geometry, 1.0, pair(true)).expect("a crystal");
+            let error =
+                check_translation(&system, &geometry, 1.0, pair(false)).expect_err("isolated");
             assert!(error.to_string().contains("does not repeat"), "{error}");
         }
 
@@ -7172,7 +7788,7 @@ mod tests {
             (forces.iter_mut().zip(x)).for_each(|(force, x)| *force += x);
             Ok(forces)
         };
-        let error = check_translation(&system, &geometry, spring).expect_err("a fixed point");
+        let error = check_translation(&system, &geometry, 1.0, spring).expect_err("a fixed point");
         assert!(error.to_string().contains("does not repeat"), "{error}");
 
         let layer = |x: &[f64]| {
@@ -7182,7 +7798,7 @@ mod tests {
             Ok(forces)
         };
         geometry.periodic_axes = [true, true, false];
-        check_translation(&system, &geometry, layer).expect("a slab with an open axis");
+        check_translation(&system, &geometry, 1.0, layer).expect("a slab with an open axis");
 
         let home = geometry.coordinates_bohr.clone();
         let bounded = |x: &[f64]| {
@@ -7191,7 +7807,7 @@ mod tests {
             }
             pair(true)(x)
         };
-        let error = check_translation(&system, &geometry, bounded).expect_err("not checked");
+        let error = check_translation(&system, &geometry, 1.0, bounded).expect_err("not checked");
         assert!(error.to_string().contains("cannot be checked"), "{error}");
         assert!(error.to_string().contains("outside the cell"), "{error}");
 
@@ -7556,6 +8172,8 @@ mod tests {
         well: crate::CoupledWell,
         seed: u64,
         noise: f64,
+        /// Distance from the saddle below which there is no noise.
+        quiet: f64,
     }
 
     impl NoisyWell {
@@ -7572,6 +8190,9 @@ mod tests {
                 .map(|(value, i)| value * f64::from(i + 1).sqrt())
                 .sum();
             let mut product = self.well.product(x, v)?;
+            if x[0].hypot(x[1]) < self.quiet {
+                return Ok(product);
+            }
             for (value, i) in product.iter_mut().zip(1_u32..) {
                 *value += self.noise * length * (1.0e4 * at + phase * f64::from(i)).sin();
             }
@@ -7628,6 +8249,7 @@ mod tests {
                 well: crate::CoupledWell::new(1.0),
                 seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
                 noise,
+                quiet: 0.0,
             };
             let options = ColdOptions {
                 ln_kappa_target: target,
@@ -7636,7 +8258,7 @@ mod tests {
             let beta = 1.0 / (KB_DEFAULT * 150.0);
             let rate = crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)?;
             let mut row = record_from_cold(150.0, rate, Instant::now());
-            row.stopping_bar.compare(target, row.formula);
+            row.stopping_bar.compare(target, row.formula, row.status);
             Ok::<_, SiError>(row)
         };
         let quiet = row(0.0, 1, 1e-4).expect("a rate without noise");
@@ -7680,6 +8302,152 @@ mod tests {
         }
     }
 
+    fn noisy_report(settings: &str, size: f64) -> WorkflowReport {
+        let config = proton(settings);
+        let masses_au = crate::coupled_masses();
+        let geometry = Geometry {
+            symbols: vec!["H".to_string()],
+            coordinates_bohr: vec![0.0, 0.0],
+            masses_au,
+            cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            fixed: vec![false; 2],
+        };
+        let mut pes = NoisyForces::new(size, 1);
+        let energy = pes.evaluate(&geometry.coordinates_bohr, 1, 2, 0).energy[0];
+        let mut report = report_of(measurement_row("ok", None));
+        report.results.clear();
+        report.strictness = config.strictness;
+        let command = WorkflowCommand::Rate;
+        run_generic(&config, command, &geometry, energy, &mut pes, &mut report);
+        for row in &mut report.results {
+            row.stopping_bar.compare(1e-4, row.formula, row.status);
+        }
+        report
+    }
+
+    /// The report of a `certified` run at 150 K. `quiet` is the distance from
+    /// the saddle within which the products have no noise.
+    fn certified_run(noise: f64, quiet: f64) -> WorkflowReport {
+        let mut pes = NoisyWell {
+            well: crate::CoupledWell::new(1.0),
+            seed: 0,
+            noise,
+            quiet,
+        };
+        let geometry = Geometry {
+            symbols: vec!["H".to_string()],
+            coordinates_bohr: vec![0.0, 0.0],
+            masses_au: crate::coupled_masses(),
+            cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            fixed: vec![false; 2],
+        };
+        let saddle_energy = pes.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let mut report = report_of(measurement_row("ok", None));
+        report.results.clear();
+        report.strictness = Strictness::Certified;
+        run_generic(
+            &proton("strictness = \"certified\""),
+            WorkflowCommand::Rate,
+            &geometry,
+            saddle_energy,
+            &mut pes,
+            &mut report,
+        );
+        report
+    }
+
+    #[test]
+    fn forces_that_are_too_noisy_for_the_target_are_named_in_the_row() {
+        let clean = noisy_report("", 0.0);
+        assert_eq!(clean.results[0].stopping_bar.force_noise, None);
+        let exact = clean.results[0].ln_kappa.expect("rate");
+        for strictness in ["production", "certified"] {
+            let report = noisy_report(&format!("strictness = \"{strictness}\""), 1.0e-6);
+            let certified = strictness == "certified";
+            let row = &report.results[0];
+            let bar = &row.stopping_bar;
+            let total = bar.total.expect("bar");
+            assert!((row.ln_kappa.expect("rate") - exact).abs() <= total);
+            assert_eq!(row.status, if certified { "noise-limited" } else { "ok" });
+            assert_eq!(bar.target_met, Some(false));
+            assert!(bar.force_noise > bar.force_noise_allowed);
+            assert!(bar.force_noise_allowed.is_some());
+            let reason = bar.above_target.as_ref().expect("a reason");
+            assert!(reason.contains("jumps from one geometry"), "{reason}");
+            assert!(reason.contains("SCF limit"), "{reason}");
+            assert_eq!(
+                reason.contains("strictness = \"production\" instead"),
+                certified
+            );
+
+            let text = render(&report, OutputFormat::Text).expect("text");
+            let mark = if certified {
+                "(noise-limited)"
+            } else {
+                "(above the target)"
+            };
+            assert!(text.contains(mark), "{text}");
+            assert!(text.contains(reason), "{text}");
+            let csv = render(&report, OutputFormat::Csv).expect("csv");
+            let line = csv.lines().nth(1).expect("row");
+            assert!(line.starts_with("toy,rate,production,"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_target_far_below_the_bar_stays_missed_in_a_row_limited_by_noise() {
+        let mut bar = StoppingBar {
+            total: Some(5e-5),
+            force_noise: Some(4.2e-10),
+            force_noise_allowed: Some(1.3e-13),
+            ..StoppingBar::default()
+        };
+        bar.compare(1e-4, Some(RateFormula::Gaussian), NOISE_LIMITED);
+        assert_eq!(bar.target_met, Some(false));
+        let reason = bar.above_target.clone().expect("a reason");
+        assert!(reason.contains("about 4e-10 hartree/bohr"), "{reason}");
+        assert!(reason.contains("needs 1e-13 or less"), "{reason}");
+        assert!(reason.contains("at least 4000 times smaller"), "{reason}");
+        bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
+        assert_eq!((bar.target_met, bar.above_target), (Some(true), None));
+    }
+
+    #[test]
+    fn noise_that_forbids_certified_leaves_a_rate_that_says_so() {
+        let quiet = certified_run(0.0, 0.0);
+        let row = &quiet.results[0];
+        assert_eq!(row.status, "ok");
+        assert_eq!(row.stopping_bar.target_met, None);
+        let exact = row.ln_kappa.expect("rate");
+
+        // Seen at the saddle, and only on the orbit.
+        for (quiet, place) in [(0.0, "at the saddle"), (1.0e-2, "on the orbit")] {
+            let report = certified_run(1.0e-6, quiet);
+            let row = &report.results[0];
+            assert_eq!(row.status, NOISE_LIMITED, "{place}: {:?}", row.refusal);
+            let bar = row.stopping_bar.total.expect("bar");
+            assert!((1.0e-6..1.0e-2).contains(&bar), "{place}: {bar}");
+            assert!(
+                (row.ln_kappa.expect("rate") - exact).abs() <= bar,
+                "{place}"
+            );
+            assert_eq!(row.stopping_bar.target_met, Some(false));
+            let reason = row.stopping_bar.above_target.as_ref().expect("a reason");
+            assert!(reason.contains("the forces carry an error"), "{reason}");
+
+            let shown = |format| render(&report, format).expect("report");
+            let json: serde_json::Value =
+                serde_json::from_str(&shown(OutputFormat::Json)).expect("JSON");
+            assert!(!json["results"][0].to_string().contains("certified"));
+            assert!(!shown(OutputFormat::Csv).contains("certified"));
+            let text = shown(OutputFormat::Text);
+            assert!(text.contains("(noise-limited)"), "{text}");
+            assert!(text.contains(reason), "{text}");
+        }
+    }
+
     #[test]
     fn an_error_added_after_the_check_is_named_in_the_row() {
         let shown = |formula, products| {
@@ -7689,8 +8457,9 @@ mod tests {
                 total: Some(5e-5),
                 ..StoppingBar::default()
             };
-            row.stopping_bar.add_products(Some(products));
-            row.stopping_bar.compare(1e-4, row.formula);
+            row.stopping_bar
+                .add_products(ProductError::Estimate(Some(products)));
+            row.stopping_bar.compare(1e-4, row.formula, row.status);
             let bar = row.stopping_bar.clone();
             let text = render(&report_of(row), OutputFormat::Text).expect("text");
             (bar, text)
@@ -7705,6 +8474,16 @@ mod tests {
         assert!(reason.contains("differences of forces"), "{reason}");
         assert!(text.contains("3.5e-4 (above the target)"), "{text}");
         assert!(text.contains(&format!("150 K: {reason}")), "{text}");
+
+        let mut bar = StoppingBar {
+            total: Some(1.9e-4),
+            energies: Some(1.3e-4),
+            ..StoppingBar::default()
+        };
+        bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
+        let reason = bar.above_target.expect("a reason");
+        assert!(reason.contains("do not quite fit"), "{reason}");
+        assert!(reason.contains("Tighter convergence"), "{reason}");
 
         let (bar, _) = shown(RateFormula::BendIntegrated, 3e-4);
         let reason = bar.above_target.expect("a reason");

@@ -167,7 +167,7 @@ pub struct Crossings {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UndecidedMinimum {
     /// Largest energy of an image that adds a crossing, on the harmonic surface of the minimum,
-    /// in hartree.
+    /// in hartree. Infinite when only the structure beside the minimum has the symmetry.
     pub energy: f64,
     /// All crossings over those of the images that are certain.
     pub excess: f64,
@@ -178,18 +178,28 @@ pub struct UndecidedMinimum {
 /// A rearrangement that keeps the minimum takes the crossing point to one that the same well
 /// reaches as well. It is another one unless it also keeps the crossing point. Isotopes can sit
 /// on different places of it, and those crossing points are listed apart. `hessian` is that of
-/// the reactant at the minimum, row-major.
+/// the reactant, row-major, at `structure`, and `minimum` is the minimum of its harmonic surface.
+/// That can be far away along a soft turn, where the surface is not harmonic. So a rearrangement
+/// that keeps only `structure` counts too, but it is not certain.
 pub fn equivalent_crossings(
     elements: &[String],
     masses: &[f64],
-    (minimum, hessian): (&[f64], &[f64]),
+    (structure, minimum, hessian): (&[f64], &[f64], &[f64]),
     crossing: &[f64],
 ) -> Result<Crossings, SiError> {
     let own = rearrangements(elements, None, crossing);
     let mut images: Vec<(Vec<f64>, f64)> = Vec::new();
     let mut found: Vec<EquivalentCrossings> = Vec::new();
     let mut undecided_image: Option<f64> = None;
-    for (operation, energy) in rearrangements_of_well(elements, minimum, hessian) {
+    let mut kept = rearrangements_of_well(elements, minimum, hessian);
+    if structure != minimum {
+        for (operation, _) in rearrangements_of_well(elements, structure, hessian) {
+            if kept.iter().all(|(other, _)| *other != operation) {
+                kept.push((operation, f64::INFINITY));
+            }
+        }
+    }
+    for (operation, energy) in kept {
         let image = operation.apply(crossing, None);
         let away = distance(&image, crossing);
         if (SAME_PLACE..2.0 * SAME_PLACE).contains(&away) {
@@ -263,7 +273,7 @@ mod tests {
         let hessian: Vec<f64> = (0..n * n)
             .map(|k| if k % (n + 1) == 0 { spring } else { 0.0 })
             .collect();
-        equivalent_crossings(&elements(), masses, (minimum, &hessian), crossing).unwrap()
+        equivalent_crossings(&elements(), masses, (minimum, minimum, &hessian), crossing).unwrap()
     }
 
     fn all_around(hydrogen: [f64; 3], crossing: &[f64]) -> Crossings {

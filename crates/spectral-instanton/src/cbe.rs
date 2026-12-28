@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use readcon_core::helpers::symbol_to_atomic_number;
 
 use crate::counter::CallCounter;
+use crate::energy_fit;
 use crate::linalg::dot;
 use crate::error::SiError;
 use crate::hill;
@@ -652,6 +653,10 @@ fn saddle_modes_locked<P: Pes>(
     let mut product_error = 0.0_f64;
     let mut coupling = 0.0_f64;
     let mut blocks = 0.0_f64;
+    // Largest curvature along a direction so far. What is left of an image is
+    // rounding only against this: a curvature has a unit, so no fixed number
+    // can tell. A soft or heavy molecule has couplings of 1e-15 atomic units.
+    let mut size = 0.0_f64;
     while locked.len() < target {
         let start = vibrational_start(&locked, &eckart, rank, d)?;
         let mut basis = vec![start];
@@ -679,6 +684,7 @@ fn saddle_modes_locked<P: Pes>(
             }
             project_out(&mut image, &eckart, rank);
             images.push(image.clone());
+            size = size.max(dot(&image, &image).sqrt());
             let alpha = dot(&basis[j], &image);
             for (slot, value) in image.iter_mut().zip(&basis[j]) {
                 *slot -= alpha * value;
@@ -691,11 +697,25 @@ fn saddle_modes_locked<P: Pes>(
             }
             let mut against = locked.clone();
             against.extend(basis.iter().cloned());
-            crate::galerkin::reorthogonalize(&mut image, &against, &[])?;
-            project_out(&mut image, &eckart, rank);
-            let norm = dot(&image, &image).sqrt();
-            let roundoff = (d as f64) * f64::EPSILON * (1.0 + alpha.abs());
-            if !(norm > roundoff) || basis.len() == remaining {
+            let roundoff = (d as f64) * f64::EPSILON * size;
+            let mut norm = dot(&image, &image).sqrt();
+            let mut left = norm;
+            // The projections have a rounding bar for a unit vector. The second
+            // pass is for what the first one uncovers in a vector that was
+            // almost inside their span.
+            for _ in 0..2 {
+                if !(left > roundoff) {
+                    break;
+                }
+                for value in &mut image {
+                    *value /= norm;
+                }
+                crate::galerkin::reorthogonalize(&mut image, &against, &[])?;
+                project_out(&mut image, &eckart, rank);
+                norm = dot(&image, &image).sqrt();
+                left *= norm;
+            }
+            if !(left > roundoff) || basis.len() == remaining {
                 break;
             }
             for value in &mut image {
@@ -1113,7 +1133,7 @@ pub struct CbeLnKappa {
     pub log_kappa: f64,
     pub bar: f64,
     /// Geometries at which the surface gave an energy, alone or with its
-    /// gradient. `orbit_forces` counts the gradients.
+    /// gradient. `orbit_forces` and `action_forces` count the gradients.
     pub forces: u64,
     /// Every directional product: those of the saddle, the orbit and the
     /// Hill grid below, and those of `orbit_response`. When the orbit was
@@ -1130,6 +1150,8 @@ pub struct CbeLnKappa {
     pub log_2sinh: f64,
     /// Gradients spent in the orbit Newton, including the amplitude scan.
     pub orbit_forces: u64,
+    /// Gradients at the nodes of the action, and between them and the saddle.
+    pub action_forces: u64,
     /// Directional products in the orbit Newton.
     pub orbit_hvps: u64,
     /// Lanczos products that built the saddle vibration spectrum.
@@ -1141,6 +1163,8 @@ pub struct CbeLnKappa {
     /// What the remaining error of the orbit does to the determinant, the
     /// phase and the rotation. `bar` contains its charge.
     pub orbit_response: OrbitResponse,
+    /// The part of `bar` that [`crate::ColdRate::energy_bar`] describes.
+    pub energy_bar: Option<f64>,
     /// Newton steps of the orbit solve, in the order taken. Diagnostics only:
     /// no field above reads this record.
     pub newton: Vec<NewtonIterate>,
@@ -1537,7 +1561,7 @@ fn rate_on_uniform_orbit<P: Pes>(
         rayleigh_products: rayleigh_calls.hessian,
     };
     require_index_one(&inst)?;
-    let mut calls = CallTally::new(&mut *pes);
+    let mut calls = CallTally::<dyn Pes>::new(&mut *pes);
     let first = uniform_rate_on_orbit(&setting, &inst, counter, &mut calls, hill);
     let share = match &first {
         Ok(rate) if rate.orbit_response.charge() <= tol => return first,
@@ -1549,6 +1573,7 @@ fn rate_on_uniform_orbit<P: Pes>(
     // same grid is solved once more to a smaller residual.
     let (geometries, products) = (calls.geometries, calls.products);
     counter.energy += geometries;
+    let orbit_gradients = counter.gradient;
     calls.set_phase(Phase::Orbit);
     let second = orbit::tighten_orbit(
         inst,
@@ -1567,8 +1592,11 @@ fn rate_on_uniform_orbit<P: Pes>(
         require_index_one(&tighter)?;
         uniform_rate_on_orbit(&setting, &tighter, counter, &mut calls, hill)
     });
+    // All gradients since the first orbit that the solves did not take.
+    let action_forces = calls.gradients - (counter.gradient - orbit_gradients);
     match (first, second) {
         (_, Ok(mut rate)) => {
+            rate.action_forces = action_forces;
             rate.hvps += products;
             Ok(rate)
         }
@@ -1580,6 +1608,7 @@ fn rate_on_uniform_orbit<P: Pes>(
             rate.forces += calls.geometries - geometries;
             rate.hvps += calls.products - products;
             rate.orbit_forces = counter.gradient;
+            rate.action_forces = action_forces;
             rate.orbit_hvps = counter.hessian;
             Ok(rate)
         }
@@ -1828,8 +1857,29 @@ fn uniform_rate_on_orbit<P: Pes>(
     let hill_final = det_products;
     let tau: Vec<f64> = (0..nq).map(|i| i as f64 * beta / nq as f64).collect();
     let path = spectral::cosine_path(&inst.coeff, inst.k_count, d, beta, &tau);
-    let energies = pes.evaluate(&path, nq, d, 0);
+    let energies = pes.evaluate(&path, nq, d, 1);
     counter.add(nq, 0);
+    // The first half of the period holds the nodes `τ = β φ / 2π`.
+    let nodes = nq / 2 + 1;
+    let mut velocity =
+        spectral::cosine_velocity(&inst.coeff, inst.k_count, d, beta, &tau[..nodes])?;
+    for v in &mut velocity {
+        *v *= beta / (2.0 * spectral::PI);
+    }
+    let gradient = energies
+        .gradient
+        .as_deref()
+        .and_then(|gradient| gradient.get(..nodes * d))
+        .ok_or_else(energy_fit::no_gradient)?;
+    let mismatch = energy_fit::along(&energies.energy[..nodes], gradient, &velocity)?;
+    let link_forces = energy_fit::from_saddle(
+        pes,
+        (x_ts, e_ts),
+        &path[..nodes * d],
+        &energies.energy[..nodes],
+        gradient,
+    )?;
+    counter.add(link_forces as usize, 0);
     let mut sum = 0.0;
     for energy in &energies.energy {
         sum += energy - e_ts;
@@ -1865,11 +1915,13 @@ fn uniform_rate_on_orbit<P: Pes>(
         .and_then(|total| total.checked_add(setting.rayleigh_products))
         .and_then(|total| total.checked_add(orbit_response.products))
         .ok_or_else(|| SiError::runtime("CBE HVP count overflowed"))?;
+    let bar = bar + orbit_response.charge();
+    let energy_bar = energy_fit::charge(beta * mismatch, bar);
     Ok(CbeLnKappa {
         coeff: inst.coeff.clone(),
         k_count: inst.k_count,
         log_kappa,
-        bar: bar + orbit_response.charge(),
+        bar: bar + energy_bar.unwrap_or(0.0),
         forces: counter.energy,
         hvps,
         products: det_products,
@@ -1881,11 +1933,13 @@ fn uniform_rate_on_orbit<P: Pes>(
         log_rot,
         log_2sinh,
         orbit_forces,
+        action_forces: nq as u64 + link_forces,
         orbit_hvps,
         saddle_hvps: setting.spectrum_products,
         rayleigh_hvps: setting.rayleigh_products,
         hill_final_hvps: hill_final,
         orbit_response,
+        energy_bar,
         newton: inst.newton.clone(),
     })
 }
@@ -2293,6 +2347,41 @@ mod tests {
         let evaluated = pes.evaluate(&saddle, 1, saddle.len(), 0);
         let energy = *evaluated.energy.first().expect("saddle energy");
         (pes, saddle, energy)
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_cbe_gradient_is_the_slope_of_its_energy() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, _) = physical_cbe();
+        let d = saddle.len();
+        let x: Vec<f64> = saddle
+            .iter()
+            .enumerate()
+            .map(|(i, x)| x + 0.05 * (1.0 + 2.3 * i as f64).sin())
+            .collect();
+        let along: Vec<f64> = (0..d).map(|i| (0.7 + 1.9 * i as f64).cos()).collect();
+        let gradient = pes.evaluate(&x, 1, d, 1).gradient.expect("gradient");
+        let slope: f64 = gradient.iter().zip(&along).map(|(g, v)| g * v).sum();
+        // A difference of sixth order. Its own error is about 1e-11 of the slope.
+        let step = 2e-3;
+        let mut energy = |k: f64| {
+            let moved: Vec<f64> = x
+                .iter()
+                .zip(&along)
+                .map(|(x, v)| x + k * step * v)
+                .collect();
+            pes.evaluate(&moved, 1, d, 0).energy[0]
+        };
+        let difference = (45.0 * (energy(1.0) - energy(-1.0)) - 9.0 * (energy(2.0) - energy(-2.0))
+            + energy(3.0)
+            - energy(-3.0))
+            / (60.0 * step);
+        let miss = (slope / difference - 1.0).abs();
+        assert!(miss < 1e-9, "the gradient is off by {miss:.2e} of itself");
     }
 
     #[test]
@@ -3353,16 +3442,16 @@ mod tests {
     fn cbe_rates_keep_the_100_and_150_kelvin_certificates() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         // Regression pins. The contains checks compare these literals with
-        // [11.4502260, 11.4502262] and [28.5439038, 28.5439040]. The rate
+        // [11.4502300, 11.4502302] and [28.5439126, 28.5439128]. The rate
         // gate is the summed bar capped at LN_KAPPA_CERTIFICATION_BAR (1e-4).
-        let pin_150 = 11.450226192641;
-        let pin_100 = 28.543903915777;
+        let pin_150 = 11.450230100761;
+        let pin_100 = 28.543912690067;
         assert!(
-            (11.4502260..=11.4502262).contains(&pin_150),
+            (11.4502300..=11.4502302).contains(&pin_150),
             "150 K regression pin {pin_150}"
         );
         assert!(
-            (28.5439038..=28.5439040).contains(&pin_100),
+            (28.5439126..=28.5439128).contains(&pin_100),
             "100 K regression pin {pin_100}"
         );
         let (mut pes, saddle, energy) = physical_cbe();
@@ -3607,6 +3696,43 @@ mod tests {
             (sum - closed).abs() <= sum_bar,
             "stable sum {sum} closed {closed} bar {sum_bar}"
         );
+    }
+
+    /// Heavier atoms and a flatter surface change the unit of the curvatures
+    /// and nothing else. No coupling between them may count as rounding for that.
+    #[test]
+    fn the_unit_of_the_curvatures_does_not_change_them() {
+        let d = 6;
+        let mirror: Vec<f64> = (0..d).map(|i| 1.0 + 0.3 * i as f64).collect();
+        let square = dot(&mirror, &mirror);
+        let axes: Vec<Vec<f64>> = (0..d)
+            .map(|i| {
+                let column = mirror.iter().map(|m| -2.0 * mirror[i] * m / square);
+                let mut axis: Vec<f64> = column.collect();
+                axis[i] += 1.0;
+                axis
+            })
+            .collect();
+        let exact = [-3.0e-5, 7.0e-8, 9.0e-8, 4.0e-7, 1.5e-6, 1.6e-4];
+        for scale in [1.0e6, 1.0, 1.0e-3, 1.0e-6, 1.0e-9, 1.0e-20] {
+            let mut pes = Complement {
+                axes: axes.clone(),
+                curvatures: exact.iter().map(|value| value * scale).collect(),
+            };
+            let (_mode, mut found, products) = unstable_direction(
+                &mut pes,
+                &vec![0.0; d],
+                &vec![1.0; d],
+                spectral::ExternalMotion::None,
+            )
+            .expect("spectrum");
+            assert_eq!(products, d as u64);
+            found.sort_by(f64::total_cmp);
+            for (got, exact) in found.iter().zip(exact) {
+                let off = (got / scale - exact).abs();
+                assert!(off < 1.0e-18, "{scale:e}: {got:e} is not {exact:e}");
+            }
+        }
     }
 
     /// Eckart removal is a projection. A degenerate vibration in the

@@ -409,7 +409,7 @@ pub fn dunham_family<P: Pes>(
             mid + half * cospi_certified(j as f64 / intervals as f64)
         };
         let beta = exp_certified(lam);
-        let mut calls = CallTally::new(pes);
+        let mut calls = CallTally::<dyn Pes>::new(pes);
         let rate = match cold_path(&mut calls, system, beta) {
             Ok(rate) => {
                 window = false;

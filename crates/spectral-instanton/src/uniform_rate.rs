@@ -26,7 +26,8 @@
 use crate::cbe::saddle_modes;
 use crate::chirp::ChirpMap;
 use crate::cold::{
-    cold_ln_kappa_with_options, system_motion, ColdMap, ColdOptions, ColdRate, ColdSystem,
+    cold_ln_kappa_with_options, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
+    ColdSystem,
 };
 use crate::error::SiError;
 use crate::goswami_factor::orbit_moments;
@@ -321,7 +322,8 @@ impl Shape {
             + delta * h
     }
 
-    /// Lawrence Eq. (51).
+    /// Lawrence Eq. (51), with [`Shape::repeated`] for the orbits that run three
+    /// times or more.
     fn uniform(&self, ratio: f64) -> Result<f64, SiError> {
         let (lead, sum) = self.scaled_sum(ratio)?;
         if !(sum > 0.0 && sum.is_finite()) {
@@ -343,6 +345,17 @@ impl Shape {
             let sign = if n % 2 == 1 { 1.0 } else { -1.0 };
             let own = ratio / turns;
             let delta = own - 1.0;
+            if let Some((whole, own_part)) = self.repeated(turns, delta)? {
+                positive.push((sign, whole));
+                linear.push(-sign * own_part);
+                if turns == nearest {
+                    linear.push(-sign);
+                    linear.push(-sign * ratio * regular_csc(ratio - turns)?.value);
+                } else {
+                    linear.push(sign / delta);
+                }
+                continue;
+            }
             let ([ln_a, ..], h) = self.at(delta);
             let transverse = if n == 1 {
                 0.0
@@ -400,10 +413,71 @@ impl Shape {
         0.25 * across * across * exp_certified(-self.at(ratio - 1.0).0[0])
     }
 
+    /// Least part of the bar for the push where a mode stiffens along the orbit.
+    /// The colder it is, the nearer the formula is to the plain rate, which
+    /// leaves all of the push out. The formula and [`Shape::pushed`] can cross
+    /// all the same, and their distance then says nothing.
+    fn least_push(&self, ratio: f64) -> f64 {
+        if self.across(ratio) < 0.0 {
+            self.push(ratio) * (2.0 * (ratio - CrossoverFamily::REPEATED_FROM)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
     /// `h` without what the changing shape of the barrier puts into it.
     fn across(&self, ratio: f64) -> f64 {
         let ([_, slope, _], h) = self.at(ratio - 1.0);
         h - slope
+    }
+
+    /// The orbit that runs `turns` times, for modes that give it the factor of
+    /// `h`: `ln` of its integral over the energies with that factor under it, and
+    /// what [`Shape::uniform`] has in its place, which multiplies with the factor
+    /// and has the boundary term. `second` replaces the second order in `h`.
+    fn turned(
+        &self,
+        turns: f64,
+        delta: f64,
+        h: f64,
+        second: Option<f64>,
+    ) -> Result<[f64; 2], SiError> {
+        let ([ln_a, slope, _], own) = self.at(delta);
+        let root = (turns / (1.0 + delta)).sqrt() * exp_certified(0.5 * ln_a);
+        let integral = |factor: f64| -> Result<f64, SiError> {
+            Ok(ln_erfcx(-(root * delta + 0.5 * factor / root))? + ln_certified(PI.sqrt() * root))
+        };
+        let factor = turns * h - (turns - 1.0) * slope;
+        let exponent = if turns == 1.0 {
+            delta * h
+        } else {
+            turns * delta * h + (turns - 1.0) * (self.ln_transverse(delta)? - delta * own)
+        };
+        let boundary = if delta.abs() < 1e-8 {
+            factor
+        } else {
+            expm1_certified(exponent) / delta
+        };
+        let second = second.map_or(0.0, |second| second - (0.5 * factor / root).powi(2));
+        Ok([
+            integral(factor)? + second,
+            exp_certified(integral(0.0)? + exponent) + boundary,
+        ])
+    }
+
+    /// The third and every further repetition where a mode stiffens along the
+    /// orbit. Its factor `e^{nδh}` grows without a limit above `nβ_c`, and is
+    /// under the integral here. Returns `ln` of the integral and what the change
+    /// of the form gives a barrier without modes across, which is taken off: such
+    /// a barrier keeps its rate.
+    fn repeated(&self, turns: f64, delta: f64) -> Result<Option<(f64, f64)>, SiError> {
+        let ([_, slope, _], h) = self.at(delta);
+        if turns < 3.0 || h >= slope {
+            return Ok(None);
+        }
+        let [whole, _] = self.turned(turns, delta, h, None)?;
+        let [alone, multiplied] = self.turned(turns, delta, slope, None)?;
+        Ok(Some((whole, exp_certified(alone) - multiplied)))
     }
 
     /// `ln κ` below the crossover with [`Shape::push`], and how much of it that
@@ -412,32 +486,13 @@ impl Shape {
     /// [`Shape::uniform`].
     fn pushed(&self, ratio: f64) -> Result<(f64, f64), SiError> {
         let push = self.push(ratio);
-        // What an orbit gives more than in `uniform`, and with that all it gives.
-        let term = |turns: f64| -> Result<[f64; 2], SiError> {
-            let own = ratio / turns;
-            let delta = own - 1.0;
-            let ([ln_a, slope, _], h) = self.at(delta);
-            let root = (turns / own).sqrt() * exp_certified(0.5 * ln_a);
-            let integral = |factor: f64| -> Result<f64, SiError> {
-                Ok(ln_erfcx(-(root * delta + 0.5 * factor / root))?
-                    + ln_certified(PI.sqrt() * root))
-            };
-            let factor = turns * h - (turns - 1.0) * slope;
-            let (exponent, second) = if turns == 1.0 {
-                (delta * h, push - (0.5 * factor / root).powi(2))
-            } else {
-                (delta * h + self.ln_transverse(delta)?, 0.0)
-            };
-            let boundary = if delta.abs() < 1e-8 {
-                factor
-            } else {
-                expm1_certified(exponent) / delta
-            };
-            let whole = exp_certified(integral(factor)? + second);
-            let multiplied = exp_certified(integral(0.0)? + exponent);
-            Ok([whole - multiplied - boundary, whole])
+        let term = |turns: f64, second: Option<f64>| -> Result<[f64; 2], SiError> {
+            let delta = ratio / turns - 1.0;
+            let [whole, multiplied] = self.turned(turns, delta, self.at(delta).1, second)?;
+            let whole = exp_certified(whole);
+            Ok([whole - multiplied, whole])
         };
-        let ([once, orbit], [twice, _]) = (term(1.0)?, term(2.0)?);
+        let ([once, orbit], [twice, _]) = (term(1.0, Some(push))?, term(2.0, None)?);
         let (lead, sum) = self.scaled_sum(ratio)?;
         let scale = exp_certified(-lead);
         let sum = repro_sum(&[sum, once * scale, -twice * scale]);
@@ -643,15 +698,15 @@ impl OwnOrbit {
                 };
                 (value, kept, change)
             }
-            // The orbit that runs three times is only in the formula.
-            Err(_) if stiffens && self.ratio < CrossoverFamily::REPEATED_FROM => (pushed, 0.0, 0.0),
+            Err(_) if stiffens => (pushed, 0.0, 0.0),
             Err(error) => return Err(error),
         };
         let mut change = kept * change;
         if kept < 1.0 && !deep {
             change += (1.0 - kept) * (pushed - steady.pushed(self.ratio)?.0).abs();
         }
-        let open = kept * (value - pushed).abs() + (1.0 - kept) * push;
+        let least = shape.least_push(self.ratio);
+        let open = kept * (value - pushed).abs().max(least) + (1.0 - kept) * push;
         Ok(CrossoverRate {
             ln_kappa: if kept == 1.0 {
                 value
@@ -731,8 +786,11 @@ impl CrossoverFamily {
                         strict: true,
                         jacobi_flow: false,
                     },
+                    // The interpolated one cannot be certified.
+                    curvature: ColdCurvature::Surface,
                     ..options()
                 })
+                .map_err(|_| error)
             });
             match orbit {
                 Ok(orbit) => orbits.push(orbit),
@@ -878,6 +936,7 @@ impl CrossoverFamily {
         let push = if ratio > 1.0 {
             (self.fit.pushed(ratio))
                 .map_or(self.fit.push(ratio), |(other, _)| (other - ln_kappa).abs())
+                .max(self.fit.least_push(ratio))
         } else {
             0.0
         };

@@ -16,15 +16,37 @@ use super::LobattoGoldenRate;
 use crate::error::SiError;
 use crate::ward::ward_project_hessian;
 
+/// Hessians at the nodes of the elements of a determinant.
+#[derive(Debug, Default)]
+pub(super) struct SweptHessians {
+    hessians: [Vec<Vec<f64>>; 2],
+    /// The nodes of `hessians`, in the same order.
+    nodes: [Vec<(usize, f64)>; 2],
+}
+
+impl SweptHessians {
+    pub fn add(&mut self, alpha: usize, nodes: &[(usize, f64)], hessians: &[Vec<f64>]) {
+        for (&node, hessian) in nodes.iter().zip(hessians) {
+            if !self.nodes[alpha].contains(&node) {
+                self.nodes[alpha].push(node);
+                self.hessians[alpha].push(hessian.clone());
+            }
+        }
+    }
+
+    fn at(&self, alpha: usize, node: &(usize, f64)) -> Option<&Vec<f64>> {
+        let place = self.nodes[alpha].iter().position(|kept| kept == node)?;
+        self.hessians[alpha].get(place)
+    }
+}
+
 /// Hessians that a solve has put together.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct TakenHessians {
     /// At the quadrature nodes of the path.
     pub path: [Vec<Vec<f64>>; 2],
-    /// At those of the elements of the determinant.
-    pub swept: [Vec<Vec<f64>>; 2],
-    /// The nodes of `swept`, in the same order.
-    pub swept_nodes: [Vec<(usize, f64)>; 2],
+    /// Empty without [`LobattoGoldenOptions::keep_hessians`](super::LobattoGoldenOptions::keep_hessians).
+    pub swept: SweptHessians,
     pub sweep: SweepMesh,
     pub free: bool,
     pub hop_held: bool,
@@ -33,7 +55,8 @@ pub(super) struct TakenHessians {
 impl LobattoGoldenRate {
     /// Changes of `ln(k Z_R)` for `draws` times new noise on every Hessian along the path.
     /// `noise` draws that of one Cartesian Hessian on the reactant, `0`, or the product. It
-    /// has to be small enough for a change of first order.
+    /// has to be small enough for a change of first order. The solve needs
+    /// [`LobattoGoldenOptions::keep_hessians`](super::LobattoGoldenOptions::keep_hessians).
     pub(crate) fn changes_by_hessian_noise(
         &self,
         draws: usize,
@@ -43,7 +66,9 @@ impl LobattoGoldenRate {
     }
 
     fn change_by(&self, noise: &mut dyn FnMut(usize) -> Vec<f64>) -> Result<f64, SiError> {
-        let (orbit, taken) = (&self.orbit, &self.hessians);
+        let orbit = &self.orbit;
+        let taken = (self.hessians.as_ref())
+            .ok_or_else(|| SiError::value("the Hessians of this path were not kept"))?;
         let (mesh, z, masses) = (&orbit.mesh, &orbit.dofs, &orbit.masses);
         let d = masses.len();
         // The solve leaves nothing of the noise in the rigid motions of a free molecule.
@@ -89,11 +114,9 @@ impl LobattoGoldenRate {
                 } else {
                     let mut known = Vec::with_capacity(nodes.len());
                     for node in nodes {
-                        let at = taken.swept_nodes[alpha]
-                            .iter()
-                            .position(|kept| kept == node)
+                        let hessian = (taken.swept.at(alpha, node))
                             .ok_or_else(|| SiError::value("a swept node has no stored Hessian"))?;
-                        known.push(taken.swept[alpha][at].clone());
+                        known.push(hessian.clone());
                     }
                     noisy(alpha, &path_points(mesh, z, alpha, nodes)?, &known)?
                 };

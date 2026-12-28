@@ -205,13 +205,13 @@ pub struct BendRate {
 }
 
 /// A surface with a count of its calls, which a refused rate does not return.
-struct Counted<'p, P: Pes> {
-    pes: &'p mut P,
+struct Counted<'p> {
+    pes: &'p mut dyn Pes,
     forces: u64,
     hvps: u64,
 }
 
-impl<P: Pes> Counted<'_, P> {
+impl Counted<'_> {
     fn batch(&mut self, n_geom: usize, n_dof: usize, deriv: u8) {
         self.forces += if deriv > 0 { n_geom as u64 } else { 0 };
         self.hvps += if deriv > 1 {
@@ -222,7 +222,7 @@ impl<P: Pes> Counted<'_, P> {
     }
 }
 
-impl<P: Pes> Pes for Counted<'_, P> {
+impl Pes for Counted<'_> {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.batch(n_geom, n_dof, deriv);
         self.pes.evaluate(xs, n_geom, n_dof, deriv)

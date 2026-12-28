@@ -4751,6 +4751,7 @@ impl<'a> Channel<'a> {
             (own.energy, &own.gradient[..], &hessians[state][..])
         };
         let correlation = Correlation::new([surface(0), surface(1)], beta).ok()?;
+        let correlation = correlation.with_more_times();
         // A reactant that bends down there has no levels, and its line comes from the path.
         correlation.returned_without_path().or_else(|| {
             let time = self.quadratic_path(beta, 1.0).leading?.product_time;
@@ -7532,15 +7533,47 @@ mod tests {
             [reactant, product],
             [[2.3016, 2.2755, -0.1864], crossing],
         );
+        has_a_rate_without_return(&molecule, 1.252_268e10);
+
+        // Here the bend of the product is so soft that a return can come 700 widths later.
+        let reactant: Bent = |[a, b, z]| {
+            let (a, b, z) = (a - 2.390_732_9, b - 2.594_173_7, z + 0.799_100_8);
+            0.5 * (0.422_826_5 * a * a + 0.325_172_1 * b * b)
+                + 0.024_307_27 * z * z * (1.0 - 0.367_883 * z)
+        };
+        let product: Bent = |[a, b, z]| {
+            let (a, b, z) = (a - 2.922_262_5, b - 2.336_027_2, z + 0.247_293_8);
+            0.5 * (0.507_941_6 * a * a + 0.512_935_1 * b * b)
+                + 0.014_767_35 * z * z * (1.0 + 0.377_869_3 * z)
+                + 0.009_643_14
+        };
+        let crossing = [
+            2.699_922_903_052_104_6,
+            2.427_373_383_914_944_5,
+            -0.582_299_703_739_434_3,
+        ];
+        let molecule = of_three_atoms(
+            &[970.0, 3614.8, 5906.0],
+            [reactant, product],
+            [[2.390_732_9, 2.594_173_7, -0.799_100_8], crossing],
+        );
+        has_a_rate_without_return(&molecule, 1.801_277e7);
+    }
+
+    /// For a product that bends down in straight steps, at 1000 K.
+    fn has_a_rate_without_return(molecule: &Molecule, expected: f64) {
         let channels = molecule.channels(Rotation::Without).unwrap();
         let product = &channels[0].internal[1];
         let (curvatures, _) = linalg::eigh(&product.hessian, product.gradient.len()).unwrap();
         assert!(curvatures[0] < 0.0, "{curvatures:?}");
         let row = molecule.thermal_row(1000.0, 1e-4);
-        let returned = row.correlation_return.unwrap();
-        assert!(returned < DOUBTFUL_RETURN, "{returned}");
+        let returned = row.correlation_return;
+        assert!(
+            !returned.is_some_and(|share| share > DOUBTFUL_RETURN),
+            "{returned:?}"
+        );
         assert!(row.ln_rate_error.is_some(), "{:?}", row.warning);
-        let off = (row.rate_per_s.unwrap() / 1.252_268e10).ln();
+        let off = (row.rate_per_s.unwrap() / expected).ln();
         assert!(off.abs() < 0.07, "{off}");
     }
 

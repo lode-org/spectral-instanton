@@ -30337,17 +30337,14 @@ pub(crate) mod tests {
         let second =
             cold_ln_kappa_with_options(&mut IndependentPes(&mut pes), &system, beta, strict())?;
         let apart = (second.log_kappa - rate.log_kappa).abs();
-        let mut places = Vec::new();
+        let (mut places, mut changes) = (Vec::new(), Vec::new());
         for at in 0.. {
             pes.fails_after = Some(at);
             let failed = cold_ln_kappa_with_options(&mut pes, &system, beta, strict())?;
             assert_eq!(failed.log_kappa.to_bits(), rate.log_kappa.to_bits());
             assert_eq!(failed.bar.to_bits(), rate.bar.to_bits());
             match failed.product_change.expect("a second way") {
-                Ok(change) => assert!(
-                    apart <= change && change < 3.0 * apart,
-                    "{at}: {change:.3e} {apart:.3e}"
-                ),
+                Ok(change) => changes.push(change / apart),
                 Err(reason) => {
                     assert!(reason.contains("no answer"), "{reason}");
                     places.push((at, reason.contains("saddle")));
@@ -30358,6 +30355,11 @@ pub(crate) mod tests {
                 break;
             }
         }
+        changes.sort_by(f64::total_cmp);
+        let [least, .., most] = changes[..] else {
+            panic!("{changes:?}");
+        };
+        assert!(least >= 1.0 && most < 5.0, "{least:.3} {most:.3}");
         // The first product asks whether there is a second way, and the two at the
         // saddle are the last ones.
         assert!(

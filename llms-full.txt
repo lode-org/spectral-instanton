@@ -437,7 +437,7 @@ Over a barrier above 2 $k_B T$ a row has the first one where all of these hold, 
 - The growth changes the rate by more than 0.1 %. With less, both rates are the golden rule.
 - =solver.surface_position= is not set.
 
-With less than 2.2 times the zero-point energy above both the reactant and the product, the sum over the levels replaces either of them. It also stands in where neither has a rate, unless its own error is above 1. A level can also pass over a low barrier or at the crossing itself, with the probability of two crossing lines. With =solver.surface_position= the sum is never used.
+With less than 2.2 times the zero-point energy above both the reactant and the product, the sum over the levels replaces either of them. It also stands in where neither has a rate, unless its own error is above 1. A level can pass over a low barrier, with the probability of a parabolic one. With =solver.surface_position= the sum is never used.
 
 Close to these limits the row computes both rates, and their difference is in =surface_error= on both sides. So the error covers a step from one to the other, except for a few per cent of the rate where the error of the path itself is large. Above 10 % the row has a =warning=, except beside a sum over the levels, where the difference is the error of the path. The [[file:nonadiabatic.org][page of the theory]] has the formula.
 
@@ -3571,15 +3571,10 @@ A cold reactant is in one or two levels, and an integral over the energy of a pa
 \[
 k Z_R = \frac{1}{\hbar} \sum_n \Gamma_n\, G_n\, e^{-\beta E'_n}, \qquad
 \Gamma_n = 2\pi \Delta^2\, \lvert \langle n | \chi(E_n) \rangle \rvert^2, \qquad
-G_n = \frac{\ln(1 + x(E'_n))}{x_0(E_n)}\, \frac{d E'_n}{d E_n} .
+G_n = \frac{P(E'_n)}{P_0(E_n)} , \qquad
+P = \frac{B(d')\, e^{-W/\hbar}}{1 + B(d')\, e^{-W/\hbar}} .
 \]
-$|n\rangle$ is a level of the diabatic reactant with the energy $E_n$, and $\chi$ is the wave of the product at this energy, normalized to the energy. $\Gamma_n$ is the golden rule of the level. $G_n$ is the growth of its width. It has three parts:
-
-- *The decay in one period.* A particle passes with the probability $T = x / (1 + x)$ each time it comes to the crossing. A level that loses $T$ in each period decays with $-\ln(1 - T) = \ln(1 + x)$, and not with $T$. It decays at most once in a period. In front of an open reactant every particle comes only once, and $T$ stays.
-- *The passage.* Close to the crossing the potentials are two straight lines with a constant coupling. $x$ comes from the equation of these two states in the momentum, so it holds below, at and above the crossing. Below the top of the lower surface it also has the factor $e^{(W_l - W)/\hbar}$, with the action $W$ on this surface and $W_l$ on that of the lines. Far below the top this is $x = B(d')\, e^{-W/\hbar}$, the growth of the last section. $x_0$ is the first order in $\Delta^2$, the square of an Airy function. From 1 to 1.7 times $(\hbar^2 F^4 / 2 m (F_0 - F_1)^2)^{1/3}$ above the crossing, with $F^2 = \lvert F_0 F_1 \rvert$, both go over to their means without the phase between the two passages, $x = 2 (e^{2 \pi d} - 1)$ and $x_0 = 4 \pi d$.
-- *The period.* The coupling moves the levels by different amounts, so their distance and with it the frequency changes. The derivative is that between the two neighbours, and it is kept between 0.5 and 2.
-
-At a weak coupling $G_n = 1$ at every energy. No number in this is fitted. With a bias of about half of the reorganization energy the crossing lies at the zero-point level, and all three parts matter there. For wells at 2.2 with a bias of 5.2, a coupling of 0.46 and $\beta = 13$, a passage with the speed at the crossing gave 1.37 times the exact rate, and this gives 1.04 times.
+$|n\rangle$ is a level of the diabatic reactant with the energy $E_n$, and $\chi$ is the wave of the product at this energy, normalized to the energy. $\Gamma_n$ is the golden rule of the level. $G_n$ is the growth of the last section at the energy of the level, with the action $W$ on the lower adiabatic surface. $P$ is the probability to pass and never exceeds one, and $P_0$ is its first order in $\Delta^2$, which is $2 \pi d\, e^{-W_0/\hbar}$ with the action $W_0$ on the diabatic states. Above the top of the lower surface $W$ goes on with the slope that it has just below, as for a parabolic barrier, so it is negative there. Above the crossing $P = 2p / (1 + p)$ with the hop $p = 1 - e^{-2 \pi d}$ of Landau and Zener, because the particle passes it twice, and $P_0 = 4 \pi d$. At a weak coupling $G_n = 1$ at every energy. The speed at the crossing is at least that at half of the energy of an Airy function, $\tfrac{1}{2} (\hbar^2 (F_0 - F_1)^2 / 4 m)^{1/3}$. No number in this is fitted.
 
 - *The product is open.* Its potential is constant beyond the minimum of the lower adiabatic surface, as for the exact rate of the biased wells. Otherwise nothing leaves.
 - *A closed reactant* has the energies $E'_n = E_n + \Delta^2\, \mathrm{Re} \langle n | (E'_n - H_1)^{-1} | n \rangle$ with the Hamiltonian $H_1$ of the open product.

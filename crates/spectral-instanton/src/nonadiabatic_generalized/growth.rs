@@ -19,7 +19,8 @@
 //!
 //! The orbit has tunnelling only. It is no good where a part of the reaction goes over the top of
 //! the lower surface, or so close below it that the orbit is short, and [`Growth::uncertain`] is
-//! the size of this part. The passage of one level holds there too, see [`level_growth`], so that [`super::levels`] takes over from a fifth on.
+//! the size of this part. The passage of one level holds there too, see [`Barrier::ln_passage`],
+//! so that [`super::levels`] takes over from a fifth on.
 //!
 //! [`path_rate`] multiplies the golden rule of the solver by the growth.
 
@@ -30,7 +31,6 @@ use super::{
     GeneralizedNaRefusal, LEAST_ENERGY_RATIO, PI,
 };
 use crate::complex_special::digamma_real;
-use crate::crossed_lines::{ln_hop, LinearCrossing};
 use crate::error::SiError;
 use crate::quad::gauss_legendre_rule;
 
@@ -62,11 +62,6 @@ const LOG_STEP: f64 = 0.01;
 
 /// Depth below the top, as a part of the barrier, of the orbit that gives the period there.
 const TOP: f64 = 1e-3;
-
-/// Energy of a level above the crossing between which its passage goes over from that of two lines
-/// to the mean over their phase, in the unit of the lines. The first is the largest value of the
-/// Airy function of the golden rule, and it is zero at 2.34.
-const NEAR_CROSSING: [f64; 2] = [1.0, 1.7];
 
 /// Largest [`Growth::uncertain`] for which the growth is used.
 pub const LARGEST_UNCERTAIN_GROWTH: f64 = 0.35;
@@ -101,7 +96,8 @@ pub(super) struct Growth {
 
 /// `ln B(d)` and its derivative by `ln d`.
 fn hop(d: f64) -> (f64, f64) {
-    (ln_hop(d), 1.0 + 2.0 * d * (d.ln() - digamma_real(1.0 + d)))
+    let value = (2.0 * PI).ln() + (2.0 * d + 1.0) * d.ln() - 2.0 * d - 2.0 * libm::lgamma(1.0 + d);
+    (value, 1.0 + 2.0 * d * (d.ln() - digamma_real(1.0 + d)))
 }
 
 /// The stationary orbit of the integral over the energy.
@@ -127,8 +123,6 @@ pub(super) struct Barrier<'a> {
     hop: f64,
     crossing: f64,
     slopes: f64,
-    /// The straight lines through the crossing.
-    lines: LinearCrossing,
     top: f64,
     pub(super) height: f64,
     /// Minus the derivative of the action by the energy at the top.
@@ -193,13 +187,6 @@ impl<'a> Barrier<'a> {
     /// `None` when the surface has no barrier.
     pub(super) fn new(system: Reduced<'a>, weak: bool, rule: &'a [(f64, f64)]) -> Option<Self> {
         let [[crossing, ds0, _], [_, ds1, _]] = system.states(0.0);
-        let slopes = (ds0 - ds1).abs();
-        // Without a barrier of the diabatic states the crossing is not one of opposite slopes.
-        let mean = if ds0 * ds1 < 0.0 {
-            (-ds0 * ds1).sqrt()
-        } else {
-            0.5 * slopes
-        };
         let mut out = Self {
             system,
             coupling: if weak { 0.0 } else { system.coupling },
@@ -207,8 +194,7 @@ impl<'a> Barrier<'a> {
             lowered: None,
             hop: system.coupling,
             crossing,
-            slopes,
-            lines: LinearCrossing::new(1.0, mean, slopes).ok()?,
+            slopes: (ds0 - ds1).abs(),
             top: 0.0,
             height: crossing,
             period_at_the_top: 0.0,
@@ -371,35 +357,35 @@ impl<'a> Barrier<'a> {
         (2.0 * PI * self.hop * self.hop / (speed * self.slopes)).min(1.0)
     }
 
-    /// `ln x` at any energy, where `T = x / (1 + x)` is the probability to pass. For a barrier at
-    /// weak coupling it is the first order in the square of the coupling.
+    /// `ln` of the probability to pass at any energy.
     ///
-    /// The two states are straight lines through the crossing, for which this is exact, see
-    /// [`LinearCrossing::passage`]. Below the top their action gives way to that of the orbit.
-    fn near(&self, energy: f64) -> Option<f64> {
-        let above = energy - self.crossing;
+    /// Below the top it is that of the orbit. Above it the action goes on with the slope that the
+    /// orbits close below the top have, as for a parabolic barrier. In both cases a passage by a
+    /// strong hop is `x / (1 + x)` with `x = B(d) exp(-W)`, so that it never exceeds one. Above
+    /// the crossing the particle passes it twice, with the hop of Landau and Zener.
+    ///
+    /// For a barrier at weak coupling it is the first order in the square of the coupling.
+    pub(super) fn ln_passage(&self, energy: f64) -> f64 {
+        let below = self.crossing - energy;
+        // The width of an Airy function, where the crossing is no longer passed with one speed.
+        let least = 0.5 * (0.25 * self.slopes * self.slopes).cbrt();
+        let speed = (2.0 * below.abs().max(least)).sqrt();
+        let d = self.hop * self.hop / (speed * self.slopes);
+        if below < 0.0 {
+            let change = 2.0 * PI * d;
+            let hop = -(-change).exp_m1();
+            let twice = if self.weak { change } else { hop / (1.0 + hop) };
+            return (2.0 * twice).ln();
+        }
+        if self.weak {
+            return (2.0 * PI * d).ln() - self.action(energy);
+        }
         let action = if energy < self.height {
             self.action(energy)
         } else {
-            0.0
+            (self.height - energy) * self.period_at_the_top
         };
-        let passage = if self.weak {
-            let depth = (-above / self.lines.energy_unit()).max(0.0);
-            let probability = self.lines.ln_weak_coupling_probability(above, self.hop);
-            probability.ok()? + 4.0 / 3.0 * depth * depth.sqrt()
-        } else {
-            self.lines.passage(above, self.hop).ok()?[0]
-        };
-        Some(passage - action)
-    }
-
-    /// The same above the crossing without the phase between its two passages, with the hop of
-    /// Landau and Zener in each.
-    fn far(&self, energy: f64) -> f64 {
-        let above = (energy - self.crossing).max(0.5 * self.lines.energy_unit());
-        let d = self.hop * self.hop / ((2.0 * above).sqrt() * self.slopes);
-        let change = 2.0 * PI * d;
-        (2.0 * if self.weak { change } else { change.exp_m1() }).ln()
+        -(action - hop(d).0).exp().ln_1p()
     }
 
     /// Orbit at the largest value of the integrand, with a Gaussian around it.
@@ -442,44 +428,6 @@ impl<'a> Barrier<'a> {
             width,
         })
     }
-}
-
-/// `ln` of the decays of a level in one period with `ln x` of [`Barrier::near`].
-///
-/// A level that loses the part `T` in each period decays with `-ln(1 - T) = ln(1 + x)`. It decays
-/// at most once in a period, which is the limit without a barrier. In front of an `open` reactant
-/// every particle comes once, and `T` of them pass.
-fn ln_decays(ln_x: f64, open: bool) -> f64 {
-    if open {
-        return -(-ln_x).exp().ln_1p();
-    }
-    if ln_x < -30.0 {
-        return ln_x;
-    }
-    ln_x.exp().ln_1p().min(1.0).ln()
-}
-
-/// Growth of the width of one level beyond the golden rule. The level has the energy `own`, and
-/// `energy` with the coupling. The barriers are those at weak coupling and at that of the system.
-pub(super) fn level_growth(
-    [weak, strong]: [&Barrier; 2],
-    own: f64,
-    energy: f64,
-    open: bool,
-) -> Option<f64> {
-    let above = (own - weak.crossing) / weak.lines.energy_unit();
-    let [near, far] = NEAR_CROSSING;
-    let share = ((above - near) / (far - near)).clamp(0.0, 1.0);
-    let mut sum = 0.0;
-    if share < 1.0 {
-        let growth = ln_decays(strong.near(energy)?, open) - weak.near(own)?;
-        sum += (1.0 - share) * growth.exp();
-    }
-    if share > 0.0 {
-        let growth = ln_decays(strong.far(energy), open) - weak.far(own);
-        sum += share * growth.exp();
-    }
-    Some(sum)
 }
 
 /// Place between `inside`, where `holds`, and `outside`, where it does not, at which this ends.

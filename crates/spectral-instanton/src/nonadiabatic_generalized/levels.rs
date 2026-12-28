@@ -12,12 +12,10 @@
 //!
 //! - The energy is `E'_n = E_n + Delta^2 Re <n| 1 / (E'_n - H_1) |n>`, with the Hamiltonian `H_1`
 //!   of an open product.
-//! - `G_n` is the growth of the width. It has two parts. The level comes to the crossing once in
-//!   each period, and the period changes with the distance of the levels, by `dE'_n / dE_n`. The
-//!   other part is that of the decay in one period, see [`super::growth::level_growth`]. Far below
-//!   the barrier it is `B(d') exp(-W(E'_n) / hbar) / (2 pi d exp(-W_0(E_n) / hbar))` with the
-//!   action `W` of the closed orbit on the lower adiabatic surface and `W_0` of that on the
-//!   diabatic states.
+//! - `G_n = B(d') exp(-W(E'_n) / hbar) / (2 pi d exp(-W_0(E_n) / hbar))` is the growth of
+//!   [`super::growth`] at the energy of the level, with the action `W` of the closed orbit on the
+//!   lower adiabatic surface and `W_0` of that on the diabatic states. It is 1 for a level above
+//!   the barrier.
 //!
 //! Nothing here is fitted.
 //!
@@ -29,9 +27,7 @@
 //! below its edge. Both states are then [`lowered`] in their wells, which takes the place of the
 //! change to `E'_n`, and `W_0` belongs to the lowered states.
 
-use super::growth::{
-    graded, half_gaps, level_growth, lowered, path_rate, Barrier, PathRate, CLOSE_ENERGY_RATIO,
-};
+use super::growth::{graded, half_gaps, lowered, path_rate, Barrier, PathRate, CLOSE_ENERGY_RATIO};
 use super::model::{GeneralizedNaModel, Reduced};
 use super::{GeneralizedLobattoOptions, GeneralizedNaRate, GeneralizedNaRefusal, LEAST_ENERGY_RATIO};
 
@@ -75,10 +71,6 @@ const LOWERING_ERROR: f64 = 0.65;
 /// replace a growth, and between which both are computed.
 const LOW_BARRIER: f64 = 0.2;
 const CLOSE_LOW_BARRIER: [f64; 2] = [0.1, 0.3];
-
-/// Limits of the change of the distance between two levels by the coupling. The second order means
-/// nothing beyond them.
-const SPACING: [f64; 2] = [0.5, 2.0];
 
 /// Iterations for the energy of a level in the open product.
 const SHIFTS: usize = 12;
@@ -305,35 +297,22 @@ impl<'a> Range<'a> {
     fn sum(&self, system: &Reduced, barriers: [&Barrier; 2], step: f64) -> Option<LevelSum> {
         let mesh = self.mesh(step);
         let levels = mesh.levels(self.highest)?;
-        let [_, strong] = barriers;
+        let [weak, strong] = barriers;
         let square = system.coupling * system.coupling;
         // Of the energies, so that no exponential leaves the range of `f64`.
         let zero = levels.first()?.energy;
         let mut sums = [0.0; 3];
         let mut golden = 0.0;
-        // The lowered wells have the shifts already.
-        let shifts: Vec<f64> = levels
-            .iter()
-            .map(|level| {
-                if self.open {
-                    0.0
-                } else {
-                    mesh.shift(level, square)
-                }
-            })
-            .collect();
-        for (n, level) in levels.iter().enumerate() {
+        for level in &levels {
             let width = square * mesh.width(level);
-            let energy = level.energy + shifts[n];
-            let (before, after) = (n.saturating_sub(1), (n + 1).min(levels.len() - 1));
-            let distance = levels[after].energy - levels[before].energy;
-            let spacing = if after > before {
-                1.0 + (shifts[after] - shifts[before]) / distance
+            // The lowered wells have it already.
+            let shift = if self.open {
+                0.0
             } else {
-                1.0
+                mesh.shift(level, square)
             };
-            let growth = spacing.clamp(SPACING[0], SPACING[1])
-                * level_growth(barriers, level.energy, energy, self.open)?;
+            let energy = level.energy + shift;
+            let growth = (strong.ln_passage(energy) - weak.ln_passage(level.energy)).exp();
             let over = if energy < strong.height {
                 (-strong.action(energy)).exp()
             } else {
@@ -748,27 +727,6 @@ mod tests {
         assert!(cold.number < 1.05 && warm.number > 1.5, "{cold:?} {warm:?}");
         assert!(cold.uncertain < warm.uncertain, "{cold:?} {warm:?}");
         assert!(cold.mesh_error < 1e-3 && warm.mesh_error < 1e-3);
-    }
-
-    /// `x0`, `bias`, `beta`, the coupling and the exact rate from the widths of the levels in both
-    /// coupled states, by separate code. The lowest level lies at the crossing.
-    const AT_THE_CROSSING: [[f64; 5]; 4] = [
-        [2.201685, 5.202708, 13.000536, 0.459969, 1.96996e-04],
-        [2.041153, 4.120383, 14.653900, 0.384624, 5.80926e-05],
-        [2.235293, 5.312089, 4.503154, 0.343225, 4.10174e-03],
-        [1.708178, 3.072543, 2.913709, 0.330602, 1.80159e-02],
-    ];
-
-    #[test]
-    fn a_level_at_the_crossing_has_its_exact_width() {
-        for [x0, bias, beta, coupling, exact] in AT_THE_CROSSING {
-            let model = BiasedDoubleHarmonic { x0, ..biased(bias) };
-            let system = Reduced::new(&model, beta, coupling).unwrap();
-            let sum = level_sum(&system, &graded().unwrap()).unwrap();
-            let ratio = sum.ln_rate.exp() / system.time / exact;
-            assert!((ratio - 1.0).abs() < 0.05, "{x0} {bias}: {ratio}");
-            assert!((ratio - 1.0).abs() < sum.error(), "{x0} {bias}: {ratio}");
-        }
     }
 
     #[test]

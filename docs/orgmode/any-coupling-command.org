@@ -404,7 +404,7 @@ Over a barrier above 2 $k_B T$ a row has the first one where all of these hold, 
 - The growth changes the rate by more than 0.1 %. With less, both rates are the golden rule.
 - =solver.surface_position= is not set.
 
-With less than 2.2 times the zero-point energy above both the reactant and the product, the sum over the levels replaces either of them. It also stands in where neither has a rate, unless its own error is above 1. A level can also pass over a low barrier or at the crossing itself, with the probability of two crossing lines. With =solver.surface_position= the sum is never used.
+With less than 2.2 times the zero-point energy above both the reactant and the product, the sum over the levels replaces either of them. It also stands in where neither has a rate, unless its own error is above 1. A level can pass over a low barrier, with the probability of a parabolic one. With =solver.surface_position= the sum is never used.
 
 Close to these limits the row computes both rates, and their difference is in =surface_error= on both sides. So the error covers a step from one to the other, except for a few per cent of the rate where the error of the path itself is large. Above 10 % the row has a =warning=, except beside a sum over the levels, where the difference is the error of the path. The [[file:nonadiabatic.org][page of the theory]] has the formula.
 

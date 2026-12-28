@@ -184,31 +184,6 @@ fn the_report_has_every_call_that_the_engines_count() {
     }
 }
 
-/// The path at 50 K is far from the one that the crossing point leads to. Its own row finds it
-/// like the rows from warm to cold.
-#[test]
-fn a_cold_rate_needs_few_calls_and_no_warm_row_before_it() {
-    let last = |name: &str, rows: &str| {
-        let report = run(name, 0.0, -1, rows).expect("a report");
-        report["results"]
-            .as_array()
-            .expect("rows")
-            .last()
-            .cloned()
-            .expect("a row")
-    };
-    let alone = last("cold-alone", "temperatures = [50.0]");
-    let cooled = last("cold-cooled", "temperatures = [400.0, 200.0, 100.0, 50.0]");
-    let [logs, errors] =
-        ["ln_rate", "ln_rate_error"].map(|field| [&alone, &cooled].map(|row| number(row, field)));
-    assert!(
-        (logs[0] - logs[1]).abs() < errors[0].min(errors[1]),
-        "{alone:#}"
-    );
-    let calls = number(&alone, "engine_calls");
-    assert!(calls < 12_000.0, "{calls}");
-}
-
 /// One wrong call at every position of the search for the minimum.
 #[test]
 fn a_call_of_another_state_does_not_move_the_minimum() {

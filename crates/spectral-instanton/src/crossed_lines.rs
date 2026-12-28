@@ -189,14 +189,16 @@ fn ln_passage(z: f64, g: f64) -> f64 {
     let end = (UNCOUPLED + z.max(0.0) + 2.0 * g).sqrt();
     let steps = (2.0 * end * (UNCOUPLED + 2.0 * g) / STEP_PHASE).ceil();
     let step = 2.0 * end / steps;
-    // The adiabatic state is `(1, -mixed)` up to its norm, and the other one is `(-mixed, 1)`.
+    // The adiabatic state is `(1, r)` up to its norm, and the other one is `(r*, 1)`. The imaginary
+    // part of `r` is the next order in the change of `s`, with opposite signs at the two ends.
     let detuning = z - end * end;
-    let mixed = -g / (0.5 * detuning.abs() + (0.25 * detuning * detuning - g * g).sqrt());
-    let norm = 1.0 - mixed * mixed;
+    let real = g / (0.5 * detuning.abs() + (0.25 * detuning * detuning - g * g).sqrt());
+    let imaginary = 2.0 * end * real / (detuning + 2.0 * g * real).powi(2);
+    let norm = 1.0 - real * real - imaginary * imaginary;
     // `a` and `b` with their real and imaginary parts.
     let mut a = [1.0, 0.0];
-    let mut b = [-mixed, 0.0];
-    let mut log = -0.5 * norm.ln();
+    let mut b = [real, imaginary];
+    let mut log = 0.0;
     for i in 0..steps as usize {
         let u = (i as f64 + 0.5) * step - end;
         // The mean over the step.
@@ -226,8 +228,11 @@ fn ln_passage(z: f64, g: f64) -> f64 {
             [a, b] = [a, b].map(|state| state.map(|part| part / size));
         }
     }
-    let out = [0, 1].map(|i| b[i] + mixed * a[i]);
-    2.0 * (log + out[0].hypot(out[1]).ln()) - norm.ln()
+    let out = [
+        b[0] - real * a[0] - imaginary * a[1],
+        b[1] - real * a[1] + imaginary * a[0],
+    ];
+    2.0 * (log + out[0].hypot(out[1]).ln() - norm.ln())
 }
 
 /// A potential that is a straight line through the origin.
@@ -580,7 +585,7 @@ mod tests {
     fn a_passage_of_two_coupled_lines_has_its_known_values() {
         for [z, g, expected] in PASSAGES {
             let got = ln_passage(z, g);
-            assert!((got - expected).abs() < 2e-3, "{z} {g}: {got} {expected}");
+            assert!((got - expected).abs() < 1e-4, "{z} {g}: {got} {expected}");
         }
     }
 
@@ -598,7 +603,7 @@ mod tests {
                 (action - 4.0 / 3.0 * depth.powf(1.5)).abs() < 2e-3,
                 "{action}"
             );
-            assert!((passage - action - golden).abs() < 0.01, "{z}: {passage}");
+            assert!((passage - action - golden).abs() < 1e-3, "{z}: {passage}");
         }
         for g in [0.3_f64, 1.0, 2.0] {
             // Just below, inside and just above the change from one to the other.

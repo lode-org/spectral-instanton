@@ -29,6 +29,8 @@
 //! below its edge. Both states are then [`lowered`] in their wells, which takes the place of the
 //! change to `E'_n`, and `W_0` belongs to the lowered states.
 
+use std::iter;
+
 use super::growth::{
     graded, half_gaps, level_growth, lowered, path_rate, Barrier, PathRate, CLOSE_ENERGY_RATIO,
 };
@@ -322,15 +324,17 @@ impl<'a> Range<'a> {
                 }
             })
             .collect();
+        // The bottom of the well stands for the quantum number -1/2.
+        let [bottom, below] = barriers.map(|barrier| barrier.lowest(-self.side));
+        let own = levels.iter().map(|level| level.energy).zip(shifts);
+        let points: Vec<_> = iter::once((bottom, below - bottom)).chain(own).collect();
         for (n, level) in levels.iter().enumerate() {
             let width = square * mesh.width(level);
-            let energy = level.energy + shifts[n];
-            let (before, after) = (n.saturating_sub(1), (n + 1).min(levels.len() - 1));
-            let distance = levels[after].energy - levels[before].energy;
-            let spacing = if after > before {
-                1.0 + (shifts[after] - shifts[before]) / distance
-            } else {
+            let energy = level.energy + points[n + 1].1;
+            let spacing = if self.open {
                 1.0
+            } else {
+                1.0 + slope(&points[n..points.len().min(n + 3)])
             };
             let growth = spacing.clamp(SPACING[0], SPACING[1])
                 * level_growth(barriers, level.energy, energy, self.open)?;
@@ -475,6 +479,20 @@ impl LevelSum {
             ..out
         })
     }
+}
+
+/// Derivative at the second one of two or three points by the parabola through them.
+fn slope(points: &[(f64, f64)]) -> f64 {
+    let part = |i: usize| {
+        let (from, to) = (points[i], points[i + 1]);
+        (to.0 - from.0, (to.1 - from.1) / (to.0 - from.0))
+    };
+    let (before, first) = part(0);
+    if points.len() < 3 {
+        return first;
+    }
+    let (after, second) = part(1);
+    (first * after + second * before) / (before + after)
 }
 
 /// `H` in units of `1 / (2 step^2)` has -1 beside its diagonal, with this on it.
@@ -714,6 +732,13 @@ mod tests {
                 "{energy}: {found} {expected}"
             );
         }
+    }
+
+    #[test]
+    fn the_slope_of_a_parabola_is_exact() {
+        let points = [-0.4, 0.3, 1.7].map(|x: f64| (x, 2.0 - x + 3.0 * x * x));
+        assert!((slope(&points) - 0.8).abs() < 1e-13);
+        assert!((slope(&[(1.0, 2.0), (3.0, 1.0)]) + 0.5).abs() < 1e-15);
     }
 
     fn biased(bias: f64) -> BiasedDoubleHarmonic {

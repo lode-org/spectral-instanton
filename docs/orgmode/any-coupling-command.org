@@ -363,8 +363,8 @@ Close to these limits the row computes both rates, and their difference is in =s
 ** What it needs
 For the shipped example the rate is within 11 % of the exact one from a coupling of $10^{-4}$ to 6. It needs two things:
 
-- *A barrier.* The coupling lowers the barrier of the lower adiabatic surface. When hardly any is left, the rate becomes uncertain, and without one the row is refused. For the example the growth gives 1.21 times the exact rate at a coupling of 6.4. From 6.5 on the levels have the rate, 0.95 to 0.97 times the exact one up to 8.25, with a =rate_error= of 0.7 to 1.0, and 8.5 is refused. All of these rows have a =warning=.
-- *A temperature clearly below the crossover, or a weak coupling.* At a higher temperature the row is refused, unless the coupling is so weak that the golden rule holds. For the rate of a dividing surface =action_margin= is less than 3 just below this limit, and the rate is too large, by up to 28 %. At $\beta = 3$ the rate of the example is 1.04 times the exact one at a coupling of 1. At 2 and 3 it comes from the levels and is 0.97 times the exact one.
+- *A barrier.* The coupling lowers the barrier of the lower adiabatic surface. When hardly any is left, the rate becomes uncertain, and without one the row is refused. For the example the growth gives 1.21 times the exact rate at a coupling of 6.4. From 6.5 on the levels have the rate, 0.96 to 0.97 times the exact one up to 8.25, with a =rate_error= of 0.7 to 1.0, and 8.5 is refused. All of these rows have a =warning=.
+- *A temperature clearly below the crossover, or a weak coupling.* At a higher temperature the row is refused, unless the coupling is so weak that the golden rule holds. For the rate of a dividing surface =action_margin= is less than 3 just below this limit, and the rate is too large, by up to 28 %. At $\beta = 3$ the rate of the example is 1.04 times the exact one at a coupling of 1. At 2 and 3 it comes from the levels and is 0.98 to 0.99 times the exact one.
 
 A cold reactant needs nothing else. Its rate comes from its levels, see the section on [[*Low temperature][low temperature]].
 

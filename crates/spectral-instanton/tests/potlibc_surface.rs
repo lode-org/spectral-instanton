@@ -200,6 +200,23 @@ fn every_option_of_the_rate_takes_a_named_surface() {
     }
 }
 
+/// The Hessians on the points of an orbit do not settle on this surface.
+#[test]
+fn the_direct_determinant_follows_an_interpolated_one_that_gives_no_rate() {
+    let direct = &rows(&barrier("ripples"))[1];
+    let found = &rows(&barrier_with("ripples", "determinant = \"interpolated\""))[1];
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["ln_kappa"], direct["ln_kappa"]);
+    assert!(direct["evaluations"].get("determinant_fallback").is_none());
+    let reason = (found["evaluations"]["determinant_fallback"].as_str()).expect("reason");
+    let warning = found["warning"].as_str().expect("warning");
+    assert!(warning.contains(reason), "{warning}");
+    assert!(
+        warning.contains("taken directly from the surface"),
+        "{warning}"
+    );
+}
+
 /// The integral has the first word on an orbit with a second negative mode.
 /// Where it gives no rate, the search for an orbit of index one follows.
 #[test]

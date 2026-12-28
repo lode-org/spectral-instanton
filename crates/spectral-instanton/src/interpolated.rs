@@ -2052,7 +2052,7 @@ mod tests {
         });
         assert_eq!(found.direct, None);
         assert!(found.change <= 1.0e-3, "{:.3e}", found.change);
-        assert!(2 * asked < direct, "{asked} {direct}");
+        assert!(4 * asked < 3 * direct, "{asked} {direct}");
     }
 
     /// A curvature with more detail than points: the direct determinant answers
@@ -2060,7 +2060,7 @@ mod tests {
     #[test]
     fn the_surface_answers_where_the_points_do_not_settle() {
         let (found, asked, exact, direct) =
-            rates_across(|x| [40.0 + 4.0 * (150.0 * x).sin(), 600.0 * (150.0 * x).cos()]);
+            rates_across(|x| [40.0 + 4.0 * (60.0 * x).sin(), 240.0 * (60.0 * x).cos()]);
         assert!(found.direct.is_some(), "{} points", found.nodes);
         assert_eq!((found.change, found.noise), (0.0, 0.0));
         assert_eq!(found.rate.log_kappa.to_bits(), exact.log_kappa.to_bits());

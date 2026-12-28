@@ -90,6 +90,10 @@ const PATH_HESSIANS: PathCurvatureOptions = PathCurvatureOptions {
 };
 /// Smallest tolerance of a path on surfaces of an engine.
 const ENGINE_TOLERANCE: f64 = 2e-4;
+/// Residual to which a path on surfaces of an engine goes on where their noise allows it. The
+/// tolerance leaves enough force along a soft direction to change the fluctuations about a cold
+/// path, and the error of the rate does not see this change.
+pub(super) const PATH_GOAL: f64 = 1e-6;
 /// Largest displacement of an atom between the hop and a turning point at the start, in bohr.
 const START_REACH: f64 = 0.5;
 /// The largest distance of an atom from the turning point of a path to the minimum below it, in
@@ -4204,6 +4208,7 @@ impl ThermalPaths for Channel<'_> {
             free_cartesian: true,
             extra_quad_nodes: 0,
             newton_tolerance: (GRADIENT_ERROR * beta / nodes).max(ENGINE_TOLERANCE),
+            newton_goal: Some(PATH_GOAL),
             min_split: 1e-4,
             keep_hessians: matches!(engines.noise, Ok(Some(_))),
             ..exact
@@ -4869,6 +4874,19 @@ mod tests {
         for kelvin in [20.0, 15.0, 10.0] {
             let cold = factor(kelvin);
             assert!((cold - warm).abs() < 0.02, "{kelvin}: {cold} and {warm}");
+        }
+    }
+
+    /// The rates of a search a thousand times tighter. The tolerance alone left the path so far
+    /// along a soft direction that the rate was off by twice its error, and fell as the
+    /// temperature rose.
+    #[test]
+    fn a_cold_rate_of_an_engine_does_not_depend_on_where_its_search_ends() {
+        let molecule = pyramid([LIGHT; 3], true);
+        for (kelvin, ln_rate) in [(30.0, 18.803_490), (31.0, 18.803_820)] {
+            let row = molecule.thermal_row(kelvin, 10.0 * INVERSE_CM);
+            let gap = (row.ln_rate.unwrap() - ln_rate).abs();
+            assert!(gap < 1e-3, "{kelvin}: {gap:e}");
         }
     }
 

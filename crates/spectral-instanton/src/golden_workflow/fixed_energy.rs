@@ -8,6 +8,7 @@ use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certifie
 use serde::Serialize;
 
 use super::lowest_levels::{SharpLevel, SmoothPart};
+use super::molecule::PATH_GOAL;
 use super::{
     far_from_exact, joined, no_number, on_a_fine_mesh, path_on, within, ChannelRecord, Lines,
     ThermalPaths, FINE_ENOUGH, KCAL_MOL, WRONG,
@@ -42,11 +43,6 @@ const NEAR: f64 = 1.3;
 
 /// Scatter of the levels from which on a row has a warning.
 const DOUBTFUL_SCATTER: f64 = 0.05;
-
-/// Residual of the thermal paths of an energy, where the noise of the forces allows it. What
-/// steepest descent leaves needs the fourth and fifth derivatives of `ln(k Z)` over a short
-/// range of temperatures, and those enlarge the scatter that the solver leaves from path to path.
-const PATH_GOAL: f64 = 1e-6;
 
 /// One energy. The numbers of the instanton are absent from a refused row, and those of the
 /// exact result stay.
@@ -658,6 +654,9 @@ pub(super) fn flux(
         let of_hessians = Cell::new(0.0_f64);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
             let options = model.options(beta);
+            // What steepest descent leaves needs the fourth and fifth derivatives of `ln(k Z)`
+            // over a short range of temperatures, and those enlarge the scatter that the solver
+            // leaves from path to path.
             let options = LobattoGoldenOptions {
                 reactant_check: ReactantCheck::NoReactant,
                 max_iterations: options.max_iterations.min(steps),

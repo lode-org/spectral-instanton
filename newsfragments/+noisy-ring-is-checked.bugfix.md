@@ -1,0 +1,1 @@
+`[internal_rotation]` checks a ring that it finds in noisy forces like any other. A ring that shrinks to a point, or that has one more unstable mode, is refused. Where noise had ended its search, it was taken into the integral.

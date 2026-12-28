@@ -1235,7 +1235,7 @@ fn norm(v: &[f64]) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{ColdOptions, PesDeriv};
 
@@ -1243,7 +1243,7 @@ mod tests {
     /// force that jumps where `n·(r − at) = s` changes its sign, by `jump` at
     /// `at` and by `jump · (1 + growth · u)` at the distance `u` from there. The
     /// curvature across the crease is smooth.
-    struct BentBarrier {
+    pub(crate) struct BentBarrier {
         jump: f64,
         growth: f64,
         at: [f64; 2],
@@ -1260,7 +1260,7 @@ mod tests {
         const C: f64 = 0.3;
         const REACH: f64 = 1.5;
 
-        fn new(jump: f64, at: [f64; 2], normal: [f64; 2]) -> Self {
+        pub(crate) fn new(jump: f64, at: [f64; 2], normal: [f64; 2]) -> Self {
             Self {
                 jump,
                 growth: 0.0,
@@ -1330,7 +1330,7 @@ mod tests {
             hessian
         }
 
-        fn saddle(&self) -> [f64; 3] {
+        pub(crate) fn saddle(&self) -> [f64; 3] {
             let mut r = [0.0, self.ridge, 0.0];
             for _ in 0..50 {
                 let g = self.energy_and_gradient(&r).1;
@@ -1378,7 +1378,7 @@ mod tests {
         }
     }
 
-    const MASSES: [f64; 3] = [20.0 * 1822.888486; 3];
+    pub(crate) const MASSES: [f64; 3] = [20.0 * 1822.888486; 3];
     /// `β` of 26 K, half of the crossover temperature.
     const BETA: f64 = 1.0 / (crate::spectral::KB_DEFAULT * 26.0);
 

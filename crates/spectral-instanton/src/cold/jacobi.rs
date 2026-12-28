@@ -443,10 +443,10 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// the doubled basis must move neither the residual nor `∂W/∂λ` by more
     /// than the target, or Newton resumes on it at the tightened `tol/√N`.
     /// Where the force jumps, the doubled basis must hardly move the orbit
-    /// instead: see [`doubling_moves_orbit`]. `shift_before` is the shift of the
-    /// last rejected doubling, with the basis that it led to. A later solve that
-    /// starts with that basis takes it over, or it would double once more to
-    /// learn that the force jumps.
+    /// instead: see [`Machine::doubling_moves_orbit`]. `shift_before` is the
+    /// shift of the last rejected doubling, with the basis that it led to. A
+    /// later solve that starts with that basis takes it over, or it would double
+    /// once more to learn that the force jumps.
     fn solve_energy(
         &mut self,
         start: Point,

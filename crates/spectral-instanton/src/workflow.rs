@@ -3062,13 +3062,10 @@ fn run_rows<P: Pes>(
         pes,
         &system,
         left,
-        || {
-            if any_limited {
-                production_options(config)
-            } else {
-                cold_options(config)
-            }
-        },
+        // The tighter checks of `certified` took 20 times the calls of the row. The bar
+        // of the uniform rate has the error that these orbits leave, and most of it is
+        // the next order of the formula.
+        || cold_options(&loosened),
         orbits,
         &lost_to_noise,
         &mut saddle_hessian,

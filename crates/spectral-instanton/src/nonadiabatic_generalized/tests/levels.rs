@@ -18,6 +18,13 @@ fn rate(model: &dyn GeneralizedNaModel, beta: f64, coupling: f64) -> Generalized
     any_coupling_na_rate(model, beta, coupling, &GeneralizedLobattoOptions::default()).unwrap()
 }
 
+/// The sum over the levels at any coupling, also where [`any_coupling_na_rate`] refuses it.
+fn alone(model: &dyn GeneralizedNaModel, beta: f64, coupling: f64) -> GeneralizedNaRate {
+    let system = Reduced::new(model, beta, coupling).unwrap();
+    let sum = level_sum(&system, &graded().unwrap()).unwrap();
+    sum.rate(&system, None).unwrap()
+}
+
 /// The integral over the energy of the path was 0.73 times the exact rate.
 #[test]
 fn a_cold_double_well_has_its_exact_rate() {
@@ -42,7 +49,7 @@ fn the_levels_below_the_edge_of_an_open_reactant_count() {
         ..ZarotiadisDoubleHarmonic::paper_default()
     };
     for coupling in [3.0, 6.0] {
-        let found = rate(&model, beta, coupling);
+        let found = alone(&model, beta, coupling);
         let options = ExactFluxSideOptions::default();
         let exact = projected_two_channel_flux_side_rate(&model, coupling, &options).unwrap();
         let ratio = found.rate_zr / exact.rate_zr;
@@ -84,7 +91,7 @@ fn a_well_with_a_low_barrier_has_its_exact_rate() {
         x0: 4.535299400510056,
         ..double_well(beta)
     };
-    let found = rate(&model, beta, coupling);
+    let found = alone(&model, beta, coupling);
     let ratio = found.rate_zr / projected;
     assert!((ratio - 1.0).abs() < 0.05, "{ratio}");
     assert!(
@@ -92,6 +99,68 @@ fn a_well_with_a_low_barrier_has_its_exact_rate() {
         "{ratio}: {found:?}"
     );
     assert_eq!(found.way(), RateWay::Levels);
+}
+
+/// The wells of the model, or a product that lies `lower` or is steeper by `stretch`.
+struct AlmostEqual {
+    wells: ZarotiadisDoubleHarmonic,
+    lower: f64,
+    stretch: f64,
+}
+
+impl GeneralizedNaModel for AlmostEqual {
+    fn v0_jet(&self, x: f64) -> (f64, f64, f64) {
+        self.wells.v0_jet(x)
+    }
+
+    fn v1_jet(&self, x: f64) -> (f64, f64, f64) {
+        let (v, dv, ddv) = self.wells.v1_jet(x);
+        let force = (1.0 + self.stretch).powi(2);
+        (force * v - self.lower, force * dv, force * ddv)
+    }
+
+    fn mass(&self) -> f64 {
+        self.wells.mass()
+    }
+
+    fn hbar(&self) -> f64 {
+        self.wells.hbar()
+    }
+
+    fn x_reactant_guess(&self) -> f64 {
+        self.wells.x_reactant_guess()
+    }
+
+    fn x_product_guess(&self) -> f64 {
+        self.wells.x_product_guess()
+    }
+}
+
+/// Equal wells keep the sum over the levels above [`LARGEST_LEVEL_COUPLING`]. An offset of 0.01
+/// quanta or a frequency that is 1 % higher is enough to lose it, and the model has no other rate
+/// here.
+#[test]
+fn only_equal_wells_have_the_sum_over_the_levels_at_a_strong_coupling() {
+    let wells = ZarotiadisDoubleHarmonic::paper_default();
+    let options = GeneralizedLobattoOptions::default();
+    assert_eq!(rate(&wells, 6.0, 6.8).way(), RateWay::Levels);
+    for (lower, stretch) in [(0.01, 0.0), (0.0, 0.01)] {
+        let model = AlmostEqual {
+            wells,
+            lower,
+            stretch,
+        };
+        assert_eq!(rate(&model, 8.0, 1.9).way(), RateWay::Levels);
+        let error = any_coupling_na_rate(&model, 6.0, 6.8, &options).unwrap_err();
+        assert!(
+            matches!(error, GeneralizedNaRefusal::StrongLevels { .. }),
+            "{error}"
+        );
+        let reason = error.to_string();
+        for part in ["is 6.80 vibrational quanta", "above 2.0"] {
+            assert!(reason.contains(part), "{reason}");
+        }
+    }
 }
 
 /// A given position of the surface asks for the rate of this surface.

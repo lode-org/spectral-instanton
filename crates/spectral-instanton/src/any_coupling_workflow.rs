@@ -503,6 +503,7 @@ fn solver_refusal(refused: &GeneralizedNaRefusal) -> Refusal {
         GeneralizedNaRefusal::TimeIntegral { .. } => "time-integral",
         GeneralizedNaRefusal::TimeSpread { .. } => "time-spread",
         GeneralizedNaRefusal::StrongCoupling { .. } => "strong-coupling",
+        GeneralizedNaRefusal::StrongLevels { .. } => "strong-levels",
         GeneralizedNaRefusal::Cancelled { .. } => "cancelled",
         GeneralizedNaRefusal::Mesh { .. } => "mesh",
         GeneralizedNaRefusal::Unresolved { .. } => "unresolved",
@@ -830,7 +831,7 @@ fn rate_method(rate: &GeneralizedNaRate) -> &'static str {
 }
 
 fn unresolved_branches(found: &Result<GeneralizedNaRate, GeneralizedNaRefusal>) -> Option<usize> {
-    let refused = match found {
+    let refused = match found.as_ref().map_err(GeneralizedNaRefusal::of_the_path) {
         Ok(rate) if rate.path_refusal.is_some() => return None,
         Ok(rate) => &rate.refused,
         Err(GeneralizedNaRefusal::Unresolved { refused, .. }) => refused,
@@ -962,7 +963,7 @@ fn row(
     // Its formula has the same Gaussian without an end.
     let refused = match &found {
         Ok(rate) => rate.path_refusal.as_deref(),
-        Err(refused) => Some(refused),
+        Err(refused) => Some(refused.of_the_path()),
     };
     let undamped = matches!(refused, Some(GeneralizedNaRefusal::NoDecay { .. }));
     AnyCouplingRecord {

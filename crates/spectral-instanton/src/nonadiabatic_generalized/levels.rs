@@ -29,7 +29,10 @@
 
 use super::growth::{graded, half_gaps, lowered, path_rate, Barrier, PathRate, CLOSE_ENERGY_RATIO};
 use super::model::{GeneralizedNaModel, Reduced};
-use super::{GeneralizedLobattoOptions, GeneralizedNaRate, GeneralizedNaRefusal, LEAST_ENERGY_RATIO};
+use super::{
+    GeneralizedLobattoOptions, GeneralizedNaRate, GeneralizedNaRefusal, LARGEST_LEVEL_COUPLING,
+    RateWay, LEAST_ENERGY_RATIO,
+};
 
 /// Distances between the points of the meshes in units of `sqrt(hbar / (m omega))`. The error of
 /// the finite differences is of second order, and two meshes give its limit.
@@ -87,6 +90,11 @@ pub(super) struct LevelSum {
     pub(super) uncertain: f64,
     /// Number of levels with an equal share that the sum stands for.
     pub(super) number: f64,
+    /// Coupling in vibrational quanta of the reactant.
+    pub(super) quanta: f64,
+    /// Whether the two wells are open and mirror images of each other. The sum over their levels
+    /// was tested up to 9 quanta.
+    equal_wells: bool,
     /// Relative error by the lowered wells of an open reactant.
     pub(super) lowering_error: f64,
     /// Relative change of the rate from the last mesh to the limit.
@@ -332,6 +340,8 @@ impl<'a> Range<'a> {
             growth: rate / golden,
             uncertain: uncertain / rate,
             number: rate * rate / squares,
+            quanta: system.coupling / self.quantum,
+            equal_wells: self.open && system.model.is_symmetric(),
             lowering_error: self.lowering_error(),
             mesh_error: 0.0,
         })
@@ -351,7 +361,8 @@ impl<'a> Range<'a> {
 ///   energy of less than [`LEAST_ENERGY_RATIO`] above both the reactant and the product. An
 ///   integral over its energy is 0.6 to 1.4 times this sum there. It also replaces a growth over a
 ///   low barrier at any energy, and stands in for paths without a rate where its own estimated
-///   error is below 1.
+///   error is below 1. Above [`LARGEST_LEVEL_COUPLING`] it does none of these unless the wells are
+///   open and equal, and only the rate of a dividing surface stays in its place.
 ///
 /// Close to the limits between them two ways are computed, and their difference is
 /// [`GeneralizedNaRate::other_change`]. A given position of the dividing surface always has the
@@ -359,7 +370,9 @@ impl<'a> Range<'a> {
 ///
 /// # Errors
 ///
-/// As for [`super::lobatto_generalized_na_rate`], when no other way holds either.
+/// As for [`super::lobatto_generalized_na_rate`], when no other way holds either, and
+/// [`GeneralizedNaRefusal::StrongLevels`] where only the strength of the coupling keeps the levels
+/// from it.
 pub fn any_coupling_na_rate(
     model: &dyn GeneralizedNaModel,
     beta: f64,
@@ -392,6 +405,12 @@ pub fn any_coupling_na_rate(
                 path.compare(&levels);
                 return Ok(path);
             }
+            if sum.is_too_strong() {
+                return match path.way() {
+                    RateWay::Surface => Ok(path),
+                    _ => Err(sum.refusal(None)),
+                };
+            }
             if energy >= CLOSE_ENERGY_RATIO[0] && uncertain <= CLOSE_LOW_BARRIER[1] {
                 levels.compare(&path);
             }
@@ -402,6 +421,9 @@ pub fn any_coupling_na_rate(
             let Some(mut rate) = holds.then(|| sum.rate(&system, None)).flatten() else {
                 return Err(refusal);
             };
+            if sum.is_too_strong() {
+                return Err(sum.refusal(Some(refusal)));
+            }
             rate.path_refusal = Some(Box::new(refusal));
             Ok(rate)
         }
@@ -409,6 +431,18 @@ pub fn any_coupling_na_rate(
 }
 
 impl LevelSum {
+    /// Whether the second order of the coupling is too little for the energies and widths.
+    fn is_too_strong(&self) -> bool {
+        self.quanta > LARGEST_LEVEL_COUPLING && !self.equal_wells
+    }
+
+    fn refusal(&self, path: Option<GeneralizedNaRefusal>) -> GeneralizedNaRefusal {
+        GeneralizedNaRefusal::StrongLevels {
+            quanta: self.quanta,
+            path: path.map(Box::new),
+        }
+    }
+
     /// Estimated relative error without that of the mesh.
     fn error(&self) -> f64 {
         (UNCERTAIN_ERROR * self.uncertain).min(LARGEST_UNCERTAIN_ERROR)
@@ -418,7 +452,7 @@ impl LevelSum {
     }
 
     /// The sum as a rate, with what is known of the `path` that it replaces.
-    fn rate(
+    pub(super) fn rate(
         &self,
         system: &Reduced,
         path: Option<&GeneralizedNaRate>,

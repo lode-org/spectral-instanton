@@ -116,7 +116,7 @@ pub(super) struct Well {
 /// crossing of the diabatic potentials, where the dividing surface has its centre.
 #[derive(Clone, Copy)]
 pub(super) struct Reduced<'a> {
-    model: &'a dyn GeneralizedNaModel,
+    pub(super) model: &'a dyn GeneralizedNaModel,
     beta: f64,
     /// Length unit in the units of the model.
     pub(super) length: f64,

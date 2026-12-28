@@ -1875,6 +1875,23 @@ impl Molecule {
         Some(exact_sum_f64(&rates) / exact_sum_f64(&exact))
     }
 
+    /// Rate of all crossings over that of those which the minimum has for certain. Isotopes have
+    /// rates of their own, so this is not the ratio of the counts. Infinite when only the others
+    /// have an open product.
+    fn excess_of_symmetry(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> f64 {
+        let channels = solved.iter().flatten().zip(&self.crossings.kinds);
+        let open: Vec<(f64, &EquivalentCrossings)> = channels
+            .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?.log, kind)))
+            .collect();
+        let largest = open.iter().fold(f64::MIN, |most, (log, _)| most.max(*log));
+        let rate = |count: fn(&EquivalentCrossings) -> usize| {
+            let rates = open.iter();
+            let rates = rates.map(|(log, kind)| count(kind) as f64 * exp_certified(log - largest));
+            exact_sum_f64(&rates.collect::<Vec<_>>())
+        };
+        rate(|kind| kind.count) / rate(|kind| kind.certain)
+    }
+
     /// What makes the rate of a row less certain than its status says.
     fn warning(
         &self,
@@ -2029,22 +2046,29 @@ impl Molecule {
                 ));
             }
         }
-        if let Some(minimum) = self.crossings.undecided_minimum {
-            let doubt = if minimum.energy.is_finite() {
+        if let Some(energy) = self.crossings.undecided_minimum {
+            let doubt = if energy.is_finite() {
                 format!(
                     "an image of the minimum is {:.1} kcal/mol higher on its harmonic surface and \
                      counts as the same one",
-                    minimum.energy / KCAL_MOL
+                    energy / KCAL_MOL
                 )
             } else {
                 "the structure in the file of the minimum is symmetric and counts as such, but the \
                  minimum of its harmonic surface is not"
                     .to_string()
             };
-            warnings.push(format!(
-                "{doubt}: if the minimum is not symmetric, the rate is up to {:.0} times too large",
-                minimum.excess.ceil()
-            ));
+            let excess = self.excess_of_symmetry(solved);
+            let error = if excess.is_finite() {
+                // Rounded up, but not for the rounding error of the sums.
+                let excess = (10.0 * excess - 1e-6).ceil() / 10.0;
+                format!("the rate is up to {excess} times too large")
+            } else {
+                "the molecule may have no rate, because the crossings that are left have a closed \
+                 product"
+                    .to_string()
+            };
+            warnings.push(format!("{doubt}: if the minimum is not symmetric, {error}"));
         }
         joined(warnings)
     }
@@ -4442,6 +4466,44 @@ mod tests {
         assert!(warning.contains("an image of the minimum is"), "{warning}");
         assert!(warning.contains("up to 3 times too large"), "{warning}");
         assert_eq!(row(0.1), (1, None));
+    }
+
+    /// The deuterium atom is on the long bond, so only the crossing where it leaves is certain. The
+    /// light atoms are faster: the rate falls by more than the count.
+    #[test]
+    fn the_warning_of_a_minimum_in_doubt_has_the_rates_of_the_isotopes() {
+        let mut minimum = shipped("minimum");
+        minimum.coordinates_bohr[3] += 0.05;
+        let [reactant, product] = ["reactant", "product"].map(shipped);
+        let at_minimum = (
+            minimum.elements.clone(),
+            minimum.coordinates_bohr.clone(),
+            State::of_point(minimum),
+        );
+        let at_crossing = (
+            reactant.elements.clone(),
+            reactant.coordinates_bohr.clone(),
+            [reactant, product].map(State::of_point),
+        );
+        let masses = [14.003_074, HEAVY, LIGHT, LIGHT];
+        let molecule = Molecule::new(&masses, at_minimum, at_crossing, None).unwrap();
+        let counts: Vec<_> = (molecule.crossings.kinds.iter())
+            .map(|kind| (kind.masses[1], kind.count, kind.certain))
+            .collect();
+        assert_eq!(counts, [(HEAVY, 1, 1), (LIGHT, 2, 0)]);
+        let row = molecule.thermal_row(600.0, 1e-4);
+        let certain = row.channels.unwrap()[0].rate_per_s.unwrap();
+        let excess = row.rate_per_s.unwrap() / certain;
+        assert!(excess > 3.1, "{excess}");
+        let warning = row.warning.unwrap();
+        let (_, factor) = warning
+            .split_once("not symmetric, the rate is up to ")
+            .unwrap();
+        let factor: f64 = factor.split_once(' ').unwrap().0.parse().unwrap();
+        assert!(
+            (0.0..=0.1).contains(&(factor - excess)),
+            "{warning} {excess}"
+        );
     }
 
     /// One bond is stretched in the structure of the file, in the minimum of its harmonic surface

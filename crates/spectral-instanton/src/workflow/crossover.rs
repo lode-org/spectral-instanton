@@ -533,12 +533,12 @@ pub(super) fn add_uniform<P: Pes>(
             };
             if has_orbit && (ratio >= CrossoverFamily::OWN_ORBIT_FROM || rate.is_err()) {
                 // Products stay off the orbit until the formula is chosen. The
-                // energies and the force jump are already known.
-                let known = row.stopping_bar.energies.unwrap_or(0.0) + jump;
+                // force jump is already known, and the bar of the orbit has the
+                // error of the energies.
                 let (alone, spent) = counted(pes, monitor, |pes| {
                     let orbit = match orbit {
                         Some(mut orbit) => {
-                            orbit.bar += known;
+                            orbit.bar += jump;
                             orbit
                         }
                         None => cold_ln_kappa_with_options(pes, system, beta, options())?,

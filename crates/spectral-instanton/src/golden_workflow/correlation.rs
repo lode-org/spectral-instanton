@@ -16,6 +16,8 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified}
 use crate::error::SiError;
 use crate::linalg;
 
+mod paths;
+
 /// Periods of the slowest vibration over which the function can come back, as for a bath.
 const PERIODS: usize = 12;
 /// Most times at which the function is taken to see whether it comes back.
@@ -37,8 +39,10 @@ const SLOW: f64 = 0.1;
 const FLAT: f64 = 1e-5;
 /// Strides over half the time in the search for the line where the function is smallest.
 const STRIDES: f64 = 8.0;
-/// Most strides of this search, to eight times the whole time.
-const MOST_STRIDES: u32 = 128;
+/// Growth of these strides. Each one is the first and a sixteenth of the way before it.
+const GROWTH: f64 = 1.0 + 1.0 / 16.0;
+/// Most strides of this search, to 2000 times the whole time.
+const MOST_STRIDES: i32 = 128;
 
 /// Halvings of the time in the search for the smallest value on the real axis.
 const SMALLEST: usize = 60;
@@ -390,67 +394,14 @@ impl Correlation {
         // The logarithm of `C` is convex at every scale of the action, so the gap has one zero.
         let before = |s: f64| self.hop(s).is_ok_and(|hop| self.gap(&hop) > 0.0);
         let time = bisect(low, high, before);
-        let hop = self.hop(time).ok()?;
-        let n = hop.len();
-        let row = |k: usize| exact_dot_f64(&self.directions[k * n..(k + 1) * n], &hop);
-        Some((time, (0..n).map(row).collect()))
-    }
-
-    /// The point where the path at the product time `s` changes from one surface to the other,
-    /// in the vibrations of the reactant.
-    fn hop(&self, s: f64) -> Result<Vec<f64>, SiError> {
-        let n = self.states[0].slopes.len();
-        let mut sums = vec![0.0; n * n];
-        let mut force = vec![0.0; n];
-        for (state, (vibrations, time)) in self.states.iter().zip([self.beta - s, s]).enumerate() {
-            let modes = vibrations.frequencies.iter().zip(&vibrations.slopes);
-            for (k, (w, slope)) in modes.enumerate() {
-                let mode = Propagator::new(*w, c64::new(time, 0.0));
-                let pull = (*w * *w * mode.pull).re;
-                let shift = -(mode.pull * *slope).re;
-                let share = |i: usize| match state {
-                    0 => f64::from(u8::from(i == k)),
-                    _ => self.turn[i * n + k],
-                };
-                for i in 0..n {
-                    force[i] += shift * share(i);
-                    for j in 0..n {
-                        sums[i * n + j] += pull * share(i) * share(j);
-                    }
-                }
-            }
-        }
-        linalg::solve(&sums, n, &force)
+        Some((time, self.place(&self.hop(time).ok()?)))
     }
 
     /// Energy by which the product has to be higher for a path at the product time `s`, and
     /// the hopping point of this path in the coordinates of the surfaces.
     pub fn lift_to(&self, s: f64) -> Result<(f64, Vec<f64>), SiError> {
         let hop = self.hop(s)?;
-        let n = hop.len();
-        let row = |k: usize| exact_dot_f64(&self.directions[k * n..(k + 1) * n], &hop);
-        Ok((-self.gap(&hop), (0..n).map(row).collect()))
-    }
-
-    /// Energy of the product minus that of the reactant at a point in the vibrations of the
-    /// reactant.
-    fn gap(&self, point: &[f64]) -> f64 {
-        let n = point.len();
-        let energy = |state: usize, place: &dyn Fn(usize) -> f64| {
-            let Vibrations {
-                frequencies,
-                slopes,
-                energy,
-            } = &self.states[state];
-            let modes = frequencies.iter().zip(slopes).enumerate();
-            let parts = modes.map(|(k, (w, g))| {
-                let at = place(k);
-                0.5 * (*w * *w).re * at * at + g * at
-            });
-            energy + parts.sum::<f64>()
-        };
-        let turned = |k: usize| (0..n).map(|i| self.turn[i * n + k] * point[i]).sum();
-        energy(1, &turned) - energy(0, &|k| point[k])
+        Ok((-self.gap(&hop), self.place(&hop)))
     }
 
     /// `None` as for [`Self::log_start`], or where the function does not fall along the line.
@@ -594,9 +545,9 @@ impl Correlation {
         let stride = -half.copysign(rise(half)?) / STRIDES;
         let falls = |s: f64| rise(s).is_some_and(|rise| rise * stride < 0.0);
         // The function also rises towards the singularity where the trace stops to converge.
-        let mut places = (1..=MOST_STRIDES).map(|k| half + f64::from(k) * stride);
-        let behind = places.find(|s| !falls(*s))?;
-        self.behaviour(bisect(behind - stride, behind, falls))?
+        let place = |k: i32| half + stride * (GROWTH.powi(k) - 1.0) / (GROWTH - 1.0);
+        let behind = (1..=MOST_STRIDES).find(|k| !falls(place(*k)))?;
+        self.behaviour(bisect(place(behind - 1), place(behind), falls))?
             .returned
     }
 
@@ -776,13 +727,13 @@ pub(super) type Surface = (f64, Vec<f64>, Vec<f64>);
 /// Both surfaces without the downward vibrations of the product, or `None` when these stay.
 ///
 /// On a harmonic surface such a vibration takes the molecule away for good, and nothing comes
-/// back. Where the molecule has a force along one of them, it does fall apart that way, and all
-/// of them stay. Without a force they are bends that the molecule holds further out, and the
-/// other vibrations then bring it back to the crossing. There is a force when the top along the
-/// vibration is more than half a quantum above the crossing.
+/// back. A product that holds the molecule further out brings it back to the crossing.
 ///
-/// `asked` says that the product itself is asked whether it holds the molecule. Where it cannot
-/// be, a product that has most of its force along the downward vibrations falls apart too.
+/// `asked` says that the product itself is asked whether it holds the molecule. All downward
+/// vibrations are left out then, also those with a force, and nothing may be left. Where it
+/// cannot be asked, it falls apart when the molecule has a force along one of them, or most of
+/// its force along all of them, and then they stay. There is a force when the top along the
+/// vibration is more than half a quantum above the crossing.
 pub(super) fn without_free_bends(
     surfaces: [(f64, &[f64], &[f64]); 2],
     asked: bool,
@@ -795,8 +746,9 @@ pub(super) fn without_free_bends(
     let has_force = |k: usize| force(k) > (-curvatures[k]).powf(1.5);
     let (downward, kept): (Vec<usize>, Vec<usize>) = (0..n).partition(|k| curvatures[*k] < 0.0);
     let along: f64 = downward.iter().map(|k| force(*k)).sum();
-    let falls = !asked && along > 0.5 * exact_dot_f64(gradient, gradient);
-    if downward.is_empty() || kept.is_empty() || falls || downward.into_iter().any(has_force) {
+    let most = along > 0.5 * exact_dot_f64(gradient, gradient);
+    let falls = kept.is_empty() || most || downward.iter().any(|k| has_force(*k));
+    if downward.is_empty() || (falls && !asked) {
         return Ok(None);
     }
     let kept: Vec<Vec<f64>> = kept.into_iter().map(mode).collect();
@@ -992,7 +944,7 @@ mod tests {
     fn the_return_is_found_wherever_the_path_has_its_time() {
         let curvature = 0.01_f64.powi(2);
         let hessian = [curvature, 0.0, 0.0, curvature];
-        for f in [-3.3_f64, -0.3, 0.0005, 0.4, 0.9995, 1.3, 4.3] {
+        for f in [-40.0_f64, -3.3, -0.3, 0.0005, 0.4, 0.9995, 1.3, 4.3, 41.0] {
             let force: f64 = 0.02;
             let slopes = [[force, 0.0], [force * (1.0 - 1.0 / f), 0.0]];
             let scale = force / slopes[1][0].abs().max(force);
@@ -1008,9 +960,10 @@ mod tests {
     }
 
     /// The top along the downward vibration is `g^2 / 2 w^2` above the crossing, and half a
-    /// quantum is `w / 2`. One vibration with a force keeps all of them.
+    /// quantum is `w / 2`. One vibration with a force keeps all of them, unless the product
+    /// itself is asked.
     #[test]
-    fn a_downward_vibration_with_a_force_stays_and_keeps_the_others() {
+    fn a_downward_vibration_with_a_force_stays_where_the_product_cannot_be_asked() {
         let frequency: f64 = 0.003;
         let limit = frequency.powf(1.5);
         let down = -frequency * frequency;
@@ -1020,10 +973,10 @@ mod tests {
             let surface = (0.0, &slope[..], &hessian[..]);
             without_free_bends([surface; 2], asked).unwrap()
         };
-        for asked in [false, true] {
-            assert!(left_out(1e-3, 1.01 * limit, asked).is_none());
-            let [_, (_, slope, _)] = left_out(1e-3, 0.99 * limit, asked).unwrap();
-            assert_eq!(slope.len(), 1);
+        assert!(left_out(1e-3, 1.01 * limit, false).is_none());
+        for (force, asked) in [(0.99, false), (0.99, true), (1.01, true), (9.0, true)] {
+            let [_, (_, slope, _)] = left_out(1e-3, force * limit, asked).unwrap();
+            assert_eq!(slope.len(), 1, "{force}");
         }
         let weak = 0.5 * limit;
         assert!(left_out(0.9 * weak, weak, false).is_none());

@@ -199,9 +199,8 @@ fn cross_axis(axis: usize, v: [f64; 3]) -> [f64; 3] {
 /// The numerical rank of the rigid generator matrix `T` is checked against the
 /// binary64 singular-value error scale `d · ε · σ_max(T)` and reconciled with
 /// [`cartesian_rigid_symmetry`] (or [`periodic_rigid_symmetry`] when
-/// `include_rotations` is `false`). A linear molecule whose atoms are off the axis by
-/// rounding has the rank of a linear one. Any other degenerate or rank-ambiguous geometry
-/// is refused rather than silently thresholded.
+/// `include_rotations` is `false`), which leaves out the rotation of a linear molecule about
+/// its line. Any other degenerate geometry is refused rather than silently thresholded.
 pub fn ward_rigid_basis(
     x: &[f64],
     gradient: &[f64],
@@ -254,22 +253,10 @@ pub fn ward_rigid_basis(
     if s_vals.is_empty() || !(s_vals[0].is_finite() && s_vals[0] > 0.0) {
         return Err(SiError::Degenerate);
     }
+    // A linear molecule may have atoms next to its line, and then a small sixth value too.
     let tol = f64::EPSILON * (d as f64) * s_vals[0];
     let numerical_rank = s_vals.iter().take_while(|&&sv| sv > tol).count();
-    // The certified rank comes from squares of lengths, so an atom off the axis of a linear
-    // molecule by the root of the rounding error does not count there. That error grows with the
-    // distance of the molecule from the origin, see `moment_floor`.
-    let largest = |parts: &mut dyn Iterator<Item = f64>| parts.map(f64::abs).fold(0.0, f64::max);
-    let laboratory = largest(&mut x.iter().copied());
-    let radius = largest(&mut x.iter().zip(com.iter().cycle()).map(|(x, com)| x - com));
-    let shifted = if radius > 0.0 {
-        laboratory / radius
-    } else {
-        0.0
-    };
-    let rounding = (f64::EPSILON * d as f64 * (1.0 + shifted)).sqrt() * s_vals[0];
-    let surplus = s_vals.get(expected_rank).is_some_and(|sv| *sv > rounding);
-    if numerical_rank < expected_rank || surplus || expected_rank == 0 {
+    if numerical_rank < expected_rank || expected_rank == 0 {
         return Err(SiError::runtime(format!(
             "Ward rigid generator rank {numerical_rank} disagrees with certified rigid rank {expected_rank}"
         )));

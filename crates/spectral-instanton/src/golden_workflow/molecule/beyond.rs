@@ -8,6 +8,7 @@
 use super::super::correlation::{Behaviour, Correlation, FreeRotation};
 use super::super::hop_time::{hop_time, reached, Lifted, Polynomial};
 use super::*;
+use crate::spectral::inertia_tensor;
 
 /// Hessians of an engine along a path at another time. It needs no more digits than the
 /// leading order has.
@@ -55,23 +56,19 @@ pub(super) struct Beyond {
 }
 
 impl Beyond {
-    /// The instanton alone.
-    fn unknown(calls: SurfaceCalls) -> Self {
-        Self {
-            log: 0.0,
-            error: None,
-            returned: None,
-            settled: false,
-            apart: false,
-            deviation: None,
-            lift: None,
-            calls,
-        }
-    }
-
     pub fn is_certain(&self) -> bool {
         self.error.is_some_and(|error| error < LARGE_ERROR)
     }
+}
+
+/// The instanton alone can be wrong by any factor, so it is no rate.
+pub(super) fn no_time_integral() -> NoResult {
+    NoResult::new(
+        "no-time-integral",
+        "no path at another time on the product leads to the smallest value of the whole \
+         integrand, so the integral over the time is not known, and without it the rate of the \
+         instanton can be wrong by any factor",
+    )
 }
 
 /// The integral over the time of quadratic surfaces that turn.
@@ -161,7 +158,10 @@ impl Channel<'_> {
             .flatten()
             .into_iter()
             .chain([Start::of_path(path, beta)]);
-        starts.find_map(|start| self.lifted(lift, start, beta, coupling, &options).ok())
+        starts.find_map(|start| {
+            self.lifted(lift, start, beta, coupling, &options, None)
+                .ok()
+        })
     }
 
     /// The rate beyond the instanton. A refusal says that the molecule has no rate, because it
@@ -177,7 +177,7 @@ impl Channel<'_> {
         let log_coupling = ln_certified(coupling.abs());
         let mut calls = SurfaceCalls::default();
         let Some(first) = Lifted::of_path(path, 0.0, beta, log_coupling) else {
-            return Ok(Beyond::unknown(calls));
+            return Err(no_time_integral());
         };
         let fixed = self.fixed_correlation(beta);
         // The whole integral of the surfaces themselves, where it belongs to this path.
@@ -269,14 +269,16 @@ impl Channel<'_> {
             });
         }
         let Some(found) = found else {
-            return Ok(Beyond::unknown(calls));
+            return Err(no_time_integral());
         };
         let numerical = found.error + change + left;
         let log = found.log - first.log;
         if own.is_none() {
             let error = numerical + LEFT * log.abs();
             let harmonic = || -> Option<f64> {
-                let (correlation, time) = fixed.as_ref()?;
+                // Where the product bends down, its harmonic surface takes the molecule away for
+                // good, and the product itself holds it.
+                let (correlation, time) = fixed.as_ref().filter(|_| check.held.is_none())?;
                 let one = Carried::new(correlation, *time, None)?;
                 let all = one
                     .correlation
@@ -301,13 +303,13 @@ impl Channel<'_> {
             });
         }
         let (Some(carried), Some((correlation, time))) = (carried(points), own) else {
-            return Ok(Beyond::unknown(calls));
+            return Err(no_time_integral());
         };
         // The files do not say how the second order turns, so the difference is a part of the
         // error.
         let still = Carried::new(correlation, *time, None);
         let Some((still, fixed)) = still.and_then(|still| Some((still.log()?, still))) else {
-            return Ok(Beyond::unknown(calls));
+            return Err(no_time_integral());
         };
         let rigid = log_rigid_factor(self.split.modes, self.split.log_det, beta);
         let turned = (found.log - still - rigid).abs();
@@ -371,6 +373,7 @@ impl Channel<'_> {
 
     /// The rotation with each state at the bottom of its bound vibrations.
     fn free_rotation(&self) -> Option<FreeRotation> {
+        let masses: Vec<f64> = self.masses.iter().step_by(3).copied().collect();
         let tensors = self.internal.each_ref().map(|surface| {
             let state = Principal::new(surface).ok()?;
             let mut bottom = vec![0.0; surface.gradient.len()];
@@ -382,7 +385,7 @@ impl Channel<'_> {
                     }
                 }
             }
-            Some(inertia_tensor(&self.geometry(&bottom), &self.masses))
+            Some(inertia_tensor(&self.geometry(&bottom), &masses))
         });
         let [Some(reactant), Some(product)] = tensors else {
             return None;

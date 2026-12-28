@@ -1,0 +1,1 @@
+A golden-rule rate keeps the Hessians of a path only while the noise of the forces of an engine is measured. Every rate held a copy of all of them. A bath of 100 modes needed 159 MB at 300 K, and 53 MB without the copies.

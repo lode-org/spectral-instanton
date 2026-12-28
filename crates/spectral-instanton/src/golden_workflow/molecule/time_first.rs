@@ -90,7 +90,7 @@ impl ThermalPaths for AtLift<'_> {
         let start = self.start.clone();
         let found = self
             .channel
-            .lifted(self.lift, start, beta, coupling, options);
+            .lifted(self.lift, start, beta, coupling, options, None);
         if let Err(error) = &found {
             self.failed.set(Some(error.clone()));
         }
@@ -308,8 +308,7 @@ impl Channel<'_> {
         let beta = reference.beta;
         let (lift, hop) = reference.whole.lift_to(time)?;
         let turning = |state: usize, time: f64| -> Result<Vec<f64>, SiError> {
-            let found = Principal::new(&self.internal[state])?.turning(&hop, time);
-            Ok(found.map_or_else(|| hop.clone(), |(point, _)| point))
+            Ok(Principal::new(&self.internal[state])?.turning(&hop, time).0)
         };
         let turning = [turning(0, beta - time)?, turning(1, time)?];
         let lift = lift + offset;

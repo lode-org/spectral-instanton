@@ -43,6 +43,9 @@ const FINER: u32 = 6;
 const MOST_ADDED: usize = 256;
 /// Largest phase of a function in one step.
 const PHASE_STEP: f64 = 0.12;
+/// Largest `h^2 g / 12` of the rule of Numerov on a wall. From one on the function would change its
+/// sign at every step. It is far smaller than the rest where the wall is that high.
+const STEEPEST: f64 = 0.5;
 /// `int |p| dq` behind the wall of the product where its function starts.
 const WALL: f64 = 30.0;
 /// The same up to the first sample, which has to be this much, because the wall goes on from there
@@ -891,7 +894,9 @@ impl Turned<'_> {
     fn weights(&self, energy: f64) -> Vec<f64> {
         let part = self.steps.step.powi(2) / 6.0;
         let values = self.reactant.iter();
-        values.map(|value| 1.0 - part * (value - energy)).collect()
+        values
+            .map(|value| 1.0 - (part * (value - energy)).min(STEEPEST))
+            .collect()
     }
 
     /// Number of levels below `energy`, the number of nodes of the function from the inner wall.
@@ -1080,7 +1085,8 @@ impl Turned<'_> {
     /// The product at `energy` on the steps of the reactant, normalized in energy.
     fn wave(&self, energy: f64) -> Option<Vec<f64>> {
         let (step, count) = (self.steps.step, self.product.len());
-        let gap = |value: f64| 2.0 * (value - energy);
+        let steepest = 12.0 * STEEPEST / (step * step);
+        let gap = |value: f64| (2.0 * (value - energy)).min(steepest);
         let known = self.wall.len();
         let sampled = |back: usize| match back {
             0 => self.product[0],
@@ -1532,6 +1538,22 @@ mod tests {
         let [with, without] =
             [&bond, &smooth].map(|bond| bond.level_rates(156.0).unwrap()[2].rate());
         assert!((with / without).ln().abs() > 0.1, "{with} {without}");
+    }
+
+    /// The product rises so fast at the inner end that the longer steps are too long for it there.
+    #[test]
+    fn a_steep_wall_keeps_the_sign_of_the_overlap() {
+        for (decay, highest) in [(5.0, 0.05), (6.0, 0.07), (7.0, 0.05), (8.0, 0.05)] {
+            let shape = [0.098_829_16, 1.204_403_1, 0.017_634_372, decay];
+            let narrow = [0.012_924_622, 2.069_334_5, 0.03];
+            let (bond, _) = bond_of(shape, [NONE, narrow], 1.0, highest);
+            for level in &bond.level_rates(2.0).unwrap()[1..5] {
+                assert!(
+                    level.rate_error() < 1e-2 * level.rate(),
+                    "{decay}: {level:?}"
+                );
+            }
+        }
     }
 
     /// A curve that jumps never fits its neighbours, and the search for more samples ends.

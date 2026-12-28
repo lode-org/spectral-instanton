@@ -2071,9 +2071,17 @@ impl Molecule {
                 Vec::new(),
             );
         }
-        // The integral says how far an instanton can be off.
+        // The integral says how far an instanton can be off, also when no path at another time
+        // does. It says nothing about later passes.
         let error = found.and_then(|total| match &unknown {
-            Some(unsure) => total.error.map(|own| own.max(unsure.error(total.log))),
+            Some(unsure) => {
+                let mut paths = solved.iter().flatten().flatten().map(|one| &one.path);
+                let known = paths.all(|path| path.error.total().is_some())
+                    && !total.unknown_error
+                    && !comes_back(&solved);
+                let own = total.error.or(known.then_some(0.0));
+                own.map(|own| own.max(unsure.error(total.log)))
+            }
             None => total.error,
         });
         let single = self.single(&solved);

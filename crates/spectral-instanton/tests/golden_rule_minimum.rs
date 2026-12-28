@@ -245,7 +245,9 @@ fn the_lowest_level_of_a_single_bond_has_most_of_the_thermal_rate() {
             // The vibration has one state at these temperatures.
             let rate = levels.iter().map(of_level).sum::<f64>()
                 / (2.0 * std::f64::consts::PI * 2.418_884_326_585_7e-17);
-            let part = rate / number(hot, "rate_per_s");
+            // The level has the path alone, without the integral over the time around it.
+            let of_path = number(hot, "rate_per_s") / number(hot, "integral_over_leading");
+            let part = rate / of_path;
             assert!(
                 (LARGEST_DEMAND..1.02).contains(&part),
                 "{name} at {kelvin} K: {part}"

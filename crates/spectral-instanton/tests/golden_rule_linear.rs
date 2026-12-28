@@ -163,4 +163,9 @@ fn a_linear_minimum_with_a_bent_crossing_point_is_refused_with_the_reason() {
         warning.contains("bohr in the crossing point. This is almost linear"),
         "{warning}"
     );
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("give its coordinates with six decimals"),
+        "{reason}"
+    );
 }

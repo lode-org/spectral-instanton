@@ -442,14 +442,20 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// [`Machine::correct_energy`] followed by the cold path's cosine test:
     /// the doubled basis must move neither the residual nor `∂W/∂λ` by more
     /// than the target, or Newton resumes on it at the tightened `tol/√N`.
+    /// Where the force jumps, the doubled basis must hardly move the orbit
+    /// instead: see [`doubling_moves_orbit`]. `shift_before` is the shift of the
+    /// last rejected doubling, with the basis that it led to. A later solve that
+    /// starts with that basis takes it over, or it would double once more to
+    /// learn that the force jumps.
     fn solve_energy(
         &mut self,
         start: Point,
         start_local: Local,
         energy: f64,
-        tol: f64,
-        strict: bool,
+        accuracy: Accuracy,
+        shift_before: &mut (usize, f64),
     ) -> Result<EnergySolve, SiError> {
+        let tol = accuracy.share();
         let d = self.d();
         let mut target = tol / (start.coeff.len() as f64).sqrt();
         let mut corrected = match self.correct_energy(start, start_local, energy, target)? {
@@ -475,7 +481,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 map: corrected.point.map,
                 beta_exact: corrected.point.beta_exact,
             };
-            let (fine, shift) = self.doubled(&lifted, &corrected.local, strict)?;
+            let (fine, shift) = self.doubled(&lifted, &corrected.local, accuracy.strict)?;
             let gap_shift = (jacobi_gap(&fine, lifted.beta(), energy) - corrected.gap).abs();
             if !gap_shift.is_finite() {
                 return Err(SiError::runtime(
@@ -485,6 +491,20 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             if shift <= target && gap_shift <= target {
                 return Ok(EnergySolve::Solved(corrected, doublings));
             }
+            let limit = rough_step_limit(tol);
+            let before = match *shift_before {
+                (basis, before) if basis == k_count => before,
+                _ => f64::INFINITY,
+            };
+            let added = added_residual(&fine, &corrected.local);
+            if !accuracy.strict
+                && gap_shift <= tol
+                && self.rough_doubling_holds(&fine, &added, shift, before, limit)?
+            {
+                return Ok(EnergySolve::Solved(corrected, doublings));
+            }
+            *shift_before = (k_new, shift);
+            refuse_basis_without_comparison(k_new)?;
             doublings += 1;
             target = tol / (lifted.coeff.len() as f64).sqrt();
             corrected = match self.correct_energy(lifted, fine, energy, target)? {
@@ -816,6 +836,7 @@ pub fn jacobi_orbit<P: Pes>(
     let mut quadratic: Option<f64> = None;
     let mut rungs = 0usize;
     let mut doublings = 0usize;
+    let mut shift_before = (0, f64::INFINITY);
     // The crossover orbit is the saddle, of energy zero.
     let (mut point, mut tangent, mut previous) = (point, tangent, 0.0);
     // A crossing the fixed-energy corrector rejects goes back to the branch
@@ -845,7 +866,7 @@ pub fn jacobi_orbit<P: Pes>(
             )));
         }
         let (pred, local) = predict(&mut machine, &handoff, lam_max)?;
-        match machine.solve_energy(pred, local, energy, tol, options.certify.strict)? {
+        match machine.solve_energy(pred, local, energy, plan.accuracy, &mut shift_before)? {
             EnergySolve::Solved(corrected, more) => {
                 doublings += more;
                 break *corrected;
@@ -988,6 +1009,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
         let mut march_rungs = 0usize;
         let mut march_rejected = 0usize;
         let mut doublings_total = 0usize;
+        let mut shift_before = (0, f64::INFINITY);
         let mut march_lams: Vec<f64> = Vec::new();
         // A terminal jump the fixed-energy corrector rejects goes back to the
         // continuation with the radius updated, as a rejected fixed-β
@@ -1007,7 +1029,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             march_lams.extend_from_slice(&handoff.rung_lams);
             let energy = branch_energy(&mut machine, &handoff)?;
             let (pred, local) = predict(&mut machine, &handoff, lam_target)?;
-            match machine.solve_energy(pred, local, energy, tol, options.certify.strict)? {
+            match machine.solve_energy(pred, local, energy, plan.accuracy, &mut shift_before)? {
                 EnergySolve::Solved(corrected, doublings) => {
                     doublings_total += doublings;
                     break *corrected;
@@ -1061,8 +1083,8 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
                 start,
                 start_local,
                 next_energy,
-                tol,
-                options.certify.strict,
+                plan.accuracy,
+                &mut shift_before,
             )? {
                 EnergySolve::Solved(corrected, doublings) => (*corrected, doublings),
                 EnergySolve::Rejected { .. } => break,

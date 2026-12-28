@@ -35,6 +35,7 @@ use crate::golden::DiabaticPair;
 use crate::linalg;
 use crate::outward::neg_ln_one_minus_up;
 use crate::pes::Pes;
+use crate::spectral::principal_inertia;
 use crate::ward::mass_center;
 
 const LN_2: f64 = std::f64::consts::LN_2;
@@ -61,10 +62,10 @@ pub struct DtnTwoPanelResult {
     /// `ln det G` with the moment of inertia of the whole path in place of that at the hop.
     /// Not a number where a turn of the path does not raise its action.
     pub log_det_g_rigid_path: f64,
-    /// Row-major moment of inertia of the whole path: `beta hbar` times the second derivative
-    /// of its action by the angle between its two ends, in the units of the masses. It is zero
-    /// for coordinates without rigid motions.
-    pub inertia_path: [f64; 9],
+    /// Principal moments of inertia of the whole path from the smallest one: `beta hbar` times
+    /// the second derivative of its action by the angle between its two ends, in the units of the
+    /// masses. They are zero for coordinates without rigid motions.
+    pub moments_path: [f64; 3],
     /// Number `r` of rigid motions.
     pub rigid_modes: usize,
     /// Elements of each panel after the split for the stiffest mode. Many uncoupled
@@ -272,19 +273,37 @@ fn twisted(panels: &[Panel], rigid: &Array2<f64>, beta: f64) -> Result<Array2<f6
     Ok(symmetrize(&(rigid.t().dot(&moved) - moved.t().dot(&hop))) * (0.5 * beta))
 }
 
-/// Mass-weighted turns of the atoms at `x` around the three axes through the centre of mass.
+/// Mass-weighted turns of the atoms at `x` around its principal axes, from the one with the smallest
+/// moment.
 fn turns(x: &[f64], masses: &[f64]) -> Result<Array2<f64>, SiError> {
     let centre = mass_center(x, masses)?;
-    let place = |atom: usize, axis: usize| x[3 * atom + axis] - centre[axis];
-    Ok(Array2::from_shape_fn((x.len(), 3), |(row, axis)| {
+    let axes = principal_inertia(x, masses)?.axes;
+    Ok(Array2::from_shape_fn((x.len(), 3), |(row, k)| {
         let (atom, component) = (row / 3, row % 3);
-        let size = match (3 + component - axis) % 3 {
-            0 => return 0.0,
-            1 => -place(atom, (axis + 2) % 3),
-            _ => place(atom, (axis + 1) % 3),
-        };
-        masses[row].sqrt() * size
+        let [next, last] = [1, 2].map(|step| (component + step) % 3);
+        let arm = |axis: usize| x[3 * atom + axis] - centre[axis];
+        masses[row].sqrt() * (axes[k][next] * arm(last) - axes[k][last] * arm(next))
     }))
+}
+
+/// Eigenvalues from the smallest one of a tensor about the axes of [`turns`].
+///
+/// The solver has the rounding error of the largest eigenvalue. That hides the moment of an almost
+/// linear molecule about its line, or makes it negative. The entries of the first axis are as small
+/// as this moment, so the determinant over the two other eigenvalues has it to all digits.
+fn principal_moments(tensor: &Array2<f64>) -> Result<[f64; 3], SiError> {
+    let values = linalg::eigvalsh_values(&row_major(tensor), 3)?;
+    let [line, b, c] = [0, 1, 2].map(|k| tensor[[k, k]]);
+    let [to_b, to_c, mixed] = [tensor[[0, 1]], tensor[[0, 2]], tensor[[1, 2]]];
+    let across = b * c - mixed * mixed;
+    let pull = to_b * to_b * c - 2.0 * to_b * to_c * mixed + to_c * to_c * b;
+    let smallest = (line * across - pull) / (values[1] * values[2]);
+    let resolved = values[1] > 0.0 && smallest.is_finite();
+    Ok([
+        if resolved { smallest } else { values[0] },
+        values[1],
+        values[2],
+    ])
 }
 
 /// Largest local frequency at the sampled points of one panel.
@@ -696,7 +715,7 @@ pub(super) fn path_fluctuations(
         ));
     }
     let beta = 2.0 * (durations[0] + durations[1]);
-    let (mut log_det_g_rigid_path, mut inertia_path) = (hop.log_det, [0.0; 9]);
+    let (mut log_det_g_rigid_path, mut moments_path) = (hop.log_det, [0.0; 3]);
     if hop.modes > 0 {
         let own = row_major(&twisted(&panels, &hop.rigid, beta)?);
         let logs: Vec<f64> = linalg::eigvalsh_values(&own, hop.modes)?
@@ -704,8 +723,7 @@ pub(super) fn path_fluctuations(
             .map(|value| if *value > 0.0 { value.ln() } else { f64::NAN })
             .collect();
         log_det_g_rigid_path += exact_sum_f64(&logs);
-        let inertia = row_major(&twisted(&panels, &turns(place, masses)?, beta)?);
-        inertia_path.copy_from_slice(&inertia);
+        moments_path = principal_moments(&twisted(&panels, &turns(place, masses)?, beta)?)?;
     }
     let determinant = DtnTwoPanelResult {
         log_prefactor_ratio,
@@ -715,7 +733,7 @@ pub(super) fn path_fluctuations(
         log_det_s_minus: minus.log_det,
         log_det_g_rigid_hop: hop.log_det,
         log_det_g_rigid_path,
-        inertia_path,
+        moments_path,
         rigid_modes: hop.modes,
         elements,
         degree: mesh.degree,
@@ -842,6 +860,7 @@ mod tests {
     use super::*;
     use crate::dtn_chain::sweep;
     use crate::nonadiabatic_lobatto::mesh::equal_shares;
+    use crate::state_count::tests::almost_straight_chain;
 
     /// Elements of one coordinate from the hop to the turning point, with the
     /// curvature `w` at the time from the turning point.
@@ -1064,6 +1083,21 @@ mod tests {
                     }
                     Err(error) => panic!("{omega:?} {durations:?}: {error}"),
                 }
+            }
+        }
+    }
+
+    /// The tensor of a path has the entries of its turns. About the axes of space, its rounding is
+    /// larger than the moment of the long chain about its line.
+    #[test]
+    fn an_almost_straight_path_has_its_smallest_moment() {
+        for atoms in [3, 20, 400] {
+            for from in [0.0, 128.0, 1024.0] {
+                let (x, expected) = almost_straight_chain(atoms, 2.0_f64.powi(-18), from);
+                let turns = turns(&x, &vec![12.0 * crate::AMU; x.len()]).unwrap();
+                let [smallest, ..] = principal_moments(&turns.t().dot(&turns)).unwrap();
+                let error = smallest / expected - 1.0;
+                assert!(error.abs() < 1e-7, "{atoms} {from}: {error}");
             }
         }
     }

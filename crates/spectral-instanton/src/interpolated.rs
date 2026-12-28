@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use crate::bound::publish_cold_split;
 use crate::carried::rigid_basis;
 use crate::chirp::ChirpMap;
+use crate::cold::leave::NearOrbit;
 use crate::cold::{
     CarriedFallback, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem, CountedPes,
     FoundOrbit,
@@ -53,7 +54,7 @@ use crate::error::SiError;
 use crate::node_hessians::{
     measured_at, noise_in, rigid_motions_are_free, with_noise, NodeHessians, Noise, EXACT,
 };
-use crate::orbit_hessians::{self, LastOrbit};
+use crate::orbit_hessians::{self, LastOrbit, Missed};
 use crate::pes::{Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
@@ -145,7 +146,9 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
     beta: f64,
     options: ColdOptions<'_>,
 ) -> Result<InterpolatedRate, SiError> {
-    interpolated_with_orbit(pes, system, beta, options, |_, _, _| Ok(()))
+    interpolated_with_orbit(pes, system, beta, options, Missed::Searched, |_, _, _| {
+        Ok(())
+    })
 }
 
 /// [`cold_ln_kappa_interpolated`] that hands out the orbit before its
@@ -155,7 +158,8 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     mut options: ColdOptions<'_>,
-    mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+    missed: Missed,
+    observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
     if options.certify.strict
         || options.certify.jacobi_flow
@@ -167,16 +171,19 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
              without strict certification or the Jacobi flow",
         ));
     }
-    if !orbit_hessians::can_retry(&options) {
-        return converged(pes, system, beta, &mut options, &mut observe);
-    }
     let mut orbit = LastOrbit::default();
-    let found = orbit_hessians::or_on_the_surface(pes, &mut options, |pes, options| {
-        orbit.forget();
-        converged(pes, system, beta, options, |coeff, k_count, map| {
-            orbit.keep(coeff, k_count, map)
-        })
-    });
+    let found = orbit_hessians::or_on_the_surface(
+        pes,
+        (system, beta),
+        &mut options,
+        missed,
+        |pes, options, start| {
+            orbit.forget();
+            converged(pes, system, beta, options, start, |coeff, k_count, map| {
+                orbit.keep(coeff, k_count, map)
+            })
+        },
+    );
     let handed = orbit.hand_to(observe);
     let (mut found, abandoned) = found?;
     handed?;
@@ -189,12 +196,16 @@ fn converged<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
+    start: Option<&NearOrbit>,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
     // One type for every surface, so that the solver is compiled once for them.
     let mut surface: &mut dyn Pes = pes;
     let pes = &mut surface;
-    let orbit = FoundOrbit::with_options(pes, system, beta, options)?;
+    let orbit = match start {
+        Some(start) => FoundOrbit::next_to(pes, system, beta, options, start)?,
+        None => FoundOrbit::with_options(pes, system, beta, options)?,
+    };
     let (coeff, k_count, map) = orbit.path();
     observe(coeff, k_count, map)?;
     let mut fitted = Fitted::new(pes, system, &orbit)?;
@@ -293,12 +304,14 @@ fn charged_noise<P: Pes>(
         return Ok(0.0);
     }
     fitted.priced = true;
+    fitted.charged = 0.0;
     let priced = orbit.rate_of_index_one(fitted, system, beta, options);
     fitted.priced = false;
     fitted.fit.redrawn = None;
     // The noise can keep this rate from the last correction of the orbit, and
     // the other parts of its bar are then those of another orbit.
-    let noise = priced?.det_noise.unwrap_or(0.0);
+    priced?;
+    let noise = fitted.charged;
     let counts = noise > NEGLIGIBLE_NOISE * options.ln_kappa_target;
     Ok(if counts { noise } else { 0.0 })
 }
@@ -859,6 +872,8 @@ struct Fitted<'p, P> {
     asked: CallCounter,
     /// Whether the noise of the Hessians is charged.
     priced: bool,
+    /// What the noise added to the bar in this pass.
+    charged: f64,
     /// The surface refused a question about the determinant.
     surface_refused: bool,
 }
@@ -878,6 +893,7 @@ impl<'p, P: Pes> Fitted<'p, P> {
             forces: Vec::new(),
             asked: CallCounter::default(),
             priced: false,
+            charged: 0.0,
             surface_refused: false,
         })
     }
@@ -977,6 +993,10 @@ impl<P: Pes> Pes for Fitted<'_, P> {
     fn product_noise(&self) -> Option<f64> {
         let noise = self.fit.noise.filter(|_| self.priced)?;
         Some(noise.size)
+    }
+
+    fn charge_noise(&mut self, noise: f64) {
+        self.charged = noise;
     }
 
     /// The fit has no jet, so the determinant reads [`Self::product`].
@@ -1465,6 +1485,7 @@ mod tests {
             forces: Vec::new(),
             asked: CallCounter::default(),
             priced: true,
+            charged: 0.0,
             surface_refused: false,
         };
         fitted.measure(17).expect("points");

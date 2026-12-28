@@ -1313,7 +1313,9 @@ mod tests {
         }
     }
 
-    /// Products only, with an error of the size `noise` and a random sign.
+    /// Products only, with a random sign of an error of the size `noise` for a direction
+    /// of length one. Differences of forces divide their noise by a step in length, so
+    /// that the error grows with the direction.
     struct Noisy {
         surface: AsymmetricEckart,
         noise: f64,
@@ -1327,13 +1329,14 @@ mod tests {
 
         fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
             let mut out = self.surface.directional(x, v)?;
-            out.value[0] += random_sign(&mut self.random, self.noise);
+            out.value[0] += random_sign(&mut self.random, self.noise * v[0].abs());
             (out.cubic, out.quartic) = (Vec::new(), Vec::new());
             Ok(out)
         }
     }
 
-    /// The fit through the orbits and the barrier tops magnifies the noise.
+    /// The fit through the orbits and the barrier tops magnifies the noise. The bar is
+    /// that of the corrected rate: the correction also has the noise of the plain one.
     #[test]
     fn noise_in_the_products_is_in_the_bar_next_to_the_crossover() {
         let barrier = Asymmetric::new(22.0, -3.0);
@@ -1347,7 +1350,7 @@ mod tests {
             (barrier.on(&mut surface, &ratios, |_| SurfaceSnapshot::default()))
                 .into_iter()
                 .map(|row| row.anharmonic.expect("a correction"))
-                .map(|own| (own.correction.expect("a value"), own.bar))
+                .map(|own| (own.ln_kappa.expect("a value"), own.bar))
                 .collect()
         };
         let quiet = rows(0.0, 0);

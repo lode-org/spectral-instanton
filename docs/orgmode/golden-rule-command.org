@@ -944,7 +944,7 @@ crossing = "../../testdata/mch_wl_crossing.xyz"
 
 The atoms and their order must be those of the surface. A model atom goes by the letter that potlibc gives it, here M, H and X. A surface with a group of atoms in place of one is refused. potlibc has no masses, so =masses_amu= decides them.
 
-The command moves both points to the minimum and to the lowest crossing next to it. =molecule.source= in the report has where they end in bohr, the names and numbers of the states, the charge, and the coupling at both points. The coupling of the rate is the one at the hop. There are no rows for fixed energies.
+The command moves both points to the minimum and to the lowest crossing next to it. =molecule.source= in the report has where they end in bohr, the names and numbers of the states, the charge, and the coupling at both points. The instanton has the coupling at the hop. There are no rows for fixed energies.
 
 ** Three atoms: the sum over the quantum states
 For three atoms the rate of a row is the golden-rule sum over the quantum states of both surfaces in all coordinates of the molecule. It has the coupling at every geometry, every pass over the crossing, bends of any size and the rotation. So it holds where the coupling is zero near the hop and where the molecule vibrates in a well of the product, which an instanton does not have.
@@ -958,7 +958,7 @@ The command calculates the two stretches at fixed angles of the bend first. Thei
 | =ln_rate=, =ln_rate_error=    | The same as in the row. The error is the sum of the parts below.                              |
 | =error.windows=               | Change of the limit of narrow Gaussians without the widest one.                               |
 | =error.grid=                  | Change with a coarser grid that ends earlier, fewer angles and a lower cutoff.                 |
-| =error.cutoff=                | A quarter of the classical estimate for the states above the cutoff, which is in the rate.     |
+| =error.cutoff=                | A quarter of the classical estimate for the states above the highest level that is surely complete. The rate has this estimate. |
 | =error.rotation=              | Interpolation between the angular momenta that are calculated.                                |
 | =error.projections=           | What a rate without the coupled projections of the angular momentum leaves open, see below.    |
 | =basis=, =cutoff_ev=          | Stretch states of the reactant and of the product, and the highest one above the minimum of the reactant. |

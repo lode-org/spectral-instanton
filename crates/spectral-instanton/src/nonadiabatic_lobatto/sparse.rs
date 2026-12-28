@@ -520,7 +520,10 @@ impl Sparse<'_> {
 /// [`lobatto_golden_rule_rate`] with few Hessians of the surfaces.
 ///
 /// `nearby` are Hessians close to the path, and those along the path replace them. `noise`
-/// is the error of a component of a gradient of the surfaces.
+/// is the error of a component of a gradient of the surfaces. `thorough` allows a search with the
+/// Hessians at every node of each step where the others find no path, which takes about a hundred
+/// times their calls.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     seed: &LobattoGoldenSeed,
@@ -528,6 +531,7 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     refinement: &PathCurvatureOptions,
     nearby: &mut NearbyHessians,
     noise: f64,
+    thorough: bool,
 ) -> Result<LobattoGoldenRate, SiError> {
     options.validate()?;
     let mesh = options.mesh(pair.masses.len())?;
@@ -541,6 +545,7 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     };
     let trace = options.newton().trace;
     let mut calls = SurfaceCalls::default();
+    let mut last = None;
     // The iteration of all variables is the shorter way from a start that is close. The
     // Hessians of the caller can be too far away for both ways.
     for (own, along_split) in [(false, false), (false, true), (true, true)] {
@@ -573,11 +578,16 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
                 if let Some(label) = trace {
                     eprintln!("[{label}] no path on the model: {error}");
                 }
-                if matches!(error, SiError::Golden(GoldenRefusal::CoarsePath { .. })) {
+                let coarse = matches!(error, SiError::Golden(GoldenRefusal::CoarsePath { .. }));
+                last = Some(error);
+                if coarse {
                     break;
                 }
             }
         }
+    }
+    if let Some(error) = last.filter(|_| !thorough) {
+        return Err(error);
     }
     let mut rate = lobatto_golden_rule_rate(pair, seed, options)?;
     rate.calls += calls;

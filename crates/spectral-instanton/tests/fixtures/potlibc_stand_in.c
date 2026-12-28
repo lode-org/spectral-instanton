@@ -66,6 +66,7 @@ static const surface surfaces[] = {
     {"softens", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
+    {"noisy", 1, {1}},
 };
 
 /* sech^2 barrier of mass 1 u with opacity 12 at its crossover of 300 K, and two
@@ -448,6 +449,10 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
     if (is(s, "zero")) {
         product[0] = product[1] = product[2] = 0.0;
         return SUCCESS;
+    }
+    if (is(s, "noisy")) {
+        /* An error of up to a hundredth that changes with the last digits of the place. */
+        curvature *= 1.0 + 1e-2 * sin(1e9 * x[0]);
     }
     product[0] = curvature * v[0];
     product[1] = across * v[1];

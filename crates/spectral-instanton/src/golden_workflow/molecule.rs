@@ -1268,7 +1268,8 @@ fn relaxed_reactant(
         false,
         None,
         f64::INFINITY,
-    )?;
+    )
+    .map_err(|error| engine.remedies().added_to_error(error))?;
     let forces = engine.calls() - before;
     let Some(found) = search.found else {
         return Ok((None, file.to_vec(), search.left));
@@ -1706,7 +1707,11 @@ impl Molecule {
         } = &self.reactant;
         let masses = coordinate_masses(&self.masses_amu);
         minimum_offset(&self.minimum, gradient, hessian, &masses, beta, true)?;
-        engines.left.error(beta)
+        let remedies = engines.states[0].borrow().remedies();
+        engines
+            .left
+            .error(beta)
+            .map_err(|error| remedies.added_to_error(error))
     }
 
     /// Error of the logarithm of the rate from structures of files that are not optimized well,

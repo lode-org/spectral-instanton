@@ -52,6 +52,7 @@ mod anharmonic;
 mod crossover;
 mod rate_constant;
 mod reactant_level;
+pub(crate) mod remedy;
 pub(crate) mod saddle;
 mod symmetry;
 mod text;
@@ -71,6 +72,7 @@ pub use rate_constant::{
 };
 pub use reactant_level::{LevelBar, LevelSummary};
 pub use saddle::StationaryPoint;
+use remedy::{Remedies, JUMPING_ERROR, START_AGAIN, STEP_TOO_LONG, THE_DETERMINANT_NEEDS};
 use saddle::Target;
 pub use uniform::RateRoute;
 
@@ -497,7 +499,7 @@ pub struct RateRecord {
 /// `certified` that was asked for.
 const NOISE_LIMITED: &str = "noise-limited";
 
-/// What noise of the forces keeps from the accuracy `asked`, and the way out.
+/// What noise of the forces keeps from the accuracy `asked`, and by how much.
 fn too_noisy(size: f64, allowed: f64, asked: &str) -> String {
     // To one digit, on the side that is certain to be enough.
     let digit = |value: f64, round: fn(f64) -> f64| {
@@ -505,9 +507,8 @@ fn too_noisy(size: f64, allowed: f64, asked: &str) -> String {
         round(value / power) * power
     };
     format!(
-        "the forces carry an error of about {size:.0e} hartree/bohr that jumps from one geometry \
-         to the next. The {asked} needs {:.0e} or less: make the SCF limit of the engine at least \
-         {:.0} times smaller, in NWChem to thresh 1e-7",
+        "the forces carry an error of about {size:.0e} hartree/bohr {JUMPING_ERROR}. The {asked} \
+         needs {:.0e} or less, which is at least {:.0} times smaller",
         digit(allowed, f64::floor),
         digit(size / allowed, f64::ceil),
     )
@@ -585,24 +586,20 @@ impl NoisyForces {
     }
 
     fn reason(&self) -> String {
-        let size = self.force.zip(self.allowed()).map_or_else(
+        self.force.zip(self.allowed()).map_or_else(
             || {
                 let times = (self.ln_kappa_error / crate::hill::action_tolerance()).ceil();
                 format!(
-                    "the forces carry an error that jumps from one geometry to the next. The \
-                     determinant needs one that is {times:.0} times smaller"
+                    "the forces carry an error {JUMPING_ERROR}. {THE_DETERMINANT_NEEDS} one that \
+                     is {times:.0} times smaller"
                 )
             },
             |(force, allowed)| {
                 format!(
-                    "the forces carry an error of about {force:.0e} hartree/bohr that jumps from \
-                     one geometry to the next. The determinant needs {allowed:.0e} or less"
+                    "the forces carry an error of about {force:.0e} hartree/bohr {JUMPING_ERROR}. \
+                     {THE_DETERMINANT_NEEDS} {allowed:.0e} or less"
                 )
             },
-        );
-        format!(
-            "{size}. With an electronic-structure engine a lower SCF limit gives a smaller bar, but \
-             may still not reach the accuracy that was asked for"
         )
     }
 
@@ -1382,11 +1379,13 @@ pub fn execute(
         rate_constant: None,
         orbit_file: None,
     };
-    run_surface(config, command, geometry.as_ref(), &mut report)?;
+    run_surface(config, command, geometry.as_ref(), &mut report)
+        .map_err(|error| Remedies::of(config, report.hvp).added_to_error(error))?;
     let target = report.target;
     for row in &mut report.results {
         row.stopping_bar.compare(target, row.formula, row.status);
     }
+    Remedies::of(config, report.hvp).add_to_report(&mut report);
     Ok(report)
 }
 
@@ -2478,6 +2477,7 @@ fn run_rows<P: Pes>(
         None
     });
     let source = report.hvp;
+    let remedies = Remedies::of(config, source);
     let mut orbit_limit: Vec<Option<ForceNoise>> = Vec::new();
     let differences = source.is_some_and(|source| source.noise_per_force().is_some());
     let mut limited: Vec<Option<NoisyForces>> = Vec::new();
@@ -2506,7 +2506,7 @@ fn run_rows<P: Pes>(
         let announce = |noisy: &NoisyForces| {
             eprintln!(
                 "spectral-instanton: strictness = \"certified\" is out of reach at {temperature} K: {}. The noise leaves ln kappa uncertain by about {:.1e}, and the run goes on with strictness = \"production\"",
-                noisy.reason(),
+                remedies.added_to(noisy.reason()),
                 noisy.ln_kappa_error
             );
             noisy.loosen(config)
@@ -2610,7 +2610,7 @@ fn run_rows<P: Pes>(
                                 eprintln!(
                                 "spectral-instanton: strictness = \"certified\" is out of reach at \
                                  {temperature} K: {}",
-                                too_noisy(noise.size, noise.allowed, "accuracy")
+                                remedies.added_to(too_noisy(noise.size, noise.allowed, "accuracy"))
                             );
                                 too_noisy_for = Some(noise);
                                 let mut production = production_options(config);
@@ -4712,7 +4712,7 @@ impl EngineSurface {
                         return Err(self.shorten_step(nominal));
                     }
                     return Err(self.surface_at_fault(format!(
-                        "the gradients of the engine near one geometry do not belong to one smooth surface: the Hessian-vector product along one direction stays inconsistent with {} different steps. {WRONG_STATE}",
+                        "the gradients of the engine near one geometry do not belong to one smooth surface: the Hessian-vector product along one direction stays inconsistent with {} different steps. {WRONG_STATE}{START_AGAIN}",
                         1 + OTHER_PRODUCT_STEPS.len(),
                     )));
                 };
@@ -4827,7 +4827,7 @@ impl EngineSurface {
             return Ok(());
         }
         Err(self.surface_at_fault(format!(
-            "the gradients of the engine on the orbit do not belong to one smooth surface: the energy or the gradient jumps there. {WRONG_STATE}"
+            "the gradients of the engine on the orbit do not belong to one smooth surface: the energy or the gradient jumps there. {WRONG_STATE}{START_AGAIN}"
         )))
     }
 
@@ -4841,7 +4841,7 @@ impl EngineSurface {
             self.too_long = true;
         }
         self.surface_at_fault(format!(
-            "the displacements of {failed:.1e} bohr in a differenced Hessian-vector product are too long for this surface: near one geometry the product changes by more than {:.0} % with the displacement, and the gradients between show no jump. Set a shorter hvp_step_bohr",
+            "the displacements of {failed:.1e} bohr {STEP_TOO_LONG} for this surface: near one geometry the product changes by more than {:.0} % with the displacement, and the gradients between show no jump",
             100.0 * LARGEST_STEP_CHANGE,
         ))
     }
@@ -5129,6 +5129,7 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     let callback: EngineEval =
         Box::new(move |coordinates| lock_engine(&evaluator)?.one(coordinates));
     let mut gate = RgpotGate::new(callback);
+    gate.set_remedies(Remedies::of_forces(Some(source)));
     let curvature = Arc::clone(&handle);
     gate.set_product(move |x, v| lock_engine(&curvature)?.product(source, x, v));
     let path = Arc::clone(&handle);
@@ -6638,7 +6639,7 @@ mod tests {
         let mut engine = quartic::narrow_barrier();
         for _ in 0..2 {
             let error = product(&mut engine).expect_err("a given step").to_string();
-            assert!(error.contains("no jump. Set a shorter"), "{error}");
+            assert!(error.ends_with("no jump"), "{error}");
         }
 
         engine.own_step = true;
@@ -6800,7 +6801,7 @@ mod tests {
                 let cause = if wider > 1.0 {
                     "product_noise"
                 } else {
-                    "Set a shorter hvp_step_bohr"
+                    STEP_TOO_LONG
                 };
                 assert!(reason.contains(cause), "{reason}");
             }
@@ -7398,7 +7399,11 @@ mod tests {
             .refusal
             .expect("refusal");
         assert_eq!(noisy.kind, "force-noise");
-        for part in ["about 3e-4 hartree/bohr", "thresh 1e-7", "below 1e-1"] {
+        for part in [
+            "about 3e-4 hartree/bohr",
+            "2000 times smaller",
+            "below 1e-1",
+        ] {
             assert!(noisy.reason.contains(part), "{}", noisy.reason);
         }
         let truncated = refused(200.0, SiError::cosine_limit(6144), Instant::now());
@@ -9266,7 +9271,7 @@ mod tests {
             assert!(bar.force_noise_allowed.is_some());
             let reason = bar.above_target.as_ref().expect("a reason");
             assert!(reason.contains("jumps from one geometry"), "{reason}");
-            assert!(reason.contains("SCF limit"), "{reason}");
+            assert!(!reason.contains("self-consistent"), "{reason}");
             assert_eq!(
                 reason.contains("strictness = \"production\" instead"),
                 certified

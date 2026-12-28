@@ -200,6 +200,18 @@ fn every_option_of_the_rate_takes_a_named_surface() {
     }
 }
 
+/// `[pes]` of a named surface has no key for the products or for the forces.
+#[test]
+fn noise_in_the_products_names_no_setting_that_a_surface_does_not_have() {
+    for row in rows(&barrier("noisy")) {
+        let reason = row["plain_refusal"]["reason"].as_str().expect("reason");
+        assert!(reason.contains("product_noise"), "{reason}");
+        for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
+            assert!(!reason.contains(setting), "{reason}");
+        }
+    }
+}
+
 /// The integral has the first word on an orbit with a second negative mode.
 /// Where it gives no rate, the search for an orbit of index one follows.
 #[test]

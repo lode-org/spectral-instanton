@@ -1388,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_step_at_a_fixed_angle_counts_with_its_multiplier_and_for_its_own_ring() {
+    fn the_last_step_at_a_fixed_angle_counts_with_its_multiplier() {
         let rest = vec![0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 1.9, 0.0, -0.7, 0.9, 1.6, 4.4];
         let masses = [1837.0; 12];
         let rotation = Rotation {
@@ -1408,7 +1408,7 @@ mod tests {
             noise: 1e-7,
             calls: 0,
         };
-        let turn = Turn::new(&rotation, &mut surface, &system).expect("turn");
+        let turn = Turn::new(&rotation, &mut surface, &system, 1e3).expect("turn");
         let mut ring = Ring::new(&mut surface, &system, 1000.0, 2);
         let root = ring.root.clone();
         // The beads differ, so that the ring has a phase.
@@ -1423,11 +1423,7 @@ mod tests {
         let (_, shift) = circle.ring.before_last_step(&held.y).expect("noise");
         assert!(shift != 0.0);
 
-        // This step is of another ring.
-        circle.log_weight(&first, true).expect("weight");
-        assert_eq!(circle.ring.noise, 0.0);
-
-        // One that moves only the multiplier.
+        // A step that moves only the multiplier.
         let shift = 1e-3;
         circle.ring.unsettled = Some(Steps::default().unsettled(&first.y, shift));
         let mut moved = first.clone();

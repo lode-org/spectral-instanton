@@ -223,9 +223,18 @@ impl Channel<'_> {
         let kept = without_free_bends(surfaces, true).ok()??;
         let kept = kept.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
         let product = Principal::new(&self.internal[1]).ok()?;
-        let modes = product.curvatures.iter().zip(&product.directions);
-        let downward = modes.filter(|(curvature, _)| **curvature < 0.0);
-        let bends: Vec<&Vec<f64>> = downward.map(|(_, direction)| direction).collect();
+        let modes = product.curvatures.iter().zip(&product.slopes);
+        let downward = modes
+            .zip(&product.directions)
+            .filter(|((curvature, _), _)| **curvature < 0.0);
+        let mut bends: Vec<&Vec<f64>> = Vec::new();
+        for ((curvature, slope), direction) in downward {
+            // The top along the vibration is more than half a quantum above the crossing.
+            if slope.powi(2) > (-curvature).powf(1.5) {
+                return None;
+            }
+            bends.push(direction);
+        }
         if bends.len() > MOST_BENDS {
             return None;
         }
@@ -243,7 +252,12 @@ impl Channel<'_> {
         let limit = limit(&whole, beta)?;
         let thermal = CEILING / beta.min(SHORT * limit);
         let count = bends.len();
-        let level = vec![0.0; count];
+        let slopes = self.internal.each_ref().map(|surface| {
+            let along = bends
+                .iter()
+                .map(|bend| exact_dot_f64(bend, &surface.gradient));
+            along.collect::<Vec<f64>>()
+        });
         let mut ceiling = 0.0_f64;
         let mut surfaces_of_bends = Vec::with_capacity(2);
         for (state, within) in within.iter().enumerate() {
@@ -260,9 +274,7 @@ impl Channel<'_> {
         }
         let grids: [BendSurface; 2] = surfaces_of_bends.try_into().ok()?;
         let levels = |quality| BendLevels::new(&grids, ceiling, quality).ok()?;
-        let bends = within
-            .each_ref()
-            .map(|within| (0.0, &level[..], &within[..]));
+        let bends = [0, 1].map(|state| (0.0, &slopes[state][..], &within[state][..]));
         Some(Reference {
             beta,
             limit,

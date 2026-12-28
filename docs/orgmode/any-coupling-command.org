@@ -3,7 +3,7 @@
 
 =spectral-instanton any-coupling <config.toml>= computes the rate between two coupled states, from a weak to a strong coupling. The model has one coordinate or many, and =kind= in =[model]= decides which method runs.
 
-For [[*Many coordinates][many coordinates]], =spin-boson= and =diabatic=, the rate joins the golden rule with the rate on the lower adiabatic surface, with an estimate of the whole error. The other sections are about one coordinate: =double-harmonic=, =biased-harmonic= and =predissociation= use the instanton of the [[file:nonadiabatic.org][generalized dividing surface]]. For the double well without a bias and for the bond the report has the exact rate beside it, and for the biased wells the golden rule.
+For [[*Many coordinates][many coordinates]], =spin-boson=, =diabatic= and =molecule=, the rate joins the golden rule with the rate on the lower adiabatic surface, with an estimate of the whole error. The other sections are about one coordinate: =double-harmonic=, =biased-harmonic= and =predissociation= use the instanton of the [[file:nonadiabatic.org][generalized dividing surface]]. For the double well without a bias and for the bond the report has the exact rate beside it, and for the biased wells the golden rule.
 
 * Many coordinates
 The configuration =crates/spectral-instanton/examples/config/any-coupling-bath.toml= is the transfer of an electron in a damped bath at four couplings:
@@ -30,7 +30,7 @@ coupling_cm1 = 208.51044
 |--------------------+------------------+------------------------------------------------------------------------------------------------|
 | =temperatures=     | list             | Temperatures in kelvin.                                                                        |
 | =coupling_factors= | list             | Factors of the coupling of the model, 1 by default. The report has one row for each with each temperature. |
-| =[model]=          | table            | The model =spin-boson= or =diabatic= of the [[file:golden-rule-command.org][golden-rule command]], with the same keys. |
+| =[model]=          | table            | The model =spin-boson=, =diabatic= or =molecule= of the [[file:golden-rule-command.org][golden-rule command]], with the same keys. |
 
 The exact rates of this bath are those of J. E. Lawrence, T. Fletcher, L. P. Lindoy and D. E. Manolopoulos, J. Chem. Phys. 151, 114119 (2019), doi:10.1063/1.5116800. All rates are $\log_{10}(k \beta \hbar)$:
 
@@ -110,6 +110,7 @@ Both rates of the lower surface are multiplied by the ratio of the golden rules 
 - =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
 - =reactant=: the anharmonicity of the reactant.
 - =growth=: the formula lets the golden rule grow with the coupling, by the growth of the lower surface times $f$. This is the change of the rate when it does not grow.
+- =effective_states=: the difference of the smooth states of a [[*Molecule][molecule]] from the engine. It is zero for the other models.
 - =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the later sets did not change it.
 
 The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.19, which is a factor of 1.5, and the largest one is 0.32. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
@@ -218,12 +219,66 @@ The theory has a rate only below its own crossover temperature, where the ring i
 
 =mean_field_error= is the error by the number of beads alone. It says nothing about the theory, and this rate has no estimate of its whole error. The number of beads is doubled until $\ln k$ changes by at most 0.03, and the rest is extrapolated.
 
+** Molecule
+With =kind = "molecule"= the energies and forces of both states come from an engine or from quadratic surfaces, with the keys of the [[file:golden-rule-command.org][golden-rule command]]. The file =any-coupling-ch3o.toml= beside the bath above is the methoxy cation with MOPAC:
+
+#+begin_src toml
+coupling_factors = [0.01, 1.0, 5.0, 10.0]
+
+[model]
+kind = "molecule"
+masses_amu = [12.0, 15.9949146, 1.00782503, 1.00782503, 1.00782503]
+coupling_cm1 = 40.8
+#+end_src
+
+$k_\mathrm{GR}$ is the rate of the golden-rule command, with the rotation of the molecule, all equivalent crossings and the noise of the forces. So the limit of a weak coupling is that rate. The coupling is the same at every geometry.
+
+The rate on the lower surface needs both states at thousands of geometries, too many for an engine. The command makes a smooth state from a few Hessians for it:
+
+- The coordinates are the vibrations at the crossing point, with the molecule turned onto it. Every shape of the molecule has one place there with its own energy. Only the change of the inertia on the way is left out.
+- The engine gives a Hessian at the crossing point, at the minimum of the reactant and at both turning points of the golden-rule path. The state between them is the mean of a Gaussian process with these energies, gradients and Hessians. Its length is 1 bohr of the distance of the atoms. A quadratic state stays what it is.
+- The engine is then asked for energies and forces along the path, half way to the minimum and at the saddle of the lower surface for each coupling. Where the smooth state is off by more than 0.02 $k_B T$, it gets a Hessian there too, up to 24 at one temperature.
+- The smooth states give only the change $k(\Delta) / k_\mathrm{GR}(\Delta)$ of the rate. They have a golden rule of their own, and =effective_over_engine= compares it with that of the engine. What it is off by and what is left at the tested places is =effective_states= in =errors=. It counts with the share of the lower surface.
+
+Isotopes can make several kinds of crossings. Each kind has its own rate, and these add up. The other fields of such a row are those of the fastest kind. A row is refused when one kind is.
+
+*A bath as a molecule has its exact rates.* An engine for the test turns and moves the 15 vibrations of the bath above as a molecule of seven atoms. The rates are within 0.004 in $\log_{10}$ of those of the bath itself, so the exact ones are within 0.03 and inside all error bars.
+
+*A bond has its exact growth inside the error.* The engine has the two curves of SH of the example =any-coupling-predissociation.toml=, and the molecule turns. Its rate is divided by its golden rule, and the exact rate of the curves by the exact golden rule. The error bar has everything but the error of the golden rule:
+
+| Temperature | Coupling in cm^{-1} | Coupling over $k_B T$ | Growth | Error bar | Exact growth |
+|-------------+---------------------+-----------------------+--------+-----------+--------------|
+| 300 K       |                 100 |                   0.5 |   1.02 |      1.14 |         1.01 |
+| 300 K       |                 200 |                   1.0 |   1.05 |      1.18 |         1.05 |
+| 300 K       |                 400 |                   1.9 |   1.10 |      1.50 |         1.20 |
+| 300 K       |                 700 |                   3.4 |   1.33 |      1.73 |         1.72 |
+| 300 K       |                1000 |                   4.8 |   1.68 |      1.81 |         2.96 |
+| 500 K       |                 200 |                   0.6 |   1.12 |      1.65 | 1.03 $\pm$ 0.02 |
+| 500 K       |                 400 |                   1.2 |   1.09 |      1.63 | 1.13 $\pm$ 0.07 |
+| 500 K       |                 700 |                   2.0 |   1.12 |      1.53 | 1.45 $\pm$ 0.22 |
+
+At a strong coupling the growth is too small here, by a factor of 1.76 in the row with 1000 cm^{-1}. For one bond the predissociation model below is the better choice.
+
+*The methoxy cation* has no exact rate. At a thousandth of its coupling the rate is the golden rule within $10^{-8}$. The coupling changes it little up to 400 cm^{-1}:
+
+| Temperature | Coupling over $k_B T$ | Rate over the golden rule | =log10_error= | =effective_over_engine= | Calls for the golden rule | Calls for the states |
+|-------------+-----------------------+---------------------------+---------------+-------------------------+---------------------------+----------------------|
+| 300 K       |                   1.0 |                      1.03 |          0.15 |                    1.03 |                       738 |                  146 |
+| 300 K       |                   2.0 |                      1.08 |          0.18 |                    1.03 |                       738 |                  146 |
+| 400 K       |                   0.7 |                      1.03 |          0.11 |                    1.01 |                       490 |                   52 |
+| 400 K       |                   1.5 |                      1.08 |          0.20 |                    1.01 |                       490 |                   52 |
+| 600 K       |                   0.5 |                      1.04 |          0.12 |                    1.00 |                       454 |                   52 |
+| 600 K       |                   1.0 |                      0.88 |          0.22 |                    1.00 |                       454 |                   52 |
+
+The Hessians stay for the next temperature, so the first one takes the most calls.
+
 ** Refused rows
 A row has no rate when one of the limits is missing or the error is too large. =refusal_reason= has the reason with its numbers, and what gives a rate instead:
 
 - The barrier on the lower adiabatic surface is less than 2 $k_B T$, or the surface has no saddle or no minimum on the side of the reactant. A lower temperature or a smaller coupling helps. Otherwise the reactant is no state of its own, and the populations have to be followed in time.
 - The reaction is in the inverted regime. The golden-rule path has no real hop there.
 - The golden rule has no rate. The [[file:golden-rule-command.org][golden-rule command]] has the reasons.
+- A molecule comes close to a line of atoms on its way, or has no minimum within 3 bohr of the turning point of its path.
 - One of the two other lines between fast and slow modes leaves no rate. This happens for a fast bath with a driving force and a low barrier. A lower temperature or a smaller coupling helps here too.
 - The estimated error is above 0.5, a factor of three. The reason names its largest part. A smaller coupling usually has a smaller error, and an exact method for the bath has none of these.
 
@@ -232,7 +287,7 @@ In the second set above 10 of the 65 rows have no rate, all at couplings from 1.
 =log10_golden_rule= stays in the row when it is known. It is no substitute for the rate at such a coupling. A file of diabatic states with more than one crossing, or with more than one minimum of the reactant, cannot be used.
 
 ** Report
-The exit status and the first fields are those of the other models below, and =states= is that of the golden-rule command. The rates are $k$ and not $k Z_R$.
+The exit status and the first fields are those of the other models below, and =states= and =molecule= are those of the golden-rule command. The rates are $k$ and not $k Z_R$.
 
 | Field                                        | Meaning                                                                                        |
 |----------------------------------------------+------------------------------------------------------------------------------------------------|
@@ -252,13 +307,17 @@ The exit status and the first fields are those of the other models below, and =s
 | =mean_field_error=                           | Error of both by the number of beads, without that of the theory.                              |
 | =mean_field_crossover_ratio=                 | Crossover temperature of the mean-field theory over the temperature.                           |
 | =mean_field_refusal=                         | Null or the reason of a missing mean-field rate. It does not refuse the row.                   |
-| =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth= and =fast_modes=. |
+| =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth=, =fast_modes= and =effective_states=. |
 | =barrier_kcal_mol=                           | Barrier on the lower adiabatic surface.                                                        |
 | =crossover_ratio=                            | Crossover temperature of this barrier over the temperature.                                    |
 | =log10_thermal_growth=                       | $v / \ln 10$, the growth of the rate of the particles that cross by heat times their weight.    |
 | =fast_modes_from_cm1=                        | The line $\omega_c$ between slow and fast modes.                                               |
 | =fast_mode_share=                            | Share of the reorganization energy that is fast.                                               |
 | =fast_mode_factor=                           | $\Delta' / \Delta$.                                                                            |
+| =effective_over_engine=                      | Golden rule of the smooth states over that of the engine, without the vibrations of the reactant and the turn of the molecule. This and the next three fields are for a [[*Molecule][molecule]]. |
+| =effective_misfit_over_kt=                   | Largest difference between a smooth state and the engine at the places without a Hessian, over $k_B T$. |
+| =effective_places=                           | Hessians of the reactant and of the product in the smooth states.                              |
+| =engine_calls=                               | Energies with forces that the engines calculated at this temperature, for the golden rule and for the smooth states. |
 | =warning=                                    | Null, or why the golden rule is less certain than =status= says.                               |
 | =refusal=, =wall_seconds=                    | Null or the reason of a missing rate, and the wall time.                                       |
 

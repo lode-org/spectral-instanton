@@ -15,6 +15,7 @@ mod bound_to_free;
 mod correlation;
 mod crossing_point;
 mod diabatic;
+mod effective;
 mod fixed_energy;
 mod harmonic_orders;
 mod input_range;

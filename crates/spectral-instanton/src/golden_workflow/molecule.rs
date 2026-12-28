@@ -24,7 +24,7 @@ use super::fixed_energy::{
 };
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::reach::{ReachRecord, Vibrations};
-use super::turning::{Frame, Turning};
+use super::turning::{turned_hessian, turned_vector, Frame, Turning};
 use super::{
     instanton, instanton_within, is_normal, joined, start_share, GoldenRecord, ThermalPaths,
     FAR_FROM_EXACT, FINE_ENOUGH, INVERSE_CM, INVERTED_SHARE, KCAL_MOL, START_SHARE,
@@ -36,6 +36,7 @@ use crate::error::SiError;
 use crate::golden::DiabaticPair;
 use crate::laplace_inversion::AtEnergy;
 use crate::linalg;
+use crate::lower_adiabatic::Local;
 use crate::nonadiabatic_lobatto::{
     harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_rate,
     lobatto_golden_rule_sparse_rate, log_rigid_factor, mass_weighted, minimum_offset,
@@ -74,6 +75,11 @@ const PATH_HESSIANS: PathCurvatureOptions = PathCurvatureOptions {
 const ENGINE_TOLERANCE: f64 = 2e-4;
 /// Largest displacement of an atom between the hop and a turning point at the start, in bohr.
 const START_REACH: f64 = 0.5;
+/// The largest distance of an atom from the turning point of a path to the minimum below it, in
+/// bohr.
+const WAY_DOWN: f64 = 3.0;
+/// Distance of an atom between two minima that are the same one, in bohr.
+const SAME_MINIMUM: f64 = 0.05;
 /// Distance of an atom from its mirror image where a path and the image are two, in bohr.
 const TWO_PATHS: f64 = 0.2;
 /// The same distance from which the image can already be a path of its own.
@@ -482,6 +488,7 @@ impl Pes for EngineSide<'_> {
 }
 
 /// One state to second order at one geometry, in Cartesian coordinates.
+#[derive(Clone)]
 pub(super) struct State {
     pub energy: f64,
     pub gradient: Vec<f64>,
@@ -925,10 +932,12 @@ fn relaxed_reactant(
     engine: &RefCell<EngineGate>,
     file: &[f64],
     masses: &[f64],
+    most: f64,
 ) -> Result<(Option<StationaryPoint>, Vec<f64>, saddle::Left), SiError> {
     let mut engine = engine.borrow_mut();
     let before = engine.calls();
-    let search = saddle::locate(
+    let search = saddle::locate_within(
+        most,
         Target::Minimum,
         &mut *engine,
         file,
@@ -1018,8 +1027,12 @@ impl Molecule {
                 let (reactant, product) = (open(reactant)?, open(product)?);
                 let states = [reactant.0, product.0];
                 let masses = coordinate_masses(masses_amu);
-                let (moved, bottom, left) =
-                    relaxed_reactant(&states[0], &minimum.coordinates_bohr, &masses)?;
+                let (moved, bottom, left) = relaxed_reactant(
+                    &states[0],
+                    &minimum.coordinates_bohr,
+                    &masses,
+                    saddle::FARTHEST,
+                )?;
                 let well = State::of_engine(&states[0], &bottom)?;
                 let at_crossing = |engine| State::of_engine(engine, &crossing.coordinates_bohr);
                 let crossed = [at_crossing(&states[0])?, at_crossing(&states[1])?];
@@ -1247,7 +1260,7 @@ impl Molecule {
         }
     }
 
-    fn engine_calls(&self) -> Option<u64> {
+    pub fn engine_calls(&self) -> Option<u64> {
         self.engines.as_ref().map(Engines::calls)
     }
 
@@ -1352,6 +1365,46 @@ impl Molecule {
         kinds.flat_map(of_kind).collect()
     }
 
+    pub fn has_engines(&self) -> bool {
+        self.engines.is_some()
+    }
+
+    /// Places where a state is known to second order, from the crossing point on. The energies
+    /// are from the minimum of the reactant.
+    pub fn crossed(&self, which: usize) -> (Vec<f64>, State) {
+        (self.crossing.clone(), self.crossed[which].clone())
+    }
+
+    /// The minimum of the reactant below a place on a path from it. Its atoms have the order of
+    /// the crossing point, where like atoms can have traded places.
+    pub fn reactant_below(&self, from: &[f64]) -> Result<(Vec<f64>, State), SiError> {
+        let engines = self.engines.as_ref().ok_or_else(no_engine)?;
+        let masses = coordinate_masses(&self.masses_amu);
+        let (_, found, _) = relaxed_reactant(&engines.states[0], from, &masses, WAY_DOWN)?;
+        let mut own = self.minimum.clone();
+        rgmin::align_rigid(&mut own, &found, None, [false; 3]);
+        if distance(&own, &found) < SAME_MINIMUM {
+            return Ok((self.minimum.clone(), self.reactant.clone()));
+        }
+        let state = self.second_order(0, &found)?;
+        Ok((found, state))
+    }
+
+    /// A state of the engines at `x`.
+    pub fn second_order(&self, which: usize, x: &[f64]) -> Result<State, SiError> {
+        let engines = self.engines.as_ref().ok_or_else(no_engine)?;
+        let mut state = State::of_engine(&engines.states[which], x)?;
+        state.energy -= engines.zero;
+        Ok(state)
+    }
+
+    /// The same without a Hessian.
+    pub fn slope(&self, which: usize, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        let engines = self.engines.as_ref().ok_or_else(no_engine)?;
+        let (energy, gradient) = engines.states[which].borrow_mut().settled(x)?;
+        Ok((energy - engines.zero, gradient))
+    }
+
     fn channels(&self, rotation: Rotation) -> Result<Vec<Channel<'_>>, SiError> {
         self.crossings
             .kinds
@@ -1424,6 +1477,12 @@ impl Molecule {
     }
 
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
+        self.thermal(temperature, coupling).0
+    }
+
+    /// The row of a temperature with the paths that it is from. A crossing whose product has no
+    /// state is not among them.
+    pub fn thermal(&self, temperature: f64, coupling: f64) -> (GoldenRecord, Vec<Crossed<'_>>) {
         let started = Instant::now();
         let calls_before = self.engine_calls();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -1502,7 +1561,7 @@ impl Molecule {
         let single = self.single(&solved);
         let rate = found.map(|total| exp_certified(total.log));
         let classical_rate = classical.as_ref().ok().copied();
-        GoldenRecord {
+        let record = GoldenRecord {
             temperature_k: temperature,
             status: match found {
                 None => "refused",
@@ -1542,8 +1601,26 @@ impl Molecule {
             paths: None,
             reach,
             wall_seconds: started.elapsed().as_secs_f64(),
-        }
-        .with_a_number()
+        };
+        let crossed = match (record.refusal.is_none(), prepared, solved) {
+            (true, Ok((channels, ..)), Ok(solved)) => channels
+                .into_iter()
+                .zip(solved)
+                .filter_map(|(channel, solved)| {
+                    let solved = solved.ok()?;
+                    Some(Crossed {
+                        log_rate: solved.log + per_second + ln_certified(channel.kind.count as f64),
+                        error: solved.error,
+                        log_internal: channel.log_internal_flux(&solved.path, beta),
+                        log_ratio_to_exact: solved.log_ratio_to_exact(),
+                        path: solved.path,
+                        channel,
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        (record.with_a_number(), crossed)
     }
 
     pub fn energy_row(
@@ -2067,6 +2144,10 @@ fn comes_back(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool 
     largest_return(solved).is_some_and(|share| share > DOUBTFUL_RETURN)
 }
 
+fn no_engine() -> SiError {
+    SiError::value("the molecule has no engine")
+}
+
 fn no_exact_result() -> NoResult {
     NoResult::new(
         "no-exact-result",
@@ -2095,8 +2176,22 @@ impl Solved {
     }
 }
 
+/// The crossing points of one kind with their golden-rule path.
+pub(super) struct Crossed<'a> {
+    pub channel: Channel<'a>,
+    pub path: LobattoGoldenRate,
+    /// `ln k` of all of them, in atomic units.
+    pub log_rate: f64,
+    pub error: Option<f64>,
+    /// `ln(k Q)` of one of them with the partition function `Q` of the vibrations of the
+    /// reactant, without the turn of the molecule as a rigid body.
+    pub log_internal: f64,
+    /// `ln` of the instanton over the exact rate on the harmonic surfaces.
+    pub log_ratio_to_exact: Option<f64>,
+}
+
 /// The crossing points of one kind.
-struct Channel<'a> {
+pub(super) struct Channel<'a> {
     molecule: &'a Molecule,
     kind: &'a EquivalentCrossings,
     /// Of the coordinates of the crossing point, in atomic units.
@@ -2323,6 +2418,52 @@ impl<'a> Channel<'a> {
         }
     }
 
+    /// Place of a geometry in the mass-weighted internal coordinates of the crossing point, with
+    /// the molecule turned onto it. `None` where its atoms are close to a line.
+    pub fn coordinates(&self, x: &[f64]) -> Option<Vec<f64>> {
+        let (_, moved) = self.frame.onto(x)?;
+        let weighted: Vec<f64> = moved
+            .iter()
+            .zip(&self.masses)
+            .map(|(moved, mass)| moved * mass.sqrt())
+            .collect();
+        Some(self.along_internal(&weighted))
+    }
+
+    fn along_internal(&self, vector: &[f64]) -> Vec<f64> {
+        let columns = self.split.internal.columns().into_iter();
+        columns
+            .map(|column| exact_dot_f64(&column.to_vec(), vector))
+            .collect()
+    }
+
+    /// A gradient at `x` in these coordinates.
+    pub fn reduced_slope(&self, x: &[f64], gradient: &[f64]) -> Option<Vec<f64>> {
+        let (rotation, _) = self.frame.onto(x)?;
+        let gradient = turned_vector(&rotation, gradient);
+        Some(self.along_internal(&per_root_mass(&gradient, &self.masses)))
+    }
+
+    /// A state at `x` in these coordinates, with the place that `x` has there.
+    pub fn reduced(&self, x: &[f64], state: &State) -> Option<(Vec<f64>, Local)> {
+        let (rotation, _) = self.frame.onto(x)?;
+        let hessian = turned_hessian(&rotation, &state.hessian, x.len());
+        let weighted = mass_weighted(&hessian, &self.masses).ok()?;
+        Some((
+            self.coordinates(x)?,
+            Local {
+                energy: state.energy,
+                gradient: self.reduced_slope(x, &state.gradient)?,
+                hessian: row_major(&self.split.reduce(&weighted)),
+            },
+        ))
+    }
+
+    /// The minimum of the reactant on its surface around the crossing point.
+    pub fn quadratic_minimum(&self) -> Option<Vec<f64>> {
+        self.internal[0].bottom().map(|(place, _)| place)
+    }
+
     /// Displacement of the atoms from the crossing point in Cartesian coordinates.
     fn displacement(&self, internal: &[f64]) -> Vec<f64> {
         let rows = self.split.internal.rows().into_iter();
@@ -2331,10 +2472,29 @@ impl<'a> Channel<'a> {
             .collect()
     }
 
-    fn geometry(&self, internal: &[f64]) -> Vec<f64> {
+    pub fn geometry(&self, internal: &[f64]) -> Vec<f64> {
         let moved = self.displacement(internal);
         let atoms = self.molecule.crossing.iter().zip(&moved);
         atoms.map(|(x, step)| x + step).collect()
+    }
+
+    /// The squared distance that the atoms move as a row-major form of the internal coordinates.
+    pub fn metric(&self) -> Vec<f64> {
+        let n = self.split.internal.ncols();
+        let moved: Vec<Vec<f64>> = (0..n)
+            .map(|k| {
+                let mut unit = vec![0.0; n];
+                unit[k] = 1.0;
+                self.displacement(&unit)
+            })
+            .collect();
+        let row = |a: &Vec<f64>| {
+            moved
+                .iter()
+                .map(|b| exact_dot_f64(a, b))
+                .collect::<Vec<_>>()
+        };
+        moved.iter().flat_map(row).collect()
     }
 
     /// Normal of the seam and the slopes of both states along it.

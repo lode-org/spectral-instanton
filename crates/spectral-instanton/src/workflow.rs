@@ -2435,6 +2435,7 @@ fn run_rows<P: Pes>(
             rate.forces += forces;
             Ok::<_, SiError>(Some(file))
         };
+        let mut stopped = None;
         let result = loop {
             let config = loosened.as_ref().unwrap_or(config);
             let mut keep_orbit = |pes: &mut P, rate: &mut ColdRate| -> Result<(), SiError> {
@@ -2518,12 +2519,21 @@ fn run_rows<P: Pes>(
             let Some(found) = met else {
                 break result;
             };
+            let after = monitor(pes);
+            stopped = after.failure;
+            // With a shorter step the row starts again below, and its products
+            // scatter less.
+            if stopped.is_some() || after.shorter_step != shorter_step {
+                break result;
+            }
             loosened = Some(announce(noisy.insert(found)));
         };
         let config = loosened.as_ref().unwrap_or(config);
         let lost = noisy.is_some() && result.as_ref().is_err_and(SiError::can_be_noise);
         lost_to_noise.push(lost);
         let mut current = monitor(pes);
+        // The monitor gives a failure only once.
+        current.failure = current.failure.or(stopped);
         let mut products = ProductError::Estimate(None);
         let mut jump = Jump::default();
         let result = match (result, &orbit) {
@@ -6397,21 +6407,29 @@ mod tests {
         };
         let [height, width] = quartic::NARROW;
         let (height, width) = (height * EV_TO_HARTREE, width * ANGSTROM_TO_BOHR);
-        let run = |own_step| {
+        let run_until = |config: &WorkflowConfig, own_step, stops: usize| {
             let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
             let mut surface = quartic::narrow_barrier();
             surface.own_step = own_step;
             let (mut gate, handle) = surface_gate(surface, source);
             let mut report = execute(&proton, WorkflowCommand::Rate).expect("report");
             report.results.clear();
+            let mut asked = 0;
             run_generic_monitored(
-                &config,
+                config,
                 WorkflowCommand::Rate,
                 &geometry,
                 height,
                 &mut gate,
                 &mut report,
-                |gate| engine_stats(gate, &handle),
+                |gate| {
+                    asked += 1;
+                    let mut stats = engine_stats(gate, &handle);
+                    if asked == stops {
+                        stats.failure = Some("the engine stopped".to_string());
+                    }
+                    stats
+                },
                 |system, beta, products, calls, free| {
                     engine_step_error(&handle, source, system, beta, products, calls, free)
                 },
@@ -6419,6 +6437,7 @@ mod tests {
             let calls = lock_engine(&handle).expect("engine").calls;
             (report.results, calls)
         };
+        let run = |own_step| run_until(&config, own_step, 0);
 
         // A jump on the orbit, out of reach of the displacements at the saddle.
         for jump in [
@@ -6485,6 +6504,18 @@ mod tests {
         let value = colder(true).0.expect("a rate");
         let known = known(1.0 / (KB_DEFAULT * 700.0));
         assert!((value - known).abs() < 6.0e-5, "{value} {known}");
+
+        // A failure that is found where a certified row is refused for noise. Three
+        // questions come before the rows.
+        let mut certified = config.clone();
+        certified.temperatures = vec![700.0];
+        certified.strictness = Strictness::Certified;
+        let row = run_until(&certified, false, 4).0.pop().expect("a row");
+        let reason = row.refusal.expect("a refusal").reason;
+        assert!(reason.contains("the engine stopped"), "{reason}");
+        let row = run_until(&certified, true, 0).0.pop().expect("a row");
+        assert_eq!(row.status, "ok");
+        assert!(row.evaluations.hvp_step_bohr.is_some());
         quartic::WIDER.set(1.0);
     }
 

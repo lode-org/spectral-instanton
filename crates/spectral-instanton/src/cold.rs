@@ -12614,14 +12614,15 @@ fn finish_with_hill<P: Pes>(
                     let at_corner = |pes: &mut NodeHessians<'_, dyn Pes>, options, tau: f64| {
                         sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
                     };
-                    // Products with different steps leave a table without a series.
-                    // A row without a determinant then starts again, and nothing
-                    // measured before that counts.
+                    // Products with different steps leave a table without a series,
+                    // or pass for noise. A row without a determinant then starts
+                    // again, and nothing measured before that counts.
                     let starts_again = Cell::new(false);
                     let has_one = Cell::new(false);
                     let shortens = |pes: &mut NodeHessians<'_, dyn Pes>, error: &SiError| {
-                        let scatters = error.has_no_series() && !has_one.get();
-                        starts_again.set(scatters && pes.shorten_a_mixed_step()?);
+                        let scatters = error.has_no_series() || error.is_product_noise();
+                        let asks = scatters && !has_one.get();
+                        starts_again.set(asks && pes.shorten_a_mixed_step()?);
                         Ok::<_, SiError>(starts_again.get())
                     };
                     let mut reflected = reflection.as_deref();

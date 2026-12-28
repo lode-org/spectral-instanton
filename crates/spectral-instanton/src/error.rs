@@ -1640,14 +1640,17 @@ impl SiError {
         )
     }
 
+    /// Whether a determinant was refused for noise of its products.
+    pub(crate) fn is_product_noise(&self) -> bool {
+        matches!(self, Self::Sector(SectorRefusal::ProductNoise { .. }))
+    }
+
     /// Whether a tighter orbit is refused for the same cause. It has the same
     /// curvature, the same forces and the same products.
     pub(crate) fn stays_on_a_tighter_orbit(&self) -> bool {
         self.has_no_series()
-            || matches!(
-                self,
-                Self::ForceNoise { .. } | Self::Sector(SectorRefusal::ProductNoise { .. })
-            )
+            || self.is_product_noise()
+            || matches!(self, Self::ForceNoise { .. })
     }
 
     /// Whether noise of the forces can end a calculation this way.

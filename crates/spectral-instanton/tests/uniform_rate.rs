@@ -2,8 +2,8 @@
 
 use spectral_instanton::{
     cold_ln_kappa, cold_ln_kappa_with_options, converged_1d_scattering, exact_eckart_rate,
-    ColdCurvature, ColdOptions, ColdSystem, CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes,
-    PesDeriv, SiError, KB_DEFAULT,
+    ColdCurvature, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate, Eckart,
+    OwnOrbit, Pes, PesDeriv, SiError, KB_DEFAULT,
 };
 
 const PI: f64 = std::f64::consts::PI;
@@ -235,11 +235,9 @@ struct Noisy {
     barrier: Barrier,
     /// Largest noise of one product, relative to the direction.
     noise: f64,
-    /// Products of the first way since the last one of the second.
-    since: usize,
     /// Whether some products took another step than the rest.
     mixed: bool,
-    /// Products of both ways since the shorter step was set.
+    /// Products of both ways since a table was refused and asked for a shorter step.
     asked: usize,
 }
 
@@ -263,21 +261,17 @@ impl Pes for Noisy {
     }
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-        self.since += 1;
         self.asked += 1;
         Ok(self.differenced(x, v, 0.9))
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-        self.since = 0;
         self.asked += 1;
         Ok(Some(self.differenced(x, v, 2.9)))
     }
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
-        if self.mixed {
-            self.asked = 0;
-        }
+        self.asked = 0;
         Ok(std::mem::take(&mut self.mixed))
     }
 }
@@ -575,36 +569,41 @@ fn a_mode_across_an_orbit_through_a_corner_leaves_its_rate() {
     }
 }
 
+/// The rate at `1.4 β_c`, and the products after its last refused table.
+fn with_noise(profile: Profile, noise: f64) -> (Result<ColdRate, SiError>, usize) {
+    let case = Case::new(profile, 0.0, 0.0, 12.0);
+    let mut surface = Noisy {
+        barrier: Barrier::line(profile),
+        noise,
+        mixed: false,
+        asked: 0,
+    };
+    let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
+    (rate, surface.asked)
+}
+
 /// Noise that is too large ends the determinant with its own refusal, and no
-/// search for a corner follows the measurement of the noise. Small noise does not
-/// hide a corner. Where the grid with the corner as a node converges beside the
-/// noise, the rate gives it as the change with the products, and in its bar where
-/// it does not.
+/// search for a corner follows the measurement of the noise.
 #[test]
 fn noise_of_the_products_starts_no_search_for_a_corner() {
-    let run = |profile: Profile, noise: f64| {
-        let case = Case::new(profile, 0.0, 0.0, 12.0);
-        let mut surface = Noisy {
-            barrier: Barrier::line(profile),
-            noise,
-            since: 0,
-            mixed: false,
-            asked: 0,
-        };
-        let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
-        (rate, surface.since)
-    };
-    let (refused, since) = run(narrow, 1e-2);
+    let (refused, asked) = with_noise(narrow, 1e-2);
     let refusal = refused.expect_err("noise above the limit").to_string();
     assert!(
         refusal.starts_with("sector_refusal:product_noise:"),
         "{refusal}"
     );
-    assert_eq!(since, 0, "products after the noise was known");
-    let quiet = run(ridge::<10>, 0.0).0.expect("quiet corner");
+    assert_eq!(asked, 0, "products after the noise was known");
+}
+
+/// Small noise does not hide a corner. Where the grid with the corner as a node
+/// converges beside the noise, the rate gives it as the change with the products,
+/// and in its bar where it does not.
+#[test]
+fn small_noise_of_the_products_does_not_hide_a_corner() {
+    let quiet = with_noise(ridge::<10>, 0.0).0.expect("quiet corner");
     assert_eq!(quiet.product_change, Some(Ok(0.0)));
     for (noise, converges) in [(1e-5, true), (1e-4, false)] {
-        let noisy = run(ridge::<10>, noise).0.expect("noisy corner");
+        let noisy = with_noise(ridge::<10>, noise).0.expect("noisy corner");
         let change = (noisy.log_kappa - quiet.log_kappa).abs();
         let found = noisy.product_change.clone();
         let measured = found.map_or(0.0, |change| change.expect("no product fails"));
@@ -619,28 +618,41 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
     }
 }
 
-/// Products with different steps leave a table without a series, as a corner does.
-/// The row starts again with one step, so a search for the corner is of no use.
+/// Products with different steps leave a table without a series, as a corner does,
+/// or pass for noise. The row starts again with one step, so a search for the corner
+/// is of no use, and neither is another form of the determinant.
 #[test]
 fn products_with_different_steps_start_no_search_for_a_corner() {
-    let case = Case::new(ridge::<10>, 0.0, 0.0, 12.0);
-    let mut surface = Noisy {
-        barrier: Barrier::line(ridge::<10>),
-        noise: 0.0,
-        since: 0,
-        mixed: true,
-        asked: 0,
-    };
-    let mut rate = || {
-        let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
-        (rate, surface.asked)
-    };
-    let (refused, asked) = rate();
-    assert!(matches!(refused, Err(SiError::Sector(_))), "{refused:?}");
-    assert_eq!(asked, 0, "products after the shorter step");
-    let (again, asked) = rate();
-    again.expect("a rate with one step");
-    assert!(asked > 0);
+    let cases: [(Profile, f64, bool); 3] = [
+        (ridge::<10>, 0.0, false),
+        (narrow, 1e-2, false),
+        (narrow, 1e-5, true),
+    ];
+    for (profile, noise, strict) in cases {
+        let case = Case::new(profile, 0.0, 0.0, 12.0);
+        let mut surface = Noisy {
+            barrier: Barrier::line(profile),
+            noise,
+            mixed: true,
+            asked: 0,
+        };
+        let mut options = ColdOptions::default();
+        options.certify.strict = strict;
+        let system = case.system();
+        let beta = 1.4 * case.beta_c;
+        let refused = cold_ln_kappa_with_options(&mut surface, &system, beta, options);
+        let refusal = refused.expect_err("two steps").to_string();
+        assert!(refusal.starts_with("sector_refusal:"), "{refusal}");
+        assert_eq!(
+            noise > 0.0,
+            refusal.contains(":product_noise:"),
+            "{refusal}"
+        );
+        assert_eq!(surface.asked, 0, "products after the shorter step");
+        surface.noise = 0.0;
+        cold_ln_kappa(&mut surface, &system, beta).expect("a rate with one step");
+        assert!(surface.asked > 0);
+    }
 }
 
 #[test]

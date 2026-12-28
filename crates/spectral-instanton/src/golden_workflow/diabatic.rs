@@ -523,7 +523,10 @@ impl Diabatic {
     /// Its next order has the change of the coupling around the hop. `None` when the correlation
     /// function does not decay.
     fn time_integral(&self, beta: f64) -> Result<Option<TimeIntegral>, Unsure> {
-        let points = std::iter::once(&self.minimum).chain(&self.crossings);
+        // A crossing behind an inverted one changes nothing, so it takes no finer elements either.
+        let crossings = self.crossings.iter().zip(self.behind());
+        let crossings = crossings.filter_map(|(point, behind)| (!behind).then_some(point));
+        let points = std::iter::once(&self.minimum).chain(crossings);
         let mut largest = 0.0_f64;
         for (point, state) in points.flat_map(|x| self.states.iter().map(move |s| (x, s))) {
             let hessian = row_major(&mass_weighted(&state.hessian(point), &self.masses)?);
@@ -551,6 +554,21 @@ impl Diabatic {
             .collect()
     }
 
+    /// The crossings behind an inverted one, where the product is again below the reactant and the
+    /// time on the reactant is negative. Such a path has the rate of the one through the inverted
+    /// crossing once more.
+    fn behind(&self) -> Vec<bool> {
+        let shares = self.crossings.iter();
+        let shares: Vec<f64> = shares
+            .map(|point| Crossing::new(self, point).share)
+            .collect();
+        let inverted = shares.iter().any(|share| *share > 1.0);
+        shares
+            .iter()
+            .map(|share| inverted && *share < 0.0)
+            .collect()
+    }
+
     pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -563,13 +581,14 @@ impl Diabatic {
             .collect();
         // The paths through these crossings are there for comparison only.
         let mut inverted = self.inverted();
-        let time_integral = match inverted.contains(&true) {
+        let is_inverted = inverted.contains(&true);
+        let time_integral = match is_inverted {
             true => self.time_integral(beta).transpose(),
             false => None,
         };
         // With a product that is bound the paths keep their rate.
         if time_integral.is_none() {
-            inverted.fill(false);
+            inverted = self.behind();
         }
         let path = log_of_paths(&paths, &inverted);
         let failed = paths
@@ -579,20 +598,17 @@ impl Diabatic {
             Some(Ok(found)) => Some(found.next_to(path)),
             // The best contour is all that is left when the instanton has no rate either. A well
             // without a path has none, because the contour can be off by any factor there.
-            Some(Err(unsure)) if path.is_none() && failed => unsure.log.map(|log| Taken {
-                log,
-                error: None,
-                of_path: false,
-            }),
+            Some(Err(unsure)) if path.is_none() && failed => unsure.best(),
             _ => None,
         };
-        // Without an integral that says anything the rate has no error.
-        let useless = time_integral
-            .as_ref()
-            .and_then(|found| found.as_ref().err())
-            .map(|unsure| &unsure.reason);
+        let useless = time_integral.as_ref();
+        let useless = useless.and_then(|found| found.as_ref().err());
         if useless.is_some() && taken.is_none() {
-            inverted.fill(false);
+            inverted = self.behind();
+        }
+        // The correlation function of the one well has all of its crossings.
+        if taken.is_some() {
+            inverted.fill(true);
         }
         let any_inverted = taken.is_some();
         let total = match &partitions {
@@ -600,7 +616,8 @@ impl Diabatic {
             Err(error) => Err(error.clone()),
         };
         let total = match useless {
-            Some(reason) => total.map_err(|error| {
+            Some(unsure) => total.map_err(|error| {
+                let reason = &unsure.reason;
                 SiError::runtime(format!("{reason}, and the instanton is refused: {error}"))
             }),
             None => total,
@@ -639,9 +656,23 @@ impl Diabatic {
             .filter(|path| !inverted[path.crossing])
             .filter_map(Found::solved)
             .collect();
-        let wide = found
-            .and_then(|total| total.error)
-            .filter(|error| any_inverted && *error > ln_certified(APPROXIMATE))
+        let error = found.and_then(|total| match (useless, any_inverted) {
+            (Some(unsure), false) => {
+                let own = total.log + correction + total.log_partition;
+                Some(unsure.error(own).max(total.error.unwrap_or(0.0)))
+            }
+            _ => total.error,
+        });
+        // Next to a product that is bound behind a barrier no estimate sees the distance.
+        let missed = found.zip(exact.as_ref().ok());
+        let missed = missed.map(|(total, exact)| (total.log + correction - exact.log_rate).abs());
+        let missed = missed.filter(|away| is_inverted && *away > ln_certified(APPROXIMATE));
+        let error = match time_integral {
+            Some(_) => error.map(|error| error.max(missed.unwrap_or(0.0))),
+            None => error,
+        };
+        let wide = error
+            .filter(|error| time_integral.is_some() && *error > ln_certified(APPROXIMATE))
             .map(|error| {
                 let factor = exp_certified(error);
                 format!("the rate is approximate: its error bar is a factor of {factor:.1}")
@@ -649,14 +680,16 @@ impl Diabatic {
         let large = matches!(&time_integral, Some(Ok(found)) if found.large.is_some());
         let of_path = taken.as_ref().is_some_and(|taken| taken.of_path);
         let doubtful = match (useless, large, of_path) {
-            (Some(reason), ..) => {
-                let whose = match any_inverted {
-                    true => "integral over real time, because there is no instanton,",
-                    false => "instanton",
+            (Some(unsure), ..) => {
+                let whose = match (any_inverted, error) {
+                    (true, None) => {
+                        "integral over real time without an error bar, because there is no \
+                         instanton"
+                    }
+                    (true, _) => "integral over real time, because there is no instanton",
+                    (false, _) => "instanton",
                 };
-                Some(format!(
-                    "the rate is that of the {whose} and has no error bar: {reason}"
-                ))
+                Some(format!("the rate is that of the {whose}: {}", unsure.reason))
             }
             (None, true, true) => Some(
                 "the next order in hbar is larger than the integral over real time, and the rate is \
@@ -666,7 +699,7 @@ impl Diabatic {
             (None, true, false) => {
                 let bare = match path {
                     Some(_) => "",
-                    None => ", and without an instanton the rate has no error bar",
+                    None => ", and there is no instanton to check it",
                 };
                 Some(format!(
                     "the next order in hbar is as large as the integral over real time{bare}"
@@ -702,9 +735,6 @@ impl Diabatic {
             });
         let shown = partitions.as_ref().ok().map(|[_, all]| *all);
         let shown = shown.filter(|_| time_integral.is_some() || found.is_some());
-        let error = found
-            .and_then(|total| total.error)
-            .filter(|_| useless.is_none());
         let exact_rate = exact.as_ref().ok();
         let exact_rate = exact_rate.map(|rate| exp_certified(rate.log_rate - per_second));
         let classical_rate = classical.as_ref().ok().copied();
@@ -719,7 +749,7 @@ impl Diabatic {
                 None => "refused",
                 Some(_) => {
                     let doubts = [&warning, &unclear, &wide, &doubtful];
-                    match doubts.into_iter().all(Option::is_none) {
+                    match missed.is_none() && doubts.into_iter().all(Option::is_none) {
                         true => "ok",
                         false => "approximate",
                     }

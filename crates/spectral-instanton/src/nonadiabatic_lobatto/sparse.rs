@@ -19,7 +19,8 @@ use super::mesh::{
     PanelMesh, SurfaceCalls,
 };
 use super::newton::{
-    find_stationary_path, ActionGradient, DiscreteAction, StationaryPath, LARGEST_TOLERANCE,
+    find_stationary_path, improve, ActionGradient, DiscreteAction, StationaryPath,
+    LARGEST_TOLERANCE,
 };
 use super::path_hessian::PathHessian;
 use super::path_curvature::{sample_path_curvature, Curvature, PanelLength};
@@ -353,13 +354,29 @@ impl Sparse<'_> {
             if search.at_stop.is_some() {
                 newton.max_iterations = 0;
             }
-            let path = find_stationary_path(&mut model, &mut z, None, &newton)?;
+            let mut path = find_stationary_path(&mut model, &mut z, None, &newton)?;
+            if search.at_stop.is_none() {
+                path = self.improved(&mut model, &mut z, path);
+            }
             Ok((search, path))
         };
         let solved: Result<_, SiError> = solve();
         *calls = model.action.calls;
         let (search, path) = solved?;
         self.found(pair, z, search, path, *calls)
+    }
+
+    /// `path` after the steps to [`LobattoGoldenOptions::newton_goal`].
+    fn improved<A: DiscreteAction>(
+        &self,
+        model: &mut A,
+        z: &mut [f64],
+        path: StationaryPath<A::Samples>,
+    ) -> StationaryPath<A::Samples> {
+        match self.options.newton_goal {
+            Some(goal) => improve(model, z, path, goal, self.options.min_split),
+            None => path,
+        }
     }
 
     fn found<R: Pes, P: Pes>(
@@ -433,10 +450,16 @@ impl Sparse<'_> {
         let beside_stop = matches!(&search, Ok(search) if search.at_stop.is_some());
         newton.max_iterations = if beside_stop { 0 } else { LAST_STEPS };
         newton.tolerance *= LAST_TOLERANCE;
-        let path = find_stationary_path(&mut model, &mut z, None, &newton);
+        let path = find_stationary_path(&mut model, &mut z, None, &newton).map(|mut path| {
+            path.tolerance = path.tolerance.max(self.options.newton_tolerance);
+            if beside_stop {
+                path
+            } else {
+                self.improved(&mut model, &mut z, path)
+            }
+        });
         *calls = model.action.calls;
         let (search, mut path) = (search?, path?);
-        path.tolerance = path.tolerance.max(self.options.newton_tolerance);
         path.iterations += orbit.iterations();
         self.found(pair, z, search, path, *calls)
     }

@@ -1163,6 +1163,7 @@ mod tests {
             beta,
             ColdOptions::default(),
             crate::orbit_hessians::Missed::Refused,
+            Default::default(),
             &mut |coeff: &[f64], k_count: usize, map| {
                 orbit = Some(Orbit::new(coeff, k_count, map));
                 Ok(())

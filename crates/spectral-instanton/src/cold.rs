@@ -2566,6 +2566,7 @@ fn lift(coeff: &[f64], k_count: usize, d: usize, k_new: usize) -> Vec<f64> {
 }
 
 /// The orbit's evaluation and the Newton data at one point.
+#[derive(Clone)]
 struct Local {
     grid: ChirpGrid,
     eval: ChirpEval,
@@ -2592,6 +2593,7 @@ struct Local {
 /// point by it and does not take it. `finish` measures with it the error of
 /// `ln κ` that the orbit leaves ([`orbit_error`]), and takes it where that error
 /// needs it ([`ColdOrbit::corrected`]).
+#[derive(Clone)]
 struct LastCorrection {
     /// The correction of the coefficients.
     step: Vec<f64>,
@@ -2659,6 +2661,10 @@ impl Local {
 /// product of the surface is taken once more along the improved direction.
 const SHIFT_EIGENVALUE_ERROR: f64 = 0.25;
 
+/// Largest change of the product along the shift, relative to it, at which the
+/// answer of the surface at a neighbouring orbit still counts.
+const ANSWER_CHANGE: f64 = 0.1;
+
 /// The shift of the jumps of an orbit, split off its Jacobian.
 struct ShiftMode {
     /// Unit vector along the shift.
@@ -2679,6 +2685,14 @@ struct Remaining {
     /// Distance left, measured with the Jacobian that made this step.
     distance: f64,
     target: f64,
+}
+
+/// The product along the shift of the jumps at one orbit, with the Jacobian of
+/// the surface and with that of the interpolated Hessians.
+struct Answered {
+    grid: ChirpGrid,
+    surface: Vec<f64>,
+    model: Vec<f64>,
 }
 
 /// What the interpolated Hessians tell of the shift at a point.
@@ -2756,6 +2770,12 @@ struct Linear<'s> {
     /// from its point: the way from there to the orbit.
     resumed: Option<LastCorrection>,
     noise: noise::Known,
+    /// The latest orbit, for a corrector that starts from it again. Its path
+    /// then costs no second evaluation.
+    known: Option<Local>,
+    /// The latest answer of the surface to [`Machine::shift_seen`], for a
+    /// corrector that starts from [`Linear::known`].
+    answered: Option<Answered>,
     #[cfg(test)]
     shadows: Vec<Shadow<'s>>,
 }
@@ -3382,20 +3402,53 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     }
 
     fn local(&mut self, point: &Point) -> Result<Local, SiError> {
-        let mut local = local_at(
-            self.pes,
-            &mut self.counter,
-            self.system,
-            self.rotor.as_ref(),
-            self.principal_axes,
-            point,
-        )?;
+        let mut local = match self.known_at(point)? {
+            Some(local) => local,
+            None => local_at(
+                self.pes,
+                &mut self.counter,
+                self.system,
+                self.rotor.as_ref(),
+                self.principal_axes,
+                point,
+            )?,
+        };
         keep_mirrored(&mut local.rq, self.linear.mirror.as_deref());
         keep_mirrored(&mut local.rq_lam, self.linear.mirror.as_deref());
         if self.carry || self.interpolation.is_some() {
             local.curvature = Some(self.carried_curvature(&local.eval)?);
         }
         Ok(local)
+    }
+
+    /// The evaluation in [`Linear::known`] when it is on the path of `point`.
+    /// The coefficients of an orbit are read back from its path, so the two
+    /// paths agree to rounding and not in every bit.
+    fn known_at(&self, point: &Point) -> Result<Option<Local>, SiError> {
+        let Some(known) = &self.linear.known else {
+            return Ok(None);
+        };
+        let grid = ChirpGrid::new(point.map, point.beta(), dealias_m(point.k_count))?;
+        let d = self.d();
+        if grid.map != known.grid.map
+            || grid.beta != known.grid.beta
+            || known.eval.residual.len() != point.k_count * d
+        {
+            return Ok(None);
+        }
+        let path = chirp::grid_series(&point.coeff, point.k_count, d, &grid, 0)?;
+        let size = inf_norm(&known.eval.path)?;
+        if sup_abs_diff(&path, &known.eval.path)? > SAME_PATH * size {
+            return Ok(None);
+        }
+        let mut local = known.clone();
+        let masses = self.system.masses;
+        local.rq = mass_scaled(&local.eval.residual, masses);
+        local.rq_lam = mass_scaled(&local.eval.residual_log_beta, masses);
+        project(&mut local.rq, &local.rigid);
+        project(&mut local.rq_lam, &local.rigid);
+        (local.curvature, local.correction) = (None, None);
+        Ok(Some(local))
     }
 
     fn classify_fixed_index(&mut self, point: &Point, local: &Local) -> Result<(), SiError> {
@@ -3690,8 +3743,23 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     ) -> Result<ShiftSeen, LinearFailure> {
         let k_count = u.len() / self.d();
         let contracts = inf_norm(&local.rq)? <= HALVING * inf_norm(&before.rq)?;
-        let surface = self.surface_product(local, k_count, u)?;
-        let error = self.missed(local, pre, k_count, u, &surface)?;
+        let error = match self.answered_near(local, pre, k_count, u)? {
+            Some(error) => error,
+            None => {
+                let surface = self.surface_product(local, k_count, u)?;
+                let error = self.missed(local, pre, k_count, u, &surface)?;
+                let model = local.curvature.as_ref().filter(|model| model.is_model());
+                self.linear.answered = match model {
+                    Some(model) => Some(Answered {
+                        grid: local.grid.clone(),
+                        model: self.product(local, Some(model), k_count, u)?,
+                        surface,
+                    }),
+                    None => None,
+                };
+                error
+            }
+        };
         if !(error <= HALVING) {
             return Ok(ShiftSeen::Unresolved);
         }
@@ -3710,6 +3778,45 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         } else {
             ShiftSeen::Off(correction)
         })
+    }
+
+    /// The error of the Jacobian at `local` along `u`, from the product that the
+    /// surface answered at the orbit [`Linear::known`].
+    ///
+    /// The interpolated Hessians tell what has changed since, in the orbit and
+    /// in `u`. None where that is not a small part of the product, or where the
+    /// error is so large that the surface has to answer again.
+    fn answered_near(
+        &mut self,
+        local: &Local,
+        pre: &Precond,
+        k_count: usize,
+        u: &[f64],
+    ) -> Result<Option<f64>, LinearFailure> {
+        let model = local.curvature.as_ref().filter(|model| model.is_model());
+        let (Some(model), Some(_), Some(answered)) =
+            (model, &self.linear.known, self.linear.answered.take())
+        else {
+            return Ok(None);
+        };
+        let same = answered.grid.map == local.grid.map && answered.grid.beta == local.grid.beta;
+        if !same || answered.model.len() != u.len() {
+            return Ok(None);
+        }
+        let changed = self.missed(local, pre, k_count, u, &answered.model)?;
+        if !(changed <= ANSWER_CHANGE) {
+            return Ok(None);
+        }
+        let mut surface = self.product(local, Some(model), k_count, u)?;
+        for (value, (then, told)) in surface
+            .iter_mut()
+            .zip(answered.surface.iter().zip(&answered.model))
+        {
+            *value += then - told;
+        }
+        self.linear.answered = Some(answered);
+        let error = self.missed(local, pre, k_count, u, &surface)?;
+        Ok(Some(error).filter(|error| *error <= HALVING))
     }
 
     /// `‖u − J^{-1} image‖ / ‖u‖` with the model's Jacobian at `local`.
@@ -4555,7 +4662,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// in `finish`. So is all of it where it does not halve the residual.
     ///
     /// The interpolated search has no surface Jacobian for that measurement. It
-    /// takes the correction or keeps its basis.
+    /// takes the correction or keeps its basis. It keeps it as well, without the
+    /// evaluation of the whole path, where [`Machine::noise_hides`] the
+    /// correction.
     fn take_tail(
         &mut self,
         corrected: Corrected,
@@ -4582,6 +4691,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let size = self.correction_norm(&tail, 0.0, k_count);
         let step = self.scaled(&tail, k_count);
         let point = self.moved(&lifted, &tail);
+        if self.interpolation.is_some() && self.noise_hides(&fine, &point)? {
+            return Ok(corrected);
+        }
         let local = self.local(&point)?;
         let contraction = inf_norm(&local.rq)? / inf_norm(&fine.rq)?;
         let (point, mut local, last) = if contraction <= HALVING {
@@ -4603,6 +4715,61 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             contraction_diagnostic,
             quadratic: corrected.quadratic,
         })
+    }
+
+    /// Whether the noise of the forces keeps the residual at `fine` from halving
+    /// at the corrected `point`.
+    ///
+    /// The correction is so short that the model Hessians tell the change of
+    /// the forces. At a few nodes they are calculated. Noise is what differs by
+    /// more than the model can be wrong, at most of these nodes: the forces
+    /// next to a corner of the surface differ as well, but only there. An
+    /// iteration of the SCF more or less gives neighbouring nodes the same
+    /// error, so the errors add up along the path.
+    fn noise_hides(&mut self, fine: &Local, point: &Point) -> Result<bool, SiError> {
+        let (d, nodes) = (self.d(), fine.grid.nodes());
+        let Some(model) = fine.curvature.as_ref().filter(|_| nodes > TRIED_NODES) else {
+            return Ok(false);
+        };
+        let path = chirp::grid_series(&point.coeff, point.k_count, d, &fine.grid, 0)?;
+        let tried: Vec<_> = (0..TRIED_NODES)
+            .map(|i| (2 * i + 1) * (nodes - 1) / (2 * TRIED_NODES))
+            .map(|node| (node, node * d..(node + 1) * d))
+            .collect();
+        let xs: Vec<f64> = tried
+            .iter()
+            .flat_map(|(_, at)| path[at.clone()].iter().copied())
+            .collect();
+        self.counter.add(TRIED_NODES, 1);
+        let found = self.pes.try_evaluate(&xs, TRIED_NODES, d, 1)?;
+        let Some(gradient) = found.gradient else {
+            return Ok(false);
+        };
+        let masses = self.system.masses;
+        let mut errors = Vec::new();
+        for ((node, at), new) in tried.into_iter().zip(gradient.chunks_exact(d)) {
+            let step: Vec<f64> = path[at.clone()]
+                .iter()
+                .zip(&fine.eval.path[at.clone()])
+                .map(|(to, from)| to - from)
+                .collect();
+            let told = model.product(node, &step, masses);
+            let missed: Vec<f64> = (0..d)
+                .map(|a| (new[a] - fine.eval.gradient[at.start + a] - told[a]) / masses[a].sqrt())
+                .collect();
+            let length = self.weighted(&step, 1);
+            if norm(&missed) > MODEL_ERROR * norm(&model.hessians[node]) * norm(&length) {
+                errors.push(inf_norm(&missed)?);
+            }
+        }
+        // The error at the third largest of five nodes.
+        errors.sort_by(|a, b| b.total_cmp(a));
+        let weights = fine.grid.weights.iter().zip(&fine.grid.rate);
+        let along: f64 = weights.map(|(weight, rate)| 2.0 * weight / rate).sum();
+        let limit = HALVING * inf_norm(&fine.rq)?;
+        Ok(errors
+            .get(TRIED_NODES / 2)
+            .is_some_and(|error| error * along > limit))
     }
 
     /// The terminal stage of a strict fixed-β corrector whose residual meets
@@ -5821,6 +5988,17 @@ const REFERENCE_CROSSOVER: f64 = 3.0;
 /// Part of the tolerance of `ln κ` that the cosines left out of an orbit may
 /// move it by.
 const COSINE_TAIL_SHARE: f64 = 0.1;
+
+/// Two evaluations of the same orbit differ by less than this part of its
+/// largest coordinate.
+const SAME_PATH: f64 = 1e-13;
+
+/// Nodes at which a correction is tried for noise before the whole path is
+/// calculated.
+const TRIED_NODES: usize = 5;
+
+/// The error of an interpolated Hessian is a smaller part of its norm.
+const MODEL_ERROR: f64 = 0.25;
 
 /// The size of the change of `ln κ` with the cosines left out of an orbit of
 /// `n` coefficients, where they change its residual by `shift`.
@@ -7138,19 +7316,29 @@ pub fn cold_ln_kappa_with_options<P: Pes>(
     beta: f64,
     options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
-    found_or_on_the_surface(pes, system, beta, options, Missed::Searched, |_, _, _| {
-        Ok(())
-    })
+    let determinant = sector_det::SectorOptions::default();
+    let missed = Missed::Searched;
+    found_or_on_the_surface(
+        pes,
+        system,
+        beta,
+        options,
+        missed,
+        determinant,
+        |_, _, _| Ok(()),
+    )
 }
 
-/// [`cold_ln_kappa_with_options`] that hands out the orbit before each
-/// determinant, so also when its Morse index is refused.
+/// [`cold_ln_kappa_with_options`] with the options of its determinant. It hands
+/// out the orbit before each determinant, so also when its Morse index is
+/// refused.
 pub(crate) fn found_or_on_the_surface<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     mut options: ColdOptions<'_>,
     missed: Missed,
+    sector_options: sector_det::SectorOptions,
     observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     let mut orbit = LastOrbit::default();
@@ -7163,8 +7351,10 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
             orbit.forget();
             let keep = |coeff: &[f64], k_count, map| orbit.keep(coeff, k_count, map);
             match start {
-                Some(start) => leave::rate_from(pes, system, beta, options, start, keep),
-                None => orbit_rate(pes, system, beta, options, keep),
+                Some(start) => {
+                    leave::rate_from(pes, system, beta, options, start, sector_options, keep)
+                }
+                None => orbit_rate(pes, system, beta, options, sector_options, keep),
             }
         },
     );
@@ -7185,7 +7375,8 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
     mut options: ColdOptions<'_>,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    orbit_rate(pes, system, beta, &mut options, observe)
+    let sector_options = sector_det::SectorOptions::default();
+    orbit_rate(pes, system, beta, &mut options, sector_options, observe)
 }
 
 /// [`cold_ln_kappa_with_orbit`], which leaves [`ColdCurvature::Surface`] in the
@@ -7195,6 +7386,7 @@ pub(crate) fn orbit_rate<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
+    sector_options: sector_det::SectorOptions,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     // Atoms that change places say where the reflection is. A model has none.
@@ -7211,7 +7403,7 @@ pub(crate) fn orbit_rate<P: Pes>(
         beta,
         options,
         RateControls {
-            sector_options: sector_det::SectorOptions::default(),
+            sector_options,
             symmetry,
             preconditioner: ColdPreconditioner::Saddle,
             solver: BorderedSolver::default(),
@@ -7529,6 +7721,8 @@ fn observed_rate<P: Pes>(
                 step: 0,
                 solves: 0,
                 resumed: None,
+                known: None,
+                answered: None,
                 mirror: None,
                 noise: noise::Known::default(),
                 #[cfg(test)]
@@ -7556,6 +7750,8 @@ fn observed_rate<P: Pes>(
                         step: 0,
                         solves: 0,
                         resumed: None,
+                        known: None,
+                        answered: None,
                         mirror: None,
                         noise: noise::Known::default(),
                         #[cfg(test)]
@@ -11674,6 +11870,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 * machine.residual_limit(tol, marched.point.coeff.len());
             let target = target.max(residual_floor);
             if marched.residual_norm > target {
+                machine.linear.known = Some(marched.local.clone());
                 let (gradient, hessian, steps) = (
                     machine.counter.gradient,
                     machine.counter.hessian,
@@ -11693,6 +11890,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                     Ok(converged) => converged,
                     Err(error) => return Err(refuse(error, machine.linear)),
                 };
+                machine.linear.known = None;
                 let Some(diagnostic) = converged.contraction_diagnostic else {
                     return Err(refuse(
                         SiError::runtime(
@@ -13221,13 +13419,14 @@ fn molecular_log_rot(
             log_i_ts
         }
     };
-    let kind = orbit_kind(path, masses)?;
-    if kind == RotorKind::Linear {
+    let mut kind = orbit_kind(path, masses)?;
+    if transition.kind == RotorKind::Linear {
         let (moments, axes) = linalg::eigh(&avg, 3)?;
         if moments[0] <= aside.min(STRAIGHT * moments[2]) {
             for (at, value) in avg.iter_mut().enumerate() {
                 *value -= moments[0] * axes[3 * (at / 3)] * axes[3 * (at % 3)];
             }
+            kind = RotorKind::Linear;
         }
     }
     rotational_piece(
@@ -24054,12 +24253,12 @@ pub(crate) mod tests {
     }
 
     /// A surface with every energy divided by `softer`.
-    struct SofterWell {
-        inner: CoupledWell,
+    struct SofterWell<P> {
+        inner: P,
         softer: f64,
     }
 
-    impl Pes for SofterWell {
+    impl<P: Pes> Pes for SofterWell<P> {
         fn evaluate(
             &mut self,
             xs: &[f64],
@@ -24124,6 +24323,41 @@ pub(crate) mod tests {
             let cold = at(softer)?;
             let off = (cold.log_kappa - warm.log_kappa).abs();
             assert!(off < 3.0e-7, "{softer:e}: {off:e}");
+        }
+        Ok(())
+    }
+
+    /// The same with noise in the forces, which is divided like the forces. The
+    /// orbit then stops at the noise, and the bar says what that leaves in
+    /// `ln κ`. It must not shrink with the crossover, as it did by the root of
+    /// `softer` when the noise was compared with one limit for all of them.
+    #[test]
+    fn noise_leaves_a_colder_crossover_the_same_bar() -> Result<(), SiError> {
+        let at = |softer: f64| {
+            let masses: Vec<f64> = coupled_masses().iter().map(|mass| mass * softer).collect();
+            let mut pes = SofterWell {
+                inner: super::noise::tests::NoisyForces::new(1.0e-6, 1),
+                softer,
+            };
+            let x_ts = vec![0.0, 0.0];
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts: pes.evaluate(&x_ts, 1, 2, 0).energy[0],
+                molecule: false,
+                periodic: false,
+            };
+            cold_ln_kappa(&mut pes, &system, softer / (spectral::KB_DEFAULT * 150.0))
+        };
+        let target = |rate: &ColdRate| rate.force_noise.map_or(0.0, |noise| noise.target);
+        let cold = at(1.0e3)?;
+        assert!(target(&cold) > 0.0);
+        for softer in [1.0e4, 1.0e5, 1.0e6] {
+            let colder = at(softer)?;
+            let ratio = target(&colder) / target(&cold);
+            assert!((0.5..2.0).contains(&ratio), "{softer:e}: {ratio:e}");
+            let off = (colder.log_kappa - cold.log_kappa).abs();
+            assert!(off <= colder.bar + cold.bar, "{softer:e}: {off:e}");
         }
         Ok(())
     }

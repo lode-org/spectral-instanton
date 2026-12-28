@@ -14,6 +14,8 @@
 //! 1. Newton steps go to the stationary path near the one that is expected
 //!    there. A step that does not contract is refused, because it would lead to
 //!    some other path.
+//!    Then the shift of the two jumps of the path against each other, which is
+//!    almost free in the cold, is solved by itself, see [`shift`].
 //! 2. The Hessians of the surface along the path give all its modes. With one
 //!    negative mode the path is the orbit.
 //! 3. A further negative mode is the way to an orbit with a smaller action. The
@@ -31,6 +33,8 @@
 //! The result is a start for [`super::correct_seeded_orbit`]. The index and the
 //! residual of the orbit are judged there and in [`super::finish_with_hill`], as
 //! for every other orbit.
+
+mod shift;
 
 use std::f64::consts::PI;
 
@@ -60,6 +64,10 @@ const COSINES: usize = 12;
 /// sign.
 const TAIL: f64 = 3e-3;
 const MOST_COSINES: usize = 96;
+
+/// Most cosines at the temperature asked for, where the basis is doubled until
+/// the orbit no longer depends on it, see [`Search::resolved`].
+const MOST_COSINES_OF_ORBIT: usize = 192;
 
 /// Largest step in `ln β`.
 const COOLING: f64 = 0.25;
@@ -659,11 +667,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         let from = self.point.coeff.clone();
         self.correct(AMPLITUDE, Some(along))?;
         self.measure()?;
-        let held = self.across_rigid(along);
-        let variation = self.variation()?;
-        let mut coupled = variation.times(&held);
-        remove(&mut coupled, &held);
-        let modes = variation.held(&held).modes()?;
+        let (amplitude, modes) = self.amplitude(along)?;
         let away: Vec<f64> = self
             .point
             .coeff
@@ -675,15 +679,63 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         if away > reach || modes.negative().len() != 1 {
             return Err(SiError::runtime("the way led into another valley"));
         }
+        Ok(amplitude)
+    }
+
+    /// [`Self::of_index_one`] in up to `most` cosines, as many as the stiffness of
+    /// the shift asks for. They are doubled while twice as many add a force that
+    /// could shift the jumps by one unit of [`FIRST_STEP`]. In fewer cosines the
+    /// next Newton steps start too far from the orbit, or the jumps slide to
+    /// where the basis holds them.
+    fn resolved(&mut self, options: &ColdOptions<'_>, most: usize) -> Result<Modes, SiError> {
+        loop {
+            let modes = self.of_index_one(options)?;
+            let fine = self.doubled();
+            if fine.k_count > most
+                || self.doubling_pulls(&fine)? <= modes.values[0].abs() * self.unit
+            {
+                return Ok(modes);
+            }
+            self.go_to(fine)?;
+        }
+    }
+
+    /// The same path in twice the cosines.
+    fn doubled(&self) -> Point {
+        let (k, d) = (self.point.k_count, self.machine.system.masses.len());
+        Point {
+            coeff: super::lift(&self.point.coeff, k, d, 2 * k),
+            k_count: 2 * k,
+            ..self.point.clone()
+        }
+    }
+
+    /// The force on this path that only the basis of `fine`, twice as large,
+    /// shows.
+    fn doubling_pulls(&mut self, fine: &Point) -> Result<f64, SiError> {
+        let (k, d) = (self.point.k_count, self.machine.system.masses.len());
+        let coarse = super::lift(&self.local.rq, k, d, fine.k_count);
+        super::sup_abs_diff(&self.path_at(fine)?.rq, &coarse)
+    }
+
+    /// How the action changes along `along` with the path stationary in all
+    /// else, and the modes of all else.
+    fn amplitude(&mut self, along: &[f64]) -> Result<(Amplitude, Modes), SiError> {
+        let held = self.across_rigid(along);
+        let variation = self.variation()?;
+        let mut coupled = variation.times(&held);
+        remove(&mut coupled, &held);
+        let modes = variation.held(&held).modes()?;
         let mut tangent = modes.answer(&coupled);
         for (slot, value) in tangent.iter_mut().zip(&held) {
             *slot += value;
         }
-        Ok(Amplitude {
+        let amplitude = Amplitude {
             slope: dot(&tangent, &self.local.rq),
             curvature: dot(&held, &variation.times(&tangent)),
             tangent,
-        })
+        };
+        Ok((amplitude, modes))
     }
 
     /// Moves the path along `along` to where the action is smallest in that
@@ -856,8 +908,12 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         self.go_to(self.point.clone())?;
         self.measure()?;
         if self.correct(STATIONARY, None).is_err() {
-            self.climb(STATIONARY)?;
-            self.correct(STATIONARY, None)?;
+            let near = self.at();
+            if self.settle_shift(STATIONARY).is_err() {
+                self.back_to(&near)?;
+                self.climb(STATIONARY)?;
+                self.correct(STATIONARY, None)?;
+            }
         }
         self.measure()?;
         let mut modes = self.variation()?.modes()?;
@@ -1005,7 +1061,7 @@ pub(crate) fn near_orbit<P: Pes>(
         search.back_to(&rest)?;
         search.start(&swing, size)?;
     }
-    let mut modes = search.of_index_one(options)?;
+    let mut modes = search.resolved(options, MOST_COSINES)?;
     let mut cooling = COOLING;
     while search.point.lam < beta.ln() {
         let before = search.at();
@@ -1023,7 +1079,7 @@ pub(crate) fn near_orbit<P: Pes>(
         search.go_to(point)?;
         match search
             .follow(soft.as_deref())
-            .and_then(|()| search.of_index_one(options))
+            .and_then(|()| search.resolved(options, MOST_COSINES))
         {
             Ok(found) => {
                 modes = found;
@@ -1037,10 +1093,8 @@ pub(crate) fn near_orbit<P: Pes>(
         }
     }
     // A mode close to zero can have the wrong sign in the basis of the search.
-    let (k, d) = (search.point.k_count, system.masses.len());
-    search.point.coeff = super::lift(&search.point.coeff, k, d, 2 * k);
-    search.point.k_count = 2 * k;
-    search.of_index_one(options)?;
+    search.point = search.doubled();
+    search.resolved(options, MOST_COSINES_OF_ORBIT)?;
     Ok(NearOrbit {
         coeff: search.point.coeff,
         k_count: search.point.k_count,
@@ -1056,6 +1110,7 @@ pub(crate) fn rate_from<P: Pes>(
     beta: f64,
     options: &mut ColdOptions<'_>,
     start: &NearOrbit,
+    sector_options: sector_det::SectorOptions,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     options.curvature = ColdCurvature::Surface;
@@ -1083,7 +1138,7 @@ pub(crate) fn rate_from<P: Pes>(
             principal_axes: options.principal_axes,
             sector_options: sector_det::SectorOptions {
                 fairgrieve_jepson: options.estimate.fairgrieve_jepson,
-                ..sector_det::SectorOptions::default()
+                ..sector_options
             },
             symmetry: QuarterSymmetry::HalfPeriod,
             determinant: options.determinant,
@@ -1204,6 +1259,7 @@ mod tests {
                 ratio * 2.0 * PI / omega_b,
                 ColdOptions::default(),
                 missed,
+                Default::default(),
                 |_, _, _| Ok(()),
             )
         }

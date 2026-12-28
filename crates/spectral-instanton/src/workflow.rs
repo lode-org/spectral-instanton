@@ -658,10 +658,12 @@ fn above_target(
              target"
                 .to_string()
         }
-        Some(RateFormula::Gaussian) if jump >= energies && jump >= products && jump > 0.0 => format!(
-            "the force of the surface jumps where the fluctuations of the orbit reach, which \
+        Some(RateFormula::Gaussian) if jump >= energies && jump >= products && jump > 0.0 => {
+            format!(
+                "the force of the surface jumps where the fluctuations of the orbit reach, which \
              leaves an estimated error of {jump:.1e}, added after the target was checked"
-        ),
+            )
+        }
         Some(RateFormula::Gaussian) if energies > products => format!(
             "the energies along the orbit do not quite fit its gradients, which leaves an \
              estimated error of {energies:.1e} and is added after the target was checked. \
@@ -874,7 +876,8 @@ pub struct RotationBarSummary {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RotationGaussian {
-    /// `saddle`, or `half-period` for the orbit turned by half a period.
+    /// `saddle`, `half-period` for the orbit turned by half a period, or
+    /// `turned` for one turned by another angle.
     pub orbit: Option<&'static str>,
     pub ln_kappa: Option<f64>,
     pub bar: Option<f64>,
@@ -907,6 +910,7 @@ impl RotationSummary {
                 orbit: Some(match rate.gaussian_orbit {
                     RotationOrbit::Saddle => "saddle",
                     RotationOrbit::HalfPeriod => "half-period",
+                    RotationOrbit::Turned => "turned",
                 }),
                 ln_kappa: Some(rate.gaussian),
                 bar: Some(rate.gaussian_bar),
@@ -1019,9 +1023,7 @@ impl StoppingBar {
 
     /// The errors the solver did not know when it checked the target.
     fn added_after_the_check(&self) -> f64 {
-        self.products.unwrap_or(0.0)
-            + self.energies.unwrap_or(0.0)
-            + self.force_jump.unwrap_or(0.0)
+        self.products.unwrap_or(0.0) + self.energies.unwrap_or(0.0) + self.force_jump.unwrap_or(0.0)
     }
 
     fn compare(&mut self, target: f64, formula: Option<RateFormula>, status: &str) {
@@ -2369,7 +2371,6 @@ fn run_rows<P: Pes>(
         None
     });
     let source = report.hvp;
-    let mut certified_limit: Vec<Option<NoisyForces>> = Vec::new();
     let mut orbit_limit: Vec<Option<ForceNoise>> = Vec::new();
     let differences = source.is_some_and(|source| source.noise_per_force().is_some());
     let mut limited: Vec<Option<NoisyForces>> = Vec::new();
@@ -2383,6 +2384,8 @@ fn run_rows<P: Pes>(
     let temperatures = command_temperatures(config, command);
     // Start and calls before a row that starts again with a shorter step.
     let mut again: Option<(Instant, SurfaceSnapshot)> = None;
+    // Whether the row looks for another orbit than the one that no integral took.
+    let mut searches = false;
     while let Some(&temperature) = temperatures.get(report.results.len()) {
         let (started, first) = again
             .take()
@@ -2418,7 +2421,8 @@ fn run_rows<P: Pes>(
             orbit = Some(Orbit::new(coeff, k_count, map));
             Ok(())
         };
-        let missed = if integrates_bend(config) || config.internal_rotation.is_some() {
+        let integrates = integrates_bend(config) || config.internal_rotation.is_some();
+        let missed = if integrates && !searches {
             Missed::Refused
         } else {
             Missed::Searched
@@ -2472,20 +2476,28 @@ fn run_rows<P: Pes>(
                     let mut find = |pes: &mut P, options| {
                         let found = &mut found_orbit;
                         crate::cold::found_or_on_the_surface(
-                            pes, &system, beta, options, missed, found,
+                            pes,
+                            &system,
+                            beta,
+                            options,
+                            missed,
+                            Default::default(),
+                            found,
                         )
                     };
                     let strict = options.certify.strict;
                     match find(pes, options) {
-                        Err(error) if strict => ForceNoise::of(&error).map_or(Err(error), |noise| {
-                            eprintln!(
+                        Err(error) if strict => {
+                            ForceNoise::of(&error).map_or(Err(error), |noise| {
+                                eprintln!(
                                 "spectral-instanton: strictness = \"certified\" is out of reach at \
                                  {temperature} K: {}",
                                 too_noisy(noise.size, noise.allowed, "accuracy")
                             );
-                            too_noisy_for = Some(noise);
-                            find(pes, production_options(config))
-                        }),
+                                too_noisy_for = Some(noise);
+                                find(pes, production_options(config))
+                            })
+                        }
                         result => result,
                     }
                     .and_then(|mut rate| {
@@ -2572,6 +2584,10 @@ fn run_rows<P: Pes>(
             }),
             (result, _) => result,
         };
+        let leaves_open = missed == Missed::Refused
+            && result
+                .as_ref()
+                .is_err_and(crate::cold::leave::may_have_missed);
         let surface_failure = current.failure.as_deref();
         let failed = surface_failure.is_some();
         let scattered = matches!(&result, Err(error) if error.stays_on_a_tighter_orbit());
@@ -2755,7 +2771,12 @@ fn run_rows<P: Pes>(
             record.wall_seconds = started.elapsed().as_secs_f64();
         }
         // The products before and after a change of the step do not belong to one rate.
-        if previous.shorter_step != shorter_step {
+        let stepped = previous.shorter_step != shorter_step;
+        // An integral over a soft mode comes first, also after a change of the step.
+        // Where it gives no rate either, there may still be an orbit of index one.
+        let search = leaves_open && !stepped && !failed && record.refusal.is_some();
+        if stepped || search {
+            searches = search;
             report.orbit_file = None;
             saddle_hessian = None;
             again = Some((started, first));
@@ -2783,12 +2804,13 @@ fn run_rows<P: Pes>(
         }
         // A row that a soft mode was integrated for has another orbit.
         orbits.push(solved.filter(|_| record.formula == Some(RateFormula::Gaussian)));
-        certified_limit.push(noisy);
+        limited.push(noisy);
         orbit_limit.push(too_noisy_for);
         report.results.push(record);
+        searches = false;
     }
-    let any_limited = certified_limit.iter().any(Option::is_some)
-        || orbit_limit.iter().any(Option::is_some);
+    let any_limited =
+        limited.iter().any(Option::is_some) || orbit_limit.iter().any(Option::is_some);
     // The orbits of the family belong to no single row.
     let loosened = WorkflowConfig {
         strictness: Strictness::Production,
@@ -2798,11 +2820,7 @@ fn run_rows<P: Pes>(
     let worst = (limited.iter().flatten())
         .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
         .cloned();
-    let config = if any_limited || limited.iter().any(Option::is_some) {
-        &loosened
-    } else {
-        config
-    };
+    let config = if any_limited { &loosened } else { config };
     crossover::add_uniform(
         config,
         pes,
@@ -2824,7 +2842,7 @@ fn run_rows<P: Pes>(
         .results
         .iter_mut()
         .zip(straight)
-        .zip(&certified_limit)
+        .zip(&limited)
         .zip(&orbit_limit)
     {
         if let Some(orbit) = orbit {
@@ -5051,7 +5069,8 @@ fn compared_step_error(
         .rev()
         .find(|points| step_error_products(system.masses.len(), *points) <= budget)
         .unwrap_or(*STEP_ERROR_POINTS.start());
-    let sampled = ln_kappa_step_error(system, beta, orbit, order, points, noise, pairs).map_err(failed)?;
+    let sampled =
+        ln_kappa_step_error(system, beta, orbit, order, points, noise, pairs).map_err(failed)?;
     // The samples miss how errors add up along the propagated columns, and the
     // first grids of the determinant can cancel by accident. Neither has been
     // seen where the other failed.

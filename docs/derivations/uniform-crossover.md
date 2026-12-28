@@ -412,7 +412,19 @@ at the orbit, at the top, and halfway up along the path of the orbit, which need
 no further call to the surface. The bar of the four orbits carries \(2|W_2|\),
 scaled with \(\rho\) above the crossover. The bar adds the change when
 \(\ln A\) is continued without its slope, three times for one orbit alone, the
-largest change when one orbit is left out, and the numerical bar of the orbits.
+largest change when one orbit is left out, and the numerical error of the orbits.
+
+An error \(\varepsilon_i\) of \(\ln\kappa\) of one orbit changes \(h\) there by
+\(\varepsilon_i/\delta_i\), and the fit runs through the four values of \(h\).
+Noise of the surface is therefore magnified next to the crossover. For H + CH4
+the four changes of the rate are \(2.13\), \(-1.52\), \(0.32\) and \(-0.02\)
+times \(\varepsilon_i\) at the crossover, and \(-0.14\), \(1.00\), \(-0.27\) and
+\(0.02\) times at 300 K. The bar takes the errors as independent and adds their
+squares. The tolerance of the orbit search, which all orbits share, is added once.
+The bar is not below the largest one of the orbits. An orbit of the four may carry
+noise of up to 0.1 and not 0.01 as a single one: without one of them the rate at
+300 K moves by 0.005, and with the orbit of the temperature alone by 0.04.
+
 Where a model changes \(\ln\kappa\) by more than 0.3 the rate is refused. Of the
 anharmonicity of the modes across the path the bar has only \(s\).
 

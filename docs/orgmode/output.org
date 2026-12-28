@@ -147,7 +147,7 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =integrated.bar.angle=              | Estimate: the change when the angles are doubled.                                                                                                                     |
 | =integrated.bar.coordinate=         | Estimate: the change when the angle is averaged over the orbit with other weights. It shows part of what the Gaussian treatment of the other modes leaves out.        |
 | =integrated.bar.winding=            | Estimate: the share of the paths that turn once around the circle, for a free turn. The integral leaves them out.                                                     |
-| =gaussian.orbit=                    | =saddle=, or =half-period= for the orbit turned by half a period.                                                                                                     |
+| =gaussian.orbit=                    | =saddle=, =half-period= for the orbit turned by half a period, or =turned= for the stable orbit at another angle.                                                     |
 | =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that orbit. It is the returned =ln_kappa= of a =gaussian= row.                                                                                   |
 | =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                              |
 | =integrated_over_gaussian=          | The integrated =κ= divided by the Gaussian =κ=.                                                                                                                       |
@@ -159,7 +159,7 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out and =total_evaluations= has them. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                               |
 
-On a =rotation-integrated= row the =orbit= fields describe the orbit turned by half a period, =stopping_bar= has only its =total=, =products= and =force_jump=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
+On a =rotation-integrated= row the =orbit= fields describe the orbit that =gaussian.orbit= names, =stopping_bar= has only its =total=, =products= and =force_jump=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
 
 =stopping_bar=, =evaluations=, =components= and =orbit= belong to the plain rate. Where the plain rate was refused they are null, also when the row is =ok= because it has a uniform rate. A =noise-limited= row keeps the reason and the noise in =stopping_bar=. Read =recommended.ln_kappa= to get one rate at every temperature.
 
@@ -216,7 +216,7 @@ Just above the temperature where the orbit splits, two counts of its negative mo
 | =bar.continuation=  | Change when the orbits are continued to or past the crossover by another model. Three times that where the row used its own orbit. Where a mode across the path is much stiffer along the orbits than at the saddle, also the change when the modes are classical and the distance between two forms of the formula. |
 | =bar.orbits=        | Largest change when one of the orbits is left out. Zero where the row used its own orbit.                                                  |
 | =bar.zero_point_push= | What the zero-point energy of the modes across the path leaves open below the crossover. It changes the path, and the usual formula leaves that out. This is the distance from the rate that has it, or the size of the term where =ln_kappa= has it. Below half of the crossover temperature it is never less than that size where a mode is stiffer along the orbit. Zero at and above the crossover. |
-| =bar.numerical=     | Numerical bar of the orbit or orbits. It includes =stopping_bar.products= where the row has that, also when the row used the four orbits.  |
+| =bar.numerical=     | What the numerical errors of the orbit or orbits make of the rate. The formula magnifies noise of the forces next to the crossover, up to 2.6 times for H + CH_4. It is never below the largest bar of an orbit. It includes =stopping_bar.products= where the row has that, also when the row used the four orbits.  |
 | =temperature_ratio= | Temperature over the crossover temperature.                                                                                                |
 | =evaluations=       | Gradients, products and whole Hessians of this row on top of =evaluations= and =crossover.evaluations=. |
 | =refusal=           | Why there is no uniform rate, or null.                                                                                                     |
@@ -247,6 +247,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | Field | Meaning |
 |-------+---------|
 | =numerical= | Numerical error of the correction, the sum of =beads=, =step= and =orbits=. |
+| =beads= | Change at the last doubling of the beads, and at the last doubling of the times along the path at which the surface is differentiated. |
 | =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction. |
 | =resummation= | Next to the crossover, what =e^g= differs from =1 + g=. |
 | =zero_point_push= | How much of the first order is the push of the zero-point energy across the path on the path. |
@@ -423,8 +424,8 @@ uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,
 uniform_bar_zero_point_push, uniform_zero_point_push,
 uniform_refusal, temperature_ratio, plain_refusal_kind, plain_refusal_reason,
 bend_estimate_shift, bend_estimate_refusal, total_forces,
-total_hvps, total_hessians, total_gradient_equivalents, warning, charge,
-charge_note, bar_energies, force_noise, force_noise_allowed
+total_hvps, total_hessians, total_gradient_equivalents, warning, charge, charge_note,
+bar_energies, force_noise, force_noise_allowed
 #+end_src
 
 With =[rate_constant]= these follow:

@@ -6268,7 +6268,7 @@ where
             return Some(Err(SiError::sector(SectorRefusal::ProductNoise {
                 level: at + 1,
                 bar,
-                limit: self.options.noise_limit(),
+                limit: tol,
             })));
         }
         if let Err(error) = within_noise_limit(at + 1, bar, self.options.noise_limit()) {
@@ -6322,6 +6322,7 @@ where
         let mut noises = Vec::with_capacity(draws as usize);
         for draw in 1..=draws {
             self.pes.redraw_noise(draw);
+            self.missing = 0;
             match self.independent_changes(levels, |at| at.len() == NOISE_LEVELS) {
                 Ok(Some(changes)) => noises.push(ProductNoise::of(&changes)),
                 Ok(None) => return None,
@@ -6346,6 +6347,8 @@ where
     ) -> Option<Result<ProductChange, String>> {
         let small = FIRST_LEVEL_SHARE * tol;
         self.pes.measure_again();
+        // A product from the first way would hide its part of the change.
+        self.missing = MISSING_PRODUCTS;
         match self.independent_changes(levels, |changes| match changes {
             [first] => 0.5 * first.abs() <= small,
             _ => true,
@@ -6449,7 +6452,6 @@ where
     ) -> Result<Vec<f64>, SiError> {
         self.drop_columns(self.generation);
         self.independent = true;
-        self.missing = 0;
         let mut changes = Vec::with_capacity(NOISE_LEVELS);
         for level in levels {
             let odd = sector_log_det(self, level.mesh, None)?;
@@ -6484,6 +6486,7 @@ where
             if !self.pes.redraw_noise(draw) {
                 return Ok(0.0);
             }
+            self.missing = 0;
             let changes = self.changes(levels, &|_| false);
             self.independent = false;
             self.drop_columns(self.generation);

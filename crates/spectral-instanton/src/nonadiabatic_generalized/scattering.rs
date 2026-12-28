@@ -103,18 +103,7 @@ impl<'a> Channels<'a> {
 
     /// Adiabatic energies at `x`, and the states as columns.
     pub(super) fn adiabatic(&self, x: f64) -> ([f64; 2], Mat2) {
-        let [v0, v1] = self.potentials(x);
-        let half_gap = 0.5 * (v0 - v1);
-        let r = half_gap.hypot(self.coupling);
-        let (a, b) = if half_gap >= 0.0 {
-            (self.coupling, -(half_gap + r))
-        } else {
-            (r - half_gap, -self.coupling)
-        };
-        let norm = a.hypot(b);
-        let (c, s) = (a / norm, b / norm);
-        let mean = 0.5 * (v0 + v1);
-        ([mean - r, mean + r], [[c, -s], [s, c]])
+        adiabatic(self.potentials(x), self.coupling)
     }
 
     /// Sector ends. The wells, where the potentials have a kink, are among them.
@@ -131,6 +120,21 @@ impl<'a> Channels<'a> {
         }
         out
     }
+}
+
+/// Adiabatic energies of two coupled potentials, and the states as columns.
+pub(super) fn adiabatic([v0, v1]: [f64; 2], coupling: f64) -> ([f64; 2], Mat2) {
+    let half_gap = 0.5 * (v0 - v1);
+    let r = half_gap.hypot(coupling);
+    let (a, b) = if half_gap >= 0.0 {
+        (coupling, -(half_gap + r))
+    } else {
+        (r - half_gap, -coupling)
+    };
+    let norm = a.hypot(b);
+    let (c, s) = (a / norm, b / norm);
+    let mean = 0.5 * (v0 + v1);
+    ([mean - r, mean + r], [[c, -s], [s, c]])
 }
 
 /// Logarithmic derivatives of an interval,

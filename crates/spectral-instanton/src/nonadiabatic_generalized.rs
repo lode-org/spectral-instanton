@@ -231,11 +231,10 @@ pub const LARGEST_SURPLUS: f64 = 0.25;
 pub const LEAST_ENERGY_RATIO: f64 = 2.2;
 
 /// Largest coupling in vibrational quanta of the reactant at which [`any_coupling_na_rate`] adds up
-/// the decays of the levels. The sum has their energies and widths only to second order in the
-/// coupling. Of 440 random models, 11 had a sum more than twice off the exact rate without a sign of
-/// it, by up to seven million times, and all of them have a coupling of 2.3 quanta or more. None of
-/// the 11 has equal wells. Those that are open keep the sum: 16 of them between 2 and 9.4 quanta have
-/// their exact rate within its error.
+/// the decays of an open reactant whose product is not its mirror image. That sum has the energies
+/// and widths only to second order in the coupling, and no exact rate has tested it at a stronger
+/// one. Mirror images keep it: 16 of them between 2 and 9.4 quanta have their exact rate within its
+/// error. A closed reactant keeps it too, because its levels have every order.
 pub const LARGEST_LEVEL_COUPLING: f64 = 2.0;
 
 /// Largest magnitude of [`GeneralizedNaRate::expansion_change`].

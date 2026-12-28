@@ -48,6 +48,9 @@ pub(super) struct Beyond {
     /// Standard deviation of the logarithm of the rate by the noise of all paths. `None` for
     /// the instanton alone and without noise.
     pub deviation: Option<f64>,
+    /// Energy by which the product is higher for the path of the row, where this is not the
+    /// instanton. The search for the time then came first, see [`super::time_first`].
+    pub lift: Option<f64>,
     pub calls: SurfaceCalls,
 }
 
@@ -61,6 +64,7 @@ impl Beyond {
             settled: false,
             apart: false,
             deviation: None,
+            lift: None,
             calls,
         }
     }
@@ -279,12 +283,7 @@ impl Channel<'_> {
                     .log_settled(one.time, &self.free_rotation()?)?;
                 Some((all.log - one.behaviour.log_integral?).abs() + all.spread)
             };
-            // The harmonic surface of a product that only pushes can still hold the molecule.
-            let apart = check.returns()
-                && self.molecule.engines.as_ref().is_some_and(|engines| {
-                    let masses = coordinate_masses(&self.molecule.masses_amu);
-                    engines.product_falls_apart(&self.molecule.crossing, &masses, cost)
-                });
+            let apart = self.falls_apart(check, cost);
             let later = if check.returns() && !apart {
                 harmonic()
             } else {
@@ -297,6 +296,7 @@ impl Channel<'_> {
                 settled: false,
                 apart,
                 deviation: deviation_by_paths(points, drawn),
+                lift: None,
                 calls,
             });
         }
@@ -322,6 +322,7 @@ impl Channel<'_> {
             settled: false,
             apart: false,
             deviation: None,
+            lift: None,
             calls,
         };
         let much = check.returns() || returned.is_some_and(|share| share > DOUBTFUL_RETURN);
@@ -356,6 +357,16 @@ impl Channel<'_> {
             None => beyond.error = returned.map(|share| numerical + turned + share),
         }
         Ok(beyond)
+    }
+
+    /// Whether the product of an engine falls apart although its harmonic surface brings the
+    /// molecule back. The surface of a product that only pushes can still hold it.
+    pub(super) fn falls_apart(&self, check: &Check, cost: &mut Cost) -> bool {
+        check.returns()
+            && self.molecule.engines.as_ref().is_some_and(|engines| {
+                let masses = coordinate_masses(&self.molecule.masses_amu);
+                engines.product_falls_apart(&self.molecule.crossing, &masses, cost)
+            })
     }
 
     /// The rotation with each state at the bottom of its bound vibrations.
@@ -403,14 +414,23 @@ impl Channel<'_> {
     }
 }
 
+/// [`deviation_of_draws`] of [`hop_time`].
+fn deviation_by_paths(points: &[Lifted], drawn: Vec<Option<DrawnChanges>>) -> Option<f64> {
+    deviation_of_draws(points, drawn, |points| Some(hop_time(points)?.log))
+}
+
 /// Standard deviation of the rate by the noise of all its paths. That of one path alone is
 /// smaller, because the time and the width of the integrand come from their differences.
-fn deviation_by_paths(points: &[Lifted], drawn: Vec<Option<DrawnChanges>>) -> Option<f64> {
+pub(super) fn deviation_of_draws(
+    points: &[Lifted],
+    drawn: Vec<Option<DrawnChanges>>,
+    log: impl Fn(&[Lifted]) -> Option<f64>,
+) -> Option<f64> {
     let drawn: Vec<DrawnChanges> = drawn.into_iter().collect::<Option<_>>()?;
     let scale = drawn
         .iter()
         .fold(1.0, |least: f64, one| least.min(one.scale));
-    let expected = hop_time(points)?.log;
+    let expected = log(points)?;
     let changes: Result<Vec<Vec<HessianChange>>, SiError> =
         drawn.into_iter().map(|one| one.changes).collect();
     let changes = changes.and_then(|changes| {
@@ -419,10 +439,10 @@ fn deviation_by_paths(points: &[Lifted], drawn: Vec<Option<DrawnChanges>>) -> Op
             let noisy: Vec<Lifted> = paths
                 .map(|(point, all)| point.changed(&all[draw]))
                 .collect();
-            let found = hop_time(&noisy).ok_or_else(|| {
+            let found = log(&noisy).ok_or_else(|| {
                 SiError::value("the integral over the time has no saddle with this noise")
             })?;
-            Ok(found.log - expected)
+            Ok(found - expected)
         };
         (0..DRAWS).map(change).collect()
     });

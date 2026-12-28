@@ -423,6 +423,15 @@ impl Correlation {
         linalg::solve(&sums, n, &force)
     }
 
+    /// Energy by which the product has to be higher for a path at the product time `s`, and
+    /// the hopping point of this path in the coordinates of the surfaces.
+    pub fn lift_to(&self, s: f64) -> Result<(f64, Vec<f64>), SiError> {
+        let hop = self.hop(s)?;
+        let n = hop.len();
+        let row = |k: usize| exact_dot_f64(&self.directions[k * n..(k + 1) * n], &hop);
+        Ok((-self.gap(&hop), (0..n).map(row).collect()))
+    }
+
     /// Energy of the product minus that of the reactant at a point in the vibrations of the
     /// reactant.
     fn gap(&self, point: &[f64]) -> f64 {

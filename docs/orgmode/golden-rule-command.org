@@ -616,6 +616,7 @@ A rate at a temperature is an integral over the time that the molecule spends on
 
 - *Engines:* the time is the one where the whole integrand of the paths is stationary. For OH this leaves 2 % between 40 and 300 K. In anharmonic models with a light atom, from 100 to 500 K, half of the rates were within 1.5 % of the exact one, against 13 % with the instanton. The largest errors, up to 30 %, are at 100 K.
 - *Quadratic surfaces:* the integral over the time has a closed form when the surfaces do not turn with the molecule. The paths give what the turning changes.
+- *A product that bends down and is held:* see [[*A product that bends down][below]].
 
 A path at another time needs about as many Hessians as the first one, with half its digits. The Hessians that both can share are counted once. In the anharmonic models a row took 1.4 times the Hessians and twice the gradients in all.
 
@@ -628,6 +629,26 @@ A path at another time needs about as many Hessians as the first one, with half 
 A row is =approximate= when this error is 0.5 or more or is not known.
 
 *A molecule that comes back.* The product can hold the molecule, which then crosses again and again. Without a rotation it has separate levels and the integral has no end. With other moments of inertia in the product each rotational level has its own energy difference, and the later passes fade. For quadratic surfaces the command takes the integral with all later passes and with a rigid molecule that turns freely, with the three moments of inertia at the bottom of both surfaces. It compares integrals of three lengths up to 0.5 ps, and the classical rotation with the levels of a round body. When they differ by more than 20 % the row is refused with the kind =no-rate=: no number is known for this rate. With engines the harmonic surfaces are not those of the molecule. The rate is then that of the first pass, and what the later passes change on the harmonic surfaces is in the error. A product that falls apart from the crossing point has no later passes.
+
+** A product that bends down
+The product of an engine can curve down along a vibration at the crossing point and still hold the molecule further out. Such a bend becomes unstable after a certain time on the product, and before this time its fluctuation grows without limit. The path where the action alone is stationary can lie close to this time or behind it. Its rate is then far too large, or there is none.
+
+The command therefore chooses the time first, when the product has no force along the bend. It takes the energies and forces of both states along the bend, solves the levels of the bend, and has the other vibrations of the crossing point in closed form. Where this trace is smallest, two or three paths of the engines give what the true surfaces change. The search for a path costs few calls there, because the path is stable: about 1000 calls for a molecule of three atoms.
+
+- =action=, =product_time_fraction= and the turning points are those of the path next to this time. It is no instanton, and =integral_over_leading= is null.
+- =ln_rate_error= has the last change by one more path, the next order of the integral, the error of the levels, and a quarter of what the levels change against a harmonic bend. It is the error of the first pass. The later passes are not in it, and =warning= says so.
+- A path of lower action can exist at a later time, in one of two images that the bend turns into each other. It does not belong to the smallest value and is not used.
+
+First passes from the exact levels of bent molecules AB_{2}, in 10^{10} per second:
+
+| Molecule | T, K | Exact | =rate_per_s= | =ln_rate_error= | With the time from the action alone |
+|----------+------+-------+--------------+-----------------+-------------------------------------|
+| OD_{2}   |  800 |  2.71 |         2.92 |            0.22 | no rate                             |
+| CH_{2}   |  800 |  2.05 |         1.98 |            0.24 | 120                                 |
+| ND_{2}   | 1000 |  3.25 |         3.32 |            0.13 | 36                                  |
+| CH_{2}   | 1000 |  3.54 |         3.24 |            0.35 | no rate                             |
+
+A bend that a product does not hold, or along which it has a force, has the paths of the section before. So have quadratic files, because they do not say where the wall is.
 
 ** Error on the harmonic surfaces
 =harmonic_ratio_to_exact= is the instanton divided by the integral over the first decay of the correlation function, both on the quadratic surfaces at the crossing point. This integral is the exact golden-rule rate of these surfaces. That of a row counts each kind of crossing with its rate.

@@ -11,6 +11,9 @@
 //! instanton.
 
 pub mod any_coupling;
+// The integral with every later pass needs the parts that nothing uses yet.
+#[allow(dead_code)]
+mod bend_grid;
 mod bound_to_free;
 mod correlation;
 mod crossing_point;

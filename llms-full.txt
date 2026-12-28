@@ -2967,7 +2967,8 @@ With =orbit = "interpolated"= the search reads interpolated Hessians. The orbit 
 * The uniform route is checked by an estimate
 With =route = "uniform"= the bar holds the change of =ln κ= between nested grids, the interpolation of the Hessians and the effect of the orbit's residual. This is an estimate and not a bound.
 
-- It was compared with the chirped route on H + CH4 from 300 K to 60 K, on the =proton= model from 300 K to 45 K, and on a one-atom rgpot surface at 200 K, 150 K and 100 K. The values of =ln κ= differed by less than either bar, at most by =4e-5=. No other molecule and no bent orbit was compared.
+- It was compared with the chirped route on H + CH4 from 300 K to 60 K, on the =proton= model from 300 K to 45 K, and on a one-atom rgpot surface at 200 K, 150 K and 100 K. The values of =ln κ= differed by less than either bar, at most by =4e-5=. No bent orbit was compared.
+- On H + H2 (BKMP2) at 300 K, 250 K and 200 K the two routes differed by at most =5e-6= in the determinant. The curvature along this orbit has a corner. There the route measures the orbit on a finer grid, takes twice the modes, and adds what each of the two changes to the bar. On a model barrier with a much stronger corner the bar still held the error, but it could exceed =1e-4=, which refuses the rate.
 - The uniform route refuses the =proton= model from 44 K down, where the chirped one still gives a rate: the rounding of its determinant in double precision alone exceeds the largest bar that it accepts, =1e-4=.
 - A free molecule through =rgpot= was compared on H + CH4 at 300 K, 150 K and 100 K, with products from differences of forces. The two routes differed by at most =2e-6=. The bar holds the error that the differences put on the translations, and not what they do to the other modes.
 - =strictness = "certified"= refuses it.

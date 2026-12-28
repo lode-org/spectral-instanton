@@ -763,6 +763,41 @@ fn the_rate_has_no_step_at_the_crossover() {
     }
 }
 
+/// `exp(-x² - |x|³)`. The third derivative jumps at the top, so the curvature
+/// along an orbit has a corner in the middle of its half period.
+fn cornered(x: f64) -> [f64; 3] {
+    let slope = 2.0 * x + 3.0 * x * x.abs();
+    let g = (-x * x - x.abs().powi(3)).exp();
+    [g, -slope * g, (slope * slope - 2.0 - 6.0 * x.abs()) * g]
+}
+
+#[test]
+fn the_bar_of_the_even_grid_covers_a_corner_of_the_curvature() {
+    let case = Case::new(cornered, 0.0, 0.0, 12.0);
+    // The references are from the sector determinant with the corner as a node
+    // of every time grid, which keeps its series in the time step.
+    for (ratio, reference) in [(1.6, -0.41740685), (2.0, -0.71947992), (2.6, -1.03609438)] {
+        let hill = spectral_instanton::HillOptions::default()
+            .with_interpolation(true)
+            .with_ln_kappa_target(Some(5e-5))
+            .expect("target");
+        let rate = spectral_instanton::uniform_ln_kappa_refined_with(
+            &mut Barrier::line(cornered),
+            &case.system(),
+            1.0 / (KB_DEFAULT * ratio * case.beta_c),
+            0,
+            None,
+            &spectral_instanton::OrbitOptions::default(),
+            &hill,
+            |_, _| Ok(()),
+        )
+        .expect("rate");
+        let error = (rate.log_det - reference).abs();
+        assert!(error <= rate.bar, "{ratio}: {error} {}", rate.bar);
+        assert!(rate.bar < 3e-4, "{ratio}: {}", rate.bar);
+    }
+}
+
 #[test]
 fn an_uncoupled_mode_does_not_change_the_rate() {
     let mut line = Case::new(uphill, 0.125_f64.atanh(), 0.5, 12.0);

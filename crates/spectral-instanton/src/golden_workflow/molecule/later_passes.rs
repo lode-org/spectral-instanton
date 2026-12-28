@@ -338,8 +338,8 @@ impl Molecule {
         })
     }
 
-    /// The row of the grid in place of one that is refused because no path was found. The row
-    /// stays where a kind of crossing point has no first pass on the grid.
+    /// The row of the grid in place of one without a path that has the wall. The row stays where a
+    /// kind of crossing point has no first pass on the grid.
     pub(super) fn from_the_grid(
         &self,
         row: GoldenRecord,
@@ -351,7 +351,7 @@ impl Molecule {
         let found: Option<Vec<&AllPasses>> = (grids.iter())
             .map(|one| one.as_ref()?.as_ref().ok().filter(usable))
             .collect();
-        let (Some(found), Some(refusal)) = (found, &row.refusal) else {
+        let Some(found) = found else {
             return row;
         };
         let counts = self.crossings.kinds.iter().map(|kind| kind.count as f64);
@@ -370,10 +370,10 @@ impl Molecule {
             one.first.error + later.unwrap_or(0.0)
         };
         let warning = format!(
-            "there is no path: {}. The rate is the first pass from the trace on a grid. The bends \
+            "there is no path: none was found at the time where the bend that holds the product puts \
+             the rate. The rate is the first pass from the trace on a grid. The bends \
              that the product holds have the energies of the engines there, and all other vibrations \
              are harmonic. {}",
-            refusal.reason,
             later.map_or(NO_LATER_WORDS, |later| later_words(&later))
         );
         let mut channels = row.channels;
@@ -381,6 +381,9 @@ impl Molecule {
             channel.rate_per_s = Some(count * exp_certified(*log));
             channel.ln_error = one.ok().map(whole);
             channel.refusal = None;
+            channel.action = None;
+            channel.product_time_fraction = None;
+            channel.harmonic_ratio_to_exact = None;
         }
         GoldenRecord {
             status: "approximate",
@@ -394,12 +397,28 @@ impl Molecule {
             }),
             gradients: Some(cost.gradients),
             hessians: Some(cost.hessians),
-            warning: joined([warning].into_iter().chain(row.warning)),
+            warning: joined([warning].into_iter().chain(self.almost_linear.clone())),
             refusal: None,
             channels,
+            integral_over_leading: None,
+            correlation_return: None,
+            harmonic_ratio_to_exact: None,
+            noise_bar: None,
+            action: None,
+            product_time_fraction: None,
+            newton_steps: None,
+            reach: None,
             ..row
         }
     }
+}
+
+/// Why the later passes have no number where the rate of the row is that of the instanton.
+pub(super) fn without_a_path() -> NoResult {
+    refused(
+        "no path was found at the time where the bend that holds the product puts the rate, so the \
+         rate of the row is not the first pass that the later ones belong to",
+    )
 }
 
 /// What the warning says where the later passes have no value.

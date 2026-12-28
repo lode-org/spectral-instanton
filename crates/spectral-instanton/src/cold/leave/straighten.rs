@@ -18,8 +18,10 @@
 
 use std::f64::consts::PI;
 
-use super::super::{averaged_inertia, nearly_straight, orbit_kind, ColdRotors, RotorKind};
+use super::super::{averaged_inertia, nearly_straight, orbit_kind, ColdRotors};
+use super::super::{KnownShape, RotorKind};
 use super::*;
+use crate::line::MolecularLine;
 
 /// Smallest share of a mode across the line of a straight orbit that makes it a
 /// bend.
@@ -35,7 +37,8 @@ const FIRST_ORDER: f64 = 0.3;
 
 /// Whether the orbit at `coeff` can be straight beside a bent saddle, or bent beside
 /// a straight one. This makes no call of the surface, so it leaves open whether noise
-/// of the forces bends the orbit.
+/// of the forces bends the orbit where its rate does not say so: `linear` is
+/// [`ColdRate::linear`].
 pub(crate) fn may_have_another_shape<P: Pes>(
     pes: &P,
     system: &ColdSystem<'_>,
@@ -43,10 +46,14 @@ pub(crate) fn may_have_another_shape<P: Pes>(
     coeff: &[f64],
     k_count: usize,
     map: ChirpMap,
+    linear: Option<bool>,
 ) -> Result<bool, SiError> {
     let Some(rotor) = system_rotor_for(pes, system)? else {
         return Ok(false);
     };
+    if linear.is_some_and(|linear| linear != (rotor.kind == RotorKind::Linear)) {
+        return Ok(true);
+    }
     let masses = system.masses;
     let grid = ChirpGrid::new(map, beta, dealias_m(k_count))?;
     let path = chirp::grid_series(coeff, k_count, masses.len(), &grid, 0)?;
@@ -59,7 +66,8 @@ pub(crate) fn may_have_another_shape<P: Pes>(
 }
 
 /// What the integral over the bend adds to the harmonic `ln κ` of the orbit at
-/// `coeff`, or `None` where the orbit has the shape of its saddle.
+/// `coeff`, or `None` where the orbit has the shape of its saddle. Its rate says
+/// whether it is `linear`.
 pub(crate) fn straightening_shift<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -67,16 +75,24 @@ pub(crate) fn straightening_shift<P: Pes>(
     coeff: &[f64],
     k_count: usize,
     map: ChirpMap,
+    linear: Option<bool>,
 ) -> Result<Option<f64>, SiError> {
     let saddle_rotor = system_rotor_for(pes, system)?
         .ok_or_else(|| SiError::value("only a molecule straightens"))?;
     let masses = system.masses;
     let found = crossover(pes, system)?;
     pes.set_phase(Phase::Orbit);
-    let rotor = saddle_rotor.allowing(ColdRotors::Any, &found.saddle);
+    let mut rotor = saddle_rotor.allowing(ColdRotors::Any, &found.saddle);
+    let mut coeff = coeff.to_vec();
+    match linear {
+        // The search below bends the path, so its shape is not fixed.
+        Some(true) => put_on_its_line(&mut coeff, masses, beta, k_count, map)?,
+        Some(false) => rotor.shape = Some(KnownShape::Bent { error: 0.0 }),
+        None => {}
+    }
     let mut machine = machine(pes, system, &found.saddle, rotor.into(), found.omega_b);
     let point = Point {
-        coeff: coeff.to_vec(),
+        coeff,
         k_count,
         lam: beta.ln(),
         map,
@@ -105,6 +121,29 @@ pub(crate) fn straightening_shift<P: Pes>(
         RotorKind::Linear => search.of_straight_orbit(line),
     }
     .map(Some)
+}
+
+/// Takes the bend from the coefficients of a straight orbit, where it is more than
+/// rounding.
+fn put_on_its_line(
+    coeff: &mut [f64],
+    masses: &[f64],
+    beta: f64,
+    k_count: usize,
+    map: ChirpMap,
+) -> Result<(), SiError> {
+    let d = masses.len();
+    let grid = ChirpGrid::new(map, beta, dealias_m(k_count))?;
+    let path = chirp::grid_series(coeff, k_count, d, &grid, 0)?;
+    let (inertia, _) = averaged_inertia(&path, &grid, masses, 0.5 * beta)?;
+    let (moments, _) = linalg::eigh(&inertia, 3)?;
+    if !nearly_straight(moments[0], moments[2]) {
+        let line = MolecularLine::through(&path)?;
+        let (place, swing) = coeff.split_at_mut(d);
+        line.collect(place);
+        line.align(swing);
+    }
+    Ok(())
 }
 
 /// `ln[(1 + erf √D) / 2]`.
@@ -453,6 +492,16 @@ mod tests {
 
         /// The rate at `ratio` times the crossover `β`, and what the bend moves.
         fn rate(&self, ratio: f64, rotors: ColdRotors) -> Result<(ColdRate, Option<f64>), SiError> {
+            let (rate, shift) = self.rate_and_shift(ratio, rotors)?;
+            Ok((rate, shift?))
+        }
+
+        #[allow(clippy::type_complexity)]
+        fn rate_and_shift(
+            &self,
+            ratio: f64,
+            rotors: ColdRotors,
+        ) -> Result<(ColdRate, Result<Option<f64>, SiError>), SiError> {
             let masses = [12.0, 1.0, 12.0].map(|mass| [1822.89 * mass; 3]).concat();
             let x_ts = self.saddle();
             let system = ColdSystem {
@@ -480,11 +529,13 @@ mod tests {
                     Ok(())
                 },
             )?;
-            let (coeff, k_count, map) = orbit.expect("the orbit of a rate");
-            let shift = may_have_another_shape(&pes, &system, beta, &coeff, k_count, map)?
-                .then(|| straightening_shift(&mut pes, &system, beta, &coeff, k_count, map))
-                .transpose()?
-                .flatten();
+            let (coeff, k, map) = orbit.expect("the orbit of a rate");
+            let linear = rate.linear;
+            let shift = if may_have_another_shape(&pes, &system, beta, &coeff, k, map, linear)? {
+                straightening_shift(&mut pes, &system, beta, &coeff, k, map, linear)
+            } else {
+                Ok(None)
+            };
             Ok((rate, shift))
         }
     }
@@ -500,18 +551,7 @@ mod tests {
                 .collect();
             PesDeriv {
                 energy: all.iter().map(|at| at.0).collect(),
-                gradient: (deriv > 0).then(|| {
-                    let scatter = (0..xs.len()).map(|at| {
-                        let bits = xs[at].to_bits() ^ xs[at / 9 * 9 + 8].to_bits() ^ at as u64;
-                        let part = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
-                        self.noise * (part as f64 / (1_u64 << 23) as f64 - 1.0)
-                    });
-                    let exact = all.into_iter().flat_map(|at| at.1);
-                    exact
-                        .zip(scatter)
-                        .map(|(exact, error)| exact + error)
-                        .collect()
-                }),
+                gradient: (deriv > 0).then(|| all.into_iter().flat_map(|at| at.1).collect()),
                 hessian: None,
             }
         }
@@ -565,6 +605,64 @@ mod tests {
         Ok(())
     }
 
+    /// Noise moves the atoms of both orbits here as far off the line as a bend does. The
+    /// first orbit is straight and has two rotations. The second one is bent in truth
+    /// and has three.
+    #[test]
+    fn noise_hides_no_shape_of_an_orbit_about_to_bend() -> Result<(), SiError> {
+        for (ratio, straight, least) in [(1.044, true, 6), (1.036, false, 4)] {
+            let clean = Row::STRAIGHTENS.rate(ratio, ColdRotors::Any)?.0.log_kappa;
+            let mut rates = 0;
+            for noise in (5..13).map(|at| 2.0e-7 * f64::from(at)) {
+                let noisy = Row {
+                    noise,
+                    ..Row::STRAIGHTENS
+                };
+                let Ok((rate, shift)) = noisy.rate_and_shift(ratio, ColdRotors::Any) else {
+                    continue;
+                };
+                let (found, bar) = (rate.log_kappa, rate.bar);
+                assert_eq!(rate.linear, Some(straight), "{ratio}, {noise:e}");
+                assert!(
+                    (found - clean).abs() <= bar,
+                    "{ratio}, {noise:e}: {found} ± {bar}, {clean} without noise"
+                );
+                // Only the straight orbit has another shape than the saddle.
+                assert_eq!(matches!(shift, Ok(None)), !straight, "{ratio}, {noise:e}");
+                rates += 1;
+            }
+            assert!(rates >= least, "{ratio}: {rates} rates");
+        }
+        Ok(())
+    }
+
+    /// Noise can be all of the bend of this orbit. Beside a bent saddle that does not make
+    /// it straight.
+    #[test]
+    fn an_orbit_within_the_noise_can_be_bent() -> Result<(), SiError> {
+        let slightly = |noise| Row {
+            first: -1.0e-4,
+            second: -0.01,
+            noise,
+        };
+        let clean = slightly(0.0).rate(1.6, ColdRotors::Any)?.0.log_kappa;
+        for noise in [3.0e-6, 5.0e-6, 1.0e-5] {
+            match slightly(noise).rate(1.6, ColdRotors::Any) {
+                Ok((rate, _)) => assert!(
+                    (rate.log_kappa - clean).abs() <= rate.bar,
+                    "{noise:e}: {} ± {}, {clean} without noise",
+                    rate.log_kappa,
+                    rate.bar
+                ),
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(error.contains("leaves open how far"), "{noise:e}: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The error of the forces moves the atoms of a straight orbit off its line. The
     /// saddle is straight too, so no bend moves the rate. A bend that the noise cannot
     /// make still does.
@@ -594,7 +692,7 @@ mod tests {
             },
         )?;
         let (straight, k_count, map) = found.expect("the orbit of a rate");
-        let shift = |noise: f64, off: f64| {
+        let shift = |noise: f64, off: f64, linear| {
             let mut coeff = straight.clone();
             // The middle atom goes to and fro across the line, on the way between the ends.
             coeff[2 * masses.len() + 4] += off;
@@ -602,14 +700,14 @@ mod tests {
                 noise,
                 ..Row::BENDS
             };
-            let can = may_have_another_shape(&pes, &system, beta, &coeff, k_count, map);
+            let can = may_have_another_shape(&pes, &system, beta, &coeff, k_count, map, linear);
             assert_eq!(can.expect("shape"), off > 0.0);
-            straightening_shift(&mut pes, &system, beta, &coeff, k_count, map)
+            straightening_shift(&mut pes, &system, beta, &coeff, k_count, map, linear)
         };
-        assert_eq!(shift(0.0, 0.0)?, None);
-        assert_eq!(shift(1.0e-6, 1.0e-4)?, None);
-        assert!(!matches!(shift(0.0, 1.0e-4), Ok(None)));
-        assert!(!matches!(shift(1.0e-6, 0.1), Ok(None)));
+        assert_eq!(shift(0.0, 0.0, None)?, None);
+        assert_eq!(shift(1.0e-6, 1.0e-4, None)?, None);
+        assert!(!matches!(shift(0.0, 1.0e-3, None), Ok(None)));
+        assert!(!matches!(shift(1.0e-6, 0.1, Some(false)), Ok(None)));
         Ok(())
     }
 

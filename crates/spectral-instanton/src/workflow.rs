@@ -2777,7 +2777,6 @@ fn run_rows<P: Pes>(
                 }
                 previous = monitor(pes);
             }
-            previous = monitor(pes);
             if previous.changed_step != changed_step {
                 again = Some((started, first));
                 continue;
@@ -2946,12 +2945,15 @@ fn run_rows<P: Pes>(
         }) = orbit.as_ref().filter(|_| asks)
         {
             // A failure of this test is one of the shift too, which then says why.
-            if crate::cold::leave::may_have_another_shape(pes, &system, beta, coeff, *k_count, *map)
-                .unwrap_or(true)
+            let linear = solved.as_ref().and_then(|rate| rate.linear);
+            if crate::cold::leave::may_have_another_shape(
+                pes, &system, beta, coeff, *k_count, *map, linear,
+            )
+            .unwrap_or(true)
             {
                 let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                     crate::cold::leave::straightening_shift(
-                        pes, &system, beta, coeff, *k_count, *map,
+                        pes, &system, beta, coeff, *k_count, *map, linear,
                     )
                 });
                 match shift.transpose() {

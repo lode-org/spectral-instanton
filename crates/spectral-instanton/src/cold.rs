@@ -51,7 +51,7 @@ use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
 use crate::fdjet::HessianStepPair;
 use crate::galerkin::{self, dealias_m, KrylovTrace, MinresOutcome, HALVING};
 use crate::linalg;
-use crate::line::{shape_behind_noise, Shape};
+use crate::line::{shape_behind_noise, MolecularLine, Shape};
 use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
@@ -824,6 +824,9 @@ pub struct ColdRate {
     pub log_det: f64,
     pub phase: f64,
     pub log_rot: f64,
+    /// Whether the orbit of a molecule counts as straight, and `None` where this is
+    /// not known.
+    pub linear: Option<bool>,
     pub log_2sinh: f64,
     pub b_int: f64,
     /// Unprojected mass-weighted residual `‖M^{-1/2} R‖_∞`.
@@ -1374,6 +1377,18 @@ struct RotorModel {
     vibrations: Vec<f64>,
     /// The smallest moment of inertia of a bent molecule, and zero for a straight one.
     least: f64,
+    /// The shape of the orbit where the distance of its atoms from a line does not tell.
+    shape: Option<KnownShape>,
+}
+
+/// The shape of an orbit by the curvature of its bend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KnownShape {
+    Straight,
+    /// With the error of `ln κ` by what noise does to the bend.
+    Bent {
+        error: f64,
+    },
 }
 
 impl RotorModel {
@@ -1536,6 +1551,7 @@ fn rotor_model_from_inertia(
             RotorKind::Linear => 0.0,
             RotorKind::Nonlinear => values[0],
         },
+        shape: None,
     })
 }
 
@@ -3525,6 +3541,12 @@ fn local_at<P: Pes>(
     };
     let mut rq = mass_scaled(&eval.residual, system.masses);
     let mut rq_lam = mass_scaled(&eval.residual_log_beta, system.masses);
+    if rotor.is_some_and(|rotor| rotor.shape == Some(KnownShape::Straight)) {
+        // No force acts across the line of a straight path, so this is noise.
+        let line = MolecularLine::through(&eval.path)?;
+        line.align(&mut rq);
+        line.align(&mut rq_lam);
+    }
     project(&mut rq, &rigid);
     project(&mut rq_lam, &rigid);
     Ok(Local {
@@ -8102,8 +8124,10 @@ fn observed_rate<P: Pes>(
             }
         }
     };
-    observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
+    let orbit = with_known_shape(pes, system, beta, options, orbit)?;
     let orbit = with_own_rotor(pes, system, beta, options, orbit)?;
+    let orbit = with_known_shape(pes, system, beta, options, orbit)?;
+    observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     let mut accuracy = options.accuracy()?;
     if let Some(noise) = orbit.force_noise {
         accuracy.target = noise.target;
@@ -8152,6 +8176,7 @@ fn with_own_rotor<P: Pes>(
     let other = match &orbit.rotor {
         Some(rotor)
             if options.rotors == ColdRotors::Any
+                && rotor.shape.is_none()
                 && !options.principal_axes
                 && options.curvature != ColdCurvature::Interpolated =>
         {
@@ -8178,16 +8203,146 @@ fn with_own_rotor<P: Pes>(
         options.accuracy()?,
         SEEDED_RETRIES,
         ColdRotors::Any,
+        None,
         noise::Known::after(accuracy, orbit.force_noise),
     )?;
-    let total = |a: u64, b: u64| {
-        a.checked_add(b)
-            .ok_or_else(|| SiError::runtime("the surface call count overflowed"))
+    own.after(&orbit)
+}
+
+/// `orbit` with the shape that the curvature of its bend gives it, where noise can bend
+/// a straight orbit as far as it is.
+///
+/// The path of an orbit that is about to bend says little about its shape: noise moves
+/// it by a cube root. On its line no force acts on the bend. The index of the straight
+/// path is one where the straight orbit is the one of the rate, and
+/// larger where the bend lowers the action. The path keeps its bend then.
+fn with_known_shape<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &ColdOptions<'_>,
+    orbit: ColdOrbit,
+) -> Result<ColdOrbit, SiError> {
+    let Some(error) = error_of_a_noisy_bend(system, options, &orbit)? else {
+        return Ok(orbit);
     };
+    let straight = on_its_line(pes, system, beta, options, &orbit)?;
+    let resolution = MorseResolution::Discrete;
+    let (point, local) = (&straight.point, &straight.local);
+    let (index, _, _, products, _, _) =
+        projected_morse_index(pes, system.masses, point, local, None, resolution)?;
+    let hvps = (straight.hvps.checked_add(products))
+        .ok_or_else(|| SiError::runtime("the Hessian product count overflowed"))?;
+    if index <= 1 {
+        return Ok(ColdOrbit { hvps, ..straight });
+    }
+    if error > noise::LARGEST_BEND_ERROR {
+        return Err(SiError::runtime(
+            "the orbit is bent, but noise of the forces leaves open how far. Tighten the SCF \
+             convergence of the engine, or take a temperature further from the one at which the \
+             orbit straightens",
+        ));
+    }
+    let bent = ColdOrbit {
+        hvps,
+        forces: straight.forces,
+        ..orbit
+    };
+    with_shape(pes, system, options, bent, KnownShape::Bent { error })
+}
+
+/// The error of `ln κ` by what noise does to the bend of `orbit`, where a straight one
+/// could look the same. `None` where the orbit is straight without a doubt, where its bend
+/// is beyond any noise, or where its shape is known.
+fn error_of_a_noisy_bend(
+    system: &ColdSystem<'_>,
+    options: &ColdOptions<'_>,
+    orbit: &ColdOrbit,
+) -> Result<Option<f64>, SiError> {
+    let unknown = |rotor: &&RotorModel| rotor.shape.is_none() && !options.principal_axes;
+    let Some(rotor) = orbit.rotor.as_ref().filter(unknown) else {
+        return Ok(None);
+    };
+    let masses = system.masses;
+    let Local { eval, grid, .. } = &orbit.local;
+    let (mut average, _) = averaged_inertia(&eval.path, grid, masses, 0.5 * grid.beta)?;
+    let (moments, _) = linalg::eigh(&average, 3)?;
+    let aside = noise::Aside::of_noise(&eval.gradient, masses, &orbit.saddle.values)?;
+    let found = moments[0];
+    let open = match kind_behind_noise(&eval.path, masses, rotor, &mut average, aside)? {
+        RotorKind::Nonlinear => aside.can_make(found, rotor.least, masses),
+        // Beside a bent saddle a bend within the noise can still be one.
+        RotorKind::Linear => {
+            rotor.least > 0.0
+                && found > STRAIGHT * rotor.least
+                && orbit_kind(&eval.path, masses)? == RotorKind::Nonlinear
+        }
+    };
+    Ok(open.then(|| aside.error_of_a_bend(found, rotor.least, masses)))
+}
+
+/// The straight orbit next to `orbit`. The bonds of a bent path are longer than what
+/// is left of them on its line, so the last steps are taken again along the line.
+fn on_its_line<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &ColdOptions<'_>,
+    orbit: &ColdOrbit,
+) -> Result<ColdOrbit, SiError> {
+    let line = MolecularLine::through(&orbit.local.eval.path)?;
+    let mut coeff = orbit.point.coeff.clone();
+    let (place, swing) = coeff.split_at_mut(system.masses.len());
+    line.collect(place);
+    line.align(swing);
+    let accuracy = options.accuracy()?;
+    let (straight, _) = correct_seeded_orbit(
+        pes,
+        system,
+        beta,
+        &coeff,
+        orbit.point.k_count,
+        orbit.point.map,
+        beta,
+        options.accuracy()?,
+        SEEDED_RETRIES,
+        options.rotors,
+        Some(KnownShape::Straight),
+        noise::Known::after(accuracy, orbit.force_noise),
+    )?;
+    straight.after(orbit)
+}
+
+/// `orbit` evaluated again with the rotations of its known `shape`.
+fn with_shape<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    options: &ColdOptions<'_>,
+    orbit: ColdOrbit,
+    shape: KnownShape,
+) -> Result<ColdOrbit, SiError> {
+    let rotor = orbit.rotor.map(|rotor| RotorModel {
+        shape: Some(shape),
+        ..rotor.allowing(options.rotors, &orbit.saddle)
+    });
+    let mut counter = CallCounter::default();
+    let mut local = local_at(
+        pes,
+        &mut counter,
+        system,
+        rotor.as_ref(),
+        false,
+        &orbit.point,
+    )?;
+    local.from_half = orbit.local.from_half;
+    local.correction = orbit.local.correction;
     Ok(ColdOrbit {
-        forces: total(orbit.forces, own.forces)?,
-        hvps: total(orbit.hvps, own.hvps)?,
-        ..own
+        residual_norm: inf_norm(&mass_scaled(&local.eval.residual, system.masses))?,
+        forces: (orbit.forces.checked_add(counter.gradient))
+            .ok_or_else(|| SiError::runtime("the surface call count overflowed"))?,
+        rotor,
+        local,
+        ..orbit
     })
 }
 
@@ -8580,6 +8735,19 @@ pub(crate) struct ColdOrbit {
 }
 
 impl ColdOrbit {
+    /// This orbit with the surface calls of the one that its search started from.
+    fn after(self, start: &Self) -> Result<Self, SiError> {
+        let total = |a: u64, b: u64| {
+            a.checked_add(b)
+                .ok_or_else(|| SiError::runtime("the surface call count overflowed"))
+        };
+        Ok(Self {
+            forces: total(start.forces, self.forces)?,
+            hvps: total(start.hvps, self.hvps)?,
+            ..self
+        })
+    }
+
     /// The orbit moved by its last correction, or `None` where that does not lower
     /// the residual. `spent` are the Hessian products that showed it is needed.
     fn corrected<P: Pes>(
@@ -8987,6 +9155,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
         options.accuracy()?,
         SEEDED_RETRIES,
         options.rotors,
+        None,
         noise::Known::default(),
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
@@ -9025,6 +9194,7 @@ fn correct_seeded_rate<P: Pes>(
         accuracy,
         1,
         ColdRotors::Same,
+        None,
         noise::Known::default(),
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
@@ -9063,6 +9233,7 @@ fn correct_seeded_orbit<P: Pes>(
     accuracy: Accuracy,
     attempts: usize,
     rotors: ColdRotors,
+    shape: Option<KnownShape>,
     noise: noise::Known,
 ) -> Result<(ColdOrbit, f64), SiError> {
     let d = system.masses.len();
@@ -9082,7 +9253,10 @@ fn correct_seeded_orbit<P: Pes>(
     let tol = accuracy.share();
     pes.set_phase(Phase::Saddle);
     let saddle = saddle_for_system(pes, system)?;
-    let rotor = rotor.map(|rotor| rotor.allowing(rotors, &saddle));
+    let rotor = rotor.map(|rotor| RotorModel {
+        shape,
+        ..rotor.allowing(rotors, &saddle)
+    });
     let mut at = 0usize;
     for (j, value) in saddle.values.iter().enumerate() {
         if *value < saddle.values[at] {
@@ -13369,6 +13543,11 @@ fn finish_with_hill<P: Pes>(
         }
         None => (det_bar, noise_bar),
     };
+    let of_the_bend = match rotor.as_ref().and_then(|rotor| rotor.shape) {
+        Some(KnownShape::Bent { error }) => error,
+        _ => 0.0,
+    };
+    let (det_bar, noise_bar) = (det_bar + of_the_bend, noise_bar + of_the_bend);
     pes.charge_noise(noise_bar);
     let mut saddle_again = 0;
     let product_change = match product_change {
@@ -13636,6 +13815,8 @@ fn finish_with_hill<P: Pes>(
         log_det: det_raw,
         phase,
         log_rot: log_rot.value,
+        linear: (local.rotor.as_ref().or(rotor.as_ref()))
+            .map(|rotor| rotor.kind == RotorKind::Linear),
         log_2sinh,
         b_int,
         residual_norm,
@@ -13864,9 +14045,13 @@ fn kind_behind_noise(
     average: &mut [f64; 9],
     aside: noise::Aside,
 ) -> Result<RotorKind, SiError> {
+    if let Some(KnownShape::Bent { .. }) = saddle.shape {
+        return Ok(RotorKind::Nonlinear);
+    }
+    let known = saddle.shape.is_some();
     let kind = orbit_kind(path, masses)?;
     let (moments, axes) = linalg::eigh(average, 3)?;
-    if !nearly_straight(moments[0], moments[2]) {
+    if !known && !nearly_straight(moments[0], moments[2]) {
         return Ok(kind);
     }
     let by_noise = kind == RotorKind::Nonlinear;
@@ -13877,6 +14062,7 @@ fn kind_behind_noise(
         .max(STRAIGHT * saddle.least);
     let within = moments[0] <= by_noise_or_search;
     if by_noise
+        && !known
         && !within
         && shape_behind_noise(path, aside.distance, &[aside.bend])? != Shape::Straight
     {
@@ -14996,6 +15182,7 @@ fn read_rate(
         log_det,
         phase,
         log_rot,
+        linear: None,
         log_2sinh,
         b_int,
         residual_norm,
@@ -20953,6 +21140,7 @@ pub(crate) mod tests {
             log_det: 0.4,
             phase: 0.5,
             log_rot: 0.6,
+            linear: None,
             log_2sinh: 0.7,
             b_int: 0.8,
             residual_norm: 1e-9,
@@ -24456,6 +24644,7 @@ pub(crate) mod tests {
             log_det: 0.0,
             phase: 0.0,
             log_rot: 0.0,
+            linear: None,
             log_2sinh: 0.0,
             b_int: 0.0,
             residual_norm: 0.0,
@@ -27025,6 +27214,7 @@ pub(crate) mod tests {
             allowed: ColdRotors::Same,
             vibrations: Vec::new(),
             least: 0.0,
+            shape: None,
         };
         let molecule = spectral::ExternalMotion::Molecule { linear: false };
         for line in 0..3 {
@@ -27909,6 +28099,7 @@ pub(crate) mod tests {
                 log_det,
                 phase,
                 log_rot,
+                linear: _,
                 log_2sinh,
                 b_int,
                 residual_norm,
@@ -31766,6 +31957,7 @@ pub(crate) mod tests {
             log_det: 0.0,
             phase: 0.0,
             log_rot: 0.0,
+            linear: None,
             log_2sinh: 0.0,
             b_int: 0.0,
             residual_norm: 0.0,

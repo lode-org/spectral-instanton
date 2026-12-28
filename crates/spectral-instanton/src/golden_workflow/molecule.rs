@@ -2165,8 +2165,6 @@ impl Molecule {
                         remainder: density.remainder,
                     },
                 };
-            // The remainder stays that of the harmonic density. The distance of the real one from
-            // steepest descent has a correction in it that the rate now contains.
             if let Some(found) = self.real_bond(rotation, energy + zero_point, &mut cost) {
                 (states.log, states.error) = match found {
                     Some((log, error)) => (log, states.error + error),

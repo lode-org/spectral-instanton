@@ -720,20 +720,29 @@ fn rests_on_uniform(row: &RateRecord) -> bool {
     best.is_some_and(|best| {
         matches!(
             best.formula,
-            Formula::Uniform | Formula::UniformBendIntegrated
+            Formula::Uniform | Formula::UniformBendIntegrated | Formula::UniformRotationIntegrated
         )
     })
 }
 
 /// Put what the soft modes do at the saddle into the bar of the uniform rate, and
 /// of the recommended one where it rests on that rate. Where it is unknown there is
-/// no bar. A rate with the integral over a bend gets it too: the orbits of the family
-/// have a part of what the integral takes off, and it was up to 0.4 too low.
+/// no bar, and the warning says so first. A rate with the integral over a bend or an
+/// internal rotation gets it too: the orbits of the family have a part of what the
+/// integral takes off, and with a bend it was up to 0.4 too low.
 fn charge_soft_modes(row: &mut RateRecord) {
-    let Some(part) = soft_part(row).map(Result::ok) else {
+    let Some(size) = soft_part(row) else {
         return;
     };
+    let unknown = size.err().map(unknown_soft_modes);
+    let part = size.ok();
     let best = rests_on_uniform(row);
+    if let Some(unknown) = unknown.filter(|_| best) {
+        row.warning = Some(match row.warning.take() {
+            Some(other) => format!("{unknown}. {other}"),
+            None => unknown,
+        });
+    }
     let Some(uniform) = &mut row.uniform else {
         return;
     };
@@ -942,13 +951,13 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
         return Some(
             "the internal rotation is harmonic in this rate, which can then be far too high. The \
              integral over it needs an orbit, so its rates below the crossover temperature show \
-             by how much. The bar contains only what the potential next to the saddle shows of it, \
+             by how much. A bar contains only what the potential next to the saddle shows of it, \
              and no setting corrects it at or above the crossover temperature"
                 .to_string(),
         );
     }
     match soft_part(row) {
-        Some(Err(reason)) => return Some(unknown_soft_modes(reason)),
+        Some(Err(_)) => return None,
         Some(Ok(size)) if size <= NEIGHBOUR_TOLERANCE => return None,
         _ => {}
     }
@@ -1011,23 +1020,21 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord) -> Option<String
     }
     let part = soft_part(row).filter(|_| rests_on_uniform(row));
     if let Some(straightening) = &row.straightening {
-        return match (straightening.refusal.as_deref(), part) {
-            (Some(reason), _) => Some(format!(
+        return straightening.refusal.as_deref().map(|reason| {
+            format!(
                 "the orbit and the saddle are not both straight or both bent, and the integral \
                  over the bend was refused: {reason}. Close to the temperature where the orbit \
                  straightens this rate is too high, without limit, and the bar does not contain \
                  that"
-            )),
-            (None, Some(Err(reason))) => Some(unknown_soft_modes(reason)),
-            (None, _) => None,
-        };
+            )
+        });
     }
     if let Some(bend) = row.bend_estimate.as_ref().filter(|_| row.bend.is_none()) {
         let held = part.and_then(Result::ok).unwrap_or(0.0);
         return left_out(bend, allowed(row.recommended.as_ref()), held);
     }
-    if let Some(Err(reason)) = part {
-        return Some(unknown_soft_modes(reason));
+    if let Some(Err(_)) = part {
+        return None;
     }
     let (mode, wanted, refusal) = if config.internal_rotation.is_some() {
         let turn = row.internal_rotation.as_ref();
@@ -1701,6 +1708,58 @@ pub(super) mod tests {
             assert!(warning.contains("no error bar"), "{warning}");
             assert!(warning.contains("no gradient"), "{warning}");
         }
+        let lost = Err("no gradient".to_string());
+        let (own, _, _, warning) = settled(lost, Formula::Uniform, 0.9, Some(0.05));
+        assert_eq!(own, None);
+        let warning = warning.expect("no bar beside an estimate of the bend");
+        assert!(
+            warning.starts_with("the rate has no error bar"),
+            "{warning}"
+        );
+        let (own, ..) = settled(Ok(0.7), Formula::UniformRotationIntegrated, 0.9, None);
+        near(own, 0.8);
+    }
+
+    #[test]
+    fn a_lost_bar_is_explained_beside_the_warning_of_an_internal_rotation() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [300.0]
+                [system]
+                name = "turn"
+                molecule = true
+                [pes]
+                kind = "rgpot"
+                engine = "libengine.so"
+                config = "none"
+                [internal_rotation]
+                axis = [0, 1]
+                rotor = [2]
+                frame = [3]
+            "#,
+        )
+        .expect("config");
+        let mut row = row(2.0, 2.0);
+        row.bend = None;
+        row.uniform = Some(UniformSummary {
+            ln_kappa: Some(1.5),
+            temperature_ratio: 1.2,
+            soft_modes: Some(Err("no gradient".to_string())),
+            ..UniformSummary::default()
+        });
+        row.recommended = Some(best(Formula::Uniform, 1.5));
+        settle(&config, &mut row);
+        assert_eq!(row.recommended.expect("a rate").bar, None);
+        let warning = row.warning.expect("both reasons");
+        assert!(
+            warning.starts_with("the rate has no error bar"),
+            "{warning}"
+        );
+        assert!(warning.contains("no gradient"), "{warning}");
+        assert!(
+            warning.contains("internal rotation is harmonic"),
+            "{warning}"
+        );
     }
 
     #[test]

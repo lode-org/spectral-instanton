@@ -717,6 +717,7 @@ impl GoldenRecord {
             rate_per_s: None,
             ln_rate: None,
             ln_rate_error: None,
+            target_met: self.target_met.map(|_| false),
             action: None,
             product_time_fraction: None,
             newton_steps: None,

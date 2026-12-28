@@ -736,8 +736,9 @@ fn a_declared_free_pair_has_a_rate_with_noisy_forces() {
     let query = interior_query(&[1.5, 1.5], &[2.0, 2.0], temperature, 1.0, 0.0);
     let rate = kemble_ln_kappa(NoisyPair { declared: true }, query).expect("free pair");
     contains_reference(&rate, 2.304_163_248_241_420_3);
-    let err = kemble_ln_kappa(NoisyPair { declared: false }, query).expect_err("held pair");
-    assert!(matches!(err, SiError::Index { found: 2, .. }), "{err}");
+    // A longer step shows that the pair does not fall as it moves together.
+    let rate = kemble_ln_kappa(NoisyPair { declared: false }, query).expect("held pair");
+    contains_reference(&rate, 2.304_163_248_241_420_3);
 }
 
 #[test]

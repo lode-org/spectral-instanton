@@ -104,6 +104,44 @@ impl BoundToFree<'_> {
         Ok(ExactRate { error, ..fine })
     }
 
+    /// `ln Z` of each part of the reactant between the `tops`, which are in ascending order.
+    ///
+    /// A level counts in a part by the square of its probability there, so that the tail of a low
+    /// level from another part does not count.
+    pub fn log_partitions(&self, tops: &[f64], beta: f64) -> Result<Vec<f64>, SiError> {
+        let highest = self.highest(beta);
+        let grid = self.grid(highest, 1.0)?;
+        let n = grid.points;
+        let (levels, functions) = self.levels(&grid)?;
+        let part: Vec<usize> = (0..n)
+            .map(|i| tops.partition_point(|top| *top < grid.at(i)))
+            .collect();
+        let mut sums = vec![Vec::new(); tops.len() + 1];
+        for (level, energy) in levels.iter().enumerate() {
+            if *energy > highest {
+                break;
+            }
+            let mut within = vec![0.0; sums.len()];
+            for (part, value) in part.iter().zip(functions.iter().skip(level).step_by(n)) {
+                within[*part] += value * value;
+            }
+            let squares: Vec<f64> = within.iter().map(|own| own * own).collect();
+            let all = exact_sum_f64(&squares);
+            let weight = exp_certified(-beta * (energy - levels[0]));
+            for (sum, square) in sums.iter_mut().zip(squares) {
+                sum.push(weight * square / all);
+            }
+        }
+        let log = |sum: &Vec<f64>| ln_certified(exact_sum_f64(sum)) - beta * levels[0];
+        Ok(sums.iter().map(log).collect())
+    }
+
+    /// Energy above which no level counts.
+    fn highest(&self, beta: f64) -> f64 {
+        let bottoms = self.minima.map(|x| self.reactant.energy(&[x]));
+        self.crossing.max(bottoms[0]).max(bottoms[1]) + HIGHEST_LEVEL / beta
+    }
+
     /// The side on which the polynomial of the product falls for ever.
     fn open_side(&self) -> Result<f64, SiError> {
         let (degree, leading) = self.product.leading();
@@ -301,8 +339,7 @@ impl BoundToFree<'_> {
     }
 
     fn with_width(&self, beta: f64, open: f64, finer: f64) -> Result<ExactRate, SiError> {
-        let bottoms = self.minima.map(|x| self.reactant.energy(&[x]));
-        let highest = self.crossing.max(bottoms[0]).max(bottoms[1]) + HIGHEST_LEVEL / beta;
+        let highest = self.highest(beta);
         let grid = self.grid(highest, finer)?;
         let n = grid.points;
         let (levels, functions) = self.levels(&grid)?;

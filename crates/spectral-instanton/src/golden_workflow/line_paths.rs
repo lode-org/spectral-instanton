@@ -42,6 +42,10 @@ const BISECTIONS: usize = 60;
 const FLAT: f64 = 1e-9;
 /// Distance of two places that are one, in the units of the coordinates.
 const SAME_PLACE: f64 = 1e-6;
+/// Depth of a well below the crossing, over its quantum, from which on the integral over the energy
+/// corrects its path. The value is from models with three wells: up to 1.23 the path was closer to
+/// the exact rate, and at 1.37 a path that merges was 2.9 times too high and the integral right.
+const ENOUGH_LEVELS: f64 = 1.25;
 
 /// A state along a straight line from the crossing.
 struct Line<'a> {
@@ -286,6 +290,8 @@ pub(super) struct CrossingLines<'a> {
     /// Energies of the well and of the crossing.
     pub(super) bottom: f64,
     pub(super) top: f64,
+    /// Whether the states cross again between the crossing and the well.
+    crosses_again: bool,
 }
 
 /// Direction of a mass-weighted vector by the coordinates, for a distance of one.
@@ -324,7 +330,16 @@ impl<'a> CrossingLines<'a> {
             (sign * onward, line)
         };
         let length = blue_norm2(&away);
+        let gap = |i: usize| {
+            let part = i as f64 / SAMPLES as f64;
+            let place = crossing.iter().zip(well).map(|(x, w)| x + part * (w - x));
+            let place: Vec<f64> = place.collect();
+            states[1].energy(&place) - states[0].energy(&place)
+        };
+        let near = SAMPLES / 100;
+        let crosses_again = (near..=SAMPLES).any(|i| gap(i) * gap(near) < 0.0);
         Self {
+            crosses_again,
             reactant: Line::new(&states[0], crossing, unit(&away, masses), length, 0.0),
             products: [product(1.0), product(-1.0)],
             bottom: states[0].energy(well),
@@ -340,6 +355,14 @@ impl<'a> CrossingLines<'a> {
     /// Whether the reactant is higher between the crossing and the well than at the crossing.
     pub(super) fn is_behind_barrier(&self) -> bool {
         self.barrier() - self.top > FLAT * (self.top - self.bottom)
+    }
+
+    /// Whether both states fall on the way to the well with no barrier in between, and the integral
+    /// over the energies below the crossing has no meaning for it: the well has about one
+    /// level there, or the states cross again before it.
+    pub(super) fn has_no_flow_below(&self) -> bool {
+        let shallow = self.top - self.bottom < ENOUGH_LEVELS * self.frequency();
+        self.products[0].0 < 0.0 && !self.is_behind_barrier() && (shallow || self.crosses_again)
     }
 
     fn barrier(&self) -> f64 {

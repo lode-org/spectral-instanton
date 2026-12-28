@@ -139,7 +139,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =rate_per_s=, =exact_rate_per_s=  | Both rates in s⁻¹.                                                                               |
 | =classical_rate_per_s=            | Marcus theory, $\frac{\Delta^2}{\hbar} \sqrt{\pi \beta / \lambda}\, e^{-\beta (\lambda - \epsilon)^2 / 4 \lambda}$, in s⁻¹. |
 | =ln_rate=                         | Logarithm of =rate_per_s=.                                                                       |
-| =ln_rate_error=                   | Estimated numerical error of =ln_rate=. With an [[*The integral over real time][integral over real time]] it is the estimated distance to the exact rate, or null when nothing can estimate it. With states from potlibc it also has [[*What the rate leaves out][what the first pass leaves out]]. |
+| =ln_rate_error=                   | Estimated numerical error of =ln_rate=. With an [[*The integral over real time][integral over real time]] and with [[*Error bar of several wells][several wells]] it is the estimated distance to the exact rate, or null when nothing can estimate it. With states from potlibc it also has [[*What the rate leaves out][what the first pass leaves out]]. |
 | =noise_bar=                       | The part of =ln_rate_error= that [[*Noise of the forces][noise of the forces]] makes. Only for a molecule with engines. |
 | =action=                          | $S / \hbar$ of the path.                                                                         |
 | =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
@@ -156,7 +156,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 
 CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
 
-=ln_rate_error= says how well the instanton equations are solved. Only with states from potlibc does it have more, see [[*What the rate leaves out][there]]. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example. It is null when a [[*Warnings of a molecule][molecule comes back]] to the crossing point.
+With one well and without an integral over real time =ln_rate_error= says how well the instanton equations are solved. Only with states from potlibc does it have more, see [[*What the rate leaves out][there]]. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example. It is null when a [[*Warnings of a molecule][molecule comes back]] to the crossing point.
 
 * The exact rate
 The rate is $\Delta^2$ times the integral of the flux correlation function over real time. It is taken along the line of the stationary imaginary time, where the integrand has no phase to first order. The integral ends at the first decay, where the integrand is below $10^{-12}$, as for the continuous bath. When this takes longer than half a period of the slowest mode, =exact_refusal= says so.
@@ -889,8 +889,17 @@ The reactant can have a barrier near the crossing. The configuration =crates/spe
 
 - *Wells.* The wells are in equilibrium with each other. The rate is the sum over the paths from every well, divided by the partition function of all wells together. =other_wells= in =states= has the wells after the first one with their heights and frequencies.
 - *Which path carries the rate.* At the higher temperature it is the path from the higher well. At the lower one it is the path from the deeper well, which goes through the barrier.
-- *A well without a path.* A well behind the barrier has no path at a high temperature. Its entry in =paths= has a refusal of the kind =no-path=, and it adds nothing. The row is refused when no well has a path through one of the crossings.
+- *Shares of the wells.* In the rate from one well the anharmonic part of its partition function cancels. Between wells of different shape it does not, so each well gets it in its share, from the two-loop term of its partition function. Where this term is above 0.5 in $\ln Z$ for a well, the shares come from the levels of the reactant with one coordinate. With more coordinates the term stays and the error bar is as large as it. The rates in =paths= and =time_integral= have these shares. The classical rate keeps the harmonic ones.
+- *A well without a path.* A well behind the barrier has no path at a high temperature. Its entry in =paths= has a refusal of the kind =no-path=, and it adds nothing of its own, except next to a well on the inverted side, see [[*Error bar of several wells][below]]. The row is refused when no well has a path through one of the crossings.
 - *Several coordinates.* With one coordinate all paths are found. With more the search starts from straight lines between each well and the crossing, and a path that is far from them can be missed.
+
+*** Error bar of several wells
+With several wells =ln_rate_error= is an estimate of the distance to the exact rate, not only of the numerical error.
+
+- *With an exact rate.* The bar is at least the distance to the exact rate. =warning= says when it comes from this comparison. Such a bar is no estimate of the formula, and says nothing about a similar model without an exact rate.
+- *Without one.* The bar has the numerical error, the error of the shares, the factor of the integral over the energy, and for each inverted path the factor to the exact rate from the [[*Check of an inverted rate][check on a line]]. When the states cross below the crossings of the file, it also has the difference in height over $k_\mathrm{B} T$. These parts are added.
+- *A well on the inverted side.* Both states fall from the crossing to this well, and no barrier is in between. When the crossing is less than 1.25 quanta above the minimum, or the states cross again before the well, the integral over the energy does not apply to this well, and its path counts as it is. When the other wells then have no path through this crossing, they have the integral over the energy along their lines as their rate, with a bar of the same size. When the well itself has no path, the row counts what it could add at most in the bar.
+- *Limits.* A row with a bar above a factor of 2 is =approximate=. It is refused above a factor of 100, or when wells without a rate could add more than 5 times the rate of the others.
 
 *** Paths that merge
 At some temperatures two paths of one well merge and disappear. The rate of a path is infinite there. On the other side the well has no path, but still a share of the rate. The command therefore also takes the thermal integral over the energy along the straight lines from the wells to the crossing. =integral_over_leading= in a row is this integral divided by its value by steepest descent, which is what an instanton has. The coupling and the slopes of the states cancel in it.
@@ -899,12 +908,12 @@ When the factor is below 0.9 or above 1.2 the row has a =warning= and the status
 
 | $\beta$, 1/hartree | =integral_over_leading= | Instanton over exact rate | =rate_per_s= over exact rate |
 |--------------------+-------------------------+---------------------------+------------------------------|
-|                500 |                    1.03 |                      1.05 |                         1.05 |
-|                600 |                    0.86 |                      1.20 |                         1.03 |
-|                650 |                    0.46 |                      2.17 |                         1.01 |
-|                700 |                    1.46 |                      0.67 |                         0.98 |
-|                760 |                    1.78 |                      0.54 |                         0.96 |
-|                780 |                    0.80 |                      1.16 |                         0.93 |
+|                500 |                    1.03 |                      1.07 |                         1.07 |
+|                600 |                    0.86 |                      1.23 |                         1.06 |
+|                650 |                    0.46 |                      2.22 |                         1.03 |
+|                700 |                    1.46 |                      0.69 |                         1.01 |
+|                760 |                    1.78 |                      0.55 |                         0.98 |
+|                780 |                    0.80 |                      1.17 |                         0.94 |
 
 With several coordinates =rate_per_s= stays the instanton rate, because the lines are not the paths. The rates in =paths= are always those of the instantons.
 
@@ -967,7 +976,7 @@ with the flux correlation function $C$ and a time $z_0$ on the product. In the i
 So a row with an inverted crossing between states from a file has the integral itself. It needs a correlation function that decays, as for a product that falls without end. For a bound product $C$ comes back, and the row has the rates of its [[*Paths][paths]], unless $C$ has decayed before.
 
 - *Crossings.* $C$ has every crossing of the well. So the integral is the whole rate of the well, and no other path from it is added.
-- *Several wells.* Each well where the product is below the reactant has an integral of its own, and the rate is the sum. The other wells keep their paths. The integral leaves out what passes over a barrier between two wells. So a well keeps its paths too when its inverted crossing is at that barrier and every crossing has a path, unless it has none itself or the integral is larger by more than its error bar. Where such a path is refused, the integral takes its place when its error bar is below a factor of 2. A well far from every crossing often has no usable contour. Its rate then counts in the error bar only, with an upper limit: the integral of $\vert C \vert$ along a straight line, or 5 times the integral over the energy along straight lines. The row is refused when such limits are more than 5 times the rate of the other wells. A crossing where a well has no path counts in the error bar in the same way.
+- *Several wells.* Each well where the product is below the reactant has an integral of its own, and the rate is the sum. The other wells keep their paths. The integral leaves out what passes over a barrier between two wells. So a well keeps its paths too when its inverted crossing is at that barrier and every crossing has a path, unless it has none itself or the integral is larger by more than its error bar. Where such a path is refused, the integral takes the place of all paths of the well when its error bar is below a factor of 2 and it is not below the other paths of the well by more than a factor of 2. The bar then reaches these paths. A well far from every crossing often has no usable contour. Its rate then counts in the error bar only, with an upper limit: the integral of $\vert C \vert$ along a straight line, or 5 times the integral over the energy along straight lines. The row is refused when such limits are more than 5 times the rate of the other wells. A crossing where a well has no path counts in the error bar in the same way.
 - *Contours.* The integral has the same value on every contour, until the contour crosses a pair of branch points. The command follows $\ln C$ on the real axis from time zero. At each minimum starts a curve on which $C$ falls and keeps its phase. Three straight lines start between zero and the first minimum. A line on which $C$ gets larger than twice its value at the start has no result, because the exact $C$ cannot do that.
 - *Next order.* $C$ has the leading order in $\hbar$, and the next order $q$ with two loops is calculated along the same contour. It has the anharmonic parts of both states and the change of the coupling. The rate is the integral times $1 + q$, or divided by $1 - q$ when $q$ is negative.
 - *Choice.* Lines and curve can be on two sides of a pair of branch points. The best line has the smallest $E = \int |C q| / \int C$, with a small weight for what cancels on it. The best curve has the smallest $X = E + q + 1.6 \ln A$ with $A = \int |C| / \int C$. On the right curve $q$ is negative everywhere and nothing cancels, so $X$ is about zero. $\ln k$ is the mean of both, and the curve has the share $p = 1 / (1 + e^{-z})$ with $z = 10\, (\min(1, |q|) - X) + 2$ and the $q$ of the line. The three numbers are fitted to exact rates of random models. A contour with $E \geq 5$ does not count, and one that changes on finer elements is dropped.
@@ -1048,7 +1057,7 @@ k = \frac{2 \pi}{\hbar Z} \sum_n e^{-\beta E_n} \left| \langle \psi_{E_n} | \Del
 \qquad
 Z = \sum_n e^{-\beta E_n} ,
 \]
-with the levels $\phi_n$ of the whole reactant state and the product $\psi_E$ normalized in energy. The coupling is in the integral at every geometry. Its estimated error is below 1 %, or =exact_refusal= says why there is no exact rate. The other rates use the harmonic vibrations at the minimum for $Z$.
+with the levels $\phi_n$ of the whole reactant state and the product $\psi_E$ normalized in energy. The coupling is in the integral at every geometry. Its estimated error is below 1 %, or =exact_refusal= says why there is no exact rate. The other rates use the harmonic vibrations at the minimum for $Z$, and with several wells their [[*A crossing next to a barrier][shares]] are anharmonic.
 
 | Mass, u | Temperature | Instanton over exact rate |
 |---------+-------------+---------------------------|

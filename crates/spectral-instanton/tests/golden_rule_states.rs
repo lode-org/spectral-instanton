@@ -388,13 +388,13 @@ fn warns_of_merging_paths(row: &Value) -> bool {
     (row["warning"].as_str()).is_some_and(|warning| warning.contains("paths merge"))
 }
 
-/// The sums over the paths are 2.17 and 0.54 times the exact rate on the two sides.
+/// The sums over the paths are 2.22 and 0.55 times the exact rate on the two sides.
 #[test]
 fn paths_that_merge_next_to_a_barrier_have_a_warning_and_the_rate_of_the_integral() {
     let betas = [650.0, 760.0, 300.0, 1500.0].map(temperature);
     let report = merging_wells().run("barrier-merging", &[BARRIER_MASS], &betas);
     let rows = report["results"].as_array().unwrap();
-    for (row, leading) in rows.iter().zip([2.17, 0.54]) {
+    for (row, leading) in rows.iter().zip([2.22, 0.55]) {
         assert_eq!(row["status"], "approximate", "{row}");
         assert!(warns_of_merging_paths(row), "{row}");
         let exact = number(row, "exact_rate_per_s");
@@ -541,7 +541,7 @@ fn paths_that_merge_in_two_coordinates_have_a_warning_only() {
     }
 }
 
-/// For a light particle the rate of the integral is also 1.18 times the exact one.
+/// For a light particle the rate of the integral is also 1.24 times the exact one.
 #[test]
 fn paths_that_merge_and_a_rate_far_from_the_exact_one_are_both_in_the_warning() {
     let report = merging_wells().run("barrier-merging-light", &[0.2], &[temperature(335.0)]);
@@ -549,8 +549,8 @@ fn paths_that_merge_and_a_rate_far_from_the_exact_one_are_both_in_the_warning() 
     assert_eq!(row["status"], "approximate", "{row}");
     assert!(warns_of_merging_paths(row), "{row}");
     let warning = row["warning"].as_str().unwrap();
-    let exact = "; the instanton rate is 1.18 times the exact golden-rule rate of this model";
-    assert!(warning.ends_with(exact), "{warning}");
+    let exact = "; the instanton rate is 1.24 times the exact golden-rule rate of this model";
+    assert!(warning.contains(exact), "{warning}");
 }
 
 /// The start of the search is then no longer the exact path.
@@ -864,9 +864,9 @@ fn contours_that_disagree_make_an_inverted_rate_approximate() {
     assert!(holds(row, number(row, "exact_rate_per_s")), "{row}");
 }
 
-/// The product falls slowly along `x` and vibrates along `y`, so the correlation function comes back
-/// after each vibration. The curve misses that and is 265 times too large, and each instanton 250
-/// times. The surfaces are quadratic, so the exact rate is known.
+/// The product falls slowly along `x` and vibrates along `y`, so the correlation function comes
+/// back after each vibration. The curve misses that and is 265 times too large, and each instanton
+/// 250 times. The surfaces are quadratic, so the exact rate is known.
 #[test]
 fn a_product_that_falls_slowly_next_to_a_vibration_has_a_rate_close_to_the_exact_one() {
     let model = Model {
@@ -1070,8 +1070,8 @@ fn two_equal_wells_in_a_shared_coordinate_change_no_rate() {
         let ratio = |key: &str| {
             (number(found, key) + number(&others[0], key)) / number(&one["time_integral"], key)
         };
-        // The next order of the shared coordinate is zero only as far as the elements resolve it, and
-        // the share of each contour depends on it.
+        // The next order of the shared coordinate is zero only as far as the elements resolve it,
+        // and the share of each contour depends on it.
         assert!((ratio("leading_rate_per_s") - 1.0).abs() < 0.005, "{two}");
         assert!((ratio("rate_per_s") - 1.0).abs() < 0.01, "{two}");
         assert!(
@@ -1119,9 +1119,9 @@ fn a_crossing_behind_an_inverted_one_does_not_count_again_with_two_wells() {
     assert!(holds(row, exact), "{row}");
 }
 
-/// Both states share a coordinate with two wells and a low barrier, so the rate is that of the first
-/// coordinate. The line falls through each well at two places. A path from one well can end in the
-/// other one, and no path behind an inverted crossing counts again.
+/// Both states share a coordinate with two wells and a low barrier, so the rate is that of the
+/// first coordinate. The line falls through each well at two places. A path from one well can end
+/// in the other one, and no path behind an inverted crossing counts again.
 #[test]
 fn no_well_counts_a_crossing_behind_an_inverted_one_again() {
     let square = (0.003_f64 / 0.05).sqrt();
@@ -1172,8 +1172,8 @@ fn no_well_counts_a_crossing_behind_an_inverted_one_again() {
     assert_eq!(others.len(), 1, "{row}");
 }
 
-/// The inverted crossing is at the barrier between the left well and the middle one. The right well is
-/// on the far side of the middle one, so it is not at that barrier and has its integral.
+/// The inverted crossing is at the barrier between the left well and the middle one. The right well
+/// is on the far side of the middle one, so it is not at that barrier and has its integral.
 #[test]
 fn a_well_behind_another_one_is_not_at_the_barrier() {
     let model = Model {
@@ -1201,8 +1201,8 @@ fn a_well_behind_another_one_is_not_at_the_barrier() {
     }
 }
 
-/// The right well is at the barrier with the inverted crossing. Its path is refused, and its integral
-/// has a small error. The outer crossing that the second file adds changes little.
+/// The right well is at the barrier with the inverted crossing. Its path is refused, and its
+/// integral has a small error. The outer crossing that the second file adds changes little.
 #[test]
 fn a_well_at_the_barrier_with_a_refused_path_has_its_integral() {
     let model = |crossings: Value| Model {
@@ -1237,6 +1237,154 @@ fn a_well_at_the_barrier_with_a_refused_path_has_its_integral() {
     assert!((one / all - 1.0).abs() < 0.02, "{one} {all}");
 }
 
+/// A well between two others of a different shape, with a product that is a line.
+fn three_wells(reactant: [f64; 5], product: [f64; 2], minima: [f64; 3], crossing: f64) -> Model {
+    let powers = [0, 1, 2, 4, 6];
+    let term = |(c, n): (f64, i32)| match n {
+        0 => constant(c),
+        _ => term(c, "x", n),
+    };
+    Model {
+        reactant: reactant.into_iter().zip(powers).map(term).collect(),
+        product: product.into_iter().zip(powers).map(term).collect(),
+        coupling: vec![constant(0.000_4)],
+        minima: json!(minima.map(|x| [x])),
+        crossings: json!([[crossing]]),
+        ..Model::shipped()
+    }
+}
+
+/// With the harmonic shares of the wells the rate is 0.72 times the exact one. The two-loop term
+/// gives the same rate for more coordinates.
+#[test]
+fn wells_of_different_shape_have_their_anharmonic_shares() {
+    let model = three_wells(
+        [
+            2.504_593_555_904_916_4e-6,
+            0.000_873_180_042_311_092_1,
+            0.076_108_632_059_311_23,
+            -0.125_475_163_619_071_43,
+            0.053_006_965_521_537_434,
+        ],
+        [-0.052_073_445_366_541_175, -0.048_799_561_124_567_396],
+        [
+            -0.005_737_028_694_644_4,
+            -1.082_513_262_447_386,
+            1.079_417_097_000_409_3,
+        ],
+        -1.093_152_624_130_955_5,
+    );
+    let one = model.run("three-shares", &[2.014_101_78], &[300.0]);
+    let row = &one["results"][0];
+    let exact = number(row, "exact_rate_per_s");
+    assert_eq!(row["status"], "ok", "{row}");
+    assert!(
+        (number(row, "rate_per_s") / exact - 1.0).abs() < 0.08,
+        "{row}"
+    );
+    assert!(holds(row, exact), "{row}");
+    let two = with_a_vibration(model, None);
+    let two = two.run("three-shares-two", &[2.014_101_78; 2], &[300.0]);
+    let ratio = number(&two["results"][0], "rate_per_s") / number(row, "rate_per_s");
+    assert!((ratio - 1.0).abs() < 1e-5, "{two}");
+}
+
+/// The path is too high here. With one coordinate the distance to the exact rate is the bar, and
+/// the row says so. A second coordinate changes nothing in the rate, but there is no exact one to
+/// compare with.
+#[test]
+fn the_bar_of_three_wells_holds_the_exact_rate() {
+    let model = three_wells(
+        [
+            0.004_537_257_162_833_91,
+            0.001_758_241_781_802_376_5,
+            0.083_470_096_242_593_22,
+            -0.149_998_586_669_927_57,
+            0.065_584_336_013_683_98,
+        ],
+        [-0.010_135_611_717_919_92, -0.070_661_426_064_044_8],
+        [
+            -1.078_775_892_904_172_2,
+            1.073_907_994_212_886_6,
+            -0.010_536_369_435_362_543,
+        ],
+        -0.281_285_755_634_732_74,
+    );
+    let one = model.run("three-bars", &[1.007_825_03], &[300.0]);
+    let two = with_a_vibration(model, None);
+    let two = two.run("three-bars-two", &[1.007_825_03; 2], &[300.0]);
+    let (one, two) = (&one["results"][0], &two["results"][0]);
+    let exact = number(one, "exact_rate_per_s");
+    let text = "the error bar is the distance to the exact rate";
+    for (row, compared) in [(one, true), (two, false)] {
+        assert!(holds(row, exact), "{row}");
+        assert!(
+            (number(row, "rate_per_s") / exact).ln().abs() < 0.2,
+            "{row}"
+        );
+        let warning = row["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.contains(text), compared, "{row}");
+    }
+}
+
+/// The middle well is on the inverted side, and its lowest level is above the crossing. The
+/// integral over the energy made its rate 21 times the exact one.
+#[test]
+fn a_well_with_its_levels_above_the_crossing_keeps_the_rate_of_its_path() {
+    let model = three_wells(
+        [
+            1.222_701_124_284_244_5e-5,
+            0.002_204_383_058_501_480_4,
+            0.099_370_935_014_426_97,
+            -0.121_853_632_139_121_47,
+            0.038_026_748_468_669_42,
+        ],
+        [0.091_496_442_442_429_15, -0.071_156_533_245_563_56],
+        [
+            -0.011_095_038_652_841_46,
+            -1.262_906_405_857_042_7,
+            1.257_047_964_411_359_7,
+        ],
+        1.184_878_723_734_619_4,
+    );
+    let report = model.run("three-above", &[2.014_101_78], &[300.0]);
+    let row = &report["results"][0];
+    let exact = number(row, "exact_rate_per_s");
+    assert!(number(row, "rate_per_s") < 1.5 * exact, "{row}");
+    assert!(holds(row, exact), "{row}");
+}
+
+/// The middle well is on the inverted side and has no path, and its integral has no error. Its part
+/// was 8000 times the exact rate.
+#[test]
+fn a_well_that_can_add_more_than_the_others_refuses_the_row() {
+    let model = three_wells(
+        [
+            0.004_490_681_448_568_827,
+            0.002_412_899_625_767_846,
+            0.141_256_495_043_810_88,
+            -0.323_827_521_253_077_34,
+            0.182_397_800_060_818_88,
+        ],
+        [0.047_306_781_135_238_826, -0.041_933_403_131_415_79],
+        [
+            -0.948_180_445_465_203,
+            -0.008_543_704_100_116_28,
+            0.944_121_704_845_505_8,
+        ],
+        0.557_368_641_062_827_6,
+    );
+    let output = golden_rule(
+        &states("three-unknown", &model.file(), &[1.007_825_03], &[300.0]),
+        &[],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "refused", "{row}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("a well without a rate"), "{reason}");
+}
+
 /// The correlation function comes back in the real time, so its integral has no end.
 #[test]
 fn an_inverted_crossing_to_a_bound_product_keeps_the_rate_of_its_path() {
@@ -1267,13 +1415,16 @@ fn steep_soft_well() -> Model {
 
 /// `model` with a vibration in a second coordinate and `coupled`, a term of the reactant.
 fn with_a_vibration(mut model: Model, coupled: Option<Value>) -> Model {
-    let add = |point: &Value| json!([point[0], 0.0]);
+    let add = |points: &Value| -> Value {
+        let points = points.as_array().unwrap().iter();
+        points.map(|point| json!([point[0], 0.0])).collect()
+    };
     model.coordinates = json!(["x", "y"]);
     model.reactant.push(term(0.02, "y", 2));
     model.reactant.extend(coupled);
     model.product.push(term(0.02, "y", 2));
-    model.minima = json!([add(&model.minima[0])]);
-    model.crossings = json!([add(&model.crossings[0])]);
+    model.minima = add(&model.minima);
+    model.crossings = add(&model.crossings);
     model
 }
 

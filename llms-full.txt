@@ -1862,6 +1862,7 @@ The error has half of the logarithm at a bent structure, the part of $a$ that is
 
 - one of these parts changes the rate by more than a factor of 1.6, for example with a very soft bend at a linear structure
 - a structure is so close to its line that its Hessian does not tell whether it is linear or bent
+- one structure is linear and the energy of the bent one falls along a vibration, so its Hessian does not tell how far it is from its line
 - one angular momentum is asked for, because the turn about the axis is a part of the bends of the linear structure
 
 With the integral over [[*The bend of a linear crossing][the bend of a linear crossing]] the crossing has that factor and not this one.

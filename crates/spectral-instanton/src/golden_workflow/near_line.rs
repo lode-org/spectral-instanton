@@ -329,6 +329,25 @@ fn off_axis(x: &[f64], masses: &[f64]) -> Result<([Vec<f64>; 2], [f64; 2]), SiEr
     Ok((off, [smallest, spreads[2] + spreads[0]]))
 }
 
+/// Moment of inertia of a bent molecule about its long axis, in mass-weighted units. `None` for
+/// a straight one with its five rigid motions.
+pub(super) fn moment_about_axis(
+    x: &[f64],
+    masses: &[f64],
+    split: &RigidSplit,
+) -> Result<Option<f64>, SiError> {
+    if split.modes == 5 || x.len() < 9 {
+        return Ok(None);
+    }
+    let (_, [smallest, _]) = off_axis(x, masses)?;
+    Ok(Some(smallest))
+}
+
+/// Logarithm of the partition function of the turn about an axis with this moment of inertia.
+pub(super) fn log_turn(moment: f64, beta: f64) -> f64 {
+    0.5 * ln_certified(2.0 * PI * moment / beta)
+}
+
 impl BendPlane {
     /// Of a structure with the mass-weighted Hessian `hessian` of its state, or of its crossing
     /// of the two `states`. `None` without a bend that is stable.
@@ -439,15 +458,6 @@ impl BendPlane {
         }
     }
 
-    /// Logarithm of the partition function of the turn about the long axis of a bent molecule,
-    /// for an energy that has no other rotation.
-    pub fn log_turn(&self, beta: f64) -> f64 {
-        match self {
-            Self::Bent { square, .. } => 0.5 * ln_certified(2.0 * PI * square / beta),
-            Self::Straight { .. } => 0.0,
-        }
-    }
-
     /// The quartic term of a bent molecule.
     fn quartic(&self) -> Option<f64> {
         if self.is_off_line() {
@@ -545,7 +555,7 @@ impl BendPlane {
                 seam,
             } => {
                 let quantum = along.sqrt();
-                let harmonic = 0.5 * ln_certified(2.0 * PI * square / beta)
+                let harmonic = log_turn(*square, beta)
                     - (0.5 * beta * quantum + (-(-beta * quantum).exp()).ln_1p());
                 if self.is_off_line() {
                     let pair = PairOfBends {

@@ -1151,7 +1151,7 @@ pub(crate) fn rate_from<P: Pes>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::found_or_on_the_surface;
+    use super::super::{found_or_on_the_surface, CertifyOptions};
     use super::*;
     use crate::orbit_hessians::Missed;
     use crate::pes::{DirectionalProduct, PesDeriv};
@@ -1244,6 +1244,15 @@ mod tests {
 
         /// The rate at `ratio` times the crossover `β`.
         fn rate(&self, ratio: f64, missed: Missed) -> Result<ColdRate, SiError> {
+            self.rate_with(ratio, missed, ColdOptions::default())
+        }
+
+        fn rate_with(
+            &self,
+            ratio: f64,
+            missed: Missed,
+            options: ColdOptions<'_>,
+        ) -> Result<ColdRate, SiError> {
             let d = 1 + self.modes;
             let omega_b = (4.0 * self.v / (self.a * self.a * PROTON)).sqrt();
             let system = ColdSystem {
@@ -1257,7 +1266,7 @@ mod tests {
                 &mut Self { ..*self },
                 &system,
                 ratio * 2.0 * PI / omega_b,
-                ColdOptions::default(),
+                options,
                 missed,
                 Default::default(),
                 |_, _, _| Ok(()),
@@ -1326,6 +1335,23 @@ mod tests {
             assert_eq!(given_up.reason, refused.to_string());
             assert!(given_up.forces > 0 && given_up.hvps > 0);
         }
+    }
+
+    #[test]
+    fn a_strict_run_leaves_a_symmetric_path_too() {
+        let strict = || ColdOptions {
+            certify: CertifyOptions {
+                strict: true,
+                ..CertifyOptions::default()
+            },
+            ..ColdOptions::default()
+        };
+        let run = |missed| Softening::ONE.rate_with(1.3838, missed, strict());
+        let refused = run(Missed::Refused).expect_err("symmetric path");
+        assert!(may_have_missed(&refused), "{refused}");
+        let rate = run(Missed::Searched).expect("orbit");
+        assert_eq!(rate.index_one_count, 1);
+        assert!((rate.action + 3.8809).abs() < 3e-4, "{}", rate.action);
     }
 
     #[test]

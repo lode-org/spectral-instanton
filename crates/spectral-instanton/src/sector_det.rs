@@ -7653,21 +7653,20 @@ where
         Ok((changes, moved))
     }
 
-    /// Whether noise of the products alone may move the node sums of the newest of
-    /// `levels` by the `defect`. Shorter steps do not lower it.
+    /// How large a defect of the node sums of the newest of `levels` noise of the
+    /// products alone may leave. Shorter steps do not lower it.
     ///
     /// While the noise is open, what passes for it may be the course of the
     /// curvature. Its size is then the most that the noise can have. `sums` are
     /// the node sums as they were added up, and `periodic` those of
     /// [`periodic_sums`].
-    fn noise_moves_the_sums(
+    fn defect_of_noise(
         &mut self,
-        defect: f64,
         levels: &[TableLevel],
         sums: &[Vec<f64>],
         periodic: &[Vec<f64>],
         measured: Option<ProductNoise>,
-    ) -> Result<bool, SiError> {
+    ) -> Result<f64, SiError> {
         let noise = if self.pes.noise_is_open() {
             let response = Response::to(periodic, self.problem.dim, 0.5 * self.problem.beta)?;
             self.product_noise(levels, sums, response.as_ref())
@@ -7675,18 +7674,18 @@ where
             measured
         };
         let (Some(noise), Some(newest)) = (noise, levels.last()) else {
-            return Ok(false);
+            return Ok(0.0);
         };
         let room = if self.options.noisy_forces {
             NOISY_SCATTER_ROOM
         } else {
             SCATTER_ROOM
         };
-        let moved = CURVATURE_DEFECT_MARGIN * newest.lebesgue * noise.shift;
+        let most = room * CURVATURE_DEFECT_MARGIN * newest.lebesgue * noise.shift;
         eprintln!(
-            "sector determinant: noise of the products may leave {moved:.3e} of {defect:.3e} between the nodes"
+            "sector determinant: noise of the products may leave {most:.3e} between the nodes"
         );
-        Ok(defect <= room * moved)
+        Ok(most)
     }
 
     /// The ratio from the level of a table with the smallest bar for the noise
@@ -8557,11 +8556,12 @@ where
                     let mut goes_on = more.is_empty() && level < LAST_LEVEL;
                     let falls = defect < defect_before.unwrap_or(f64::INFINITY);
                     if goes_on && !falls {
-                        // The points of further levels tell noise that is open
-                        // from the course of the curvature.
+                        // Noise that is open may alone be too much. The points
+                        // of further levels tell it from the course of the
+                        // curvature.
                         goes_on = defect.is_finite()
                             && prop.pes.noise_is_open()
-                            && prop.noise_moves_the_sums(least, &levels, &sums, &periodic, None)?;
+                            && prop.defect_of_noise(&levels, &sums, &periodic, None)? > tol;
                     }
                     if goes_on {
                         defect_before = Some(least);
@@ -8742,7 +8742,7 @@ where
             let periodic =
                 periodic_sums(&sums, newest.as_ref(), divided, quarter_reflection, problem)?;
             let noise = product_noise.flatten();
-            let noisy = prop.noise_moves_the_sums(least, &levels, &sums, &periodic, noise)?;
+            let noisy = least <= prop.defect_of_noise(&levels, &sums, &periodic, noise)?;
             if let Some(newest_level) = levels.last().filter(|_| !noisy) {
                 let known = match along_axes.take() {
                     Some(axes) => axes.known,

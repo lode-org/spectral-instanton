@@ -1147,6 +1147,24 @@ impl AbsoluteRoot {
     }
 }
 
+/// `K + |λ| M`, the block of the preconditioner for the saddle mode of the
+/// curvature `value`.
+fn saddle_block(kin: &[f64], pot: &[f64], value: f64) -> Vec<f64> {
+    let curvature = value.abs();
+    (kin.iter().zip(pot))
+        .map(|(k, m)| k + curvature * m)
+        .collect()
+}
+
+/// `K` without its constant cosine, the block for the rigid complement.
+fn rigid_block(kin: &[f64], k_count: usize) -> Vec<f64> {
+    kin.chunks_exact(k_count)
+        .skip(1)
+        .flat_map(|row| &row[1..])
+        .copied()
+        .collect()
+}
+
 fn inverse_root(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
     let (values, vectors) = linalg::eigh(a, n)?;
     if !values.iter().all(|value| *value > 0.0) {
@@ -1230,24 +1248,11 @@ impl SaddleBlocks {
         let (kin, pot) = chirp::gram_matrices(k_count, grid)?;
         let mut roots = Vec::with_capacity(saddle.values.len());
         for value in &saddle.values {
-            let curvature = value.abs();
-            let block: Vec<f64> = kin
-                .iter()
-                .zip(&pot)
-                .map(|(k, m)| k + curvature * m)
-                .collect();
-            roots.push(inverse_root(&block, k_count)?);
+            roots.push(inverse_root(&saddle_block(&kin, &pot, *value), k_count)?);
         }
         let rigid = spectral::rigid_modes(motion, spectral::frame_atoms(motion, d)?).count() > 0;
         let rigid_root = if rigid {
-            let n = k_count - 1;
-            let mut block = vec![0.0; n * n];
-            for r in 0..n {
-                for c in 0..n {
-                    block[r * n + c] = kin[(r + 1) * k_count + c + 1];
-                }
-            }
-            Some(inverse_root(&block, n)?)
+            Some(inverse_root(&rigid_block(&kin, k_count), k_count - 1)?)
         } else {
             None
         };
@@ -1273,14 +1278,7 @@ impl SaddleBlocks {
             ));
         }
         let (kin, _) = chirp::gram_matrices(k_count, grid)?;
-        let n = k_count - 1;
-        let mut block = vec![0.0; n * n];
-        for r in 0..n {
-            for c in 0..n {
-                block[r * n + c] = kin[(r + 1) * k_count + c + 1];
-            }
-        }
-        self.rigid_root = Some(inverse_root(&block, n)?);
+        self.rigid_root = Some(inverse_root(&rigid_block(&kin, k_count), k_count - 1)?);
         Ok(())
     }
 
@@ -1316,6 +1314,42 @@ impl SaddleBlocks {
         }
         out
     }
+}
+
+/// Length of what [`SaddleBlocks::apply`] makes of `v`, `rigid` when those
+/// blocks have a rigid root.
+///
+/// The square of the length is `vᵀ P⁻¹ v`, so each block needs a Cholesky
+/// factor and one solve. Its root needs all eigenvectors, which take much
+/// longer.
+fn saddle_length(
+    saddle: &SaddleModes,
+    grid: &ChirpGrid,
+    k_count: usize,
+    rigid: bool,
+    v: &[f64],
+) -> Result<f64, SiError> {
+    let d = v.len() / k_count;
+    let (kin, pot) = chirp::gram_matrices(k_count, grid)?;
+    let length = |block: &[f64], n: usize, columns: &[f64]| -> Result<f64, SiError> {
+        let factor = linalg::factor_positive_definite(block, n)?;
+        let half = linalg::half_solve_spd_columns(&factor, columns, columns.len() / n)
+            .map_err(SiError::Spd)?;
+        Ok(dot(&half, &half))
+    };
+    let mut rest = v.to_vec();
+    let mut square = 0.0;
+    for (mode, value) in saddle.vectors.iter().zip(&saddle.values) {
+        let along: Vec<f64> = v.chunks_exact(d).map(|row| dot(row, mode)).collect();
+        for (row, along) in rest.chunks_exact_mut(d).zip(&along) {
+            (row.iter_mut().zip(mode)).for_each(|(x, u)| *x -= along * u);
+        }
+        square += length(&saddle_block(&kin, &pot, *value), k_count, &along)?;
+    }
+    if rigid {
+        square += length(&rigid_block(&kin, k_count), k_count - 1, &rest[d..])?;
+    }
+    Ok(square.sqrt())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3693,8 +3727,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// Whether an orbit whose doubled basis is `fine` is converged although the
     /// residual moves by `shift`, more than its target. `coarse` is the lifted
     /// residual of the orbit and `before` the shift of the doubling before.
-    /// The orbit may move by `limit`, see [`doubling_moves_orbit`]. The residual
-    /// of a smooth surface falls too fast for this: see
+    /// The orbit may move by `limit`, see [`Machine::doubling_moves_orbit`]. The
+    /// residual of a smooth surface falls too fast for this: see
     /// [`doubling_falls_slowly`].
     fn rough_doubling_holds(
         &mut self,
@@ -3709,8 +3743,42 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             return Ok(false);
         }
         let added: Vec<f64> = fine.rq.iter().zip(coarse).map(|(a, b)| a - b).collect();
-        let pre = self.precond(fine, k_new)?;
-        Ok(doubling_moves_orbit(&pre, &added) <= limit)
+        Ok(self.doubling_moves_orbit(fine, k_new, &added)? <= limit)
+    }
+
+    /// Length of the step from an orbit to that of twice its cosines, in units of
+    /// the width of the fluctuations. `added` is the residual that the doubling
+    /// adds, and `fine` belongs to the doubled basis of `k_new` cosines.
+    ///
+    /// The residual itself says little about a surface whose force jumps, as the
+    /// CBE surface does where the methyl group is planar. Its largest entry falls
+    /// as `1 / k` and its target as `1 / sqrt(k)`, so they meet at tens of
+    /// thousands of cosines. The entries belong to high modes, whose kinetic
+    /// stiffness grows as `k²`, and hardly move the orbit.
+    fn doubling_moves_orbit(
+        &mut self,
+        fine: &Local,
+        k_new: usize,
+        added: &[f64],
+    ) -> Result<f64, SiError> {
+        match self.preconditioner {
+            ColdPreconditioner::Saddle => {
+                let rigid = self.saddle_has_rigid_root()?;
+                saddle_length(self.saddle, &fine.grid, k_new, rigid, added)
+            }
+            ColdPreconditioner::NodalHessian => {
+                Ok(norm(&self.assembled_root(fine, k_new)?.apply(added)))
+            }
+        }
+    }
+
+    /// Whether [`Self::saddle_precond`] has a root for the rigid complement.
+    fn saddle_has_rigid_root(&self) -> Result<bool, SiError> {
+        let motion = system_motion_for(self.pes, self.system)?;
+        let rigid = spectral::rigid_modes(motion, spectral::frame_atoms(motion, self.d())?);
+        Ok(rigid.count() > 0
+            || declared_symmetry(self.pes, self.system)?
+                .is_some_and(|symmetry| symmetry.translations > 0))
     }
 
     fn precond(&mut self, local: &Local, k_count: usize) -> Result<Precond, SiError> {
@@ -8995,7 +9063,7 @@ fn correct_seeded_orbit<P: Pes>(
     // The cold route doubles the cosines whenever the coarse residual moves
     // by more than the target on the fine grid, and repeats the check on the
     // doubled orbit. The seeded route applies the same test, and on a rough
-    // surface the test of `doubling_moves_orbit`.
+    // surface the test of `Machine::doubling_moves_orbit`.
     let mut target = target;
     let mut doublings = 0;
     let mut shift_before = f64::INFINITY;
@@ -9094,21 +9162,8 @@ fn doubling_falls_slowly(shift: f64, before: f64, k_new: usize) -> bool {
     shift > SMOOTH_FALL * before || refuse_basis_without_comparison(k_new).is_err()
 }
 
-/// Length of the step from an orbit to that of twice its cosines, in units of
-/// the width of the fluctuations. `added` is the residual that the doubling
-/// adds, and `pre` belongs to the doubled basis.
-///
-/// The residual itself says little about a surface whose force jumps, as the
-/// CBE surface does where the methyl group is planar. Its largest entry falls
-/// as `1 / k` and its target as `1 / sqrt(k)`, so they meet at tens of
-/// thousands of cosines. The entries belong to high modes, whose kinetic
-/// stiffness grows as `k²`, and hardly move the orbit.
-fn doubling_moves_orbit(pre: &Precond, added: &[f64]) -> f64 {
-    norm(&pre.apply(added))
-}
-
-/// Largest [`doubling_moves_orbit`] on the routes that make a rate, with the
-/// target `tol` of `ln κ`.
+/// Largest [`Machine::doubling_moves_orbit`] on the routes that make a rate,
+/// with the target `tol` of `ln κ`.
 ///
 /// The step is of first order in what the basis leaves out and falls as `1 / k`
 /// only, but `ln κ` is stationary in the orbit and changes at second order. On
@@ -34439,6 +34494,42 @@ pub(crate) mod tests {
         assert!(jacobi.at_orbit.k_count <= 384);
         let off = (jacobi.transfer.log_kappa - fine[0].log_kappa).abs();
         assert!(off < 5.0e-5, "fixed energy: {off:.2e}");
+        Ok(())
+    }
+
+    /// The Cholesky factors give the length that the roots of the preconditioner
+    /// give, with and without rigid motion.
+    #[test]
+    fn a_length_needs_no_root_of_the_preconditioner() -> Result<(), SiError> {
+        let (k_count, d) = (24, 3);
+        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let grid = ChirpGrid::new(map, 90.0, 2 * k_count)?;
+        let (sin, cos) = 0.7_f64.sin_cos();
+        let mut saddle = SaddleModes {
+            mode: vec![cos, sin, 0.0],
+            values: vec![-0.02, 0.3],
+            vectors: vec![vec![cos, sin, 0.0], vec![-sin, cos, 0.0]],
+            products: 0,
+            enclosure: None,
+        };
+        let v: Vec<f64> = (0..k_count * d)
+            .map(|i| (1.7 * i as f64).sin() / (1 + i / d) as f64)
+            .collect();
+        let mut lengths = vec![];
+        for rigid in [true, false] {
+            let mut blocks =
+                SaddleBlocks::new(&saddle, &grid, k_count, d, spectral::ExternalMotion::None)?;
+            if rigid {
+                blocks.enable_translation_root(&grid)?;
+            }
+            let root = norm(&blocks.apply(&v));
+            let length = saddle_length(&saddle, &grid, k_count, rigid, &v)?;
+            assert!((length - root).abs() < 1e-11 * root, "{length:e} {root:e}");
+            lengths.push(length);
+        }
+        assert!(lengths[0] > 1.01 * lengths[1]);
+        saddle.values[1] = f64::NAN;
+        assert!(saddle_length(&saddle, &grid, k_count, false, &v).is_err());
         Ok(())
     }
 

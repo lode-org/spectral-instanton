@@ -587,6 +587,7 @@ fn run_at(
     };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let mut report = empty_report(config);
+    report.command = command;
     let mut calls = 0;
     run_generic_monitored(
         config,
@@ -700,6 +701,22 @@ fn every_returned_row_has_the_constants_of_its_recommended_and_its_plain_ln_kapp
 
     let orbit = run(&config, WorkflowCommand::Orbit, false);
     assert!(orbit.rate_constant.is_none() && orbit.results[0].rate_constant.is_none());
+}
+
+#[test]
+fn only_a_rate_without_the_uniform_one_asks_for_it() {
+    let mut config = leps_config(SADDLE_NUMBERS, ATOM_AND_DIATOMIC);
+    config.uniform = Some(false);
+    let report = run(&config, WorkflowCommand::Rate, false);
+    let level = report.results[0].reactant_level.as_ref().expect("a level");
+    assert_eq!(level.refusal.as_deref(), Some("it needs uniform = true"));
+
+    config.uniform = Some(true);
+    config.rate_constant = None;
+    config.reactant_level_hartree = Some(-0.16);
+    let orbit = run(&config, WorkflowCommand::Orbit, false);
+    assert!(orbit.results[0].ln_kappa.is_some());
+    assert!(orbit.results[0].reactant_level.is_none());
 }
 
 #[test]

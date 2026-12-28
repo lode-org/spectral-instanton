@@ -813,12 +813,13 @@ The table shows what this saves for H + CH4 on the =cbe= surface in gradients of
 | 150 K       | 26 097                 | 10 960                      |
 | 100 K       | 45 930                 | 22 516                      |
 
-="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until neither the last change of =ln κ= nor the estimate of the next one is above a tenth of =target=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
+="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are nested Chebyshev--Lobatto points. Their number is doubled until the bar meets =target=, to at least 17 and at most 257. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
 
-- *The accuracy check is an estimate, not a bound.* The larger one of the last change and the estimate of the next one is added to the bar and reported as =stopping_bar.interpolation=. The change alone can be small by chance, because errors of the Hessian along the path cancel in it. The estimate takes the largest change of =ln κ= so far for each unit by which the interpolation missed the Hessians at the new points, and expects the next miss to be smaller by the same factor as the last one. It asks for no Hessians of its own. Where noise is all that is left between the points, only the change counts. A feature of the curvature that is narrower than the spacing of the points can escape it.
+- *The accuracy check is an estimate, not a bound.* The change of =ln κ= at the last doubling is added to the bar and reported as =stopping_bar.interpolation=. Two sets of points can agree by chance. The program therefore also estimates what the points still miss, from the fall of the Chebyshev coefficients of the Hessian, and takes the larger of the two. Noise in the Hessians is no part of that estimate. A feature of the curvature that is narrower than the spacing of the points can escape both.
 - *Noise in the Hessians is in the bar.* Every set of points contains the one before, so most of the noise does not show in that change. It is measured from how smoothly the Hessian changes along the orbit, or, while there are too few points for that, from two more Hessians beside one or a few of them. What it can do to =ln κ=, at the points and at the saddle, replaces a smaller change in =stopping_bar.determinant=. The target does not limit it, but it may take at most 0.01 of =ln κ=; with more the temperature is refused with =product_noise=. In 600 runs of the =proton= model at 220 to 80 K with noise between 10^{-6} and 3 × 10^{-5} hartree/bohr² in each Hessian the bar held every rate. The error was typically 0.15 of the bar and at most 0.55.
+- *A free molecule takes fewer products.* With =molecule = true= the gradient at a point also gives the Hessian along the three translations and the three rotations, so a point takes one gradient and six products fewer than it has coordinates. On a line or next to one it is five. One more product at the first point, along these motions together, is compared with the gradient there. If they differ by more than the noise of the products, as in an outer field, every point is asked for every coordinate.
 - *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls, with =orbit = "direct"=.
-- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points, and the search for the orbit is repeated from its stored answers. In the runs of the table this took no more time at 300 K, 1.5 s more at 150 K and 12 s more at 100 K, on a surface that answers in about ten microseconds. A surface whose force call takes a millisecond gains at each of these temperatures.
+- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points. On one core, with the H + CH4 surface called directly, ="interpolated"= took 0.34 s and ="direct"= 0.30 s at 300 K, 1.35 s and 1.29 s at 150 K, and 2.91 s and 2.86 s at 100 K. A surface whose force call takes a millisecond gains at each of these temperatures.
 
 | Temperature | Force calls, ="direct"= | Force calls, ="interpolated"= | Points |
 |-------------+-------------------------+-------------------------------+--------|
@@ -939,7 +940,7 @@ More noise than that is refused with =product_noise=, and the message names two 
 - ="four-call"=: the differences with the short and with the long step may differ by 5 % of the largest curvature met so far. Smooth surfaces stay far below that, unless a barrier is hardly wider than the displacements.
 - ="two-call"=: the change of the energy between the two points may differ by 10^{-4} hartree from the integral of the two gradients.
 - The energy of the saddle has to fit that of a second geometry close by in the same way, and so has every point of the search for [[file:output.org][the saddle]].
-- Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart.
+- Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart. So are neighbouring points where a determinant reads a Hessian from the gradient.
 - The energies along the finished orbit have to follow from the integral of the gradients along it. The two may move apart by 10^{-4} hartree. This is the only check that sees a state whose forces are those of the right one and whose energy is not, and it holds on every surface and not only with an engine. The energy of the saddle has to fit the nearest point of the orbit in the same way.
 
 A product that fails is taken again with 0.9, 1.1 and 0.5 times the step, and an energy that fails with the atoms moved by some 10^{-9} bohr, which changes the rounding only. On a path the energy and the gradient of a geometry both have to repeat. When the state keeps changing, the row is refused and the reason says so. A path with few points can exceed the limit too. Its energies then stay the same, and it is not refused. The check costs one more force call for the saddle and for each point of the search, and those that are taken again. The finished orbit is checked with the energies that came with its gradients. Only where the orbit passes far from the saddle are up to 15 more gradients taken, on the line between the two.
@@ -2770,7 +2771,7 @@ A fluctuation determinant evaluated once, on one mesh of imaginary-time nodes, h
 Treat such a value as uncertified. A change of a few tenths in =ln κ= between two meshes, or a change of sign of the determinant, means the mesh is not resolved.
 
 * The interpolated determinant is checked by an estimate
-With =determinant = "interpolated"= the Hessians of the determinant are interpolated between points of the orbit. =stopping_bar.interpolation= is the change of =ln κ= when the number of points was last doubled. This is an estimate and not a bound.
+With =determinant = "interpolated"= the Hessians of the determinant are interpolated between points of the orbit. =stopping_bar.interpolation= is the change of =ln κ= when the number of points was last doubled, or an estimate of what the points still miss if that is larger. Neither is a bound.
 
 - Noise in the Hessians is estimated too. The estimate takes it as equally large at every point and at the saddle, and independent between geometries. Noise that changes slowly along the orbit looks like curvature and is not seen.
 - A change of the curvature that is narrower than the spacing of the points is not seen. A surface with a switching function or a seam on the path is an example. =determinant = "direct"= samples every time step.
@@ -3919,7 +3920,7 @@ In a symmetric exchange, such as H + H_2 or OH + H_2O, the orbit is its own mirr
 | =orbit=       | The tolerance allocated to the orbit solve, or the error that the distance from the orbit leaves in =ln κ= where that is larger. With =orbit = "direct"= the error is measured with the last correction of the orbit, unless the orbit is so close that it cannot matter. Where the cosines that the search left out can move =ln κ= by more than a tenth of the tolerance, the orbit takes a correction with twice the cosines, and the error is what that correction leaves. It is an estimate, not a bound. With =orbit = "interpolated"= the field is the tolerance alone. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
 | =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
 | =symmetry=    | What reflecting one half of the propagation in the place of the other does to =ln κ=, as described above. Zero where both halves are propagated. Null with =route = "uniform"=. |
-| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Noise in the Hessians is not in it but in =determinant=. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
+| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled, or an estimate of what the points still miss if that is larger. Noise in the Hessians is not in it but in =determinant=. Only present with =determinant = "interpolated"=, see [[file:config.org][the configuration]]. |
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
 | =energies= | Estimate: what energies along the orbit that do not quite fit its gradients do to the action, see [[file:config.org][another electronic state]]. Only present where it is more than one hundredth of the other parts. |
 | =products_failure= | Why =products= is not known although the engine has a way to measure it. Only present then, see below. |
@@ -4313,7 +4314,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "determinant_hvps": 748,
         "engine_calls": null,
         "exact_hvps": null,
-        "forces": 1393,
+        "forces": 913,
         "gpridge": null,
         "hessians": null,
         "hvps": 3998,
@@ -4357,8 +4358,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "temperature_k": 150.0,
       "total_evaluations": {
-        "forces": 2818,
-        "gradient_equivalents": 18872,
+        "forces": 1858,
+        "gradient_equivalents": 17912,
         "hessians": null,
         "hvps": 8027
       },
@@ -4373,7 +4374,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
           "zero_point_push": 6.242497295688075e-22
         },
         "evaluations": {
-          "forces": 1425,
+          "forces": 945,
           "hessians": null,
           "hvps": 4029
         },
@@ -4399,7 +4400,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "determinant_hvps": 1114,
         "engine_calls": null,
         "exact_hvps": null,
-        "forces": 2431,
+        "forces": 1686,
         "gpridge": null,
         "hessians": null,
         "hvps": 7910,
@@ -4443,8 +4444,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "temperature_k": 100.0,
       "total_evaluations": {
-        "forces": 4894,
-        "gradient_equivalents": 36596,
+        "forces": 3404,
+        "gradient_equivalents": 35106,
         "hessians": null,
         "hvps": 15851
       },
@@ -4459,7 +4460,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
           "zero_point_push": 1.4832388670386095e-21
         },
         "evaluations": {
-          "forces": 2463,
+          "forces": 1718,
           "hessians": null,
           "hvps": 7941
         },

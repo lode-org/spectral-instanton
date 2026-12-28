@@ -64,6 +64,7 @@ static const surface surfaces[] = {
     {"free-pair", 2, {1, 1}}, {"three-states", 2, {0, 1}},
     {"tight-bend", 3, {6, 8, 16}}, {"wide-bend", 3, {6, 8, 16}},
     {"softens", 1, {1}},
+    {"short-bend", 3, {6, 8, 16}},
 };
 
 /* sech^2 barrier of mass 1 u with opacity 12 at its crossover of 300 K, and two
@@ -77,10 +78,11 @@ static int is(const surface *s, const char *id)
     return strcmp(s->id, id) == 0;
 }
 
-/* Three atoms in a row with two states. */
+/* Three atoms in a row with two states. "short-bend" is "tight-bend" without energies where the
+ * second bond is longer than at rest by about half its thermal width at 600 K. */
 static int bends(const surface *s)
 {
-    return is(s, "tight-bend") || is(s, "wide-bend");
+    return is(s, "tight-bend") || is(s, "wide-bend") || is(s, "short-bend");
 }
 
 /* The force on the first of two atoms on a spring that nothing else holds. */
@@ -141,7 +143,7 @@ static double complex apart(const double complex *x, int i, int j);
  * surfaces have the same harmonic bend. The last value is the coupling. */
 static void bend_energies(const surface *s, const double complex *x, double complex *values)
 {
-    double wall = is(s, "tight-bend") ? 0.08 : 0.02;
+    double wall = is(s, "wide-bend") ? 0.02 : 0.08;
     double complex a = apart(x, 0, 1), b = apart(x, 1, 2), dot = 0.0;
     for (int k = 0; k < 3; ++k) {
         dot += (x[3 + k] - x[k]) * (x[6 + k] - x[3 + k]);
@@ -159,6 +161,9 @@ static int evaluate_bend(const surface *s, const double *x, double *states, doub
     double complex z[9], values[3];
     for (int i = 0; i < 9; ++i) {
         z[i] = x[i];
+    }
+    if (is(s, "short-bend") && creal(apart(z, 1, 2)) > 2.03) {
+        return NONFINITE_RESULT;
     }
     bend_energies(s, z, values);
     states[0] = creal(values[0]);

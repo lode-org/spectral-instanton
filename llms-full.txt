@@ -2395,7 +2395,9 @@ With =kind = "quadratic"= it is =file= with the energy, the gradient and the Hes
 
 The path is the one between the reactant and the product. The bridge changes its rate by the integral over the times on the bridge, relative to the same surfaces without the bridge. With files all three surfaces are the quadratic ones of the crossing point. With engines the reactant has five Hessians along that path and at its minimum, the product three, and between them each is a polynomial of fifth degree along the line. The bridge has one Hessian at the crossing point. The error =quadratic_surfaces= is 0.13 in $\ln k$ for the bridge. With engines it has in addition the distance to the result of the quadratic surfaces of the crossing point.
 
-The first step has a path of its own on the same surfaces. Where there is none, for example because the reactant and the bridge do not cross, =first_step_rate_per_s= is an upper limit from the levels of the bridge, and =warning= says so. It is this limit too where the path has a higher rate. The search for this path is left out where already the upper limit is less than 1/400 of the rate through the bridge.
+The first step has a path of its own on the same surfaces. Where there is none, for example because the reactant and the bridge do not cross, =first_step_rate_per_s= is an upper limit from the levels of the bridge, and =warning= says so. It is this limit too where the path has a higher rate. The search for this path is left out where already the upper limit is less than 1/400 of the rate through the bridge. A row whose first step is only such a limit says that the bridge /may/ be populated, not that it is.
+
+Where the energy of the bridge falls along a vibration at the crossing point, its quadratic surface has no end below and no levels. The row then has no =first_step_rate_per_s=, no =two_step_rate_per_s= and no error, =warning= says that it is not known whether the bridge is populated, and the row is not =ok=. The rate of the row is then that through the bridge alone, and a row without that one is =refused=. An example is a bent bridge whose crossing point is almost straight. For three states in a file such a bridge has a first step only where its path is found.
 
 ** The rows
 =bridge= in the report has the minimum, the crossing, the energy of the bridge above it and the two couplings. A row has:
@@ -2405,10 +2407,10 @@ The first step has a path of its own on the same surfaces. Where there is none, 
 | =status=                                | =ok=, =approximate= or =refused=, see above.                                               |
 | =rate_per_s=, =ln_rate=                 | The rate.                                                                                  |
 | =ln_rate_range=                         | Where the exact $\ln k$ is expected. An =approximate= row has a range that is not symmetric. |
-| =ln_rate_error=                         | Distance of =ln_rate= to the farther end of this range. Both are =null= where the outer two states of a molecule alone have no error; =warning= then says why. |
+| =ln_rate_error=                         | Distance of =ln_rate= to the farther end of this range. Both are =null= where the first step has no rate, and where the outer two states of a molecule alone have no error; =warning= then says why. |
 | =through_bridge_per_s=                  | The rate of an undisturbed molecule, whose bridge has no population.                       |
 | =two_step_rate_per_s=                   | The rate of the two steps, with the way back.                                              |
-| =first_step_rate_per_s=                 | The first step without return.                                                             |
+| =first_step_rate_per_s=                 | The first step without return, or its upper limit. =null= where neither is known.           |
 | =bridge_gap_kcal_mol=                   | Energy of the bridge over that of the hop of the path between the outer states.            |
 | =effective_coupling_cm1=                | The direct coupling of the outer states that has the same rate.                            |
 | =mean_bridge_time_fs=                   | Mean of $\tau' + \tau''$.                                                                  |

@@ -957,7 +957,12 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
     }
 }
 
+/// [`Pes::products`] keeps its default, which reads the known Hessians.
 impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.surface.settled(x)
+    }
+
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.surface.evaluate(xs, n_geom, n_dof, deriv)
     }
@@ -1031,7 +1036,10 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
     }
 
     fn measure_again(&mut self) {
-        self.measured_again = self.active;
+        if !self.active {
+            return self.surface.measure_again();
+        }
+        self.measured_again = true;
     }
 
     fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
@@ -1051,7 +1059,7 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         half: f64,
     ) -> Result<(), SiError> {
         if !self.active {
-            return Ok(());
+            return self.surface.expect_hessians(points, half);
         }
         self.forget_an_older_surface();
         let points: Vec<(f64, Vec<f64>)> = points
@@ -1091,7 +1099,10 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
     }
 
     fn noise_is_open(&self) -> bool {
-        self.active && self.noise.is_some_and(|noise| noise.open)
+        if !self.active {
+            return self.surface.noise_is_open();
+        }
+        self.noise.is_some_and(|noise| noise.open)
     }
 
     fn product_noise(&self) -> Option<f64> {

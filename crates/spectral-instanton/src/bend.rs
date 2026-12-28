@@ -58,8 +58,11 @@ use crate::cold::{
 };
 use crate::error::SiError;
 use crate::node_hessians::{rigid_motions_are_free, NodeHessians};
-use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{
+    BernsteinOrbit, DirectionalProduct, EnclosedProduct, Pes, PesDeriv, Phase, TaylorRefusal,
+};
 use crate::quad::gauss_jacobi_rule;
+use crate::rigid::RigidSymmetry;
 use crate::step_error::Orbit;
 use crate::uniform_rate::OwnOrbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
@@ -229,7 +232,107 @@ impl Counted<'_> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl Pes for Counted<'_> {
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.batch(1, x.len(), 1);
+        self.pes.settled(x)
+    }
+
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.pes.whole_hessian(x)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        self.hvps += (n_points * n_directions) as u64;
+        self.pes
+            .products(points, directions, n_points, n_dof, n_directions)
+    }
+
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        self.pes.redraw_noise(draw)
+    }
+
+    fn measure_again(&mut self) {
+        self.pes.measure_again();
+    }
+
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        self.pes.expect_hessians(points, half)
+    }
+
+    fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
+        self.pes.expect_jumps(jumps);
+    }
+
+    fn noise_is_open(&self) -> bool {
+        self.pes.noise_is_open()
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        self.pes.product_noise()
+    }
+
+    fn charge_noise(&mut self, noise: f64) {
+        self.pes.charge_noise(noise);
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.pes.curvature_without_surface_calls()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        self.pes.values_without_surface_calls()
+    }
+
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<EnclosedProduct, SiError> {
+        self.hvps += 1;
+        self.pes.enclosed_product(x, v)
+    }
+
+    fn taylor_jet(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        order: usize,
+    ) -> Result<Vec<maryada::Interval>, TaylorRefusal> {
+        self.pes.taylor_jet(x, v, order)
+    }
+
+    fn rigid_symmetry(&self, x: &[f64], masses: &[f64]) -> Result<RigidSymmetry, SiError> {
+        self.pes.rigid_symmetry(x, masses)
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.pes.certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(&mut self, orbit: &BernsteinOrbit<'_>) -> Result<f64, SiError> {
+        self.pes.certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        self.pes.coupled_well_mpfr_v0()
+    }
+
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.batch(n_geom, n_dof, deriv);
         self.pes.evaluate(xs, n_geom, n_dof, deriv)

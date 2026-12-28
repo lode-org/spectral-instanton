@@ -7604,11 +7604,26 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
     missed: Missed,
     observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
+    let options = &mut options;
+    found_leaving_the_options(pes, system, beta, options, sector_options, missed, observe)
+}
+
+/// [`found_or_on_the_surface`], which leaves the target and the curvature of the
+/// search that found the orbit in `options`.
+pub(crate) fn found_leaving_the_options<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &mut ColdOptions<'_>,
+    sector_options: sector_det::SectorOptions,
+    missed: Missed,
+    observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
     let mut orbit = LastOrbit::default();
     let found = orbit_hessians::or_on_the_surface(
         pes,
         (system, beta),
-        &mut options,
+        options,
         missed,
         |pes, options, start| {
             orbit.forget();

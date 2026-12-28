@@ -697,12 +697,13 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
 }
 
 /// The search with interpolated Hessians ends on an orbit with other noise. Where
-/// that is large, the quieter of two searches counts.
+/// that is large, the quieter of two searches counts. The direct search may
+/// refuse an orbit that the other one finds.
 #[test]
 fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
     let case = Case::new(gaussian, 0.0, 0.0, 12.0);
     let system = case.system();
-    let bars = |curvature: ColdCurvature, noise: f64| -> Vec<f64> {
+    let bars = |curvature: ColdCurvature, ln_kappa_target: f64, noise: f64| -> Vec<(f64, f64)> {
         let mut surface = Noisy {
             barrier: Barrier::line(gaussian),
             noise,
@@ -711,20 +712,32 @@ fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
         };
         let options = || ColdOptions {
             curvature,
+            ln_kappa_target,
             ..ColdOptions::default()
         };
         let family = CrossoverFamily::new(&mut surface, &system, case.beta_c, options)
             .unwrap_or_else(|error| panic!("{curvature:?} {noise:e}: {error}"));
-        assert_eq!(family.orbits.len(), 4, "{noise:e}: {:?}", family.refused);
-        family.orbits.iter().map(|orbit| orbit.bar).collect()
+        let whole = curvature == ColdCurvature::Interpolated;
+        let count = family.orbits.len();
+        assert!(count == 4 || !whole, "{noise:e}: {:?}", family.refused);
+        family
+            .orbits
+            .iter()
+            .map(|orbit| (orbit.ratio, orbit.bar))
+            .collect()
     };
-    for noise in [3e-3, 4e-3, 5e-3, 6e-3, 8e-3] {
-        let direct = bars(ColdCurvature::Surface, noise);
-        let kept = bars(ColdCurvature::Interpolated, noise);
-        for (direct, kept) in direct.iter().zip(&kept) {
+    let noises = [3e-3, 4e-3, 5e-3, 6e-3, 8e-3];
+    for (target, noise) in [1e-4, 1e-2]
+        .into_iter()
+        .flat_map(|target| noises.map(|noise| (target, noise)))
+    {
+        let direct = bars(ColdCurvature::Surface, target, noise);
+        let kept = bars(ColdCurvature::Interpolated, target, noise);
+        for (ratio, direct) in direct {
+            let (_, kept) = kept.iter().find(|(at, _)| *at == ratio).expect("an orbit");
             assert!(
                 *kept <= direct.max(3.01e-2),
-                "{noise:e}: {kept:e} {direct:e}"
+                "{noise:e} at {target:e}: {kept:e} {direct:e}"
             );
         }
     }

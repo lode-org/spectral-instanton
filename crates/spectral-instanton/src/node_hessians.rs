@@ -38,6 +38,12 @@ use crate::rigid::RigidSymmetry;
 /// Hessians apart: with 2^-49 the proton model at 44 K is 6e-6 off.
 const SAME_PLACE: f64 = 2.0 * f64::EPSILON;
 
+/// Two times on an orbit that are closer than this part of its half period are
+/// one. The legs of the determinant meet at a time that each computes from its
+/// own end, and the two geometries there can be further apart than
+/// [`SAME_PLACE`]. The nodes of different grids are far further apart.
+const SAME_TIME: f64 = 1.0e-13;
+
 /// Largest part of the stiffest curvature of the saddle that a rigid motion may
 /// have beside what the gradient says, in a molecule that turns freely.
 const RIGID_MISFIT: f64 = 1.0e-4;
@@ -911,9 +917,15 @@ impl<P: Pes> Pes for NodeHessians<'_, P> {
             }
         }
         self.measure(unknown)?;
-        // One Hessian at two times would pass for one without noise.
+        // One Hessian at two times would pass for one without noise, and two at
+        // one time hide what is between the others.
         let mut met: BTreeSet<usize> = self.course.iter().map(|(_, index)| *index).collect();
         for (time, x) in &points {
+            let known_time =
+                (self.course.iter()).any(|(other, _)| (time - other).abs() <= SAME_TIME * half);
+            if known_time {
+                continue;
+            }
             if let Some(index) = self.known.find(x).filter(|index| met.insert(*index)) {
                 self.course.push((*time, index));
             }
@@ -1583,6 +1595,52 @@ mod tests {
         }
         assert_eq!((nodes.products, nodes.gradients), (9, 3));
         assert_eq!(surface.1, 1);
+    }
+
+    /// Curvatures at the places `0, 1, 2, …` of one coordinate.
+    struct Listed(Vec<f64>);
+
+    impl Pes for Listed {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            unreachable!("only products are asked for")
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![self.0[x[0] as usize] * v[0]])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// A course of several grids along the orbit over
+    /// `exp(-x² - |x|³/10)` at three times the crossover. Its curvature is exact
+    /// and has a corner in the middle. Five times are in it twice, `1e-16` of the
+    /// half period apart, as each leg computes them from its own end.
+    #[test]
+    fn a_time_that_two_legs_reach_counts_once() {
+        let half = 18.0;
+        let table: Vec<(f64, f64)> = include_str!("../testdata/corner_course_0p1_at_3.txt")
+            .lines()
+            .map(|line| {
+                let (time, curvature) = line.split_once(' ').expect("two columns");
+                let number = |text: &str| text.parse::<f64>().expect("a number");
+                (number(time), number(curvature))
+            })
+            .collect();
+        let mut surface = Listed(table.iter().map(|(_, curvature)| *curvature).collect());
+        let mut nodes = NodeHessians::new(&mut surface, false, true);
+        let points = (table.iter().enumerate()).map(|(i, (time, _))| (*time, vec![i as f64]));
+        // The later of the two comes with its own grid or with one after it.
+        let (even, odd): (Vec<_>, Vec<_>) = points.partition(|(_, x)| x[0] as usize % 2 == 0);
+        for part in [even, odd] {
+            let mut points = part.into_iter().map(|(time, x)| (time, Ok(x)));
+            nodes.expect_hessians(&mut points, half).expect("Hessians");
+        }
+        assert_eq!((table.len(), nodes.course.len()), (366, 361));
+        let noise = nodes.noise.map_or(0.0, |noise| noise.size);
+        assert!(noise < 1e-11, "{noise:e}");
     }
 
     #[test]

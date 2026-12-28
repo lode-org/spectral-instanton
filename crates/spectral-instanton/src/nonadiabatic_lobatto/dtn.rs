@@ -24,6 +24,7 @@ use rgsafemath_core::{exact_sum_f64, gamma, log_sinh_positive};
 
 use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
 use super::mesh::{OrbitSamples, PanelMesh, Shares, SurfaceCalls, TimeCurvature};
+use super::noise::SweptHessians;
 use super::partition::RigidSplit;
 use super::path_curvature::{nodal_hessians, Curvature};
 use super::path_hessian::{all_diagonal, bytes, only_diagonal, LARGEST_ARRAY, LARGEST_PANEL};
@@ -728,7 +729,7 @@ pub(super) fn path_fluctuations(
 
 /// [`sweep_path`] for the path `z` of `mesh`, with the surface Hessians that
 /// `curvature` stands for. `orbit_hessians` are those at the quadrature nodes of the
-/// path itself. The Hessians that the elements took come with the result.
+/// path itself. `kept` gets the Hessians that the elements take.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
@@ -741,20 +742,12 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
     curvature: Curvature<'_>,
     orbit_hessians: &[Vec<Vec<f64>>; 2],
     calls: &mut SurfaceCalls,
-) -> Result<
-    (
-        DtnTwoPanelResult,
-        [Vec<Vec<f64>>; 2],
-        [Vec<(usize, f64)>; 2],
-    ),
-    SiError,
-> {
+    mut kept: Option<&mut SweptHessians>,
+) -> Result<DtnTwoPanelResult, SiError> {
     let masses = pair.masses.clone();
     let durations = mesh.half_durations(z, pair.period);
     let hop = &z[..mesh.layout.dim];
-    let mut taken = [Vec::new(), Vec::new()];
-    let mut taken_nodes: [Vec<(usize, f64)>; 2] = [Vec::new(), Vec::new()];
-    let found = sweep_path(
+    sweep_path(
         &sweep.of_the_rate(),
         hop,
         durations,
@@ -770,11 +763,8 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
                     nodal_hessians(pair, mesh, z, samples, alpha, nodes, curvature, free, calls)?
                 }
             };
-            for (&node, hessian) in nodes.iter().zip(&hessians) {
-                if !taken_nodes[alpha].contains(&node) {
-                    taken_nodes[alpha].push(node);
-                    taken[alpha].push(hessian.clone());
-                }
+            if let Some(kept) = kept.as_deref_mut() {
+                kept.add(alpha, nodes, &hessians);
             }
             match part {
                 SurfacePart::Whole => Ok(hessians),
@@ -784,8 +774,7 @@ pub(super) fn two_panel_determinant<R: Pes, P: Pes>(
                     .collect(),
             }
         },
-    )?;
-    Ok((found, taken, taken_nodes))
+    )
 }
 
 /// Compare the sum of logarithms with the plain binary64 product of the same

@@ -99,10 +99,15 @@ fn row(molecule: &Molecule) -> Value {
     let write = |file: &str, text: &str| std::fs::write(place.join(file), text).expect("write");
     let atoms = molecule.atoms;
     write("minimum.xyz", &format!("{atoms}\n\n{}\n", molecule.minimum));
-    write("crossing.xyz", &format!("{atoms}\n\n{}\n", molecule.crossing));
+    write(
+        "crossing.xyz",
+        &format!("{atoms}\n\n{}\n", molecule.crossing),
+    );
     write("reactant.txt", molecule.reactant);
     write("product.txt", molecule.product);
-    let masses: Vec<f64> = (0..atoms).map(|k| if k == 0 { NITROGEN } else { HYDROGEN }).collect();
+    let masses: Vec<f64> = (0..atoms)
+        .map(|k| if k == 0 { NITROGEN } else { HYDROGEN })
+        .collect();
     let engine = engine().display();
     let config = format!(
         r#"
@@ -136,7 +141,9 @@ fn row(molecule: &Molecule) -> Value {
 }
 
 fn number(row: &Value, field: &str) -> f64 {
-    row[field].as_f64().unwrap_or_else(|| panic!("no {field}: {row}"))
+    row[field]
+        .as_f64()
+        .unwrap_or_else(|| panic!("no {field}: {row}"))
 }
 
 /// A separate program with the same bends on a grid of its own has 0.906.
@@ -151,22 +158,32 @@ fn the_factor_of_all_passes_belongs_to_the_rate_of_the_row() {
     assert_eq!(all["settled"], true);
     assert_eq!(row["status"], "approximate");
     assert!(number(&row, "ln_rate_error") > number(all, "ln_error"));
-    assert!(row["warning"].as_str().unwrap().contains("not the instanton"));
+    assert!(row["warning"]
+        .as_str()
+        .unwrap()
+        .contains("not the instanton"));
 }
 
 /// The exact rate with all rotational levels is 1.2e9 to 0.6e9 per second between 62 fs and 2 ps.
 #[test]
-fn the_error_of_a_molecule_that_never_settles_holds_its_exact_rate() {
+fn later_passes_with_a_large_error_have_a_reason_and_no_number() {
     let row = row(&BENT);
     let all = &row["all_passes"];
     assert_eq!(all["settled"], false);
     assert_eq!(row["status"], "approximate");
     for exact in [1.2e9_f64, 0.6e9] {
-        for part in [(&row, "ln_rate_error"), (all, "ln_error")] {
-            let off = (number(part.0, "rate_per_s") / exact).ln().abs();
-            assert!(off < number(part.0, part.1), "{off}: {row}");
-        }
+        let off = (number(&row, "rate_per_s") / exact).ln().abs();
+        assert!(off < number(&row, "ln_rate_error"), "{off}: {row}");
     }
     assert!(number(all, "first_pass_fs") < 5.0);
-    assert!(row["warning"].as_str().unwrap().contains("second way out"));
+    for field in ["rate_per_s", "factor_of_row_rate", "ln_error"] {
+        assert!(all[field].is_null(), "{field}: {row}");
+    }
+    let reason = all["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("a factor of 2"), "{reason}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("why the later ones have no number"),
+        "{warning}"
+    );
 }

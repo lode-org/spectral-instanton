@@ -254,6 +254,8 @@ pub(super) struct Windows {
     pub logs: Vec<Option<f64>>,
     /// Change of the last one with the levels of the rotation of a round body.
     pub levels: Option<f64>,
+    /// `logs` for other differences of the energies of the states.
+    pub shifted: Vec<Vec<Option<f64>>>,
     /// Inverse width of the first pass.
     pub width: f64,
 }
@@ -425,6 +427,13 @@ impl Correlation {
         Some((before + after - 2.0 * log(s)?) / (step * step))
     }
 
+    /// Energy by which the product has to be higher for a path at the product time `s`, and
+    /// the hopping point of this path in the coordinates of the surfaces.
+    pub fn lift_to(&self, s: f64) -> Result<(f64, Vec<f64>), SiError> {
+        let hop = self.hop(s)?;
+        Ok((-self.gap(&hop), self.place(&hop)))
+    }
+
     /// `None` as for [`Self::log_start`], or where the function does not fall along the line.
     fn start(&self, s: f64) -> Option<Start> {
         let log = self.log_start(s)?;
@@ -498,10 +507,12 @@ impl Correlation {
     pub fn log_settled(&self, s: f64, rotation: &FreeRotation) -> Option<Settled> {
         let longest = LONGEST_WINDOW.max(2.0 * self.start(s)?.half);
         let windows = [0.25 * longest, 0.5 * longest, longest];
-        let found = self.log_windows(s, rotation, &windows, &|_| c64::new(1.0, 0.0))?;
+        let found = self.log_windows(s, rotation, &windows, &[], &|_| c64::new(1.0, 0.0))?;
         let logs: Vec<f64> = found.logs.into_iter().collect::<Option<_>>()?;
         let changes = [logs[0] - logs[2], logs[1] - logs[2], found.levels?];
-        let spread = changes.iter().fold(0.0, |most: f64, change| most.max(change.abs()));
+        let spread = changes
+            .iter()
+            .fold(0.0, |most: f64, change| most.max(change.abs()));
         (spread < SETTLED).then_some(Settled {
             log: logs[2],
             spread,
@@ -512,12 +523,14 @@ impl Correlation {
     /// the longest one at the end.
     ///
     /// `beside` is the trace of coordinates that these surfaces do not have, for the times on the
-    /// reactant and on the product. The function is multiplied by it.
+    /// reactant and on the product. The function is multiplied by it. `shifts` are added to the
+    /// energy of one state, each integral over the change of its own first pass by the shift.
     pub fn log_windows(
         &self,
         s: f64,
         rotation: &FreeRotation,
         windows: &[f64],
+        shifts: &[f64],
         beside: &dyn Fn([c64; 2]) -> c64,
     ) -> Option<Windows> {
         let own = self.start(s)?;
@@ -542,7 +555,9 @@ impl Correlation {
         let levels = rotation.quantum(ratio, times(s, 0.0)).re;
         let first = self.log(s, 0.0);
         let mut phase = 0.0;
-        let mut sums = vec![Vec::new(); windows.len()];
+        let mut weights = vec![Vec::new(); windows.len()];
+        let mut own_energies = Vec::new();
+        let mut shifted = vec![Vec::new(); shifts.len()];
         let mut turning: [Vec<f64>; 2] = Default::default();
         for k in 0..=count as usize {
             let t = k as f64 * step;
@@ -556,9 +571,14 @@ impl Correlation {
             let vibrations = vibrations * beside(times(s, t)) / first_beside;
             let window = |length: f64| exp_certified(-0.5 * (t / length).powi(2));
             let turned = FreeRotation::log_classical(&rotation.ratios, times(s, t)) - classical;
-            let turned = (vibrations * turned.exp()).re;
-            for (sum, length) in sums.iter_mut().zip(windows) {
-                sum.push(turned * window(*length));
+            let turned = vibrations * turned.exp();
+            for (weights, length) in weights.iter_mut().zip(windows) {
+                weights.push(window(*length));
+            }
+            own_energies.push(turned.re);
+            for (values, shift) in shifted.iter_mut().zip(shifts) {
+                let (sin, cos) = (shift * t).sin_cos();
+                values.push(turned.re * cos - turned.im * sin);
             }
             let smooth = (FreeRotation::log_classical(&round, times(s, t)) - smooth).exp();
             let levels = rotation.quantum(ratio, times(s, t)) / levels;
@@ -566,14 +586,26 @@ impl Correlation {
                 sum.push((vibrations * turned).re * window(longest));
             }
         }
-        let total = |values: &Vec<f64>| {
-            let sum = 2.0 * step * exact_sum_f64(values);
-            (sum > 0.0).then(|| log + ln_certified(sum))
+        let total = |sum: f64| (sum > 0.0).then(|| log + ln_certified(2.0 * step * sum));
+        let through = |values: &[f64]| -> Vec<Option<f64>> {
+            let sums = weights.iter().map(|weights| exact_dot_f64(weights, values));
+            sums.map(total).collect()
         };
-        let [smooth, levels] = turning.each_ref().map(total);
+        let [smooth, levels] = turning
+            .each_ref()
+            .map(|values| total(exact_sum_f64(values)));
         Some(Windows {
-            logs: sums.iter().map(total).collect(),
+            logs: through(&own_energies),
             levels: levels.zip(smooth).map(|(levels, smooth)| levels - smooth),
+            shifted: shifted
+                .iter()
+                .zip(shifts)
+                .map(|(values, shift)| {
+                    let first = 0.5 * (shift / width).powi(2);
+                    let logs = through(values).into_iter();
+                    logs.map(|log| Some(log? + first)).collect()
+                })
+                .collect(),
             width,
         })
     }
@@ -811,7 +843,10 @@ pub(super) fn along(
     let rows: Vec<&[f64]> = hessian.chunks_exact(gradient.len()).collect();
     let bent = |b: &[f64]| -> Vec<f64> { rows.iter().map(|r| exact_dot_f64(r, b)).collect() };
     let bent: Vec<Vec<f64>> = directions.iter().map(|b| bent(b)).collect();
-    let slopes = directions.iter().map(|a| exact_dot_f64(a, gradient)).collect();
+    let slopes = directions
+        .iter()
+        .map(|a| exact_dot_f64(a, gradient))
+        .collect();
     let within = directions
         .iter()
         .flat_map(|a| bent.iter().map(|b| exact_dot_f64(a, b)))

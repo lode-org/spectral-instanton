@@ -644,6 +644,7 @@ A rate at a temperature is an integral over the time that the molecule spends on
 
 - *Engines:* the time is the one where the whole integrand of the paths is stationary. For OH this leaves 2 % between 40 and 300 K. In anharmonic models with a light atom, from 100 to 500 K, half of the rates were within 1.5 % of the exact one, against 13 % with the instanton. The largest errors, up to 30 %, are at 100 K.
 - *Quadratic surfaces:* the integral over the time has a closed form when the surfaces do not turn with the molecule. The paths give what the turning changes.
+- *A product that bends down and is held:* see [[*A product that bends down][below]].
 
 A path at another time needs about as many Hessians as the first one, with half its digits. The Hessians that both can share are counted once. In the anharmonic models a row took 1.4 times the Hessians and twice the gradients in all.
 
@@ -658,6 +659,27 @@ A row is =approximate= when this error is 0.5 or more or is not known.
 *No path at another time.* The fluctuations can move the time so far that no path is found there, and the smallest value of the integrand is not reached. This happens for bent molecules whose product bends down strongly along the difference of two bonds. The row is then refused with the kind =no-time-integral=, because the instanton alone was up to 70 times too high for such molecules.
 
 *A molecule that comes back.* The product can hold the molecule, which then crosses again and again. Without a rotation it has separate levels and the integral has no end. With other moments of inertia in the product each rotational level has its own energy difference, and the later passes fade. For quadratic surfaces the command takes the integral with all later passes and with a rigid molecule that turns freely, with the three moments of inertia at the bottom of both surfaces. It compares integrals of three lengths up to 0.5 ps, and the classical rotation with the levels of a round body. When they differ by more than 20 % the row is refused with the kind =no-rate=: no number is known for this rate. With engines the harmonic surfaces are not those of the molecule. The rate is then that of the first pass, and what the later passes change on the harmonic surfaces is in the error. A product that falls apart from the crossing point has no later passes.
+
+** A product that bends down
+The product of an engine can curve down along a vibration at the crossing point and still hold the molecule further out. Such a bend becomes unstable after a certain time on the product, and before this time its fluctuation grows without limit. The path where the action alone is stationary can lie close to this time or behind it. Its rate is then far too large, or there is none.
+
+The command therefore chooses the time first, when the product has no force along the bend. It takes the energies and forces of both states along the bend, solves the levels of the bend, and has the other vibrations of the crossing point in closed form. Where this trace is smallest, two or three paths of the engines give what the true surfaces change. The search for a path costs few calls there, because the path is stable: about 1000 calls for a molecule of three atoms.
+
+- =action=, =product_time_fraction= and the turning points are those of the path next to this time. It is no instanton, and =integral_over_leading= is null.
+- =ln_rate_error= has the last change by one more path, the next order of the integral, the error of the levels, a quarter of what the levels change against a harmonic bend, and 0.1 for the anharmonicity of the other vibrations. What the [[*All passes of a molecule that comes back][later passes]] can change is added to it. Where they have no value it is the error of the first pass, and =warning= says so.
+- A path of lower action can exist at a later time, in one of two images that the bend turns into each other. It does not belong to the smallest value and is not used.
+- With fewer than two paths next to this time the row has the rate [[*All passes of a molecule that comes back][on the grid]]. When its error is above a factor of 2, or when a kind of crossing point has none, the row is refused with the kind =no-time-integral=.
+
+First passes from the exact levels of bent molecules AB_{2}, in 10^{10} per second:
+
+| Molecule | T, K | Exact | =rate_per_s= | =ln_rate_error= | With the time from the action alone |
+|----------+------+-------+--------------+-----------------+-------------------------------------|
+| OD_{2}   |  800 |  2.71 |         2.93 |            0.33 | no rate                             |
+| CH_{2}   |  800 |  2.05 |         1.94 |            0.36 | 120                                 |
+| ND_{2}   | 1000 |  3.25 |         3.31 |            0.22 | 36                                  |
+| CH_{2}   | 1000 |  3.54 |         3.23 |            0.44 | no rate                             |
+
+A bend that a product does not hold, or along which it has a force, has the paths of the section before. So have quadratic files, because they do not say where the wall is.
 
 ** Error on the harmonic surfaces
 =harmonic_ratio_to_exact= is the instanton divided by the integral over the first decay of the correlation function, both on the quadratic surfaces at the crossing point. This integral is the exact golden-rule rate of these surfaces. That of a row counts each kind of crossing with its rate.
@@ -689,7 +711,7 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | The minimum may not be symmetric.            | 0.1 to 1 kcal/mol | A rearrangement takes the minimum to a structure with this energy on its harmonic surface. The structure counts as the same minimum. If it is another one, the rate is too large by the factor in the warning. A tighter optimization of the minimum decides it. |
 | Only the structure in the file is symmetric. |                   | The minimum of its harmonic surface is not. The structure counts as symmetric. If the minimum is another one, the rate is too large by the factor in the warning. A tighter optimization decides this too. |
 
-A return makes a row =approximate=. When a molecule vibrates in a well of the product near the crossing, it comes back to the crossing, and the later passes add to the first one or cancel it. At a temperature the rate of quadratic surfaces has [[*The integral over the time of a molecule][all of them]], and =ln_rate_error= is the error of the whole. With engines the rate has the first pass only, and =ln_rate_error= has what the later ones change on the harmonic surfaces. Where these do not say it, because the integral does not settle or because the product bends down, =ln_rate_error= is null: the true rate can be higher or lower, by far more than the path is off. A row at a fixed energy has the first pass only and no =ln_error=. A better number there needs the levels of the product, which this command does not compute. =correlation_return= compares the size of the correlation function later on with that of the first pass. The later parts have changing signs and can cancel, so it is not how far the rate is off. In a model pyramid in the inverted regime at 1000 K the instanton is about 10 % too high, and in a model of three atoms at 1000 K it is more than two times the exact rate.
+A return makes a row =approximate=. When a molecule vibrates in a well of the product near the crossing, it comes back to the crossing, and the later passes add to the first one or cancel it. At a temperature the rate of quadratic surfaces has [[*The integral over the time of a molecule][all of them]], and =ln_rate_error= is the error of the whole. With engines the rate has the first pass only, and =ln_rate_error= has what the later ones change on the harmonic surfaces, or [[*All passes of a molecule that comes back][on a grid]] when the product bends down. Where neither says it, because the integral does not settle on the harmonic surfaces, =ln_rate_error= is null: the true rate can be higher or lower, by far more than the path is off. A row at a fixed energy has the first pass only and no =ln_error=. A better number there needs the levels of the product, which this command does not compute. =correlation_return= compares the size of the correlation function later on with that of the first pass. The later parts have changing signs and can cancel, so it is not how far the rate is off. In a model pyramid in the inverted regime at 1000 K the instanton is about 10 % too high, and in a model of three atoms at 1000 K it is more than two times the exact rate.
 
 *** All passes of a molecule that comes back
 With engines the command also computes the rate with every later pass, when the product bends down at the crossing point and the molecule is held further out. =rate_per_s= does not change. It stays the rate of the first pass, and =all_passes= stands beside it:
@@ -698,23 +720,37 @@ With engines the command also computes the rate with every later pass, when the 
 |-----------------------+-------------------------------------------------------------------------------------------|
 | =rate_per_s=          | The rate with every later pass, in s⁻¹.                                                   |
 | =factor_of_row_rate=  | This rate divided by =rate_per_s= of the same row. *It multiplies the rate that the row prints, not the instanton.* The rate of the row already has the integral over the first pass, and the instanton does not. |
-| =ln_error=            | Estimated error of the logarithm of both.                                                 |
+| =ln_error=            | Estimated error of the logarithm of both. There is a number only up to 0.69, a factor of 2. |
 | =settled=             | Whether the integral over the time has an end.                                            |
 | =first_pass_fs=       | Time before and after the crossing that holds 95 % of the first pass, so what =rate_per_s= of the row is from. |
 | =window_fs=           | Length of the time that the rate with every later pass is from.                           |
-| =refusal=             | Why there is no number. =ln_rate_error= of the row is then null and the row =approximate=. |
+| =first_pass_ln_error= | Error of =ln_rate= as that of the first pass alone. =ln_rate_error= of the row has the later passes too. Null when the time of the path was not [[*A product that bends down][chosen first]]. |
+| =grid_first_pass_per_s= | The first pass of the same calculation. The factor is over a first pass like this one. |
+| =grid_ln_error=       | Its error. It can be large: the bend of a pyramid is far from harmonic also besides the grid. |
+| =refusal=             | Why there is no number. When the error is too large, =ln_rate_error= of the row still has what the later passes can change. |
 
 *A molecule that never settles has no rate of its own.* It goes to the product and comes back again and again, so it does not leave the reactant for good. A rate exists only with a bath or with a second way out of the product, such as light or a break of a bond. =settled= is then false, and the row has two numbers: the first pass within =first_pass_fs=, and what is left after =window_fs=. Which of them counts depends on how fast the bath or the second way out is.
 
-=ln_rate_error= of the row holds the rate from the first plateau of the integral up to 2 ps, so it is wide for a molecule that comes back. A model pyramid at 1000 K has a factor of 0.90 and an error of 0.6.
+=ln_rate_error= of the row holds the rate from the first plateau of the integral up to 2 ps, so it is wide for a molecule that comes back. A model pyramid at 1000 K has a factor of 0.90 and an error of 0.6. In bent molecules AB_{2} with bonds that are far from harmonic the later passes change the rate by a factor between 0.1 and 2. The calculation then says how much it can be and gives no number.
 
-The bends that curve down come from the engines on a grid, with at most one vibration that they mix with. All other vibrations are harmonic, and the molecule turns as a rigid body. The error has three parts:
+The bends that curve down come from the engines on a grid, with at most one vibration that they mix with. All other vibrations are harmonic, and the molecule turns as a rigid body. The error has these parts:
 
-- The other vibrations are taken at the crossing point and at the bottom of each well. The largest change between these calculations stands for everything that is not harmonic.
+- The other vibrations are taken at the crossing point and at the bottom of the well, for each state. This gives four calculations. The largest change between them stands for everything that is not harmonic.
 - A small molecule has separate rotational levels. The change that they make up to 2 ps counts in full.
-- A coarser grid and a polynomial of a lower degree.
+- A coarser grid, a polynomial of a lower degree, and levels up to a higher energy.
+- The mixing of the bends with the other vibrations that the grid leaves out.
 
-The factor needs 70 to 350 more calls of the engines for a molecule of three or four atoms, and a few seconds.
+The factor needs 70 to 700 more calls of the engines for a molecule of three or four atoms, and some seconds.
+
+*The first pass on the grid checks the paths.* It needs no path and is independent of them, and it has both states at the bottoms of their wells. When =rate_per_s= is from a [[*A product that bends down][time that was chosen first]], the two are compared:
+
+| Difference of the logarithms                | The row                                                                        |
+|---------------------------------------------+--------------------------------------------------------------------------------|
+| Within the sum of both errors.              | The rate of the paths.                                                         |
+| More than both errors, and at most 1.       | The rate of the paths, =approximate=. =ln_rate_error= has the difference, and =warning= names both rates. |
+| More than both errors, and more than 1.     | Refused with the kind =no-rate=. The reason names both rates.                  |
+| One of them is not known.                   | The rate of the paths, =approximate=, with a warning.                          |
+| No path was found.                          | The rate of the grid when its error is at most a factor of 2, =approximate=, with a warning. The row has no =action= and no path. |
 
 *A product that bends down.* On a harmonic surface a downward vibration of the product takes the molecule away for good, and nothing comes back. This is right when the molecule falls apart. A real product can also hold the molecule further out, and then it comes back to the crossing. The check leaves the downward vibrations out for such a product and looks for the return in the others:
 

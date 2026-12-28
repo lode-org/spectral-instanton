@@ -64,9 +64,10 @@ use crate::workflow::{
 
 mod beyond;
 mod later_passes;
+mod time_first;
 
 use beyond::Beyond;
-use later_passes::AllPasses;
+use later_passes::{AllPasses, Compared, Later};
 pub use later_passes::AllPassesRecord;
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
@@ -637,6 +638,9 @@ struct Solved {
     excess: Excess,
     /// What the rate has beyond the instanton, for a row at a temperature.
     beyond: Option<Beyond>,
+    /// The error of the first pass alone, and how it compares with that on the grid, for a rate
+    /// from [`Channel::time_first`].
+    first_pass: Option<(Option<f64>, Compared)>,
     /// See [`Channel::all_passes`].
     all_passes: Option<Result<AllPasses, NoResult>>,
 }
@@ -1573,32 +1577,69 @@ impl Molecule {
             ))
         });
         let mut grids = Vec::new();
+        let mut no_path = false;
         let (mut solved, classical) = match &prepared {
             Err(error) => (Err(NoResult::from(error.clone())), Err(error.clone())),
             Ok((channels, partition, left, at_minimum)) => {
                 let solve = |channel: &Channel<'_>| -> Result<Solved, NoResult> {
                     let all = channel.all_passes(beta, &mut cost);
                     grids.push(all.clone());
-                    let path = instanton(channel, beta, coupling)?;
+                    let (path, first) = match channel.held_bends(beta, &mut cost) {
+                        None => (instanton(channel, beta, coupling)?, None),
+                        // The instanton is no way out where no path is found: it can be close to
+                        // the time where the bend makes it unstable.
+                        Some(held) => {
+                            let found = channel.time_first(&held, coupling, &mut cost);
+                            let found = found.ok_or_else(|| {
+                                no_path = true;
+                                beyond::no_time_integral()
+                            })?;
+                            (found.path, Some(found.beyond))
+                        }
+                    };
                     let excess = channel.excess(&path, beta, coupling);
                     excess.require_states()?;
                     cost.gradients += path.calls.gradients;
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
                     let check = channel.check(&path, beta, coupling, &mut cost);
-                    let beyond =
-                        channel.beyond(&path, &check, beta, coupling, all.as_ref(), &mut cost)?;
+                    let own_time = first.is_some();
+                    let beyond = match first {
+                        Some(found) => Beyond {
+                            apart: channel.falls_apart(&check, &mut cost),
+                            ..found
+                        },
+                        None => channel.beyond(
+                            &path,
+                            &check,
+                            beta,
+                            coupling,
+                            all.as_ref(),
+                            &mut cost,
+                        )?,
+                    };
                     let along = beyond.deviation.or_else(|| self.deviation_by_path(&path));
                     let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
                     cost.gradients += beyond.calls.gradients;
                     cost.hessians += beyond.calls.hessians;
+                    let log = path.log_rate_times_zr + beyond.log - partition.log - per_second;
                     let error = path.error.total().zip(beyond.error);
+                    let mut error = error
+                        .map(|(own, more)| own + more + errors + self.partition_noise(beta))
+                        .filter(|error| error.is_finite());
+                    let mut first_pass = None;
+                    if own_time {
+                        let compared = Compared::new(log, error, all.as_ref(), coupling)?;
+                        error = error.map(|error| error.max(compared.least_error()));
+                        first_pass = Some((error, compared));
+                        let later = all.as_ref().and_then(|all| all.as_ref().ok()?.change());
+                        error = error.map(|error| error + later.unwrap_or(0.0));
+                    }
                     Ok(Solved {
-                        log: path.log_rate_times_zr + beyond.log - partition.log - per_second,
-                        error: error
-                            .map(|(own, more)| own + more + errors + self.partition_noise(beta))
-                            .filter(|error| error.is_finite()),
+                        log,
+                        error,
+                        first_pass,
                         noise,
                         beta,
                         next_order: None,
@@ -1645,6 +1686,7 @@ impl Molecule {
             status: match found {
                 None => "refused",
                 Some(total) if total.unknown_error || !certain(&solved) => "approximate",
+                Some(_) if !agrees_with_the_grid(&solved) => "approximate",
                 Some(_) if reach.as_ref().is_some_and(|reach| reach.approximate) => "approximate",
                 Some(_) if comes_back(&solved) => "approximate",
                 Some(_) => "ok",
@@ -1664,7 +1706,7 @@ impl Molecule {
             ln_rate: found.map(|total| total.log),
             ln_rate_error: found.and_then(|total| total.error),
             noise_bar: found.and_then(|total| total.noise),
-            action: single.map(|solved| solved.path.orbit.action()),
+            action: single.map(|solved| solved.action()),
             product_time_fraction: single.map(Solved::product_share),
             newton_steps: found.map(|_| newton_steps),
             gradients: found.map(|_| cost.gradients),
@@ -1689,7 +1731,12 @@ impl Molecule {
             reach,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
-        self.from_the_grid(row, &grids, &cost, coupling).with_a_number()
+        let row = if no_path {
+            self.from_the_grid(row, &grids, &cost, coupling)
+        } else {
+            row
+        };
+        row.with_a_number()
     }
 
     pub fn energy_row(
@@ -1812,6 +1859,7 @@ impl Molecule {
                     excess,
                     beyond: None,
                     all_passes: None,
+                    first_pass: None,
                     path: flux.path,
                 })
             };
@@ -1891,7 +1939,7 @@ impl Molecule {
             stationary_temperature_k: single.map(Solved::temperature),
             correlation_return: found.and_then(|_| largest_return(&solved)),
             harmonic_ratio_to_exact: found.and_then(|_| self.ratio_to_exact(&solved)),
-            action: single.map(|solved| solved.path.orbit.action()),
+            action: single.map(|solved| solved.action()),
             product_time_fraction: single.map(Solved::product_share),
             thermal_paths: cost.paths,
             gradients: cost.gradients,
@@ -2053,6 +2101,10 @@ impl Molecule {
         let open: Vec<(&Solved, f64)> = channels
             .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?, kind.count as f64)))
             .collect();
+        // The path at the time of the rate is no instanton.
+        if open.iter().any(|(solved, _)| solved.has_its_own_time()) {
+            return None;
+        }
         let largest = (open.iter()).fold(f64::MIN, |most, (solved, _)| most.max(solved.log));
         let sum = |log: &dyn Fn(&Solved) -> f64| {
             let parts = open.iter();
@@ -2103,17 +2155,23 @@ impl Molecule {
                 None => UNKNOWN_ERROR.to_string(),
             });
         }
+        for (_, compared) in factors().filter_map(|one| one.first_pass) {
+            warnings.extend(compared.warning());
+        }
         if comes_back(solved) {
             let all = |has: fn(Beyond) -> bool| factors().all(|one| one.beyond.is_some_and(has));
-            let grids: Option<Vec<&AllPasses>> =
-                factors().map(|one| one.all_passes.as_ref()?.as_ref().ok()).collect();
+            let later: Option<Vec<&Later>> = factors()
+                .map(|one| one.all_passes.as_ref()?.as_ref().ok()?.later.as_ref().ok())
+                .collect();
             warnings.push(format!(
                 "the molecule vibrates in the product and comes back to the crossing point. {}",
                 if all(|beyond| beyond.settled) {
                     "The rate has all later passes, for harmonic vibrations and a rigid molecule \
                      that turns"
-                } else if let Some(grids) = &grids {
-                    later_passes::later_words(grids.iter().copied())
+                } else if let Some(later) = &later {
+                    later_passes::later_words(later)
+                } else if factors().any(Solved::has_its_own_time) {
+                    later_passes::NO_LATER_WORDS
                 } else if all(|beyond| beyond.error.is_some()) {
                     "The rate has the first pass only, and its error has what the later ones \
                      change on the harmonic surfaces"
@@ -2343,7 +2401,7 @@ impl Molecule {
                 ln_error: found
                     .filter(|solved| solved.beyond.is_some() || !solved.comes_back())
                     .and_then(|solved| solved.error),
-                action: found.map(|solved| solved.path.orbit.action()),
+                action: found.map(|solved| solved.action()),
                 product_time_fraction: found.map(Solved::product_share),
                 harmonic_ratio_to_exact: found
                     .and_then(Solved::log_ratio_to_exact)
@@ -2380,6 +2438,16 @@ fn certain(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
 /// Whether so much comes back in one of the channels that the first pass is no rate.
 fn comes_back(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
     solved.iter().flatten().flatten().any(Solved::comes_back)
+}
+
+/// Whether the first pass of the paths is that on the grid within both errors.
+fn agrees_with_the_grid(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+    let compared = solved
+        .iter()
+        .flatten()
+        .flatten()
+        .filter_map(|one| one.first_pass);
+    compared.map(|(_, compared)| compared).all(Compared::agrees)
 }
 
 fn no_exact_result() -> NoResult {
@@ -2427,12 +2495,25 @@ impl Solved {
         self.beyond.is_some_and(|beyond| beyond.error.is_some())
     }
 
+    /// Whether the path is that of the time where the whole integrand is smallest and not the
+    /// instanton, see [`time_first`].
+    fn has_its_own_time(&self) -> bool {
+        self.beyond.is_some_and(|beyond| beyond.lift.is_some())
+    }
+
     fn log_instanton(&self) -> f64 {
         self.log - self.beyond.map_or(0.0, |beyond| beyond.log)
     }
 
     fn log_ratio_to_exact(&self) -> Option<f64> {
         self.check.quadratic.as_ref()?.log_ratio_to_exact()
+    }
+
+    /// The action of the path on the surfaces themselves.
+    fn action(&self) -> f64 {
+        let time = self.beta * self.product_share();
+        let lift = self.beyond.and_then(|beyond| beyond.lift).unwrap_or(0.0);
+        self.path.orbit.action() - lift * time
     }
 
     fn product_share(&self) -> f64 {
@@ -3491,6 +3572,7 @@ mod tests {
     use super::super::fixed_energy::thermal_density;
     use super::super::{csv_cells, fixed_energy, input_range::require_warm, instanton, Model};
     use super::*;
+    use crate::dft::BOHR_PER_ANGSTROM;
     use crate::spin_boson::log_vibrational_partition;
     use crate::workflow::EngineEval;
 
@@ -3883,9 +3965,13 @@ mod tests {
         let cost = &mut Cost::default();
         let path = instanton(channel, beta, 1e-4).unwrap();
         let check = channel.check(&path, beta, 1e-4, cost);
-        assert!(channel.beyond(&path, &check, beta, 1e-4, cost).is_ok());
+        assert!(channel
+            .beyond(&path, &check, beta, 1e-4, None, cost)
+            .is_ok());
         fails.store(true, Relaxed);
-        let refusal = channel.beyond(&path, &check, beta, 1e-4, cost).unwrap_err();
+        let refusal = channel
+            .beyond(&path, &check, beta, 1e-4, None, cost)
+            .unwrap_err();
         assert_eq!(refusal.refusal().kind, "no-time-integral");
     }
 
@@ -4718,6 +4804,203 @@ mod tests {
         }
     }
 
+    /// A bent molecule of three atoms with two Morse bonds and a spring between its ends. The
+    /// product bends down along the difference of the bonds, and a wall holds it.
+    fn bent_molecule(
+        masses: [f64; 3],
+        [minimum, crossing]: [[f64; 2]; 2],
+        reactant: [f64; 4],
+        product: [f64; 4],
+        [energy, bend, wall]: [f64; 3],
+    ) -> Molecule {
+        let range = 1.15;
+        let engine = |[stiffness, bond, spring, ends]: [f64; 4], [energy, bend, wall]: [f64; 3]| {
+            let depth = stiffness / (2.0 * range * range);
+            let surface: EngineEval = Box::new(move |x: &[f64]| {
+                let apart = |i: usize, j: usize| [0, 1, 2].map(|k| x[3 * j + k] - x[3 * i + k]);
+                let lengths = [(0, 1), (0, 2), (1, 2)].map(|(i, j)| blue_norm2(&apart(i, j)));
+                let difference = lengths[0] - lengths[1];
+                let part = |k: usize| 1.0 - exp_certified(-range * (lengths[k] - bond));
+                let stretch = lengths[2] - ends;
+                let value = energy
+                    + depth * (part(0).powi(2) + part(1).powi(2))
+                    + 0.5 * spring * stretch * stretch
+                    + bend * difference.powi(2)
+                    + wall * difference.powi(4);
+                let pull = 2.0 * bend * difference + 4.0 * wall * difference.powi(3);
+                let slope = |k: usize| 2.0 * depth * range * part(k) * (1.0 - part(k));
+                let slopes = [slope(0) + pull, slope(1) - pull, spring * stretch];
+                let mut gradient = vec![0.0; 9];
+                for (n, (i, j)) in [(0, 1), (0, 2), (1, 2)].into_iter().enumerate() {
+                    for (k, part) in apart(i, j).into_iter().enumerate() {
+                        gradient[3 * j + k] += slopes[n] * part / lengths[n];
+                        gradient[3 * i + k] -= slopes[n] * part / lengths[n];
+                    }
+                }
+                Ok((value, gradient))
+            });
+            RefCell::new(RgpotGate::new(surface))
+        };
+        let [reactant, product] = [
+            engine(reactant, [0.0; 3]),
+            engine(product, [energy, bend, wall]),
+        ];
+        let place = |[x, z]: [f64; 2]| {
+            let place = [0.0, 0.0, 0.0, x, 0.0, z, -x, 0.0, z];
+            place.map(|part| part * BOHR_PER_ANGSTROM).to_vec()
+        };
+        let elements = || vec!["O".to_string(), "H".to_string(), "H".to_string()];
+        let at_minimum = State::of_engine(&reactant, &place(minimum)).unwrap();
+        let crossed =
+            [&reactant, &product].map(|engine| State::of_engine(engine, &place(crossing)).unwrap());
+        let engines = Engines::new([reactant, product], 0.0, 0);
+        Molecule::new(
+            &masses,
+            (elements(), place(minimum), at_minimum),
+            (elements(), place(crossing), crossed),
+            Some(engines),
+        )
+        .unwrap()
+    }
+
+    /// The path where the action alone is stationary is at 0.92 and at 0.46 of the thermal time.
+    /// The downward bend makes it unstable from 0.68 and 0.51 on, so there is no rate at the first
+    /// one, and one that is 60 times too large at the second. The rates are those of the exact
+    /// levels of both states, with the rotation, at the smallest value of their trace.
+    #[test]
+    fn a_held_product_that_bends_down_has_the_rate_of_the_time_of_the_whole_integrand() {
+        let water = || {
+            bent_molecule(
+                [15.994_914_62, 2.014_101_78, 2.014_101_78],
+                [
+                    [0.734_259_838_989, 0.623_240_692_093],
+                    [0.784_242_507_334, 0.615_421_152_343],
+                ],
+                [0.5, 1.82, 0.1218, 2.7751],
+                [0.4171, 1.8968, 0.1025, 3.0074],
+                [0.0039, -0.1398, 0.0767],
+            )
+        };
+        let methylene = || {
+            bent_molecule(
+                [12.0, 1.007_825_03, 1.007_825_03],
+                [
+                    [0.842_635_331_782, 0.691_588_553_543],
+                    [0.850_590_409_187, 0.720_535_651_386],
+                ],
+                [0.36, 2.06, 0.1084, 3.1847],
+                [0.3084, 2.1571, 0.1165, 3.2455],
+                [-0.0001, -0.1258, 0.2155],
+            )
+        };
+        let coupling = 10.0 * INVERSE_CM;
+        for (molecule, exact) in [(water(), 2.71e10_f64), (methylene(), 2.05e10)] {
+            let row = molecule.thermal_row(800.0, coupling);
+            assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+            let off = (row.ln_rate.unwrap() - exact.ln()).abs();
+            assert!(off < 0.12, "{off}");
+            assert!(off < row.ln_rate_error.unwrap() && row.ln_rate_error.unwrap() < 0.5);
+            assert!(row.product_time_fraction.unwrap() < 0.3);
+            assert!(row.integral_over_leading.is_none());
+            let warning = row.warning.unwrap();
+            assert!(
+                warning.contains("ln_rate_error is the error of this pass"),
+                "{warning}"
+            );
+            assert!(row.gradients.unwrap() < 2_000, "{:?}", row.gradients);
+        }
+        let [hot_first, cold_first] = [[1_000.0, 800.0], [800.0, 1_000.0]].map(|temperatures| {
+            let molecule = water();
+            let mut rates =
+                temperatures.map(|kelvin| molecule.thermal_row(kelvin, coupling).ln_rate);
+            rates.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            rates.map(Option::unwrap)
+        });
+        for (a, b) in hot_first.into_iter().zip(cold_first) {
+            assert!((a - b).abs() < 1e-6, "{a} {b}");
+        }
+    }
+
+    /// The molecule of the test above at 800 K, with a row as if no path had been found.
+    #[test]
+    fn a_row_without_a_path_has_the_first_pass_on_the_grid() {
+        let molecule = bent_molecule(
+            [15.994_914_62, 2.014_101_78, 2.014_101_78],
+            [
+                [0.734_259_838_989, 0.623_240_692_093],
+                [0.784_242_507_334, 0.615_421_152_343],
+            ],
+            [0.5, 1.82, 0.1218, 2.7751],
+            [0.4171, 1.8968, 0.1025, 3.0074],
+            [0.0039, -0.1398, 0.0767],
+        );
+        let coupling = 10.0 * INVERSE_CM;
+        let refused = || GoldenRecord {
+            status: "refused",
+            rate_per_s: None,
+            ln_rate: None,
+            ln_rate_error: None,
+            all_passes: None,
+            refusal: Some(beyond::no_time_integral().refusal()),
+            warning: None,
+            ..molecule.thermal_row(800.0, coupling)
+        };
+        let beta = 1.0 / (KB_HARTREE * 800.0);
+        let mut cost = Cost::default();
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let grids: Vec<_> = (channels.iter())
+            .map(|channel| channel.all_passes(beta, &mut cost))
+            .collect();
+        let row = molecule.from_the_grid(refused(), &grids, &cost, coupling);
+        assert_eq!(row.status, "approximate");
+        assert!(row.refusal.is_none());
+        let all = row.all_passes.unwrap();
+        let off = (row.ln_rate.unwrap() - 2.71e10_f64.ln()).abs();
+        assert!(off < 0.1 && off < all.grid_ln_error.unwrap(), "{off}");
+        assert!(row.ln_rate_error.unwrap() > all.grid_ln_error.unwrap());
+        assert!(row.warning.unwrap().contains("there is no path"));
+
+        let mut unknown = grids.clone();
+        for one in unknown.iter_mut().flatten().flatten() {
+            one.first.error = 0.7;
+        }
+        let row = molecule.from_the_grid(refused(), &unknown, &cost, coupling);
+        assert_eq!(row.status, "refused");
+        assert!(row.rate_per_s.is_none());
+    }
+
+    #[test]
+    fn the_paths_and_the_grid_are_compared_by_their_errors() {
+        let coupling = 1e-4;
+        let first = later_passes::FirstPass {
+            log: 0.0,
+            error: 0.1,
+        };
+        let grid = Ok(AllPasses {
+            first,
+            later: Err(later_passes::refused("not needed")),
+        });
+        let Err(NoResult { .. }) = Compared::new(0.0, Some(0.1), Some(&grid), coupling) else {
+            panic!("the two are far from each other");
+        };
+        let own = 2.0 * ln_certified(coupling) - ln_certified(AU_TIME_S);
+        let compared = |apart: f64, error| Compared::new(own + apart, error, Some(&grid), coupling);
+        assert!(compared(0.19, Some(0.1)).is_ok_and(Compared::agrees));
+        let Ok(differ) = compared(0.5, Some(0.1)) else {
+            panic!("there is a rate up to a difference of 1");
+        };
+        assert!((differ.least_error() - 0.5).abs() < 1e-9 && !differ.agrees());
+        assert!(differ.warning().unwrap().contains("more than their errors"));
+        assert!(compared(1.1, Some(0.1)).is_err());
+        assert!(compared(1.1, Some(1.1)).is_ok_and(Compared::agrees));
+        for unknown in [
+            compared(0.0, None),
+            Compared::new(own, Some(0.1), None, coupling),
+        ] {
+            assert!(unknown.is_ok_and(|one| one.warning().unwrap().contains("not be compared")));
+        }
+    }
+
     #[test]
     fn only_parts_that_leave_each_other_are_apart() {
         let before = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0];
@@ -5084,6 +5367,7 @@ mod tests {
                 excess: Excess::Small(0.0),
                 beyond: None,
                 all_passes: None,
+                first_pass: None,
                 path,
             })
         };

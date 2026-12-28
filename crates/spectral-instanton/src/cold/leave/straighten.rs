@@ -365,6 +365,8 @@ mod tests {
     struct Row {
         first: f64,
         second: f64,
+        /// Largest error of a force, another one at each geometry.
+        noise: f64,
     }
 
     const PAIRS: [(usize, usize); 3] = [(0, 1), (1, 2), (0, 2)];
@@ -373,10 +375,12 @@ mod tests {
         const BENDS: Self = Self {
             first: 0.02,
             second: -0.046,
+            noise: 0.0,
         };
         const STRAIGHTENS: Self = Self {
             first: -0.01,
             second: 0.05,
+            noise: 0.0,
         };
 
         fn saddle(&self) -> [f64; 9] {
@@ -481,7 +485,19 @@ mod tests {
     impl Pes for Row {
         fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, deriv: u8) -> PesDeriv {
             let all: Vec<_> = (xs.chunks_exact(n_dof))
-                .map(|x| self.at(x, &[0.0; 9]))
+                .map(|x| {
+                    let mut at = self.at(x, &[0.0; 9]);
+                    let place = x.iter().fold(0_u64, |hash, x| {
+                        (hash ^ x.to_bits())
+                            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            .rotate_left(29)
+                    });
+                    for (axis, force) in at.1.iter_mut().enumerate() {
+                        let drawn = place.wrapping_mul(2 * axis as u64 + 0xbf58_476d_1ce4_e5b9);
+                        *force += self.noise * ((drawn >> 11) as f64 / (1_u64 << 52) as f64 - 1.0);
+                    }
+                    at
+                })
                 .collect();
             PesDeriv {
                 energy: all.iter().map(|at| at.0).collect(),
@@ -526,6 +542,22 @@ mod tests {
         assert_eq!(same.0.log_kappa.to_bits(), any.0.log_kappa.to_bits());
         assert_eq!((same.0.forces, same.0.hvps), (any.0.forces, any.0.hvps));
         assert_eq!((same.1, any.1), (None, None));
+        Ok(())
+    }
+
+    /// Noise bends the orbit by more than a linear molecule may be bent. The rate
+    /// keeps the two rotations of the straight one, and nothing moves it.
+    #[test]
+    fn noise_does_not_give_a_straight_orbit_another_shape() -> Result<(), SiError> {
+        let (quiet, _) = Row::BENDS.rate(1.2, ColdRotors::Any)?;
+        let noisy = Row {
+            noise: 1.0e-6,
+            ..Row::BENDS
+        };
+        let (rate, moved) = noisy.rate(1.2, ColdRotors::Any)?;
+        assert_eq!(moved, Some(0.0));
+        let apart = (rate.log_kappa - quiet.log_kappa).abs();
+        assert!(apart <= rate.bar, "{apart:e} {:e}", rate.bar);
         Ok(())
     }
 }

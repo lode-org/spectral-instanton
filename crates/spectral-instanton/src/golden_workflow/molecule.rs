@@ -1074,6 +1074,15 @@ struct EngineNoise {
 }
 
 impl EngineNoise {
+    /// Noise of a component of a force at the two structures.
+    fn of_a_force(&self) -> f64 {
+        let columns = self.path.iter().flat_map(|own| own.columns.concat());
+        let entries: Vec<f64> = columns.collect();
+        let size = blue_norm2(&entries) / (entries.len() as f64).sqrt();
+        // A column is a central difference of two forces.
+        size * 2.0_f64.sqrt() * FOUR_CALL_STEP_BOHR
+    }
+
     fn measure(
         [reactant, product]: &[RefCell<EngineGate>; 2],
         minimum: &[f64],
@@ -2337,7 +2346,8 @@ impl Molecule {
                             loose.iter().fold(error, |sum, part| sum + part) + near_line.ln_error()
                         })
                         .filter(|error| error.is_finite()),
-                    noise,
+                    // `flux.error` has the part of the width already.
+                    noise: noise.map(|noise| noise + flux.at.error_by_width()),
                     beta: flux.at.beta,
                     next_order: Some(flux.at.next_order),
                     remainder: flux.at.remainder,
@@ -2350,32 +2360,15 @@ impl Molecule {
                     excess,
                     path: flux.path,
                 };
-                // The overlap has no Hessians along a path. The noise of the forces there moves it
-                // far less than that of the zero-point energy.
-                let of_minimum = minimum.map(|minimum| noise_bar(&[minimum]));
                 if self.modes() == 1 {
-                    // Noise that was not measured is infinite. The value stays the best one.
-                    let loose = at_minimum + left + of_minimum.unwrap_or(0.0);
-                    let known = loose.is_finite();
-                    let finite = if known { loose } else { 0.0 };
-                    let mut overlap = channel.overlap(energy, finite, &mut cost);
-                    let left = (overlap.as_ref()).map_or(0.0, |(found, _)| found.error - finite);
-                    if let Some((found, _)) = overlap.as_mut().filter(|_| !known) {
-                        found.error = f64::INFINITY;
-                    }
+                    let overlap = channel.overlap(energy, left, &mut cost)?;
                     if self.engines.is_some() {
                         let left_out = NEXT_ORDER_OF_A_BOND / (above / self.frequencies[0] + 0.5);
                         solved.error = solved.error.map(|error| error + left_out);
                     }
                     let twice = energy > channel.bond_crossing();
-                    solved.take_overlap(overlap, left, coupling, twice);
+                    solved.take_overlap(overlap, coupling, twice);
                 }
-                solved.noise = if solved.passages.is_overlap() {
-                    of_minimum
-                } else {
-                    // `flux.error` has this part already.
-                    noise.map(|noise| noise + flux.at.error_by_width())
-                };
                 Ok(solved)
             };
             channels.into_iter().map(&mut solve).collect::<Vec<_>>()
@@ -3074,19 +3067,18 @@ impl Solved {
 
     /// Take the overlap of the wave functions where it is more certain than the instanton, which
     /// above the crossing it always is. `N(E)` is then no steepest descent.
-    /// `left` is the part of its error that the noise and the zero-point energy do not explain.
-    fn take_overlap(
-        &mut self,
-        overlap: Option<(Probability, bool)>,
-        left: f64,
-        coupling: f64,
-        above: bool,
-    ) {
+    fn take_overlap(&mut self, overlap: Option<Overlap>, coupling: f64, above: bool) {
         match overlap {
-            Some((found, held)) if above || self.error.is_none_or(|error| found.error < error) => {
+            Some(Overlap {
+                found,
+                held,
+                noise,
+                remainder,
+            }) if above || self.error.is_none_or(|error| found.error < error) => {
                 self.error = Some(found.error);
+                self.noise = noise;
                 self.next_order = None;
-                self.remainder = left;
+                self.remainder = remainder;
                 self.log_time_factor = None;
                 self.passages = Passages::Overlap {
                     ln_instanton: self.log,
@@ -3132,6 +3124,20 @@ impl Solved {
     fn temperature(&self) -> f64 {
         1.0 / (KB_HARTREE * self.beta)
     }
+}
+
+/// `N(E)` of two atoms from the wave functions along the bond.
+struct Overlap {
+    /// With every error, which is infinite where the noise was not measured or the minimum is not
+    /// known. The value stays the best one.
+    found: Probability,
+    /// Whether the bond can come back from the product.
+    held: bool,
+    /// The part of the error that the noise of the forces makes. The instanton has another one,
+    /// because it takes derivatives by the temperature.
+    noise: Option<f64>,
+    /// The part that neither the noise nor the minimum explains.
+    remainder: f64,
 }
 
 /// The thermal paths of one kind of crossing, and what the new ones have cost.
@@ -3886,10 +3892,14 @@ impl<'a> Channel<'a> {
         self.molecule.crossed[0].energy + turning
     }
 
-    /// `N(E)` of two atoms for a coupling of one. `loose` is what noise and the place of the
-    /// minimum leave of its logarithm. The second value is whether the bond can come back from
-    /// the product.
-    fn overlap(&self, energy: f64, loose: f64, cost: &mut Cost) -> Option<(Probability, bool)> {
+    /// `N(E)` of two atoms for a coupling of one. `loose` is what the place of the minimum leaves
+    /// of its logarithm.
+    fn overlap(
+        &self,
+        energy: f64,
+        loose: f64,
+        cost: &mut Cost,
+    ) -> Result<Option<Overlap>, SiError> {
         let molecule = self.molecule;
         let along = self.displacement(&[1.0]);
         let calls = || molecule.engines.as_ref().map_or(0, Engines::calls);
@@ -3924,15 +3934,68 @@ impl<'a> Channel<'a> {
                 .is_none_or(|[_, [value, slope]]| value >= energy || slope * outward >= 0.0)
         });
         cost.gradients += (calls() - before) as usize;
-        let found = match self.rotation {
-            Rotation::Without => bond?.probability(energy, 0.0, loose),
+        let Some(bond) = bond else {
+            return Ok(None);
+        };
+        let known = if loose.is_finite() { loose } else { 0.0 };
+        let on = |bond: &BondStates, energy: f64| match self.rotation {
+            Rotation::Without => bond.probability(energy, 0.0, known),
             Rotation::Momentum(momentum) => {
                 let momentum = f64::from(momentum);
-                bond?.probability(energy, momentum * (momentum + 1.0), loose)
+                bond.probability(energy, momentum * (momentum + 1.0), known)
             }
-            Rotation::Whole => bond?.turning_probability(energy, loose),
+            Rotation::Whole => bond.turning_probability(energy, known),
         };
-        found.map(|found| (found, held))
+        let at = |energy: f64| on(&bond, energy);
+        let Some(found) = at(energy) else {
+            return Ok(None);
+        };
+        // The energy counts from the lowest level, which the noise moves.
+        let change = |shift: f64| {
+            let changes = [-shift, shift].map(|shift| {
+                let moved = shift.is_finite().then(|| at(energy + shift)).flatten();
+                moved.map_or(f64::INFINITY, |moved| (moved.log - found.log).abs())
+            });
+            changes[0].max(changes[1])
+        };
+        let zero_point = molecule.deviation_by_minimum(|well| {
+            let masses = coordinate_masses(&molecule.masses_amu);
+            let (partition, _) = reactant_partition(well, &masses, 1.0, 1.0, true)?;
+            Ok(0.5 * exact_sum_f64(&partition.frequencies))
+        })?;
+        let noise = zero_point.map(|deviation| {
+            let of_slopes =
+                noise_bar(&[self.deviation_by_slopes(&bond, &found, |b| on(b, energy))]);
+            blue_norm2(&[change(noise_bar(&[deviation])), of_slopes])
+        });
+        let remainder = found.error - known;
+        let parts = [remainder, loose, change(molecule.zero_point_noise())];
+        let error = parts.iter().sum::<f64>() + noise.unwrap_or(0.0);
+        Ok(Some(Overlap {
+            found: Probability { error, ..found },
+            held,
+            noise,
+            remainder,
+        }))
+    }
+
+    /// Standard deviation of `ln N(E)` of `bond` by the noise of the slopes along it.
+    fn deviation_by_slopes(
+        &self,
+        bond: &BondStates,
+        found: &Probability,
+        of: impl Fn(&BondStates) -> Option<Probability>,
+    ) -> f64 {
+        let engines = self.molecule.engines.as_ref();
+        let Some(Ok(Some(noise))) = engines.map(|engines| &engines.noise) else {
+            return 0.0;
+        };
+        let size = noise.of_a_force() * blue_norm2(&self.displacement(&[1.0]));
+        let mut signs = Signs::new(4);
+        let changes: Option<Vec<f64>> = (0..DRAWS)
+            .map(|_| Some(of(&bond.with_noise(size, &mut signs))?.log - found.log))
+            .collect();
+        changes.map_or(f64::INFINITY, |changes| deviation_of(Ok(changes), 1.0))
     }
 
     /// Where the harmonic product turns a bond back, and the direction there. `None` where it
@@ -5927,7 +5990,7 @@ mod tests {
             let molecule = two_atoms(omega, 2.2, 1.2, curvature);
             let channel = &molecule.channels(Rotation::Without).unwrap()[0];
             let found = channel.overlap(3.5 * omega, 0.0, &mut Cost::default());
-            assert_eq!(found.unwrap().1, returns);
+            assert_eq!(found.unwrap().unwrap().held, returns);
         }
 
         let between = row(3.4);
@@ -6017,7 +6080,7 @@ mod tests {
         let channel = &molecule.channels(Rotation::Without).unwrap()[0];
         let mut cost = Cost::default();
         let at = energy * KCAL_MOL + 0.5 * omega;
-        assert!(channel.overlap(at, 0.0, &mut cost).is_some());
+        assert!(channel.overlap(at, 0.0, &mut cost).unwrap().is_some());
         let curves = calls();
         assert!(curves > 100, "{curves}");
         assert_eq!(cost.gradients as u64, curves);

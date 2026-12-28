@@ -1335,7 +1335,11 @@ mod tests {
         }
     }
 
-    /// The fit through the orbits and the barrier tops magnifies the noise.
+    /// The fit through the orbits and the barrier tops magnifies the noise. Next to
+    /// the crossover the value of the uniform formula cancels in the corrected rate,
+    /// so the bar is that of the corrected rate. The correction alone also has the
+    /// noise of that formula, which was large with the last seed. The test fails
+    /// when the noise part of the bar is cut to a third.
     #[test]
     fn noise_in_the_products_is_in_the_bar_next_to_the_crossover() {
         let barrier = Asymmetric::new(22.0, -3.0);
@@ -1349,22 +1353,26 @@ mod tests {
             (barrier.on(&mut surface, &ratios, |_| SurfaceSnapshot::default()))
                 .into_iter()
                 .map(|row| row.anharmonic.expect("a correction"))
-                .map(|own| (own.correction.expect("a value"), own.bar))
+                .map(|own| (own.ln_kappa.expect("a value"), own.bar))
                 .collect()
         };
         let quiet = rows(0.0, 0);
-        let count = 8;
-        let draws: Vec<_> = (0..count).map(|draw| rows(1e-8, 1000 + draw)).collect();
+        let draws: Vec<_> = (1000..1016)
+            .chain([500_023])
+            .map(|random| rows(1e-8, random))
+            .collect();
+        let count = draws.len() as f64;
         for (k, (value, still)) in quiet.iter().enumerate() {
             let (mut squares, mut bars) = (0.0, 0.0);
             for (noisy, bar) in draws.iter().map(|rows| rows[k]) {
                 let numerical = bar.numerical.unwrap() + still.numerical.unwrap();
                 assert!((noisy - value).abs() < numerical, "{noisy} {value} {bar:?}");
                 squares += (noisy - value).powi(2);
-                bars += bar.noise.unwrap() / count as f64;
+                bars += bar.noise.unwrap() / count;
             }
-            let typical = (squares / count as f64).sqrt();
-            assert!(bars > typical, "{} {bars} {typical}", ratios[k]);
+            let typical = (squares / count).sqrt();
+            // By its construction the part is four times the typical error.
+            assert!(bars > 2.0 * typical, "{} {bars} {typical}", ratios[k]);
         }
     }
 

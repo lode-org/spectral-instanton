@@ -94,6 +94,24 @@ impl MolecularLine {
         }
     }
 
+    /// The places of the atoms of `x` along the line.
+    pub fn places(&self, x: &[f64]) -> Vec<f64> {
+        (x.chunks_exact(3))
+            .map(|atom| {
+                (0..3)
+                    .map(|k| (atom[k] - self.centre[k]) * self.axis[k])
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// `x` with every atom moved along the line by its part of `steps`.
+    pub fn shifted(&self, x: &[f64], steps: &[f64]) -> Vec<f64> {
+        (x.chunks_exact(3).zip(steps))
+            .flat_map(|(atom, step)| [0, 1, 2].map(|k| atom[k] + step * self.axis[k]))
+            .collect()
+    }
+
     /// The part of a vector with three components for each atom that points away from the line.
     pub fn across(&self, vector: &[f64]) -> Vec<f64> {
         (vector.chunks_exact(3))

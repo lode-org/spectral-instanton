@@ -1070,6 +1070,20 @@ impl Engines {
         self.states.iter().map(|state| state.borrow().calls()).sum()
     }
 
+    /// The energy at a geometry with these shares of the states.
+    fn energy_of<'a>(
+        &'a self,
+        shares: &'a [f64],
+    ) -> impl FnMut(&[f64]) -> Result<f64, SiError> + 'a {
+        move |x| {
+            let mut parts = Vec::with_capacity(shares.len());
+            for (share, state) in shares.iter().zip(&self.states) {
+                parts.push(share * state.borrow_mut().one(x)?.0);
+            }
+            Ok(exact_sum_f64(&parts))
+        }
+    }
+
     /// Minimum that the product relaxes to from the crossing point. There is none when the
     /// molecule falls apart, or when the engine fails on the way.
     fn product_well(&self, crossing: &[f64], linear: bool, cost: &mut Cost) -> Option<&Well> {
@@ -1554,7 +1568,9 @@ impl Molecule {
         let at_minimum = (plane.and_then(|plane| plane.off_line()))
             .map(|pair| {
                 let states = std::slice::from_mut(&mut reactant);
-                Moved::onto_line(&mut minimum, states, &[1.0], pair)
+                let mut energy = engines.as_ref().map(|engines| engines.energy_of(&[1.0]));
+                let energy = energy.as_mut().map(|energy| energy as _);
+                Moved::onto_line(&mut minimum, states, &[1.0], &masses, pair, energy)
             })
             .transpose()?;
         if let (Some(engines), Some(moved)) = (&mut engines, &at_minimum) {
@@ -1562,8 +1578,17 @@ impl Molecule {
         }
         let (plane, share) = plane_of_crossing(&crossing, &crossed, &masses)?;
         let at_crossing = (plane.and_then(|plane| plane.off_line()))
-            .map(|pair| Moved::onto_line(&mut crossing, &mut crossed, &[share, 1.0 - share], pair))
+            .map(|pair| {
+                let shares = [share, 1.0 - share];
+                let mut energy = engines.as_ref().map(|engines| engines.energy_of(&shares));
+                let energy = energy.as_mut().map(|energy| energy as _);
+                Moved::onto_line(&mut crossing, &mut crossed, &shares, &masses, pair, energy)
+            })
             .transpose()?;
+        if let (Some(engines), true) = (&mut engines, at_minimum.is_some() || at_crossing.is_some())
+        {
+            engines.first_calls = engines.first_calls.max(engines.calls());
+        }
         for state in &mut crossed {
             state.energy -= reactant.energy;
         }
@@ -1695,14 +1720,15 @@ impl Molecule {
         self.found.iter().map(|found| found.log_error(beta)).sum()
     }
 
-    /// Whether the structures of the files make the rate only approximate.
+    /// Whether the structures or their bends make the rate only approximate.
     fn is_doubtful(&self, power: f64, beta: f64) -> bool {
         let error = power * self.file_error(beta);
         let hidden = self
             .found
             .iter()
             .any(|found| matches!(found, Found::Hidden(_)));
-        hidden || error > valence::LARGEST_ERROR
+        let bends = |moved: &Moved| moved.is_doubtful(beta);
+        hidden || error > valence::LARGEST_ERROR || self.moved.iter().flatten().any(bends)
     }
 
     /// Why the noise of the engines is not known.
@@ -3041,6 +3067,9 @@ impl Molecule {
             "the lowest crossing",
             coldest,
         ));
+        let places = ["reactant", "crossing point"].into_iter().zip(&self.moved);
+        warnings
+            .extend(places.filter_map(|(place, moved)| moved.as_ref()?.warning(place, coldest)));
         if total.unknown_error {
             warnings.push(match self.unmeasured_noise() {
                 Some(error) => format!(

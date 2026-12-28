@@ -216,6 +216,10 @@ fn a_file_without_a_minimum_near_it_is_refused_with_the_reason() {
 /// The exact rates per second are those of the levels without rotation, from numerical bound and
 /// free wave functions of the same two curves in an independent program. The fifth one of the
 /// light bond is next to a zero, where only its size is known.
+///
+/// The limit of 4 % is for the third level of the light bond, which is 3.3 % too low here and
+/// 3.5 % with the angular momentum 1. With 12, the fourth one is 3.4 % too high. All other levels
+/// of the independent program, up to the angular momentum 12, are within 2.6 %.
 #[test]
 fn a_single_bond_has_every_level_with_its_exact_rate() {
     let light = [6.3606e7, 7.1360e9, 6.3585e7, 2.1772e8, f64::NAN, 2.9204e8];

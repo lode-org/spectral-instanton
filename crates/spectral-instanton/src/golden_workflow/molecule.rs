@@ -3630,10 +3630,14 @@ impl<'a> Channel<'a> {
                 return Ok(found);
             }
             let found = solve(&seed, None, &from_start);
-            if inverted && found.as_ref().is_err_and(no_path) {
-                solve(&seed, None, &options)
-            } else {
-                found
+            match &found {
+                Err(error) if inverted && no_path(error) => solve(&seed, None, &options),
+                // The harmonic path can be where the engine has no result.
+                Err(SiError::Runtime(_)) if inverted => {
+                    let fall = self.placed(self.free_fall(beta)).seed(beta);
+                    solve(&fall, None, &from_start)
+                }
+                _ => found,
             }
         } else {
             let [reactant, product] = [0, 1].map(|state| self.turning(state));
@@ -5201,10 +5205,11 @@ mod tests {
             let turning = flat_path(channel, beta, 4).log_rate_times_zr - turned;
             assert!((0.0..0.03).contains(&turning), "{energy}: {turning}");
             let distance = (exact / row.rate_per_s.unwrap()).ln() - turning;
-            assert!(
-                distance > 0.3 && distance < row.ln_error.unwrap(),
-                "{turning} {row:?}"
-            );
+            // The product vibrates back to the crossing. The exact rate has the first pass only, so
+            // the row states no error.
+            assert!(row.correlation_return.unwrap() > DOUBTFUL_RETURN);
+            assert_eq!((row.status, row.ln_error), ("approximate", None));
+            assert!(distance > 0.3, "{turning} {row:?}");
             let left = distance - row.time_integral_factor.unwrap().ln();
             assert!(left.abs() < 0.005, "{energy}: {left}");
         }

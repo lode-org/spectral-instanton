@@ -254,9 +254,10 @@ impl Flux {
     }
 
     /// Estimated distance of the logarithm from the exact one. The whole integral depends on the
-    /// temperature in another way than the instanton, and steepest descent can leave more of it.
+    /// temperature in another way than the instanton, so steepest descent leaves another part of
+    /// each, and the larger one alone can be a little less than the distance.
     pub fn error(&self) -> Option<f64> {
-        let remainder = self.at.remainder.max(self.whole?.remainder);
+        let remainder = self.at.remainder + self.whole?.remainder;
         let error = self.total_error() + remainder + self.log_time_factor()?.abs();
         Some(error).filter(|error| error.is_finite())
     }

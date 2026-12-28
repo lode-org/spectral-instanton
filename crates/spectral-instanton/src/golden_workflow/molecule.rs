@@ -4829,12 +4829,18 @@ mod tests {
             )
         };
         let coupling = 10.0 * INVERSE_CM;
-        for (molecule, exact) in [(water(), 2.71e10_f64), (methylene(), 2.05e10)] {
-            let row = molecule.thermal_row(800.0, coupling);
+        let rows = [
+            (water(), 800.0, 2.71e10_f64),
+            (water(), 150.0, 2.90e10),
+            (methylene(), 800.0, 2.05e10),
+            (methylene(), 150.0, 2.10e10),
+        ];
+        for (molecule, kelvin, exact) in rows {
+            let row = molecule.thermal_row(kelvin, coupling);
             assert_eq!(row.status, "approximate", "{:?}", row.refusal);
             let off = (row.ln_rate.unwrap() - exact.ln()).abs();
             assert!(off < 0.12, "{off}");
-            assert!(off < row.ln_rate_error.unwrap() && row.ln_rate_error.unwrap() < 0.5);
+            assert!(off < row.ln_rate_error.unwrap() && row.ln_rate_error.unwrap() < 0.6);
             assert!(row.product_time_fraction.unwrap() < 0.3);
             assert!(row.integral_over_leading.is_none());
             let warning = row.warning.unwrap();

@@ -4,8 +4,8 @@
 //! The path where the action alone is stationary can lie behind the time where the downward bend
 //! makes it unstable, or so close to it that the fluctuation of the bend is far too large. The
 //! time is therefore chosen first, on the harmonic surfaces of the crossing with the wall of the
-//! bend from its levels on a grid, see [`bend_grid`](super::super::bend_grid). The path of the engines at this time, and one or two next to it,
-//! give what the true surfaces change:
+//! bend from its levels on a grid, see [`bend_grid`](super::super::bend_grid). The path of the
+//! engines at this time, and those next to it, give what the true surfaces change:
 //! ```text
 //! ln C(s) = ln C_kept(s) + ln C_levels(s) + d(s),
 //! ```
@@ -33,12 +33,14 @@ const DEGENERATE: f64 = 0.08;
 /// Distance of two paths, and the smallest one.
 const APART: f64 = 0.2;
 const CLOSE: f64 = 0.05;
-/// Paths of one rate.
-const PATHS: usize = 3;
+/// Most paths of one rate, and how many of them, the nearest ones, give it.
+const PATHS: usize = 5;
+const NEAREST: usize = 3;
 /// Searches for them.
-const SEARCHES: usize = 5;
-/// Change of `ln k` by the second path below which there is no third one.
-const SMALL: f64 = 0.01;
+const SEARCHES: usize = 7;
+/// Change of `ln k` by the second path after which there is no third one. In any case one path has
+/// to be next to the time of the rate.
+const SMALL: f64 = 0.02;
 /// Farthest place of an atom from its image on a path with the symmetry of the crossing, in bohr.
 const SYMMETRIC: f64 = 0.02;
 /// Energy above the lowest one that the levels of a bend reach, besides the zero-point energy,
@@ -53,9 +55,11 @@ const HIGHER: f64 = 1.75;
 const MOST_BENDS: usize = 2;
 /// Part of the change by the wall that one coordinate alone can miss.
 const WALL_LEFT: f64 = 0.25;
-/// Error by the anharmonicity of the other vibrations, which no path has. The largest deviation from
-/// exact rates that the other parts of the error left open is 0.01, at 14 molecules, and the rates
-/// are 0.06 too low in the middle.
+/// Error by what the other vibrations have beyond the second order around the path: a part of the
+/// change from the first path alone to all of them, and the least one. This change shows how far
+/// the surfaces are from the harmonic ones. Both numbers were chosen on 14 molecules with exact
+/// rates, four of them down to 80 K.
+const BEYOND_SECOND_ORDER: f64 = 0.5;
 const ANHARMONIC: f64 = 0.1;
 /// Range of the search for the smallest value, and the number of places.
 const RANGE: [f64; 2] = [-1.0, 2.0];
@@ -110,6 +114,8 @@ pub(super) struct Reference {
     /// Their levels, and those of a coarser grid and of a polynomial of lower degree.
     levels: BendLevels,
     others: [BendLevels; 2],
+    /// `ln` of the partition function of the harmonic bends of the reactant.
+    reactant: f64,
 }
 
 /// The smallest value of the integrand.
@@ -127,13 +133,19 @@ impl Reference {
     }
 
     fn held(&self, s: f64) -> Option<f64> {
-        let log = self.kept.log_start(s)? + self.levels.log_trace([self.beta - s, s]);
+        let log = self.kept.log_start(s)? + self.of_levels(&self.levels, s);
         log.is_finite().then_some(log)
+    }
+
+    /// `ln` of the trace of the bends. The rate is divided by the harmonic partition function of
+    /// the reactant, so what the levels change in it is taken out here. It grows with `beta`.
+    fn of_levels(&self, levels: &BendLevels, s: f64) -> f64 {
+        levels.log_trace([self.beta - s, s]) - levels.log_trace([self.beta, 0.0]) + self.reactant
     }
 
     /// Error of the levels at `s`, apart from those that are too high for the grid.
     fn numerical(&self, s: f64) -> f64 {
-        let log = |levels: &BendLevels| levels.log_trace([self.beta - s, s]);
+        let log = |levels: &BendLevels| self.of_levels(levels, s);
         let changes = self
             .others
             .each_ref()
@@ -188,6 +200,23 @@ impl Reference {
             next_order: fourth / (8.0 * second * second)
                 - 5.0 * third * third / (24.0 * second.powi(3)),
         })
+    }
+
+    /// The smallest value with what the points next to it change, from a value near `time`, and
+    /// the numbers of these points.
+    fn nearest(&self, points: &[Lifted], time: f64) -> Option<(Smallest, Polynomial, Vec<usize>)> {
+        let mut time = time;
+        let mut chosen = Vec::new();
+        for _ in 0..SEARCHES {
+            let next = next_to(points, time);
+            if next == chosen {
+                break;
+            }
+            chosen = next;
+            time = self.corrected(&of_numbers(points, &chosen))?.0.time;
+        }
+        let (smallest, more) = self.corrected(&of_numbers(points, &chosen))?;
+        Some((smallest, more, chosen))
     }
 
     /// The smallest value with what `points` change.
@@ -260,12 +289,22 @@ impl Channel<'_> {
         });
         let mut ceiling = 0.0_f64;
         let mut surfaces_of_bends = Vec::with_capacity(2);
+        let mut reactant = 0.0;
         for (state, within) in within.iter().enumerate() {
             let (curvatures, columns) = linalg::eigh(within, count).ok()?;
             let zero_point: f64 = curvatures.iter().map(|k| 0.5 * k.abs().sqrt()).sum();
             let own = higher * (thermal + zero_point);
             ceiling = ceiling.max(own);
-            let axis = |k: usize| columns.iter().skip(k).step_by(count).copied().collect();
+            let axis =
+                |k: usize| -> Vec<f64> { columns.iter().skip(k).step_by(count).copied().collect() };
+            if state == 0 {
+                for (k, curvature) in curvatures.iter().enumerate() {
+                    let slope = exact_dot_f64(&axis(k), &slopes[0]);
+                    let half = 0.5 * beta * curvature.sqrt();
+                    let thermal = ln_certified(-(-2.0 * half).exp_m1());
+                    reactant += 0.5 * beta * slope * slope / curvature - half - thermal;
+                }
+            }
             let found = BendSurface::new((0..count).map(axis).collect(), own, |way| {
                 cost.gradients += 1;
                 self.along_bends(engines, state, &bends, way)
@@ -281,6 +320,7 @@ impl Channel<'_> {
             whole,
             kept: Correlation::new(kept, beta).ok()?,
             bends: Correlation::new(bends, beta).ok()?,
+            reactant,
             levels: levels(Quality::Full)?,
             others: [levels(Quality::Coarse)?, levels(Quality::LowerDegree)?],
         })
@@ -362,6 +402,7 @@ impl Channel<'_> {
         let mut drawn = Vec::new();
         let mut estimates: Vec<Smallest> = Vec::new();
         let mut more = None;
+        let mut chosen = Vec::new();
         let mut offset = 0.0;
         let inverted = start_share(self.normal().1) > 1.0;
         let mut first = if inverted { EARLIEST } else { DEGENERATE };
@@ -380,6 +421,9 @@ impl Channel<'_> {
                 Ok((path, point))
             });
             let Ok((path, point)) = point else {
+                if points.len() >= NEAREST {
+                    break;
+                }
                 // An earlier time is farther from the instability.
                 if part > 0.0 {
                     top = part - 0.5 * APART;
@@ -395,14 +439,19 @@ impl Channel<'_> {
             drawn.push(self.molecule.changes_by_noise(&path, points.len()));
             points.push(point);
             paths.push(path);
-            let (smallest, polynomial) = reference.corrected(&points)?;
+            let (smallest, polynomial, numbers) = reference.nearest(&points, wanted * span)?;
             let change = estimates
                 .last()
                 .map(|before| (smallest.log - before.log).abs());
             estimates.push(smallest);
             more = Some(polynomial);
+            chosen = numbers;
             wanted = smallest.time / span;
-            if points.len() == PATHS || change.is_some_and(|change| change < SMALL) {
+            let place = wanted.clamp(first, top);
+            let there = |point: &Lifted| (point.time / span - place).abs() < 0.5 * APART;
+            let small = change.is_some_and(|change| change < SMALL);
+            let enough = small || points.len() >= NEAREST;
+            if points.len() == PATHS || (enough && points.iter().any(there)) {
                 break;
             }
         }
@@ -414,20 +463,21 @@ impl Channel<'_> {
         let nearest = (0..points.len())
             .min_by(|a, b| distance(&points[*a]).total_cmp(&distance(&points[*b])))?;
         let [low, high] = [f64::min, f64::max].map(|end| {
-            let times = points.iter().map(|point| point.time);
+            let times = chosen.iter().map(|k| points[*k].time);
             times.reduce(end).unwrap_or(last.time)
         });
         // Beyond the paths their difference is only continued.
         let beyond_paths =
             more.derivative(0, last.time) - more.derivative(0, last.time.clamp(low, high));
         let higher = self.held_up_to(HIGHER, beta, cost);
-        let other = higher.and_then(|higher| Some(higher.corrected(&points)?.0.log));
+        let other =
+            higher.and_then(|higher| Some(higher.corrected(&of_numbers(&points, &chosen))?.0.log));
         let missing = other.map_or(f64::INFINITY, |log| (log - last.log).abs());
         let left: Option<Vec<f64>> = paths.iter().map(|path| path.error.total()).collect();
         let walls = reference.wall(last.time.min(LATEST * span));
         let error = left.map(|left| {
             exact_sum_f64(&[
-                ANHARMONIC,
+                (BEYOND_SECOND_ORDER * (last.log - estimates[0].log).abs()).max(ANHARMONIC),
                 last.next_order.abs(),
                 (last.log - before.log).abs(),
                 beyond_paths.abs(),
@@ -438,7 +488,7 @@ impl Channel<'_> {
             ])
         });
         let deviation = deviation_of_draws(&points, drawn, |points| {
-            Some(reference.corrected(points)?.0.log)
+            Some(reference.corrected(&of_numbers(points, &chosen))?.0.log)
         });
         let path = paths.swap_remove(nearest);
         let mut calls = SurfaceCalls::default();
@@ -460,6 +510,20 @@ impl Channel<'_> {
             path,
         })
     }
+}
+
+/// The numbers of the points next to `time`.
+fn next_to(points: &[Lifted], time: f64) -> Vec<usize> {
+    let distance = |k: &usize| (points[*k].time - time).abs();
+    let mut numbers: Vec<usize> = (0..points.len()).collect();
+    numbers.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+    numbers.truncate(NEAREST);
+    numbers.sort_unstable();
+    numbers
+}
+
+fn of_numbers(points: &[Lifted], numbers: &[usize]) -> Vec<Lifted> {
+    numbers.iter().map(|k| points[*k]).collect()
 }
 
 /// The time on the product from which on the harmonic surfaces have no stable path, at most the

@@ -865,7 +865,7 @@ mod tests {
         well: &mut CoupledWell,
         options: &mut ColdOptions<'_>,
         mut run: impl FnMut(
-            &mut CountedPes<'_, CoupledWell>,
+            &mut CountedPes<'_>,
             &mut ColdOptions<'_>,
         ) -> Result<R, SiError>,
     ) -> Result<(R, Option<CarriedFallback>), SiError> {

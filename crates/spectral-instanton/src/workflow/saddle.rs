@@ -1112,12 +1112,6 @@ mod tests {
                 let start = [-BOND, 0.0, 0.0, 0.0, off_axis, 0.0, BOND, 0.0, 0.0];
                 let found = locate(
                     target,
-                &mut Buckling,
-                &start,
-                &masses,
-                true,
-                false,
-                None,
                     &mut Buckling,
                     &start,
                     &masses,

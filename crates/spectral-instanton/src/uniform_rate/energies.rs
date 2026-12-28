@@ -684,6 +684,11 @@ impl Threshold {
                 SiError::runtime("there are too few orbits between this one and the crossover")
             }));
         }
+        if orbits[0].ratio >= orbit.ratio {
+            return Err(failed.unwrap_or_else(|| {
+                SiError::runtime("no warmer orbit shows the energies above those of this one")
+            }));
+        }
 
         // Where the energy flattens out above the level, the polynomials can turn
         // before the coldest orbit. Without it the tail beyond the next one

@@ -123,6 +123,19 @@ pub(super) fn cut<P: Pes>(
     mut monitor: impl FnMut(&mut P) -> SurfaceSnapshot,
 ) {
     if report.crossover.is_none() {
+        for row in report
+            .results
+            .iter_mut()
+            .filter(|row| row.ln_kappa.is_some())
+        {
+            let mut summary = LevelSummary {
+                level_hartree: level.energy,
+                level_bar_hartree: level.bar,
+                ..LevelSummary::default()
+            };
+            leave(row, &mut summary, None, "it needs uniform = true");
+            row.reactant_level = Some(summary);
+        }
         return;
     }
     let started = Instant::now();

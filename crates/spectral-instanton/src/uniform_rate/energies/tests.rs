@@ -223,6 +223,28 @@ fn a_mode_that_turns_soft_widens_the_bar() {
     }
 }
 
+#[test]
+fn an_integral_without_a_warmer_orbit_says_so() {
+    let mut wells = Wells::new(200.0);
+    let threshold = Threshold {
+        beta_c: 1.0 / (KB_DEFAULT * 340.71),
+        barrier: wells.at(0.0)[0],
+        frequencies: vec![],
+        half_rotations: 0.0,
+    };
+    let own = wells.rate(60.0).expect("rate").0;
+    let found = threshold
+        .energies(&own, Reach::Gaussian, None, |ratio| {
+            if ratio < own.ratio {
+                return Err(SiError::runtime("no such orbit"));
+            }
+            Ok(OwnOrbit { ratio, ..own })
+        })
+        .expect("a normal distribution");
+    assert_eq!(found.refusal.as_deref(), Some("no such orbit"));
+    assert!(found.shift.is_finite());
+}
+
 /// Orbits of two branches have no common curve, and the fit says so.
 #[test]
 fn orbits_that_jump_are_refused() {

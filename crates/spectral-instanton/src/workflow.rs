@@ -6540,7 +6540,8 @@ mod tests {
         quartic::WIDER.set(1.9);
         let colder = |own_step| {
             let row = run(own_step).0.pop().expect("the colder row");
-            (row.ln_kappa, row.refusal)
+            // A row whose own orbit is refused can still have the uniform rate.
+            (row.ln_kappa, row.refusal.or(row.plain_refusal))
         };
         let reason = colder(false).1.expect("a refusal").reason;
         assert!(reason.contains("product_noise"), "{reason}");

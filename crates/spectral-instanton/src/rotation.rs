@@ -43,7 +43,7 @@ use rgmin::continuation::{
 };
 use rgsafemath_core::log_sum_exp_certified;
 
-use crate::bend::{beside, cosines_of, dot, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
+use crate::bend::{beside, cosines_of, dot, gram, orthonormal, Ring, Steps, NEAR_SPLIT, RIGID};
 use crate::cbe_ring::{Factor, Sector};
 use crate::dual::Dual;
 use crate::error::SiError;
@@ -123,7 +123,8 @@ pub enum RotationOrbit {
 #[derive(Clone, Copy, Debug)]
 pub struct RotationBar {
     pub gaussian: f64,
-    /// Change under a doubling of the beads.
+    /// Change under a doubling of the beads. Where noise in the forces ended the
+    /// search for a ring, also what its last step changed.
     pub beads: f64,
     /// Change under the last doubling of the angles.
     pub angle: f64,
@@ -587,6 +588,8 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         let mut multiplier = from.multiplier;
         let mut factored: Option<(Sector, Factor)> = None;
         let mut before = f64::INFINITY;
+        self.ring.unsettled = None;
+        let mut steps = Steps::default();
         for _ in 0..40 {
             let (action, g) = self.ring.gradient(&y)?;
             let angle = self.angle(&y, to);
@@ -622,7 +625,11 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
                 *v += s;
             }
             multiplier -= forces[RIGID] / angle.norm;
-            if largest < 1e-7 {
+            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
+            if largest < 1e-7 || noisy {
+                if noisy {
+                    self.ring.unsettled = steps.last();
+                }
                 return Ok(Held {
                     angle: to,
                     y,
@@ -645,7 +652,27 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
     ///
     /// `sqrt(β_N / π) ∫ exp(W_held − W_free) dφ` is then the ratio of the
     /// integral to its Gaussian approximation.
+    ///
+    /// Where noise ended the search for `ring`, the noise of the ring takes in
+    /// what its last step changed.
     fn log_weight(&mut self, ring: &Held, held: bool) -> Result<(f64, (usize, usize)), SiError> {
+        let unsettled = self.ring.unsettled.take();
+        let weight = self.weight_of(ring, held)?;
+        if let Some(step) = unsettled {
+            let y: Vec<f64> = ring.y.iter().zip(&step).map(|(y, s)| y - s).collect();
+            let action = self.ring.gradient(&y)?.0;
+            let before = Held {
+                y,
+                action,
+                ..ring.clone()
+            };
+            let change = (self.weight_of(&before, held)?.0 - weight.0).abs();
+            self.ring.noise = self.ring.noise.max(change);
+        }
+        Ok(weight)
+    }
+
+    fn weight_of(&mut self, ring: &Held, held: bool) -> Result<(f64, (usize, usize)), SiError> {
         let generators = self.ring.generators(&ring.y);
         let rigid = orthonormal(&generators, RIGID)?;
         let mut blocks = self.ring.blocks(&ring.y)?;
@@ -1025,7 +1052,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         (Some(y), _) => Some(cosines_of(&ring, y)),
         _ => None,
     };
-    let (mut forces, mut hvps) = (ring.forces, ring.hvps);
+    let (mut forces, mut hvps, mut noise) = (ring.forces, ring.hvps, ring.noise);
 
     let mut ring = Ring::new(pes, system, beta, 2 * n);
     let fine = reference(&mut ring, &turn, orbit)?;
@@ -1038,6 +1065,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         Circle::new(&mut ring, &turn, fine.saddle.clone(), false)?.integral(angles, fall)?;
     forces += ring.forces;
     hvps += ring.hvps;
+    noise += ring.noise;
 
     let mut rate = None;
     let (gaussian, gaussian_bar, gaussian_orbit) = match (gaussian, turned) {
@@ -1068,7 +1096,8 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     let turning = 2.0 * PI * PI * inertia / beta;
     let bar = RotationBar {
         gaussian: gaussian_bar,
-        beads: doubling.abs(),
+        // Two weights of each ring count, each at most `1 + RICHARDSON` times.
+        beads: doubling.abs() + 2.0 * (1.0 + RICHARDSON) * noise,
         angle: change,
         coordinate: (tilted - low).abs(),
         winding: 2.0 * (-turning).exp(),

@@ -34,7 +34,7 @@
 
 use rgsafemath_core::Neumaier;
 
-use crate::bend::{beside, combine, dot, gram, is_pair, orthonormal, softest, Ring};
+use crate::bend::{beside, combine, dot, gram, is_pair, orthonormal, softest, Ring, Steps, STATIONARY};
 use crate::cbe_ring::{Factor, Sector};
 use crate::error::SiError;
 use crate::pes::Pes;
@@ -1340,7 +1340,7 @@ fn relax<P: Pes>(
     motions: &[Generator],
 ) -> Result<Vec<f64>, SiError> {
     let d = ring.d;
-    let mut before = f64::INFINITY;
+    let mut steps = Steps::default();
     for _ in 0..40 {
         let (_, g) = ring.gradient(&y)?;
         let (rigid, k) = rigid_border(&y, d, motions)?;
@@ -1353,11 +1353,9 @@ fn relax<P: Pes>(
         for (v, s) in y.iter_mut().zip(&step) {
             *v += scale * s;
         }
-        // Noise in the forces of a surface stops the descent above rounding.
-        if largest < 1e-9 || (largest < 1e-5 && largest > 0.5 * before) {
+        if largest < STATIONARY || steps.end_in_noise(step, largest) {
             return Ok(y);
         }
-        before = largest;
     }
     Err(SiError::runtime(
         "the ring polymer of the anharmonic correction did not become stationary",

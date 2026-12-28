@@ -21,11 +21,19 @@
 //!
 //! The derivatives are differences of two gradients along each mode and two along
 //! the path. A harmonic mode that does not couple to the path gives zero.
+//!
+//! The two modes of a degenerate pair have no directions of their own, see
+//! [`crate::degenerate_pair`]. They are one entry, with the integral over their
+//! plane. Up to the fourth order the potential there is
+//! `λr²/2 + c r³ cos 3φ/6 + (q + p cos 4φ) r⁴/24` from some direction `φ = 0`, with
+//! `c` only about an axis of three positions and `p` only about one of four. The
+//! path is symmetric about the axis, so a pair does not follow it.
 
 use std::f64::consts::PI;
 
 use crate::cbe::SaddleModes;
 use crate::cold::{system_motion, ColdSystem};
+use crate::degenerate_pair::Paired;
 use crate::error::SiError;
 use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
@@ -33,8 +41,8 @@ use crate::spectral::{principal_inertia, ExternalMotion};
 
 /// Action of a step over `ħ`, `π ω s²`.
 const STEP: f64 = 0.25;
-/// Relative difference of the curvatures of a degenerate pair.
-const PAIR: f64 = 1e-3;
+/// Directions in the plane of a degenerate pair, a multiple of three and of four.
+const DIRECTIONS: usize = 24;
 /// Energy over `kT` where the integral over a mode ends.
 const TOP: f64 = 14.0;
 /// Thermal widths of the harmonic mode where it ends at the latest.
@@ -52,8 +60,19 @@ struct Mode {
     quartic: f64,
     /// What the mode takes off the quartic part of the path.
     taken: f64,
-    /// Both modes of the bend of a linear molecule, about its axis.
-    radial: bool,
+    /// The plane where this is a degenerate pair of modes.
+    plane: Option<Plane>,
+    volume: Volume,
+}
+
+/// Where the potential of a degenerate pair depends on the direction.
+#[derive(Clone, Debug)]
+struct Plane {
+    /// `p` of `p cos 4φ`. The cubic term of the mode goes with `cos 3φ`.
+    ripple: f64,
+    /// Angle of `φ = 0` from the first mode of the pair.
+    start: f64,
+    /// Along the second mode.
     volume: Volume,
 }
 
@@ -72,6 +91,13 @@ pub(crate) struct LooseModes {
 struct Volume(Vec<f64>);
 
 impl Volume {
+    /// In the direction at `angle` from this one to `other`.
+    fn toward(&self, other: &Self, angle: f64) -> Self {
+        let (sin, cos) = angle.sin_cos();
+        let slopes = self.0.iter().zip(&other.0);
+        Self(slopes.map(|(a, b)| cos * a + sin * b).collect())
+    }
+
     fn at(&self, q: f64) -> f64 {
         let s = &self.0;
         let cell = |i: usize, n: usize| q * s[i] + if i % (n + 1) == 0 { 1.0 } else { 0.0 };
@@ -91,10 +117,10 @@ impl Volume {
 fn volumes(
     system: &ColdSystem<'_>,
     motion: ExternalMotion,
-    modes: &SaddleModes,
+    vectors: &[Vec<f64>],
 ) -> Result<Vec<Volume>, SiError> {
     if !matches!(motion, ExternalMotion::Molecule { .. }) || system.masses.len() == 3 {
-        return Ok(vec![Volume(Vec::new()); modes.values.len()]);
+        return Ok(vec![Volume(Vec::new()); vectors.len()]);
     }
     let inertia = principal_inertia(system.x_ts, system.masses)?;
     let kept: Vec<usize> = (0..3)
@@ -130,13 +156,14 @@ fn volumes(
         }
         Volume(slope)
     };
-    Ok(modes.vectors.iter().map(along).collect())
+    Ok(vectors.iter().map(along).collect())
 }
 
 impl LooseModes {
     /// Derivatives along the `modes` at the saddle. It takes two gradients for each
     /// mode softer than the barrier and two along the path, and none where every
-    /// mode is stiffer.
+    /// mode is stiffer. A pair takes four, six about an axis of four positions, and
+    /// two about one of more.
     pub fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
@@ -144,6 +171,7 @@ impl LooseModes {
     ) -> Result<Self, SiError> {
         pes.set_phase(Phase::Saddle);
         let motion = system_motion(system)?;
+        let modes = Paired::new(system, motion, modes)?;
         let values = &modes.values;
         let unstable = (0..values.len())
             .min_by(|&i, &j| values[i].total_cmp(&values[j]))
@@ -165,14 +193,18 @@ impl LooseModes {
         }
         loose.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
         let root: Vec<f64> = system.masses.iter().map(|mass| mass.sqrt()).collect();
-        // Second difference of the gradient along `k` in every mode, and the
-        // fourth derivative along it.
-        let mut along = |k: usize| -> Result<(Vec<f64>, f64), SiError> {
-            let step = (STEP / (PI * values[k].abs().sqrt())).sqrt();
+        // Second difference of the gradient along a `direction` in every mode, and
+        // the fourth derivative along it.
+        let mut along = |direction: &[(usize, f64)]| -> Result<(Vec<f64>, f64), SiError> {
+            let curvature = values[direction[0].0];
+            let step = (STEP / (PI * curvature.abs().sqrt())).sqrt();
             let mut gradient = |sign: f64| -> Result<Vec<f64>, SiError> {
-                let moved: Vec<f64> = (system.x_ts.iter().zip(&modes.vectors[k]).zip(&root))
-                    .map(|((x, v), root)| x + sign * step * v / root)
-                    .collect();
+                let mut moved = system.x_ts.to_vec();
+                for (k, part) in direction {
+                    for ((x, v), root) in moved.iter_mut().zip(&modes.vectors[*k]).zip(&root) {
+                        *x += sign * step * part * v / root;
+                    }
+                }
                 let (_, slope) = pes.settled(&moved)?;
                 Ok((modes.vectors.iter())
                     .map(|vector| {
@@ -185,35 +217,73 @@ impl LooseModes {
             let second = (plus.iter().zip(&minus))
                 .map(|(plus, minus)| (plus + minus) / (step * step))
                 .collect();
-            let slope = (plus[k] - minus[k]) / (2.0 * step);
-            Ok((second, 6.0 * (slope - values[k]) / (step * step)))
+            let slope: f64 = (direction.iter())
+                .map(|(k, part)| part * (plus[*k] - minus[*k]) / (2.0 * step))
+                .sum();
+            Ok((second, 6.0 * (slope - curvature) / (step * step)))
         };
-        let (pull, whole) = along(unstable)?;
+        let (pull, whole) = along(&[(unstable, 1.0)])?;
         let taken =
             |k: usize| pull[k].powi(2) * (2.0 / values[k] + 1.0 / (values[k] + 4.0 * barrier));
         out.quartic = whole - (0..values.len()).map(taken).sum::<f64>();
-        let volumes = volumes(system, motion, modes)?;
-        let linear = motion == ExternalMotion::Molecule { linear: true };
-        let same = |i: usize, j: usize| (values[i] - values[j]).abs() < PAIR * values[i];
-        let mut place = 0;
-        while place < loose.len() {
-            let k = loose[place];
-            let partner = (0..values.len()).any(|j| j != k && same(k, j));
-            let radial = linear && partner;
-            let (second, own) = along(k)?;
-            let relaxed: f64 = (0..values.len())
-                .filter(|&l| l != k)
+        // Third derivative along a direction, and the fourth with the modes across
+        // it relaxed.
+        let mut relaxed = |direction: &[(usize, f64)]| -> Result<[f64; 2], SiError> {
+            let (second, own) = along(direction)?;
+            let across: f64 = (0..values.len())
+                .filter(|&l| direction.iter().all(|(k, _)| *k != l))
                 .map(|l| second[l].powi(2) / values[l])
                 .sum();
+            let cubic = direction.iter().map(|(k, part)| part * second[*k]).sum();
+            Ok([cubic, own - 3.0 * across])
+        };
+        let volumes = volumes(system, motion, &modes.vectors)?;
+        for &k in &loose {
+            let Some(partner) = modes.partner(k) else {
+                let [cubic, quartic] = relaxed(&[(k, 1.0)])?;
+                out.modes.push(Mode {
+                    curvature: values[k],
+                    cubic,
+                    quartic,
+                    taken: taken(k),
+                    plane: None,
+                    volume: volumes[k].clone(),
+                });
+                continue;
+            };
+            let other = partner.mode;
+            if other < k && loose.contains(&other) {
+                continue;
+            }
+            let mut at = |angle: f64| relaxed(&[(k, angle.cos()), (other, angle.sin())]);
+            let [first, quartic] = at(0.0)?;
+            let (cubic, quartic, ripple, start) = match partner.fold {
+                3 => {
+                    let [second, across] = at(0.5 * PI)?;
+                    // `cos 3φ` and `sin 3φ` are 0 and -1 there.
+                    let start = (-second).atan2(first) / 3.0;
+                    (first.hypot(second), 0.5 * (quartic + across), 0.0, start)
+                }
+                4 => {
+                    let ([_, between], [_, diagonal]) = (at(PI / 8.0)?, at(PI / 4.0)?);
+                    let mean = 0.5 * (quartic + diagonal);
+                    let (cos, sin) = (quartic - mean, between - mean);
+                    (0.0, mean, cos.hypot(sin), sin.atan2(cos) / 4.0)
+                }
+                _ => (0.0, quartic, 0.0, 0.0),
+            };
             out.modes.push(Mode {
                 curvature: values[k],
-                cubic: second[k],
-                quartic: own - 3.0 * relaxed,
-                taken: taken(k),
-                radial,
+                cubic,
+                quartic,
+                taken: 0.0,
+                plane: Some(Plane {
+                    ripple,
+                    start,
+                    volume: volumes[other].clone(),
+                }),
                 volume: volumes[k].clone(),
             });
-            place += if radial { 2 } else { 1 };
         }
         Ok(out)
     }
@@ -261,14 +331,25 @@ impl LooseModes {
 impl Mode {
     /// `ln` of the integral over the mode over that of its parabola.
     fn shift(&self, beta: f64) -> f64 {
-        if self.radial {
-            return self.side(beta, 0.0, |x| x).ln();
-        }
         let width = (beta * self.curvature).sqrt();
+        if let Some(plane) = &self.plane {
+            let sum: f64 = (0..DIRECTIONS)
+                .map(|i| {
+                    let angle = 2.0 * PI * i as f64 / DIRECTIONS as f64;
+                    let volume = self.volume.toward(&plane.volume, plane.start + angle);
+                    let cubic = self.cubic * (3.0 * angle).cos();
+                    let quartic = self.quartic + plane.ripple * (4.0 * angle).cos();
+                    self.side(beta, [cubic, quartic], |x| {
+                        x * volume.at(x / width).max(0.0)
+                    })
+                })
+                .sum();
+            return (sum / DIRECTIONS as f64).ln();
+        }
         let both: f64 = [1.0, -1.0]
             .iter()
             .map(|sign| {
-                self.side(beta, sign * self.cubic, |x| {
+                self.side(beta, [sign * self.cubic, self.quartic], |x| {
                     self.volume.at(sign * x / width).max(0.0)
                 })
             })
@@ -279,10 +360,10 @@ impl Mode {
     /// `∫ weight e^{-βV}` over one side of the mode, in thermal widths. It ends
     /// [`TOP`] above the saddle, or at the top of a potential that then falls for
     /// good: the molecule leaves the saddle there.
-    fn side(&self, beta: f64, cubic: f64, weight: impl Fn(f64) -> f64) -> f64 {
+    fn side(&self, beta: f64, [cubic, quartic]: [f64; 2], weight: impl Fn(f64) -> f64) -> f64 {
         let thermal = beta * self.curvature;
         let third = beta * cubic / thermal.powf(1.5) / 6.0;
-        let fourth = beta * self.quartic / (thermal * thermal) / 24.0;
+        let fourth = beta * quartic / (thermal * thermal) / 24.0;
         let energy = |x: f64| x * x * (0.5 + x * (third + x * fourth));
         // Narrow steps at the start, where a stiff quartic part ends the mode.
         let at = |i: usize| WIDEST * (i as f64 / POINTS as f64).powi(2);
@@ -446,7 +527,11 @@ mod tests {
             cubic: 0.0,
             quartic: 3e-9,
             taken: 0.0,
-            radial: true,
+            plane: Some(Plane {
+                ripple: 0.0,
+                start: 0.0,
+                volume: Volume(Vec::new()),
+            }),
             volume: Volume(Vec::new()),
         };
         let beta = 900.0;
@@ -469,7 +554,7 @@ mod tests {
             cubic: 0.0,
             quartic: -4e-10,
             taken: 0.0,
-            radial: false,
+            plane: None,
             volume: Volume(Vec::new()),
         };
         let shift = mode.shift(1000.0);
@@ -502,14 +587,9 @@ mod tests {
             molecule: true,
             periodic: false,
         };
-        let modes = SaddleModes {
-            mode: vector.clone(),
-            values: vec![1.0],
-            vectors: vec![vector.clone()],
-            products: 0,
-            enclosure: None,
-        };
-        let volume = volumes(&system, motion, &modes).unwrap().remove(0);
+        let volume = volumes(&system, motion, &[vector.clone()])
+            .unwrap()
+            .remove(0);
         assert!((volume.at(0.0) - 1.0).abs() < 1e-14);
         let root = |q: f64| -> f64 {
             let moved: Vec<f64> = (0..9)
@@ -525,5 +605,165 @@ mod tests {
             (found - expected).abs() < 1e-3 * expected.abs(),
             "{found} {expected}"
         );
+    }
+
+    /// Springs between every two atoms of a molecule, with a third and a fourth
+    /// derivative. The one between the two atoms on the axis pushes them apart.
+    struct Springs {
+        lengths: Vec<f64>,
+        gradients: usize,
+    }
+
+    impl Springs {
+        fn new(x: &[f64]) -> Self {
+            let atoms = x.len() / 3;
+            Self {
+                lengths: (0..atoms * atoms)
+                    .map(|p| length(x, p / atoms, p % atoms))
+                    .collect(),
+                gradients: 0,
+            }
+        }
+
+        fn slope(&self, x: &[f64]) -> (f64, Vec<f64>) {
+            let atoms = x.len() / 3;
+            let (mut energy, mut slope) = (0.0, vec![0.0; x.len()]);
+            for a in 0..atoms {
+                for b in 0..a {
+                    let [k, c, q] = match (b, a) {
+                        (0, 1) => [-0.05, 0.02, 0.6],
+                        (0, _) => [0.3, -0.6, 1.0],
+                        (1, _) => [0.02, 0.03, -0.01],
+                        _ => [0.04, -0.05, 0.08],
+                    };
+                    let r = length(x, a, b);
+                    let s = r - self.lengths[a * atoms + b];
+                    energy += s * s * (k / 2.0 + s * (c / 6.0 + s * q / 24.0));
+                    let pull = s * (k + s * (c / 2.0 + s * q / 6.0)) / r;
+                    for i in 0..3 {
+                        let part = pull * (x[3 * a + i] - x[3 * b + i]);
+                        slope[3 * a + i] += part;
+                        slope[3 * b + i] -= part;
+                    }
+                }
+            }
+            (energy, slope)
+        }
+    }
+
+    fn length(x: &[f64], a: usize, b: usize) -> f64 {
+        let square = |i: usize| (x[3 * a + i] - x[3 * b + i]).powi(2);
+        (0..3).map(square).sum::<f64>().sqrt()
+    }
+
+    impl Pes for Springs {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
+            self.gradients += usize::from(deriv == 1);
+            let (energy, slope) = self.slope(xs);
+            PesDeriv {
+                energy: vec![energy],
+                gradient: Some(slope),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let step = 1e-4 / v.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let at = |sign: f64| -> Vec<f64> {
+                let moved: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + sign * step * v).collect();
+                self.slope(&moved).1
+            };
+            let (plus, minus) = (at(1.0), at(-1.0));
+            Ok((plus.iter().zip(&minus))
+                .map(|(plus, minus)| (plus - minus) / (2.0 * step))
+                .collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The directions of a degenerate pair follow the axes of the coordinates and
+    /// the noise, and the part of the bar does not.
+    #[test]
+    fn a_molecule_that_is_turned_keeps_its_part_of_the_bar() {
+        let motion = ExternalMotion::Molecule { linear: false };
+        for positions in 3..=6 {
+            let sizes: Vec<[f64; 2]> = [0.0, 0.1, 0.26, 0.4, 0.5]
+                .iter()
+                .map(|&angle| {
+                    let (x, masses) = crate::degenerate_pair::tests::top(positions, angle);
+                    let system = ColdSystem {
+                        masses: &masses,
+                        x_ts: &x,
+                        e_ts: 0.0,
+                        molecule: true,
+                        periodic: false,
+                    };
+                    let mut pes = Springs::new(&x);
+                    let modes = saddle_modes(&mut pes, &x, &masses, motion).expect("modes");
+                    pes.gradients = 0;
+                    let own = LooseModes::new(&mut pes, &system, &modes).expect("derivatives");
+                    let pairs = own.modes.iter().filter(|mode| mode.plane.is_some()).count();
+                    assert!(pairs > 0, "{positions} positions");
+                    let single = own.modes.len() - pairs;
+                    let each = [4, 6, 2, 2][positions - 3];
+                    // The second bend about six positions has threefold symmetry.
+                    assert!(pes.gradients >= 2 + 2 * single + each * pairs);
+                    assert!(own
+                        .modes
+                        .iter()
+                        .any(|mode| mode.shift(own.beta_c).abs() > 1e-3));
+                    [0.7, 1.0].map(|ratio| own.size(ratio * own.beta_c).expect("a size"))
+                })
+                .collect();
+            for size in &sizes {
+                for (size, first) in size.iter().zip(&sizes[0]) {
+                    assert!(
+                        (size - first).abs() < 1e-5 * first,
+                        "{positions}: {sizes:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The integral over the plane is the one on a grid of both modes.
+    #[test]
+    fn a_pair_is_integrated_over_its_plane() {
+        for (cubic, ripple) in [(4e-9, 0.0), (0.0, 9e-12)] {
+            let mode = Mode {
+                curvature: 2e-6,
+                cubic,
+                quartic: 3e-11,
+                taken: 0.0,
+                plane: Some(Plane {
+                    ripple,
+                    start: 0.3,
+                    volume: Volume(vec![-0.004, 0.0, 0.0, 0.001]),
+                }),
+                volume: Volume(vec![0.002, 0.0, 0.0, 0.003]),
+            };
+            let beta = 900.0;
+            let step = 0.05 / (beta * mode.curvature).sqrt();
+            let mut sum = 0.0;
+            for i in -200..200 {
+                for j in -200..200 {
+                    let (a, b) = ((f64::from(i) + 0.5) * step, (f64::from(j) + 0.5) * step);
+                    let (r, angle) = (a.hypot(b), b.atan2(a) - 0.3);
+                    let energy = 0.5 * mode.curvature * r * r
+                        + cubic * r.powi(3) * (3.0 * angle).cos() / 6.0
+                        + (mode.quartic + ripple * (4.0 * angle).cos()) * r.powi(4) / 24.0;
+                    let volume = (1.0 + 0.002 * a - 0.004 * b) * (1.0 + 0.003 * a + 0.001 * b);
+                    if energy * beta < TOP {
+                        sum += volume.max(0.0) * (-beta * energy).exp() * step * step;
+                    }
+                }
+            }
+            let expected = (sum * beta * mode.curvature / (2.0 * PI)).ln();
+            let found = mode.shift(beta);
+            assert!((found - expected).abs() < 1e-3, "{found} {expected}");
+        }
     }
 }

@@ -246,6 +246,8 @@ At the temperature where the orbit straightens, the harmonic rate is infinite fr
 
 For a bent orbit $D$ is the action that the bend saves, an eighth of the curvature along the bend times the squared amplitude. For a straight one $b$ comes from the force on a path that is held at the bend where the action has risen by one.
 
+The uniform rate between the crossover and 1.22 times below it comes from orbits farther below. The plain rate of the row itself lies above the one that these orbits give for it by a gap $g \ge 0$, which is the part of the excess that they do not have. The uniform rate moves by the rest, the shift plus $g$, and not at all where $g$ is larger than the shift. Farther below the crossover it has the orbit of the row and moves by the whole shift. For five rows of three random molecules, next to the temperature where the orbit straightens, path integrals give 1.0 to 2.1. The uniform rate moved by the whole shift lies 1.2 to 4.2 below them, and the one moved by the rest within 0.42 of them.
+
 This leaves out how the determinant of the other modes changes along the bend, so the recommended rate adds the size of the shift to its bar. For twelve such pairs of random three-atom molecules it was compared with an integral on a ring of 64 beads that has the determinant at every bend. The harmonic rates are up to 6.1 above that integral, and the moved ones lie within 0.33 of it. Where a second bend is almost as soft as the first the error can be larger than the shift: on a model surface the moved rate was 1.1 too low, with a shift of $-0.3$. A bend whose action falls below the harmonic one ($b < 0$) by more than a first order of 0.3 has no such integral and is refused.
 
 * A rate integrated over an internal rotation

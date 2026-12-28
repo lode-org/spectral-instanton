@@ -124,6 +124,10 @@ pub struct UniformSummary {
     /// crossover.
     #[serde(skip)]
     pub plain_is_wrong: bool,
+    /// The plain rate of this row less the one that these orbits give for it.
+    /// `None` where the uniform rate has the orbit of the row itself.
+    #[serde(skip)]
+    pub above_neighbours: Option<f64>,
     /// The error of the products and of the saddle, until [`settle`] puts it into
     /// the bars. No formula is chosen by it: the row could not tell which one it
     /// would be where the measurement of that error fails.
@@ -741,6 +745,7 @@ fn apply(
                 soft_modes: None,
             };
             summary.plain_is_wrong = contradicted(row, &rate).is_some();
+            summary.above_neighbours = above_neighbours(row, &rate);
             row.recommended = Some(recommend(row, &rate, ratio));
             if row_is_refused(row.status, row.refusal.is_some()) {
                 row.status = "ok";
@@ -902,6 +907,14 @@ fn straightening_shift(row: &RateRecord) -> Option<f64> {
     row.straightening.as_ref()?.shift
 }
 
+/// The part of `shift` that belongs into the uniform rate. That rate can come from
+/// orbits farther below the crossover, and the harmonic rate of the row diverges
+/// beside theirs by as much as it lies above them. Only the rest is in them too.
+fn shift_of_uniform(row: &RateRecord, shift: f64) -> f64 {
+    let above = (row.uniform.as_ref()).and_then(|uniform| uniform.above_neighbours);
+    (shift + above.unwrap_or(0.0)).clamp(shift.min(0.0), shift.max(0.0))
+}
+
 /// Beside a saddle of another shape both harmonic rates diverge where the orbit
 /// straightens. The integral over the bend does not, and the size of what it
 /// changes is taken for its error.
@@ -921,6 +934,27 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
             ..best
         };
     };
+    let whole = shift;
+    let shift = match best.formula {
+        Formula::Uniform => shift_of_uniform(row, whole),
+        _ => whole,
+    };
+    if shift == 0.0 && whole != 0.0 {
+        return best;
+    }
+    let mut reason = format!(
+        "the orbit and the saddle are not both straight or both bent. The harmonic rate \
+         diverges at the temperature where the orbit straightens, and the integral over the \
+         bend moves it by {shift:.2}, which the bar contains. "
+    );
+    if shift != whole {
+        let _ = write!(
+            reason,
+            "It moves the plain rate by {whole:.2}, and the rest is not in the orbits that this \
+             rate comes from. "
+        );
+    }
+    let _ = write!(reason, "Without that, {}", best.reason);
     Recommendation {
         formula: match best.formula {
             Formula::Plain => Formula::BendIntegrated,
@@ -930,12 +964,7 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
         ln_kappa: best.ln_kappa + shift,
         bar: best.bar.map(|bar| bar + shift.abs()),
         zero_point_push: best.zero_point_push,
-        reason: format!(
-            "the orbit and the saddle are not both straight or both bent. The harmonic rate \
-             diverges at the temperature where the orbit straightens, and the integral over the \
-             bend moves it by {shift:.2}, which the bar contains. Without that, {}",
-            best.reason
-        ),
+        reason,
     }
 }
 
@@ -1277,11 +1306,14 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
     })
 }
 
+fn above_neighbours(row: &RateRecord, rate: &CrossoverRate) -> Option<f64> {
+    Some(row.ln_kappa? - rate.neighbours_plain?)
+}
+
 /// The plain rate that the orbits farther below the crossover give for the row,
 /// where its own does not follow them.
 fn contradicted(row: &RateRecord, rate: &CrossoverRate) -> Option<f64> {
-    let gap = (row.ln_kappa? - rate.neighbours_plain?).abs();
-    let agrees = gap <= NEIGHBOUR_TOLERANCE;
+    let agrees = above_neighbours(row, rate)?.abs() <= NEIGHBOUR_TOLERANCE;
     rate.neighbours_plain.filter(|_| !agrees)
 }
 
@@ -1564,6 +1596,44 @@ pub(super) mod tests {
             let warning = warning.expect("nothing measures the bend");
             assert!(warning.contains("no bend"), "{warning}");
         }
+    }
+
+    /// The orbits below the crossover give 3.0 for the plain rate, and the bend moves
+    /// it by -2. The uniform rate moves by what is left of that in these orbits.
+    #[test]
+    fn a_uniform_rate_moves_by_what_its_own_orbits_have_of_the_bend() {
+        let moved = |plain: f64, own_orbit: bool| {
+            let mut row = row(plain, plain);
+            row.bend = None;
+            row.straightening = Some(StraighteningSummary {
+                shift: Some(-2.0),
+                ..StraighteningSummary::default()
+            });
+            row.uniform = Some(UniformSummary {
+                above_neighbours: (!own_orbit).then_some(plain - 3.0),
+                ..UniformSummary::default()
+            });
+            or_straightened(&row, best(Formula::Uniform, 2.5))
+        };
+        for (plain, own_orbit, shift) in [
+            (2.9, false, -2.0),
+            (3.0, false, -2.0),
+            (3.0, true, -2.0),
+            (4.2, false, -0.8),
+            (4.2, true, -2.0),
+        ] {
+            let rate = moved(plain, own_orbit);
+            assert_eq!(rate.formula, Formula::UniformBendIntegrated);
+            assert!((rate.ln_kappa - 2.5 - shift).abs() < 1.0e-12, "{plain}");
+            assert!((rate.bar.expect("bar") - 0.1 + shift).abs() < 1.0e-12);
+        }
+        let none = moved(5.5, false);
+        assert_eq!((none.formula, none.ln_kappa), (Formula::Uniform, 2.5));
+        assert_eq!(none.bar, Some(0.1));
+
+        // On both sides of the distance at which the plain rate counts as wrong.
+        let sides = [-1.0e-6, 1.0e-6].map(|by| moved(3.0 + NEIGHBOUR_TOLERANCE + by, false));
+        assert!((sides[1].ln_kappa - sides[0].ln_kappa).abs() < 3.0e-6);
     }
 
     #[test]

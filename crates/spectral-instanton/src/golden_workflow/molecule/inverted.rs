@@ -1,0 +1,322 @@
+//! The rate of an inverted crossing between the engines of a molecule.
+//!
+//! The time of the hop is negative on the product there, and an instanton between real geometries
+//! can miss the rate by far where the reactant softens towards the crossing. So the row has the
+//! integral over real time, on the surfaces that [`FittedSurfaces`] fits around the minimum.
+
+use serde::Serialize;
+
+use super::*;
+use crate::golden_workflow::fitted_surfaces::{
+    Curvature, Engine, FittedRate, FittedSurfaces, DIFFERENCED, MOST_MODES,
+};
+use crate::golden_workflow::diabatic::APPROXIMATE;
+use crate::golden_workflow::real_time::Unsure;
+use crate::golden_workflow::{refused, TimeIntegralRecord};
+
+/// Smallest noise of a component of a force that is told apart from none, in hartree/bohr.
+const LEAST_NOISE: f64 = 1e-9;
+
+/// The fit of the surfaces of an engine that an integral over real time runs on.
+#[derive(Clone, Debug, Serialize)]
+pub struct SurfaceFitRecord {
+    /// Gradients that the fit has besides those for the two Hessians at the minimum, with those of
+    /// the rows before.
+    pub gradients: usize,
+    /// Standard deviation of `ln k` by what the fit leaves open.
+    pub ln_deviation: f64,
+    /// Distance of the last gradients from what the fit had predicted, over its expected size.
+    pub miss: f64,
+    /// Part of `ln_rate_error` that the fit sets: twice the deviation, times the miss where that
+    /// is above 1.
+    pub ln_error: f64,
+}
+
+/// The fit with the coordinates that it has.
+pub(super) struct FittedMolecule {
+    surfaces: FittedSurfaces,
+    /// Row-major displacements of the coordinates, one column for the zero-point width of each
+    /// vibration.
+    widths: Vec<f64>,
+}
+
+/// The engines at displacements from the minimum of the reactant.
+struct Displaced<'a> {
+    engines: &'a Engines,
+    minimum: &'a [f64],
+    widths: &'a [f64],
+}
+
+fn displaced(minimum: &[f64], widths: &[f64], along: &[f64]) -> Vec<f64> {
+    let rows = widths.chunks_exact(along.len());
+    minimum
+        .iter()
+        .zip(rows)
+        .map(|(x, row)| x + repro_dot(row, along))
+        .collect()
+}
+
+/// `a^T widths` for each column of the widths.
+fn in_widths(a: &[f64], widths: &[f64]) -> Vec<f64> {
+    let mut found = vec![0.0; widths.len() / a.len()];
+    for (value, row) in a.iter().zip(widths.chunks_exact(found.len())) {
+        found
+            .iter_mut()
+            .zip(row)
+            .for_each(|(sum, width)| *sum += value * width);
+    }
+    found
+}
+
+impl Engine for Displaced<'_> {
+    fn at(&mut self, state: usize, along: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        let x = displaced(self.minimum, self.widths, along);
+        let (energy, gradient) = self.engines.states[state].borrow_mut().one(&x)?;
+        Ok((
+            energy - self.engines.zero,
+            in_widths(&gradient, self.widths),
+        ))
+    }
+}
+
+impl Engines {
+    /// Noise of a component of a force.
+    fn force_noise(&self) -> f64 {
+        let Ok(Some(noise)) = &self.noise else {
+            return GRADIENT_ERROR;
+        };
+        let columns = noise.path.iter().flat_map(|own| own.columns.concat());
+        let entries: Vec<f64> = columns.collect();
+        let size = blue_norm2(&entries) / (entries.len() as f64).sqrt();
+        // A column is a central difference of two forces.
+        (size * 2.0_f64.sqrt() * FOUR_CALL_STEP_BOHR).max(LEAST_NOISE)
+    }
+}
+
+impl FittedMolecule {
+    fn new(molecule: &Molecule, engines: &Engines, masses: &[f64]) -> Result<Self, SiError> {
+        let State {
+            gradient, hessian, ..
+        } = &molecule.reactant;
+        let split = RigidSplit::new(&molecule.minimum, masses, true)?;
+        let n = masses.len() - split.modes;
+        let weighted = row_major(&split.reduce(&mass_weighted(hessian, masses)?));
+        let (curvatures, vectors) = linalg::eigh(&weighted, n)?;
+        if !curvatures.iter().all(|curvature| *curvature > 0.0) {
+            return Err(SiError::value("the reactant is not at a minimum"));
+        }
+        let frequencies: Vec<f64> = curvatures.iter().map(|value| value.sqrt()).collect();
+        let mut widths = vec![0.0; masses.len() * n];
+        for (row, (own, mass)) in widths.chunks_exact_mut(n).zip(masses).enumerate() {
+            for (mode, width) in own.iter_mut().enumerate() {
+                let along = (0..n).map(|k| split.internal[[row, k]] * vectors[k * n + mode]);
+                *width = along.sum::<f64>() / (2.0 * frequencies[mode] * mass).sqrt();
+            }
+        }
+        let column =
+            |mode: usize| -> Vec<f64> { widths.iter().skip(mode).step_by(n).copied().collect() };
+        let lengths = (0..n).map(|mode| blue_norm2(&column(mode))).collect();
+        let noise = engines.force_noise();
+        let columns = (0..n).map(|mode| {
+            let rows = hessian.chunks_exact(masses.len());
+            let along = column(mode);
+            let product: Vec<f64> = rows.map(|row| repro_dot(row, &along)).collect();
+            in_widths(&product, &widths)
+        });
+        let curvature = Curvature {
+            hessian: columns.collect::<Vec<_>>().concat(),
+            noise: DIFFERENCED * noise / FOUR_CALL_STEP_BOHR,
+        };
+        let mut surfaces = FittedSurfaces::new(frequencies, lengths, noise);
+        let mut displaced = Displaced {
+            engines,
+            minimum: &molecule.minimum,
+            widths: &widths,
+        };
+        let reactant = (0.0, in_widths(gradient, &widths), curvature);
+        surfaces.start(&mut displaced, reactant)?;
+        Ok(Self { surfaces, widths })
+    }
+}
+
+/// What the row of an inverted crossing has in place of the instanton.
+pub(super) struct InvertedRate {
+    pub log: f64,
+    pub error: Option<f64>,
+    /// Why the rate is approximate, besides its error.
+    pub doubt: Option<String>,
+    pub record: TimeIntegralRecord,
+}
+
+impl Molecule {
+    /// Whether the rate comes from an integral over real time: every crossing is inverted and the
+    /// only one of its kind, and the surfaces are engines with a constant coupling and few enough
+    /// vibrations. A product that bends down at the crossing point and is held further out has its
+    /// rate from the instanton, see [`Channel::is_held_beyond_a_bend`].
+    pub(super) fn has_time_integral(&self, channels: &[Channel<'_>], cost: &mut Cost) -> bool {
+        let engines = self.engines.as_ref();
+        let inverted = |channel: &Channel<'_>| {
+            channel.kind.count == 1 && start_share(channel.normal().1) > 1.0
+        };
+        engines.is_some_and(|engines| engines.coupling.is_none())
+            && self.modes() <= MOST_MODES
+            && channels.len() == 1
+            && channels.iter().all(inverted)
+            && !(channels.iter()).any(|channel| channel.is_held_beyond_a_bend(cost))
+    }
+
+    /// The integral over real time on fitted surfaces. `None` where it is not the way to the rate,
+    /// or where no contour lets the correlation function decay, as for a product that is bound.
+    pub(super) fn inverted_rate(
+        &self,
+        channels: &[Channel<'_>],
+        beta: f64,
+        coupling: f64,
+        cost: &mut Cost,
+    ) -> Option<Result<InvertedRate, Unsure>> {
+        let engines = self.engines.as_ref()?;
+        if !self.has_time_integral(channels, cost) {
+            return None;
+        }
+        self.fitted_rate(engines, beta, coupling).transpose()
+    }
+
+    fn fitted_rate(
+        &self,
+        engines: &Engines,
+        beta: f64,
+        coupling: f64,
+    ) -> Result<Option<InvertedRate>, Unsure> {
+        let masses = coordinate_masses(&self.masses_amu);
+        let mut known = engines.fit.borrow_mut();
+        let fit = match &mut *known {
+            Some(fit) => fit,
+            empty => empty.insert(FittedMolecule::new(self, engines, &masses)?),
+        };
+        let mut displaced_engines = Displaced {
+            engines,
+            minimum: &self.minimum,
+            widths: &fit.widths,
+        };
+        let per_second = ln_certified(AU_TIME_S);
+        let found = fit.surfaces.rate(&mut displaced_engines, beta, coupling);
+        let Some(found) = found.map_err(|unsure| unsure.less(per_second))? else {
+            return Ok(None);
+        };
+        let hop = displaced(&self.minimum, &fit.widths, &found.hop);
+        let turned = self.turned(&hop, &masses)?;
+        let FittedRate {
+            integral,
+            spread,
+            miss,
+            log_partition,
+            ..
+        } = &found;
+        // An instanton on the engines would take many thousand calls, so none checks the rate.
+        let taken = integral.next_to(None);
+        let more = found.fit_error() + turned.abs() + self.minimum_error(beta)?;
+        let unit = log_partition + per_second - turned;
+        let record = TimeIntegralRecord {
+            hop_bohr: Some(hop),
+            surface_fit: Some(SurfaceFitRecord {
+                gradients: fit.surfaces.geometries(),
+                ln_deviation: *spread,
+                miss: *miss,
+                ln_error: found.fit_error(),
+            }),
+            ..TimeIntegralRecord::new(&Ok(integral.clone()), Some(unit), beta)
+        };
+        Ok(Some(InvertedRate {
+            log: taken.log - unit,
+            error: taken.error.map(|error| error + more),
+            doubt: integral.large.map(|_| {
+                "the next order in hbar is as large as the integral over real time, and no \
+                 instanton checks it"
+                    .to_string()
+            }),
+            record,
+        }))
+    }
+
+    /// The best contour of an integral that says nothing about its error, for a row without an
+    /// instanton.
+    pub(super) fn best_contour(unsure: &Unsure, beta: f64) -> Option<InvertedRate> {
+        let best = unsure.best()?;
+        Some(InvertedRate {
+            log: best.log,
+            error: best.error,
+            doubt: Some(format!(
+                "the rate is that of the integral over real time, because there is no instanton: {}",
+                unsure.reason
+            )),
+            record: TimeIntegralRecord::new(&Err(unsure.clone()), None, beta),
+        })
+    }
+
+    /// The row of a rate by [`Self::inverted_rate`].
+    pub(super) fn inverted_row(
+        &self,
+        found: InvertedRate,
+        classical_rate: Result<f64, SiError>,
+        started: Instant,
+        temperature: f64,
+        calls_before: Option<u64>,
+    ) -> GoldenRecord {
+        let calls = self.engine_calls_since(calls_before);
+        let rate = exp_certified(found.log);
+        let wide = (found.error)
+            .filter(|error| *error > ln_certified(APPROXIMATE))
+            .map(|error| {
+                let factor = exp_certified(error);
+                format!("the rate is approximate: its error bar is a factor of {factor:.1}")
+            });
+        let target_met = found.error.is_some() && wide.is_none();
+        let warning = joined([found.doubt, wide].into_iter().flatten());
+        GoldenRecord {
+            temperature_k: temperature,
+            status: if warning.is_some() {
+                "approximate"
+            } else {
+                "ok"
+            },
+            integral_over_leading: None,
+            correlation_return: None,
+            harmonic_ratio_to_exact: None,
+            ratio_to_classical: classical_rate.as_ref().ok().map(|other| rate / other),
+            exact_ratio_to_classical: None,
+            rate_per_s: Some(rate),
+            exact_rate_per_s: None,
+            classical_rate_per_s: classical_rate.as_ref().ok().copied(),
+            ln_rate: Some(found.log),
+            ln_rate_error: found.error,
+            target_met: Some(target_met),
+            noise_bar: None,
+            action: None,
+            product_time_fraction: None,
+            newton_steps: None,
+            gradients: calls.map(|calls| calls as usize),
+            hessians: None,
+            engine_calls: calls,
+            warning,
+            refusal: None,
+            exact_refusal: Some(no_exact_result().refusal()),
+            classical_refusal: classical_rate.as_ref().err().map(refused),
+            channels: None,
+            paths: None,
+            time_integral: Some(found.record),
+            reach: None,
+            wall_seconds: started.elapsed().as_secs_f64(),
+        }
+        .with_a_number()
+    }
+
+    /// Logarithm of the partition function of the rotation at the hop over that at the minimum.
+    fn turned(&self, hop: &[f64], masses: &[f64]) -> Result<f64, SiError> {
+        let [hop, minimum] = [hop, &self.minimum[..]].map(|x| RigidSplit::new(x, masses, true));
+        let (hop, minimum) = (hop?, minimum?);
+        Ok(match hop.modes == minimum.modes {
+            true => 0.5 * (hop.log_det - minimum.log_det),
+            false => 0.0,
+        })
+    }
+}

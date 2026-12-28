@@ -62,6 +62,16 @@ const MAX_MOVES: usize = 10;
 /// Change of a sample for the derivative of the result by it.
 const SAMPLE_STEP: f64 = 1e-5;
 const BISECTIONS: usize = 60;
+/// Standard errors above which a value is not one of the errors of the samples.
+const CERTAIN: f64 = 3.0;
+/// Standard errors that are added to what steepest descent leaves.
+const ADDED: f64 = 2.0;
+/// Lowest degree of the polynomial through the distance to a similar `ln F`.
+const DISTANCE_DEGREE: usize = 3;
+/// Highest degree that the next order and its change take.
+const HIGHEST_DEGREE: usize = SMOOTH_DEGREE + 1;
+/// Distance in `ln beta` within which this distance is taken to be a smooth function.
+const SMOOTH_WIDTH: f64 = 0.5;
 
 /// `ln F` at one temperature.
 #[derive(Clone, Copy, Debug)]
@@ -121,8 +131,30 @@ impl Interval {
 
     /// `beta` of the sample `j`.
     fn place(&self, j: usize) -> f64 {
-        self.beta(cospi_certified(j as f64 / INTERVALS as f64))
+        self.beta(node(j))
     }
+}
+
+/// What the errors of the samples leave of the orders after the leading one, see
+/// [`AtEnergy::without_noise`].
+#[derive(Clone, Copy, Debug)]
+pub struct WithoutNoise {
+    pub remainder: f64,
+    /// The parts of the next order and of [`AtEnergy::remainder`] that the errors cannot have
+    /// made.
+    pub certain_next_order: f64,
+    pub certain_remainder: f64,
+}
+
+/// The sample `j` as a part of the interval.
+fn node(j: usize) -> f64 {
+    cospi_certified(j as f64 / INTERVALS as f64)
+}
+
+/// [`AtEnergy::remainder`] from the next order and its change over the width of the energy.
+fn remainder([next_order, change]: [f64; 2]) -> f64 {
+    let change = change.abs();
+    next_order.max(0.0) + next_order * next_order + 0.5 * change * (1.0 + change)
 }
 
 impl AtEnergy {
@@ -176,6 +208,98 @@ impl AtEnergy {
             leading
         }
     }
+
+    /// The remainder when each sample has an independent error with the standard deviation
+    /// `sample`. It takes a fifth derivative, which enlarges these errors more than anything else
+    /// here, and [`Self::noise`] has them already.
+    ///
+    /// `similar` is the logarithm of a function like `F` without errors, at [`Self::betas`]. A
+    /// polynomial through the distance to it needs a lower degree than one through `ln F`, and
+    /// a low degree has little of the errors but leaves a part of the distance out. The remainder
+    /// is the smallest over the degrees with both added, and not below what the errors cannot
+    /// have made. Samples without errors have [`Self::remainder`].
+    ///
+    /// Each coefficient that a degree leaves out has the size that the smooth distance expects
+    /// from the last two that it keeps, as one of them can be zero by symmetry. Where the samples
+    /// show another size with certainty, it is the nearest one that they allow. So errors in the
+    /// samples seldom make the remainder smaller than it is without them. Without a finite
+    /// `similar` the errors stay as large as they are in the remainder of the samples.
+    pub fn without_noise(
+        &self,
+        sample: f64,
+        similar: [f64; INTERVALS + 1],
+    ) -> Option<WithoutNoise> {
+        let minimum = self.interpolant(&self.values, INTERVALS).minimum(1.0)?;
+        let orders = |values: &[f64]| {
+            [
+                self.interpolant(values, SMOOTH_DEGREE).next_order(minimum),
+                (self.interpolant(values, SMOOTH_DEGREE + 1)).next_order_change(minimum),
+            ]
+        };
+        let noise = |orders: &dyn Fn(&[f64]) -> [f64; 2]| -> Option<[f64; 2]> {
+            let slopes = by_samples(&self.values, &|values| Ok(orders(values))).ok()?;
+            let made = slopes.map(|slope| slope * sample);
+            made.iter().all(|made| made.is_finite()).then_some(made)
+        };
+        let largest = |[next_order, change]: [f64; 2], error: [f64; 2]| {
+            let ends = [-error[0], error[0]]
+                .map(|by| remainder([next_order + by, change.abs() + error[1]]));
+            ends[0].max(ends[1])
+        };
+        let own = orders(&self.values);
+        let made = noise(&orders)?;
+        let certain = [0, 1].map(|k| {
+            let by_errors = CERTAIN * made[k];
+            own[k] - own[k].clamp(-by_errors, by_errors)
+        });
+        let rebuilt = |series: &[f64]| -> Vec<f64> {
+            (0..=INTERVALS)
+                .map(|j| similar[j] + comp_clenshaw(series, node(j)).0)
+                .collect()
+        };
+        let series = |values: &[f64], degree: usize| {
+            let distance: Vec<f64> = values.iter().zip(similar).map(|(a, b)| a - b).collect();
+            chebyshev(&distance, degree)
+        };
+        let whole = series(&self.values, HIGHEST_DEGREE);
+        // Size of a coefficient of a smooth function as a part of the one before it.
+        let decay = self.interval.half_width / (2.0 * SMOOTH_WIDTH);
+        let mut smallest = largest(own, made.map(|made| ADDED * made));
+        let known = whole.iter().all(|coefficient| coefficient.is_finite());
+        for degree in (DISTANCE_DEGREE..=HIGHEST_DEGREE).filter(|_| known) {
+            let near = |values: &[f64]| orders(&rebuilt(&series(values, degree)));
+            let found = near(&self.values);
+            let mut error = noise(&near)?.map(|made| ADDED * made);
+            let mut expected = whole[degree].abs().max(decay * whole[degree - 1].abs());
+            for left in degree + 1..=HIGHEST_DEGREE {
+                expected *= decay;
+                let made = CERTAIN * sample * coefficient_noise(left);
+                let seen = whole[left].abs();
+                let size = expected.clamp((seen - made).max(0.0), seen + made);
+                let mut with = whole[..=degree].to_vec();
+                with.resize(left + 1, 0.0);
+                let ends = [-size, size].map(|end| {
+                    with[left] = end;
+                    orders(&rebuilt(&with))
+                });
+                for k in [0, 1] {
+                    let ends = ends.map(|orders| (orders[k] - found[k]).abs());
+                    error[k] += ends[0].max(ends[1]);
+                }
+            }
+            smallest = smallest.min(largest(found, error));
+        }
+        let certain_remainder = remainder(certain);
+        smallest.is_finite().then_some(WithoutNoise {
+            remainder: smallest.max(certain_remainder),
+            certain_next_order: certain[0],
+            certain_remainder,
+        })
+    }
+
+    fn interpolant(&self, values: &[f64], degree: usize) -> Interpolant {
+        Interpolant::new(self.interval, self.energy, values, degree)
+    }
 }
 
 /// `W` over an interval in `u = ln beta`, with the Chebyshev series of `ln F + beta E_0` and of its
@@ -202,13 +326,6 @@ impl Interpolant {
         let values: Vec<f64> = (values.iter().enumerate())
             .map(|(j, value)| value + lowest * interval.place(j * (INTERVALS / n)))
             .collect();
-        let end = |j: usize| if j == 0 || j == n { 0.5 } else { 1.0 };
-        let coefficient = |k: usize| {
-            let terms: Vec<f64> = (0..=n)
-                .map(|j| end(j) * values[j] * cospi_certified((j * k) as f64 / n as f64))
-                .collect();
-            2.0 * end(k) / n as f64 * repro_sum(&terms)
-        };
         let derivative = |series: &[f64]| {
             let mut slope = vec![0.0; series.len() + 1];
             for k in (1..series.len()).rev() {
@@ -218,7 +335,7 @@ impl Interpolant {
             slope.truncate(series.len());
             slope
         };
-        let value: Vec<f64> = (0..=n.min(degree)).map(coefficient).collect();
+        let value = chebyshev(&values, degree);
         let first = derivative(&value);
         let second = derivative(&first);
         let third = derivative(&second);
@@ -294,11 +411,12 @@ impl Interpolant {
         (d2 - d1).max(0.0).sqrt() / self.interval.beta(t)
     }
 
-    /// Change of the next order over the width of the energy in `F`, at the minimum `t`.
+    /// Change of the next order over the width of the energy in `F`, at the minimum `t`, with
+    /// its sign: the derivatives by the samples would be zero at the kink of its size.
     fn next_order_change(&self, t: f64) -> f64 {
         let [_, d1, d2, ..] = self.at(t);
         let [low, high] = [-1.0, 1.0].map(|side| self.next_order(t + side * SLOPE_STEP));
-        (high - low).abs() / (2.0 * SLOPE_STEP * self.interval.half_width * (d2 - d1).sqrt())
+        (high - low) / (2.0 * SLOPE_STEP * self.interval.half_width * (d2 - d1).sqrt())
     }
 
     /// The next order at the minimum `t`.
@@ -310,6 +428,20 @@ impl Interpolant {
         let fourth = d4 - 6.0 * d3 + 11.0 * d2 - 6.0 * d1;
         fourth / (8.0 * second * second) - 5.0 * third * third / (24.0 * second.powi(3))
     }
+}
+
+/// Coefficients of the Chebyshev polynomials up to `degree` from the values at the points
+/// `cos(j pi / n)`.
+fn chebyshev(values: &[f64], degree: usize) -> Vec<f64> {
+    let n = values.len() - 1;
+    let end = |j: usize| if j == 0 || j == n { 0.5 } else { 1.0 };
+    let coefficient = |k: usize| {
+        let terms: Vec<f64> = (0..=n)
+            .map(|j| end(j) * values[j] * cospi_certified((j * k) as f64 / n as f64))
+            .collect();
+        2.0 * end(k) / n as f64 * repro_sum(&terms)
+    };
+    (0..=n.min(degree)).map(coefficient).collect()
 }
 
 /// Standard error of the next order at `t` from errors of the samples that jump. The
@@ -349,6 +481,18 @@ fn by_sample_noise(interval: Interval, energy: f64, values: &[f64]) -> Result<[f
             Ok([leading, leading + smooth.next_order(t)])
         })
     })
+}
+
+/// Standard error of the Chebyshev coefficient `k` of the finest interpolation when each sample
+/// has an independent error with the standard deviation one.
+fn coefficient_noise(k: usize) -> f64 {
+    let terms: Vec<f64> = (0..=INTERVALS)
+        .map(|j| {
+            let end = if j % INTERVALS == 0 { 0.5 } else { 1.0 };
+            end * cospi_certified((j * k) as f64 / INTERVALS as f64)
+        })
+        .collect();
+    2.0 / INTERVALS as f64 * blue_norm2(&terms)
 }
 
 /// Standard errors of two results when each sample has an independent error with the standard
@@ -450,7 +594,7 @@ fn descend(
         spread: fine.spread(minimum),
         next_order,
         next_order_error: (higher - next_order).abs() + scatter,
-        remainder: next_order.max(0.0) + next_order * next_order + 0.5 * change * (1.0 + change),
+        remainder: remainder([next_order, change]),
         by_sample_noise: by_sample_noise(interval, energy, &values)?,
         samples: 0,
         energy,
@@ -700,6 +844,48 @@ mod tests {
     }
 
     /// Independent errors of the samples scatter the result as [`AtEnergy::noise`] says.
+    /// `beta^-6` times a factor that a similar function does not have. The noise makes the
+    /// remainder of the samples alone far too small in some of the runs.
+    #[test]
+    fn the_noise_of_the_samples_is_taken_out_of_the_remainder() {
+        let similar = |beta: f64| -6.0 * beta.ln();
+        let mut state = 1_u64;
+        let mut transform = |level: f64| {
+            let mut sample = |beta: f64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let uniform = (state >> 11) as f64 / (1_u64 << 53) as f64;
+                let factor = -0.6 * (1.0 + (beta / 3.0).powi(4)).ln();
+                Ok(ThermalLog {
+                    log: similar(beta) + factor + level * 12.0_f64.sqrt() * (uniform - 0.5),
+                    error: 0.0,
+                })
+            };
+            inverse_laplace_with_noise(2.0, 3.0, &mut sample, &|_| Some(level)).unwrap()
+        };
+        let taken =
+            |at: &AtEnergy, sample: f64| at.without_noise(sample, at.betas().map(similar)).unwrap();
+        let clean = transform(0.0);
+        assert_eq!(taken(&clean, 0.0).remainder, clean.remainder);
+        let sample = 3e-5;
+        let runs: Vec<_> = (0..200)
+            .map(|_| transform(sample))
+            .map(|at| [at.remainder, taken(&at, sample).remainder])
+            .collect();
+        let below = |limit: f64| {
+            let [own, taken] = [0, 1].map(|k| runs.iter().filter(|run| run[k] < limit).count());
+            (own, taken)
+        };
+        assert!(below(0.7 * clean.remainder).0 > 20);
+        let (_, smaller) = below(clean.remainder);
+        assert!(smaller <= 10, "{smaller}");
+        for [_, one] in runs {
+            assert!(one >= 0.7 * clean.remainder, "{one} {clean:?}");
+            assert!(one <= 3.0 * clean.remainder, "{one} {clean:?}");
+        }
+    }
+
     #[test]
     fn the_noise_of_the_samples_is_that_of_the_result() {
         // Small enough to leave the sign of the next order.
@@ -759,6 +945,9 @@ mod tests {
             assert_eq!((same.log, same.samples), (clean.log, clean.samples));
             assert_eq!(same.remainder, clean.remainder);
         }
+        // This noise is mostly in the slope of the next order.
+        assert_eq!(clean.interval.half_width, HALF_WIDTH);
+        assert_eq!(noisy(0.0, Some(1e-6)).interval.half_width, WIDE_HALF_WIDTH);
         let size = 1e-4;
         let covered = |got: AtEnergy| got.total_error() + got.remainder + 3.0 * got.noise(size);
         let mut largest = |told: Option<f64>| {

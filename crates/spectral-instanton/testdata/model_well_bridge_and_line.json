@@ -1,0 +1,41 @@
+{
+  "coordinates": ["x"],
+  "states": [
+    {
+      "name": "bound",
+      "energy_hartree": [
+        {"coefficient": 0.17, "powers": {"x": 2}},
+        {"coefficient": -0.17, "powers": {"x": 3}},
+        {"coefficient": 0.1, "powers": {"x": 4}}
+      ],
+      "minima_bohr": [[0.0]]
+    },
+    {
+      "name": "ion pair",
+      "energy_hartree": [
+        {"coefficient": 0.0567},
+        {"coefficient": -0.084, "powers": {"x": 1}},
+        {"coefficient": 0.12, "powers": {"x": 2}}
+      ]
+    },
+    {
+      "name": "repulsive",
+      "energy_hartree": [
+        {"coefficient": 0.0575},
+        {"coefficient": -0.06, "powers": {"x": 1}}
+      ]
+    }
+  ],
+  "couplings": [
+    {
+      "between": ["bound", "ion pair"],
+      "energy_hartree": [{"coefficient": 5e-4}],
+      "crossings_bohr": [[1.0]]
+    },
+    {
+      "between": ["ion pair", "repulsive"],
+      "energy_hartree": [{"coefficient": 8e-4}],
+      "crossings_bohr": [[0.1]]
+    }
+  ]
+}

@@ -16,6 +16,8 @@ use crate::anharmonic::{generators, path_sum, Generator, Held, Path, PathSetting
 use crate::cbe::saddle_modes;
 use crate::cold::cold_ln_kappa_with_orbit;
 use crate::held::{FreeCoordinates, FreeSurface};
+use crate::interpolated::interpolated_with_orbit;
+use crate::orbit_hessians::Missed;
 use crate::orbit_energy::{Sample, Table, Terms, Top, COLDEST, LEAST_ORBITS, ORBITS, TOPS};
 use crate::rotation::Turn;
 use crate::step_error::Orbit;
@@ -510,6 +512,20 @@ impl Rigid {
         options: &impl Fn() -> ColdOptions<'static>,
     ) -> Result<(Sample, PathSum, f64), SiError> {
         let beta = ratio * self.beta_c;
+        // The Hessians of the determinant are as smooth along the path as the
+        // derivatives of the sum.
+        let mut between = None;
+        let interpolated = interpolated_with_orbit(
+            pes,
+            system,
+            beta,
+            options(),
+            Missed::Searched,
+            |coeff, k_count, map| {
+                between = Some(Orbit::new(coeff, k_count, map));
+                Ok(())
+            },
+        );
         let mut orbit = None;
         let mut solve = |options: ColdOptions<'_>| {
             cold_ln_kappa_with_orbit(pes, system, beta, options, |coeff, k_count, map| {
@@ -517,7 +533,11 @@ impl Rigid {
                 Ok(())
             })
         };
-        let rate = solve(options()).or_else(|_| {
+        let rate = match interpolated {
+            Ok(found) => Ok(found.rate),
+            Err(_) => solve(options()),
+        }
+        .or_else(|_| {
             solve(ColdOptions {
                 certify: CertifyOptions {
                     strict: true,
@@ -526,7 +546,9 @@ impl Rigid {
                 ..options()
             })
         })?;
-        let orbit = orbit.ok_or_else(|| SiError::runtime("the rate has no orbit"))?;
+        let orbit = orbit
+            .or(between)
+            .ok_or_else(|| SiError::runtime("the rate has no orbit"))?;
         let path = Path::Orbit {
             orbit: &orbit,
             held: Held::Nothing,
@@ -657,6 +679,25 @@ pub(super) fn attach<P: Pes + Send>(
             sums.push((beta, terms.clone()));
             terms
         });
+    }
+}
+
+impl AnharmonicSummary {
+    /// Take the corrected value out of a rate that keeps only energies above the
+    /// lowest level of the reactants. Returns the size of the correction.
+    pub(super) fn leave_out(&mut self) -> Option<f64> {
+        let correction = self.correction?;
+        self.ln_kappa = None;
+        self.ln_kappa_bar = None;
+        let cut = "the recommended rate keeps only energies from the lowest level of the reactants \
+                   up, and the first order belongs to a rate with the energies below it. So there is \
+                   no corrected rate, and the bar of the recommended one contains the size of the \
+                   correction";
+        self.warning = Some(match self.warning.take() {
+            Some(other) => format!("{other}. Also, {cut}"),
+            None => cut.to_string(),
+        });
+        Some(correction.abs())
     }
 }
 

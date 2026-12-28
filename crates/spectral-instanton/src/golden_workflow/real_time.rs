@@ -33,7 +33,7 @@
 //! error comes from the next order and from the distance between the two.
 //!
 //! The path is complex, so the surfaces have to be known at complex coordinates, as polynomials
-//! are.
+//! are. An engine is not, and [`super::fitted_surfaces`] puts a polynomial in its place.
 //!
 //! The path is symmetric about its turning points, so half of each time is enough. The action
 //! is a sum over Gauss--Lobatto elements on a line of complex time. Eliminating them one by one
@@ -44,6 +44,7 @@
 //! ```
 
 use std::f64::consts::PI;
+use std::ops::Range;
 
 use faer::linalg::solvers::Solve;
 use faer::{c64, Mat};
@@ -52,7 +53,7 @@ use rgsafemath_core::{exp_certified, ln_certified};
 use serde::Serialize;
 
 use crate::diabatic_states::Polynomial;
-use super::refused;
+use super::{refused, SurfaceFitRecord};
 use crate::error::SiError;
 use crate::quad::gauss_lobatto_rule;
 use crate::workflow::Refusal;
@@ -83,7 +84,7 @@ const MOST_TIMES: usize = 1500;
 /// Size of `C` over its value at the start where the integral ends, relative to the integral.
 const DECAYED: f64 = 1e-6;
 /// Change of the integral with every second time only. That with all times is much better.
-const SUMMED: f64 = 1e-3;
+pub(super) const SUMMED: f64 = 1e-3;
 /// Largest `|C|` on a straight line over that at its start. It is one for the exact `C`.
 const BOUND: f64 = 2.0;
 /// Change of `ln (k Z)` on finer elements that is accepted.
@@ -95,6 +96,9 @@ const SEARCH_STEP: f64 = 0.0025;
 const AXIS_END: f64 = 2.0;
 /// Starts of the straight lines, relative to the first minimum or the first concave part.
 const STARTS: [f64; 3] = [0.25, 0.5, 0.75];
+/// The same for an upper limit of the rate, and the largest next order of `|C|` for it.
+const LIMIT_STARTS: [f64; 6] = [0.05, 0.1, 0.2, 0.35, 0.5, 0.75];
+const LIMIT_ORDER: f64 = 0.5;
 /// Step of `sqrt(ln C_0 - ln C)` on a curve, and the number of steps.
 const FALL_STEP: f64 = 0.25;
 const FALL_STEPS: usize = 15;
@@ -106,6 +110,10 @@ const CANCELS: f64 = 0.02;
 const ALONE: f64 = 0.05;
 /// Share in the mean above which finer elements have to confirm a contour.
 const SMALL_SHARE: f64 = 0.01;
+/// Difference of `ln k` between line and curve from which their shares follow fitted surfaces, and
+/// the product of the shares below which no such surface makes the smaller one count.
+const FOLLOWED_DIFFERENCE: f64 = 0.05;
+const FOLLOWED_SHARES: f64 = 1e-4;
 /// `int |C q| dt` over the integral of the contour that is taken above which the next order is as
 /// large as the leading one. The error then has to hold every contour and the instanton.
 const LARGE: f64 = 1.0;
@@ -114,7 +122,7 @@ const USELESS: f64 = 5.0;
 /// The same up to which the error of an instanton still has to hold the contour.
 const FARTHEST: f64 = 100.0;
 /// Factor that holds the instanton rate in 99.5 % of 3468 rows of models with an inverted crossing.
-const INSTANTON: f64 = 5.0;
+pub(super) const INSTANTON: f64 = 5.0;
 /// The same above which the instanton has the better rate.
 const RIVAL: f64 = 1.5;
 /// Green's function between two nodes, relative to the largest one, below which it is left out.
@@ -124,6 +132,36 @@ const FAR: f64 = 1e-3;
 const MOST_UNKNOWNS: usize = 1200;
 
 type Matrix = Mat<c64>;
+
+/// A surface or a coupling that is known at complex coordinates.
+pub(super) trait ComplexSurface: Sync {
+    /// The derivatives of each of these `orders` at `x`, each as a full row-major tensor.
+    fn derivatives(&self, x: &[c64], orders: Range<usize>) -> Vec<Vec<c64>>;
+}
+
+impl ComplexSurface for Polynomial {
+    fn derivatives(&self, x: &[c64], orders: Range<usize>) -> Vec<Vec<c64>> {
+        let d = x.len();
+        let tensor = |order: usize| {
+            let mut entries: Vec<c64> = Vec::with_capacity(d.pow(order as u32));
+            for place in 0..d.pow(order as u32) {
+                let mut by: Vec<usize> = (0..order as u32)
+                    .rev()
+                    .map(|k| place / d.pow(k) % d)
+                    .collect();
+                by.sort_unstable();
+                // The same derivative with the coordinates in order comes first.
+                let first = by.iter().fold(0, |sum, k| sum * d + k);
+                entries.push(match entries.get(first) {
+                    Some(known) => *known,
+                    None => self.complex(x, &by),
+                });
+            }
+            entries
+        };
+        orders.map(tensor).collect()
+    }
+}
 
 fn zero() -> c64 {
     c64::new(0.0, 0.0)
@@ -292,10 +330,33 @@ pub struct TimeIntegralRecord {
     pub start_time_fraction: Option<f64>,
     /// Mean geometry of the hop.
     pub hop_bohr: Option<Vec<f64>>,
+    /// The fit of the surfaces of a molecule with engines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface_fit: Option<SurfaceFitRecord>,
     pub refusal: Option<Refusal>,
+    /// The well of the integral, for a reactant with several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_bohr: Option<Vec<f64>>,
+    /// `ln` of the largest rate that this well can add, where its integral fails and it counts in
+    /// the error only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_rate_limit: Option<f64>,
+    /// The integrals of the wells that add less.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_wells: Vec<TimeIntegralRecord>,
 }
 
 impl TimeIntegralRecord {
+    /// Takes the rates out of a row that is refused after the integral was found.
+    pub(super) fn refuse(&mut self, refusal: &Refusal) {
+        self.rate_per_s = None;
+        self.leading_rate_per_s = None;
+        self.refusal.get_or_insert_with(|| refusal.clone());
+        for well in &mut self.other_wells {
+            well.refuse(refusal);
+        }
+    }
+
     /// `log_unit` is `ln Z` and that of the unit of time.
     pub(super) fn new(
         found: &Result<TimeIntegral, Unsure>,
@@ -317,7 +378,11 @@ impl TimeIntegralRecord {
             ln_error: own.map(TimeIntegral::error),
             start_time_fraction: own.map(|own| own.start / beta),
             hop_bohr: own.map(|own| own.hop.clone()),
+            surface_fit: None,
             refusal: found.as_ref().err().map(|unsure| refused(&unsure.reason)),
+            minimum_bohr: None,
+            ln_rate_limit: None,
+            other_wells: Vec::new(),
         }
     }
 }
@@ -347,6 +412,10 @@ pub(super) struct TimeIntegral {
     pub large: Option<[f64; 2]>,
     /// Every how many points of the contour the sum has.
     skip: usize,
+    /// For surfaces that are fitted.
+    pub followed: Followed,
+    /// For the same: how `ln (k Z)` changes with the surfaces at the leading order.
+    pub nodes: Vec<Node>,
 }
 
 /// Why no contour gives a rate with an error.
@@ -365,6 +434,15 @@ impl Unsure {
     pub fn error(&self, log: f64) -> f64 {
         let away = self.near.iter().map(|near| (near - log).abs());
         ln_certified(INSTANTON) + away.fold(0.0, f64::max)
+    }
+
+    /// The same for rates that are smaller by `log`.
+    pub fn less(mut self, log: f64) -> Self {
+        if let Some([own, _]) = &mut self.best {
+            *own -= log;
+        }
+        self.near.iter_mut().for_each(|near| *near -= log);
+        self
     }
 
     /// The best contour in place of an instanton. Without an error when its next order is too large.
@@ -393,6 +471,28 @@ pub(super) struct Taken {
     pub error: Option<f64>,
     /// That it is the rate of the instanton.
     pub of_path: bool,
+}
+
+/// The contours that `ln (k Z)` is the mean of. They are the same function of the surfaces for all
+/// surfaces next to those that they were chosen on.
+#[derive(Clone, Debug)]
+pub(super) struct Followed {
+    /// The share of each contour, and every how many of its points the sum has.
+    contours: Vec<(f64, Contour, usize)>,
+    /// What a contour with a very small share adds to the mean.
+    rest: f64,
+    /// Whether a line and a curve give different rates, so that their shares have to follow the
+    /// surfaces too.
+    shares_vary: bool,
+}
+
+/// A node of a path of the integral.
+#[derive(Clone, Debug)]
+pub(super) struct Node {
+    pub state: usize,
+    /// `ln (k Z)` changes by the real part of this times the change of the surface at `x`.
+    pub weight: c64,
+    pub x: Vec<c64>,
 }
 
 /// Share of the curve in the mean of `ln (k Z)`, next to the best straight line.
@@ -496,6 +596,13 @@ impl Chosen {
     }
 }
 
+impl Followed {
+    /// Whether the shares follow the surfaces for both or for none.
+    pub fn is_followed_like(&self, other: &Self) -> bool {
+        self.shares_vary == other.shares_vary
+    }
+}
+
 impl TimeIntegral {
     /// The mean of `ln (k Z)`, with `share` for the curve.
     fn mean(line: &Self, curve: &Self, share: f64) -> Self {
@@ -504,23 +611,76 @@ impl TimeIntegral {
         let [of_line, of_curve] = [line, curve].map(Self::log_rate_times_z);
         let more = mean(of_line, of_curve) - log;
         let hops = line.hop.iter().zip(&curve.hop);
+        let difference = (of_line - of_curve).abs();
+        let shares_vary =
+            difference > FOLLOWED_DIFFERENCE && share * (1.0 - share) > FOLLOWED_SHARES;
+        let counted = [(1.0 - share, line), (share, curve)];
+        let counted = counted
+            .iter()
+            .filter(|(share, _)| shares_vary || *share > SMALL_SHARE);
+        let all: f64 = counted.clone().map(|(share, _)| share).sum();
+        let counted = counted.map(|(share, own)| (share / all, *own));
+        let contours = counted.clone().flat_map(|(share, own)| {
+            let contours = own.followed.contours.iter();
+            contours.map(move |(part, contour, skip)| (share * part, *contour, *skip))
+        });
+        let contours = contours.collect();
+        let (most, nodes) = Self::joined(counted);
         Self {
             log,
+            followed: Followed {
+                contours,
+                rest: log - most,
+                shares_vary,
+            },
+            nodes,
             start: mean(line.start, curve.start),
             hop: hops.map(|(line, curve)| mean(*line, *curve)).collect(),
             next_order: more.abs().exp_m1().copysign(more),
             size: mean(line.size.min(1.0), curve.size),
             cancels: mean(line.cancels, curve.cancels),
-            difference: (of_line - of_curve).abs(),
+            difference,
             share: Some(share),
             large: None,
             skip: line.skip,
         }
     }
 
+    /// `ln (k Z)` at the leading order and the nodes of the mean with these shares.
+    fn joined<'b>(parts: impl Iterator<Item = (f64, &'b Self)>) -> (f64, Vec<Node>) {
+        let (mut log, mut nodes) = (0.0, Vec::new());
+        for (share, own) in parts {
+            log += share * own.log;
+            nodes.extend(own.nodes.iter().map(|node| Node {
+                weight: node.weight * share,
+                ..node.clone()
+            }));
+        }
+        (log, nodes)
+    }
+
     /// About zero on a curve whose next order is negative everywhere and on which nothing cancels.
     fn excess(&self) -> f64 {
         self.size + self.next_order + 1.6 * ln_certified(self.cancels)
+    }
+
+    /// `ln (k Z)` that draws of fitted surfaces change: the leading order, and with shares that vary
+    /// the next one too, because the shares belong to both.
+    pub fn followed_log(&self) -> f64 {
+        match self.followed.shares_vary {
+            true => self.log_rate_times_z(),
+            false => self.log,
+        }
+    }
+
+    /// This integral as one that says nothing about its error.
+    pub fn unsure(&self, reason: &str) -> Unsure {
+        let own = self.log_rate_times_z();
+        Unsure {
+            reason: SiError::runtime(reason),
+            best: Some([own, self.size]).filter(|[own, _]| own.is_finite()),
+            near: vec![own],
+        }
     }
 
     /// `ln (k Z)` with the next order.
@@ -604,8 +764,8 @@ impl Contour {
 }
 
 pub(super) struct RealTime<'a> {
-    states: [&'a Polynomial; 2],
-    coupling: &'a Polynomial,
+    states: [&'a dyn ComplexSurface; 2],
+    coupling: &'a dyn ComplexSurface,
     masses: &'a [f64],
     minimum: &'a [f64],
     beta: f64,
@@ -629,15 +789,15 @@ impl From<SiError> for Failure {
 
 impl<'a> RealTime<'a> {
     pub fn new(
-        states: &'a [Polynomial; 2],
-        coupling: &'a Polynomial,
+        states: &'a [impl ComplexSurface; 2],
+        coupling: &'a impl ComplexSurface,
         masses: &'a [f64],
         minimum: &'a [f64],
         beta: f64,
         fastest: f64,
     ) -> Result<Self, SiError> {
         Ok(Self {
-            states: states.each_ref(),
+            states: states.each_ref().map(|state| state as &dyn ComplexSurface),
             coupling,
             masses,
             minimum,
@@ -692,16 +852,12 @@ impl<'a> RealTime<'a> {
         for i in 0..n {
             let weight = h * (0.5 * self.element.weights[i]);
             let point = &x[i * d..(i + 1) * d];
-            let state = self.states[side];
-            action += weight * state.complex(point, &[]);
+            let own = self.states[side].derivatives(point, 0..3);
+            action += weight * own[0][0];
             for a in 0..d {
-                gradient[i * d + a] += weight * state.complex(point, &[a]);
-                for b in 0..=a {
-                    let value = weight * state.complex(point, &[a, b]);
-                    matrix[(i * d + a, i * d + b)] += value;
-                    if a != b {
-                        matrix[(i * d + b, i * d + a)] += value;
-                    }
+                gradient[i * d + a] += weight * own[1][a];
+                for b in 0..d {
+                    matrix[(i * d + a, i * d + b)] += weight * own[2][a * d + b];
                 }
             }
         }
@@ -903,7 +1059,7 @@ impl<'a> RealTime<'a> {
 
     /// `ln C`.
     fn log(&self, path: &Path) -> c64 {
-        let coupling = self.coupling.complex(self.hop(path), &[]);
+        let coupling = self.coupling.derivatives(self.hop(path), 0..1)[0][0];
         path.log_factor * 0.5 - path.action + (coupling * coupling).ln()
     }
 
@@ -961,6 +1117,26 @@ impl<'a> RealTime<'a> {
                 near: Vec::new(),
             });
         }
+    }
+
+    /// Upper limit of `ln (k Z)`, for a well whose integral has no error.
+    ///
+    /// The exact `|C|` on a straight line is nowhere larger than at its start, and its integral is an
+    /// upper limit of the rate. Close to time zero the leading order of `C` is good enough for it
+    /// where the one at the end of the axis is not. `None` when no line has a small next order.
+    pub fn limit(&self) -> Option<f64> {
+        let logs = self.contours().ok()?;
+        let first = logs.iter().find_map(|contour| match contour {
+            Contour::Straight(start) => Some(start / STARTS[0]),
+            Contour::Falling { .. } => None,
+        })?;
+        let lines = LIMIT_STARTS.map(|share| Contour::Straight(share * first));
+        let limits = lines.into_par_iter().filter_map(|line| {
+            let own = self.along(line, 0, true).ok()?.pop()?;
+            let relative = own.size / own.cancels;
+            (relative < LIMIT_ORDER).then(|| own.log + ln_certified(own.cancels * (1.0 + relative)))
+        });
+        limits.min_by(f64::total_cmp)
     }
 
     /// An error when finer elements change the integral `own` on `contour`.
@@ -1087,7 +1263,8 @@ impl<'a> RealTime<'a> {
                 true => self.orders(&rest, &points)?,
                 false => Vec::new(),
             };
-            let sums = skips.iter().map(|skip| self.sum(&points, *skip, &orders));
+            let sums = skips.iter();
+            let sums = sums.map(|skip| self.sum(&points, *skip, &orders, contour));
             return Ok(sums.collect::<Result<_, _>>()?);
         }
     }
@@ -1304,7 +1481,13 @@ impl<'a> RealTime<'a> {
     }
 
     /// The integral from every `skip`th of its points, with the next `orders`.
-    fn sum(&self, points: &Points, skip: usize, orders: &[c64]) -> Result<TimeIntegral, SiError> {
+    fn sum(
+        &self,
+        points: &Points,
+        skip: usize,
+        orders: &[c64],
+        contour: Contour,
+    ) -> Result<TimeIntegral, SiError> {
         let taken = |skip: usize| points.taken(skip);
         let integral: f64 = taken(skip).map(|(size, _)| size.re).sum();
         if !(integral > 0.0) {
@@ -1344,7 +1527,70 @@ impl<'a> RealTime<'a> {
             share: None,
             large: None,
             skip,
+            followed: Followed {
+                contours: vec![(1.0, contour, skip)],
+                rest: 0.0,
+                shares_vary: false,
+            },
+            nodes: self.nodes(taken(skip), integral),
         })
+    }
+
+    /// The integral on contours that were taken on surfaces next to these. `None` where these
+    /// surfaces do not have one of the contours.
+    ///
+    /// With shares that vary it has all of the mean. Without, it has the leading order with the same
+    /// shares, and only `log`, `nodes` and `followed` are those of the mean.
+    pub fn again(&self, followed: &Followed) -> Option<TimeIntegral> {
+        if followed.shares_vary {
+            let on = |straight: bool| {
+                let mut contours = followed.contours.iter();
+                let (_, contour, skip) =
+                    contours.find(|(_, contour, _)| contour.is_straight() == straight)?;
+                let integrals = self.along(*contour, 0, true).ok()?;
+                integrals.into_iter().find(|own| own.skip == *skip)
+            };
+            let (line, curve) = (on(true)?, on(false)?);
+            let mut mean = TimeIntegral::mean(&line, &curve, share_of_curve(&line, &curve));
+            mean.followed = followed.clone();
+            return Some(mean);
+        }
+        let mut parts = Vec::new();
+        for (share, contour, skip) in &followed.contours {
+            let integrals = self.along(*contour, 0, false).ok()?;
+            let own = integrals.into_iter().find(|own| own.skip == *skip)?;
+            parts.push((*share, own));
+        }
+        let (log, nodes) = TimeIntegral::joined(parts.iter().map(|(share, own)| (*share, own)));
+        let (_, first) = parts.into_iter().next()?;
+        Some(TimeIntegral {
+            log: log + followed.rest,
+            nodes,
+            followed: followed.clone(),
+            ..first
+        })
+    }
+
+    fn nodes<'b>(&self, taken: impl Iterator<Item = (c64, &'b Path)>, integral: f64) -> Vec<Node> {
+        let mut nodes = Vec::new();
+        for (size, path) in taken.filter(|(size, _)| size.norm() > COUNTED * integral) {
+            for (state, half) in self.halves(path.z).into_iter().enumerate() {
+                let elements = path.x[state].len() / self.d() / DEGREE;
+                let h = half / elements as f64;
+                for element in path.x[state]
+                    .windows((DEGREE + 1) * self.d())
+                    .step_by(DEGREE * self.d())
+                {
+                    let points = element.chunks_exact(self.d()).zip(&self.element.weights);
+                    nodes.extend(points.map(|(x, weight)| Node {
+                        state,
+                        weight: size * h * (-weight / integral),
+                        x: x.to_vec(),
+                    }));
+                }
+            }
+        }
+        nodes
     }
 
     /// The two-loop term of `ln C`, or that of the partition function without the coupling.
@@ -1412,36 +1658,27 @@ impl<'a> RealTime<'a> {
             let own: Vec<c64> = (0..d * d)
                 .map(|k| green(node * d + k / d, node * d + k % d)[0])
                 .collect();
-            let mut third = vec![zero(); d * d * d];
-            let mut tadpole = vec![zero(); d];
-            let mut fourth = zero();
-            for a in 0..d {
-                for b in 0..d {
-                    for c in 0..d {
-                        let value = state.complex(x, &[a, b, c]);
-                        third[(a * d + b) * d + c] = value;
-                        tadpole[a] += value * own[b * d + c];
-                        for e in 0..d {
-                            fourth +=
-                                state.complex(x, &[a, b, c, e]) * own[a * d + b] * own[c * d + e];
-                        }
-                    }
-                }
-            }
-            total -= *weight * fourth * (2.0 / 8.0);
+            let [third, fourth]: [Vec<c64>; 2] = (state.derivatives(x, 3..5).try_into())
+                .expect("there is one tensor for each order");
+            let with_own = |tensor: &[c64]| {
+                let pairs = tensor.iter().zip(&own);
+                pairs.fold(zero(), |sum, (a, b)| sum + *a * *b)
+            };
+            let tadpole: Vec<c64> = third.chunks_exact(d * d).map(with_own).collect();
+            let fourth: Vec<c64> = fourth.chunks_exact(d * d).map(with_own).collect();
+            total -= *weight * with_own(&fourth) * (2.0 / 8.0);
             thirds.push(third);
             let pull: Vec<c64> = tadpole.iter().map(|part| *weight * *part * 0.5).collect();
             pulls.push((*node, pull));
         }
         if coupled {
             let hop = self.hop(path);
-            let value = self.coupling.complex(hop, &[]);
-            let slope: Vec<c64> = (0..d)
-                .map(|a| self.coupling.complex(hop, &[a]) / value)
-                .collect();
+            let own = self.coupling.derivatives(hop, 0..3);
+            let value = own[0][0];
+            let slope: Vec<c64> = own[1].iter().map(|part| *part / value).collect();
             for a in 0..d {
                 for b in 0..d {
-                    let bend = self.coupling.complex(hop, &[a, b]) / value - slope[a] * slope[b];
+                    let bend = own[2][a * d + b] / value - slope[a] * slope[b];
                     total += bend * green(inside * d + a, inside * d + b)[0];
                 }
             }

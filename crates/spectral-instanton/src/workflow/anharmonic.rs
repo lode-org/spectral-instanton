@@ -11,10 +11,16 @@ use super::{
     crossover, effective_temperature, optional, Formula, Geometry, PesConfig, RateRecord,
     WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
-use crate::anharmonic::{generators, path_sum, Generator, Held, Path, PathSettings, PathSum};
+use crate::anharmonic::{
+    generators, noise_bar, path_sum, path_sum_with, Generator, Held, Path, PathSettings, PathSum,
+    NOISE_DRAWS,
+};
+use crate::path_derivatives::PathDerivatives;
 use crate::cbe::saddle_modes;
 use crate::cold::cold_ln_kappa_with_orbit;
 use crate::held::{FreeCoordinates, FreeSurface};
+use crate::interpolated::interpolated_with_orbit;
+use crate::orbit_hessians::Missed;
 use crate::orbit_energy::{Sample, Table, Terms, Top, COLDEST, LEAST_ORBITS, ORBITS, TOPS};
 use crate::rotation::Turn;
 use crate::step_error::Orbit;
@@ -128,6 +134,8 @@ struct Through {
     /// The same with one orbit left out, or without the energies below the
     /// coldest one.
     others: Vec<Terms>,
+    /// The same with each draw of the noise. `None` where that leaves no rate.
+    noisy: [Option<Terms>; NOISE_DRAWS],
     /// Numerical bar of the orbits.
     bar: f64,
 }
@@ -135,14 +143,18 @@ struct Through {
 /// Estimates, not bounds.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct AnharmonicBar {
-    /// Numerical error of `correction`: the next three, and at the saddle that of
-    /// `path_of_integrated_mode`.
+    /// Numerical error of `correction`: `beads`, `step`, `noise` and `orbits`, and
+    /// at the saddle that of `path_of_integrated_mode`.
     pub numerical: Option<f64>,
     /// Change at the last doubling of the beads.
     pub beads: Option<f64>,
     /// Change under a doubling of the difference step of the third and fourth
     /// derivatives. Zero where the surface gives them itself.
     pub step: Option<f64>,
+    /// What noise in the forces leaves open through the products from which the
+    /// third and fourth derivatives are taken. Zero where the surface gives those
+    /// itself.
+    pub noise: Option<f64>,
     /// The size of the last order that is kept, as the estimate of what the
     /// left ones add: `correction`, or `largest_mode`, `resummation` or
     /// `zero_point_push` where that is larger.
@@ -177,7 +189,7 @@ pub struct AnharmonicCalls {
 impl AnharmonicSummary {
     fn numerical(&self) -> f64 {
         let bar = &self.bar;
-        [bar.beads, bar.step, bar.orbits]
+        [bar.beads, bar.step, bar.noise, bar.orbits]
             .into_iter()
             .flatten()
             .sum()
@@ -194,6 +206,7 @@ impl AnharmonicSummary {
         let more = |slot: &mut Option<f64>, value: f64| *slot = Some(slot.unwrap_or(0.0) + value);
         more(&mut self.bar.beads, sum.beads_bar);
         more(&mut self.bar.step, sum.step_bar);
+        more(&mut self.bar.noise, noise_bar(&sum.noise));
         self.count(sum);
     }
 
@@ -395,10 +408,6 @@ impl Rigid {
         beta: f64,
         path: &Path<'_>,
     ) -> Result<PathSum, SiError> {
-        let mut settings = PathSettings::default();
-        if matches!(path, Path::Saddle(..)) {
-            settings.settled = SADDLE_SETTLED;
-        }
         path_sum(
             pes,
             system,
@@ -406,7 +415,7 @@ impl Rigid {
             self.stiffest,
             &self.motions,
             path,
-            &settings,
+            &PathSettings::default(),
         )
     }
 }
@@ -416,6 +425,8 @@ struct Crossing {
     top: Top,
     whole: Table,
     fewer: Vec<Table>,
+    /// The tables with each draw of the noise in every orbit and barrier top.
+    noisy: [Option<(Top, Table)>; NOISE_DRAWS],
     /// `β/β_c` of an orbit with its sum.
     orbits: Vec<(f64, PathSum)>,
     tops: Vec<PathSum>,
@@ -429,10 +440,11 @@ impl Crossing {
         pes: &mut P,
         system: &ColdSystem<'_>,
         options: &impl Fn() -> ColdOptions<'static>,
+        at_top: &mut PathDerivatives<'_>,
     ) -> Result<Self, SiError> {
         let mut tops = Vec::with_capacity(TOPS.len());
         for ratio in TOPS {
-            tops.push(rigid.top(pes, system, ratio)?);
+            tops.push(rigid.top(pes, system, ratio, at_top)?);
         }
         let gammas: Vec<f64> = tops.iter().map(|sum| sum.gamma).collect();
         let top = Top::new(&gammas)?;
@@ -465,7 +477,20 @@ impl Crossing {
                 Table::new(&rest, &top)
             })
             .collect::<Result<_, _>>()?;
+        let noisy = std::array::from_fn(|draw| {
+            let gammas: Vec<f64> = (tops.iter())
+                .map(|sum| sum.gamma + sum.noise[draw])
+                .collect();
+            let mut samples = samples.clone();
+            for (sample, (_, sum)) in samples.iter_mut().zip(&orbits) {
+                sample.gamma += sum.noise[draw];
+            }
+            let top = Top::new(&gammas).ok()?;
+            let table = Table::new(&samples, &top).ok()?;
+            Some((top, table))
+        });
         Ok(Self {
+            noisy,
             whole: Table::new(&samples, &top)?,
             top,
             fewer,
@@ -475,13 +500,21 @@ impl Crossing {
         })
     }
 
-    fn through(&self, ratio: f64, own: Option<f64>) -> Result<Through, SiError> {
+    /// `own` is the sum of the barrier top at `ratio` where the table needs it.
+    fn through(&self, ratio: f64, own: Option<&PathSum>) -> Result<Through, SiError> {
+        let noisy = std::array::from_fn(|draw| {
+            let (top, table) = self.noisy[draw].as_ref()?;
+            let own = own.map(|sum| sum.gamma + sum.noise[draw]);
+            table.terms(top, ratio, own, false).ok()
+        });
+        let own = own.map(|sum| sum.gamma);
         let terms = |table: &Table, short| table.terms(&self.top, ratio, own, short);
         let mut others = vec![terms(&self.whole, true)?];
         for table in &self.fewer {
             others.push(terms(table, false)?);
         }
         Ok(Through {
+            noisy,
             terms: terms(&self.whole, false)?,
             others,
             bar: self.bar,
@@ -490,15 +523,31 @@ impl Crossing {
 }
 
 impl Rigid {
+    /// `along` has the derivatives at the barrier top, which every temperature
+    /// shares.
     fn top<P: Pes>(
         &self,
         pes: &mut P,
         system: &ColdSystem<'_>,
         ratio: f64,
+        along: &mut PathDerivatives<'_>,
     ) -> Result<PathSum, SiError> {
         let negative = if ratio > 1.0 { 3 } else { 1 };
         let path = Path::Saddle(system.x_ts, negative);
-        self.sum(pes, system, ratio * self.beta_c, &path)
+        let settings = PathSettings {
+            settled: SADDLE_SETTLED,
+            ..PathSettings::default()
+        };
+        path_sum_with(
+            pes,
+            system,
+            ratio * self.beta_c,
+            self.stiffest,
+            &self.motions,
+            &path,
+            &settings,
+            along,
+        )
     }
 
     fn sample<P: Pes>(
@@ -509,6 +558,20 @@ impl Rigid {
         options: &impl Fn() -> ColdOptions<'static>,
     ) -> Result<(Sample, PathSum, f64), SiError> {
         let beta = ratio * self.beta_c;
+        // The Hessians of the determinant are as smooth along the path as the
+        // derivatives of the sum.
+        let mut between = None;
+        let interpolated = interpolated_with_orbit(
+            pes,
+            system,
+            beta,
+            options(),
+            Missed::Searched,
+            |coeff, k_count, map| {
+                between = Some(Orbit::new(coeff, k_count, map));
+                Ok(())
+            },
+        );
         let mut orbit = None;
         let mut solve = |options: ColdOptions<'_>| {
             cold_ln_kappa_with_orbit(pes, system, beta, options, |coeff, k_count, map| {
@@ -516,7 +579,11 @@ impl Rigid {
                 Ok(())
             })
         };
-        let rate = solve(options()).or_else(|_| {
+        let rate = match interpolated {
+            Ok(found) => Ok(found.rate),
+            Err(_) => solve(options()),
+        }
+        .or_else(|_| {
             solve(ColdOptions {
                 certify: CertifyOptions {
                     strict: true,
@@ -525,7 +592,9 @@ impl Rigid {
                 ..options()
             })
         })?;
-        let orbit = orbit.ok_or_else(|| SiError::runtime("the rate has no orbit"))?;
+        let orbit = orbit
+            .or(between)
+            .ok_or_else(|| SiError::runtime("the rate has no orbit"))?;
         let path = Path::Orbit {
             orbit: &orbit,
             held: Held::Nothing,
@@ -555,8 +624,13 @@ pub(super) fn near_crossover<P: Pes>(
     if !report.results.iter().any(|row| near(row).is_some()) {
         return;
     }
-    let shared = Rigid::of(pes, system)
-        .and_then(|rigid| Ok((Crossing::new(&rigid, pes, system, &options)?, rigid)));
+    let rigid = Rigid::of(pes, system);
+    let mut shared = (rigid.as_ref().map_err(Clone::clone)).and_then(|rigid| {
+        let root = system.masses.iter().map(|m| m.sqrt()).collect();
+        let mut at_top = PathDerivatives::at_rest(system.x_ts, root, &rigid.motions);
+        let crossing = Crossing::new(rigid, pes, system, &options, &mut at_top)?;
+        Ok((crossing, rigid, at_top))
+    });
     let mut first = true;
     for row in &mut report.results {
         let Some(ratio) = near(row) else { continue };
@@ -566,11 +640,11 @@ pub(super) fn near_crossover<P: Pes>(
             continue;
         };
         let mut give = |summary: &mut AnharmonicSummary| -> Result<(), SiError> {
-            let (crossing, rigid) = shared.as_ref().map_err(Clone::clone)?;
+            let (crossing, rigid, at_top) = shared.as_mut().map_err(|error| error.clone())?;
             let own = Top::needs_own(ratio)
-                .then(|| rigid.top(pes, system, beta / rigid.beta_c))
+                .then(|| rigid.top(pes, system, beta / rigid.beta_c, at_top))
                 .transpose()?;
-            let through = crossing.through(ratio, own.map(|sum| sum.gamma))?;
+            let through = crossing.through(ratio, own.as_ref())?;
             let sums = || crossing.orbits.iter().map(|(_, sum)| sum);
             if std::mem::take(&mut first) {
                 for sum in sums().chain(&crossing.tops) {
@@ -656,6 +730,25 @@ pub(super) fn attach<P: Pes + Send>(
             sums.push((beta, terms.clone()));
             terms
         });
+    }
+}
+
+impl AnharmonicSummary {
+    /// Take the corrected value out of a rate that keeps only energies above the
+    /// lowest level of the reactants. Returns the size of the correction.
+    pub(super) fn leave_out(&mut self) -> Option<f64> {
+        let correction = self.correction?;
+        self.ln_kappa = None;
+        self.ln_kappa_bar = None;
+        let cut = "the recommended rate keeps only energies from the lowest level of the reactants \
+                   up, and the first order belongs to a rate with the energies below it. So there is \
+                   no corrected rate, and the bar of the recommended one contains the size of the \
+                   correction";
+        self.warning = Some(match self.warning.take() {
+            Some(other) => format!("{other}. Also, {cut}"),
+            None => cut.to_string(),
+        });
+        Some(correction.abs())
     }
 }
 
@@ -825,6 +918,11 @@ pub(super) fn finish(
             (other.ln_kappa(apart)).map_or(f64::INFINITY, |[other, ..]| (other - with).abs())
         });
         summary.bar.orbits = Some(through.bar + change.fold(0.0, f64::max));
+        let noise = noise_bar(&through.noisy.map(|noisy| {
+            (noisy.and_then(|noisy| noisy.ln_kappa(apart).ok()))
+                .map_or(f64::INFINITY, |[noisy, ..]| noisy - with)
+        }));
+        summary.bar.noise = Some(summary.bar.noise.unwrap_or(0.0) + noise);
         (whole, leading) = (with - base.ln_kappa, without - base.ln_kappa);
         resummation = with - linear;
         summary.path = Some((through.terms.orbits_whole / through.terms.orbits).ln());
@@ -1034,6 +1132,8 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
 mod tests {
     use super::*;
     use crate::workflow::{execute, run_generic_monitored, SurfaceSnapshot};
+    use crate::node_hessians::random_sign;
+    use crate::pes::{DirectionalProduct, PesDeriv};
     use crate::AsymmetricEckart;
     use std::f64::consts::PI;
 
@@ -1158,6 +1258,16 @@ mod tests {
             ratios: &[f64],
             monitor: impl FnMut(&mut AsymmetricEckart) -> SurfaceSnapshot,
         ) -> Vec<RateRecord> {
+            let mut surface = self.surface.clone();
+            self.on(&mut surface, ratios, monitor)
+        }
+
+        fn on<P: Pes + Send>(
+            &self,
+            surface: &mut P,
+            ratios: &[f64],
+            monitor: impl FnMut(&mut P) -> SurfaceSnapshot,
+        ) -> Vec<RateRecord> {
             let temperatures: Vec<f64> = ratios.iter().map(|ratio| CROSSOVER / ratio).collect();
             let config: WorkflowConfig = toml::from_str(&format!(
                 "schema_version = 1\ntemperatures = {temperatures:?}\nuniform = true\n\
@@ -1189,7 +1299,7 @@ mod tests {
                 WorkflowCommand::Rate,
                 &line,
                 self.top.1,
-                &mut self.surface,
+                surface,
                 &mut report,
                 monitor,
                 |_, _, _, _, _| Ok(crate::workflow::ProductError::Estimate(Some(0.0))),
@@ -1200,6 +1310,59 @@ mod tests {
                 });
             }
             report.results
+        }
+    }
+
+    /// Products only, with an error of the size `noise` and a random sign.
+    struct Noisy {
+        surface: AsymmetricEckart,
+        noise: f64,
+        random: u64,
+    }
+
+    impl Pes for Noisy {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            self.surface.evaluate(xs, n, d, deriv)
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let mut out = self.surface.directional(x, v)?;
+            out.value[0] += random_sign(&mut self.random, self.noise);
+            (out.cubic, out.quartic) = (Vec::new(), Vec::new());
+            Ok(out)
+        }
+    }
+
+    /// The fit through the orbits and the barrier tops magnifies the noise.
+    #[test]
+    fn noise_in_the_products_is_in_the_bar_next_to_the_crossover() {
+        let barrier = Asymmetric::new(22.0, -3.0);
+        let ratios = [0.4, 0.8, 1.02, 1.22];
+        let rows = |noise, random| -> Vec<(f64, AnharmonicBar)> {
+            let mut surface = Noisy {
+                surface: barrier.surface.clone(),
+                noise,
+                random,
+            };
+            (barrier.on(&mut surface, &ratios, |_| SurfaceSnapshot::default()))
+                .into_iter()
+                .map(|row| row.anharmonic.expect("a correction"))
+                .map(|own| (own.correction.expect("a value"), own.bar))
+                .collect()
+        };
+        let quiet = rows(0.0, 0);
+        let count = 8;
+        let draws: Vec<_> = (0..count).map(|draw| rows(1e-8, 1000 + draw)).collect();
+        for (k, (value, still)) in quiet.iter().enumerate() {
+            let (mut squares, mut bars) = (0.0, 0.0);
+            for (noisy, bar) in draws.iter().map(|rows| rows[k]) {
+                let numerical = bar.numerical.unwrap() + still.numerical.unwrap();
+                assert!((noisy - value).abs() < numerical, "{noisy} {value} {bar:?}");
+                squares += (noisy - value).powi(2);
+                bars += bar.noise.unwrap() / count as f64;
+            }
+            let typical = (squares / count as f64).sqrt();
+            assert!(bars > typical, "{} {bars} {typical}", ratios[k]);
         }
     }
 

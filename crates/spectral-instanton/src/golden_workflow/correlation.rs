@@ -24,6 +24,8 @@ const PERIODS: usize = 12;
 const MOST_TIMES: usize = 60_000;
 /// Modulus over its value at the start where the first decay ends.
 const DECAYED: f64 = 1e-6;
+/// The same where the function has died out before its first return.
+const DIED_OUT: f64 = 1e-2;
 /// Most times of the search for the end of the first decay.
 const DECAY_TIMES: usize = 2500;
 /// Intervals of the first and of the last sum over the first decay.
@@ -39,8 +41,10 @@ const SLOW: f64 = 0.1;
 const FLAT: f64 = 1e-5;
 /// Strides over half the time in the search for the line where the function is smallest.
 const STRIDES: f64 = 8.0;
-/// Most strides of this search, to eight times the whole time.
-const MOST_STRIDES: u32 = 128;
+/// Growth of these strides. Each one is the first and a sixteenth of the way before it.
+const GROWTH: f64 = 1.0 + 1.0 / 16.0;
+/// Most strides of this search, to 2000 times the whole time.
+const MOST_STRIDES: i32 = 128;
 
 /// One surface in its vibrations. An unstable one has an imaginary frequency.
 struct Vibrations {
@@ -301,9 +305,9 @@ impl Correlation {
         (log.is_finite() && start.converges).then_some(log)
     }
 
-    /// Product time and hopping point, in the coordinates of the surfaces, of the path that the
-    /// integral over the real time belongs to, for a path at `s` behind a singularity.
-    pub fn convergent_path(&self, s: f64) -> Option<(f64, Vec<f64>)> {
+    /// The interval of the time in which the trace converges, for a path at `s` in it or behind a
+    /// singularity.
+    fn convergent_interval(&self, s: f64) -> Option<[f64; 2]> {
         let converges = |s: f64| self.log_start(s).is_some();
         let near = |end: f64| {
             let mut steps = (1..=HALVINGS).map(|k| end + (s - end) * 0.5_f64.powi(k));
@@ -311,7 +315,29 @@ impl Correlation {
         };
         let inside = near(0.0).or_else(|| near(self.beta))?;
         let end = |outside: f64| bisect(inside, outside, converges);
-        let [low, high] = [-self.beta, 2.0 * self.beta].map(end);
+        Some([-self.beta, 2.0 * self.beta].map(end))
+    }
+
+    /// Where `C` is smallest between `low` and `high`, the ends of the interval in which the trace
+    /// converges. Its logarithm is convex there. The stationary point of the action alone can be
+    /// next to an end, where `C` diverges.
+    fn lowest(&self, [mut low, mut high]: [f64; 2]) -> f64 {
+        let log = |s: f64| self.log_start(s).unwrap_or(f64::INFINITY);
+        for _ in 0..2 * HALVINGS {
+            let third = (high - low) / 3.0;
+            if log(low + third) < log(high - third) {
+                high -= third;
+            } else {
+                low += third;
+            }
+        }
+        0.5 * (low + high)
+    }
+
+    /// Product time and hopping point, in the coordinates of the surfaces, of the path that the
+    /// integral over the real time belongs to, for a path at `s` behind a singularity.
+    pub fn convergent_path(&self, s: f64) -> Option<(f64, Vec<f64>)> {
+        let [low, high] = self.convergent_interval(s)?;
         // The slope of the action with `s` is the gap between the surfaces at the hopping point.
         // The logarithm of `C` is convex at every scale of the action, so the gap has one zero.
         let before = |s: f64| self.hop(s).is_ok_and(|hop| self.gap(&hop) > 0.0);
@@ -368,9 +394,9 @@ impl Correlation {
         let stride = -half.copysign(rise(half)?) / STRIDES;
         let falls = |s: f64| rise(s).is_some_and(|rise| rise * stride < 0.0);
         // The function also rises towards the singularity where the trace stops to converge.
-        let mut places = (1..=MOST_STRIDES).map(|k| half + f64::from(k) * stride);
-        let behind = places.find(|s| !falls(*s))?;
-        self.behaviour(bisect(behind - stride, behind, falls))?
+        let place = |k: i32| half + stride * (GROWTH.powi(k) - 1.0) / (GROWTH - 1.0);
+        let behind = (1..=MOST_STRIDES).find(|k| !falls(place(*k)))?;
+        self.behaviour(bisect(place(behind - 1), place(behind), falls))?
             .returned
     }
 
@@ -473,6 +499,25 @@ impl Correlation {
         Some(exact_sum_f64(&terms)).filter(|curvature| curvature.is_finite())
     }
 
+    /// Logarithm of the integral of `C(s + i t)` over `t` to the first time where the function has
+    /// died out, for the path at `s`, which can be behind a singularity.
+    ///
+    /// Without a damped vibration the function comes back later. A path crosses once, so its rate
+    /// has no part of what comes after the function has died out. A rise before that belongs to the
+    /// first pass, since a fast vibration can make one while the others still decay. `None` when
+    /// the function does not die out.
+    pub fn log_first_pass(&self, s: f64) -> Option<f64> {
+        let s = self.lowest(self.convergent_interval(s)?);
+        let start = self.start(s)?;
+        let step = 0.1 / start.width;
+        let modulus = |k: usize| self.modulus(s, start, k as f64 * step);
+        let mut last = (1..=5 * DECAY_TIMES).find(|k| modulus(*k) <= DIED_OUT)?;
+        while modulus(last + 1) < modulus(last) && modulus(last) > DECAYED {
+            last += 1;
+        }
+        self.log_integral_to(s, start, last as f64 * step, true)
+    }
+
     /// Logarithm of the integral of `C(s + i t)` over `t`, to the end of the first decay.
     ///
     /// Vibrations that are not damped bring the function back later. A continuous spectrum has
@@ -494,6 +539,12 @@ impl Correlation {
         } else {
             half
         };
+        self.log_integral_to(s, start, end, decayed)
+    }
+
+    /// The integral up to the time `end`, over the second half of which a function that has not
+    /// `decayed` fades out.
+    fn log_integral_to(&self, s: f64, start: Start, end: f64, decayed: bool) -> Option<f64> {
         let first = self.log(s, 0.0);
         let sum = |intervals: usize| {
             let mut phase = 0.0;
@@ -550,13 +601,13 @@ pub(super) type Surface = (f64, Vec<f64>, Vec<f64>);
 /// Both surfaces without the downward vibrations of the product, or `None` when these stay.
 ///
 /// On a harmonic surface such a vibration takes the molecule away for good, and nothing comes
-/// back. Where the molecule has a force along one of them, it does fall apart that way, and all
-/// of them stay. Without a force they are bends that the molecule holds further out, and the
-/// other vibrations then bring it back to the crossing. There is a force when the top along the
-/// vibration is more than half a quantum above the crossing.
+/// back. A product that holds the molecule further out brings it back to the crossing.
 ///
-/// `asked` says that the product itself is asked whether it holds the molecule. Where it cannot
-/// be, a product that has most of its force along the downward vibrations falls apart too.
+/// `asked` says that the product itself is asked whether it holds the molecule. All downward
+/// vibrations are left out then, also those with a force, and nothing may be left. Where it
+/// cannot be asked, it falls apart when the molecule has a force along one of them, or most of
+/// its force along all of them, and then they stay. There is a force when the top along the
+/// vibration is more than half a quantum above the crossing.
 pub(super) fn without_free_bends(
     surfaces: [(f64, &[f64], &[f64]); 2],
     asked: bool,
@@ -569,8 +620,9 @@ pub(super) fn without_free_bends(
     let has_force = |k: usize| force(k) > (-curvatures[k]).powf(1.5);
     let (downward, kept): (Vec<usize>, Vec<usize>) = (0..n).partition(|k| curvatures[*k] < 0.0);
     let along: f64 = downward.iter().map(|k| force(*k)).sum();
-    let falls = !asked && along > 0.5 * exact_dot_f64(gradient, gradient);
-    if downward.is_empty() || kept.is_empty() || falls || downward.into_iter().any(has_force) {
+    let most = along > 0.5 * exact_dot_f64(gradient, gradient);
+    let falls = kept.is_empty() || most || downward.iter().any(|k| has_force(*k));
+    if downward.is_empty() || (falls && !asked) {
         return Ok(None);
     }
     let kept: Vec<Vec<f64>> = kept.into_iter().map(mode).collect();
@@ -697,6 +749,35 @@ mod tests {
         }
     }
 
+    /// The stationary point of the action alone is at a singularity here, so the line has to start
+    /// where the whole function is smallest. The integral is from a sum over the time with numpy.
+    #[test]
+    fn the_first_pass_starts_where_the_function_is_smallest() {
+        let mass = 8.0 * crate::dft::AMU_TO_AU;
+        let over = |k: [f64; 9]| k.map(|k| k / mass);
+        let (x, y, z) = (0.026_296_258, 0.042_315_287_3, -0.048_339_227_1);
+        let reactant = [0.566_213_243_4, 0.324_972_712_8, 0.468_332_116_4];
+        let [a, b, c] = reactant;
+        let own = over([a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c]);
+        let [a, b, c] = [0.275_782_627, 0.195_941_518_8, 0.504_997_549_2];
+        let product = over([a, x, y, x, b, z, y, z, c]);
+        let force = [-0.027_734_411_6, 0.095_909_033_2, -0.006_580_125_2];
+        let force = force.map(|f: f64| f / mass.sqrt());
+        let surfaces = [
+            (0.0, &[0.0; 3][..], &own[..]),
+            (-0.071_808_357_6, &force[..], &product[..]),
+        ];
+        let beta = 1.0 / (crate::units::KB_HARTREE * 300.0);
+        let correlation = Correlation::new(surfaces, beta).unwrap();
+        let levels = reactant.map(|k| (2.0 * (0.5 * beta * (k / mass).sqrt()).sinh()).ln());
+        let log_partition = -levels.iter().sum::<f64>();
+        let coupling = 1e-5_f64;
+        let log_rate = correlation.log_first_pass(-0.44 * beta).unwrap() - log_partition
+            + 2.0 * coupling.ln()
+            - crate::dft::AU_TIME_S.ln();
+        assert!((log_rate - 0.4582_f64.ln()).abs() < 2e-3, "{log_rate}");
+    }
+
     /// A row of three atoms that vibrates in a well of the product just below the crossing. The
     /// two stretches are those of a surface of potlibc, and the values are from an independent
     /// program. The bend curves down on the product and has no force.
@@ -742,7 +823,7 @@ mod tests {
     fn the_return_is_found_wherever_the_path_has_its_time() {
         let curvature = 0.01_f64.powi(2);
         let hessian = [curvature, 0.0, 0.0, curvature];
-        for f in [-3.3_f64, -0.3, 0.0005, 0.4, 0.9995, 1.3, 4.3] {
+        for f in [-40.0_f64, -3.3, -0.3, 0.0005, 0.4, 0.9995, 1.3, 4.3, 41.0] {
             let force: f64 = 0.02;
             let slopes = [[force, 0.0], [force * (1.0 - 1.0 / f), 0.0]];
             let scale = force / slopes[1][0].abs().max(force);
@@ -758,9 +839,10 @@ mod tests {
     }
 
     /// The top along the downward vibration is `g^2 / 2 w^2` above the crossing, and half a
-    /// quantum is `w / 2`. One vibration with a force keeps all of them.
+    /// quantum is `w / 2`. One vibration with a force keeps all of them, unless the product
+    /// itself is asked.
     #[test]
-    fn a_downward_vibration_with_a_force_stays_and_keeps_the_others() {
+    fn a_downward_vibration_with_a_force_stays_where_the_product_cannot_be_asked() {
         let frequency: f64 = 0.003;
         let limit = frequency.powf(1.5);
         let down = -frequency * frequency;
@@ -770,10 +852,10 @@ mod tests {
             let surface = (0.0, &slope[..], &hessian[..]);
             without_free_bends([surface; 2], asked).unwrap()
         };
-        for asked in [false, true] {
-            assert!(left_out(1e-3, 1.01 * limit, asked).is_none());
-            let [_, (_, slope, _)] = left_out(1e-3, 0.99 * limit, asked).unwrap();
-            assert_eq!(slope.len(), 1);
+        assert!(left_out(1e-3, 1.01 * limit, false).is_none());
+        for (force, asked) in [(0.99, false), (0.99, true), (1.01, true), (9.0, true)] {
+            let [_, (_, slope, _)] = left_out(1e-3, force * limit, asked).unwrap();
+            assert_eq!(slope.len(), 1, "{force}");
         }
         let weak = 0.5 * limit;
         assert!(left_out(0.9 * weak, weak, false).is_none());

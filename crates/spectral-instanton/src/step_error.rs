@@ -82,6 +82,31 @@ impl Orbit {
         x
     }
 
+    /// `∮ p dq` over the period `beta`. The angle of a mapped orbit is not
+    /// uniform in time, and the integral over it takes the square of the
+    /// velocity times the time.
+    pub fn reduced_action(&self, masses: &[f64], beta: f64) -> Result<f64, SiError> {
+        let points = 4 * self.k_count.max(16);
+        let mut sum = 0.0;
+        for i in 0..points {
+            let phi = PI * (i as f64 + 0.5) / points as f64;
+            // `dθ/dφ`
+            let stretch = self.map.inverse(phi)?.g;
+            let d = masses.len();
+            let mut velocity = vec![0.0; d];
+            for (k, row) in self.coeff.chunks_exact(d).enumerate() {
+                let slope = self.map.basis(k, phi, 1);
+                for (v, c) in velocity.iter_mut().zip(row) {
+                    *v += slope * c;
+                }
+            }
+            let square: f64 = velocity.iter().zip(masses).map(|(v, m)| m * v * v).sum();
+            sum += square / stretch;
+        }
+        // `q' dφ/dθ` squared over `dθ = g dφ`, twice the half period.
+        Ok(sum * 2.0 * PI / points as f64 * 2.0 * PI / beta)
+    }
+
     /// Cartesian coordinates at the angle `2 π τ / β`.
     pub fn at(&self, theta: f64) -> Result<Vec<f64>, SiError> {
         Ok(self.at_mapped(self.map.forward(theta)?))
@@ -388,6 +413,87 @@ pub(crate) fn variances(
     })
 }
 
+/// Fluctuations about an orbit that are the same on the way there and on the way
+/// back. A displacement here is mass-weighted, at the angles [`Self::angles`], and
+/// its squared length is the mean over the period.
+pub(crate) struct EvenModes {
+    field: Field,
+    dimension: usize,
+    /// Curvature of the action by `β` and unit vector of each mode, without the
+    /// rigid motions, the lowest first.
+    pub modes: Vec<(f64, Vec<f64>)>,
+}
+
+impl EvenModes {
+    /// The Hessians are mass-weighted, at the middles of equal parts of the mapped
+    /// half period.
+    pub fn of(
+        system: &ColdSystem<'_>,
+        beta: f64,
+        orbit: &Orbit,
+        hessians: &[Vec<f64>],
+    ) -> Result<Self, SiError> {
+        let d = system.masses.len();
+        let hessians: Vec<&[f64]> = hessians.iter().map(Vec::as_slice).collect();
+        let field = Field::new(orbit, d, &hessians)?;
+        let size = field.waves * d;
+        let even = Parity::Even;
+        let mut a = fluctuations(even, beta, d, field.waves, &field.harmonics);
+        let motion = system_motion(system)?;
+        let rigid = zero_modes(even, system, motion, &field.x, &field.theta, field.waves)?;
+        project_symmetric(&rigid.0, size, rigid.1, &mut a);
+        let (values, vectors) = linalg::eigh(&a, size)?;
+        let modes = values.iter().enumerate().map(|(mode, value)| {
+            let v: Vec<f64> = (0..size).map(|i| vectors[i * size + mode]).collect();
+            (*value, v)
+        });
+        let modes = modes
+            .filter(|(_, v)| overlap(&rigid.0, rigid.1, v) <= 0.5)
+            .collect();
+        Ok(Self {
+            field,
+            dimension: d,
+            modes,
+        })
+    }
+
+    /// The angles at which displacements of `orbit` in `d` coordinates are given.
+    pub fn angles(orbit: &Orbit, d: usize) -> Vec<f64> {
+        Field::nodes(orbit, d)
+    }
+
+    /// Part of the period that each Hessian stands for.
+    pub fn weights(&self, points: usize) -> Vec<f64> {
+        let n = self.field.theta.len();
+        (0..points)
+            .map(|i| (self.field.weights.iter().skip(i).step_by(points)).sum::<f64>() / n as f64)
+            .collect()
+    }
+
+    /// Components of a displacement in the waves, in which the modes are given.
+    pub fn waves_of(&self, displacement: &[f64]) -> Vec<f64> {
+        let (d, n) = (self.dimension, self.field.theta.len());
+        let mut out = vec![0.0; self.field.waves * d];
+        for (k, row) in out.chunks_exact_mut(d).enumerate() {
+            for (theta, at) in self.field.theta.iter().zip(displacement.chunks_exact(d)) {
+                let wave = Parity::Even.at(k, *theta) / n as f64;
+                (row.iter_mut().zip(at)).for_each(|(out, x)| *out += wave * x);
+            }
+        }
+        out
+    }
+
+    /// Displacement of a mode at the angle `theta`.
+    pub fn displacement(&self, mode: &[f64], theta: f64) -> Vec<f64> {
+        let mut out = vec![0.0; self.dimension];
+        for (k, row) in mode.chunks_exact(self.dimension).enumerate() {
+            let wave = Parity::Even.at(k, theta);
+            (out.iter_mut().zip(row)).for_each(|(out, v)| *out += wave * v);
+        }
+        out
+    }
+}
+
 /// Derivative of `Σ ln 2 sinh(β ω / 2)` over the vibrations of the saddle by
 /// its mass-weighted Hessian.
 fn saddle_response(
@@ -434,11 +540,20 @@ struct Field {
 }
 
 impl Field {
+    fn waves(orbit: &Orbit, d: usize) -> usize {
+        orbit.k_count.min(WAVES).min(ORDER / d).max(8)
+    }
+
+    fn nodes(orbit: &Orbit, d: usize) -> Vec<f64> {
+        let n = 4 * Self::waves(orbit, d);
+        (0..n).map(|j| PI * (j as f64 + 0.5) / n as f64).collect()
+    }
+
     fn new(orbit: &Orbit, d: usize, hessians: &[&[f64]]) -> Result<Self, SiError> {
         let points = hessians.len();
-        let waves = orbit.k_count.min(WAVES).min(ORDER / d).max(8);
-        let n = 4 * waves;
-        let theta: Vec<f64> = (0..n).map(|j| PI * (j as f64 + 0.5) / n as f64).collect();
+        let waves = Self::waves(orbit, d);
+        let theta = Self::nodes(orbit, d);
+        let n = theta.len();
         let mut x = Vec::with_capacity(n * d);
         // Hessian at each node of `theta` from the measured ones.
         let mut weights = vec![0.0; n * points];

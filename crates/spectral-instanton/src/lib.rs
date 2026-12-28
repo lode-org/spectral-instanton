@@ -29,6 +29,7 @@ mod anharmonic;
 mod bend;
 mod rotation;
 mod bound;
+mod outer_path;
 mod outward;
 mod cartesian;
 mod cbe;
@@ -36,6 +37,7 @@ pub mod cbe_ring;
 pub mod flags;
 mod certified_math;
 mod climb;
+mod crossover_orbits;
 mod force_jump;
 mod forcegate;
 mod index;
@@ -102,9 +104,9 @@ pub use cold::{
     cold_orbit_from_uniform, jacobi_orbit, read_cold_ladder_checkpoint,
     write_cold_ladder_checkpoint, AmplitudeMode, CarriedFallback, CertifyOptions, ChirpedOrbit,
     ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap,
-    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdSystem,
-    ForceNoise, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry,
-    StepPairRate,
+    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdRotors,
+    ColdSystem, ForceNoise, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer,
+    QuarterSymmetry, StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
 mod trace;
@@ -197,6 +199,7 @@ pub use pinned_flux::{
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
 mod diabatic_states;
+mod bridge_state;
 mod golden;
 pub mod quad;
 pub mod nonadiabatic_lobatto;
@@ -268,6 +271,7 @@ mod orbit_energy;
 mod orbit_file;
 pub use orbit_file::{write_orbit_file, OrbitFile};
 mod orbit_response;
+mod path_derivatives;
 mod pbc;
 mod pes;
 mod preconditioner;
@@ -296,6 +300,7 @@ pub mod workflow;
 pub mod any_coupling_workflow;
 pub mod golden_workflow;
 mod fast_modes;
+mod loose_modes;
 mod lower_adiabatic;
 mod mean_field;
 pub mod spin_boson;

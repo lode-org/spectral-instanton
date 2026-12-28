@@ -11,21 +11,29 @@
 //! instanton.
 
 pub mod any_coupling;
+mod bond;
 mod bound_to_free;
+mod bridge;
 mod correlation;
 mod crossing_point;
 mod diabatic;
+mod effective;
+mod fitted_surfaces;
 mod fixed_energy;
 mod harmonic_orders;
 mod input_range;
+mod line_check;
 mod line_integral;
 mod line_paths;
+mod lowest_levels;
 mod molecule;
+mod near_line;
 mod noise;
 mod reach;
 mod real_time;
 mod three_atoms;
 mod turning;
+mod valence;
 
 use std::fs;
 use std::path::Path;
@@ -47,14 +55,21 @@ use crate::workflow::{
     Provenance, Refusal,
 };
 
+pub use crate::diabatic_states::bridged::BridgedStatesConfig;
 pub use crate::diabatic_states::StatesConfig;
+pub use bridge::{BridgeConfig, BridgeErrors, BridgeRecord, BridgeSummary, BridgeSurfaceConfig};
+use bridge::Bridged;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
 use crossing_point::{CrossingData, Slopes, StatisticalCrossing};
 use diabatic::Diabatic;
 pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, WellSummary};
 pub use fixed_energy::EnergyRecord;
+pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
-pub use molecule::{ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfacesConfig};
+pub use molecule::{
+    ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfaceFitRecord, SurfacesConfig,
+};
+pub use near_line::{AlmostStraight, NearLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use real_time::TimeIntegralRecord;
@@ -67,8 +82,12 @@ const INVERSE_CM: f64 = 4.556_335_252_912e-6;
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "weak coupling only: the rate is of second order in the coupling";
+const BRIDGE_VALIDITY: &str =
+    "weak couplings only: the rate is of second order in each of the two \
+    couplings of the bridge";
 
 const DIABATIC_ENERGIES: &str = "diabatic has rates at temperatures only; give temperatures";
+const BRIDGE_ENERGIES: &str = "bridge has rates at temperatures only; give temperatures";
 
 fn schema_version() -> u32 {
     1
@@ -145,6 +164,8 @@ pub enum ModelConfig {
         masses_amu: Vec<f64>,
         states: StatesConfig,
     },
+    /// Two states without a coupling of their own, and a third one that both couple to.
+    Bridge(BridgeConfig),
     /// A crossing point with its vibrations, its rotation and two straight lines through it.
     CrossingPoint {
         /// Mass of the coordinate that crosses. The gradients give it when it is missing.
@@ -194,6 +215,7 @@ enum Model {
     Molecule(Box<Molecule>),
     CrossingPoint(Box<StatisticalCrossing>),
     Diabatic(Box<Diabatic>),
+    Bridge(Bridged),
 }
 
 struct Lines {
@@ -210,15 +232,18 @@ impl Model {
             Self::Molecule(molecule) => molecule.modes(),
             Self::CrossingPoint(crossing) => crossing.modes(),
             Self::Diabatic(model) => model.modes(),
+            Self::Bridge(model) => model.modes(),
         }
     }
 
     /// What the energies of the configuration count from.
     fn energy_reference(&self) -> &'static str {
         match self {
-            Self::SpinBoson(_) | Self::Molecule(_) | Self::CrossingPoint(_) | Self::Diabatic(_) => {
-                "lowest vibrational level of the reactant"
-            }
+            Self::SpinBoson(_)
+            | Self::Molecule(_)
+            | Self::CrossingPoint(_)
+            | Self::Diabatic(_)
+            | Self::Bridge(_) => "lowest vibrational level of the reactant",
             Self::CrossedLines(_) => "crossing of the two lines",
         }
     }
@@ -317,14 +342,16 @@ impl ModelConfig {
             Self::Molecule { .. } => "molecule",
             Self::CrossingPoint { .. } => "crossing-point",
             Self::Diabatic { .. } => "diabatic",
+            Self::Bridge(_) => "bridge",
         }
     }
 
     /// The model and its coupling in atomic units. The file of diabatic states has a coupling
-    /// of its own, and the one here is 1. That of a potlibc surface is the one at the crossing
-    /// point.
+    /// of its own, as has a bridge, and the one here is 1. That of a potlibc surface is the one at
+    /// the crossing point.
     fn build(&self) -> Result<(Model, f64), SiError> {
         let (model, coupling_cm1) = match *self {
+            Self::Bridge(ref bridge) => return Ok((Model::Bridge(bridge.build()?), 1.0)),
             Self::Diabatic {
                 ref masses_amu,
                 states: StatesConfig::Potlibc(ref states),
@@ -483,6 +510,7 @@ impl GoldenConfig {
             // The files are read once, for the report.
             ModelConfig::Molecule { surfaces, .. } => surfaces.resolve(base),
             ModelConfig::Diabatic { states, .. } => states.resolve(base),
+            ModelConfig::Bridge(bridge) => bridge.resolve(base),
             model => {
                 model.build()?;
             }
@@ -525,6 +553,9 @@ impl GoldenConfig {
             }
             if matches!(self.model, ModelConfig::Diabatic { .. }) {
                 return Err(SiError::value(DIABATIC_ENERGIES));
+            }
+            if matches!(self.model, ModelConfig::Bridge(_)) {
+                return Err(SiError::value(BRIDGE_ENERGIES));
             }
         }
         if scales.temperatures.is_none() && scales.energies.is_none() {
@@ -587,6 +618,9 @@ pub struct GoldenReport {
     /// What the file of the diabatic states contains.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub states: Option<StatesSummary>,
+    /// The three states of a bridge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<BridgeSummary>,
     pub results: GoldenResults,
     /// Thermal rates next to rows at fixed energies.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -601,6 +635,7 @@ pub enum GoldenResults {
     Energies(Vec<EnergyRecord>),
     CrossingTemperatures(Vec<CrossingThermalRecord>),
     CrossingEnergies(Vec<CrossingEnergyRecord>),
+    BridgeTemperatures(Vec<BridgeRecord>),
 }
 
 impl GoldenResults {
@@ -610,6 +645,7 @@ impl GoldenResults {
             Self::Energies(rows) => rows.iter().all(|row| row.refusal.is_some()),
             Self::CrossingTemperatures(rows) => rows.iter().all(|row| row.refusal.is_some()),
             Self::CrossingEnergies(rows) => rows.iter().all(|row| row.refusal.is_some()),
+            Self::BridgeTemperatures(rows) => rows.iter().all(|row| row.refusal.is_some()),
         }
     }
 }
@@ -655,6 +691,8 @@ pub struct GoldenRecord {
     /// a bend it has the error of the sum over its steps. With an integral over real time the
     /// estimated distance to the exact rate is part of it. With a sum over quantum states it is
     /// the error of that sum, and nothing is left out but what [`StateSumRecord`] names.
+    /// `None` when a molecule comes back to the crossing point, because the rate has the first
+    /// pass only.
     pub ln_rate_error: Option<f64>,
     /// Whether `ln_rate_error` is at most a factor of 2, for a row with an integral over real time.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -712,12 +750,16 @@ fn no_number() -> Refusal {
 impl GoldenRecord {
     /// Refuses a row whose rate is infinite or not a number, which a report has no value for.
     fn with_a_number(self) -> Self {
-        if self.rate_per_s.is_none_or(f64::is_finite) {
-            return self;
+        match self.rate_per_s.is_none_or(f64::is_finite) {
+            true => self,
+            false => self.without_rate(no_number()),
         }
+    }
+
+    fn without_rate(self, refusal: Refusal) -> Self {
         Self {
             status: "refused",
-            refusal: Some(no_number()),
+            refusal: Some(refusal),
             ratio_to_classical: None,
             rate_per_s: None,
             ln_rate: None,
@@ -802,6 +844,9 @@ impl GoldenRecord {
             rate_per_s: Some(rate),
             ln_rate: Some(sum.ln_rate),
             ln_rate_error: Some(sum.ln_rate_error),
+            target_met: self
+                .target_met
+                .map(|_| sum.ln_rate_error <= std::f64::consts::LN_2),
             ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
             warning,
             refusal: None,
@@ -861,6 +906,8 @@ const MOST_FAILURES: usize = 2;
 const FEW_STEPS: usize = 20;
 /// Factor to the exact rate, in either direction, above which a row has a warning.
 const FAR_FROM_EXACT: f64 = 1.1;
+/// Factor to the exact rate, in either direction, above which a rate is not `ok`.
+const WRONG: f64 = 1.5;
 
 /// The path on `elements`, and the elements that would resolve it better. A path that is
 /// too coarse for an estimate of its error is a refusal, but tells where to refine.
@@ -1003,6 +1050,11 @@ fn far_from_exact(rate: &str, log_ratio: f64) -> Option<String> {
     })
 }
 
+/// Whether a rate is within a factor of `limit` of the exact one, by the logarithm of the ratio.
+fn within(limit: f64, log_ratio: f64) -> bool {
+    log_ratio.abs() <= ln_certified(limit)
+}
+
 fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
     let started = Instant::now();
     let beta = 1.0 / (KB_HARTREE * temperature);
@@ -1027,11 +1079,15 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
     let ratio = |value: f64| exp_certified(value - classical);
     let rate = |value: f64| exp_certified(value - per_second);
     let solved = instanton.as_ref().ok();
+    let log_ratio = log_rate
+        .zip(exact_log_rate)
+        .map(|(found, exact)| found - exact);
+    let close = log_ratio.is_none_or(|log_ratio| within(WRONG, log_ratio));
     GoldenRecord {
         temperature_k: temperature,
         status: match solved {
             None => "refused",
-            Some(_) if returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
+            Some(_) if close && returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
             Some(_) => "approximate",
         },
         integral_over_leading: None,
@@ -1051,9 +1107,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         gradients: solved.map(|rate| rate.calls.gradients),
         hessians: solved.map(|rate| rate.calls.hessians),
         engine_calls: None,
-        warning: log_rate
-            .zip(exact_log_rate)
-            .and_then(|(found, exact)| far_from_exact("the instanton rate", found - exact)),
+        warning: log_ratio.and_then(|log_ratio| far_from_exact("the instanton rate", log_ratio)),
         refusal: instanton.as_ref().err().map(refusal),
         exact_refusal: exact.as_ref().err().map(refusal),
         classical_refusal: None,
@@ -1091,6 +1145,9 @@ fn thermal_rows(
         Model::Diabatic(model) => {
             GoldenResults::Temperatures(kelvin.map(|at| model.thermal_row(at)).collect())
         }
+        Model::Bridge(model) => {
+            GoldenResults::BridgeTemperatures(kelvin.map(|at| model.thermal_row(at)).collect())
+        }
         Model::CrossedLines(_) => {
             return Err(SiError::value(
                 "crossing-lines has no rate at a temperature",
@@ -1120,12 +1177,11 @@ fn energy_rows(
                 .map(|(energy, _)| fixed_energy::row(lines, energy, coupling))
                 .collect(),
         ),
-        Model::Molecule(molecule) => GoldenResults::Energies(
-            energies
-                .map(|(energy, momentum)| molecule.energy_row(energy, momentum, coupling))
-                .collect(),
-        ),
+        Model::Molecule(molecule) => {
+            GoldenResults::Energies(molecule.energy_rows(energies, coupling))
+        }
         Model::Diabatic(_) => return Err(SiError::value(DIABATIC_ENERGIES)),
+        Model::Bridge(_) => return Err(SiError::value(BRIDGE_ENERGIES)),
     })
 }
 
@@ -1151,7 +1207,10 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     Ok(GoldenReport {
         schema_version: 1,
         command: "golden-rule",
-        validity: VALIDITY,
+        validity: match &model {
+            Model::Bridge(_) => BRIDGE_VALIDITY,
+            _ => VALIDITY,
+        },
         system: config.system.name.clone(),
         model: config.model.kind(),
         modes: model.modes(),
@@ -1159,6 +1218,7 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
         energy_reference,
         molecule: match &model {
             Model::Molecule(molecule) => Some(molecule.summary()),
+            Model::Bridge(Bridged::Molecule(bridged)) => Some(bridged.molecule().summary()),
             _ => None,
         },
         crossing_point: match &model {
@@ -1167,6 +1227,10 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
         },
         states: match &model {
             Model::Diabatic(model) => Some(model.summary()),
+            _ => None,
+        },
+        bridge: match &model {
+            Model::Bridge(model) => Some(model.summary()),
             _ => None,
         },
         results,
@@ -1255,6 +1319,10 @@ impl Table {
             GoldenResults::CrossingEnergies(rows) => (
                 crossing_point::ENERGY_COLUMNS.into(),
                 rows.iter().map(crossing_point::energy_cells).collect(),
+            ),
+            GoldenResults::BridgeTemperatures(rows) => (
+                bridge::CSV_COLUMNS.into(),
+                rows.iter().map(bridge::csv_cells).collect(),
             ),
         };
         let mut table = Self { columns, rows };

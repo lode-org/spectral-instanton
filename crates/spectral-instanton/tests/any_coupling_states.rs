@@ -246,7 +246,14 @@ fn a_row_without_a_useful_error_is_refused() {
         "{reason}"
     );
 
-    let report = debye("wide-error", 14, [50.0, 10.0, 4.0], &[2.4]);
+    // log10(k beta hbar) is -1.548 in the hierarchical equations of motion.
+    let report = debye("half-the-cutoff", 14, [50.0, 10.0, 4.0], &[2.4]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    let distance = (number(row, "log10_reduced_rate") + 1.548).abs();
+    assert!(distance < number(row, "log10_error"), "{row}");
+
+    let report = debye("wide-error", 14, [50.0, 10.0, 8.0], &[3.2]);
     let reason = report["results"][0]["refusal"]["reason"].as_str().unwrap();
     assert!(
         reason.contains("the estimated error of the log10"),
@@ -409,6 +416,48 @@ fn states_that_are_not_quadratic_keep_the_instanton() {
     assert!(error > 0.05, "{table}");
     assert!(cell("correlation_return").parse::<f64>().unwrap() > 0.5);
     assert!(cell("warning").contains("comes back"), "{table}");
+}
+
+/// The bath of 14 vibrations opens the gap, and one more with the frequency `k_B T` moves the
+/// coupling alone, by 0.4 of its value as the root of the mean square. The exact rates are from
+/// hierarchical equations of motion.
+#[test]
+fn a_vibration_that_moves_the_coupling_alone_is_in_the_error() {
+    let path = folder("moving-coupling").join("config.toml");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let file = file.join("testdata/bath_with_a_moving_coupling.json");
+    let masses = [1.0; 15];
+    let text = format!(
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            coupling_factors = [0.1, 1.0, 2.0, 3.0]
+            [system]
+            name = "bath with one more vibration that moves the coupling"
+            [model]
+            kind = "diabatic"
+            masses_amu = {masses:?}
+            [model.states]
+            kind = "polynomial"
+            file = {file:?}
+            reactant = "r"
+            product = "p"
+        "#
+    );
+    std::fs::write(&path, text).unwrap();
+    let report = report(&any_coupling(&path, &[]));
+    let rows = report["results"].as_array().unwrap();
+    let exact = [-5.548, -3.562, -2.914, -2.419];
+    assert_eq!(rows.len(), exact.len());
+    for (row, exact) in rows.iter().zip(exact) {
+        let off = number(row, "log10_reduced_rate") - exact;
+        assert!(off.abs() < number(row, "log10_error"), "{exact} {row}");
+    }
+    // The golden rule at the hop is too small by the mean square of the coupling.
+    let change = number(&rows[0]["errors"], "coupling_change");
+    assert!((change - 1.16_f64.log10()).abs() < 1e-3, "{change}");
+    let off = exact[0] - number(&rows[0], "log10_reduced_rate");
+    assert!(off > 0.5 * change, "{off} {change}");
 }
 
 #[test]
@@ -624,7 +673,10 @@ fn a_configuration_that_cannot_be_used_exits_two_and_says_why() {
     let output = any_coupling(&path, &[]);
     assert_eq!(output.status.code(), Some(2));
     let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(errors.contains("spin-boson and diabatic"), "{errors}");
+    assert!(
+        errors.contains("spin-boson, diabatic and molecule"),
+        "{errors}"
+    );
 }
 
 #[test]

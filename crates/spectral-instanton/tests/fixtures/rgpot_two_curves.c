@@ -1,9 +1,10 @@
-/* An rgpot engine for the two states of a diatomic molecule: a Morse curve for the reactant and
- * a repulsive curve for the product. The configuration is text: `reactant` or `product`, the
- * number of the call, from 0, that comes from another electronic state, then the standard
- * deviation of the noise of each force in eV/angstrom, and its seed. No number: every call has
- * the right state, and the forces have no noise. The noise is the same whenever a geometry
- * comes again. An engine says on stderr how many calls it had. */
+/* An rgpot engine for the states of a diatomic molecule: a Morse curve for the reactant, a
+ * repulsive curve for the product, and a parabola above their crossing for a bridge between them.
+ * The configuration is text: `reactant`, `product`, `bridge` or `low-bridge` for the same parabola
+ * a little below the crossing, the number of the call, from 0, that comes from another electronic state, then the standard deviation of the noise of each
+ * force in eV/angstrom, and its seed. No number: every call has the right state, and the forces
+ * have no noise. The noise is the same whenever a geometry comes again. An engine says on stderr
+ * how many calls it had. */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,9 +20,15 @@ static const double range = 1.2;
 static const double rest = 1.83;
 static const double repulsion = 0.3;
 static const double crossing = 2.2;
+static const double bridge_above = 0.02;
+static const double low_bridge_above = -0.002;
+static const double bridge_slope = 0.03;
+static const double bridge_curvature = 0.4;
 
 typedef struct {
     int product;
+    int bridge;
+    int low;
     long calls;
     long wrong;
     double noise;
@@ -47,6 +54,8 @@ engine *rgpot_engine_create(const void *config, size_t size, char *error, size_t
     made->wrong = -1;
     sscanf(text, "%15s %ld %lf %lu", state, &made->wrong, &made->noise, &made->seed);
     made->product = strcmp(state, "product") == 0;
+    made->low = strcmp(state, "low-bridge") == 0;
+    made->bridge = made->low || strcmp(state, "bridge") == 0;
     return made;
 }
 
@@ -110,6 +119,12 @@ int rgpot_engine_force(engine *made, long atoms, const double *x, const int *num
     if (made->product) {
         value = morse(crossing, &unused) + repulsion / r - repulsion / crossing;
         slope = -repulsion / square;
+    }
+    if (made->bridge) {
+        double off = r - crossing;
+        value = morse(crossing, &unused) + (made->low ? low_bridge_above : bridge_above)
+                + (bridge_slope + 0.5 * bridge_curvature * off) * off;
+        slope = bridge_slope + bridge_curvature * off;
     }
     if (made->calls++ == made->wrong) {
         value += 0.15;

@@ -453,6 +453,10 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
             .check_orbit(&|angle| self.free.point(&at(angle)))
     }
 
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.surface.shorten_a_mixed_step()
+    }
+
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let product = self
             .surface
@@ -484,6 +488,42 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
             return Err(SiError::value("whole Hessian: length differs from d²"));
         }
         Ok(Some(self.hessian(&all)))
+    }
+
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        let free = &self.free;
+        self.surface.expect_hessians(
+            &mut points.map(|(time, x)| (time, x.map(|x| free.point(&x)))),
+            half,
+        )
+    }
+
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        self.surface.redraw_noise(draw)
+    }
+
+    fn measure_again(&mut self) {
+        self.surface.measure_again();
+    }
+
+    fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
+        self.surface.expect_jumps(jumps);
+    }
+
+    fn noise_is_open(&self) -> bool {
+        self.surface.noise_is_open()
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        self.surface.product_noise()
+    }
+
+    fn charge_noise(&mut self, noise: f64) {
+        self.surface.charge_noise(noise);
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {

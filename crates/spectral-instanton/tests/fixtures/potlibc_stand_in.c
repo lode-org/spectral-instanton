@@ -64,6 +64,9 @@ static const surface surfaces[] = {
     {"free-pair", 2, {1, 1}}, {"three-states", 2, {0, 1}},
     {"tight-bend", 3, {6, 8, 16}}, {"wide-bend", 3, {6, 8, 16}},
     {"two-wells", 3, {6, 8, 16}},
+    {"softens", 1, {1}},
+    {"short-bend", 3, {6, 8, 16}},
+    {"creased-turn", 4, {1, 6, 8, 1}},
 };
 
 /* sech^2 barrier of mass 1 u with opacity 12 at its crossover of 300 K, and two
@@ -72,15 +75,25 @@ static const double kelvin = 3.1668115634556e-6;
 static const double mass = 1822.888486209;
 static const double across = 0.05;
 
+/* The slope of "creased-turn" along the axis falls by this much, in hartree/bohr, where the axis is
+ * 4.6 bohr long, just past the turning points of its orbits. */
+static const double slope_jump = 3e-3;
+
 static int is(const surface *s, const char *id)
 {
     return strcmp(s->id, id) == 0;
 }
 
-/* Three atoms in a row with two states. */
+static int turns(const surface *s)
+{
+    return is(s, "turn") || is(s, "creased-turn");
+}
+
+/* Three atoms in a row with two states. "short-bend" is "tight-bend" without energies where the
+ * second bond is longer than at rest by about half its thermal width at 600 K. */
 static int bends(const surface *s)
 {
-    return is(s, "tight-bend") || is(s, "wide-bend") || is(s, "two-wells");
+    return is(s, "tight-bend") || is(s, "wide-bend") || is(s, "short-bend") || is(s, "two-wells");
 }
 
 /* The force on the first of two atoms on a spring that nothing else holds. */
@@ -142,7 +155,7 @@ static double complex apart(const double complex *x, int i, int j);
  * of the line, and its bend is stiff. The last value is the coupling. */
 static void bend_energies(const surface *s, const double complex *x, double complex *values)
 {
-    double wall = is(s, "tight-bend") ? 0.08 : 0.02;
+    double wall = is(s, "wide-bend") || is(s, "two-wells") ? 0.02 : 0.08;
     double complex a = apart(x, 0, 1), b = apart(x, 1, 2), dot = 0.0;
     for (int k = 0; k < 3; ++k) {
         dot += (x[3 + k] - x[k]) * (x[6 + k] - x[3 + k]);
@@ -164,6 +177,9 @@ static int evaluate_bend(const surface *s, const double *x, double *states, doub
     double complex z[9], values[3];
     for (int i = 0; i < 9; ++i) {
         z[i] = x[i];
+    }
+    if (is(s, "short-bend") && creal(apart(z, 1, 2)) > 2.03) {
+        return NONFINITE_RESULT;
     }
     bend_energies(s, z, values);
     states[0] = creal(values[0]);
@@ -324,7 +340,7 @@ static double complex turn_energy(const double complex *x)
 }
 
 /* Forces by a complex step, which leaves no error of its own. */
-static double turn(const double *x, double *force)
+static double turn(const double *x, double slope, double *force)
 {
     double complex z[12];
     for (int i = 0; i < 12; ++i) {
@@ -332,18 +348,58 @@ static double turn(const double *x, double *force)
     }
     for (int i = 0; i < 12; ++i) {
         z[i] = x[i] + 1e-30 * I;
-        force[i] = -cimag(turn_energy(z)) / 1e-30;
+        force[i] = -cimag(turn_energy(z) + slope * (apart(z, 1, 2) - 4.6)) / 1e-30;
         z[i] = x[i];
     }
-    return creal(turn_energy(z));
+    return creal(turn_energy(z) + slope * (apart(z, 1, 2) - 4.6));
+}
+
+/* The slope that the crease of "creased-turn" adds on the side of x. */
+static double crease(const surface *s, const double *x)
+{
+    double axis = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        axis += (x[6 + k] - x[3 + k]) * (x[6 + k] - x[3 + k]);
+    }
+    return is(s, "creased-turn") && sqrt(axis) > 4.6 ? -slope_jump : 0.0;
+}
+
+/* A barrier along x whose mode along y softens away from it, so that the path
+ * leaves the line y = 0 in the cold. */
+static const double top_of_line = 0.018968, half = 0.91544, stiff = 0.018497;
+static const double softening = 0.057392, wall = 0.107294;
+
+static double softens(const double *x, double *force)
+{
+    double well = 1.0 - x[0] * x[0] / (half * half), y2 = x[1] * x[1];
+    force[0] = 4.0 * top_of_line * well * x[0] / (half * half) + 2.0 * softening * x[0] * y2;
+    force[1] = -x[1] * (stiff - 2.0 * softening * x[0] * x[0] + 4.0 * wall * y2);
+    force[2] = -across * x[2];
+    return top_of_line * well * well + 0.5 * across * x[2] * x[2]
+           + y2 * (0.5 * stiff - softening * x[0] * x[0] + wall * y2);
+}
+
+static void softens_product(const double *x, const double *v, double *product)
+{
+    double xx = 4.0 * top_of_line / (half * half) * (3.0 * x[0] * x[0] / (half * half) - 1.0)
+                - 2.0 * softening * x[1] * x[1];
+    double xy = -4.0 * softening * x[0] * x[1];
+    double yy = stiff - 2.0 * softening * x[0] * x[0] + 12.0 * wall * x[1] * x[1];
+    product[0] = xx * v[0] + xy * v[1];
+    product[1] = xy * v[0] + yy * v[1];
+    product[2] = across * v[2];
 }
 
 int potlibc_evaluate(const surface *s, size_t count, const double *x, double *energy, double *force)
 {
     double sech = 1.0 / cosh(x[0] / width());
     (void)count;
-    if (is(s, "turn")) {
-        *energy = turn(x, force);
+    if (turns(s)) {
+        *energy = turn(x, crease(s, x), force);
+        return SUCCESS;
+    }
+    if (is(s, "softens")) {
+        *energy = softens(x, force);
         return SUCCESS;
     }
     if (is(s, "free-pair")) {
@@ -386,7 +442,7 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
     double curvature =
         height() / (width() * width()) * sech * sech * (4.0 - 6.0 * sech * sech);
     (void)count;
-    if (is(s, "turn")) {
+    if (turns(s)) {
         double at[12], ahead[12], behind[12], largest = 1e-300;
         for (int i = 0; i < 12; ++i) {
             largest = fmax(largest, fabs(v[i]));
@@ -396,11 +452,15 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
             for (int i = 0; i < 12; ++i) {
                 at[i] = x[i] + (side ? -step : step) * v[i];
             }
-            turn(at, side ? behind : ahead);
+            turn(at, crease(s, x), side ? behind : ahead);
         }
         for (int i = 0; i < 12; ++i) {
             product[i] = (behind[i] - ahead[i]) / (2.0 * step);
         }
+        return SUCCESS;
+    }
+    if (is(s, "softens")) {
+        softens_product(x, v, product);
         return SUCCESS;
     }
     if (is(s, "free-pair")) {

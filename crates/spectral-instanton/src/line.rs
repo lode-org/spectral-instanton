@@ -19,6 +19,15 @@ pub const LINEAR_DISTANCE: f64 = 5e-6;
 /// atoms of water are this far from a line at 179 degrees.
 pub const BENT_DISTANCE: f64 = 1e-2;
 
+/// Distance of the atoms from one line, over the one that noise can make, up to which noise
+/// explains it.
+pub(crate) const NOISE_ASIDE: f64 = 10.0;
+/// The same below which a molecule that is bent for certain has no known moment about its long
+/// axis.
+const KNOWN_BEND: f64 = 3.0;
+/// A curvature has a sign where it is this many times as large as its error.
+const SIGN: f64 = 3.0;
+
 /// The line with the smallest sum of squared distances from the atoms. Every atom has the same
 /// weight, so that isotopes do not change the answer.
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +86,24 @@ impl MolecularLine {
         self.off_axis <= self.limit
     }
 
+    /// Puts every atom on the line.
+    pub fn collect(&self, x: &mut [f64]) {
+        for atom in x.chunks_exact_mut(3) {
+            let foot = self.foot(atom);
+            atom.copy_from_slice(&foot);
+        }
+    }
+
+    /// The part of a vector with three components for each atom that points away from the line.
+    pub fn across(&self, vector: &[f64]) -> Vec<f64> {
+        (vector.chunks_exact(3))
+            .flat_map(|part| {
+                let along: f64 = part.iter().zip(self.axis).map(|(v, a)| v * a).sum();
+                [0, 1, 2].map(|i| part[i] - along * self.axis[i])
+            })
+            .collect()
+    }
+
     /// The point of the line next to an atom.
     fn foot(&self, atom: &[f64]) -> [f64; 3] {
         let along: f64 = (0..3)
@@ -86,16 +113,70 @@ impl MolecularLine {
     }
 }
 
+/// What [`shape_behind_noise`] finds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Shape {
+    Straight,
+    /// The logarithm of the smallest moment of inertia has twice this error.
+    Bent {
+        error: f64,
+    },
+    /// The noise leaves both possible, and a rate would be a guess.
+    Hidden,
+}
+
+/// Whether a molecule or an orbit is straight, where noise of the forces moves its atoms.
+///
+/// `frames` holds the atoms of one geometry, or those of all geometries of an orbit one after
+/// another. An orbit that swings about is then not straight.
+///
+/// `noise` is how far in bohr the errors of the forces can move an atom off the line: the largest
+/// distance from it that a Newton step makes. The force there across the line is such an error,
+/// because it is zero by symmetry. Without noise the answer is that of [`LINEAR_DISTANCE`].
+///
+/// `bends` are the curvatures of the bends in any unit, with the atoms put on the line. Those of
+/// an orbit belong to its action and not to the potential at the saddle: they can fall where the
+/// saddle is straight, and the orbit is then bent. A straight molecule bends as easily in two
+/// planes, so the difference of a pair is the error of both. A single one has none.
+pub(crate) fn shape_behind_noise(
+    frames: &[f64],
+    noise: f64,
+    bends: &[f64],
+) -> Result<Shape, SiError> {
+    let line = MolecularLine::through(frames)?;
+    if line.is_linear() {
+        return Ok(Shape::Straight);
+    }
+    let mut bends = bends.to_vec();
+    bends.sort_by(f64::total_cmp);
+    let unequal = (bends.chunks_exact(2)).fold(0.0_f64, |most, pair| most.max(pair[1] - pair[0]));
+    let softest = bends.first().copied().unwrap_or(f64::NAN);
+    let farther = line.off_axis / noise;
+    let bent = farther > NOISE_ASIDE || softest < -SIGN * unequal && farther > KNOWN_BEND;
+    Ok(if bent {
+        Shape::Bent {
+            error: farther.recip(),
+        }
+    } else if softest > SIGN * unequal {
+        Shape::Straight
+    } else {
+        Shape::Hidden
+    })
+}
+
 /// Puts the atoms of a linear molecule on its line. A bent one stays as it is.
 pub(crate) fn straighten(x: &mut [f64]) -> Result<(), SiError> {
     let line = MolecularLine::through(x)?;
     if x.len() < 9 || !line.is_linear() {
         return Ok(());
     }
-    for atom in x.chunks_exact_mut(3) {
-        let foot = line.foot(atom);
-        atom.copy_from_slice(&foot);
-    }
+    line.collect(x);
+    Ok(())
+}
+
+/// Puts the atoms on their best line, however far from it they are.
+pub(crate) fn onto_line(x: &mut [f64]) -> Result<(), SiError> {
+    MolecularLine::through(x)?.collect(x);
     Ok(())
 }
 
@@ -121,12 +202,10 @@ pub(crate) fn warning<X: AsRef<[f64]>>(places: &[(&str, X)]) -> Option<String> {
     })
 }
 
-/// Refusal of a `place` and a reactant minimum of which one is linear and the other is bent.
+/// Refusal of a `place` and a reactant minimum whose rigid motions cannot belong to one molecule.
 pub(crate) fn different_rigid_motions(place: &str) -> SiError {
     SiError::value(format!(
-        "{place} and the reactant minimum have different rigid motions: one of them is linear and \
-         the other is bent. If the molecule is linear in both, give its coordinates with six \
-         decimals or put its atoms on one line"
+        "{place} and the reactant minimum have different rigid motions"
     ))
 }
 
@@ -279,5 +358,56 @@ mod tests {
         for pair in [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], [0.0; 6]] {
             assert_eq!(warning(&[("it", pair)]), None);
         }
+    }
+
+    #[test]
+    fn noise_explains_a_bend_only_up_to_its_size_and_with_bends_that_rise() {
+        let at = |off: f64| [-1.8, 0.0, 0.0, 0.0, 1.5 * off, 0.0, 1.8, 0.0, 0.0];
+        let shape = |off: f64, noise: f64, bends: &[f64]| {
+            shape_behind_noise(&at(off), noise, bends).expect("shape")
+        };
+        let (stable, falling, open) = ([0.020, 0.021], [-0.021, -0.020], [-0.01, 0.02]);
+        for bends in [stable, falling, open] {
+            // Without noise, and next to a line.
+            let Shape::Bent { error } = shape(1.0e-5, 0.0, &bends) else {
+                panic!("{bends:?}");
+            };
+            assert_eq!(error, 0.0);
+            assert_eq!(shape(4.0e-6, 0.0, &bends), Shape::Straight);
+            assert!(matches!(shape(1.1e-3, 1.0e-4, &bends), Shape::Bent { error } if error < 0.1));
+        }
+        for times in [0.5, 1.0, 5.0, 9.0] {
+            assert_eq!(shape(times * 1.0e-4, 1.0e-4, &stable), Shape::Straight);
+            assert_eq!(shape(times * 1.0e-4, 1.0e-4, &open), Shape::Hidden);
+        }
+        assert_eq!(shape(2.0e-4, 1.0e-4, &falling), Shape::Hidden);
+        assert!(matches!(
+            shape(5.0e-4, 1.0e-4, &falling),
+            Shape::Bent { .. }
+        ));
+        // Nothing is known about bends that nobody gave.
+        assert_eq!(shape(2.0e-4, 1.0e-4, &[]), Shape::Hidden);
+    }
+
+    #[test]
+    fn an_orbit_is_straight_when_all_its_geometries_are_on_one_line() {
+        let orbit = |turn: f64, off: f64| -> Vec<f64> {
+            (0..20)
+                .flat_map(|t| {
+                    let swing = (0.3 * f64::from(t)).cos();
+                    let (sin, cos) = (turn * swing).sin_cos();
+                    [-1.8 + 0.2 * swing, 0.1 * swing, 1.8 + 0.2 * swing]
+                        .into_iter()
+                        .zip([0.0, off * swing, 0.0])
+                        .flat_map(move |(x, y)| [x * cos - y * sin, x * sin + y * cos, 0.0])
+                })
+                .collect()
+        };
+        let shape =
+            |orbit: &[f64]| shape_behind_noise(orbit, 1.0e-4, &[0.02, 0.02]).expect("shape");
+        assert_eq!(shape(&orbit(0.0, 0.0)), Shape::Straight);
+        assert_eq!(shape(&orbit(0.0, 5.0e-4)), Shape::Straight);
+        assert!(matches!(shape(&orbit(0.0, 5.0e-3)), Shape::Bent { .. }));
+        assert!(matches!(shape(&orbit(0.01, 0.0)), Shape::Bent { .. }));
     }
 }

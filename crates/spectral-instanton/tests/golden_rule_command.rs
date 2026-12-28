@@ -146,7 +146,12 @@ fn a_rate_far_from_the_exact_one_has_a_warning() {
         ];
         let config = bath(&format!("stiff-{driving_force}"), &changes);
         let row = &report(&golden_rule(&config, &[]))["results"][0];
-        assert_eq!(row["status"], "ok", "{row}");
+        let status = if driving_force == "50.0" {
+            "approximate"
+        } else {
+            "ok"
+        };
+        assert_eq!(row["status"], status, "{row}");
         assert!(number(row, "ln_rate_error") < 5e-3, "{row}");
         let text = times.map(|times| {
             format!("the instanton rate is {times} times the exact golden-rule rate of this model")
@@ -859,7 +864,7 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
     let change = [
         (
             "temperatures = [600.0]",
-            "energies_kcal_mol = [8.0, -1.0, 0.5]",
+            "energies_kcal_mol = [8.0, -1.0, 0.5, 25.0]",
         ),
         (LIGHT, MIXED),
     ];
@@ -871,11 +876,18 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
     );
     let row = &report["results"][0];
     assert_ne!(row["status"], "refused", "{row}");
-    // The integral over the time on the harmonic surfaces and what steepest descent leaves.
-    let factor = number(row, "time_integral_factor");
-    assert!(factor > 0.5 && factor < 2.0, "{row}");
-    assert!(number(row, "ln_error") > factor.ln().abs(), "{row}");
-    assert!(number(row, "ln_error") < 0.5, "{row}");
+    // At the higher energy nothing comes back. The error has the integral over the time on the
+    // harmonic surfaces and what steepest descent leaves.
+    let high = &report["results"][3];
+    for row in [row, high] {
+        let factor = number(row, "time_integral_factor");
+        assert!(factor > 0.5 && factor < 2.0, "{row}");
+    }
+    let factor = number(high, "time_integral_factor");
+    assert!(number(high, "ln_error") > factor.ln().abs(), "{high}");
+    assert!(number(high, "ln_error") < 0.5, "{high}");
+    assert!(number(row, "correlation_return") > 0.05, "{row}");
+    assert!(row["ln_error"].is_null(), "{row}");
     // Four atoms have few levels at this energy.
     let scatter = number(row, "level_scatter");
     let warning = row["warning"].as_str().unwrap_or_default();
@@ -951,6 +963,33 @@ fn a_fixed_energy_can_contain_the_rotation() {
     assert!(turning.get("angular_momentum").is_none());
 }
 
+/// The exact values are the first pass of the golden rule of these surfaces with the kinetic
+/// energy of the atoms in space, which has the coupling of the vibrations to the rotation. The
+/// rate has the counted levels of the reactant. The molecule comes back to the crossing point, so
+/// the row itself has no error.
+#[test]
+fn a_turning_molecule_has_the_exact_rate_just_above_its_lowest_level() {
+    let change = [
+        ("temperatures = [600.0]", "energies_kcal_mol = [1.65, 1.8]"),
+        (
+            "coupling_cm1 = 10.0",
+            "coupling_cm1 = 10.0\nrotation = true",
+        ),
+    ];
+    let output = golden_rule(&molecule("just-above", &change), &[]);
+    let found = report(&output);
+    let row = &found["results"][0];
+    let off = (number(row, "rate_per_s") / 9.76e7).ln();
+    let error = number(&row["without_lowest_levels"], "ln_error");
+    assert!(off.abs() < error, "{row:#}");
+    for (row, exact) in [(0, 0.006_10), (1, 0.015_71)] {
+        let smooth = &found["results"][row]["without_lowest_levels"];
+        let error = number(smooth, "ln_error");
+        let off = (number(smooth, "cumulative_probability") / exact).ln();
+        assert!(off.abs() < error && error < 0.6, "{smooth}");
+    }
+}
+
 #[test]
 fn an_energy_just_above_the_lowest_level_is_too_low_for_a_path() {
     // The quadratic surface of the reactant has its lowest level at 1.622 kcal/mol,
@@ -958,13 +997,13 @@ fn an_energy_just_above_the_lowest_level_is_too_low_for_a_path() {
     for (name, energies, model, above) in [
         (
             "low-energy",
-            "energies_kcal_mol = [1.65]",
+            "energies_kcal_mol = [1.64, 1.65]",
             "coupling_cm1 = 10.0",
             "0.028",
         ),
         (
             "low-rotation",
-            "energies_kcal_mol = [1.63]",
+            "energies_kcal_mol = [1.625, 1.63]",
             "coupling_cm1 = 10.0\nrotation = true",
             "0.008",
         ),
@@ -975,7 +1014,11 @@ fn an_energy_just_above_the_lowest_level_is_too_low_for_a_path() {
         ];
         let output = golden_rule(&molecule(name, &change), &[]);
         assert_eq!(output.status.code(), Some(3), "{name}");
-        let row = &report(&output)["results"][0];
+        let found = report(&output);
+        // The paths of the lowest level are those of the first row.
+        assert!(found["results"][0]["thermal_paths"].as_u64() > Some(0));
+        let row = &found["results"][1];
+        assert!(row["without_lowest_levels"].is_object(), "{row}");
         assert_eq!(row["refusal"]["kind"], "no-rate", "{row}");
         let reason = row["refusal"]["reason"].as_str().unwrap();
         let place = format!("too low for a path: it is {above} kcal/mol above");

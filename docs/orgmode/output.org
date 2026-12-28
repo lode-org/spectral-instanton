@@ -492,7 +492,8 @@ reactant_level_shift, reactant_level_bar_threshold,
 reactant_level_bar_orbits, reactant_level_bar_level,
 reactant_level_bar_first_order, reactant_level_refusal, charge,
 charge_note, bar_energies, force_noise, force_noise_allowed,
-uniform_bar_soft_modes
+uniform_bar_soft_modes, bar_jump_next_order,
+bar_jump_fluctuations
 #+end_src
 
 With =[rate_constant]= these follow:

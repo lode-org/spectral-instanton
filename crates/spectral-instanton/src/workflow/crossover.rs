@@ -870,6 +870,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         *bar += more;
     }
     forget_bar(row);
+    row.warn_of_a_jump();
 }
 
 /// What the soft modes at the saddle add to the bar of a uniform rate.
@@ -1427,6 +1428,56 @@ pub(super) mod tests {
         let limit = SiError::cosine_limit(6144);
         assert!(!has_noisy_forces(&refused(60.0, limit, Instant::now())));
         assert!(!has_noisy_forces(&row(80.0, 80.0)));
+    }
+
+    /// The rate of a neighbouring orbit has the kicks that its determinant took, and
+    /// its bar those that this left out.
+    #[test]
+    fn a_neighbouring_orbit_leaves_what_its_kicks_leave() -> Result<(), SiError> {
+        use crate::force_jump::tests::{BentBarrier, MASSES};
+        let mut pes = BentBarrier::new(1.2e-3, [0.4, 0.0], [1.0, 0.0]);
+        let saddle = pes.saddle();
+        let system = ColdSystem {
+            masses: &MASSES,
+            x_ts: &saddle,
+            e_ts: pes.evaluate(&saddle, 1, 3, 0).energy[0],
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 26.0);
+        let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, ColdOptions::default())?;
+        let solved = SolvedOrbit::new(2.0, &rate, 2000)?;
+        assert!(!solved.kicks.is_empty() && solved.kicks.iter().all(|kick| kick.taken));
+        let mut part = |solved: &SolvedOrbit| {
+            let mut neighbours = Neighbours {
+                orbits: vec![(solved.clone(), None)],
+                saddle: None,
+            };
+            let snapshot = &mut |_: &mut BentBarrier| SurfaceSnapshot::default();
+            neighbours
+                .jump(&mut pes, &system, 0.5 * beta, 2.0, snapshot, |_| ())
+                .expect("a part")
+        };
+        let taken = part(&solved);
+        let change: f64 = solved.kicks.iter().map(|kick| kick.change).sum();
+        assert!(
+            taken.leading > 0.0 && taken.leading < 0.5 * change,
+            "{taken:?} {change}"
+        );
+        let mut out = solved.clone();
+        out.kicks.iter_mut().for_each(|kick| kick.taken = false);
+        out.kicks_left_out = change;
+        let left = part(&out);
+        assert!(
+            left.leading > 0.01 * change && left.leading < 0.1 * change,
+            "{left:?} {change}"
+        );
+        out.kicks.clear();
+        out.kicks_left_out = 0.0;
+        let without = part(&out);
+        assert_eq!(without.fluctuations, 0.0);
+        assert!(without.leading > 0.5 * change, "{without:?} {change}");
+        Ok(())
     }
 
     #[test]

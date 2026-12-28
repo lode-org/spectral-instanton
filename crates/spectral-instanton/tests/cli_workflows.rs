@@ -241,6 +241,8 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "gp_observations",
             "bar_products",
             "bar_force_jump",
+            "bar_jump_next_order",
+            "bar_jump_fluctuations",
         ] {
             let index = header.iter().position(|name| *name == key).expect(key);
             assert!(cells[index].is_empty(), "{key} printed {}", cells[index]);
@@ -1017,6 +1019,17 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     assert!(
         (ln_kappa - referee).abs() <= bar && bar < 0.05,
         "integrated {ln_kappa}, referee {referee}, bar {bar}"
+    );
+    // The orbit does not cross the crease of the surface, but its fluctuations
+    // reach it. The referee is an instanton rate and has no part of that.
+    let bars = &row["stopping_bar"];
+    assert!(bars["force_jump"].is_null(), "{bars}");
+    let beside = bars["jump_fluctuations"].as_f64().expect("a crease");
+    assert!(beside > 1.0 && beside < 1.6, "{beside}");
+    let warning = row["warning"].as_str().expect("warning");
+    assert!(
+        warning.contains("exact rate is the higher one"),
+        "{warning}"
     );
     let gaussian = bend["gaussian"]["ln_kappa"].as_f64().expect("bent orbit");
     assert!((gaussian - ln_kappa - 4.54).abs() < 0.05, "{gaussian}");

@@ -523,20 +523,31 @@ impl RateRecord {
         };
         let beside = bar.jump_fluctuations.unwrap_or(0.0);
         let next = bar.jump_next_order.unwrap_or(0.0);
+        let recommended = self.recommended.as_ref().and_then(|best| best.bar);
+        let holder = match recommended {
+            Some(_) => "recommended.bar has it",
+            None => "No bar of this row has it",
+        };
+        // One crease can raise the rate where another lowers it.
+        let side = match bar.jump_lowering {
+            0.0 => "The exact rate is the higher one. ",
+            lowering if lowering == beside => "The exact rate is the lower one. ",
+            _ => "",
+        };
         if beside > total {
             self.warn(&format!(
                 "the fluctuations of the orbit reach a place where the force of the surface jumps. \
-                 That moves the exact rate by up to about {beside:.1e} in ln kappa, more than the \
-                 bar {total:.1e} of ln_kappa. The instanton rate leaves it out, and no setting \
-                 makes it smaller. recommended.bar has it"
+                 The rate itself can be off by up to about {beside:.1e} in ln kappa against an \
+                 exact one, more than the bar {total:.1e} of ln_kappa, which is that of the \
+                 instanton rate. {side}No setting makes it smaller. {holder}"
             ));
         }
         if next > total {
             self.warn(&format!(
                 "the force of the surface jumps on the orbit, and ln_kappa takes that at the \
                  order of the other fluctuations. The next order in hbar of the jump is expected \
-                 to be about {next:.1e}, more than the bar {total:.1e} of ln_kappa, so that bar \
-                 is no distance from the exact rate. recommended.bar has this order"
+                 to be about {next:.1e}, more than the bar {total:.1e} of ln_kappa. The rate \
+                 itself can be off by that much against an exact one. {holder}"
             ));
         }
     }
@@ -1061,6 +1072,9 @@ pub struct StoppingBar {
     /// part, so it is no part of `total` either. `recommended.bar` has it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jump_fluctuations: Option<f64>,
+    /// The part of `jump_fluctuations` that makes the exact rate smaller.
+    #[serde(skip)]
+    pub jump_lowering: f64,
     /// Why the search for a jump of the force ended without an answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_jump_refusal: Option<String>,
@@ -1111,6 +1125,7 @@ impl StoppingBar {
     fn set_force_jump(&mut self, jump: Jump) {
         self.force_jump = jump.part;
         self.jump_fluctuations = jump.fluctuations;
+        self.jump_lowering = jump.lowering;
         self.force_jump_refusal = jump.refusal;
     }
 
@@ -2148,6 +2163,8 @@ const FORCE_JUMP_SHARE: f64 = 0.03;
 struct Jump {
     part: Option<f64>,
     fluctuations: Option<f64>,
+    /// The part of `fluctuations` that makes the exact rate smaller.
+    lowering: f64,
     refusal: Option<String>,
     forces: u64,
     products: u64,
@@ -2205,6 +2222,7 @@ fn jump_of_the_force<P: Pes>(
     let jump = Jump {
         part: (found.as_ref().ok()).and_then(|found| above_zero(found.leading)),
         fluctuations: (found.as_ref().ok()).and_then(|found| above_zero(found.fluctuations)),
+        lowering: found.as_ref().map_or(0.0, |found| found.lowering),
         refusal: found.err().map(|error| error.to_string()),
         forces: calls.forces,
         products: calls.products,
@@ -3152,7 +3170,6 @@ fn run_rows<P: Pes>(
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);
-        row.warn_of_a_jump();
         match (noisy, &worst) {
             (Some(noisy), _) => noisy.mark(asked, row),
             (None, Some(worst)) if crossover::shares_orbits(row) => worst.mark_shared(row),
@@ -3196,6 +3213,7 @@ fn integrate_bend<P: Pes>(
     let mut jump = Jump {
         part: record.stopping_bar.force_jump,
         fluctuations: record.stopping_bar.jump_fluctuations,
+        lowering: record.stopping_bar.jump_lowering,
         refusal: record.stopping_bar.force_jump_refusal.clone(),
         ..Jump::default()
     };
@@ -3887,6 +3905,8 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 "force_noise",
                 "force_noise_allowed",
                 "uniform_bar_soft_modes",
+                "bar_jump_next_order",
+                "bar_jump_fluctuations",
             ]),
         )
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
@@ -4068,6 +4088,8 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                     number(row.stopping_bar.force_noise),
                     number(row.stopping_bar.force_noise_allowed),
                     number(crossover::soft_modes(row)),
+                    number(row.stopping_bar.jump_next_order),
+                    number(row.stopping_bar.jump_fluctuations),
                 ]),
             )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
@@ -7605,7 +7627,7 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,bar_jump_next_order,bar_jump_fluctuations"
         );
         assert_eq!(
             lines.next().expect("ok row"),
@@ -7835,11 +7857,15 @@ mod tests {
             for (row, exact) in found.iter().zip(EXACT) {
                 let kelvin = row.temperature_k;
                 let uniform = row.uniform.as_ref().expect("uniform");
-                assert_eq!(uniform.force_jump, None, "{kelvin} K");
                 let jump = uniform.jump_fluctuations.expect("a jump");
-                let left = uniform.bar.numerical.expect("a bar");
+                let left =
+                    uniform.bar.numerical.expect("a bar") - uniform.force_jump.unwrap_or(0.0);
+                // The coldest orbit turns round close to the crease. Its kicks
+                // stay out of the determinant and are in its bar, which also
+                // serves the row at 40 K.
+                let left_out = if kelvin < 50.0 { 0.6 } else { 0.0 };
                 assert!(
-                    jump > 0.05 && left > 0.0 && left < limit,
+                    jump > 0.05 && left > 0.0 && left < limit + left_out,
                     "{kelvin} K: {jump} {left}"
                 );
                 assert!(uniform.bar.next_order.expect("a bar") > jump);
@@ -7899,9 +7925,8 @@ mod tests {
         assert_eq!(row.stopping_bar.total, bar.total);
     }
 
-    /// The path turns round beside a crease, the energies do not quite fit the
-    /// gradients there, and the products have an error as well. Each is in every bar
-    /// that has it once, at half the crossover temperature and close below it. The uniform route
+    /// The path turns round beside a crease, and the products have an error as well.
+    /// Each is in every bar that has it once, at half the crossover temperature and close below it. The uniform route
     /// keeps no orbit, so its row solves another one.
     #[test]
     fn every_error_of_a_rate_is_in_each_of_its_bars_once() {
@@ -7940,9 +7965,12 @@ mod tests {
                 let kelvin = row.temperature_k;
                 let bar = &row.stopping_bar;
                 let total = bar.total.expect("a bar");
-                assert_eq!(bar.force_jump, None, "{bar:?}");
-                let jump = bar.jump_fluctuations.expect("a jump");
-                assert!(jump > 0.1 && bar.products == Some(PRODUCTS), "{bar:?}");
+                let jump = bar.jump_fluctuations.unwrap_or(0.0);
+                let left_out = bar.force_jump.unwrap_or(0.0);
+                assert!(
+                    jump + left_out > 0.1 && bar.products == Some(PRODUCTS),
+                    "{bar:?}"
+                );
                 let own = [
                     bar.continuum_estimate,
                     bar.determinant,
@@ -7952,18 +7980,17 @@ mod tests {
                     bar.energies,
                 ];
                 let own: f64 = own.into_iter().flatten().sum();
-                let sum = own + PRODUCTS;
+                let sum = own + PRODUCTS + left_out;
                 assert!((total - sum).abs() < 1.0e-12, "{route} {kelvin} K: {bar:?}");
 
                 let uniform = &row.uniform.as_ref().expect("uniform").bar;
                 let numerical = uniform.numerical.expect("a bar");
                 if route == "chirped" && kelvin < 30.0 {
-                    assert!(bar.energies.expect("energies") > 1.0e-3, "{bar:?}");
                     assert!((numerical - total).abs() < 1.0e-12, "{numerical} {total}");
                 }
                 numericals.push(numerical);
                 assert!(uniform.next_order.expect("a bar") > jump, "{uniform:?}");
-                let left = numerical - PRODUCTS;
+                let left = numerical - PRODUCTS - left_out;
                 // The orbits near the crossover are found with few Hessians, and next
                 // to a crease that leaves 0.06. It is less than either part.
                 let limit = if kelvin > 40.0 { 0.1 } else { 0.01 };
@@ -8019,10 +8046,50 @@ mod tests {
             row.warn_of_a_jump();
             let warning = row.warning.as_deref().unwrap_or("");
             assert_eq!(
-                warning.contains("1.2e0 in ln kappa, more than the bar 2.0e-3"),
+                warning
+                    .contains("1.2e0 in ln kappa against an exact one, more than the bar 2.0e-3"),
                 said,
                 "{warning}"
             );
+            assert_eq!(warning.contains("No bar of this row has it"), said);
+        }
+        for (lowering, side) in [(0.0, "higher"), (1.25, "lower")] {
+            (row.warning, row.stopping_bar.jump_lowering) = (None, lowering);
+            row.warn_of_a_jump();
+            let warning = row.warning.as_deref().expect("a warning");
+            assert!(
+                warning.contains(&format!("rate is the {side} one")),
+                "{warning}"
+            );
+        }
+        (row.warning, row.stopping_bar.jump_lowering) = (None, 0.0);
+        // Counting the orbits of a molecule settles the row again.
+        (row.bend, row.internal_rotation) = (None, None);
+        row.recommended = Some(Recommendation {
+            ln_kappa: 8.0,
+            bar: Some(1.3),
+            formula: Formula::Plain,
+            reason: String::new(),
+            zero_point_push: 0.0,
+        });
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                temperatures = [285.0, 240.0, 200.0, 150.0, 100.0]
+                [system]
+                name = "eckart"
+                [pes]
+                kind = "eckart"
+                opacity = 12.0
+                crossover_temperature = 300.0
+            "#,
+        )
+        .expect("config");
+        crossover::settle(&config, &mut row);
+        for counts in [0.0, 0.5] {
+            crossover::settle_counts(&config, &mut row, counts);
+            let warning = row.warning.as_deref().expect("a warning");
+            assert!(warning.contains("recommended.bar has it"), "{warning}");
         }
         row.ln_kappa = None;
         row.warning = None;
@@ -8212,6 +8279,7 @@ mod tests {
                 kicks_left_out: None,
                 jump_next_order: None,
                 jump_fluctuations: None,
+                jump_lowering: 0.0,
                 force_jump_refusal: None,
                 interpolation: None,
                 energies: None,

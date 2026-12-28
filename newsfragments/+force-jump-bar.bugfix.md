@@ -5,7 +5,9 @@ column `bar_force_jump` have what stays open in the instanton rate itself.
 `stopping_bar.jump_fluctuations` has what the fluctuations do to the exact rate
 where they reach a crease that the orbit does not cross. The instanton rate leaves
 that out, so it is in `recommended.bar` and not in `stopping_bar.total`, and a
-warning says where it is the larger one. On a model with a bent path and a jump of
+warning says where it is the larger one. The CSV columns `bar_jump_fluctuations`
+and `bar_jump_next_order` have the two numbers beside the bar.
+On a model with a bent path and a jump of
 8 % of the largest gradient, it was up to 0.46 in `ln_kappa`, with a bar of 0.04.
 On a smooth surface rates and bars stay as they were, and the search takes 1 to 3 %
 of the calls of a row.

@@ -8284,6 +8284,7 @@ fn with_own_rotor<P: Pes>(
         orbit.point.k_count,
         orbit.point.map,
         beta,
+        f64::INFINITY,
         options.accuracy()?,
         SEEDED_RETRIES,
         ColdRotors::Any,
@@ -8738,6 +8739,24 @@ impl ColdOrbit {
     }
 }
 
+/// The orbit of `seed` as the next rung of a ladder starts from it: its cosines,
+/// their number, and the shift that the first doubling is compared with.
+///
+/// Behind a jump of the force a search ends on one correction with twice the
+/// cosines that it converged, see [`Machine::take_tail`]. A rung that started
+/// from all of them would double them again, so the basis would grow from each
+/// rung to the next up to its limit. That the doublings fall slowly there is
+/// known already.
+fn seed_of_a_rung(seed: &ColdRate, d: usize, strict: bool) -> (Vec<f64>, usize, f64) {
+    let half = seed.k_count / 2;
+    let jumps = seed.kicks.as_ref().is_some_and(|kicks| !kicks.is_empty());
+    if jumps && !strict && half >= LEAST_CUT_COSINES {
+        (lift(&seed.coeff, half, d, half), half, 0.0)
+    } else {
+        (seed.coeff.clone(), seed.k_count, f64::INFINITY)
+    }
+}
+
 /// A beta-tangent predictor followed by the unchanged fixed-beta Newton
 /// corrector.  The tangent solve supplies a one-vector MINRES augmentation;
 /// every later correction still tests the original residual and tolerance.
@@ -8756,15 +8775,24 @@ fn cold_ln_kappa_seeded<P: Pes>(
         seed.amplitude_mode,
         seed.amplitude,
     )?;
+    let accuracy = options.accuracy()?;
+    let width = seed.k_count.checked_mul(system.masses.len());
+    if width != Some(seed.coeff.len()) {
+        return Err(SiError::runtime(
+            "the recycled orbit coefficients have the wrong dimension",
+        ));
+    }
+    let (coeff, k_count, before) = seed_of_a_rung(seed, system.masses.len(), accuracy.strict);
     correct_seeded_rate(
         pes,
         system,
         beta,
-        &seed.coeff,
-        seed.k_count,
+        &coeff,
+        k_count,
         map,
         seed_beta,
-        options.accuracy()?,
+        before,
+        accuracy,
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
         options.determinant,
@@ -8797,6 +8825,7 @@ pub fn cold_ln_kappa_from_orbit<P: Pes>(
         k_count,
         map,
         beta,
+        f64::INFINITY,
         Accuracy::PRODUCTION,
         false,
         false,
@@ -8877,6 +8906,7 @@ pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
         k,
         fitted,
         beta,
+        f64::INFINITY,
         options.accuracy()?,
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
@@ -8959,6 +8989,7 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
         k,
         fitted,
         seed.beta,
+        f64::INFINITY,
         options.accuracy()?,
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
@@ -8967,8 +8998,29 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
     )
 }
 
-/// Least cosines to which a rejected seed is cut, see [`correct_seeded_orbit`].
-const SEEDED_LEAST_COSINES: usize = 12;
+/// Steps in a row that the corrector rejects before the march changes the basis,
+/// and how often it does so for one rung.
+const REJECTIONS_BEFORE_ANOTHER_BASIS: usize = 3;
+const OTHER_BASES: usize = 4;
+/// Least cosines to which a basis is cut, see [`another_basis`].
+const LEAST_CUT_COSINES: usize = 12;
+
+/// The basis for an orbit that `k_count` cosines do not hold because the force
+/// jumps on it, after `tried` others. Half of them cost less, and the doublings
+/// come back. The later ones grow, and their nodes lie between those before.
+fn another_basis(k_count: usize, tried: usize) -> usize {
+    let mut k = if tried == 0 && k_count >= 2 * LEAST_CUT_COSINES {
+        k_count / 2
+    } else {
+        k_count + k_count.div_ceil(2)
+    };
+    // The last angle of a grid is `π m / m`. For some `m` it is rounded to more
+    // than `π`, which the map refuses, and so for every doubling of them.
+    while PI * k as f64 / k as f64 > PI {
+        k += 1;
+    }
+    k
+}
 
 /// Attempts of the seeded fixed-beta corrector in [`cold_orbit_from_uniform`],
 /// each from the seed with the radius the previous rejection left. The
@@ -9099,6 +9151,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
         k,
         fitted,
         seed_beta,
+        f64::INFINITY,
         options.accuracy()?,
         SEEDED_RETRIES,
         options.rotors,
@@ -9121,6 +9174,7 @@ fn correct_seeded_rate<P: Pes>(
     k_count: usize,
     map: ChirpMap,
     seed_beta: f64,
+    before: f64,
     accuracy: Accuracy,
     fairgrieve_jepson: bool,
     flow_gate: bool,
@@ -9136,6 +9190,7 @@ fn correct_seeded_rate<P: Pes>(
         k_count,
         map,
         seed_beta,
+        before,
         accuracy,
         1,
         ColdRotors::Same,
@@ -9164,6 +9219,8 @@ fn correct_seeded_rate<P: Pes>(
     )
 }
 
+/// `before` is the shift of a doubling before the first one, or infinity without
+/// such a doubling.
 #[allow(clippy::too_many_arguments)]
 fn correct_seeded_orbit<P: Pes>(
     pes: &mut P,
@@ -9173,6 +9230,7 @@ fn correct_seeded_orbit<P: Pes>(
     k_count: usize,
     map: ChirpMap,
     seed_beta: f64,
+    before: f64,
     accuracy: Accuracy,
     attempts: usize,
     rotors: ColdRotors,
@@ -9290,11 +9348,7 @@ fn correct_seeded_orbit<P: Pes>(
         // passes the crease, and can have no zero. Other nodes have one. Those
         // of half the cosines cost less, and the doublings below come back.
         None if !strict && machine.beyond_doubling(&point, tol) > 0.0 => {
-            let k_new = if point.k_count >= 2 * SEEDED_LEAST_COSINES {
-                point.k_count / 2
-            } else {
-                2 * point.k_count
-            };
+            let k_new = another_basis(point.k_count, 0);
             let lifted = Point {
                 coeff: lift(&point.coeff, point.k_count.min(k_new), d, k_new),
                 k_count: k_new,
@@ -9320,7 +9374,7 @@ fn correct_seeded_orbit<P: Pes>(
     // surface the test of `Machine::doubling_moves_orbit`.
     let mut target = target;
     let mut doublings = 0;
-    let mut shift_before = f64::INFINITY;
+    let mut shift_before = before;
     loop {
         let k_new = corrected
             .point
@@ -10765,9 +10819,10 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         shorten_overshoot: false,
         trace: None,
     };
+    let (coeff, k_count, before) = seed_of_a_rung(seed, d, false);
     let mut point = Point {
-        coeff: seed.coeff.clone(),
-        k_count: seed.k_count,
+        coeff,
+        k_count,
         lam: lam_seed,
         map: ChirpMap::from_parts(
             seed.map == ColdMap::Plain,
@@ -10872,7 +10927,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
     let mut radius = RtrRadius::new(delta_lam);
     let mut target = machine.residual_limit(tol, corrected.point.coeff.len());
     let mut doublings = 0usize;
-    let mut shift_before = f64::INFINITY;
+    let mut shift_before = before;
     loop {
         let k_old = corrected.point.k_count;
         let k_new = k_old
@@ -11120,9 +11175,10 @@ fn cold_ln_kappa_tangent<P: Pes>(
             seed.amplitude_mode,
             seed.amplitude,
         )?;
+        let (coeff, k_count, before) = seed_of_a_rung(seed, d, options.certify.strict);
         let mut point = Point {
-            coeff: seed.coeff.clone(),
-            k_count: seed.k_count,
+            coeff,
+            k_count,
             lam: seed_beta.ln(),
             map,
             beta_exact: None,
@@ -11180,7 +11236,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         // Set once the second doubling has passed the gate, so that pass is
         // not the one that accepts the orbit.
         let mut extra_checked = false;
-        let mut shift_before = f64::INFINITY;
+        let mut shift_before = before;
         let corrected = loop {
             let corrected = match machine.correct_jump(
                 start,
@@ -11688,6 +11744,13 @@ fn march_to<P: Pes>(
     // The next rung starts there and would double again only to learn the same,
     // and so reach the limit of the basis after a few rungs.
     let mut rough_basis: Option<(usize, f64)> = None;
+    // Steps rejected on this basis since the last rung, and the radius of the
+    // first since then.
+    // Behind a jump of the force a shorter step can be rejected for ever: the
+    // residual on the nodes jumps as a node passes the crease, and can have no
+    // zero on one basis. Another basis has one.
+    let mut in_a_row: Option<(usize, f64)> = None;
+    let mut other_bases = 0;
     let (solved_coeff, solved_count, final_local, residual_norm, contraction_diagnostic) = loop {
         // The largest useful step lands on the target along the tangent;
         // on a tangent that does not advance in λ the bound stays.
@@ -11809,10 +11872,12 @@ fn march_to<P: Pes>(
                 branch_target,
             )? {
                 Outcome::Rejected => {
-                    // Where the force jumps, the residual on the nodes jumps as
-                    // a node passes the crease, and can have no zero. The orbit
-                    // of the basis before stands, as where a doubling holds.
-                    if let Some((c, lifted, fine, shift)) = held.take().filter(|_| !strict) {
+                    let (steps, first) = in_a_row.unwrap_or((0, radius_before));
+                    in_a_row = Some((steps + 1, first));
+                    let stuck = !strict && steps + 1 >= REJECTIONS_BEFORE_ANOTHER_BASIS;
+                    // The orbit of the basis before stands, as where a doubling
+                    // holds.
+                    if let Some((c, lifted, fine, shift)) = held.take().filter(|_| stuck) {
                         let share = if terminal { last_tol } else { tol };
                         let beyond = machine.beyond_doubling(&c.point, share);
                         if beyond > 0.0 {
@@ -11820,7 +11885,7 @@ fn march_to<P: Pes>(
                             point.coeff.truncate(k * d);
                             tangent.q.truncate(k * d);
                             point.k_count = k;
-                            radius.radius = radius_before;
+                            radius.radius = first;
                             if terminal {
                                 break Some(
                                     machine
@@ -11830,6 +11895,22 @@ fn march_to<P: Pes>(
                             rough_basis = Some((k, f64::INFINITY));
                             break Some(c);
                         }
+                    } else if stuck
+                        && other_bases < OTHER_BASES
+                        // A basis that was cut may be too small to tell.
+                        && (other_bases > 0 || machine.beyond_doubling(&point, tol) > 0.0)
+                    {
+                        let k = another_basis(point.k_count, other_bases);
+                        refuse_basis_without_comparison(k)?;
+                        other_bases += 1;
+                        let kept = point.k_count.min(k);
+                        point.coeff = lift(&point.coeff, kept, d, k);
+                        tangent.q = lift(&tangent.q, kept, d, k);
+                        point.k_count = k;
+                        rough_basis = None;
+                        radius.radius = first;
+                        in_a_row = Some((0, first));
+                        break None;
                     }
                     // The reference update floors the radius at the
                     // smallest positive normal. Once a rejection no
@@ -12008,6 +12089,7 @@ fn march_to<P: Pes>(
             continue;
         };
         rungs += 1;
+        (in_a_row, other_bases) = (None, 0);
         rung_lams.push(corrected.point.lam);
         quadratic = corrected.quadratic;
         branch_target = target;
@@ -26952,6 +27034,110 @@ pub(crate) mod tests {
         }
     }
 
+    /// The force falls by `jump` on the outer side of each of `places`.
+    struct ManyCreases {
+        barrier: SteepGaussian,
+        places: Vec<f64>,
+        jump: f64,
+    }
+
+    impl Pes for ManyCreases {
+        fn evaluate(&mut self, xs: &[f64], n: usize, dof: usize, deriv: u8) -> PesDeriv {
+            let mut out = self.barrier.evaluate(xs, n, dof, deriv);
+            for (at, x) in xs.iter().enumerate() {
+                for place in &self.places {
+                    let beyond = (x - place) * place.signum();
+                    if beyond > 0.0 {
+                        out.energy[at] -= self.jump * beyond;
+                        if let Some(gradient) = &mut out.gradient {
+                            gradient[at] -= self.jump * place.signum();
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            self.barrier.directional(x, v)
+        }
+    }
+
+    /// The search stopped at four creases, and a rate over six lacked the kicks
+    /// of the smallest two without a word. The exact value is the quadrature of
+    /// the periodic orbit with all of the jumps.
+    #[test]
+    fn an_orbit_over_many_creases_has_every_kick() -> Result<(), SiError> {
+        let (opacity, thermal) = (20.0, crate::units::KB_HARTREE * 400.0);
+        let barrier = SteepGaussian::new(opacity * thermal, 0.0, opacity);
+        let mut surface = ManyCreases {
+            places: [-0.4, -0.25, -0.1, 0.1, 0.25, 0.4]
+                .map(|place| place * barrier.width)
+                .to_vec(),
+            jump: 0.01 * barrier.height / barrier.width,
+            barrier,
+        };
+        let system = surface.barrier.system();
+        let rate = cold_ln_kappa(&mut surface, &system, 2.0 / thermal)?;
+        let kicks = rate.kicks.as_deref().unwrap_or(&[]);
+        assert_eq!(kicks.iter().filter(|kick| kick.taken).count(), 6);
+        let error = (rate.log_kappa - 15.045_267_0).abs();
+        assert!(error <= rate.bar, "{error:e} against {:e}", rate.bar);
+        assert!(rate.bar < 0.01, "{:e}", rate.bar);
+        Ok(())
+    }
+
+    /// The search took the second of two close creases for a part of the first,
+    /// and the rate lacked its kick without a word. A second crease that is not
+    /// told apart has to be in the bar. The exact values are the quadratures of
+    /// the periodic orbit with both jumps. With one of them it is 14.302306.
+    #[test]
+    fn a_crease_close_to_another_is_found_or_in_the_bar() -> Result<(), SiError> {
+        let (opacity, thermal) = (20.0, crate::units::KB_HARTREE * 400.0);
+        for (apart, exact) in [
+            (0.05, 14.428_979_1),
+            (0.01, 14.435_787_6),
+            (0.001, 14.437_335_2),
+        ] {
+            let barrier = SteepGaussian::new(opacity * thermal, 0.0, opacity);
+            let mut surface = ManyCreases {
+                places: vec![0.25 * barrier.width, (0.25 + apart) * barrier.width],
+                jump: 0.01 * barrier.height / barrier.width,
+                barrier,
+            };
+            let system = surface.barrier.system();
+            let rate = cold_ln_kappa(&mut surface, &system, 2.0 / thermal)?;
+            let error = (rate.log_kappa - exact).abs();
+            assert!(
+                error <= rate.bar,
+                "{apart}: {error:e} against {:e}",
+                rate.bar
+            );
+            assert!(rate.bar < 0.05, "{apart}: {:e}", rate.bar);
+        }
+        Ok(())
+    }
+
+    /// The map refuses an angle above `π`, and the last one of a grid was that
+    /// for a few numbers of cosines, such as 47.
+    #[test]
+    fn every_other_basis_has_a_grid() -> Result<(), SiError> {
+        let map = ChirpMap::from_parts(false, 1.0, 1.0, AmplitudeMode::Envelope, 0.0)?;
+        for k in 3..400 {
+            for tried in 0..OTHER_BASES {
+                let other = another_basis(k, tried);
+                for lifted in [other, 2 * other, 4 * other] {
+                    ChirpGrid::new(map, 1.0, dealias_m(lifted))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The second rate of a ladder starts from the orbit of the first. Behind a
     /// jump of the force its search stops while the cosine series still falls
     /// slowly. It left out the correction for the added cosines and was off by
@@ -35420,7 +35606,7 @@ pub(crate) mod tests {
             well: CoupledWell::new(1.0),
             jump: 1.0e-4,
         };
-        let rate = cold_ln_kappa(&mut surface, &system, beta_at_pre_codata(80.0))?;
+        let rate = cold_ln_kappa(&mut surface, &system, beta_at_pre_codata(120.0))?;
         assert!(rate.rungs > 6);
         assert!(rate.k_count <= 384, "{} cosines", rate.k_count);
         Ok(())

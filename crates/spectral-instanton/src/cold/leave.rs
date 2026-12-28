@@ -1139,6 +1139,7 @@ pub(crate) fn rate_from<P: Pes>(
         start.k_count,
         start.map,
         beta,
+        f64::INFINITY,
         options.accuracy()?,
         SEEDED_RETRIES,
         options.rotors,

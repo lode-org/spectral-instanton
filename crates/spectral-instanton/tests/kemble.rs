@@ -684,6 +684,62 @@ fn a_double_well_surface_contains_the_mpmath_value() {
     contains_reference(&rate, 2.304_163_248_241_420_3);
 }
 
+/// Two atoms on a line in the double well above, with nothing that holds them
+/// in place. An error of 1e-7 in the gradient changes its sign with their
+/// centre, so a difference of gradients sees them fall as they move together.
+struct NoisyPair {
+    declared: bool,
+}
+
+impl Pes for NoisyPair {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, _deriv: u8) -> PesDeriv {
+        let mut energy = Vec::with_capacity(n_geom);
+        let mut gradient = Vec::with_capacity(n_geom * n_dof);
+        for x in xs.chunks(n_dof) {
+            let s = x[1] - x[0];
+            let slope = 4.0 * s / 25.0 * (s * s / 25.0 - 1.0);
+            energy.push((s * s / 25.0 - 1.0).powi(2));
+            let error = -1e-7 * (x[0] + x[1] - 3.0).signum();
+            gradient.extend([error - slope, error + slope]);
+        }
+        PesDeriv {
+            energy,
+            gradient: Some(gradient),
+            hessian: None,
+        }
+    }
+
+    fn directional(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+    ) -> Result<spectral_instanton::DirectionalProduct, SiError> {
+        let (s, step) = (x[1] - x[0], v[1] - v[0]);
+        let pair = |slope: f64| vec![-slope, slope];
+        Ok(spectral_instanton::DirectionalProduct {
+            value: pair((12.0 * s * s / 625.0 - 0.16) * step),
+            cubic: pair(24.0 * s / 625.0 * step.powi(2)),
+            quartic: pair(24.0 / 625.0 * step.powi(3)),
+            ops: 8,
+            scale: 1.0,
+        })
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        self.declared.then_some(1)
+    }
+}
+
+#[test]
+fn a_declared_free_pair_has_a_rate_with_noisy_forces() {
+    let temperature = 0.4 / (2.0 * std::f64::consts::PI);
+    let query = interior_query(&[1.5, 1.5], &[2.0, 2.0], temperature, 1.0, 0.0);
+    let rate = kemble_ln_kappa(NoisyPair { declared: true }, query).expect("free pair");
+    contains_reference(&rate, 2.304_163_248_241_420_3);
+    let err = kemble_ln_kappa(NoisyPair { declared: false }, query).expect_err("held pair");
+    assert!(matches!(err, SiError::Index { found: 2, .. }), "{err}");
+}
+
 #[test]
 fn an_asymmetric_eckart_surface_contains_the_mpmath_value() {
     // V0 = 1, V_infinity = 1/2, width 1, mass 1, reactant energy 1/2.

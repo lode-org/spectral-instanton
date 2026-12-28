@@ -882,7 +882,7 @@ impl<'p, P: Pes> Ring<'p, P> {
 /// symmetry repel each other on cooling, so the pair that falls through zero
 /// stays the lowest one. The pair nearest zero can be another once the bend is
 /// well below zero.
-fn bend_of(sector: &Sector) -> Result<(f64, Vec<f64>), SiError> {
+pub(crate) fn bend_of(sector: &Sector) -> Result<(f64, Vec<f64>), SiError> {
     let factor = sector.factor()?;
     // One negative mode is the unstable motion of the orbit. More of them hold
     // a pair, which a narrow block can miss.
@@ -1090,6 +1090,9 @@ impl<P: Pes> Ray<'_, '_, P> {
             }
         }
         nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The factor from the far end of the ray before can lead the first step to
+        // another ring.
+        self.ring.kept = None;
         let mut held = Held::start(self.frame);
         let mut sums = [0.0; N];
         for (r, w, which) in nodes {
@@ -1108,6 +1111,9 @@ impl<P: Pes> Ray<'_, '_, P> {
             .map(|c| dot(c, &self.direction))
             .collect();
         let unit = 0.1 / self.ring.largest(&across);
+        // The factor from the far end of the ray before can lead the first step to
+        // another ring.
+        self.ring.kept = None;
         end_of(Held::start(self.frame), unit, fall, |from, r| {
             let held = self.follow(from.clone(), r)?;
             let here = r.ln() + self.log_weight(&held)?;
@@ -1886,6 +1892,54 @@ mod tests {
         assert!((bend + 3.45e-7).abs() < 0.05e-7, "{bend}");
         // Refused when a negative mode is left outside the plane and the orbit.
         ring.frame(y, plane).expect("frame");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn a_ray_does_not_depend_on_the_one_before_it() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let x_ts = saddle_of_cbe();
+        let masses = masses();
+        let e_ts = pes.evaluate(&x_ts, 1, 18, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 300.0);
+        let straight = Straight::solve(&mut pes, &system, beta).expect("straight orbit");
+        let mut ring = Ring::new(&mut pes, &system, beta, 64);
+        let (y, _, plane) = straight_ring(&mut ring, &straight.orbit).expect("ring");
+        let frame = ring.frame(y, plane).expect("frame");
+        let mut ray = Ray {
+            ring: &mut ring,
+            frame: &frame,
+            direction: [1.0, 0.0],
+        };
+        let mut pass = || {
+            let before = ray.ring.forces;
+            let end = ray.end(10.0).expect("end");
+            let between = ray.ring.forces;
+            let [value] = ray.integrate(end.radius, [8]).expect("integral");
+            let calls = [between - before, ray.ring.forces - between];
+            (end.radius, end.beyond, value, calls)
+        };
+        let first = pass();
+        let second = pass();
+        assert_eq!(first.3, second.3);
+        for (a, b) in [
+            (first.0, second.0),
+            (first.1, second.1),
+            (first.2, second.2),
+        ] {
+            assert!((a - b).abs() < 1e-11 * a.abs(), "{a} {b}");
+        }
     }
 
     fn rate_at_150_kelvin<P: Pes>(pes: &mut P) -> BendRate {

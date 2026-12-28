@@ -15,6 +15,7 @@ mod bound_to_free;
 mod correlation;
 mod crossing_point;
 mod diabatic;
+mod effective;
 mod fixed_energy;
 mod harmonic_orders;
 mod input_range;
@@ -25,6 +26,7 @@ mod noise;
 mod reach;
 mod real_time;
 mod turning;
+mod valence;
 
 use std::fs;
 use std::path::Path;
@@ -715,6 +717,7 @@ impl GoldenRecord {
             rate_per_s: None,
             ln_rate: None,
             ln_rate_error: None,
+            target_met: self.target_met.map(|_| false),
             action: None,
             product_time_fraction: None,
             newton_steps: None,

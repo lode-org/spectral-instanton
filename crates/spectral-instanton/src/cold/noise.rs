@@ -29,9 +29,10 @@ const NOISE_LEFT: f64 = 0.7;
 /// leaves less.
 const UNRESOLVED_LEFT: f64 = 0.4;
 
-/// Most that a finer grid shows of noise. More of it is a narrow part of the
-/// surface that the coarse grid had missed.
-const NOISE_SHOWN: f64 = 2.0;
+/// Most that a finer grid shows of noise. NWChem ends some of its geometries
+/// much closer than others, and showed up to 3.9 with H + H2. A narrow part of
+/// the surface that the coarse grid had missed shows 27 and more.
+const NOISE_SHOWN: f64 = 5.0;
 
 /// Largest residual, in units of what [`path_noise`] leaves in one, that noise
 /// is asked about. The error of a self-consistent field is alike at neighbouring
@@ -119,7 +120,7 @@ impl Known {
 
     /// Residual limit that the noise allows. `n` coefficients share it at a
     /// fixed `β`; a step along the branch has none.
-    fn limit(&self, fixed: Option<usize>) -> f64 {
+    fn limit(&self, fixed: Option<usize>, unit: f64) -> f64 {
         let (Some(_), Some(found)) = (self.asked, self.found) else {
             return 0.0;
         };
@@ -128,8 +129,8 @@ impl Known {
             target: found.target,
         };
         let limit = match fixed {
-            Some(n) => accuracy.search() / (n as f64).sqrt(),
-            None => accuracy.share(),
+            Some(n) => unit * accuracy.search() / (n as f64).sqrt(),
+            None => unit * accuracy.share(),
         };
         limit.max(self.residual)
     }
@@ -166,7 +167,7 @@ pub(super) fn moment_of_noise(
 impl<P: Pes> Machine<'_, '_, '_, P> {
     /// `target`, or the residual limit that the noise allows where it is larger.
     pub(super) fn above_noise(&self, target: f64, fixed: Option<usize>) -> f64 {
-        target.max(self.linear.noise.limit(fixed))
+        target.max(self.linear.noise.limit(fixed, self.residual_unit()))
     }
 
     /// Whether noise of the forces keeps a residual of size `stuck` at `point`
@@ -232,7 +233,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
     /// Take noise of the forces of the given `size` into the targets, which
     /// keeps the path `distance` away from its orbit.
     fn take_noise(&mut self, size: f64, distance: f64, stuck: f64) -> Result<bool, SiError> {
-        let share = LARGEST_ORBIT_FACTOR * distance;
+        let share = LARGEST_ORBIT_FACTOR * distance / self.residual_unit();
         let target = 2.0 * share;
         let known = &mut self.linear.noise;
         let asked = known.asked.map(Accuracy::share);
@@ -241,6 +242,9 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             allowed: size * asked.unwrap_or_else(crate::hill::action_tolerance) / share,
             target,
         };
+        if asked.is_none() && found.allowed >= size {
+            return Ok(false);
+        }
         if asked.is_none() || !(target <= LARGEST_TARGET) {
             known.times += 1;
             if known.times == PATIENCE {
@@ -394,6 +398,27 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
         assert!(noisy.gradients < 10_000, "{}", noisy.gradients);
+    }
+
+    /// Noise that its own target allows refuses no certified search.
+    #[test]
+    fn a_strict_search_names_only_noise_above_what_it_allows() {
+        let strict = || ColdOptions {
+            certify: CertifyOptions {
+                strict: true,
+                ..CertifyOptions::default()
+            },
+            ..ColdOptions::default()
+        };
+        for size in [1.0e-16, 1.0e-14, 1.0e-13, 1.0e-12, 1.0e-11] {
+            match rate(&mut NoisyForces::new(size, 1), 150.0, strict()) {
+                Err(SiError::ForceNoise { noise, allowed, .. }) => {
+                    assert!(allowed < noise, "{size:e}: {allowed:e} {noise:e}");
+                }
+                Ok(rate) => assert_eq!(rate.force_noise, None, "{size:e}"),
+                Err(_) => {}
+            }
+        }
     }
 
     /// A bend that noise of the forces leaves in a linear molecule is no

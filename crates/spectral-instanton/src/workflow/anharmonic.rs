@@ -15,7 +15,9 @@ use crate::anharmonic::{generators, path_sum, Generator, Held, Path, PathSetting
 use crate::cbe::saddle_modes;
 use crate::cold::cold_ln_kappa_with_orbit;
 use crate::held::{FreeCoordinates, FreeSurface};
+use crate::interpolated::interpolated_with_orbit;
 use crate::orbit_energy::{Sample, Table, Terms, Top, COLDEST, LEAST_ORBITS, ORBITS, TOPS};
+use crate::orbit_hessians::Missed;
 use crate::rotation::Turn;
 use crate::step_error::Orbit;
 use crate::{CertifyOptions, ColdOptions, ColdSystem, Pes, SiError, KB_DEFAULT};
@@ -306,7 +308,9 @@ pub(super) fn of_path<P: Pes>(
         .flatten();
     let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
     let mut sum = || -> Result<AnharmonicSummary, SiError> {
-        let angle = turn.map(|turn| Turn::new(turn, pes, system)).transpose()?;
+        let angle = turn
+            .map(|turn| Turn::new(turn, pes, system, beta))
+            .transpose()?;
         let rigid = Rigid::of(pes, system)?;
         let mut summary = AnharmonicSummary {
             ratio: Some(beta / rigid.beta_c),
@@ -507,6 +511,20 @@ impl Rigid {
         options: &impl Fn() -> ColdOptions<'static>,
     ) -> Result<(Sample, PathSum, f64), SiError> {
         let beta = ratio * self.beta_c;
+        // The Hessians of the determinant are as smooth along the path as the
+        // derivatives of the sum.
+        let mut between = None;
+        let interpolated = interpolated_with_orbit(
+            pes,
+            system,
+            beta,
+            options(),
+            Missed::Refused,
+            |coeff, k_count, map| {
+                between = Some(Orbit::new(coeff, k_count, map));
+                Ok(())
+            },
+        );
         let mut orbit = None;
         let mut solve = |options: ColdOptions<'_>| {
             cold_ln_kappa_with_orbit(pes, system, beta, options, |coeff, k_count, map| {
@@ -514,7 +532,11 @@ impl Rigid {
                 Ok(())
             })
         };
-        let rate = solve(options()).or_else(|_| {
+        let rate = match interpolated {
+            Ok(found) => Ok(found.rate),
+            Err(_) => solve(options()),
+        }
+        .or_else(|_| {
             solve(ColdOptions {
                 certify: CertifyOptions {
                     strict: true,
@@ -523,7 +545,9 @@ impl Rigid {
                 ..options()
             })
         })?;
-        let orbit = orbit.ok_or_else(|| SiError::runtime("the rate has no orbit"))?;
+        let orbit = orbit
+            .or(between)
+            .ok_or_else(|| SiError::runtime("the rate has no orbit"))?;
         let path = Path::Orbit {
             orbit: &orbit,
             held: Held::Nothing,

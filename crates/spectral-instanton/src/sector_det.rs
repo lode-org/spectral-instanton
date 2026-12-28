@@ -6630,6 +6630,8 @@ const JUMP_SHARE: f64 = 0.05;
 /// Longest smear on one side of a jump, as a part of the interval between two
 /// nodes. A wider change is none that the grid can be divided at.
 const MOST_SMEAR: f64 = 0.125;
+/// Beyond the smear the curvature is as close to that of its side, in jumps.
+const LEFT_THE_SMEAR: f64 = 0.3;
 /// Panels of the node sum over a jump that force differences smear out.
 const SMEAR_PANELS: usize = 32;
 /// Beyond this many places to look at, the surface is rough and not piecewise
@@ -6977,6 +6979,21 @@ where
         let mut outside = 0.0;
         for (side, found) in beside.iter_mut().enumerate() {
             let way = if side == 0 { -1.0 } else { 1.0 };
+            let mut left_the_smear = false;
+            // Where the curvature is on neither side out there, the many steps
+            // from the place outwards find nothing.
+            for out in [MOST_SMEAR, 2.0 * MOST_SMEAR] {
+                let there = place + way * out;
+                let value = sides.only(self.curvature_at(from + h * there)?);
+                let off = norm(&difference(&value, &sides.predicted(side, there)));
+                left_the_smear = off < LEFT_THE_SMEAR * step;
+                if left_the_smear {
+                    break;
+                }
+            }
+            if !left_the_smear {
+                return Ok(None);
+            }
             let mut away = high - low;
             let mut value = sides.only(self.curvature_at(from + h * (place + way * away))?);
             loop {
@@ -6987,8 +7004,8 @@ where
                     &sides.predicted(side, place + way * away),
                 );
                 // Halfway through a smear the curvature is level, too.
-                let left_it =
-                    norm(&difference(&next, &sides.predicted(side, further))) < 0.3 * step;
+                let left_it = norm(&difference(&next, &sides.predicted(side, further)))
+                    < LEFT_THE_SMEAR * step;
                 let level = norm(&difference(&next, &value)) <= 2.0 * norm(&smooth) + 1e-3 * step;
                 if left_it && level {
                     outside += norm(&difference(&next, &value));
@@ -8694,12 +8711,17 @@ where
             SectorRefusal::CurvatureUnresolved { defect, .. } => {
                 Some(defect_before.map_or(*defect, |before| defect.min(before)))
             }
-            // A small jump also keeps small gaps from falling. The weights of the
-            // extrapolation make them grow again.
+            // A small jump also keeps small gaps from falling. A strict table goes
+            // on behind the smallest one, where the weights of the extrapolation
+            // make them grow again. Elsewhere a large last gap is mostly from a
+            // corner, which the caller finds with fewer products.
             SectorRefusal::Stalled { .. } | SectorRefusal::UnboundedGap { .. } => {
                 (levels.last().filter(|_| fallback.is_none()))
                     .filter(|level| level.gap > 4.0 * level.roundoff)
-                    .and(levels.iter().map(|level| level.gap).min_by(f64::total_cmp))
+                    .map(|level| {
+                        let all = levels.iter().filter(|_| problem.precise);
+                        all.map(|level| level.gap).fold(level.gap, f64::min)
+                    })
                     .filter(|gap| *gap <= HALF_STEP_GAIN * limit)
             }
             _ => None,

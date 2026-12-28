@@ -62,8 +62,8 @@ const VALIDITY: &str = "a barrier left on the lower adiabatic surface and no inv
 /// The same when the fast modes are kept.
 const VALIDITY_WITH_FAST_MODES: &str = "a barrier left on the lower adiabatic surface and no \
     inverted regime; with keep_fast_modes that surface has all modes, also those faster than the \
-    electron, for which it does not hold: the rate was up to 2.8 times the exact one, and in 3 of \
-    254 cases the error of the row was too small, so this is for comparisons with other rates on \
+    electron, for which it does not hold: the rate was up to 2.5 times the exact one, and in 5 of \
+    310 cases the error of the row was too small, so this is for comparisons with other rates on \
     that surface";
 
 /// Largest error of the formula itself against exact rates in the paper.

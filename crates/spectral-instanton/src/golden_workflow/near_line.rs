@@ -14,7 +14,8 @@
 //!
 //! with the curvatures `k` along `r` and `t` for the turn about the axis at `r0`. A bent molecule
 //! at its minimum has `t = 0`, and the barrier at the line is `k r0^2 / 8`. A straight molecule
-//! that a file has a little off its line has `t = k`, and the harmonic pair of bends comes out.
+//! that a file has a little off its line has `t = k`. It is on its line before a rate begins, see
+//! [`on_line`](super::on_line).
 //! The partition function of this form over that of the turn and the harmonic bend is the factor
 //! of [`BendPlane::correction`]. Its classical value for `t = 0` is
 //! `(1 + erf(sqrt(k r0^2 / (8 k_B T)))) / 2`.
@@ -32,6 +33,11 @@
 //! the share `s` of the reactant in it, and `a_w` of the bent reactant in place of the fourth
 //! order of its state here. That order is not known for the product, which the error has.
 //!
+//! A path spends most of its time in the cold near the reactant, so the zero-point levels of both
+//! structures cancel in the rate of the harmonic bends. The factor of one of them alone would
+//! bring back a shift that no exact rate has. So both structures have their factors, or neither
+//! has.
+//!
 //! The volume of the turns and the angular factor of the rigid motions are left out in every
 //! partition function, because they cancel in a rate. When only one of the two structures is
 //! straight, [`log_extra_turn`](crate::nonadiabatic_lobatto::log_extra_turn) has what they leave.
@@ -42,6 +48,7 @@ use ndarray::Array2;
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::Serialize;
 
+use super::on_line::{log_change_along_path, log_change_of_pair};
 use super::INVERSE_CM;
 use crate::error::SiError;
 use crate::linalg;
@@ -54,6 +61,9 @@ const HIGH: f64 = 5.0;
 /// The same for a rate with two bent structures, when both are that high. The rate has their
 /// quotient, and nearly all of the factor cancels.
 const BOTH_HIGH: f64 = 3.0;
+/// Largest part of the vibrations with a falling energy in the softness of a bend. The curvature
+/// along the bend has no value where they have more.
+const FALLING: f64 = 0.01;
 /// Share of the logarithm of the factor that its error has, because the form is only the lowest
 /// one.
 const FORM_ERROR: f64 = 0.5;
@@ -70,8 +80,8 @@ const LAST: f64 = 1e-10;
 /// Change of the logarithm of the partition function with a larger basis.
 const CONVERGED: f64 = 1e-7;
 const LARGEST_BASIS: usize = 240;
-/// Barrier at the line over the quantum of the bend from which on the classical factor takes the
-/// place of the levels, which need a large basis there.
+/// Barrier at the line over the quantum of the bend from which on the first order in `1 / r0^2`
+/// takes the place of the levels, which need a large basis there.
 const FEW_QUANTA: f64 = 12.0;
 
 /// What a rate has for one of its structures close to a line.
@@ -96,62 +106,94 @@ struct Correction {
     wide: f64,
 }
 
-/// The two structures of a rate where they are close to a line. Null for one that is not, and
-/// for the straight one of two straight structures.
+/// The two structures of a rate where one of them is close to a line. `reactant.is_some()` and
+/// `crossing.is_some()` say whether the rate has the factor of this structure, and [`needed`] does
+/// not.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct NearLine {
     pub reactant: Option<AlmostStraight>,
     pub crossing: Option<AlmostStraight>,
     #[serde(skip)]
     error: f64,
+    /// Whether the error is the factor of one structure, which the rate does not have because the
+    /// other one has no value.
+    #[serde(skip)]
+    left_out: bool,
 }
 
 impl NearLine {
     /// Of the bends at the reactant and in the crossing, each at its inverse temperature, where
     /// they are [`needed`]. An error is the reason why there is no rate. The integral over the bend
     /// of a straight crossing on the surfaces of engines needs none of this for the crossing, so
-    /// where it `may_follow` the reason is left out.
+    /// where it `may_follow` the reason is left out and the reactant keeps its factor.
     pub(super) fn new(
         planes: [Option<&BendPlane>; 2],
-        needed: [bool; 2],
+        needed: bool,
         betas: [f64; 2],
         may_follow: bool,
     ) -> Result<Self, SiError> {
-        const PLACES: [&str; 2] = ["minimum of the reactant", "crossing point"];
-        let found = |place: usize| match planes[place].filter(|_| needed[place]) {
-            Some(own) => own.correction(planes[1 - place], betas[place]),
-            None => Ok(None),
+        let (place, alone) = match planes {
+            [Some(reactant), Some(crossing)] if needed => {
+                return Self::of_both([reactant, crossing], betas, may_follow);
+            }
+            [Some(reactant), None] => (0, reactant),
+            [None, Some(crossing)] => (1, crossing),
+            _ => return Ok(Self::default()),
         };
-        let mut found = [found(0)?, found(1)?];
+        let followed = place == 0 && may_follow;
+        if !followed && alone.is_higher_than(HIGH, betas[place]) {
+            return Ok(Self::default());
+        }
+        let found = alone.correction(None, betas[place])?;
+        if let Some(found) = &found {
+            alone.require(place, found)?;
+        }
+        Ok(match found {
+            Some(own) if followed => Self {
+                reactant: Some(own.into()),
+                error: own.open + own.wide,
+                ..Self::default()
+            },
+            Some(own) => Self {
+                error: own.ln_factor.abs(),
+                left_out: true,
+                ..Self::default()
+            },
+            None => Self::default(),
+        })
+    }
+
+    fn of_both(
+        planes: [&BendPlane; 2],
+        betas: [f64; 2],
+        may_follow: bool,
+    ) -> Result<Self, SiError> {
+        let of = |place: usize| planes[place].correction(Some(planes[1 - place]), betas[place]);
+        let mut found = [of(0)?, of(1)?];
         // Both bends make the molecule shorter and have the same form, so the errors of two bent
         // structures cancel as their factors do.
-        let both_bent = planes
-            .iter()
-            .all(|plane| plane.is_some_and(BendPlane::is_bent));
-        if both_bent {
-            let [open, wide] =
-                [|own: &Correction| own.open, |own: &Correction| own.wide].map(|of| {
-                    (found[0].as_ref().map_or(0.0, of) - found[1].as_ref().map_or(0.0, of)).abs()
-                });
-            let place = usize::from(found[0].is_none());
-            if let Some(plane) = planes[place].filter(|_| found[place].is_some()) {
-                require_known(open, || plane.unknown(PLACES[place]))?;
-                require_narrow(wide, PLACES[place])?;
-            }
+        if let ([Some(reactant), Some(crossing)], true) =
+            (&found, planes.iter().all(|plane| plane.is_bent()))
+        {
+            let both = Correction {
+                open: (reactant.open - crossing.open).abs(),
+                wide: (reactant.wide - crossing.wide).abs(),
+                ..*reactant
+            };
+            planes[0].require(0, &both)?;
             return Ok(Self {
-                reactant: found[0].map(AlmostStraight::from),
-                crossing: found[1].map(AlmostStraight::from),
-                error: open + wide,
+                reactant: Some((*reactant).into()),
+                crossing: Some((*crossing).into()),
+                error: both.open + both.wide,
+                left_out: false,
             });
         }
         for (place, own) in found.iter_mut().enumerate() {
-            let (Some(plane), Some(correction)) = (planes[place], &own) else {
+            let Some(correction) = own else {
                 continue;
             };
-            let known = require_known(correction.open, || plane.unknown(PLACES[place]))
-                .and_then(|()| require_narrow(correction.wide, PLACES[place]));
-            match known {
-                Err(_) if place == 1 && plane.is_straight() && may_follow => *own = None,
+            match planes[place].require(place, correction) {
+                Err(_) if place == 1 && planes[1].is_straight() && may_follow => *own = None,
                 known => known?,
             }
         }
@@ -159,6 +201,7 @@ impl NearLine {
             reactant: found[0].map(AlmostStraight::from),
             crossing: found[1].map(AlmostStraight::from),
             error: found.iter().flatten().map(|own| own.open + own.wide).sum(),
+            left_out: false,
         })
     }
 
@@ -169,6 +212,17 @@ impl NearLine {
             error: self.reactant.map_or(0.0, |own| own.ln_error),
             ..self
         }
+    }
+
+    /// With the error of the bend of the crossing `plane` along a path with these times on the
+    /// reactant and the product. See [`BendPlane::open_along_path`].
+    pub(super) fn along_path(mut self, plane: Option<&BendPlane>, times: [f64; 2]) -> Self {
+        if let (Some(crossing), Some(plane)) = (&mut self.crossing, plane) {
+            let open = plane.open_along_path(times);
+            crossing.ln_error += open;
+            self.error += open;
+        }
+        self
     }
 
     /// Logarithm of the factor of the rate.
@@ -190,17 +244,36 @@ impl NearLine {
     pub(super) fn is_empty(&self) -> bool {
         self.reactant.is_none() && self.crossing.is_none()
     }
+
+    /// What a row says about an error from here that is large.
+    pub(super) fn warning(&self) -> String {
+        let by = exp_certified(self.error);
+        if self.left_out {
+            return format!(
+                "the reactant or the crossing point is almost straight, and the energy of the \
+                 other one falls along its bend. The factor for the fourth order of the bend is \
+                 known for one of them only, so the rate has none and can be wrong by a factor of \
+                 {by:.1}"
+            );
+        }
+        format!(
+            "the reactant or the crossing point is almost straight. The rate has the fourth order \
+             of its bend from the second derivatives, which gives the factor {:.2} and can be \
+             wrong by a factor of {by:.1}",
+            exp_certified(self.ln_factor())
+        )
+    }
 }
 
-/// Which of the reactant and the crossing need a factor in place of the harmonic bend and the turn
-/// at `beta`. A rate at one energy is an integral over temperatures, which has no value for a
-/// function with a step, so it takes one answer for all of them.
-pub(super) fn needed(planes: [Option<&BendPlane>; 2], beta: f64) -> [bool; 2] {
-    let both = |of: &dyn Fn(&BendPlane) -> bool| planes.iter().all(|plane| plane.is_some_and(of));
-    if both(&|plane| plane.is_bent() && plane.is_higher_than(BOTH_HIGH, beta)) {
-        return [false; 2];
-    }
-    planes.map(|plane| plane.is_some_and(|plane| !plane.is_higher_than(HIGH, beta)))
+/// Whether the reactant and the crossing need their factors in place of the harmonic bend and the
+/// turn at `beta`. Both have one as soon as one of them needs it, also where the other one is far
+/// from a line. A rate at one energy is an integral over temperatures, which has no value for a
+/// function with a step, so it takes one answer for all of them. Whether a rate really has the
+/// factor of a structure is in [`NearLine`], for example `crossing.is_some()`.
+pub(super) fn needed(planes: [Option<&BendPlane>; 2], beta: f64) -> bool {
+    let known = planes.iter().all(Option::is_some);
+    let high = |plane: &BendPlane| plane.is_bent() && plane.is_higher_than(BOTH_HIGH, beta);
+    known && !planes.into_iter().flatten().all(high)
 }
 
 impl From<Correction> for AlmostStraight {
@@ -232,7 +305,8 @@ pub(super) enum BendPlane {
         across: f64,
         /// The next moment of inertia.
         inertia: f64,
-        seam: Option<Seam>,
+        /// Curvatures of the two states along `r`, at a crossing.
+        states: Option<[f64; 2]>,
     },
 }
 
@@ -356,7 +430,7 @@ pub(super) fn log_turn(moment: f64, beta: f64) -> f64 {
 
 impl BendPlane {
     /// Of a structure with the mass-weighted Hessian `hessian` of its state, or of its crossing
-    /// of the two `states`. `None` without a bend that is stable.
+    /// of the two `states`. `None` for two atoms, and without a bend that is stable.
     pub fn new(
         x: &[f64],
         masses: &[f64],
@@ -431,24 +505,24 @@ impl BendPlane {
         let unit = |direction: &[f64]| direction.iter().map(|d| d / radius).collect::<Vec<_>>();
         let away = unit(&away);
         let outward = inside(&away);
-        let shares: Vec<(f64, f64)> = vibrations
+        let (held, falling): (Vec<_>, Vec<_>) = vibrations
             .map(|(curvature, mode)| (curvature, exact_dot_f64(&mode, &outward).powi(2)))
-            .collect();
-        if shares.iter().any(|(curvature, _)| !(*curvature > 0.0)) {
+            .partition(|(curvature, _)| *curvature > 0.0);
+        let softness_of = |vibrations: &[(f64, f64)]| {
+            let parts = vibrations.iter().map(|(w, share)| share / w.abs());
+            exact_sum_f64(&parts.collect::<Vec<_>>())
+        };
+        let softness = softness_of(&held);
+        // A held product falls along a vibration that often has no part in the bend.
+        if !(softness_of(&falling) <= FALLING * softness) {
             return Ok(None);
         }
-        let softness = exact_sum_f64(
-            &shares
-                .iter()
-                .map(|(w, share)| share / w)
-                .collect::<Vec<_>>(),
-        );
         Ok(Some(Self::Bent {
             square,
             along: 1.0 / softness,
             across: along(hessian, &unit(&turn)),
             inertia,
-            seam: seam(&away)?,
+            states: states.map(|states| states.hessians.map(|hessian| along(hessian, &away))),
         }))
     }
 
@@ -456,19 +530,32 @@ impl BendPlane {
         matches!(self, Self::Straight { .. })
     }
 
-    /// Whether this is a straight molecule a little off its line.
-    fn is_off_line(&self) -> bool {
+    /// The two curvatures of a straight molecule a little off its line. A molecule that is bent,
+    /// however little, has next to none for the turn about its axis.
+    pub fn off_line(&self) -> Option<[f64; 2]> {
         match self {
-            Self::Bent { along, across, .. } => (along - across).abs() <= SAME * along,
-            Self::Straight { .. } => false,
+            Self::Bent { along, across, .. } if (along - across).abs() <= SAME * along => {
+                Some([*along, *across])
+            }
+            _ => None,
+        }
+    }
+
+    /// What the bend of a crossing leaves open in `ln k` where it can be straight. The bend and
+    /// the turn have the curvatures of one place, and a path has those of both states.
+    fn open_along_path(&self, times: [f64; 2]) -> f64 {
+        match self {
+            Self::Bent {
+                along,
+                states: Some(states),
+                ..
+            } if !self.is_bent() => log_change_along_path(*along, *states, times),
+            _ => 0.0,
         }
     }
 
     /// The quartic term of a bent molecule.
     fn quartic(&self) -> Option<f64> {
-        if self.is_off_line() {
-            return None;
-        }
         match self {
             Self::Bent {
                 square,
@@ -480,21 +567,25 @@ impl BendPlane {
         }
     }
 
-    /// Whether the lowest level is not in the bent shape: the molecule is straight a little off
-    /// its line, or its energy at the line is below the quantum of the bend. The turn about the
+    /// Whether the lowest level is not in the bent shape: the molecule can be straight, or its
+    /// energy at the line is below the quantum of the bend. The turn about the
     /// axis is a part of the bends then, also for an energy without rotation. This does not
     /// depend on the temperature, so an integral over temperatures has no step from it.
     pub fn turns_in_its_bend(&self) -> bool {
         match self {
             Self::Bent { square, along, .. } => {
-                self.is_off_line() || along * square / 8.0 < along.sqrt()
+                !self.is_bent() || along * square / 8.0 < along.sqrt()
             }
             Self::Straight { .. } => false,
         }
     }
 
+    /// Whether the second derivatives show that the molecule is bent.
     fn is_bent(&self) -> bool {
-        !self.is_straight() && !self.is_off_line()
+        match self {
+            Self::Bent { along, across, .. } => across.abs() <= 0.5 * along,
+            Self::Straight { .. } => false,
+        }
     }
 
     /// Whether the turn and the harmonic bend are enough from `barriers` times the larger of
@@ -517,15 +608,22 @@ impl BendPlane {
         }
     }
 
+    /// Refuses a factor that is too uncertain at the reactant (0) or the crossing (1).
+    fn require(&self, place: usize, found: &Correction) -> Result<(), SiError> {
+        let place = ["minimum of the reactant", "crossing point"][place];
+        require_known(found.open, || self.unknown(place))?;
+        require_narrow(found.wide, place)
+    }
+
     /// What the second derivatives do not tell, where a rate has no number for it.
     fn unknown(&self, place: &str) -> String {
         match self {
-            Self::Bent { square, .. } if self.is_bent() => format!(
+            Self::Bent { square, .. } => format!(
                 "the {place} is {:.1e} bohr amu^(1/2) off a straight line, and its second \
                  derivatives do not tell whether it is straight or bent",
                 (square / crate::AMU).sqrt()
             ),
-            Self::Bent { along: softest, .. } | Self::Straight { softest, .. } => format!(
+            Self::Straight { softest, .. } => format!(
                 "the {place} is straight with a bend of only {:.0} cm^-1. The second derivatives \
                  do not show how far such a bend goes, and the bend of the other structure says \
                  that it matters",
@@ -558,29 +656,11 @@ impl BendPlane {
                 along,
                 across,
                 inertia,
-                seam,
+                ..
             } => {
                 let quantum = along.sqrt();
                 let harmonic = log_turn(*square, beta)
                     - (0.5 * beta * quantum + (-(-beta * quantum).exp()).ln_1p());
-                if self.is_off_line() {
-                    let pair = PairOfBends {
-                        softest: *along,
-                        inertia: *inertia,
-                        seam: *seam,
-                    };
-                    let mut found = match partner.and_then(Self::quartic) {
-                        Some(quartic) => pair.correction(quartic, beta)?,
-                        None => Correction::default(),
-                    };
-                    let bare = Form {
-                        curvature: *along,
-                        quartic: 0.0,
-                        rest: *square,
-                    };
-                    found.ln_factor += bare.log_partition(quantum, beta)? - harmonic;
-                    return Ok(Some(found));
-                }
                 let quartic = self.quartic().unwrap_or(0.0);
                 // Without a quartic term the two curvatures are one, and the smaller one is
                 // that of the forces.
@@ -598,18 +678,19 @@ impl BendPlane {
                 let ln_factor = if few_quanta || beta * quantum < CLASSICAL {
                     form.log_partition(quantum, beta)? - harmonic
                 } else {
-                    form.classical_factor(*along, classical_beta(quantum, beta))?
+                    form.factor_far_from_line(*along, beta)?
                 };
-                let straight = across.abs() > 0.5 * along;
-                let open = if straight {
+                let open = if self.is_bent() {
+                    FORM_ERROR * ln_factor.abs()
+                } else {
                     let bare = Form {
                         curvature: *along,
                         quartic: 0.0,
                         rest: *square,
                     };
+                    let pair = [along, across].map(|curvature| curvature.max(0.0));
                     (bare.log_partition(quantum, beta)? - harmonic - ln_factor).abs()
-                } else {
-                    FORM_ERROR * ln_factor.abs()
+                        + log_change_of_pair(pair, beta)
                 };
                 let colder = classical_beta(quantum, beta);
                 Ok(Some(Correction {
@@ -795,17 +876,25 @@ impl Form {
     }
 
     /// Logarithm of the partition function over that of the turn at `rest` and a harmonic bend
-    /// with the curvature `along`, with the first quantum correction. `beta` is the one of a
-    /// classical bend with the width of the quantum one.
-    fn classical_factor(&self, along: f64, beta: f64) -> Result<f64, SiError> {
-        let (mean, _) = moments(self.curvature, self.quartic, beta);
-        let laplacian = 2.0 * self.curvature + 16.0 * self.quartic * mean;
-        let bent = 0.5 * ln_certified(8.0 * PI.powi(3) * self.rest / (beta * along));
-        Ok(
-            ln_plane(self.curvature, self.quartic, beta)? + beta * self.energy(self.rest)
-                - bent
-                - beta * beta * (laplacian - along) / 24.0,
-        )
+    /// with the curvature `along`, up to the first order in `1 / rest`. Second order in the cubic
+    /// term and in the change of the moment of inertia, and first order in the quartic term and
+    /// in the angular momentum of zero, have the sum
+    ///
+    /// ```text
+    /// 3 beta / (8 r0^2) (coth x - 1 / x)^2,   x = beta w / 2.
+    /// ```
+    ///
+    /// In the cold it is `-beta` times the shift of the lowest level.
+    fn factor_far_from_line(&self, along: f64, beta: f64) -> Result<f64, SiError> {
+        let quantum = along.sqrt();
+        let colder = classical_beta(quantum, beta);
+        let bent = 0.5 * ln_certified(8.0 * PI.powi(3) * self.rest / (colder * along));
+        let classical = ln_plane(self.curvature, self.quartic, colder)?
+            + colder * self.energy(self.rest)
+            - bent;
+        let x = 0.5 * beta * quantum;
+        let part = 1.0 / x.tanh() - 1.0 / x;
+        Ok(classical + 3.0 * beta / (8.0 * self.rest) * part * part)
     }
 
     /// Logarithm of the partition function of a particle in the plane.
@@ -896,15 +985,12 @@ mod tests {
             along: w * w,
             across: 0.0,
             inertia: LARGE,
-            seam: None,
+            states: None,
         }
     }
 
     fn factor(plane: &BendPlane, beta: f64) -> f64 {
-        match needed([Some(plane), None], beta) {
-            [true, _] => plane.ln_factor(None, beta),
-            _ => 0.0,
-        }
+        plane.ln_factor(None, beta)
     }
 
     fn of_rate(planes: [Option<&BendPlane>; 2]) -> Result<NearLine, SiError> {
@@ -924,7 +1010,87 @@ mod tests {
             let found = factor(&bent(1e-3, z), 1.0);
             assert!((found - expected).abs() < 1e-6, "{z}: {found} {expected}");
         }
-        assert_eq!(factor(&bent(1e-3, 5.1), 1.0), 0.0);
+    }
+
+    /// The path of a cold rate stays at the reactant, and the zero-point levels cancel. So the
+    /// one structure far from its line has its small factor too.
+    #[test]
+    fn both_structures_have_a_factor_or_neither_has() {
+        let of = |barriers: [f64; 2]| {
+            let [reactant, crossing] = barriers.map(|barrier| bent(1.0, barrier));
+            of_rate([Some(&reactant), Some(&crossing)]).unwrap()
+        };
+        for barriers in [[2.6, 6.0], [6.0, 2.6], [2.6, 40.0]] {
+            let found = of(barriers);
+            let [reactant, crossing] = [found.reactant, found.crossing].map(Option::unwrap);
+            let expected = barriers.map(|barrier| factor(&bent(1.0, barrier), 1.0));
+            assert_eq!([reactant.ln_factor, crossing.ln_factor], expected);
+            assert_eq!(found.ln_factor(), expected[1] - expected[0]);
+        }
+        assert!(of([3.1, 40.0]).is_empty());
+        // A soft bend in the heat has the whole factor of the error function.
+        let [reactant, crossing] = [0.2, 8.0].map(|z| bent(0.2, z));
+        let soft = of_rate([Some(&reactant), Some(&crossing)]).unwrap();
+        let expected = -(0.5 * (1.0 + libm::erf(f64::sqrt(0.2)))).ln();
+        assert!((soft.ln_factor() - expected).abs() < 0.01);
+    }
+
+    /// The other structure has no value for its factor, so the size of this one is open.
+    #[test]
+    fn one_known_factor_is_an_error() {
+        let near = bent(1.0, 2.6);
+        let size = factor(&near, 1.0).abs();
+        for planes in [[Some(&near), None], [None, Some(&near)]] {
+            assert!(!needed(planes, 1.0));
+            let found = of_rate(planes).unwrap();
+            assert!(found.is_empty());
+            assert_eq!((found.ln_factor(), found.ln_error()), (0.0, size));
+            assert!(found.warning().contains("one of them only"));
+        }
+        let far = of_rate([Some(&bent(1.0, 5.1)), None]).unwrap();
+        assert_eq!(far.ln_error(), 0.0);
+    }
+
+    /// The integral over the bend of a straight crossing takes the place of its factor, and the
+    /// one of the reactant stays.
+    #[test]
+    fn an_integral_over_the_crossing_leaves_the_factor_of_the_reactant() {
+        let near = bent(1.0, 2.6);
+        let soft = BendPlane::Straight {
+            softest: 1e-3,
+            inertia: LARGE,
+            seam: None,
+        };
+        for crossing in [None, Some(&soft)] {
+            let planes = [Some(&near), crossing];
+            let found = NearLine::new(planes, needed(planes, 1.0), [1.0; 2], true).unwrap();
+            assert_eq!(found.reactant.unwrap().ln_factor, factor(&near, 1.0));
+            assert!(found.crossing.is_none() && found.ln_error() > 0.0);
+        }
+    }
+
+    /// The first order in `1 / r0^2` and the levels meet where one takes over from the other, so a
+    /// rate has no step there, whichever of its structures it is.
+    #[test]
+    fn the_levels_join_the_first_order_far_from_the_line() {
+        let near = bent(1.0, 2.6);
+        for beta in [0.6, 2.0, 10.0, 40.0] {
+            let sides = [0.9999, 1.0001].map(|part| bent(1.0, part * FEW_QUANTA));
+            let [levels, order] = sides.each_ref().map(|plane| factor(plane, beta));
+            let allowed = 0.03 * levels.abs() + 3e-5;
+            assert!((order - levels).abs() < allowed, "{beta}: {levels} {order}");
+            for place in 0..2 {
+                let [below, above] = sides.each_ref().map(|far| {
+                    let mut planes = [Some(&near); 2];
+                    planes[place] = Some(far);
+                    let needed = needed(planes, beta);
+                    let rate = NearLine::new(planes, needed, [beta; 2], false).unwrap();
+                    assert!(rate.reactant.is_some() && rate.crossing.is_some());
+                    rate.ln_factor()
+                });
+                assert!((above - below).abs() < allowed, "{beta}: {below} {above}");
+            }
+        }
     }
 
     /// The first quantum correction and the levels meet where one takes over from the other.
@@ -936,27 +1102,60 @@ mod tests {
         }
     }
 
-    /// `r^2 / 2` in the plane has the partition function `1 / (2 sinh(beta / 2))^2`, whatever
-    /// place on it the file has.
+    /// Only equal curvatures belong to a straight molecule. One that is bent has none for the turn
+    /// about its axis, however shallow it is and however close to its line.
     #[test]
-    fn a_straight_molecule_off_its_line_has_a_pair_of_bends() {
-        for beta in [0.1_f64, 1.0, 6.0] {
-            let square = 1e-4;
+    fn a_bent_molecule_is_never_a_straight_one_off_its_line() {
+        for barrier in [10.0, 1.0, 1e-3, 1e-9] {
+            for w in [1e-4, 1.0] {
+                assert!(bent(w, barrier).off_line().is_none(), "{w} {barrier}");
+            }
+        }
+        // The energy `c r^2 / 2 + a r^4` anywhere on its rise and with its lowest point off the
+        // line, where `k = c + 12 a r^2` and `t = c + 4 a r^2`.
+        for square in [0.2501, 0.26, 0.3, 1.0, 1e3, 1e6] {
+            let (c, a) = (-1.0, 1.0);
             let plane = BendPlane::Bent {
                 square,
-                along: 1.0,
-                across: 1.0,
+                along: c + 12.0 * a * square,
+                across: c + 4.0 * a * square,
                 inertia: LARGE,
-                seam: None,
+                states: None,
             };
-            let turn = 0.5 * (2.0 * PI * square / beta).ln() - (2.0 * (0.5 * beta).sinh()).ln();
-            let expected = -2.0 * (2.0 * (0.5 * beta).sinh()).ln() + 0.5 * beta * square;
-            let found = factor(&plane, beta) + turn;
-            assert!(
-                (found - expected).abs() < 2e-5,
-                "{beta}: {found} {expected}"
-            );
+            assert!(plane.off_line().is_none(), "{square}");
         }
+        let straight = |across: f64| BendPlane::Bent {
+            square: 1e-4,
+            along: 1.0,
+            across,
+            inertia: LARGE,
+            states: None,
+        };
+        assert_eq!(straight(0.995).off_line(), Some([1.0, 0.995]));
+        assert!(straight(0.985).off_line().is_none());
+    }
+
+    /// Between a straight and a bent molecule the crossing has the part of its bend along the
+    /// path in the error. A bent one has not.
+    #[test]
+    fn only_a_crossing_that_can_be_straight_has_an_error_along_the_path() {
+        let of = |across: f64| BendPlane::Bent {
+            square: 0.3,
+            along: 1.0,
+            across,
+            inertia: LARGE,
+            states: Some([1.5, 0.5]),
+        };
+        let rate = |crossing: &BendPlane| {
+            let planes = [Some(crossing); 2];
+            let plain = NearLine::new(planes, true, [20.0; 2], false).unwrap();
+            let along = plain.along_path(planes[1], [17.5, 2.5]);
+            (plain.ln_error(), along.ln_error())
+        };
+        let (plain, along) = rate(&of(0.0));
+        assert_eq!(plain, along);
+        let (plain, along) = rate(&of(0.985));
+        assert!(along - plain > 1.0, "{plain} {along}");
     }
 
     /// A rate at one energy has the factor at all temperatures, also far above the line and in
@@ -1001,7 +1200,7 @@ mod tests {
             along: 1.0,
             across: 0.9,
             inertia: LARGE,
-            seam: None,
+            states: None,
         };
         let refused = refusal(None, &undecided);
         assert!(refused.contains("straight or bent"), "{refused}");
@@ -1029,14 +1228,14 @@ mod tests {
     fn the_turn_is_a_part_of_the_bend_below_one_quantum() {
         assert!(bent(1.0, 0.9).turns_in_its_bend());
         assert!(!bent(1.0, 1.1).turns_in_its_bend());
-        let off_line = BendPlane::Bent {
+        let open = BendPlane::Bent {
             square: 1e3,
             along: 1.0,
             across: 1.0,
             inertia: LARGE,
-            seam: None,
+            states: None,
         };
-        assert!(off_line.turns_in_its_bend());
+        assert!(open.turns_in_its_bend());
     }
 
     /// The factors of two bent structures and their errors cancel, and far from the line there
@@ -1048,14 +1247,14 @@ mod tests {
                 square,
                 along,
                 across,
-                seam,
+                states,
                 ..
             } => BendPlane::Bent {
                 square,
                 along,
                 across,
                 inertia: 1.5 * square,
-                seam,
+                states,
             },
             straight => straight,
         };
@@ -1122,6 +1321,60 @@ mod tests {
         // The barrier is 0.05 * 0.1^2, and the next order of the cosine changes it by a few percent.
         let barrier = along * square / 8.0;
         assert!((barrier / 5e-4 - 1.0).abs() < 0.1, "{barrier}");
+    }
+
+    /// The product of a held crossing falls along the difference of its two bonds. Between two
+    /// equal atoms this is no part of the bend.
+    #[test]
+    fn a_falling_vibration_without_a_part_in_the_bend_leaves_the_plane() {
+        let masses: Vec<f64> = [1.0, 12.0, 1.0].iter().flat_map(|m| [*m; 3]).collect();
+        let angle = f64::acos(-0.9);
+        let x = [
+            2.0 * angle.sin(),
+            0.0,
+            2.0 * angle.cos(),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            2.0,
+        ];
+        let split = RigidSplit::new(&x, &masses, true).unwrap();
+        let plane = |difference: f64, mixed: f64| {
+            let energy = |x: &[f64]| {
+                let side = |k: usize| [0, 1, 2].map(|i| x[3 * k + i] - x[3 + i]);
+                let (a, b) = (side(0), side(2));
+                let [la, lb] = [&a, &b].map(|v| exact_dot_f64(v, v).sqrt());
+                let cos = exact_dot_f64(&a, &b) / (la * lb) + 0.9;
+                let apart = la - lb;
+                0.5 * (la + lb - 4.0).powi(2)
+                    + 0.05 * cos * cos
+                    + apart * (0.5 * difference * apart + mixed * cos)
+            };
+            let h = 1e-3;
+            let hessian = Array2::from_shape_fn((9, 9), |(i, j)| {
+                let at = |si: f64, sj: f64| {
+                    let mut y = x;
+                    y[i] += si * h;
+                    y[j] += sj * h;
+                    energy(&y)
+                };
+                let second = at(1.0, 1.0) - at(1.0, -1.0) - at(-1.0, 1.0) + at(-1.0, -1.0);
+                second / (4.0 * h * h * f64::sqrt(masses[i] * masses[j]))
+            });
+            BendPlane::new(&x, &masses, &split, &hessian, None).unwrap()
+        };
+        let along = |plane: Option<BendPlane>| match plane {
+            Some(BendPlane::Bent { along, .. }) => along,
+            other => panic!("{other:?}"),
+        };
+        let [held, falling] = [0.5, -0.3].map(|difference| along(plane(difference, 0.0)));
+        // The finite differences leave 9e-6, and a quarter of it with half of the step.
+        assert!((falling / held - 1.0).abs() < 2e-5, "{falling} {held}");
+        // A flat vibration with a small part in the bend can have much of its softness.
+        assert!(plane(-1e-4, 3e-3).is_none());
+        assert!(plane(-1e-4, 1e-4).is_some());
     }
 
     /// Two springs along the line and a bend, all in the curvilinear lengths of the molecule. The

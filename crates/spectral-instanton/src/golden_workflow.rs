@@ -32,6 +32,7 @@ mod line_paths;
 mod lowest_levels;
 mod molecule;
 mod near_line;
+mod on_line;
 mod noise;
 mod reach;
 mod real_time;
@@ -73,6 +74,7 @@ pub use molecule::{
     ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfaceFitRecord, SurfacesConfig,
 };
 pub use near_line::{AlmostStraight, NearLine};
+pub use on_line::{MovedOntoLine, OntoLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use real_time::TimeIntegralRecord;

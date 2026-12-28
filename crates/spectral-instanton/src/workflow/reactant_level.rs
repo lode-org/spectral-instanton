@@ -31,6 +31,11 @@ const LEAST_WAVE: f64 = 0.45;
 /// Change of `ln κ` by the level from which on all of that is in the bar.
 const WHOLE_WAVE: f64 = 0.05;
 
+const FIRST_ORDER: &str = "the recommended rate keeps only energies from the lowest level of the \
+                           reactants up, and the first order belongs to a rate with the energies \
+                           below it. So there is no corrected rate, and the bar of the recommended \
+                           one contains the size of the correction";
+
 /// The lowest level at which anything can react, in hartree on the scale of the
 /// surface, and the most that it is known to.
 #[derive(Clone, Copy, Debug)]
@@ -593,7 +598,7 @@ fn apply(
         summary.bar.first_order = row
             .anharmonic
             .as_mut()
-            .and_then(anharmonic::AnharmonicSummary::leave_out);
+            .and_then(|first_order| first_order.leave_out(FIRST_ORDER));
     }
     summary.orbits_at = energies.orbits_at;
     summary.refusal = energies.refusal;

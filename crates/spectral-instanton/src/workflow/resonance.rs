@@ -145,7 +145,8 @@ fn of_rate(rate: &ChannelRate) -> ResonanceSummary {
 }
 
 /// Put the resonances into the bars of the recommended rates. A rate that is still
-/// moved after this has the wrong bar.
+/// moved after this has the wrong bar, unless a further hill moves it: the channels
+/// belong to the rate into the well.
 pub(super) fn charge(report: &mut WorkflowReport) {
     report.results.iter_mut().for_each(mark);
 }

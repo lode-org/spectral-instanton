@@ -42,6 +42,7 @@ use crate::CertifyOptions;
 use rgsafemath_core::exact_sum_f64;
 
 mod energies;
+pub(crate) mod hills;
 mod outside;
 pub(crate) use energies::{ln_share, Energies, Reach, Threshold, UNTOUCHED};
 pub(crate) use outside::Outside;

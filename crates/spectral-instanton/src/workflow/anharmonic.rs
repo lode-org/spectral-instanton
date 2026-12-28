@@ -739,16 +739,12 @@ pub(super) fn attach<P: Pes + Send>(
 }
 
 impl AnharmonicSummary {
-    /// Take the corrected value out of a rate that keeps only energies above the
-    /// lowest level of the reactants. Returns the size of the correction.
-    pub(super) fn leave_out(&mut self) -> Option<f64> {
+    /// Take the corrected value out of a rate that the first order does not belong
+    /// to, for this reason. Returns the size of the correction.
+    pub(super) fn leave_out(&mut self, cut: &str) -> Option<f64> {
         let correction = self.correction?;
         self.ln_kappa = None;
         self.ln_kappa_bar = None;
-        let cut = "the recommended rate keeps only energies from the lowest level of the reactants \
-                   up, and the first order belongs to a rate with the energies below it. So there is \
-                   no corrected rate, and the bar of the recommended one contains the size of the \
-                   correction";
         self.warning = Some(match self.warning.take() {
             Some(other) => format!("{other}. Also, {cut}"),
             None => cut.to_string(),

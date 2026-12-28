@@ -16,12 +16,13 @@ use crate::error::SiError;
 use crate::nonadiabatic_generalized::{
     any_coupling_na_rate, biased_decay_width_rate, biased_golden_rule_rate_zr,
     exact_predissociation_rate, exact_two_channel_flux_side_rate,
-    exact_two_channel_scattering_rate, golden_rule_analytic_rate_zr, predissociation_width_rate,
-    projected_two_channel_flux_side_rate, BiasedDoubleHarmonic, BoundCurve, ExactFluxSideOptions,
-    ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
-    GeneralizedNaRate, GeneralizedNaRefusal, DecayWidthRate, Predissociation,
-    ProjectedFluxSideRate, RateWay, RepulsiveCurve, ZarotiadisDoubleHarmonic, CLEAR_OF_CROSSOVER,
-    LARGEST_DRIFT, LEAST_ENERGY_RATIO,
+    exact_two_channel_scattering_rate, golden_rule_analytic_rate_zr, low_barrier_rate,
+    predissociation_width_rate, projected_two_channel_flux_side_rate, BiasedDoubleHarmonic,
+    BoundCurve, ExactFluxSideOptions, ExactFluxSideRate, ExactScatteringOptions,
+    GeneralizedLobattoOptions, GeneralizedNaModel, GeneralizedNaRate, GeneralizedNaRefusal,
+    DecayWidthRate, LowBarrier, LowBarrierRate, Predissociation, ProjectedFluxSideRate, RateWay,
+    RepulsiveCurve, ZarotiadisDoubleHarmonic, CLEAR_OF_CROSSOVER, LARGEST_DRIFT,
+    LEAST_ENERGY_RATIO,
 };
 use crate::workflow::{
     optional, provenance, refusal_kind, resolve_path, write_text, OutputConfig, OutputFormat,
@@ -65,6 +66,9 @@ const LARGE_GROWTH_ERROR: f64 = 0.2;
 
 /// [`GeneralizedNaRate::return_excess`] above which a row has a warning.
 const LARGE_RETURN_EXCESS: f64 = 0.05;
+
+/// `rate_error` of a rate over a low barrier above which the row is only `approximate`.
+const LARGE_ERROR: f64 = 0.5;
 
 fn schema_version() -> u32 {
     1
@@ -374,8 +378,14 @@ pub struct AnyCouplingReport {
 pub struct AnyCouplingRecord {
     pub beta: f64,
     pub coupling: f64,
+    /// `ok`, `refused`, or `approximate` for the best rate over a low barrier when its error is
+    /// more than half of it.
     pub status: &'static str,
     pub rate_zr: Option<f64>,
+    /// Where `rate_zr` is from: a `path`, the golden rule times its `growth`, the sum over the
+    /// `levels` of the reactant, or the `transmission` through a barrier below `2 k_B T`. The
+    /// fields about the surface and its path are absent for the last one.
+    pub rate_method: Option<&'static str>,
     /// Growth of the rate beyond the second order in the coupling, when `rate_zr` is the golden
     /// rule times this. The fields about the surface and its path are those of the golden rule
     /// then. Absent for the rate of a surface at the coupling of the row.
@@ -800,6 +810,16 @@ fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String>
     (!warnings.is_empty()).then(|| warnings.join("; "))
 }
 
+fn rate_method(rate: &GeneralizedNaRate) -> &'static str {
+    if rate.levels.is_some() {
+        "levels"
+    } else if rate.growth.is_some() {
+        "growth"
+    } else {
+        "path"
+    }
+}
+
 fn unresolved_branches(found: &Result<GeneralizedNaRate, GeneralizedNaRefusal>) -> Option<usize> {
     let refused = match found {
         Ok(rate) if rate.path_refusal.is_some() => return None,
@@ -808,6 +828,52 @@ fn unresolved_branches(found: &Result<GeneralizedNaRate, GeneralizedNaRefusal>) 
         Err(_) => return None,
     };
     Some(refused.iter().map(|branch| branch.multiplicity).sum())
+}
+
+/// The rate over a barrier below `2 k_B T` where it is more certain than `found`, and why the
+/// row has none when `found` has none either. A dividing surface at a given place keeps its own
+/// rate.
+fn over_a_low_barrier(
+    model: &Model,
+    beta: f64,
+    delta: f64,
+    options: &GeneralizedLobattoOptions,
+    found: &Result<GeneralizedNaRate, GeneralizedNaRefusal>,
+) -> (Option<LowBarrierRate>, Option<Refusal>) {
+    let refused = found.as_ref().err();
+    if !options.xa_grid.is_empty() || matches!(refused, Some(GeneralizedNaRefusal::Invalid(_))) {
+        return (None, refused.map(solver_refusal));
+    }
+    let (low, reason) = match low_barrier_rate(model.states(), beta, delta) {
+        Ok(LowBarrier::Rate(low)) => (Some(low), None),
+        Ok(LowBarrier::High(_)) => (None, None),
+        Ok(LowBarrier::Absent) => {
+            let refusal = refused.map(|_| Refusal {
+                kind: "no-barrier".to_string(),
+                reason: "the coupling leaves no barrier on the lower adiabatic surface, so the \
+                         reactant is no state with a rate constant. A smaller coupling has one"
+                    .to_string(),
+            });
+            return (None, refusal);
+        }
+        Err(error) => (None, Some(error)),
+    };
+    let better =
+        |rate: &GeneralizedNaRate| low.is_some_and(|low| low.error() < rate.relative_error());
+    match found {
+        Ok(rate) => (low.filter(|_| better(rate)), None),
+        Err(_) if low.is_some() => (low, None),
+        Err(refused) => {
+            let mut refusal = solver_refusal(refused);
+            if let Some(error) = reason {
+                refusal.reason = format!(
+                    "{}. No transmission over the low barrier: {error}",
+                    refusal.reason
+                );
+            }
+            (None, Some(refusal))
+        }
+    }
 }
 
 fn row(
@@ -819,6 +885,7 @@ fn row(
 ) -> AnyCouplingRecord {
     let started = Instant::now();
     let found = any_coupling_na_rate(model.states(), beta, delta, options);
+    let (low, no_rate) = over_a_low_barrier(model, beta, delta, options, &found);
     let References {
         exact,
         exact_refusal,
@@ -829,7 +896,13 @@ fn row(
     } = References::new(model, beta, delta, exact_config);
     let scattering = scattering.as_ref().map(Result::as_ref);
     let projected_rate = projected.as_ref().and_then(|rate| rate.as_ref().ok());
-    let solved = found.as_ref().ok();
+    let solved = found.as_ref().ok().filter(|_| low.is_none());
+    let rate_zr = solved
+        .map(|rate| rate.rate_zr)
+        .or(low.map(|low| low.rate_zr));
+    let rate_error = solved.map(GeneralizedNaRate::relative_error);
+    let rate_error = rate_error.or(low.map(|low| low.error()));
+    let doubtful = low.is_some_and(|low| low.error() > LARGE_ERROR);
     let with_path = solved.filter(|rate| rate.path_refusal.is_none());
     let of_path = |value: fn(&GeneralizedNaRate) -> f64| {
         with_path.map(value).filter(|value| value.is_finite())
@@ -843,28 +916,35 @@ fn row(
     AnyCouplingRecord {
         beta,
         coupling: delta,
-        status: if solved.is_some() { "ok" } else { "refused" },
-        rate_zr: solved.map(|rate| rate.rate_zr),
+        status: match rate_zr {
+            Some(_) if doubtful => "approximate",
+            Some(_) => "ok",
+            None => "refused",
+        },
+        rate_zr,
+        rate_method: solved.map(rate_method).or(low.map(|_| "transmission")),
         growth: solved.and_then(|rate| rate.growth),
         levels: solved.and_then(|rate| rate.levels),
         correction: solved.and_then(|rate| rate.correction),
         exact_rate_zr: exact.map(|exact| exact.rate_zr),
-        ratio_to_exact: solved
-            .zip(exact)
-            .map(|(rate, exact)| rate.rate_zr / exact.rate_zr),
-        rate_error: solved.map(GeneralizedNaRate::relative_error),
+        ratio_to_exact: rate_zr.zip(exact).map(|(rate, exact)| rate / exact.rate_zr),
+        rate_error,
         surface_error: solved.and_then(GeneralizedNaRate::surface_error),
         time_error: solved.map(|rate| rate.time_error),
-        theory_error: solved.map(|rate| rate.theory_error),
-        numerical_error: solved.and_then(|rate| rate.mesh_error),
+        theory_error: solved
+            .map(|rate| rate.theory_error)
+            .or(low.map(|low| low.level_error + low.end_error)),
+        numerical_error: solved
+            .and_then(|rate| rate.mesh_error)
+            .or(low.map(|low| low.numerical_error)),
         position_error: solved.and_then(|rate| rate.position_error),
-        unresolved_branches: unresolved_branches(&found),
+        unresolved_branches: unresolved_branches(&found).filter(|_| low.is_none()),
         exact_error: exact.map(|exact| exact.error),
         exact_method: exact.map(|exact| exact.method),
         projected_rate_zr: projected_rate.map(|rate| rate.rate_zr),
-        ratio_to_projected: solved
+        ratio_to_projected: rate_zr
             .zip(projected_rate)
-            .map(|(rate, projected)| rate.rate_zr / projected.rate_zr),
+            .map(|(rate, projected)| rate / projected.rate_zr),
         projected_error: projected_rate.map(|rate| rate.error),
         product_end: projected_rate.map(|rate| rate.product_end),
         scattering_rate_zr: scattering.and_then(Result::ok).copied(),
@@ -891,7 +971,7 @@ fn row(
         }),
         elements_per_panel: with_path.map(|rate| rate.elems_per_panel),
         potential_evaluations: with_path.map(|rate| rate.pot_evals),
-        refusal: found.as_ref().err().map(solver_refusal),
+        refusal: no_rate,
         exact_refusal,
         projected_refusal: projected
             .as_ref()
@@ -926,7 +1006,7 @@ pub fn execute(config: &AnyCouplingConfig) -> Result<AnyCouplingReport, SiError>
     })
 }
 
-const CSV_COLUMNS: [&str; 50] = [
+const CSV_COLUMNS: [&str; 51] = [
     "system",
     "command",
     "model",
@@ -934,6 +1014,7 @@ const CSV_COLUMNS: [&str; 50] = [
     "coupling",
     "status",
     "rate_zr",
+    "rate_method",
     "growth",
     "levels",
     "correction",
@@ -995,6 +1076,7 @@ fn render_csv(report: &AnyCouplingReport) -> Result<String, SiError> {
             row.coupling.to_string(),
             row.status.to_string(),
             optional(row.rate_zr),
+            row.rate_method.unwrap_or_default().to_string(),
             optional(row.growth),
             optional(row.levels),
             optional(row.correction),

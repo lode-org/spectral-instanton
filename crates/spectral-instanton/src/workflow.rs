@@ -1070,6 +1070,10 @@ impl StoppingBar {
             return;
         };
         self.target_met = Some(total <= target && status != NOISE_LIMITED);
+        // The noise is in the other parts of the bar too, which shrink with it at best.
+        if let Some((noise, allowed)) = self.force_noise.zip(self.force_noise_allowed.as_mut()) {
+            *allowed = allowed.min(noise * target / total);
+        }
         // The noise that limits a row has given its reason where it was found.
         if status != NOISE_LIMITED || self.above_target.is_none() {
             self.above_target = above_target(target, total, formula, self, status);
@@ -9109,6 +9113,18 @@ mod tests {
         assert!(reason.contains("at least 4000 times smaller"), "{reason}");
         bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
         assert_eq!((bar.target_met, bar.above_target), (Some(true), None));
+
+        // The orbit needs a third of this noise, and the whole bar 85 times less.
+        let mut bar = StoppingBar {
+            total: Some(0.85),
+            force_noise: Some(3e-6),
+            force_noise_allowed: Some(1e-6),
+            ..StoppingBar::default()
+        };
+        bar.compare(1e-2, Some(RateFormula::Gaussian), "ok");
+        assert_eq!(bar.force_noise_allowed, Some(3e-6 * 1e-2 / 0.85));
+        let reason = bar.above_target.expect("a reason");
+        assert!(reason.contains("at least 90 times smaller"), "{reason}");
     }
 
     #[test]

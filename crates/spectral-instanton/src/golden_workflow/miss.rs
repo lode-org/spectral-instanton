@@ -2,7 +2,7 @@
 //!
 //! An instanton is the leading order of an integral over the time, at the time that makes the
 //! action stationary. When the bends of the two states are very unequal, the whole trace of the
-//! correlation function has its stationary time elsewhere. With a bend of the product four times
+//! correlation function has its stationary time elsewhere. With a bend of the product seven times
 //! softer the rate was too low by a factor of 2 at 1000 K, with an error of the path of 0.06.
 //!
 //! On the harmonic surfaces of the crossing point the whole integral is known, and the instanton

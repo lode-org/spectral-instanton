@@ -1892,7 +1892,7 @@ It tests the instanton on harmonic surfaces and not on those of the molecule, wh
 - The reactant bends down in a direction at the crossing point, as a bond does beyond its inflection point. Its harmonic surface has no levels there, but the reactant has.
 
 ** What an instanton misses
-The path takes its times on the two surfaces from the action alone. When the bends of the two states are very unequal, the whole trace of the correlation function has its stationary time elsewhere, and the instanton misses the rate. In a model of three atoms whose bend is four times softer in the product, it was 2.0 times too low at 1000 K and 1.6 times at 500 K, and the error of the path itself was 0.06 and 0.03.
+The path takes its times on the two surfaces from the action alone. When the bends of the two states are very unequal, the whole trace of the correlation function has its stationary time elsewhere, and the instanton misses the rate. In a model of three atoms with a bend of 1400 cm⁻¹ in the reactant and of 200 cm⁻¹ in the product, it was 2.0 times too low at 1000 K and 1.6 times at 500 K, and the error of the path itself was 0.06 and 0.03.
 
 The harmonic surfaces show this miss, so =ln_rate_error= of a molecule with three or more atoms has the logarithm of =harmonic_ratio_to_exact= at a temperature, and 0.07 for the rest. Where this ratio is missing because the integral has no end, the integral to the first time where the correlation function has died out takes its place, and =warning= has the ratio from a factor of 1.1 on. A row whose error is above a factor of 2 is =approximate=.
 

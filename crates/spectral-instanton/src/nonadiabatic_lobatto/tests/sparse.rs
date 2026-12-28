@@ -219,6 +219,43 @@ fn a_nearly_free_split_does_not_change_the_rate() {
     assert!(last < 1e-4 * first, "{curvatures:?}");
 }
 
+/// The search on a model of the Hessians goes on too, without another Hessian. Noise in the
+/// gradients that is above the goal ends it and does not refuse the path.
+#[test]
+fn a_search_on_a_model_goes_on_to_the_goal() {
+    let beta = 4.0;
+    let seed = LobattoGoldenSeed {
+        hop: vec![0.05, 0.1],
+        tau: 0.45 * beta,
+        reactant: vec![-1.0, 0.0],
+        reactant_energy_override: None,
+        turning_reactant: None,
+        turning_product: None,
+    };
+    let rate = |noise: f64, newton_goal: Option<f64>| {
+        let options = LobattoGoldenOptions {
+            newton_tolerance: 1e-2,
+            newton_goal,
+            ..Default::default()
+        };
+        let mut pair = mirrored_wells(noise, beta);
+        let mut nearby = at_the_hop(&mut pair, &seed, 1.0);
+        sparse(&mut pair, &seed, &options, &mut nearby)
+    };
+    let [accepted, tight] = [None, Some(1e-7)].map(|goal| rate(0.0, goal));
+    assert!(accepted.orbit.residual() > 1e-7);
+    assert!(
+        tight.orbit.residual() <= 1e-7,
+        "{:e}",
+        tight.orbit.residual()
+    );
+    assert_eq!(tight.calls.hessians, accepted.calls.hessians);
+    let [accepted, noisy] = [None, Some(1e-10)].map(|goal| rate(1e-6, goal));
+    assert!(noisy.orbit.residual() > 1e-10);
+    assert!(noisy.orbit.residual() <= accepted.orbit.residual());
+    assert_close("ln k", noisy.log_rate, tight.log_rate, 1e-4);
+}
+
 /// A surface that fails once, in the first gradient after `hessians` Hessians.
 struct FailsOnce<P> {
     surface: P,

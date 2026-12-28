@@ -5644,6 +5644,16 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 *radius = radius_before;
                 leaves = true;
             }
+            // The residual hardly shows a shift of the jumps against each other,
+            // and so meets its target on a model that is wrong there. On one
+            // that is half as stiff as the surface each step leads to the mirror
+            // image of its start, and the residual stays. Such a step is retaken
+            // from the same path, where a new measurement takes more points.
+            let theta = g1 / g;
+            let settles = theta < 1.0 && theta / (1.0 - theta) * dz <= target;
+            if fixed && carried && excursion.is_none() && !leaves {
+                accepted &= g1 > target || settles || theta <= HALVING;
+            }
             // A carried arclength rejection puts the radius back. The event
             // reports the radius left in force, which the next decision reads.
             let reported_radius = if !accepted && carried {
@@ -5703,7 +5713,6 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             previous_forcing = Some((g, rel));
             let was_first = std::mem::take(&mut first);
             uncorrected = false;
-            let theta = g1 / g;
             // An exact Newton step from a converging iterate at least halves
             // the residual. One that does not on carried curvature, and still
             // misses the residual target, refreshes it. Interpolated curvature
@@ -5717,7 +5726,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             // Residual contraction remains the iteration's gate. Fixed β also
             // requires the path-metric contraction diagnostic to meet the target.
             // That diagnostic is a monitor, not an error certificate.
-            settled = theta < 1.0 && theta / (1.0 - theta) * dz <= target;
+            settled = settles;
             last = None;
             if matches!(constraint, Constraint::Fixed) {
                 if settled && g1 <= target {
@@ -6688,15 +6697,7 @@ fn projected_morse_index<P: Pes>(
             ));
         }
     }
-    // The nested sequence compares the lowest eigenvalue itself.
-    let nested = matches!(resolution, MorseResolution::Nested);
-    let eigenvalues = |matrix: &[f64]| {
-        if nested {
-            linalg::eigvalsh_values(matrix, n)
-        } else {
-            second_variation::deciding_eigenvalues(matrix, k_count, d)
-        }
-    };
+    let eigenvalues = |matrix: &[f64]| second_variation::deciding_eigenvalues(matrix, k_count, d);
     let raw_values = eigenvalues(&weighted)?;
     let mut projected = project_symmetric(&weighted, n, &local.rigid);
     let mut scale = 0.0_f64;
@@ -7030,28 +7031,16 @@ fn projected_morse_index<P: Pes>(
     for (level, width) in widths.into_iter().enumerate() {
         let submatrix = principal_submatrix(&projected, n, width);
         arithmetic[level] = symmetric_eigenvalue_roundoff(&submatrix, width)?;
-        values[level] = if width == n {
+        values[level] = if width == projected_values.len() {
             lowest
         } else {
-            linalg::eigvalsh_values(&submatrix, width)?[0]
+            second_variation::lowest_eigenvalue(&submatrix, width / d, d, arithmetic[level])?
         };
     }
     let radius = nested_ritz_radius(values, arithmetic);
-    Ok((index, lowest, radius, products, hessian_cond, 0.0))
+    Ok((index, values[2], radius, products, hessian_cond, 0.0))
 }
 
-/// [`projected_morse_index`] on mass-weighted nodal Hessians `W_t` with
-/// `‖W_t − W_t^exact‖₂ ≤ errors[t]`, with the smallest eigenvalue magnitude
-/// of the shifted projected matrix and the Weyl radius of its numerical
-/// error. The count is returned only when the margin exceeds the radius.
-///
-/// The potential part of the weighted Jacobian is `Σ_t a_t c_t c_tᵀ ⊗ W_t`
-/// with `a_t = 2 w_t/φ̇_t ≥ 0` and `c_t = (cos kφ_t)_k`. For positive
-/// semidefinite `a_t c_t c_tᵀ`, `‖Σ_t a_t c_t c_tᵀ ⊗ E_t‖₂ ≤
-/// max_t ‖E_t‖₂ λ_max(Σ_t a_t c_t c_tᵀ)`, and the projection does not
-/// increase it. The arithmetic of the assembly, the projection and the
-/// dense eigensolver is `γ_N` of the Frobenius norms involved, with the
-/// eigensolver's backward error taken as `n² u`.
 fn count_strictly_negative(values: &[f64]) -> Result<usize, SiError> {
     let mut count = 0usize;
     for value in values {
@@ -7067,6 +7056,20 @@ fn count_strictly_negative(values: &[f64]) -> Result<usize, SiError> {
     Ok(count)
 }
 
+/// [`projected_morse_index`] on mass-weighted nodal Hessians `W_t` with
+/// `‖W_t − W_t^exact‖₂ ≤ errors[t]`, with the smallest eigenvalue magnitude
+/// of the shifted projected matrix and the Weyl radius of its numerical
+/// error. The count is returned only when the margin exceeds the radius.
+///
+/// The potential part of the weighted Jacobian is `Σ_t a_t c_t c_tᵀ ⊗ W_t`
+/// with `a_t = 2 w_t/φ̇_t ≥ 0` and `c_t = (cos kφ_t)_k`. For positive
+/// semidefinite `a_t c_t c_tᵀ`, `‖Σ_t a_t c_t c_tᵀ ⊗ E_t‖₂ ≤
+/// max_t ‖E_t‖₂ λ_max(Σ_t a_t c_t c_tᵀ)`, and the projection does not
+/// increase it. The arithmetic of the assembly, the projection and the
+/// dense eigensolver is `γ_N` of the Frobenius norms involved, with the
+/// eigensolver's backward error taken as `n² u`. The margin of an orbit with
+/// many cosines has the rounding of the elimination taken off already
+/// ([`second_variation::enclosed_count`]).
 fn enclosed_morse_index(
     masses: &[f64],
     point: &Point,
@@ -7085,8 +7088,6 @@ fn enclosed_morse_index(
             "the nodal Hessians do not match the chirp grid",
         ));
     }
-    let mut weighted = vec![0.0; n * n];
-    let mut gram = vec![0.0; k_count * k_count];
     let mut potential = 0.0_f64;
     for (t, w) in hessians.iter().enumerate() {
         let rate = grid.rate[t];
@@ -7097,43 +7098,10 @@ fn enclosed_morse_index(
         if weight.is_nan() || weight < 0.0 {
             return Err(SiError::runtime("a chirp quadrature weight is negative"));
         }
-        let phi = grid.phi[t];
-        let c: Vec<f64> = (0..k_count).map(|k| grid.map.basis(k, phi, 0)).collect();
-        for k in 0..k_count {
-            for l in 0..k_count {
-                let factor = weight * c[k] * c[l];
-                gram[k * k_count + l] += factor;
-                for a in 0..d {
-                    let row = k * d + a;
-                    for b in 0..d {
-                        weighted[row * n + l * d + b] += factor * w[a * d + b];
-                    }
-                }
-            }
-        }
         potential += weight * k_count as f64 * w.iter().map(|v| v * v).sum::<f64>().sqrt();
     }
-    for column in 0..n {
-        let mut probe = vec![0.0; n];
-        probe[column] = 1.0;
-        let kinetic = chirp::kinetic_gradient(&probe, k_count, masses, grid)?;
-        if kinetic.len() != n {
-            return Err(SiError::runtime(
-                "the kinetic Jacobian column has the wrong length",
-            ));
-        }
-        let column_mass = masses[column % d].sqrt();
-        for (row, value) in kinetic.iter().enumerate() {
-            weighted[row * n + column] += *value / (masses[row % d].sqrt() * column_mass);
-        }
-    }
-    for row in 0..n {
-        for column in (row + 1)..n {
-            let mean = 0.5 * (weighted[row * n + column] + weighted[column * n + row]);
-            weighted[row * n + column] = mean;
-            weighted[column * n + row] = mean;
-        }
-    }
+    let weighted = second_variation::assembled(&hessians.concat(), &vec![1.0; d], k_count, grid)?;
+    let gram = second_variation::assembled(&vec![1.0; nodes], &[0.0], k_count, grid)?;
     for direction in &local.rigid {
         if direction.len() != n {
             return Err(SiError::runtime(
@@ -7141,8 +7109,9 @@ fn enclosed_morse_index(
             ));
         }
     }
-    let raw_values = linalg::eigvalsh_values(&weighted, n)?;
-    let raw = count_strictly_negative(&raw_values)?;
+    let raw = count_strictly_negative(&second_variation::deciding_eigenvalues(
+        &weighted, k_count, d,
+    )?)?;
     let mut projected = project_symmetric(&weighted, n, &local.rigid);
     let scale = finite_max_abs((0..n).map(|i| &projected[i * n + i]));
     let scale = match scale {
@@ -7161,8 +7130,7 @@ fn enclosed_morse_index(
             }
         }
     }
-    let projected_values = linalg::eigvalsh_values(&projected, n)?;
-    let restricted = count_strictly_negative(&projected_values)?;
+    let (restricted, gap) = second_variation::enclosed_count(&projected, k_count, d)?;
     let border_negative = match raw.checked_sub(restricted) {
         Some(count) => count,
         None => return Err(SiError::morse_border(raw, restricted)),
@@ -7181,17 +7149,6 @@ fn enclosed_morse_index(
     let arithmetic =
         rounding_gamma(operations)? * (frobenius(&projected) + frobenius(&weighted) + potential);
     let radius = products + arithmetic;
-    let mut gap = f64::INFINITY;
-    for value in &projected_values {
-        if !value.is_finite() {
-            return Err(SiError::runtime(
-                "the projected second variation has a non-finite eigenvalue",
-            ));
-        }
-        if value.abs() < gap {
-            gap = value.abs();
-        }
-    }
     if !(radius.is_finite() && gap.is_finite()) {
         return Err(SiError::runtime(
             "the projected second variation's margin is not finite",
@@ -24499,6 +24456,205 @@ pub(crate) mod tests {
             }
             Ok(out)
         }
+    }
+
+    /// [`CoupledWell`] with `kink·|x − at|³/6` added, less its value and slope at the
+    /// saddle: the curvature has a kink at `x = at`.
+    struct KinkedWell {
+        inner: CoupledWell,
+        kink: f64,
+        at: f64,
+    }
+
+    impl Pes for KinkedWell {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            let mut out = self.inner.evaluate(xs, n_geom, n_dof, deriv);
+            for (t, x) in xs.chunks_exact(n_dof).enumerate() {
+                let (at, from) = (self.at, x[0] - self.at);
+                let slope = -0.5 * self.kink * at * at.abs();
+                out.energy[t] += self.kink * (from.abs().powi(3) - at.abs().powi(3)) / 6.0;
+                out.energy[t] -= slope * x[0];
+                if let Some(gradient) = &mut out.gradient {
+                    gradient[t * n_dof] += 0.5 * self.kink * from * from.abs() - slope;
+                }
+                if let Some(hessian) = &mut out.hessian {
+                    hessian[t * n_dof * n_dof] += self.kink * (x[0] - self.at).abs();
+                }
+            }
+            out
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut out = self.inner.product(x, v)?;
+            for (t, x) in x.chunks_exact(2).enumerate() {
+                out[2 * t] += self.kink * (x[0] - self.at).abs() * v[2 * t];
+            }
+            Ok(out)
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let mut out = self.inner.directional(x, v)?;
+            for (t, x) in x.chunks_exact(2).enumerate() {
+                out.value[2 * t] += self.kink * (x[0] - self.at).abs() * v[2 * t];
+            }
+            Ok(out)
+        }
+    }
+
+    /// `orbit` walked `times` times, in `times · k_count` cosines without a chirp.
+    fn walked<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        orbit: &ColdOrbit,
+        times: usize,
+        k_count: usize,
+    ) -> Result<(Point, Local), SiError> {
+        let d = system.masses.len();
+        let map = ChirpMap::plain(0.5 * PI)?;
+        let grid = ChirpGrid::new(map, orbit.point.beta(), dealias_m(k_count))?;
+        let from = &orbit.point;
+        let once = chirp::reproject(&from.coeff, from.k_count, d, &from.map, &grid)?;
+        let mut coeff = vec![0.0; times * k_count * d];
+        for (k, mode) in once.chunks_exact(d).take(k_count).enumerate() {
+            coeff[times * k * d..][..d].copy_from_slice(mode);
+        }
+        let point = Point {
+            coeff,
+            k_count: times * k_count,
+            lam: from.lam + (times as f64).ln(),
+            map,
+            beta_exact: None,
+        };
+        let mut counter = CallCounter::default();
+        let rotor = orbit.rotor.as_ref();
+        let local = local_at(pes, &mut counter, system, rotor, false, &point)?;
+        Ok((point, local))
+    }
+
+    /// All eigenvalues of the second variation of an orbit, with its rigid motions
+    /// at the scale of the matrix.
+    fn all_eigenvalues(
+        masses: &[f64],
+        point: &Point,
+        local: &Local,
+        hessians: &[Vec<f64>],
+    ) -> Result<Vec<f64>, SiError> {
+        let n = point.k_count * masses.len();
+        let ones = vec![1.0; masses.len()];
+        let weighted =
+            second_variation::assembled(&hessians.concat(), &ones, point.k_count, &local.grid)?;
+        let mut projected = project_symmetric(&weighted, n, &local.rigid);
+        let scale = (0..n).fold(0.0_f64, |most, i| most.max(projected[i * n + i].abs()));
+        for direction in &local.rigid {
+            for row in 0..n {
+                for column in 0..n {
+                    projected[row * n + column] += scale * direction[row] * direction[column];
+                }
+            }
+        }
+        linalg::eigvalsh_values(&projected, n)
+    }
+
+    /// A kink of the curvature beside the middle of the path meets the nodes of
+    /// each orbit elsewhere. Here the interpolated Hessians are half as stiff as
+    /// the surface along the shift of the jumps, and 438 steps led back and forth.
+    #[test]
+    fn a_kink_beside_the_middle_does_not_send_the_search_back_and_forth() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut pes = KinkedWell {
+            inner: CoupledWell::new(1.0),
+            kink: -0.005,
+            at: 0.5,
+        };
+        let e_ts = pes.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (spectral::KB_DEFAULT * 127.5);
+        let direct = cold_ln_kappa_with_options(&mut pes, &system, beta, ColdOptions::default())?;
+        let options = ColdOptions {
+            curvature: ColdCurvature::Interpolated,
+            ..ColdOptions::default()
+        };
+        let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, options)?;
+        assert!(rate.newton_steps <= 200, "{} steps", rate.newton_steps);
+        assert!(rate.carried_fallback.is_none());
+        let miss = (rate.log_kappa - direct.log_kappa).abs();
+        assert!(miss <= direct.bar, "{miss:e} beside {:e}", direct.bar);
+        Ok(())
+    }
+
+    /// An orbit walked again within one period is an orbit of that period, with a
+    /// further unstable direction for each round.
+    #[test]
+    fn every_count_finds_the_index_of_all_eigenvalues_in_many_cosines() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut pes = KinkedWell {
+            inner: CoupledWell::new(1.0),
+            kink: 0.02,
+            at: 0.5,
+        };
+        let e_ts = pes.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (spectral::KB_DEFAULT * 150.0);
+        let saddle = ColdPreconditioner::Saddle;
+        let orbit = cold_orbit(&mut pes, &system, beta, ColdOptions::default(), saddle)?;
+        for (times, k_count) in [(1, 256), (2, 128), (3, 128)] {
+            let (point, local) = walked(&mut pes, &system, &orbit, times, k_count)?;
+            let mut counter = CallCounter::default();
+            let (path, gradient) = (&local.eval.path, &local.eval.gradient);
+            let nodal = NodalCurvature::enclosed(&mut pes, &masses, path, gradient, &mut counter)?;
+            let Provenance::Enclosed(errors) = &nodal.provenance else {
+                panic!("enclosed Hessians without bounds");
+            };
+            let all = all_eigenvalues(&masses, &point, &local, &nodal.hessians)?;
+            let index = all.iter().filter(|value| **value < 0.0).count();
+            assert_eq!(index, times);
+            for resolution in [MorseResolution::Discrete, MorseResolution::Nested] {
+                let nested = matches!(resolution, MorseResolution::Nested);
+                let measured = Some(&nodal);
+                let (found, lowest, radius, ..) =
+                    projected_morse_index(&mut pes, &masses, &point, &local, measured, resolution)?;
+                assert_eq!(found, index);
+                if nested && index == 1 {
+                    let radius = radius?;
+                    let miss = (lowest - all[0]).abs();
+                    assert!(miss <= radius, "{lowest:e} beside {:e}, {radius:e}", all[0]);
+                }
+            }
+            let (found, margin, radius) =
+                enclosed_morse_index(&masses, &point, &local, &nodal.hessians, errors)?;
+            let nearest = all
+                .iter()
+                .fold(f64::INFINITY, |a, value| a.min(value.abs()));
+            assert_eq!(found, index);
+            assert!(
+                radius < margin && margin <= nearest,
+                "{margin:e} {nearest:e}"
+            );
+            assert!(margin > 0.9 * nearest, "{margin:e} {nearest:e}");
+        }
+        Ok(())
     }
 
     fn try_tilted_proton_rate_at(temperature: f64) -> Result<ColdRate, SiError> {

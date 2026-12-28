@@ -3,6 +3,7 @@
 use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::linalg::{self, orthonormal_span};
+use crate::line::MolecularLine;
 use crate::pes::{axes_along, Pes};
 
 pub const PI: f64 = std::f64::consts::PI;
@@ -393,8 +394,8 @@ pub fn frame_atoms(motion: ExternalMotion, d: usize) -> Result<usize, SiError> {
 /// Frobenius norm of the moments. A laboratory offset then leaves each
 /// centered coordinate with an absolute error of epsilon times that offset,
 /// and that error multiplies the same unit by `laboratory / radius`. A
-/// vanished radius has no direction left to shift. Linearity and the Eckart
-/// column list both use this floor.
+/// vanished radius has no direction left to shift. Whether a molecule is linear
+/// is not decided here, see [`molecule_is_linear`].
 pub fn moment_floor(moments: &[f64], laboratory: f64, radius: f64) -> Result<f64, SiError> {
     if moments.iter().any(|moment| !moment.is_finite())
         || !laboratory.is_finite()
@@ -424,27 +425,6 @@ pub fn moment_floor(moments: &[f64], laboratory: f64, radius: f64) -> Result<f64
     Ok(floor)
 }
 
-/// One principal moment is only roundoff next to the others. A non-finite
-/// moment is a refusal, not a linear classification.
-///
-/// A bare moment list has no laboratory coordinate, so the cancellation is
-/// the centred one: the Frobenius scale stands in for both the laboratory
-/// offset and the molecular radius, and their ratio is one. A shifted frame
-/// is classified by [`molecule_is_linear`], which reads the Eckart rank.
-pub fn inertia_is_linear(moments: &[f64]) -> Result<bool, SiError> {
-    let mut square = 0.0;
-    for moment in moments {
-        if !moment.is_finite() {
-            return Err(SiError::value("a principal moment is not finite"));
-        }
-        square += moment * moment;
-    }
-    let scale = square.sqrt();
-    let floor = moment_floor(moments, scale, scale)?;
-    let present = moments.iter().filter(|moment| **moment > floor).count();
-    Ok(present < 3)
-}
-
 pub struct PrincipalInertia {
     pub moments: Vec<f64>,
     pub axes: Vec<[f64; 3]>,
@@ -452,13 +432,13 @@ pub struct PrincipalInertia {
     pub floor: f64,
 }
 
-fn present_moments(inertia: &PrincipalInertia) -> Vec<usize> {
-    inertia
-        .moments
-        .iter()
-        .enumerate()
-        .filter(|(_, moment)| **moment > inertia.floor)
-        .map(|(index, _)| index)
+/// The moments with a rotation, by their index: all three of a bent molecule. A linear one has
+/// none about its line, which has the smallest moment, and coincident atoms have none at all.
+fn present_moments(inertia: &PrincipalInertia, linear: bool) -> Vec<usize> {
+    let moments = &inertia.moments;
+    let line = (0..moments.len()).min_by(|a, b| moments[*a].total_cmp(&moments[*b]));
+    (0..moments.len())
+        .filter(|index| !linear || (Some(*index) != line && moments[*index] > inertia.floor))
         .collect()
 }
 
@@ -550,8 +530,8 @@ pub fn principal_inertia(x: &[f64], masses: &[f64]) -> Result<PrincipalInertia, 
 ///
 /// Three rotations stay on the laboratory axes, so a nonlinear molecule
 /// keeps the generator matrix the Cartesian path has always built. Two
-/// rotations are the principal axes whose moments clear [`moment_floor`],
-/// largest first.
+/// rotations are the principal axes across the line of a linear molecule,
+/// largest moment first.
 pub fn rotation_axes(
     geometry: &[f64],
     masses: &[f64],
@@ -566,50 +546,28 @@ pub fn rotation_axes(
     if rotations != 2 {
         return Err(SiError::value("a molecule has two or three rotations"));
     }
+    let linear = molecule_is_linear(geometry, masses)?;
     let inertia = principal_inertia(geometry, masses)?;
-    let mut kept: Vec<(usize, f64)> = inertia
-        .moments
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, moment)| *moment > inertia.floor)
-        .collect();
-    kept.sort_by(|left, right| right.1.total_cmp(&left.1));
+    let mut kept = present_moments(&inertia, linear);
+    kept.sort_by(|left, right| inertia.moments[*right].total_cmp(&inertia.moments[*left]));
     if kept.len() != 2 {
         return Err(SiError::value(
             "a linear molecule does not have two principal moments",
         ));
     }
-    Ok(kept
-        .into_iter()
-        .map(|(index, _)| inertia.axes[index])
-        .collect())
+    Ok(kept.into_iter().map(|index| inertia.axes[index]).collect())
 }
 
-/// A free molecule with fewer than three atoms is linear. A larger molecule
-/// is linear when one principal moment vanishes.
+/// Whether a molecule is linear: every atom is at most [`LINEAR_DISTANCE`] from
+/// one line, which one or two atoms always are. Every count of rotations and of
+/// vibrations in this crate follows this answer.
+///
+/// [`LINEAR_DISTANCE`]: crate::line::LINEAR_DISTANCE
 pub fn molecule_is_linear(x: &[f64], masses: &[f64]) -> Result<bool, SiError> {
-    let atoms = cartesian_atoms(x.len())
-        .ok_or_else(|| SiError::value("a molecule has three coordinates per atom"))?;
     if masses.len() != x.len() {
         return Err(SiError::value("a molecule has three coordinates per atom"));
     }
-    if atoms < 3 {
-        return Ok(true);
-    }
-    // The Eckart rank is the classification. The column list and this flag
-    // cannot disagree, including when a laboratory offset lifts a vanished
-    // moment over a floor that ignores that offset.
-    let (q, _, _) = eckart_basis(x, masses)?;
-    let rank = if x.is_empty() { 0 } else { q.len() / x.len() };
-    let translations = rigid_modes(ExternalMotion::Periodic, atoms).translations;
-    let rotations = rigid_modes(ExternalMotion::Molecule { linear: false }, atoms).rotations;
-    let Some(kept) = rank.checked_sub(translations) else {
-        return Err(SiError::value(
-            "the Eckart basis has fewer columns than the translations",
-        ));
-    };
-    Ok(kept < rotations)
+    Ok(MolecularLine::through(x)?.is_linear())
 }
 
 /// Eckart or translation basis for `motion`. [`ExternalMotion::None`] is empty
@@ -865,9 +823,9 @@ pub(crate) fn cartesian_atomic_masses(masses: &[f64], spatial: usize) -> Result<
 }
 
 /// Translations and infinitesimal rotations, orthonormal in Cartesians.
-/// Translations and infinitesimal rotations, orthonormal in Cartesians.
 ///
-/// The column count is the numerical generator rank. A monatomic inertia is
+/// The column count is the generator rank, without the rotation about the line of a linear
+/// molecule. A monatomic inertia is
 /// the zero matrix, and a non-finite coordinate is [`SiError::NonFiniteInertia`].
 /// Every Cartesian mass entry is finite and strictly positive, and the
 /// entries of one atom agree exactly. [`eckart_basis`] is the production projection.
@@ -953,7 +911,9 @@ pub(crate) fn eckart_rank_basis(
             return Err(SiError::NonFiniteInertia);
         }
     }
-    let ngen = layout.trial_generators;
+    // `eigh` puts the moment about the line first.
+    let first = usize::from(nat > 1 && molecule_is_linear(x, masses)?);
+    let ngen = layout.trial_generators - first;
     let mut dirs = vec![0.0; d * ngen];
     let mut root = vec![0.0; nat];
     for a in 0..nat {
@@ -968,7 +928,7 @@ pub(crate) fn eckart_rank_basis(
             dirs[(a * spatial + k) * ngen + k] = root[a];
         }
     }
-    for k in 0..layout.rotations_algebra {
+    for k in first..layout.rotations_algebra {
         let mut axis = [0.0; CARTESIAN_BLOCK];
         for row in 0..spatial {
             let component = ivec[row * spatial + k];
@@ -984,7 +944,8 @@ pub(crate) fn eckart_rank_basis(
             }
             let cx = cross(axis, rr);
             for c in 0..spatial {
-                dirs[(a * spatial + c) * ngen + (layout.translations + k)] = root[a] * cx[c];
+                dirs[(a * spatial + c) * ngen + (layout.translations + k - first)] =
+                    root[a] * cx[c];
             }
         }
     }
@@ -1050,10 +1011,9 @@ pub fn eckart_basis(x: &[f64], masses: &[f64]) -> Result<(Vec<f64>, f64, Vec<f64
         }
     }
     let inertia = principal_inertia(x, masses)?;
-    let kept = present_moments(&inertia);
+    let kept = present_moments(&inertia, molecule_is_linear(x, masses)?);
     // Three kept moments use the historical column order: translation k
-    // beside the rotation about principal axis k. A dropped moment shortens
-    // the list, so the rank and the linear classification share the floor.
+    // beside the rotation about principal axis k.
     let width = 3 + kept.len();
     let mut dirs = vec![0.0; d * width];
     let mut root = vec![0.0; nat];
@@ -1077,10 +1037,10 @@ pub fn eckart_basis(x: &[f64], masses: &[f64]) -> Result<(Vec<f64>, f64, Vec<f64
         }
     }
     let (q, rank) = orthonormal_span(&dirs, d, width)?;
-    // `present_moments` already dropped rotations below [`moment_floor`].
-    // A further loss is the SVD cutoff `σ_max · max(m, n) · ε` eating a
-    // column that floor still counts, which a huge coordinate scale does
-    // to the translations. That is a refusal, not a linear molecule.
+    // `present_moments` already left out the rotation that a linear molecule
+    // does not have. A further loss is the SVD cutoff `σ_max · max(m, n) · ε`
+    // eating a column, which a huge coordinate scale does to the
+    // translations. That is a refusal, not a linear molecule.
     if rank != width {
         return Err(SiError::value(
             "the Eckart columns are not separated from the rounding cutoff",
@@ -1088,10 +1048,7 @@ pub fn eckart_basis(x: &[f64], masses: &[f64]) -> Result<(Vec<f64>, f64, Vec<f64
     }
     let mut log_i = 0.0;
     for index in &kept {
-        let moment = inertia.moments[*index];
-        if moment > inertia.floor {
-            log_i += moment.abs().ln();
-        }
+        log_i += inertia.moments[*index].abs().ln();
     }
     Ok((q, log_i, inertia.moments))
 }
@@ -1181,8 +1138,7 @@ fn matmul(a: &[f64], b: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
 
 /// Principal axes whose moments clear [`moment_floor`], largest first.
 ///
-/// The floor is the one [`principal_inertia`] uses for the linear
-/// classification and the Eckart column list, including a laboratory offset.
+/// The floor is the one of [`principal_inertia`], including a laboratory offset.
 pub fn principal_axes(
     frame: &[f64],
     m_atom: &[f64],
@@ -1762,9 +1718,9 @@ mod zero_mode_phase {
 #[cfg(test)]
 mod rigid_count {
     use super::{
-        cartesian_atoms, cell_motion, eckart_basis, inertia_is_linear, molecule_is_linear,
-        moment_floor, present_moments, principal_axes, principal_inertia, projection_basis,
-        rigid_modes, rotation_axes, ExternalMotion, PrincipalInertia,
+        cartesian_atoms, cell_motion, eckart_basis, molecule_is_linear, moment_floor,
+        present_moments, principal_axes, principal_inertia, projection_basis, rigid_modes,
+        rotation_axes, ExternalMotion, PrincipalInertia,
     };
     use crate::error::SiError;
 
@@ -1824,21 +1780,15 @@ mod rigid_count {
         assert!(refused(principal_inertia(&x, &[0.0; 9]), moment));
     }
 
-    /// The linear floor of a bare moment list is `2·3·ε·‖I‖`; a small moment
-    /// a fifth above it is present and a fifth below it is not.
     #[test]
-    fn the_moment_list_floor_is_the_centred_one() {
-        let floor = 6.0 * f64::EPSILON * 2.0_f64.sqrt();
-        assert!(!inertia_is_linear(&[1.2 * floor, 1.0, 1.0]).expect("above the floor"));
-        assert!(inertia_is_linear(&[0.8 * floor, 1.0, 1.0]).expect("below the floor"));
-        assert!(inertia_is_linear(&[floor, 1.0, 1.0]).expect("at the floor"));
-        assert_eq!(inertia_is_linear(&[-3.0, 1.0, 1.0]).ok(), Some(true));
+    fn a_linear_molecule_has_no_rotation_about_its_line() {
         let at_floor = PrincipalInertia {
             moments: vec![1.0, 2.0, 3.0],
             axes: Vec::new(),
             floor: 1.0,
         };
-        assert_eq!(present_moments(&at_floor), vec![1, 2]);
+        assert_eq!(present_moments(&at_floor, true), vec![1, 2]);
+        assert_eq!(present_moments(&at_floor, false), vec![0, 1, 2]);
     }
 
     #[test]
@@ -1882,18 +1832,6 @@ mod rigid_count {
         let rank = q.len() / x.len();
         let expected = rigid_modes(ExternalMotion::Molecule { linear: true }, 3).count();
         assert_eq!(rank, expected);
-    }
-
-    #[test]
-    fn a_non_finite_moment_is_refused() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut moments = [1.0, 2.0, 3.0];
-            moments[1] = bad;
-            assert!(
-                inertia_is_linear(&moments).is_err(),
-                "moment {bad} must not be classified"
-            );
-        }
     }
 
     /// The linear flag is the Eckart rank, so the two cannot disagree.
@@ -2106,11 +2044,11 @@ mod rigid_count {
         assert!(!ordinary);
         for scale in [1.0e15, 1.0e16, 1.0e18] {
             let geometry: Vec<f64> = bent.iter().map(|value| value * scale).collect();
-            let refused = molecule_is_linear(&geometry, &masses);
+            assert_eq!(molecule_is_linear(&geometry, &masses).ok(), Some(false));
+            let refused = eckart_basis(&geometry, &masses);
             assert!(
                 matches!(refused, Err(SiError::Value(_))),
-                "scale {scale} classified {:?}",
-                refused.ok()
+                "scale {scale} has a basis"
             );
         }
     }
@@ -2145,10 +2083,6 @@ mod rigid_count {
         let f_shifted = moment_floor(&[3.0, 4.0], 6.0, 2.0).expect("shifted");
         let expected_shifted = expected_spectral + expected_spectral * (6.0 / 2.0);
         assert_eq!(f_shifted.to_bits(), expected_shifted.to_bits());
-
-        // inertia_is_linear with small moments < 1 where m*m != m+m
-        assert!(!inertia_is_linear(&[0.2, 0.3, 0.4]).expect("nonlinear small moments"));
-        assert!(inertia_is_linear(&[0.0, 0.3, 0.3]).expect("linear small moments"));
 
         // principal_inertia input validation and laboratory/radius tracking
         assert!(principal_inertia(&[0.0; 6], &[1.0; 3]).is_err());

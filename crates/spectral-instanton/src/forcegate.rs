@@ -154,9 +154,11 @@ where
 
     /// Declare a free molecule or a periodic cell.
     ///
-    /// `None` leaves the gate anchored. The cold rate accepts a declared
-    /// dimension for a one-dimensional free molecule, a periodic cell, or a
-    /// pure translation. Dimension three stays on the system frame.
+    /// `None` leaves the gate anchored. [`crate::saddle_index`] leaves the free
+    /// translations and rotations of a declared layout out of its count. The
+    /// cold rate accepts a declared dimension for a one-dimensional free
+    /// molecule, a periodic cell, or a pure translation. Dimension three stays
+    /// on the system frame.
     pub fn with_layout(mut self, spatial_dimension: Option<usize>, periodic: bool) -> Self {
         self.spatial_dimension = spatial_dimension;
         self.periodic = periodic;

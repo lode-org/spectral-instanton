@@ -23003,6 +23003,114 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Memory stays tag 79, force noise stays tag 80 and the orbit floor stays tag 81.
+    /// The cold continuation failures keep tags 82 and 83, and the secant
+    /// refusals take the next free tags.
+    /// Each tag reads back as its own variant, and no tag is used twice.
+    #[test]
+    fn checkpoint_tags_for_memory_force_noise_and_the_secant_refusals_round_trip(
+    ) -> Result<(), SiError> {
+        let samples = [
+            (
+                79u8,
+                SiError::Memory {
+                    what: Cow::Borrowed("a path"),
+                    needed: 6,
+                    available: 5,
+                },
+            ),
+            (
+                80,
+                SiError::ForceNoise {
+                    noise: 1.0e-4,
+                    allowed: 1.0e-8,
+                    target: 1.0,
+                },
+            ),
+            (
+                81,
+                SiError::OrbitFloor {
+                    size: 1.0e-3,
+                    target: 2.0e-3,
+                    corrections: 3,
+                },
+            ),
+            (
+                82,
+                SiError::cold_continuation(ContinuationFailure::AtRestAgain { beta: 701.5 }),
+            ),
+            (
+                83,
+                SiError::cold_continuation(ContinuationFailure::TooManySteps {
+                    steps: 1000,
+                    beta: 701.5,
+                }),
+            ),
+            (
+                84,
+                SiError::UnresolvedHillMode {
+                    smallest: 3.0e-12,
+                    floor: 4.0e-12,
+                },
+            ),
+            (
+                85,
+                SiError::UncertifiedNodalModel {
+                    model_bar: 8.362168e-2,
+                    block: 8.333630e-2,
+                    jacobian: 2.853796e-4,
+                    limit: 1.0e-4,
+                },
+            ),
+        ];
+        let mut seen = Vec::new();
+        for (tag, err) in samples {
+            let mut out = Put { bytes: Vec::new() };
+            write_error(&mut out, &err)?;
+            let written = *out
+                .bytes
+                .first()
+                .ok_or_else(|| SiError::runtime("a checkpoint error tag was not written"))?;
+            if written != tag {
+                return Err(SiError::runtime(format!(
+                    "checkpoint error wrote tag {written} where {tag} belongs"
+                )));
+            }
+            if seen.contains(&written) {
+                return Err(SiError::runtime(format!(
+                    "checkpoint error tag {written} is used twice"
+                )));
+            }
+            seen.push(written);
+            let mut inp = Get {
+                bytes: &out.bytes,
+                at: 0,
+            };
+            let back = read_error(&mut inp, true)?;
+            let same = matches!(
+                (&err, &back),
+                (SiError::Memory { .. }, SiError::Memory { .. })
+                    | (SiError::ForceNoise { .. }, SiError::ForceNoise { .. })
+                    | (SiError::OrbitFloor { .. }, SiError::OrbitFloor { .. })
+                    | (SiError::ColdContinuation(_), SiError::ColdContinuation(_))
+                    | (
+                        SiError::UnresolvedHillMode { .. },
+                        SiError::UnresolvedHillMode { .. }
+                    )
+                    | (
+                        SiError::UncertifiedNodalModel { .. },
+                        SiError::UncertifiedNodalModel { .. }
+                    )
+            );
+            if !same || err.to_string() != back.to_string() {
+                return Err(SiError::runtime(format!(
+                    "checkpoint tag {tag} did not round-trip to its own variant: {err} versus {back}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The checkpoint sample of [`SiError::UncertifiedNodalModel`] is the
     /// recorded Powell 150 K bar, not an earlier measurement of that row.
     #[test]

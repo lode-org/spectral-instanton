@@ -98,7 +98,7 @@ pub struct LowBarrierRate {
 }
 
 impl LowBarrierRate {
-    /// Estimated relative error of the rate.
+    /// Estimated error of `ln(rate_zr)`.
     pub fn error(&self) -> f64 {
         self.level_error + self.end_error + self.numerical_error
     }

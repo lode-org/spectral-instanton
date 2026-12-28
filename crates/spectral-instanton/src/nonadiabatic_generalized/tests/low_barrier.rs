@@ -79,7 +79,7 @@ fn a_hot_well_has_the_classical_rate() {
     let ratio = found.rate_zr / classical(&biased, 4.0, beta, delta);
     let between = (1.6 / (1.0 - (-1.0_f64).exp())).sqrt();
     assert!((ratio / between - 1.0).abs() < 0.03, "{ratio} {between}");
-    assert!(ratio - 1.0 < found.error(), "{found:?}");
+    assert!(ratio.ln() < found.error(), "{ratio} {found:?}");
 }
 
 #[test]

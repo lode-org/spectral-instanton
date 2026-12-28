@@ -311,7 +311,7 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
             Ok(rate) => return Ok((rate, abandoned)),
             Err(error) => error,
         };
-        if options.certify.strict || matches!(error, SiError::ForceNoise { .. }) {
+        if matches!(error, SiError::ForceNoise { .. }) {
             return Err(error);
         }
         if let Some((_, before)) = start {

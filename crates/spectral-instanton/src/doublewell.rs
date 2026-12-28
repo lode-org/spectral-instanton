@@ -2231,8 +2231,9 @@ mod tests {
             .first()
             .expect("saddle energy");
         let temp_pre_codata = crate::spectral::pre_codata_kelvin(300.0);
-        // Pre-CODATA referee 2.27340607912810677 (nearest f64: 2.2734060791281068).
-        let referee_ln_kappa = 2.273_406_079_128_106_8_f64;
+        // Pre-CODATA referee 2.27340607912810677, found on the surface with
+        // the rounded unit of its forces. The exact unit moves it by -6.441e-7.
+        let referee_ln_kappa = 2.273_405_435_0_f64;
         let got = crate::cbe::spectral_kappa(&mut pes, &x_ts, e_ts, temp_pre_codata)
             .expect("CBE 300 K spectral_kappa");
         let full = crate::cbe::cbe_ln_kappa(&mut pes, &x_ts, e_ts, temp_pre_codata)

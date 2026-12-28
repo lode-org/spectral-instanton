@@ -3,7 +3,9 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROTON_150K_REFEREE: f64 = 1_114.397_094_521_986;
-const CBE_300K_REFEREE: f64 = 2.273_406_079_128_106_8;
+/// 2.27340607912810677 on the surface with the rounded unit of its forces. The
+/// Python reference moves by -6.441e-7 with the exact unit.
+const CBE_300K_REFEREE: f64 = 2.273_405_435_0;
 
 fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -737,6 +739,8 @@ fn the_first_order_correction_gives_the_exact_rate_of_a_barrier_through_the_cros
     };
     let without = report(text);
     let with = report(&format!("{text}[anharmonic]\n"));
+    // Nothing is across a path on a line.
+    assert!(with["bar_leaves_out"].is_null() && without["bar_leaves_out"].is_null());
     let number = |value: &serde_json::Value| value.as_f64().expect("a number");
     // From exact scattering, see docs/derivations/uniform-crossover.md.
     for (i, exact) in [1.487, 1.817, 2.280, 2.956].into_iter().enumerate() {
@@ -1161,7 +1165,11 @@ fn a_molecule_with_fixed_atoms_has_a_rate_when_nothing_can_turn() {
         let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
         let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
         assert!((ln_kappa - REFERENCE).abs() < bar, "{ln_kappa}");
+        assert!(report["bar_leaves_out"].is_string(), "{report}");
     }
+    let table = run("rate", &config, "text");
+    let table = String::from_utf8(table.stdout).expect("text UTF-8");
+    assert!(table.contains("leaves out the anharmonicity of the modes across the path"));
     // The orbit file has all atoms, and the forces on those that do not move.
     rate([7, 7], "", false);
     for route in ["uniform", "chirped"] {
@@ -1193,6 +1201,62 @@ fn a_molecule_with_fixed_atoms_has_a_rate_when_nothing_can_turn() {
             assert!(message.contains("let the system turn"), "{message}");
         }
     }
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+/// A script sees from the exit status that no row is certified.
+#[test]
+fn forces_with_noise_give_a_rate_that_does_not_count_as_certified() {
+    let engine = pair_lattice_engine();
+    let directory = temporary_directory("spectral-instanton-noise-limited");
+    std::fs::write(directory.join("pairs.txt"), "-1.0 0.5").expect("write engine configuration");
+    std::fs::write(
+        directory.join("saddle.con"),
+        "molecule\n{\"con_spec_version\":2}\n40.0 40.0 40.0\n90.0 90.0 90.0\n0 0\n0 0 1\n2\n1 2\n\
+         1.008 47.867\nH\nCoordinates of Component 1\n10.8 10.0 10.0 0 0\n\
+         Ti\nCoordinates of Component 2\n10.0 10.0 10.0 7 1\n11.6 10.0 10.0 7 2\n",
+    )
+    .expect("write geometry");
+    let config = directory.join("rate.toml");
+    let rate = |strictness: &str, step: f64| {
+        std::fs::write(
+            &config,
+            format!(
+                "temperatures = [150.0]\nstrictness = \"{strictness}\"\n[system]\n\
+                 name = \"molecule\"\ngeometry = \"saddle.con\"\nmolecule = false\n[pes]\n\
+                 kind = \"rgpot\"\nengine = \"{}\"\nconfig = \"pairs.txt\"\n\
+                 hvp_step_bohr = {step:?}\n",
+                engine.display()
+            ),
+        )
+        .expect("write config");
+        run("rate", &config, "json")
+    };
+    let row = |output: &std::process::Output| -> serde_json::Value {
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("parse JSON report");
+        report["results"][0].clone()
+    };
+    let quiet = rate("production", 5.0e-3);
+    assert_eq!(quiet.status.code(), Some(0));
+    let exact = row(&quiet)["ln_kappa"].as_f64().expect("rate");
+
+    // So short a step leaves mostly rounding in the differences of the forces.
+    let noisy = rate("certified", 3.0e-9);
+    let message = String::from_utf8_lossy(&noisy.stderr);
+    assert_eq!(noisy.status.code(), Some(3), "{message}");
+    assert!(
+        message.contains("no configured temperature reached the accuracy"),
+        "{message}"
+    );
+    let found = row(&noisy);
+    assert_eq!(found["status"], "noise-limited", "{found}");
+    assert_eq!(found["stopping_bar"]["target_met"], false);
+    let why = found["stopping_bar"]["above_target"].as_str();
+    assert!(why.expect("reason").contains("the forces carry an error"));
+    let bar = found["stopping_bar"]["total"].as_f64().expect("bar");
+    let ln_kappa = found["ln_kappa"].as_f64().expect("rate");
+    assert!((ln_kappa - exact).abs() < bar + 1e-4, "{ln_kappa} {exact}");
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 

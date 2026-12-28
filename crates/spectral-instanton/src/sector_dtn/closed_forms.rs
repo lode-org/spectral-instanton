@@ -1402,23 +1402,32 @@ fn a_gap_that_is_small_by_chance_is_followed_to_a_certificate() -> Result<(), Si
 }
 
 #[test]
-fn a_finer_grid_certifies_a_table_that_began_outside_its_series() -> Result<(), SiError> {
+fn a_table_that_began_outside_its_series_is_certified_late_or_on_a_finer_grid(
+) -> Result<(), SiError> {
     // Four panels are a third of what the kink asks for. At level 7 the last
     // three ratios fit the tolerance, and the value is off by 1.6e-4.
-    let (kink, beta) = pendulum(1.0, 0.03);
-    let problem = Problem::new(beta, 1.3, vec![kink, harmonic(1.3, beta), free()]);
     let panels = 4;
-    let refused = problem.shoot(panels, 5e-5, 0);
+    let beside = |frequency: f64| {
+        let (kink, beta) = pendulum(1.0, 0.03);
+        Problem::new(beta, 1.3, vec![kink, harmonic(frequency, beta), free()])
+    };
+    let slow = beside(1.3);
+    let det = slow.shoot(panels, 5e-5, 0)?;
+    slow.covered_by("a third of the panels", &det);
+    assert!(det.levels > 7 && det.coarse_steps == panels, "{det:?}");
+    // Beside a fast vibration the gaps still fall at the last level.
+    let fast = beside(12.0);
+    let refused = fast.shoot(panels, 5e-8, 0);
     assert!(
         matches!(
             refused,
-            Err(SiError::Sector(SectorRefusal::UnboundedGap { .. }))
+            Err(SiError::Sector(SectorRefusal::LevelLimit { level: 24, .. }))
         ),
         "{refused:?}"
     );
-    let det = problem.shoot(panels, 5e-5, 1)?;
-    problem.covered_by("twice the panels", &det);
-    assert!(det.coarse_steps == 2 * panels && det.bar <= 5e-5);
+    let det = fast.shoot(panels, 5e-8, 1)?;
+    fast.covered_by("twice the panels", &det);
+    assert!(det.coarse_steps == 2 * panels && det.bar <= 1e-7, "{det:?}");
     Ok(())
 }
 

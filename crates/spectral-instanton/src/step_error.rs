@@ -38,6 +38,9 @@ const GROUPS: usize = 8;
 /// Modes along which the products are measured besides the coordinate axes.
 /// Two, for a degenerate bend.
 pub(crate) const SOFT_MODES: usize = 2;
+/// Standard deviations of the noise in the vibrations of the saddle that the
+/// error holds.
+const NOISE_ERRORS: f64 = 2.0;
 /// Largest number of cosines, and of sines, of the fluctuations.
 const WAVES: usize = 32;
 /// Largest order of a matrix that is diagonalized, unless eight waves need
@@ -108,13 +111,14 @@ pub(crate) fn ln_kappa_step_error(
     orbit: &Orbit,
     order: i32,
     points: usize,
+    noise: f64,
     mut pairs: impl FnMut(&[Row]) -> Result<Vec<Row>, SiError>,
 ) -> Result<f64, SiError> {
     let d = system.masses.len();
     let root: Vec<f64> = system.masses.iter().map(|m| m.sqrt()).collect();
     let extrapolate = extrapolation(order);
     let motion = system_motion(system)?;
-    let at_saddle = saddle_step_error(system, beta, order, &mut pairs)?;
+    let at_saddle = saddle_step_error(system, beta, order, noise, &mut pairs)?;
     let places: Vec<Vec<f64>> = (0..points)
         .map(|i| orbit.at_mapped(PI * (i as f64 + 0.5) / points as f64))
         .collect();
@@ -149,16 +153,42 @@ pub(crate) fn ln_kappa_step_error(
 /// The part of [`ln_kappa_step_error`] from the vibrations of the saddle, which
 /// is all of it when the determinant has exact Hessians. It asks for one
 /// product for each coordinate.
+///
+/// All products add up to one number here, so the noise of the forces can cancel
+/// in it by chance. The result is therefore not less than what errors of the size
+/// `noise` in the entries of the products leave.
 pub(crate) fn saddle_step_error(
     system: &ColdSystem<'_>,
     beta: f64,
     order: i32,
+    noise: f64,
     pairs: impl FnMut(&[Row]) -> Result<Vec<Row>, SiError>,
 ) -> Result<f64, SiError> {
     let motion = system_motion(system)?;
     let saddle = measure(system.masses, &[system.x_ts.to_vec()], order, pairs)?.remove(0);
     let response = saddle_response(system, beta, motion, &saddle.hessian)?;
-    finite(dot(&response, &saddle.error).abs())
+    let sampled = dot(&response, &saddle.error).abs();
+    finite(sampled.max(NOISE_ERRORS * noise * spread(&response, system.masses)))
+}
+
+/// Standard deviation that independent errors of size 1 in the entries of the
+/// products leave in the sum with `response`.
+fn spread(response: &[f64], masses: &[f64]) -> f64 {
+    (response.chunks_exact(masses.len()).zip(masses))
+        .flat_map(|(row, a)| row.iter().zip(masses).map(move |(r, b)| r * r / (a * b)))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// Error of one entry of a product with the step 1 from forces whose components
+/// have the error 1.
+pub(crate) fn product_noise(order: i32) -> f64 {
+    let central = 0.5_f64.sqrt();
+    if order == 2 {
+        return central;
+    }
+    // `(4 a - b) / 3`, where `b` has twice the step of `a`.
+    (4.0 * central).hypot(0.5 * central) / 3.0
 }
 
 fn finite(error: f64) -> Result<f64, SiError> {
@@ -717,7 +747,7 @@ mod tests {
     /// A barrier with a vibration across it whose error is `miss`, for a step
     /// error of fourth order. Returns the estimate, the part of the saddle in
     /// it and the vibration's squared frequency.
-    fn estimate(miss: f64) -> (f64, f64, f64) {
+    fn estimate(miss: f64, noise: f64) -> (f64, f64, f64) {
         let first = 2.0 * PI / BETA;
         let barrier = -1.1 * first * first;
         let vibration = 0.3 * first * first;
@@ -738,8 +768,8 @@ mod tests {
             };
             Ok(asked.iter().map(both).collect())
         };
-        let error = ln_kappa_step_error(&system, BETA, &orbit, 4, 16, pairs);
-        let saddle = saddle_step_error(&system, BETA, 4, pairs);
+        let error = ln_kappa_step_error(&system, BETA, &orbit, 4, 16, noise, pairs);
+        let saddle = saddle_step_error(&system, BETA, 4, noise, pairs);
         (
             error.expect("estimate"),
             saddle.expect("estimate"),
@@ -747,10 +777,26 @@ mod tests {
         )
     }
 
+    /// Two products that agree by accident do not say that the noise is gone.
+    #[test]
+    fn the_step_error_is_not_below_the_noise_of_the_forces() {
+        let noise = 1e-7;
+        let vibration = |miss| estimate(miss, 0.0).1 / miss;
+        let (error, saddle, _) = estimate(0.0, noise);
+        assert!(saddle >= NOISE_ERRORS * noise * vibration(1e-9), "{saddle}");
+        assert!(error >= saddle, "{error} {saddle}");
+        let twice = estimate(0.0, 2.0 * noise).1;
+        assert!((twice / saddle - 2.0).abs() < 1e-12, "{twice}");
+        // An error of the step that is larger stays as it is.
+        assert_eq!(estimate(1e-4, noise), estimate(1e-4, 0.0));
+        assert!((product_noise(2) - 0.5_f64.sqrt()).abs() < 1e-15);
+        assert!((product_noise(4) - (8.125_f64).sqrt() / 3.0).abs() < 1e-15);
+    }
+
     #[test]
     fn the_step_error_of_a_vibration_has_its_closed_form() {
         let miss = 1e-6;
-        let (error, saddle, square) = estimate(miss);
+        let (error, saddle, square) = estimate(miss, 0.0);
         let omega = square.sqrt();
         // The orbit and the saddle have the same vibration. Its slowest wave
         // is also one of the soft modes.
@@ -764,12 +810,12 @@ mod tests {
             (error / expected - 1.0).abs() < 0.01,
             "{error:.6e} {expected:.6e}"
         );
-        assert!((estimate(-miss).0 / error - 1.0).abs() < 1e-4);
+        assert!((estimate(-miss, 0.0).0 / error - 1.0).abs() < 1e-4);
     }
 
     #[test]
     fn products_without_a_step_error_add_nothing() {
-        let (error, saddle, _) = estimate(0.0);
+        let (error, saddle, _) = estimate(0.0, 0.0);
         assert_eq!((error, saddle), (0.0, 0.0));
     }
 }

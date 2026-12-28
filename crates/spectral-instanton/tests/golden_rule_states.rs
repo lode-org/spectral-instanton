@@ -835,6 +835,34 @@ fn a_crossing_behind_an_inverted_one_does_not_count_again() {
     }
 }
 
+/// The rate goes from the left well over the barrier. The path of the right well alone is 0.03
+/// times the exact rate.
+#[test]
+fn a_reactant_with_two_wells_leaves_out_no_crossing() {
+    let model = Model {
+        reactant: vec![
+            constant(0.027_203_906_769_379_657),
+            term(3.578_062_158_811_666e-5, "x", 1),
+            term(-0.040_186_679_615_594_41, "x", 2),
+            term(0.014_864_068_210_340_151, "x", 4),
+        ],
+        product: vec![
+            constant(0.030_695_712_853_336_877),
+            term(-0.034_333_886_703_901_46, "x", 1),
+        ],
+        coupling: vec![constant(0.000_4)],
+        minima: json!([[-1.162_894_542], [1.162_449_362]]),
+        crossings: json!([[-1.982_373_115], [0.117_714_450]]),
+        ..Model::shipped()
+    };
+    let report = model.run("two-wells-inverted", &[2.014_101_78], &[1000.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "refused", "{row}");
+    let paths = row["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 4, "{row}");
+    assert!(paths[3]["refusal"].is_null(), "{row}");
+}
+
 /// The correlation function comes back in the real time, so its integral has no end.
 #[test]
 fn an_inverted_crossing_to_a_bound_product_keeps_the_rate_of_its_path() {

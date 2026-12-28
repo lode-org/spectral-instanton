@@ -151,8 +151,9 @@ pub(super) struct InvertedRate {
 impl Molecule {
     /// Whether the rate comes from an integral over real time: every crossing is inverted and the
     /// only one of its kind, and the surfaces are engines with a constant coupling and few enough
-    /// vibrations.
-    fn has_time_integral(&self, channels: &[Channel<'_>]) -> bool {
+    /// vibrations. A product that bends down at the crossing point and is held further out has its
+    /// rate from the instanton, see [`Channel::is_held_beyond_a_bend`].
+    pub(super) fn has_time_integral(&self, channels: &[Channel<'_>], cost: &mut Cost) -> bool {
         let engines = self.engines.as_ref();
         let inverted = |channel: &Channel<'_>| {
             channel.kind.count == 1 && start_share(channel.normal().1) > 1.0
@@ -161,6 +162,7 @@ impl Molecule {
             && self.modes() <= MOST_MODES
             && channels.len() == 1
             && channels.iter().all(inverted)
+            && !(channels.iter()).any(|channel| channel.is_held_beyond_a_bend(cost))
     }
 
     /// The integral over real time on fitted surfaces. `None` where it is not the way to the rate,
@@ -170,9 +172,10 @@ impl Molecule {
         channels: &[Channel<'_>],
         beta: f64,
         coupling: f64,
+        cost: &mut Cost,
     ) -> Option<Result<InvertedRate, Unsure>> {
         let engines = self.engines.as_ref()?;
-        if !self.has_time_integral(channels) {
+        if !self.has_time_integral(channels, cost) {
             return None;
         }
         self.fitted_rate(engines, beta, coupling).transpose()

@@ -1796,7 +1796,7 @@ impl Molecule {
             let classical = channels
                 .iter()
                 .map(|own| self.classical_rate(own, beta, coupling));
-            let found = self.inverted_rate(channels, beta, coupling)?;
+            let found = self.inverted_rate(channels, beta, coupling, &mut cost)?;
             Some((found, classical.sum::<Result<f64, SiError>>()))
         });
         let unknown = match inverted {
@@ -3697,6 +3697,20 @@ impl<'a> Channel<'a> {
         Ok(!(same_sign && last.abs() > 0.5 * quadratic))
     }
 
+    /// Whether the product bends down at the crossing point without a force along the bend, and the
+    /// molecule holds together further out.
+    fn is_held_beyond_a_bend(&self, cost: &mut Cost) -> bool {
+        let surfaces =
+            (self.internal.each_ref()).map(|own| (own.energy, &own.gradient[..], &own.hessian[..]));
+        let is_bent = matches!(without_free_bends(surfaces, true), Ok(Some(_)));
+        let molecule = self.molecule;
+        is_bent
+            && molecule.engines.as_ref().is_some_and(|engines| {
+                let masses = coordinate_masses(&molecule.masses_amu);
+                engines.product_holds(&molecule.crossing, &masses, cost)
+            })
+    }
+
     /// Whether the molecule can come back from a product that bends down at the crossing point.
     /// Its quadratic surface takes the molecule away for good along such a vibration, so only
     /// the other vibrations can show a return. `None` when nothing bends down, when the product
@@ -5299,6 +5313,94 @@ mod tests {
             assert!(warning.contains("comes back"));
             assert!(!warning.contains("have no path"), "{warning}");
         }
+    }
+
+    /// A bent molecule `A B B` with bonds to `A` in the inverted regime. The product bends down by
+    /// `bend` where one of them gets longer and the other shorter, and a `wall` holds it or not.
+    fn bent_molecule(bend: f64, wall: f64) -> Molecule {
+        let surface = |[k, rest, across, apart]: [f64; 4], [zero, bend, wall]: [f64; 3]| {
+            move |x: &[f64]| {
+                let (mut energy, mut gradient) = (zero, vec![0.0; 9]);
+                let pairs = [(0, 1), (0, 2), (1, 2)];
+                let ways = pairs.map(|(i, j)| [0, 1, 2].map(|c| x[3 * j + c] - x[3 * i + c]));
+                let lengths = ways.map(|way| blue_norm2(&way));
+                let change = lengths[0] - lengths[1];
+                energy += bend * change.powi(2) + wall * change.powi(4);
+                let uneven = 2.0 * bend * change + 4.0 * wall * change.powi(3);
+                let springs = [
+                    pulled(lengths[0] - rest, k, 0.0),
+                    pulled(lengths[1] - rest, k, 0.0),
+                    pulled(lengths[2] - apart, across, 0.0),
+                ];
+                for (pair, (own, slope)) in springs.into_iter().enumerate() {
+                    energy += own;
+                    let slope = slope + [uneven, -uneven, 0.0][pair];
+                    let (i, j) = pairs[pair];
+                    for (c, way) in ways[pair].iter().enumerate() {
+                        gradient[3 * j + c] += slope * way / lengths[pair];
+                        gradient[3 * i + c] -= slope * way / lengths[pair];
+                    }
+                }
+                (energy, gradient)
+            }
+        };
+        let reactant = [0.5, 1.82, 0.1361, 2.9814];
+        let product = [0.4312, 1.7906, 0.162, 3.0857];
+        let engine = |springs: [f64; 4], own: [f64; 3]| {
+            let surface = surface(springs, own);
+            let called: EngineEval = Box::new(move |x: &[f64]| Ok(surface(x)));
+            RefCell::new(RgpotGate::new(called))
+        };
+        let states = [
+            engine(reactant, [0.0; 3]),
+            engine(product, [-0.0033, bend, wall]),
+        ];
+        let place = |bond: f64, apart: f64| {
+            let high = (bond * bond - 0.25 * apart * apart).sqrt();
+            vec![
+                0.0,
+                0.0,
+                0.0,
+                0.5 * apart,
+                0.0,
+                high,
+                -0.5 * apart,
+                0.0,
+                high,
+            ]
+        };
+        let elements: Vec<String> = ["O", "H", "H"].map(String::from).to_vec();
+        let minimum = place(reactant[1], reactant[3]);
+        let crossing = place(1.835_201_515_812, 2.888_751_649_319);
+        let at_minimum = State::of_engine(&states[0], &minimum).unwrap();
+        let at_crossing =
+            [0, 1].map(|state: usize| State::of_engine(&states[state], &crossing).unwrap());
+        Molecule::new(
+            &[15.994_915, LIGHT, LIGHT],
+            (elements.clone(), minimum, at_minimum),
+            (elements, crossing, at_crossing),
+            Some(Engines::new(states, 0.0, 0)),
+        )
+        .unwrap()
+    }
+
+    /// Only a downward bend that is held further out keeps an inverted molecule on its instanton.
+    #[test]
+    fn an_inverted_product_held_beyond_a_bend_has_no_integral_over_real_time() {
+        let has_integral = |bend: f64, wall: f64| {
+            let molecule = bent_molecule(bend, wall);
+            let channels = molecule.channels(Rotation::Without).unwrap();
+            molecule.has_time_integral(&channels, &mut Cost::default())
+        };
+        assert!(!has_integral(-0.1226, 0.1822));
+        assert!(has_integral(-0.1226, 0.0), "it falls apart");
+        assert!(has_integral(0.05, 0.1822), "it bends up");
+
+        let row = bent_molecule(-0.1226, 0.1822).thermal_row(1_000.0, 1e-4);
+        assert!(row.time_integral.is_none() && row.target_met.is_none());
+        let warning = row.warning.unwrap_or_default();
+        assert!(!warning.contains("over real time"), "{warning}");
+        assert!(row.rate_per_s.is_some() || row.refusal.is_some());
     }
 
     /// The saddle falls apart on one side and has a well on the other. The sign of a vibration

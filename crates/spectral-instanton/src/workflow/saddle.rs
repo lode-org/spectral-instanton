@@ -369,7 +369,7 @@ pub(crate) fn locate<P: Pes>(
     slowest: f64,
 ) -> Result<Search, SiError> {
     locate_within(
-        FARTHEST, target, pes, start, masses, molecule, periodic, free,
+        FARTHEST, target, pes, start, masses, molecule, periodic, free, slowest,
     )
 }
 
@@ -383,6 +383,7 @@ pub(crate) fn locate_within<P: Pes>(
     molecule: bool,
     periodic: bool,
     free: Option<&FreeCoordinates>,
+    slowest: f64,
 ) -> Result<Search, SiError> {
     pes.set_phase(Phase::Saddle);
     let longest = |step: &[f64]| match free {

@@ -17,6 +17,7 @@ use crate::cold::cold_ln_kappa_with_orbit;
 use crate::held::{FreeCoordinates, FreeSurface};
 use crate::interpolated::interpolated_with_orbit;
 use crate::orbit_energy::{Sample, Table, Terms, Top, COLDEST, LEAST_ORBITS, ORBITS, TOPS};
+use crate::orbit_hessians::Missed;
 use crate::rotation::Turn;
 use crate::step_error::Orbit;
 use crate::{CertifyOptions, ColdOptions, ColdSystem, Pes, SiError, KB_DEFAULT};
@@ -513,11 +514,17 @@ impl Rigid {
         // The Hessians of the determinant are as smooth along the path as the
         // derivatives of the sum.
         let mut between = None;
-        let interpolated =
-            interpolated_with_orbit(pes, system, beta, options(), |coeff, k_count, map| {
+        let interpolated = interpolated_with_orbit(
+            pes,
+            system,
+            beta,
+            options(),
+            Missed::Refused,
+            |coeff, k_count, map| {
                 between = Some(Orbit::new(coeff, k_count, map));
                 Ok(())
-            });
+            },
+        );
         let mut orbit = None;
         let mut solve = |options: ColdOptions<'_>| {
             cold_ln_kappa_with_orbit(pes, system, beta, options, |coeff, k_count, map| {

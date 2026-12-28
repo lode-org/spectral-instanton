@@ -594,17 +594,17 @@ fn with_noise(profile: Profile, noise: f64) -> (Result<ColdRate, SiError>, usize
     (rate, surface.asked)
 }
 
-/// Noise that is too large ends the determinant with its own refusal, and no
-/// search for a corner follows the measurement of the noise.
+/// Noise is no corner: its measurement ends the search for one, and the bar of
+/// the rate holds it.
 #[test]
 fn noise_of_the_products_starts_no_search_for_a_corner() {
-    let (refused, asked) = with_noise(narrow, 1e-2);
-    let refusal = refused.expect_err("noise above the limit").to_string();
-    assert!(
-        refusal.starts_with("sector_refusal:product_noise:"),
-        "{refusal}"
-    );
-    assert_eq!(asked, 0, "products after the noise was known");
+    let exact = with_noise(narrow, 0.0).0.expect("quiet forces");
+    let (noisy, asked) = with_noise(narrow, 5e-2);
+    let noisy = noisy.expect("noise within the limit");
+    let error = (noisy.log_kappa - exact.log_kappa).abs();
+    assert!(error < noisy.bar, "{error:e} {:e}", noisy.bar);
+    // A search for a corner takes the products of a whole grid.
+    assert!(asked < 10, "{asked} products after the noise was known");
 }
 
 /// Small noise does not hide a corner. Where the grid with the corner as a node
@@ -1142,7 +1142,8 @@ fn an_orbit_whose_determinant_stalls_is_not_solved_again() {
     )
     .expect_err("the curvature has corners between the time steps");
     assert!(refusal.to_string().contains("stalled"), "{refusal}");
-    assert_eq!(solves.get(), 4, "{refusal}");
+    // Three orbits are the fewest that give a family, so two refusals end it.
+    assert_eq!(solves.get(), 2, "{refusal}");
 }
 
 /// The curvature of a `production` run cannot be certified, so the second try

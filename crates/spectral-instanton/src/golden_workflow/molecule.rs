@@ -1717,7 +1717,7 @@ impl Molecule {
         } = &self.reactant;
         let masses = coordinate_masses(&self.masses_amu);
         minimum_offset(&self.minimum, gradient, hessian, &masses, beta, true)?;
-        engines.left.error(beta)
+        engines.left.small_error(beta)
     }
 
     /// Error of the logarithm of the rate from structures of files that are not optimized well,

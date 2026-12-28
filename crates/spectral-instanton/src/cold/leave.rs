@@ -1148,6 +1148,8 @@ pub(crate) fn rate_from<P: Pes>(
         options.accuracy()?,
         SEEDED_RETRIES,
         options.rotors,
+        None,
+        super::noise::Known::default(),
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     finish(

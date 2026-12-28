@@ -17,14 +17,14 @@ use rgsafemath_core::{exact_sum_f64, gamma};
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
-use super::saddle::{newton_step, strain, Left};
+use super::saddle::{newton_step, shape, strain, Left, Target, NOISE_FACTOR};
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
     WorkflowConfig, WorkflowReport,
 };
 use crate::cartesian::canonical_minimum;
 use crate::cbe::{saddle_log_2sinh, saddle_modes};
-use crate::line::{self, straighten};
+use crate::line::{self, straighten, MolecularLine, Shape};
 use crate::outward::{add_up, sub_down};
 use crate::pbc::face_distances;
 use crate::spectral::{self, ExternalMotion};
@@ -470,6 +470,9 @@ struct Body {
     /// Bound of the error of each curvature, where the surface reports the
     /// error of its Hessian products.
     curvature_error: Option<f64>,
+    /// Error of the logarithm of the rotation about the long axis, where noise of
+    /// the forces hides how far the atoms are from one line.
+    turn: f64,
 }
 
 impl Body {
@@ -514,10 +517,11 @@ impl Body {
         STRETCH * moved * (slopes + 1.0)
     }
 
-    /// Change of `Σ ln 2 sinh(βω/2)` within `curvature_error`.
+    /// Change of `Σ ln 2 sinh(βω/2)` within `curvature_error`, and that of the
+    /// rotation within `turn`.
     fn vibration_bar(&self, beta: f64) -> Result<f64, SiError> {
         let error = self.curvature_error.unwrap_or(0.0);
-        let mut bar = 0.0;
+        let mut bar = NOISE_FACTOR * self.turn;
         for curvature in self.curvatures.iter().filter(|value| **value > 0.0) {
             let frequency = (curvature - error).sqrt();
             if frequency.is_nan() || frequency <= 0.0 {
@@ -1235,6 +1239,7 @@ fn harmonic<P: Pes>(
             linear,
             offset,
             curvature_error: modes.enclosure,
+            turn: 0.0,
         },
         step,
     ))
@@ -1291,6 +1296,7 @@ fn relax<P: Pes + Send>(
             linear: false,
             offset: 0.0,
             curvature_error: Some(0.0),
+            turn: 0.0,
         });
     }
     let mut held = Held {
@@ -1301,7 +1307,13 @@ fn relax<P: Pes + Send>(
     let found = canonical_minimum(&mut held, seed, LBFGS_GRADIENT)?;
     let mut x = held.moved_back(&found.coords.to_vec());
     let mut best: Option<Body> = None;
+    let mut last = Vec::new();
+    let mut linear = false;
     for _ in 0..NEWTON_STEPS {
+        if linear {
+            // Only an error of the forces leads away from the line.
+            MolecularLine::through(&x)?.collect(&mut x);
+        }
         straighten(&mut x)?;
         let (body, step) = harmonic(part, &x, masses)?;
         let scale = body.curvatures.iter().fold(0.0_f64, |a, c| a.max(c.abs()));
@@ -1316,10 +1328,18 @@ fn relax<P: Pes + Send>(
             break;
         }
         // Rounding or the noise of the forces ends the descent.
-        if best.as_ref().is_some_and(|best| body.offset >= best.offset) {
+        if let Some(found) = best.as_ref().filter(|best| body.offset >= best.offset) {
+            let seen = shape(Target::Minimum, part, &found.x, masses, &[last, step])?;
+            if let Some(seen) = seen {
+                best = match seen.shape {
+                    Shape::Bent { error: turn } => best.map(|body| Body { turn, ..body }),
+                    _ => Some(harmonic(part, &seen.on_line, masses)?.0),
+                };
+            }
             break;
         }
         let done = body.offset <= MINIMUM_OFFSET;
+        linear = body.linear;
         best = Some(body);
         if done {
             break;
@@ -1327,6 +1347,7 @@ fn relax<P: Pes + Send>(
         for (value, moved) in x.iter_mut().zip(&step) {
             *value += moved;
         }
+        last = step;
     }
     best.filter(|body| body.offset <= LARGEST_OFFSET)
         .ok_or_else(|| SiError::runtime("the geometry did not converge to a minimum"))

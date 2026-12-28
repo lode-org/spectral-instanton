@@ -51,6 +51,7 @@ use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
 use crate::fdjet::HessianStepPair;
 use crate::galerkin::{self, dealias_m, KrylovTrace, MinresOutcome, HALVING};
 use crate::linalg;
+use crate::line::{shape_behind_noise, Shape};
 use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
@@ -2023,9 +2024,17 @@ fn rigid_basis_principal(
                 *value += com[slot % spatial];
             }
         }
-        let along_line = match orbit_kind(&frames, masses)? {
-            RotorKind::Linear => 1,
-            RotorKind::Nonlinear => 0,
+        // Noise can bend the orbit of a linear molecule by more than the count
+        // allows. [`molecular_log_rot`] then compares the bend with the noise.
+        let of_a_line = expected_rank + 1 == layout.trial_generators
+            && nearly_straight(ieval[0], ieval[spatial - 1]);
+        let along_line = if of_a_line {
+            1
+        } else {
+            match orbit_kind(&frames, masses)? {
+                RotorKind::Linear => 1,
+                RotorKind::Nonlinear => 0,
+            }
         };
         for column in along_line..spatial {
             let e = principal_axis(&ivec, spatial, column)?;
@@ -12186,7 +12195,7 @@ fn finish_with_hill<P: Pes>(
     };
     let nat = d / 3;
     let m_atom: Vec<f64> = (0..nat).map(|a| masses[3 * a]).collect();
-    let aside = noise::moment_of_noise(&local.eval.gradient, masses, &saddle.values)?;
+    let aside = noise::Aside::of_noise(&local.eval.gradient, masses, &saddle.values)?;
     let log_rot = if let Some(transition) = rotor {
         molecular_log_rot(
             &local.eval.path,
@@ -13179,9 +13188,13 @@ fn rigid_rotation(x: &[f64], m_atom: &[f64], axis: usize) -> Vec<f64> {
 /// largest one.
 const STRAIGHT: f64 = 1.0e-6;
 
+fn nearly_straight(about_the_line: f64, largest: f64) -> bool {
+    about_the_line <= STRAIGHT * largest
+}
+
 /// The rotational piece of the inertia averaged over the orbit. An orbit of a
-/// linear transition state whose moment about the line is not above `aside`
-/// stays a line.
+/// linear transition state that is bent by no more than noise of the forces can
+/// make it, which `aside` says, stays a line.
 fn molecular_log_rot(
     path: &[f64],
     grid: &ChirpGrid,
@@ -13189,7 +13202,7 @@ fn molecular_log_rot(
     masses: &[f64],
     x_ts: &[f64],
     transition: &RotorModel,
-    aside: f64,
+    aside: noise::Aside,
 ) -> Result<RotationalPiece, SiError> {
     let d = masses.len();
     let nat = d / 3;
@@ -13221,13 +13234,19 @@ fn molecular_log_rot(
             log_i_ts
         }
     };
-    let kind = orbit_kind(path, masses)?;
-    if kind == RotorKind::Linear {
-        let (moments, axes) = linalg::eigh(&avg, 3)?;
-        if moments[0] <= aside.min(STRAIGHT * moments[2]) {
-            for (at, value) in avg.iter_mut().enumerate() {
-                *value -= moments[0] * axes[3 * (at / 3)] * axes[3 * (at % 3)];
-            }
+    let mut kind = orbit_kind(path, masses)?;
+    let (moments, axes) = linalg::eigh(&avg, 3)?;
+    let by_noise = kind != transition.kind
+        && transition.kind == RotorKind::Linear
+        && nearly_straight(moments[0], moments[2])
+        && shape_behind_noise(path, aside.distance, &[aside.bend])? == Shape::Straight;
+    if by_noise {
+        kind = RotorKind::Linear;
+    }
+    let rounding = moments[0] <= aside.moment && nearly_straight(moments[0], moments[2]);
+    if kind == RotorKind::Linear && (by_noise || rounding) {
+        for (at, value) in avg.iter_mut().enumerate() {
+            *value -= moments[0] * axes[3 * (at / 3)] * axes[3 * (at % 3)];
         }
     }
     rotational_piece(
@@ -35236,7 +35255,15 @@ pub(crate) mod tests {
         coeff[0] = -1.0;
         coeff[6] = 1.0;
         let path = crate::dct::cc_synthesize(&coeff, k_count, 9, grid.m)?;
-        match molecular_log_rot(&path, &grid, 0.5 * beta, &masses, &x_ts, &transition, 0.0) {
+        match molecular_log_rot(
+            &path,
+            &grid,
+            0.5 * beta,
+            &masses,
+            &x_ts,
+            &transition,
+            noise::Aside::default(),
+        ) {
             Err(SiError::Runtime(msg))
                 if msg == "the orbit and transition state do not have the same rotor rank" =>
             {
@@ -35288,7 +35315,15 @@ pub(crate) mod tests {
         let half = 0.5 * beta;
         let grid = ChirpGrid::new(map, beta, dealias_m(3))?;
         let path: Vec<f64> = (0..grid.nodes()).flat_map(|_| frame).collect();
-        let piece = molecular_log_rot(&path, &grid, half, &masses, &x_ts, &transition, 0.0)?;
+        let piece = molecular_log_rot(
+            &path,
+            &grid,
+            half,
+            &masses,
+            &x_ts,
+            &transition,
+            noise::Aside::default(),
+        )?;
 
         let m_atom = [1.0, 2.0, 3.0];
         let inertia = spectral::inertia_tensor(&frame, &m_atom);

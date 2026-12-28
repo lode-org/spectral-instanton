@@ -304,7 +304,9 @@ fn settled(
             split.total
         )));
     }
-    rate.bar = split.total;
+    // These refuse no rate, so the limit above does not see them.
+    let beside = [rate.kicks_left_out, rate.energy_bar];
+    rate.bar = (beside.into_iter().flatten()).fold(split.total, crate::bound::add_bar);
     rate.det_bar = split.det_bar;
     rate.orbit_bar = split.orbit_bar;
     rate.roundoff_bar = split.roundoff_bar;
@@ -928,6 +930,10 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
     fn curvature_without_surface_calls(&self) -> bool {
         let session = self.0.borrow();
         session.on_orbit || session.surface.curvature_without_surface_calls()
+    }
+
+    fn gradient_is_smooth(&self) -> bool {
+        self.0.borrow().surface.gradient_is_smooth()
     }
 
     fn curvature_depends_on_phase(&self) -> bool {

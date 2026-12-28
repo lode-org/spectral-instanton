@@ -1873,7 +1873,7 @@ fn uniform_rate_on_orbit<P: Pes>(
         .as_deref()
         .and_then(|gradient| gradient.get(..nodes * d))
         .ok_or_else(energy_fit::no_gradient)?;
-    let mismatch = energy_fit::along(&energies.energy[..nodes], gradient, &velocity)?;
+    let mismatch = energy_fit::along(&energies.energy[..nodes], gradient, &velocity, &[])?;
     let link_forces = energy_fit::from_saddle(
         pes,
         (x_ts, e_ts),

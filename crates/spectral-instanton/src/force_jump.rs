@@ -33,6 +33,7 @@
 //! left out. A kick holds all orders of the harmonic motion, so none is added
 //! there. The part is an estimate and goes into the bar, not into the rate.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, SQRT_2};
 
 use crate::cold::system_motion;
@@ -54,6 +55,14 @@ const SECOND_ORDER: f64 = 0.731_95;
 /// the size that it gives a jump of one.
 const DIFFERENCE: usize = 6;
 const DIFFERENCE_OF_A_JUMP: f64 = 10.0;
+/// Times that the step between two nodes is halved around a place where the
+/// force may jump. Each one leaves a 64th of what a smooth force adds to the
+/// difference. An orbit of 24 cosines is as good as one of many for the action,
+/// but its nodes are too far apart to tell a jump from a smooth force.
+const FINER: u32 = 3;
+/// Places that are kept for the next halving. Only noise of the forces gives
+/// more on an orbit with many nodes.
+const PLACES: usize = 64;
 /// Creases that are looked for along the half period.
 const CROSSINGS: usize = 4;
 /// Displacement from a turning point, in widths of the fluctuations.
@@ -178,6 +187,15 @@ impl Crease {
             .sum()
     }
 
+    /// Take what the crease adds behind it off the `gradient` at `x`.
+    fn take_off(&self, x: &[f64], gradient: &mut [f64]) {
+        if self.distance(x) > 0.0 {
+            // The order is that of a gradient which falls along the normal.
+            let step = if self.order > 0.0 { self.jump } else { -self.jump };
+            (gradient.iter_mut().zip(&self.normal)).for_each(|(g, n)| *g += step * n);
+        }
+    }
+
     /// Whether `other` is a find of the same crease: the normals agree, and each
     /// lies in the plane of the other within `width`.
     fn is_one_with(&self, other: &Self, width: f64) -> bool {
@@ -208,7 +226,7 @@ pub(crate) struct Crossing {
 /// Where the force jumps along the half period, the largest jump first, and the
 /// calls that it took to find out.
 ///
-/// A smooth orbit costs no call unless its sixth difference is large. `small`
+/// A smooth orbit costs no call where its sixth difference is small. `small`
 /// says of a coordinate and a jump of the gradient there whether it is too
 /// small to matter. It also sees estimates of a jump, and most of them are of a
 /// smooth force.
@@ -475,6 +493,97 @@ impl<'a, P: Pes> Surface<'a, P> {
         Ok(hessian)
     }
 
+    /// Where the force may jump along the orbit, the largest jump first.
+    ///
+    /// The second derivative of the orbit is the force. Its sixth difference over
+    /// the nodes shows a jump at full size and takes most of the smooth part
+    /// away. Where the rest is not `small`, the gradient on a finer and finer grid
+    /// takes the smooth part away as well.
+    fn suspects(
+        &mut self,
+        orbit: &Orbit,
+        beta: f64,
+        masses: &[f64],
+        small: impl Fn(f64, &[f64]) -> bool,
+    ) -> Result<Vec<Suspect>, SiError> {
+        let (d, n) = (masses.len(), orbit.k_count);
+        if n < 2 * DIFFERENCE {
+            return Ok(Vec::new());
+        }
+        // Places count the steps of the finest grid from the first turning point,
+        // and the orbit is even about both.
+        let widest = 2_i64 << FINER;
+        let last = n as i64 * widest;
+        let phi = |place: i64| PI * place as f64 / last as f64;
+        let mirrored = |place: i64| last - (last - place.abs()).abs();
+        let force = forces_at_nodes(orbit, beta, masses)?;
+        let mut found: Vec<(i64, Vec<f64>)> = (0..n)
+            .map(|j| {
+                let node = |i: usize| {
+                    let at = (j as i64 + i as i64 - (DIFFERENCE / 2) as i64) * widest + widest / 2;
+                    let at = (mirrored(at) / widest) as usize;
+                    &force[at * d..(at + 1) * d]
+                };
+                (j as i64 * widest + widest / 2, jump_in(node))
+            })
+            .collect();
+        // The basis of the orbit ends at its nodes and smears a jump over them.
+        found.retain(|(at, jump)| {
+            let whole: Vec<f64> = jump.iter().map(|g| 2.0 * g).collect();
+            !small(phi(*at), &whole)
+        });
+        // A jump shows in all windows around it, and most in the one that has it
+        // in the middle.
+        let peaks = |found: &mut Vec<(i64, Vec<f64>)>, step: i64| {
+            found.sort_by(|a, b| norm(&b.1).total_cmp(&norm(&a.1)));
+            let mut kept: Vec<(i64, Vec<f64>)> = Vec::new();
+            for (at, jump) in found.drain(..) {
+                let apart = |other: &(i64, _)| (other.0 - at).abs() > (DIFFERENCE / 2) as i64 * step;
+                if kept.len() < PLACES && kept.iter().all(apart) {
+                    kept.push((at, jump));
+                }
+            }
+            *found = kept;
+        };
+        peaks(&mut found, widest);
+        let mut gradients: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+        for finer in 1..=FINER {
+            let step = widest >> finer;
+            let beside = if finer == 1 { 4 } else { 2 };
+            let places: BTreeSet<i64> = (found.iter())
+                .flat_map(|(at, _)| (-beside..=beside).map(move |i| at + i * step))
+                .filter(|place| (0..=last).contains(place))
+                .collect();
+            found.clear();
+            for at in places {
+                let window: Vec<i64> = (0..=DIFFERENCE as i64)
+                    .map(|i| mirrored(at + (i - (DIFFERENCE / 2) as i64) * step))
+                    .collect();
+                for place in &window {
+                    if !gradients.contains_key(place) {
+                        let gradient = self.gradient(&orbit.at_mapped(phi(*place)))?;
+                        gradients.insert(*place, gradient);
+                    }
+                }
+                let jump = jump_in(|i| &gradients[&window[i]]);
+                if !small(phi(at), &jump) {
+                    found.push((at, jump));
+                }
+            }
+            peaks(&mut found, step);
+        }
+        let step = PI / last as f64 * (widest >> FINER) as f64;
+        let mut kept: Vec<Suspect> = Vec::new();
+        for (at, jump) in found {
+            let at = phi(at);
+            let apart = |other: &Suspect| (other.0 - at).abs() > (DIFFERENCE as f64 + 0.5) * step;
+            if kept.len() < 2 * CROSSINGS && kept.iter().all(apart) {
+                kept.push((at, 1.5 * step, jump));
+            }
+        }
+        Ok(kept)
+    }
+
     /// The work of [`crossings`].
     fn crossings(
         &mut self,
@@ -484,7 +593,7 @@ impl<'a, P: Pes> Surface<'a, P> {
         small: impl Fn(f64, &[f64]) -> bool,
     ) -> Result<Vec<Crossing>, SiError> {
         let mut found = Vec::new();
-        for (phi, half, estimate) in suspects(orbit, beta, masses)? {
+        for (phi, half, estimate) in self.suspects(orbit, beta, masses, &small)? {
             if found.len() == CROSSINGS {
                 break;
             }
@@ -516,14 +625,15 @@ impl<'a, P: Pes> Surface<'a, P> {
     /// gradient at 0.
     ///
     /// The force can change along the line by a hundred times the jump. Its
-    /// smooth part goes out of the sixth difference, and the jump stays.
-    /// `found` says whether a jump between two places has been found before.
+    /// smooth part goes out of the sixth difference, and the jump stays. The
+    /// jumps of the creases in `found` are taken off, or a larger one would hide
+    /// the others on the line.
     fn jump_on(
         &mut self,
         line: impl Fn(f64) -> (Vec<f64>, Vec<f64>),
         centre: Vec<f64>,
         small: impl Fn(&[f64]) -> bool,
-        found: impl Fn(&[f64], &[f64]) -> bool,
+        found: &[Crease],
     ) -> Result<Option<(f64, Vec<f64>)>, SiError> {
         let mut known = vec![(0.0, centre)];
         for cuts in CUTS {
@@ -537,7 +647,12 @@ impl<'a, P: Pes> Surface<'a, P> {
                 finer.push((t, gradient));
             }
             known = finer;
-            let suspect = (known.windows(DIFFERENCE + 1).enumerate())
+            let mut others = known.clone();
+            for (t, gradient) in &mut others {
+                let x = line(*t).0;
+                found.iter().for_each(|crease| crease.take_off(&x, gradient));
+            }
+            let suspect = (others.windows(DIFFERENCE + 1).enumerate())
                 .map(|(at, window)| (at, jump_in(|i| &window[i].1)))
                 .max_by(|a, b| norm(&a.1).total_cmp(&norm(&b.1)));
             let Some((at, estimate)) = suspect else {
@@ -552,7 +667,7 @@ impl<'a, P: Pes> Surface<'a, P> {
             // The difference is largest with the jump in one of its two middle
             // intervals. Only at the ends of the line the jump can lie in
             // another one.
-            let window = &known[at..=at + DIFFERENCE];
+            let window = &others[at..=at + DIFFERENCE];
             let half = DIFFERENCE / 2;
             let mut places = vec![half - 1, half];
             if at == 0 {
@@ -562,8 +677,10 @@ impl<'a, P: Pes> Surface<'a, P> {
                 places.extend(half + 1..DIFFERENCE);
             }
             for place in places {
-                let ends = window[place..=place + 1].to_vec();
-                if found(&line(ends[0].0).0, &line(ends[1].0).0) {
+                let ends = known[at + place..=at + place + 1].to_vec();
+                let [low, high] = [0, 1].map(|end: usize| line(ends[end].0).0);
+                if (found.iter()).any(|crease| crease.distance(&low) * crease.distance(&high) < 0.0)
+                {
                     return Ok(None);
                 }
                 let smooth = beside_a_jump(window, &estimate, place);
@@ -818,7 +935,7 @@ pub(crate) fn ln_kappa_force_jump<P: Pes>(
     kicks: &[ForceKick],
 ) -> (Result<f64, SiError>, Calls) {
     // A fitted surface is smooth, and to ask it can cost calls of the true one.
-    if pes.curvature_without_surface_calls() {
+    if pes.gradient_is_smooth() {
         return (Ok(0.0), Calls::default());
     }
     let mut surface = Surface::new(pes);
@@ -886,10 +1003,7 @@ fn part_of_the_jumps<P: Pes>(
                 let x: Vec<f64> = start.iter().zip(&along).map(|(x, a)| x + t * a).collect();
                 (x, along.clone())
             };
-            let crossed = |a: &[f64], b: &[f64]| {
-                (creases.iter()).any(|find| find.distance(a) * find.distance(b) < 0.0)
-            };
-            let found = surface.jump_on(line, centre.clone(), |jump| small(phi, jump), crossed)?;
+            let found = surface.jump_on(line, centre.clone(), |jump| small(phi, jump), &creases)?;
             if let Some((t, jump)) = found {
                 let (place, along) = line(t);
                 creases.push(Crease::new(phi, place, &jump, &along, masses));
@@ -1004,26 +1118,16 @@ fn sign(line: usize, mode: usize) -> f64 {
     }
 }
 
-/// Where the force may jump along the orbit, the largest jump first: the
-/// coordinate, half the width of the interval that has it, and an estimate of
-/// the jump. It costs no surface calls.
-///
-/// The second derivative of the orbit is the force. Its sixth difference over
-/// the nodes shows a jump at full size and takes the smooth part away.
-fn suspects(
-    orbit: &Orbit,
-    beta: f64,
-    masses: &[f64],
-) -> Result<Vec<(f64, f64, Vec<f64>)>, SiError> {
-    let (d, n) = (masses.len(), orbit.k_count);
-    if n < 2 * DIFFERENCE {
-        return Ok(Vec::new());
-    }
-    let step = PI / n as f64;
-    let node = |j: usize| step * (j as f64 + 0.5);
-    let mut force = Vec::with_capacity(n * d);
+/// The coordinate, half the width of the interval that has it, and an estimate of
+/// each jump that the force may have along the orbit.
+type Suspect = (f64, f64, Vec<f64>);
+
+/// Forces of the orbit at its nodes, from its second derivative.
+fn forces_at_nodes(orbit: &Orbit, beta: f64, masses: &[f64]) -> Result<Vec<f64>, SiError> {
+    let n = orbit.k_count;
+    let mut force = Vec::with_capacity(n * masses.len());
     for j in 0..n {
-        let phi = node(j);
+        let phi = PI / n as f64 * (j as f64 + 0.5);
         let rate = 2.0 * PI / (beta * orbit.map.inverse(phi)?.g);
         let curvature = orbit.derivative_mapped(phi, 2);
         force.extend(
@@ -1033,36 +1137,7 @@ fn suspects(
                 .map(|(c, m)| m * c * rate * rate),
         );
     }
-    // The orbit is even about both of its ends.
-    let mirrored = |j: isize| {
-        let j = if j < 0 { -j - 1 } else { j };
-        let j = j as usize;
-        if j < n {
-            j
-        } else {
-            2 * n - 1 - j
-        }
-    };
-    let mut found: Vec<(f64, f64, Vec<f64>)> = (0..n)
-        .map(|j| {
-            let jump = jump_in(|i| {
-                let at = mirrored((j + i) as isize - (DIFFERENCE / 2) as isize);
-                &force[at * d..(at + 1) * d]
-            });
-            (node(j), 1.5 * step, jump)
-        })
-        .collect();
-    found.sort_by(|a, b| norm(&b.2).total_cmp(&norm(&a.2)));
-    let mut kept: Vec<(f64, f64, Vec<f64>)> = Vec::new();
-    for suspect in found {
-        let apart = |other: &(f64, f64, Vec<f64>)| {
-            (other.0 - suspect.0).abs() > (DIFFERENCE as f64 + 0.5) * step
-        };
-        if kept.len() < 2 * CROSSINGS && kept.iter().all(apart) {
-            kept.push(suspect);
-        }
-    }
-    Ok(kept)
+    Ok(force)
 }
 
 /// The jump that the difference of the order [`DIFFERENCE`] shows among evenly
@@ -1293,7 +1368,9 @@ mod tests {
         let system = pes.system(&start);
         let kicks = rate.kicks.as_deref().unwrap_or(&[]);
         let (part, calls) = ln_kappa_force_jump(pes, &system, BETA, &orbit, 1000, &mut None, kicks);
-        Ok((rate.log_kappa, rate.bar, part?, calls))
+        // The part also has the kicks that the determinant leaves out.
+        let bar = rate.bar - rate.kicks_left_out.unwrap_or(0.0);
+        Ok((rate.log_kappa, bar, part?, calls))
     }
 
     /// `ln κ` of the smooth barrier from the cumulative reaction probability,
@@ -1646,7 +1723,10 @@ mod tests {
             beside.iter_mut().for_each(|kick| kick.phi = 0.5 * PI);
             for mut kicks in [turned, beside] {
                 let part_taken = part(&kicks)?;
-                assert!((part_taken - whole - least).abs() < 1.0e-9 * whole);
+                assert!(
+                    (part_taken - whole - least).abs() < 1.0e-9 * whole,
+                    "{jump}: {part_taken} of {whole} and {least}"
+                );
                 kicks.iter_mut().for_each(|kick| kick.taken = false);
                 let part = part(&kicks)?;
                 assert!((part - whole - 2.0 * change).abs() < 1.0e-9 * whole);
@@ -1797,7 +1877,7 @@ mod tests {
                 |t| (vec![t], vec![1.0]),
                 centre,
                 |g| g[0].abs() < 1.0e-4,
-                |_, _| false,
+                &[],
             )
             .expect("a search");
         assert!(surface.calls.forces <= 32, "{:?}", surface.calls);

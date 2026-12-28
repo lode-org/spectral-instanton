@@ -115,7 +115,7 @@ impl Kicks {
         tol: f64,
     ) -> Self {
         // A fitted surface is smooth, and to ask it can cost calls of the true one.
-        if pes.curvature_without_surface_calls() {
+        if pes.gradient_is_smooth() {
             return Self::default();
         }
         let masses = system.masses;
@@ -223,6 +223,22 @@ impl Kicks {
                 taken: *taken,
                 change: (changes.get(at).copied().flatten())
                     .unwrap_or_else(|| most(crossing, masses, beta)),
+            })
+            .collect()
+    }
+
+    /// Where the slope of the energy along the orbit jumps, and by how much.
+    pub fn steps_of_the_slope(
+        &self,
+        coeff: &[f64],
+        k_count: usize,
+        map: ChirpMap,
+        d: usize,
+    ) -> Vec<(f64, f64)> {
+        (self.found.iter())
+            .map(|Found { crossing, .. }| {
+                let velocity = cosine_series(coeff, k_count, d, map, crossing.phi, 1);
+                (crossing.phi, dot(&crossing.jump, &velocity))
             })
             .collect()
     }

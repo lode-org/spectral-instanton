@@ -512,6 +512,10 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         self.surface.curvature_without_surface_calls()
     }
 
+    fn gradient_is_smooth(&self) -> bool {
+        self.surface.gradient_is_smooth()
+    }
+
     fn curvature_depends_on_phase(&self) -> bool {
         self.surface.curvature_depends_on_phase()
     }

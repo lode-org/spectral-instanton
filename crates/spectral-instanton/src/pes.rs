@@ -369,6 +369,12 @@ pub trait Pes {
         false
     }
 
+    /// Whether the gradient cannot jump, as on a fitted surface. A surface that
+    /// only answers its products from a fit still has the jumps of its forces.
+    fn gradient_is_smooth(&self) -> bool {
+        self.curvature_without_surface_calls()
+    }
+
     /// Whether a Hessian product at one geometry changes with [`Self::set_phase`].
     /// The determinant of such a surface reads no Hessian that the search for
     /// the orbit measured.
@@ -624,6 +630,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).curvature_without_surface_calls()
     }
 
+    fn gradient_is_smooth(&self) -> bool {
+        (**self).gradient_is_smooth()
+    }
+
     fn curvature_depends_on_phase(&self) -> bool {
         (**self).curvature_depends_on_phase()
     }
@@ -749,6 +759,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn gradient_is_smooth(&self) -> bool {
+        self.surface.gradient_is_smooth()
     }
 
     fn curvature_depends_on_phase(&self) -> bool {
@@ -930,6 +944,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn curvature_without_surface_calls(&self) -> bool {
         self.surface.curvature_without_surface_calls()
+    }
+
+    fn gradient_is_smooth(&self) -> bool {
+        self.surface.gradient_is_smooth()
     }
 
     fn curvature_depends_on_phase(&self) -> bool {

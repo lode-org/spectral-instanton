@@ -23,7 +23,14 @@ const SMALLEST_SHARE: f64 = 0.01;
 /// Refused above [`LARGEST_ENERGY_JUMP`].
 ///
 /// `gradient` and `velocity`, which is `x_φ`, have one row for each energy.
-pub(crate) fn along(energy: &[f64], gradient: &[f64], velocity: &[f64]) -> Result<f64, SiError> {
+/// `jumps` has the places `φ` where `∇V · x_φ` jumps and by how much. The nodes
+/// do not resolve a jump, so its share of the integral is taken in closed form.
+pub(crate) fn along(
+    energy: &[f64],
+    gradient: &[f64],
+    velocity: &[f64],
+    jumps: &[(f64, f64)],
+) -> Result<f64, SiError> {
     let nodes = energy.len();
     if nodes < 2 || gradient.len() != velocity.len() || gradient.len() % nodes != 0 {
         return Err(SiError::value(
@@ -31,18 +38,31 @@ pub(crate) fn along(energy: &[f64], gradient: &[f64], velocity: &[f64]) -> Resul
         ));
     }
     let d = gradient.len() / nodes;
-    let slope: Vec<f64> = gradient
+    let mut slope: Vec<f64> = gradient
         .chunks_exact(d)
         .zip(velocity.chunks_exact(d))
         .map(|(g, v)| dot(g, v))
         .collect();
     // `∇V · x_φ` is odd in `φ`. Its sine series integrates term by term.
     let m = nodes - 1;
+    let phi = |t: usize| PI * t as f64 / m as f64;
+    // A step less the line that leaves it odd about both ends.
+    for &(place, jump) in jumps {
+        for (t, slope) in slope.iter_mut().enumerate() {
+            let step = if phi(t) > place { 1.0 } else { 0.0 };
+            *slope -= jump * (step - phi(t) / PI);
+        }
+    }
     let mut series = dct::dst_project(&slope, m, m, 1, 2.0 * PI)?;
     for (k, coefficient) in series.iter_mut().enumerate().skip(1) {
         *coefficient /= -(k as f64) * PI;
     }
-    let work = dct::cc_synthesize(&series, m, 1, m)?;
+    let mut work = dct::cc_synthesize(&series, m, 1, m)?;
+    for &(place, jump) in jumps {
+        for (t, work) in work.iter_mut().enumerate() {
+            *work += jump * ((phi(t) - place).max(0.0) - phi(t) * phi(t) / (2.0 * PI));
+        }
+    }
     let (low, high) = energy
         .iter()
         .zip(&work)
@@ -218,6 +238,26 @@ mod tests {
         let uniform = uniform_ln_kappa(&mut Jump::new(place, jump), &system(&masses, e_ts), 150.0)
             .map(|rate| (rate.log_kappa, rate.bar, rate.energy_bar));
         [cold, uniform]
+    }
+
+    /// `V = 0.02 x² + 10⁻³ max(0, x − 0.2)` on `x = cos φ`. The nodes do not
+    /// resolve the jump of the gradient, and the energies fit it all the same.
+    #[test]
+    fn a_jump_of_the_gradient_is_no_misfit_of_the_energies() {
+        let (jump, crease, m) = (1e-3, 0.2_f64, 48);
+        let (mut energy, mut gradient, mut velocity) = (Vec::new(), Vec::new(), Vec::new());
+        for t in 0..=m {
+            let phi = PI * t as f64 / m as f64;
+            let x = phi.cos();
+            energy.push(0.02 * x * x + jump * (x - crease).max(0.0));
+            gradient.push(0.04 * x + if x > crease { jump } else { 0.0 });
+            velocity.push(-phi.sin());
+        }
+        let place = crease.acos();
+        let step = (place, jump * place.sin());
+        let blind = along(&energy, &gradient, &velocity, &[]).expect("a fit");
+        let seen = along(&energy, &gradient, &velocity, &[step]).expect("a fit");
+        assert!(blind > 5e-6 && seen < 0.05 * blind, "{blind:e} {seen:e}");
     }
 
     #[test]

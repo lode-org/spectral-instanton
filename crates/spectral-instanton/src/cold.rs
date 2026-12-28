@@ -7408,6 +7408,10 @@ impl Pes for CountedPes<'_> {
         self.inner.curvature_without_surface_calls()
     }
 
+    fn gradient_is_smooth(&self) -> bool {
+        self.inner.gradient_is_smooth()
+    }
+
     fn curvature_depends_on_phase(&self) -> bool {
         self.inner.curvature_depends_on_phase()
     }
@@ -12078,8 +12082,6 @@ fn finish_with_hill<P: Pes>(
             return Err(SiError::dtn(DtnRefusal::ShootingControls));
         }
     }
-    let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
-    let mismatch = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
     let link_forces = energy_fit::from_saddle(
         pes,
         (system.x_ts, system.e_ts),
@@ -12111,6 +12113,13 @@ fn finish_with_hill<P: Pes>(
         beta,
         tol,
     );
+    let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
+    let mismatch = energy_fit::along(
+        &local.eval.energy,
+        &local.eval.gradient,
+        &velocity,
+        &kicks.steps_of_the_slope(&point.coeff, point.k_count, local.grid.map, masses.len()),
+    )?;
     if !kicked {
         kicks.take_none();
     }
@@ -25996,6 +26005,59 @@ pub(crate) mod tests {
             last = Some((taken, error, rate.bar));
         }
         assert_eq!(steps, 1);
+        Ok(())
+    }
+
+    /// The command line takes few cosines and a loose target, and the nodes of
+    /// such an orbit are too far apart to show the jump. The interpolated
+    /// determinant answers its products without the surface, and the forces of
+    /// the surface jump there all the same.
+    #[test]
+    fn an_orbit_of_few_cosines_and_interpolated_hessians_have_the_kick() -> Result<(), SiError> {
+        let opacity = 6.0;
+        let barrier = SteepGaussian::new(1.0, 0.0, opacity);
+        let mut surface = JumpingBarrier {
+            past: -0.2 * barrier.width,
+            jump: 0.0123 * barrier.height / barrier.width,
+            barrier,
+        };
+        let system = surface.barrier.system();
+        let (beta, exact) = (1.7 * opacity, 3.999_927_0);
+        let options = |curvature| ColdOptions {
+            curvature,
+            ln_kappa_target: 1e-3,
+            ..ColdOptions::default()
+        };
+        let mut rates = Vec::new();
+        for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
+            let options = || options(curvature);
+            rates.push(cold_ln_kappa_with_options(
+                &mut surface,
+                &system,
+                beta,
+                options(),
+            )?);
+            let found = crate::cold_ln_kappa_interpolated(&mut surface, &system, beta, options())?;
+            rates.push(found.rate);
+        }
+        for rate in rates {
+            println!("KCOUNT {}", rate.k_count);
+            let kicks = rate.kicks.as_deref().unwrap_or(&[]);
+            assert!(matches!(kicks, [kick] if kick.taken), "{kicks:?}");
+            let error = (rate.log_kappa - exact).abs();
+            assert!(error <= rate.bar, "{error:e} against {:e}", rate.bar);
+            assert!(kicks[0].change > rate.bar, "{:e}", kicks[0].change);
+        }
+        // Next to the turning point the bar holds what the kick would change.
+        let found = crate::cold_ln_kappa_interpolated(
+            &mut surface,
+            &system,
+            1.33 * opacity,
+            options(ColdCurvature::Surface),
+        )?;
+        let left_out = found.rate.kicks_left_out.expect("a kick that is left out");
+        assert!(found.rate.bar > left_out);
+        assert!((found.rate.log_kappa - 2.709_843_8).abs() <= found.rate.bar);
         Ok(())
     }
 

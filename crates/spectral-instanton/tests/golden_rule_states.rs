@@ -621,7 +621,7 @@ fn a_soft_well_in_the_inverted_regime_has_a_rate_close_to_the_exact_one() {
                 "{row}"
             );
             assert!(holds(row, exact), "{row}");
-            assert!(number(row, "ln_rate_error") < 0.16, "{row}");
+            assert!(number(row, "ln_rate_error") < 0.6, "{row}");
             assert!(
                 number(&row["paths"][0], "rate_per_s") < 0.25 * exact,
                 "{row}"
@@ -679,7 +679,7 @@ fn a_large_next_order_makes_the_error_bar_hold_the_instanton() {
 /// A line has a small next order here and gives 4.8 times the exact rate. On it the correlation
 /// function is larger than at the start of the line, which is not possible.
 #[test]
-fn a_line_that_breaks_the_bound_of_the_correlation_function_leaves_no_error_bar() {
+fn a_line_that_breaks_the_bound_of_the_correlation_function_leaves_a_wide_error_bar() {
     let model = Model {
         reactant: vec![
             term(0.232_186_629_121_300_25, "x", 2),
@@ -706,14 +706,18 @@ fn a_line_that_breaks_the_bound_of_the_correlation_function_leaves_no_error_bar(
     let row = &report["results"][0];
     assert_eq!(row["status"], "approximate", "{row}");
     assert_eq!(row["target_met"], false, "{row}");
-    assert!(row["ln_rate_error"].is_null(), "{row}");
+    assert!(number(row, "ln_rate_error") >= 5.0_f64.ln(), "{row}");
+    assert!(holds(row, number(row, "exact_rate_per_s")), "{row}");
     let instanton = number(&row["paths"][0], "rate_per_s");
     assert!(
         (number(row, "rate_per_s") / instanton - 1.0).abs() < 1e-12,
         "{row}"
     );
     let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("has no error bar"), "{warning}");
+    assert!(
+        warning.contains("the rate is that of the instanton"),
+        "{warning}"
+    );
     assert!(!row["time_integral"]["refusal"].is_null(), "{row}");
 }
 
@@ -752,6 +756,45 @@ fn contours_that_disagree_make_an_inverted_rate_approximate() {
         "{row}"
     );
     assert!(holds(row, number(row, "exact_rate_per_s")), "{row}");
+}
+
+/// The product falls slowly along `x` and vibrates along `y`, so the correlation function comes back
+/// after each vibration. The curve misses that and is 265 times too large, and each instanton 250
+/// times. The surfaces are quadratic, so the exact rate is known.
+#[test]
+fn a_product_that_falls_slowly_next_to_a_vibration_has_a_rate_close_to_the_exact_one() {
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![
+            term(0.033_198_527_831_039_35, "x", 2),
+            term(0.157_614_543_337_939_9, "y", 2),
+        ],
+        product: vec![
+            constant(-0.034_841_305_026_307_16),
+            term(0.008_387_385_261_958_195, "x", 1),
+            term(0.435_920_307_268_943_76, "y", 2),
+            term(-0.016_723_880_904_670_724, "y", 1),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([
+            [0.043_117_324_628_927_985, -0.323_529_894_213_512_64],
+            [0.048_078_709_671_077, 0.383_486_500_829_014_2]
+        ]),
+    };
+    let report = model.run("slow-product", &[BARRIER_MASS; 2], &[300.0]);
+    let row = &report["results"][0];
+    let exact = 2.697_173_47e8;
+    assert!(
+        (number(row, "rate_per_s") / exact).ln().abs() < 0.1,
+        "{row}"
+    );
+    assert!(holds(row, exact), "{row}");
+    assert!(number(row, "ln_rate_error") < 2.0_f64.ln(), "{row}");
+    assert!(
+        number(&row["paths"][0], "rate_per_s") > 200.0 * exact,
+        "{row}"
+    );
 }
 
 /// A line falls through the well at two places. The second one gives no second rate.

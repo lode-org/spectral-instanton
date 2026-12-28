@@ -1,1 +1,1 @@
-The first step to a bridge that the reactant does not cross was far too fast in `golden-rule` with `kind = "bridge"`, because the classical rate has no limit where the two slopes are equal. The row now gives the upper limit from the levels of the bridge and says so.
+For three states in a file, the first step to a bridge that the reactant does not cross was far too fast in `golden-rule`, because the classical rate has no limit where the two slopes are equal. The row now gives the upper limit from the levels of the bridge and says so.

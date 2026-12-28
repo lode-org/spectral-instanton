@@ -1162,13 +1162,14 @@ The first step is a rate into a continuum of levels. A small molecule in the gas
 ** How good it is
 Random models with one coordinate and anharmonic states, a bridge from 7 kcal/mol below to 30 above the crossing, 80 to 400 K and couplings of 5 to 300 cm⁻¹. The exact rates have both couplings to all orders. The rule and the models of each set were fixed before the comparison.
 
-| Set               | =ok= rows inside the error | Median and largest error of $\ln k$ | Median =ln_rate_error= | =approximate= rows inside |
-|-------------------+----------------------------+-------------------------------------+------------------------+---------------------------|
-| States, first     | 57 of 60                   | 0.010, 0.24                         | 0.04                   | 55 of 55                  |
-| States, second    | 61 of 63                   | 0.006, 0.16                         | 0.04                   | 49 of 49                  |
-| Molecules, second | 37 of 37                   | 0.004, 0.03                         | 0.21                   | 79 of 79                  |
+| Set                | =ok= rows inside the error | Median and largest error of $\ln k$ | Median =ln_rate_error= | =approximate= rows inside |
+|--------------------+----------------------------+-------------------------------------+------------------------+---------------------------|
+| States, first      | 57 of 60                   | 0.010, 0.24                         | 0.04                   | 55 of 55                  |
+| States, second     | 61 of 63                   | 0.006, 0.16                         | 0.04                   | 49 of 49                  |
+| Molecules, files   | 244 of 244                 | 0.006, 0.21                         | 0.15                   | 238 of 242                |
+| Molecules, engines | 216 of 219                 | 0.035, 0.42                         | 0.19                   | 268 of 271                |
 
-The median error of an =approximate= row is 5 in $\ln k$ for states and 10 for molecules. With two to six coordinates the exact rates of second order were inside the error in all 16 =ok= rows that have one. The models have no friction and no solvent, so there is no comparison for a bridge that relaxes.
+The molecules are 520 of each kind, and the bridge is below the crossing in half of them. About half of their rows are =ok=. The median error of an =approximate= row is 5 in $\ln k$. In one of the 1040 models the rate through the bridge is $10^4$ times too fast, and the range does not say so. It is at 80 K, with a bridge 6.5 kcal/mol below the crossing where the paths stay for most of the time. For states with two to six coordinates the exact rates of second order were inside the error in all 16 =ok= rows that have one. The models have no friction and no solvent, so there is no comparison for a bridge that relaxes.
 
 ** The states in a file
 The file has the form of that for [[*Diabatic states from a file][two states]], with three states and two couplings. The couplings are those of the bridge to the reactant and to the product.

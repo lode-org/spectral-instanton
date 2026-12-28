@@ -202,28 +202,40 @@ fn converged<P: Pes>(
                     .map_or(options.ln_kappa_target, |noise| noise.target);
                 let small = |change: f64| change <= SETTLED * limit;
                 let mut change = previous.map(|value| (rate.log_kappa - value).abs());
+                // Whether the rate may settle on its change without the noise.
+                let mut fits = true;
                 if let (Some(last), Some(value)) = (change, previous) {
-                    trend.add(last, session.borrow().fit.misses[level]);
+                    // The two last passes gave a rate, so these are their misses.
+                    let misses = session.borrow().fit.misses.clone();
+                    let [.., miss_before, miss] = misses[..] else {
+                        return Err(SiError::runtime("a set of Hessians has no miss"));
+                    };
+                    trend.add(last, miss);
                     // Points that follow the surface down to its noise have
                     // nothing left between them.
                     if small(last) && !session.borrow().fit.reaches_the_noise() {
+                        // More points do not lower a part below the noise, so
+                        // the noise has to be known before they are asked for.
+                        let asked = session.borrow_mut().finds_noise(true);
+                        if asked.is_err() {
+                            options.curvature = searched;
+                        }
+                        asked?;
                         if trend.changes < 2 {
                             let coarser = coarser_rate(&session, system, beta, options, start);
                             if let Ok(coarser) = coarser {
-                                let before = session.borrow().fit.misses[level - 1];
-                                trend.add((value - coarser).abs(), before);
+                                trend.add((value - coarser).abs(), miss_before);
                             }
                         }
-                        let left = trend.left(&session.borrow().fit.misses);
+                        let left = trend.left(&misses);
                         // More points lower this part of the bar. It alone is no
                         // reason to refuse the rate.
                         let room = limit.max(limited_bar(&rate, last).total);
-                        change = left
-                            .map(|left| last.max(left))
-                            .filter(|change| limited_bar(&rate, *change).total <= room);
+                        change = left.map(|left| last.max(left));
+                        fits = change.is_some_and(|c| limited_bar(&rate, c).total <= room);
                     }
                 }
-                let settles = change.is_some_and(small);
+                let settles = fits && change.is_some_and(small);
                 let charged = match change {
                     Some(_) => charged_noise(&session, system, beta, options, settles),
                     None => Ok(0.0),
@@ -543,8 +555,9 @@ impl Path {
             .collect()
     }
 
-    /// The inverse of [`Self::position`]. `None` for a geometry farther from
-    /// the path than one cell.
+    /// The inverse of [`Self::position`]. The path goes straight on at its ends,
+    /// so a geometry past a turning point has a place beyond `[-1, 1]`. `None`
+    /// for a geometry farther from the path than one cell.
     fn locate(&self, x: &[f64]) -> Option<f64> {
         let point: Vec<f64> = x
             .iter()
@@ -573,11 +586,13 @@ impl Path {
             chord += (b - a) * (b - a);
         }
         let across = squared - along * along / chord;
-        if !(across <= self.cell * self.cell && squared <= 4.0 * self.cell * self.cell) {
+        let place = nearest as f64 + (high - low) as f64 * along / chord;
+        let past = place < 0.0 || place > cells as f64;
+        let near = squared <= 4.0 * self.cell * self.cell;
+        if !(across <= self.cell * self.cell && (near || past)) {
             return None;
         }
-        let place = nearest as f64 + (high - low) as f64 * along / chord;
-        Some((2.0 * place / cells as f64 - 1.0).clamp(-1.0, 1.0))
+        Some(2.0 * place / cells as f64 - 1.0)
     }
 }
 
@@ -606,6 +621,35 @@ impl HessianTable {
                 .flat_map(|entry| measured.iter().map(move |hessian| hessian[entry]))
                 .collect(),
         })
+    }
+
+    /// How far past `[-1, 1]` the table may be read.
+    ///
+    /// The values at the points have the largest effect on the value at `1 + e`
+    /// when they alternate in sign, and their polynomial is then the Chebyshev
+    /// polynomial `T_n`. At `e = 2 / n²` it is below `cosh 2 = 3.8`, so an error
+    /// of the Hessians grows by no more than that. Farther out it grows
+    /// exponentially.
+    fn reach(&self) -> f64 {
+        let degree = self.nodes.len().saturating_sub(1).max(1) as f64;
+        2.0 / (degree * degree)
+    }
+
+    /// The Hessian on an orbit that the determinant has moved, which can turn
+    /// past the end of the path. A Hessian that stays constant there has a kink
+    /// in time, and the grids of the determinant do not converge on one.
+    fn at_or_past_the_end(&self, place: f64) -> Result<Vec<f64>, SiError> {
+        let past = place.abs() - 1.0;
+        if past > self.reach() {
+            return Err(SiError::coarse(format!(
+                "the determinant moved the orbit, and it turns {past:.1e} of half the path length \
+                 past the {} points where the Hessians were measured. They can be extrapolated by \
+                 {:.1e}; use the direct determinant",
+                self.nodes.len(),
+                self.reach()
+            )));
+        }
+        self.at(place)
     }
 
     pub(crate) fn at(&self, place: f64) -> Result<Vec<f64>, SiError> {
@@ -658,7 +702,7 @@ impl Course {
             let Some(place) = path.locate(x) else {
                 return Ok(None);
             };
-            self.hessian = self.table.at(place)?;
+            self.hessian = self.table.at_or_past_the_end(place)?;
             self.at = x.to_vec();
         }
         Ok(Some(
@@ -1313,13 +1357,13 @@ mod tests {
 
     /// [`CoupledWell`] with a symmetric noise matrix for each geometry, the same
     /// one for a repeated question.
-    struct Noisy {
-        well: CoupledWell,
+    struct Noisy<P> {
+        well: P,
         size: f64,
         seed: u64,
     }
 
-    impl Pes for Noisy {
+    impl<P: Pes> Pes for Noisy<P> {
         fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
             self.well.evaluate(xs, n_geom, n_dof, deriv)
         }
@@ -1331,8 +1375,8 @@ mod tests {
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
             let mut product = self.well.product(x, v)?;
             let state = question(0, [0, 0], [x, &[]]).wrapping_add(self.seed);
-            let noise = with_noise(&[0.0; 4], x, false, self.size, state)?;
-            for (value, row) in product.iter_mut().zip(noise.chunks_exact(2)) {
+            let noise = with_noise(&vec![0.0; x.len().pow(2)], x, false, self.size, state)?;
+            for (value, row) in product.iter_mut().zip(noise.chunks_exact(v.len())) {
                 *value += dot2(row, v);
             }
             Ok(product)
@@ -1512,6 +1556,137 @@ mod tests {
     }
 
     #[test]
+    fn the_hessian_goes_on_past_a_turning_point() {
+        // x = cos φ, so the path starts at x = 1.
+        let map = ChirpMap::plain(0.5 * PI).expect("map");
+        let path = Path::new(&[1.0], &[0.0, 1.0], 2, map, 2_000, 400).expect("path");
+        let hessian = |u: f64| 1.0 + u + u * u * u;
+        let nodes = chebyshev_lobatto(17);
+        let measured: Vec<Vec<f64>> = nodes.iter().map(|&u| vec![hessian(u)]).collect();
+        let mut fit = Course::new(nodes, &measured).expect("table");
+        let mut at = |x: f64| fit.product(&path, &[x], &[1.0]).expect("product");
+        for beyond in [1.0e-6, 1.0e-4, 5.0e-3] {
+            for side in [-1.0, 1.0] {
+                let u = side * (1.0 + beyond);
+                let found = at(-u).expect("next to the path")[0];
+                // The ends of the cells are placed to about 1e-4 of a cell. A
+                // Hessian that stays constant past the end misses by 4 `beyond`.
+                let miss = (found - hessian(u)).abs();
+                assert!(miss < 1.0e-3 * beyond, "{u}: {miss:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_far_past_the_measured_path_is_refused() {
+        let map = ChirpMap::plain(0.5 * PI).expect("map");
+        let path = Path::new(&[1.0], &[0.0, 1.0], 2, map, 2_000, 400).expect("path");
+        for &points in &LEVELS {
+            let nodes = chebyshev_lobatto(points);
+            // The measured values that grow fastest behind the end.
+            let sign = |j: usize| if j % 2 == 0 { 1.0 } else { -1.0 };
+            let measured: Vec<Vec<f64>> = (0..points).map(|j| vec![sign(j)]).collect();
+            let mut fit = Course::new(nodes, &measured).expect("table");
+            let degree = (points - 1) as f64;
+            for side in [-1.0, 1.0] {
+                let mut at = |reaches: f64| {
+                    let x = side * (1.0 + reaches * 2.0 / (degree * degree));
+                    fit.product(&path, &[x], &[1.0])
+                };
+                for reaches in [0.0, 0.5, 0.99] {
+                    let found = at(reaches).expect("a Hessian").expect("on the path")[0];
+                    assert!(found.abs() < 2.0_f64.cosh(), "{points}, {reaches}: {found}");
+                }
+                for reaches in [1.01, 3.0, 100.0] {
+                    let refusal = at(reaches).expect_err("too far").to_string();
+                    assert!(refusal.contains("use the direct determinant"), "{refusal}");
+                }
+            }
+        }
+    }
+
+    /// `V(x) = h exp(-u² - 2u⁴)`, `u = x/a`, with its crossover at 300 K.
+    struct SteepBarrier;
+
+    impl SteepBarrier {
+        const TOP: f64 = 2.0 * KB_DEFAULT * 300.0;
+
+        /// `V` and its first four derivatives.
+        fn jet(x: f64) -> [f64; 5] {
+            let width = 2.0 / (PI * (2.0 * Self::TOP).sqrt());
+            let u = x / width;
+            let exponent = [
+                -2.0 * u - 8.0 * u.powi(3),
+                -2.0 - 24.0 * u * u,
+                -48.0 * u,
+                -48.0,
+            ];
+            let mut jet = [
+                Self::TOP * (-u * u - 2.0 * u.powi(4)).exp(),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ];
+            for n in 0..4 {
+                let mut binomial = 1.0;
+                for k in 0..=n {
+                    jet[n + 1] += binomial * exponent[k] * jet[n - k];
+                    binomial *= (n - k) as f64 / (k + 1) as f64;
+                }
+            }
+            std::array::from_fn(|n| jet[n] / width.powi(n as i32))
+        }
+    }
+
+    impl Pes for SteepBarrier {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
+            let jets: Vec<_> = xs.iter().map(|&x| Self::jet(x)).collect();
+            PesDeriv {
+                energy: jets.iter().map(|jet| jet[0]).collect(),
+                gradient: (deriv > 0).then(|| jets.iter().map(|jet| jet[1]).collect()),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let (jet, v) = (Self::jet(x[0]), v[0]);
+            Ok(DirectionalProduct {
+                value: vec![jet[2] * v],
+                cubic: vec![jet[3] * v * v],
+                quartic: vec![jet[4] * v * v * v],
+                ops: 60,
+                scale: jet[2..].iter().fold(0.0, |most, term| term.abs().max(most)),
+            })
+        }
+    }
+
+    /// The determinant moves this orbit, and it then turns 8e-6 of the path past
+    /// the ends of the one with the measured Hessians.
+    #[test]
+    fn an_orbit_that_turns_past_the_measured_path_has_a_rate() -> Result<(), SiError> {
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: SteepBarrier::TOP,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 59.6);
+        let usual = ColdOptions::default;
+        let direct = cold_ln_kappa_with_options(&mut SteepBarrier, &system, beta, usual())?;
+        let found = cold_ln_kappa_interpolated(&mut SteepBarrier, &system, beta, usual())?;
+        let miss = (found.rate.log_kappa - direct.log_kappa).abs();
+        assert!(miss < 1.0e-6, "{miss:e}");
+        assert!(
+            found.rate.bar <= LN_KAPPA_CERTIFICATION_BAR,
+            "{:e}",
+            found.rate.bar
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_place_on_the_path_is_found_again() {
         // x = cos φ, y = cos 2φ: a parabola from (1, 1) over (0, −1) to (−1, 1).
         let coeff = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
@@ -1528,16 +1703,23 @@ mod tests {
         assert!(Path::new(&[1.0, 1.0], &coeff[..2], 1, map, 100, 10).is_err());
     }
 
-    /// The barrier `V / (1 + (x / a)²)`.
+    /// The barrier `V / (1 + q + c q²)` with `q = (x / a)²`.
     struct Lorentzian {
         height: f64,
         width: f64,
+        quartic: f64,
     }
 
     impl Pes for Lorentzian {
         fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
-            let at = |x: &f64| 1.0 / (1.0 + (x / self.width).powi(2));
-            let slope = |x: &f64| -2.0 * self.height * x / self.width.powi(2) * at(x).powi(2);
+            let at = |x: &f64| {
+                let q = (x / self.width).powi(2);
+                1.0 / (1.0 + q + self.quartic * q * q)
+            };
+            let slope = |x: &f64| {
+                let steep = 1.0 + 2.0 * self.quartic * (x / self.width).powi(2);
+                -2.0 * self.height * x / self.width.powi(2) * steep * at(x).powi(2)
+            };
             PesDeriv {
                 energy: xs.iter().map(|x| self.height * at(x)).collect(),
                 gradient: (deriv > 0).then(|| xs.iter().map(slope).collect()),
@@ -1546,9 +1728,11 @@ mod tests {
         }
 
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-            let squared = (x[0] / self.width).powi(2);
-            let curvature = 2.0 * self.height * (3.0 * squared - 1.0)
-                / (self.width.powi(2) * (1.0 + squared).powi(3));
+            let q = (x[0] / self.width).powi(2);
+            let below = 1.0 + q + self.quartic * q * q;
+            let steep = 1.0 + 2.0 * self.quartic * q;
+            let curvature = 2.0 * self.height / (self.width * below).powi(2)
+                * (4.0 * q * steep * steep / below - steep - 4.0 * self.quartic * q);
             Ok(vec![curvature * v[0]])
         }
 
@@ -1566,6 +1750,7 @@ mod tests {
         let mut barrier = Lorentzian {
             height,
             width: (2.0 * height).sqrt() / (2.0 * PI * KB_DEFAULT * crossover),
+            quartic: 0.0,
         };
         let system = ColdSystem {
             masses: &[1.0],
@@ -1594,6 +1779,83 @@ mod tests {
             found.rate.bar
         );
         assert!(found.nodes > 17, "{}", found.nodes);
+    }
+
+    /// Here the estimate of what 33 points leave out is below the noise. With
+    /// more points the time steps do not converge over the noise.
+    #[test]
+    fn noise_above_what_is_left_asks_for_no_more_points() {
+        let (opacity, crossover, kelvin) = (8.6741, 1366.712, 365.653686);
+        let height = opacity * KB_DEFAULT * crossover;
+        let width = (2.0 * height).sqrt() / (2.0 * PI * KB_DEFAULT * crossover);
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: height,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        let run = |size: f64| {
+            let mut surface = Noisy {
+                well: Lorentzian {
+                    height,
+                    width,
+                    quartic: 1.0,
+                },
+                size: size * height / width.powi(2),
+                seed: 6,
+            };
+            cold_ln_kappa_interpolated(&mut surface, &system, beta, ColdOptions::default())
+                .expect("a rate")
+        };
+        let (exact, found) = (run(0.0), run(1.0e-4));
+        assert_eq!(found.nodes, 33);
+        assert!(found.change <= found.noise);
+        let miss = (found.rate.log_kappa - exact.rate.log_kappa).abs();
+        assert!(miss <= found.rate.bar, "{miss:e}");
+    }
+
+    /// The set of points after a refused one has nothing to compare with, and
+    /// the refused one has no miss.
+    #[test]
+    fn a_pass_that_is_refused_before_its_hessians_is_left_out() {
+        let height = 2.5906 * KB_DEFAULT * 1132.66;
+        let mut barrier = Lorentzian {
+            height,
+            width: (2.0 * height).sqrt() / (2.0 * PI * KB_DEFAULT * 1132.66),
+            quartic: 0.0,
+        };
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: height,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 336.24);
+        let mut run = |refused: usize| {
+            let mut pass = 0;
+            let mut options = ColdOptions::default();
+            converged(
+                &mut barrier,
+                &system,
+                beta,
+                &mut options,
+                None,
+                |_, _, _| {
+                    pass += 1;
+                    match pass == refused {
+                        true => Err(SiError::runtime("refused")),
+                        false => Ok(()),
+                    }
+                },
+            )
+            .expect("a rate")
+        };
+        let (whole, left_out) = (run(0), run(2));
+        let apart = (whole.rate.log_kappa - left_out.rate.log_kappa).abs();
+        assert!(apart <= left_out.rate.bar, "{apart:e}");
     }
 
     #[test]

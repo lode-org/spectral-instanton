@@ -53,8 +53,9 @@ mod anharmonic;
 mod crossover;
 mod rate_constant;
 mod reactant_level;
-mod second_pass;
+mod resonance;
 pub(crate) mod saddle;
+mod second_pass;
 mod symmetry;
 mod text;
 mod torsion;
@@ -73,6 +74,7 @@ pub use rate_constant::{
     RowRateConstants, SpeciesSummary,
 };
 pub use reactant_level::{LevelBar, LevelSummary};
+pub use resonance::ResonanceSummary;
 pub use saddle::StationaryPoint;
 use saddle::Target;
 pub use uniform::RateRoute;
@@ -494,6 +496,11 @@ pub struct RateRecord {
     /// not ask for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anharmonic: Option<AnharmonicSummary>,
+    /// Whether a resonance carries the rate. `None` where the bend is not
+    /// integrated, at and above the crossover temperature, and without a
+    /// degenerate bend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resonance: Option<ResonanceSummary>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1195,11 +1202,13 @@ impl TotalEvaluations {
         let uniform = row.uniform.as_ref().map(|uniform| uniform.evaluations);
         let estimate = (row.bend_estimate.as_ref()).map(|estimate| estimate.evaluations);
         let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
+        let resonance = (row.resonance.as_ref()).map(|check| check.evaluations);
         let second = (row.second_pass.as_ref()).map(|second| second.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
-                (uniform.into_iter().chain(estimate).chain(straightening).chain(second))
+                (uniform.into_iter().chain(estimate))
+                    .chain(straightening.into_iter().chain(resonance).chain(second))
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1473,6 +1482,7 @@ fn run_surface(
                         total_evaluations: None,
                         internal_rotation: None,
                         anharmonic: None,
+                        resonance: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
@@ -2333,6 +2343,7 @@ fn run_generic_monitored<P: Pes + Send>(
             ),
         }
     }
+    resonance::charge(report);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
             monitor(pes).failure
@@ -3120,7 +3131,10 @@ fn run_rows<P: Pes>(
             row.stopping_bar.force_noise = Some(noise.size);
             row.stopping_bar.force_noise_allowed = Some(noise.allowed);
         }
-        let coordinates = geometry.coordinates_bohr.len();
+    }
+    resonance::check(config, pes, &system, report, &mut monitor);
+    let coordinates = geometry.coordinates_bohr.len();
+    for row in &mut report.results {
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
     }
     anharmonic::near_crossover(
@@ -3572,6 +3586,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
+        resonance: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
@@ -3601,6 +3616,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
+        resonance: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: refusal_reason(&error),
@@ -5386,7 +5402,13 @@ fn seek_step(
     };
     let mut at = |share: f64| {
         lock_engine(handle)?.take_step(share);
-        error(*STEP_ERROR_POINTS.start())
+        let measured = error(*STEP_ERROR_POINTS.start());
+        // The products of the comparison can find the step too long, and shorten it.
+        let too_long = measured.is_err() && lock_engine(handle)?.shortened < share;
+        if too_long {
+            return Ok(f64::INFINITY);
+        }
+        measured
     };
     let mut seek = || {
         let (mut share, mut last) = (first, at(first)?);
@@ -5400,7 +5422,7 @@ fn seek_step(
             if next <= SMALL_STEP_ERROR && noise <= crate::hill::action_tolerance() {
                 return Ok(share);
             }
-            if next.is_nan() || next >= last {
+            if next.is_nan() || (next >= last && last.is_finite()) {
                 break;
             }
             last = next;
@@ -6949,6 +6971,19 @@ mod tests {
         lock_engine(&handle).expect("engine").own_step = true;
         let failed = seek_step(&handle, 1.0, None, |_| Err(SiError::runtime("no answer")));
         assert!(failed.is_err());
+        // The first steps are too long for the products of the comparison.
+        let (_, long) = surface_gate(quartic::narrow_barrier(), source);
+        lock_engine(&long).expect("engine").own_step = true;
+        let error = |_| {
+            let mut engine = lock_engine(&long)?;
+            let share = engine.shortened;
+            if share > 0.3 {
+                return Err(engine.shorten_step(share));
+            }
+            Ok(1e-5 * share.powi(4))
+        };
+        seek_step(&long, 1.0, None, error).expect("a search");
+        assert_eq!(lock_engine(&long).expect("engine").shortened, 0.125);
         // The row has not been tried with the shorter step that it has by now.
         for (refused, share) in [(None, 0.25), (Some(0.25 * FOUR_CALL_STEP_BOHR), 0.125)] {
             let (_, handle) = surface_gate(quartic::narrow_barrier(), source);
@@ -7354,6 +7389,7 @@ mod tests {
             total_evaluations: None,
             internal_rotation: None,
             anharmonic: None,
+            resonance: None,
             refusal: None,
             recommended: None,
             unsettled: None,
@@ -8022,6 +8058,7 @@ mod tests {
             }),
             internal_rotation: Some(RotationSummary::default()),
             anharmonic: None,
+            resonance: None,
             refusal,
             recommended: None,
             unsettled: None,

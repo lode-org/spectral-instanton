@@ -56,7 +56,7 @@ use crate::nonadiabatic_lobatto::{
     minimum_offset, na_tst_and_wc_rate, per_root_mass, raised_by_noise, reactant_partition,
     rigid_part, row_major, CrossingPoint, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate,
     LobattoGoldenSeed, NaTstWcRate, NearbyHessians, PathCurvatureOptions, PlacedHessian,
-    ReactantCheck, ReactantWell, RigidSplit, RIGID_FORCE,
+    ReactantCheck, ReactantWell, RefusedPaths, RigidSplit, RIGID_FORCE,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
@@ -158,6 +158,10 @@ const SHORT_COOLING_STEPS: i32 = 5;
 /// value times the quanta had a median of 0.04, and 1 to 2 % of the rows were above this constant,
 /// by up to 0.16. Where the distance comes from is not known.
 const NEXT_ORDER_OF_A_BOND: f64 = 1.0 / 12.0;
+/// Frequency in hartree, 0.2 per cm, up to which a surface counts as straight in this direction for
+/// the first temperature of the cold paths. Rounding alone gave 8e-10. For 6e-7 one path of a
+/// molecule with three atoms took three minutes.
+const NO_VIBRATION: f64 = 1e-6;
 /// Largest difference of the Hessians of one state from two sources, by the largest entry.
 const SAME_CURVATURE: f64 = 1e-3;
 /// Largest slope in hartree/bohr along the seam at the lowest crossing of two engines.
@@ -1957,8 +1961,9 @@ impl Molecule {
     }
 
     /// What the rate at this temperature leaves out. An engine without a coupling of its own
-    /// takes too long for the energies.
-    fn reach(&self, beta: f64) -> Option<ReachRecord> {
+    /// takes too long for the energies. `hop` is the geometry of the hop, or the crossing point
+    /// when there are several paths.
+    fn reach(&self, beta: f64, hop: &[f64]) -> Option<ReachRecord> {
         let engines = self.engines.as_ref()?;
         let coupling = engines.coupling.as_ref()?;
         let look = || {
@@ -1986,7 +1991,7 @@ impl Molecule {
             let covered = if matches!(bend, Ok(Some(_))) { 2 } else { 0 };
             let around = || {
                 let (reactant, _) = well.look(beta, None, 0)?;
-                let (crossing, coupling) = seam.look(beta, Some(&at), covered)?;
+                let (crossing, coupling) = seam.look(beta, Some((&at, at(hop)?)), covered)?;
                 Ok(Around {
                     reactant,
                     crossing,
@@ -2107,7 +2112,11 @@ impl Molecule {
             }
         };
         let total = self.total(&solved);
-        let reach = total.as_ref().ok().and_then(|_| self.reach(beta));
+        let hop = self
+            .single(&solved)
+            .map(|solved| solved.path.orbit.hop().to_vec());
+        let hop = hop.as_deref().unwrap_or(&self.crossing);
+        let reach = total.as_ref().ok().and_then(|_| self.reach(beta, hop));
         let bend = reach.as_ref().and_then(|reach| reach.bend);
         if bend.is_none() && self.has_coupling() && solved.is_ok() {
             if let Err(error) = self.require_bends(beta) {
@@ -2127,6 +2136,11 @@ impl Molecule {
             solved.log += factor;
             let error = error + solved.near_line.ln_error();
             solved.error = solved.error.map(|known| known + error);
+            // The error of a rate whose molecule comes back stays unknown.
+            if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
+                let known = solved.error.zip(reach.error_of_the_rate());
+                solved.error = known.map(|(error, left_out)| error + left_out);
+            }
         }
         let total = self.total(&solved);
         let classical = classical.map(|rates| {
@@ -3302,6 +3316,13 @@ impl<'a> SeparateLevels<'a> {
     }
 }
 
+/// The lowest of these frequencies above [`NO_VIBRATION`].
+fn softest_vibration(frequencies: impl Iterator<Item = f64>) -> f64 {
+    frequencies
+        .filter(|frequency| *frequency > NO_VIBRATION)
+        .fold(f64::INFINITY, f64::min)
+}
+
 fn cold_paths<'a>(
     molecule: &'a Molecule,
     kind: &'a EquivalentCrossings,
@@ -3312,7 +3333,7 @@ fn cold_paths<'a>(
     let frequencies = surfaces
         .flatten()
         .chain(molecule.frequencies.iter().copied());
-    let softest = frequencies.fold(f64::INFINITY, f64::min);
+    let softest = softest_vibration(frequencies);
     let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
     let cost = Rc::new(Cell::new(Cost::default()));
     let paid = Rc::clone(&cost);
@@ -3385,6 +3406,8 @@ pub(super) struct Channel<'a> {
     quadratic: RefCell<Vec<([f64; 2], QuadraticPath)>>,
     /// Hessians of the engines along the last path, and at the crossing point before it.
     nearby: RefCell<NearbyHessians>,
+    /// Paths of the engines that have unstable fluctuations.
+    refused: RefCell<RefusedPaths>,
 }
 
 /// The path on the quadratic surfaces for a rate on those of engines.
@@ -3568,6 +3591,7 @@ impl<'a> Channel<'a> {
                     hessian: state.hessian.clone(),
                 }]
             })),
+            refused: RefCell::default(),
         })
     }
 
@@ -4159,6 +4183,7 @@ impl<'a> Channel<'a> {
                     &PATH_HESSIANS,
                     &mut self.nearby.borrow_mut(),
                     GRADIENT_ERROR,
+                    &mut self.refused.borrow_mut(),
                 );
                 if near_seed && found.is_err() {
                     lobatto_golden_rule_sparse_rate(
@@ -4168,6 +4193,7 @@ impl<'a> Channel<'a> {
                         &PATH_HESSIANS,
                         &mut self.nearby.borrow_mut(),
                         GRADIENT_ERROR,
+                        &mut self.refused.borrow_mut(),
                     )
                 } else {
                     found
@@ -4555,6 +4581,10 @@ impl ThermalPaths for Channel<'_> {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
+        if let Some(refusal) = self.refused.borrow().settled(beta) {
+            return Err(refusal);
+        }
+        self.refused.borrow_mut().begin();
         let last = self.next_start(beta);
         let first = || self.solve(self.first_start(beta), beta, coupling, options);
         let alone = last.is_none();
@@ -4564,6 +4594,11 @@ impl ThermalPaths for Channel<'_> {
                 .or_else(|_| first()),
             None => first(),
         };
+        if let Err(refusal) = &found {
+            if self.refused.borrow_mut().settle(beta, refusal) {
+                return found;
+            }
+        }
         // A first path that is hard to find from the crossing point is close to one at a
         // higher temperature.
         if alone && found.is_err() {
@@ -4585,6 +4620,10 @@ impl ThermalPaths for Channel<'_> {
         let found = found?;
         self.require_symmetry(&found)?;
         Ok(found)
+    }
+
+    fn is_settled(&self, beta: f64) -> bool {
+        self.refused.borrow().settled(beta).is_some()
     }
 
     fn log_internal_flux(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {
@@ -6698,6 +6737,13 @@ mod tests {
     }
 
     #[test]
+    fn a_straight_surface_with_rounding_does_not_make_the_cold_paths_colder() {
+        let bond = 1.05e-2;
+        assert_eq!(softest_vibration([bond, 7.8e-10].into_iter()), bond);
+        assert_eq!(softest_vibration([bond, 2e-6].into_iter()), 2e-6);
+    }
+
+    #[test]
     fn a_row_has_the_lowest_levels_in_its_csv_cells() {
         let molecule = pyramid([LIGHT; 3], false);
         let row = molecule.energy_row(9.0, None, 1e-4);
@@ -6917,9 +6963,10 @@ mod tests {
             let turning = rotor.log_partition(rotation).unwrap();
             let step = 1.5;
             let (mut flux, mut states) = (0.0, 0.0);
-            for j in 0..40 {
-                let energy = 1.0 + step * j as f64;
-                let row = molecule.energy_row(energy, None, 1e-4);
+            // All in one run, so that the cold paths of the lowest level are solved once.
+            let energies = (0..40).map(|j| (1.0 + step * j as f64, None));
+            for row in molecule.energy_rows(energies, 1e-4) {
+                let energy = row.energy_kcal_mol;
                 let weight = (-beta * energy * KCAL_MOL).exp();
                 let density = thermal_density(molecule.modes(), energy * KCAL_MOL, &|beta| {
                     log_vibrational_partition(&molecule.frequencies, beta)

@@ -12,6 +12,7 @@ fn row(bar: f64) -> RateRecord {
         bar: Some(bar),
         reason: "both agree".to_string(),
         zero_point_push: 0.0,
+        numerical: 0.0,
     });
     row
 }

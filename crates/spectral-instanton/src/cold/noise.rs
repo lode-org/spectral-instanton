@@ -12,9 +12,13 @@
 //! share of the bar that stands for the orbit. A search that is never stuck
 //! never asks, and is the same to the last bit.
 
-use super::{dot, lift, local_at, mass_scaled, Accuracy, Local, Machine, Point, LARGEST_ORBIT_FACTOR};
+use super::{
+    dot, lift, local_at, mass_scaled, residual_unit, Accuracy, ColdOrbit, ColdSystem, Local,
+    Machine, Point, LARGEST_ORBIT_FACTOR,
+};
 use crate::carried::{path_noise, NOISE_MARGIN};
 use crate::chirp::ChirpGrid;
+use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::pes::Pes;
 
@@ -200,6 +204,106 @@ impl Aside {
     }
 }
 
+/// Noise that two finer grids show on the path of an orbit.
+struct Shown {
+    /// Typical error of one component of a force in hartree/bohr.
+    size: f64,
+    /// How far it keeps the path away from its orbit.
+    distance: f64,
+}
+
+/// Smallest target of `ln κ` for an orbit that noise keeps `distance` away.
+fn smallest_target(distance: f64, unit: f64) -> f64 {
+    2.0 * LARGEST_ORBIT_FACTOR * distance / unit
+}
+
+/// Two finer grids on the path of `point` tell noise from a path that is not
+/// resolved and from a jump of the surface. `None` where it is not noise. `first`
+/// is what the grid of the search shows of it.
+fn on_finer_grids<P: Pes>(
+    pes: &mut P,
+    counter: &mut CallCounter,
+    system: &ColdSystem<'_>,
+    (rotor, principal_axes): (Option<&super::RotorModel>, bool),
+    point: &Point,
+    first: f64,
+) -> Result<Option<Shown>, SiError> {
+    let masses = system.masses;
+    let d = masses.len();
+    let mut finer = Vec::with_capacity(2);
+    for refinement in [2, 4] {
+        let k_count = refinement * point.k_count;
+        if k_count > crate::orbit::COSINE_LIMIT {
+            return Ok(None);
+        }
+        let path = Point {
+            coeff: lift(&point.coeff, point.k_count, d, k_count),
+            k_count,
+            ..*point
+        };
+        finer.push(local_at(
+            pes,
+            counter,
+            system,
+            rotor,
+            principal_axes,
+            &path,
+        )?);
+        let shown = weighted_noise(&finer[0].eval.gradient, masses)?;
+        if !(UNRESOLVED_LEFT * first..=NOISE_SHOWN * first).contains(&shown) {
+            return Ok(None);
+        }
+    }
+    let last = weighted_noise(&finer[1].eval.gradient, masses)?;
+    if !(NOISE_LEFT * first..=NOISE_SHOWN * first).contains(&last) {
+        return Ok(None);
+    }
+    // The two grids have the same path, so all that differs in its residual
+    // is noise, the slow part included.
+    let count = point.coeff.len();
+    let apart: Vec<f64> = (finer[0].rq[..count].iter())
+        .zip(&finer[1].rq[..count])
+        .map(|(a, b)| a - b)
+        .collect();
+    let fast = in_the_residual(last, &finer[1].grid) * (point.k_count as f64).sqrt();
+    Ok(Some(Shown {
+        size: path_noise(&finer[1].eval.gradient, d)? / (d as f64).sqrt(),
+        distance: dot(&apart, &apart).sqrt().max(fast),
+    }))
+}
+
+impl ColdOrbit {
+    /// Whether noise of the forces keeps every search for this orbit from
+    /// `target`. A search that ended at a larger one was never stuck in it.
+    ///
+    /// The last coefficients of the gradient tell at no cost whether to ask. The
+    /// forces of the question count for the orbit.
+    pub(super) fn noise_forbids<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        principal_axes: bool,
+        omega_b: f64,
+        target: f64,
+    ) -> Result<bool, SiError> {
+        let first = weighted_noise(&self.local.eval.gradient, system.masses)?;
+        let unit = residual_unit(omega_b);
+        let root = (self.point.k_count as f64).sqrt();
+        let fast = in_the_residual(first, &self.local.grid) * root;
+        if !(smallest_target(fast, unit) > target) {
+            return Ok(false);
+        }
+        let mut counter = CallCounter::default();
+        let frame = (self.rotor.as_ref(), principal_axes);
+        let shown = on_finer_grids(pes, &mut counter, system, frame, &self.point, first)?;
+        self.forces = self
+            .forces
+            .checked_add(counter.gradient)
+            .ok_or_else(|| SiError::runtime("the surface call count overflowed"))?;
+        Ok(shown.is_some_and(|shown| smallest_target(shown.distance, unit) > target))
+    }
+}
+
 impl<P: Pes> Machine<'_, '_, '_, P> {
     /// `target`, or the residual limit that the noise allows where it is larger.
     pub(super) fn above_noise(&self, target: f64, fixed: Option<usize>) -> f64 {
@@ -210,67 +314,31 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
     /// from a smaller target. The search has then taken it into its targets.
     ///
     /// The last coefficients of the gradient along the path tell at no cost
-    /// whether to ask. Two finer grids on the same path then tell noise from a
-    /// path that is not resolved and from a jump of the surface.
+    /// whether to ask, and [`on_finer_grids`] then answers.
     pub(super) fn notice_noise(
         &mut self,
         point: &Point,
         local: &Local,
         stuck: f64,
     ) -> Result<bool, SiError> {
-        let masses = self.system.masses;
-        let d = masses.len();
-        let first = weighted_noise(&local.eval.gradient, masses)?;
+        let first = weighted_noise(&local.eval.gradient, self.system.masses)?;
         if !(stuck <= SLOW_PART * in_the_residual(first, &local.grid)) {
             return Ok(false);
         }
-        let mut finer = Vec::with_capacity(2);
-        for refinement in [2, 4] {
-            let k_count = refinement * point.k_count;
-            if k_count > crate::orbit::COSINE_LIMIT {
-                return Ok(false);
-            }
-            let path = Point {
-                coeff: lift(&point.coeff, point.k_count, d, k_count),
-                k_count,
-                ..*point
-            };
-            finer.push(local_at(
-                self.pes,
-                &mut self.counter,
-                self.system,
-                self.rotor.as_ref(),
-                self.principal_axes,
-                &path,
-            )?);
-            // A path that is not resolved is known after the first of them.
-            let shown = weighted_noise(&finer[0].eval.gradient, masses)?;
-            if !(UNRESOLVED_LEFT * first..=NOISE_SHOWN * first).contains(&shown) {
-                return Ok(false);
-            }
-        }
-        let last = weighted_noise(&finer[1].eval.gradient, masses)?;
-        if !(NOISE_LEFT * first..=NOISE_SHOWN * first).contains(&last) {
+        let frame = (self.rotor.as_ref(), self.principal_axes);
+        let counter = &mut self.counter;
+        let shown = on_finer_grids(self.pes, counter, self.system, frame, point, first)?;
+        let Some(Shown { size, distance }) = shown else {
             return Ok(false);
-        }
-        // The two grids have the same path, so all that differs in its residual
-        // is noise, the slow part included.
-        let count = point.coeff.len();
-        let apart: Vec<f64> = (finer[0].rq[..count].iter())
-            .zip(&finer[1].rq[..count])
-            .map(|(a, b)| a - b)
-            .collect();
-        let fast = in_the_residual(last, &finer[1].grid) * (point.k_count as f64).sqrt();
-        let distance = dot(&apart, &apart).sqrt().max(fast);
-        let size = path_noise(&finer[1].eval.gradient, d)? / (d as f64).sqrt();
+        };
         self.take_noise(size, distance, stuck)
     }
 
     /// Take noise of the forces of the given `size` into the targets, which
     /// keeps the path `distance` away from its orbit.
     fn take_noise(&mut self, size: f64, distance: f64, stuck: f64) -> Result<bool, SiError> {
-        let share = LARGEST_ORBIT_FACTOR * distance / self.residual_unit();
-        let target = 2.0 * share;
+        let target = smallest_target(distance, self.residual_unit());
+        let share = 0.5 * target;
         let known = &mut self.linear.noise;
         let asked = known.asked.map(Accuracy::share);
         let found = ForceNoise {
@@ -499,6 +567,47 @@ pub(crate) mod tests {
         fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
             self.0.directional(x, v)
         }
+    }
+
+    /// A larger target than the default one can hide the noise of the forces from
+    /// the search. It is then known before a smaller target is tried in vain.
+    #[test]
+    fn a_search_that_is_not_stuck_knows_the_noise_that_a_smaller_target_meets() {
+        let known = |pes: &mut dyn Pes| {
+            let x_ts = [0.0, 0.0];
+            let system = ColdSystem {
+                masses: &coupled_masses(),
+                x_ts: &x_ts,
+                e_ts: CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0],
+                molecule: false,
+                periodic: false,
+            };
+            let mut options = ColdOptions {
+                ln_kappa_target: LARGEST_TARGET,
+                ..on(ColdCurvature::Surface)
+            };
+            let found = crate::cold::found_leaving_the_options(
+                &mut &mut *pes,
+                &system,
+                1.0 / (KB_DEFAULT * 150.0),
+                &mut options,
+                crate::sector_det::SectorOptions::default(),
+                crate::cold::Missed::Searched,
+                |_, _, _| Ok(()),
+            )
+            .expect("rate");
+            assert_eq!(found.force_noise, None);
+            options.noisy_forces
+        };
+        assert!(!known(&mut CoupledWell::new(1.0)));
+        assert!(!known(&mut NoisyForces::new(1.0e-12, 1)));
+        for seed in 1..=3 {
+            let mut noisy = NoisyForces::new(1.0e-7, seed);
+            assert!(known(&mut noisy), "{seed}");
+            let alone = rate(&mut noisy, 150.0, on(ColdCurvature::Surface)).expect("rate");
+            assert!(alone.force_noise.is_some(), "{seed}");
+        }
+        assert!(!known(&mut Step(CoupledWell::new(1.0))));
     }
 
     #[test]

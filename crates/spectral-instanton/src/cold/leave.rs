@@ -1167,6 +1167,7 @@ pub(crate) fn rate_from<P: Pes>(
         options.rotors,
     )?;
     let accuracy = accuracy.beside(orbit.force_noise);
+    options.noisy_forces |= orbit.force_noise.is_some();
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     finish(
         pes,
@@ -1180,7 +1181,7 @@ pub(crate) fn rate_from<P: Pes>(
             principal_axes: options.principal_axes,
             sector_options: sector_det::SectorOptions {
                 fairgrieve_jepson: options.estimate.fairgrieve_jepson,
-                noisy_forces: sector_options.noisy_forces || orbit.force_noise.is_some(),
+                noisy_forces: sector_options.noisy_forces || options.noisy_forces,
                 ..sector_options
             },
             symmetry: QuarterSymmetry::HalfPeriod,

@@ -6464,12 +6464,23 @@ fn curvature_defect(
     divided: bool,
     response: &Response,
 ) -> Result<f64, SiError> {
+    defect_with(nodes, sums, divided, |shift| response.of(shift))
+}
+
+/// [`curvature_defect`] with the error of the ratio from a shift of the
+/// curvature's integral as `error` gives it.
+fn defect_with(
+    nodes: &[f64],
+    sums: &[Vec<f64>],
+    divided: bool,
+    error: impl Fn(&[f64]) -> Result<f64, SiError>,
+) -> Result<f64, SiError> {
     let Some(finest) = sums.last() else {
         return Ok(0.0);
     };
-    let rounding = f64::EPSILON * response.of(finest)?;
+    let rounding = f64::EPSILON * error(finest)?;
     let beyond_rounding =
-        |shift: &[f64]| -> Result<f64, SiError> { Ok((response.of(shift)? - rounding).max(0.0)) };
+        |shift: &[f64]| -> Result<f64, SiError> { Ok((error(shift)? - rounding).max(0.0)) };
     let mut total = 0.0;
     let mut signed = vec![0.0; finest.len()];
     for (index, (weight, sum)) in extrapolation_weights(nodes).zip(sums).enumerate() {
@@ -6486,7 +6497,7 @@ fn curvature_defect(
         }
     }
     if divided {
-        total += response.of(&signed)?;
+        total += error(&signed)?;
     }
     Ok(CURVATURE_DEFECT_MARGIN * total)
 }
@@ -6577,14 +6588,31 @@ impl Response {
     }
 
     fn of(&self, shift: &[f64]) -> Result<f64, SiError> {
+        let values = self.eigenvalues(shift)?;
+        Ok(0.5 * values.iter().map(|value| value.abs()).sum::<f64>())
+    }
+
+    /// The same for a jump of the curvature in a shift that noise explains: the
+    /// largest eigenvalue, or the sum of all where that is larger.
+    ///
+    /// Noise turns every direction, and with `n` of them [`Self::of`] is about
+    /// `n/2` times what it does to the ratio. A jump has a direction. In first
+    /// order the ratio follows the sum of the eigenvalues, and a jump of one mode
+    /// is all in the largest one.
+    fn of_a_jump(&self, shift: &[f64]) -> Result<f64, SiError> {
+        let values = self.eigenvalues(shift)?;
+        let largest = values.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        Ok(0.5 * largest.max(values.iter().sum::<f64>().abs()))
+    }
+
+    fn eigenvalues(&self, shift: &[f64]) -> Result<Vec<f64>, SiError> {
         let dim = self.frame.nrows();
         let shift = symmetric(shift, dim);
         let shift = ArrayView2::from_shape((dim, dim), &shift)
             .map_err(|_| SiError::runtime("a curvature sum does not fit the subspace"))?;
         let scaled = self.frame.t().dot(&shift).dot(&self.frame);
         let scaled: Vec<f64> = scaled.iter().copied().collect();
-        let values = linalg::eigvalsh(&scaled, dim)?;
-        Ok(0.5 * values.iter().map(|value| value.abs()).sum::<f64>())
+        linalg::eigvalsh(&scaled, dim)
     }
 }
 
@@ -6617,17 +6645,31 @@ const MOST_JUMPS: usize = 64;
 /// the products.
 const MOST_MISSES: usize = 8;
 
+/// Where the products carry noise, the two sides of a jump disagree by this
+/// many times what the noise does to their difference. Among the entries at all
+/// the nodes of an orbit the noise alone reaches four to five times.
+const JUMP_OVER_NOISE: f64 = 8.0;
+/// Orders of the differences that the noise of the nodes is read from.
+const NOISE_ORDERS: std::ops::RangeInclusive<usize> = 3..=7;
+/// The median size of a normal deviate.
+const NORMAL_MEDIAN: f64 = 0.674_489_750_196_081_7;
+
+/// Weights of `count` equally spaced nodes in the value at `ahead` steps past
+/// the first one, away from the others.
+fn extrapolating(count: usize, ahead: f64) -> impl Iterator<Item = f64> {
+    (0..count).map(move |i| {
+        (0..count)
+            .filter(|j| *j != i)
+            .map(|j| (ahead + j as f64) / (j as f64 - i as f64))
+            .product()
+    })
+}
+
 /// The value at `ahead` steps past the first of equally spaced `nodes`, which
 /// lead away from it.
 fn extrapolate(nodes: &[&[f64]], ahead: f64) -> Vec<f64> {
     let mut out = vec![0.0; nodes[0].len()];
-    for (i, node) in nodes.iter().enumerate() {
-        let mut weight = 1.0;
-        for j in 0..nodes.len() {
-            if i != j {
-                weight *= (ahead + j as f64) / (j as f64 - i as f64);
-            }
-        }
+    for (weight, node) in extrapolating(nodes.len(), ahead).zip(nodes) {
         for (sum, value) in out.iter_mut().zip(*node) {
             *sum += weight * value;
         }
@@ -6670,9 +6712,44 @@ struct NodeRow<'r> {
     values: Vec<&'r [f64]>,
     /// The curvature is even about the first and the last node.
     even: bool,
+    /// Noise in each entry of the values, empty where the products have none.
+    noise: Vec<f64>,
 }
 
 impl NodeRow<'_> {
+    /// The noise of every entry from the differences along the row. A smooth
+    /// course leaves the high ones, and a jump is in few of them, so the median
+    /// of one order holds neither. The least of the orders has the least of both.
+    fn read_noise(&mut self) {
+        let size = self.values[0].len();
+        let mut noise = vec![f64::INFINITY; size];
+        for order in NOISE_ORDERS {
+            // A jump and its mirror image are then in less than half of them.
+            if self.values.len() < 5 * (order + 1) {
+                break;
+            }
+            let differences: Vec<Vec<f64>> = self
+                .values
+                .windows(order + 1)
+                .map(highest_difference)
+                .collect();
+            // The squares of the binomial coefficients add up to the middle one
+            // of twice the order.
+            let gain: f64 = (1..=order)
+                .map(|i| (order + i) as f64 / i as f64)
+                .product::<f64>()
+                .sqrt();
+            for (entry, least) in noise.iter_mut().enumerate() {
+                let mut sizes: Vec<f64> = differences.iter().map(|d| d[entry].abs()).collect();
+                sizes.sort_by(f64::total_cmp);
+                *least = least.min(sizes[sizes.len() / 2] / (NORMAL_MEDIAN * gain));
+            }
+        }
+        if noise.iter().all(|noise| noise.is_finite()) {
+            self.noise = noise;
+        }
+    }
+
     fn node(&self, at: isize) -> Option<&[f64]> {
         let last = self.values.len() as isize - 1;
         let inside = (0..=last).contains(&at);
@@ -6703,10 +6780,16 @@ impl NodeRow<'_> {
                 let middle = 0.5 * span as f64;
                 let apart = difference(&extrapolate(&right, middle), &extrapolate(&left, middle));
                 let rough = roughness(&left).into_iter().zip(roughness(&right));
+                let squares = extrapolating(left.len(), middle).map(|weight| weight * weight);
+                let of_noise = JUMP_OVER_NOISE * (2.0 * squares.sum::<f64>()).sqrt();
+                let noise = self.noise.iter().chain(std::iter::repeat(&0.0));
                 let entries: Vec<bool> = apart
                     .iter()
                     .zip(rough)
-                    .map(|(step, (a, b))| step.abs() > JUMP_OVER_ROUGHNESS * (a + b))
+                    .zip(noise)
+                    .map(|((step, (a, b)), noise)| {
+                        step.abs() > (JUMP_OVER_ROUGHNESS * (a + b)).max(of_noise * noise)
+                    })
                     .collect();
                 entries.contains(&true).then_some(Sides {
                     span: span as f64,
@@ -6798,6 +6881,7 @@ where
                     spacing: forward.stretch.h,
                     values: ahead.chain(behind).map(Vec::as_slice).collect(),
                     even: true,
+                    noise: Vec::new(),
                 });
             }
         }
@@ -6812,6 +6896,7 @@ where
                     .map(Vec::as_slice)
                     .collect(),
                 even: true,
+                noise: Vec::new(),
             });
         }
         if rows.is_empty() {
@@ -6828,8 +6913,12 @@ where
                     spacing: h.abs(),
                     values,
                     even: false,
+                    noise: Vec::new(),
                 });
             }
+        }
+        if self.pes.redraw_noise(1) {
+            rows.iter_mut().for_each(NodeRow::read_noise);
         }
         let mut jumps = Vec::new();
         let (mut looked, mut misses) = (0, 0);
@@ -7230,6 +7319,8 @@ type IndependentChanges = (Vec<f64>, Vec<Vec<f64>>);
 struct NodeSumErrors {
     /// [`curvature_defect`] of the levels up to this one.
     defects: Vec<f64>,
+    /// The part of it that a jump can have, [`Response::of_a_jump`].
+    jumps: Vec<f64>,
     /// Error from the places of the jumps that the grid is divided at.
     placed: f64,
 }
@@ -7249,9 +7340,8 @@ struct NodeSumErrors {
 ///
 /// A jump of the curvature that is left in the grid shifts the node sums, and
 /// so does noise. The noise explains the shifts up to [`SCATTER_ROOM`] times
-/// what it does to one sum. The bar still holds [`curvature_defect`], in the
-/// place of `F_k` where that is smaller, and so the error of a jump that shifts
-/// the sums as much.
+/// what it does to one sum. The bar still holds what a jump could do with these
+/// shifts ([`Response::of_a_jump`]), in the place of `F_k` where that is smaller.
 ///
 /// `None` unless the noise explains what the table shows: the newest gap and
 /// the shifts of the node sums need no more than that, every later extrapolant
@@ -7281,7 +7371,8 @@ fn noisy_level(
     let scatter = shown.max(product.scatter);
     let noise = |level: &TableLevel| (level.lebesgue * scatter).max(level.roundoff);
     let mut best: Option<(usize, f64, f64)> = None;
-    for (at, (level, &defect)) in levels.iter().zip(&sums.defects).enumerate().skip(2) {
+    let errors = sums.defects.iter().zip(&sums.jumps);
+    for (at, (level, (&defect, &jump))) in levels.iter().zip(errors).enumerate().skip(2) {
         if !explained(level, defect) {
             continue;
         }
@@ -7303,7 +7394,7 @@ fn noisy_level(
             continue;
         }
         let truncation = (level.gap + twice) * q / (1.0 - q);
-        let unseen = defect + sums.placed;
+        let unseen = jump + sums.placed;
         let bar = truncation.max(product.offset + noise(level).max(unseen));
         let agrees = levels[at + 1..].iter().all(|later| {
             let apart = (later.extrapolant - level.extrapolant).abs();
@@ -7585,18 +7676,19 @@ where
             problem,
         )?;
         let response = Response::to(&sums, problem.dim, half)?;
-        let defects = match &response {
-            Some(response) => (1..=levels.len())
+        let of_each_level = |error: &dyn Fn(&[f64]) -> Result<f64, SiError>| {
+            (1..=levels.len())
                 .map(|count| {
-                    curvature_defect(
-                        &table.nodes[..count],
-                        &sums[..count],
-                        table.divided,
-                        response,
-                    )
+                    defect_with(&table.nodes[..count], &sums[..count], table.divided, error)
                 })
-                .collect::<Result<_, SiError>>()?,
-            None if sums.is_empty() => vec![0.0; levels.len()],
+                .collect::<Result<Vec<f64>, SiError>>()
+        };
+        let (defects, jumps) = match &response {
+            Some(response) => (
+                of_each_level(&|shift| response.of(shift))?,
+                of_each_level(&|shift| response.of_a_jump(shift))?,
+            ),
+            None if sums.is_empty() => (vec![0.0; levels.len()], vec![0.0; levels.len()]),
             None => return Ok(None),
         };
         let measured = match *noise {
@@ -7608,6 +7700,7 @@ where
         };
         let sums = NodeSumErrors {
             defects,
+            jumps,
             placed: table.jumps.iter().map(|jump| jump.error).sum(),
         };
         let room = if self.options.noisy_forces {
@@ -14480,6 +14573,7 @@ mod tests {
         };
         let sums = |times: f64| NodeSumErrors {
             defects: rows.iter().map(|row| times * row.3).collect(),
+            jumps: rows.iter().map(|row| times * row.3).collect(),
             placed: 0.0,
         };
         let (at, bar, _) =
@@ -14488,6 +14582,78 @@ mod tests {
         assert!(bar > 1.2e-3 && bar < 1.3e-3, "{bar:e}");
         // A jump shifts the node sums by more than the noise does.
         assert!(noisy_level(&levels, &sums(10.0), noise, SCATTER_ROOM, 5.0e-5).is_none());
+    }
+
+    /// A jump of one mode counts in full, and noise in many of them does not add up.
+    #[test]
+    fn a_jump_moves_the_ratio_by_its_mode_and_not_by_the_noise_of_the_others() -> Result<(), SiError>
+    {
+        let dim = 6;
+        let response = Response {
+            frame: Array2::eye(dim),
+        };
+        let shift = |diagonal: [f64; 6]| {
+            let mut shift = vec![0.0; dim * dim];
+            for (i, value) in diagonal.into_iter().enumerate() {
+                shift[i * (dim + 1)] = value;
+            }
+            shift
+        };
+        let one = shift([0.0, 0.0, -2.0, 0.0, 0.0, 0.0]);
+        assert_eq!(response.of_a_jump(&one)?, response.of(&one)?);
+        let alike = shift([1.0; 6]);
+        assert_eq!(response.of_a_jump(&alike)?, response.of(&alike)?);
+        let noise = shift([1.0, -1.0, 1.0, -1.0, 1.0, -1.0]);
+        assert_eq!(response.of(&noise)?, 3.0);
+        assert_eq!(response.of_a_jump(&noise)?, 0.5);
+        Ok(())
+    }
+
+    /// Noise of the nodes is no jump, and a jump that stands out of it is still
+    /// found, at its place and in its entry.
+    #[test]
+    fn a_jump_is_told_from_the_noise_of_the_nodes() {
+        const SIZE: f64 = 1.0e-5;
+        let (nodes, at) = (65_usize, 40_usize);
+        for (jump, mode) in [(0.0, 1), (4.0e-4, 1), (4.0e-4, 0)] {
+            let values: Vec<Vec<f64>> = (0..nodes)
+                .map(|i| {
+                    let t = i as f64 / 16.0;
+                    let error = |k: f64| {
+                        let seed = (i * i) as f64 * k;
+                        SIZE * 2.0_f64.sqrt() * (1.0e3 * seed).sin()
+                    };
+                    let mut value = vec![t.sin() + error(1.3), 0.2 * t.cos() + error(1.7)];
+                    value[mode] += if i > at { jump } else { 0.0 };
+                    value
+                })
+                .collect();
+            let mut row = NodeRow {
+                start: 0.0,
+                spacing: 1.0,
+                values: values.iter().map(Vec::as_slice).collect(),
+                even: false,
+                noise: Vec::new(),
+            };
+            let places = |row: &NodeRow<'_>| -> Vec<(usize, Vec<bool>)> {
+                (0..nodes - 1)
+                    .filter_map(|i| Some((i, row.sides_of_a_jump(i, 1)?.entries)))
+                    .collect()
+            };
+            let taken_for_jumps = places(&row).len();
+            assert!(taken_for_jumps > 1, "{taken_for_jumps}");
+            row.read_noise();
+            for noise in &row.noise {
+                assert!((0.5 * SIZE..2.0 * SIZE).contains(noise), "{noise:e}");
+            }
+            let found = places(&row);
+            if jump == 0.0 {
+                assert!(found.is_empty(), "{found:?}");
+            } else {
+                let (_, entries) = found.iter().find(|(i, _)| *i == at).expect("the jump");
+                assert!(entries[mode] && !entries[1 - mode], "{found:?}");
+            }
+        }
     }
 
     /// Gaps that noise of the measured size does not make are no noise.
@@ -14519,6 +14685,7 @@ mod tests {
         };
         let quiet = NodeSumErrors {
             defects: vec![0.0; 6],
+            jumps: vec![0.0; 6],
             placed: 0.0,
         };
         let noisy = table(&[1.0e-1, 1.0e-3, 5.0e-5, 1.0e-4, 3.0e-4]);

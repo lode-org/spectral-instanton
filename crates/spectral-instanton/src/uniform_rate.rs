@@ -23,7 +23,7 @@
 //!
 //! Every bar here is an estimate and none is an enclosure.
 
-use crate::cbe::saddle_modes;
+use crate::cbe::{saddle_modes, SaddleModes};
 use crate::chirp::ChirpMap;
 use crate::cold::{
     found_or_on_the_surface, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
@@ -195,6 +195,28 @@ pub struct CrossoverFamily {
     /// The fit with one orbit moved, [`OwnOrbit::moved`].
     moved: Vec<Shape>,
     next_order: Vec<f64>,
+    /// The orbits that were solved for this family, without those it was given.
+    pub(crate) paths: Vec<SolvedOrbit>,
+}
+
+/// The path of an orbit of a family.
+#[derive(Clone, Debug)]
+pub(crate) struct SolvedOrbit {
+    /// `β/β_c`.
+    pub ratio: f64,
+    pub orbit: Orbit,
+    /// Products of the surface that its rate took.
+    pub hvps: u64,
+}
+
+impl SolvedOrbit {
+    pub(crate) fn new(ratio: f64, rate: &ColdRate, hvps: u64) -> Result<Self, SiError> {
+        Ok(Self {
+            ratio,
+            orbit: path_of(rate)?,
+            hvps,
+        })
+    }
 }
 
 impl From<UniformRefusal> for SiError {
@@ -565,13 +587,50 @@ impl Shape {
     }
 }
 
-/// Crossover `β_c` of the saddle, from the products of its Hessian.
-pub(crate) fn crossover_beta_of<P: Pes>(
+/// Vibrations of the saddle from its mass-weighted Hessian `known`, which is
+/// measured only when no one has it yet.
+pub(crate) fn known_saddle<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
-) -> Result<f64, SiError> {
-    pes.set_phase(Phase::Saddle);
-    let modes = saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
+    known: &mut Option<Vec<f64>>,
+) -> Result<SaddleModes, SiError> {
+    let motion = system_motion(system)?;
+    let Some(hessian) = known else {
+        pes.set_phase(Phase::Saddle);
+        let modes = saddle_modes(pes, system.x_ts, system.masses, motion)?;
+        let d = system.masses.len();
+        let mut hessian = vec![0.0; d * d];
+        for (value, vector) in modes.values.iter().zip(&modes.vectors) {
+            for (row, a) in hessian.chunks_exact_mut(d).zip(vector) {
+                for (h, b) in row.iter_mut().zip(vector) {
+                    *h += value * a * b;
+                }
+            }
+        }
+        *known = Some(hessian);
+        return Ok(modes);
+    };
+    let (values, vectors): (Vec<f64>, Vec<Vec<f64>>) =
+        (crate::step_error::saddle_modes(system, motion, hessian)?.into_iter()).unzip();
+    let lowest = (0..values.len())
+        .min_by(|&a, &b| values[a].total_cmp(&values[b]))
+        .ok_or_else(|| SiError::runtime("the saddle has no vibration"))?;
+    let mut mode: Vec<f64> = (vectors[lowest].iter().zip(system.masses))
+        .map(|(v, mass)| v / mass.sqrt())
+        .collect();
+    let length = mode.iter().map(|v| v * v).sum::<f64>().sqrt();
+    mode.iter_mut().for_each(|v| *v /= length);
+    Ok(SaddleModes {
+        mode,
+        values,
+        vectors,
+        products: 0,
+        enclosure: None,
+    })
+}
+
+/// Crossover `β_c` of the saddle.
+pub(crate) fn crossover_beta_of(modes: &SaddleModes) -> Result<f64, SiError> {
     let lowest = modes.values.iter().copied().fold(f64::INFINITY, f64::min);
     if !(lowest < 0.0 && lowest.is_finite()) {
         return Err(SiError::runtime("the saddle has no unstable mode"));
@@ -622,6 +681,17 @@ fn quieter_rate<P: Pes>(
     })
 }
 
+fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
+    let map = ChirpMap::from_parts(
+        rate.map == ColdMap::Plain,
+        rate.theta_star,
+        rate.sigma,
+        rate.amplitude_mode,
+        rate.amplitude,
+    )?;
+    Ok(Orbit::new(&rate.coeff, rate.k_count, map))
+}
+
 impl OwnOrbit {
     /// Hessian products that [`OwnOrbit::with_rate`] takes, each with an energy.
     pub(crate) const PRODUCTS: u64 = CURVATURE_NODES as u64;
@@ -635,14 +705,7 @@ impl OwnOrbit {
         beta_c: f64,
         rate: &ColdRate,
     ) -> Result<Self, SiError> {
-        let map = ChirpMap::from_parts(
-            rate.map == ColdMap::Plain,
-            rate.theta_star,
-            rate.sigma,
-            rate.amplitude_mode,
-            rate.amplitude,
-        )?;
-        let orbit = Orbit::new(&rate.coeff, rate.k_count, map);
+        let orbit = path_of(rate)?;
         let path = [-rate.action, (rate.b_int - rate.action) / beta];
         Self::read(
             pes,
@@ -859,7 +922,7 @@ impl CrossoverFamily {
         beta_c: f64,
         options: impl Fn() -> ColdOptions<'static>,
     ) -> Result<Self, SiError> {
-        Self::at(pes, system, beta_c, options, &FAMILY, &[])
+        Self::at(pes, system, beta_c, None, options, &FAMILY, &[])
     }
 
     /// A family closer to the crossover, for a rate that the one of [`new`]
@@ -873,13 +936,36 @@ impl CrossoverFamily {
         options: impl Fn() -> ColdOptions<'static>,
         known: &[OwnOrbit],
     ) -> Result<Self, SiError> {
-        Self::at(pes, system, beta_c, options, &CLOSER_FAMILY, known)
+        Self::at(pes, system, beta_c, None, options, &CLOSER_FAMILY, known)
+    }
+
+    /// [`new`], or [`closer`] with the orbits that are `known`, from a saddle that
+    /// has been measured.
+    ///
+    /// [`new`]: CrossoverFamily::new
+    /// [`closer`]: CrossoverFamily::closer
+    pub(crate) fn of_saddle<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        saddle: &SaddleModes,
+        options: impl Fn() -> ColdOptions<'static>,
+        known: Option<&[OwnOrbit]>,
+    ) -> Result<Self, SiError> {
+        let beta_c = crossover_beta_of(saddle)?;
+        let family = if known.is_some() {
+            &CLOSER_FAMILY
+        } else {
+            &FAMILY
+        };
+        let known = known.unwrap_or_default();
+        Self::at(pes, system, beta_c, Some(saddle), options, family, known)
     }
 
     fn at<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
         beta_c: f64,
+        saddle: Option<&SaddleModes>,
         options: impl Fn() -> ColdOptions<'static>,
         family: &[f64],
         known: &[OwnOrbit],
@@ -887,6 +973,7 @@ impl CrossoverFamily {
         let mut orbits = vec![];
         let mut refused = vec![];
         let mut ladder = None;
+        let mut paths = vec![];
         for delta in family {
             if let Some(orbit) = known.iter().find(|orbit| orbit.ratio == 1.0 + delta) {
                 orbits.push(*orbit);
@@ -896,15 +983,16 @@ impl CrossoverFamily {
             let mut first = options();
             let ladder = ladder.get_or_insert_with(|| {
                 Ladder::takes(pes, &first)
-                    .then(|| Ladder::new(pes, system, beta_c).ok())
+                    .then(|| Ladder::new(pes, system, beta_c, saddle).ok())
                     .flatten()
             });
             // What the ladder refuses is left to the march from the saddle.
-            if let Some(Ok(orbit)) = ladder
+            if let Some(Ok((orbit, path))) = ladder
                 .as_mut()
                 .map(|ladder| ladder.climb(pes, *delta, first.reborrow(true)))
             {
                 orbits.push(orbit);
+                paths.push(path);
                 continue;
             }
             let mut solve = |options: ColdOptions<'_>| {
@@ -913,7 +1001,8 @@ impl CrossoverFamily {
                 let mut orbit = OwnOrbit::new(pes, system, beta, beta_c, &rate)?;
                 // Noise of the forces can leave the orbit further away.
                 orbit.tolerance = orbit.tolerance.min(tolerance);
-                Ok(orbit)
+                let path = SolvedOrbit::new(orbit.ratio, &rate, rate.hvps)?;
+                Ok((orbit, path))
             };
             let orbit = solve(first).or_else(|error: SiError| {
                 // The basis of a tighter orbit grows without a limit where the
@@ -933,7 +1022,10 @@ impl CrossoverFamily {
                 .map_err(|_| error)
             });
             match orbit {
-                Ok(orbit) => orbits.push(orbit),
+                Ok((orbit, path)) => {
+                    orbits.push(orbit);
+                    paths.push(path);
+                }
                 Err(error) => refused.push((1.0 + delta, error.to_string())),
             }
         }
@@ -980,6 +1072,7 @@ impl CrossoverFamily {
             dropped,
             moved,
             next_order,
+            paths,
         })
     }
 

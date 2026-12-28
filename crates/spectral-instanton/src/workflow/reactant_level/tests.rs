@@ -22,6 +22,7 @@ fn energies(shift: f64, threshold: f64, below: bool) -> Energies {
         spread: 1.0e-3,
         shift,
         rest: Default::default(),
+        soft: 0.0,
         below,
         orbits_at: vec![],
         refusal: None,
@@ -212,4 +213,28 @@ fn the_level_needs_the_uniform_rate_and_no_other_source() {
         let found = refusal(top, pes, rest).expect(reason);
         assert!(found.contains(reason), "{found}");
     }
+}
+
+#[test]
+fn a_mode_that_turns_soft_beside_the_barrier_has_a_warning() {
+    let mut open = energies(-0.3, 0.45, true);
+    open.soft = 0.4;
+    let row = with_path(0.9, open, true);
+    let warning = row.warning.expect("a soft mode");
+    assert!(
+        warning.contains("turns soft beside the barrier"),
+        "{warning}"
+    );
+    assert!(warning.contains("The bar has 0.40"), "{warning}");
+}
+
+#[test]
+fn a_soft_mode_names_no_part_of_a_bar_that_is_missing() {
+    let mut open = energies(-0.3, 0.45, true);
+    open.soft = 0.4;
+    let mut row = row(0.9);
+    row.recommended.as_mut().expect("rate").bar = None;
+    apply(&mut row, &mut LevelSummary::default(), open, 0.0, true);
+    let warning = row.warning.expect("a soft mode");
+    assert!(warning.ends_with("so it can be too high"), "{warning}");
 }

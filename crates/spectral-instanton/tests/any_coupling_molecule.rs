@@ -218,16 +218,80 @@ fn the_weak_limit_is_the_golden_rule_of_all_crossings() {
     }
 }
 
+/// A bath of 15 vibrations with a reorganization energy of 40 `k_B T` and a driving force of
+/// 5 `k_B T`, as a molecule. Its coupling is `1 - change` times as large at the minimum of the
+/// reactant as in the crossing.
+fn bath_with_a_changing_coupling(change: f64, command: &str) -> Vec<Value> {
+    let folder = folder(&format!("changing-coupling-{change}"));
+    let data = |name: &str| own_file(&format!("testdata/biased_bath_molecule_{name}"));
+    let thermal = 300.0 * 3.166_811_563_455_6e-6_f64;
+    let library = folder.join("states.so");
+    let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&library)
+        .arg(format!("-DREACTANT={:?}", data("reactant.txt")))
+        .arg(format!("-DPRODUCT={:?}", data("product.txt")))
+        .arg(format!("-DDELTA={thermal:e}"))
+        .arg(format!("-DCHANGE={change}"))
+        .arg(format!("-DRISE={:e}", 35.0 * thermal))
+        .arg(own_file("tests/fixtures/potlibc_turning_bath.c"))
+        .arg("-lm")
+        .status()
+        .expect("run the C compiler");
+    assert!(built.success());
+    let factors = match command {
+        "any-coupling" => "coupling_factors = [0.001, 1.0, 2.0, 3.0]",
+        _ => "",
+    };
+    let path = folder.join(format!("{command}.toml"));
+    let text = format!(
+        r#"
+            schema_version = 1
+            temperatures = [300.0]
+            {factors}
+            [system]
+            name = "bath as a molecule with a changing coupling"
+            [model]
+            kind = "diabatic"
+            masses_amu = [200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0]
+            [model.states]
+            kind = "potlibc"
+            surface = "bath"
+            library = {library:?}
+            reactant = 1
+            product = 2
+            minimum = {:?}
+            crossing = {:?}
+        "#,
+        data("minimum.xyz"),
+        data("crossing.xyz"),
+    );
+    std::fs::write(&path, text).unwrap();
+    rows(command, &path)
+}
+
+/// The exact rates are from hierarchical equations of motion whose bath moves the coupling too.
 #[test]
-fn a_coupling_that_changes_with_the_geometry_is_refused() {
-    let output = run(
-        "any-coupling",
-        &own_file("examples/config/golden-rule-potlibc.toml"),
-    );
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{said}");
-    assert!(
-        said.contains("coupling changes with the geometry"),
-        "{said}"
-    );
+fn a_coupling_that_changes_with_the_geometry_has_its_exact_rates() {
+    let strongest = [
+        (0.0, [-3.624, -3.029, -2.639]),
+        (1.0, [-3.616, -3.000, -2.578]),
+    ]
+    .map(|(change, exact)| {
+        let golden = &bath_with_a_changing_coupling(change, "golden-rule")[0];
+        let found = bath_with_a_changing_coupling(change, "any-coupling");
+        let weak = number(&found[0], "rate_per_s") * 1e6 / number(golden, "rate_per_s");
+        assert!((weak - 1.0).abs() < 1e-4, "{change} {weak}");
+        for (row, exact) in found[1..].iter().zip(exact) {
+            let off = number(row, "log10_reduced_rate") - exact;
+            let error = number(row, "log10_error");
+            assert!(off.abs() < error && error < 0.3, "{change} {exact} {row}");
+            // This coupling moves only along the gap, which has no width in the crossing.
+            let spread = number(&row["errors"], "coupling_change");
+            assert!(spread < 1e-6, "{change} {row}");
+        }
+        number(&found[3], "log10_reduced_rate")
+    });
+    let gain = strongest[1] - strongest[0];
+    assert!((gain - 0.061).abs() < 0.02, "{gain}");
 }

@@ -97,6 +97,22 @@ pub(crate) fn log_rigid_factor(modes: usize, log_det: f64, period: f64) -> f64 {
     0.5 * log_det - 0.5 * modes as f64 * ln_certified(period)
 }
 
+/// Logarithm of what the rigid motions leave in a rate beside [`log_rigid_factor`], for a hop and
+/// a reactant with these numbers of them. `None` when the two cannot belong together.
+///
+/// A bent molecule turns in the volume `8 pi^2` and a linear one in `4 pi`, and every motion has
+/// the factor `(2 pi)^(-1/2)`. With one more turn at the hop this leaves `(2 pi)^(1/2)`. The
+/// vibration that a linear molecule has more is one of its two equal bends, and all bent
+/// structures that differ by a turn about its axis are in this volume.
+pub(crate) fn log_extra_turn(hop: usize, reactant: usize) -> Option<f64> {
+    let turn = || 0.5 * ln_certified(2.0 * PI);
+    match (hop, reactant) {
+        (6, 5) => Some(turn()),
+        (5, 6) => Some(-turn()),
+        _ => (hop == reactant).then_some(0.0),
+    }
+}
+
 /// `Q^T A Q` of a symmetric `A`.
 fn congruence(a: &Array2<f64>, basis: &Array2<f64>) -> Array2<f64> {
     symmetrize(&gemm_dot2_nd(
@@ -466,9 +482,11 @@ pub(super) struct ReactantFactor {
 }
 
 impl ReactantFactor {
-    /// Whether a hop with `modes` rigid motions can belong to this reactant.
-    pub fn has_rigid_modes(&self, modes: usize) -> bool {
-        self.modes.is_none_or(|own| own == modes)
+    /// [`log_extra_turn`] of a hop with `modes` rigid motions, or the refusal of one that cannot
+    /// belong to this reactant.
+    pub fn log_extra_turn(&self, modes: usize) -> Result<f64, SiError> {
+        let own = self.modes.unwrap_or(modes);
+        log_extra_turn(modes, own).ok_or_else(|| different_rigid_motions("the hop"))
     }
 }
 
@@ -592,6 +610,10 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
 /// gradient along the seam does not vanish is no such point. It is refused when
 /// the harmonic minimum of the seam lies more than `0.05 k_B T` lower.
 ///
+/// When only one of the two structures is linear, one of its equal bends is the turn about the
+/// long axis of the other one, see [`log_extra_turn`]. The bent structure has a harmonic bend and
+/// a rigid rotation, which is too much for one that is almost linear.
+///
 /// With `free_cartesian` the surfaces must not change under translations and rotations.
 /// Gradients with a rigid part above 0.01 of their largest component are refused.
 pub fn na_tst_and_wc_rate(
@@ -652,9 +674,8 @@ pub fn na_tst_and_wc_rate(
     let lambda = -slope_p / (slope_r - slope_p);
 
     let split = RigidSplit::new(crossing.coordinates, masses, free_cartesian)?;
-    if split.modes != reactant_modes {
-        return Err(different_rigid_motions("the crossing point"));
-    }
+    let extra_turn = log_extra_turn(split.modes, reactant_modes)
+        .ok_or_else(|| different_rigid_motions("the crossing point"))?;
     let excluded = concatenate(
         Axis(1),
         &[split.rigid.view(), from_row_major(d, 1, normal)?.view()],
@@ -691,6 +712,7 @@ pub fn na_tst_and_wc_rate(
         -hbar.ln(),
         -delta_grad_mw.ln(),
         crossing_part.log,
+        extra_turn,
         -reactant_part.log,
         -beta * crossing.energy,
     ]);

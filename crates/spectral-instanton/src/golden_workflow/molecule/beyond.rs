@@ -5,8 +5,9 @@
 //! the product add to it. Engines have no closed form, and there the paths alone give the leading
 //! order at the time where the whole integrand is smallest.
 
-use super::super::correlation::{Behaviour, Correlation, FreeRotation, Settled};
+use super::super::correlation::{within, Behaviour, Correlation, FreeRotation, Settled};
 use super::super::hop_time::{hop_time, reached, Lifted, Polynomial};
+use super::super::near_line::axis_of;
 use super::*;
 use crate::spectral::inertia_tensor;
 
@@ -108,6 +109,17 @@ fn beyond_harmonic(points: &[Lifted], correlation: &Correlation) -> Option<Polyn
     })
 }
 
+/// What a factor for the bend of a crossing and the integral over the time have both, and what is
+/// open about it, both in `ln k`.
+///
+/// Close to a line both describe how the bend changes the bond lengths at which the two states are
+/// equal in energy, and the moment of inertia about the line. The integral has other vibrations
+/// too and does not say which part the bend is. No more can count twice than either of them has.
+fn counted_twice(factor: f64, integral: f64) -> [f64; 2] {
+    let twice = factor.clamp(integral.min(0.0), integral.max(0.0));
+    [twice, twice.abs()]
+}
+
 /// A rate from the paths so far.
 #[derive(Clone, Copy)]
 struct Estimate {
@@ -121,20 +133,78 @@ struct Estimate {
 
 impl Channel<'_> {
     /// The function of the quadratic surfaces that do not turn, and the time of their path.
-    fn fixed_correlation(&self, beta: f64) -> Option<(Correlation, f64)> {
+    ///
+    /// The rate `has_bend` when it has a factor for the bend of a crossing on a line or close to
+    /// it. The factor has what the bend changes in the bond lengths at which the two states are
+    /// equal in energy, and the moment of inertia about the line. In the integral over the time
+    /// these are changes of the fluctuations with the time, which would count twice. A straight
+    /// crossing leaves its bends out here, and one close to a line in [`Self::twice`].
+    fn fixed_correlation(&self, beta: f64, has_bend: bool) -> Option<(Correlation, f64)> {
         // An inverted path has a negative time on one surface and no closed form.
         let time = match closed_path(&self.internal, beta) {
             Some(path) => beta * (1.0 - path.share),
             None => self.quadratic_path(beta, 1.0).leading?.product_time,
         };
         let surfaces = self.internal.each_ref().map(Quadratic::parts);
+        if self.split.modes == 5 && has_bend {
+            let along = within(surfaces, &self.along_the_line()?);
+            let along = along
+                .each_ref()
+                .map(|(energy, slope, hessian)| (*energy, &slope[..], &hessian[..]));
+            return Some((Correlation::new(along, beta).ok()?, time));
+        }
         Some((Correlation::new(surfaces, beta).ok()?, time))
+    }
+
+    /// The internal directions of a straight crossing that keep it straight.
+    fn along_the_line(&self) -> Option<Vec<Vec<f64>>> {
+        let axis = axis_of(&self.molecule.crossing).ok()?;
+        let columns = self.split.internal.columns().into_iter();
+        let on_line: Vec<Vec<f64>> = columns
+            .map(|column| {
+                let atoms = column.to_vec();
+                (atoms.chunks_exact(3))
+                    .map(|atom| exact_dot_f64(atom, &axis))
+                    .collect()
+            })
+            .collect();
+        let n = on_line.len();
+        let shares: Vec<f64> = (0..n * n)
+            .map(|cell| exact_dot_f64(&on_line[cell / n], &on_line[cell % n]))
+            .collect();
+        let (shares, directions) = linalg::eigh(&shares, n).ok()?;
+        let kept = (0..n).filter(|k| shares[*k] > 0.5);
+        Some(
+            kept.map(|k| (0..n).map(|i| directions[i * n + k]).collect())
+                .collect(),
+        )
+    }
+
+    /// Logarithm of what the integrand of a path has from the bend of a straight crossing that has
+    /// a factor of its own. `None` where it is not known.
+    fn log_of_bend(&self, path: &LobattoGoldenRate, beta: f64, has_bend: bool) -> Option<f64> {
+        if !has_bend || self.split.modes != 5 {
+            return Some(0.0);
+        }
+        let time = beta - path.orbit.tau();
+        let surfaces = self.internal.each_ref().map(Quadratic::parts);
+        let whole = Correlation::new(surfaces, beta).ok()?.log_start(time)?;
+        Some(whole - self.fixed_correlation(beta, has_bend)?.0.log_start(time)?)
+    }
+
+    /// [`counted_twice`] for a crossing close to a line. The function of a straight crossing has no
+    /// bend. `ln_bend` is the factor for the bend that the rate has.
+    fn twice(&self, ln_bend: Option<f64>, integral: f64) -> [f64; 2] {
+        match ln_bend.filter(|_| self.split.modes != 5) {
+            Some(factor) => counted_twice(factor, integral),
+            None => [0.0; 2],
+        }
     }
 
     /// Logarithm of the integral over the first pass on quadratic surfaces that do not turn over
     /// its leading order.
-    pub(super) fn fixed_factor(&self, beta: f64) -> Option<f64> {
-        let (correlation, time) = self.fixed_correlation(beta)?;
+    pub(super) fn fixed_factor(&self, beta: f64, has_bend: bool) -> Option<f64> {
+        let (correlation, time) = self.fixed_correlation(beta, has_bend)?;
         let leading = correlation.log_leading(time)?;
         Some(Carried::new(&correlation, time, None)?.log()? - leading)
     }
@@ -143,19 +213,28 @@ impl Channel<'_> {
     ///
     /// The integral of the harmonic surfaces has what their own instanton misses, and in models
     /// of bent molecules this is most of what the first pass misses. The whole of it is the error.
-    fn beyond_one_path(&self, first: Option<&Lifted>, check: &Check, beta: f64) -> Beyond {
+    fn beyond_one_path(
+        &self,
+        first: Option<&Lifted>,
+        check: &Check,
+        beta: f64,
+        ln_bend: Option<f64>,
+    ) -> Beyond {
+        let has_bend = ln_bend.is_some();
         let belongs = check
             .quadratic
             .as_ref()
             .is_none_or(|own| matches!(own.integral, Integral::OfPath(_)));
         let log = first.filter(|_| belongs).and_then(|first| {
-            let (_, time) = self.fixed_correlation(beta)?;
+            let (_, time) = self.fixed_correlation(beta, has_bend)?;
             let distance = (first.time - time).abs() * first.curvature.sqrt();
-            self.fixed_factor(beta).filter(|_| distance < SAME_PATH)
+            self.fixed_factor(beta, has_bend)
+                .filter(|_| distance < SAME_PATH)
         });
         let error = log.map(f64::abs);
+        let log = log.unwrap_or(0.0);
         Beyond {
-            log: log.unwrap_or(0.0),
+            log: log - self.twice(ln_bend, log)[0],
             error,
             first_pass: error,
             returned: None,
@@ -177,6 +256,7 @@ impl Channel<'_> {
         points: &[Lifted],
         check: &Check,
         beta: f64,
+        has_bend: bool,
     ) -> Beyond {
         if !check.returns() {
             return beyond;
@@ -188,7 +268,7 @@ impl Channel<'_> {
             return beyond;
         }
         let later = || -> Option<f64> {
-            let (correlation, time) = self.fixed_correlation(beta)?;
+            let (correlation, time) = self.fixed_correlation(beta, has_bend)?;
             let rotation = self.free_rotation()?;
             let change = |turning: Option<&Polynomial>| -> Option<f64> {
                 let one = Carried::new(&correlation, time, turning)?;
@@ -212,13 +292,14 @@ impl Channel<'_> {
         beyond
     }
 
-    /// A path at another time on the product.
+    /// A path at another time on the product, see [`Self::search`] for `thorough`.
     fn at_another_time(
         &self,
         path: &LobattoGoldenRate,
         lift: f64,
         beta: f64,
         coupling: f64,
+        thorough: bool,
     ) -> Option<LobattoGoldenRate> {
         let options = LobattoGoldenOptions {
             element_shares: Some(ElementLengths::of_path(&path.orbit).shares()),
@@ -234,7 +315,10 @@ impl Channel<'_> {
             .flatten()
             .into_iter()
             .chain([Start::of_path(path, beta)]);
-        starts.find_map(|start| self.lifted(lift, start, beta, coupling, &options).ok())
+        starts.find_map(|start| {
+            self.lifted(lift, start, beta, coupling, &options, thorough)
+                .ok()
+        })
     }
 
     /// The rate beyond the instanton. A refusal says that the molecule has no rate, because it
@@ -245,14 +329,17 @@ impl Channel<'_> {
         check: &Check,
         beta: f64,
         coupling: f64,
+        ln_bend: Option<f64>,
     ) -> Result<Beyond, NoResult> {
+        let has_bend = ln_bend.is_some();
         let log_coupling = ln_certified(coupling.abs());
         let mut calls = SurfaceCalls::default();
         let Some(first) = Lifted::of_path(path, 0.0, beta, log_coupling) else {
-            let alone = self.beyond_one_path(None, check, beta);
-            return Ok(self.with_later_passes(alone, &[], check, beta));
+            let alone = self.beyond_one_path(None, check, beta, ln_bend);
+            return Ok(self.with_later_passes(alone, &[], check, beta, has_bend));
         };
-        let fixed = self.fixed_correlation(beta);
+        let of_bend = self.log_of_bend(path, beta, has_bend);
+        let fixed = self.fixed_correlation(beta, has_bend);
         // The whole integral of the surfaces themselves, where it belongs to this path.
         let own = fixed.as_ref().filter(|(correlation, time)| {
             self.molecule.engines.is_none() && correlation.log_start(*time).is_some()
@@ -293,13 +380,18 @@ impl Channel<'_> {
             }
             None => -FIRST_LIFT * unit,
         };
+        // Where the thorough search finds no path, it seldom finds one at a nearer time.
+        let mut thorough = true;
         for _ in 0..MOST_LIFTS {
-            let path = self.at_another_time(path, lift, beta, coupling);
+            let path = self.at_another_time(path, lift, beta, coupling, thorough);
+            thorough &= path.is_some();
             let point = path.and_then(|path| {
                 calls += path.calls;
                 left = left.max(path.error.total()?);
-                let point = Lifted::of_path(&path, lift, beta, log_coupling)?;
-                Some((point, self.molecule.changes_by_noise(&path, points.len())))
+                let mut point = Lifted::of_path(&path, lift, beta, log_coupling)?;
+                point.log -= self.log_of_bend(&path, beta, has_bend)? - of_bend?;
+                let noise = self.molecule.changes_by_noise(&path, points.len());
+                Some((point, noise))
             });
             let Some((point, noise)) = point else {
                 lift = another(&points, 0.5 * lift / unit) * unit;
@@ -329,23 +421,30 @@ impl Channel<'_> {
         let mut points = &points[..];
         let far = found;
         let mut found = found.filter(|found| points.len() > 1 && reached(points, found.time));
-        if own.is_some() && found.is_none() {
-            // Far from the paths their polynomial means nothing. The first path has what the
-            // turning adds at its own time.
-            points = &points[..1];
-            found = estimate(points);
-            change = found.map_or(f64::INFINITY, |found| {
-                let others = far.filter(|_| change.is_finite());
-                let moved = (found.log - first.log).abs();
-                others.map_or(moved, |far| moved.min((far.log - found.log).abs()))
-            });
+        // The first path has what the turning adds at its own time. It says more than a polynomial
+        // that is used far from the paths, or that still changes with the last one.
+        let nearest = estimate(&points[..1]).filter(|_| own.is_some());
+        if let Some(nearest) = nearest {
+            let moved = (nearest.log - first.log).abs();
+            let apart = |other: Estimate| (other.log - nearest.log).abs();
+            let wide = match found {
+                Some(found) => moved.max(apart(found)),
+                None => far
+                    .filter(|_| change.is_finite())
+                    .map_or(moved, |far| moved.min(apart(far))),
+            };
+            if found.is_none() || wide < change {
+                points = &points[..1];
+                found = Some(nearest);
+                change = wide;
+            }
         }
         let alone = || {
             let alone = Beyond {
                 calls,
-                ..self.beyond_one_path(Some(&first), check, beta)
+                ..self.beyond_one_path(Some(&first), check, beta, ln_bend)
             };
-            Ok(self.with_later_passes(alone, &points[..1], check, beta))
+            Ok(self.with_later_passes(alone, &points[..1], check, beta, has_bend))
         };
         // One estimate alone says nothing about its error.
         let Some(found) = found.filter(|_| own.is_some() || change.is_finite()) else {
@@ -353,11 +452,13 @@ impl Channel<'_> {
         };
         let numerical = found.error + change + left;
         let log = found.log - first.log;
+        let [twice, open] = self.twice(ln_bend, log);
         if own.is_none() {
-            let error = numerical + LEFT * log.abs();
+            let log = log - twice;
+            let error = numerical + open + LEFT * log.abs();
             // Few paths can say less than the harmonic surfaces. The error of these then has the
             // difference to the paths too.
-            let harmonic = || self.beyond_one_path(Some(&first), check, beta);
+            let harmonic = || self.beyond_one_path(Some(&first), check, beta, ln_bend);
             let other = (error >= LARGE_ERROR).then(harmonic).and_then(|other| {
                 let wide = other.error?.max((other.log - log).abs());
                 (wide < error).then_some(Beyond {
@@ -368,7 +469,7 @@ impl Channel<'_> {
                 })
             });
             if let Some(other) = other {
-                return Ok(self.with_later_passes(other, &points[..1], check, beta));
+                return Ok(self.with_later_passes(other, &points[..1], check, beta, has_bend));
             }
             let beyond = Beyond {
                 log,
@@ -381,7 +482,7 @@ impl Channel<'_> {
                 wall_unknown: false,
                 calls,
             };
-            return Ok(self.with_later_passes(beyond, points, check, beta));
+            return Ok(self.with_later_passes(beyond, points, check, beta, has_bend));
         }
         let (Some(carried), Some((correlation, time))) = (carried(points), own) else {
             return alone();
@@ -392,14 +493,15 @@ impl Channel<'_> {
         let Some((still, fixed)) = still.and_then(|still| Some((still.log()?, still))) else {
             return alone();
         };
-        let rigid = log_rigid_factor(self.split.modes, self.split.log_det, beta);
-        let turned = (found.log - still - rigid).abs();
+        let rigid = log_rigid_factor(self.split.modes, self.split.log_det, beta)
+            + of_bend.filter(|_| self.split.modes == 5).unwrap_or(0.0);
+        let turned = (found.log - twice - still - rigid).abs() + open;
         let returned = match (carried.behaviour.returned, check.returned()) {
             (Some(own), Some(first)) => Some(own.max(first)),
             (own, _) => own,
         };
         let mut beyond = Beyond {
-            log,
+            log: log - twice,
             error: Some(numerical + turned),
             first_pass: Some(numerical + turned),
             returned,
@@ -412,6 +514,7 @@ impl Channel<'_> {
         let much = check.returns() || returned.is_some_and(|share| share > DOUBTFUL_RETURN);
         let some = returned.is_none_or(|share| share > SMALL);
         if !much && !some {
+            beyond.error = returned.map(|share| numerical + turned + share);
             return Ok(beyond);
         }
         // The turning shifts the energy of the product, and with it the phase of every later pass.
@@ -425,10 +528,14 @@ impl Channel<'_> {
         });
         match all {
             Some((own, fixed)) => {
-                let log = own.log + carried.turning;
-                let turned = (log - fixed.log - rigid).abs();
+                let log = own.log + carried.turning - twice;
+                let turned = (log - fixed.log - rigid).abs() + open;
                 // A small part that comes back leaves a rate without the rotation too.
-                let later = if much { 0.0 } else { (log - found.log).abs() };
+                let later = if much {
+                    0.0
+                } else {
+                    (log + twice - found.log).abs()
+                };
                 beyond.log = log - first.log;
                 beyond.settled = true;
                 beyond.error = Some(numerical + turned + own.spread.max(fixed.spread) + later);
@@ -560,4 +667,18 @@ fn another(points: &[Lifted], wanted: f64) -> f64 {
     let steps = (0..=2 * MOST_LIFTS).map(|k| wanted + side * 2.0 * SMALLEST_STEP * k as f64);
     let mut steps = steps.filter(free);
     steps.next().unwrap_or(wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::counted_twice;
+
+    #[test]
+    fn no_more_counts_twice_than_the_factor_or_the_integral_has() {
+        assert_eq!(counted_twice(-0.125, -0.5), [-0.125, 0.125]);
+        assert_eq!(counted_twice(-0.5, -0.125), [-0.125, 0.125]);
+        assert_eq!(counted_twice(0.25, 0.5), [0.25, 0.25]);
+        assert_eq!(counted_twice(0.25, -0.5), [0.0, 0.0]);
+        assert_eq!(counted_twice(0.25, 0.0), [0.0, 0.0]);
+    }
 }

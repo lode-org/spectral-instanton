@@ -2,8 +2,8 @@
 
 use spectral_instanton::{
     cold_ln_kappa, cold_ln_kappa_with_options, converged_1d_scattering, exact_eckart_rate,
-    ColdCurvature, ColdOptions, ColdSystem, CrossoverFamily, CrossoverRate, Eckart, OwnOrbit, Pes,
-    PesDeriv, SiError, KB_DEFAULT,
+    ColdCurvature, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate, Eckart,
+    OwnOrbit, Pes, PesDeriv, SiError, KB_DEFAULT,
 };
 
 const PI: f64 = std::f64::consts::PI;
@@ -235,8 +235,10 @@ struct Noisy {
     barrier: Barrier,
     /// Largest noise of one product, relative to the direction.
     noise: f64,
-    /// Products of the first way since the last one of the second.
-    since: usize,
+    /// Whether some products took another step than the rest.
+    mixed: bool,
+    /// Products of both ways since a table was refused and asked for a shorter step.
+    asked: usize,
 }
 
 impl Noisy {
@@ -259,13 +261,18 @@ impl Pes for Noisy {
     }
 
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-        self.since += 1;
+        self.asked += 1;
         Ok(self.differenced(x, v, 0.9))
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
-        self.since = 0;
+        self.asked += 1;
         Ok(Some(self.differenced(x, v, 2.9)))
+    }
+
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.asked = 0;
+        Ok(std::mem::take(&mut self.mixed))
     }
 }
 
@@ -534,62 +541,81 @@ fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
 #[test]
 fn a_mode_across_an_orbit_through_a_corner_leaves_its_rate() {
     for ratio in [1.22, 1.6] {
-        let case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);
-        let beta = ratio * case.beta_c;
-        let mut line = Barrier::line(ridge::<1>);
-        let alone = cold_ln_kappa(&mut line, &case.system(), beta).expect("one coordinate");
         for (direction, side) in [
             ([0.6, -0.8], 3.0),
             ([0.8, 0.6], 3.0),
             ([0.28, 0.96], 0.3),
             ([1.0, 0.0], 12.0),
         ] {
-            let mut case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);
-            case.masses = vec![case.masses[0]; 2];
-            case.top = vec![0.0; 2];
-            let mut barrier = Barrier {
-                profile: ridge::<1>,
-                direction: direction.to_vec(),
-                side,
-            };
-            let place = format!("{ratio} {direction:?} {side}");
-            let rate = cold_ln_kappa(&mut barrier, &case.system(), beta)
-                .unwrap_or_else(|error| panic!("{place}: {error}"));
-            assert!(rate.bar < 1e-4, "{place}: {}", rate.bar);
-            let apart = (rate.log_kappa - alone.log_kappa).abs();
-            assert!(apart < rate.bar + alone.bar, "{place}: {apart:e}");
+            assert_no_part_of_the_mode(ridge::<1>, ratio, direction, side);
         }
     }
 }
 
+/// Many other pieces of the orbit stand out beside this corner, which falls on
+/// one of the time steps.
+#[test]
+fn a_strong_corner_on_a_time_step_is_no_noise() {
+    assert_no_part_of_the_mode(ridge::<10>, 1.6, [0.6, -0.8], 6.0);
+}
+
+/// The barrier along `direction`, with a mode across it, has the rate of one
+/// coordinate at `ratio` times `β_c`.
+fn assert_no_part_of_the_mode(profile: Profile, ratio: f64, direction: [f64; 2], side: f64) {
+    let mut case = Case::new(profile, 0.0, 0.0, 12.0);
+    let beta = ratio * case.beta_c;
+    let mut line = Barrier::line(profile);
+    let alone = cold_ln_kappa(&mut line, &case.system(), beta).expect("one coordinate");
+    case.masses = vec![case.masses[0]; 2];
+    case.top = vec![0.0; 2];
+    let mut barrier = Barrier {
+        profile,
+        direction: direction.to_vec(),
+        side,
+    };
+    let place = format!("{ratio} {direction:?} {side}");
+    let rate = cold_ln_kappa(&mut barrier, &case.system(), beta)
+        .unwrap_or_else(|error| panic!("{place}: {error}"));
+    assert!(rate.bar < 1e-4, "{place}: {}", rate.bar);
+    let apart = (rate.log_kappa - alone.log_kappa).abs();
+    assert!(apart < rate.bar + alone.bar, "{place}: {apart:e}");
+}
+
+/// The rate at `1.4 β_c`, and the products after its last refused table.
+fn with_noise(profile: Profile, noise: f64) -> (Result<ColdRate, SiError>, usize) {
+    let case = Case::new(profile, 0.0, 0.0, 12.0);
+    let mut surface = Noisy {
+        barrier: Barrier::line(profile),
+        noise,
+        mixed: false,
+        asked: 0,
+    };
+    let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
+    (rate, surface.asked)
+}
+
 /// Noise that is too large ends the determinant with its own refusal, and no
-/// search for a corner follows the measurement of the noise. Small noise does not
-/// hide a corner. Where the grid with the corner as a node converges beside the
-/// noise, the rate gives it as the change with the products, and in its bar where
-/// it does not.
+/// search for a corner follows the measurement of the noise.
 #[test]
 fn noise_of_the_products_starts_no_search_for_a_corner() {
-    let run = |profile: Profile, noise: f64| {
-        let case = Case::new(profile, 0.0, 0.0, 12.0);
-        let mut surface = Noisy {
-            barrier: Barrier::line(profile),
-            noise,
-            since: 0,
-        };
-        let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
-        (rate, surface.since)
-    };
-    let (refused, since) = run(narrow, 1e-2);
+    let (refused, asked) = with_noise(narrow, 1e-2);
     let refusal = refused.expect_err("noise above the limit").to_string();
     assert!(
         refusal.starts_with("sector_refusal:product_noise:"),
         "{refusal}"
     );
-    assert_eq!(since, 0, "products after the noise was known");
-    let quiet = run(ridge::<10>, 0.0).0.expect("quiet corner");
+    assert_eq!(asked, 0, "products after the noise was known");
+}
+
+/// Small noise does not hide a corner. Where the grid with the corner as a node
+/// converges beside the noise, the rate gives it as the change with the products,
+/// and in its bar where it does not.
+#[test]
+fn small_noise_of_the_products_does_not_hide_a_corner() {
+    let quiet = with_noise(ridge::<10>, 0.0).0.expect("quiet corner");
     assert_eq!(quiet.product_change, Some(Ok(0.0)));
     for (noise, converges) in [(1e-5, true), (1e-4, false)] {
-        let noisy = run(ridge::<10>, noise).0.expect("noisy corner");
+        let noisy = with_noise(ridge::<10>, noise).0.expect("noisy corner");
         let change = (noisy.log_kappa - quiet.log_kappa).abs();
         let found = noisy.product_change.clone();
         let measured = found.map_or(0.0, |change| change.expect("no product fails"));
@@ -604,6 +630,43 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
     }
 }
 
+/// Products with different steps leave a table without a series, as a corner does,
+/// or pass for noise. The row starts again with one step, so a search for the corner
+/// is of no use, and neither is another form of the determinant.
+#[test]
+fn products_with_different_steps_start_no_search_for_a_corner() {
+    let cases: [(Profile, f64, bool); 3] = [
+        (ridge::<10>, 0.0, false),
+        (narrow, 1e-2, false),
+        (narrow, 1e-5, true),
+    ];
+    for (profile, noise, strict) in cases {
+        let case = Case::new(profile, 0.0, 0.0, 12.0);
+        let mut surface = Noisy {
+            barrier: Barrier::line(profile),
+            noise,
+            mixed: true,
+            asked: 0,
+        };
+        let mut options = ColdOptions::default();
+        options.certify.strict = strict;
+        let system = case.system();
+        let beta = 1.4 * case.beta_c;
+        let refused = cold_ln_kappa_with_options(&mut surface, &system, beta, options);
+        let refusal = refused.expect_err("two steps").to_string();
+        assert!(refusal.starts_with("sector_refusal:"), "{refusal}");
+        assert_eq!(
+            noise > 0.0,
+            refusal.contains(":product_noise:"),
+            "{refusal}"
+        );
+        assert_eq!(surface.asked, 0, "products after the shorter step");
+        surface.noise = 0.0;
+        cold_ln_kappa(&mut surface, &system, beta).expect("a rate with one step");
+        assert!(surface.asked > 0);
+    }
+}
+
 /// Next to the crossover the fit magnifies the noise of its orbits, and without
 /// one of them it gives another rate.
 #[test]
@@ -614,7 +677,8 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
         let mut surface = Noisy {
             barrier: Barrier::line(gaussian),
             noise,
-            since: 0,
+            mixed: false,
+            asked: 0,
         };
         CrossoverFamily::new(&mut surface, &system, case.beta_c, ColdOptions::default)
             .expect("family")
@@ -645,33 +709,57 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
 }
 
 /// The search with interpolated Hessians ends on an orbit with other noise. Where
-/// that is large, the quieter of two searches counts.
+/// that is large, the quieter of two searches counts. An orbit whose noise is
+/// above the limit is left out, and the numerical bar of the rate holds the rest.
 #[test]
 fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
     let case = Case::new(gaussian, 0.0, 0.0, 12.0);
     let system = case.system();
-    let bars = |curvature: ColdCurvature, noise: f64| -> Vec<f64> {
+    let family = |curvature: ColdCurvature, noise: f64| {
         let mut surface = Noisy {
             barrier: Barrier::line(gaussian),
             noise,
-            since: 0,
+            mixed: false,
+            asked: 0,
         };
         let options = || ColdOptions {
             curvature,
             ..ColdOptions::default()
         };
-        let family = CrossoverFamily::new(&mut surface, &system, case.beta_c, options)
-            .unwrap_or_else(|error| panic!("{curvature:?} {noise:e}: {error}"));
-        assert_eq!(family.orbits.len(), 4, "{noise:e}: {:?}", family.refused);
-        family.orbits.iter().map(|orbit| orbit.bar).collect()
+        CrossoverFamily::new(&mut surface, &system, case.beta_c, options)
+            .unwrap_or_else(|error| panic!("{curvature:?} {noise:e}: {error}"))
     };
+    let quiet = family(ColdCurvature::Surface, 0.0);
     for noise in [3e-3, 4e-3, 5e-3, 6e-3, 8e-3] {
-        let direct = bars(ColdCurvature::Surface, noise);
-        let kept = bars(ColdCurvature::Interpolated, noise);
-        for (direct, kept) in direct.iter().zip(&kept) {
+        let [direct, kept] = [ColdCurvature::Surface, ColdCurvature::Interpolated]
+            .map(|curvature| family(curvature, noise));
+        for found in [&direct, &kept] {
+            assert_eq!(found.orbits.len() + found.refused.len(), 4, "{noise:e}");
+            for (ratio, reason) in &found.refused {
+                let reason = reason.to_string();
+                let noisy = reason.starts_with("sector_refusal:product_noise:");
+                assert!(noisy, "{noise:e}, β/βc {ratio}: {reason}");
+            }
+            for ratio in [0.6, 0.8, 0.95, 1.0, 1.05, 1.15] {
+                let at = |family: &CrossoverFamily| {
+                    family.uniform(ratio * case.beta_c).expect("uniform")
+                };
+                let (rate, known) = (at(found), at(&quiet));
+                let error = (rate.ln_kappa - known.ln_kappa).abs();
+                let bar = rate.bar.numerical;
+                assert!(error <= bar, "{noise:e}, β/βc {ratio}: {error:e} {bar:e}");
+            }
+        }
+        for orbit in &kept.orbits {
+            let direct = (direct.orbits.iter()).find(|other| other.ratio == orbit.ratio);
+            let Some(direct) = direct else {
+                continue;
+            };
             assert!(
-                *kept <= direct.max(3.01e-2),
-                "{noise:e}: {kept:e} {direct:e}"
+                orbit.bar <= direct.bar.max(3.01e-2),
+                "{noise:e}: {:e} {:e}",
+                orbit.bar,
+                direct.bar
             );
         }
     }
@@ -707,6 +795,41 @@ fn the_rate_has_no_step_at_the_crossover() {
             (at(1.0 - step) - center).abs() < 5.0 * step + 1e-9,
             "{step}"
         );
+    }
+}
+
+/// `exp(-x² - |x|³)`. The third derivative jumps at the top, so the curvature
+/// along an orbit has a corner in the middle of its half period.
+fn cornered(x: f64) -> [f64; 3] {
+    let slope = 2.0 * x + 3.0 * x * x.abs();
+    let g = (-x * x - x.abs().powi(3)).exp();
+    [g, -slope * g, (slope * slope - 2.0 - 6.0 * x.abs()) * g]
+}
+
+#[test]
+fn the_bar_of_the_even_grid_covers_a_corner_of_the_curvature() {
+    let case = Case::new(cornered, 0.0, 0.0, 12.0);
+    // The references are from the sector determinant with the corner as a node
+    // of every time grid, which keeps its series in the time step.
+    for (ratio, reference) in [(1.6, -0.41740685), (2.0, -0.71947992), (2.6, -1.03609438)] {
+        let hill = spectral_instanton::HillOptions::default()
+            .with_interpolation(true)
+            .with_ln_kappa_target(Some(5e-5))
+            .expect("target");
+        let rate = spectral_instanton::uniform_ln_kappa_refined_with(
+            &mut Barrier::line(cornered),
+            &case.system(),
+            1.0 / (KB_DEFAULT * ratio * case.beta_c),
+            0,
+            None,
+            &spectral_instanton::OrbitOptions::default(),
+            &hill,
+            |_, _| Ok(()),
+        )
+        .expect("rate");
+        let error = (rate.log_det - reference).abs();
+        assert!(error <= rate.bar, "{ratio}: {error} {}", rate.bar);
+        assert!(rate.bar < 3e-4, "{ratio}: {}", rate.bar);
     }
 }
 
@@ -1158,7 +1281,9 @@ fn assert_same_rates(
             );
         }
     }
-    assert!(2 * few < many, "{name}: {few} of {many} calls");
+    // The corner at the top of the ridge sends its orbits back to the old search.
+    let least = if name.starts_with("ridge") { 1 } else { 2 };
+    assert!(least * few < many, "{name}: {few} of {many} calls");
 }
 
 fn eckart(x: f64) -> [f64; 3] {

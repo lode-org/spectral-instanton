@@ -8,6 +8,7 @@ use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certifie
 use serde::Serialize;
 
 use super::lowest_levels::{SharpLevel, SmoothPart};
+use super::molecule::PATH_GOAL;
 use super::{
     far_from_exact, joined, no_number, on_a_fine_mesh, path_on, within, ChannelRecord, Lines,
     ThermalPaths, FINE_ENOUGH, KCAL_MOL, WRONG,
@@ -42,11 +43,6 @@ const NEAR: f64 = 1.3;
 
 /// Scatter of the levels from which on a row has a warning.
 const DOUBTFUL_SCATTER: f64 = 0.05;
-
-/// Residual of the thermal paths of an energy, where the noise of the forces allows it. What
-/// steepest descent leaves needs the fourth and fifth derivatives of `ln(k Z)` over a short
-/// range of temperatures, and those enlarge the scatter that the solver leaves from path to path.
-const PATH_GOAL: f64 = 1e-6;
 
 /// One energy. The numbers of the instanton are absent from a refused row, and those of the
 /// exact result stay.
@@ -444,14 +440,19 @@ pub(super) fn too_low(above: f64) -> NoResult {
     )
 }
 
-/// Refusal of an energy that only a path at a few kelvin has. The whole rotation then decides
-/// `N(E)`, and it is known without that path.
-pub(super) fn too_close_for_a_path(above: f64) -> NoResult {
+/// Refusal of an energy that only a path below about 1 K has. The whole rotation then decides
+/// `N(E)`, which mostly is `known` without that path.
+pub(super) fn too_close_for_a_path(above: f64, known: bool) -> NoResult {
+    let elsewhere = if known {
+        ". N(E) is in without_lowest_levels"
+    } else {
+        ""
+    };
     NoResult::new(
         "no-rate",
         format!(
-            "the energy is only {:.3} kcal/mol above the lowest level that is open, too close for a \
-             path. N(E) is in without_lowest_levels",
+            "the energy is only {:.4} kcal/mol above the lowest level that is open, too close for a \
+             path{elsewhere}",
             above / KCAL_MOL
         ),
     )
@@ -653,6 +654,9 @@ pub(super) fn flux(
         let of_hessians = Cell::new(0.0_f64);
         let mut path = |beta: f64| -> Result<LobattoGoldenRate, SiError> {
             let options = model.options(beta);
+            // What steepest descent leaves needs the fourth and fifth derivatives of `ln(k Z)`
+            // over a short range of temperatures, and those enlarge the scatter that the solver
+            // leaves from path to path.
             let options = LobattoGoldenOptions {
                 reactant_check: ReactantCheck::NoReactant,
                 max_iterations: options.max_iterations.min(steps),
@@ -704,7 +708,7 @@ pub(super) fn flux(
             Err(error) if another || matches!(error, SiError::Coarse(_)) => Err(error),
             settled => Ok(settled),
         };
-        (found, finer)
+        (found, Some(finer))
     };
     on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |found| {
         found
@@ -893,7 +897,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     .with_a_number()
 }
 
-pub(super) const CSV_COLUMNS: [&str; 31] = [
+pub(super) const CSV_COLUMNS: [&str; 32] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -925,6 +929,7 @@ pub(super) const CSV_COLUMNS: [&str; 31] = [
     "lowest_level_time_integral_factors",
     "probability_without_lowest_levels",
     "time_integral_factor_without_lowest_levels",
+    "ln_error_without_lowest_levels",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
@@ -968,6 +973,7 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         levels(&|level| level.time_integral_factor),
         optional(smooth.map(|part| part.cumulative_probability)),
         optional(smooth.and_then(|part| part.time_integral_factor)),
+        optional(smooth.and_then(|part| part.ln_error)),
     ];
     cells.into()
 }

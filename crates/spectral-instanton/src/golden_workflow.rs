@@ -31,6 +31,7 @@ mod line_integral;
 mod line_paths;
 mod lowest_levels;
 mod molecule;
+mod near_line;
 mod noise;
 mod reach;
 mod real_time;
@@ -71,6 +72,7 @@ use fixed_energy::FixedEnergy;
 pub use molecule::{
     ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfaceFitRecord, SurfacesConfig,
 };
+pub use near_line::{AlmostStraight, NearLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use real_time::TimeIntegralRecord;
@@ -269,6 +271,11 @@ trait ThermalPaths {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError>;
+
+    /// Whether the refusal of the path at `beta` stays on every finer mesh.
+    fn is_settled(&self, _beta: f64) -> bool {
+        false
+    }
 
     /// `ln(k Z)` of a path without its free motions as a rigid body.
     fn log_internal_flux(&self, path: &LobattoGoldenRate, _beta: f64) -> f64 {
@@ -745,12 +752,16 @@ fn no_number() -> Refusal {
 impl GoldenRecord {
     /// Refuses a row whose rate is infinite or not a number, which a report has no value for.
     fn with_a_number(self) -> Self {
-        if self.rate_per_s.is_none_or(f64::is_finite) {
-            return self;
+        match self.rate_per_s.is_none_or(f64::is_finite) {
+            true => self,
+            false => self.without_rate(no_number()),
         }
+    }
+
+    fn without_rate(self, refusal: Refusal) -> Self {
         Self {
             status: "refused",
-            refusal: Some(no_number()),
+            refusal: Some(refusal),
             ratio_to_classical: None,
             rate_per_s: None,
             ln_rate: None,
@@ -822,11 +833,11 @@ fn path_on(
 /// ends at [`MOST_ELEMENTS`], or when it no longer helps because the error is one of rounding. A
 /// mesh without a result does not end it, but [`MOST_FAILURES`] of them do once there is a result.
 /// Without any result the refusal is that of the finest mesh, and says how many elements that
-/// has.
+/// has. `solve` returns no other mesh when a finer one has the same refusal.
 pub(super) fn on_a_fine_mesh<T>(
     coarsest: ElementLengths,
     enough: f64,
-    mut solve: impl FnMut(&ElementLengths, usize) -> (Result<T, SiError>, ElementLengths),
+    mut solve: impl FnMut(&ElementLengths, usize) -> (Result<T, SiError>, Option<ElementLengths>),
     error: impl Fn(&T) -> f64,
 ) -> Result<T, SiError> {
     let mut elements = coarsest;
@@ -837,16 +848,21 @@ pub(super) fn on_a_fine_mesh<T>(
         if before <= enough {
             return best;
         }
-        if finer.count() > MOST_ELEMENTS {
+        let ends = match &finer {
+            None => Some("more of them give the same path".to_string()),
+            Some(finer) => (finer.count() > MOST_ELEMENTS)
+                .then(|| format!("the command uses at most {MOST_ELEMENTS}")),
+        };
+        if let Some(why) = ends {
             return best.map_err(|error| match refusal_kind(&error) {
                 "numerical-refusal" => SiError::runtime(format!(
-                    "no rate on {} elements, and the command uses at most {MOST_ELEMENTS}: {error}",
+                    "no rate on {} elements, and {why}: {error}",
                     elements.count()
                 )),
                 _ => error,
             });
         }
-        elements = finer;
+        elements = finer.unwrap_or(elements);
         let found;
         let failed = before.is_finite() && failures > 0;
         (found, finer) = solve(&elements, if failed { FEW_STEPS } else { usize::MAX });
@@ -889,7 +905,9 @@ fn instanton_within(
                 max_iterations: options.max_iterations.min(steps),
                 ..options.clone()
             };
-            path_on(model, beta, coupling, elements, options)
+            let (found, finer) = path_on(model, beta, coupling, elements, options);
+            let settled = found.is_err() && model.is_settled(beta);
+            (found, (!settled).then_some(finer))
         },
         |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
     )
@@ -1294,7 +1312,7 @@ mod tests {
         let solve = |elements: &ElementLengths, steps: usize| {
             let found = errors[solved.len()].ok_or_else(|| SiError::runtime("no path"));
             solved.push(steps > FEW_STEPS);
-            (found, elements.finer(None))
+            (found, Some(elements.finer(None)))
         };
         let found = on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |error| *error);
         (found.ok(), solved)

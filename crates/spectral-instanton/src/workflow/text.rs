@@ -55,14 +55,17 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         table[0].push("formula".to_string());
     }
     let mut notes = Vec::new();
-    // The same warning at several temperatures is one note.
+    // The same text at several temperatures is one note.
     let mut warnings: Vec<(String, String)> = Vec::new();
     for row in &report.results {
         let mut cells = vec![row.temperature_k.to_string()];
         match crossover::best(row) {
             Some(best) => {
                 let error = best.bar.map(|bar| format!(" ± {bar:.2}"));
-                cells.push(format!("{:.6}{}", best.ln_kappa, error.unwrap_or_default()));
+                let error = error.unwrap_or_default();
+                let carried = (row.resonance.as_ref()).is_some_and(|check| check.approximate);
+                let mark = if carried { " (approximate)" } else { "" };
+                cells.push(format!("{:.6}{error}{mark}", best.ln_kappa));
                 let above = best
                     .numerical
                     .and_then(|bar| missed_target(row, report.target, bar));
@@ -81,13 +84,46 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 notes.push(format!("{} K refused: {reason}", row.temperature_k));
             }
         }
-        if let Some(warning) = &row.warning {
-            match warnings.last_mut() {
-                Some((kelvin, same)) if same == warning => {
-                    *kelvin += &format!(", {}", row.temperature_k);
-                }
-                _ => warnings.push((row.temperature_k.to_string(), warning.clone())),
+        let warning = (row.warning.as_ref()).map(|warning| format!("warning: {warning}"));
+        let unchecked = (row.resonance.as_ref())
+            .and_then(|check| check.refusal.as_ref())
+            .map(|reason| format!("not checked for a resonance of the bend: {reason}"));
+        for text in warning.into_iter().chain(unchecked) {
+            match warnings.iter_mut().find(|(_, same)| *same == text) {
+                Some((kelvin, _)) => *kelvin += &format!(", {}", row.temperature_k),
+                None => warnings.push((row.temperature_k.to_string(), text)),
             }
+        }
+        let k = row.rate_constant.as_ref();
+        let [best, plain] = [
+            k.and_then(|k| k.recommended_orbits),
+            k.and_then(|k| k.plain_orbits),
+        ];
+        let counts = if best == plain {
+            vec![("the recommended and the plain instanton k count", best)]
+        } else {
+            vec![
+                ("the recommended k counts", best),
+                ("the plain instanton k counts", plain),
+            ]
+        };
+        for (what, orbits) in counts {
+            if let Some(orbits) = orbits.filter(|orbits| *orbits != 1.0) {
+                notes.push(format!(
+                    "{} K: {what} {orbits} orbits for each saddle, from their symmetry",
+                    row.temperature_k
+                ));
+            }
+        }
+        if let Some(excess) = k.and_then(|k| k.soft_mirror_mode) {
+            notes.push(format!(
+                "{} K: the mode from the orbit to its mirror image is soft. By estimate that makes \
+                 the plain instanton k {} by a factor of {:.2}, which its error holds. The table \
+                 [internal_rotation] integrates over a turn about a bond",
+                row.temperature_k,
+                if excess > 0.0 { "too large" } else { "too small" },
+                excess.abs().exp()
+            ));
         }
         for (_, of) in &columns {
             let k = row.rate_constant.as_ref().and_then(of);
@@ -101,7 +137,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     aligned(&mut out, &table);
     let warned = warnings
         .into_iter()
-        .map(|(kelvin, text)| format!("{kelvin} K warning: {text}"));
+        .map(|(kelvin, text)| format!("{kelvin} K {text}"));
     for note in notes.into_iter().chain(warned) {
         line(&mut out, &note);
     }
@@ -145,6 +181,26 @@ pub(super) fn render(report: &WorkflowReport) -> String {
             reaction.barrier_kcal_mol, reaction.symmetry_factor, reaction.electronic_factor
         ),
     );
+    let [given, found] = [reaction.symmetry_factor, reaction.geometric_symmetry_factor];
+    if (given / found - 1.0).abs() > 1.0e-6 {
+        line(
+            &mut out,
+            &format!(
+                "The geometries have the symmetry factor {found}, and the rate constants above \
+                 were made with {given}"
+            ),
+        );
+        let uncounted = (report.results.iter())
+            .filter_map(|row| row.rate_constant.as_ref())
+            .any(|k| k.plain_instanton.is_some() && k.plain_orbits.is_none());
+        if uncounted {
+            line(
+                &mut out,
+                "The rate constants count one orbit for each saddle: the saddle has another \
+                 symmetry number than its geometry, or it is straight and the orbit is not",
+            );
+        }
+    }
     for one in std::iter::once(&reaction.saddle).chain(&reaction.reactants) {
         line(&mut out, &species(one));
     }

@@ -72,8 +72,8 @@ struct AtLift<'a> {
     channel: &'a Channel<'a>,
     lift: f64,
     start: Start,
-    /// Why the first mesh has no path. A finer one does not help then.
-    failed: Cell<Option<SiError>>,
+    /// Whether a mesh had no path. A finer one does not help then.
+    failed: Cell<bool>,
 }
 
 impl ThermalPaths for AtLift<'_> {
@@ -87,18 +87,16 @@ impl ThermalPaths for AtLift<'_> {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        if let Some(error) = self.failed.take() {
-            self.failed.set(Some(error.clone()));
-            return Err(error);
-        }
         let start = self.start.clone();
         let found = self
             .channel
-            .lifted(self.lift, start, beta, coupling, options);
-        if let Err(error) = &found {
-            self.failed.set(Some(error.clone()));
-        }
+            .lifted(self.lift, start, beta, coupling, options, true);
+        self.failed.set(found.is_err());
         found
+    }
+
+    fn is_settled(&self, _: f64) -> bool {
+        self.failed.get()
     }
 }
 
@@ -244,8 +242,8 @@ impl Channel<'_> {
     /// `higher` multiplies the energy that the levels reach.
     fn held_up_to(&self, higher: f64, beta: f64, cost: &mut Cost) -> Option<Reference> {
         let engines = self.molecule.engines.as_ref()?;
-        // The row takes the bend of a linear crossing from its own integral.
-        if engines.coupling.is_some() && self.split.modes == 5 {
+        // The rate has a factor for the bend of a straight crossing already.
+        if self.split.modes == 5 {
             return None;
         }
         let surfaces = self.internal.each_ref().map(Quadratic::parts);
@@ -373,7 +371,7 @@ impl Channel<'_> {
             channel: self,
             lift,
             start: self.placed(start),
-            failed: Cell::new(None),
+            failed: Cell::new(false),
         };
         let path = instanton(&model, beta, coupling)?;
         let image = self.farthest_image(&path);

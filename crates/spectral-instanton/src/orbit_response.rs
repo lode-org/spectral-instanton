@@ -201,10 +201,10 @@ pub(crate) fn orbit_response<P: Pes>(
     // B is quadratic in the coefficients, so the central difference is exact.
     let weight = |c: &[f64]| spectral::kinetic_integrals(c, k_count, d, beta, masses).1;
     let phase = (weight(&ahead) - weight(&behind)) / (4.0 * scale * weight(coeff));
-    let rotation = if matches!(motion, ExternalMotion::Molecule { .. }) {
+    let rotation = if let ExternalMotion::Molecule { linear } = motion {
         let inertia = |c: &[f64]| {
             let path = spectral::cosine_path(c, k_count, d, beta, &grid);
-            spectral::log_mean_inertia(&path, nq, masses)
+            spectral::log_mean_inertia(&path, nq, masses, linear)
         };
         (inertia(&ahead)? - inertia(&behind)?) / (4.0 * scale)
     } else {

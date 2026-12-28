@@ -1,5 +1,6 @@
-//! `golden-rule` for an inverted crossing between two engines. The rate is an integral over real
-//! time on surfaces that are fitted around the minimum of the reactant.
+//! `golden-rule` for a crossing between two engines in a well that is far from harmonic. An inverted
+//! one has an integral over real time on surfaces that are fitted around the minimum of the
+//! reactant, and a normal one an instanton that is checked on the line to the hop.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +23,28 @@ const WELL: [f64; 5] = [
 ];
 const LINE: [f64; 2] = [-0.006_247_765_947_821_499, -0.020_129_786_225_802_78];
 const CROSSING: f64 = -1.052_306_537_629_97;
+/// A bond with a normal crossing above a shoulder of the well.
+struct Curves {
+    well: &'static [f64],
+    line: [f64; 2],
+    crossing: f64,
+}
+
+const INVERTED: Curves = Curves {
+    well: &WELL,
+    line: LINE,
+    crossing: CROSSING,
+};
+/// At 221 K a second path has most of the rate, and the instanton 0.11 times the exact one.
+const SHOULDER: Curves = Curves {
+    well: &[
+        0.040_864_931_262_869_84,
+        -0.034_971_236_469_380_364,
+        0.008_534_325_683_105_594,
+    ],
+    line: [0.258_955_159_735_352_16, -0.131_361_209_521_450_72],
+    crossing: 1.832_295_936_397_658_8,
+};
 /// Hartree.
 const COUPLING: f64 = 4e-4;
 const HARTREE_CM1: f64 = 219_474.631_363_2;
@@ -43,7 +66,7 @@ fn golden_rule(config: &Path) -> Value {
 }
 
 /// The two atoms on engines. The product has no result for bonds that are longer by `largest`.
-fn molecule(name: &str, largest: f64, temperatures: &[f64]) -> Value {
+fn molecule(name: &str, curves: &Curves, largest: f64, temperatures: &[f64]) -> Value {
     let place = directory(name);
     let library = place.join("bond.so");
     let source =
@@ -57,7 +80,10 @@ fn molecule(name: &str, largest: f64, temperatures: &[f64]) -> Value {
         .expect("run the C compiler");
     assert!(built.success());
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
-    for (file, bond) in [("minimum.xyz", REST), ("crossing.xyz", REST + CROSSING)] {
+    for (file, bond) in [
+        ("minimum.xyz", REST),
+        ("crossing.xyz", REST + curves.crossing),
+    ] {
         write(file, format!("2\n\nH 0 0 0\nD 0 0 {}\n", bond * BOHR));
     }
     let text = |terms: &[f64]| {
@@ -67,8 +93,14 @@ fn molecule(name: &str, largest: f64, temperatures: &[f64]) -> Value {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    write("reactant.txt", format!("{REST} 100 0 0 {}", text(&WELL)));
-    write("product.txt", format!("{REST} {largest} {}", text(&LINE)));
+    write(
+        "reactant.txt",
+        format!("{REST} 100 0 0 {}", text(curves.well)),
+    );
+    write(
+        "product.txt",
+        format!("{REST} {largest} {}", text(&curves.line)),
+    );
     write(
         "config.toml",
         format!(
@@ -97,8 +129,8 @@ fn molecule(name: &str, largest: f64, temperatures: &[f64]) -> Value {
 }
 
 /// The same bond as two states with one coordinate, which has an exact rate.
-fn one_coordinate(temperatures: &[f64]) -> Value {
-    let place = directory("exact");
+fn one_coordinate(name: &str, curves: &Curves, temperatures: &[f64]) -> Value {
+    let place = directory(name);
     let terms = |first: i32, values: &[f64]| -> Vec<Value> {
         let of = |(power, value): (i32, &f64)| match power {
             0 => json!({ "coefficient": value }),
@@ -109,13 +141,13 @@ fn one_coordinate(temperatures: &[f64]) -> Value {
     let states = json!({
         "coordinates": ["x"],
         "states": [
-            { "name": "well", "energy_hartree": terms(2, &WELL), "minima_bohr": [[0.0]] },
-            { "name": "line", "energy_hartree": terms(0, &LINE) },
+            { "name": "well", "energy_hartree": terms(2, curves.well), "minima_bohr": [[0.0]] },
+            { "name": "line", "energy_hartree": terms(0, &curves.line) },
         ],
         "couplings": [{
             "between": ["well", "line"],
             "energy_hartree": [{ "coefficient": COUPLING }],
-            "crossings_bohr": [[CROSSING]],
+            "crossings_bohr": [[curves.crossing]],
         }],
     });
     std::fs::write(place.join("states.json"), states.to_string()).expect("write");
@@ -140,8 +172,8 @@ fn number(row: &Value, key: &str) -> f64 {
 fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
     let temperatures = [1000.0, 526.0, 300.0];
     let (found, exact) = (
-        molecule("rate", 100.0, &temperatures),
-        one_coordinate(&temperatures),
+        molecule("rate", &INVERTED, 100.0, &temperatures),
+        one_coordinate("exact", &INVERTED, &temperatures),
     );
     for (k, row) in found["results"].as_array().unwrap().iter().enumerate() {
         let without_fit = &exact["results"][k];
@@ -176,7 +208,7 @@ fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
 /// minimum of the reactant too.
 #[test]
 fn a_product_without_a_result_at_the_reactant_leaves_an_approximate_instanton() {
-    let report = molecule("failing", -0.3, &[526.0]);
+    let report = molecule("failing", &INVERTED, -0.3, &[526.0]);
     let row = &report["results"][0];
     assert_eq!(row["status"], "approximate", "{row:#}");
     assert!(number(row, "rate_per_s") > 0.0);
@@ -188,4 +220,36 @@ fn a_product_without_a_result_at_the_reactant_leaves_an_approximate_instanton() 
         row["time_integral"]["refusal"]["reason"].is_string(),
         "{row:#}"
     );
+}
+
+#[test]
+fn a_bond_whose_second_path_has_the_rate_gets_the_exact_one() {
+    let temperatures = [393.0, 221.0];
+    let found = molecule("shoulder", &SHOULDER, 100.0, &temperatures);
+    let exact = one_coordinate("shoulder-exact", &SHOULDER, &temperatures);
+    let row = |k: usize| (&found["results"][k], &exact["results"][k]);
+    // The bond turns with the length that it has at the hop.
+    let rotation = 2.0 * (1.0 + SHOULDER.crossing / REST).ln();
+    let on_line = |row: &Value| number(&row["channels"][0], "instanton_over_exact_on_line");
+    let away = |(row, exact): (&Value, &Value)| {
+        (number(row, "rate_per_s") / number(exact, "exact_rate_per_s")).ln() - rotation
+    };
+    let warm = row(0);
+    assert_eq!(warm.0["status"], "ok", "{:#}", warm.0);
+    // A line that finds nothing leaves the instanton as it is.
+    assert!(
+        (away(warm) - on_line(warm.0).ln()).abs() < 0.01,
+        "{:#}",
+        warm.0
+    );
+    let cold = row(1);
+    assert_eq!(cold.0["status"], "approximate", "{:#}", cold.0);
+    assert!((on_line(cold.0) - 0.109).abs() < 0.005, "{:#}", cold.0);
+    assert!(away(cold).abs() < 0.02, "{}: {:#}", away(cold), cold.0);
+    assert!(number(cold.0, "ln_rate_error") > away(cold).abs() + rotation - 0.02);
+    let warning = cold.0["warning"].as_str().unwrap();
+    assert!(warning.contains("the rate is the exact one"), "{warning}");
+    // The second temperature has the line of the first.
+    let calls = |row: &Value| number(row, "engine_calls");
+    assert!(calls(cold.0) < 460.0, "{:#}", cold.0);
 }

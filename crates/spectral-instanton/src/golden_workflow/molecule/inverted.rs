@@ -314,6 +314,27 @@ impl Molecule {
         })
     }
 
+    /// The exact rate of two atoms and its error where neither an integral nor an instanton gives
+    /// one.
+    pub(super) fn without_an_instanton(
+        &self,
+        unsure: &Unsure,
+        [log, error]: [f64; 2],
+        beta: f64,
+    ) -> InvertedRate {
+        InvertedRate {
+            log: log - ln_certified(AU_TIME_S),
+            error: self.minimum_error(beta).ok().map(|left| error + left),
+            doubt: Some(format!(
+                "the rate is the exact one of the engines along the bond, because there is no \
+                 instanton and the integral over real time has no result: {}",
+                unsure.reason
+            )),
+            returned: None,
+            record: TimeIntegralRecord::new(&Err(unsure.clone()), None, beta),
+        }
+    }
+
     /// The row of a rate by [`Self::inverted_rate`].
     pub(super) fn inverted_row(
         &self,
@@ -374,7 +395,7 @@ impl Molecule {
     }
 
     /// Logarithm of the partition function of the rotation at the hop over that at the minimum.
-    fn turned(&self, hop: &[f64], masses: &[f64]) -> Result<f64, SiError> {
+    pub(super) fn turned(&self, hop: &[f64], masses: &[f64]) -> Result<f64, SiError> {
         let [hop, minimum] = [hop, &self.minimum[..]].map(|x| RigidSplit::new(x, masses, true));
         let (hop, minimum) = (hop?, minimum?);
         Ok(match hop.modes == minimum.modes {

@@ -297,15 +297,16 @@ fn another_path_still_gives_the_rate_after_a_refused_one() {
     assert_rate(&light(1.01), 900.0, 26.598_748_50, 8_000);
 }
 
+/// The calls include 300 to 550 for the exact rate on the line to the hop.
 #[test]
 fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
     for (molecule, temperature, ln_rate, calls) in [
-        (M05, 1300.0, 22.869_332_10, 496),
-        (M09, 1000.0, 23.207_994_73, 568),
-        (M10, 1000.0, 24.613_266_61, 422),
-        (M11, 1520.0, 24.673_846_97, 424),
-        (M12, 1300.0, 23.417_442_07, 425),
-        (M13, 1000.0, 23.670_178_02, 426),
+        (M05, 1300.0, 22.869_332_10, 806),
+        (M09, 1000.0, 23.207_994_73, 866),
+        (M10, 1000.0, 24.613_266_61, 972),
+        (M11, 1520.0, 24.673_846_97, 774),
+        (M12, 1300.0, 23.417_442_07, 963),
+        (M13, 1000.0, 23.670_178_02, 876),
         (SPRINGS, 1000.0, 22.851_266_39, 63),
     ] {
         assert_rate(&molecule, temperature, ln_rate, calls);

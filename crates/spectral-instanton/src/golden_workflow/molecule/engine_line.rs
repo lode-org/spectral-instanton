@@ -1,0 +1,551 @@
+//! Check of an instanton between engines on the line from the minimum to the hop.
+//!
+//! An instanton is one path with harmonic fluctuations. In an anharmonic well several paths can
+//! count, or one far from the exact rate. In one coordinate the exact rate is known, so the check
+//! takes both engines at equal steps of the straight line, in mass-weighted coordinates, and
+//! compares the instanton with the exact rate there, as [`crate::golden_workflow::line_check`] does
+//! for states from a file.
+
+use super::*;
+use crate::diabatic_states::{Polynomial, Surface};
+use crate::golden_workflow::bound_to_free::{BoundToFree, ExactRate};
+use crate::golden_workflow::diabatic::{USELESS_RATE, WRONG_ON_LINE};
+use crate::golden_workflow::line_check::kept_product;
+use crate::golden_workflow::line_integral::{ln_of_path, ln_over_classical};
+use crate::golden_workflow::line_paths::CrossingLines;
+
+/// Steps from the minimum to the hop, and most of them behind either end. Only a line through
+/// another well needs so many.
+const STEPS: usize = 16;
+const MOST_BEHIND: usize = 64;
+/// Energy above the hop, in `k_B T`, up to which the engines give the reactant.
+const ABOVE: f64 = 6.0;
+/// Halvings of the step.
+const FINER: usize = 2;
+/// Largest error of an energy between two geometries, in `k_B T`.
+const SMOOTH: f64 = 0.01;
+/// Gain of the interpolation by half the step.
+const GAIN: f64 = 64.0;
+/// Largest distance of an atom, in bohr, between two hops with the same line.
+const SAME_HOP: f64 = 1e-3;
+/// Error of the logarithm of the corrected rate of a bond by its rotation, which the line does not
+/// know.
+const ROTATION: f64 = 0.05;
+
+/// Steps with their energies and slopes that a polynomial between two of them has.
+const STENCIL: usize = 6;
+
+/// A state at equal steps of the line, with a polynomial of order `2 STENCIL - 1` between two of
+/// them. An inverted rate comes from waves that cancel, and a state with bends at every step has far
+/// more of it.
+struct Sampled {
+    first: f64,
+    step: f64,
+    /// Coefficients of the powers of the distance from the middle of a step, in steps.
+    pieces: Vec<Vec<f64>>,
+    /// Curvature behind both ends. The slope there is not inwards when it is above zero.
+    behind: f64,
+}
+
+/// Coefficients of the polynomial with the values and slopes `nodes` at 0, 1, 2, ..., by the powers
+/// of the distance from `origin`.
+fn through(nodes: &[[f64; 2]], origin: f64) -> Vec<f64> {
+    let places: Vec<f64> = (0..2 * nodes.len()).map(|i| (i / 2) as f64).collect();
+    let mut table: Vec<f64> = nodes.iter().flat_map(|[value, _]| [*value; 2]).collect();
+    let mut newton = vec![table[0]];
+    for order in 1..table.len() {
+        for i in 0..table.len() - order {
+            let apart = places[i + order] - places[i];
+            table[i] = match apart > 0.0 {
+                true => (table[i + 1] - table[i]) / apart,
+                false => nodes[i / 2][1],
+            };
+        }
+        newton.push(table[0]);
+    }
+    let mut found = vec![0.0; newton.len()];
+    for (value, place) in newton.iter().zip(&places).rev() {
+        for i in (0..found.len()).rev() {
+            let below = if i > 0 { found[i - 1] } else { *value };
+            found[i] = found[i] * (origin - place) + below;
+        }
+    }
+    found
+}
+
+impl Sampled {
+    /// `values` has energies and slopes, at least two.
+    fn new(first: f64, step: f64, values: &[[f64; 2]], is_bound: bool) -> Self {
+        let nodes: Vec<[f64; 2]> = values.iter().map(|[e, slope]| [*e, step * slope]).collect();
+        let count = STENCIL.min(nodes.len());
+        let pieces = (0..nodes.len() - 1).map(|i| {
+            let start = (i + 1).saturating_sub(count / 2).min(nodes.len() - count);
+            through(&nodes[start..start + count], (i - start) as f64 + 0.5)
+        });
+        let mut state = Self {
+            first,
+            step,
+            pieces: pieces.collect(),
+            behind: 0.0,
+        };
+        if is_bound {
+            let bends = (0..values.len()).map(|i| state.along(first + i as f64 * step)[2]);
+            state.behind = bends.fold(0.0, f64::max);
+        }
+        state
+    }
+
+    fn last(&self) -> f64 {
+        self.first + self.pieces.len() as f64 * self.step
+    }
+
+    /// The state between the steps, or on the polynomial at the end.
+    fn inside(&self, x: f64) -> [f64; 3] {
+        let place = (x - self.first) / self.step;
+        let i = (place as usize).min(self.pieces.len() - 1);
+        let t = place - i as f64 - 0.5;
+        let start = [0.0; 3];
+        let [value, slope, half_bend] =
+            (self.pieces[i].iter().rev()).fold(start, |[value, slope, half_bend], coefficient| {
+                [
+                    value * t + coefficient,
+                    slope * t + value,
+                    half_bend * t + slope,
+                ]
+            });
+        let step = self.step;
+        [value, slope / step, 2.0 * half_bend / (step * step)]
+    }
+}
+
+impl Surface for Sampled {
+    fn energy(&self, x: &[f64]) -> f64 {
+        self.along(x[0])[0]
+    }
+
+    fn gradient(&self, x: &[f64]) -> Vec<f64> {
+        vec![self.along(x[0])[1]]
+    }
+
+    fn hessian(&self, x: &[f64]) -> Vec<f64> {
+        vec![self.along(x[0])[2]]
+    }
+
+    fn along(&self, x: f64) -> [f64; 3] {
+        let end = x.clamp(self.first, self.last());
+        let at_end = self.inside(end);
+        if x == end {
+            return at_end;
+        }
+        let ([value, slope, _], way, bend) = (at_end, x - end, self.behind);
+        let slope = match bend > 0.0 {
+            true => (slope * way.signum()).max(0.0) * way.signum(),
+            false => slope,
+        };
+        [
+            value + way * (slope + 0.5 * bend * way),
+            slope + bend * way,
+            bend,
+        ]
+    }
+}
+
+/// The line to one hop, or why the engines give none.
+pub(super) struct KnownLine {
+    hop: Vec<f64>,
+    line: Result<EngineLine, SiError>,
+}
+
+impl KnownLine {
+    fn serves(&self, hop: &[f64], beta: f64) -> bool {
+        let is_long = |line: &EngineLine| line.above() >= (ABOVE - 1e-6) / beta;
+        distance(hop, &self.hop) < SAME_HOP && self.line.as_ref().map_or(true, is_long)
+    }
+}
+
+/// Both states on the line in mass-weighted coordinates, with the mass 1. The minimum is at 0.
+struct EngineLine {
+    length: f64,
+    /// Energy up to which the engines give the reactant.
+    highest: f64,
+    states: [Sampled; 2],
+    /// The same from every second step.
+    coarse: [Sampled; 2],
+}
+
+/// What the line says about an instanton.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LineRatio {
+    /// `ln` of the instanton over the exact rate on the line.
+    pub log: f64,
+    /// Estimated error of the exact rate.
+    pub error: f64,
+}
+
+/// The engines at places of the line that are whole numbers of steps from the minimum.
+struct Way<'a> {
+    engines: &'a Engines,
+    minimum: &'a [f64],
+    /// Change of the coordinates by one step.
+    step: Vec<f64>,
+    calls: usize,
+}
+
+impl Way<'_> {
+    fn at(&mut self, place: f64) -> Result<[[f64; 2]; 2], SiError> {
+        let x = self.minimum.iter().zip(&self.step);
+        let x: Vec<f64> = x.map(|(x, step)| x + place * step).collect();
+        let mut found = [[0.0; 2]; 2];
+        for (own, engine) in found.iter_mut().zip(&self.engines.states) {
+            let (energy, gradient) = engine.borrow_mut().settled(&x)?;
+            *own = [
+                energy - self.engines.zero,
+                exact_dot_f64(&gradient, &self.step),
+            ];
+            self.calls += 1;
+        }
+        Ok(found)
+    }
+}
+
+impl EngineLine {
+    fn sample(
+        engines: &Engines,
+        minimum: &[f64],
+        masses: &[f64],
+        hop: &[f64],
+        beta: f64,
+        cost: &mut Cost,
+    ) -> Result<Self, SiError> {
+        let away: Vec<f64> = hop.iter().zip(minimum).map(|(x, y)| x - y).collect();
+        let weighted = away.iter().zip(masses).map(|(x, mass)| x * mass.sqrt());
+        let length = blue_norm2(&weighted.collect::<Vec<f64>>());
+        if !(length > 0.0 && length.is_finite()) {
+            return Err(SiError::value("the hop is at the minimum of the reactant"));
+        }
+        let mut parts = STEPS;
+        let mut way = Way {
+            engines,
+            minimum,
+            step: away.iter().map(|x| x / parts as f64).collect(),
+            calls: 0,
+        };
+        let found = (|| {
+            let inside: Result<Vec<_>, SiError> = (0..=parts).map(|i| way.at(i as f64)).collect();
+            let inside = inside?;
+            let top = inside[parts][0][0];
+            let highest = top + ABOVE / beta;
+            // An engine without a result ends the line as a high energy does.
+            let mut behind = |start: usize, sign: f64| {
+                let mut found: Vec<[[f64; 2]; 2]> = Vec::new();
+                let mut last = inside[start][0][0];
+                for i in 1..=MOST_BEHIND {
+                    if last > highest {
+                        break;
+                    }
+                    let Ok(own) = way.at(start as f64 + sign * i as f64) else {
+                        break;
+                    };
+                    // Behind a barrier beyond the hop there is another molecule.
+                    if own[0][0] < last && last > top {
+                        break;
+                    }
+                    last = own[0][0];
+                    found.push(own);
+                }
+                (last > top).then_some(found)
+            };
+            let open = || SiError::value("the reactant is not bound on the line");
+            let mut before = behind(0, -1.0).ok_or_else(open)?;
+            let after = behind(parts, 1.0).ok_or_else(open)?;
+            let mut start = before.len();
+            before.reverse();
+            let mut nodes = before;
+            nodes.extend(inside);
+            nodes.extend(after);
+            for round in 0..=FINER {
+                let line = Self::of(&nodes, start, parts, length, highest);
+                if round == FINER {
+                    return Ok(line);
+                }
+                let step = length / parts as f64;
+                let between = &nodes[..nodes.len() - 1];
+                let missed = (between.iter().enumerate().skip(1).step_by(2))
+                    .flat_map(|(i, node)| {
+                        let x = (i as f64 - start as f64) * step;
+                        let coarse = &line.coarse;
+                        [0, 1].map(|state| match node[state][0] < highest {
+                            true => coarse[state].energy(&[x]) - node[state][0],
+                            false => 0.0,
+                        })
+                    })
+                    .fold(0.0, |most: f64, own| most.max(own.abs()));
+                if missed * beta < SMOOTH * GAIN {
+                    return Ok(line);
+                }
+                let mut finer = Vec::with_capacity(2 * nodes.len());
+                way.step.iter_mut().for_each(|step| *step *= 0.5);
+                parts *= 2;
+                for (i, node) in nodes.iter().enumerate() {
+                    if i > 0 {
+                        finer.push(way.at(2.0 * (i as f64 - start as f64) - 1.0)?);
+                    }
+                    finer.push(node.map(|[energy, slope]| [energy, 0.5 * slope]));
+                }
+                start *= 2;
+                nodes = finer;
+            }
+            unreachable!("the last round returns")
+        })();
+        cost.gradients += way.calls;
+        found
+    }
+
+    /// `nodes` have the slopes by the step.
+    fn of(nodes: &[[[f64; 2]; 2]], start: usize, parts: usize, length: f64, highest: f64) -> Self {
+        let step = length / parts as f64;
+        let of = |every: usize| {
+            [0, 1].map(|state| {
+                let own = nodes.iter().step_by(every).map(|node| node[state]);
+                let own: Vec<[f64; 2]> =
+                    own.map(|[energy, slope]| [energy, slope / step]).collect();
+                let first = -(start as f64) * step;
+                Sampled::new(first, every as f64 * step, &own, state == 0)
+            })
+        };
+        Self {
+            length,
+            highest,
+            states: of(1),
+            coarse: of(2),
+        }
+    }
+
+    /// Energy above the hop up to which the engines give the reactant.
+    fn above(&self) -> f64 {
+        self.highest - self.states[0].energy(&[self.length])
+    }
+
+    /// The instanton with the action `action` over the exact rate on the line.
+    fn ratio(&self, beta: f64, action: f64, is_normal: bool) -> Result<LineRatio, SiError> {
+        let states = self.surfaces();
+        let (hop, zero) = ([self.length], [0.0]);
+        let lines = || CrossingLines::new(states, &[1.0], &hop, &zero, self.length);
+        let wells = [lines(), lines().turning_on_the_reactant()];
+        let own = &wells[..if is_normal { 1 } else { 2 }];
+        let slopes = states.map(|state| state.along(self.length)[1]);
+        let classical = 0.5 * ln_certified(2.0 * PI / beta)
+            - ln_certified((slopes[0] - slopes[1]).abs())
+            - beta * (states[0].energy(&hop) - states[0].energy(&zero));
+        let frequency = wells[0].frequency();
+        let partition = log_vibrational_partition(&[frequency], beta) - 0.5 * beta * frequency;
+        let path = ln_of_path(own, beta, action)
+            .map(|path| path + classical - partition)
+            .filter(|path| path.is_finite())
+            .ok_or_else(|| SiError::value("the line has no path like the instanton"))?;
+        match self.exact(beta) {
+            Ok(exact) => Ok(LineRatio {
+                log: path - exact.log_rate,
+                error: exact.error,
+            }),
+            // Deep tunnelling is lost in the rounding errors of the exact rate.
+            Err(error) if is_normal => {
+                let sum = ln_over_classical(&wells[..1], 0, beta).ok_or(error)?;
+                Ok(LineRatio {
+                    log: path - (sum + classical - partition),
+                    error: 0.0,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn surfaces(&self) -> [&dyn Surface; 2] {
+        self.states.each_ref().map(|state| state as &dyn Surface)
+    }
+
+    /// The exact rate on the line for a coupling of one hartree.
+    fn exact(&self, beta: f64) -> Result<ExactRate, SiError> {
+        let fine = self.exact_on(&self.states, beta)?;
+        // Noise of the engines and too long a step both change it.
+        let coarse = self.exact_on(&self.coarse, beta)?;
+        let error = fine.error + (fine.log_rate - coarse.log_rate).abs();
+        if !within(FAR_FROM_EXACT, error) {
+            return Err(SiError::runtime(format!(
+                "the exact rate has an estimated error of {error:.1e} by the energies of the engines"
+            )));
+        }
+        Ok(ExactRate { error, ..fine })
+    }
+
+    fn exact_on(&self, states: &[Sampled; 2], beta: f64) -> Result<ExactRate, SiError> {
+        let [reactant, product] = states;
+        let crossing = reactant.energy(&[self.length]);
+        let place = |i: usize| reactant.first + i as f64 * reactant.step;
+        let steps = (0..reactant.pieces.len()).map(|i| [i, i + 1].map(place));
+        let minima = steps
+            .filter(|ends| {
+                let [before, after] = ends.map(|x| reactant.along(x));
+                before[1] < 0.0 && after[1] >= 0.0 && after[0] < crossing
+            })
+            .map(|[before, after]| 0.5 * (before + after));
+        let minima: Vec<f64> = minima.collect();
+        BoundToFree {
+            reactant,
+            product,
+            coupling: &Polynomial::in_one_coordinate(&[1.0]),
+            mass: 1.0,
+            minima: [
+                minima.iter().copied().fold(0.0, f64::min),
+                minima.iter().copied().fold(0.0, f64::max),
+            ],
+            crossing,
+            product_within: Some(kept_product(reactant, product, self.length)?),
+        }
+        .log_rate(beta)
+    }
+}
+
+impl LineRatio {
+    /// Whether the rate needs no doubt. The limit for a bond is that of an exact rate.
+    pub(super) fn is_good(&self, modes: usize) -> bool {
+        within(if modes == 1 { WRONG } else { WRONG_ON_LINE }, self.log)
+    }
+
+    pub(super) fn warning(&self, modes: usize) -> Option<String> {
+        if within(FAR_FROM_EXACT, self.log) {
+            return None;
+        }
+        let ratio = exp_certified(self.log);
+        let ratio = match ratio < 0.01 {
+            true => format!("{ratio:.1e}"),
+            false => format!("{ratio:.2}"),
+        };
+        let rate = match (self.is_good(modes), modes) {
+            (true, _) => "",
+            (false, 1) => ", and the rate is the exact one",
+            (false, _) => ", and the rate is still that of the instanton",
+        };
+        Some(format!(
+            "on the straight line from the minimum to the hop the instanton is {ratio} times the \
+             exact rate of the engines{rate}"
+        ))
+    }
+}
+
+impl Molecule {
+    /// What `ln` of the rate loses by the line, and what it adds to the error. A bond has its exact
+    /// rate from the line. With more vibrations the line is a check only, and an instanton that is
+    /// wrong by more than [`USELESS_RATE`] there is no rate.
+    pub(super) fn by_the_line(&self, line: LineRatio) -> Result<[f64; 2], NoResult> {
+        let modes = self.modes();
+        if line.is_good(modes) {
+            return Ok([0.0; 2]);
+        }
+        if modes == 1 {
+            return Ok([line.log, line.error + ROTATION]);
+        }
+        if !within(USELESS_RATE, line.log) {
+            return Err(NoResult::new(
+                "numerical-refusal",
+                format!(
+                    "on the straight line from the minimum to the hop the instanton is {:.1e} \
+                     times the exact rate of the engines",
+                    exp_certified(line.log)
+                ),
+            ));
+        }
+        Ok([0.0, line.log.abs()])
+    }
+
+    /// The instanton over the exact rate on the line from the minimum to its hop, or why the line
+    /// has no such rate. `None` without engines.
+    pub(super) fn line_ratio(
+        &self,
+        channel: &Channel<'_>,
+        path: &LobattoGoldenRate,
+        beta: f64,
+        cost: &mut Cost,
+    ) -> Option<Result<LineRatio, SiError>> {
+        let is_normal = is_normal(1.0 - path.orbit.tau() / beta);
+        let hop = path.orbit.hop();
+        self.on_line_to(hop, &channel.kind.masses, beta, cost, |line| {
+            line.ratio(beta, path.orbit.action(), is_normal)
+        })
+    }
+
+    /// The exact rate of two atoms on engines with a constant coupling, without the units of the
+    /// row: `ln` of it and its error. `None` for another molecule, or when the line has none.
+    pub(super) fn exact_of_bond(
+        &self,
+        beta: f64,
+        coupling: f64,
+        cost: &mut Cost,
+    ) -> Option<[f64; 2]> {
+        let engines = self.engines.as_ref()?;
+        if self.modes() != 1 || engines.coupling.is_some() {
+            return None;
+        }
+        let exact = self
+            .on_line_to(&self.crossing, &self.masses_amu, beta, cost, |line| {
+                line.exact(beta)
+            })?
+            .ok()?;
+        let turned = self.turned(&self.crossing, &coordinate_masses(&self.masses_amu));
+        let log = exact.log_rate + 2.0 * ln_certified(coupling.abs()) + turned.ok()?;
+        Some([log, exact.error + ROTATION])
+    }
+
+    /// What `of` finds on the line from the minimum to a hop. The engines are asked once for it.
+    fn on_line_to<T>(
+        &self,
+        hop: &[f64],
+        masses_amu: &[f64],
+        beta: f64,
+        cost: &mut Cost,
+        of: impl FnOnce(&EngineLine) -> Result<T, SiError>,
+    ) -> Option<Result<T, SiError>> {
+        let engines = self.engines.as_ref()?;
+        let masses = coordinate_masses(masses_amu);
+        let mut hop = hop.to_vec();
+        rgmin::align_rigid(&mut hop, &self.minimum, Some(masses_amu), [false; 3]);
+        let mut lines = engines.lines.borrow_mut();
+        if !lines.iter().any(|line| line.serves(&hop, beta)) {
+            let line = EngineLine::sample(engines, &self.minimum, &masses, &hop, beta, cost);
+            lines.push(KnownLine {
+                hop: hop.clone(),
+                line,
+            });
+        }
+        let known = lines.iter().find(|line| line.serves(&hop, beta))?;
+        Some(known.line.as_ref().map_err(Clone::clone).and_then(of))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A polynomial is its own interpolation, also in its derivatives.
+    #[test]
+    fn a_sampled_state_has_the_values_between_its_steps() {
+        let state = Polynomial::in_one_coordinate(&[0.1, -0.2, 0.3, 0.05, -0.02, 0.01]);
+        let step = 0.25;
+        let values: Vec<[f64; 2]> = (0..9)
+            .map(|i| state.along(-1.0 + f64::from(i) * step))
+            .map(|[energy, slope, _]| [energy, slope])
+            .collect();
+        let sampled = Sampled::new(-1.0, step, &values, true);
+        for x in [-1.0, -0.9, -0.31, 0.0, 0.62, 1.0] {
+            for (found, expected) in sampled.along(x).into_iter().zip(state.along(x)) {
+                assert!((found - expected).abs() < 1e-12, "{x}: {found} {expected}");
+            }
+        }
+        // The state goes on without a step, and a reactant closes on both sides.
+        for (end, out) in [(-1.0, -1e-7), (1.0, 1e-7)] {
+            let [energy, slope, bend] = sampled.along(end + out);
+            assert!((energy - state.along(end)[0]).abs() < 1e-6);
+            assert!(slope * out >= 0.0 && bend > 0.0, "{end}: {slope} {bend}");
+        }
+    }
+}

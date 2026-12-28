@@ -1656,7 +1656,12 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         &path,
         [gaussian.log_kappa + low - coarse_gaussian, bar.total()],
     );
-    hvps += OwnOrbit::PRODUCTS;
+    // The energy where the orbit turns, then a product and an energy at each node.
+    forces += 1;
+    if own.is_ok() {
+        forces += OwnOrbit::PRODUCTS;
+        hvps += OwnOrbit::PRODUCTS;
+    }
     Ok(BendRate {
         log_kappa,
         bar,

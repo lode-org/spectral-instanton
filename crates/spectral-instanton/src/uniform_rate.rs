@@ -514,7 +514,7 @@ pub(crate) fn crossover_beta_of<P: Pes>(
 }
 
 impl OwnOrbit {
-    /// Hessian products that [`OwnOrbit::with_rate`] takes.
+    /// Hessian products that [`OwnOrbit::with_rate`] takes, each with an energy.
     pub(crate) const PRODUCTS: u64 = CURVATURE_NODES as u64;
 
     /// Read the orbit behind a returned plain rate. It needs a few products

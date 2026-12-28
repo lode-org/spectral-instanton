@@ -66,15 +66,20 @@ fn uniform_argument(decay: f64) -> f64 {
 }
 
 /// Whether a barrier of the reactant is near enough to the crossing to change its paths.
-pub(super) fn beside_barrier(wells: &[CrossingLines<'_>]) -> bool {
+pub(super) fn beside_barrier<'a>(wells: impl IntoIterator<Item = &'a CrossingLines<'a>>) -> bool {
     wells
-        .iter()
+        .into_iter()
         .any(|well| well.is_behind_barrier() || well.bend_at_crossing() < 0.0)
 }
 
-/// The integral over the energy, divided by its value by steepest descent, for all wells of one
-/// crossing. `None` when the lines have no path at this temperature.
-pub(super) fn integral_over_leading(wells: &[CrossingLines<'_>], beta: f64) -> Option<f64> {
+/// The integral over the energy, divided by its value by steepest descent, for the `counted` wells
+/// of one crossing. The other ones only share the energies with them. `None` when the lines have no
+/// path at this temperature.
+pub(super) fn integral_over_leading(
+    wells: &[CrossingLines<'_>],
+    counted: &[bool],
+    beta: f64,
+) -> Option<f64> {
     let top = wells.first()?.top;
     let crossing = Integral {
         wells,
@@ -83,7 +88,7 @@ pub(super) fn integral_over_leading(wells: &[CrossingLines<'_>], beta: f64) -> O
         single: wells.iter().all(CrossingLines::is_behind_barrier),
     };
     let (mut leading, mut points) = (Vec::new(), Vec::new());
-    for well in wells {
+    for (well, _) in wells.iter().zip(counted).filter(|(_, counted)| **counted) {
         crossing.below(well, &mut leading, &mut points)?;
         crossing.above(well, &mut points)?;
     }
@@ -100,6 +105,31 @@ pub(super) fn integral_over_leading(wells: &[CrossingLines<'_>], beta: f64) -> O
         .collect();
     let ratio = exp_certified(log_sum(&parts) - log_sum(&leading));
     ratio.is_finite().then_some(ratio)
+}
+
+/// `ln` of the integral over the energy for one well, over the classical rate through the crossing.
+/// It needs no path at this temperature. `None` where the lines have no path at some energy.
+pub(super) fn ln_over_classical(
+    wells: &[CrossingLines<'_>],
+    well: usize,
+    beta: f64,
+) -> Option<f64> {
+    let crossing = Integral {
+        wells,
+        beta,
+        top: wells.first()?.top,
+        single: wells.iter().all(CrossingLines::is_behind_barrier),
+    };
+    let mut points = Vec::new();
+    crossing.below(&wells[well], &mut Vec::new(), &mut points)?;
+    crossing.above(&wells[well], &mut points)?;
+    let shared = |(energy, log): (Option<f64>, f64)| {
+        log - energy.map_or(0.0, |energy| crossing.ln_shared(energy))
+    };
+    let parts: Vec<f64> = points.into_iter().map(shared).collect();
+    // The classical path passes the crossing twice at every energy above it.
+    let log = log_sum(&parts) - ln_certified(2.0 * (PI / beta).sqrt());
+    log.is_finite().then_some(log)
 }
 
 /// An energy between the wells and `ln` of its part of the integral without the factor

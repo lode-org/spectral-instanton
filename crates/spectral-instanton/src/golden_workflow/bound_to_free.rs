@@ -49,6 +49,9 @@ pub(super) struct BoundToFree<'a> {
     pub minima: [f64; 2],
     /// Energy of the highest crossing.
     pub crossing: f64,
+    /// Region in which the product is taken as it is. It goes on as its tangents outside, and
+    /// everywhere as it is with `None`.
+    pub product_within: Option<[f64; 2]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,21 +73,25 @@ impl BoundToFree<'_> {
     /// zero to rounding.
     pub fn log_rate(&self, beta: f64) -> Result<ExactRate, SiError> {
         let (degree, leading) = self.reactant.leading();
-        if degree == 0 || degree % 2 == 1 || leading <= 0.0 {
+        // On a line only the part up to the walls counts, and `wall` checks it.
+        let bound = degree > 0 && degree % 2 == 0 && leading > 0.0;
+        if self.product_within.is_none() && !bound {
             return Err(SiError::value(
                 "the exact rate needs a reactant that is bound on both sides",
             ));
         }
-        let (degree, leading) = self.product.leading();
-        if degree % 2 == 0 {
-            return Err(SiError::value(if degree > 0 && leading > 0.0 {
-                "the product is bound in one coordinate. Its levels are separate, and the golden \
-                 rule has no rate without a continuum"
-            } else {
-                "the exact rate needs a product that is closed on one side"
-            }));
-        }
-        let open = -leading.signum();
+        let open = match self.product_within {
+            None => self.open_side()?,
+            Some([first, last]) => {
+                let [below, above] = [first, last].map(|end| self.product.along(end)[1]);
+                if !(below * above > 0.0) {
+                    return Err(SiError::value(
+                        "the exact rate needs a product that is closed on one side",
+                    ));
+                }
+                -below.signum()
+            }
+        };
         let coarse = self.with_width(beta, open, 1.0)?;
         let fine = self.with_width(beta, open, 1.25)?;
         let error = (fine.log_rate - coarse.log_rate).abs() + fine.error;
@@ -97,39 +104,82 @@ impl BoundToFree<'_> {
         Ok(ExactRate { error, ..fine })
     }
 
-    fn momentum(&self, state: &Polynomial, energy: f64, x: f64) -> f64 {
-        (2.0 * self.mass * (state.energy(&[x]) - energy).abs()).sqrt()
+    /// The side on which the polynomial of the product falls for ever.
+    fn open_side(&self) -> Result<f64, SiError> {
+        let (degree, leading) = self.product.leading();
+        if degree % 2 == 0 {
+            return Err(SiError::value(if degree > 0 && leading > 0.0 {
+                "the product is bound in one coordinate. Its levels are separate, and the golden \
+                 rule has no rate without a continuum"
+            } else {
+                "the exact rate needs a product that is closed on one side"
+            }));
+        }
+        Ok(-leading.signum())
+    }
+
+    /// Energy of the product and its two derivatives.
+    fn product_along(&self, x: f64) -> [f64; 3] {
+        let end = self
+            .product_within
+            .map_or(x, |[first, last]| x.clamp(first, last));
+        let [value, slope, curvature] = self.product.along(end);
+        if x == end {
+            [value, slope, curvature]
+        } else {
+            [value + slope * (x - end), slope, 0.0]
+        }
+    }
+
+    fn product_energy(&self, x: f64) -> f64 {
+        match self.product_within {
+            None => self.product.energy(&[x]),
+            Some([first, last]) if (first..=last).contains(&x) => self.product.energy(&[x]),
+            Some(_) => self.product_along(x)[0],
+        }
+    }
+
+    /// Size of the momentum at `energy` on a surface with the energy `surface`.
+    fn momentum(&self, surface: f64, energy: f64) -> f64 {
+        (2.0 * self.mass * (surface - energy).abs()).sqrt()
     }
 
     /// Where the functions of the reactant up to `energy` have decayed on the side `sign`.
-    fn wall(&self, energy: f64, sign: f64) -> f64 {
+    fn wall(&self, energy: f64, sign: f64) -> Result<f64, SiError> {
         let minimum = self.minima[usize::from(sign > 0.0)];
-        let step = 0.01 / self.momentum(self.reactant, energy, minimum);
+        let reactant = |x: f64| self.reactant.energy(&[x]);
+        let step = 0.01 / self.momentum(reactant(minimum), energy);
         let (mut x, mut decay) = (minimum, 0.0);
         while decay < DECAYED {
             // The step grows with the distance, since a well can be far wider than its waves.
             let step = step.max(1e-3 * (x - minimum).abs());
             x += sign * step;
-            decay = if self.reactant.energy(&[x]) > energy {
-                decay + step * self.momentum(self.reactant, energy, x)
+            decay = if reactant(x) > energy {
+                decay + step * self.momentum(reactant(x), energy)
             } else {
                 0.0
             };
+            if !reactant(x).is_finite() {
+                return Err(SiError::value(
+                    "the exact rate needs a reactant that is bound on both sides",
+                ));
+            }
         }
-        x
+        Ok(x)
     }
 
     fn grid(&self, highest: f64, finer: f64) -> Result<Grid, SiError> {
-        let [first, last] = [-1.0, 1.0].map(|sign| self.wall(highest, sign));
+        let (first, last) = (self.wall(highest, -1.0)?, self.wall(highest, 1.0)?);
         let samples = 2_000;
-        let fastest = |state: &Polynomial| {
+        let reactant = |x: f64| self.reactant.energy(&[x]);
+        let fastest = |state: &dyn Fn(f64) -> f64| {
             (0..=samples)
                 .map(|i| first + (last - first) * i as f64 / samples as f64)
-                .filter(|x| self.reactant.energy(&[*x]) < highest && state.energy(&[*x]) < highest)
-                .map(|x| self.momentum(state, highest, x))
+                .filter(|x| reactant(*x) < highest && state(*x) < highest)
+                .map(|x| self.momentum(state(x), highest))
                 .fold(0.0, f64::max)
         };
-        let fastest = fastest(self.reactant) + fastest(self.product);
+        let fastest = fastest(&reactant) + fastest(&|x| self.product_energy(x));
         let step = 2.0 * PI * BANDWIDTH / (finer * fastest);
         let points = ((last - first) / step).ceil() + 1.0;
         if !(points <= MOST_POINTS as f64) {
@@ -174,7 +224,7 @@ impl BoundToFree<'_> {
         } else {
             (edges[1], edges[0])
         };
-        let gap = |x: f64| 2.0 * self.mass * (self.product.energy(&[x]) - energy);
+        let gap = |x: f64| 2.0 * self.mass * (self.product_energy(x) - energy);
         let fastest = (0..n)
             .map(|i| (-gap(grid.at(i))).max(0.0).sqrt())
             .fold(1.0 / (grid.step * n as f64), f64::max);
@@ -235,7 +285,7 @@ impl BoundToFree<'_> {
     /// `A` of the wave `A w sin(int w^-2 dx)` with the value `wave` and the slope `slope`, or
     /// `None` where the wave number still changes too fast.
     fn amplitude(&self, energy: f64, x: f64, wave: f64, slope: f64) -> Option<f64> {
-        let [value, first, second] = self.product.along(x);
+        let [value, first, second] = self.product_along(x);
         let square = 2.0 * self.mass * (energy - value);
         let [first, second] = [first, second].map(|part| -2.0 * self.mass * part);
         let smooth = second.abs() / square.powi(2) + first * first / square.powi(3);
@@ -331,6 +381,7 @@ mod tests {
                 mass: MASS,
                 minima: [0.0; 2],
                 crossing: 0.035,
+                product_within: None,
             };
             for (beta, expected) in REFERENCE {
                 let got = model.log_rate(beta).unwrap();
@@ -345,6 +396,30 @@ mod tests {
         }
     }
 
+    /// The product far from the reactant only has to be a continuum.
+    #[test]
+    fn the_product_outside_the_reactant_does_not_change_the_rate() {
+        let (reactant, coupling) = (polynomial(&[0.0, 0.0, 0.17]), polynomial(&[2e-4]));
+        let line = polynomial(&[0.0575, -0.06]);
+        // Bound far away, at 6 bohr.
+        let bound = polynomial(&[0.0575, -0.06, 0.0, 0.0, 6.9e-5]);
+        let model = |product, product_within| BoundToFree {
+            reactant: &reactant,
+            product,
+            coupling: &coupling,
+            mass: MASS,
+            minima: [0.0; 2],
+            crossing: 0.035,
+            product_within,
+        };
+        let expected = model(&line, None).log_rate(1000.0).unwrap().log_rate;
+        assert!(model(&bound, None).log_rate(1000.0).is_err());
+        for (product, close) in [(&line, 1e-9), (&bound, 1e-2)] {
+            let got = model(product, Some([-1.0, 1.5])).log_rate(1000.0).unwrap();
+            assert!((got.log_rate - expected).abs() < close, "{}", got.log_rate);
+        }
+    }
+
     #[test]
     fn a_state_without_a_continuum_has_no_exact_rate() {
         let (well, line) = (polynomial(&[0.0, 0.0, 0.1]), polynomial(&[0.05, -0.06]));
@@ -356,6 +431,7 @@ mod tests {
             mass: MASS,
             minima: [0.0; 2],
             crossing: 0.03,
+            product_within: None,
         };
         let refusal = |model: BoundToFree<'_>| model.log_rate(1000.0).unwrap_err().to_string();
         assert!(refusal(model(&well, &well)).contains("continuum"));

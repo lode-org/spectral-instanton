@@ -26,18 +26,25 @@
 use crate::cbe::saddle_modes;
 use crate::chirp::ChirpMap;
 use crate::cold::{
-    cold_ln_kappa_with_options, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
+    found_or_on_the_surface, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
     ColdSystem,
 };
+use crate::crossover_orbits::Ladder;
 use crate::error::SiError;
 use crate::goswami_factor::orbit_moments;
 use crate::pes::{Pes, Phase};
+use crate::sector_det::SectorOptions;
 use crate::soft_mode::ln_erfcx;
 use crate::step_error::Orbit;
 use crate::spectral::PI;
 use crate::uniform_crossover::{erfcx_gap, regular_csc, UniformRefusal};
 use crate::CertifyOptions;
 use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, repro_sum, sinpi_certified};
+
+mod energies;
+mod outside;
+pub(crate) use energies::{Energies, Reach, Threshold, UNTOUCHED};
+pub(crate) use outside::Outside;
 
 /// Distances `β/β_c - 1` of the orbits behind the values next to the
 /// crossover. Orbits closer in have an action gap below one: they see only the
@@ -85,6 +92,10 @@ pub struct OwnOrbit {
     pub ln_kappa: f64,
     /// Numerical bar of `ln_kappa`.
     pub bar: f64,
+    /// Part of `bar` for the tolerance of the orbit search. The orbit is much
+    /// closer than that, and what is left is alike in neighbouring orbits. The
+    /// rest, which has the noise of the surface, is not.
+    tolerance: f64,
     /// Action of the path resting at the saddle minus that of the orbit.
     pub action_gap: f64,
     /// `ln A`.
@@ -120,7 +131,10 @@ pub struct CrossoverBar {
     /// open below the crossover: the distance from the rate that has it, or its
     /// size `h²/4A` where the value has it.
     pub zero_point_push: f64,
-    /// Numerical bar of the orbit or orbits.
+    /// What the numerical errors of the orbits make of the rate. The orbits share
+    /// the tolerance of their search. The rest counts as independent of each
+    /// other, and the fit through a family magnifies it next to the crossover.
+    /// Never below the largest bar of an orbit.
     pub numerical: f64,
 }
 
@@ -178,6 +192,8 @@ pub struct CrossoverFamily {
     pub refused: Vec<(f64, String)>,
     fit: Shape,
     dropped: Vec<Shape>,
+    /// The fit with one orbit moved, [`OwnOrbit::moved`].
+    moved: Vec<Shape>,
     next_order: Vec<f64>,
 }
 
@@ -567,7 +583,53 @@ pub(crate) fn crossover_beta_of<P: Pes>(
     Ok(2.0 * PI / (-lowest).sqrt())
 }
 
+/// Noise of an orbit behind a fit that is worth a second search. For H + CH4 with
+/// noise of 1e-5 hartree/bohr² in the Hessians most orbits have 0.01 to 0.02, and
+/// a second search takes 6 % off in the median. The few with more reach 0.07, and
+/// the fit makes 0.3 of that.
+const LARGE_NOISE: f64 = 3.0e-2;
+
+/// The rate of an orbit behind a fit. Where its noise is large, the search without
+/// interpolated Hessians ends on an orbit with other noise, and the one with the
+/// smaller bar counts.
+fn quieter_rate<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    mut options: ColdOptions<'_>,
+) -> Result<ColdRate, SiError> {
+    let behind_a_fit = SectorOptions {
+        behind_a_fit: true,
+        ..SectorOptions::default()
+    };
+    let mut find = |options: ColdOptions<'_>| {
+        found_or_on_the_surface(
+            pes,
+            system,
+            beta,
+            options,
+            behind_a_fit,
+            crate::orbit_hessians::Missed::Searched,
+            |_, _, _| Ok(()),
+        )
+    };
+    let interpolated = options.curvature == ColdCurvature::Interpolated;
+    let first = find(options.reborrow(true))?;
+    let noisy = first.bar - first.orbit_bar > LARGE_NOISE;
+    if !(noisy && interpolated && first.carried_fallback.is_none()) {
+        return Ok(first);
+    }
+    options.curvature = ColdCurvature::Surface;
+    Ok(match find(options) {
+        Ok(second) if second.bar < first.bar => second,
+        _ => first,
+    })
+}
+
 impl OwnOrbit {
+    /// Hessian products that [`OwnOrbit::with_rate`] takes, each with an energy.
+    pub(crate) const PRODUCTS: u64 = CURVATURE_NODES as u64;
+
     /// Read the orbit behind a returned plain rate. It needs a few products
     /// for the curvature along the path and no new orbit.
     pub fn new<P: Pes>(
@@ -577,16 +639,6 @@ impl OwnOrbit {
         beta_c: f64,
         rate: &ColdRate,
     ) -> Result<Self, SiError> {
-        let ratio = beta / beta_c;
-        let delta = ratio - 1.0;
-        let action_gap = -rate.action;
-        let depth = (rate.b_int - rate.action) / beta;
-        if !(delta > 0.0 && action_gap > 0.0 && depth > 0.0) {
-            return Err(SiError::runtime(
-                "the orbit does not lie below the barrier on the cold side of the crossover",
-            ));
-        }
-        let ln_a = ln_certified(action_gap) + ln_certified(ratio) - 2.0 * ln_certified(delta);
         let map = ChirpMap::from_parts(
             rate.map == ColdMap::Plain,
             rate.theta_star,
@@ -595,10 +647,64 @@ impl OwnOrbit {
             rate.amplitude,
         )?;
         let orbit = Orbit::new(&rate.coeff, rate.k_count, map);
+        let path = [-rate.action, (rate.b_int - rate.action) / beta];
+        Self::read(
+            pes,
+            system,
+            [beta, beta_c],
+            &orbit,
+            path,
+            [rate.log_kappa, rate.bar, rate.orbit_bar],
+        )
+    }
+
+    /// `orbit` with a rate `ln_kappa` that is not its own Gaussian one, such as
+    /// that integrated over a soft mode. The orbit may have any Morse index.
+    pub(crate) fn with_rate<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        [beta, beta_c]: [f64; 2],
+        orbit: &Orbit,
+        [ln_kappa, bar]: [f64; 2],
+    ) -> Result<Self, SiError> {
+        // The orbit rests where it turns, so its energy is the potential there.
+        let turn = orbit.at_mapped(0.0);
+        let got = pes.evaluate(&turn, 1, turn.len(), 0);
+        let depth = system.e_ts
+            - got.energy.first().copied().ok_or_else(|| {
+                SiError::runtime("the surface returned no energy where the orbit turns")
+            })?;
+        let gap = beta * depth - orbit.reduced_action(system.masses, beta)?;
+        Self::read(
+            pes,
+            system,
+            [beta, beta_c],
+            orbit,
+            [gap, depth],
+            [ln_kappa, bar, 0.0],
+        )
+    }
+
+    fn read<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        [beta, beta_c]: [f64; 2],
+        orbit: &Orbit,
+        [action_gap, depth]: [f64; 2],
+        [ln_kappa, bar, tolerance]: [f64; 3],
+    ) -> Result<Self, SiError> {
+        let ratio = beta / beta_c;
+        let delta = ratio - 1.0;
+        if !(delta > 0.0 && action_gap > 0.0 && depth > 0.0) {
+            return Err(SiError::runtime(
+                "the orbit does not lie below the barrier on the cold side of the crossover",
+            ));
+        }
+        let ln_a = ln_certified(action_gap) + ln_certified(ratio) - 2.0 * ln_certified(delta);
         pes.check_orbit(&|angle| orbit.at_mapped(angle))?;
         let mut products = 0;
         pes.set_phase(Phase::Orbit);
-        let path = (rate.coeff.as_slice(), rate.k_count, map);
+        let path = (orbit.coeff.as_slice(), orbit.k_count, orbit.map);
         let moments = orbit_moments(
             pes,
             system.masses,
@@ -623,13 +729,13 @@ impl OwnOrbit {
         });
         let own = Self {
             ratio,
-            ln_kappa: rate.log_kappa,
-            bar: rate.bar,
+            ln_kappa,
+            bar,
+            tolerance,
             action_gap,
             ln_a,
             slope: beta_c * depth / action_gap - (1.0 + ratio) / (ratio * delta),
-            h: (rate.log_kappa - action_gap - 0.5 * (ln_certified(4.0 * PI / ratio) + ln_a))
-                / delta,
+            h: (ln_kappa - action_gap - 0.5 * (ln_certified(4.0 * PI / ratio) + ln_a)) / delta,
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
         };
@@ -657,6 +763,25 @@ impl OwnOrbit {
     /// over, without a step in the temperature. Elsewhere the distance between
     /// the two is a part of the bar.
     pub fn uniform(&self) -> Result<CrossoverRate, SiError> {
+        let mut rate = self.of_this_orbit()?;
+        if let Ok(moved) = self.moved().of_this_orbit() {
+            let change = (moved.ln_kappa - rate.ln_kappa).abs();
+            rate.bar.numerical = self.bar.max(self.tolerance + change);
+        }
+        Ok(rate)
+    }
+
+    /// The orbit with `ln κ` moved by its numerical bar without the tolerance.
+    fn moved(&self) -> Self {
+        let change = self.bar - self.tolerance;
+        Self {
+            ln_kappa: self.ln_kappa + change,
+            h: self.h + change / (self.ratio - 1.0),
+            ..*self
+        }
+    }
+
+    fn of_this_orbit(&self) -> Result<CrossoverRate, SiError> {
         let shape = Shape::alone(self);
         let steady = Shape {
             ln_a: vec![self.ln_a],
@@ -765,17 +890,36 @@ impl CrossoverFamily {
     ) -> Result<Self, SiError> {
         let mut orbits = vec![];
         let mut refused = vec![];
+        let mut ladder = None;
         for delta in family {
             if let Some(orbit) = known.iter().find(|orbit| orbit.ratio == 1.0 + delta) {
                 orbits.push(*orbit);
                 continue;
             }
             let beta = beta_c * (1.0 + delta);
+            let mut first = options();
+            let ladder = ladder.get_or_insert_with(|| {
+                Ladder::takes(pes, &first)
+                    .then(|| Ladder::new(pes, system, beta_c).ok())
+                    .flatten()
+            });
+            // What the ladder refuses is left to the march from the saddle.
+            if let Some(Ok(orbit)) = ladder
+                .as_mut()
+                .map(|ladder| ladder.climb(pes, *delta, first.reborrow(true)))
+            {
+                orbits.push(orbit);
+                continue;
+            }
             let mut solve = |options: ColdOptions<'_>| {
-                let rate = cold_ln_kappa_with_options(pes, system, beta, options)?;
-                OwnOrbit::new(pes, system, beta, beta_c, &rate)
+                let tolerance = 0.5 * options.ln_kappa_target;
+                let rate = quieter_rate(pes, system, beta, options)?;
+                let mut orbit = OwnOrbit::new(pes, system, beta, beta_c, &rate)?;
+                // Noise of the forces can leave the orbit further away.
+                orbit.tolerance = orbit.tolerance.min(tolerance);
+                Ok(orbit)
             };
-            let orbit = solve(options()).or_else(|error| {
+            let orbit = solve(first).or_else(|error: SiError| {
                 // The basis of a tighter orbit grows without a limit where the
                 // surface is rough.
                 if error.stays_on_a_tighter_orbit() {
@@ -817,6 +961,13 @@ impl CrossoverFamily {
                 Shape::through(&rest)
             })
             .collect::<Result<_, _>>()?;
+        let moved = (0..orbits.len())
+            .map(|at| {
+                let mut moved = orbits.clone();
+                moved[at] = moved[at].moved();
+                Shape::through(&moved)
+            })
+            .collect::<Result<_, _>>()?;
         let next_order = fit_polynomial(
             1,
             &orbits
@@ -831,6 +982,7 @@ impl CrossoverFamily {
             refused,
             fit,
             dropped,
+            moved,
             next_order,
         })
     }
@@ -865,7 +1017,12 @@ impl CrossoverFamily {
             Ok(rate) => rate,
             Err(error) => return Err(self.stiffened(ratio).err().unwrap_or(error)),
         };
-        let bar = rate.bar.total() - rate.bar.zero_point_push;
+        // Where the integral takes over does not depend on the noise of the fit.
+        let bar = CrossoverBar {
+            numerical: self.largest_bar(),
+            ..rate.bar
+        };
+        let bar = bar.total() - bar.zero_point_push;
         let apart = rate.ln_kappa - self.fit.under_the_integral(ratio, 1.0)?;
         if apart.abs() <= bar {
             return Ok(rate);
@@ -878,6 +1035,7 @@ impl CrossoverFamily {
         let mut blend = self.integrated(ratio)?;
         blend.ln_kappa += kept;
         blend.bar.continuation += kept.abs();
+        blend.bar.numerical = blend.bar.numerical.max(rate.bar.numerical);
         let share = (kept / apart).abs();
         blend.bar.zero_point_push += share * (rate.bar.zero_point_push - blend.bar.zero_point_push);
         Ok(blend)
@@ -912,6 +1070,7 @@ impl CrossoverFamily {
         for shape in &self.dropped {
             orbits = orbits.max(change(shape, 1.0)?);
         }
+        let numerical = self.numerical(|shape| change(shape, 1.0))?;
         // The integral does not cure what the slope of `ln A` leaves open. That
         // keeps a barrier refused that narrows too fast.
         // Without modes across the path `h` is that slope.
@@ -920,7 +1079,7 @@ impl CrossoverFamily {
         barrier.h[0] = barrier.ln_a[1];
         let slope = (barrier.uniform(ratio)? - barrier.flat().uniform(ratio)?).abs();
         let push = self.fit.push(ratio);
-        self.rate(ratio, ln_kappa, flat + classical, orbits, push)
+        self.rate(ratio, ln_kappa, [flat + classical, orbits, numerical], push)
             .checked(flat.max(classical).max(slope))
     }
 
@@ -933,6 +1092,7 @@ impl CrossoverFamily {
         for shape in &self.dropped {
             orbits = orbits.max(change(shape)?);
         }
+        let numerical = self.numerical(change)?;
         let push = if ratio > 1.0 {
             (self.fit.pushed(ratio))
                 .map_or(self.fit.push(ratio), |(other, _)| (other - ln_kappa).abs())
@@ -940,16 +1100,30 @@ impl CrossoverFamily {
         } else {
             0.0
         };
-        self.rate(ratio, ln_kappa, continuation, orbits, push)
+        self.rate(ratio, ln_kappa, [continuation, orbits, numerical], push)
             .checked(continuation)
+    }
+
+    fn largest_bar(&self) -> f64 {
+        self.orbits.iter().map(|o| o.bar).fold(0.0, f64::max)
+    }
+
+    /// What the numerical bars of the orbits make of the rate, from the `change`
+    /// of it with a fit.
+    fn numerical(&self, change: impl Fn(&Shape) -> Result<f64, SiError>) -> Result<f64, SiError> {
+        let mut squares = 0.0;
+        for shape in &self.moved {
+            squares += change(shape)?.powi(2);
+        }
+        let tolerance = self.orbits.iter().map(|o| o.tolerance).fold(0.0, f64::max);
+        Ok(self.largest_bar().max(tolerance + squares.sqrt()))
     }
 
     fn rate(
         &self,
         ratio: f64,
         ln_kappa: f64,
-        continuation: f64,
-        orbits: f64,
+        [continuation, orbits, numerical]: [f64; 3],
         push: f64,
     ) -> CrossoverRate {
         let delta = ratio - 1.0;
@@ -965,7 +1139,7 @@ impl CrossoverFamily {
                 // None above the crossover, all of it where a row has its own
                 // orbit, and no step between them.
                 zero_point_push: push * (delta / FAMILY[0]).clamp(0.0, 1.0),
-                numerical: self.orbits.iter().map(|o| o.bar).fold(0.0, f64::max),
+                numerical,
             },
             zero_point_push: 0.0,
             neighbours_plain: (delta > 0.0).then(|| self.fit.plain(ratio)),

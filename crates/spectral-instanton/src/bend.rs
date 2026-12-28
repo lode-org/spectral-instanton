@@ -51,16 +51,22 @@ use rgmin::continuation::{
 };
 
 use crate::cbe;
-use crate::linalg::dot;
+use crate::carried::invariant_hessian;
 use crate::cbe_ring::{Factor, Sector};
 use crate::cold::{
     cold_ln_kappa_from_uniform, cold_ln_kappa_with_orbit, system_motion, ColdOptions, ColdRate,
 };
 use crate::error::SiError;
 use crate::harmonics;
-use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::linalg::dot;
+use crate::node_hessians::{rigid_motions_are_free, NodeHessians};
+use crate::pes::{
+    BernsteinOrbit, DirectionalProduct, EnclosedProduct, Pes, PesDeriv, Phase, TaylorRefusal,
+};
 use crate::quad::gauss_jacobi_rule;
+use crate::rigid::RigidSymmetry;
 use crate::step_error::Orbit;
+use crate::uniform_rate::OwnOrbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 use rgsafemath_core::{
     acos_certified, atan2_certified, cospi_certified, exp_certified, ln_certified,
@@ -89,6 +95,12 @@ const ESTIMATE_STEP: f64 = 0.7;
 /// Hessians of the whole ring after which [`estimated_shift`] gives up. It took 37
 /// on H + CH4 at 100 K, and 264 at 60 K without a result.
 const ESTIMATE_HESSIANS: usize = 50;
+/// Largest Cartesian distance, in bohr, of a ring whose Hessians
+/// [`estimated_shift`] takes over. They move the shift by less than 1e-5.
+const SAME_RING: f64 = 1e-6;
+/// The Hessians of the ring before are used again while they make every step
+/// this much shorter than the last.
+const SHRINKS: f64 = 0.4;
 /// First two points of the Gauss-Laguerre rule of order three. The third one
 /// lies far out, where rings are hard to follow. Without its weight of 0.01 the
 /// estimated integral is too small, by at most 1 % of the Gaussian one.
@@ -158,7 +170,8 @@ pub enum GaussianOrbit {
 #[derive(Clone, Copy, Debug)]
 pub struct BendBar {
     pub gaussian: f64,
-    /// Change under a doubling of the beads.
+    /// Change under a doubling of the beads. Where noise in the forces ended the
+    /// search for a ring, also what its last step changed.
     pub beads: f64,
     /// Change between the two orders of the radial rule.
     pub radial: f64,
@@ -202,6 +215,9 @@ pub struct BendRate {
     pub beads: [usize; 2],
     pub forces: u64,
     pub hvps: u64,
+    /// The straight orbit with the integrated rate on it, as
+    /// [`straight_orbit_over_bend`] gives it at other temperatures.
+    pub(crate) own: Result<OwnOrbit, SiError>,
 }
 
 /// A surface with a count of its calls, which a refused rate does not return.
@@ -222,7 +238,107 @@ impl Counted<'_> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl Pes for Counted<'_> {
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.batch(1, x.len(), 1);
+        self.pes.settled(x)
+    }
+
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.pes.whole_hessian(x)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        self.hvps += (n_points * n_directions) as u64;
+        self.pes
+            .products(points, directions, n_points, n_dof, n_directions)
+    }
+
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        self.pes.redraw_noise(draw)
+    }
+
+    fn measure_again(&mut self) {
+        self.pes.measure_again();
+    }
+
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        self.pes.expect_hessians(points, half)
+    }
+
+    fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
+        self.pes.expect_jumps(jumps);
+    }
+
+    fn noise_is_open(&self) -> bool {
+        self.pes.noise_is_open()
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        self.pes.product_noise()
+    }
+
+    fn charge_noise(&mut self, noise: f64) {
+        self.pes.charge_noise(noise);
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.pes.curvature_without_surface_calls()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        self.pes.values_without_surface_calls()
+    }
+
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<EnclosedProduct, SiError> {
+        self.hvps += 1;
+        self.pes.enclosed_product(x, v)
+    }
+
+    fn taylor_jet(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        order: usize,
+    ) -> Result<Vec<maryada::Interval>, TaylorRefusal> {
+        self.pes.taylor_jet(x, v, order)
+    }
+
+    fn rigid_symmetry(&self, x: &[f64], masses: &[f64]) -> Result<RigidSymmetry, SiError> {
+        self.pes.rigid_symmetry(x, masses)
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.pes.certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(&mut self, orbit: &BernsteinOrbit<'_>) -> Result<f64, SiError> {
+        self.pes.certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        self.pes.coupled_well_mpfr_v0()
+    }
+
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.batch(n_geom, n_dof, deriv);
         self.pes.evaluate(xs, n_geom, n_dof, deriv)
@@ -308,6 +424,8 @@ struct Straight {
     rate: Result<ColdRate, usize>,
     /// Largest vibrational frequency of the saddle.
     stiffest: f64,
+    /// `β` of the crossover.
+    beta_c: f64,
     forces: u64,
     hvps: u64,
 }
@@ -322,6 +440,7 @@ impl Straight {
         let saddle =
             cbe::saddle_modes(&mut pes, system.x_ts, system.masses, system_motion(system)?)?;
         let stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v)).sqrt();
+        let lowest = saddle.values.iter().fold(0.0_f64, |a, v| a.min(*v));
         let mut orbit = None;
         let rate = cold_ln_kappa_with_orbit(
             &mut pes,
@@ -343,14 +462,84 @@ impl Straight {
             orbit,
             rate,
             stiffest,
+            beta_c: 2.0 * PI / (-lowest).sqrt(),
             forces: pes.forces,
             hvps: pes.hvps,
         })
     }
 
+    /// Distinct beads of the coarse ring.
+    fn beads(&self, beta: f64, settings: &BendSettings) -> usize {
+        let mut n = settings.minimum_beads.max(8).next_power_of_two();
+        while beta * self.stiffest > settings.stiffest_step * (2 * n) as f64 {
+            n *= 2;
+        }
+        n
+    }
+
     fn index(&self) -> usize {
         self.rate.as_ref().map_or_else(|index| *index, |_| 1)
     }
+}
+
+/// Largest Newton step in bohr of a ring that is stationary.
+pub(crate) const STATIONARY: f64 = 1e-9;
+/// Largest step in bohr at which noise can end the search for a ring.
+const NOISE: f64 = 1e-5;
+/// Steps that have to get nowhere for that.
+const NOISE_STEPS: usize = 3;
+
+/// The last steps that a search for a stationary ring has taken.
+///
+/// Noise in the forces of a surface stops the descent above rounding. A step
+/// then corrects the noise of the one before it, so that several of them add up
+/// to no more than one, and they do not shrink. The steps of a ring that still
+/// moves add up, also where they shrink slowly or not at all for a while. Steps
+/// of an old factor can have changing signs, but shrink fast.
+#[derive(Default)]
+pub(crate) struct Steps {
+    taken: Vec<Vec<f64>>,
+}
+
+impl Steps {
+    /// Whether noise ends the search with `step`, of which `largest` is the
+    /// largest component in bohr.
+    pub(crate) fn end_in_noise(&mut self, step: Vec<f64>, largest: f64) -> bool {
+        if !(largest < NOISE) {
+            self.taken.clear();
+            return false;
+        }
+        if self.taken.len() == NOISE_STEPS {
+            self.taken.remove(0);
+        }
+        let length = dot(&step, &step);
+        self.taken.push(step);
+        let mut sum = vec![0.0; self.taken[0].len()];
+        let mut longest = 0.0_f64;
+        for step in &self.taken {
+            longest = longest.max(dot(step, step));
+            sum.iter_mut().zip(step).for_each(|(s, v)| *s += v);
+        }
+        self.taken.len() == NOISE_STEPS && dot(&sum, &sum) <= longest && 4.0 * length > longest
+    }
+
+    /// `ring`, where the search ended, as it was before its last step. That step
+    /// also moved the multiplier of a constraint by `multiplier`.
+    pub(crate) fn unsettled(mut self, ring: &[f64], multiplier: f64) -> Unsettled {
+        let step = self.taken.pop().unwrap_or_else(|| vec![0.0; ring.len()]);
+        Unsettled {
+            ring: ring.to_vec(),
+            before: ring.iter().zip(&step).map(|(y, s)| y - s).collect(),
+            multiplier,
+        }
+    }
+}
+
+/// A ring at which noise ended the search, and how its last step changed it.
+pub(crate) struct Unsettled {
+    ring: Vec<f64>,
+    pub(crate) before: Vec<f64>,
+    pub(crate) multiplier: f64,
 }
 
 /// A ring that is even in imaginary time, stored as its `n` distinct beads at
@@ -370,6 +559,31 @@ pub(crate) struct Ring<'p, P: Pes> {
     pub(crate) hvps: u64,
     /// No Hessian is taken once `hvps` has reached this.
     most_hvps: u64,
+    /// Set for a ring that saves calls where its result needs no more digits.
+    thrift: Option<Thrift>,
+    /// Stationary rings at which noise ended the search. Each is weighed more
+    /// than once, with other searches in between.
+    pub(crate) at_rest: Vec<Unsettled>,
+    /// The last ring held at a bend or an angle at which noise ended the search.
+    /// It is weighed before the next search.
+    pub(crate) unsettled: Option<Unsettled>,
+    /// Largest change of the logarithm of a weight by a last step.
+    pub(crate) noise: f64,
+}
+
+/// What a ring keeps to save calls of the surface.
+struct Thrift {
+    /// Whether the rigid motions of each bead take what the gradient says.
+    free: bool,
+    /// Cartesian ring of the last gradient, and that gradient.
+    slope: (Vec<f64>, Vec<f64>),
+    /// Cartesian ring of the last Hessians, and these.
+    bend: (Vec<f64>, Vec<Vec<f64>>),
+}
+
+/// Whether no component of two rings differs by more than [`SAME_RING`].
+fn same_ring(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= SAME_RING)
 }
 
 /// The straight ring, the fixed gauge slice through it and the bend plane.
@@ -464,6 +678,10 @@ impl<'p, P: Pes> Ring<'p, P> {
             forces: 0,
             hvps: 0,
             most_hvps: u64::MAX,
+            thrift: None,
+            at_rest: Vec::new(),
+            unsettled: None,
+            noise: 0.0,
         }
     }
 
@@ -499,11 +717,15 @@ impl<'p, P: Pes> Ring<'p, P> {
     /// Action of the full ring, and the gradient of half of it over `β_N`.
     pub(crate) fn gradient(&mut self, y: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         let (n, d) = (self.n, self.d);
-        let out = self.pes.try_evaluate(&self.cartesian(y), n, d, 1)?;
+        let x = self.cartesian(y);
+        let out = self.pes.try_evaluate(&x, n, d, 1)?;
         self.forces += n as u64;
         let mut g = out
             .gradient
             .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
+        if let Some(thrift) = &mut self.thrift {
+            thrift.slope = (x, g.clone());
+        }
         let mut springs = 0.0;
         for j in 0..n {
             let (before, after) = self.neighbours(j);
@@ -537,6 +759,11 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Mass-weighted Hessians at `n` Cartesian points.
     pub(crate) fn hessians(&mut self, x: &[f64], n: usize) -> Result<Vec<Vec<f64>>, SiError> {
+        if let Some(thrift) = &self.thrift {
+            if same_ring(&thrift.bend.0, x) {
+                return Ok(thrift.bend.1.clone());
+            }
+        }
         if self.hvps >= self.most_hvps {
             // Not a runtime error, after which a branch would try shorter steps.
             return Err(SiError::value(
@@ -544,6 +771,23 @@ impl<'p, P: Pes> Ring<'p, P> {
             ));
         }
         let d = self.d;
+        if let Some(thrift) = &mut self.thrift {
+            if thrift.free && same_ring(&thrift.slope.0, x) {
+                let mut products = 0;
+                let hessians = (x.chunks_exact(d).zip(thrift.slope.1.chunks_exact(d)))
+                    .map(|(x, g)| {
+                        let mut block = invariant_hessian(self.pes, x, g, &mut products)?;
+                        for (ab, value) in block.iter_mut().enumerate() {
+                            *value /= self.root[ab / d] * self.root[ab % d];
+                        }
+                        Ok(block)
+                    })
+                    .collect::<Result<Vec<_>, SiError>>()?;
+                self.hvps += products;
+                thrift.bend = (x.to_vec(), hessians.clone());
+                return Ok(hessians);
+            }
+        }
         let mut directions = vec![0.0; d * n * d];
         for a in 0..d {
             for j in 0..n {
@@ -552,7 +796,7 @@ impl<'p, P: Pes> Ring<'p, P> {
         }
         let columns = self.pes.products(x, &directions, n, d, d)?;
         self.hvps += (n * d) as u64;
-        Ok((0..n)
+        let hessians: Vec<Vec<f64>> = (0..n)
             .map(|j| {
                 let mut block = vec![0.0; d * d];
                 for a in 0..d {
@@ -564,7 +808,11 @@ impl<'p, P: Pes> Ring<'p, P> {
                 }
                 block
             })
-            .collect())
+            .collect();
+        if let Some(thrift) = &mut self.thrift {
+            thrift.bend = (x.to_vec(), hessians.clone());
+        }
+        Ok(hessians)
     }
 
     pub(crate) fn surface(&mut self) -> &mut P {
@@ -620,21 +868,49 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Stationary ring near `y`.
     pub(crate) fn relax(&mut self, mut y: Vec<f64>) -> Result<Vec<f64>, SiError> {
+        self.unsettled = None;
+        let settled = if self.thrift.is_some() {
+            1e-7
+        } else {
+            STATIONARY
+        };
+        let mut factored: Option<(Sector, Factor)> = None;
+        let mut before = f64::INFINITY;
+        let mut steps = Steps::default();
         for _ in 0..40 {
             let (_, g) = self.gradient(&y)?;
-            let rigid = orthonormal(&self.generators(&y), RIGID)?;
-            let blocks = self.blocks(&y)?;
-            let sector = self.sector(&blocks, -1.0, &rigid, RIGID);
             let rhs: Vec<f64> = g.iter().map(|v| -v).collect();
-            let (step, _) = sector.solve(&sector.factor()?, &rhs, &[0.0; RIGID]);
+            let again = factored.take().and_then(|(sector, factor)| {
+                let (step, _) = sector.solve(&factor, &rhs, &[0.0; RIGID]);
+                (self.largest(&step) < SHRINKS * before).then_some((sector, factor, step))
+            });
+            let (sector, factor, step) = match again {
+                Some(again) => again,
+                None => {
+                    let rigid = orthonormal(&self.generators(&y), RIGID)?;
+                    let blocks = self.blocks(&y)?;
+                    let sector = self.sector(&blocks, -1.0, &rigid, RIGID);
+                    let factor = sector.factor()?;
+                    let (step, _) = sector.solve(&factor, &rhs, &[0.0; RIGID]);
+                    (sector, factor, step)
+                }
+            };
             let largest = self.largest(&step);
             let scale = (0.1 / largest).min(1.0);
             for (v, s) in y.iter_mut().zip(&step) {
                 *v += scale * s;
             }
-            if largest < 1e-9 {
+            if largest < settled {
                 return Ok(y);
             }
+            if steps.end_in_noise(step, largest) {
+                self.at_rest.push(steps.unsettled(&y, 0.0));
+                return Ok(y);
+            }
+            if self.thrift.is_some() && scale == 1.0 {
+                factored = Some((sector, factor));
+            }
+            before = largest;
         }
         Err(SiError::runtime(
             "the ring polymer did not become stationary",
@@ -652,9 +928,33 @@ impl<'p, P: Pes> Ring<'p, P> {
         bend_of(&self.sector(&blocks, -1.0, rigid, rigid.len() / y.len()))
     }
 
+    /// The ring `y` before the last step of its search, where noise ended it, and
+    /// what that step changed in its multiplier.
+    pub(crate) fn before_last_step(&self, y: &[f64]) -> Option<(Vec<f64>, f64)> {
+        self.unsettled
+            .iter()
+            .chain(self.at_rest.iter().rev())
+            .find(|found| found.ring == y)
+            .map(|found| (found.before.clone(), found.multiplier))
+    }
+
     /// The bend is held at its value when `held`, and is one of the Gaussian
     /// modes otherwise.
+    ///
+    /// Where noise ended the search for `y`, `noise` takes in what its last step
+    /// changed.
     fn weight(&mut self, y: &[f64], frame: &Frame, held: bool) -> Result<Weight, SiError> {
+        let weight = self.weight_of(y, frame, held)?;
+        if let Some((before, _)) = self.before_last_step(y) {
+            let kept = self.kept.take();
+            let change = self.weight_of(&before, frame, held)?.over(&weight).abs();
+            self.noise = self.noise.max(change);
+            self.kept = kept;
+        }
+        Ok(weight)
+    }
+
+    fn weight_of(&mut self, y: &[f64], frame: &Frame, held: bool) -> Result<Weight, SiError> {
         if self.n == 1 {
             return self.weight_at_rest(y, frame);
         }
@@ -779,6 +1079,7 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Stationary ring near `y` in the slice of `frame`, with a free bend.
     fn release(&mut self, frame: &Frame, mut y: Vec<f64>) -> Result<Vec<f64>, SiError> {
+        let mut steps = Steps::default();
         for _ in 0..40 {
             let (_, g) = self.gradient(&y)?;
             let shift: Vec<f64> = y.iter().zip(&frame.y).map(|(a, b)| b - a).collect();
@@ -795,7 +1096,11 @@ impl<'p, P: Pes> Ring<'p, P> {
             for (v, s) in y.iter_mut().zip(&step) {
                 *v += scale * s;
             }
-            if largest < 1e-9 {
+            if largest < STATIONARY {
+                return Ok(y);
+            }
+            if steps.end_in_noise(step, largest) {
+                self.at_rest.push(steps.unsettled(&y, 0.0));
                 return Ok(y);
             }
         }
@@ -822,6 +1127,7 @@ impl<'p, P: Pes> Ring<'p, P> {
         let mut factored = self.kept.take();
         let mut fresh = false;
         let mut before = f64::INFINITY;
+        let mut steps = Steps::default();
         for _ in 0..40 {
             let (_, g) = self.gradient(&y)?;
             let shift: Vec<f64> = y.iter().zip(&frame.y).map(|(a, b)| a - b).collect();
@@ -856,7 +1162,11 @@ impl<'p, P: Pes> Ring<'p, P> {
             for (v, s) in y.iter_mut().zip(&step) {
                 *v += s;
             }
-            if largest < 1e-7 {
+            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
+            if largest < 1e-7 || noisy {
+                if noisy {
+                    self.unsettled = Some(steps.unsettled(&y, 0.0));
+                }
                 let slope = -2.0 * self.step;
                 self.kept = Some((sector, factor));
                 return Ok((
@@ -883,7 +1193,7 @@ impl<'p, P: Pes> Ring<'p, P> {
 /// symmetry repel each other on cooling, so the pair that falls through zero
 /// stays the lowest one. The pair nearest zero can be another once the bend is
 /// well below zero.
-fn bend_of(sector: &Sector) -> Result<(f64, Vec<f64>), SiError> {
+pub(crate) fn bend_of(sector: &Sector) -> Result<(f64, Vec<f64>), SiError> {
     let factor = sector.factor()?;
     // One negative mode is the unstable motion of the orbit. More of them hold
     // a pair, which a narrow block can miss.
@@ -1285,6 +1595,21 @@ fn require_molecule(system: &ColdSystem<'_>) -> Result<(), SiError> {
     }
 }
 
+/// Whether the Hessians of `system` give every rigid motion what the gradient
+/// says. It takes one product at the saddle.
+fn turns_freely<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    saddle: &cbe::SaddleModes,
+) -> Result<bool, SiError> {
+    if !NodeHessians::turns_freely(pes, system.molecule) {
+        return Ok(false);
+    }
+    let stiffest = (saddle.values.iter()).fold(0.0_f64, |most, value| most.max(value.abs()));
+    let at_rest = vec![0.0; system.masses.len()];
+    rigid_motions_are_free(pes, system.masses, system.x_ts, &at_rest, stiffest)
+}
+
 /// Estimate of the `ln κ` integrated over the bend less the Gaussian one, for a
 /// straight `orbit` of Morse index 1.
 ///
@@ -1303,7 +1628,13 @@ pub(crate) fn estimated_shift<P: Pes>(
     let stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v)).sqrt();
     let n = (0.5 * beta * stiffest / ESTIMATE_STEP).ceil().max(8.0) as usize;
     let mut ring = Ring::new(pes, system, beta, n);
-    ring.most_hvps = (ESTIMATE_HESSIANS * n * ring.d) as u64;
+    let free = turns_freely(ring.pes, system, &saddle)?;
+    ring.most_hvps = (ESTIMATE_HESSIANS * n * (ring.d - if free { RIGID } else { 0 })) as u64;
+    ring.thrift = Some(Thrift {
+        free,
+        slope: Default::default(),
+        bend: Default::default(),
+    });
     let (y, eigenvalue, plane) = straight_ring(&mut ring, orbit)?;
     // The action rises as `curvature r²/2`.
     let curvature = 2.0 * ring.step * eigenvalue;
@@ -1383,7 +1714,7 @@ pub(crate) fn shift_at_rest<P: Pes>(
     }
     // A harmonic bend gives `1/curvature` on every ray.
     let shift = ln_certified(curvature * sum / REST_RAYS.len() as f64);
-    let error = ln_certified(coarse / sum).abs() + beyond / sum;
+    let error = ln_certified(coarse / sum).abs() + beyond / sum + 2.0 * ring.noise;
     if !(shift + error).is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
@@ -1440,12 +1771,18 @@ pub(crate) fn first_order_at_rest<P: Pes>(
         axes.sum::<f64>() / half as f64
     });
     let change = (near - far) * RICHARDSON;
-    if !change.is_finite() {
+    // The logarithm of a prefactor counts as `1/u` here.
+    let noise = 2.0 * (1.0 + RICHARDSON) * ring.noise / FIRST_ORDER_STEPS[0].powi(2);
+    if !(change + noise).is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("first order of the bend at the saddle"),
         });
     }
-    Ok((near + change, change.abs(), [ring.hvps, ring.forces]))
+    Ok((
+        near + change,
+        change.abs() + noise,
+        [ring.hvps, ring.forces],
+    ))
 }
 
 /// Rate at `temperature` integrated over the soft bend of the straight orbit,
@@ -1481,10 +1818,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     }
     let beta = 1.0 / (KB_DEFAULT * temperature);
     let straight = Straight::solve(pes, system, beta)?;
-    let mut n = settings.minimum_beads.max(8).next_power_of_two();
-    while beta * straight.stiffest > settings.stiffest_step * (2 * n) as f64 {
-        n *= 2;
-    }
+    let n = straight.beads(beta, settings);
 
     let mut ring = Ring::new(pes, system, beta, n);
     let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight.orbit)?;
@@ -1496,25 +1830,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     }
     .end(settings.fall)?;
 
-    // `ΔS` at a fixed radius is a constant plus `A cos(3φ − offset)`.
-    let mut harmonic = [0.0; 2];
-    for third in 0..3 {
-        let angle = 2.0 * PI * f64::from(third) / 3.0;
-        let mut ray = Ray {
-            ring: &mut ring,
-            frame: &frame,
-            direction: direction(angle, 0.0),
-        };
-        let mut held = Held::start(&frame);
-        for i in 1..=4 {
-            held = ray.follow(held, 0.15 * end.radius * f64::from(i))?;
-        }
-        let (action, _) = ring.gradient(held.ring())?;
-        let (sine, cosine) = sincospi_certified(2.0 * f64::from(third) / 3.0);
-        harmonic[0] += (action - frame.centre.action) * cosine;
-        harmonic[1] += (action - frame.centre.action) * sine;
-    }
-    let offset = atan2_certified(harmonic[1], harmonic[0]);
+    let offset = threefold_offset(&mut ring, &frame, end.radius)?;
     // The integrand falls fastest and slowest where `cos 3φ` is 1 and -1.
     for angle in [0.0, PI] {
         end = end.slower(
@@ -1583,7 +1899,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     let stationary = bent.as_deref().unwrap_or(&frame.y);
     let coarse_gaussian = ring.gaussian_integral(&frame, stationary)?;
     let seed = bent.as_ref().map(|y| cosines_of(&ring, y));
-    let (mut forces, mut hvps) = (ring.forces, ring.hvps);
+    let (mut forces, mut hvps, mut noise) = (ring.forces, ring.hvps, ring.noise);
 
     let mut fine = Ring::new(pes, system, beta, 2 * n);
     let (y, soft_eigenvalue, plane) = straight_ring(&mut fine, &straight.orbit)?;
@@ -1616,10 +1932,12 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         }
     };
     let fine_gaussian = fine.gaussian_integral(&fine_frame, &stationary)?;
+    noise += fine.noise;
     forces += fine.forces + straight.forces;
     hvps += fine.hvps + straight.hvps;
 
     let straight_index = straight.index();
+    let (path, beta_c) = (straight.orbit, straight.beta_c);
     let mut bent_orbit = None;
     let (gaussian, gaussian_orbit) = match (straight.rate, seed) {
         (Ok(rate), None) => (rate, GaussianOrbit::Straight),
@@ -1647,7 +1965,8 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     let log_kappa = gaussian.log_kappa + coarse - coarse_gaussian + (1.0 + RICHARDSON) * doubling;
     let bar = BendBar {
         gaussian: gaussian.bar,
-        beads: doubling.abs(),
+        // Two weights of each ring count, each at most `1 + RICHARDSON` times.
+        beads: doubling.abs() + 2.0 * (1.0 + RICHARDSON) * noise,
         radial: (high - low).abs(),
         angular: (coarse - high).abs(),
         cut: exp_certified(end.beyond - coarse),
@@ -1657,6 +1976,19 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("rate integrated over the bend"),
         });
+    }
+    let own = OwnOrbit::with_rate(
+        pes,
+        system,
+        [beta, beta_c],
+        &path,
+        [gaussian.log_kappa + low - coarse_gaussian, bar.total()],
+    );
+    // The energy where the orbit turns, then a product and an energy at each node.
+    forces += 1;
+    if own.is_ok() {
+        forces += OwnOrbit::PRODUCTS;
+        hvps += OwnOrbit::PRODUCTS;
     }
     Ok(BendRate {
         log_kappa,
@@ -1669,7 +2001,99 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         beads: [2 * n, 4 * n],
         forces,
         hvps,
+        own,
     })
+}
+
+/// The straight orbit at `beta` with the rate integrated over the bend on it.
+///
+/// The rate is that of the coarse ring along the direction between the bent
+/// orbits, with the smaller radial rule, which takes about a tenth of the calls
+/// of [`bend_integrated_rate`]. What this leaves out changes slowly with the
+/// temperature, so orbits from here belong together with [`BendRate::own`] and
+/// not with [`BendRate::log_kappa`].
+pub(crate) fn straight_orbit_over_bend<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    settings: &BendSettings,
+) -> Result<OwnOrbit, SiError> {
+    require_molecule(system)?;
+    let straight = Straight::solve(pes, system, beta)?;
+    let mut ring = Ring::new(pes, system, beta, straight.beads(beta, settings));
+    let (y, eigenvalue, plane) = straight_ring(&mut ring, &straight.orbit)?;
+    let frame = ring.frame(y, plane)?;
+    let end = Ray {
+        ring: &mut ring,
+        frame: &frame,
+        direction: [1.0, 0.0],
+    }
+    .end(settings.fall)?;
+    let offset = threefold_offset(&mut ring, &frame, end.radius)?;
+    let mut middle = Ray {
+        ring: &mut ring,
+        frame: &frame,
+        direction: direction(0.5 * PI, offset),
+    };
+    let radius = end.slower(middle.end(settings.fall)?).radius;
+    let [integral] = middle.integrate(radius, [settings.radial[0]])?;
+    let (gaussian, bar) = match straight.rate {
+        Ok(rate) => {
+            let about = ring.gaussian_integral(&frame, &frame.y)?;
+            (rate.log_kappa - about, rate.bar)
+        }
+        Err(_) => {
+            let along = direction(PI, offset);
+            let bent = bent_ring(&mut ring, &frame, along, radius, eigenvalue)?;
+            let about = ring.gaussian_integral(&frame, &bent)?;
+            let (coeff, k) = cosines_of(&ring, &bent);
+            let options = ColdOptions::default();
+            let rate = cold_ln_kappa_from_uniform(
+                pes,
+                system,
+                beta,
+                options,
+                &coeff,
+                k,
+                |_, _, _| Ok(()),
+            )?;
+            (rate.log_kappa - about, rate.bar)
+        }
+    };
+    OwnOrbit::with_rate(
+        pes,
+        system,
+        [beta, straight.beta_c],
+        &straight.orbit,
+        [gaussian + integral, bar],
+    )
+}
+
+/// Phase `offset` of `A cos(3φ − offset)`, the change of the action with the
+/// direction of the bend, on a circle inside `radius`.
+fn threefold_offset<P: Pes>(
+    ring: &mut Ring<'_, P>,
+    frame: &Frame,
+    radius: f64,
+) -> Result<f64, SiError> {
+    let mut harmonic = [0.0; 2];
+    for third in 0..3 {
+        let angle = 2.0 * PI * f64::from(third) / 3.0;
+        let mut ray = Ray {
+            ring,
+            frame,
+            direction: direction(angle, 0.0),
+        };
+        let mut held = Held::start(frame);
+        for i in 1..=4 {
+            held = ray.follow(held, 0.15 * radius * f64::from(i))?;
+        }
+        let (action, _) = ring.gradient(held.ring())?;
+        let (sine, cosine) = sincospi_certified(2.0 * f64::from(third) / 3.0);
+        harmonic[0] += (action - frame.centre.action) * cosine;
+        harmonic[1] += (action - frame.centre.action) * sine;
+    }
+    Ok(atan2_certified(harmonic[1], harmonic[0]))
 }
 
 /// Values of an even ring of `n` beads on the ring of `2 n`, by linear
@@ -1690,6 +2114,213 @@ pub(crate) fn refine(values: &[f64], n: usize, width: usize) -> Vec<f64> {
 mod tests {
     use super::*;
     use crate::cbe::{masses, CbePes, CBE_TEST_LOCK};
+    use crate::pes::PesDeriv;
+
+    /// Three atoms with a spring between every two. The first is the one of
+    /// `slope`, the derivative of its energy and the next one, by its stretch.
+    struct Triangle {
+        slope: fn(f64) -> [f64; 2],
+        /// Largest error of a force.
+        noise: f64,
+        calls: u64,
+    }
+
+    const STIFFNESS: f64 = 0.3;
+    const SIDE: f64 = 2.0;
+
+    impl Triangle {
+        /// Both atoms, their unit vector, the length and `slope` of each spring.
+        fn springs(&self, x: &[f64]) -> [(usize, usize, [f64; 3], f64, [f64; 2]); 3] {
+            [(0, 1), (0, 2), (1, 2)].map(|(i, j)| {
+                let gap = [0, 1, 2].map(|k| x[3 * i + k] - x[3 * j + k]);
+                let length = dot(&gap, &gap).sqrt();
+                let u = length - SIDE;
+                let slope = if j == 1 {
+                    (self.slope)(u)
+                } else {
+                    [STIFFNESS * u, STIFFNESS]
+                };
+                (i, j, gap.map(|v| v / length), length, slope)
+            })
+        }
+    }
+
+    impl Pes for Triangle {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, _: u8) -> PesDeriv {
+            let mut gradient = Vec::with_capacity(xs.len());
+            for x in xs.chunks_exact(d) {
+                let mut g = vec![0.0; d];
+                for (i, j, unit, _, [first, _]) in self.springs(x) {
+                    for k in 0..3 {
+                        g[3 * i + k] += first * unit[k];
+                        g[3 * j + k] -= first * unit[k];
+                    }
+                }
+                for v in &mut g {
+                    self.calls += 1;
+                    *v += self.noise * (2.3 * (self.calls as f64).powi(2)).sin();
+                }
+                gradient.extend(g);
+            }
+            PesDeriv {
+                energy: vec![0.0; n],
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut out = vec![0.0; x.len()];
+            for (i, j, unit, length, [first, second]) in self.springs(x) {
+                let w = [0, 1, 2].map(|k| v[3 * i + k] - v[3 * j + k]);
+                let along = dot(&unit, &w);
+                for k in 0..3 {
+                    let pull = second * along * unit[k] + first / length * (w[k] - along * unit[k]);
+                    out[3 * i + k] += pull;
+                    out[3 * j + k] -= pull;
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// Stretch of the first spring at the end of a search that starts at `u`,
+    /// and whether noise ended it.
+    fn stretch_at_rest(surface: &mut Triangle, u: f64) -> Result<(f64, bool), SiError> {
+        let side = SIDE + u;
+        let x = [
+            [0.0; 3],
+            [side, 0.0, 0.0],
+            [0.5 * side, (SIDE * SIDE - 0.25 * side * side).sqrt(), 0.0],
+        ]
+        .concat();
+        let masses = [1837.0; 9];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let mut ring = Ring::new(surface, &system, 1000.0, 4);
+        let start = x.repeat(4).iter().map(|v| v * ring.root[0]).collect();
+        let y = ring.relax(start)?;
+        let x = ring.cartesian(&y);
+        let gap = [0, 1, 2].map(|k| x[k] - x[3 + k]);
+        Ok((
+            dot(&gap, &gap).sqrt() - SIDE,
+            ring.before_last_step(&y).is_some(),
+        ))
+    }
+
+    #[test]
+    fn a_ring_that_still_moves_slowly_is_not_at_rest() {
+        // Every Newton step takes a third of what is left of `u`. The force is
+        // above rounding down to 1e-9 bohr.
+        let flat = |u: f64| [1e11 * u.powi(3), 3e11 * u * u];
+        // The steps have one length, 2e-6 bohr, until `u` is that small.
+        let stalled = |u: f64| {
+            let rise = (u / 2e-6).exp();
+            [STIFFNESS * 2e-6 * (rise - 1.0), STIFFNESS * rise]
+        };
+        for (slope, start) in [(flat as fn(f64) -> [f64; 2], 1e-4), (stalled, 2.4e-5)] {
+            let mut surface = Triangle {
+                slope,
+                noise: 0.0,
+                calls: 0,
+            };
+            let (left, noisy) = stretch_at_rest(&mut surface, start).expect("a ring at rest");
+            assert!(left.abs() < 5e-9 && !noisy, "{start} {left:e} {noisy}");
+        }
+    }
+
+    #[test]
+    fn steps_that_shrink_do_not_end_in_noise() {
+        for ratio in [-0.45_f64, -0.3, 0.3, 0.9, 1.0] {
+            let mut steps = Steps::default();
+            for k in 0..12 {
+                let step = 5e-6 * ratio.powi(k);
+                assert!(!steps.end_in_noise(vec![step], step.abs()), "{ratio} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn noise_in_the_forces_ends_the_search_for_a_ring() {
+        let slope = |u: f64| [STIFFNESS * u, STIFFNESS];
+        for noise in [1e-9, 1e-8, 1e-7] {
+            let mut surface = Triangle {
+                slope,
+                noise,
+                calls: 0,
+            };
+            let (left, noisy) = stretch_at_rest(&mut surface, 0.01).expect("a ring at rest");
+            assert!(left.abs() < 20.0 * noise && noisy, "{noise:e} {left:e}");
+        }
+        // The ring is not known to 1e-5 bohr.
+        let mut surface = Triangle {
+            slope,
+            noise: 1e-4,
+            calls: 0,
+        };
+        assert!(stretch_at_rest(&mut surface, 0.01).is_err());
+    }
+
+    /// The noise that each of two weights counts, of the ring of a noisy search
+    /// or of one that was found before it without noise.
+    fn noise_of_two_weights(of_the_noisy_ring: bool) -> [f64; 2] {
+        let x = [
+            [0.0; 3],
+            [SIDE, 0.0, 0.0],
+            [0.5 * SIDE, 0.75_f64.sqrt() * SIDE, 0.0],
+        ]
+        .concat();
+        let masses = [1837.0; 9];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        // A saddle, unstable along the first spring.
+        let mut surface = Triangle {
+            slope: |u| [-0.1 * u, -0.1],
+            noise: 0.0,
+            calls: 0,
+        };
+        let mut ring = Ring::new(&mut surface, &system, 1000.0, 1);
+        let start: Vec<f64> = x.iter().zip(&ring.root).map(|(x, r)| x * r).collect();
+        let quiet = ring.relax(start.clone()).expect("a saddle");
+        let block = ring.blocks(&quiet).expect("block").remove(0);
+        let (_, vectors) = linalg::eigh(&block, 9).expect("modes");
+        // The two vibrations above the rigid motions.
+        let plane: Vec<f64> = vectors
+            .chunks_exact(9)
+            .flat_map(|row| row[7..].iter().copied())
+            .collect();
+        let frame = ring.frame(quiet.clone(), plane).expect("frame");
+
+        ring.surface().noise = 1e-7;
+        let noisy = ring.relax(start).expect("a saddle");
+        let y = if of_the_noisy_ring { noisy } else { quiet };
+        [true, false].map(|held| {
+            ring.noise = 0.0;
+            ring.weight(&y, &frame, held).expect("weight");
+            ring.noise
+        })
+    }
+
+    #[test]
+    fn the_last_step_of_a_noisy_search_counts_in_every_weight_of_its_ring() {
+        let noise = noise_of_two_weights(true);
+        assert!(noise.iter().all(|noise| *noise > 1e-12), "{noise:?}");
+    }
+
+    #[test]
+    fn the_last_step_of_a_noisy_search_does_not_count_for_another_ring() {
+        assert_eq!(noise_of_two_weights(false), [0.0; 2]);
+    }
 
     #[test]
     fn refining_a_straight_line_keeps_it() {
@@ -1976,6 +2607,36 @@ mod tests {
         let shift = rate.log_kappa - rate.gaussian.log_kappa;
         assert!((shift + 0.1463).abs() < 3e-3, "{shift}");
         assert!(rate.bar.total() < 0.02, "{:?}", rate.bar);
+    }
+
+    /// The light integral differs by what it leaves out, and its orbit not at all.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_light_integral_lies_on_the_same_orbit() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let rate = rate_at_150_kelvin(&mut pes);
+        let own = rate.own.expect("orbit");
+        let (x_ts, masses) = (saddle_of_cbe(), masses());
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: pes.evaluate(&x_ts, 1, 18, 0).energy[0],
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 150.0);
+        let light = straight_orbit_over_bend(&mut pes, &system, beta, &BendSettings::default())
+            .expect("light integral");
+        assert_eq!(light.ratio, own.ratio);
+        assert!((light.action_gap / own.action_gap - 1.0).abs() < 1.0e-9);
+        let miss = light.ln_kappa - own.ln_kappa;
+        assert!(miss.abs() < 0.02, "{miss}");
+        let miss = own.ln_kappa - rate.log_kappa;
+        assert!(miss.abs() < 0.05, "{miss}");
     }
 
     #[test]

@@ -17,14 +17,15 @@ use rgsafemath_core::{exp_certified, gamma, ln_certified, repro_sum, tanh_certif
 use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
-use super::saddle::{newton_step, strain, Left};
+use super::reactant_level::Level;
+use super::saddle::{newton_step, shape, strain, Left, Target, NOISE_FACTOR};
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
     WorkflowConfig, WorkflowReport,
 };
 use crate::cartesian::canonical_minimum;
 use crate::cbe::{saddle_log_2sinh, saddle_modes};
-use crate::line::{self, straighten};
+use crate::line::{self, straighten, MolecularLine, Shape};
 use crate::outward::{add_up, sub_down};
 use crate::pbc::face_distances;
 use crate::spectral::{self, ExternalMotion};
@@ -34,7 +35,7 @@ use crate::{DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, KB_DEFAULT};
 /// CODATA 2018.
 const ATOMIC_UNIT_OF_TIME_S: f64 = 2.418_884_326_585_7e-17;
 /// CODATA 2018.
-const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_20;
+pub(super) const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_20;
 const HARTREE_TO_KCAL_MOL: f64 = 627.509_474;
 
 /// Default of `separation_angstrom`.
@@ -377,30 +378,26 @@ fn all_or_none(key: &str, values: &[(&str, Option<f64>)]) -> Result<bool, SiErro
     )))
 }
 
-/// Put the rate constants of `[rate_constant]` into the report.
+/// Relax the reactants of `[rate_constant]`. `None` where no row has a rate for
+/// them.
 ///
 /// `failure` names a failed surface call, which some surfaces answer with
 /// zeros.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn attach<P: Pes + Send>(
+pub(super) fn solve<P: Pes + Send>(
     config: &WorkflowConfig,
     command: WorkflowCommand,
     geometry: &Geometry,
     saddle_energy: f64,
-    left: &Left,
     pes: &mut P,
-    report: &mut WorkflowReport,
+    report: &WorkflowReport,
     failure: impl FnOnce(&mut P) -> Option<String>,
-) {
-    let Some(settings) = config.rate_constant.as_ref() else {
-        return;
-    };
+) -> Option<Result<Reaction, SiError>> {
+    let settings = config.rate_constant.as_ref()?;
     if command == WorkflowCommand::Orbit
         || !(report.results.iter()).any(|row| crossover::best(row).is_some())
     {
-        return;
+        return None;
     }
-    let unit = settings.unit();
     let mut geometry = geometry.clone();
     if config.pes.kind() == "cbe" {
         // This surface never sees the box of a `.con` file.
@@ -411,10 +408,24 @@ pub(super) fn attach<P: Pes + Send>(
         .map(|row| effective_temperature(config, row.temperature_k))
         .fold(f64::INFINITY, f64::min);
     let accuracy = report.target * KB_DEFAULT * coldest;
-    let mut solved = Reaction::solve(settings, &geometry, saddle_energy, accuracy, pes);
-    if let Some(reason) = failure(pes) {
-        solved = Err(SiError::runtime(reason));
-    }
+    let solved = Reaction::solve(settings, &geometry, saddle_energy, accuracy, pes);
+    Some(match failure(pes) {
+        Some(reason) => Err(SiError::runtime(reason)),
+        None => solved,
+    })
+}
+
+/// Put the rate constants of the solved reactants in every row.
+pub(super) fn attach(
+    config: &WorkflowConfig,
+    left: &Left,
+    solved: Result<Reaction, SiError>,
+    report: &mut WorkflowReport,
+) {
+    let Some(settings) = config.rate_constant.as_ref() else {
+        return;
+    };
+    let unit = settings.unit();
     let constants = solved.and_then(|reaction| {
         let rows = report
             .results
@@ -470,6 +481,9 @@ struct Body {
     /// Bound of the error of each curvature, where the surface reports the
     /// error of its Hessian products.
     curvature_error: Option<f64>,
+    /// Error of the logarithm of the rotation about the long axis, where noise of
+    /// the forces hides how far the atoms are from one line.
+    turn: f64,
 }
 
 impl Body {
@@ -514,10 +528,11 @@ impl Body {
         STRETCH * moved * (slopes + 1.0)
     }
 
-    /// Change of `Σ ln 2 sinh(βω/2)` within `curvature_error`.
+    /// Change of `Σ ln 2 sinh(βω/2)` within `curvature_error`, and that of the
+    /// rotation within `turn`.
     fn vibration_bar(&self, beta: f64) -> Result<f64, SiError> {
         let error = self.curvature_error.unwrap_or(0.0);
-        let mut bar = 0.0;
+        let mut bar = NOISE_FACTOR * self.turn;
         for curvature in self.curvatures.iter().filter(|value| **value > 0.0) {
             let frequency = (curvature - error).sqrt();
             if frequency.is_nan() || frequency <= 0.0 {
@@ -575,7 +590,7 @@ impl Body {
     }
 }
 
-struct Reaction {
+pub(super) struct Reaction {
     summary: ReactionSummary,
     saddle: Body,
     reactants: Vec<Body>,
@@ -682,6 +697,20 @@ impl Reaction {
             // An extrapolated energy has twice one of them and once another.
             energy_scale: saddle_energy.abs()
                 + if apart.extrapolated { 3.0 } else { 1.0 } * energy.abs(),
+        })
+    }
+
+    /// Energy of the lowest level of two separate reactants. One reactant is
+    /// bound, and its levels are not the energies from one of them up.
+    pub(super) fn lowest_level(&self, saddle_energy: f64) -> Option<Level> {
+        (self.reactants.len() == 2).then(|| {
+            let vibrations = self.reactants.iter().flat_map(|body| &body.curvatures);
+            let zero_point: f64 = vibrations.map(|curvature| 0.5 * curvature.sqrt()).sum();
+            let offsets: f64 = self.reactants.iter().map(|body| body.offset).sum();
+            Level {
+                energy: saddle_energy - self.summary.barrier_hartree + zero_point,
+                bar: self.interaction + offsets,
+            }
         })
     }
 
@@ -1070,10 +1099,15 @@ impl<P: Pes> Pes for Part<'_, P> {
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
         self.calls.hvps += 1;
         let jet = self.pes.directional(&self.embed(x), &self.direction(v))?;
+        // A surface with exact products alone returns no higher derivatives.
+        let known = |series: &[f64]| match series {
+            [] => Vec::new(),
+            _ => take(series, self.atoms),
+        };
         Ok(DirectionalProduct {
             value: take(&jet.value, self.atoms),
-            cubic: take(&jet.cubic, self.atoms),
-            quartic: take(&jet.quartic, self.atoms),
+            cubic: known(&jet.cubic),
+            quartic: known(&jet.quartic),
             ..jet
         })
     }
@@ -1235,6 +1269,7 @@ fn harmonic<P: Pes>(
             linear,
             offset,
             curvature_error: modes.enclosure,
+            turn: 0.0,
         },
         step,
     ))
@@ -1291,6 +1326,7 @@ fn relax<P: Pes + Send>(
             linear: false,
             offset: 0.0,
             curvature_error: Some(0.0),
+            turn: 0.0,
         });
     }
     let mut held = Held {
@@ -1301,7 +1337,13 @@ fn relax<P: Pes + Send>(
     let found = canonical_minimum(&mut held, seed, LBFGS_GRADIENT)?;
     let mut x = held.moved_back(&found.coords.to_vec());
     let mut best: Option<Body> = None;
+    let mut last = Vec::new();
+    let mut linear = false;
     for _ in 0..NEWTON_STEPS {
+        if linear {
+            // Only an error of the forces leads away from the line.
+            MolecularLine::through(&x)?.collect(&mut x);
+        }
         straighten(&mut x)?;
         let (body, step) = harmonic(part, &x, masses)?;
         let scale = body.curvatures.iter().fold(0.0_f64, |a, c| a.max(c.abs()));
@@ -1316,10 +1358,18 @@ fn relax<P: Pes + Send>(
             break;
         }
         // Rounding or the noise of the forces ends the descent.
-        if best.as_ref().is_some_and(|best| body.offset >= best.offset) {
+        if let Some(found) = best.as_ref().filter(|best| body.offset >= best.offset) {
+            let seen = shape(Target::Minimum, part, &found.x, masses, &[last, step])?;
+            if let Some(seen) = seen {
+                best = match seen.shape {
+                    Shape::Bent { error: turn } => best.map(|body| Body { turn, ..body }),
+                    _ => Some(harmonic(part, &seen.on_line, masses)?.0),
+                };
+            }
             break;
         }
         let done = body.offset <= MINIMUM_OFFSET;
+        linear = body.linear;
         best = Some(body);
         if done {
             break;
@@ -1327,6 +1377,7 @@ fn relax<P: Pes + Send>(
         for (value, moved) in x.iter_mut().zip(&step) {
             *value += moved;
         }
+        last = step;
     }
     best.filter(|body| body.offset <= LARGEST_OFFSET)
         .ok_or_else(|| SiError::runtime("the geometry did not converge to a minimum"))

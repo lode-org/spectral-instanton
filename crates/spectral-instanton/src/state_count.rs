@@ -442,14 +442,21 @@ impl Bond {
         /// Steps of a quarter of the harmonic swing until the bond counts as broken.
         const STEPS: usize = 80;
         let (mut inside, mut outside) = (self.length, None);
+        let mut falls = false;
         for _ in 0..STEPS {
             let next = (inside + 0.25 * swing).max(0.5 * inside);
-            if left(next)?.0 > 0.0 {
-                inside = next;
-            } else {
+            let (value, slope) = left(next)?;
+            let fell = std::mem::replace(&mut falls, slope * swing < 0.0);
+            if !(value > 0.0) {
                 outside = Some(next);
+            } else if fell && !falls {
+                // The top of a barrier is in this step, and it can be higher than the energy.
+                outside = top(left, inside, next, swing)?;
+            }
+            if outside.is_some() {
                 break;
             }
+            inside = next;
         }
         let Some(mut outside) = outside else {
             return Ok(None);
@@ -477,6 +484,29 @@ impl Bond {
         }
         Ok(Some(length))
     }
+}
+
+/// A length on the way from `inside` to `beyond` where no energy is `left`, on the way to the top of
+/// the barrier between them. `None` when the energy is above the top.
+fn top(
+    left: &mut dyn FnMut(f64) -> Result<(f64, f64), SiError>,
+    mut inside: f64,
+    mut beyond: f64,
+    swing: f64,
+) -> Result<Option<f64>, SiError> {
+    for _ in 0..40 {
+        let length = 0.5 * (inside + beyond);
+        let (value, slope) = left(length)?;
+        if !(value > 0.0) {
+            return Ok(Some(length));
+        }
+        if slope * swing < 0.0 {
+            inside = length;
+        } else {
+            beyond = length;
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -608,6 +638,47 @@ pub(crate) mod tests {
         }
         let broken = bond.log_density(&mut surface, Rotation::Without, 1.01 * deep);
         assert_eq!(broken.unwrap(), None);
+    }
+
+    /// Close below the top of a centrifugal barrier, the length without energy is shorter than a
+    /// step. The wall far outside holds the bond there, so a missed barrier would give a density.
+    #[test]
+    fn a_narrow_barrier_ends_the_bond() {
+        let (mass, deep, wide, length) = (1728.0_f64, 0.17_f64, 1.2_f64, 1.83_f64);
+        let bond = Bond {
+            reduced_mass: mass,
+            length,
+            omega: wide * (2.0 * deep / mass).sqrt(),
+        };
+        let mut surface = |r: f64| {
+            let part = (-wide * (r - length)).exp();
+            let out = (r - 9.0).max(0.0);
+            let slope = 2.0 * deep * wide * part * (1.0 - part);
+            Ok((
+                deep * (1.0 - part).powi(2) + 0.05 * out * out,
+                slope + 0.1 * out,
+            ))
+        };
+        let turning = 30.0 * 31.0 / (2.0 * mass);
+        let top = (40_000..80_000)
+            .map(|step| {
+                let r = 1e-4 * f64::from(step);
+                surface(r).unwrap().0 + turning / (r * r)
+            })
+            .fold(f64::MIN, f64::max);
+        let mut at = |below: f64| {
+            bond.log_density(&mut surface, Rotation::Momentum(30), top - below)
+                .unwrap()
+                .unwrap()
+        };
+        // The time to the top grows with the logarithm of the distance from it.
+        let [far, near, close] = [1e-4, 1e-5, 1e-6].map(|below| at(below).0.exp());
+        assert!(
+            ((close - near) / (near - far) - 1.0).abs() < 0.05,
+            "{far} {near} {close}"
+        );
+        // Above the top the bond goes on to the wall.
+        assert!(at(-1e-5).0.exp() > 1.5 * close);
     }
 
     /// Every combination of the quanta by three loops.

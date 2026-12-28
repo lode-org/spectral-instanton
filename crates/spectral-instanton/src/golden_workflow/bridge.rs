@@ -1,0 +1,579 @@
+//! Rows of the `golden-rule` command for two states that couple only through a third one.
+//!
+//! [`crate::bridge_state`] has the rate through a bridge that is only passed. The rate of the two
+//! steps over a populated bridge, with the way back from it, is next to it. A row is `ok` where
+//! the first step is slow against the rate through the bridge, and `approximate` with the sum of
+//! both and a wide error where it is not.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use rgsafemath_core::{exp_certified, ln_certified, repro_dot};
+use serde::{Deserialize, Serialize};
+
+use super::molecule::third_state::BridgedMolecule;
+use super::{joined, no_number, SurfacesConfig, INVERSE_CM, KCAL_MOL};
+use crate::bridge_state::path::{log_partition, ThreeStates};
+use crate::bridge_state::quadratic::log_add;
+use crate::bridge_state::ring::Surface;
+use crate::bridge_state::End;
+use crate::dft::AU_TIME_S;
+use crate::diabatic_states::bridged::{BridgedStates, BridgedStatesConfig};
+use crate::error::SiError;
+use crate::linalg;
+use crate::units::KB_HARTREE;
+use crate::workflow::{optional, resolve_path, Refusal};
+
+/// Largest `ln(1 + k_1 / k)` of a row that is `ok`, with the rate `k_1` of the first step to the
+/// bridge and the rate `k` through it.
+const PASSED: f64 = 0.1;
+/// `ln` of what the integral over the times on the bridge can miss in such a row.
+const COMPLETE: f64 = -5.0;
+/// Smallest numerical error of `ln k`.
+const NUMERICAL: f64 = 0.01;
+/// Factor of the coupling order in the error.
+const COUPLING_ORDER: f64 = 2.0;
+/// What the error of an `approximate` row has more: at its lower end, at its upper end for states
+/// that have a value everywhere, and there for a molecule.
+const BELOW: f64 = 1.0;
+const ABOVE: f64 = 0.7;
+pub(super) const ABOVE_MOLECULE: f64 = 1.0;
+/// The error without a path through the bridge.
+const WITHOUT_PATH: f64 = 3.0;
+/// The error of the resolution where only one has a result.
+const UNCHECKED: f64 = 0.5;
+/// Femtoseconds in the atomic unit of time.
+const FEMTOSECONDS: f64 = AU_TIME_S * 1e15;
+
+/// Two states and the bridge between them.
+///
+/// Either `states` has all three in coordinates of their own. Or `surfaces` has the outer two of a
+/// molecule, `bridge` the third one, and the two couplings are numbers.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeConfig {
+    /// Masses in the order of the coordinates in the file of the states, or of the atoms.
+    pub masses_amu: Vec<f64>,
+    #[serde(default)]
+    pub states: Option<BridgedStatesConfig>,
+    #[serde(default)]
+    pub surfaces: Option<SurfacesConfig>,
+    #[serde(default)]
+    pub bridge: Option<BridgeSurfaceConfig>,
+    #[serde(default)]
+    pub reactant_bridge_coupling_cm1: Option<f64>,
+    #[serde(default)]
+    pub bridge_product_coupling_cm1: Option<f64>,
+}
+
+/// The surface of the bridge of a molecule: an rgpot engine with its settings, or a file with its
+/// energy, gradient and Hessian at the crossing point of the other two.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeSurfaceConfig {
+    #[serde(default)]
+    pub engine: Option<PathBuf>,
+    #[serde(default)]
+    pub config: Option<PathBuf>,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+}
+
+impl BridgeConfig {
+    pub(super) fn resolve(&mut self, base: &Path) {
+        if let Some(states) = &mut self.states {
+            states.resolve(base);
+        }
+        if let Some(surfaces) = &mut self.surfaces {
+            surfaces.resolve(base);
+        }
+        if let Some(bridge) = &mut self.bridge {
+            let paths = [&mut bridge.engine, &mut bridge.config, &mut bridge.file];
+            for path in paths.into_iter().flatten() {
+                resolve_path(base, path);
+            }
+        }
+    }
+
+    pub(super) fn couplings_cm1(&self) -> [(&'static str, Option<f64>); 2] {
+        [
+            (
+                "model.reactant_bridge_coupling_cm1",
+                self.reactant_bridge_coupling_cm1,
+            ),
+            (
+                "model.bridge_product_coupling_cm1",
+                self.bridge_product_coupling_cm1,
+            ),
+        ]
+    }
+
+    pub(super) fn build(&self) -> Result<Bridged, SiError> {
+        match (
+            &self.states,
+            &self.surfaces,
+            &self.bridge,
+            self.reactant_bridge_coupling_cm1,
+            self.bridge_product_coupling_cm1,
+        ) {
+            (Some(states), None, None, None, None) => BridgeModel::read(&self.masses_amu, states)
+                .map(|model| Bridged::States(Box::new(model))),
+            (None, Some(surfaces), Some(bridge), Some(first), Some(second)) => {
+                let couplings = [first, second].map(|coupling| coupling * INVERSE_CM);
+                BridgedMolecule::read(&self.masses_amu, surfaces, bridge, couplings)
+                    .map(|molecule| Bridged::Molecule(Box::new(molecule)))
+            }
+            _ => Err(SiError::value(
+                "a bridge needs either model.states with all three states, or model.surfaces, \
+                 model.bridge, reactant_bridge_coupling_cm1 and bridge_product_coupling_cm1",
+            )),
+        }
+    }
+}
+
+/// What the files of the three states were read as.
+#[derive(Clone, Debug, Serialize)]
+pub struct BridgeSummary {
+    /// Names of the reactant, the bridge and the product.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub states: Option<[String; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coordinates: Option<Vec<String>>,
+    pub masses_amu: Vec<f64>,
+    pub minimum_bohr: Vec<f64>,
+    pub reactant_frequencies_cm1: Vec<f64>,
+    /// Lowest crossing of the reactant and the product, and its height above the minimum of the
+    /// reactant.
+    pub crossing_bohr: Vec<f64>,
+    pub crossing_height_kcal_mol: f64,
+    /// Energy of the bridge there above that of the crossing.
+    pub bridge_above_crossing_kcal_mol: f64,
+    pub reactant_bridge_coupling_cm1: f64,
+    pub bridge_product_coupling_cm1: f64,
+}
+
+/// One temperature. A rate is the sum of the one through the bridge and that of the two steps.
+#[derive(Clone, Debug, Serialize)]
+pub struct BridgeRecord {
+    pub temperature_k: f64,
+    /// `ok`, `approximate` where the formula does not hold, or `refused` without any number.
+    pub status: &'static str,
+    pub rate_per_s: Option<f64>,
+    /// `ln k` with `k` in inverse seconds.
+    pub ln_rate: Option<f64>,
+    /// Distance of `ln_rate` to the farther end of `ln_rate_range`.
+    pub ln_rate_error: Option<f64>,
+    /// Where the exact `ln k` is expected.
+    pub ln_rate_range: Option<[f64; 2]>,
+    /// The rate through the bridge as if it had no population.
+    pub through_bridge_per_s: Option<f64>,
+    /// The two steps with the way back from the bridge.
+    pub two_step_rate_per_s: Option<f64>,
+    /// The first step alone, which bounds the rate of the two.
+    pub first_step_rate_per_s: Option<f64>,
+    /// Energy of the bridge above that of the hop of the path without it.
+    pub bridge_gap_kcal_mol: Option<f64>,
+    /// The direct coupling of the outer states that has the rate through the bridge.
+    pub effective_coupling_cm1: Option<f64>,
+    /// Mean of the time that a path spends on the bridge, along the imaginary axis.
+    pub mean_bridge_time_fs: Option<f64>,
+    pub error_parts: Option<BridgeErrors>,
+    /// Every call of the engines of a molecule in this row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_calls: Option<u64>,
+    pub warning: Option<String>,
+    pub refusal: Option<Refusal>,
+    pub wall_seconds: f64,
+}
+
+/// Parts of the error of `ln k` for the rate through the bridge. The error of an `ok` row has them
+/// and [`Self::two_steps`]. That of an `approximate` one also reaches over the two mechanisms.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct BridgeErrors {
+    /// Resolution of the paths and of the integral over the times on the bridge.
+    pub numerical: f64,
+    /// Half of the next order in `hbar`, which is in the rate, and the squares of its parts.
+    pub next_order: f64,
+    /// The orders after the second one in each coupling.
+    pub coupling: f64,
+    /// Change of the couplings over the width of the path.
+    pub coupling_change: f64,
+    /// The bridge from the quadratic surfaces at the crossing point, for a molecule.
+    pub quadratic_surfaces: f64,
+    /// A second crossing of the outer states, or a second kind of it.
+    pub other_crossings: f64,
+    /// `ln(1 + k_1 / k)` with the rate of the first step.
+    pub two_steps: f64,
+}
+
+impl BridgeErrors {
+    fn through_bridge(&self) -> f64 {
+        repro_dot(
+            &[
+                self.numerical,
+                self.next_order,
+                self.coupling,
+                self.coupling_change,
+                self.quadratic_surfaces,
+                self.other_crossings,
+            ],
+            &[1.0; 6],
+        )
+    }
+}
+
+/// The rates of a row as `ln k` with `k` in inverse seconds, and how far they hold.
+pub(super) struct Mechanisms {
+    pub through_bridge: Option<f64>,
+    pub first_step: Option<f64>,
+    pub second_step: Option<f64>,
+    pub errors: BridgeErrors,
+    /// `ln` of the part of the integral over the times on the bridge that is missing.
+    pub left: f64,
+    /// Whether `through_bridge` has the integral over the times on the bridge or is an estimate.
+    pub has_path: bool,
+    /// Reasons against `ok` that the caller has.
+    pub reasons: Vec<String>,
+    /// What the upper end of an `approximate` row has more.
+    pub above: f64,
+    pub gap: Option<f64>,
+    pub effective_coupling: Option<f64>,
+    pub mean_time: Option<f64>,
+}
+
+impl Mechanisms {
+    /// `ln k` of both steps with the way back.
+    fn two_steps(&self) -> Option<f64> {
+        let first = self.first_step?;
+        Some(match self.second_step {
+            Some(second) => first + second - log_add(first, second),
+            None => first,
+        })
+    }
+
+    pub fn row(
+        mut self,
+        temperature: f64,
+        engine_calls: Option<u64>,
+        started: Instant,
+    ) -> BridgeRecord {
+        let two_steps = self.two_steps();
+        let passed = self.through_bridge.zip(self.first_step);
+        self.errors.two_steps = passed.map_or(0.0, |(v, first)| log_add(v, first) - v);
+        let own = self.errors.through_bridge();
+        let missing = exp_certified(self.left.min(0.0));
+        let mut reasons = std::mem::take(&mut self.reasons);
+        if self.errors.two_steps >= PASSED {
+            reasons.push(format!(
+                "the bridge is populated: its first step has {:.1e} times the rate through the \
+                 bridge, so the rate is between that of a bridge that is only passed and that of \
+                 two steps",
+                exp_certified(self.errors.two_steps) - 1.0
+            ));
+        }
+        if self.has_path && self.left >= COMPLETE {
+            reasons.push(
+                "the paths stay on the bridge for as long as they can, so the time on it has no \
+                 end of its own"
+                    .to_string(),
+            );
+        }
+        let found = match (self.through_bridge, two_steps) {
+            (Some(v), _) if reasons.is_empty() => {
+                let error = own + self.errors.two_steps + 2.0 * missing;
+                Some(("ok", v, [v - error, v + error]))
+            }
+            (Some(v), steps) => {
+                let steps = steps.unwrap_or(v);
+                let first = self.first_step.unwrap_or(v);
+                // The two steps add to the rate through the bridge and do not take from it.
+                let lowest = if self.has_path { v } else { v.min(steps) };
+                Some((
+                    "approximate",
+                    if two_steps.is_some() {
+                        log_add(v, steps)
+                    } else {
+                        v
+                    },
+                    [lowest - own - BELOW, log_add(v, first) + own + self.above],
+                ))
+            }
+            (None, Some(steps)) => {
+                let first = self.first_step.unwrap_or(steps);
+                reasons.push("there is no rate through the bridge, only that of two steps".into());
+                Some((
+                    "approximate",
+                    steps,
+                    [steps - WITHOUT_PATH, first + WITHOUT_PATH],
+                ))
+            }
+            (None, None) => None,
+        };
+        let found = found.filter(|(_, value, range)| {
+            value.is_finite() && range.iter().all(|end| end.is_finite())
+        });
+        let rate = |log: Option<f64>| log.map(exp_certified).filter(|rate| rate.is_finite());
+        let value = found.map(|(_, value, _)| value);
+        BridgeRecord {
+            temperature_k: temperature,
+            status: found.map_or("refused", |(status, ..)| status),
+            rate_per_s: rate(value),
+            ln_rate: value,
+            ln_rate_error: found.map(|(_, value, [low, high])| (value - low).max(high - value)),
+            ln_rate_range: found.map(|(.., range)| range),
+            through_bridge_per_s: rate(self.through_bridge),
+            two_step_rate_per_s: rate(two_steps),
+            first_step_rate_per_s: rate(self.first_step),
+            bridge_gap_kcal_mol: self.gap.map(|gap| gap / KCAL_MOL),
+            effective_coupling_cm1: self.effective_coupling.map(|own| own / INVERSE_CM),
+            mean_bridge_time_fs: self.mean_time.map(|time| time * FEMTOSECONDS),
+            error_parts: found.map(|_| self.errors),
+            engine_calls,
+            warning: joined(reasons).filter(|_| found.is_some()),
+            refusal: found.is_none().then(no_number),
+            wall_seconds: started.elapsed().as_secs_f64(),
+        }
+    }
+}
+
+/// Half of the next order and what may come after it.
+pub(super) fn next_order(orders: &[f64], beyond: f64) -> f64 {
+    0.5 * orders.iter().map(|order| order.abs()).sum::<f64>() + beyond
+}
+
+pub(super) fn coupling_order(squares: f64) -> f64 {
+    COUPLING_ORDER * squares
+}
+
+/// Three states with a bridge between the outer two.
+pub(super) enum Bridged {
+    States(Box<BridgeModel>),
+    Molecule(Box<BridgedMolecule>),
+}
+
+impl Bridged {
+    pub fn modes(&self) -> usize {
+        match self {
+            Self::States(model) => model.states.masses.len(),
+            Self::Molecule(molecule) => molecule.modes(),
+        }
+    }
+
+    pub fn thermal_row(&self, temperature: f64) -> BridgeRecord {
+        match self {
+            Self::States(model) => model.thermal_row(temperature),
+            Self::Molecule(molecule) => molecule.thermal_row(temperature),
+        }
+    }
+
+    pub fn summary(&self) -> BridgeSummary {
+        match self {
+            Self::States(model) => model.summary(),
+            Self::Molecule(molecule) => molecule.summary(),
+        }
+    }
+
+    /// Hessians of all surfaces where the paths go, with the masses of their coordinates.
+    pub fn hessians(&self) -> Vec<(Vec<f64>, Vec<f64>)> {
+        match self {
+            Self::States(model) => model.hessians(),
+            Self::Molecule(molecule) => molecule.hessians(),
+        }
+    }
+}
+
+/// The states of a file with the vibrations of the reactant.
+pub(super) struct BridgeModel {
+    states: BridgedStates,
+    frequencies: Vec<f64>,
+}
+
+impl BridgeModel {
+    fn read(masses_amu: &[f64], config: &BridgedStatesConfig) -> Result<Self, SiError> {
+        let states = BridgedStates::read(masses_amu, config)?;
+        let [reactant, _, _] = states.mass_weighted();
+        let hessian = reactant.local(&reactant.weighted(&states.minimum)).hessian;
+        let curvatures = linalg::eigvalsh_values(&hessian, states.masses.len())?;
+        Ok(Self {
+            frequencies: curvatures
+                .iter()
+                .map(|curvature| curvature.sqrt())
+                .collect(),
+            states,
+        })
+    }
+
+    fn hessians(&self) -> Vec<(Vec<f64>, Vec<f64>)> {
+        let states = &self.states;
+        let crossing = &states.crossings[0];
+        let hessians = states.states.iter().map(|state| state.hessian(crossing));
+        hessians
+            .map(|hessian| (hessian, states.masses.clone()))
+            .collect()
+    }
+
+    fn summary(&self) -> BridgeSummary {
+        let states = &self.states;
+        let crossing = &states.crossings[0];
+        let height = states.states[0].energy(crossing);
+        let [first, second] = [0, 1].map(|k| states.couplings[k].energy(crossing) / INVERSE_CM);
+        BridgeSummary {
+            states: Some(states.names.clone()),
+            coordinates: Some(states.coordinates.clone()),
+            masses_amu: states.masses_amu.clone(),
+            minimum_bohr: states.minimum.clone(),
+            reactant_frequencies_cm1: self.frequencies.iter().map(|w| w / INVERSE_CM).collect(),
+            crossing_bohr: crossing.clone(),
+            crossing_height_kcal_mol: height / KCAL_MOL,
+            bridge_above_crossing_kcal_mol: (states.states[1].energy(crossing) - height) / KCAL_MOL,
+            reactant_bridge_coupling_cm1: first,
+            bridge_product_coupling_cm1: second,
+        }
+    }
+
+    fn thermal_row(&self, temperature: f64) -> BridgeRecord {
+        let started = Instant::now();
+        let beta = 1.0 / (KB_HARTREE * temperature);
+        let states = &self.states;
+        let [reactant, bridge, product] = states.mass_weighted();
+        let weighted = |x: &Vec<f64>| reactant.weighted(x);
+        let minimum = weighted(&states.minimum);
+        let [first, second] = states.bridge_crossings.each_ref().map(weighted);
+        let direct = weighted(&states.crossings[0]);
+        let log_couplings = |which: usize, y: &[f64]| {
+            let x = reactant.unweighted(y);
+            let value = states.couplings[which].energy(&x);
+            let gradient = states.couplings[which].gradient(&x);
+            let gradient = reactant.unweighted(&gradient);
+            (
+                ln_certified(value.abs()),
+                gradient.iter().map(|slope| slope / value).collect(),
+            )
+        };
+        let model = ThreeStates {
+            reactant: &reactant,
+            bridge: &bridge,
+            product: &product,
+            minimum: &minimum,
+            frequencies: &self.frequencies,
+            crossings: [&first, &second, &direct],
+            log_couplings: &log_couplings,
+        };
+        let shift = -log_partition(&self.frequencies, beta) - ln_certified(AU_TIME_S);
+        let steps = [false, true].map(|second| {
+            let log = model.log_step(second, beta).ok()?;
+            Some(log + shift).filter(|log| log.is_finite())
+        });
+        let mut found = Mechanisms {
+            through_bridge: None,
+            first_step: steps[0],
+            second_step: steps[1],
+            errors: BridgeErrors::default(),
+            left: f64::NEG_INFINITY,
+            has_path: false,
+            reasons: Vec::new(),
+            above: ABOVE,
+            gap: None,
+            effective_coupling: None,
+            mean_time: None,
+        };
+        // A second crossing of the outer states has paths of its own, which are not looked for.
+        if let [lowest, next, ..] = states.crossings.as_slice() {
+            let [lowest, next] = [lowest, next].map(|x| states.states[0].energy(x));
+            found.errors.other_crossings =
+                ln_certified(1.0 + exp_certified(beta * (lowest - next)));
+        }
+        match model.through(beta) {
+            Ok(through) => {
+                found.errors = BridgeErrors {
+                    numerical: match through.numerical {
+                        Some(difference) => difference.max(NUMERICAL),
+                        None => UNCHECKED,
+                    },
+                    next_order: next_order(
+                        &[through.time_order, through.point_order],
+                        through.beyond,
+                    ),
+                    coupling: coupling_order(through.coupling_order),
+                    coupling_change: through.coupling_width,
+                    ..found.errors
+                };
+                found.through_bridge = Some(through.log + shift);
+                found.left = through.left;
+                found.has_path = true;
+                found.gap = Some(through.gap);
+                found.mean_time = Some(through.mean_time);
+                let without_orders = through.log - through.time_order - through.point_order;
+                found.effective_coupling =
+                    Some(exp_certified(0.5 * (without_orders - through.log_direct)));
+                if let Some(difference) = through.numerical.filter(|one| *one > UNCHECKED) {
+                    found.reasons.push(format!(
+                        "two resolutions of the paths differ by {difference:.2} in ln k"
+                    ));
+                }
+                if through.end == End::Rises && through.left >= COMPLETE {
+                    found.reasons.push(
+                        "the paths with a long time on the bridge do not die out, which is the \
+                         start of the two steps"
+                            .to_string(),
+                    );
+                }
+            }
+            Err(_) => {
+                if let Ok((log, gap)) = model.at_crossing(beta) {
+                    found.through_bridge = Some(log + shift).filter(|log| log.is_finite());
+                    found.gap = Some(gap);
+                    found.errors.numerical = WITHOUT_PATH;
+                    found.reasons.push(
+                        "no path through the bridge is found at this temperature, so its rate is \
+                         that of the crossing with the coupling D_RB D_BP / gap"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        found.row(temperature, None, started)
+    }
+}
+
+pub(super) const CSV_COLUMNS: [&str; 16] = [
+    "temperature_k",
+    "status",
+    "rate_per_s",
+    "ln_rate",
+    "ln_rate_error",
+    "ln_rate_low",
+    "ln_rate_high",
+    "through_bridge_per_s",
+    "two_step_rate_per_s",
+    "first_step_rate_per_s",
+    "bridge_gap_kcal_mol",
+    "effective_coupling_cm1",
+    "mean_bridge_time_fs",
+    "warning",
+    "refusal_reason",
+    "engine_calls",
+];
+
+pub(super) fn csv_cells(row: &BridgeRecord) -> Vec<String> {
+    let end = |k: usize| optional(row.ln_rate_range.map(|range| range[k]));
+    let cells: [String; CSV_COLUMNS.len()] = [
+        row.temperature_k.to_string(),
+        row.status.to_string(),
+        optional(row.rate_per_s),
+        optional(row.ln_rate),
+        optional(row.ln_rate_error),
+        end(0),
+        end(1),
+        optional(row.through_bridge_per_s),
+        optional(row.two_step_rate_per_s),
+        optional(row.first_step_rate_per_s),
+        optional(row.bridge_gap_kcal_mol),
+        optional(row.effective_coupling_cm1),
+        optional(row.mean_bridge_time_fs),
+        row.warning.clone().unwrap_or_default(),
+        (row.refusal.as_ref()).map_or_else(String::new, |refusal| refusal.reason.clone()),
+        row.engine_calls.map(|n| n.to_string()).unwrap_or_default(),
+    ];
+    cells.into()
+}

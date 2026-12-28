@@ -150,18 +150,37 @@ fn weighted_noise(gradient: &[f64], masses: &[f64]) -> Result<f64, SiError> {
     path_noise(&mass_scaled(gradient, masses), masses.len())
 }
 
-/// Largest moment about its line that noise in the forces `gradient` on the path
-/// can give the orbit of a linear molecule. It moves the atoms against the
-/// softest of the `vibrations` of the saddle. Without noise that is rounding.
-pub(super) fn moment_of_noise(
-    gradient: &[f64],
-    masses: &[f64],
-    vibrations: &[f64],
-) -> Result<f64, SiError> {
-    let softest = vibrations.iter().copied().filter(|value| *value > 0.0);
-    let aside =
-        NOISE_MARGIN * weighted_noise(gradient, masses)? / softest.fold(f64::INFINITY, f64::min);
-    Ok(aside * aside)
+/// How far noise in the forces on the path of an orbit moves its atoms away from
+/// the line of a linear molecule. Without noise that is rounding.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Aside {
+    /// Distance of an atom from the line, in bohr.
+    pub distance: f64,
+    /// The mass-weighted curvature that holds the atoms on it.
+    pub bend: f64,
+    /// Largest moment about the line that comes from it.
+    pub moment: f64,
+}
+
+impl Aside {
+    /// With the forces `gradient` on the path. The softest of the `vibrations` of
+    /// the saddle stands for its bends.
+    pub(super) fn of_noise(
+        gradient: &[f64],
+        masses: &[f64],
+        vibrations: &[f64],
+    ) -> Result<Self, SiError> {
+        let bend = (vibrations.iter().copied())
+            .filter(|value| *value > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let moved = weighted_noise(gradient, masses)? / bend;
+        let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
+        Ok(Self {
+            distance: moved / lightest.sqrt(),
+            bend,
+            moment: (NOISE_MARGIN * moved).powi(2),
+        })
+    }
 }
 
 impl<P: Pes> Machine<'_, '_, '_, P> {
@@ -436,8 +455,12 @@ pub(crate) mod tests {
         };
         let vibrations = [-1.0e-5, 1.0e-5, 2.0e-5];
         let moment = 1.0e4 * bend * bend;
-        let clean = moment_of_noise(&forces(0.0), &masses, &vibrations).unwrap();
-        let noisy = moment_of_noise(&forces(1.0e-6), &masses, &vibrations).unwrap();
+        let clean = Aside::of_noise(&forces(0.0), &masses, &vibrations)
+            .unwrap()
+            .moment;
+        let noisy = Aside::of_noise(&forces(1.0e-6), &masses, &vibrations)
+            .unwrap()
+            .moment;
         assert!(clean < 1.0e-9 * moment, "{clean:e}");
         assert!(noisy > moment, "{noisy:e}");
     }

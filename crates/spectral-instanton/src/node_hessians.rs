@@ -971,6 +971,10 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         self.surface.check_orbit(at)
     }
 
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.surface.shorten_a_mixed_step()
+    }
+
     fn try_evaluate(
         &mut self,
         xs: &[f64],

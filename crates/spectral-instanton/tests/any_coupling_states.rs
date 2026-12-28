@@ -624,7 +624,66 @@ fn a_reactant_with_several_minima_is_refused() {
     let errors = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{errors}");
     assert!(output.stdout.is_empty());
-    assert!(errors.contains("the reactant has 2 wells"), "{errors}");
+    assert!(errors.contains("the reactant has 2 minima"), "{errors}");
+}
+
+/// The exact rates are from the levels of the well and the transmission through the lower surface.
+/// The barrier between the wells limits them, and the second well is in equilibrium. The orbit on
+/// the lower surface takes thousands of cosines here, and its determinant has no digit.
+#[test]
+fn a_crossing_beside_a_barrier_has_its_exact_rate_inside_the_error_bar() {
+    for (temperature, status, exact) in [
+        (200.0, "ok", -22.480),
+        (250.0, "ok", -22.122),
+        (280.0, "approximate", -21.415),
+        (315.775, "approximate", -20.044),
+    ] {
+        let config = beside_barrier("both-limits", 0.005, json!([[-2.0]]), temperature);
+        let output = any_coupling(&config, &[]);
+        assert_eq!(output.status.code(), Some(0));
+        let report = report(&output);
+        let row = &report["results"][0];
+        assert_eq!(row["status"], status, "{row}");
+        assert_eq!(row["lower_surface_method"], "from-limit", "{row}");
+        assert!(number(row, "adiabatic_weight") > 0.95, "{row}");
+        let distance = (number(row, "log10_reduced_rate") - exact).abs();
+        let error = number(row, "log10_error");
+        assert!(distance < error && error < 0.5, "{exact}: {row}");
+        let warning = row["warning"].as_str().unwrap_or_default();
+        let merging = warning.contains("paths merge");
+        assert_eq!(merging, status == "approximate", "{row}");
+    }
+}
+
+/// Only one coordinate has an exact golden rule to put in place of the one of the paths.
+#[test]
+fn paths_that_merge_have_no_rate_with_two_coordinates() {
+    let config = beside_barrier("merging-paths", 0.005, json!([[-2.0, 0.0]]), 315.775);
+    let states = config.with_file_name("states.json");
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&states).unwrap()).unwrap();
+    file["coordinates"] = json!(["x", "y"]);
+    for state in file["states"].as_array_mut().unwrap() {
+        let across = json!({ "coefficient": 0.05, "powers": { "y": 2 } });
+        state["energy_hartree"].as_array_mut().unwrap().push(across);
+    }
+    file["couplings"][0]["crossings_bohr"] = json!([[0.4, 0.0]]);
+    std::fs::write(&states, file.to_string()).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let masses = "masses_amu = [1.0071927";
+    std::fs::write(
+        &config,
+        text.replace(masses, &format!("{masses}, 1.0071927")),
+    )
+    .unwrap();
+
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let report = report(&output);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "refused");
+    assert!(row["rate_per_s"].is_null() && row["log10_golden_rule"].is_null());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("next to the barrier"), "{reason}");
 }
 
 #[test]
@@ -637,6 +696,16 @@ fn a_configuration_that_cannot_be_used_exits_two_and_says_why() {
                 "driving_force_kcal_mol = 0.0\ncutoff_cm1 = 500.0",
             ),
             "either cutoff_cm1, or oscillator_cm1",
+        ),
+        (
+            "endless-oscillator",
+            ("oscillator_cm1 = 834.04176", "oscillator_cm1 = 1e300"),
+            "model.oscillator_cm1 is 1e300",
+        ),
+        (
+            "too-cold",
+            ("temperatures = [300.0]", "temperatures = [1e-3]"),
+            "temperatures has 1e-3 K",
         ),
         (
             "zero-factor",

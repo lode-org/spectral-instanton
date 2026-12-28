@@ -560,6 +560,35 @@ fn a_cold_path_just_above_a_higher_product_has_a_rate() {
     }
 }
 
+/// The reactant falls below its minimum behind the barrier, and the crossing is there.
+#[test]
+fn a_path_below_the_minimum_of_the_reactant_is_refused() {
+    let (crossing, slope) = (0.99, 0.03);
+    let height = 0.1 * f64::powi(crossing, 2) - 0.1 * f64::powi(crossing, 3);
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![term(0.1, "x", 2), term(-0.1, "x", 3), term(0.1, "y", 2)],
+        product: vec![
+            constant(height - slope * crossing),
+            term(slope, "x", 1),
+            term(0.1, "y", 2),
+        ],
+        coupling: vec![constant(2e-4)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[crossing, 0.0]]),
+    };
+    let betas = [280.0, 350.0].map(temperature);
+    let report = model.run("below-minimum", &[BARRIER_MASS, 2.0], &betas);
+    let [barely, below] = [0, 1].map(|row| &report["results"][row]);
+    assert!(number(barely, "rate_per_s") > 0.0, "{barely}");
+    let warning = barely["warning"].as_str().unwrap();
+    assert!(warning.contains("below the minimum"), "{warning}");
+    assert_eq!(below["status"], "refused", "{below}");
+    assert!(below["rate_per_s"].is_null() && below["action"].is_null());
+    assert_eq!(below["refusal"]["kind"], "below-minimum", "{below}");
+    assert_eq!(below["paths"][0]["refusal"]["kind"], "below-minimum");
+}
+
 #[test]
 fn the_rate_is_the_sum_over_the_crossings() {
     let mut model = Model::shipped();
@@ -1538,4 +1567,33 @@ fn a_temperature_too_low_for_the_product_is_an_error_that_names_it() {
     assert!(errors.contains("temperatures has 1e-1 K"), "{errors}");
     let hot = model.run("stiff-product-hot", &[12.0], &[300.0]);
     assert_eq!(hot["results"][0]["status"], "ok", "{hot}");
+}
+
+/// The second well needs 0.12 K. For the first well and the crossing 0.08 K is enough.
+#[test]
+fn a_temperature_too_low_for_another_well_is_an_error_that_names_it() {
+    let model = Model {
+        coordinates: json!(["x"]),
+        reactant: vec![
+            constant(0.0683),
+            term(0.024, "x", 1),
+            term(-0.0352, "x", 2),
+            term(-0.038 / 3.0, "x", 3),
+            term(0.0044, "x", 4),
+            term(0.0016, "x", 5),
+        ],
+        product: vec![constant(0.116), term(-0.08, "x", 1)],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[-2.0], [2.0]]),
+        crossings: json!([[0.6]]),
+    };
+    let output = golden_rule(
+        &states("stiff-well", &model.file(), &[BARRIER_MASS], &[0.1]),
+        &[],
+    );
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{errors}");
+    assert!(errors.contains("temperatures has 1e-1 K"), "{errors}");
+    let warm = model.run("stiff-well-warm", &[BARRIER_MASS], &[0.13]);
+    assert_ne!(warm["results"][0]["status"], "refused", "{warm}");
 }

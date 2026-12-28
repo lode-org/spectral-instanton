@@ -2398,7 +2398,6 @@ impl Molecule {
                     noise.map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
-                let check = channel.check(&flux.path, flux.at.beta, coupling, &mut cost);
                 let mut solved = Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
                     error: flux
@@ -5795,10 +5794,11 @@ mod tests {
         assert!(bars[1] < 1e7 * bars[0], "{bars:?}");
     }
 
-    /// The distance to harmonic surfaces is zero, so the noise can hide only that of others.
+    /// The distance to harmonic surfaces is zero, so the noise can hide only that of others. The
+    /// product falls apart: a molecule that comes back is approximate without noise too.
     #[test]
     fn noise_that_hides_what_steepest_descent_leaves_is_said_in_words() {
-        let mut molecule = flattening_pyramid(0.5, 0.3);
+        let mut molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), true);
         let expected = molecule.energy_row(12.0, None, 1e-4);
         assert_eq!(expected.status, "ok");
         let says_why = |text: &str| text.contains("less noise may show that it is less");
@@ -6887,15 +6887,22 @@ mod tests {
             let rate = row
                 .rate_per_s
                 .unwrap_or_else(|| panic!("{:?}", row.refusal));
-            let error = row.ln_rate_error.unwrap();
             let off = (rate / expected).ln().abs();
-            assert!(off < 0.05 && off < error && error < 0.4, "{rate:e} {error}");
+            assert!(off < 0.05, "{rate:e}");
+            let warning = row.warning.unwrap();
+            // The molecule comes back from the product of the bent reactant, so that rate has no
+            // error.
+            assert_eq!(row.ln_rate_error.is_some(), linear_reactant);
+            assert_eq!(warning.contains(COMES_BACK), !linear_reactant, "{warning}");
+            assert!(row
+                .ln_rate_error
+                .is_none_or(|error| off < error && error < 0.4));
             let classical = row.classical_rate_per_s.unwrap();
             assert!((classical / expected - 1.0).abs() < 0.05, "{classical:e}");
             let near_line = row.channels.unwrap()[0].near_line.unwrap();
             assert!(near_line.crossing.unwrap().ln_factor < -0.1);
             assert_eq!(row.status, "approximate");
-            assert!(row.warning.unwrap().contains("almost straight"));
+            assert!(warning.contains("almost straight"));
         }
     }
 

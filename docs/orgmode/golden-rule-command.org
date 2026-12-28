@@ -662,21 +662,25 @@ A row is =approximate= when this error is 0.5 or more or is not known. When the 
 ** A product that bends down
 The product of an engine can curve down along a vibration at the crossing point and still hold the molecule further out. Such a bend becomes unstable after a certain time on the product, and before this time its fluctuation grows without limit. The path where the action alone is stationary can lie close to this time or behind it. Its rate is then far too large, or there is none.
 
-The command therefore chooses the time first, when the product has no force along the bend. It takes the energies and forces of both states along the bend, solves the levels of the bend, and has the other vibrations of the crossing point in closed form. Where this trace is smallest, two or three paths of the engines give what the true surfaces change. The search for a path costs few calls there, because the path is stable: about 1000 calls for a molecule of three atoms.
+The command therefore chooses the time first, when the product has no force along the bend. It takes the energies and forces of both states along the bend, solves the levels of the bend, and has the other vibrations of the crossing point in closed form. Where this trace is smallest, two to five paths of the engines give what the true surfaces change, and the three nearest ones count. The search for a path costs few calls there, because the path is stable: 800 to 1600 calls for a molecule of three atoms. The levels change the zero-point energy of the reactant's bend too. The rate is divided by the harmonic partition function of the reactant, so this part is taken out.
 
 - =action=, =product_time_fraction= and the turning points are those of the path next to this time. It is no instanton, and =integral_over_leading= is null.
-- =ln_rate_error= has the last change by one more path, the next order of the integral, the error of the levels, a quarter of what the levels change against a harmonic bend, and 0.1 for the anharmonicity of the other vibrations. It is the error of the first pass. The later passes are not in it, and =warning= says so.
+- =ln_rate_error= has the last change by one more path, the next order of the integral, the error of the levels, and a quarter of what the levels change against a harmonic bend. Around the path the other vibrations are harmonic. For what they have beyond this, the error has half of the change from the first path alone to all of them, at least 0.1. These two numbers were chosen on models and do not follow from the theory. It is the error of the first pass. The later passes are not in it, and =warning= says so.
 - A path of lower action can exist at a later time, in one of two images that the bend turns into each other. It does not belong to the smallest value and is not used.
-- A row with fewer than two paths next to this time is refused with the kind =no-time-integral=.
+- With fewer than two paths next to this time the row has the rate of the section before, without the wall. It can be wrong by any factor, so =ln_rate_error= is null and =warning= says why.
 
 First passes from the exact levels of bent molecules AB_{2}, in 10^{10} per second:
 
 | Molecule | T, K | Exact | =rate_per_s= | =ln_rate_error= | With the time from the action alone |
 |----------+------+-------+--------------+-----------------+-------------------------------------|
-| OD_{2}   |  800 |  2.71 |         2.93 |            0.33 | no rate                             |
-| CH_{2}   |  800 |  2.05 |         1.94 |            0.36 | 120                                 |
-| ND_{2}   | 1000 |  3.25 |         3.31 |            0.22 | 36                                  |
-| CH_{2}   | 1000 |  3.54 |         3.23 |            0.44 | no rate                             |
+| OD_{2}   |  800 |  2.70 |         2.97 |            0.27 | no rate                             |
+| OD_{2}   |   80 |  2.90 |         3.13 |            0.51 | no rate                             |
+| CH_{2}   |  800 |  2.01 |         2.01 |            0.39 | 120                                 |
+| ND_{2}   | 1000 |  3.25 |         3.37 |            0.22 | 36                                  |
+| CH_{2}   | 1000 |  3.54 |         3.32 |            0.44 | no rate                             |
+| CH_{2}   |   80 |  4.54 |         3.11 |            0.68 | no rate after 20 minutes            |
+
+The two molecules CH_{2} are different models. In the second one the other vibrations are far from harmonic, and at 80 K the rate is 32 % too low.
 
 A bend that a product does not hold, or along which it has a force, has the paths of the section before. So have quadratic files, because they do not say where the wall is.
 

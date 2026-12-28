@@ -1,0 +1,3 @@
+With `determinant = "interpolated"` a barrier that is hardly wider than the displacements of a differenced Hessian-vector product is no longer refused as ``stalled`` where only some of the products needed another step than the rest. The row starts again with a quarter of the step, as it does with the direct determinant.
+
+The error of the products in `stopping_bar.products` of such a row is now measured at 64 places of the orbit. With the 6 to 38 places that followed from the number of force calls it could be five times too small or twenty times too large, because the orbit passes a narrow barrier quickly. Over 52 rows of narrow model barriers that started again before as well, `ln κ` is the same and the force calls change by -44 to +50 %, and by -8 % over all.

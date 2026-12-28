@@ -2195,6 +2195,30 @@ mod tests {
         let mut nodes = crate::node_hessians::NodeHessians::new(&mut below, false, false);
         ask_everything(&mut nodes as &mut dyn Pes);
         assert_eq!(unheard(below), ["products"]);
+
+        let mut below = Listener::default();
+        crate::interpolated::ask_the_wrapper(&mut below, |pes| ask_everything(pes));
+        // The fit answers for its own noise and asks for its own Hessians. It
+        // asks for products one by one, and encloses nothing.
+        assert_eq!(
+            unheard(below),
+            [
+                "independent_product",
+                "redraw_noise",
+                "measure_again",
+                "products",
+                "expect_hessians",
+                "expect_jumps",
+                "noise_is_open",
+                "product_noise",
+                "charge_noise",
+                "enclosed_product",
+                "taylor_jet",
+                "certified_bernstein_hessian_bound",
+                "certified_real_hessian_bound",
+                "coupled_well_mpfr_v0",
+            ]
+        );
     }
 
     /// [`crate::CoupledWell`] with a known error of its products, which keeps

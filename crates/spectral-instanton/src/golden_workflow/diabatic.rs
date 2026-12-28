@@ -678,6 +678,18 @@ impl Diabatic {
                 on_line: Vec::new(),
             };
         }
+        if self.is_harmonic() {
+            return InvertedCheck {
+                good: false,
+                warning: Some(
+                    "the rate is in the inverted regime, where it can be far from the exact one, \
+                     and the check with the integral over the time was not possible: the \
+                     correlation function of the quadratic states does not die out"
+                        .to_string(),
+                ),
+                ..InvertedCheck::default()
+            };
+        }
         let mut check = InvertedCheck {
             on_line: vec![None; paths.len()],
             ..InvertedCheck::default()

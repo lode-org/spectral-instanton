@@ -139,7 +139,8 @@ impl Line {
         });
         let [falling, rising] = ends;
         let (falling, rising) = (falling?, rising?);
-        if falling * open < 0.0 {
+        // The minimum of the reactant is at 0.
+        if falling * open < 0.0 || rising * open > 0.0 {
             return Err(SiError::value(
                 "the product turns between the hop and the minimum of the reactant, on the line \
                  through both",
@@ -174,7 +175,9 @@ impl Line {
 }
 
 /// The wells of a state on the line that are lower than its energy at the hop, without the one at
-/// 0. The levels in them are part of the exact rate.
+/// 0. The levels in them are part of the exact rate. A well counts only if its lowest level is
+/// below the barrier around it, since the harmonic partition function of a flatter one has no
+/// meaning.
 fn other_minima(reactant: &Polynomial, hop: f64) -> Vec<Vec<f64>> {
     let height = reactant.energy(&[hop]);
     let slope = |x: f64| reactant.along(x)[1];
@@ -195,7 +198,32 @@ fn other_minima(reactant: &Polynomial, hop: f64) -> Vec<Vec<f64>> {
             }
             b
         })
-        .filter(|x| reactant.energy(&[*x]) < height)
+        .filter(|x| {
+            let [energy, _, curvature] = reactant.along(*x);
+            let level = energy + 0.5 * curvature.max(0.0).sqrt();
+            energy < height && level < barrier_around(reactant, *x, width, range)
+        })
         .map(|x| vec![x])
         .collect()
+}
+
+/// Lowest energy that leads from the well at `x` to a lower point, in steps of `width` and up to
+/// the distance `range` from 0.
+fn barrier_around(reactant: &Polynomial, x: f64, width: f64, range: f64) -> f64 {
+    let bottom = reactant.energy(&[x]);
+    let top = |sign: f64| {
+        let mut top = bottom;
+        for y in (1..).map(|i| x + sign * f64::from(i) * width) {
+            let energy = reactant.energy(&[y]);
+            if energy < bottom {
+                return top;
+            }
+            if y.abs() > range {
+                break;
+            }
+            top = top.max(energy);
+        }
+        f64::INFINITY
+    };
+    top(-1.0).min(top(1.0))
 }

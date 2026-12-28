@@ -55,6 +55,7 @@ fn constant(coefficient: f64) -> Value {
     json!({ "coefficient": coefficient })
 }
 
+#[derive(Clone)]
 struct Model {
     coordinates: Value,
     reactant: Vec<Value>,
@@ -617,11 +618,43 @@ fn an_inverted_rate_that_the_line_confirms_stays_ok() {
     model.coupling = vec![constant(2e-4)];
     model.crossings = json!([[0.2]]);
     let mixed = json!({"coefficient": 0.01, "powers": {"x": 1, "y": 2}});
-    let report = with_a_vibration(model, Some(mixed)).run("confirmed", &[1.008; 2], &[300.0]);
-    let row = &report["results"][0];
-    assert_eq!(row["status"], "ok", "{row}");
-    let on_line = number(&row["paths"][0], "instanton_over_exact_on_line");
-    assert!((on_line - 1.08).abs() < 0.02, "{row}");
+    let straight = with_a_vibration(model, Some(mixed));
+    // The hop is a little beside the minimum. On such a line the highest term of the reactant is
+    // lost in the rounding, and the one that is left does not bind it.
+    let mut beside = straight.clone();
+    beside.reactant.push(term(0.01, "y", 4));
+    beside.product.push(term(1e-5, "y", 1));
+    for (name, model) in [("confirmed", straight), ("beside", beside)] {
+        let report = model.run(name, &[1.008; 2], &[300.0]);
+        let row = &report["results"][0];
+        assert_eq!(row["status"], "ok", "{row}");
+        let on_line = number(&row["paths"][0], "instanton_over_exact_on_line");
+        assert!((on_line - 1.08).abs() < 0.02, "{row}");
+    }
+}
+
+/// The slope of the reactant is `k x ((x - 0.8)^2 - flat)`, so that it has a shelf at 0.8 and,
+/// with `flat` above zero, a well there that is too flat for a level.
+#[test]
+fn a_shelf_on_the_line_is_no_well() {
+    let ratio = |name: &str, flat: f64| {
+        let (k, shelf, hop) = (0.293, 0.8, 1.1_f64);
+        let square = shelf * shelf - flat;
+        let parts = [0.5 * k * square, -2.0 * k * shelf / 3.0, 0.25 * k];
+        let height = hop * hop * (parts[0] + hop * (parts[1] + hop * parts[2]));
+        let mut model = Model::shipped();
+        model.reactant = (2..).zip(parts).map(|(n, c)| term(c, "x", n)).collect();
+        model.product = vec![constant(height - 0.06 * hop), term(0.06, "x", 1)];
+        model.coupling = vec![constant(2e-4)];
+        model.crossings = json!([[hop]]);
+        let report = with_a_vibration(model, None).run(name, &[1.008; 2], &[1000.0]);
+        number(
+            &report["results"][0]["paths"][0],
+            "instanton_over_exact_on_line",
+        )
+    };
+    let [without, with] = [ratio("shelf", -1e-5), ratio("flat-well", 1e-5)];
+    assert!((with / without - 1.0).abs() < 1e-2, "{without} {with}");
 }
 
 /// Quadratic states whose product holds the system. The ratios are those to a sum over the time

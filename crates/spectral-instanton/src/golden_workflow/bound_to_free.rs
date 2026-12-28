@@ -73,7 +73,9 @@ impl BoundToFree<'_> {
     /// zero to rounding.
     pub fn log_rate(&self, beta: f64) -> Result<ExactRate, SiError> {
         let (degree, leading) = self.reactant.leading();
-        if degree == 0 || degree % 2 == 1 || leading <= 0.0 {
+        // On a line only the part up to the walls counts, and `wall` checks it.
+        let bound = degree > 0 && degree % 2 == 0 && leading > 0.0;
+        if self.product_within.is_none() && !bound {
             return Err(SiError::value(
                 "the exact rate needs a reactant that is bound on both sides",
             ));
@@ -143,7 +145,7 @@ impl BoundToFree<'_> {
     }
 
     /// Where the functions of the reactant up to `energy` have decayed on the side `sign`.
-    fn wall(&self, energy: f64, sign: f64) -> f64 {
+    fn wall(&self, energy: f64, sign: f64) -> Result<f64, SiError> {
         let minimum = self.minima[usize::from(sign > 0.0)];
         let reactant = |x: f64| self.reactant.energy(&[x]);
         let step = 0.01 / self.momentum(reactant(minimum), energy);
@@ -157,12 +159,17 @@ impl BoundToFree<'_> {
             } else {
                 0.0
             };
+            if !reactant(x).is_finite() {
+                return Err(SiError::value(
+                    "the exact rate needs a reactant that is bound on both sides",
+                ));
+            }
         }
-        x
+        Ok(x)
     }
 
     fn grid(&self, highest: f64, finer: f64) -> Result<Grid, SiError> {
-        let [first, last] = [-1.0, 1.0].map(|sign| self.wall(highest, sign));
+        let (first, last) = (self.wall(highest, -1.0)?, self.wall(highest, 1.0)?);
         let samples = 2_000;
         let reactant = |x: f64| self.reactant.energy(&[x]);
         let fastest = |state: &dyn Fn(f64) -> f64| {

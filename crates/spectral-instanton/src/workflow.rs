@@ -51,7 +51,9 @@ mod anharmonic;
 mod crossover;
 mod rate_constant;
 pub(crate) mod saddle;
+mod symmetry;
 mod text;
+mod torsion;
 mod uniform;
 
 pub use anharmonic::{
@@ -1188,6 +1190,9 @@ pub struct OrbitSummary {
     /// Positions of all atoms in Angstrom where the orbit turns round, one row
     /// per atom. `None` for a surface that is not one of atoms.
     pub turning_points: Option<[Vec<[f64; 3]>; 2]>,
+    /// The orbit itself, for `[rate_constant]`.
+    #[serde(skip)]
+    pub(crate) course: Option<Orbit>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2581,6 +2586,8 @@ fn run_rows<P: Pes>(
                 row.stopping_bar.add_products(products.clone());
                 row.stopping_bar.add_force_jump(jump);
                 row.orbit.turning_points = turning(orbit.as_ref());
+                row.orbit.course = (orbit.clone())
+                    .filter(|_| config.rate_constant.is_some() && free.is_none());
                 row
             }
             (Err(error), None) => {
@@ -3324,6 +3331,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             residual_norm: Some(rate.residual_norm),
             morse_index: Some(rate.index_one_count),
             turning_points: None,
+            course: None,
         },
         uniform: None,
         plain_refusal: None,
@@ -7297,6 +7305,7 @@ mod tests {
                 residual_norm: Some(0.25),
                 morse_index: Some(1),
                 turning_points: None,
+                course: None,
             },
             bend: Some(BendSummary {
                 integrated: BendIntegrated {

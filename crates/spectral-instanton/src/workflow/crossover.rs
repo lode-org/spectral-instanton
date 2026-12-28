@@ -617,7 +617,7 @@ pub(super) fn shares_orbits(row: &RateRecord) -> bool {
 /// Finish the recommendation of a row whose integrals are done, and its warning.
 pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     if let Some(best) = row.recommended.take() {
-        let mut best = or_integrated(row, best);
+        let mut best = or_integrated(row, best, 0.0);
         let skipped = row.bend_estimate.as_ref().filter(|_| row.bend.is_none());
         let shift = skipped.and_then(|bend| bend.shift);
         if let (Formula::Plain, Some(shift)) = (best.formula, shift) {
@@ -632,6 +632,16 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     row.warning = soft_mode_warning(config, row);
     charge_products(row);
     forget_bars(row);
+}
+
+/// Compare the rates of a settled row again, now that `counts` is known, see
+/// [`or_integrated`].
+pub(super) fn settle_counts(row: &mut RateRecord, counts: f64) {
+    let single = (row.recommended.as_ref())
+        .is_some_and(|best| matches!(best.formula, Formula::Plain | Formula::Uniform));
+    if let Some(best) = row.recommended.take_if(|_| single) {
+        row.recommended = Some(or_integrated(row, best, counts));
+    }
 }
 
 /// Put the error of the products and of the saddle into the bars of the uniform
@@ -679,7 +689,10 @@ pub(super) fn soft_shift(row: &RateRecord) -> Option<f64> {
 /// [`NEIGHBOUR_TOLERANCE`] where there is no bar. The integral itself is built on
 /// the plain rate and breaks down with it towards the crossover, so the uniform
 /// rate takes the shift alone.
-fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
+///
+/// The two can count different numbers of orbits for each saddle. `counts` is the
+/// logarithm of that of the integral over that of the plain rate.
+fn or_integrated(row: &RateRecord, best: Recommendation, counts: f64) -> Recommendation {
     if let Some((shift, own)) = shift_at_rest(row) {
         return or_integrated_at_rest(best, shift, own);
     }
@@ -687,7 +700,7 @@ fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
     else {
         return best;
     };
-    let gap = shift.abs();
+    let gap = (shift + counts).abs();
     if gap <= allowed(Some(&best)) {
         return best;
     }
@@ -696,6 +709,10 @@ fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
     let pushed = (row.uniform.as_ref())
         .and_then(|uniform| uniform.zero_point_push)
         .unwrap_or(0.0);
+    let counted = match counts {
+        0.0 => "",
+        _ => ", with the orbits for each saddle that either counts",
+    };
     match best.formula {
         Formula::Plain => Recommendation {
             formula: integral,
@@ -704,7 +721,7 @@ fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
             zero_point_push,
             reason: format!(
                 "a mode across the orbit is soft here: the plain rate lies {gap:.2} from the one \
-                 integrated over that mode{}",
+                 integrated over that mode{counted}{}",
                 match best.bar {
                     Some(_) => ", more than the bar".to_string(),
                     None => format!(". Nothing measures the rest of the error: {}", best.reason),
@@ -723,8 +740,9 @@ fn or_integrated(row: &RateRecord, best: Recommendation) -> Recommendation {
             zero_point_push: zero_point_push + pushed,
             reason: format!(
                 "a mode across the orbit is soft here: the integral over it moves the plain rate \
-                 by {shift:.2}, more than the bar, and this is the uniform rate moved by as much. \
+                 by {:.2}{counted}, more than the bar, and this is the uniform rate moved by as much. \
                  The uniform one is used because {}",
+                shift + counts,
                 best.reason
             ),
         },
@@ -738,7 +756,7 @@ pub(super) fn plain_is_wrong(row: &RateRecord) -> bool {
 
 /// Whether the uniform rate of the row belongs to a path that rests at the
 /// saddle.
-fn is_at_rest(row: &RateRecord) -> bool {
+pub(super) fn is_at_rest(row: &RateRecord) -> bool {
     let uniform = row.uniform.as_ref();
     uniform.is_some_and(|rate| rate.ln_kappa.is_some() && rate.temperature_ratio >= 1.0)
 }
@@ -1058,9 +1076,9 @@ pub(super) mod tests {
 
     #[test]
     fn a_soft_bend_replaces_the_plain_rate_it_leaves_behind() {
-        let near = or_integrated(&row(80.0, 79.95), best(Formula::Plain, 80.0));
+        let near = or_integrated(&row(80.0, 79.95), best(Formula::Plain, 80.0), 0.0);
         assert_eq!((near.formula, near.ln_kappa), (Formula::Plain, 80.0));
-        let soft = or_integrated(&row(80.0, 78.0), best(Formula::Plain, 80.0));
+        let soft = or_integrated(&row(80.0, 78.0), best(Formula::Plain, 80.0), 0.0);
         assert_eq!(
             (soft.formula, soft.ln_kappa),
             (Formula::BendIntegrated, 78.0)
@@ -1068,7 +1086,7 @@ pub(super) mod tests {
         assert!((soft.bar.expect("bar") - 0.11).abs() < 1.0e-15);
         let alone = |integrated| {
             let row = row(80.0, integrated);
-            or_integrated(&row, plain_alone(&row, "why").expect("rate"))
+            or_integrated(&row, plain_alone(&row, "why").expect("rate"), 0.0)
         };
         assert_eq!(alone(79.95).formula, Formula::Plain);
         let soft = alone(78.0);
@@ -1157,7 +1175,7 @@ pub(super) mod tests {
             zero_point_push: 0.04,
             ..best(Formula::Uniform, 1.8)
         };
-        let soft = or_integrated(&row, uniform);
+        let soft = or_integrated(&row, uniform, 0.0);
         assert_eq!(soft.formula, Formula::UniformBendIntegrated);
         assert!((soft.ln_kappa - 0.5).abs() < 1.0e-15);
         assert!((soft.bar.expect("bar") - 0.41).abs() < 1.0e-15);
@@ -1165,9 +1183,22 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_plain_and_the_integrated_rate_are_compared_with_their_counts() {
+        let half = 0.5_f64.ln();
+        let mut row = row(80.0, 80.0);
+        row.recommended = Some(best(Formula::Plain, 80.0));
+        settle_counts(&mut row, 0.0);
+        assert_eq!(row.recommended.as_ref().unwrap().formula, Formula::Plain);
+        settle_counts(&mut row, half);
+        let soft = row.recommended.as_ref().unwrap();
+        assert_eq!(soft.formula, Formula::BendIntegrated);
+        assert!(soft.reason.contains("either counts"), "{}", soft.reason);
+    }
+
+    #[test]
     fn the_push_of_the_zero_point_energy_hides_no_soft_mode() {
         let row = row(2.0, 1.8);
-        let narrow = or_integrated(&row, best(Formula::Uniform, 1.5));
+        let narrow = or_integrated(&row, best(Formula::Uniform, 1.5), 0.0);
         let wide = or_integrated(
             &row,
             Recommendation {
@@ -1175,6 +1206,7 @@ pub(super) mod tests {
                 zero_point_push: 0.5,
                 ..best(Formula::Uniform, 1.5)
             },
+            0.0,
         );
         for soft in [&narrow, &wide] {
             assert_eq!(soft.formula, Formula::UniformBendIntegrated);
@@ -1425,11 +1457,11 @@ pub(super) mod tests {
         turn.integrated.ln_kappa = Some(78.0);
         turn.integrated.bar.total = Some(0.02);
         row.internal_rotation = Some(turn);
-        let hot = or_integrated(&row, best(Formula::Uniform, 79.0));
+        let hot = or_integrated(&row, best(Formula::Uniform, 79.0), 0.0);
         let expected = (Formula::UniformRotationIntegrated, 77.0);
         assert_eq!((hot.formula, hot.ln_kappa), expected);
         row.stopping_bar.total = Some(1.0e-5);
-        row.recommended = Some(or_integrated(&row, best(Formula::Plain, 80.0)));
+        row.recommended = Some(or_integrated(&row, best(Formula::Plain, 80.0), 0.0));
         let formula = row.recommended.as_ref().map(|best| best.formula);
         assert_eq!(formula, Some(Formula::RotationIntegrated));
         let read = super::best(&row).expect("a rate");

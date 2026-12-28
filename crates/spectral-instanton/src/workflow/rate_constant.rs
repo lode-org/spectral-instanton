@@ -5,6 +5,9 @@
 //! the row and once with the plain one of the single orbit. Two reactants give
 //! cm³/s and one gives 1/s.
 //!
+//! The symmetry number of the saddle counts the saddles. The orbits can be fewer
+//! or more, see [`super::symmetry`], and the two rates with `κ` count those.
+//!
 //! The reactants live on the surface of the saddle, with the same atoms. Two
 //! reactants are evaluated in one geometry, far apart, so a surface with a
 //! fixed number of atoms works and no energy of a separate calculation enters.
@@ -18,9 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use super::crossover::{self, Estimate};
 use super::saddle::{newton_step, strain, Left};
+use super::symmetry::Path as Places;
 use super::{
-    effective_temperature, read_con, read_xyz, resolve_path, Geometry, WorkflowCommand,
-    WorkflowConfig, WorkflowReport,
+    effective_temperature, read_con, read_xyz, resolve_path, torsion, Formula, Geometry,
+    RateRecord, WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::cartesian::canonical_minimum;
 use crate::cbe::{saddle_log_2sinh, saddle_modes};
@@ -29,7 +33,8 @@ use crate::outward::{add_up, sub_down};
 use crate::pbc::face_distances;
 use crate::spectral::{self, ExternalMotion};
 use crate::units::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM};
-use crate::{DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, KB_DEFAULT};
+use crate::cold::CountedPes;
+use crate::{ColdSystem, DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, KB_DEFAULT};
 
 /// CODATA 2018.
 const ATOMIC_UNIT_OF_TIME_S: f64 = 2.418_884_326_585_7e-17;
@@ -112,6 +117,9 @@ pub struct ReactionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extrapolated_hartree: Option<f64>,
     pub symmetry_factor: f64,
+    /// The same factor from the geometries, with half a symmetry number for a
+    /// species that differs from its mirror image.
+    pub geometric_symmetry_factor: f64,
     pub electronic_factor: f64,
     pub saddle: SpeciesSummary,
     pub reactants: Vec<SpeciesSummary>,
@@ -149,6 +157,26 @@ pub struct RowRateConstants {
     /// From the plain `ln κ` of the single orbit, also where another formula is
     /// recommended. `None` where the row has none.
     pub plain_instanton: Option<RateConstant>,
+    /// Orbits for each saddle that `recommended` counts, and `plain_instanton`.
+    /// `None` where the symmetry of the orbit is not known. It counts as 1 then.
+    pub recommended_orbits: Option<f64>,
+    pub plain_orbits: Option<f64>,
+    /// By how much the logarithm of `plain_instanton` is too large by estimate,
+    /// because the mode that takes the orbit to its mirror image is soft and is
+    /// taken as harmonic. Its size is in the bar of `plain_instanton`, and in that
+    /// of `recommended` where no integral over a soft mode replaces it. `None`
+    /// where it is below 0.1 or does not apply.
+    pub soft_mirror_mode: Option<f64>,
+}
+
+/// What the symmetry of the orbits of one row does to its rate constants.
+#[derive(Clone, Copy, Debug, Default)]
+struct Counted {
+    /// Orbits for each saddle of the recommended and of the plain rate.
+    orbits: [Option<f64>; 2],
+    /// What the bars of the two take for it, infinite where that is unknown.
+    bars: [f64; 2],
+    soft_mirror_mode: Option<f64>,
 }
 
 /// A value below the range of the binary64 numbers is zero, one above it is
@@ -187,10 +215,19 @@ impl RateConstant {
     }
 
     /// `κ k_TST`, with the numerical error of the reactants in both bars.
-    fn from_kappa(ln_tst: f64, reactants: f64, kappa: Estimate) -> Result<Self, SiError> {
+    /// `orbits` belong to each saddle, and `uncounted` is the error of that.
+    fn from_kappa(
+        ln_tst: f64,
+        reactants: f64,
+        kappa: Estimate,
+        orbits: Option<f64>,
+        uncounted: f64,
+    ) -> Result<Self, SiError> {
         Self::new(
-            ln_tst + kappa.ln_kappa,
-            kappa.bar.map(|bar| add_up(reactants, bar)),
+            ln_tst + kappa.ln_kappa + orbits.map_or(0.0, f64::ln),
+            (kappa.bar)
+                .map(|bar| add_up(add_up(reactants, bar), uncounted))
+                .filter(|bar| bar.is_finite()),
             kappa.numerical.map(|bar| add_up(reactants, bar)),
         )
     }
@@ -390,7 +427,7 @@ pub(super) fn attach<P: Pes + Send>(
     left: &Left,
     pes: &mut P,
     report: &mut WorkflowReport,
-    failure: impl FnOnce(&mut P) -> Option<String>,
+    mut failure: impl FnMut(&mut P) -> Option<String>,
 ) {
     let Some(settings) = config.rate_constant.as_ref() else {
         return;
@@ -415,17 +452,38 @@ pub(super) fn attach<P: Pes + Send>(
     if let Some(reason) = failure(pes) {
         solved = Err(SiError::runtime(reason));
     }
-    let constants = solved.and_then(|reaction| {
-        let rows = report
-            .results
-            .iter()
-            .map(|row| {
+    let constants = solved.and_then(|mut reaction| {
+        for i in 0..report.results.len() {
+            let (own, turned) = reaction.own_counts(config, &geometry, &report.results[i]);
+            if let (Some(own), Some(turned)) = (own, turned) {
+                if own != turned {
+                    crossover::settle_counts(&mut report.results[i], (turned / own).ln());
+                }
+            }
+        }
+        let mut excess = Vec::new();
+        for row in &mut report.results {
+            let mut found = reaction.excess(config, &geometry, row, pes);
+            if let Some(reason) = failure(pes) {
+                found = Err(SiError::runtime(reason));
+            }
+            excess.push(found.unwrap_or_else(|error| {
+                row.warn(&format!(
+                    "how soft the mode from the orbit to its mirror image is stays unknown, so the \
+                     instanton rate constants have no error: {error}"
+                ));
+                Some(f64::INFINITY)
+            }));
+        }
+        let rows = (report.results.iter().zip(excess))
+            .map(|(row, excess)| {
                 if crossover::best(row).is_none() {
                     return Ok(None);
                 }
+                let counted = reaction.counted(config, &geometry, row, &report.results, excess);
                 let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
                 let kappas = [crossover::recommended(row), crossover::plain(row)];
-                (reaction.rate_constants(unit, beta, left.error(beta)?, kappas)).map(Some)
+                (reaction.rate_constants(unit, beta, left.error(beta)?, kappas, counted)).map(Some)
             })
             .collect::<Result<Vec<_>, SiError>>()?;
         let names = (settings.reactants.iter()).map(|one| format!("the reactant {}", one.name));
@@ -578,6 +636,8 @@ impl Body {
 struct Reaction {
     summary: ReactionSummary,
     saddle: Body,
+    /// The saddle and a little of the way to both sides.
+    way: Places,
     reactants: Vec<Body>,
     /// Bound of the energy that two reactants still have between them, or of
     /// the error of its extrapolation to an infinite distance.
@@ -643,12 +703,20 @@ impl Reaction {
         {
             left_out.push(UNREPORTED_PRODUCTS.to_string());
         }
+        let mode = (saddle.curvatures.iter().zip(&saddle.modes))
+            .find_map(|(curvature, mode)| (*curvature < 0.0).then_some(mode))
+            .ok_or_else(|| SiError::index(1, 0))?;
+        let way = Places::of_saddle(geometry, mode);
+        let numbers = (settings.reactants.iter().zip(&reactants))
+            .map(|(reactant, body)| Places::of_atoms(geometry, &body.x, &reactant.atoms).number());
+        let geometric = numbers.product::<f64>() / way.number();
         let barrier = saddle_energy - energy;
         let mut summary = ReactionSummary {
             barrier_hartree: barrier,
             barrier_kcal_mol: barrier * HARTREE_TO_KCAL_MOL,
             extrapolated_hartree: apart.extrapolated.then_some(at_rest - energy),
             symmetry_factor: factors.symmetry[1..].iter().product::<f64>() / factors.symmetry[0],
+            geometric_symmetry_factor: geometric,
             electronic_factor: factors.electronic[0]
                 / factors.electronic[1..].iter().product::<f64>(),
             saddle: saddle.summary("saddle", &everything, "system.geometry".to_string()),
@@ -676,6 +744,7 @@ impl Reaction {
         Ok(Self {
             summary,
             saddle,
+            way,
             reactants,
             interaction: apart.bar,
             moved: apart.moved,
@@ -683,6 +752,99 @@ impl Reaction {
             energy_scale: saddle_energy.abs()
                 + if apart.extrapolated { 3.0 } else { 1.0 } * energy.abs(),
         })
+    }
+
+    /// Whether the symmetry number of the configuration is that of the geometry.
+    /// Any other one can hold a count of the orbits already.
+    fn counts_saddles(&self) -> bool {
+        (self.summary.saddle.symmetry_number / self.way.number() - 1.0).abs() < 1.0e-6
+    }
+
+    /// Orbits for each saddle of the plain rate of the row, and of the rate
+    /// integrated over the internal rotation.
+    fn own_counts(
+        &self,
+        config: &WorkflowConfig,
+        geometry: &Geometry,
+        row: &RateRecord,
+    ) -> (Option<f64>, Option<f64>) {
+        if !self.counts_saddles() {
+            return (None, None);
+        }
+        let own = crossover::plain(row)
+            .and(row.orbit.course.as_ref())
+            .and_then(|orbit| self.way.orbits(&Places::along(geometry, orbit)));
+        let turned = (config.internal_rotation.as_ref()).and_then(|turn| self.way.turns(turn));
+        (own, turned)
+    }
+
+    /// See [`RowRateConstants::soft_mirror_mode`].
+    fn excess<P: Pes>(
+        &mut self,
+        config: &WorkflowConfig,
+        geometry: &Geometry,
+        row: &RateRecord,
+        pes: &mut P,
+    ) -> Result<Option<f64>, SiError> {
+        let Some(orbit) = crossover::plain(row).and(row.orbit.course.as_ref()) else {
+            return Ok(None);
+        };
+        let system = ColdSystem {
+            masses: &geometry.masses_au,
+            x_ts: &geometry.coordinates_bohr,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+        let softest = (self.saddle.curvatures.iter().copied())
+            .filter(|curvature| *curvature > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let mut surface = CountedPes::new(pes);
+        let saddle = (softest, self.way.is_chiral());
+        let excess = torsion::excess_of(&mut surface, &system, beta, geometry, orbit, saddle)?;
+        self.summary.forces += surface.counter.gradient;
+        self.summary.hvps += surface.counter.hessian;
+        Ok(excess)
+    }
+
+    /// A row without an orbit takes the count of the next colder one, from which
+    /// its uniform rate is continued.
+    fn counted(
+        &self,
+        config: &WorkflowConfig,
+        geometry: &Geometry,
+        row: &RateRecord,
+        rows: &[RateRecord],
+        soft_mirror_mode: Option<f64>,
+    ) -> Counted {
+        let (own, turned) = self.own_counts(config, geometry, row);
+        let excess = soft_mirror_mode.map_or(0.0, f64::abs);
+        let formula = (row.recommended.as_ref())
+            .map(|best| best.formula)
+            .or_else(|| crossover::integrated_formula(row));
+        let one = self.counts_saddles().then_some(1.0);
+        let (recommended, bar) = match formula {
+            _ if crossover::is_at_rest(row) => (one, 0.0),
+            Some(Formula::BendIntegrated | Formula::UniformBendIntegrated) => (one, 0.0),
+            Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => (turned, 0.0),
+            Some(Formula::Plain | Formula::Uniform) | None if crossover::plain(row).is_some() => {
+                (own, excess)
+            }
+            Some(Formula::Plain | Formula::Uniform) | None => {
+                let colder = (rows.iter())
+                    .filter(|other| other.temperature_k < row.temperature_k)
+                    .filter(|other| crossover::plain(other).is_some())
+                    .max_by(|a, b| a.temperature_k.total_cmp(&b.temperature_k))
+                    .and_then(|other| self.own_counts(config, geometry, other).0);
+                (colder, colder.map_or(0.0, |count| count.ln().abs()))
+            }
+        };
+        Counted {
+            orbits: [recommended, own],
+            bars: [bar, excess],
+            soft_mirror_mode: soft_mirror_mode.filter(|excess| excess.is_finite()),
+        }
     }
 
     /// `left` is the error from the distance to the saddle that noisy forces
@@ -693,6 +855,7 @@ impl Reaction {
         beta: f64,
         left: f64,
         kappas: [Option<Estimate>; 2],
+        counted: Counted,
     ) -> Result<RowRateConstants, SiError> {
         let mut terms = vec![
             self.summary.symmetry_factor.ln(),
@@ -732,9 +895,12 @@ impl Reaction {
         // between κ and the harmonic rate, so their errors are in the latter only.
         let saddle = beta * self.saddle.offset + self.saddle.vibration_bar(beta)? + left;
         let tst_bar = add_up(reactants, saddle);
-        let [recommended, plain_instanton] = kappas.map(|kappa| {
-            kappa
-                .map(|kappa| RateConstant::from_kappa(ln_tst, reactants, kappa))
+        let [recommended, plain_instanton] = [0, 1].map(|i| {
+            kappas[i]
+                .map(|kappa| {
+                    let (orbits, bar) = (counted.orbits[i], counted.bars[i]);
+                    RateConstant::from_kappa(ln_tst, reactants, kappa, orbits, bar)
+                })
                 .transpose()
         });
         Ok(RowRateConstants {
@@ -742,6 +908,9 @@ impl Reaction {
             harmonic_tst: RateConstant::new(ln_tst, None, Some(tst_bar))?,
             recommended: recommended?,
             plain_instanton: plain_instanton?,
+            recommended_orbits: kappas[0].and(counted.orbits[0]),
+            plain_orbits: kappas[1].and(counted.orbits[1]),
+            soft_mirror_mode: counted.soft_mirror_mode,
         })
     }
 }
@@ -1367,6 +1536,10 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         "rate_constant_assumed",
         "rate_constant_left_out",
         "rate_constant_refusal",
+        "recommended_orbits",
+        "plain_orbits",
+        "geometric_symmetry_factor",
+        "soft_mirror_mode",
     ]);
     writer.write_record(&header).map_err(failed)?;
     for (record, row) in reader.records().zip(&report.results) {
@@ -1393,6 +1566,11 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         record.push_field(&reaction.map_or(String::new(), |r| r.assumed.join("; ")));
         record.push_field(&reaction.map_or(String::new(), |r| r.left_out.join("; ")));
         record.push_field(constants.refusal.as_deref().unwrap_or_default());
+        let own = row.rate_constant.as_ref();
+        record.push_field(&number(own.and_then(|k| k.recommended_orbits)));
+        record.push_field(&number(own.and_then(|k| k.plain_orbits)));
+        record.push_field(&number(reaction.map(|r| r.geometric_symmetry_factor)));
+        record.push_field(&number(own.and_then(|k| k.soft_mirror_mode)));
         writer.write_record(&record).map_err(failed)?;
     }
     let bytes = writer

@@ -49,9 +49,16 @@ pub(super) struct AtKind {
     pub factor: Option<BridgeFactor>,
     /// `ln(k Z)` of the first and of the second step at couplings of 1.
     pub steps: [Option<f64>; 2],
+    /// Whether that of the first step is an upper limit and not a rate.
+    pub limit: bool,
     /// What the first step is without a path of its own.
     pub note: Option<&'static str>,
 }
+
+/// Why there is no first step from a bridge without levels. Its surface has no end below, and
+/// nothing says how far off a rate from it is.
+const NO_LEVELS: &str = "the energy of the bridge falls along a vibration at the crossing \
+                         point, so its surface there has no rate of the first step";
 
 /// The molecule at one kind of crossing points, with the bridge.
 pub(super) struct Place<'a, 'm> {
@@ -61,7 +68,7 @@ pub(super) struct Place<'a, 'm> {
     pub bridge: &'a State,
     pub beta: f64,
     /// `ln` of the rate through the bridge with a factor of 1 over the one that a first step with
-    /// `k Z = 1` has at its coupling.
+    /// `k Z = 1` has at its coupling, with the bends that a step has over the reactant.
     pub over_first_step: Option<f64>,
 }
 
@@ -158,11 +165,12 @@ impl Place<'_, '_> {
         Expanded::new(known)
     }
 
-    /// Whether a first step with this upper limit is nothing next to the rate through the bridge.
-    /// The search for its path would not change the row, and it takes long when there is none.
-    fn negligible(&self, limit: Option<f64>, factor: Option<f64>) -> bool {
+    /// Whether the search for the paths of the steps would not change the row, and it takes long
+    /// when there is none. That is so without an upper limit of the first step, which then has no
+    /// rate, and where the limit is nothing next to the rate through the bridge.
+    fn needs_no_steps(&self, limit: Option<f64>, factor: Option<f64>) -> bool {
         let through = self.over_first_step.zip(factor).map(|(a, b)| a + b);
-        (limit.zip(through)).is_some_and(|(limit, through)| limit < through - NEGLIGIBLE)
+        limit.is_none_or(|limit| through.is_some_and(|through| limit < through - NEGLIGIBLE))
     }
 
     /// The rates that three surfaces have with a path for each. The integral over the bridge times
@@ -207,7 +215,7 @@ impl Place<'_, '_> {
         };
         let factor = (known.is_none().then(|| model.factor(self.beta).ok())).flatten();
         let own = known.or(factor.as_ref().map(|own| own.log));
-        if self.negligible(limit, own) {
+        if self.needs_no_steps(limit, own) {
             return Ok(ThreePaths {
                 factor,
                 steps: [None, None],
@@ -250,10 +258,10 @@ impl Place<'_, '_> {
         let whole = |own: &ThreePaths| {
             let factor = own.factor.as_ref().map(|own| own.log);
             let steps = own.steps.iter().all(Option::is_some);
-            factor.is_some() && (steps || self.negligible(levels, factor))
+            factor.is_some() && (steps || self.needs_no_steps(levels, factor))
         };
         let still = if known.is_some()
-            && (along.as_ref().is_some_and(whole) || self.negligible(levels, known))
+            && (along.as_ref().is_some_and(whole) || self.needs_no_steps(levels, known))
         {
             None
         } else {
@@ -293,15 +301,16 @@ impl Place<'_, '_> {
         };
         // The levels of the bridge bound the first step, and without a path that bound is all.
         let first = match (steps[0], levels) {
-            (Some((log, StepFrom::Path)), most) if most.is_none_or(|most| log <= most) => steps[0],
+            (Some((log, StepFrom::Path)), Some(most)) if log <= most => steps[0],
             (Some((_, StepFrom::Path)), Some(most)) => Some((most, StepFrom::LevelsBelowPath)),
             (_, Some(most)) => Some((most, StepFrom::Levels)),
-            (first, None) => first,
+            (_, None) => None,
         };
         Ok(AtKind {
             factor,
             steps: [first, steps[1]].map(|step| step.map(|(log, _)| log)),
-            note: first.and_then(|(_, from)| from.note()),
+            limit: first.is_some_and(|(_, from)| from.is_limit()),
+            note: first.map_or(Some(NO_LEVELS), |(_, from)| from.note()),
         })
     }
 }

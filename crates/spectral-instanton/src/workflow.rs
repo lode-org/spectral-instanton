@@ -6574,7 +6574,8 @@ mod tests {
         for wider in [1.0, 1.5] {
             quartic::WIDER.set(wider);
             for row in run(false).0 {
-                let reason = row.refusal.expect("a refusal").reason;
+                let refusal = row.refusal.or(row.plain_refusal);
+                let reason = refusal.expect("a refusal").reason;
                 let cause = if wider > 1.0 {
                     "product_noise"
                 } else {

@@ -327,7 +327,26 @@ For a molecule the rows have the lost part. In the cold $k Z$ is that of one lev
 - *The error:* =ln_error= of $N_r(E)$ is for the printed value without the factor, so it has $|\ln|$ of =time_integral_factor= in it. It is for the first pass of the crossing point only, also where the molecule comes back and the row has no error. The rest is the error of the paths, what steepest descent leaves of the part above the level, and for a molecule that turns the logarithm of its rotation with the shape of the whole path over that with the shape at the hop.
 - *What it takes:* 10 to 15 more thermal paths for each kind of crossing, a factor of $\sqrt{2}$ apart in temperature. All rows of a run share them, and the first one that needs them has their calls.
 
-For ten molecules of three and four atoms on quadratic surfaces the sum with the rotation was 0.95 to 1.05 times the rate at 100 to 800 K. For the pyramid of the example without rotation it is 0.93 times the rate at 200 K, and the rows alone have 0.014 of it. A single bond without rotation has less, 0.82 to 0.87 at 200 K for OH and OD on Morse curves: the rate at a temperature has the rotation of the longer bond of the path, which rises with the temperature, and the level has one weight from the coldest paths. A row has a =warning= when the sum is more than a factor of 1.15 from the rate at one of the temperatures of the separation. This happens where the instanton is not a sum over levels, as for these bonds between about 300 and 900 K.
+For ten molecules of three and four atoms on quadratic surfaces the sum with the rotation was 0.95 to 1.05 times the rate at 100 to 800 K. For the pyramid of the example without rotation it is 0.93 times the rate at 200 K, and the rows alone have 0.014 of it. A row has a =warning= when the sum is more than a factor of 1.15 from the rate at one of the temperatures of the separation. This happens where the instanton is not a sum over one level and a smooth rest.
+
+*** The levels of two atoms
+Two atoms have one vibration, and the weights of neighbouring levels can differ by factors of 60 to 2000. Several separate levels then carry the rate, which one level and a smooth rest do not follow. For a row without rotation or with an angular momentum, =lowest_levels= therefore has every level of the bond, and $N_r(E)$ is zero. The weight of a level $n$ is
+\[
+w_n = \frac{N(E_n)}{\rho(E_n)} ,
+\]
+from the wave functions along the bond, as in the rows above. It is $2 \pi \hbar$ times the rate of the level, so the rate at a temperature is the mean over the levels:
+\[
+k(\beta) = \frac{1}{2 \pi \hbar} \frac{\sum_n w_n\, e^{-\beta E_n}}{\sum_n e^{-\beta E_n}} .
+\]
+
+- *Which levels:* those up to 28 kcal/mol above the crossing and up to the highest energy of the run. At 2000 K the levels above have about 0.1 % of the rate. Where the bond breaks below this, the list ends there, and a row at a higher energy has no =without_lowest_levels= and a =warning=.
+- *Energies:* they count from the lowest harmonic level, as those of the rows. The lowest level of a real bond is a little below zero, for OH at −0.07 kcal/mol.
+- *The time of the hop:* the wave functions contain it, so =time_integral_factor= is 1.
+- *Deep levels:* far below the crossing the overlap of the wave functions is too small for a number. Such a level has $N(E_n)$ of its instanton, and the lowest one its weight from the cold thermal paths. The factors are then those of the paths.
+- *Without the rotation:* the sum is the rate of a bond that does not turn. The rate of the command at a temperature has the rotation. For OH and OD on Morse curves this makes the exact rate 1.4 times higher at 1200 K.
+- *What it takes:* the calls of the two engines for one row, and no thermal path unless a level is deep.
+
+With =rotation = true=, and where the product holds the bond on both sides, two atoms have the lowest level and the smooth rest of the other molecules.
 
 *** The time of the hop at a fixed energy
 The time of the hop is not treated to this order: $k Z$ is the leading instanton at each temperature. =time_integral_factor= is $N(E)$ with the whole integral over this time, divided by the $N(E)$ of the row. It comes from the same steepest descent, with $k Z$ multiplied by the integral over its leading order. The bath has the integral from its exact rate at a temperature. A molecule has it from its harmonic surfaces at the crossing point, which takes no calls of an engine. For two lines it is 1. The rate in the row does not contain the factor, so that all rates of the command have the same order. Multiply =rate_per_s= and =cumulative_probability= by it for the next order. This is worth it for a molecule whose product curves down strongly at the crossing point: the factor can be several percent and more there.
@@ -370,8 +389,8 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =ln_error=                                                 | Estimated distance of $\ln k$ to the exact golden-rule rate over smooth densities of states, see above. Null when a [[*Warnings of a molecule][molecule comes back]] to the crossing point. |
 | =level_scatter=                                            | Of a molecule, the typical relative difference of its separate levels to the smooth density, averaged over $k_B T$ at =stationary_temperature_k=. |
 | =time_integral_factor=                                     | $N(E)$ with the whole integral over the time of the hop, over =cumulative_probability=.            |
-| =lowest_levels=                                            | Of a molecule, the energy and the weight of the levels that are not in $N_r(E)$, in kcal/mol, each with its =time_integral_factor=. In CSV the values of the levels are in one cell with =;= between them. |
-| =without_lowest_levels=                                    | $N_r(E)$, as its own =cumulative_probability= with a =time_integral_factor= and a =ln_error=. |
+| =lowest_levels=                                            | Of a molecule, the energy and the weight of the levels that are not in $N_r(E)$, in kcal/mol, each with its =time_integral_factor=. Of two atoms without the whole rotation it is [[*The levels of two atoms][every level of the bond]]. In CSV the values of the levels are in one cell with =;= between them. |
+| =without_lowest_levels=                                    | $N_r(E)$, as its own =cumulative_probability= with a =time_integral_factor= and a =ln_error=. Zero where =lowest_levels= has every level. |
 | =bond_overlap=                                             | Of two atoms, where $N(E)$ comes from the wave functions along the bond, see above. =ln_instanton_probability= is $\ln N$ of the instanton. =interpolated_between_levels= has the quantum number and the energy of the two levels that the row lies between. Absent in other rows and in the CSV file. |
 | =noise_bar=                                                | The part of =ln_error= that [[*Noise of the forces][noise of the forces]] makes, with its choice of the temperatures. Only for a molecule with engines. |
 | =next_order=, =reactant_next_order=                        | $c$ for $N$ and for $\rho$. A negative one is contained in them. The second is null for the smooth or counted $\rho$ of a molecule. |

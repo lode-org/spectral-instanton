@@ -777,8 +777,7 @@ mod tests {
         let levels = reactant.map(|k| (2.0 * (0.5 * beta * (k / mass).sqrt()).sinh()).ln());
         let log_partition = -levels.iter().sum::<f64>();
         let coupling = 1e-5_f64;
-        let log_rate = correlation.log_first_pass(-0.44 * beta).unwrap() - log_partition
-            + 2.0 * coupling.ln()
+        let log_rate = correlation.log_first_pass().unwrap() - log_partition + 2.0 * coupling.ln()
             - crate::dft::AU_TIME_S.ln();
         assert!((log_rate - 0.4582_f64.ln()).abs() < 2e-3, "{log_rate}");
     }

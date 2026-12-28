@@ -722,6 +722,29 @@ fn a_linear_crossing_has_the_integral_over_its_bend() {
     }
 }
 
+/// The integral over the bend does not stretch the second bond, so it is known also where the
+/// surface has no energies for the thermal width of that bond.
+#[test]
+fn a_surface_that_ends_beside_the_bend_keeps_its_integral() {
+    let [whole, short] = ["tight-bend", "short-bend"].map(|surface| {
+        let found = golden_rule(&libraries()[1], surface, &["C", "O", "S"], [1, 2]);
+        rows(&found)[0].clone()
+    });
+    let number = |value: &serde_json::Value| value.as_f64().expect("number");
+    for (found, expected) in [
+        (&short["ln_rate"], &whole["ln_rate"]),
+        (
+            &short["reach"]["bend"]["ln_factor"],
+            &whole["reach"]["bend"]["ln_factor"],
+        ),
+    ] {
+        assert!((number(found) - number(expected)).abs() < 1e-6);
+    }
+    assert_eq!(short["status"], "approximate");
+    let left = short["reach"]["not_covered"].to_string();
+    assert!(left.contains("harmonic is not known"), "{left}");
+}
+
 #[test]
 fn states_that_a_surface_does_not_have_are_refused() {
     let [old, new] = libraries();

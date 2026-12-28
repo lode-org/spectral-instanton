@@ -29,7 +29,7 @@ use super::fixed_energy::{
 };
 use super::lowest_levels::{LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes};
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
-use super::reach::{ReachRecord, Vibrations};
+use super::reach::{Around, ReachRecord, Vibrations};
 use super::turning::{turned_hessian, turned_vector, Frame, Turning};
 use super::valence::{self, point_behind, vibrations_without_point, Behind, Doubted};
 use super::{
@@ -1907,14 +1907,22 @@ impl Molecule {
             };
             // The two bends of a linear molecule are the softest vibrations.
             let covered = if matches!(bend, Ok(Some(_))) { 2 } else { 0 };
+            let around = || {
+                let (reactant, _) = well.look(beta, None, 0)?;
+                let (crossing, coupling) = seam.look(beta, Some(&at), covered)?;
+                Ok(Around {
+                    reactant,
+                    crossing,
+                    coupling,
+                })
+            };
             Ok(ReachRecord::new(
-                well.look(beta, None, 0)?.0,
-                seam.look(beta, Some(&at), covered)?,
+                around(),
                 bend,
                 product.map(|(_, level)| above(level)),
             ))
         };
-        Some(look().unwrap_or_else(|error: SiError| ReachRecord::unknown(&error)))
+        Some(look().unwrap_or_else(|error: SiError| ReachRecord::new(Err(error), Ok(None), None)))
     }
 
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {

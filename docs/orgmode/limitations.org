@@ -239,6 +239,8 @@ The first limit is what a file with six decimals in ångström needs: rounding m
 
 The warning names the distance. When the molecule is really linear, its rate is wrong: the third rotation takes the place of a bend. Give the coordinates with six decimals, or put the atoms on one line. When it is really bent by this little, it turns about its long axis so easily that a rigid rotor is a poor model in either count.
 
+Noise in the forces of an engine moves the atoms of a straight molecule further off their line than this. So the search for a saddle or a minimum keeps a molecule that is linear by the table on its line: the forces of a straight molecule have no part across it. An orbit is also straight when its moment of inertia about its line is no larger than the measured noise of its own forces can make it, and at most one millionth of the largest moment. An orbit that is bent by more is a bent one, however large the noise is. A straight orbit with a bent saddle, or the reverse, has no rate here, because the two have a different number of rotations.
+
 The commands =rate= and =golden-rule= with an engine first move the atoms to the saddle or to the minimum, so a file of theirs can have fewer decimals. A crossing point stays where the file has it. A model of the kind =crossing-point= has moments of inertia and no coordinates, and that of =generic-pes-rate= says itself whether a molecule is linear.
 
 * The cosine route of the companion crate

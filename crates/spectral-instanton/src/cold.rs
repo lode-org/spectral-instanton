@@ -4696,7 +4696,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         point: trial,
                         local: trial_local,
                         diagnostic,
-                    });
+                    })
                 }
                 CorrectionVerdict::Open => {}
                 CorrectionVerdict::Stalled { slope, .. } if slope >= 1.0 => {
@@ -13185,9 +13185,9 @@ fn rigid_rotation(x: &[f64], m_atom: &[f64], axis: usize) -> Vec<f64> {
 /// largest one.
 const STRAIGHT: f64 = 1.0e-6;
 
-/// The rotational piece of the inertia averaged over the orbit. An orbit of a
-/// linear transition state whose moment about the line is not above `aside`
-/// stays a line.
+/// The rotational piece of the inertia averaged over the orbit. An orbit whose
+/// moment about its line is not above `aside` is a line. Next to a bent
+/// transition state that is a refusal: noise alone would set the moment.
 fn molecular_log_rot(
     path: &[f64],
     grid: &ChirpGrid,
@@ -13228,13 +13228,11 @@ fn molecular_log_rot(
         }
     };
     let mut kind = orbit_kind(path, masses)?;
-    if transition.kind == RotorKind::Linear {
-        let (moments, axes) = linalg::eigh(&avg, 3)?;
-        if moments[0] <= aside.min(STRAIGHT * moments[2]) {
-            kind = RotorKind::Linear;
-            for (at, value) in avg.iter_mut().enumerate() {
-                *value -= moments[0] * axes[3 * (at / 3)] * axes[3 * (at % 3)];
-            }
+    let (moments, axes) = linalg::eigh(&avg, 3)?;
+    if moments[0] <= aside.min(STRAIGHT * moments[2]) {
+        kind = RotorKind::Linear;
+        for (at, value) in avg.iter_mut().enumerate() {
+            *value -= moments[0] * axes[3 * (at / 3)] * axes[3 * (at % 3)];
         }
     }
     rotational_piece(
@@ -35283,6 +35281,7 @@ pub(crate) mod tests {
 
     /// Noise moves the atoms of a straight orbit off its line. What it can move
     /// them by does not turn the orbit into a bent one, and more than that does.
+    /// However large the noise is, a visible bend is a bend.
     #[test]
     fn an_orbit_that_only_noise_bends_is_straight() -> Result<(), SiError> {
         let masses = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0];
@@ -35292,17 +35291,49 @@ pub(crate) mod tests {
         let beta = 2.0 * PI + 0.5;
         let grid = ChirpGrid::new(map, beta, dealias_m(3))?;
         let straight = x_ts.repeat(grid.nodes());
-        let mut bent = straight.clone();
-        for (at, frame) in bent.chunks_exact_mut(9).enumerate() {
-            frame[4] += 1.0e-4 * (at as f64).sin();
-        }
-        assert_eq!(orbit_kind(&bent, &masses)?, RotorKind::Nonlinear);
+        let bent = |by: f64| {
+            let mut path = straight.clone();
+            for (at, frame) in path.chunks_exact_mut(9).enumerate() {
+                frame[4] += by * (at as f64).sin();
+            }
+            path
+        };
+        let slightly = bent(1.0e-4);
+        assert_eq!(orbit_kind(&slightly, &masses)?, RotorKind::Nonlinear);
         let piece = |path: &[f64], aside: f64| {
             molecular_log_rot(path, &grid, 0.5 * beta, &masses, &x_ts, &transition, aside)
         };
         let exact = piece(&straight, 0.0)?.value;
-        assert!((piece(&bent, 1.0e-7)?.value - exact).abs() < 1.0e-7);
-        assert!(piece(&bent, 1.0e-10).is_err());
+        assert!((piece(&slightly, 1.0e-7)?.value - exact).abs() < 1.0e-7);
+        assert!(piece(&slightly, 1.0e-10).is_err());
+        assert!(piece(&bent(1.0e-2), 1.0).is_err());
+        Ok(())
+    }
+
+    /// The moment that noise gives a straight orbit is no moment to divide that of
+    /// a bent saddle by. The rate would be too small by any factor.
+    #[test]
+    fn an_orbit_that_only_noise_bends_does_not_match_a_bent_saddle() -> Result<(), SiError> {
+        let masses = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0];
+        let x_ts = vec![-1.0, 0.0, 0.0, 0.0, 0.1, 0.0, 1.0, 0.0, 0.0];
+        let transition = rotor_model(&x_ts, &masses)?;
+        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let beta = 2.0 * PI + 0.5;
+        let grid = ChirpGrid::new(map, beta, dealias_m(3))?;
+        let orbit = |by: f64| {
+            let mut path = x_ts.repeat(grid.nodes());
+            for frame in path.chunks_exact_mut(9) {
+                frame[4] = by;
+            }
+            path
+        };
+        let piece = |path: &[f64], aside: f64| {
+            molecular_log_rot(path, &grid, 0.5 * beta, &masses, &x_ts, &transition, aside)
+        };
+        assert!(piece(&orbit(1.0e-4), 1.0e-10)?.value < -6.0);
+        let refusal = piece(&orbit(1.0e-4), 1.0e-7).expect_err("the moment is noise");
+        assert!(refusal.to_string().contains("rotor rank"), "{refusal}");
+        assert!(piece(&orbit(0.1), 1.0)?.value.abs() < 1.0e-12);
         Ok(())
     }
 

@@ -238,7 +238,7 @@ fn row(molecule: &Bent, temperature: f64) -> Value {
     report["results"][0].clone()
 }
 
-/// The instanton has this `ln_instanton`, and the row takes at most `calls` calls of the engines.
+/// The row has this `ln_rate` and takes at most `calls` calls of the engines.
 fn assert_rate(molecule: &Bent, temperature: f64, ln_rate: f64, calls: u64) {
     let row = row(molecule, temperature);
     let name = molecule.name;

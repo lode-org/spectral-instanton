@@ -887,6 +887,7 @@ impl CrossoverFamily {
         let mut orbits = vec![];
         let mut refused = vec![];
         let mut ladder = None;
+        let mut noisy = false;
         for delta in family {
             if let Some(orbit) = known.iter().find(|orbit| orbit.ratio == 1.0 + delta) {
                 orbits.push(*orbit);
@@ -934,7 +935,15 @@ impl CrossoverFamily {
             });
             match orbit {
                 Ok(orbit) => orbits.push(orbit),
-                Err(error) => refused.push((1.0 + delta, error.to_string())),
+                Err(error) => {
+                    refused.push((1.0 + delta, error.to_string()));
+                    // Noise does not spare the orbits at the other temperatures.
+                    let left = family.len() - refused.len();
+                    noisy |= error.stays_on_a_tighter_orbit();
+                    if noisy && left < LEAST_ORBITS {
+                        break;
+                    }
+                }
             }
         }
         if orbits.len() < LEAST_ORBITS {

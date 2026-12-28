@@ -5909,6 +5909,9 @@ fn correction_leaves_step(dz: f64, h: f64) -> bool {
     dz > CORRECTION_STEPS * h.max(1.0)
 }
 
+/// Shortest step along the branch, in the accuracy of its points.
+const SHORTEST_STEP: f64 = 0.01;
+
 /// A rejection stalls when the stored radius did not strictly shrink.
 ///
 /// A non-finite radius fails closed: the comparison is not a descent of the
@@ -7987,6 +7990,8 @@ fn observed_rate<P: Pes>(
         sector_options.fairgrieve_jepson = true;
     }
     sector_options.noisy_forces |= orbit.force_noise.is_some();
+    sector_options.noise_in_bar = !options.certify.strict;
+    sector_options.last_try = !options.certify.strict && !orbit_hessians::can_retry(options);
     finish_with_hill(
         pes,
         FinishParams {
@@ -11444,7 +11449,9 @@ fn march_to<P: Pes>(
             lam_c,
             lam_target,
         )?;
-        if !moved {
+        // The branch point is known to `branch_target` only. A direction from
+        // steps far below that is noise, and the march would no longer advance.
+        if !moved || (!terminal && step < SHORTEST_STEP * branch_target) {
             return Err(SiError::cold_continuation(
                 ContinuationFailure::StepBelowBranchResolution {
                     step,
@@ -27070,13 +27077,10 @@ pub(crate) mod tests {
                     cosines,
                 }) => {
                     assert!(stalled.is_finite() && stalled > 0.0 && stalled < beta);
-                    let remaining = beta.ln() - stalled.ln();
-                    // The step is an arclength: in `ln β` and in the
-                    // coefficients it is shorter.
+                    let accuracy = if strict { 5.0e-8 } else { 5.0e-5 };
                     assert!(
-                        step > 0.0 && step <= 64.0 * f64::EPSILON * remaining,
-                        "step {step} remaining {remaining} ratio {}",
-                        step / remaining
+                        step > 0.0 && step < SHORTEST_STEP * accuracy,
+                        "step {step} accuracy {accuracy}"
                     );
                     assert!(cosines >= minimum);
                 }

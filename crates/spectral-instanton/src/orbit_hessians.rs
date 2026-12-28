@@ -243,6 +243,12 @@ fn has_loose_target(options: &ColdOptions<'_>) -> bool {
     options.ln_kappa_target.is_finite() && options.ln_kappa_target > LN_KAPPA_CERTIFICATION_BAR
 }
 
+/// Whether [`or_on_the_surface`] has safer options for a rate that is refused with these.
+pub(crate) fn can_retry(options: &ColdOptions<'_>) -> bool {
+    !options.certify.strict
+        && (has_loose_target(options) || options.curvature == ColdCurvature::Interpolated)
+}
+
 /// The orbit of the last of several runs, which is the only one to hand out: an
 /// abandoned run may find one where the run that counts finds none.
 #[derive(Default)]
@@ -985,10 +991,7 @@ mod tests {
     fn retried<R>(
         well: &mut CoupledWell,
         options: &mut ColdOptions<'_>,
-        mut run: impl FnMut(
-            &mut CountedPes<'_>,
-            &mut ColdOptions<'_>,
-        ) -> Result<R, SiError>,
+        mut run: impl FnMut(&mut CountedPes<'_>, &mut ColdOptions<'_>) -> Result<R, SiError>,
     ) -> Result<(R, Option<CarriedFallback>), SiError> {
         proton(150.0, |system, beta| {
             or_on_the_surface(

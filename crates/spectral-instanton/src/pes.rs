@@ -211,6 +211,16 @@ pub trait Pes {
         Ok(())
     }
 
+    /// Take longer steps for products that are differences of forces, where the
+    /// forces beside `x` along `v` carry noise. Whether the products are others
+    /// from here on.
+    ///
+    /// The search for the saddle asks when it comes no closer.
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        let _ = (x, v);
+        Ok(false)
+    }
+
     /// The whole Hessian at `x`, row-major, from a surface that makes one for
     /// less than its products along every coordinate. `None` from any other.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

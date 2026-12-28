@@ -56,7 +56,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         table[0].push("formula".to_string());
     }
     let mut notes = Vec::new();
-    // The same warning at several temperatures is one note.
+    // The same text at several temperatures is one note.
     let mut warnings: Vec<(String, String)> = Vec::new();
     let remedies = Remedies::of_forces(report.hvp);
     for row in &report.results {
@@ -64,7 +64,10 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         match crossover::best(row) {
             Some(best) => {
                 let error = best.bar.map(|bar| format!(" ± {bar:.2}"));
-                cells.push(format!("{:.6}{}", best.ln_kappa, error.unwrap_or_default()));
+                let error = error.unwrap_or_default();
+                let carried = (row.resonance.as_ref()).is_some_and(|check| check.approximate);
+                let mark = if carried { " (approximate)" } else { "" };
+                cells.push(format!("{:.6}{error}{mark}", best.ln_kappa));
                 let above = best
                     .numerical
                     .and_then(|bar| missed_target(row, report.target, bar))
@@ -84,12 +87,14 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 notes.push(format!("{} K refused: {reason}", row.temperature_k));
             }
         }
-        if let Some(warning) = &row.warning {
-            match warnings.last_mut() {
-                Some((kelvin, same)) if same == warning => {
-                    *kelvin += &format!(", {}", row.temperature_k);
-                }
-                _ => warnings.push((row.temperature_k.to_string(), warning.clone())),
+        let warning = (row.warning.as_ref()).map(|warning| format!("warning: {warning}"));
+        let unchecked = (row.resonance.as_ref())
+            .and_then(|check| check.refusal.as_ref())
+            .map(|reason| format!("not checked for a resonance of the bend: {reason}"));
+        for text in warning.into_iter().chain(unchecked) {
+            match warnings.iter_mut().find(|(_, same)| *same == text) {
+                Some((kelvin, _)) => *kelvin += &format!(", {}", row.temperature_k),
+                None => warnings.push((row.temperature_k.to_string(), text)),
             }
         }
         let k = row.rate_constant.as_ref();
@@ -135,7 +140,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     aligned(&mut out, &table);
     let warned = warnings
         .into_iter()
-        .map(|(kelvin, text)| format!("{kelvin} K warning: {text}"));
+        .map(|(kelvin, text)| format!("{kelvin} K {text}"));
     for note in notes.into_iter().chain(warned) {
         line(&mut out, &note);
     }

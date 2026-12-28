@@ -655,6 +655,81 @@ fn products_with_different_steps_start_no_search_for_a_corner() {
     }
 }
 
+/// Next to the crossover the fit magnifies the noise of its orbits, and without
+/// one of them it gives another rate.
+#[test]
+fn the_numerical_bar_holds_the_noise_of_the_orbits() {
+    let case = Case::new(gaussian, 0.0, 0.0, 12.0);
+    let system = case.system();
+    let family = |noise: f64| {
+        let mut surface = Noisy {
+            barrier: Barrier::line(gaussian),
+            noise,
+            mixed: false,
+            asked: 0,
+        };
+        CrossoverFamily::new(&mut surface, &system, case.beta_c, ColdOptions::default)
+            .expect("family")
+    };
+    let largest =
+        |family: &CrossoverFamily| family.orbits.iter().map(|o| o.bar).fold(0.0, f64::max);
+    let quiet = family(0.0);
+    let mut above_the_limit_of_one_orbit = 0;
+    for noise in [3e-4, 1e-3, 2e-3, 3e-3] {
+        let noisy = family(noise);
+        assert_eq!(noisy.orbits.len(), 4, "{noise:e}: {:?}", noisy.refused);
+        above_the_limit_of_one_orbit += usize::from(largest(&noisy) > 1.01e-2);
+        for ratio in [0.6, 0.8, 0.95, 1.0, 1.05, 1.15] {
+            let at =
+                |family: &CrossoverFamily| family.uniform(ratio * case.beta_c).expect("uniform");
+            let (rate, known) = (at(&noisy), at(&quiet));
+            let error = (rate.ln_kappa - known.ln_kappa).abs();
+            let bar = rate.bar.numerical;
+            assert!(error <= bar, "{noise:e}, β/βc {ratio}: {error:e} {bar:e}");
+            assert!(bar >= largest(&noisy));
+            assert!(known.bar.numerical <= 1.5 * largest(&quiet));
+            if ratio == 1.0 {
+                assert!(bar > 1.5 * largest(&noisy), "{noise:e}: {bar:e}");
+            }
+        }
+    }
+    assert!(above_the_limit_of_one_orbit > 0);
+}
+
+/// The search with interpolated Hessians ends on an orbit with other noise. Where
+/// that is large, the quieter of two searches counts.
+#[test]
+fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
+    let case = Case::new(gaussian, 0.0, 0.0, 12.0);
+    let system = case.system();
+    let bars = |curvature: ColdCurvature, noise: f64| -> Vec<f64> {
+        let mut surface = Noisy {
+            barrier: Barrier::line(gaussian),
+            noise,
+            mixed: false,
+            asked: 0,
+        };
+        let options = || ColdOptions {
+            curvature,
+            ..ColdOptions::default()
+        };
+        let family = CrossoverFamily::new(&mut surface, &system, case.beta_c, options)
+            .unwrap_or_else(|error| panic!("{curvature:?} {noise:e}: {error}"));
+        assert_eq!(family.orbits.len(), 4, "{noise:e}: {:?}", family.refused);
+        family.orbits.iter().map(|orbit| orbit.bar).collect()
+    };
+    for noise in [3e-3, 4e-3, 5e-3, 6e-3, 8e-3] {
+        let direct = bars(ColdCurvature::Surface, noise);
+        let kept = bars(ColdCurvature::Interpolated, noise);
+        for (direct, kept) in direct.iter().zip(&kept) {
+            assert!(
+                *kept <= direct.max(3.01e-2),
+                "{noise:e}: {kept:e} {direct:e}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_third_derivative_that_jumps_at_the_top_leaves_a_rate_on_both_sides() {
     let mut case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);
@@ -1025,4 +1100,163 @@ fn an_orbit_that_is_solved_twice_is_refused_for_its_first_reason() {
         );
     }
     assert!(!refusal.contains("strict"), "{refusal}");
+}
+
+/// Counts what a surface is asked for: geometries and products.
+struct Counted<P> {
+    surface: P,
+    calls: usize,
+}
+
+impl<P: Pes> Pes for Counted<P> {
+    fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
+        self.calls += count;
+        self.surface.evaluate(points, count, width, order)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.calls += 1;
+        self.surface.product(x, v)
+    }
+}
+
+/// The families of both searches and their calls. The first marches to each
+/// orbit from the saddle, the second starts each from the one before.
+fn both_searches<P: Pes>(
+    surface: P,
+    system: &ColdSystem<'_>,
+    beta_c: f64,
+    closer: bool,
+) -> [(Result<CrossoverFamily, SiError>, usize); 2] {
+    let mut counted = Counted { surface, calls: 0 };
+    [ColdCurvature::Surface, ColdCurvature::Interpolated].map(|curvature| {
+        counted.calls = 0;
+        let options = || ColdOptions {
+            curvature,
+            ..ColdOptions::default()
+        };
+        let family = if closer {
+            CrossoverFamily::closer(&mut counted, system, beta_c, options, &[])
+        } else {
+            CrossoverFamily::new(&mut counted, system, beta_c, options)
+        };
+        (family, counted.calls)
+    })
+}
+
+/// `β/β_c` of the rates that two searches must give alike.
+const RATIOS: [f64; 10] = [0.55, 0.7, 0.9, 0.997, 1.0, 1.003, 1.1, 1.2, 1.3, 1.6];
+
+/// Every rate of the second search next to that of the first and, where there
+/// is one, the exact rate.
+fn assert_same_rates(
+    [(march, many), (ladder, few)]: [(Result<CrossoverFamily, SiError>, usize); 2],
+    beta_c: f64,
+    exact: impl Fn(f64) -> Option<f64>,
+    name: &str,
+) {
+    let march = march.unwrap_or_else(|error| panic!("{name}: {error}"));
+    let ladder = ladder.unwrap_or_else(|error| panic!("{name}: {error}"));
+    println!("{name}: {many} calls, {few} calls");
+    for (a, b) in march.orbits.iter().zip(&ladder.orbits) {
+        println!(
+            "  orbit {:.2}: {:.8} {:.2e}",
+            a.ratio,
+            a.ln_kappa,
+            b.ln_kappa - a.ln_kappa
+        );
+        assert_eq!(a.ratio, b.ratio, "{name}");
+        assert!(
+            (a.ln_kappa - b.ln_kappa).abs() <= a.bar + b.bar,
+            "{name}, orbit {}: {} {}",
+            a.ratio,
+            a.ln_kappa,
+            b.ln_kappa
+        );
+    }
+    for ratio in RATIOS {
+        let beta = ratio * beta_c;
+        let (a, b) = match (march.uniform(beta), ladder.uniform(beta)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(_), Err(_)) => continue,
+            (a, b) => panic!("{name}, β/βc {ratio}: {a:?} {b:?}"),
+        };
+        let bar = a.bar.total();
+        let exact = exact(ratio);
+        let error = |value: f64| exact.map_or(f64::NAN, |exact| (value - exact).abs() / bar);
+        println!(
+            "  {ratio}: {:.6} moved {:.4} bar {:.4} error {:.4} {:.4}",
+            a.ln_kappa,
+            (a.ln_kappa - b.ln_kappa) / bar,
+            b.bar.total() / bar,
+            error(a.ln_kappa),
+            error(b.ln_kappa)
+        );
+        assert!(
+            (a.ln_kappa - b.ln_kappa).abs() <= 0.02 * bar,
+            "{name}, β/βc {ratio}"
+        );
+        if exact.is_some() {
+            assert!(
+                error(b.ln_kappa) <= error(a.ln_kappa) + 0.02,
+                "{name}, β/βc {ratio}"
+            );
+            assert!(
+                error(a.ln_kappa) > 1.0 || error(b.ln_kappa) * bar <= b.bar.total(),
+                "{name}, β/βc {ratio}"
+            );
+        }
+    }
+    assert!(2 * few < many, "{name}: {few} of {many} calls");
+}
+
+fn eckart(x: f64) -> [f64; 3] {
+    let t = x.tanh();
+    let s = 1.0 - t * t;
+    [s, -2.0 * t * s, s * (6.0 * t * t - 2.0)]
+}
+
+#[test]
+fn orbits_that_start_from_each_other_give_the_same_rates() {
+    let cases: [(&str, Profile, f64, f64, f64); 8] = [
+        ("Eckart 6", eckart, 0.0, 0.0, 6.0),
+        ("Eckart 12", eckart, 0.0, 0.0, 12.0),
+        ("Eckart 24", eckart, 0.0, 0.0, 24.0),
+        ("Gaussian", gaussian, 0.0, 0.0, 12.0),
+        ("uphill", uphill, 0.125_f64.atanh(), 0.5, 12.0),
+        ("narrowing 12", narrowing, 0.0, 0.0, 12.0),
+        ("narrowing 24", narrowing, 0.0, 0.0, 24.0),
+        ("ridge 0.1", ridge::<1>, 0.0, 0.0, 12.0),
+    ];
+    for (name, profile, top, asymptote, opacity) in cases {
+        let case = Case::new(profile, top, asymptote, opacity);
+        for closer in [false, true] {
+            let searches =
+                both_searches(Barrier::line(profile), &case.system(), case.beta_c, closer);
+            let exact = |ratio| Some(case.exact(asymptote, ratio));
+            assert_same_rates(searches, case.beta_c, exact, &format!("{name} {closer}"));
+        }
+    }
+}
+
+#[test]
+fn orbits_that_start_from_each_other_follow_a_mode_that_stiffens() {
+    let beta_c = 12.0;
+    for (far, drop) in [(6.0, 0.0), (8.0, 2.0), (12.0, 4.0)] {
+        let model = Stiffer::new(beta_c, far, drop);
+        let masses = [model.mass; 2];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0; 2],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let searches = both_searches(model, &system, beta_c, false);
+        assert_same_rates(searches, beta_c, |_| None, &format!("{far} less {drop}"));
+    }
 }

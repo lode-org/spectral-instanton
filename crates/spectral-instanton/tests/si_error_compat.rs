@@ -84,6 +84,7 @@ fn known(e: &SiError) -> &'static str {
         | SiError::KinkTail { .. }
         | SiError::CosineLimit { .. }
         | SiError::ForceNoise { .. }
+        | SiError::OrbitFloor { .. }
         | SiError::UnstableReactant { .. }
         | SiError::InconsistentCurvature { .. }
         | SiError::Budget(_)
@@ -201,6 +202,11 @@ fn variants_on_this_enum_are_not_filed_as_later() {
             noise: 1.0e-4,
             allowed: 1.0e-7,
             target: 0.2,
+        },
+        SiError::OrbitFloor {
+            size: 5.0e-7,
+            target: 5.0e-9,
+            corrections: 7,
         },
         SiError::unstable_reactant(-0.5, 1.5e-8),
         SiError::InconsistentCurvature {

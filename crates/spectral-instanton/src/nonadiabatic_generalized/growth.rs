@@ -294,7 +294,7 @@ impl<'a> Barrier<'a> {
         self.minimum(side).unwrap_or_else(end)
     }
 
-    pub(super) fn lowest(&self, side: f64) -> f64 {
+    fn lowest(&self, side: f64) -> f64 {
         self.surface(self.lowest_place(side))[0]
     }
 

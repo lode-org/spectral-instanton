@@ -7,7 +7,8 @@ use super::stationary::{Problem, Stationary};
 use super::{
     energy_ratios, LEAST_ENERGY_RATIO, GeneralizedNaRefusal, NoRate, PI, Refusal, RefusedBranch,
     FAR_FROM_CROSSOVER, LARGEST_COUPLING_CHANGE, LARGEST_DISAGREEMENT, LARGEST_GAP,
-    LARGEST_NEAR_SPREAD, LARGEST_SUBSTITUTE_CHANGE, LEAST_DEPTH, NEAR_CROSSOVER,
+    LARGEST_NEAR_SPREAD, LARGEST_SUBSTITUTE_CHANGE, LARGEST_TIME_ERROR, next_order, return_excess,
+    LEAST_DEPTH, NEAR_CROSSOVER,
 };
 use crate::error::SiError;
 use crate::quad::{barycentric_weights, lagrange_cardinals};
@@ -115,6 +116,36 @@ pub(super) struct Choice {
     /// Relative change of the rate to the other surface, near the crossing or distant, when
     /// that one holds too.
     pub(super) surface_change: Option<f64>,
+}
+
+/// What the exact golden rule says about the rate of a surface that has only this rule, see
+/// [`Branches::golden_limit`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct GoldenLimit {
+    /// Rate of second order in the coupling at a surface far out, relative to that at this one.
+    pub(super) farther: f64,
+    /// Relative change of the rate far out by what its integral over time leaves out.
+    pub(super) time_change: f64,
+    /// Relative change of the rate by the orders of the coupling above the second.
+    pub(super) coupling_change: f64,
+    /// Landau--Zener exponent of the hop.
+    pub(super) hop_exponent: f64,
+}
+
+impl GoldenLimit {
+    /// Relative change of the rate to the best value that is known at weak coupling.
+    ///
+    /// The smaller number of hops counts: where the rate changes faster with the coupling than
+    /// the exponent, the expansion counts too many of them.
+    pub(super) fn correction(&self) -> f64 {
+        let hops = self.coupling_change.min(self.hop_exponent);
+        self.farther * (1.0 + self.time_change) * (1.0 + hops) / (1.0 + self.coupling_change) - 1.0
+    }
+
+    /// Error of the number of hops, half of the larger one.
+    pub(super) fn hops_error(&self) -> f64 {
+        0.5 * self.coupling_change.abs().max(self.hop_exponent)
+    }
 }
 
 /// Contribution of one stationary path of a branch in reduced units.
@@ -756,16 +787,65 @@ impl<'a> Branches<'a> {
     /// barrier, has more than two hops at a coupling that is weak for a fast passage. The
     /// expansion counts too many of them. Their number does not depend on the position.
     fn coupling_change(&self, surface: &Surface) -> f64 {
-        let mut weaker = self.problem.clone();
-        weaker.system.coupling *= WEAKER;
+        let weaker = self.weaker();
         let second_order = Branches::new(&weaker, self.symmetry, self.rules).at(surface.x_alpha);
         self.problem
             .ring_evaluations
             .set(weaker.ring_evaluations.get());
-        match (surface.ln_rate(), second_order.ln_rate()) {
-            (Some(rate), Some(limit)) => (rate - limit + 2.0 * WEAKER.ln()).exp_m1().abs(),
-            _ => f64::INFINITY,
+        higher_orders(surface, &second_order).map_or(f64::INFINITY, f64::abs)
+    }
+
+    /// The problem with a coupling so weak that the rate is of second order in it.
+    fn weaker(&self) -> Problem<'a> {
+        let mut weaker = self.problem.clone();
+        weaker.system.coupling *= WEAKER;
+        weaker
+    }
+
+    /// The golden rule beside a surface that has only this rule: no pair of nuclear flux
+    /// operators matters there. `None` for the others, and where the coupling is too strong
+    /// ([`LARGEST_COUPLING_CHANGE`]) or no surface of `grid` from there on has a rate.
+    ///
+    /// The rate of second order goes to a limit with the distance from the crossing. Halfway to
+    /// the wells it can still be 3 % above it. The farthest surface with a rate stands for it.
+    pub(super) fn golden_limit(&self, surface: &Surface, grid: &[f64]) -> Option<GoldenLimit> {
+        if surface.action_margin() < f64::INFINITY {
+            return None;
         }
+        let weaker = self.weaker();
+        let branches = Branches::new(&weaker, self.symmetry, self.rules);
+        let found = || {
+            let own = branches.at(surface.x_alpha);
+            let coupling_change = higher_orders(surface, &own)?;
+            if coupling_change.abs() > LARGEST_COUPLING_CHANGE {
+                return None;
+            }
+            let farther = grid.iter().rev().filter(|&&x| x >= surface.x_alpha);
+            let mut found = farther.map(|&x| branches.at(x));
+            let far = found.find(|far| far.ln_rate().is_some() && !far.is_unresolved())?;
+            Some(GoldenLimit {
+                farther: (far.ln_rate()? - own.ln_rate()?).exp(),
+                time_change: branches.time_change(&far)?,
+                coupling_change,
+                hop_exponent: self.hop_exponent(surface),
+            })
+        };
+        let limit = found();
+        self.problem
+            .ring_evaluations
+            .set(weaker.ring_evaluations.get());
+        limit
+    }
+
+    /// Relative change of the rate by what its integral over time leaves out: the return of the
+    /// correlation function of closed wells, and otherwise the next order up to its limit.
+    fn time_change(&self, surface: &Surface) -> Option<f64> {
+        if let Some(excess) = return_excess(&self.problem.system, surface) {
+            return Some(-excess);
+        }
+        let rate = surface.sum(|p| p.rate.unwrap_or(0.0));
+        let change = next_order(self.problem, surface, rate)?;
+        Some(change.clamp(-LARGEST_TIME_ERROR, LARGEST_TIME_ERROR))
     }
 
     /// Surface with the smallest cost.
@@ -829,6 +909,12 @@ impl<'a> Branches<'a> {
             && self.cost(&lowest) <= self.cost(&chosen) + RESOLVED_MINIMUM;
         Ok(if accepted { lowest } else { chosen })
     }
+}
+
+/// Relative change of the rate of a surface to that of second order in the coupling.
+fn higher_orders(surface: &Surface, second_order: &Surface) -> Option<f64> {
+    let (rate, limit) = (surface.ln_rate()?, second_order.ln_rate()?);
+    Some((rate - limit + 2.0 * WEAKER.ln()).exp_m1())
 }
 
 /// Position in `[-1, 1]` of the smallest value of the polynomial through

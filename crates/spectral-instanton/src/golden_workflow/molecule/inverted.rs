@@ -174,7 +174,22 @@ pub(super) struct InvertedRate {
     pub error: Option<f64>,
     /// Why the rate is approximate, besides its error.
     pub doubt: Option<String>,
+    /// Return of the correlation function.
+    pub returned: Option<f64>,
     pub record: TimeIntegralRecord,
+}
+
+impl InvertedRate {
+    /// The rate of a molecule that comes back when the product is `held`: its error is that of the
+    /// first pass, which says nothing about the later ones.
+    pub(super) fn with_return(mut self, held: Option<Held>) -> Self {
+        if let Some(held) = held {
+            self.error = None;
+            self.doubt = joined([COMES_BACK.to_string()].into_iter().chain(self.doubt));
+            self.returned = held.returned;
+        }
+        self
+    }
 }
 
 impl Molecule {
@@ -273,6 +288,7 @@ impl Molecule {
                 .flatten()
                 .map(str::to_string),
             ),
+            returned: None,
             record,
         }))
     }
@@ -293,6 +309,7 @@ impl Molecule {
                 "the rate is that of the integral over real time, because there is no instanton: {}",
                 unsure.reason
             )),
+            returned: None,
             record: TimeIntegralRecord::new(&Err(unsure.clone()), None, beta),
         })
     }
@@ -324,7 +341,7 @@ impl Molecule {
             temperature_k: temperature,
             status: if is_doubtful { "approximate" } else { "ok" },
             integral_over_leading: None,
-            correlation_return: None,
+            correlation_return: found.returned,
             harmonic_ratio_to_exact: None,
             ratio_to_classical: classical_rate.as_ref().ok().map(|other| rate / other),
             exact_ratio_to_classical: None,

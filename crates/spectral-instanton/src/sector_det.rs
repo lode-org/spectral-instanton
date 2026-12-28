@@ -14612,16 +14612,28 @@ mod tests {
     #[test]
     fn a_jump_is_told_from_the_noise_of_the_nodes() {
         const SIZE: f64 = 1.0e-5;
+        const ENTRIES: usize = 81;
         let (nodes, at) = (65_usize, 40_usize);
-        for (jump, mode) in [(0.0, 1), (4.0e-4, 1), (4.0e-4, 0)] {
+        let mut state = 7_u64;
+        // The sum of twelve even deviates is close to a normal one.
+        let mut deviate = || -> f64 {
+            let sum: f64 = (0..12)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    (state >> 33) as f64 / (1_u64 << 31) as f64
+                })
+                .sum();
+            sum - 6.0
+        };
+        for (jump, mode) in [(0.0, 1), (6.0e-4, 1), (6.0e-4, 0)] {
             let values: Vec<Vec<f64>> = (0..nodes)
                 .map(|i| {
                     let t = i as f64 / 16.0;
-                    let error = |k: f64| {
-                        let seed = (i * i) as f64 * k;
-                        SIZE * 2.0_f64.sqrt() * (1.0e3 * seed).sin()
-                    };
-                    let mut value = vec![t.sin() + error(1.3), 0.2 * t.cos() + error(1.7)];
+                    let mut value: Vec<f64> = (0..ENTRIES)
+                        .map(|entry| (t + entry as f64).sin() + SIZE * deviate())
+                        .collect();
                     value[mode] += if i > at { jump } else { 0.0 };
                     value
                 })
@@ -14649,7 +14661,8 @@ mod tests {
                 assert!(found.is_empty(), "{found:?}");
             } else {
                 let (_, entries) = found.iter().find(|(i, _)| *i == at).expect("the jump");
-                assert!(entries[mode] && !entries[1 - mode], "{found:?}");
+                let jumps: Vec<usize> = (0..ENTRIES).filter(|entry| entries[*entry]).collect();
+                assert_eq!(jumps, [mode]);
             }
         }
     }

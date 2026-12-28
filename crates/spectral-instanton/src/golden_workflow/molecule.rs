@@ -158,6 +158,10 @@ const SHORT_COOLING_STEPS: i32 = 5;
 /// value times the quanta had a median of 0.04, and 1 to 2 % of the rows were above this constant,
 /// by up to 0.16. Where the distance comes from is not known.
 const NEXT_ORDER_OF_A_BOND: f64 = 1.0 / 12.0;
+/// Frequency in hartree, 0.2 per cm, up to which a surface counts as straight in this direction for
+/// the first temperature of the cold paths. Rounding alone gave 8e-10. For 6e-7 one path of a
+/// molecule with three atoms took three minutes.
+const NO_VIBRATION: f64 = 1e-6;
 /// Largest difference of the Hessians of one state from two sources, by the largest entry.
 const SAME_CURVATURE: f64 = 1e-3;
 /// Largest slope in hartree/bohr along the seam at the lowest crossing of two engines.
@@ -3312,6 +3316,13 @@ impl<'a> SeparateLevels<'a> {
     }
 }
 
+/// The lowest of these frequencies above [`NO_VIBRATION`].
+fn softest_vibration(frequencies: impl Iterator<Item = f64>) -> f64 {
+    frequencies
+        .filter(|frequency| *frequency > NO_VIBRATION)
+        .fold(f64::INFINITY, f64::min)
+}
+
 fn cold_paths<'a>(
     molecule: &'a Molecule,
     kind: &'a EquivalentCrossings,
@@ -3322,7 +3333,7 @@ fn cold_paths<'a>(
     let frequencies = surfaces
         .flatten()
         .chain(molecule.frequencies.iter().copied());
-    let softest = frequencies.fold(f64::INFINITY, f64::min);
+    let softest = softest_vibration(frequencies);
     let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
     let cost = Rc::new(Cell::new(Cost::default()));
     let paid = Rc::clone(&cost);
@@ -6705,6 +6716,13 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_straight_surface_with_rounding_does_not_make_the_cold_paths_colder() {
+        let bond = 1.05e-2;
+        assert_eq!(softest_vibration([bond, 7.8e-10].into_iter()), bond);
+        assert_eq!(softest_vibration([bond, 2e-6].into_iter()), 2e-6);
     }
 
     #[test]

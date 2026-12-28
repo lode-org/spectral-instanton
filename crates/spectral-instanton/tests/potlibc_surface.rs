@@ -315,7 +315,9 @@ fn turn_on(
 /// The force jumps just past the turning points of the orbits. What that does to the
 /// rate is in the bar of the integral once, over the orbit from the saddle and over
 /// the turned one. The recommended bar has the error of the orbit once as well, where
-/// the integral and the uniform rate both start from it.
+/// the integral and the uniform rate both start from it. The only soft mode at the saddle
+/// is the turn. The integral has its own potential, so the part of the uniform bar for a
+/// harmonic one is not in the recommended bar.
 #[test]
 fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
     let number = |value: &serde_json::Value| value.as_f64().unwrap_or(0.0);
@@ -347,10 +349,13 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
     assert_eq!(row["formula"], "gaussian");
     assert_eq!(row["recommended"]["formula"], "rotation-integrated");
     let uniform = &row["uniform"]["bar"];
+    let harmonic_turn = number(&uniform["soft_modes"]);
+    assert!(harmonic_turn > 0.1, "{uniform}");
     let gap = number(&row["uniform"]["ln_kappa"]) - number(&row["ln_kappa"]);
     let once = number(&row["internal_rotation"]["integrated"]["bar"]["total"])
         + number(&uniform["total"])
         - number(&uniform["numerical"])
+        - harmonic_turn
         + gap.abs();
     let bar = number(&row["recommended"]["bar"]);
     assert!((bar - once).abs() < 1e-6, "{bar} and {once}");

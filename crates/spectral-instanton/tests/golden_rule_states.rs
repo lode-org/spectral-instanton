@@ -1332,26 +1332,29 @@ fn a_crossing_below_that_of_the_file_is_named() {
     }
 }
 
-/// Rounding leaves a coupling of 1e-26 at the hop, which is no rate.
+/// Rounding leaves a coupling of 0 or of 1e-26 at the hop, and neither is a rate.
 #[test]
 fn a_coupling_that_vanishes_at_the_crossing_is_refused() {
-    let mut model = Model::shipped();
-    model.coordinates = json!(["x", "y"]);
-    model.reactant = vec![term(0.1, "x", 2), term(0.1, "y", 2)];
-    model.product = vec![constant(0.06), term(-0.04, "x", 1), term(0.1, "y", 2)];
-    model.coupling = vec![term(1e-3, "y", 1)];
-    model.minima = json!([[0.0, 0.0]]);
-    model.crossings = json!([[0.6, 0.1]]);
-    let config = states("vanishing", &model.file(), &[12.0, 1.0], &[600.0]);
-    let output = golden_rule(&config, &[]);
-    assert_eq!(output.status.code(), Some(3));
-    let row = &report(&output)["results"][0];
-    assert!(row["rate_per_s"].is_null(), "{row}");
-    let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("over the width of the reactant"),
-        "{reason}"
-    );
+    for power in [1, 2] {
+        let mut model = Model::shipped();
+        model.coordinates = json!(["x", "y"]);
+        model.reactant = vec![term(0.1, "x", 2), term(0.1, "y", 2)];
+        model.product = vec![constant(0.06), term(-0.04, "x", 1), term(0.1, "y", 2)];
+        model.coupling = vec![term(1e-3, "y", power)];
+        model.minima = json!([[0.0, 0.0]]);
+        model.crossings = json!([[0.6, 0.1]]);
+        let name = format!("vanishing-{power}");
+        let config = states(&name, &model.file(), &[12.0, 1.0], &[600.0]);
+        let output = golden_rule(&config, &[]);
+        assert_eq!(output.status.code(), Some(3));
+        let row = &report(&output)["results"][0];
+        assert!(row["rate_per_s"].is_null(), "{row}");
+        let reason = row["refusal"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("over the width of the reactant"),
+            "{reason}"
+        );
+    }
 }
 
 #[test]

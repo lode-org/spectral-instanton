@@ -393,9 +393,15 @@ impl Diabatic {
     ) -> Result<DiabaticPair<Polynomial, Polynomial>, SiError> {
         let [reactant, product] = self.states.clone();
         let field = self.coupling.clone();
+        // Rounding decides whether a coupling that vanishes at the hop is 0 or 1e-26 there. The
+        // path goes on with either, and `require_even_coupling` refuses both for the same reason.
+        let nonzero = move |hop: &[f64]| match field.energy(hop) {
+            0.0 => f64::MIN_POSITIVE,
+            value => value,
+        };
         Ok(
             DiabaticPair::new(reactant, product, coupling, 1.0, self.masses.clone(), beta)?
-                .with_coupling_field(move |hop| Ok(field.energy(hop))),
+                .with_coupling_field(move |hop| Ok(nonzero(hop))),
         )
     }
 
@@ -420,7 +426,7 @@ impl Diabatic {
         });
         let change = exact_sum_f64(&parts.collect::<Vec<_>>()).sqrt();
         let value = self.coupling.energy(hop).abs();
-        if change <= COUPLING_CHANGE * value {
+        if value > 0.0 && change <= COUPLING_CHANGE * value {
             return Ok(());
         }
         Err(SiError::value(format!(

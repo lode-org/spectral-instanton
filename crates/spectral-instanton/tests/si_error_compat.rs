@@ -83,6 +83,7 @@ fn known(e: &SiError) -> &'static str {
         | SiError::InconsistentTsProduct { .. }
         | SiError::KinkTail { .. }
         | SiError::CosineLimit { .. }
+        | SiError::ForceNoise { .. }
         | SiError::UnstableReactant { .. }
         | SiError::InconsistentCurvature { .. }
         | SiError::Budget(_)
@@ -196,6 +197,11 @@ fn variants_on_this_enum_are_not_filed_as_later() {
         SiError::InconsistentTsProduct { shift: 1.0e-4 },
         SiError::kink_tail(0.5, 0.5, -1.0),
         SiError::cosine_limit(8192),
+        SiError::ForceNoise {
+            noise: 1.0e-4,
+            allowed: 1.0e-7,
+            target: 0.2,
+        },
         SiError::unstable_reactant(-0.5, 1.5e-8),
         SiError::InconsistentCurvature {
             gap: 1.0e-6,

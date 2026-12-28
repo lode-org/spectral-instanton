@@ -44,7 +44,7 @@ impl Lifted {
         beta: f64,
         log_coupling: f64,
     ) -> Option<Self> {
-        let curvature = -path.relaxed_time_curvature().ok()?;
+        let curvature = -path.relaxed_time_curvature?;
         (curvature > 0.0).then(|| Self {
             lift,
             time: beta - path.orbit.tau(),

@@ -5,9 +5,13 @@
 //! The others have a closed form, and the molecule turns as a rigid body. The trace is the
 //! product of these three parts, and the integral over the time has every later pass.
 //!
-//! The closed form is second order at the crossing. Each state can have it at the bottom of its
-//! well instead, which gives four calculations. Between them are all terms of a higher order, and
-//! their largest difference goes into the error.
+//! The closed form is second order. Each state can have it at the crossing or at the bottom of its
+//! well, which gives four calculations. Between them are all terms of a higher order, and their
+//! differences go into the error.
+//!
+//! The same trace has a first pass of its own, which is best with both states at their wells. It is
+//! the rate of a row where no path is found. The factor of the later passes is that of the
+//! surfaces at the crossing over their own first pass.
 //!
 //! A small molecule has separate rotational levels, and its integral may never settle. The
 //! reactant is then not left for good. The error also holds the change that these levels make.
@@ -17,7 +21,7 @@ use std::cell::Cell;
 use faer::c64;
 
 use super::super::bend_grid::{BendLevels, BendSurface, Quality};
-use super::super::correlation::{along, Correlation, Surface, Windows, SETTLED};
+use super::super::correlation::{along, Correlation, Surface, SETTLED};
 use super::*;
 
 /// Relative second derivative between two vibrations that counts as mixing, and the largest one
@@ -38,23 +42,61 @@ const PRINTED: usize = 3;
 const PLATEAU: f64 = 0.1;
 /// Inverse widths of the first pass that hold 95 % of it on each side.
 const FIRST_PASS: f64 = 2.0;
+/// Largest error of the logarithm for which a first pass and the later ones have a number, a
+/// factor of 2.
+const LARGEST_ERROR: f64 = std::f64::consts::LN_2;
 /// Steps to the bottom of a state in the other vibrations, the longest one in mass-weighted
 /// atomic units, and the slope at the end in hartree over that unit.
 const MOST_STEPS: usize = 60;
 const LONGEST_STEP: f64 = 8.0;
 const FLAT: f64 = 1e-6;
 
+/// The integral over the first pass alone.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FirstPass {
+    /// Logarithm of the leading order at the time where the function is smallest, over the
+    /// partition function of the reactant and the square of the coupling.
+    pub log: f64,
+    pub error: f64,
+}
+
+/// What the trace on the grid gives.
+#[derive(Clone)]
+pub(super) struct AllPasses {
+    pub first: FirstPass,
+    /// A refusal where the integral over the later passes has no value.
+    pub later: Result<Later, NoResult>,
+}
+
 /// The integral over all passes.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct AllPasses {
-    /// Logarithm of the integral over its leading order at the time where the function is
-    /// smallest, which is what the rate of a row has.
+pub(super) struct Later {
+    /// Logarithm of the integral over the first pass.
     pub log: f64,
     /// Holds the integral from its first plateau to the longest window.
     pub error: f64,
     pub settled: bool,
     /// Half of the time that the first pass takes, in femtoseconds.
     pub first_pass: f64,
+}
+
+impl FirstPass {
+    /// Whether it is known well enough for a rate.
+    fn is_a_rate(&self) -> bool {
+        self.error <= LARGEST_ERROR
+    }
+}
+
+impl Later {
+    /// Whether the later passes are known well enough for a number.
+    pub fn has_a_number(&self) -> bool {
+        self.error <= LARGEST_ERROR
+    }
+
+    /// Change of the logarithm of a first pass that all later ones can make.
+    pub fn change(&self) -> f64 {
+        self.log.abs() + self.error
+    }
 }
 
 /// The rate of a row and the one with every later pass. The rate of the row stays that of the
@@ -75,9 +117,16 @@ pub struct AllPassesRecord {
     pub first_pass_fs: Option<f64>,
     /// Length of the window that this rate is from, in femtoseconds.
     pub window_fs: Option<f64>,
+    /// The first pass of the same calculation, per second. It needs no path.
+    pub grid_first_pass_per_s: Option<f64>,
+    /// Estimated error of its logarithm.
+    pub grid_ln_error: Option<f64>,
     /// Why there is no number.
     pub refusal: Option<Refusal>,
 }
+
+/// One kind of crossing point: the logarithm of its rate, how many there are, and its later passes.
+type Counted<'a> = (f64, f64, Result<&'a AllPasses, &'a NoResult>);
 
 /// The two groups of vibrations, as directions in the internal coordinates of the crossing.
 struct Groups {
@@ -109,7 +158,9 @@ fn complement(directions: &[Vec<f64>], n: usize) -> Result<Vec<Vec<f64>>, SiErro
     let within: Vec<f64> = (0..n * n).map(|cell| part(cell / n, cell % n)).collect();
     let (_, columns) = linalg::eigh(&within, n)?;
     let kept = 0..n - directions.len();
-    Ok(kept.map(|k| columns.iter().skip(k).step_by(n).copied().collect()).collect())
+    Ok(kept
+        .map(|k| columns.iter().skip(k).step_by(n).copied().collect())
+        .collect())
 }
 
 pub(super) fn refused(reason: impl Into<String>) -> NoResult {
@@ -130,7 +181,8 @@ impl Groups {
             for state in [0, 1] {
                 let cells = matrix(state, others, bends);
                 let at = |i: usize, j: usize| cells[i * n + j];
-                for (i, j) in (0..others.len()).flat_map(|i| (others.len()..n).map(move |j| (i, j))) {
+                for (i, j) in (0..others.len()).flat_map(|i| (others.len()..n).map(move |j| (i, j)))
+                {
                     largest = largest.max(at(i, j).abs() / (at(i, i) * at(j, j)).abs().sqrt());
                 }
             }
@@ -181,43 +233,171 @@ impl Molecule {
     pub(super) fn every_pass(
         &self,
         solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
+        coupling: f64,
     ) -> Option<AllPassesRecord> {
         let channels = solved.as_ref().ok()?.iter().zip(&self.crossings.kinds);
-        let open: Vec<(&Solved, f64)> = channels
-            .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?, kind.count as f64)))
+        let open = channels.filter_map(|(solved, kind)| Some((solved.as_ref().ok()?, kind.count)));
+        let counted: Option<Vec<Counted>> = open
+            .map(|(one, count)| Some((one.log, count as f64, one.all_passes.as_ref()?.as_ref())))
             .collect();
-        let found: Option<Vec<_>> = open.iter().map(|(one, _)| one.all_passes.as_ref()).collect();
-        let found: Result<Vec<&AllPasses>, &NoResult> =
-            found?.into_iter().map(Result::as_ref).collect();
-        let found = match found {
-            Ok(found) => found,
-            Err(refusal) => {
-                return Some(AllPassesRecord {
-                    rate_per_s: None,
-                    factor_of_row_rate: None,
-                    ln_error: None,
-                    settled: None,
-                    first_pass_fs: None,
-                    window_fs: None,
-                    refusal: Some(refusal.refusal()),
-                })
-            }
+        Some(sum_of_passes(&counted?, coupling))
+    }
+
+    /// The row of the grid in place of one that is refused because no path was found. The row
+    /// stays where a kind of crossing point has no first pass on the grid.
+    pub(super) fn from_the_grid(
+        &self,
+        row: GoldenRecord,
+        grids: &[Option<Result<AllPasses, NoResult>>],
+        cost: &Cost,
+        coupling: f64,
+    ) -> GoldenRecord {
+        let usable = |one: &&AllPasses| one.first.is_a_rate();
+        let found: Option<Vec<&AllPasses>> = (grids.iter())
+            .map(|one| one.as_ref()?.as_ref().ok().filter(usable))
+            .collect();
+        let (Some(found), Some(refusal)) = (found, &row.refusal) else {
+            return row;
         };
-        let rates: Vec<f64> = open.iter().map(|(one, count)| count * exp_certified(one.log)).collect();
-        let mean = |of: &dyn Fn(&AllPasses) -> f64| {
-            let values: Vec<f64> = found.iter().map(|one| of(one)).collect();
-            exact_dot_f64(&rates, &values) / exact_sum_f64(&rates)
+        let counts = self.crossings.kinds.iter().map(|kind| kind.count as f64);
+        let counted: Vec<Counted> = (found.iter().zip(counts))
+            .map(|(one, count)| (per_second(&one.first, coupling), count, Ok(*one)))
+            .collect();
+        let all = sum_of_passes(&counted, coupling);
+        let Some(rate) = all.grid_first_pass_per_s.filter(|rate| *rate > 0.0) else {
+            return row;
         };
-        let factor = mean(&|one| exp_certified(one.log));
-        Some(AllPassesRecord {
-            rate_per_s: Some(factor * exact_sum_f64(&rates)),
-            factor_of_row_rate: Some(factor),
-            ln_error: Some(found.iter().map(|one| one.error).fold(0.0, f64::max)),
-            settled: Some(found.iter().all(|one| one.settled)),
-            first_pass_fs: Some(found.iter().map(|one| one.first_pass).fold(0.0, f64::max)),
-            window_fs: Some(WINDOWS[PRINTED]),
+        let whole = |one: &AllPasses| Some(one.first.error + one.later.as_ref().ok()?.change());
+        let warning = format!(
+            "there is no path: {}. The rate is the first pass from the trace on a grid. The bends \
+             that the product holds have the energies of the engines there, and all other vibrations \
+             are harmonic. {}",
+            refusal.reason,
+            later_words(found.iter().copied())
+        );
+        let mut channels = row.channels;
+        for (channel, (log, count, one)) in channels.iter_mut().flatten().zip(&counted) {
+            channel.rate_per_s = Some(count * exp_certified(*log));
+            channel.ln_error = one.ok().and_then(whole);
+            channel.refusal = None;
+        }
+        GoldenRecord {
+            status: "approximate",
+            rate_per_s: Some(rate),
+            ln_rate: Some(ln_certified(rate)),
+            ln_rate_error: (found.iter().map(|one| whole(one)))
+                .try_fold(0.0, |most: f64, error| Some(most.max(error?))),
+            ratio_to_classical: row.classical_rate_per_s.map(|classical| rate / classical),
+            all_passes: Some(all),
+            gradients: Some(cost.gradients),
+            hessians: Some(cost.hessians),
+            warning: joined([warning].into_iter().chain(row.warning)),
             refusal: None,
-        })
+            channels,
+            ..row
+        }
+    }
+}
+
+/// What the warning of a molecule that comes back says when its later passes are on a grid.
+pub(super) fn later_words<'a>(all: impl Iterator<Item = &'a AllPasses>) -> &'static str {
+    let later: Option<Vec<&Later>> = all.map(|one| one.later.as_ref().ok()).collect();
+    match later {
+        None => {
+            "rate_per_s has the first pass only. The later ones can make the true rate larger or \
+             smaller. By how much is not known here, so there is no error of the rate"
+        }
+        Some(later) if !later.iter().all(|one| one.has_a_number()) => {
+            "rate_per_s has the first pass only. all_passes says why the later ones have no number, \
+             and ln_rate_error has what they can change"
+        }
+        Some(later) if later.iter().all(|one| one.settled) => {
+            "rate_per_s has the first pass only. all_passes.rate_per_s has the later ones too, and \
+             its factor multiplies rate_per_s, not the instanton"
+        }
+        Some(_) => {
+            "It never leaves the reactant for good, so it has a rate only with a bath or with a \
+             second way out of the product. rate_per_s is the first pass, and all_passes.rate_per_s \
+             what is left after the time all_passes.window_fs"
+        }
+    }
+}
+
+/// Logarithm of a first pass as a rate per second.
+fn per_second(first: &FirstPass, coupling: f64) -> f64 {
+    first.log + 2.0 * ln_certified(coupling.abs()) - ln_certified(AU_TIME_S)
+}
+
+fn sum_of_passes(counted: &[Counted], coupling: f64) -> AllPassesRecord {
+    let nothing = AllPassesRecord {
+        rate_per_s: None,
+        factor_of_row_rate: None,
+        ln_error: None,
+        settled: None,
+        first_pass_fs: None,
+        window_fs: None,
+        grid_first_pass_per_s: None,
+        grid_ln_error: None,
+        refusal: None,
+    };
+    let found: Result<Vec<&AllPasses>, &NoResult> = counted.iter().map(|(.., one)| *one).collect();
+    let found = match found {
+        Ok(found) => found,
+        Err(refusal) => {
+            return AllPassesRecord {
+                refusal: Some(refusal.refusal()),
+                ..nothing
+            }
+        }
+    };
+    let firsts = found.iter().zip(counted);
+    let firsts =
+        firsts.map(|(one, (_, count, _))| count * exp_certified(per_second(&one.first, coupling)));
+    let own = AllPassesRecord {
+        grid_first_pass_per_s: Some(exact_sum_f64(&firsts.collect::<Vec<_>>())),
+        grid_ln_error: Some(found.iter().map(|one| one.first.error).fold(0.0, f64::max)),
+        ..nothing
+    };
+    let found: Result<Vec<&Later>, &NoResult> =
+        found.iter().map(|one| one.later.as_ref()).collect();
+    let found = match found {
+        Ok(found) => found,
+        Err(refusal) => {
+            return AllPassesRecord {
+                refusal: Some(refusal.refusal()),
+                ..own
+            }
+        }
+    };
+    let largest = |of: fn(&Later) -> f64| found.iter().map(|one| of(one)).fold(0.0, f64::max);
+    let own = AllPassesRecord {
+        settled: Some(found.iter().all(|one| one.settled)),
+        first_pass_fs: Some(largest(|one| one.first_pass)),
+        ..own
+    };
+    let error = largest(|one| one.error);
+    if !found.iter().all(|one| one.has_a_number()) {
+        let reason = format!(
+            "the later passes change the logarithm of the rate by an amount with an error of \
+             {error:.2}. There is a number up to {LARGEST_ERROR:.2}, a factor of 2"
+        );
+        return AllPassesRecord {
+            refusal: Some(refused(reason).refusal()),
+            ..own
+        };
+    }
+    let rates: Vec<f64> = counted
+        .iter()
+        .map(|(log, count, _)| count * exp_certified(*log))
+        .collect();
+    let factors: Vec<f64> = found.iter().map(|one| exp_certified(one.log)).collect();
+    let all = exact_dot_f64(&rates, &factors);
+    AllPassesRecord {
+        rate_per_s: Some(all),
+        factor_of_row_rate: Some(all / exact_sum_f64(&rates)),
+        ln_error: Some(error),
+        window_fs: Some(WINDOWS[PRINTED]),
+        ..own
     }
 }
 
@@ -268,6 +448,17 @@ impl Channel<'_> {
     }
 }
 
+/// The integrals of one calculation of the trace.
+struct Passes {
+    /// As [`FirstPass::log`].
+    first: f64,
+    /// Those of [`WINDOWS`] over the first pass.
+    logs: Vec<Option<f64>>,
+    /// As [`Windows::levels`] and [`Windows::width`].
+    levels: Option<f64>,
+    width: f64,
+}
+
 /// The states of the engines around the crossing, in the two groups of vibrations.
 struct States<'a> {
     channel: &'a Channel<'a>,
@@ -296,7 +487,14 @@ impl States<'_> {
         });
         let grids = both(|state| {
             let (curvatures, columns) = &axes[state];
-            let axis = |k: usize| columns.iter().skip(k).step_by(bends.len()).copied().collect();
+            let axis = |k: usize| {
+                columns
+                    .iter()
+                    .skip(k)
+                    .step_by(bends.len())
+                    .copied()
+                    .collect()
+            };
             let axes = (0..curvatures.len()).map(axis);
             let found = BendSurface::new(axes.collect(), ceilings[state], |bend| {
                 self.bend(state, &origin, bend)
@@ -332,28 +530,56 @@ impl States<'_> {
         let ceiling = ceilings[0].max(ceilings[1]);
         let states = [&crossed, &wells];
         let value = |reactant: usize, product: usize, quality| {
-            self.integral([&states[reactant][0], &states[product][1]], ceiling, quality, beta)
+            self.integral(
+                [&states[reactant][0], &states[product][1]],
+                ceiling,
+                quality,
+                beta,
+            )
         };
         let full = value(0, 0, Quality::Full)?;
+        let moved = [value(0, 1, Quality::Full)?, value(1, 0, Quality::Full)?];
+        let at_wells = value(1, 1, Quality::Full)?;
+        let less = [Quality::Coarse, Quality::LowerDegree];
+        let less = both(|k| Ok([value(0, 0, less[k])?, value(1, 1, less[k])?]))?;
+        let away = |one: &Passes| (one.first - at_wells.first).abs();
+        let first = FirstPass {
+            log: at_wells.first,
+            error: self.groups.left_out
+                + exact_sum_f64(&less.each_ref().map(|[_, one]| away(one)))
+                + exact_sum_f64(&moved.each_ref().map(away)).max(away(&full)),
+        };
+        let [coarse, lower] = less.each_ref().map(|[one, _]| one);
+        let [one, other] = &moved;
+        let later = self.later(&full, [coarse, lower], [one, other, &at_wells]);
+        Ok(AllPasses { first, later })
+    }
+
+    /// The integral over the first pass from the calculation at the crossing, with an error from
+    /// those with less quality and those at the wells.
+    fn later(
+        &self,
+        full: &Passes,
+        less: [&Passes; 2],
+        moved: [&Passes; 3],
+    ) -> Result<Later, NoResult> {
         let unsettled = || refused("the integral over the time falls below zero");
         let printed = full.logs[PRINTED].ok_or_else(unsettled)?;
         let mut numerical = self.groups.left_out;
-        for quality in [Quality::Coarse, Quality::LowerDegree] {
-            let other = value(0, 0, quality)?.logs[PRINTED].ok_or_else(unsettled)?;
-            numerical += (other - printed).abs();
+        for other in less {
+            numerical += (other.logs[PRINTED].ok_or_else(unsettled)? - printed).abs();
         }
         let own = plateau(&full.logs).ok_or_else(unsettled)?;
         let mut others = own.clone();
-        for (reactant, product) in [(0, 1), (1, 0), (1, 1)] {
-            let found = value(reactant, product, Quality::Full)?;
-            others.extend(plateau(&found.logs).ok_or_else(unsettled)?);
+        for other in moved {
+            others.extend(plateau(&other.logs).ok_or_else(unsettled)?);
         }
         let furthest = |logs: &[f64]| {
             let changes = logs.iter().map(|log| (log - printed).abs());
             changes.fold(0.0, f64::max)
         };
         let levels = full.levels.ok_or_else(unsettled)?.abs();
-        Ok(AllPasses {
+        Ok(Later {
             log: printed,
             error: numerical + furthest(&others) + levels,
             settled: furthest(&own) + levels < SETTLED,
@@ -383,7 +609,13 @@ impl States<'_> {
         let moved = combined(directions, way);
         let place: Vec<f64> = place.iter().zip(moved).map(|(a, b)| a + b).collect();
         let (energy, slopes) = self.at(state, &place)?;
-        Ok((energy, directions.iter().map(|d| exact_dot_f64(d, &slopes)).collect()))
+        Ok((
+            energy,
+            directions
+                .iter()
+                .map(|d| exact_dot_f64(d, &slopes))
+                .collect(),
+        ))
     }
 
     fn bend(&self, state: usize, place: &[f64], bend: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
@@ -402,14 +634,14 @@ impl States<'_> {
     }
 
     /// The integral with the windows of [`WINDOWS`], over its leading order at the time where the
-    /// function is smallest.
+    /// function is smallest, and that leading order.
     fn integral(
         &self,
         parts: [&Part; 2],
         ceiling: f64,
         quality: Quality,
         beta: f64,
-    ) -> Result<Windows, NoResult> {
+    ) -> Result<Passes, NoResult> {
         let levels = BendLevels::new(&parts.map(|part| part.bends.clone()), ceiling, quality)?
             .ok_or_else(|| refused("the bend reaches too far for a grid"))?;
         let surfaces = parts.map(|part| (part.others.0, &part.others.1[..], &part.others.2[..]));
@@ -419,9 +651,12 @@ impl States<'_> {
         let start = start.map_or(0.5 * beta, |(_, time)| time);
         let leading = || {
             let from = [start, 0.1 * beta, 0.5 * beta, 0.9 * beta];
-            let from = from.into_iter().find(|s| correlation.log_start(*s).is_some())?;
+            let from = from
+                .into_iter()
+                .find(|s| correlation.log_start(*s).is_some())?;
             let time = correlation.smallest(from, bent)?;
-            let curvature = correlation.curvature(time)? + correlation.bend(time, |s| Some(bent(s)))?;
+            let curvature =
+                correlation.curvature(time)? + correlation.bend(time, |s| Some(bent(s)))?;
             let size = correlation.log_start(time)? + bent(time);
             (curvature > 0.0).then(|| (time, size + 0.5 * ln_certified(2.0 * PI / curvature)))
         };
@@ -435,24 +670,31 @@ impl States<'_> {
         }
         let trace = |times: [c64; 2]| levels.trace(times);
         let windows = WINDOWS.map(|length| length * PER_FEMTOSECOND);
-        let mut found = self
-            .channel
-            .rotation_between(places)
-            .and_then(|rotation| correlation.log_windows(time, &rotation, &windows, &trace))
+        let rotation = self.channel.rotation_between(places);
+        let rotation = rotation.ok_or_else(|| refused("a state has no moments of inertia"))?;
+        let found = correlation
+            .log_windows(time, &rotation, &windows, &trace)
             .ok_or_else(|| refused("the integral over the time has too many steps"))?;
-        for log in found.logs.iter_mut().flatten() {
-            *log -= leading;
-        }
-        Ok(found)
+        let own = levels.log_trace([beta, 0.0]);
+        let own = own
+            + log_vibrations(&parts[0].others, beta).ok_or_else(|| {
+                refused("the reactant has no lowest point in the vibrations besides the bend")
+            })?;
+        Ok(Passes {
+            first: leading - own + rotation.log_over_reactant(beta, time),
+            logs: found
+                .logs
+                .into_iter()
+                .map(|log| Some(log? - leading))
+                .collect(),
+            levels: found.levels,
+            width: found.width,
+        })
     }
 
     /// The lowest point of a state in the other vibrations next to the crossing and its energy,
     /// by the method of Broyden, Fletcher, Goldfarb and Shanno.
-    fn other_bottom(
-        &self,
-        state: usize,
-        hessian: &[f64],
-    ) -> Result<(Vec<f64>, f64), NoResult> {
+    fn other_bottom(&self, state: usize, hessian: &[f64]) -> Result<(Vec<f64>, f64), NoResult> {
         let others = &self.groups.others;
         let n = others.len();
         let origin = vec![0.0; others[0].len()];
@@ -474,7 +716,11 @@ impl States<'_> {
             let mut scale = -(LONGEST_STEP / blue_norm2(&step)).min(1.0);
             let fall = exact_dot_f64(&step, &slope);
             let (next, value, pull) = loop {
-                let next: Vec<f64> = place.iter().zip(&step).map(|(x, d)| x + scale * d).collect();
+                let next: Vec<f64> = place
+                    .iter()
+                    .zip(&step)
+                    .map(|(x, d)| x + scale * d)
+                    .collect();
                 let (value, pull) = look(&next)?;
                 if value <= energy + 1e-4 * scale * fall || scale.abs() < 1e-3 {
                     break (next, value, pull);
@@ -522,6 +768,18 @@ fn quadratic_bottom(gradient: &[f64], hessian: &[f64]) -> Option<Vec<f64>> {
         hessian: hessian.to_vec(),
     };
     Some(surface.bottom()?.0)
+}
+
+/// Logarithm of the partition function of harmonic vibrations with this surface.
+fn log_vibrations((energy, gradient, hessian): &Surface, beta: f64) -> Option<f64> {
+    let bottom = quadratic_bottom(gradient, hessian)?;
+    let lowest = energy + 0.5 * exact_dot_f64(gradient, &bottom);
+    let curvatures = linalg::eigvalsh_values(hessian, bottom.len()).ok()?;
+    let one = |curvature: &f64| {
+        let quantum = beta * curvature.sqrt();
+        0.5 * quantum + ln_certified(1.0 - exp_certified(-quantum))
+    };
+    Some(-beta * lowest - curvatures.iter().map(one).sum::<f64>())
 }
 
 /// The surface with this Hessian and this lowest point, from the crossing.

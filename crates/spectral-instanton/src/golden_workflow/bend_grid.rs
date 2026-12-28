@@ -163,7 +163,11 @@ impl BendSurface {
         for place in products(count, nodes - 1) {
             let x: Vec<f64> = place.iter().map(|k| node(*k)).collect();
             let shared: Vec<f64> = (0..count)
-                .map(|i| (0..count).map(|a| axes[a][i] * (middle[a] + half[a] * x[a])).sum())
+                .map(|i| {
+                    (0..count)
+                        .map(|a| axes[a][i] * (middle[a] + half[a] * x[a]))
+                        .sum()
+                })
                 .collect();
             let (energy, slopes) = at(&shared)?;
             let parts: Vec<_> = x.iter().map(|x| chebyshev(*x, degree)).collect();
@@ -190,7 +194,9 @@ impl BendSurface {
                 exact_sum_f64(&rows.iter().map(of).collect::<Vec<_>>())
             };
             let cells = kept.iter().flat_map(|a| kept.iter().map(move |b| (*a, *b)));
-            let matrix: Vec<f64> = cells.map(|(a, b)| sum(&|(row, _)| row[a] * row[b])).collect();
+            let matrix: Vec<f64> = cells
+                .map(|(a, b)| sum(&|(row, _)| row[a] * row[b]))
+                .collect();
             let values: Vec<f64> = kept.iter().map(|a| sum(&|(row, y)| row[*a] * y)).collect();
             let found = linalg::solve(&matrix, kept.len(), &values)?;
             let mut all = vec![0.0; powers.len()];
@@ -315,7 +321,9 @@ impl BendLevels {
             .iter()
             .map(|row| {
                 let place = shared(row);
-                surfaces.each_ref().map(|surface| surface.value(&place, fit))
+                surfaces
+                    .each_ref()
+                    .map(|surface| surface.value(&place, fit))
             })
             .collect();
         let lowest = [0, 1].map(|state| {
@@ -354,7 +362,10 @@ impl BendLevels {
                 matrix[k * n + k] += energy.min(lowest[state] + 2.0 * POTENTIAL * ceiling);
             }
             let (levels, columns) = linalg::eigh(&matrix, n)?;
-            let open = levels.iter().filter(|level| **level < lowest[state] + ceiling).count();
+            let open = levels
+                .iter()
+                .filter(|level| **level < lowest[state] + ceiling)
+                .count();
             let vector = |k: usize| columns.iter().skip(k).step_by(n).copied().collect();
             Ok((levels[..open].to_vec(), (0..open).map(vector).collect()))
         };
@@ -365,18 +376,23 @@ impl BendLevels {
         let weights = overlaps.collect();
         let deepest = |a: &&usize, b: &&usize| energies[**a][1].total_cmp(&energies[**b][1]);
         let bottom = kept.iter().min_by(deepest).map(|k| shared(&places[*k]));
-        Ok(bottom.filter(|_| !from.is_empty() && !to.is_empty()).map(|bottom| Self {
-            levels: [from, to],
-            weights,
-            bottom,
-        }))
+        Ok(bottom
+            .filter(|_| !from.is_empty() && !to.is_empty())
+            .map(|bottom| Self {
+                levels: [from, to],
+                weights,
+                bottom,
+            }))
     }
 
     /// The trace for these times on the reactant and on the product.
     pub fn trace(&self, times: [c64; 2]) -> c64 {
         let [before, after] = [0, 1].map(|state| -> Vec<c64> {
             let time = times[state];
-            self.levels[state].iter().map(|level| (-time * *level).exp()).collect()
+            self.levels[state]
+                .iter()
+                .map(|level| (-time * *level).exp())
+                .collect()
         });
         let rows = self.weights.chunks_exact(after.len());
         let rows = rows.zip(&before).map(|(row, before)| {
@@ -419,20 +435,27 @@ mod tests {
             (turned, [0.008, 0.010], [2e-4, -1e-4]),
         ];
         let surfaces = states.clone().map(|(axes, frequencies, slopes)| {
-            let along = |x: &[f64]| -> Vec<f64> { axes.iter().map(|a| exact_dot_f64(a, x)).collect() };
+            let along =
+                |x: &[f64]| -> Vec<f64> { axes.iter().map(|a| exact_dot_f64(a, x)).collect() };
             let found = BendSurface::new(axes.clone(), CEILING, |x| {
                 let y = along(x);
                 let part = |k: usize| 0.5 * (frequencies[k] * y[k]).powi(2) + slopes[k] * y[k];
                 let slope = |k: usize| frequencies[k].powi(2) * y[k] + slopes[k];
-                let slopes = (0..2).map(|i| (0..2).map(|k| axes[k][i] * slope(k)).sum()).collect();
+                let slopes = (0..2)
+                    .map(|i| (0..2).map(|k| axes[k][i] * slope(k)).sum())
+                    .collect();
                 Ok((3.0 + part(0) + part(1), slopes))
             });
             found.unwrap().unwrap()
         });
-        let found = BendLevels::new(&surfaces, CEILING, Quality::Full).unwrap().unwrap();
+        let found = BendLevels::new(&surfaces, CEILING, Quality::Full)
+            .unwrap()
+            .unwrap();
         let parts = states.map(|(axes, frequencies, slopes)| {
             let cell = |i: usize, j: usize| -> f64 {
-                (0..2).map(|k| axes[k][i] * axes[k][j] * frequencies[k].powi(2)).sum()
+                (0..2)
+                    .map(|k| axes[k][i] * axes[k][j] * frequencies[k].powi(2))
+                    .sum()
             };
             let slope = |i: usize| -> f64 { (0..2).map(|k| axes[k][i] * slopes[k]).sum() };
             let hessian = vec![cell(0, 0), cell(0, 1), cell(1, 0), cell(1, 1)];
@@ -441,9 +464,19 @@ mod tests {
         let beta = 400.0;
         let parts = parts.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
         let closed = super::super::correlation::Correlation::new(parts, beta).unwrap();
-        for (time, error) in [(0.1, 1e-6), (0.5, 1e-6), (0.8, 1e-6), (-0.1, 1e-4), (-0.2, 1e-3)] {
+        for (time, error) in [
+            (0.1, 1e-6),
+            (0.5, 1e-6),
+            (0.8, 1e-6),
+            (-0.1, 1e-4),
+            (-0.2, 1e-3),
+        ] {
             let time = time * beta;
-            close(found.log_trace([beta - time, time]), closed.log_start(time).unwrap(), error);
+            close(
+                found.log_trace([beta - time, time]),
+                closed.log_start(time).unwrap(),
+                error,
+            );
         }
     }
 
@@ -464,13 +497,17 @@ mod tests {
                 found.unwrap().unwrap()
             };
             let both = [surface(own * own, 0.0), surface(-downward * downward, wall)];
-            BendLevels::new(&both, ceiling, Quality::Full).unwrap().unwrap()
+            BendLevels::new(&both, ceiling, Quality::Full)
+                .unwrap()
+                .unwrap()
         };
         let (found, higher) = (levels(ceiling), levels(1.8 * ceiling));
         // From the levels of a grid with 401 points and an energy of 0.15 hartree.
-        for (share, expected, error) in
-            [(-0.1, -2.11460, 1e-3), (-0.2, -2.17674, 3e-3), (-0.3, -2.14872, 2e-2)]
-        {
+        for (share, expected, error) in [
+            (-0.1, -2.11460, 1e-3),
+            (-0.2, -2.17674, 3e-3),
+            (-0.3, -2.14872, 2e-2),
+        ] {
             let times = [(1.0 - share) * beta, share * beta];
             close(found.log_trace(times), expected, error);
             close(higher.log_trace(times), expected, 0.3 * error);
@@ -489,16 +526,29 @@ mod tests {
         });
         let double = double.unwrap().unwrap();
         let both = [double.clone(), double];
-        let found = BendLevels::new(&both, CEILING, Quality::Full).unwrap().unwrap();
+        let found = BendLevels::new(&both, CEILING, Quality::Full)
+            .unwrap()
+            .unwrap();
         let depth = curvature * curvature / (16.0 * wall);
         let levels = &found.levels[1];
-        assert!(levels[1] - levels[0] < 0.1 * (levels[2] - levels[1]), "{levels:?}");
+        assert!(
+            levels[1] - levels[0] < 0.1 * (levels[2] - levels[1]),
+            "{levels:?}"
+        );
         // The curvature at the bottom is twice that at the top.
         close(levels[0] + depth, 0.5 * (2.0 * curvature).sqrt(), 5e-4);
-        close(found.bottom[0].abs(), (curvature / (4.0 * wall)).sqrt(), 5.0);
+        close(
+            found.bottom[0].abs(),
+            (curvature / (4.0 * wall)).sqrt(),
+            5.0,
+        );
         for quality in [Quality::Coarse, Quality::LowerDegree] {
             let other = BendLevels::new(&both, CEILING, quality).unwrap().unwrap();
-            close(other.log_trace([150.0; 2]), found.log_trace([150.0; 2]), 1e-3);
+            close(
+                other.log_trace([150.0; 2]),
+                found.log_trace([150.0; 2]),
+                1e-3,
+            );
         }
     }
 

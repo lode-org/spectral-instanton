@@ -1,7 +1,10 @@
 //! Rows of the `golden-rule` command for diabatic states in coordinates of their own.
 //!
 //! [`crate::diabatic_states`] reads them. The rate is the sum over the paths from each well of
-//! the reactant through each crossing, and the wells are in equilibrium with each other.
+//! the reactant through each crossing, and the wells are in equilibrium with each other. A reactant
+//! with one well has one integral over real time in place of the paths through all crossings of the
+//! inverted regime, see [`super::real_time`]. The paths keep their rate where the correlation
+//! function does not decay.
 
 use std::ops::{Deref, RangeInclusive};
 use std::time::Instant;
@@ -13,6 +16,7 @@ use super::bound_to_free::{BoundToFree, ExactRate};
 use super::harmonic_orders::{harmonic_orders, HarmonicOrders};
 use super::line_integral::{beside_barrier, integral_over_leading};
 use super::line_paths::{CrossingLines, LinePath, OnLine};
+use super::real_time::{RealTime, Taken, TimeIntegral, TimeIntegralRecord, Unsure};
 use super::{
     far_from_exact, instanton, is_normal, joined, refused, start_share, GoldenRecord, ThermalPaths,
     INVERSE_CM, KCAL_MOL,
@@ -59,6 +63,13 @@ const SMALL_SHARE: f64 = 0.01;
 /// Difference of two paths that are one: of the time over `beta hbar`, the action over `hbar`
 /// and the turning points in bohr.
 const SAME_PATH: f64 = 1e-6;
+
+/// Frequency that the elements of a path over real time resolve, over the largest one at the
+/// minimum and at the crossings.
+const FASTEST: f64 = 1.3;
+
+/// Error of a rate, as a factor, above which it is approximate.
+const APPROXIMATE: f64 = 2.0;
 
 /// What the file of the states was read as.
 #[derive(Clone, Debug, Serialize)]
@@ -403,15 +414,26 @@ impl Diabatic {
     fn integral_over_leading(
         &self,
         lines: &[Vec<CrossingLines<'_>>],
+        inverted: &[bool],
         parts: &[f64],
         beta: f64,
     ) -> Result<Option<f64>, String> {
-        if !lines.iter().any(|wells| beside_barrier(wells)) {
+        // The integral over real time needs no such correction.
+        let corrected =
+            |wells: &[CrossingLines<'_>], inverted: bool| !inverted && beside_barrier(wells);
+        if !lines
+            .iter()
+            .zip(inverted)
+            .any(|(wells, inverted)| corrected(wells, *inverted))
+        {
             return Ok(None);
         }
-        let mut ratio = 0.0;
-        for (wells, part) in lines.iter().zip(parts) {
-            let own = if beside_barrier(wells) {
+        let mut ratio = match inverted.contains(&true) {
+            true => 1.0 - exact_sum_f64(parts),
+            false => 0.0,
+        };
+        for ((wells, inverted), part) in lines.iter().zip(inverted).zip(parts) {
+            let own = if corrected(wells, *inverted) {
                 integral_over_leading(wells, beta).ok_or(UNCHECKED)?
             } else {
                 1.0
@@ -497,6 +519,56 @@ impl Diabatic {
         each_integral_once(found, beta)
     }
 
+    /// The integral over real time for all paths that leave the minimum of the reactant.
+    /// Its next order has the change of the coupling around the hop. `None` when the correlation
+    /// function does not decay.
+    fn time_integral(&self, beta: f64) -> Result<Option<TimeIntegral>, Unsure> {
+        // A crossing behind an inverted one changes nothing, so it takes no finer elements either.
+        let crossings = self.crossings.iter().zip(self.behind());
+        let crossings = crossings.filter_map(|(point, behind)| (!behind).then_some(point));
+        let points = std::iter::once(&self.minimum).chain(crossings);
+        let mut largest = 0.0_f64;
+        for (point, state) in points.flat_map(|x| self.states.iter().map(move |s| (x, s))) {
+            let hessian = row_major(&mass_weighted(&state.hessian(point), &self.masses)?);
+            let curvatures = linalg::eigvalsh_values(&hessian, self.masses.len())?;
+            largest = curvatures.iter().fold(largest, |a, b| a.max(b.abs()));
+        }
+        RealTime::new(
+            &self.states,
+            &self.coupling,
+            &self.masses,
+            &self.minimum,
+            beta,
+            FASTEST * largest.sqrt(),
+        )?
+        .integral()
+    }
+
+    /// The crossings whose paths would have a negative time on the product, for a reactant with
+    /// one well.
+    fn inverted(&self) -> Vec<bool> {
+        let one_well = self.other_minima.is_empty();
+        let crossings = self.crossings.iter();
+        crossings
+            .map(|point| one_well && Crossing::new(self, point).share > 1.0)
+            .collect()
+    }
+
+    /// The crossings behind an inverted one, where the product is again below the reactant and the
+    /// time on the reactant is negative. Such a path has the rate of the one through the inverted
+    /// crossing once more.
+    fn behind(&self) -> Vec<bool> {
+        let shares = self.crossings.iter();
+        let shares: Vec<f64> = shares
+            .map(|point| Crossing::new(self, point).share)
+            .collect();
+        let inverted = shares.iter().any(|share| *share > 1.0);
+        shares
+            .iter()
+            .map(|share| inverted && *share < 0.0)
+            .collect()
+    }
+
     pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -507,9 +579,48 @@ impl Diabatic {
         let paths: Vec<Found> = (lines.iter().enumerate())
             .flat_map(|(crossing, lines)| self.paths_through(crossing, lines, beta))
             .collect();
+        // The paths through these crossings are there for comparison only.
+        let mut inverted = self.inverted();
+        let is_inverted = inverted.contains(&true);
+        let time_integral = match is_inverted {
+            true => self.time_integral(beta).transpose(),
+            false => None,
+        };
+        // With a product that is bound the paths keep their rate.
+        if time_integral.is_none() {
+            inverted = self.behind();
+        }
+        let path = log_of_paths(&paths, &inverted);
+        let failed = paths
+            .iter()
+            .any(|path| inverted[path.crossing] && path.rate.as_ref().is_some_and(Result::is_err));
+        let taken = match &time_integral {
+            Some(Ok(found)) => Some(found.next_to(path)),
+            // The best contour is all that is left when the instanton has no rate either. A well
+            // without a path has none, because the contour can be off by any factor there.
+            Some(Err(unsure)) if path.is_none() && failed => unsure.best(),
+            _ => None,
+        };
+        let useless = time_integral.as_ref();
+        let useless = useless.and_then(|found| found.as_ref().err());
+        if useless.is_some() && taken.is_none() {
+            inverted = self.behind();
+        }
+        // The correlation function of the one well has all of its crossings.
+        if taken.is_some() {
+            inverted.fill(true);
+        }
+        let any_inverted = taken.is_some();
         let total = match &partitions {
-            Ok([_, all]) => Total::of(&paths, self.crossings.len(), *all),
+            Ok([_, all]) => Total::of(&paths, &inverted, taken.as_ref(), *all),
             Err(error) => Err(error.clone()),
+        };
+        let total = match useless {
+            Some(unsure) => total.map_err(|error| {
+                let reason = &unsure.reason;
+                SiError::runtime(format!("{reason}, and the instanton is refused: {error}"))
+            }),
+            None => total,
         };
         let classical: Result<Vec<f64>, SiError> = self
             .crossings
@@ -524,7 +635,8 @@ impl Diabatic {
         let exact = self.exact(beta);
 
         let found = total.as_ref().ok();
-        let ratio = found.map(|total| self.integral_over_leading(&lines, &total.parts, beta));
+        let ratio =
+            found.map(|total| self.integral_over_leading(&lines, &inverted, &total.parts, beta));
         // With one coordinate the lines are the paths, so the integral is the better rate.
         let exact_lines = self.masses.len() == 1;
         let (warning, ratio) = match ratio {
@@ -539,7 +651,63 @@ impl Diabatic {
             Some(ratio) if exact_lines && warning.is_some() => ln_certified(ratio),
             _ => 0.0,
         };
-        let solved: Vec<&LobattoGoldenRate> = paths.iter().filter_map(Found::solved).collect();
+        let solved: Vec<&LobattoGoldenRate> = paths
+            .iter()
+            .filter(|path| !inverted[path.crossing])
+            .filter_map(Found::solved)
+            .collect();
+        let error = found.and_then(|total| match (useless, any_inverted) {
+            (Some(unsure), false) => {
+                let own = total.log + correction + total.log_partition;
+                Some(unsure.error(own).max(total.error.unwrap_or(0.0)))
+            }
+            _ => total.error,
+        });
+        // Next to a product that is bound behind a barrier no estimate sees the distance.
+        let missed = found.zip(exact.as_ref().ok());
+        let missed = missed.map(|(total, exact)| (total.log + correction - exact.log_rate).abs());
+        let missed = missed.filter(|away| is_inverted && *away > ln_certified(APPROXIMATE));
+        let error = match time_integral {
+            Some(_) => error.map(|error| error.max(missed.unwrap_or(0.0))),
+            None => error,
+        };
+        let wide = error
+            .filter(|error| time_integral.is_some() && *error > ln_certified(APPROXIMATE))
+            .map(|error| {
+                let factor = exp_certified(error);
+                format!("the rate is approximate: its error bar is a factor of {factor:.1}")
+            });
+        let large = matches!(&time_integral, Some(Ok(found)) if found.large.is_some());
+        let of_path = taken.as_ref().is_some_and(|taken| taken.of_path);
+        let doubtful = match (useless, large, of_path) {
+            (Some(unsure), ..) => {
+                let whose = match (any_inverted, error) {
+                    (true, None) => {
+                        "integral over real time without an error bar, because there is no \
+                         instanton"
+                    }
+                    (true, _) => "integral over real time, because there is no instanton",
+                    (false, _) => "instanton",
+                };
+                Some(format!("the rate is that of the {whose}: {}", unsure.reason))
+            }
+            (None, true, true) => Some(
+                "the next order in hbar is larger than the integral over real time, and the rate is \
+                 that of the instanton"
+                    .to_string(),
+            ),
+            (None, true, false) => {
+                let bare = match path {
+                    Some(_) => "",
+                    None => ", and there is no instanton to check it",
+                };
+                Some(format!(
+                    "the next order in hbar is as large as the integral over real time{bare}"
+                ))
+            }
+            (None, false, _) => None,
+        }
+        .filter(|_| found.is_some());
         let unclear = found.and_then(|total| {
             let share = |path: &LobattoGoldenRate| {
                 exp_certified(path.log_rate_times_zr - total.log_partition - total.log)
@@ -550,7 +718,7 @@ impl Diabatic {
                 .find_map(|path| unclear_branch_point(path))
         });
         let single = match solved.as_slice() {
-            [only] => found.map(|_| *only),
+            [only] if !any_inverted => found.map(|_| *only),
             _ => None,
         };
         let log_rate = found.map(|total| total.log + correction - per_second);
@@ -558,21 +726,34 @@ impl Diabatic {
         let far = log_rate
             .zip(exact.as_ref().ok())
             .and_then(|(found, exact)| {
-                far_from_exact("the instanton rate", found + per_second - exact.log_rate)
+                let rate = match (any_inverted, inverted.contains(&false)) {
+                    (false, _) => "the instanton rate",
+                    (true, false) if !of_path => "the rate of the integral over real time",
+                    (true, _) => "the rate",
+                };
+                far_from_exact(rate, found + per_second - exact.log_rate)
             });
+        let shown = partitions.as_ref().ok().map(|[_, all]| *all);
+        let shown = shown.filter(|_| time_integral.is_some() || found.is_some());
         let exact_rate = exact.as_ref().ok();
         let exact_rate = exact_rate.map(|rate| exp_certified(rate.log_rate - per_second));
         let classical_rate = classical.as_ref().ok().copied();
         let over_classical = |rate: Option<f64>| rate.zip(classical_rate).map(|(a, b)| a / b);
         let count = |of: fn(&LobattoGoldenRate) -> usize| {
-            found.map(|_| solved.iter().map(|path| of(path)).sum::<usize>())
+            let some = found.filter(|_| !(any_inverted && solved.is_empty()));
+            some.map(|_| solved.iter().map(|path| of(path)).sum::<usize>())
         };
         GoldenRecord {
             temperature_k: temperature,
             status: match found {
                 None => "refused",
-                Some(_) if warning.is_none() && unclear.is_none() => "ok",
-                Some(_) => "approximate",
+                Some(_) => {
+                    let doubts = [&warning, &unclear, &wide, &doubtful];
+                    match missed.is_none() && doubts.into_iter().all(Option::is_none) {
+                        true => "ok",
+                        false => "approximate",
+                    }
+                }
             },
             integral_over_leading: ratio,
             all_passes: None,
@@ -584,7 +765,10 @@ impl Diabatic {
             exact_rate_per_s: exact_rate,
             classical_rate_per_s: classical_rate,
             ln_rate: log_rate,
-            ln_rate_error: found.and_then(|total| total.error),
+            ln_rate_error: error,
+            target_met: time_integral
+                .as_ref()
+                .map(|_| error.is_some_and(|error| error <= ln_certified(APPROXIMATE))),
             noise_bar: None,
             action: single.map(|path| path.orbit.action()),
             product_time_fraction: single.map(|path| 1.0 - path.orbit.tau() / beta),
@@ -592,7 +776,11 @@ impl Diabatic {
             gradients: count(|path| path.calls.gradients),
             hessians: count(|path| path.calls.hessians),
             engine_calls: None,
-            warning: joined([warning, unclear, far].into_iter().flatten()),
+            warning: joined(
+                [warning, unclear, doubtful, wide, far]
+                    .into_iter()
+                    .flatten(),
+            ),
             refusal: total.as_ref().err().map(refused),
             exact_refusal: exact.as_ref().err().map(|error| Refusal {
                 kind: "no-exact-result".to_string(),
@@ -600,15 +788,18 @@ impl Diabatic {
             }),
             classical_refusal: classical.as_ref().err().map(refused),
             channels: None,
-            paths: Some(self.records(&paths, found, beta)),
+            paths: Some(self.records(&paths, shown, beta)),
+            time_integral: time_integral.map(|found| {
+                let log_unit = partitions.as_ref().ok().map(|[_, all]| all + per_second);
+                TimeIntegralRecord::new(&found, log_unit, beta)
+            }),
             reach: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
         .with_a_number()
     }
 
-    fn records(&self, paths: &[Found], total: Option<&Total>, beta: f64) -> Vec<PathRecord> {
-        let log_partition = total.map(|total| total.log_partition);
+    fn records(&self, paths: &[Found], log_partition: Option<f64>, beta: f64) -> Vec<PathRecord> {
         let record = |path: &Found| {
             let found = path.solved();
             let orbit = found.map(|path| &path.orbit);
@@ -713,33 +904,54 @@ pub(super) fn log_sum(logs: &[f64]) -> f64 {
     largest + ln_certified(exact_sum_f64(&shares.collect::<Vec<_>>()))
 }
 
+/// `ln (k Z)` of the paths through the `inverted` crossings, when each path has one.
+fn log_of_paths(paths: &[Found], inverted: &[bool]) -> Option<f64> {
+    let own = paths.iter().filter(|path| inverted[path.crossing]);
+    let logs: Option<Vec<f64>> = own
+        .filter_map(|path| path.rate.as_ref())
+        .map(|rate| rate.as_ref().ok().map(|path| path.log_rate_times_zr))
+        .collect();
+    logs.filter(|logs| !logs.is_empty())
+        .map(|logs| log_sum(&logs))
+}
+
 /// `ln k` of all paths together.
 struct Total {
     log: f64,
     error: Option<f64>,
     log_partition: f64,
-    /// Share of each crossing.
+    /// Share of each crossing. Those of the integral over real time have none.
     parts: Vec<f64>,
 }
 
 impl Total {
-    /// Sum over the paths, or the first refusal. Every crossing needs a path.
-    fn of(paths: &[Found], crossings: usize, log_partition: f64) -> Result<Self, SiError> {
-        let mut parts = Vec::with_capacity(paths.len());
+    /// Sum over the paths and the integral over real time of the `inverted` crossings, or the
+    /// first refusal. Every other crossing needs a path.
+    fn of(
+        paths: &[Found],
+        inverted: &[bool],
+        time_integral: Option<&Taken>,
+        log_partition: f64,
+    ) -> Result<Self, SiError> {
+        let crossings = inverted.len();
+        let mut parts = Vec::with_capacity(paths.len() + 1);
         let mut through = Vec::with_capacity(paths.len());
-        for own in paths {
+        for own in paths.iter().filter(|own| !inverted[own.crossing]) {
             let Some(rate) = &own.rate else { continue };
             let path = rate.as_ref().map_err(SiError::clone)?;
             parts.push((path.log_rate_times_zr, path.error.total()));
             through.push(own.crossing);
         }
-        for crossing in 0..crossings {
+        for crossing in (0..crossings).filter(|crossing| !inverted[*crossing]) {
             let mut own = paths.iter().filter(|path| path.crossing == crossing);
             if !own.any(|path| path.rate.is_some()) {
                 return Err(SiError::value(
                     "no well has a path through one of the crossings at this temperature",
                 ));
             }
+        }
+        if let Some(taken) = time_integral {
+            parts.push((taken.log, taken.error));
         }
         let log = log_sum(&parts.iter().map(|(log, _)| *log).collect::<Vec<_>>());
         let shares: Vec<f64> = parts

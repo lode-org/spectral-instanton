@@ -8,6 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use faer::c64;
 use rgsafemath_core::{blue_norm2, exact_sum_f64};
 use serde::Deserialize;
 
@@ -104,23 +105,34 @@ struct Term {
 }
 
 impl Term {
+    /// Folds the factors of the derivative by the coordinates in `by`, each with its coordinate
+    /// and power. `None` for a derivative that is zero.
+    fn fold<T>(
+        &self,
+        by: &[usize],
+        start: T,
+        times: impl Fn(T, f64, usize, i32) -> T,
+    ) -> Option<T> {
+        let mut found = 0;
+        let mut product = start;
+        for &(own, power) in &self.powers {
+            let order = by.iter().filter(|k| **k == own).count();
+            let falling: i32 = (0..order as i32).map(|k| power - k).product();
+            if falling == 0 {
+                return None;
+            }
+            found += order;
+            product = times(product, f64::from(falling), own, power - order as i32);
+        }
+        (found == by.len()).then_some(product)
+    }
+
     /// Derivative by the coordinates in `by`.
     fn derivative(&self, x: &[f64], by: &[usize]) -> f64 {
-        if !by
-            .iter()
-            .all(|k| self.powers.iter().any(|(own, _)| own == k))
-        {
-            return 0.0;
-        }
-        let factors = self.powers.iter().map(|&(own, power)| {
-            let order = by.iter().filter(|k| **k == own).count() as i32;
-            let falling: i32 = (0..order).map(|k| power - k).product();
-            match falling {
-                0 => 0.0,
-                _ => f64::from(falling) * x[own].powi(power - order),
-            }
+        let product = self.fold(by, 1.0, |product, factor, own, power| {
+            product * (factor * x[own].powi(power))
         });
-        self.coefficient * factors.product::<f64>()
+        product.map_or(0.0, |product| self.coefficient * product)
     }
 }
 
@@ -176,6 +188,17 @@ impl Polynomial {
     fn sum(&self, x: &[f64], by: &[usize]) -> f64 {
         let parts = self.terms.iter().map(|term| term.derivative(x, by));
         exact_sum_f64(&parts.collect::<Vec<_>>())
+    }
+
+    /// Derivative by the coordinates in `by`, at complex ones.
+    pub fn complex(&self, x: &[c64], by: &[usize]) -> c64 {
+        let parts = self.terms.iter().filter_map(|term| {
+            let start = c64::new(term.coefficient, 0.0);
+            term.fold(by, start, |product, factor, own, power| {
+                product * x[own].powi(power) * factor
+            })
+        });
+        parts.fold(c64::new(0.0, 0.0), |sum, part| sum + part)
     }
 
     pub fn energy(&self, x: &[f64]) -> f64 {
@@ -494,4 +517,43 @@ fn newton(
         }
     }
     Err(SiError::value("the Newton steps do not converge"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_complex_point_continues_the_real_derivatives() {
+        // `2 x^3 y - y^2`.
+        let sum = Polynomial {
+            terms: vec![
+                Term {
+                    coefficient: 2.0,
+                    powers: vec![(0, 3), (1, 1)],
+                },
+                Term {
+                    coefficient: -1.0,
+                    powers: vec![(1, 2)],
+                },
+            ],
+        };
+        let real = [0.7, -1.3];
+        let point = real.map(|x| c64::new(x, 0.0));
+        assert!((sum.complex(&point, &[]).re - sum.energy(&real)).abs() < 1e-14);
+        assert!((sum.complex(&point, &[0, 1]).re - sum.hessian(&real)[1]).abs() < 1e-14);
+        let (x, y) = (c64::new(0.7, 0.4), c64::new(-1.3, 0.2));
+        for (by, expected) in [
+            (&[][..], x * x * x * y * 2.0 - y * y),
+            (&[0][..], x * x * y * 6.0),
+            (&[0, 0, 1][..], x * 12.0),
+            (&[0, 0, 0, 1][..], c64::new(12.0, 0.0)),
+            (&[1, 1, 1][..], c64::new(0.0, 0.0)),
+        ] {
+            assert!(
+                (sum.complex(&[x, y], by) - expected).norm() < 1e-13,
+                "{by:?}"
+            );
+        }
+    }
 }

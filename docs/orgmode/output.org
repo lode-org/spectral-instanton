@@ -96,7 +96,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =plain_refusal= | object or null | Why a row with a uniform rate has no plain one. |
 | =bend=          | object or null | The integrated and the Gaussian rate, compared. |
 | =bend_estimate= | object or null | How far the bend would move the plain rate.     |
-| =straightening= | object         | Only where one of the orbit and the saddle is straight and the other bent: how far the bend moves the plain rate. |
+| =straightening= | object         | Only where the orbit is so near a line that its bend can matter: how far the bend moves the plain rate. |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
@@ -181,15 +181,18 @@ Below the crossover the estimate follows the bend in one direction on a ring of 
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
 ** =straightening=
-A saddle can be straight while its orbit is bent, or bent while its orbit is straight. An orbit that only noise of the forces bends is straight. The plain rate then has the rotations of each. It is infinite at the temperature where the orbit straightens, because the bend has no curvature there. The row has this object only in such a case.
+A saddle can be straight while its orbit is bent, or bent while its orbit is straight. An orbit that only noise of the forces bends is straight. The plain rate then has the rotations of each. It is infinite at the temperature where the orbit straightens, because the bend has no curvature there. So is the plain rate of an orbit that has the shape of its saddle. The row has this object where the shapes differ, and where they are the same and the orbit has a soft bend near a line.
 
 | Field         | Meaning                                                                                                                     |
 |---------------+-----------------------------------------------------------------------------------------------------------------------------|
 | =shift=       | What the integral over the bend adds to =ln κ=, from the action along the bend. Null when it was refused.                    |
-| =evaluations= | Gradients, products and whole Hessians that it took.                                                                        |
-| =refusal=     | Why there is no shift. The recommended rate then has no bar, and =warning= says so.                                          |
+| =same_shape=  | Whether the orbit and the saddle are both straight or both bent.                                                            |
+| =evaluations= | Gradients, products and whole Hessians that it took. They are in =total_evaluations=.                                       |
+| =refusal=     | Why there is no shift. =warning= says so. Where the shapes differ, the recommended rate then has no bar.                      |
 
-=recommended= has the shift and adds its size to the bar. [[file:method.org][The method page]] has the formula and its error. Such a pair has a rate with =route = "chirped"= only, and only where neither =bend_integral= nor =[internal_rotation]= is on. =anharmonic= is refused there.
+=recommended= has the shift and adds its size to the bar. [[file:method.org][The method page]] has the formula and its error. For an orbit with the shape of its saddle the shift goes into a recommended plain rate alone, and only where it is larger than half the bar. Below that it is not worked out further: it can then be a rough value, in one of 819 rows of random molecules by as much as 1.1 beside a bar of 4.7.
+
+A pair of different shapes has a rate with =route = "chirped"= only, and only where neither =bend_integral= nor =[internal_rotation]= is on. =anharmonic= is refused there.
 
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
@@ -200,6 +203,8 @@ A saddle can be straight while its orbit is bent, or bent while its orbit is str
 | =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |
 
 Where the orbit and the saddle are not both straight or both bent, the rate that is chosen below is moved by the =shift= of =straightening=. It is then =bend-integrated= or =uniform-bend-integrated=, and its =bar= is wider by the size of the shift. A uniform rate that comes from orbits farther below the crossover has only a part of the excess that the shift takes away, and moves by that part. =reason= gives both sizes.
+
+Where they have the same shape, a plain rate that would be recommended moves by the shift if that is larger than half its bar.
 
 The uniform rate is recommended at and above the crossover, where the plain one was refused or does not follow the orbits farther below the crossover, and wherever the two differ by more than a tenth of the bar. The part =uniform.bar.zero_point_push= is left out of the bar in this comparison and in those below, so it changes no choice. Colder than that they are the same rate, and the plain one is recommended. Its =bar= is then the bar of the uniform rate plus the difference.
 
@@ -224,7 +229,7 @@ The bar of a recommended uniform rate contains what the soft modes do at the sad
 
 At and above the crossover the warning is set where that size is above 0.1 and the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.
 
-Where the orbit and the saddle are not both straight or both bent and =straightening= has no =shift=, the warning gives the reason. The rate is then too high close to the temperature where the orbit straightens, and nothing measures by how much.
+Where =straightening= has no =shift=, the warning gives the reason. The rate is then too high close to the temperature where the orbit straightens, and nothing measures by how much.
 
 Just above the temperature where the orbit splits, two counts of its negative modes can disagree. The integral is then refused with both routes, and the rate that is left diverges; the warning says so. Below that temperature only =route = "chirped"= integrates over an internal rotation.
 

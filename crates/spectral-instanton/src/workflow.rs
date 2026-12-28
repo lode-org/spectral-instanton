@@ -768,9 +768,13 @@ pub struct BendEstimate {
     pub refusal: Option<String>,
 }
 
-/// See [`crate::cold::leave::straightening_shift`].
+/// See [`crate::cold::leave::straightening_shift`], and
+/// [`crate::cold::leave::soft_bend_shift`] where the orbit has the shape of the
+/// saddle.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StraighteningSummary {
+    /// Whether the orbit and the saddle are both straight or both bent.
+    pub same_shape: bool,
     /// Integral over the bend less the harmonic one, in `ln κ`.
     pub shift: Option<f64>,
     pub evaluations: UniformCalls,
@@ -2484,6 +2488,7 @@ fn run_rows<P: Pes>(
     let mut lost_to_noise = Vec::new();
     let mut orbits = Vec::new();
     let mut straight = Vec::new();
+    let mut near_a_line = Vec::new();
     // `execute` asked for the energy at the saddle before this loop. The first
     // accepted row of the uniform route counts it.
     let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
@@ -2934,6 +2939,7 @@ fn run_rows<P: Pes>(
             integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
         straight.push(orbit.clone().filter(|_| undecided));
         let asks = own_rotor && !failed && record.refusal.is_none();
+        let mut soft = None;
         if let Some(Orbit {
             coeff,
             k_count,
@@ -2941,9 +2947,11 @@ fn run_rows<P: Pes>(
         }) = orbit.as_ref().filter(|_| asks)
         {
             // A failure of this test is one of the shift too, which then says why.
-            if crate::cold::leave::may_have_another_shape(pes, &system, beta, coeff, *k_count, *map)
-                .unwrap_or(true)
-            {
+            let mut same_shape = !crate::cold::leave::may_have_another_shape(
+                pes, &system, beta, coeff, *k_count, *map,
+            )
+            .unwrap_or(true);
+            if !same_shape {
                 let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                     crate::cold::leave::straightening_shift(
                         pes, &system, beta, coeff, *k_count, *map,
@@ -2952,12 +2960,14 @@ fn run_rows<P: Pes>(
                 match shift.transpose() {
                     Some(shift) => {
                         record.straightening = Some(StraighteningSummary {
+                            same_shape,
                             evaluations,
                             refusal: shift.as_ref().err().map(ToString::to_string),
                             shift: shift.ok(),
                         });
                     }
                     None => {
+                        same_shape = true;
                         record.evaluations.forces += evaluations.forces;
                         record.evaluations.hvps += evaluations.hvps;
                         if let Some(hessians) = evaluations.hessians {
@@ -2968,7 +2978,18 @@ fn run_rows<P: Pes>(
                 previous = monitor(pes);
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }
+            // The correction has the bend in it where one count of rotations is right.
+            if same_shape && config.anharmonic.is_none() {
+                let masses = &geometry.masses_au;
+                if crate::cold::leave::is_near_a_line(masses, beta, coeff, *k_count, *map)
+                    .unwrap_or(false)
+                {
+                    let hessians = solved.as_ref().and_then(|rate| rate.at_nodes.0.clone());
+                    soft = orbit.clone().map(|orbit| (orbit, hessians));
+                }
+            }
         }
+        near_a_line.push(soft);
         if config.anharmonic.is_some() && record.straightening.is_some() {
             record.anharmonic = Some(AnharmonicSummary::refused(
                 "the orbit is bent and the saddle straight, or the other way round, and the \
@@ -2988,6 +3009,9 @@ fn run_rows<P: Pes>(
             }
         }
         // A row that a soft mode was integrated for has another orbit.
+        if let Some(rate) = &mut solved {
+            rate.at_nodes.0 = None;
+        }
         orbits.push(solved.filter(|_| record.formula == Some(RateFormula::Gaussian)));
         limited.push(noisy);
         orbit_limit.push(too_noisy_for);
@@ -3024,10 +3048,11 @@ fn run_rows<P: Pes>(
         report,
         &mut monitor,
     );
-    for (((row, orbit), noisy), orbit_noise) in report
+    for ((((row, orbit), soft), noisy), orbit_noise) in report
         .results
         .iter_mut()
         .zip(straight)
+        .zip(near_a_line)
         .zip(&limited)
         .zip(&orbit_limit)
     {
@@ -3072,6 +3097,29 @@ fn run_rows<P: Pes>(
                 bar: shift.as_ref().ok().map(|(_, error)| *error),
                 evaluations,
                 refusal: shift.err().map(|error| error.to_string()),
+            });
+            row.wall_seconds += started.elapsed().as_secs_f64();
+        }
+        if let Some(((orbit, hessians), enough)) = soft.zip(crossover::shift_that_moves(row)) {
+            let started = Instant::now();
+            let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                crate::cold::leave::soft_bend_shift(
+                    pes,
+                    &system,
+                    beta,
+                    &orbit.coeff,
+                    orbit.k_count,
+                    orbit.map,
+                    hessians.as_deref(),
+                    enough,
+                )
+            });
+            row.straightening = (!matches!(shift, Ok(None))).then(|| StraighteningSummary {
+                same_shape: true,
+                evaluations,
+                refusal: shift.as_ref().err().map(ToString::to_string),
+                shift: shift.ok().flatten(),
             });
             row.wall_seconds += started.elapsed().as_secs_f64();
         }

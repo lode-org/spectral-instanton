@@ -284,8 +284,11 @@ fn orbit_of(row: &RateRecord) -> (Option<OwnOrbit>, Result<Reach, &'static str>)
     }
     let own = row.uniform.as_ref().and_then(|uniform| uniform.own);
     let gaussian = row.formula == Some(RateFormula::Gaussian);
+    // The bar of that rate has the whole of what the bend moves it by.
+    let same_shape = (row.straightening.as_ref()).is_some_and(|bend| bend.same_shape);
     let whole = match formula {
         Some(Formula::Plain | Formula::Uniform) if gaussian => Ok(Reach::Gaussian),
+        Some(Formula::BendIntegrated) if gaussian && same_shape => Ok(Reach::Gaussian),
         Some(Formula::Plain | Formula::Uniform) => Err("the plain rate was refused"),
         _ => Err(
             "the rate is integrated over a mode across the orbit, and the energies of the \

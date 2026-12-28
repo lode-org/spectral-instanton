@@ -29,6 +29,17 @@ const ACROSS: f64 = 0.5;
 /// has risen by one, as a part of that amplitude.
 const NEAR_ONE: f64 = 0.2;
 
+/// A shift from a bend that is still short may be off by this factor.
+const CLEARLY: f64 = 1.5;
+
+/// Largest change of the shift from one amplitude to the next that settles it where
+/// no path with a longer bend is found.
+const SETTLED: f64 = 0.1;
+
+/// Length of a step below which a path at a given bend counts as at rest, for a
+/// straight orbit beside a straight saddle. It enters the action by its square.
+const NEARLY: f64 = 0.01;
+
 /// Largest shift of a bend whose action grows slower than a harmonic one. The
 /// integral then has no value of its own, and only its first order is taken.
 const FIRST_ORDER: f64 = 0.3;
@@ -68,6 +79,20 @@ pub(crate) fn straightening_shift<P: Pes>(
     k_count: usize,
     map: ChirpMap,
 ) -> Result<Option<f64>, SiError> {
+    searched_shift(pes, system, beta, coeff, k_count, map, None)
+}
+
+/// [`straightening_shift`], and with `known` the one of a straight orbit beside a
+/// straight saddle.
+pub(super) fn searched_shift<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    coeff: &[f64],
+    k_count: usize,
+    map: ChirpMap,
+    known: Option<Known<'_>>,
+) -> Result<Option<f64>, SiError> {
     let saddle_rotor = system_rotor_for(pes, system)?
         .ok_or_else(|| SiError::value("only a molecule straightens"))?;
     let masses = system.masses;
@@ -83,10 +108,11 @@ pub(crate) fn straightening_shift<P: Pes>(
         beta_exact: None,
     };
     let local = machine.local(&point)?;
-    let Some(own) = &local.rotor else {
-        return Ok(None);
+    let kind = match (&local.rotor, &known) {
+        (Some(own), _) => own.kind,
+        (None, Some(_)) => RotorKind::Linear,
+        (None, None) => return Ok(None),
     };
-    let kind = own.kind;
     let (inertia, _) = averaged_inertia(&local.eval.path, &local.grid, masses, 0.5 * beta)?;
     // The least moment of inertia is the one about the line.
     let (_, axes) = linalg::eigh(&inertia, 3)?;
@@ -99,6 +125,10 @@ pub(crate) fn straightening_shift<P: Pes>(
         bend: false,
         paths: 0,
     };
+    if let Some(known) = known {
+        search.know(known.hessians);
+        return search.of_known_bend(known).map(Some);
+    }
     search.measure()?;
     match kind {
         RotorKind::Nonlinear => search.of_bent_orbit(line),
@@ -107,13 +137,60 @@ pub(crate) fn straightening_shift<P: Pes>(
     .map(Some)
 }
 
+/// The part of a change of the path across `line`, about the centre of mass.
+pub(super) fn across_line(masses: &[f64], change: &[f64], line: [f64; 3]) -> Vec<f64> {
+    let d = masses.len();
+    let total: f64 = masses.iter().step_by(3).sum();
+    let mut across = change.to_vec();
+    for row in across.chunks_exact_mut(d) {
+        for axis in 0..3 {
+            let centre = (axis..d)
+                .step_by(3)
+                .map(|at| masses[at].sqrt() * row[at])
+                .sum::<f64>()
+                / total;
+            for at in (axis..d).step_by(3) {
+                row[at] -= masses[at].sqrt() * centre;
+            }
+        }
+        for atom in row.chunks_exact_mut(3) {
+            let along = dot(atom, &line);
+            for (slot, axis) in atom.iter_mut().zip(line) {
+                *slot -= along * axis;
+            }
+        }
+    }
+    across
+}
+
 /// `ln[(1 + erf √D) / 2]`.
-fn bent_shift(saved: f64) -> f64 {
+fn half_of_a_well(saved: f64) -> f64 {
     (-0.5 * libm::erfc(saved.sqrt())).ln_1p()
 }
 
+/// The shift of a bent orbit with this `amplitude` of its bend and `give`, the
+/// inverse of the curvature along it with all else relaxed.
+///
+/// The orbit lies at the minimum `r² = −a / (4 b)` of the action, where the
+/// curvature is `−2 a`. The action that it saves is an eighth of that curvature
+/// times `r²`.
+pub(super) fn bent_shift(amplitude: f64, give: f64) -> Result<f64, SiError> {
+    if !(give > 0.0 && give.is_finite()) {
+        return Err(SiError::runtime(
+            "the action of the bent orbit has no minimum along the bend",
+        ));
+    }
+    Ok(half_of_a_well(amplitude * amplitude / (8.0 * give)))
+}
+
+/// The amplitude at which the action `a r² / 2 + b r⁴` has risen by one, or the
+/// one without `b` where it never does.
+fn risen_by_one(a: f64, b: f64) -> f64 {
+    (2.0 / (0.5 * a + (0.25 * a * a + 4.0 * b).max(0.0).sqrt())).sqrt()
+}
+
 /// `ln[√(π D) exp(D) erfc √D]` for the action `a r² / 2 + b r⁴`.
-fn straight_shift(a: f64, b: f64) -> Result<f64, SiError> {
+pub(super) fn straight_shift(a: f64, b: f64) -> Result<f64, SiError> {
     // −1 / (2 D), the first order in `b`.
     let first = -8.0 * b / (a * a);
     if b <= 0.0 {
@@ -131,39 +208,9 @@ fn straight_shift(a: f64, b: f64) -> Result<f64, SiError> {
 }
 
 impl<P: Pes> Search<'_, '_, '_, '_, P> {
-    /// The part of a change of the path across `line`, about the centre of mass.
-    fn across_line(&self, change: &[f64], line: [f64; 3]) -> Vec<f64> {
-        let masses = self.machine.system.masses;
-        let d = masses.len();
-        let total: f64 = masses.iter().step_by(3).sum();
-        let mut across = change.to_vec();
-        for row in across.chunks_exact_mut(d) {
-            for axis in 0..3 {
-                let centre = (axis..d)
-                    .step_by(3)
-                    .map(|at| masses[at].sqrt() * row[at])
-                    .sum::<f64>()
-                    / total;
-                for at in (axis..d).step_by(3) {
-                    row[at] -= masses[at].sqrt() * centre;
-                }
-            }
-            for atom in row.chunks_exact_mut(3) {
-                let along = dot(atom, &line);
-                for (slot, axis) in atom.iter_mut().zip(line) {
-                    *slot -= along * axis;
-                }
-            }
-        }
-        across
-    }
-
-    /// The bent orbit lies at the minimum `r² = −a / (4 b)` of the action, where
-    /// the curvature is `−2 a`. The action that it saves is an eighth of that
-    /// curvature times `r²`.
     fn of_bent_orbit(&mut self, line: [f64; 3]) -> Result<f64, SiError> {
         let path = self.machine.weighted(&self.point.coeff, self.point.k_count);
-        let bent = self.across_line(&path, line);
+        let bent = across_line(self.machine.system.masses, &path, line);
         let bend = self.across_rigid(&self.time_metric()?.times(&bent));
         let amplitude = dot(&bend, &bent);
         let modes = self.variation()?.modes()?;
@@ -172,12 +219,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         let give: f64 = (modes.along(&bend).iter().zip(&modes.values))
             .map(|(part, value)| part * part / value)
             .sum();
-        if !(give > 0.0 && give.is_finite()) {
-            return Err(SiError::runtime(
-                "the action of the bent orbit has no minimum along the bend",
-            ));
-        }
-        Ok(bent_shift(amplitude * amplitude / (8.0 * give)))
+        bent_shift(amplitude, give)
     }
 
     /// The action is measured where it has risen by one, which is as far as the
@@ -208,7 +250,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
             let along = dot(&there.tangent, &held);
             tangent = scaled(&there.tangent, 1.0 / along);
             let b = (there.slope / along - a * amplitude) / (4.0 * amplitude.powi(3));
-            let risen = (2.0 / (0.5 * a + (0.25 * a * a + 4.0 * b).max(0.0).sqrt())).sqrt();
+            let risen = risen_by_one(a, b);
             if (risen - amplitude).abs() <= NEAR_ONE * risen {
                 return straight_shift(a, b);
             }
@@ -221,11 +263,107 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         ))
     }
 
+    /// [`Self::of_straight_orbit`] from a first bent path. The lengths along the line
+    /// start with the square `u = r²` of the amplitude. Each next path starts from the
+    /// parabola in `u` that has the last path and its change there.
+    fn of_known_bend(&mut self, known: Known<'_>) -> Result<f64, SiError> {
+        let Bend {
+            curvature: a,
+            held,
+            tangent,
+        } = known.bend;
+        let orbit = self.point.clone();
+        let mut last = Lengths {
+            amplitude: 0.0,
+            at: vec![0.0; held.len()],
+            first: scaled(&known.answer, known.amplitude.powi(-2)),
+            second: vec![0.0; held.len()],
+        };
+        let mut amplitude = known.amplitude;
+        let mut longest = f64::INFINITY;
+        let (mut shift, mut settled) = (None, false);
+        for _ in 0..PARTS {
+            let curvature = self.local.curvature.clone();
+            let change: Vec<f64> = (tangent.iter().zip(last.at_amplitude(amplitude)))
+                .map(|(bend, line)| amplitude * bend + line)
+                .collect();
+            self.point.clone_from(&orbit);
+            self.go_to(self.moved(&change))?;
+            let from = self.point.clone();
+            let step = amplitude - last.amplitude;
+            let reach = PASSING + POOR * step.abs() * norm(&tangent) / self.unit;
+            let modes = self.correct(NEARLY, Some(&held));
+            let there = modes.is_ok_and(|modes| modes.negative().len() == 1)
+                && norm(&self.change_from(&from)) / self.unit <= reach;
+            if !there {
+                // The jump of a cold orbit moves almost freely. In a short basis its
+                // curvature can then have the wrong sign, and no longer bend is found.
+                if let (true, Some(shift)) = (settled, shift) {
+                    return Ok(shift);
+                }
+                self.machine.reference.clone_from(&curvature);
+                self.local.curvature = curvature;
+                longest = 0.5 * step.abs();
+                amplitude = last.amplitude + 0.5 * step;
+                continue;
+            }
+            // The force is along the direction that is held, less its rigid motions.
+            let mut free = held.clone();
+            self.local
+                .rigid
+                .iter()
+                .for_each(|rigid| remove(&mut free, rigid));
+            let slope = dot(&free, &self.local.rq) / dot(&free, &free);
+            let b = (slope - a * amplitude) / (4.0 * amplitude.powi(3));
+            let risen = risen_by_one(a, b);
+            if (risen - amplitude).abs() <= NEAR_ONE * risen {
+                return straight_shift(a, b);
+            }
+            let next = straight_shift(a, b).ok();
+            settled = (next.zip(shift))
+                .is_some_and(|(next, last): (f64, f64)| (next - last).abs() <= SETTLED);
+            shift = next;
+            if let Some(small) = next.filter(|next| CLEARLY * next.abs() < known.enough) {
+                return Ok(small);
+            }
+            self.measure()?;
+            let (there, _) = self.amplitude(&held)?;
+            let along = dot(&there.tangent, &held);
+            let at: Vec<f64> = (self.change_from(&orbit).iter().zip(&tangent))
+                .map(|(moved, bend)| moved - amplitude * bend)
+                .collect();
+            let first: Vec<f64> = (there.tangent.iter().zip(&tangent))
+                .map(|(there, bend)| (there / along - bend) / (2.0 * amplitude))
+                .collect();
+            let u = amplitude * amplitude;
+            let second = (first.iter().zip(&at))
+                .map(|(first, at)| (first * u - at) / (u * u))
+                .collect();
+            last = Lengths {
+                amplitude,
+                at,
+                first,
+                second,
+            };
+            longest = (2.0 * longest).min(amplitude);
+            amplitude += (risen - amplitude).clamp(-0.5 * amplitude, longest);
+        }
+        Err(SiError::runtime(
+            "no path beside the straight orbit is stationary at a given bend",
+        ))
+    }
+
+    /// The change of the path since `before`, in mass-weighted coefficients.
+    fn change_from(&self, before: &Point) -> Vec<f64> {
+        let moved: Vec<f64> = (self.point.coeff.iter().zip(&before.coeff))
+            .map(|(to, from)| to - from)
+            .collect();
+        self.machine.weighted(&moved, before.k_count)
+    }
+
     /// The product `∫ u(τ) v(τ) dτ` of two changes of the path.
     fn time_metric(&self) -> Result<TimeMetric, SiError> {
-        let k = self.point.k_count;
-        let (_, gram) = chirp::gram_matrices(k, &self.local.grid)?;
-        Ok(TimeMetric { k, gram })
+        TimeMetric::of(self.point.k_count, &self.local.grid)
     }
 
     /// The softest bend of a straight orbit. The coefficients of the cosines have
@@ -240,18 +378,12 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
             .map(|rigid| metric.times(rigid))
             .collect();
         raise(&mut matrix, &rigid);
-        for _ in 0..2 {
-            let rows: Vec<_> = matrix
-                .chunks_exact(n)
-                .map(|row| inverse.times(row))
-                .collect();
-            matrix = (0..n * n).map(|at| rows[at % n][at / n]).collect();
-        }
+        let matrix = inverse.on_both_sides(matrix, n);
         let modes = Variation { n, matrix }.modes()?;
         for (mode, &value) in modes.values.iter().enumerate() {
             let vector = modes.vector(mode);
             let mut change = inverse.times(&vector);
-            let across = self.across_line(&change, line);
+            let across = across_line(self.machine.system.masses, &change, line);
             if value <= 0.0 || dot(&across, &metric.times(&across)) < ACROSS {
                 continue;
             }
@@ -272,22 +404,67 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
 }
 
 /// The bend of a straight orbit with the amplitude `r = held · change`.
-struct Bend {
+pub(super) struct Bend {
     /// Of the action by `r`, with all else relaxed.
-    curvature: f64,
-    held: Vec<f64>,
+    pub curvature: f64,
+    pub held: Vec<f64>,
     /// Change of the relaxed path for one unit of `r`.
-    tangent: Vec<f64>,
+    pub tangent: Vec<f64>,
+}
+
+/// The lengths along the line of a bent path, and their first two derivatives by the
+/// square of its amplitude, the second halved.
+struct Lengths {
+    amplitude: f64,
+    at: Vec<f64>,
+    first: Vec<f64>,
+    second: Vec<f64>,
+}
+
+impl Lengths {
+    fn at_amplitude(&self, amplitude: f64) -> Vec<f64> {
+        let by = amplitude * amplitude - self.amplitude * self.amplitude;
+        (self.at.iter().zip(&self.first).zip(&self.second))
+            .map(|((at, first), second)| at + by * (first + by * second))
+            .collect()
+    }
+}
+
+/// What is known of a straight orbit before the search for bent paths.
+pub(super) struct Known<'a> {
+    /// Those of the surface at the nodes of the orbit.
+    pub hessians: &'a NodalCurvature,
+    pub bend: Bend,
+    pub amplitude: f64,
+    /// What a bend of this amplitude changes along the line.
+    pub answer: Vec<f64>,
+    /// A shift that is clearly below this one need not be exact.
+    pub enough: f64,
 }
 
 /// A symmetric matrix over the cosines, the same for every coordinate.
-struct TimeMetric {
+pub(super) struct TimeMetric {
     k: usize,
     gram: Vec<f64>,
 }
 
 impl TimeMetric {
-    fn times(&self, vector: &[f64]) -> Vec<f64> {
+    /// The product `∫ u(τ) v(τ) dτ` of two changes of a path.
+    pub(super) fn of(k: usize, grid: &ChirpGrid) -> Result<Self, SiError> {
+        let (_, gram) = chirp::gram_matrices(k, grid)?;
+        Ok(Self { k, gram })
+    }
+
+    /// This times the symmetric `matrix` of order `n` times this.
+    pub(super) fn on_both_sides(&self, mut matrix: Vec<f64>, n: usize) -> Vec<f64> {
+        for _ in 0..2 {
+            let rows: Vec<_> = matrix.chunks_exact(n).map(|row| self.times(row)).collect();
+            matrix = (0..n * n).map(|at| rows[at % n][at / n]).collect();
+        }
+        matrix
+    }
+
+    pub(super) fn times(&self, vector: &[f64]) -> Vec<f64> {
         let d = vector.len() / self.k;
         let mut out = vec![0.0; vector.len()];
         for (slots, row) in out.chunks_exact_mut(d).zip(self.gram.chunks_exact(self.k)) {
@@ -300,7 +477,7 @@ impl TimeMetric {
         out
     }
 
-    fn power(&self, exponent: f64) -> Result<Self, SiError> {
+    pub(super) fn power(&self, exponent: f64) -> Result<Self, SiError> {
         let k = self.k;
         let (values, vectors) = linalg::eigh(&self.gram, k)?;
         if values[0] <= 0.0 {
@@ -321,7 +498,7 @@ impl TimeMetric {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::found_or_on_the_surface;
+    use super::super::super::{found_or_on_the_surface, CountedPes};
     use super::*;
     use crate::orbit_hessians::Missed;
     use crate::pes::PesDeriv;
@@ -347,15 +524,15 @@ mod tests {
             let (amplitude, saved) = ((a / (4.0 * b)).sqrt(), a * a / (16.0 * b));
             let harmonic = amplitude * (PI / a).sqrt() * saved.exp();
             let bent = (integral(-a, b) / harmonic).ln();
-            assert!((bent_shift(saved) - bent).abs() < 1e-6, "{a} {b}");
+            assert!((half_of_a_well(saved) - bent).abs() < 1e-6, "{a} {b}");
         }
         Ok(())
     }
 
     #[test]
     fn a_bend_far_from_straightening_moves_nothing() -> Result<(), SiError> {
-        assert!(bent_shift(40.0).abs() < 1e-17);
-        assert!((bent_shift(0.0) + 2_f64.ln()).abs() < 1e-15);
+        assert!(half_of_a_well(40.0).abs() < 1e-17);
+        assert!((half_of_a_well(0.0) + 2_f64.ln()).abs() < 1e-15);
         for b in [1e-6, -1e-6] {
             assert!((straight_shift(1.0, b)? + 8.0 * b).abs() < 1e-9);
         }
@@ -488,6 +665,62 @@ mod tests {
         }
     }
 
+    impl Row {
+        /// The rate of an orbit with the shape of its saddle, the shift of its bend where
+        /// it matters and where it does not, and the forces that each took.
+        fn soft_bend(
+            &self,
+            ratio: f64,
+        ) -> Result<(f64, Option<f64>, Option<f64>, [u64; 2]), SiError> {
+            let masses = [12.0, 1.0, 12.0].map(|mass| [1822.89 * mass; 3]).concat();
+            let x_ts = self.saddle();
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts: self.at(&x_ts, &[0.0; 9]).0,
+                molecule: true,
+                periodic: false,
+            };
+            let mut pes = Self { ..*self };
+            let beta = ratio * crossover(&mut pes, &system)?.lam_c.exp();
+            let mut orbit = None;
+            let rate = found_or_on_the_surface(
+                &mut pes,
+                &system,
+                beta,
+                ColdOptions::default(),
+                Default::default(),
+                Missed::Searched,
+                |coeff, k_count, map| {
+                    orbit = Some((coeff.to_vec(), k_count, map));
+                    Ok(())
+                },
+            )?;
+            let (coeff, k_count, map) = orbit.expect("the orbit of a rate");
+            let hessians = rate.at_nodes.0.as_deref();
+            let mut look = |enough| {
+                let mut counted = CountedPes {
+                    inner: &mut pes,
+                    counter: CallCounter::default(),
+                };
+                let shift = soft_bend_shift(
+                    &mut counted,
+                    &system,
+                    beta,
+                    &coeff,
+                    k_count,
+                    map,
+                    hessians,
+                    enough,
+                )?;
+                Ok::<_, SiError>((shift, counted.counter.gradient))
+            };
+            let (exact, all) = look(0.0)?;
+            let (rough, few) = look(10.0)?;
+            Ok((rate.log_kappa, exact, rough, [all, few]))
+        }
+    }
+
     impl Pes for Row {
         fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, deriv: u8) -> PesDeriv {
             let all: Vec<_> = (xs.chunks_exact(n_dof))
@@ -595,6 +828,49 @@ mod tests {
         assert_eq!(same.0.log_kappa.to_bits(), any.0.log_kappa.to_bits());
         assert_eq!((same.0.forces, same.0.hvps), (any.0.forces, any.0.hvps));
         assert_eq!((same.1, any.1), (None, None));
+        Ok(())
+    }
+
+    /// The harmonic rate of the straight orbit goes to infinity where it bends. With its
+    /// shift it lies on the curve through the rates on both sides, far from there.
+    #[test]
+    fn a_straight_orbit_beside_a_straight_saddle_loses_the_excess_of_its_bend(
+    ) -> Result<(), SiError> {
+        let (cold, moved) = Row::BENDS.rate(2.0, ColdRotors::Any)?;
+        let bent = cold.log_kappa + moved.expect("another shape");
+        let mut straight = Vec::new();
+        for ratio in [1.4, 1.5, 1.65] {
+            let (harmonic, shift, rough, calls) = Row::BENDS.soft_bend(ratio)?;
+            let (shift, rough) = (shift.expect("a soft bend"), rough.expect("a soft bend"));
+            // A shift that cannot matter needs only a look at the forces.
+            assert!(
+                (rough / shift - 1.0).abs() < 0.05,
+                "{ratio}: {rough} {shift}"
+            );
+            assert!(3 * calls[1] < calls[0], "{ratio}: {calls:?}");
+            straight.push((harmonic, shift));
+        }
+        let [far, near, next] = [0, 1, 2].map(|at: usize| straight[at].0 + straight[at].1);
+        let (first, second) = ((near - far) / 0.1, (bent - near) / 0.5);
+        let curve = far + 0.25 * first + 0.25 * 0.15 * (second - first) / 0.6;
+        let shift = straight[2].1;
+        assert!(shift < -1.0, "{shift}");
+        assert!(
+            (next - curve).abs() < 0.5 * shift.abs(),
+            "{next} {curve} {shift}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stiff_bend_makes_no_call() -> Result<(), SiError> {
+        let stiff = Row {
+            first: 0.3,
+            second: 0.0,
+            noise: 0.0,
+        };
+        let (_, shift, _, calls) = stiff.soft_bend(1.2)?;
+        assert_eq!((shift, calls), (None, [0, 0]));
         Ok(())
     }
 }

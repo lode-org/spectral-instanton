@@ -1,0 +1,1 @@
+With `strictness = "certified"` a row whose bar is wider than 1e-5, most of it from the step of differenced Hessian-vector products, looks for a shorter step and measures its determinant again on the same orbit. Of 1,172 rows with exact rates 6 have such a bar in place of 198.

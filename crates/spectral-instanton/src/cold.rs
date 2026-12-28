@@ -12555,10 +12555,8 @@ fn finish_with_hill<P: Pes>(
     let mut spectrum_bar = 0.0;
     let mut flow_index = None;
     let mut flow_hvps = None;
-    // The index and the determinant read one Hessian for each geometry. The
-    // strict route keeps a product of its own for every column.
-    let reads_nodes = !strict
-        && fluctuation == ColdFluctuation::Shooting
+    // The index and the determinant read one Hessian for each geometry.
+    let reads_nodes = fluctuation == ColdFluctuation::Shooting
         && determinant == ColdDeterminant::UniformStormer
         && curvature != ColdCurvature::Carried
         && NodeHessians::pays(pes);
@@ -13392,7 +13390,7 @@ fn finish_with_hill<P: Pes>(
     } else {
         det_hvps
     };
-    let node_gradients = pes.gradients;
+    let asked = pes.products;
     let measured = local
         .correction
         .as_ref()
@@ -13456,6 +13454,12 @@ fn finish_with_hill<P: Pes>(
             };
             (orbit_error(change + rest, correction.left)?, products)
         }
+    };
+    let node_gradients = pes.gradients;
+    let error_products = if reads_nodes {
+        pes.products - asked
+    } else {
+        error_products
     };
     let det_hvps = det_hvps
         .checked_add(error_products)

@@ -5730,6 +5730,11 @@ struct DiagonalGaps {
 /// certificate rests on.
 const CERTIFYING_RATIOS: usize = 3;
 
+/// How many tolerances the later levels of a strict table may move away from the
+/// one that [`DiagonalGaps::foreseen`] gave a bar. The rounding of H + H2 on the
+/// CCI surface moves them by up to 3.
+const ROOM_FOR_ROUNDING: f64 = 10.0;
+
 /// Last level of a table.
 ///
 /// Two kinds of table would go on without it. Gaps that fall at every level,
@@ -5984,6 +5989,25 @@ impl DiagonalGaps {
                 gap * factor
             })
             .fold(0.0, f64::max)
+    }
+
+    /// The bar of the newest extrapolant where `gap` is inside `tol` and the
+    /// table may still have to go on.
+    ///
+    /// The contractions of the gaps ask for further levels, but the products of
+    /// a surface have more rounding than [`extrapolation_roundoff_floor`] knows
+    /// of, and in it they say nothing. This bar takes none of them. It holds
+    /// [`DiagonalGaps::next_gap`] and, for what follows, the contraction
+    /// `((k − 1)/k)²` of the second-order rule without any extrapolation. The
+    /// caller adds what the later levels move by.
+    fn foreseen(&self, gap: f64, roundoff: f64, tol: f64) -> Option<f64> {
+        if !(0.5 * gap <= tol) || self.previous.len() < CERTIFYING_RATIOS {
+            return None;
+        }
+        let level = (self.previous.len() + 2) as f64;
+        let q = ((level - 1.0) / level).powi(2);
+        let left = (gap + 2.0 * roundoff) * q / (1.0 - q);
+        Some(left.max(self.next_gap(gap)).max(roundoff))
     }
 
     /// [`geometric_tail_of_newest`], and never less than `gap` once the table
@@ -8152,6 +8176,7 @@ where
         let mut searched = 0usize;
         let mut along_axes: Option<AlongAxes> = None;
         let mut passed: Option<(usize, f64)> = None;
+        let mut foreseen: Vec<(usize, f64)> = Vec::new();
         let mut of_this_grid = false;
         let mut level = 0usize;
         // Every level has a node at a jump, and at a corner, where the legs meet.
@@ -8236,6 +8261,10 @@ where
                     .all(|value| value.is_finite())
                     .then_some(roundoff);
                 let before = gaps.last;
+                if let Some(roundoff) = roundoff.filter(|_| problem.precise) {
+                    let bar = gaps.foreseen(gap, roundoff, tol);
+                    foreseen.extend(bar.map(|bar| (level, bar)));
+                }
                 let step = gaps.observe(gap, tol, level);
                 let bar = match step {
                     DiagonalStep::Continue => continue,
@@ -8346,7 +8375,7 @@ where
                     }
                     // Noise of the products moves the node sums, too, and
                     // further levels do not lower it.
-                    if more.is_empty() && fallback.is_none() {
+                    if more.is_empty() && fallback.is_none() && foreseen.is_empty() {
                         let table = NoisyTable {
                             levels: &levels,
                             nodes: &nodes,
@@ -8382,9 +8411,11 @@ where
                         // Hessians a corner of the curvature passes for noise until
                         // the levels have enough points.
                         let rises = levels[1..].windows(2).rev().take(2);
-                        if rises.filter(|pair| pair[1].gap > pair[0].gap).count() == 2
+                        let rising = rises.filter(|pair| pair[1].gap > pair[0].gap).count() == 2;
+                        if rising
                             && fallback.is_none()
                             && passed.is_none()
+                            && foreseen.is_empty()
                             && !prop.pes.redraw_noise(1)
                         {
                             let table = NoisyTable {
@@ -8403,7 +8434,14 @@ where
                                 return Ok(det);
                             }
                         }
-                        gaps.refine_past(gap, roundoff, tol)
+                        // The products of a surface have more rounding than the
+                        // determinant knows of. A strict table can get into it
+                        // before its prediction is inside the tolerance.
+                        if rising && !foreseen.is_empty() {
+                            PastGap::Spent
+                        } else {
+                            gaps.refine_past(gap, roundoff, tol)
+                        }
                     }
                     _ => PastGap::Spent,
                 };
@@ -8455,9 +8493,20 @@ where
             continue;
         }
         let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
+        let moved_since = |at: usize| {
+            (levels[at..].iter())
+                .map(|later| (later.extrapolant - levels[at - 1].extrapolant).abs())
+                .fold(0.0, f64::max)
+        };
         // No later level certified. The one whose gap did keeps what the gaps
-        // before it predict, and what the later ones moved by.
-        if let (false, Some((at, bar))) = (of_this_grid, passed) {
+        // before it predict, and what the later ones moved by. Where that is far
+        // more than predicted the products have noise, which is measured below.
+        let kept = (foreseen.into_iter())
+            .filter(|(at, bar)| moved_since(*at) <= bar.max(ROOM_FOR_ROUNDING * tol))
+            .chain(passed)
+            .map(|(at, bar)| (at, bar.max(moved_since(at))))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let (false, Some((at, bar))) = (of_this_grid, kept) {
             let mut axes = AlongAxes::default();
             let matter = prop.directions_matter(newest.as_ref())?;
             let used = if matter {
@@ -8470,10 +8519,7 @@ where
             let defect = defect_of(&nodes[..at], &periodic[..at], divided, problem.dim, half)?
                 + jumps.iter().map(|jump| jump.error).sum::<f64>();
             let taken = &levels[at - 1];
-            let moved = (levels[at..].iter())
-                .map(|later| (later.extrapolant - taken.extrapolant).abs())
-                .fold(0.0, f64::max);
-            let bar = bar.max(moved).max(defect);
+            let bar = bar.max(defect);
             if bar <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR) {
                 let [dirichlet, neumann, kink] = taken.conditions;
                 fallback = Some(SectorDet {
@@ -9577,6 +9623,36 @@ mod tests {
             assert_eq!(level, 7);
             assert!(left <= bar && bar <= 5e-8, "{bar:e} {left:e}");
         }
+    }
+
+    /// The gaps of H + H2 on the CCI surface at 145 K. The surface has rounding of
+    /// about 1e-8 in them from level 6 on.
+    #[test]
+    fn a_gap_inside_the_tolerance_has_a_bar_before_the_table_ends_in_rounding() {
+        let gaps = [
+            1.069, 2.555e-2, 2.583e-4, 4.893e-6, 1.530e-8, 1.370e-8, 1.872e-8, 1.459e-9, 8.852e-8,
+        ];
+        let (roundoff, tol) = (1e-12, 5e-8);
+        let mut watch = DiagonalGaps::periodic(false);
+        let bars: Vec<Option<f64>> = (gaps.iter().enumerate())
+            .map(|(i, &gap)| {
+                let bar = watch.foreseen(gap, roundoff, tol);
+                watch.observe(gap, tol, i + 2);
+                bar
+            })
+            .collect();
+        // Level 5 is not there yet, and level 6 is.
+        assert_eq!(bars[..4], [None; 4]);
+        for (bar, gap) in bars[4..8].iter().zip(&gaps[4..]) {
+            let bar = bar.expect("a bar");
+            assert!(bar >= *gap && bar < 3e-7, "{bar:e} {gap:e}");
+        }
+        assert_eq!(watch.foreseen(3.0 * tol, roundoff, tol), None);
+        // Too few gaps say nothing.
+        assert_eq!(
+            DiagonalGaps::periodic(false).foreseen(1e-9, roundoff, tol),
+            None
+        );
     }
 
     /// The gaps of `exp(−x² − 3.91x⁴)` with opacity 4.69 at 160 K. Three rises use up
@@ -14409,6 +14485,35 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// The products of a surface have more rounding than the determinant knows of,
+    /// and the gaps of a strict table then end in it. A level whose gap met the
+    /// tolerance gives the value, and what the later ones move is in its bar.
+    #[test]
+    fn a_strict_table_that_ends_in_rounding_keeps_its_value() -> Result<(), SiError> {
+        let problem = noisy_problem(true);
+        let tol = 5.0e-8;
+        let exact = sector_ratio(&problem, &mut NoisyPair::quiet(), tol)?;
+        let mut kept = 0;
+        for seed in 0..60 {
+            let mut surface = NoisyPair {
+                seed,
+                noise: 1.0e-7,
+                ..NoisyPair::quiet()
+            };
+            match sector_ratio(&problem, &mut surface, tol) {
+                Ok(det) => {
+                    let error = (det.raw - exact.raw).abs();
+                    assert!(error <= det.bar + exact.bar, "{seed}: {error:e}");
+                    kept += 1;
+                }
+                Err(SiError::Sector(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        assert!(kept >= 30, "{kept}");
+        Ok(())
     }
 
     /// A jump beside noise is divided out, refused, or inside the bar.

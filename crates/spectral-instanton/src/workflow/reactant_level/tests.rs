@@ -237,5 +237,5 @@ fn a_soft_mode_names_no_part_of_a_bar_that_is_missing() {
     row.recommended.as_mut().expect("rate").bar = None;
     apply(&mut row, &mut LevelSummary::default(), open, 0.0, true);
     let warning = row.warning.expect("a soft mode");
-    assert!(warning.ends_with("so it can be too high"), "{warning}");
+    assert!(warning.ends_with("only a part of that"), "{warning}");
 }

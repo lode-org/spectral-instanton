@@ -7,7 +7,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 | Status | Meaning                                                                     |
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
-| 3      | The report was written and no row has =status= =ok=: each is =refused= or =noise-limited=. |
+| 3      | The report was written and no row has =status= =ok=: each is =refused=, =noise-limited= or =bend-unfinished=. |
 | 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
@@ -82,7 +82,7 @@ Null for the =orbit= command and with =uniform = false=.
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
-| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), else =refused=. |
+| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), =bend-unfinished= when the integral over the bend or the internal rotation was begun and refused, so the bar lacks its effect (see [[*=warning=][below]]), else =refused=. |
 | =recommended=   | object or null | The value to use, and why.                      |
 | =warning=       | string or null | What can make the rate wrong by more than its bar. |
 | =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
@@ -238,11 +238,13 @@ This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar
 ** =warning=
 A row whose rate a resonance carries has a warning, see [[*=resonance=][resonance]]. A saddle or a reactant that is almost linear has a warning too, see [[file:limitations.org][the limitations]].
 
-Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set where the error of the products is unknown, see [[*=stopping_bar=][stopping_bar]]. It is set where the direct determinant had to take the place of the interpolated one, see [[file:config.org][the configuration]]; the rate is then as good as with =determinant = "direct"=. It is also set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
+Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set where the error of the products is unknown, see [[*=stopping_bar=][stopping_bar]]. It is set where the direct determinant had to take the place of the interpolated one, see [[file:config.org][the configuration]]; the rate is then as good as with =determinant = "direct"=. It is also set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. It can also be too low: on models of an atom and a rotor the integral moved =ln κ= by up to 2.8 down and 1.1 up. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
 
 The bar of a recommended uniform rate contains what the soft modes do at the saddle, =uniform.bar.soft_modes=, and the warning gives that size. Below the crossover a mode can be softer on the orbit than at the saddle, and the bar does not contain the difference.
 
 At and above the crossover the warning is set where that size is above 0.1 and the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.
+
+The integral follows the relaxed orbit to larger and larger bends. At some bend that orbit can end, because its unstable mode goes to zero and it merges with a minimum. The integral then stops at 0.95 of that bend, and =bend.integrated.bar.cut= has a bound for the rest: twice the integrand there, over its mean decay up to there. Where that is more than 0.02 of the integral, or the integrand does not fall ever faster, the integral is refused with "the bend integral was not finished". The row keeps the rate without it, and its =status= is =bend-unfinished=. The =status= is the same where the temperature is too close to the one where the orbit splits.
 
 Where the orbit and the saddle are not both straight or both bent and =straightening= has no =shift=, the warning gives the reason. The rate is then too high close to the temperature where the orbit straightens, and nothing measures by how much.
 
@@ -271,7 +273,7 @@ The rate stays as it is where the mean energy lies three or more spreads above t
 
 Slow reactants are reflected or trapped by the potential beside the barrier. For the rows below three spreads the path is followed once from the saddle to both sides, through the wells and out to where the potential is flat. The wave on it gives the integral a factor for each energy, with every angular momentum of the two reactants. =crossover.path= has what it cost and why there is none. Without a path the factor is one, and =bar.threshold= stands for it.
 
-Where a mode across the path turns soft beside the barrier, as a bend that becomes a rotation, a part of the wave is reflected there. One curve along the path does not have that, so the rate can be too high. =bar.threshold= has 0.4 for it, less where =shift= goes over to zero, and =warning= says so. The size is no calculation for the surface at hand. It comes from models of an atom and a rotor with an exact rate, where the reflection took 0.15 to 0.36 from =ln κ= at 60 and 40 K.
+Where a mode across the path turns soft beside the barrier, as a bend that becomes a rotation, it is far from harmonic on the barrier too, and the rate has only a part of that. =bar.threshold= has 0.4 for it, less where =shift= goes over to zero, and =warning= says so. The size is no calculation for the surface at hand. It comes from models of an atom and a rotor with an exact rate, where =ln κ= was 0.15 to 0.36 too high at 60 and 40 K.
 
 The rate integrated over the bend has its own energies, from the same integral over the bend at other temperatures. They are integrated already where the mean energy lies less than four spreads above the level, because one orbit does not show how fast that integral changes with the temperature. A rate integrated over an internal rotation keeps the energies below the level, because only those of the plain rate are known. =refusal= says so, and =mean_energy_hartree= and =spread_hartree= are those of the plain rate. The row has a =warning= as well where that mean energy lies less than three spreads above the level or is not known.
 

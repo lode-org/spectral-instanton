@@ -13565,7 +13565,7 @@ fn molecular_log_rot(
     transition: &RotorModel,
     aside: f64,
 ) -> Result<RotationalPiece, SiError> {
-    let (avg, average_bar) = averaged_inertia(path, grid, masses, half)?;
+    let (mut avg, average_bar) = averaged_inertia(path, grid, masses, half)?;
     let nonlinear_transition_log = match transition.kind {
         RotorKind::Linear => transition.log_inertia,
         RotorKind::Nonlinear => {
@@ -13573,7 +13573,17 @@ fn molecular_log_rot(
             log_i_ts
         }
     };
-    let kind = orbit_kind(path, masses)?;
+    let mut kind = orbit_kind(path, masses)?;
+    // Noise can bend a straight orbit by less than `aside`. That orbit stays a line.
+    if transition.kind == RotorKind::Linear {
+        let (moments, axes) = linalg::eigh(&avg, 3)?;
+        if moments[0] <= aside.min(STRAIGHT * moments[2]) {
+            kind = RotorKind::Linear;
+            for (at, value) in avg.iter_mut().enumerate() {
+                *value -= moments[0] * axes[3 * (at / 3)] * axes[3 * (at % 3)];
+            }
+        }
+    }
     if transition.allowed == ColdRotors::Any && kind != transition.kind {
         return other_rotor_piece(&avg, average_bar, kind, transition, 2.0 * half);
     }
@@ -35647,6 +35657,31 @@ pub(crate) mod tests {
             Err(other) => Err(SiError::runtime(format!("unexpected error: {other}"))),
             Ok(_) => Err(SiError::runtime("singular inertia tensor was accepted")),
         }
+    }
+
+    /// Noise moves the atoms of a straight orbit off its line. What it can move
+    /// them by does not turn the orbit into a bent one, and more than that does.
+    #[test]
+    fn an_orbit_that_only_noise_bends_is_straight() -> Result<(), SiError> {
+        let masses = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0];
+        let x_ts = vec![-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let transition = rotor_model(&x_ts, &masses)?;
+        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let beta = 2.0 * PI + 0.5;
+        let grid = ChirpGrid::new(map, beta, dealias_m(3))?;
+        let straight = x_ts.repeat(grid.nodes());
+        let mut bent = straight.clone();
+        for (at, frame) in bent.chunks_exact_mut(9).enumerate() {
+            frame[4] += 1.0e-4 * (at as f64).sin();
+        }
+        assert_eq!(orbit_kind(&bent, &masses)?, RotorKind::Nonlinear);
+        let piece = |path: &[f64], aside: f64| {
+            molecular_log_rot(path, &grid, 0.5 * beta, &masses, &x_ts, &transition, aside)
+        };
+        let exact = piece(&straight, 0.0)?.value;
+        assert!((piece(&bent, 1.0e-7)?.value - exact).abs() < 1.0e-7);
+        assert!(piece(&bent, 1.0e-10).is_err());
+        Ok(())
     }
 
     /// A negative principal moment is not the vanished axis of a linear rotor.

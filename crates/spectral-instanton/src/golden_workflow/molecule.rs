@@ -134,6 +134,17 @@ const SAME_POINT: f64 = 1e-6;
 /// does not lead to.
 const COOLING: f64 = 1.25;
 const COOLING_STEPS: i32 = 6;
+/// Gradients at every node of the first search for a path with engines. A start that is close
+/// needs about half of them.
+const SHORT_SEARCH: usize = 20;
+/// The same as [`COOLING`] for paths from short searches, which can be farther apart.
+const SHORT_COOLING: f64 = 2.0;
+const SHORT_COOLING_STEPS: i32 = 5;
+/// Added to the error of `ln N(E)` from the instanton of a bond with engines, times the quanta in
+/// the bond. The size is a choice, from random bonds below their crossing: the distance to the exact
+/// value times the quanta had a median of 0.04, and 1 to 2 % of the rows were above this constant,
+/// by up to 0.16. Where the distance comes from is not known.
+const NEXT_ORDER_OF_A_BOND: f64 = 1.0 / 12.0;
 /// Largest difference of the Hessians of one state from two sources, by the largest entry.
 const SAME_CURVATURE: f64 = 1e-3;
 /// Largest slope in hartree/bohr along the seam at the lowest crossing of two engines.
@@ -2233,8 +2244,12 @@ impl Molecule {
                     if let Some((found, _)) = overlap.as_mut().filter(|_| !known) {
                         found.error = f64::INFINITY;
                     }
-                    let above = energy > channel.bond_crossing();
-                    solved.take_overlap(overlap, left, coupling, above);
+                    if self.engines.is_some() {
+                        let left_out = NEXT_ORDER_OF_A_BOND / (above / self.frequencies[0] + 0.5);
+                        solved.error = solved.error.map(|error| error + left_out);
+                    }
+                    let twice = energy > channel.bond_crossing();
+                    solved.take_overlap(overlap, left, coupling, twice);
                 }
                 Ok(solved)
             };
@@ -5120,6 +5135,37 @@ mod tests {
             assert_eq!(row.status, "ok", "{:?}", row.warning);
         }
         assert!(misses.into_iter().fold(0.0, f64::max) > 0.3);
+
+        // Below the crossing the instanton of engines is 0.013 too low here, so the row takes the
+        // overlap. The exact value is from an independent program.
+        let mut molecule = two_atoms(omega, 3.4, 1.8, 0.0);
+        let state = |molecule: &Molecule, state: usize| {
+            let rest = [molecule.minimum[5], molecule.crossing[5]][state];
+            let State {
+                energy,
+                gradient,
+                hessian,
+            } = &molecule.crossed[state];
+            let (energy, slope, curvature) =
+                [(0.0, 0.0, hessian[35]), (*energy, gradient[5], 0.0)][state];
+            let surface: EngineEval = Box::new(move |x: &[f64]| {
+                let apart = [0, 1, 2].map(|k| x[3 + k] - x[k]);
+                let length = blue_norm2(&apart);
+                let step = length - rest;
+                let pull = apart.map(|part| (curvature * step + slope) * part / length);
+                let gradient = [pull.map(|part| -part), pull].concat();
+                Ok((energy + (0.5 * curvature * step + slope) * step, gradient))
+            });
+            RefCell::new(RgpotGate::new(surface))
+        };
+        molecule.engines = Some(Engines::new(
+            [state(&molecule, 0), state(&molecule, 1)],
+            0.0,
+            0,
+        ));
+        let below = molecule.energy_row(3.0 * omega / KCAL_MOL, None, 1e-3 * omega);
+        let miss = (below.ln_cumulative_probability.unwrap() + 20.112_37).abs();
+        assert!(miss < 2e-3 && miss < below.ln_error.unwrap(), "{below:?}");
 
         // A product that rises again far away brings the bond back, and one that falls does not.
         for (curvature, returns) in [(0.0, false), (0.05, true)] {

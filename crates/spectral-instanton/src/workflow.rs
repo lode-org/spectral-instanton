@@ -1029,7 +1029,10 @@ impl StoppingBar {
             return;
         };
         self.target_met = Some(total <= target && status != NOISE_LIMITED);
-        self.above_target = above_target(target, total, formula, self, status);
+        // The noise that limits a row has given its reason where it was found.
+        if status != NOISE_LIMITED || self.above_target.is_none() {
+            self.above_target = above_target(target, total, formula, self, status);
+        }
     }
 }
 
@@ -2369,7 +2372,6 @@ fn run_rows<P: Pes>(
         None
     });
     let source = report.hvp;
-    let mut certified_limit: Vec<Option<NoisyForces>> = Vec::new();
     let mut orbit_limit: Vec<Option<ForceNoise>> = Vec::new();
     let differences = source.is_some_and(|source| source.noise_per_force().is_some());
     let mut limited: Vec<Option<NoisyForces>> = Vec::new();
@@ -2785,12 +2787,12 @@ fn run_rows<P: Pes>(
         }
         // A row that a soft mode was integrated for has another orbit.
         orbits.push(solved.filter(|_| record.formula == Some(RateFormula::Gaussian)));
-        certified_limit.push(noisy);
+        limited.push(noisy);
         orbit_limit.push(too_noisy_for);
         report.results.push(record);
     }
     let any_limited =
-        certified_limit.iter().any(Option::is_some) || orbit_limit.iter().any(Option::is_some);
+        limited.iter().any(Option::is_some) || orbit_limit.iter().any(Option::is_some);
     // The orbits of the family belong to no single row.
     let loosened = WorkflowConfig {
         strictness: Strictness::Production,
@@ -2800,11 +2802,7 @@ fn run_rows<P: Pes>(
     let worst = (limited.iter().flatten())
         .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
         .cloned();
-    let config = if any_limited || limited.iter().any(Option::is_some) {
-        &loosened
-    } else {
-        config
-    };
+    let config = if any_limited { &loosened } else { config };
     crossover::add_uniform(
         config,
         pes,
@@ -2826,7 +2824,7 @@ fn run_rows<P: Pes>(
         .results
         .iter_mut()
         .zip(straight)
-        .zip(&certified_limit)
+        .zip(&limited)
         .zip(&orbit_limit)
     {
         if let Some(orbit) = orbit {

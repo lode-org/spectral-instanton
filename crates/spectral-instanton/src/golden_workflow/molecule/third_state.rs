@@ -155,11 +155,19 @@ impl BridgedMolecule {
             .map(|kind| kind.count)
             .sum();
         let partition = log_partition(&self.molecule.frequencies, beta);
-        let over_first_step = (row.ln_rate).map(|log| {
-            log + partition + per_second
-                - ln_certified(count as f64)
-                - 2.0 * (ln_certified(over_gap) + ln_certified(first))
-        });
+        let bends = channels
+            .iter()
+            .flatten()
+            .next()
+            .map_or(0.0, |channel| channel.log_bends_over_reactant(beta));
+        // What `ln(k Z)` of a step at a coupling of 1 lacks to be the logarithm of its rate.
+        let of_step = |which: usize| {
+            2.0 * ln_certified(self.couplings[which]) + ln_certified(count as f64) + bends
+                - partition
+                - per_second
+        };
+        let over_first_step =
+            (row.ln_rate).map(|log| log - 2.0 * ln_certified(over_gap) - of_step(0));
         let all: Vec<AtKind> = (places.into_iter())
             .filter_map(|(channel, path)| {
                 let place = Place {
@@ -172,15 +180,9 @@ impl BridgedMolecule {
                 place.find().ok()
             })
             .collect();
-        let bends = channels
-            .iter()
-            .flatten()
-            .next()
-            .map_or(0.0, |channel| channel.log_bends_over_reactant(beta));
         let step = |which: usize| {
             let log = all.first()?.steps[which]?;
-            let log = log + 2.0 * ln_certified(self.couplings[which]) + ln_certified(count as f64);
-            Some(log + bends - partition - per_second).filter(|log| log.is_finite())
+            Some(log + of_step(which)).filter(|log| log.is_finite())
         };
         let mut reasons: Vec<String> = Vec::new();
         let (alone, order) = match (row.ln_rate, row.classical_rate_per_s) {
@@ -255,6 +257,7 @@ impl BridgedMolecule {
         let found = Mechanisms {
             through_bridge: alone.map(|log| log + correction),
             first_step: step(0),
+            first_step_is_limit: all.first().is_some_and(|one| one.limit),
             second_step: step(1),
             errors,
             left: main.map_or(f64::NEG_INFINITY, |found| found.left),
@@ -309,5 +312,28 @@ mod tests {
         }
         let cells = csv_cells(&row);
         assert!(cells[4..7].iter().all(String::is_empty), "{cells:?}");
+    }
+
+    #[test]
+    fn a_bridge_that_falls_along_a_vibration_has_no_first_step() {
+        let mut molecule = bridged(pyramid([LIGHT; 3], true));
+        let stable = molecule.thermal_row(4_000.0);
+        assert!(stable.first_step_rate_per_s.is_some() && stable.ln_rate_range.is_some());
+
+        for curvature in &mut molecule.bridge.hessian {
+            *curvature *= -0.1;
+        }
+        let row = molecule.thermal_row(4_000.0);
+        assert_eq!(row.status, "approximate");
+        assert_eq!(
+            (row.first_step_rate_per_s, row.two_step_rate_per_s),
+            (None, None)
+        );
+        assert!(row.through_bridge_per_s.is_some());
+        assert_eq!((row.ln_rate_error, row.ln_rate_range), (None, None));
+        let warning = row.warning.unwrap();
+        for text in ["falls along a vibration", "not known whether the bridge"] {
+            assert!(warning.contains(text), "{warning}");
+        }
     }
 }

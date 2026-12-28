@@ -573,6 +573,8 @@ fn two_lines_say_where_the_method_ends() {
     assert_eq!(output.status.code(), Some(0));
     let rows = &report(&output)["results"];
     assert_eq!(rows[0]["status"], "approximate");
+    let warning = rows[0]["warning"].as_str().unwrap();
+    assert!(warning.contains("steepest descent for N(E)"), "{warning}");
     assert!(number(&rows[0], "next_order") > 0.05);
     let ratio = number(&rows[0], "rate_per_s") / number(&rows[0], "exact_rate_per_s");
     assert!((ratio - 1.0).abs() < 0.05, "{ratio}");
@@ -609,6 +611,7 @@ fn two_lines_without_a_vibration_have_a_probability_and_no_rate() {
     let change = [("attempt_frequency_cm1 = 3000.0\n", "")];
     let row = &report(&golden_rule(&lines("no-vibration", &change), &[]))["results"][0];
     assert_eq!(row["status"], "ok");
+    assert!(row["warning"].is_null(), "{row}");
     assert!(number(row, "cumulative_probability") > 0.0);
     assert!(row["rate_per_s"].is_null() && row["exact_rate_per_s"].is_null());
 }

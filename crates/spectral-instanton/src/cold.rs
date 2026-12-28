@@ -417,6 +417,11 @@ pub struct ColdOptions<'trace> {
     /// Whether the orbit may be straight beside a bent saddle, or bent beside a
     /// straight one. The ladder checkpoints take only the default.
     pub rotors: ColdRotors,
+    /// The forces are known to carry noise that keeps every orbit from the
+    /// default target. A search that finds it leaves it here. The noise of the
+    /// products may then take more of `ln κ`, because no other search has less. The
+    /// ladder checkpoints take only the default.
+    pub noisy_forces: bool,
 }
 
 /// The rotations of an orbit beside those of its saddle.
@@ -615,6 +620,7 @@ impl Default for ColdOptions<'_> {
             amplitude_coefficient: 0.0,
             ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             rotors: ColdRotors::Same,
+            noisy_forces: false,
         }
     }
 }
@@ -641,6 +647,7 @@ impl std::fmt::Debug for ColdOptions<'_> {
             .field("amplitude_coefficient", &self.amplitude_coefficient)
             .field("ln_kappa_target", &self.ln_kappa_target)
             .field("rotors", &self.rotors)
+            .field("noisy_forces", &self.noisy_forces)
             .finish()
     }
 }
@@ -661,6 +668,7 @@ impl<'trace> ColdOptions<'trace> {
             && self.amplitude_coefficient.to_bits() == other.amplitude_coefficient.to_bits()
             && self.ln_kappa_target.to_bits() == other.ln_kappa_target.to_bits()
             && self.rotors == other.rotors
+            && self.noisy_forces == other.noisy_forces
     }
 
     fn accuracy(&self) -> Result<Accuracy, SiError> {
@@ -702,6 +710,7 @@ impl<'trace> ColdOptions<'trace> {
             amplitude_coefficient: self.amplitude_coefficient,
             ln_kappa_target: self.ln_kappa_target,
             rotors: self.rotors,
+            noisy_forces: self.noisy_forces,
         }
     }
 }
@@ -3484,6 +3493,12 @@ fn mass_scaled(r: &[f64], masses: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// [`Machine::residual_unit`] of a saddle with the crossover frequency `omega_b`.
+fn residual_unit(omega_b: f64) -> f64 {
+    let reference = 2.0 * PI * crate::spectral::KB_DEFAULT * REFERENCE_CROSSOVER;
+    (omega_b / reference).sqrt().min(1.0)
+}
+
 /// The evaluation of the surface on the path of `point`, without nodal
 /// Hessians.
 fn local_at<P: Pes>(
@@ -3591,8 +3606,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// limit of the residual is therefore looser by `ω_b^(-1/2)` for a colder
     /// crossover. Above the reference the limit stays as it is.
     fn residual_unit(&self) -> f64 {
-        let reference = 2.0 * PI * crate::spectral::KB_DEFAULT * REFERENCE_CROSSOVER;
-        (self.omega_b / reference).sqrt().min(1.0)
+        residual_unit(self.omega_b)
     }
 
     fn local(&mut self, point: &Point) -> Result<Local, SiError> {
@@ -8127,14 +8141,27 @@ fn observed_rate<P: Pes>(
     };
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     let accuracy = options.accuracy()?.beside(orbit.force_noise);
-    let orbit = with_own_rotor(pes, system, beta, options, accuracy, orbit)?;
+    let mut orbit = with_own_rotor(pes, system, beta, options, accuracy, orbit)?;
     let accuracy = accuracy.beside(orbit.force_noise);
     let tol = accuracy.share();
     let mut sector_options = sector_options;
+    // A determinant that noise refuses sends a search with a larger target to the
+    // default one. Where noise of the forces keeps that search away from it, the
+    // next orbit is no better than this one.
+    options.noisy_forces |= orbit.force_noise.is_some();
+    let searched_again = !options.certify.strict
+        && !options.noisy_forces
+        && accuracy.target > Accuracy::PRODUCTION.target;
+    if searched_again {
+        let omega_b = 2.0 * PI / crate::uniform_rate::crossover_beta_of(&orbit.saddle)?;
+        let default = Accuracy::PRODUCTION.target;
+        options.noisy_forces =
+            orbit.noise_forbids(pes, system, options.principal_axes, omega_b, default)?;
+    }
     if options.estimate.fairgrieve_jepson {
         sector_options.fairgrieve_jepson = true;
     }
-    sector_options.noisy_forces |= orbit.force_noise.is_some();
+    sector_options.noisy_forces |= options.noisy_forces;
     finish_with_hill(
         pes,
         FinishParams {
@@ -18958,6 +18985,7 @@ fn decode_ladder(
         amplitude_coefficient,
         ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
         rotors: ColdRotors::Same,
+        noisy_forces: false,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
@@ -23333,6 +23361,7 @@ pub(crate) mod tests {
             amplitude_coefficient: 0.0,
             ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             rotors: ColdRotors::Same,
+            noisy_forces: false,
         };
         let refused = cold_ladder_resume(
             &mut pes,

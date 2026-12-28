@@ -43,7 +43,7 @@ use rgmin::continuation::{
 };
 use rgsafemath_core::log_sum_exp_certified;
 
-use crate::bend::{beside, cosines_of, dot, gram, orthonormal, Ring, NEAR_SPLIT, RIGID};
+use crate::bend::{beside, cosines_of, dot, gram, orthonormal, Ring, Steps, NEAR_SPLIT, RIGID};
 use crate::cbe_ring::{Factor, Sector};
 use crate::dual::Dual;
 use crate::error::SiError;
@@ -139,7 +139,8 @@ pub enum RotationOrbit {
 #[derive(Clone, Copy, Debug)]
 pub struct RotationBar {
     pub gaussian: f64,
-    /// Change under a doubling of the beads.
+    /// Change under a doubling of the beads. Where noise in the forces ended the
+    /// search for a ring, also what its last step changed.
     pub beads: f64,
     /// Change under the last doubling of the angles.
     pub angle: f64,
@@ -687,6 +688,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         let mut multiplier = from.multiplier;
         let mut factored: Option<(Sector, Factor)> = None;
         let mut before = f64::INFINITY;
+        let mut steps = Steps::default();
         for _ in 0..40 {
             let (action, g) = self.ring.gradient(&y)?;
             let angle = self.angle(&y, to);
@@ -721,20 +723,28 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             for (v, s) in y.iter_mut().zip(&step) {
                 *v += s;
             }
-            multiplier -= forces[RIGID] / angle.norm;
-            if largest < 1e-7 {
-                if self.is_point(&y) {
-                    return Err(SiError::runtime(
-                        "the ring shrinks to a point at a fixed angle of the rotation",
-                    ));
-                }
-                // Every ring on the branch has one negative mode at its angle.
-                // Newton's method can leave it for a ring that runs twice in one
-                // period, which has more.
-                if factor.negative != RIGID + 2 {
-                    return Err(SiError::runtime(
-                        "a mode besides the rotation turns unstable at a fixed angle",
-                    ));
+            let shift = -forces[RIGID] / angle.norm;
+            multiplier += shift;
+            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
+            if largest < 1e-7 || noisy {
+                let mut action = action;
+                if noisy {
+                    self.ring.unsettled = Some(steps.unsettled(&y, shift));
+                    action = self.ring.gradient(&y)?.0;
+                } else {
+                    if self.is_point(&y) {
+                        return Err(SiError::runtime(
+                            "the ring shrinks to a point at a fixed angle of the rotation",
+                        ));
+                    }
+                    // Every ring on the branch has one negative mode at its angle.
+                    // Newton's method can leave it for a ring that runs twice in one
+                    // period, which has more.
+                    if factor.negative != RIGID + 2 {
+                        return Err(SiError::runtime(
+                            "a mode besides the rotation turns unstable at a fixed angle",
+                        ));
+                    }
                 }
                 return Ok(Held {
                     angle: to,
@@ -758,7 +768,25 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
     ///
     /// `sqrt(β_N / π) ∫ exp(W_held − W_free) dφ` is then the ratio of the
     /// integral to its Gaussian approximation.
+    ///
+    /// Where noise ended the search for `ring`, the noise of the ring takes in
+    /// what its last step changed.
     fn log_weight(&mut self, ring: &Held, held: bool) -> Result<(f64, (usize, usize)), SiError> {
+        let weight = self.weight_of(ring, held)?;
+        if let Some((y, shift)) = self.ring.before_last_step(&ring.y) {
+            let before = Held {
+                action: self.ring.gradient(&y)?.0,
+                y,
+                multiplier: ring.multiplier - shift,
+                ..ring.clone()
+            };
+            let change = (self.weight_of(&before, held)?.0 - weight.0).abs();
+            self.ring.noise = self.ring.noise.max(change);
+        }
+        Ok(weight)
+    }
+
+    fn weight_of(&mut self, ring: &Held, held: bool) -> Result<(f64, (usize, usize)), SiError> {
         let generators = self.ring.generators(&ring.y);
         let rigid = orthonormal(&generators, RIGID)?;
         let mut blocks = self.ring.blocks(&ring.y)?;
@@ -1197,7 +1225,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         (Some((y, place)), _) => Some((cosines_of(&ring, y), *place)),
         _ => None,
     };
-    let (mut forces, mut hvps) = (ring.forces, ring.hvps);
+    let (mut forces, mut hvps, mut noise) = (ring.forces, ring.hvps, ring.noise);
 
     let mut ring = Ring::new(pes, system, beta, 2 * n);
     let fine = reference(&mut ring, &turn, orbit)?;
@@ -1210,6 +1238,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         Circle::new(&mut ring, &turn, fine.saddle.clone(), false)?.integral(angles, fall)?;
     forces += ring.forces;
     hvps += ring.hvps;
+    noise += ring.noise;
 
     let mut rate = None;
     let (gaussian, gaussian_bar, gaussian_orbit) = match (gaussian, turned) {
@@ -1240,7 +1269,8 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     let turning = 2.0 * PI * PI * inertia / beta;
     let bar = RotationBar {
         gaussian: gaussian_bar,
-        beads: doubling.abs(),
+        // Two weights of each ring count, each at most `1 + RICHARDSON` times.
+        beads: doubling.abs() + 2.0 * (1.0 + RICHARDSON) * noise,
         angle: change,
         coordinate: (tilted - low).abs(),
         winding: 2.0 * (-turning).exp(),
@@ -1321,6 +1351,120 @@ mod tests {
                 hessian: None,
             }
         }
+    }
+
+    /// Every atom on a spring of its own, and a barrier `−0.035 q² + 0.07 q⁴`
+    /// along the difference `q` of the first two atoms in `z`.
+    struct Tethers {
+        rest: Vec<f64>,
+        /// Largest error of a force.
+        noise: f64,
+        calls: u64,
+    }
+
+    impl Tethers {
+        const SPRING: f64 = 0.3;
+
+        fn across(v: &[f64]) -> f64 {
+            (v[2] - v[5]) / 2.0_f64.sqrt()
+        }
+
+        /// `spring · v` with another value along `q`.
+        fn with(v: &[f64], along: f64) -> Vec<f64> {
+            let more = (along - Self::SPRING * Self::across(v)) / 2.0_f64.sqrt();
+            let mut out: Vec<f64> = v.iter().map(|v| Self::SPRING * v).collect();
+            out[2] += more;
+            out[5] -= more;
+            out
+        }
+
+        fn from_rest(&self, x: &[f64]) -> Vec<f64> {
+            x.iter().zip(&self.rest).map(|(x, r)| x - r).collect()
+        }
+    }
+
+    impl Pes for Tethers {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, _: u8) -> PesDeriv {
+            let (mut energy, mut gradient) = (Vec::new(), Vec::new());
+            for x in xs.chunks_exact(d) {
+                let off = self.from_rest(x);
+                let q = Self::across(&off);
+                let apart: f64 = off.iter().map(|v| v * v).sum::<f64>() - q * q;
+                energy.push(0.5 * Self::SPRING * apart - 0.035 * q * q + 0.07 * q.powi(4));
+                for g in Self::with(&off, -0.07 * q + 0.28 * q.powi(3)) {
+                    self.calls += 1;
+                    let call = self.calls as f64;
+                    gradient.push(g + self.noise * (2.3 * call * call).sin());
+                }
+            }
+            PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let q = Self::across(&self.from_rest(x));
+            Ok(Self::with(v, (-0.07 + 0.84 * q * q) * Self::across(v)))
+        }
+    }
+
+    #[test]
+    fn the_last_step_at_a_fixed_angle_counts_with_its_multiplier() {
+        let rest = vec![0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 1.9, 0.0, -0.7, 0.9, 1.6, 4.4];
+        let masses = [1837.0; 12];
+        let rotation = Rotation {
+            axis: [0, 1],
+            rotor: vec![3],
+            frame: vec![2],
+        };
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &rest,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let mut surface = Tethers {
+            rest: rest.clone(),
+            noise: 1e-7,
+            calls: 0,
+        };
+        let turn = Turn::new(&rotation, &mut surface, &system, 1e3).expect("turn");
+        let mut ring = Ring::new(&mut surface, &system, 1000.0, 2);
+        let root = ring.root.clone();
+        // The ring of these beads over the barrier.
+        let size = ((0.07 - 1837.0 * 3.2e-5) / 0.56_f64).sqrt();
+        let y: Vec<f64> = [size, -size]
+            .iter()
+            .flat_map(|by| {
+                let mut x = rest.clone();
+                x[2] += by;
+                x[5] -= by;
+                x.into_iter()
+                    .zip(&root)
+                    .map(|(x, r)| x * r)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut circle = Circle::new(&mut ring, &turn, y, false).expect("circle");
+        let first = circle.held[0].clone();
+        let to = first.angle + 0.1;
+        let held = circle.hold(&first, to).expect("a ring at the angle");
+        let (_, shift) = circle.ring.before_last_step(&held.y).expect("noise");
+        assert!(shift != 0.0);
+
+        // A step that moves only the multiplier.
+        let shift = 1e-3;
+        circle.ring.unsettled = Some(Steps::default().unsettled(&first.y, shift));
+        let mut moved = first.clone();
+        moved.multiplier -= shift;
+        let change = circle.weight_of(&moved, true).expect("weight").0
+            - circle.weight_of(&first, true).expect("weight").0;
+        circle.log_weight(&first, true).expect("weight");
+        assert!(change != 0.0);
+        assert!((circle.ring.noise - change.abs()).abs() < 1e-3 * change.abs());
     }
 
     #[test]

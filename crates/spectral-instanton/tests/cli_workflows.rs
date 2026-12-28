@@ -240,6 +240,7 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "gp_fits",
             "gp_observations",
             "bar_products",
+            "bar_force_jump",
         ] {
             let index = header.iter().position(|name| *name == key).expect(key);
             assert!(cells[index].is_empty(), "{key} printed {}", cells[index]);
@@ -567,12 +568,12 @@ fn the_interpolated_determinant_is_opt_in_and_reports_its_estimate() {
         assert!(miss <= number(&bar["total"]), "{miss:.3e}: {bar}");
         assert!(number(&bar["interpolation"]) <= number(&bar["determinant"]));
         let calls = &interpolated["evaluations"];
-        assert_eq!(
-            calls["determinant_hvps"].as_u64(),
-            calls["interpolation_nodes"]
-                .as_u64()
-                .map(|nodes| 2 * (nodes + 8))
-        );
+        let count = |name: &str| calls[name].as_u64().expect(name);
+        // Two coordinates at the nodes and at the 8 places beside them that
+        // measure the noise, and what the search for a jump of the force took.
+        let nodes = 2 * (count("interpolation_nodes") + 8);
+        let search = count("determinant_hvps") - nodes;
+        assert!(search <= 20, "{search}");
         assert!(
             calls["determinant_hvps"].as_u64() < direct["evaluations"]["determinant_hvps"].as_u64()
         );
@@ -1223,7 +1224,7 @@ fn forces_with_noise_give_a_rate_that_does_not_count_as_certified() {
         std::fs::write(
             &config,
             format!(
-                "temperatures = [150.0]\nstrictness = \"{strictness}\"\n[system]\n\
+                "temperatures = [150.0, 250.0]\nstrictness = \"{strictness}\"\n[system]\n\
                  name = \"molecule\"\ngeometry = \"saddle.con\"\nmolecule = false\n[pes]\n\
                  kind = \"rgpot\"\nengine = \"{}\"\nconfig = \"pairs.txt\"\n\
                  hvp_step_bohr = {step:?}\n",
@@ -1233,14 +1234,14 @@ fn forces_with_noise_give_a_rate_that_does_not_count_as_certified() {
         .expect("write config");
         run("rate", &config, "json")
     };
-    let row = |output: &std::process::Output| -> serde_json::Value {
+    let row = |output: &std::process::Output, index: usize| -> serde_json::Value {
         let report: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("parse JSON report");
-        report["results"][0].clone()
+        report["results"][index].clone()
     };
     let quiet = rate("production", 5.0e-3);
     assert_eq!(quiet.status.code(), Some(0));
-    let exact = row(&quiet)["ln_kappa"].as_f64().expect("rate");
+    let exact = row(&quiet, 0)["ln_kappa"].as_f64().expect("rate");
 
     // So short a step leaves mostly rounding in the differences of the forces.
     let noisy = rate("certified", 3.0e-9);
@@ -1250,7 +1251,7 @@ fn forces_with_noise_give_a_rate_that_does_not_count_as_certified() {
         message.contains("no configured temperature reached the accuracy"),
         "{message}"
     );
-    let found = row(&noisy);
+    let found = row(&noisy, 0);
     assert_eq!(found["status"], "noise-limited", "{found}");
     assert_eq!(found["stopping_bar"]["target_met"], false);
     let why = found["stopping_bar"]["above_target"].as_str();
@@ -1258,6 +1259,16 @@ fn forces_with_noise_give_a_rate_that_does_not_count_as_certified() {
     let bar = found["stopping_bar"]["total"].as_f64().expect("bar");
     let ln_kappa = found["ln_kappa"].as_f64().expect("rate");
     assert!((ln_kappa - exact).abs() < bar + 1e-4, "{ln_kappa} {exact}");
+
+    // Above the crossover the rate rests on the orbits of the row below it.
+    let shared = row(&noisy, 1);
+    assert_eq!(shared["status"], "noise-limited", "{shared}");
+    assert_eq!(shared["ln_kappa"], serde_json::Value::Null);
+    let why = shared["stopping_bar"]["above_target"].as_str();
+    assert!(why.expect("reason").contains("near the crossover"));
+    let uniform = |row: &serde_json::Value| row["uniform"]["ln_kappa"].as_f64().expect("rate");
+    let bar = shared["uniform"]["bar"]["numerical"].as_f64().expect("bar");
+    assert!((uniform(&shared) - uniform(&row(&quiet, 1))).abs() < bar);
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 

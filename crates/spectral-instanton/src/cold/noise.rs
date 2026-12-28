@@ -120,7 +120,7 @@ impl Known {
 
     /// Residual limit that the noise allows. `n` coefficients share it at a
     /// fixed `β`; a step along the branch has none.
-    fn limit(&self, fixed: Option<usize>, unit: f64) -> f64 {
+    fn limit(&self, fixed: Option<usize>) -> f64 {
         let (Some(_), Some(found)) = (self.asked, self.found) else {
             return 0.0;
         };
@@ -129,8 +129,8 @@ impl Known {
             target: found.target,
         };
         let limit = match fixed {
-            Some(n) => unit * accuracy.search() / (n as f64).sqrt(),
-            None => unit * accuracy.share(),
+            Some(n) => accuracy.search() / (n as f64).sqrt(),
+            None => accuracy.share(),
         };
         limit.max(self.residual)
     }
@@ -150,24 +150,43 @@ fn weighted_noise(gradient: &[f64], masses: &[f64]) -> Result<f64, SiError> {
     path_noise(&mass_scaled(gradient, masses), masses.len())
 }
 
-/// Largest moment about its line that noise in the forces `gradient` on the path
-/// can give the orbit of a linear molecule. It moves the atoms against the
-/// softest of the `vibrations` of the saddle. Without noise that is rounding.
-pub(super) fn moment_of_noise(
-    gradient: &[f64],
-    masses: &[f64],
-    vibrations: &[f64],
-) -> Result<f64, SiError> {
-    let softest = vibrations.iter().copied().filter(|value| *value > 0.0);
-    let aside =
-        NOISE_MARGIN * weighted_noise(gradient, masses)? / softest.fold(f64::INFINITY, f64::min);
-    Ok(aside * aside)
+/// How far noise in the forces on the path of an orbit moves its atoms away from
+/// the line of a linear molecule. Without noise that is rounding.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Aside {
+    /// Distance of an atom from the line, in bohr.
+    pub distance: f64,
+    /// The mass-weighted curvature that holds the atoms on it.
+    pub bend: f64,
+    /// Largest moment about the line that comes from it.
+    pub moment: f64,
+}
+
+impl Aside {
+    /// With the forces `gradient` on the path. The softest of the `vibrations` of
+    /// the saddle stands for its bends.
+    pub(super) fn of_noise(
+        gradient: &[f64],
+        masses: &[f64],
+        vibrations: &[f64],
+    ) -> Result<Self, SiError> {
+        let bend = (vibrations.iter().copied())
+            .filter(|value| *value > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let moved = weighted_noise(gradient, masses)? / bend;
+        let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
+        Ok(Self {
+            distance: moved / lightest.sqrt(),
+            bend,
+            moment: (NOISE_MARGIN * moved).powi(2),
+        })
+    }
 }
 
 impl<P: Pes> Machine<'_, '_, '_, P> {
     /// `target`, or the residual limit that the noise allows where it is larger.
     pub(super) fn above_noise(&self, target: f64, fixed: Option<usize>) -> f64 {
-        target.max(self.linear.noise.limit(fixed, self.residual_unit()))
+        target.max(self.linear.noise.limit(fixed))
     }
 
     /// Whether noise of the forces keeps a residual of size `stuck` at `point`
@@ -233,7 +252,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
     /// Take noise of the forces of the given `size` into the targets, which
     /// keeps the path `distance` away from its orbit.
     fn take_noise(&mut self, size: f64, distance: f64, stuck: f64) -> Result<bool, SiError> {
-        let share = LARGEST_ORBIT_FACTOR * distance / self.residual_unit();
+        let share = LARGEST_ORBIT_FACTOR * distance;
         let target = 2.0 * share;
         let known = &mut self.linear.noise;
         let asked = known.asked.map(Accuracy::share);
@@ -434,8 +453,12 @@ pub(crate) mod tests {
         };
         let vibrations = [-1.0e-5, 1.0e-5, 2.0e-5];
         let moment = 1.0e4 * bend * bend;
-        let clean = moment_of_noise(&forces(0.0), &masses, &vibrations).unwrap();
-        let noisy = moment_of_noise(&forces(1.0e-6), &masses, &vibrations).unwrap();
+        let clean = Aside::of_noise(&forces(0.0), &masses, &vibrations)
+            .unwrap()
+            .moment;
+        let noisy = Aside::of_noise(&forces(1.0e-6), &masses, &vibrations)
+            .unwrap()
+            .moment;
         assert!(clean < 1.0e-9 * moment, "{clean:e}");
         assert!(noisy > moment, "{noisy:e}");
     }

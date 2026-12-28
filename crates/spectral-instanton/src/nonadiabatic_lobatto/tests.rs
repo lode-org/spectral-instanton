@@ -1145,6 +1145,100 @@ fn the_radius_grows_with_a_hessian_that_is_not_exact() {
     assert!(action.gradients <= 25, "{} gradients", action.gradients);
 }
 
+/// The predissociation with this error in each gradient, another one at each geometry.
+fn noisy_orbit(noise: f64, goal: Option<f64>) -> LobattoGoldenOrbit {
+    let [well, wall] = predissociation(0.0).map(|truth| {
+        surface_from(move |x| {
+            let (energy, mut gradient, hessian) = truth(x);
+            gradient[0] += noise * (1e9 * x[0]).sin();
+            (energy, gradient, hessian)
+        })
+    });
+    let mut pair = DiabaticPair::new(well, wall, 0.01, 1.0, vec![1.0], 3.0).unwrap();
+    let options = LobattoGoldenOptions {
+        newton_tolerance: 1e-2,
+        newton_goal: goal,
+        ..Default::default()
+    };
+    lobatto_golden_rule_orbit(&mut pair, &predissociation_seed(2.3, 1.2), &options).unwrap()
+}
+
+#[test]
+fn a_path_goes_on_to_its_goal() {
+    let [accepted, tight] = [None, Some(1e-10)].map(|goal| noisy_orbit(0.0, goal));
+    assert!(accepted.residual() > 1e-10 && accepted.residual() <= 1e-2);
+    assert!(tight.residual() <= 1e-10, "{:e}", tight.residual());
+    assert_eq!(tight.tolerance(), accepted.tolerance());
+    assert!(tight.iterations > accepted.iterations);
+}
+
+/// The noise is far above the goal, so the path cannot reach it.
+#[test]
+fn noise_ends_the_way_to_the_goal() {
+    for noise in [1e-7, 1e-5, 1e-3] {
+        let [accepted, tight] = [None, Some(1e-12)].map(|goal| noisy_orbit(noise, goal));
+        assert!(tight.residual() > 1e-12, "{noise}");
+        assert!(tight.residual() <= accepted.residual(), "{noise}");
+        assert!(tight.residual() < 10.0 * noise, "{noise}");
+        let more = tight.calls.gradients - accepted.calls.gradients;
+        assert!(
+            more <= 6 * accepted.calls.gradients / accepted.iterations,
+            "{noise}: {more}"
+        );
+    }
+}
+
+/// `S = c^2 / 2 - (tau - 1/2)^2 / 2` on a surface that has no value anywhere else.
+struct Lost;
+
+impl DiscreteAction for Lost {
+    type Samples = ();
+
+    fn period(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn sample(&mut self, _: &[f64]) -> Result<(), SiError> {
+        Err(SiError::runtime("the engine gave no forces"))
+    }
+
+    fn gradient(&self, z: &[f64], (): &()) -> ActionGradient {
+        ActionGradient {
+            action: 0.5 * (z[0].powi(2) - (z[1] - 0.5).powi(2)),
+            gradient: vec![z[0], 0.5 - z[1]],
+            tau_magnitude: 0.5,
+        }
+    }
+
+    fn hessian(&mut self, _: &[f64], (): &()) -> Result<PathHessian, SiError> {
+        Ok(PathHessian::Whole(Array2::from_diag(&arr1(&[1.0, -1.0]))))
+    }
+
+    fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_failed_step_to_the_goal_leaves_the_path() {
+    let mut z = [1e-3, 0.5];
+    let options = NewtonOptions {
+        tolerance: 1e-2,
+        max_iterations: 10,
+        min_split: 1e-4,
+        whole_steps: false,
+        trace: None,
+    };
+    let path = find_stationary_path(&mut Lost, &mut z, Some(()), &options).unwrap();
+    let path = improve(&mut Lost, &mut z, path, 1e-6, options.min_split);
+    assert!(path.converged());
+    assert_eq!((path.residual, z), (1e-3, [1e-3, 0.5]));
+}
+
 /// A bond of length one with a weak force that turns it onto the axis `y`, and one coordinate
 /// that nothing depends on:
 /// `S = STIFF (x^2 + y^2 - 1)^2 / 8 - y - (tau - 1/2)^2 / 2`.
@@ -1239,98 +1333,35 @@ fn a_molecule_turns_in_whole_steps_with_exact_hessians() {
     assert!(model > 2 * exact, "{model} gradients, and {exact}");
 }
 
-/// The predissociation with this error in each gradient, another one at each geometry.
-fn noisy_orbit(noise: f64, goal: Option<f64>) -> LobattoGoldenOrbit {
-    let [well, wall] = predissociation(0.0).map(|truth| {
-        surface_from(move |x| {
-            let (energy, mut gradient, hessian) = truth(x);
-            gradient[0] += noise * (1e9 * x[0]).sin();
-            (energy, gradient, hessian)
-        })
-    });
-    let mut pair = DiabaticPair::new(well, wall, 0.01, 1.0, vec![1.0], 3.0).unwrap();
-    let options = LobattoGoldenOptions {
-        newton_tolerance: 1e-2,
-        newton_goal: goal,
-        ..Default::default()
-    };
-    lobatto_golden_rule_orbit(&mut pair, &predissociation_seed(2.3, 1.2), &options).unwrap()
-}
-
 #[test]
-fn a_path_goes_on_to_its_goal() {
-    let [accepted, tight] = [None, Some(1e-10)].map(|goal| noisy_orbit(0.0, goal));
-    assert!(accepted.residual() > 1e-10 && accepted.residual() <= 1e-2);
-    assert!(tight.residual() <= 1e-10, "{:e}", tight.residual());
-    assert_eq!(tight.tolerance(), accepted.tolerance());
-    assert!(tight.iterations > accepted.iterations);
-}
-
-/// The noise is far above the goal, so the path cannot reach it.
-#[test]
-fn noise_ends_the_way_to_the_goal() {
-    for noise in [1e-7, 1e-5, 1e-3] {
-        let [accepted, tight] = [None, Some(1e-12)].map(|goal| noisy_orbit(noise, goal));
-        assert!(tight.residual() > 1e-12, "{noise}");
-        assert!(tight.residual() <= accepted.residual(), "{noise}");
-        assert!(tight.residual() < 10.0 * noise, "{noise}");
-        let more = tight.calls.gradients - accepted.calls.gradients;
-        assert!(
-            more <= 6 * accepted.calls.gradients / accepted.iterations,
-            "{noise}: {more}"
-        );
+fn only_hessians_of_the_surfaces_are_exact() {
+    let mut pair = triangle_pair();
+    let options = free_molecule();
+    let orbit = lobatto_golden_rule_orbit(&mut pair, &triangle_seed(), &options).unwrap();
+    let (sampled, _) = sample_path_curvature(
+        &mut pair,
+        &orbit.mesh,
+        &orbit.dofs,
+        &orbit.samples,
+        2,
+        None,
+        &mut true_hessians,
+    )
+    .unwrap();
+    for (curvature, exact) in [
+        (Curvature::Surface, true),
+        (Curvature::Surrogate, false),
+        (Curvature::Path(&sampled), false),
+    ] {
+        let action = LobattoAction {
+            pair: &mut pair,
+            mesh: &orbit.mesh,
+            free_cartesian: true,
+            curvature,
+            calls: SurfaceCalls::default(),
+        };
+        assert_eq!(action.has_exact_hessian(), exact, "{curvature:?}");
     }
-}
-
-/// `S = c^2 / 2 - (tau - 1/2)^2 / 2` on a surface that has no value anywhere else.
-struct Lost;
-
-impl DiscreteAction for Lost {
-    type Samples = ();
-
-    fn period(&self) -> f64 {
-        1.0
-    }
-
-    fn hbar(&self) -> f64 {
-        1.0
-    }
-
-    fn sample(&mut self, _: &[f64]) -> Result<(), SiError> {
-        Err(SiError::runtime("the engine gave no forces"))
-    }
-
-    fn gradient(&self, z: &[f64], (): &()) -> ActionGradient {
-        ActionGradient {
-            action: 0.5 * (z[0].powi(2) - (z[1] - 0.5).powi(2)),
-            gradient: vec![z[0], 0.5 - z[1]],
-            tau_magnitude: 0.5,
-        }
-    }
-
-    fn hessian(&mut self, _: &[f64], (): &()) -> Result<PathHessian, SiError> {
-        Ok(PathHessian::Whole(Array2::from_diag(&arr1(&[1.0, -1.0]))))
-    }
-
-    fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
-        Ok(None)
-    }
-}
-
-#[test]
-fn a_failed_step_to_the_goal_leaves_the_path() {
-    let mut z = [1e-3, 0.5];
-    let options = NewtonOptions {
-        tolerance: 1e-2,
-        max_iterations: 10,
-        min_split: 1e-4,
-        whole_steps: false,
-        trace: None,
-    };
-    let path = find_stationary_path(&mut Lost, &mut z, Some(()), &options).unwrap();
-    let path = improve(&mut Lost, &mut z, path, 1e-6, options.min_split);
-    assert!(path.converged());
-    assert_eq!((path.residual, z), (1e-3, [1e-3, 0.5]));
 }
 
 #[test]

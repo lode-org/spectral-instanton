@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::{
     AmplitudeMode, CarriedFallback, CertifyOptions, ColdCurvature, ColdDeterminant,
     ColdFluctuation, ColdGridMap, ColdLadderRoute, ColdMap, ColdOptions, ColdRate, ColdSystem,
-    EstimatorOptions,
+    ColdRotors, EstimatorOptions,
 };
 use crate::error::{CheckpointRefusal, NumericRefusal, SiError};
 use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
@@ -82,7 +82,7 @@ pub fn write_cold_ladder_checkpoint(
     checkpoint: &ColdCheckpoint<'_>,
 ) -> Result<(), SiError> {
     refuse_caller(system, betas)?;
-    refuse_target(&checkpoint.options)?;
+    refuse_unstored(&checkpoint.options)?;
     if rates.len() > betas.len() {
         return Err(SiError::value(
             "cold checkpoint has more stations than temperatures",
@@ -136,11 +136,16 @@ pub fn read_cold_ladder_checkpoint(
     )
 }
 
-/// The file has no field for the target, so a resumed ladder could not tell
-/// which one its stations were solved to.
-pub(crate) fn refuse_target(options: &ColdOptions<'_>) -> Result<(), SiError> {
+/// The file has no field for the target or the rotors, so a resumed ladder could
+/// not tell with which ones its stations were solved.
+pub(crate) fn refuse_unstored(options: &ColdOptions<'_>) -> Result<(), SiError> {
     if options.ln_kappa_target.to_bits() == LN_KAPPA_CERTIFICATION_BAR.to_bits() {
-        return Ok(());
+        return match options.rotors {
+            ColdRotors::Same => Ok(()),
+            ColdRotors::Any => Err(SiError::value(
+                "a cold checkpoint holds only orbits with the rotations of their saddle",
+            )),
+        };
     }
     Err(SiError::value(
         "a cold checkpoint holds only stations solved to the default target of ln kappa",
@@ -1022,7 +1027,6 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         bar,
         det_bar,
         continuum_estimate: None,
-        det_noise: None,
         product_change: None,
         energy_bar: None,
         force_noise: None,
@@ -1154,6 +1158,7 @@ fn decode(
         amplitude,
         amplitude_coefficient,
         ln_kappa_target: LN_KAPPA_CERTIFICATION_BAR,
+        rotors: ColdRotors::Same,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
@@ -1349,7 +1354,6 @@ mod tests {
             bar: 5e-5,
             det_bar: 1e-6,
             continuum_estimate: Some(7e-7),
-            det_noise: None,
             product_change: None,
             energy_bar: None,
             force_noise: None,
@@ -1427,6 +1431,7 @@ mod tests {
             amplitude: AmplitudeMode::WeightedGram,
             amplitude_coefficient: -0.25,
             ln_kappa_target: LN_KAPPA_CERTIFICATION_BAR,
+            rotors: ColdRotors::Same,
         }
     }
 
@@ -1545,7 +1550,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_holds_only_the_default_target() -> Result<(), SiError> {
+    fn a_file_holds_only_the_default_target_and_rotors() -> Result<(), SiError> {
         let path = path("target");
         write_sample(&path, &[sample_rate(Vec::new())])?;
         let system = ColdSystem {
@@ -1555,25 +1560,34 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions {
+        let looser = ColdOptions {
             ln_kappa_target: 1.0e-2,
             ..varied_options()
         };
+        let any_rotors = ColdOptions {
+            rotors: ColdRotors::Any,
+            ..varied_options()
+        };
         let before = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
-        let written = write_cold_ladder_checkpoint(
-            &system,
-            &[1.0],
-            ColdLadderRoute::Independent,
-            &[],
-            &ColdCheckpoint {
-                path: &path,
-                model_digest: b"model",
-                options,
-            },
-        );
-        match written {
-            Err(SiError::Value(text)) if text.contains("default target") => {}
-            other => return Err(SiError::runtime(format!("the write returned {other:?}"))),
+        for (options, reason) in [
+            (looser, "default target"),
+            (any_rotors, "rotations of their saddle"),
+        ] {
+            let written = write_cold_ladder_checkpoint(
+                &system,
+                &[1.0],
+                ColdLadderRoute::Independent,
+                &[],
+                &ColdCheckpoint {
+                    path: &path,
+                    model_digest: b"model",
+                    options,
+                },
+            );
+            match written {
+                Err(SiError::Value(text)) if text.contains(reason) => {}
+                other => return Err(SiError::runtime(format!("the write returned {other:?}"))),
+            }
         }
         let after = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
         let _ = fs::remove_file(&path);

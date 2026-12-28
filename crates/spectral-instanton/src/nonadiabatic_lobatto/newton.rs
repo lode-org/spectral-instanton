@@ -18,7 +18,7 @@
 //! (the natural monotonicity test of Deuflhard, Newton Methods for Nonlinear Problems, 2011,
 //! doi:10.1007/978-3-642-23899-4).
 
-use ndarray::{s, Array1, Array2, Axis};
+use ndarray::{s, Array1, Array2, ArrayView1, Axis};
 use rgsafemath_core::blue_norm2;
 
 use super::dense::symmetrize_in_place;
@@ -26,7 +26,7 @@ use super::element_hessian::ElementSpectrum;
 use super::mesh::split_allowed;
 use super::path_hessian::{PathHessian, SeparateSpectrum};
 use crate::error::{GoldenRefusal, SiError};
-use crate::linalg::{self, SymFactor};
+use crate::linalg::{self, SymFactor, Tridiagonal};
 
 /// The largest coordinate change of a free molecule in one step.
 const MOLECULE_STEP: f64 = 0.75;
@@ -34,14 +34,17 @@ const MOLECULE_STEP: f64 = 0.75;
 const SPLIT_STEP: f64 = 0.45;
 const SMALLEST_RADIUS: f64 = 1e-12;
 const RADIUS_TRIES: usize = 20;
+/// Largest part of the residual that a step of [`improve`] leaves. A Newton step close to the
+/// path leaves far less, unless the noise of the surfaces is as large as the residual.
+const IMPROVED: f64 = 0.5;
+
 /// Largest length of the next step with the same matrix over that of a step that makes `|g|`
 /// larger and is still a good one. Newton's iteration converges from there.
 const NEXT_STEP: f64 = 0.5;
 /// Largest rest of a linear system over its right side, for a solution that counts.
 const SOLVED: f64 = 1e-8;
-/// Largest part of the residual that a step of [`improve`] leaves. A Newton step close to the
-/// path leaves far less, unless the noise of the surfaces is as large as the residual.
-const IMPROVED: f64 = 0.5;
+/// Largest rest that is rounding, over `eps` times the largest entry and the solution.
+const ROUNDED: f64 = 100.0;
 /// The largest residual of a path that counts as stationary. The component by
 /// `tau / (beta hbar)` is the mismatch of the energies at the hop over `k_B T`.
 pub(super) const LARGEST_TOLERANCE: f64 = 0.1;
@@ -224,14 +227,6 @@ fn remove_rigid(gauge: Option<&Array2<f64>>, coordinates: &mut [f64]) {
     }
 }
 
-/// An internal eigenvector of the scaled Hessian.
-struct Mode {
-    value: f64,
-    /// Component of the scaled gradient along the eigenvector.
-    gradient: f64,
-    column: usize,
-}
-
 struct TrustStep {
     values: Vec<f64>,
     length: f64,
@@ -274,24 +269,36 @@ fn trust_damping(
     high
 }
 
-/// Factor of the scaled Hessian of a free molecule, for steps without a damping. The
-/// eigenvectors that the others need cost far more.
-struct Undamped(SymFactor);
+/// The scaled Hessian without its zeros along the rigid motions.
+fn without_zeros(whole: &Array2<f64>, gauge: Option<&Array2<f64>>) -> Array2<f64> {
+    let mut regular = whole.clone();
+    if let Some(gauge) = gauge {
+        let n = gauge.nrows();
+        let scale = whole.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let mut block = regular.slice_mut(s![..n, ..n]);
+        block += &(gauge.dot(&gauge.t()) * scale);
+    }
+    regular
+}
+
+/// Factor of the scaled Hessian for steps without a damping, which costs less than a
+/// [`Spectrum`].
+struct Undamped {
+    factor: SymFactor,
+    /// Largest entry of the Hessian.
+    scale: f64,
+}
 
 impl Undamped {
     /// `None` for a matrix that has no such factor.
-    fn new(hessian: &PathHessian, gauge: &Array2<f64>) -> Option<Self> {
+    fn new(hessian: &PathHessian, gauge: Option<&Array2<f64>>) -> Option<Self> {
         let PathHessian::Whole(whole) = hessian else {
             return None;
         };
-        let n = gauge.nrows();
+        let regular = linalg::into_row_major(without_zeros(whole, gauge));
+        let factor = linalg::factor_symmetric(&regular, whole.nrows()).ok()?;
         let scale = whole.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-        // The Hessian is zero along the rigid motions.
-        let mut regular = whole.clone();
-        let mut block = regular.slice_mut(s![..n, ..n]);
-        block += &(gauge.dot(&gauge.t()) * scale);
-        let factor = linalg::factor_symmetric(&linalg::into_row_major(regular), n + 1);
-        factor.ok().map(Self)
+        Some(Self { factor, scale })
     }
 
     /// The Newton step from this gradient with the `hessian` of the factor, when that is
@@ -301,21 +308,24 @@ impl Undamped {
             return None;
         };
         let right: Vec<f64> = gradient.iter().map(|value| -value).collect();
-        let step = Array1::from(linalg::solve_symmetric(&self.0, &right).ok()?);
-        let rest = whole.dot(&step) - Array1::from(right);
-        let solved = blue_norm2(&rest.to_vec()) <= SOLVED * blue_norm2(gradient);
+        let step = Array1::from(linalg::solve_symmetric(&self.factor, &right).ok()?);
+        let rest = blue_norm2(&(whole.dot(&step) - Array1::from(right)).to_vec());
+        // A gradient at its rounding error has a rest of this size with any solver.
+        let rounding = f64::EPSILON * self.scale * blue_norm2(&step.to_vec());
+        let solved = rest <= (SOLVED * blue_norm2(gradient)).max(ROUNDED * rounding);
         solved.then(|| step.to_vec())
     }
 }
 
-/// Eigenvectors of the scaled Hessian, and the scaled gradient along them.
+/// The scaled Hessian in the form that gives the step for every damping, with the scaled
+/// gradient. `(H^2 + mu)^-1 H` is the real part of `(H - i sqrt(mu))^-1`.
 enum Spectrum {
     Whole {
-        modes: Vec<Mode>,
-        /// Row-major eigenvectors, one per column.
-        vectors: Vec<f64>,
-        /// Number of variables.
-        n: usize,
+        matrix: Tridiagonal,
+        /// The gradient in the basis of `matrix`.
+        gradient: Vec<f64>,
+        /// The smallest and the largest absolute eigenvalue.
+        extremes: [f64; 2],
     },
     Separate(SeparateSpectrum),
     Elements(Box<ElementSpectrum>),
@@ -329,11 +339,11 @@ impl Spectrum {
     ) -> Result<Self, SiError> {
         match hessian {
             PathHessian::Whole(whole) => {
-                let (values, vectors) = linalg::eigh_of(whole)?;
+                let matrix = Tridiagonal::new(without_zeros(&whole, gauge))?;
                 Ok(Self::Whole {
-                    modes: internal_modes(&values, &vectors, gradient, gauge),
-                    vectors,
-                    n: gradient.len(),
+                    gradient: matrix.inward(gradient)?,
+                    extremes: matrix.extremes()?,
+                    matrix,
                 })
             }
             PathHessian::Separate(separate) => {
@@ -347,12 +357,9 @@ impl Spectrum {
     /// Length of the product of the Hessian with the gradient.
     fn slope(&self) -> f64 {
         match self {
-            Self::Whole { modes, .. } => blue_norm2(
-                &modes
-                    .iter()
-                    .map(|mode| mode.value * mode.gradient)
-                    .collect::<Vec<_>>(),
-            ),
+            Self::Whole {
+                matrix, gradient, ..
+            } => blue_norm2(&matrix.times(gradient)),
             Self::Separate(separate) => separate.slope(),
             Self::Elements(elements) => elements.slope(),
         }
@@ -360,9 +367,7 @@ impl Spectrum {
 
     fn largest(&self) -> f64 {
         match self {
-            Self::Whole { modes, .. } => modes
-                .iter()
-                .fold(0.0_f64, |m, mode| m.max(mode.value.abs())),
+            Self::Whole { extremes, .. } => extremes[1],
             Self::Separate(separate) => separate.largest(),
             Self::Elements(elements) => elements.largest(),
         }
@@ -372,113 +377,97 @@ impl Spectrum {
     /// at its end: the step from there with the same matrix and damping, without the part that
     /// the damping has left. `None` for a separate Hessian.
     fn correction(&self, step: &[f64], there: &[f64], damping: f64) -> Option<Vec<f64>> {
-        let Self::Whole { modes, vectors, n } = self else {
+        let Self::Whole { matrix, .. } = self else {
             return None;
         };
-        let [step, there] = [step, there].map(|vector| linalg::apply_qt(vectors, *n, *n, vector));
-        let mut along = vec![0.0; *n];
-        for Mode { value, column, .. } in modes {
-            along[*column] =
-                -(value * there[*column] + damping * step[*column]) / (value.powi(2) + damping);
-        }
-        Some(linalg::apply_q(vectors, *n, *n, &along))
+        let shift = damping.sqrt();
+        let [step, there] = [step, there].map(|vector| {
+            let along = matrix.inward(vector).ok()?;
+            Some(matrix.resolvent(shift, &along))
+        });
+        let parts = there?.into_iter().zip(step?);
+        let along: Vec<f64> = parts
+            .map(|(there, step)| -(there.re + shift * step.im))
+            .collect();
+        matrix.outward(&along).ok()
     }
 
     /// The minimizer of the linear model of `|g|` inside the trust radius,
-    /// `d = -sum_k lambda_k c_k / (lambda_k^2 + mu) v_k`.
-    fn step(&self, radius: f64) -> TrustStep {
+    /// `d = -(H^2 + mu)^-1 H g`.
+    fn step(&self, radius: f64) -> Result<TrustStep, SiError> {
         let (largest, slope) = (self.largest(), self.slope());
         match self {
-            Self::Whole { modes, vectors, n } => {
-                let component = |mode: &Mode, damping: f64| {
-                    mode.value * mode.gradient / (mode.value.powi(2) + damping)
+            Self::Whole {
+                matrix,
+                gradient,
+                extremes,
+            } => {
+                let along = |damping: f64| -> Vec<f64> {
+                    let solved = matrix.resolvent(damping.sqrt(), gradient);
+                    solved.iter().map(|value| -value.re).collect()
                 };
-                let length = |damping: f64| -> f64 {
-                    blue_norm2(
-                        &modes
-                            .iter()
-                            .map(|mode| component(mode, damping))
-                            .collect::<Vec<_>>(),
-                    )
-                };
-                let regular = modes.iter().all(|mode| mode.value.abs() > 1e-12 * largest);
-                let damping = trust_damping(radius, largest, slope, regular, length);
-                let mut values = vec![0.0; *n];
-                let mut predicted = 0.0;
-                for mode in modes {
-                    let along = component(mode, damping);
-                    for (row, value) in values.iter_mut().enumerate() {
-                        *value -= along * vectors[row * n + mode.column];
-                    }
-                    let square = mode.value.powi(2);
-                    predicted += 0.5 * mode.gradient.powi(2) * square * (square + 2.0 * damping)
-                        / (square + damping).powi(2);
-                }
-                TrustStep {
-                    values,
-                    length: length(damping),
+                let regular = extremes[0] > 1e-12 * largest;
+                let damping = trust_damping(radius, largest, slope, regular, |damping| {
+                    blue_norm2(&along(damping))
+                });
+                let step = along(damping);
+                let change = matrix.times(&step);
+                let decrease = change.iter().zip(gradient).map(|(h, g)| -h * (g + 0.5 * h));
+                Ok(TrustStep {
+                    values: matrix.outward(&step)?,
+                    length: blue_norm2(&step),
                     damping,
-                    predicted,
-                }
+                    predicted: decrease.sum(),
+                })
             }
             Self::Separate(separate) => {
                 let length = |damping: f64| blue_norm2(&separate.response(damping).step);
                 let regular = separate.is_regular();
                 let damping = trust_damping(radius, largest, slope, regular, length);
                 let response = separate.response(damping);
-                TrustStep {
+                Ok(TrustStep {
                     values: separate.in_path_order(&response.step),
                     length: blue_norm2(&response.step),
                     damping,
                     predicted: separate.predicted(&response),
-                }
+                })
             }
             Self::Elements(elements) => {
                 let length = |damping: f64| blue_norm2(&elements.response(damping).step);
                 let regular = elements.is_regular();
                 let damping = trust_damping(radius, largest, slope, regular, length);
                 let response = elements.response(damping);
-                TrustStep {
+                Ok(TrustStep {
                     length: blue_norm2(&response.step),
                     damping,
                     predicted: elements.predicted(&response),
                     values: response.step,
-                }
+                })
             }
         }
     }
 }
 
+/// The internal eigenvectors by their columns, with their eigenvalues.
 fn internal_modes(
     values: &[f64],
     vectors: &[f64],
-    gradient: &[f64],
     gauge: Option<&Array2<f64>>,
-) -> Vec<Mode> {
-    let n = gradient.len();
-    let along = |column: usize, direction: &mut dyn Iterator<Item = f64>| -> f64 {
-        direction
-            .enumerate()
-            .map(|(row, value)| value * vectors[row * n + column])
-            .sum()
-    };
-    let mut modes = Vec::with_capacity(n);
-    for (column, &value) in values.iter().enumerate() {
+) -> Vec<(f64, usize)> {
+    let n = values.len();
+    let is_internal = |column: usize| {
         let rigid: f64 = gauge.map_or(0.0, |basis| {
-            basis
-                .axis_iter(Axis(1))
-                .map(|q| along(column, &mut q.iter().copied()).powi(2))
-                .sum()
+            let along = |q: ArrayView1<'_, f64>| -> f64 {
+                let rows = q.iter().enumerate();
+                rows.map(|(row, value)| value * vectors[row * n + column])
+                    .sum()
+            };
+            basis.axis_iter(Axis(1)).map(|q| along(q).powi(2)).sum()
         });
-        if rigid <= 0.5 {
-            modes.push(Mode {
-                value,
-                gradient: along(column, &mut gradient.iter().copied()),
-                column,
-            });
-        }
-    }
-    modes
+        rigid <= 0.5
+    };
+    let modes = values.iter().copied().zip(0..n);
+    modes.filter(|&(_, column)| is_internal(column)).collect()
 }
 
 /// The internal fluctuation of a path with the lowest curvature at fixed `tau`.
@@ -512,12 +501,12 @@ pub(super) fn lowest_fluctuation<A: DiscreteAction>(
             let at_fixed_tau = whole.slice(s![..n, ..n]).to_owned();
             drop(whole);
             let (values, vectors) = linalg::eigh_of(at_fixed_tau)?;
-            let lowest = internal_modes(&values, &vectors, &vec![0.0; n], gauge.as_ref())
+            let (value, column) = internal_modes(&values, &vectors, gauge.as_ref())
                 .into_iter()
-                .min_by(|a, b| a.value.total_cmp(&b.value))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
                 .ok_or_else(|| SiError::value("the path has no internal coordinate"))?;
-            let along = (0..n).map(|row| vectors[row * n + lowest.column]).collect();
-            (lowest.value, along)
+            let along = (0..n).map(|row| vectors[row * n + column]).collect();
+            (value, along)
         }
         PathHessian::Separate(separate) => {
             SeparateSpectrum::new(&separate, &vec![0.0; n + 1])?.lowest()
@@ -605,8 +594,10 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
         }
         let hessian = units.hessian(hessian, gauge.as_ref());
         let merit = blue_norm2(&scaled.values);
-        let exact = gauge.as_ref().filter(|_| action.has_exact_hessian());
-        let undamped = exact.and_then(|gauge| Undamped::new(&hessian, gauge));
+        let exact = action.has_exact_hessian();
+        let undamped = exact
+            .then(|| Undamped::new(&hessian, gauge.as_ref()))
+            .flatten();
         let whole_step = undamped.as_ref().and_then(|undamped| {
             let values = undamped.step(&hessian, &scaled.values)?;
             Some(TrustStep {
@@ -638,12 +629,12 @@ pub(super) fn find_stationary_path<A: DiscreteAction>(
                 let Some(spectrum) = descending else {
                     break; // a minimum of |g| that is not a stationary path
                 };
-                spectrum.step(radius)
+                spectrum.step(radius)?
             };
             let mut change = step.values;
             remove_rigid(gauge.as_ref(), &mut change[..n - 1]);
             let split_change = change[n - 1];
-            let scaled_change = exact.map(|_| change.clone());
+            let scaled_change = (exact && free).then(|| change.clone());
             change[n - 1] *= period;
             let reach = change[..n - 1].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
             let trial: Vec<f64> = z.iter().zip(&change).map(|(a, b)| a + b).collect();
@@ -780,7 +771,7 @@ fn newton_step<A: DiscreteAction>(
         &scaled.values,
         gauge.as_ref(),
     )?;
-    let mut change = spectrum.step(f64::MAX).values;
+    let mut change = spectrum.step(f64::MAX)?.values;
     remove_rigid(gauge.as_ref(), &mut change[..n - 1]);
     let split_change = change[n - 1];
     change[n - 1] *= period;

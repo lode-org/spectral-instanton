@@ -179,6 +179,24 @@ fn fast_modes_stay_on_the_lower_surface_only_when_asked() {
     assert!(reason.contains("keep the fast modes"), "{reason}");
 }
 
+/// The golden rule grows too much with the coupling for particles that cross by heat, and the
+/// correction of that holds with all modes too. Without it the rate is 7 % higher.
+#[test]
+fn the_joined_rate_with_all_modes_has_no_false_growth() {
+    let config = debye_bath(
+        "fast-kept-growth",
+        20,
+        [40.0, 0.0, 1.0],
+        &[10_f64.powf(0.25)],
+        "keep_fast_modes = true",
+    );
+    let report = report(&any_coupling(&config, &[]));
+    let row = &report["results"][0];
+    assert!(number(row, "log10_thermal_growth") > 0.03, "{row}");
+    let distance = number(row, "log10_reduced_rate") + 3.5857;
+    assert!(distance.abs() < 0.01, "{row}");
+}
+
 #[test]
 fn the_table_names_the_fast_modes_that_were_left_out() {
     for (name, more, count) in [
@@ -228,7 +246,14 @@ fn a_row_without_a_useful_error_is_refused() {
         "{reason}"
     );
 
-    let report = debye("wide-error", 14, [50.0, 10.0, 4.0], &[2.4]);
+    // log10(k beta hbar) is -1.548 in the hierarchical equations of motion.
+    let report = debye("half-the-cutoff", 14, [50.0, 10.0, 4.0], &[2.4]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    let distance = (number(row, "log10_reduced_rate") + 1.548).abs();
+    assert!(distance < number(row, "log10_error"), "{row}");
+
+    let report = debye("wide-error", 14, [50.0, 10.0, 8.0], &[3.2]);
     let reason = report["results"][0]["refusal"]["reason"].as_str().unwrap();
     assert!(
         reason.contains("the estimated error of the log10"),

@@ -54,13 +54,6 @@ const RESOLVED_PART: f64 = 1e-6;
 /// would leave it only through rounding errors, to either side.
 const RIDGE: f64 = 1e-6;
 
-/// Largest negative curvature of a path at rest, in units of the node weights, that is taken
-/// for the rounding error of a free direction and not for a ridge.
-///
-/// At low temperature the moment of a hop hardly changes the action, and the curvature falls
-/// exponentially with `beta`. That of a free path between fixed ends is `pi^2`.
-const FREE_CURVATURE: f64 = 1e-6;
-
 /// First shift of a Hessian that is not positive definite, in units of the node
 /// weights. The lowest eigenvalue of a free path between fixed ends is `pi^2`.
 const FIRST_SHIFT: f64 = 10.0;
@@ -96,9 +89,6 @@ pub(super) struct Stationary {
     pub(super) curvature: f64,
     /// Distance from the stationary point in standard deviations of the fluctuations.
     pub(super) residual: f64,
-    /// Whether the action does not change in some direction. The fluctuations then have the
-    /// width of the distance between the wells there, which only gives the size of `c(0)`.
-    pub(super) free: bool,
 }
 
 impl Stationary {
@@ -249,21 +239,6 @@ impl Problem<'_> {
         sigma: f64,
         path: Vec<f64>,
     ) -> Result<Stationary, Refusal> {
-        let point = self.rest(branch, bounds, sigma, path)?;
-        if point.free {
-            return Err(Refusal::Free);
-        }
-        Ok(point)
-    }
-
-    /// The same, or a path with a [free](Stationary::free) direction.
-    pub(super) fn rest(
-        &self,
-        branch: &Branch,
-        bounds: &[Bounds; 4],
-        sigma: f64,
-        path: Vec<f64>,
-    ) -> Result<Stationary, Refusal> {
         let mut ring = self.ring(branch, sigma, path)?;
         let mut shift = 0.0;
         let mut decrement = f64::INFINITY;
@@ -286,13 +261,10 @@ impl Problem<'_> {
                 }
             };
             decrement = step.decrement();
-            let free = shift > 0.0 && decrement <= RIDGE;
-            let reduction = if free {
-                self.free_direction(&ring, bounds)?
-            } else {
-                reduction
-            };
-            if free || decrement <= self.tolerance {
+            if shift > 0.0 && decrement <= RIDGE {
+                return Err(Refusal::Unstable);
+            }
+            if decrement <= self.tolerance {
                 let held = step.rest.map(|bound| bound.is_some());
                 let (drift, curvature) = ring.drift(&reduction, bounds, &held)?;
                 return Ok(Stationary {
@@ -303,7 +275,6 @@ impl Problem<'_> {
                     drift,
                     curvature,
                     residual: decrement,
-                    free,
                 });
             }
             ring = self.descend(
@@ -320,18 +291,6 @@ impl Problem<'_> {
             };
         }
         Err(Refusal::NotConverged { decrement })
-    }
-
-    /// Quadratic model of the action for a path at rest with an indefinite Hessian, where
-    /// this is the rounding error of a [free](Stationary::free) direction.
-    fn free_direction(&self, ring: &Ring, bounds: &[Bounds; 4]) -> Result<Reduction, Refusal> {
-        let model = |curvature: f64| {
-            let model = ring.reduce(&self.mesh, curvature).ok()?;
-            ring.newton_step(&model, bounds).map(|_| model)
-        };
-        model(FREE_CURVATURE)
-            .and_then(|_| model(self.system.span().powi(-2)))
-            .ok_or(Refusal::Unstable)
     }
 
     /// Result of `attempt` for the longest part of a step that decreases the action.
@@ -547,29 +506,15 @@ impl Problem<'_> {
                 point.residual = point.residual.hypot(decrement);
                 return Ok(Some(point));
             }
-            let ended = Cell::new(false);
             let attempt = |sigma: f64, path: Vec<f64>| {
-                ended.set(false);
                 if sigma.min(1.0 - sigma) < SMALLEST_PART {
                     return None;
                 }
                 let fixed = with_flux_of(&path);
-                let top = match self.relax(branch, &fixed, sigma, path) {
-                    Ok(start) => self.climb(branch, &fixed, start).ok(),
-                    Err(Refusal::Free) => None,
-                    Err(_) => return None,
-                };
-                ended.set(top.is_none());
-                top
+                let start = self.relax(branch, &fixed, sigma, path).ok()?;
+                self.climb(branch, &fixed, start).ok()
             };
-            let action = |next: &Stationary| next.ring.action;
-            point = match self.descend(bounds, &point.ring, &step, attempt, action) {
-                Ok(next) => next,
-                // The path is left without a maximum, or with a free direction, also by the
-                // smallest displacement.
-                Err(_) if ended.get() => return Ok(None),
-                Err(reason) => return Err(reason),
-            };
+            point = self.descend(bounds, &point.ring, &step, attempt, |next| next.ring.action)?;
         }
         Err(Refusal::NotConverged { decrement })
     }

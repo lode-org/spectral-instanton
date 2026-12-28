@@ -102,7 +102,7 @@ impl<'a> Channels<'a> {
     }
 
     /// Adiabatic energies at `x`, and the states as columns.
-    pub(super) fn adiabatic(&self, x: f64) -> ([f64; 2], Mat2) {
+    fn adiabatic(&self, x: f64) -> ([f64; 2], Mat2) {
         let [v0, v1] = self.potentials(x);
         let half_gap = 0.5 * (v0 - v1);
         let r = half_gap.hypot(self.coupling);

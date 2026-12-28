@@ -132,6 +132,7 @@ mod tests {
                 &system,
                 ratio * 2.0 * PI / omega_b,
                 ColdOptions::default(),
+                Default::default(),
                 missed,
                 |_, _, _| Ok(()),
             )

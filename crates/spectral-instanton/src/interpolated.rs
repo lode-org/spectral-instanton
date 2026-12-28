@@ -192,8 +192,23 @@ fn converged<P: Pes>(
             session.borrow_mut().measure(coeff, k_count, map, nodes)
         };
         let attempt = match start {
-            Some(start) => leave::rate_from(surface, system, beta, &mut pass, start, measure),
-            None => orbit_rate(surface, system, beta, &mut pass, measure),
+            Some(start) => leave::rate_from(
+                surface,
+                system,
+                beta,
+                &mut pass,
+                start,
+                Default::default(),
+                measure,
+            ),
+            None => orbit_rate(
+                surface,
+                system,
+                beta,
+                &mut pass,
+                Default::default(),
+                measure,
+            ),
         };
         searched = pass.curvature;
         match attempt {
@@ -256,11 +271,12 @@ fn charged_noise<P: Pes>(
         return Ok(0.0);
     }
     session.borrow_mut().rewind(true);
-    let priced = orbit_rate(
+    orbit_rate(
         &mut Interpolating(session),
         system,
         beta,
         &mut options.reborrow(false),
+        Default::default(),
         |_, _, _| {
             session.borrow_mut().on_orbit = true;
             Ok(())
@@ -268,7 +284,7 @@ fn charged_noise<P: Pes>(
     )?;
     // The noise can keep this pass from the last correction of the orbit, and
     // the other parts of its bar are then those of another orbit.
-    let noise = priced.det_noise.unwrap_or(0.0);
+    let noise = session.borrow().charged;
     let counts = noise > NEGLIGIBLE_NOISE * options.ln_kappa_target;
     Ok(if counts { noise } else { 0.0 })
 }
@@ -581,7 +597,7 @@ impl HessianFit {
             .map(|(j, hessian)| (j as f64, hessian.as_slice()))
             .collect();
         let d = self.measured.first()?.len().isqrt();
-        noise_in(&course, (course.len() - 1) as f64, d, d)
+        noise_in(&course, &[], (course.len() - 1) as f64, d, d)
     }
 
     /// The noise of a product from Hessians close to the points on both sides.
@@ -669,6 +685,8 @@ struct Session<'p, P> {
     determinant_products: u64,
     /// Whether this pass charges the noise of the Hessians.
     priced: bool,
+    /// What the noise added to the bar in this pass.
+    charged: f64,
     /// The surface refused a question about the determinant.
     surface_refused: bool,
 }
@@ -685,6 +703,7 @@ impl<'p, P: Pes> Session<'p, P> {
             on_orbit: false,
             determinant_products: 0,
             priced: false,
+            charged: 0.0,
             surface_refused: false,
         }
     }
@@ -694,6 +713,7 @@ impl<'p, P: Pes> Session<'p, P> {
         self.next = 0;
         self.on_orbit = false;
         self.priced = priced;
+        self.charged = 0.0;
         self.fit.redrawn = None;
     }
 
@@ -794,9 +814,21 @@ fn question(kind: u8, shape: [usize; 2], arrays: [&[f64]; 2]) -> u64 {
 
 /// The surface that the cold solver sees: the recorded one, with the products
 /// on the orbit answered from the fit once the orbit is found.
+///
+/// It draws other noise for [`Pes::independent_product`] itself and asks the
+/// surface for none, so [`Pes::measure_again`], [`Pes::noise_is_open`],
+/// [`Pes::expect_hessians`] and [`Pes::expect_jumps`] keep their defaults.
 struct Interpolating<'s, 'p, P>(&'s RefCell<Session<'p, P>>);
 
 impl<P: Pes> Pes for Interpolating<'_, '_, P> {
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.0.borrow_mut().surface.settled(x)
+    }
+
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.0.borrow_mut().surface.check_orbit(at)
+    }
+
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         let asked = question(deriv, [n_geom, n_dof], [xs, &[]]);
         let answer = self.0.borrow_mut().answer(asked, |surface| {
@@ -885,6 +917,10 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         let session = self.0.borrow();
         let noise = session.fit.noise.filter(|_| session.priced)?;
         Some(noise.size)
+    }
+
+    fn charge_noise(&mut self, noise: f64) {
+        self.0.borrow_mut().charged = noise;
     }
 
     /// The orbit search only: on the orbit the products of the fit are cheaper.

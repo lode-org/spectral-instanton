@@ -29,6 +29,7 @@ mod anharmonic;
 mod bend;
 mod rotation;
 mod bound;
+mod outer_path;
 mod outward;
 mod cartesian;
 mod cbe;
@@ -36,6 +37,8 @@ pub mod cbe_ring;
 pub mod flags;
 mod certified_math;
 mod climb;
+mod crossover_orbits;
+mod force_jump;
 mod forcegate;
 mod index;
 mod interpolated;
@@ -101,8 +104,9 @@ pub use cold::{
     cold_orbit_from_uniform, jacobi_orbit, read_cold_ladder_checkpoint,
     write_cold_ladder_checkpoint, AmplitudeMode, CarriedFallback, CertifyOptions, ChirpedOrbit,
     ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap,
-    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdSystem,
-    ForceNoise, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry,
+    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdRotors,
+    ColdSystem, ForceNoise, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer,
+    QuarterSymmetry,
     StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
@@ -196,6 +200,7 @@ pub use pinned_flux::{
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
 mod diabatic_states;
+mod bridge_state;
 mod golden;
 pub mod quad;
 pub mod nonadiabatic_lobatto;
@@ -224,12 +229,11 @@ pub use nonadiabatic_lobatto::{
     PathHessians, PathPoint, ReactantCheck, ReactantWell, RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
-    any_coupling_na_rate, bo_instanton_1d, bo_instanton_1d_rate_zr,
-    exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate, eyring_tst_rate_zr,
-    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
-    rpi_generalized_na_rate, ExactFluxSideOptions, ExactFluxSideRate, ExactScatteringOptions,
-    GeneralizedLobattoOptions, GeneralizedNaModel, GeneralizedNaRate, GeneralizedNaRefusal,
-    RateWay, ZarotiadisDoubleHarmonic,
+    bo_instanton_1d, bo_instanton_1d_rate_zr, exact_two_channel_flux_side_rate,
+    exact_two_channel_scattering_rate, eyring_tst_rate_zr, golden_rule_analytic_rate_zr,
+    lobatto_generalized_na_rate, marcus_rate_zr, rpi_generalized_na_rate, ExactFluxSideOptions,
+    ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
+    GeneralizedNaRate, GeneralizedNaRefusal, ZarotiadisDoubleHarmonic,
 };
 pub use quad::{
     gauss_jacobi_rule, gauss_legendre_rule, gauss_lobatto_rule, legendre_p_and_deriv,

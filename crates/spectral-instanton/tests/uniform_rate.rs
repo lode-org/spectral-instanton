@@ -618,9 +618,9 @@ fn noise_of_the_products_starts_no_search_for_a_corner() {
     }
 }
 
-/// Small noise does not hide a corner. Where the grid with the corner as a node
-/// converges beside the noise, the rate gives it as the change with the products,
-/// and in its bar where it does not.
+/// Small noise does not hide a corner. The rate gives what the noise does as the
+/// change with the products, and in its bar as well where the grid with the corner
+/// as a node does not converge beside it.
 #[test]
 fn small_noise_of_the_products_does_not_hide_a_corner() {
     let quiet = with_noise(ridge::<10>, 0.0, false).0.expect("quiet corner");
@@ -630,14 +630,14 @@ fn small_noise_of_the_products_does_not_hide_a_corner() {
             .0
             .expect("noisy corner");
         let change = (noisy.log_kappa - quiet.log_kappa).abs();
-        let found = noisy.product_change.clone();
-        let measured = found.map_or(0.0, |change| change.expect("no product fails"));
+        let found = noisy.product_change.clone().expect("a second measurement");
+        let measured = found.expect("no product fails");
         let place = format!("{noise:e}: {change:e} {:e} {measured:e}", noisy.bar);
-        assert_eq!(noisy.product_change.is_some(), converges, "{place}");
-        assert!(change < noisy.bar + measured, "{place}");
+        assert!(measured > 0.0, "{place}");
         if converges {
-            assert!(measured > 0.0, "{place}");
+            assert!(change < noisy.bar + measured, "{place}");
         } else {
+            assert!(change < noisy.bar, "{place}");
             assert!(noisy.bar > 2.0 * quiet.bar, "{place}");
         }
     }

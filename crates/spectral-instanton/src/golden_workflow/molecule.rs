@@ -16,11 +16,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::spin_boson::log_vibrational_partition;
 
+use super::bond::{unknown_interference, Bond, Level, Probability};
 use super::correlation::{without_free_bends, Correlation};
 use super::fixed_energy::{
-    descends, flux, level_scatter, log_rate, near_the_lowest_level, reactant_states,
-    require_bound_energy, require_rotation, separate_levels, settles, thermal_density,
-    vibrational_density, Cost, Density, EnergyRecord, NoResult,
+    BondLevel, BondOverlap, descends, flux, level_scatter, log_rate, near_the_lowest_level,
+    reactant_states, require_bound_energy, require_rotation, separate_levels, settles,
+    thermal_density, vibrational_density, Cost, Density, EnergyRecord, NoResult,
 };
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::reach::{ReachRecord, Vibrations};
@@ -270,6 +271,12 @@ impl Quadratic {
             exact_dot_f64(&self.gradient, x),
             0.5 * exact_dot_f64(&force, x),
         ])
+    }
+
+    /// Energy and slope of a surface of one coordinate.
+    fn along(&self, x: f64) -> [f64; 2] {
+        let slope = self.hessian[0] * x + self.gradient[0];
+        [self.value(&[x]), slope]
     }
 
     /// Frequencies at the minimum, or `None` without a minimum.
@@ -611,9 +618,100 @@ struct Solved {
     widths: Option<f64>,
     /// Logarithm of [`EnergyRecord::time_integral_factor`].
     log_time_factor: Option<f64>,
+    /// Of a molecule of two atoms at an energy.
+    passages: Passages,
     path: LobattoGoldenRate,
     check: Check,
     excess: Excess,
+}
+
+/// What the row of a molecule of two atoms knows of its passages through the crossing.
+enum Passages {
+    /// Nothing is missing: a temperature, more than one vibration, or an instanton below the
+    /// crossing.
+    Averaged,
+    /// `N(E)` is that of the overlap in [`super::bond`].
+    Overlap {
+        ln_instanton: f64,
+        /// Whether the bond can come back from the product.
+        held: bool,
+        vanishes: bool,
+        between: Option<[Level; 2]>,
+    },
+    /// Two passages interfere, and the row has only their mean.
+    Unknown,
+}
+
+impl Passages {
+    fn is_overlap(&self) -> bool {
+        matches!(self, Self::Overlap { .. })
+    }
+
+    /// Whether what the harmonic surfaces say of the path holds for the row. The overlap has the
+    /// surfaces themselves, with every crossing and both passages.
+    fn needs_harmonic_check(&self) -> bool {
+        matches!(self, Self::Overlap { held: true, .. }) || !self.is_overlap()
+    }
+
+    fn record(&self, zero_point: f64) -> Option<BondOverlap> {
+        let Self::Overlap {
+            ln_instanton,
+            between,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let level = |level: Level| BondLevel {
+            vibrational_quantum_number: level.number,
+            energy_kcal_mol: (level.energy - zero_point) / KCAL_MOL,
+        };
+        Some(BondOverlap {
+            ln_instanton_probability: *ln_instanton,
+            interpolated_between_levels: between.map(|levels| levels.map(level)),
+        })
+    }
+
+    /// What the row is less certain of.
+    fn warning(&self, zero_point: f64) -> Option<String> {
+        match self {
+            Self::Averaged => None,
+            Self::Unknown => Some(
+                "the bond passes the crossing twice at this energy, and both passages interfere. \
+                 The overlap of the wave functions could not be calculated, so N(E) is the mean, \
+                 and the rate can be anything between almost zero and a few times this one"
+                    .to_string(),
+            ),
+            Self::Overlap { vanishes: true, .. } => Some(
+                "the passages of the bond through the crossing cancel each other close to this \
+                 energy. The rate is so close to zero that only its size is known"
+                    .to_string(),
+            ),
+            Self::Overlap { .. } => {
+                let [lower, upper] = self.record(zero_point)?.interpolated_between_levels?;
+                Some(format!(
+                    "the energy is between the levels {} and {} of the bond, at {:.2} and {:.2} \
+                     kcal/mol. The bond has no state here, and N(E) is interpolated between these \
+                     two",
+                    lower.vibrational_quantum_number,
+                    upper.vibrational_quantum_number,
+                    lower.energy_kcal_mol,
+                    upper.energy_kcal_mol
+                ))
+            }
+        }
+    }
+
+    fn is_certain(&self) -> bool {
+        matches!(
+            self,
+            Self::Averaged
+                | Self::Overlap {
+                    vanishes: false,
+                    ..
+                }
+        )
+    }
 }
 
 /// The part of a rate from energies where the reactant has no states.
@@ -1469,6 +1567,7 @@ impl Molecule {
                         remainder: 0.0,
                         widths: None,
                         log_time_factor: None,
+                        passages: Passages::Averaged,
                         check: channel.check(&path, beta, coupling, &mut cost),
                         excess,
                         path,
@@ -1629,24 +1728,39 @@ impl Molecule {
                 let noise = along.zip(self.deviation_at_energy(*above, flux.at.beta)?);
                 let noise =
                     noise.map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
-                Ok(Solved {
+                let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
+                let loose = [at_minimum, left, noise.unwrap_or(0.0)];
+                let check = channel.check(&flux.path, flux.at.beta, coupling, &mut cost);
+                let mut solved = Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
-                    error: flux.error().map(|error| {
-                        error
-                            + (flux.at.beta * self.zero_point_noise()).abs()
-                            + left
-                            + noise.unwrap_or(0.0)
-                    }),
+                    error: flux
+                        .error()
+                        .map(|error| loose.iter().fold(error, |sum, part| sum + part)),
                     noise,
                     beta: flux.at.beta,
                     next_order: Some(flux.at.next_order),
                     remainder: flux.at.remainder,
                     widths: Some(above / flux.at.spread),
                     log_time_factor: flux.log_time_factor,
-                    check: channel.check(&flux.path, flux.at.beta, coupling, &mut cost),
+                    passages: Passages::Averaged,
+                    check,
                     excess,
                     path: flux.path,
-                })
+                };
+                if self.modes() == 1 {
+                    // Noise that was not measured is infinite. The value stays the best one.
+                    let loose: f64 = loose.iter().sum();
+                    let known = loose.is_finite();
+                    let finite = if known { loose } else { 0.0 };
+                    let mut overlap = channel.overlap(energy, finite, &mut cost);
+                    let left = (overlap.as_ref()).map_or(0.0, |(found, _)| found.error - finite);
+                    if let Some((found, _)) = overlap.as_mut().filter(|_| !known) {
+                        found.error = f64::INFINITY;
+                    }
+                    let above = energy > channel.bond_crossing();
+                    solved.take_overlap(overlap, left, coupling, above);
+                }
+                Ok(solved)
             };
             channels.into_iter().map(&mut solve).collect::<Vec<_>>()
         });
@@ -1687,6 +1801,8 @@ impl Molecule {
                 Some(total)
                     if !total.unknown_error
                         && settled
+                        && (solved.iter().flatten().flatten())
+                            .all(|one| one.passages.is_certain())
                         && !comes_back(&solved)
                         && descends(reactant_next_order)
                         && orders().all(|next| descends(Some(next))) =>
@@ -1725,16 +1841,23 @@ impl Molecule {
             warning: found.and_then(|total| {
                 let widths = (solved.iter().flatten().flatten()).filter_map(|one| one.widths);
                 let near = near_the_lowest_level(widths.fold(f64::INFINITY, f64::min));
-                let levels = level_scatter.and_then(|scatter| separate_levels(scatter, width));
+                // The overlap is that of the levels themselves.
+                let passages = || (solved.iter().flatten().flatten()).map(|one| &one.passages);
+                let levels = level_scatter
+                    .filter(|_| !passages().any(Passages::is_overlap))
+                    .and_then(|scatter| separate_levels(scatter, width));
+                let interference = passages().filter_map(|one| one.warning(zero_point));
                 joined(
                     self.warning(&solved, total)
                         .into_iter()
                         .chain(near)
-                        .chain(levels),
+                        .chain(levels)
+                        .chain(interference),
                 )
             }),
             refusal: total.as_ref().err().cloned(),
             exact_refusal: Some(no_exact_result().refusal()),
+            bond_overlap: single.and_then(|solved| solved.passages.record(zero_point)),
             channels: Some(self.records(&solved, |solved| rate(solved.log))),
             wall_seconds: started.elapsed().as_secs_f64(),
         }
@@ -1833,7 +1956,13 @@ impl Molecule {
                 .flatten()
                 .map(|solved| &solved.check)
         };
-        let quadratic = || checks().filter_map(|check| check.quadratic.as_ref());
+        let harmonic = || {
+            let found = solved.iter().flatten().flatten();
+            found
+                .filter(|solved| solved.passages.needs_harmonic_check())
+                .map(|solved| &solved.check)
+        };
+        let quadratic = || harmonic().filter_map(|check| check.quadratic.as_ref());
         let factors = || solved.iter().flatten().flatten();
         let mut warnings = Vec::new();
         if total.unknown_error {
@@ -1845,7 +1974,7 @@ impl Molecule {
                 None => UNKNOWN_ERROR.to_string(),
             });
         }
-        let returned = largest_return(solved).filter(|share| *share > DOUBTFUL_RETURN);
+        let returned = doubtful_return(solved);
         if let Some(share) = returned {
             warnings.push(format!(
                 "the molecule vibrates in the product and comes back to the crossing point, with \
@@ -1934,7 +2063,7 @@ impl Molecule {
             );
         }
         warnings.extend(self.rigid_warning());
-        if checks().any(|check| check.quadratic.is_none()) {
+        if harmonic().any(|check| check.quadratic.is_none()) {
             warnings.push(
                 "the rate is not checked against the integral over the time, because the harmonic \
                  surfaces have no path at this temperature"
@@ -1942,10 +2071,11 @@ impl Molecule {
             );
         }
         let partial = |solved: &Solved| {
-            solved.check.quadratic.as_ref().is_some_and(|own| {
-                !matches!(own.integral, Integral::Unknown)
-                    && (own.returned.is_none() || solved.log_factor().is_none())
-            })
+            !solved.passages.is_overlap()
+                && solved.check.quadratic.as_ref().is_some_and(|own| {
+                    !matches!(own.integral, Integral::Unknown)
+                        && (own.returned.is_none() || solved.log_factor().is_none())
+                })
         };
         if factors().any(partial) {
             warnings.push(
@@ -2052,19 +2182,22 @@ impl Molecule {
 /// Largest return of the correlation function among the channels of a row.
 fn largest_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<f64> {
     let checks = solved.iter().flatten().flatten();
-    checks
-        .filter_map(|solved| {
-            let check = &solved.check;
-            check
-                .held_return
-                .or_else(|| check.quadratic.as_ref()?.returned)
-        })
-        .max_by(f64::total_cmp)
+    checks.filter_map(Solved::returned).max_by(f64::total_cmp)
 }
 
 /// Whether so much comes back that the first pass is no rate.
 fn comes_back(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
-    largest_return(solved).is_some_and(|share| share > DOUBTFUL_RETURN)
+    doubtful_return(solved).is_some()
+}
+
+/// Largest return that the rates do not contain and that makes them doubtful.
+fn doubtful_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<f64> {
+    let checked = solved.iter().flatten().flatten();
+    checked
+        .filter(|solved| solved.passages.needs_harmonic_check())
+        .filter_map(Solved::returned)
+        .filter(|share| *share > DOUBTFUL_RETURN)
+        .max_by(f64::total_cmp)
 }
 
 fn no_exact_result() -> NoResult {
@@ -2075,9 +2208,50 @@ fn no_exact_result() -> NoResult {
 }
 
 impl Solved {
+    /// Return of the correlation function of the harmonic surfaces.
+    fn returned(&self) -> Option<f64> {
+        let harmonic = || self.check.quadratic.as_ref()?.returned;
+        self.check.held_return.or_else(harmonic)
+    }
+
+    /// Take the overlap of the wave functions where it is more certain than the instanton, which
+    /// above the crossing it always is. `N(E)` is then no steepest descent.
+    /// `left` is the part of its error that the noise and the zero-point energy do not explain.
+    fn take_overlap(
+        &mut self,
+        overlap: Option<(Probability, bool)>,
+        left: f64,
+        coupling: f64,
+        above: bool,
+    ) {
+        match overlap {
+            Some((found, held)) if above || self.error.is_none_or(|error| found.error < error) => {
+                self.error = Some(found.error);
+                self.next_order = None;
+                self.remainder = left;
+                self.log_time_factor = None;
+                self.passages = Passages::Overlap {
+                    ln_instanton: self.log,
+                    held,
+                    vanishes: found.vanishes,
+                    between: found.between,
+                };
+                self.log = found.log + 2.0 * ln_certified(coupling.abs());
+            }
+            None if above => {
+                self.error = self.error.map(|error| error.max(unknown_interference()));
+                self.passages = Passages::Unknown;
+            }
+            _ => {}
+        }
+    }
+
     /// Logarithm of the integral over the time divided by its leading order, in `N(E)` for a
     /// row at an energy.
     fn log_factor(&self) -> Option<f64> {
+        if self.passages.is_overlap() {
+            return None;
+        }
         let at_temperature = || self.check.quadratic.as_ref()?.log_factor();
         self.log_time_factor.or_else(at_temperature)
     }
@@ -2346,6 +2520,91 @@ impl<'a> Channel<'a> {
         let normal: Vec<f64> = difference.iter().map(|value| value / size).collect();
         let slopes = gradients.map(|gradient| exact_dot_f64(&normal, gradient));
         (normal, slopes)
+    }
+
+    /// Mass-weighted length of the bond of two atoms, the square root of the moment of inertia.
+    fn bond_length(&self, distance: f64) -> f64 {
+        let x = self.geometry(&[distance]);
+        let bond = blue_norm2(&[x[3] - x[0], x[4] - x[1], x[5] - x[2]]);
+        let [first, second] = [self.masses[0], self.masses[3]];
+        (first * second / (first + second)).sqrt() * bond
+    }
+
+    /// Energy of two atoms at the crossing, where they turn with the angular momentum of the row.
+    fn bond_crossing(&self) -> f64 {
+        let turning = match self.rotation {
+            Rotation::Momentum(momentum) => {
+                let momentum = f64::from(momentum);
+                0.5 * momentum * (momentum + 1.0) / self.bond_length(0.0).powi(2)
+            }
+            Rotation::Without | Rotation::Whole => 0.0,
+        };
+        self.molecule.crossed[0].energy + turning
+    }
+
+    /// `N(E)` of two atoms for a coupling of one. `loose` is what noise and the place of the
+    /// minimum leave of its logarithm. The second value is whether the bond can come back from
+    /// the product.
+    fn overlap(&self, energy: f64, loose: f64, cost: &mut Cost) -> Option<(Probability, bool)> {
+        let molecule = self.molecule;
+        let along = self.displacement(&[1.0]);
+        let calls = || molecule.engines.as_ref().map_or(0, Engines::calls);
+        let before = calls();
+        let mut states = |distance: f64| -> Option<[[f64; 2]; 2]> {
+            let Some(engines) = &molecule.engines else {
+                return Some([0, 1].map(|state| self.internal[state].along(distance)));
+            };
+            let geometry = self.geometry(&[distance]);
+            let at = |state: usize| -> Option<[f64; 2]> {
+                let (value, slope) = engines.states[state].borrow_mut().one(&geometry).ok()?;
+                Some([value - engines.zero, exact_dot_f64(&slope, &along)])
+            };
+            Some([at(0)?, at(1)?])
+        };
+        let [here, there] = [0.0, 1.0].map(|distance| self.bond_length(distance));
+        let turning = [here, if there > here { 1.0 } else { -1.0 }];
+        let lowest = if self.rotation == Rotation::Whole {
+            0.0
+        } else {
+            energy
+        };
+        let bond = Bond::new(
+            &mut states,
+            molecule.frequencies[0],
+            energy,
+            lowest,
+            turning,
+        );
+        let held = self.product_turns(energy).is_some_and(|[place, outward]| {
+            states(place)
+                .is_none_or(|[_, [value, slope]]| value >= energy || slope * outward >= 0.0)
+        });
+        cost.gradients += (calls() - before) as usize;
+        let found = match self.rotation {
+            Rotation::Without => bond?.probability(energy, 0.0, loose),
+            Rotation::Momentum(momentum) => {
+                let momentum = f64::from(momentum);
+                bond?.probability(energy, momentum * (momentum + 1.0), loose)
+            }
+            Rotation::Whole => bond?.turning_probability(energy, loose),
+        };
+        found.map(|found| (found, held))
+    }
+
+    /// Where the harmonic product turns a bond back, and the direction there. `None` where it
+    /// falls apart.
+    fn product_turns(&self, energy: f64) -> Option<[f64; 2]> {
+        let product = &self.internal[1];
+        let (slope, curvature) = (product.gradient[0], product.hessian[0]);
+        if curvature <= 0.0 {
+            return None;
+        }
+        let outward = -slope.signum();
+        let square = slope * slope - 2.0 * curvature * (product.energy - energy);
+        Some([
+            (outward * square.max(0.0).sqrt() - slope) / curvature,
+            outward,
+        ])
     }
 
     /// `beta` of the path of two lines along the normal. The vibrations in the seam keep
@@ -3612,6 +3871,7 @@ mod tests {
         ];
         let omega = 2000.0 * INVERSE_CM;
         let molecule = two_atoms(omega, 3.5, 2.0, -0.3);
+        let mut instantons = 0;
         for (level, exact) in (1..).zip(exact) {
             let row = molecule.energy_row(level as f64 * omega / KCAL_MOL, None, 1e-3 * omega);
             assert_eq!(row.status, "ok", "{row:?}");
@@ -3625,20 +3885,128 @@ mod tests {
             let scatter = row.level_scatter.unwrap();
             assert_eq!(scatter > 0.1, level < 5, "{level}: {scatter}");
             let warning = row.warning.unwrap_or_default();
+            // The overlap along the bond is that of the level itself. It is more certain than the
+            // instanton for the lowest levels and next to the crossing.
+            let overlap = row.bond_overlap.is_some();
             assert_eq!(
                 warning.contains("separate levels at this"),
-                level < 5,
+                level < 5 && !overlap,
                 "{warning}"
             );
             // The moment of inertia is that of the whole path. With that of the hop, where the
             // bond is longest, 0.006 to 0.033 are left.
             // Far enough from the lowest level and the crossing, the integral over the time is
             // most of the distance.
-            if (2..5).contains(&level) {
+            if (2..5).contains(&level) && !overlap {
                 let left = distance - row.time_integral_factor.unwrap().ln();
                 assert!(left.abs() < 4e-3, "{level}: {left}");
+                instantons += 1;
             }
         }
+        assert!(instantons > 0);
+    }
+
+    /// Above the crossing the bond passes it on the way out and on the way back. The exact rates
+    /// are those of `a_level_has_its_exact_rate` in `bond`.
+    #[test]
+    fn a_bond_above_its_crossing_has_the_interference() {
+        let omega = 2000.0 * INVERSE_CM;
+        let molecule = two_atoms(omega, 2.2, 1.2, 0.0);
+        let row = |quanta: f64| molecule.energy_row(quanta * omega / KCAL_MOL, None, 1e-3 * omega);
+        let mut misses = Vec::new();
+        for (level, exact) in (2..).zip([1.105_4, 1.314_9, 1.065_1, 0.143_9, -0.077_2]) {
+            let row = row(f64::from(level));
+            let miss = |found: f64| (found - exact - 1e-6_f64.ln()).abs();
+            let error = row.ln_error.unwrap();
+            assert!(
+                miss(row.ln_cumulative_probability.unwrap()) < error,
+                "{row:?}"
+            );
+            assert!(error < 0.2, "{error}");
+            let overlap = row.bond_overlap.unwrap();
+            assert!(overlap.interpolated_between_levels.is_none());
+            misses.push(miss(overlap.ln_instanton_probability));
+            assert_eq!((row.time_integral_factor, row.next_order), (None, None));
+            assert_eq!(row.status, "ok", "{:?}", row.warning);
+        }
+        assert!(misses.into_iter().fold(0.0, f64::max) > 0.3);
+
+        // A product that rises again far away brings the bond back, and one that falls does not.
+        for (curvature, returns) in [(0.0, false), (0.05, true)] {
+            let molecule = two_atoms(omega, 2.2, 1.2, curvature);
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let found = channel.overlap(3.5 * omega, 0.0, &mut Cost::default());
+            assert_eq!(found.unwrap().1, returns);
+        }
+
+        let between = row(3.4);
+        let levels = between.bond_overlap.as_ref().unwrap();
+        let [low, high] = levels.interpolated_between_levels.as_ref().unwrap();
+        assert_eq!(
+            (
+                low.vibrational_quantum_number,
+                high.vibrational_quantum_number
+            ),
+            (3, 4)
+        );
+        assert!((low.energy_kcal_mol - 3.0 * omega / KCAL_MOL).abs() < 1e-3);
+        let warning = between.warning.unwrap();
+        assert!(warning.contains("between the levels 3 and 4"), "{warning}");
+    }
+
+    /// The program that adds the calls of a row sees those for the curves along the bond.
+    #[test]
+    fn the_curves_along_a_bond_are_in_the_calls_of_the_row() {
+        let omega = 2000.0 * INVERSE_CM;
+        let mut molecule = two_atoms(omega, 2.2, 1.2, 0.0);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rest = molecule.minimum[5];
+        let (stiffness, product) = (molecule.crossed[0].hessian[35], &molecule.crossed[1]);
+        let engine = |curvature: f64, slope: f64, energy: f64, from: f64| {
+            let count = std::sync::Arc::clone(&asked);
+            let surface: EngineEval = Box::new(move |x: &[f64]| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let apart = [0, 1, 2].map(|k| x[3 + k] - x[k]);
+                let length = blue_norm2(&apart);
+                let step = length - from;
+                let force = curvature * step + slope;
+                let pull = apart.map(|part| force * part / length);
+                let gradient = [pull.map(|part| -part), pull].concat();
+                Ok((energy + (0.5 * curvature * step + slope) * step, gradient))
+            });
+            RefCell::new(RgpotGate::new(surface))
+        };
+        let crossing = molecule.crossing[5];
+        let states = [
+            engine(stiffness, 0.0, 0.0, rest),
+            engine(0.0, product.gradient[5], product.energy, crossing),
+        ];
+        molecule.engines = Some(Engines::new(states, 0.0, 0));
+        let calls = || asked.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let energy = 3.0 * omega / KCAL_MOL;
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let mut cost = Cost::default();
+        let at = energy * KCAL_MOL + 0.5 * omega;
+        assert!(channel.overlap(at, 0.0, &mut cost).is_some());
+        let curves = calls();
+        assert!(curves > 100, "{curves}");
+        assert_eq!(cost.gradients as u64, curves);
+
+        let row = molecule.energy_row(energy, None, 1e-3 * omega);
+        assert_eq!(row.engine_calls, Some(calls()));
+        let exact = 1.314_9 + 1e-6_f64.ln();
+        let miss = (row.ln_cumulative_probability.unwrap() - exact).abs();
+        assert!(miss < row.ln_error.unwrap(), "{miss}");
+
+        let unmeasured = Err(SiError::runtime("the engine gave no forces"));
+        molecule.engines.as_mut().unwrap().noise = unmeasured;
+        let blind = molecule.energy_row(energy, None, 1e-3 * omega);
+        assert_eq!((blind.status, blind.ln_error), ("approximate", None));
+        assert!(blind.bond_overlap.is_some());
+        assert_eq!(
+            blind.ln_cumulative_probability,
+            row.ln_cumulative_probability
+        );
     }
 
     /// The Hessians that a path has kept give its determinant and its curvature again.
@@ -4129,6 +4497,7 @@ mod tests {
                 remainder: 0.0,
                 widths: None,
                 log_time_factor: None,
+                passages: Passages::Averaged,
                 check: channel.check(&path, beta, 1e-4, &mut Cost::default()),
                 excess: Excess::Small(0.0),
                 path,

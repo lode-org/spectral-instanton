@@ -1196,7 +1196,28 @@ c = \frac{W''''}{8\, W''^2} - \frac{5\, W'''^2}{24\, W''^3} ,
 \]
 at the minimum of $W$. The thermal instanton gives $k Z$, and its prefactor is a part of $W$. The energy so decides the last free time of the path. The command solves the instanton at about ten temperatures around the minimum on one mesh and interpolates $\ln(k Z)$ in $\ln \beta$. $\rho(E)$ of the bath comes from its partition function in the same way, so it is a smooth function. For a molecule of five atoms at 2 to 6 kcal/mol $\rho$ is within 1 % of the exact smooth density, and without $c$ it would be 5 to 15 % too large. With =attempt_frequency_cm1= the reactant of the two lines has $\rho = 1 / \hbar \omega_0$, and the rate is $N \omega_0 / 2 \pi$, as for predissociation.
 
-The order $c$ and its change with the energy need the fourth and fifth derivatives of $\ln(k Z)$. They enlarge what the solver leaves of each path, so the paths of an energy are solved further than those of a rate at a temperature: to a residual of 1e-6, or to where noise of the forces keeps it from falling. This takes about a quarter more gradients. For OH at 10 kcal/mol it brings =ln_error= from 6.6 to 0.87. That energy is above the crossing, which is 8.4 kcal/mol above the lowest level of OH. The molecule passes the crossing twice there, and the two passages interfere. The rate is the mean without the interference, which changes $\ln k$ by 0.1 at 10 kcal/mol. Farther above the crossing it can change the rate of a molecule of two atoms by a factor of 50, and =ln_error= does not contain it.
+The order $c$ and its change with the energy need the fourth and fifth derivatives of $\ln(k Z)$. They enlarge what the solver leaves of each path, so the paths of an energy are solved further than those of a rate at a temperature: to a residual of 1e-6, or to where noise of the forces keeps it from falling. This takes about a quarter more gradients. For OH at 10 kcal/mol it brings =ln_error= from 6.6 to 0.87. With several vibrations that is the rate also above the crossing.
+
+*** Two atoms above the crossing
+Above its crossing a molecule passes it twice, on the way out and on the way back, and the two passages interfere. The instanton has only their mean. With several vibrations their energies differ and the interference averages out. A molecule of two atoms has one vibration, and there it changes the rate a lot: by a factor of 57 for OH at 19.49 kcal/mol. Its $N(E)$ comes from the wave functions along the bond:
+\[
+N(E) = \Delta^2 a^2 , \qquad a = 2 \pi \int \psi_0(q)\, \psi_1(q)\, dq ,
+\]
+both normalised per energy. $\psi_0$ is the function of a harmonic oscillator and $\psi_1$ an Airy function, each at the place with the same action from the turning point as the bond. This form holds at the turning points too, and it contains every other place where the surfaces cross or come close. It needs about 200 energies with gradients in each row, which are in =engine_calls=. Against exact wave functions, for OH:
+
+| Energy above the lowest level | Exact $\ln N$ | Row    | =ln_error= | Instanton |
+|-------------------------------+---------------+--------+------------+-----------|
+| 9.97 kcal/mol                 | -9.57         | -9.57  | 0.09       | -9.70     |
+| 19.49 kcal/mol                | -14.24        | -14.27 | 0.15       | -10.19    |
+| 28.48 kcal/mol                | -12.95        | -12.96 | 0.07       | -10.51    |
+
+These energies are levels of OH. Between two levels the bond has no state, so no exact value exists. The row then follows the interference of the crossing at the energy itself, takes the rest from a line between both levels, and =ln_error= grows with the distance to the nearer one. Where it is wide the row is =approximate=. A =warning= and =interpolated_between_levels= in =bond_overlap= name the two levels. Where the two passages cancel each other the rate is close to zero. Only its size is known there, and the row is =approximate= with a wide =ln_error=.
+
+With =rotation = true= each vibrational level has the energy of the row with one speed of rotation. $N(E)$ is the mean rate of these levels times the classical $\rho(E)$. It has a step where the energy reaches a new vibrational level.
+
+Below the crossing a row of two atoms takes the overlap when its error is smaller than that of the instanton. Without the overlap a row above the crossing keeps the instanton. It is then =approximate=, its =ln_error= is at least 5.9, and =warning= says why. A row with the overlap has no =time_integral_factor= and no =next_order=, because the overlap has no steepest descent in $\beta$. The fields of the thermal path are those of the instanton.
+
+*** Next orders and errors
 
 A positive $c$ is printed and left out of the result. This happens for two lines near their crossing. The orders after $c$ are as large there and have the opposite sign.
 
@@ -1222,7 +1243,7 @@ f(t) = Z(\beta + i t)\, e^{i t (E + \beta w^2) - w^2 t^2 / 2} ,
 \]
 where $\beta$ is that of $\rho(E)$ and $t_1$ is the end of the first decay of $|Z|$ of the vibrations. The classical rotation decays without coming back, so it is in $Z$ but does not decide $t_1$. It takes no calls of an engine. For nine vibrations from 900 to 3100 cm⁻¹ and a window of 0.7 kcal/mol, the levels themselves scatter by 23 % around the smooth density at 3 kcal/mol, 5 % at 8 and 4 % at 13, and =level_scatter= is 0.21, 0.04 and 0.04.
 
-The rate at one energy scatters by about half to 2.5 times as much as the number of levels. From 0.05 on the row has a =warning=. A wider window makes the number smaller very soon. With =rotation = true= the rotation fills the gaps in part, and the number falls faster with the energy. There it is an upper estimate: for small molecules it is up to about three times the scatter of the exact count, and more for very light ones. It is null where the energy is too close to the lowest level for a smooth density.
+The rate at one energy scatters by about half to 2.5 times as much as the number of levels. From 0.05 on the row has a =warning=. A wider window makes the number smaller very soon. With =rotation = true= the rotation fills the gaps in part, and the number falls faster with the energy. There it is an upper estimate: for small molecules it is up to about three times the scatter of the exact count, and more for very light ones. It is null where the energy is too close to the lowest level for a smooth density. A row of two atoms with the overlap has the rate of the levels themselves, and no such warning.
 
 The exact result for two lines is, with $F^2 = |F_0 F_1|$ and $\delta F = |F_0 - F_1|$,
 \[
@@ -1242,6 +1263,7 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =ln_error=                                                 | Estimated distance of $\ln k$ to the exact golden-rule rate over smooth densities of states, see above. |
 | =level_scatter=                                            | Of a molecule, the typical relative difference of its separate levels to the smooth density, averaged over $k_B T$ at =stationary_temperature_k=. |
 | =time_integral_factor=                                     | $N(E)$ with the whole integral over the time of the hop, over =cumulative_probability=.            |
+| =bond_overlap=                                             | Of two atoms, where $N(E)$ comes from the wave functions along the bond, see above. =ln_instanton_probability= is $\ln N$ of the instanton. =interpolated_between_levels= has the quantum number and the energy of the two levels that the row lies between. Absent in other rows and in the CSV file. |
 | =noise_bar=                                                | The part of =ln_error= that [[*Noise of the forces][noise of the forces]] makes. Only for a molecule with engines. |
 | =next_order=, =reactant_next_order=                        | $c$ for $N$ and for $\rho$. A negative one is contained in them.                                  |
 | =stationary_temperature_k=                                 | Temperature of the minimum of $W$.                                                               |
@@ -1250,10 +1272,10 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =action=, =product_time_fraction=                          | Those of the thermal path at this temperature.                                                   |
 | =thermal_paths=, =gradients=, =hessians=                   | Instantons of the whole row and their evaluations of the surfaces, without refused ones.         |
 | =engine_calls=                                             | As above.                                                                                        |
-| =warning=                                                  | As above, or that the energy is close to the lowest level of the reactant, or that the separate levels of a molecule matter. The bath and the molecule are checked at =stationary_temperature_k=, but the integral over the time of a molecule is =time_integral_factor=. |
+| =warning=                                                  | As above, or that the energy is close to the lowest level of the reactant, or that the separate levels of a molecule matter. For two atoms also that the energy lies between two levels, that the rate is close to zero, or that the interference of the two passages is not known. The bath and the molecule are checked at =stationary_temperature_k=, but the integral over the time of a molecule is =time_integral_factor=. |
 | =refusal=, =exact_refusal=, =wall_seconds=                 | As above.                                                                                        |
 
-A row is =approximate= when one of the next orders is above 0.05 or below −0.2, when steepest descent leaves more than 0.2 of $\ln N$ or $\ln \rho$, when =correlation_return= is above 0.01 for the bath or above 0.05 for the molecule, or when [[*Noise of the forces][noise of the forces]] leaves no error. For two lines the energy counts in units of $[\hbar^2 F^4 / 2 m\, \delta F^2]^{1/3}$, 3.0 kcal/mol in the example:
+A row is =approximate= when one of the next orders is above 0.05 or below −0.2, when steepest descent leaves more than 0.2 of $\ln N$ or $\ln \rho$, when =correlation_return= is above 0.01 for the bath or above 0.05 for the molecule, or when [[*Noise of the forces][noise of the forces]] leaves no error. For two atoms the parts about steepest descent count for $\rho$ and for the instanton, and the overlap may leave at most 0.2 of $\ln N$ too. For two lines the energy counts in units of $[\hbar^2 F^4 / 2 m\, \delta F^2]^{1/3}$, 3.0 kcal/mol in the example:
 
 | Units below the crossing | Instanton over exact rate | =status=      |
 |--------------------------+---------------------------+---------------|
@@ -1289,7 +1311,7 @@ A rate without the rotation, or with one angular momentum, has the rotation at a
 
 With =rotation = true= the partition function of a rigid classical body goes into $k Z$ and into the partition function of the reactant before the inversion. The body in $k Z$ has the moment of inertia of the whole path. The average of these rows over the energy is the rate at a temperature.
 
-=angular_momenta = [0, 10, 20]= gives $k(E, J)$. The energy is again the whole one, and $J$ stays the same on the way. The energy moves freely between the vibrations and the $2 J + 1$ levels of the rotation about the body, which are those of a rigid asymmetric top. The $2 J + 1$ directions in space cancel in the rate. The path is that without rotation, so the centrifugal force does not change it. The reactant and the product have their lowest level with this $J$, each with the rotation at its own minimum, and an energy below one of them is refused.
+=angular_momenta = [0, 10, 20]= gives $k(E, J)$. The energy is again the whole one, and $J$ stays the same on the way. The energy moves freely between the vibrations and the $2 J + 1$ levels of the rotation about the body, which are those of a rigid asymmetric top. The $2 J + 1$ directions in space cancel in the rate. The path is that without rotation, so the centrifugal force does not change it. The overlap along the bond of two atoms has this force. The reactant and the product have their lowest level with this $J$, each with the rotation at its own minimum, and an energy below one of them is refused.
 
 Symmetry numbers are in no rate of a molecule. The sum over the equivalent crossings contains them.
 
@@ -1583,6 +1605,8 @@ The check of the return makes a row =approximate= and does not correct the rate.
 - With files the command does not know which of the two it is. It leaves the bend out unless most of the force on the molecule is along the downward vibrations. A product that falls apart only after it bends can then get the warning although nothing comes back.
 
 A rate with this warning has none about a second crossing or a singularity, because both come from the same bend.
+
+A row of two atoms with =bond_overlap= has the real surfaces, with every crossing and both passages, so the return, the second crossing and the singularity of the harmonic surfaces do not count for it. They stay when the product holds the two atoms together, because the overlap takes a product that lets them go.
 
 The example is =approximate= for this reason: it has only six vibrations, and 99 % of its correlation function comes back.
 

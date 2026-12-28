@@ -106,10 +106,33 @@ pub struct EnergyRecord {
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,
+    /// Present where `N(E)` of a molecule of two atoms is that of the overlap of its wave
+    /// functions along the bond.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bond_overlap: Option<BondOverlap>,
     /// The crossing points of a molecule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<ChannelRecord>>,
     pub wall_seconds: f64,
+}
+
+/// How a row of a molecule of two atoms has its `N(E)`.
+#[derive(Clone, Debug, Serialize)]
+pub struct BondOverlap {
+    /// `ln N(E)` of the instanton, which above the crossing is the mean over the interference.
+    pub ln_instanton_probability: f64,
+    /// The two levels that `N(E)` is interpolated between. Absent at a level, and for a sum over
+    /// the angular momenta.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolated_between_levels: Option<[BondLevel; 2]>,
+}
+
+/// A level of the bond without rotation, or with the angular momentum of the row.
+#[derive(Clone, Debug, Serialize)]
+pub struct BondLevel {
+    pub vibrational_quantum_number: usize,
+    /// In the units and from the zero of the energy of the row.
+    pub energy_kcal_mol: f64,
 }
 
 impl EnergyRecord {
@@ -780,6 +803,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         warning: joined(at_energy.into_iter().chain(thermal).chain(near)),
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
+        bond_overlap: None,
         channels: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }

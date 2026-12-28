@@ -11,6 +11,7 @@
 //! instanton.
 
 pub mod any_coupling;
+mod bond;
 mod bound_to_free;
 mod correlation;
 mod crossing_point;

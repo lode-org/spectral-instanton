@@ -598,10 +598,10 @@ fn run_at(
         |_| {
             calls += 1;
             // Two calls around the search for the saddle, one before the rows,
-            // and two for each: after its rate and after the estimate of the
-            // step error.
+            // and three for each: after its rate, after the estimate of the
+            // step error, and after the search for a jump of the force.
             SurfaceSnapshot {
-                failure: (fail && calls > 7).then(|| "the engine stopped".to_string()),
+                failure: (fail && calls > 9).then(|| "the engine stopped".to_string()),
                 ..SurfaceSnapshot::default()
             }
         },

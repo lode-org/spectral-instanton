@@ -280,6 +280,10 @@ impl<R: Pes, P: Pes> DiscreteAction for ModelAction<'_, '_, R, P> {
         self.nodes = Some(nodes);
         learned
     }
+
+    fn has_exact_hessian(&self) -> bool {
+        false
+    }
 }
 
 /// Hessians of the surfaces at points of a path.
@@ -459,13 +463,16 @@ impl Sparse<'_> {
         let beside_stop = matches!(&search, Ok(search) if search.at_stop.is_some());
         newton.max_iterations = if beside_stop { 0 } else { LAST_STEPS };
         newton.tolerance *= LAST_TOLERANCE;
-        let mut path = find_stationary_path(&mut model, &mut z, None, &newton);
-        if !beside_stop {
-            path = path.map(|path| self.improved(&mut model, &mut z, path));
-        }
+        let path = find_stationary_path(&mut model, &mut z, None, &newton).map(|mut path| {
+            path.tolerance = path.tolerance.max(self.options.newton_tolerance);
+            if beside_stop {
+                path
+            } else {
+                self.improved(&mut model, &mut z, path)
+            }
+        });
         *calls = model.action.calls;
         let (search, mut path) = (search?, path?);
-        path.tolerance = path.tolerance.max(self.options.newton_tolerance);
         path.iterations += orbit.iterations();
         self.found(pair, z, search, path, *calls)
     }
@@ -528,7 +535,6 @@ impl Sparse<'_> {
 /// `nearby` are Hessians close to the path, and those along the path replace them. `noise`
 /// is the error of a component of a gradient of the surfaces. With `short` there is only one
 /// search, with at most this number of gradients at every node.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     seed: &LobattoGoldenSeed,

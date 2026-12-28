@@ -72,13 +72,13 @@ The exact rates of this bath are those of J. E. Lawrence, T. Fletcher, L. P. Lin
 |-----------------------+-------------+---------------+------------------+-------|
 |                   0.1 |       -8.00 |         -4.69 | -8.00 $\pm$ 0.01 | -8.00 |
 |                     1 |       -6.00 |         -4.67 | -5.99 $\pm$ 0.30 | -5.98 |
-|                  2.51 |       -5.20 |         -4.49 | -5.11 $\pm$ 0.24 | -5.10 |
-|                  3.16 |       -5.00 |         -4.37 | -4.85 $\pm$ 0.26 | -4.84 |
+|                  2.51 |       -5.20 |         -4.49 | -5.12 $\pm$ 0.24 | -5.10 |
+|                  3.16 |       -5.00 |         -4.37 | -4.86 $\pm$ 0.26 | -4.84 |
 
 ** The formula
-The rate is that of the same paper:
+The rate is that of the same paper with a factor $f$, which is 1 there:
 \[
-k(\Delta) = \frac{k_\mathrm{GR}(\Delta)\, k_\mathrm{BO}(\Delta)}{k_\mathrm{GR}(\Delta) + k_\mathrm{BO}(0)} .
+k(\Delta) = \frac{k_\mathrm{GR}(\Delta)\, k_\mathrm{BO}(\Delta)}{k_\mathrm{GR}(\Delta) + k_\mathrm{BO}(0)}\, f(\Delta) .
 \]
 $k_\mathrm{GR}$ is the golden-rule rate, which grows with $\Delta^2$. For the bath it is the exact one. [[*Golden rule of states from a file][For other states]] it is exact when they are quadratic, and else the instanton. $k_\mathrm{BO}$ is the rate on the lower adiabatic surface
 \[
@@ -90,6 +90,15 @@ The paper takes $k_\mathrm{BO}$ from ring-polymer dynamics. Here it is an instan
 - $k_\mathrm{BO}(0)$ belongs to a barrier with a cusp. Its orbit is that of the golden rule, and $k_\mathrm{BO}(0) = k_\mathrm{GR}(\Delta)\, \hbar |\dot G| / 2 \pi \Delta^2$ with the gap $G = V_1 - V_0$ along the path at the hop.
 - When this orbit is close to the top of the cusp, a strong friction makes that rate up to three times too large. It is then mixed with the classical rate through the best plane that divides reactant and product. The weight of the classical rate is $e^{-2 g}$, where $g$ is how much the action of the orbit is below that of the path at rest on the cusp, in units of $\hbar$. The factor 2 was chosen to fit published rates of ring-polymer dynamics at $k_\mathrm{BO}(0)$ and has no derivation.
 - The classical rate also limits how much a coupling can speed up the reaction.
+
+** Particles that cross by heat
+At a weak coupling the paper multiplies the golden rule by $k_\mathrm{BO}(\Delta) / k_\mathrm{BO}(0)$, the growth of the rate on the lower surface. For particles that cross by heat this growth is about $e^{\beta\Delta}$, because the coupling lowers their barrier by $\Delta$. It is linear in the coupling, while the exact rate has even powers of $\Delta$ alone. So the rate was too large at couplings around $k_B T$.
+
+At a weak coupling such a particle is on the upper surface as often as on the lower one, and there its barrier is higher by $\Delta$. The mean of both is $\cosh\beta\Delta$, which has no linear term. The factor puts this mean into the share of the golden rule:
+\[
+f = w + (1 - w)\, \frac{1 + e^{-2 v}}{2} , \qquad w = \frac{k_\mathrm{GR}(\Delta)}{k_\mathrm{GR}(\Delta) + k_\mathrm{BO}(0)} .
+\]
+$v$ is the growth of $\ln k$ of the particles that cross by heat, times their weight $e^{-2g}$ from above. At a strong coupling $w$ is 1, and the rate stays on the lower surface. Particles that tunnel far below the crossing have no $v$, and their rate is that of the paper. The factor has no fitted number of its own.
 
 ** Golden rule of states from a file
 The instanton takes the integral of the correlation function over the time for a Gaussian. In a narrow and cold well this leaves out 0.03 to 0.5 in $\log_{10} k$. For two quadratic states with a constant coupling the function is known in closed form, and =golden_rule_method= is =time-integral=: the integral up to half a period of the slowest vibration, faded out over the second half of this time where the function has not decayed. This is the integral that the [[file:golden-rule-command.org][golden-rule command]] compares the instanton of a molecule with.
@@ -140,7 +149,7 @@ These are the rates $\log_{10}(k \beta \hbar)$ on the lower surface for bath S3 
 |                   1.3 |              -1.923 |    -1.083 |
 |                   4.2 |              -1.031 |    -0.301 |
 
-The error then has the whole change of the rate against that without the fast modes, in =fast_modes=. More rows are refused for it: with all modes neither row of this table has a joined rate. A refused row still has =log10_lower_surface= where that is known. For the baths of the two sections below, 3 of 254 exact rates are outside the error bars with this key, and none without it. The rate is up to 2.8 times too large with it, and up to 2.1 times without.
+The error then has the whole change of the rate against that without the fast modes, in =fast_modes=. More rows are refused for it: with all modes neither row of this table has a joined rate. A refused row still has =log10_lower_surface= where that is known. For the baths of the two sections below, 5 of 310 exact rates are outside the error bars with this key, and none of 317 without it. The rate is up to 2.5 times too large with it, and up to 2.3 times without.
 
 ** The error
 =log10_error= is an estimate of the whole error, and no bound. =errors= has its parts, which add up in squares:
@@ -148,21 +157,21 @@ The error then has the whole change of the rate against that without the fast mo
 - =formula=: 30 % where the lower surface matters.
 - =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
 - =reactant=: the anharmonicity of the reactant.
-- =growth=: the formula lets the golden rule grow with the coupling as much as the lower surface. This is the change of the rate when it does not.
-- =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the second set did not change it. With =keep_fast_modes= it is the change when the fast modes are left out.
+- =growth=: the formula lets the golden rule grow with the coupling, by the growth of the lower surface times $f$. This is the change of the rate when it does not grow.
+- =fast_modes=: the largest change of the rate when the line between fast and slow modes is at $1/\sqrt{2}$ or $\sqrt{2}$ times its place. The factor is a choice. With 2 in place of $\sqrt{2}$, nearly every mode of a damped bath is fast at the lower line, and rows are lost where the golden rule holds. It was made with the first set of the test below, and the later sets did not change it. With =keep_fast_modes= it is the change when the fast modes are left out.
 
-The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.190, which is a factor of 1.5, and the largest one is 0.32. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
+The paper has exact rates for eight baths at 21 couplings, from 0.1 to 10 $k_B T$. In 164 of these 168 cases the barrier is at least 2 $k_B T$ and the command gives a rate. The exact one is inside all of these error bars. Half of the bars are below 0.19, which is a factor of 1.5, and the largest one is 0.32. The distance to the exact rate is mostly much smaller, 0.02 in the middle. The method was adjusted with these tables at hand, so they are no independent test. That test is in [[*Test with other baths][the next section]].
 
 | $\beta \epsilon$ | $\beta \hbar \Omega$ | $\gamma / \Omega$ | Error bars   | Largest distance |
 |------------------+-----------------------+-------------------+--------------+------------------|
-|                0 |                     4 |                 1 | 0.01 to 0.32 |             0.02 |
-|                0 |                   0.5 |                 1 | 0.04 to 0.20 |             0.05 |
-|                0 |                     4 |                32 | 0.02 to 0.27 |             0.08 |
-|                0 |                   0.5 |                32 | 0.09 to 0.27 |             0.17 |
-|               15 |                     4 |                 1 | 0.01 to 0.32 |             0.04 |
-|               15 |                   0.5 |                 1 | 0.04 to 0.20 |             0.05 |
-|               15 |                     4 |                32 | 0.02 to 0.26 |             0.11 |
-|               15 |                   0.5 |                32 | 0.10 to 0.25 |             0.16 |
+|                0 |                     4 |                 1 | 0.01 to 0.32 |             0.03 |
+|                0 |                   0.5 |                 1 | 0.02 to 0.20 |             0.05 |
+|                0 |                     4 |                32 | 0.01 to 0.27 |             0.07 |
+|                0 |                   0.5 |                32 | 0.09 to 0.27 |             0.18 |
+|               15 |                     4 |                 1 | 0.01 to 0.32 |             0.05 |
+|               15 |                   0.5 |                 1 | 0.02 to 0.20 |             0.05 |
+|               15 |                     4 |                32 | 0.01 to 0.26 |             0.10 |
+|               15 |                   0.5 |                32 | 0.10 to 0.25 |             0.17 |
 
 A double well in one coordinate showed that the action of the golden-rule orbit has to change with the coupling, which counts below a coupling of 1 here. That term follows from the potentials and has no fitted number. These are two harmonic wells at $\pm 4$ in units of their width, from a file of diabatic states, at $\beta \hbar \omega = 6$:
 
@@ -176,23 +185,30 @@ A double well in one coordinate showed that the action of the golden-rule orbit 
 |                            5 | -7.54 $\pm$ 0.17   | -7.53  |
 
 ** Test with other baths
-Two more sets of baths have exact rates from the hierarchical equations of motion. They change by less than 0.01 in $\log_{10}$ with a deeper hierarchy. All couplings are between 0.1 and 5.6 $k_B T$.
+Three more sets of baths have exact rates from the hierarchical equations of motion. They change by less than 0.01 in $\log_{10}$ with a deeper hierarchy. All couplings are between 0.1 and 5.6 $k_B T$.
 
-The first set, ten baths, showed that the fast modes were missing: 7 of 42 rates were outside their error bars. The treatment of the fast modes and its part of the error were made with these baths at hand.
+- The first set, ten baths, showed that the fast modes were missing: 7 of 42 rates were outside their error bars. The treatment of the fast modes and its part of the error were made with these baths at hand.
+- The second set, S1 to U3 below, was the test of that treatment. No exact rate was outside its error bar, but the rate was too large in 50 of 55 rows. The factor $f$ was made with both sets at hand.
+- The third set, V1 to X3 below, is the test of the rates that the command prints now. It was drawn at random after $f$ was written, and what counts as a pass was written down before that.
 
-The second set is the test of the result. It has 13 baths at five couplings each, drawn at random and written down before the command had a rate for one of them. *None of 48 exact rates is outside its error bar* for the 11 baths S3 to U3. With S1 and S2 it is none of 55. These two are counted apart, because one part of the error became narrower when six of their exact rates were already known. The reason for that change was the double well above. Without the fast modes 15 of 51 were outside, and 20 of 59 with S1 and S2.
+*None of the 56 exact rates of the third set is outside its error bar.* 55 of these rows also have a rate without $f$. There the root mean square distance to the exact rate is 0.08 in $\log_{10}$, against 0.11 without $f$ and 0.23 for the golden rule alone. The rate is too large in 34 of them, against 52 without $f$. These are the rates and error bars of both sets:
 
 | Baths | Density | Rates | Error bars | Largest distance | Factor |
 |-------+---------+-------+------------+------------------+--------|
-| S1 to S5 | Debye | 19 | 0.02 to 0.48 | 0.28 | 1.9 |
-| T1 to T5 | damped oscillator, friction 3 to 7 times the frequency | 21 | 0.03 to 0.33 | 0.23 | 1.7 |
-| U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.26 | 0.08 | 1.2 |
+| V1 to V5 | Debye | 21 | 0.02 to 0.46 | 0.37 | 2.3 |
+| W1 to W5 | damped oscillator, friction 4 to 10 times the frequency | 22 | 0.02 to 0.32 | 0.15 | 1.4 |
+| X1 to X3 | damped oscillator, friction 0.7 to 1.9 times the frequency | 13 | 0.02 to 0.36 | 0.08 | 1.2 |
+| S1 to S5 | Debye | 19 | 0.02 to 0.47 | 0.23 | 1.7 |
+| T1 to T5 | damped oscillator, friction 3 to 7 times the frequency | 21 | 0.02 to 0.32 | 0.20 | 1.6 |
+| U1 to U3 | damped oscillator, friction 0.7 to 0.8 times the frequency | 15 | 0.02 to 0.25 | 0.06 | 1.1 |
 
-Half of these bars are below 0.21, and the largest distance is 0.87 of its bar.
+Half of these bars are at most 0.19. The largest distance is 0.93 of its bar, in V1 at the strongest coupling.
 
-*The rate is mostly too large.* This is so for 50 of the 55 rates, by up to 1.9 times. In the first set it is up to 2.1 times. The five rates that are too small are off by 1.2 times at most. The error bar is the same on both sides, so above the rate it is wider than it has to be.
+The equations of motion have no stable solution for W4, because two of its decay rates nearly agree. Its exact rates are interpolated between four other frictions. For two known rates of W1 the same way is right within 0.001.
 
-*The golden rule alone is often closer in this set, but its largest error is larger.* It is nearer to the exact rate in 39 of the 55 rows, because many of these baths follow it up to the strongest coupling. Its largest distance is 0.65, a factor of 4.4, against 0.28 for the joined rate. For the eight baths of the paper the joined rate is nearer in 122 of 164 rows, and the largest distances are 1.38 and 0.17.
+*At a strong coupling the rate is too large in these baths.* From 1.6 $k_B T$ on this is so for 16 of the 17 rates of the third set, by up to 2.3 times, which is 0.37 in $\log_{10}$. The reason is most likely that a particle in such a bath crosses the barrier more than once, which the rate on the lower surface leaves out. Below 1.6 $k_B T$ it is so for 19 of 39 rates, by up to 1.4 times. The error bar is the same on both sides, so above the rate it is wider than it has to be.
+
+*At a weak coupling and in a fast Debye bath the golden rule alone is as good or better.* Below 0.3 $k_B T$ both are within 0.03 of the exact rate. From there to 1.6 $k_B T$ the golden rule is nearer in 12 of 26 rows of the third set, and from 1.6 $k_B T$ on in 5 of 17. In the Debye baths and those with a weak friction it is nearer in 21 of 34 rows, in the baths W1 to W5 in none. Its largest distance is 0.77, a factor of 5.9, against 0.37 for the joined rate. For the eight baths of the paper the joined rate is nearer in 132 of 164 rows, and the largest distances are 1.38 and 0.18.
 
 These are the baths, in units of $k_B T$ and $\hbar$. The couplings are $10^{-0.75}$, $10^{-0.25}$, $10^{0.125}$, $10^{0.375}$ and $10^{0.625}$.
 
@@ -211,6 +227,19 @@ These are the baths, in units of $k_B T$ and $\hbar$. The couplings are $10^{-0.
 | U1   |                  33.6 |           6.4 |      3.61 |      2.7 |
 | U2   |                  35.7 |           1.8 |       4.3 |      2.9 |
 | U3   |                    35 |           5.9 |      4.96 |      3.8 |
+| V1   |                    41 |             4 |      3.69 |          |
+| V2   |                  31.2 |             7 |      2.42 |          |
+| V3   |                  32.1 |           0.9 |      0.99 |          |
+| V4   |                  43.4 |          11.1 |      0.36 |          |
+| V5   |                  41.9 |          11.1 |      1.59 |          |
+| W1   |                  42.1 |          15.6 |      1.27 |      4.6 |
+| W2   |                  32.1 |           0.7 |      3.88 |     30.5 |
+| W3   |                  36.4 |           3.8 |      1.07 |     10.3 |
+| W4   |                  39.2 |           9.3 |      1.56 |      6.7 |
+| W5   |                  36.7 |          12.2 |      2.94 |     15.9 |
+| X1   |                    37 |           3.9 |      3.65 |      2.5 |
+| X2   |                  35.7 |           9.3 |      4.94 |      6.3 |
+| X3   |                  32.2 |           6.3 |      4.51 |      8.7 |
 
 ** The mean-field rate
 The report also has the rate of a second theory, the mean-field ring-polymer instanton of Zarotiadis and Richardson, "Nonadiabatic ImF instanton rate theory", [[https://arxiv.org/abs/2506.20852][arXiv:2506.20852]]. It has one formula for all couplings and joins nothing. The electronic states are traced out over the $N$ beads of a ring, and the paths that never hop are left out:
@@ -228,8 +257,8 @@ For the bath above the paper has the rates of the published form:
 |-----------------------+----------------+-------------------+------------------+-------------+-------|
 |                   0.1 |          -8.06 |             -8.05 |            -8.06 |       -8.00 | -8.00 |
 |                     1 |          -6.03 |             -6.02 |            -6.03 |       -5.99 | -5.98 |
-|                  2.51 |          -5.06 |             -5.06 |            -5.11 |       -5.11 | -5.10 |
-|                  3.16 |          -4.75 |             -4.74 |            -4.82 |       -4.85 | -4.84 |
+|                  2.51 |          -5.06 |             -5.06 |            -5.11 |       -5.12 | -5.10 |
+|                  3.16 |          -4.75 |             -4.74 |            -4.82 |       -4.86 | -4.84 |
 
 The reactant matters more for a strong coupling and close wells. For the double well above the value with the coupled reactant is within 0.05 of the exact one at every coupling below the crossover, for $\beta \hbar \omega$ of 3 and 6. The published form is up to three decades too large there: it is -3.35 at a coupling of 6, where the exact value is -6.39.
 
@@ -246,7 +275,7 @@ A row has no rate when one of the limits is missing or the error is too large. =
 - One of the two other lines between fast and slow modes leaves no rate. This happens for a fast bath with a driving force and a low barrier. A lower temperature or a smaller coupling helps here too. With =keep_fast_modes= it is the rate without the fast modes that is missing.
 - The estimated error is above 0.5, a factor of three. The reason names its largest part. A smaller coupling usually has a smaller error, and an exact method for the bath has none of these.
 
-In the second set above 10 of the 65 rows have no rate, all at couplings from 1.3 $k_B T$ on. Four of them had one without the fast modes, and the exact rate was outside all four error bars.
+In the second set above 10 of the 65 rows have no rate, all at couplings from 1.3 $k_B T$ on. Four of them had one without the fast modes, and the exact rate was outside all four error bars. In the third set 9 of 65 have none, 7 of them because of a barrier below 2 $k_B T$.
 
 =log10_golden_rule= stays in the row when it is known. It is no substitute for the rate at such a coupling. A file of diabatic states with more than one crossing, or with more than one minimum of the reactant, cannot be used.
 
@@ -274,6 +303,7 @@ The exit status and the first fields are those of the other models below, and =s
 | =errors=                                     | Parts of =log10_error=: =formula=, =golden_rule=, =lower_surface=, =lower_surface_limit=, =reactant=, =growth= and =fast_modes=. |
 | =barrier_kcal_mol=                           | Barrier on the lower adiabatic surface.                                                        |
 | =crossover_ratio=                            | Crossover temperature of this barrier over the temperature.                                    |
+| =log10_thermal_growth=                       | $v / \ln 10$, the growth of the rate of the particles that cross by heat times their weight.    |
 | =fast_modes_from_cm1=                        | The line $\omega_c$ between slow and fast modes. Null with =keep_fast_modes=.                  |
 | =fast_modes_left_out_cm1=                    | Frequencies of the modes above it, which leave the lower surface. Empty when none does. In CSV they are in one column with spaces between them. |
 | =fast_mode_share=                            | Share of the reorganization energy that is fast.                                               |
@@ -629,6 +659,7 @@ It is the default for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =
 - *The orbit is held to the same residual.* The interpolated Hessian steers the search. The residual of the orbit is made of true gradients, and its limit is that of ="direct"=.
 - *The stiffness of the shift is checked on the surface.* In the cold an orbit consists of two jumps, and shifting them against each other costs almost nothing, so the residual does not show a shift. Before an orbit is accepted, one Hessian-vector product of the surface along the whole path has to confirm the stiffness that the interpolated Hessians give to the shift. If it does and the orbit is still too far away, the search takes another step. If it does not, the Hessians are measured once more on that path. If they still disagree, the stiffness is measured on the surface and the shift is corrected with it. An orbit whose shift stays open is refused, and the search is repeated with ="direct"=. The products of the check are in =evaluations.orbit_hvps=. A path that a reflection of the surface maps onto itself cannot have the shift, and the search keeps to such paths where it finds the reflection.
 - *A refused search is repeated with ="direct"=.* The row then has =evaluations.orbit_fallback= with the reason, and the calls of both searches are counted. A refusal is therefore always the one of ="direct"=, but it takes longer.
+- *An orbit with further negative modes starts another search.* The search follows one path from the crossover down. It can stay on a symmetric path after a bent orbit has split off, land beside the orbit, or stop. A search with ="direct"= that ends so is followed by one from temperature to temperature, which leaves each further negative mode in the direction where the action falls. It also follows a search with =orbit = "direct"= in the configuration. A row whose orbit it finds has the first refusal in =evaluations.orbit_fallback=, and it takes about twenty times the calls of an undisturbed search in the molecules that were tested. It does not start where the integral over the bend or the internal rotation takes the unstable orbit, and a doubly degenerate soft bend is left to that integral.
 - *The integrals keep ="direct"=.* The integral over the soft bend and the integral over an internal rotation solve orbits of their own, and those searches ask the surface for every product.
 - *The search measures the noise of the forces.* An SCF that stops at a limit leaves an error that jumps from one point of the path to the next. The search reads its size from the forces on the path, without further calls, and does not take a difference of forces below ten times that size for curvature. An error that changes smoothly along the path looks like the surface itself: neither this nor any other check of the program can see it, and it goes into the rate, so converge the SCF to =thresh 1e-7= in NWChem, or as tightly in another code.
 - *The gain grows when the temperature falls.* The table counts the search on H + CH4 in gradients, with two gradients for a Hessian-vector product.
@@ -646,11 +677,12 @@ With =determinant = "interpolated"= as well, the whole rate at 100 K takes 12 17
 The largest printed error of =ln κ= that you accept, as an absolute number. A temperature whose error comes out larger is refused, with the exceptions below. A larger target costs less, by a little or by a lot (see the table). Half of it is the tolerance of the orbit and half that of the determinant, and =determinant = "interpolated"= adds points until =ln κ= changes by less than a tenth of it.
 
 - *It bounds the numerical error only.* The error of the semiclassical approximation is a different number, =recommended.bar=, and mostly the larger one. A target far below it buys digits that the theory does not have.
-- *The exceptions.* The target does not limit four errors, and they do not refuse the temperature. When one of them lifts the printed error above the target, the text report writes =(above the target)= beside the error and gives the reason below the table, and =stopping_bar.target_met= is false in JSON and CSV.
+- *The exceptions.* The target does not limit five errors, and they do not refuse the temperature. When one of them lifts the printed error above the target, the text report writes =(above the target)= beside the error and gives the reason below the table, and =stopping_bar.target_met= is false in JSON and CSV.
   - An rgpot engine can form its products from differences of forces. The error that the step of the difference makes, =stopping_bar.products=, is known only after the rate was accepted and is added to the printed error then. So is what noise of the forces leaves of the distance to [[file:output.org][the saddle]].
   - Noise in those forces can stop the determinant from converging. It has a limit of its own, 0.01, or 1 where the forces are too noisy for the orbit as well, see [[*=kind = "rgpot"=][below]]. So has noise in the Hessians of [[*=determinant=][=determinant = "interpolated"=]].
   - The integrals over a soft bend and over an internal rotation have errors of their own.
   - Forces can be too noisy for the target, because the self-consistent field of the engine ends early. The search then takes the smallest target that the noise allows and goes on from the orbit that it has. The printed error grows with it, and the reason says how much smaller the noise has to be. See [[file:limitations.org][limitations]].
+  - A surface whose force jumps where a cold path crosses it adds =stopping_bar.force_jump=, an estimate of what the instanton leaves out there. It is an error of the theory on that surface and no numerical work makes it smaller, see [[file:limitations.org][the limitations]].
 - *A refused temperature is repeated with the default target.* Close to the crossover temperature the orbit is short, and a search with a loose tolerance can end on the saddle point or miss the orbit. The row then has =evaluations.orbit_fallback= with the reason, and the calls of both runs are counted. A loose target therefore refuses nothing that the default accepts.
 - *The part of the orbit is an allowance and not a bound.* The search stops at a residual, and half of =target= stands for what the rest does to =ln κ=. With =orbit = "direct"= that error is measured, and one above the allowance widens the bar. What the finite cosine series of the orbit leaves out is estimated from the residual that twice the cosines show. Above a tenth of the allowance the orbit takes one correction with twice the cosines. Close to the crossover of a low barrier this matters: for the Eckart barrier with =opacity = 2= and a crossover temperature of 100 K the error at 88.1 K is 2e-6 beside a bar of 5.1e-5, and 5.8e-5 without the correction. A target above the default is searched with half of the allowance to leave a margin.
 - *What it saves depends on* =determinant=. The table shows H + CH4 on the =cbe= surface in gradients, with two gradients for a Hessian-vector product. The real error of every rate in it is below =5e-6=.
@@ -1107,7 +1139,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | Field                             | Meaning                                                                                          |
 |-----------------------------------+--------------------------------------------------------------------------------------------------|
 | =temperature_k=                   | The temperature.                                                                                 |
-| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, when a molecule comes back to the crossing point, when [[*Paths that merge][paths merge]], when a [[*A branch point in the inverted regime][branch point]] is not under control, when the error bar of an [[*The integral over real time][integral over real time]] is above a factor of 2 or missing, when =reach= has a reason or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
+| =status=                          | =ok=, =approximate= when the rate depends on where the time integral ends, when a molecule comes back to the crossing point, when [[*Paths that merge][paths merge]], when a [[*A branch point in the inverted regime][branch point]] is not under control, when the error bar of an [[*The integral over real time][integral over real time]] is above a factor of 2 or missing, or the integral is that far from the exact rate, when =reach= has a reason or when [[*Noise of the forces][noise of the forces]] leaves no error, or =refused= without an instanton rate. |
 | =correlation_return=              | The part of the correlation function that comes back, see [[*Baths without a rate][below]].       |
 | =harmonic_ratio_to_exact=         | For a molecule, instanton over exact rate on its harmonic surfaces, see [[*Error on the harmonic surfaces][there]]. Null for the other models. |
 | =ratio_to_classical=              | Instanton rate over the classical rate. Null for a rate without an error because of [[*Noise of the forces][noise]]. |
@@ -1252,7 +1284,15 @@ $\rho(E)$ of a molecule is the exact smooth density of its $s$ harmonic vibratio
 \]
 with $E$ from the minimum of the surface. The other poles are the separate levels, see =level_scatter=. For one vibration this is $1 / \hbar \omega$ at every energy, as the exact rate of a level needs it. Summed over a wide range of energies, it has the number of levels in that range. A rotation that the energy contains is in the same series. With very many vibrations close to the lowest level the terms cancel each other, and $\rho$ then comes from steepest descent.
 
-The order $c$ and its change with the energy need the fourth and fifth derivatives of $\ln(k Z)$. They enlarge what the solver leaves of each path, so the paths of an energy are solved further than those of a rate at a temperature: to a residual of 1e-6, or to where noise of the forces keeps it from falling. This takes about a quarter more gradients. For OH at 10 kcal/mol it brings =ln_error= from 6.6 to 0.87.
+The order $c$ and its change with the energy need the fourth and fifth derivatives of $\ln(k Z)$. They enlarge what the solver leaves of each path, so the paths of an energy are solved further than those of a rate at a temperature: to a residual of 1e-6, or to where noise of the forces keeps it from falling. This takes about a quarter more gradients. For OH at 10 kcal/mol it brings =ln_error= from 6.6 to 0.87. That energy is above the crossing, which is 8.4 kcal/mol above the lowest level of OH. The molecule passes the crossing twice there, and the two passages interfere. The rate is the mean without the interference, which changes $\ln k$ by 0.1 at 10 kcal/mol. Farther above the crossing it can change the rate of a molecule of two atoms by a factor of 50, and =ln_error= does not contain it.
+
+The levels of a real bond come closer together as the energy rises. Two atoms with engines have the density of their real bond in place of the harmonic one:
+\[
+\rho(E) = \frac{1}{\pi \hbar} \int \sqrt{\frac{\mu}{2 \left( E - V(r) \right)}}\, dr ,
+\]
+the time of a round trip on the surface $V$ of the reactant between its two turning points, over $2 \pi \hbar$. An angular momentum is in $V$, and the whole rotation is classical with the length of the bond on its way. This takes about 80 calls of the reactant's engine. For OH on a Morse curve with a depth of 107 kcal/mol the levels are 4 % closer at 3 kcal/mol than harmonic ones, 12 % at 19.5 and 18 % at 30, and a rate with the harmonic $\rho$ is too high by about as much. Where the bond is not held on both sides, as above the energy that breaks it, $\rho$ is harmonic, =ln_error= is null and the row has a =warning=.
+
+A larger molecule keeps harmonic vibrations in $\rho$, and so do two atoms from files, whose surfaces are quadratic. For a larger molecule =ln_error= does not contain what this leaves out. The rate is then too high where the real levels are closer, and most so for a stiff bond far above its lowest level.
 
 A positive $c$ is printed and left out of the result. This happens for two lines near their crossing. The orders after $c$ are as large there and have the opposite sign.
 
@@ -1629,6 +1669,7 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | The integral over the time differs.          | a factor of 1.1   | The instanton of the harmonic surfaces divided by the integral over the first decay. Both are those of the quadratic surfaces in the vibrations of the crossing point, without the turning of the molecule, which changes it by at most 2.5 % in the molecules that were compared. It is the error of the instanton there, and it is large for low barriers and at low temperature. A function that comes back has the first warning only. In a row at a fixed energy it is =time_integral_factor=. A crossing point whose factor is missing there is not compared. |
 | The harmonic surfaces cross again.           | a factor of 1.1   | A second crossing, whose path has the integral over the time, see [[*A second crossing][below]]. |
 | A singularity separates the path.            |                   | The trace of the correlation function diverges at the time of the path, and no other line was found on which it converges. =correlation_return= is null here and in the row above. |
+| Only the harmonic surfaces cross again.      |                   | With engines only. The integral over the time belongs to a [[*A second crossing][second crossing]] that the engines do not have, so there is nothing to compare. =correlation_return=, =harmonic_ratio_to_exact=, =time_integral_factor= and =ln_error= are null. |
 | The rate is not checked.                     |                   | The quadratic surfaces have no path at this temperature, also on the finest mesh, so there is nothing to compare, and =correlation_return= is null. This happens with engines when a surface curves down at the crossing point. |
 | No path leads from the crossing point.       |                   | With files only. The path of the row changes the surface at another place. The warning has the largest distance of an atom there from the crossing point. |
 | The integral is not known in full.           |                   | The vibrations have too wide a span, or the integral has no value above zero. =correlation_return= is null or the factor is missing. |
@@ -1659,7 +1700,7 @@ A product that bends down at the crossing point has a harmonic surface that fall
 
 This alone is no error of the rate. A rate is for one crossing point and those equivalent to it. For products along one coordinate that go up on the side of the reactant, it stayed within 7 % of the exact rate behind the singularity.
 
-- With engines the command takes the energies of both states at eight geometries on the straight line from the crossing point to the second crossing. The row has no warning when the states keep their order there and are apart at the end by more than half the largest gap that the harmonic surfaces have on the line. The methoxy cation with AM1 is such a case: its two states are 23 kcal/mol apart where the harmonic surfaces cross again. The command does not look beside this line, so it can miss a crossing that needs a detour.
+- With engines the command takes the energies of both states at eight geometries on the straight line from the crossing point to the second crossing. When the states keep their order there and are apart at the end by more than half the largest gap that the harmonic surfaces have on the line, the molecule does not have the second crossing. The =warning= then says that the rate is not checked, because the integral over the time says nothing about this path. The methoxy cation with AM1 is such a case: its two states are 23 kcal/mol apart where the harmonic surfaces cross again. The command does not look beside this line, so it can miss a crossing that needs a detour.
 - With files the harmonic surfaces are all there is. The rate is the one of the crossing point in the files, and the =warning= says where the path of the second crossing changes the surface: how far away, and how much lower or higher. It also has the power of ten between the integral and the instanton. When the molecule has it, it needs a rate of its own.
 
 * Diabatic states from a file
@@ -1729,7 +1770,7 @@ product = "repulsive"
 | =couplings=      | The coupling of the two states in =between=, in either order.                                        |
 | =crossings_bohr= | A point near each lowest crossing of the two states.                                                 |
 
-The command moves each point to the minimum or to the lowest crossing next to it, and =states= in the report has where it ends, with the frequencies of the reactant and the height and the coupling of each crossing. The rate is the sum over the wells and the crossings that the file has. A well or a crossing that is not in the file is not in the rate.
+The command moves each point to the minimum or to the lowest crossing next to it, and =states= in the report has where it ends, with the frequencies of the reactant and the height and the coupling of each crossing. The rate is the sum over the wells and the crossings that the file has. A well or a crossing that is not in the file is not in the rate. A crossing behind an inverted one, where the product is again below the reactant, is not added: its path has the rate of the inverted one once more.
 
 A normal mode with the wavenumber $\tilde\nu$ in units of $\sqrt{\mathrm{u}}\,\mathrm{bohr}$ is a coordinate with the mass 1 and the coefficient $\frac{1}{2} \cdot 1822.888 \cdot (4.55634 \times 10^{-6}\, \tilde\nu)^2$.
 
@@ -1808,41 +1849,48 @@ with the flux correlation function $C$ and a time $z_0$ on the product. In the i
 
 So a row with an inverted crossing between states from a file has the integral itself. It needs one well in =minima_bohr= and a correlation function that decays, as for a product that falls without end. For a bound product $C$ comes back, and the row has the rates of its [[*Paths][paths]], unless $C$ has decayed before.
 
+- *Crossings.* $C$ has every crossing of the well. So the integral is the whole rate, and no other path is added.
 - *Contours.* The integral has the same value on every contour, until the contour crosses a pair of branch points. The command follows $\ln C$ on the real axis from time zero. At each minimum starts a curve on which $C$ falls and keeps its phase. Three straight lines start between zero and the first minimum. A line on which $C$ gets larger than twice its value at the start has no result, because the exact $C$ cannot do that.
 - *Next order.* $C$ has the leading order in $\hbar$, and the next order $q$ with two loops is calculated along the same contour. It has the anharmonic parts of both states and the change of the coupling. The rate is the integral times $1 + q$, or divided by $1 - q$ when $q$ is negative.
-- *Choice.* The contour where the integral of $|C q|$ is smallest is taken, with a small weight for what cancels on the contour.
-- *Error bar.* =ln_rate_error= has 1.75 times the size of the next order, 0.01, and the largest difference to another contour that could be the right one. A row with a bar above a factor of 2 is =approximate= with =target_met= false, and its =warning= has the factor.
-- *A large next order.* When the integral of $|C q|$ is as large as that of $C$ on the best contour, the row still has a rate. It is that of the integral up to 1.5 times, and that of the instanton above. The bar then holds every contour up to 5 times and the instanton, so it is often a factor of 10 or more.
-- *No error bar.* When no contour says anything about the rate, the row has the rate of the instanton, a null =ln_rate_error=, and the reason in =warning=. When a path is there but its instanton fails, it has the rate of the best contour. Both can be off by more than a factor of 10.
+- *Choice.* Lines and curve can be on two sides of a pair of branch points. The best line has the smallest $E = \int |C q| / \int C$, with a small weight for what cancels on it. The best curve has the smallest $X = E + q + 1.6 \ln A$ with $A = \int |C| / \int C$. On the right curve $q$ is negative everywhere and nothing cancels, so $X$ is about zero. $\ln k$ is the mean of both, and the curve has the share $p = 1 / (1 + e^{-z})$ with $z = 10\, (\min(1, |q|) - X) + 2$ and the $q$ of the line. The three numbers are fitted to exact rates of random models. A contour with $E \geq 5$ does not count, and one that changes on finer elements is dropped.
+- *Error bar.* =ln_rate_error= is $1.75 E + 0.01 + \sqrt{p (1 - p)}\, d + 0.2 \min(d, 1)$, with the mean of both $E$ and the difference $d$ of $\ln k$ between line and curve. A row with a bar above a factor of 2 is =approximate= with =target_met= false, and its =warning= has the factor.
+- *A large next order.* When $E$ is 1 or more on the line and on the curve, the rate is that of the best contour up to 1.5, and that of the instanton above. The bar then holds every contour with $E < 5$ and the instanton, so it is often a factor of 10 or more.
+- *No usable contour.* The row has the rate of the instanton. Its bar is a factor of 5 times the largest factor to a contour with $E < 100$. A factor of 5 holds the instanton in 99.5 % of 3468 rows of random models. When a path is there but its instanton fails, the row has the best contour with a bar that has this factor of 5 too. The bar is null when $E \geq 5$ there. The reason is in =warning=, and the row is =approximate=.
+- *The exact rate.* Where the row has an exact rate that is more than a factor of 2 away, the bar is at least that distance, and the row is =approximate=.
 
 For the well above this gives, relative to the exact rates:
 
 | Temperature | Instanton | =rate_per_s= | =ln_rate_error= |
 |-------------+-----------+--------------+-----------------|
 | 1053 K      |      0.20 |         0.94 |            0.15 |
-| 526 K       |      0.21 |         0.99 |            0.08 |
-| 316 K       |      0.21 |         0.99 |            0.07 |
-| 211 K       |      0.21 |         0.99 |            0.07 |
+| 526 K       |      0.21 |         0.97 |            0.50 |
+| 316 K       |      0.21 |         0.96 |            0.54 |
+| 211 K       |      0.21 |         0.96 |            0.54 |
 
 *How good it is.* Two tests had 348 random models that the method was not fitted to, with one and two coordinates at 200 to 1000 K, 1392 rows in all.
-- 1118 rows are =ok=, and the largest of their errors is a factor of 1.71.
-- 274 rows are =approximate=. 28 of these are off by more than a factor of 2, the worst by a factor of 5.7 with a bar of a factor of 3.2.
-- The error bar holds the exact rate in 1366 of the 1380 rows that have one. The other 14 are from four wells with one coordinate. In the worst =ok= row the rate is 1.30 times the exact one with a bar of 0.13.
-- In steep wells the straight lines and the curve can disagree, and then the command can take the wrong one of them. In one model with two coordinates the rate is 2.2 to 2.3 times the exact one for this reason, where the instanton has 1.6 to 1.8 times. The row is =approximate=, and its bar holds the exact rate.
+- 1191 rows are within 10 % of the exact rate.
+- 1211 rows are =ok=, and the largest of their errors is a factor of 1.99.
+- 181 rows are =approximate=. Three of these are off by more than a factor of 2, the worst by 2.6 with a bar of a factor of 4.2.
+- The error bar holds the exact rate in 1387 rows. The other five are =ok= and from two wells with one coordinate. The worst one is off by a factor of 1.99 with a bar of 1.66.
+
+*Products that fall slowly.* A product can fall slowly along one coordinate and vibrate along another. $C$ then comes back after each vibration, and the instantons have up to 500 times the exact rate. Only the straight lines have these parts, and they need long times. In 35 such models at 300 and 1000 K all 70 rows are within 15 % and all bars hold. One row can take minutes on one thread, because the next order needs many points.
+
+*Two coordinates.* The curve can leave out a part of the integral that cancels most of it. In one such model the curve alone is 4 to 14 times too large. Its $A$ of 1.3 shows it, and the mean with the lines is 1.2 to 2.7 times the exact rate, =approximate=, with a bar of a factor of 6 to 13.
 
 =time_integral= in a row has these fields:
 
 | Field                    | Meaning                                                                                  |
 |--------------------------+------------------------------------------------------------------------------------------|
-| =rate_per_s=             | The rate of the integral, without the paths through other crossings.                      |
+| =rate_per_s=             | The rate of the integral, the mean of line and curve.                                                                 |
 | =leading_rate_per_s=     | The same without the next order.                                                         |
 | =next_order=             | $q$, the next order over the leading one.                                                |
 | =next_order_size=        | The integral of $\vert C q \vert$ over that of $C$.                                      |
-| =ln_contour_difference=  | The largest difference in $\ln k$ to another contour that could be the right one.         |
+| =ln_contour_difference=  | The difference $d$ in $\ln k$ between line and curve. With a large next order the largest one to any contour. |
+| =curve_share=            | The share $p$ of the curve. It is missing when only one contour counts.                   |
 | =ln_error=               | The error bar of this rate. With a large next order that of the row also has the instanton. |
 | =start_time_fraction=    | Share of $\beta\hbar$ on the product where the contour starts.                            |
 | =hop_bohr=               | Mean geometry of the change of the state.                                                |
-| =refusal=                | Null, or why no contour gives a rate. The row then has no error bar.                     |
+| =refusal=                | Null, or why no contour gives a rate.                                                    |
 
 The instantons stay in =paths= for comparison, and the row has no =action= and no =product_time_fraction= of its own.
 
@@ -2370,6 +2418,13 @@ An engine ends its self-consistent field at a limit, and what is left of the err
 - *An error that is alike along the whole path is not seen.* It looks like the surface itself, and the bar does not hold it.
 - *A target above 0.1 is not taken.* Where the noise asks for more, the temperature is refused with the kind =force-noise=.
 - =strictness = "certified"= has no larger target. The row is then calculated with ="production"=, and its =status= is =noise-limited=.
+* A force that jumps
+Some surfaces are put together from pieces that meet with the same energy and another gradient. [[file:method.org][The method page]] says how the bar of a rate holds the jump. What stays open:
+
+- The part of the bar is an estimate from the first orders in the jump, with a factor of 1.5. It is not a bound. In a model where the jump grows by five times its size within 1 bohr along the crease and the gradient falls across it, the exact rate was 0.50 away in =ln κ= with a bar of 0.47. On a barrier with a product side far above the reactant side, and a crease in the middle of the path, it was 0.12 away with a bar of 0.10. Both misses are of a higher order in the jump. On the CBE surface it is 1.2 to 3.3 times what a sampling of the fluctuations of the orbit gives.
+- The search looks along the orbit and along lines through each turning point. A crease that comes close to the orbit elsewhere, without crossing it, is not found. A cheap row pays for two lines only, and both can miss a crease beside a turning point.
+- Where the gradient grows across the crease on the side of the turning point, the continuation can stop with =continuation_failure=, because the discrete equations of the orbit need not have a solution there. In a model with one atom this happened for jumps of 3 % of the largest gradient and more. The refusal can take many minutes.
+- With =strictness = "certified"= an orbit whose residual falls slowly is treated as before and can be refused with =cosine_limit=.
 
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
@@ -2416,12 +2471,12 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - The error of Hessians from a fit is not known. =LogRateError::hessians= and =total= are =None= with them.
 - The golden-rule instanton is a Gaussian integral over real time. In the inverted regime of a bath with stiff modes it can be several times the exact rate, with a small error of the path. The command =golden-rule= warns where it has an exact rate to compare with. A molecule has none.
 - For a molecule with a soft bend the harmonic vibrations can make the rate much too high. With them the potlibc surface =mch-wl= is 20 times above the quantum sum at 300 K. The integral over the bend of a linear crossing brings this to 4.5, see [[file:golden-rule-command.org][the golden-rule command]]. It is there with the states of a potlibc surface only, and not with a =molecule= from files.
-- For [[file:golden-rule-command.org][two states from a file]] an inverted crossing with a product that is open has an integral over real time in place of the instanton. It is not exact either: where the next order in $\hbar$ is large the row is =approximate=, sometimes with the rate of the instanton and no error bar, and in 14 of 1380 test rows with an error bar the bar was too narrow. A bound product whose correlation function does not decay, a reactant with several wells in the file and a molecule keep the instanton.
+- For [[file:golden-rule-command.org][two states from a file]] an inverted crossing with a product that is open has an integral over real time in place of the instanton. It is not exact either: where line and curve disagree or the next order in $\hbar$ is large the row is =approximate=, sometimes with the rate of the instanton. In 5 of 1392 test rows the bar was too narrow. A product that falls slowly next to a vibration can take minutes for a row. For a product that is bound behind a barrier the integral ends before $C$ comes back, so the rate is an average over the levels of the product. The exact rate at a coupling that small can be lower by many decades, and with several coordinates no row shows this. A bound product whose correlation function does not decay, a reactant with several wells in the file and a molecule keep the instanton.
 - The solver covers the leading golden-rule instanton. It refuses a path with more than one unstable direction over the path and $\tau$. A path next to a branch point in the inverted regime has a rate for [[file:golden-rule-command.org][two states from a file]]. This rate leaves out what the correlation function does after its first decay. A molecule with such a path is refused, or has a warning when its harmonic surfaces show the branch point. A crossing next to a barrier of one surface has a rate for two states from a file. For a molecule the search does not start from such paths and may not find them. In the inverted regime the solver also refuses some crossings on the inner side of a steep wall where the leading rate would be right, because the index does not tell them from those where it is wrong. Next to a barrier the rate also diverges close to the temperature where two paths of one well merge and disappear. The command =golden-rule= warns there. With one coordinate it gives the rate from an integral over the energy, with several the divergent one.
 
 * The rate at any coupling in many coordinates
 - The error of a row is an estimate. The formula that joins the two limits has no theory of its error, and the 30 % for it are the largest error against exact rates of the paper. The [[file:any-coupling-command.org][page of the command]] has the test against exact rates.
-- A mode is slow or fast by its frequency alone. For a Debye bath and for one with a strong friction the rate is then mostly too large, by up to 1.9 times in the independent test and 2.1 times in the set before it, at a coupling of 1 to 5 $k_B T$. The error bar holds this, but it is the same on both sides. One that is wider below the rate would say more. A fast bath with a driving force and a low barrier has no rate.
+- A mode is slow or fast by its frequency alone. For a Debye bath and for one with a strong friction the rate is then mostly too large at a coupling of 1.6 $k_B T$ or more, by up to 2.3 times in the independent test. The error bar holds this, but it is the same on both sides. One that is wider below the rate would say more. A fast bath with a driving force and a low barrier has no rate.
 - The weight that mixes the orbit at a vanishing coupling with a classical rate was chosen to fit published rates of baths. A reaction with other surfaces can need another one.
 - The surfaces are taken as harmonic for the classical rate. The other parts use them as they are, but the vibrations of the reactant are harmonic in both limits.
 - The mean-field rate has no estimate of the error of its theory. In its published form it divides by the reactant without the coupling and is too large at a strong coupling, by up to three decades for a double well. It has no value above its own crossover temperature.
@@ -2443,8 +2498,8 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - Every mode other than the bend stays Gaussian. The =coordinate= part shows how far the result depends on the choice of the two bend coordinates, which an exact integral does not. It is not a bound on this approximation. In a model with a barrier and a two-dimensional bend of similar softness, the integrated =ln κ= was off by 0.1 to 0.2 between 150 and 50 K and by 0.3 at 40 K against the exact rate. Most of that is the error of the semiclassical barrier factor itself.
 - =κ= remains a ratio to the harmonic transition-state rate. The anharmonicity of the saddle's own bend is not in the denominator.
 - Close to the split the =beads= part grows, because the two rings split at slightly different temperatures. It is about 0.01 at 0.03 K from the split, against 0.001 or less a few kelvin away. Closer than that the row can be refused: on the CBE surface at 57.52 K the Gaussian solver itself does not reach its tolerance.
-- The forces of the CBE surface jump by about 1e-5 to 2e-5 hartree/bohr where the CH_3 group turns through its plane. The energy has no jump. At low temperature the widest rings of the bend integral reach that place. Exact products do not see the jump, and no part of the bar says what the jump itself does to the rate. Differenced products divide it by their step, which can lose the bend and refuse the row, or put a false peak into the integrand. At 40 K with four-call products at a step of 2e-3 bohr one such peak moves the integrated =ln κ= by 0.05, and with a slightly smaller largest bend by 0.17. The =radial= part of the bar shows it.
-- For D + CH4 at 36 K the bent orbit itself crosses that place, by 0.003 bohr, with a jump of 7e-5 hartree/bohr over all coordinates. The search then stops doubling the cosines once a doubling moves the orbit by less than its tolerance, although the residual still falls slowly. The determinant leaves the jump out, and no bar holds it. Averaged over the fluctuations of the orbit, which are 0.2 bohr wide there, it is worth about 0.02 in =ln κ=. As a sharp fold of the surface in the harmonic determinant it would be 0.34, which is not meaningful, because the orbit stays so close to the fold.
+- The forces of the CBE surface jump by about 1e-5 to 2e-5 hartree/bohr where the CH_3 group turns through its plane. The energy has no jump. At low temperature the widest rings of the bend integral reach that place. Exact products do not see the jump, and no part of the bar says what the jump itself does to the integral. The part =stopping_bar.force_jump= belongs to the Gaussian rate that the integral refers to, see [[file:method.org][the method page]]. Differenced products divide it by their step, which can lose the bend and refuse the row, or put a false peak into the integrand. At 40 K with four-call products at a step of 2e-3 bohr one such peak moves the integrated =ln κ= by 0.05, and with a slightly smaller largest bend by 0.17. The =radial= part of the bar shows it.
+- For D + CH4 at 36 K the bent orbit itself crosses that place, by 0.003 bohr, with a jump of 7e-5 hartree/bohr over all coordinates. The search then stops doubling the cosines once a doubling moves the orbit by less than its tolerance, although the residual still falls slowly. The determinant leaves the jump out, and =stopping_bar.force_jump= holds what that does to =ln κ=. A sampling of the fluctuations about the orbit puts it at about 0.9. They are 0.2 bohr wide there and reach places of the crease where the jump is much larger than where the orbit crosses it. As a sharp fold of the surface in the harmonic determinant the jump would be worth 0.34, which is not meaningful, because the orbit stays so close to the fold.
 - The cubic term lets the bent orbits exist slightly above the split. On the CBE surface this window is about 1e-5 K wide. The integral contains these orbits.
 
 * The rate integrated over an internal rotation
@@ -2654,6 +2709,22 @@ For each time-averaged curvature eigenvalue the analytic Matsubara product suppl
 
   The brackets are the mean over the period, $g(\tau)$ is the Green's function of $\Lambda$ without its kernel at equal times, and $\bar I$ is the mean inertia tensor. This is the residual weighted by the adjoint solution (Becker and Rannacher; Pierce and Giles). $\delta W$ is a difference of Hessians next to the orbit. A product of norms shows first whether the term can matter, and where it cannot no Hessian is measured. The uniform rates (=uniform_ln_kappa=, =cbe_ln_kappa=, =spectral_kappa_seeded=) add the size of the term to their bar and leave =ln κ= as it is; =orbit_response= holds its parts. At low temperature one eigenvalue, that of the distance between two kinks, is exponentially small. A first-order term $r$ then stands for $-\tfrac12\ln(1-2r)$, and the difference is part of the bar. From $|r|=\tfrac12$ on the residual leaves the sign of this eigenvalue open and the rate is refused.
 
+*Where the force jumps.* Some surfaces are put together from pieces that meet with the same energy and another gradient. The CBE surface has such a crease where the methyl group is planar. The orbit and its action come from the forces and are right there. The Hessians are smooth on both sides, so the determinant does not see the crease. With the jump $J$ of the gradient, the distance $s(\tau)$ of the orbit from the crease and the width $\sigma(\tau)$ of the fluctuations across it, the missing part is, at first order in $J$,
+
+\[
+\Delta\ln\kappa = -\frac{J}{\hbar}\int_0^{\beta\hbar}\! d\tau\, \Big[\sigma\,\varphi(s/\sigma) - |s|\,\Phi(-|s|/\sigma)\Big] ,
+\]
+
+with the normal density $\varphi$ and its integral $\Phi$. It is as large when the orbit turns round within about $\sigma$ of the crease as when it crosses it. Where the gradient falls across the crease, the next order in $J$ has the same sign and is added. The =rate= command looks for a jump and puts 1.5 times this size into the bar, as =stopping_bar.force_jump=. The rate keeps its value. Without a jump nothing is added.
+
+For $\sigma$ the fluctuation along the velocity is held at zero once in each half of the period. For fluctuations that shift both crossings of the barrier alike this fixes the time. For those that change the time between the crossings it takes out the unstable mode, and only a place where they answer a push along the velocity against its direction can do that. On a barrier with unlike sides the time of the mean kinetic energy need not be such a place. So the first kind is held at that time, and the second where its answer is strongest. An unstable mode that stays, as beside a soft bend, is left out, and $\sigma$ is then at least that of the saddle with its unstable direction, which has the variance $\beta\hbar^2/8$ of a free particle.
+
+Along the orbit the search is free of calls, because the second derivative of the orbit is the force, and a jump shows in it. Beside each turning point it shows on straight lines, 1.5 widths to both sides, in the sixth difference of 9 or 17 gradients. On a line every vibration moves at once, and the lines differ in the signs of the vibrations. The signs are the rows of a Hadamard matrix, so with as many lines as vibrations, rounded up to a power of two, no crease within the width of the fluctuations is missed. The search takes as many of these lines as 3 % of the products of the row pay for, but at least two, and at most two more at each end once a crease is found. A suspect interval is halved until the change of the gradient stays, which is a jump, or halves too, which is none. On H + CH4 this takes about 60 gradients at 300 K, 160 at 200 K and 210 at 150 K, or 1 to 3 % of the row. One Hessian at the saddle is made in a run.
+
+The jump changes along a crease, and the place where the orbit meets it can be the one where it is smallest. So a crease that was found is followed at eight times of the half period. At each of them the jump is the mean of three places on the crease, the one closest to the orbit and two that the vibrations reach. A place where none is found does not count. This and the Hessians that give $\sigma(\tau)$, at 4 to 16 points of the orbit, are made only when there is a jump. They cost some 200 to 300 gradients and up to 400 products. A surface from =gpridge= is smooth and is not searched.
+
+The formula was compared with exact rates of one atom of 20 u on a barrier with a bent path, at half of its crossover temperature. The creases lay at twelve places with one jump each, of 3 to 19 % of the largest gradient on the path, and at five places with a jump that changes along the crease. Without the part, =ln κ= was off by up to 1.1. The bar with it held the exact rate in every case that had a rate except one, where the jump grows by five times its size within 1 bohr: 0.50 off with a bar of 0.47. The first order itself was up to 24 % too small where the jump is the same everywhere. On two straight barriers whose product side lies one and two barrier heights above the reactant side, at 0.41 of the crossover temperature and with a jump of 6e-4 hartree/bohr at eight places, the bar held 29 of 30 rates. The last one was 0.12 off with a bar of 0.10.
+
 * The Dirichlet-to-Neumann determinant of a cold orbit
 The cold route integrates the fluctuation operator over the half period $T=\beta/2$ by default. With =ColdFluctuation::DtnPanels= it reads the same determinant and the Morse index from boundary operators instead. An even orbit splits the periodic operator into a Dirichlet and a Neumann sector on $[0,T]$. The half period is cut at a time $\tau^*$ inside the kink, and each side is a chain of Lobatto spectral elements. The interior of every element is eliminated first, and the vertices are then eliminated from the outer end inwards, for a Dirichlet and a Neumann outer end at once (Burghelea, Friedlander and Kappeler, doi:10.1016/0022-1236(92)90099-5). At $\tau^*$ the two sides meet as
 
@@ -2746,7 +2817,7 @@ With =[internal_rotation]= in the configuration the =rate= command integrates ov
 
 $\kappa_G$ is the Gaussian rate of one orbit and $\int_G$ the Gaussian approximation of the integral about that orbit. $P(\varphi)$ is the determinant of the other modes at fixed angle, with the curvature of the angle itself, times the Jacobians of the angle, of the rigid motions and of the imaginary-time phase.
 
-*The period and the symmetry number.* $\sigma$ is the number of equivalent positions in a full turn that differ only by an exchange of identical atoms: 3 for a hydroxyl against a methyl group. The integral covers one period, $2\pi/\sigma$, which holds *one* orbit of the kind that $\kappa_G$ counts. So the integrated =κ= multiplies the same transition-state rate, with the same symmetry number, as the Gaussian one. Do not multiply it by $\sigma$ and do not change the symmetry number of the saddle. When no exchange is found, $\sigma = 1$ and the integral covers the full circle with every orbit on it. A chiral saddle has its mirror image in the same period, so the integral already holds both: leave out the factor of two that the harmonic rate of such a saddle takes.
+*The period and the symmetry number.* $\sigma$ is the number of equivalent positions in a full turn that differ only by an exchange of identical atoms: 3 for a hydroxyl against a methyl group. The integral covers one period, $2\pi/\sigma$, which holds *one* orbit of the kind that $\kappa_G$ counts. So the integrated =κ= multiplies the same transition-state rate, with the same symmetry number, as the Gaussian one. Do not multiply it by $\sigma$ and do not change the symmetry number of the saddle. Two atoms count as identical when they have the same mass and the surface does not tell them apart. It is asked for the energy before and after their exchange, at three angles of the turn. A change below $10^{-3}\,k_\mathrm{B}T$ counts as none. A larger one is asked for again on eight geometries close to each other, and counts only if it has the same sign on all and nearly the same size: noise in the energies has not. When no exchange is found, $\sigma = 1$ and the integral covers the full circle with every orbit on it. A chiral saddle has its mirror image in the same period, so the integral already holds both: leave out the factor of two that the harmonic rate of such a saddle takes.
 
 *Limits.* For a stiff turn the integral equals its Gaussian approximation and the Gaussian rate comes back. For a free turn the integral is the classical partition function of the rotor over one period. Both limits, and a hindered turn between them, are tested on a model molecule against the integral of a separable rotor, to 0.3 %.
 
@@ -3222,7 +3293,7 @@ Null on a refused row and where the bend is not integrated. Without =bend_integr
 
 *When the bend is integrated.* An estimate decides it where the configuration does not, see =bend_estimate= below. A row whose straight orbit has index 3 has no other rate, and the bend is always integrated there.
 
-On a =bend-integrated= row the =orbit= fields describe the bent orbit, =stopping_bar= has only its =total= and =products=, and =components= is null, because the integral is not a sum of those terms. No count contains the calls of the first attempt, which ended when the straight orbit turned out to have index 3.
+On a =bend-integrated= row the =orbit= fields describe the bent orbit, =stopping_bar= has only its =total=, =products= and =force_jump=, and =components= is null, because the integral is not a sum of those terms. No count contains the calls of the first attempt, which ended when the straight orbit turned out to have index 3.
 
 ** =internal_rotation=
 Null when the configuration has no =[internal_rotation]= and on a refused row.
@@ -3248,9 +3319,9 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out and =total_evaluations= has them. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                               |
 
-On a =rotation-integrated= row the =orbit= fields describe the orbit turned by half a period, =stopping_bar= has only its =total= and =products=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
+On a =rotation-integrated= row the =orbit= fields describe the orbit turned by half a period, =stopping_bar= has only its =total=, =products= and =force_jump=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
 
-=stopping_bar=, =evaluations=, =components= and =orbit= belong to the plain rate. Where the plain rate was refused they are null, also when the row is =ok= because it has a uniform rate. Read =recommended.ln_kappa= to get one rate at every temperature.
+=stopping_bar=, =evaluations=, =components= and =orbit= belong to the plain rate. Where the plain rate was refused they are null, also when the row is =ok= because it has a uniform rate. A =noise-limited= row keeps the reason and the noise in =stopping_bar=. Read =recommended.ln_kappa= to get one rate at every temperature.
 
 ** =bend_estimate=
 Below the crossover it is null with =bend_integral= in the configuration, on a surface or route that leaves the bend out by default, and on a row without a plain rate. At and above the crossover it is null where the bend is not integrated below it either: with =bend_integral = false=, with =[internal_rotation]=, and on a surface or route that leaves the bend out by default.
@@ -3380,7 +3451,7 @@ In a symmetric exchange, such as H + H_2 or OH + H_2O, the orbit is its own mirr
 
 | Field         | Meaning                                                                                                                                |
 |---------------+----------------------------------------------------------------------------------------------------------------------------------------|
-| =total= | An estimate that combines =continuum_estimate=, =determinant=, =orbit=, =roundoff=, =symmetry=, =products= and =energies= below. They add up to it. |
+| =total= | An estimate that combines =continuum_estimate=, =determinant=, =orbit=, =roundoff=, =symmetry=, =products=, =energies= and =force_jump=. They add up to it. |
 | =continuum_estimate= | The continuum remainder of the fluctuation determinant: what its finite time steps leave of the limit of infinitely many. An estimate, not a bound. Null with =route = "uniform"=, where it is part of =determinant=. |
 | =determinant= | The rest of the determinant's error. With =determinant = "direct"= it is what the rounding error of the determinant exceeds =continuum_estimate= by, plus the rounding error of its matrix columns, and it is practically zero where the time steps decide the error. With =determinant = "interpolated"= it also contains =interpolation=, or what noise in the Hessians does to =ln κ= where that is larger. With =route = "uniform"= it is the whole error of the determinant. |
 | =orbit=       | The tolerance allocated to the orbit solve, or the error that the distance from the orbit leaves in =ln κ= where that is larger. With =orbit = "direct"= the error is measured with the last correction of the orbit, unless the orbit is so close that it cannot matter. Where the cosines that the search left out can move =ln κ= by more than a tenth of the tolerance, the orbit takes a correction with twice the cosines, and the error is what that correction leaves. It is an estimate, not a bound. With =orbit = "interpolated"= the field is the tolerance alone. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
@@ -3390,14 +3461,16 @@ In a symmetric exchange, such as H + H_2 or OH + H_2O, the orbit is its own mirr
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
 | =energies= | Estimate: what energies along the orbit that do not quite fit its gradients do to the action, see [[file:config.org][another electronic state]]. Only present where it is more than one hundredth of the other parts. |
 | =products_failure= | Why =products= is not known although the engine has a way to measure it. Only present then, see below. |
-| =target_met= | Whether =total= is at most the =target= of the run. It can be false in a row with a rate for five reasons: =products=, =energies=, noise of the forces in the determinant, noise of the forces in the orbit, and the integral over a soft bend or an internal rotation. Always false in a =noise-limited= row. |
+| =force_jump= | Estimate: what a jump of the force on the orbit or beside it does to =ln κ=. The determinant does not see the jump. Only present where one was found, see [[file:method.org][the method page]]. |
+| =force_jump_refusal= | Why the search for a jump of the force had no result. The bar then says nothing about one. Only present in that case. |
+| =target_met= | Whether =total= is at most the =target= of the run. It can be false in a row with a rate for these reasons: =products=, =energies=, =force_jump=, noise of the forces in the determinant, noise of the forces in the orbit, and the integral over a soft bend or an internal rotation. Always false in a =noise-limited= row. |
 | =above_target= | The reason when =target_met= is false, otherwise null. |
 | =force_noise= | Typical error of one force component in hartree/bohr that jumps from one geometry to the next. Set where that noise kept the orbit from the target, and where a limit was lifted because =certified= was out of reach. Null where the noise showed only in the determinant. =orbit= then belongs to the smallest target that this noise allows. |
 | =force_noise_allowed= | The =force_noise= at which the accuracy that was asked for can be reached, in hartree/bohr. |
 
 *A measurement that failed.* =products= comes from a second measurement of the Hessian-vector products. When the engine fails in it, the row keeps its rate, which does not depend on it. The noise and the error of the products are then unknown. =products=, =total= and =target_met= are null, =products_failure= has the message of the engine, and =warning= says so. Every other bar that would contain the error is null as well: those of the integrals over a soft mode with their =gaussian= part, =uniform.bar.total= and =uniform.bar.numerical=, =recommended.bar=, and =numerical_bar= of the rate constants from these rates. The other parts of =stopping_bar= keep their values, and their sum is only a part of the error. Run the temperature again to get the whole one. A jump of the surface that the second measurement finds is no failed measurement: such a row is refused.
 
-*A row that misses* =certified=. With =strictness = "certified"= an engine that forms its products from differences of forces is measured at the saddle before the first orbit is searched for. Where the noise of its forces is too large, standard error says so at once, and the row is calculated with =strictness = "production"= and the smallest target that the noise leaves room for, at most =1e-4=. When the noise shows only in the determinant, the row is calculated again in the same way. It then has =status= =noise-limited=, =target_met= is false whatever =total= is, =above_target= has the reason, and the CSV gives its =strictness= as =production=. The rate and its bar are as good as those of a =production= run. A run in which no row is =ok= ends with exit status 3, so a script that needs =certified= stops.
+*A row that misses* =certified=. With =strictness = "certified"= an engine that forms its products from differences of forces is measured at the saddle before the first orbit is searched for. Where the noise of its forces is too large, standard error says so at once, and the row is calculated with =strictness = "production"= and the smallest target that the noise leaves room for, at most =1e-4=. When the noise shows only in the determinant, the row is calculated again in the same way. That is also done when the two forms of the determinant differ by more than their bars; =products= is then at least their difference. Such a row has =status= =noise-limited=, =target_met= is false whatever =total= is, =above_target= has the reason, and the CSV gives its =strictness= as =production=. The rate and its bar are as good as those of a =production= run. A run in which no row is =ok= ends with exit status 3, so a script that needs =certified= stops.
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
 
@@ -3410,12 +3483,12 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 | =engine_calls=                                  | Calls that an rgpot engine answered one after the other. A batch is one call, however many geometries it holds. Null on every other surface.                       |
 | =solver_force_requests=                         | Gradients the solver asked for, when a monitored engine reports its own count in =forces=. Otherwise null.                                                         |
 | =hvps=                                          | Hessian-vector products in total.                                                                                                                                  |
-| =saddle_hvps=, =orbit_hvps=, =determinant_hvps= | The same, split by stage. They sum to =hvps=.                                                                                                                      |
+| =saddle_hvps=, =orbit_hvps=, =determinant_hvps= | The same, split by stage. They sum to =hvps=. =determinant_hvps= includes those of the search for a jump of the force. |
 | =exact_hvps=                                    | How many of =hvps= an rgpot engine served as exact products: 0 when they are differences of forces, null on every other surface.                                   |
-| =hessians=                                      | Whole Hessians that an rgpot engine made from its exact products. They are not in =hvps= and =exact_hvps=. Always 0 with =determinant = "direct"= and null on every other surface. |
+| =hessians=                                      | Whole Hessians that an rgpot engine made from its exact products. They are not in =hvps= and =exact_hvps=. With =determinant = "direct"= only the search for a jump of the force makes some. Null on every other surface. |
 | =hvp_step_bohr=                                 | Step in bohr of the differenced products, where the run had to make it shorter than the =step_bohr= of =hvp=. Absent otherwise.                                                    |
-| =interpolation_nodes=                           | Points on the orbit where the Hessian was measured. Only present with =determinant = "interpolated"=. Then =determinant_hvps= counts the products at these points and at the few beside them that measure the noise, and is 0 when the engine made whole Hessians there. |
-| =orbit_fallback= | Why the first run was given up: one with interpolated Hessians in the search, or with a =target= above the default. A run with the default target and then one with =orbit = "direct"= came after it, and the counts above include all of them. =orbit_hvps= holds every product of the runs that were given up, also those of its saddle point and determinant. Absent when that did not happen, see [[file:config.org][the configuration]]. |
+| =interpolation_nodes=                           | Points on the orbit where the Hessian was measured. Only present with =determinant = "interpolated"=. Then =determinant_hvps= counts the products at these points, at the few beside them that measure the noise, and those of the search for a jump of the force. When the engine made whole Hessians, only the jump search is left. |
+| =orbit_fallback= | Why the first run was given up: one with interpolated Hessians in the search, with a =target= above the default, or without an orbit of Morse index 1. A run with the default target, one with =orbit = "direct"= and a search that leaves the further negative modes can come after it, and the counts above include all of them. =orbit_hvps= holds every product of the runs that were given up, also those of its saddle point and determinant. Absent when that did not happen, see [[file:config.org][the configuration]]. |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 
 Where the plain rate was refused every field in this object is null.
@@ -3534,7 +3607,7 @@ internal_rotation_gaussian_ln_kappa, internal_rotation_gaussian_bar,
 internal_rotation_saddle_orbit_morse_index,
 internal_rotation_symmetry_number, internal_rotation_action_range,
 internal_rotation_exchange, internal_rotation_refusal,
-bar_products, hessians, target, target_met,
+bar_products, hessians, target, target_met, bar_force_jump,
 recommended, recommended_ln_kappa, recommended_bar, recommended_reason,
 uniform_ln_kappa, uniform_bar, uniform_bar_next_order,
 uniform_bar_continuation, uniform_bar_orbits, uniform_bar_numerical,

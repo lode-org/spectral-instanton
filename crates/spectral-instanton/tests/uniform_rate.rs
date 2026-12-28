@@ -709,12 +709,13 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
 }
 
 /// The search with interpolated Hessians ends on an orbit with other noise. Where
-/// that is large, the quieter of two searches counts.
+/// that is large, the quieter of two searches counts. An orbit whose noise is
+/// above the limit is left out, and the numerical bar of the rate holds the rest.
 #[test]
 fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
     let case = Case::new(gaussian, 0.0, 0.0, 12.0);
     let system = case.system();
-    let bars = |curvature: ColdCurvature, noise: f64| -> Vec<f64> {
+    let family = |curvature: ColdCurvature, noise: f64| {
         let mut surface = Noisy {
             barrier: Barrier::line(gaussian),
             noise,
@@ -725,18 +726,40 @@ fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
             curvature,
             ..ColdOptions::default()
         };
-        let family = CrossoverFamily::new(&mut surface, &system, case.beta_c, options)
-            .unwrap_or_else(|error| panic!("{curvature:?} {noise:e}: {error}"));
-        assert_eq!(family.orbits.len(), 4, "{noise:e}: {:?}", family.refused);
-        family.orbits.iter().map(|orbit| orbit.bar).collect()
+        CrossoverFamily::new(&mut surface, &system, case.beta_c, options)
+            .unwrap_or_else(|error| panic!("{curvature:?} {noise:e}: {error}"))
     };
+    let quiet = family(ColdCurvature::Surface, 0.0);
     for noise in [3e-3, 4e-3, 5e-3, 6e-3, 8e-3] {
-        let direct = bars(ColdCurvature::Surface, noise);
-        let kept = bars(ColdCurvature::Interpolated, noise);
-        for (direct, kept) in direct.iter().zip(&kept) {
+        let [direct, kept] = [ColdCurvature::Surface, ColdCurvature::Interpolated]
+            .map(|curvature| family(curvature, noise));
+        for found in [&direct, &kept] {
+            assert_eq!(found.orbits.len() + found.refused.len(), 4, "{noise:e}");
+            for (ratio, reason) in &found.refused {
+                let reason = reason.to_string();
+                let noisy = reason.starts_with("sector_refusal:product_noise:");
+                assert!(noisy, "{noise:e}, β/βc {ratio}: {reason}");
+            }
+            for ratio in [0.6, 0.8, 0.95, 1.0, 1.05, 1.15] {
+                let at = |family: &CrossoverFamily| {
+                    family.uniform(ratio * case.beta_c).expect("uniform")
+                };
+                let (rate, known) = (at(found), at(&quiet));
+                let error = (rate.ln_kappa - known.ln_kappa).abs();
+                let bar = rate.bar.numerical;
+                assert!(error <= bar, "{noise:e}, β/βc {ratio}: {error:e} {bar:e}");
+            }
+        }
+        for orbit in &kept.orbits {
+            let direct = (direct.orbits.iter()).find(|other| other.ratio == orbit.ratio);
+            let Some(direct) = direct else {
+                continue;
+            };
             assert!(
-                *kept <= direct.max(3.01e-2),
-                "{noise:e}: {kept:e} {direct:e}"
+                orbit.bar <= direct.bar.max(3.01e-2),
+                "{noise:e}: {:e} {:e}",
+                orbit.bar,
+                direct.bar
             );
         }
     }

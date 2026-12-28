@@ -61,6 +61,19 @@ const UNCHECKED: &str = "the crossing is next to a barrier of the reactant, and 
     lines to the wells have no path at this temperature that could tell whether steepest \
     descent holds";
 
+/// Two wells with a lower barrier than one of these, in units of `k_B T` and of the quantum of the
+/// higher well, have a warning.
+///
+/// The harmonic partition function of 2500 random pairs of wells in one coordinate was 0.86 to 1.00
+/// times the sum over the levels above both.
+const SEPARATE_WELLS: [f64; 2] = [4.0, 2.0];
+/// A rate is not `ok` for two wells with a barrier below this part of the quantum of the higher
+/// well, when that quantum is more than the second number times `k_B T`. Every one of those pairs
+/// that was off by more than a factor of 1.5 is in here, down to a factor of 7.
+const ONE_WELL: [f64; 2] = [0.75, 3.0];
+/// Samples of the energy between two wells.
+const BETWEEN_WELLS: usize = 1_000;
+
 /// Next order of the integral next to a branch point from which a row has a warning.
 const LARGE_NEXT_ORDER: f64 = 0.2;
 
@@ -878,6 +891,58 @@ impl Diabatic {
         Ok(Total::of(&paths, &direct, None, self.log_partition(beta)?)?.log)
     }
 
+    /// The warning for two wells that a low barrier on the straight line between them hardly
+    /// separates, and whether the harmonic partition function can be far off for them.
+    fn wells_that_are_one(&self, beta: f64) -> Option<(String, bool)> {
+        let wells: Vec<&Vec<f64>> = self.minima().collect();
+        let pairs = (1..wells.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
+        let own = pairs.map(|(a, b)| {
+            let (barrier, quantum) = self.between(wells[a], wells[b]);
+            let [part, cold] = ONE_WELL;
+            let one = barrier < part * quantum && quantum * beta > cold;
+            let [thermal, own] = SEPARATE_WELLS;
+            let near = one || barrier < (thermal / beta).max(own * quantum);
+            (barrier, near, one)
+        });
+        let own: Vec<_> = own.filter(|(_, near, _)| *near).collect();
+        let lowest = own
+            .iter()
+            .map(|(barrier, ..)| *barrier)
+            .min_by(f64::total_cmp)?;
+        let text = format!(
+            "two wells of the reactant have a barrier of only {:.1} k_B T between them, and the \
+             harmonic partition function of separate wells is then mostly too small, which makes \
+             the rate too high",
+            lowest * beta
+        );
+        Some((text, own.iter().any(|(.., one)| *one)))
+    }
+
+    /// Height of the barrier on the straight line between two wells over the higher one, and the
+    /// quantum of the vibration along this line there.
+    fn between(&self, a: &[f64], b: &[f64]) -> (f64, f64) {
+        let reactant = &self.states[0];
+        let (low, high) = match reactant.energy(a) < reactant.energy(b) {
+            true => (a, b),
+            false => (b, a),
+        };
+        let at = |part: f64| -> Vec<f64> {
+            let ends = high.iter().zip(low);
+            ends.map(|(from, to)| from + part * (to - from)).collect()
+        };
+        let energies =
+            (0..=BETWEEN_WELLS).map(|i| reactant.energy(&at(i as f64 / BETWEEN_WELLS as f64)));
+        let top = energies.fold(f64::NEG_INFINITY, f64::max);
+        let way: Vec<f64> = low.iter().zip(high).map(|(to, from)| to - from).collect();
+        let hessian = reactant.hessian(high);
+        let bends: Vec<f64> = (hessian.chunks(way.len()))
+            .map(|row| exact_dot_f64(row, &way))
+            .collect();
+        let weighted: Vec<f64> = way.iter().zip(&self.masses).map(|(x, m)| x * m).collect();
+        let square = exact_dot_f64(&bends, &way) / exact_dot_f64(&weighted, &way);
+        (top - reactant.energy(high), square.max(0.0).sqrt())
+    }
+
     pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -1113,6 +1178,13 @@ impl Diabatic {
         };
         let shown = partitions.as_ref().ok().map(|[_, all]| *all);
         let shown = shown.filter(|_| from_time || found.is_some());
+        // An exact rate shows the error of the partition function itself.
+        let one_well = match (found, &exact) {
+            (Some(_), Err(_)) => self.wells_that_are_one(beta),
+            _ => None,
+        };
+        let far_off = one_well.as_ref().is_some_and(|(_, far)| *far);
+        let one_well = one_well.map(|(text, _)| text);
         let exact_rate = exact.as_ref().ok();
         let exact_rate = exact_rate.map(|rate| exp_certified(rate.log_rate - per_second));
         let classical_rate = classical.as_ref().ok().copied();
@@ -1128,7 +1200,11 @@ impl Diabatic {
                 None => "refused",
                 Some(_) => {
                     let doubts = [&warning, &unclear, &wide, &doubtful];
-                    match missed.is_none() && close && doubts.into_iter().all(Option::is_none) {
+                    match missed.is_none()
+                        && close
+                        && !far_off
+                        && doubts.into_iter().all(Option::is_none)
+                    {
                         true => "ok",
                         false => "approximate",
                     }
@@ -1163,6 +1239,7 @@ impl Diabatic {
                     checked.warning,
                     closed,
                     lower,
+                    one_well,
                 ]
                 .into_iter()
                 .flatten(),

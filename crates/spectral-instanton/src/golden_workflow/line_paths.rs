@@ -23,6 +23,7 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified};
 
 use crate::diabatic_states::Polynomial;
 use crate::pes::{Pes, PesDeriv};
+use crate::rearrangements::distance;
 
 /// Samples of the energy on a line.
 const SAMPLES: usize = 4_000;
@@ -39,6 +40,8 @@ const ENERGY_STEP: f64 = 0.1;
 const BISECTIONS: usize = 60;
 /// Height of a barrier that is none, over the height of the crossing.
 const FLAT: f64 = 1e-9;
+/// Distance of two places that are one, in the units of the coordinates.
+const SAME_PLACE: f64 = 1e-6;
 
 /// A state along a straight line from the crossing.
 struct Line<'a> {
@@ -329,6 +332,11 @@ impl<'a> CrossingLines<'a> {
         }
     }
 
+    /// Mass-weighted distance of the well from the crossing.
+    pub(super) fn distance(&self) -> f64 {
+        self.reactant.length
+    }
+
     /// Whether the reactant is higher between the crossing and the well than at the crossing.
     pub(super) fn is_behind_barrier(&self) -> bool {
         self.barrier() - self.top > FLAT * (self.top - self.bottom)
@@ -351,6 +359,32 @@ impl<'a> CrossingLines<'a> {
             .map(|height| 2.0 * (2.0 * height).sqrt() * step)
             .sum();
         Some(exp_certified(-decay))
+    }
+
+    /// Where the region of the well ends on the way to the crossing at this energy, and `None`
+    /// when nothing is in the way.
+    fn region_end(&self, energy: f64) -> Option<Vec<f64>> {
+        let line = &self.reactant;
+        let last = line.energies.iter().rposition(|value| *value > energy)?;
+        let (mut above, mut below) = (line.sample(last), line.sample((last + 1).min(SAMPLES)));
+        for _ in 0..BISECTIONS {
+            let middle = 0.5 * (above + below);
+            if line.energy(middle) > energy {
+                above = middle;
+            } else {
+                below = middle;
+            }
+        }
+        Some(line.place(above))
+    }
+
+    /// Whether this well is one with the other at this energy, as seen from the crossing.
+    pub(super) fn is_one_with(&self, other: &Self, energy: f64) -> bool {
+        match (self.region_end(energy), other.region_end(energy)) {
+            (Some(own), Some(other)) => distance(&own, &other) < SAME_PLACE,
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Second derivative of the reactant at the crossing on the way to the well.

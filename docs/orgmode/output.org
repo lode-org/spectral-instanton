@@ -147,7 +147,7 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =integrated.bar.angle=              | Estimate: the change when the angles are doubled.                                                                                                                     |
 | =integrated.bar.coordinate=         | Estimate: the change when the angle is averaged over the orbit with other weights. It shows part of what the Gaussian treatment of the other modes leaves out.        |
 | =integrated.bar.winding=            | Estimate: the share of the paths that turn once around the circle, for a free turn. The integral leaves them out.                                                     |
-| =gaussian.orbit=                    | =saddle=, or =half-period= for the orbit turned by half a period.                                                                                                     |
+| =gaussian.orbit=                    | =saddle=, =half-period= for the orbit turned by half a period, or =turned= for the stable orbit at another angle.                                                     |
 | =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that orbit. It is the returned =ln_kappa= of a =gaussian= row.                                                                                   |
 | =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                              |
 | =integrated_over_gaussian=          | The integrated =κ= divided by the Gaussian =κ=.                                                                                                                       |
@@ -159,7 +159,7 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out and =total_evaluations= has them. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                               |
 
-On a =rotation-integrated= row the =orbit= fields describe the orbit turned by half a period, =stopping_bar= has only its =total=, =products= and =force_jump=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
+On a =rotation-integrated= row the =orbit= fields describe the orbit that =gaussian.orbit= names, =stopping_bar= has only its =total=, =products= and =force_jump=, and =components= is null. No count contains the calls of the first attempt, which ended when the orbit from the saddle turned out to have index 2.
 
 =stopping_bar=, =evaluations=, =components= and =orbit= belong to the plain rate. Where the plain rate was refused they are null, also when the row is =ok= because it has a uniform rate. A =noise-limited= row keeps the reason and the noise in =stopping_bar=. Read =recommended.ln_kappa= to get one rate at every temperature.
 

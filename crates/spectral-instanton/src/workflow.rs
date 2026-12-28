@@ -874,7 +874,8 @@ pub struct RotationBarSummary {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RotationGaussian {
-    /// `saddle`, or `half-period` for the orbit turned by half a period.
+    /// `saddle`, `half-period` for the orbit turned by half a period, or
+    /// `turned` for one turned by another angle.
     pub orbit: Option<&'static str>,
     pub ln_kappa: Option<f64>,
     pub bar: Option<f64>,
@@ -907,6 +908,7 @@ impl RotationSummary {
                 orbit: Some(match rate.gaussian_orbit {
                     RotationOrbit::Saddle => "saddle",
                     RotationOrbit::HalfPeriod => "half-period",
+                    RotationOrbit::Turned => "turned",
                 }),
                 ln_kappa: Some(rate.gaussian),
                 bar: Some(rate.gaussian_bar),

@@ -29,6 +29,7 @@ mod anharmonic;
 mod bend;
 mod rotation;
 mod bound;
+mod outer_path;
 mod outward;
 mod cartesian;
 mod cbe;

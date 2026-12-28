@@ -61,6 +61,7 @@ use crate::node_hessians::{rigid_motions_are_free, NodeHessians};
 use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::gauss_jacobi_rule;
 use crate::step_error::Orbit;
+use crate::uniform_rate::OwnOrbit;
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 
 /// Start of every refusal of an integral over a soft mode next to the
@@ -204,6 +205,9 @@ pub struct BendRate {
     pub beads: [usize; 2],
     pub forces: u64,
     pub hvps: u64,
+    /// The straight orbit with the integrated rate on it, as
+    /// [`straight_orbit_over_bend`] gives it at other temperatures.
+    pub(crate) own: Result<OwnOrbit, SiError>,
 }
 
 /// A surface with a count of its calls, which a refused rate does not return.
@@ -310,6 +314,8 @@ struct Straight {
     rate: Result<ColdRate, usize>,
     /// Largest vibrational frequency of the saddle.
     stiffest: f64,
+    /// `β` of the crossover.
+    beta_c: f64,
     forces: u64,
     hvps: u64,
 }
@@ -324,6 +330,7 @@ impl Straight {
         let saddle =
             cbe::saddle_modes(&mut pes, system.x_ts, system.masses, system_motion(system)?)?;
         let stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v)).sqrt();
+        let lowest = saddle.values.iter().fold(0.0_f64, |a, v| a.min(*v));
         let mut orbit = None;
         let rate = cold_ln_kappa_with_orbit(
             &mut pes,
@@ -345,9 +352,19 @@ impl Straight {
             orbit,
             rate,
             stiffest,
+            beta_c: 2.0 * PI / (-lowest).sqrt(),
             forces: pes.forces,
             hvps: pes.hvps,
         })
+    }
+
+    /// Distinct beads of the coarse ring.
+    fn beads(&self, beta: f64, settings: &BendSettings) -> usize {
+        let mut n = settings.minimum_beads.max(8).next_power_of_two();
+        while beta * self.stiffest > settings.stiffest_step * (2 * n) as f64 {
+            n *= 2;
+        }
+        n
     }
 
     fn index(&self) -> usize {
@@ -1576,10 +1593,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     }
     let beta = 1.0 / (KB_DEFAULT * temperature);
     let straight = Straight::solve(pes, system, beta)?;
-    let mut n = settings.minimum_beads.max(8).next_power_of_two();
-    while beta * straight.stiffest > settings.stiffest_step * (2 * n) as f64 {
-        n *= 2;
-    }
+    let n = straight.beads(beta, settings);
 
     let mut ring = Ring::new(pes, system, beta, n);
     let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight.orbit)?;
@@ -1591,24 +1605,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     }
     .end(settings.fall)?;
 
-    // `ΔS` at a fixed radius is a constant plus `A cos(3φ − offset)`.
-    let mut harmonic = [0.0; 2];
-    for third in 0..3 {
-        let angle = 2.0 * PI * f64::from(third) / 3.0;
-        let mut ray = Ray {
-            ring: &mut ring,
-            frame: &frame,
-            direction: direction(angle, 0.0),
-        };
-        let mut held = Held::start(&frame);
-        for i in 1..=4 {
-            held = ray.follow(held, 0.15 * end.radius * f64::from(i))?;
-        }
-        let (action, _) = ring.gradient(held.ring())?;
-        harmonic[0] += (action - frame.centre.action) * angle.cos();
-        harmonic[1] += (action - frame.centre.action) * angle.sin();
-    }
-    let offset = harmonic[1].atan2(harmonic[0]);
+    let offset = threefold_offset(&mut ring, &frame, end.radius)?;
     // The integrand falls fastest and slowest where `cos 3φ` is 1 and -1.
     for angle in [0.0, PI] {
         end = end.slower(
@@ -1714,6 +1711,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     hvps += fine.hvps + straight.hvps;
 
     let straight_index = straight.index();
+    let (path, beta_c) = (straight.orbit, straight.beta_c);
     let mut bent_orbit = None;
     let (gaussian, gaussian_orbit) = match (straight.rate, seed) {
         (Ok(rate), None) => (rate, GaussianOrbit::Straight),
@@ -1752,6 +1750,19 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
             quantity: std::borrow::Cow::Borrowed("rate integrated over the bend"),
         });
     }
+    let own = OwnOrbit::with_rate(
+        pes,
+        system,
+        [beta, beta_c],
+        &path,
+        [gaussian.log_kappa + low - coarse_gaussian, bar.total()],
+    );
+    // The energy where the orbit turns, then a product and an energy at each node.
+    forces += 1;
+    if own.is_ok() {
+        forces += OwnOrbit::PRODUCTS;
+        hvps += OwnOrbit::PRODUCTS;
+    }
     Ok(BendRate {
         log_kappa,
         bar,
@@ -1763,7 +1774,98 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         beads: [2 * n, 4 * n],
         forces,
         hvps,
+        own,
     })
+}
+
+/// The straight orbit at `beta` with the rate integrated over the bend on it.
+///
+/// The rate is that of the coarse ring along the direction between the bent
+/// orbits, with the smaller radial rule, which takes about a tenth of the calls
+/// of [`bend_integrated_rate`]. What this leaves out changes slowly with the
+/// temperature, so orbits from here belong together with [`BendRate::own`] and
+/// not with [`BendRate::log_kappa`].
+pub(crate) fn straight_orbit_over_bend<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    settings: &BendSettings,
+) -> Result<OwnOrbit, SiError> {
+    require_molecule(system)?;
+    let straight = Straight::solve(pes, system, beta)?;
+    let mut ring = Ring::new(pes, system, beta, straight.beads(beta, settings));
+    let (y, eigenvalue, plane) = straight_ring(&mut ring, &straight.orbit)?;
+    let frame = ring.frame(y, plane)?;
+    let end = Ray {
+        ring: &mut ring,
+        frame: &frame,
+        direction: [1.0, 0.0],
+    }
+    .end(settings.fall)?;
+    let offset = threefold_offset(&mut ring, &frame, end.radius)?;
+    let mut middle = Ray {
+        ring: &mut ring,
+        frame: &frame,
+        direction: direction(0.5 * PI, offset),
+    };
+    let radius = end.slower(middle.end(settings.fall)?).radius;
+    let [integral] = middle.integrate(radius, [settings.radial[0]])?;
+    let (gaussian, bar) = match straight.rate {
+        Ok(rate) => {
+            let about = ring.gaussian_integral(&frame, &frame.y)?;
+            (rate.log_kappa - about, rate.bar)
+        }
+        Err(_) => {
+            let along = direction(PI, offset);
+            let bent = bent_ring(&mut ring, &frame, along, radius, eigenvalue)?;
+            let about = ring.gaussian_integral(&frame, &bent)?;
+            let (coeff, k) = cosines_of(&ring, &bent);
+            let options = ColdOptions::default();
+            let rate = cold_ln_kappa_from_uniform(
+                pes,
+                system,
+                beta,
+                options,
+                &coeff,
+                k,
+                |_, _, _| Ok(()),
+            )?;
+            (rate.log_kappa - about, rate.bar)
+        }
+    };
+    OwnOrbit::with_rate(
+        pes,
+        system,
+        [beta, straight.beta_c],
+        &straight.orbit,
+        [gaussian + integral, bar],
+    )
+}
+
+/// Phase `offset` of `A cos(3φ − offset)`, the change of the action with the
+/// direction of the bend, on a circle inside `radius`.
+fn threefold_offset<P: Pes>(
+    ring: &mut Ring<'_, P>,
+    frame: &Frame,
+    radius: f64,
+) -> Result<f64, SiError> {
+    let mut harmonic = [0.0; 2];
+    for third in 0..3 {
+        let angle = 2.0 * PI * f64::from(third) / 3.0;
+        let mut ray = Ray {
+            ring,
+            frame,
+            direction: direction(angle, 0.0),
+        };
+        let mut held = Held::start(frame);
+        for i in 1..=4 {
+            held = ray.follow(held, 0.15 * radius * f64::from(i))?;
+        }
+        let (action, _) = ring.gradient(held.ring())?;
+        harmonic[0] += (action - frame.centre.action) * angle.cos();
+        harmonic[1] += (action - frame.centre.action) * angle.sin();
+    }
+    Ok(harmonic[1].atan2(harmonic[0]))
 }
 
 /// Values of an even ring of `n` beads on the ring of `2 n`, by linear
@@ -2070,6 +2172,36 @@ mod tests {
         let shift = rate.log_kappa - rate.gaussian.log_kappa;
         assert!((shift + 0.1463).abs() < 3e-3, "{shift}");
         assert!(rate.bar.total() < 0.02, "{:?}", rate.bar);
+    }
+
+    /// The light integral differs by what it leaves out, and its orbit not at all.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_light_integral_lies_on_the_same_orbit() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let rate = rate_at_150_kelvin(&mut pes);
+        let own = rate.own.expect("orbit");
+        let (x_ts, masses) = (saddle_of_cbe(), masses());
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: pes.evaluate(&x_ts, 1, 18, 0).energy[0],
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 150.0);
+        let light = straight_orbit_over_bend(&mut pes, &system, beta, &BendSettings::default())
+            .expect("light integral");
+        assert_eq!(light.ratio, own.ratio);
+        assert!((light.action_gap / own.action_gap - 1.0).abs() < 1.0e-9);
+        let miss = light.ln_kappa - own.ln_kappa;
+        assert!(miss.abs() < 0.02, "{miss}");
+        let miss = own.ln_kappa - rate.log_kappa;
+        assert!(miss.abs() < 0.05, "{miss}");
     }
 
     #[test]

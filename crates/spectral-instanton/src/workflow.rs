@@ -50,6 +50,7 @@ const LARGEST_STEP_CHANGE: f64 = 0.05;
 mod anharmonic;
 mod crossover;
 mod rate_constant;
+mod reactant_level;
 pub(crate) mod saddle;
 mod text;
 mod uniform;
@@ -65,6 +66,7 @@ pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
     RowRateConstants, SpeciesSummary,
 };
+pub use reactant_level::{LevelBar, LevelSummary};
 pub use saddle::StationaryPoint;
 use saddle::Target;
 pub use uniform::RateRoute;
@@ -166,6 +168,11 @@ pub struct WorkflowConfig {
     /// Reactants of an absolute rate constant.
     #[serde(default)]
     pub rate_constant: Option<RateConstantConfig>,
+    /// Energy of the lowest level of the separate reactants, zero-point energy
+    /// included, on the scale of the surface. With `rate_constant` the command
+    /// finds it.
+    #[serde(default)]
+    pub reactant_level_hartree: Option<f64>,
     /// Give the first-order anharmonic correction beside `ln_kappa`.
     #[serde(default)]
     pub anharmonic: Option<AnharmonicConfig>,
@@ -469,6 +476,10 @@ pub struct RateRecord {
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_constant: Option<RowRateConstants>,
+    /// The energies of the rate against the lowest level of the reactants.
+    /// `None` where that level is not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reactant_level: Option<LevelSummary>,
 }
 
 /// `status` of a row with a rate that noise of the forces keeps from the
@@ -720,6 +731,9 @@ pub struct BendSummary {
     pub evaluations: IntegralEvaluations,
     /// Why there is no integrated rate next to a Gaussian one.
     pub refusal: Option<String>,
+    /// The straight orbit with the integrated rate on it.
+    #[serde(skip)]
+    pub(crate) own: Option<crate::OwnOrbit>,
 }
 
 /// How far the bend would move the rate: the plain one, from a small part of the
@@ -823,6 +837,7 @@ impl BendSummary {
                 hessians: None,
             },
             refusal: None,
+            own: rate.own.clone().ok(),
         }
     }
 }
@@ -1410,6 +1425,7 @@ fn run_surface(
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
+                        reactant_level: None,
                     },
                     Err(error) => refused(temperature, error, started),
                 };
@@ -1784,6 +1800,7 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     if let Some(settings) = &config.rate_constant {
         settings.validate(config, geometry)?;
     }
+    reactant_level::validate(config)?;
     validate_target(config)?;
     anharmonic::validate(config, geometry)?;
     validate_interpolation(config)?;
@@ -2209,28 +2226,66 @@ fn run_generic_monitored<P: Pes + Send>(
         }
     }
     let mut step = monitor(pes).shorter_step;
-    loop {
-        rate_constant::attach(
+    let reaction = loop {
+        let reaction = rate_constant::solve(
             config,
             command,
             geometry,
             saddle_energy,
-            &left,
             pes,
             report,
             |pes| monitor(pes).failure,
         );
         let shorter_step = monitor(pes).shorter_step;
         if shorter_step == step {
-            break;
+            break reaction;
         }
         step = shorter_step;
+    };
+    let found = reaction.as_ref().and_then(|solved| solved.as_ref().ok());
+    let given = |energy| reactant_level::Level { energy, bar: 0.0 };
+    let level = (config.reactant_level_hartree.map(given))
+        .or_else(|| found.and_then(|reaction| reaction.lowest_level(saddle_energy)));
+    if let Some(level) = level {
+        let system = cold_system(config, geometry, free.as_ref(), saddle_energy);
+        match &free {
+            None => reactant_level::cut(config, pes, &system, level, report, &mut monitor),
+            Some(free) => reactant_level::cut(
+                config,
+                &mut FreeSurface { surface: pes, free },
+                &system,
+                level,
+                report,
+                |pes| monitor(pes.surface),
+            ),
+        }
+    }
+    if let Some(reaction) = reaction {
+        rate_constant::attach(config, &left, reaction, report);
     }
     if config.system.molecule && !config.system.periodic && free.is_none() {
         let saddle = [("the saddle", &geometry.coordinates_bohr[..])];
         if let Some(text) = line::warning(&saddle) {
             report.results.iter_mut().for_each(|row| row.warn(&text));
         }
+    }
+}
+
+/// The translations that fixed coordinates leave free are taken out of the free
+/// ones already, and no rotation is left.
+fn cold_system<'a>(
+    config: &WorkflowConfig,
+    geometry: &'a Geometry,
+    free: Option<&'a FreeCoordinates>,
+    saddle_energy: f64,
+) -> ColdSystem<'a> {
+    let moves = |flag: bool| flag && free.is_none();
+    ColdSystem {
+        masses: free.map_or(&geometry.masses_au, |free| free.masses()),
+        x_ts: free.map_or(&geometry.coordinates_bohr, |free| free.start()),
+        e_ts: saddle_energy,
+        molecule: moves(config.system.molecule),
+        periodic: moves(config.system.periodic),
     }
 }
 
@@ -2350,16 +2405,7 @@ fn run_rows<P: Pes>(
         }
         return;
     }
-    // The translations that fixed coordinates leave free are taken out of the
-    // free ones already, and no rotation is left.
-    let moves = |flag: bool| flag && free.is_none();
-    let system = ColdSystem {
-        masses: free.map_or(&geometry.masses_au, |free| free.masses()),
-        x_ts: free.map_or(&geometry.coordinates_bohr, |free| free.start()),
-        e_ts: saddle_energy,
-        molecule: moves(config.system.molecule),
-        periodic: moves(config.system.periodic),
-    };
+    let system = cold_system(config, geometry, free, saddle_energy);
     let noise = match config.strictness {
         Strictness::Certified => crate::saddle_noise::measure(pes, &system),
         Strictness::Production => Ok(None),
@@ -3356,6 +3402,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
+        reactant_level: None,
     }
 }
 
@@ -3384,6 +3431,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         }),
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
+        reactant_level: None,
     }
 }
 
@@ -5505,6 +5553,7 @@ mod tests {
             beads: [256, 512],
             forces: 1000,
             hvps: 5000,
+            own: Err(SiError::runtime("no orbit")),
         }
     }
 
@@ -6895,6 +6944,7 @@ mod tests {
             plain_refusal: None,
             wall_seconds: 0.0,
             rate_constant: None,
+            reactant_level: None,
         };
         apply_surface_delta(&mut ok, &before, &after);
         assert_eq!(ok.evaluations.forces, 8);
@@ -7026,11 +7076,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,charge,charge_note,bar_energies,force_noise,force_noise_allowed"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -7335,6 +7385,7 @@ mod tests {
             plain_refusal: None,
             wall_seconds: 0.0,
             rate_constant: None,
+            reactant_level: None,
         }
     }
 

@@ -24,6 +24,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =[internal_rotation]= | table                       | none           | Integrate the rate over a hindered internal rotation. See below.            |
 | =[rate_constant]= | table                            | none           | The reactants of an absolute rate constant. See below.                      |
 | =[anharmonic]=    | table                            | none           | First-order anharmonic correction of the rate. See below.                   |
+| =reactant_level_hartree=| number                           | none           | Lowest level of the separate reactants. See below.                          |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
@@ -60,6 +61,11 @@ With =true= the =rate= and =scan= commands print a second rate beside the plain 
 The default is =true= with =route = "chirped"= and =false= with =route = "uniform"=. The two names are not related: =route= places the time steps of one orbit, and this key adds a second formula. The formula reads orbits of the chirped route, so with =route = "uniform"= every row solves its orbit a second time.
 
 A row whose =ln_kappa= is integrated over a soft bend or an internal rotation has no such rate, because the formula is Gaussian in every mode.
+
+** =reactant_level_hartree=
+The energy of the lowest level of the separate reactants, zero-point energy included, on the scale of the surface. Two free reactants have no energies below it. Where both sides of the barrier have a well, orbits below it exist, and the plain rate counts them. With this key the recommended rate has only the energies from there up, see [[file:output.org][=reactant_level=]].
+
+With =[rate_constant]= and two reactants the command finds the level itself, and the key is refused. With one reactant the rate is left as it is, because the reactant is bound. The key needs the uniform rate, and =kind = "eckart"= refuses it because that barrier has no wells.
 
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.
@@ -727,7 +733,7 @@ With this table =rate= and =scan= report absolute rate constants beside =ln κ=:
 |--------------------------------+-----------------+----------+------------------------------------------------------------------------|
 | =saddle_symmetry_number=       | number          | =1=      | Rotational symmetry number of the saddle.                              |
 | =saddle_electronic_degeneracy= | number          | =1=      | Electronic degeneracy of the saddle.                                   |
-| =separation_angstrom=          | number          | =20=     | Closest approach of two reactants when the energy of both is computed. |
+| =separation_angstrom=          | number          | =20=     | Closest approach of two reactants when the energy of both is computed. The energy is computed at twice that distance as well, and the change goes into the bar. Take less where the surface is a fit that ends before. |
 | =[[rate_constant.reactants]]=  | array of tables | required | One or two reactants.                                                  |
 
 Each reactant has:

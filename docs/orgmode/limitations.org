@@ -133,14 +133,6 @@ Some surfaces are put together from pieces that meet with the same energy and an
 - Where the gradient grows across the crease on the side of the turning point, the continuation can stop with =continuation_failure=, because the discrete equations of the orbit need not have a solution there. In a model with one atom this happened for jumps of 3 % of the largest gradient and more. The refusal can take many minutes.
 - With =strictness = "certified"= an orbit whose residual falls slowly is treated as before and can be refused with =cosine_limit=.
 
-* A force that jumps
-Some surfaces are put together from pieces that meet with the same energy and another gradient. [[file:method.org][The method page]] says how the bar of a rate holds the jump. What stays open:
-
-- The part of the bar is an estimate from the first orders in the jump, with a factor of 1.5. It is not a bound. In a model where the jump grows by five times its size within 1 bohr along the crease and the gradient falls across it, the exact rate was 0.50 away in =ln κ= with a bar of 0.47. On a barrier with a product side far above the reactant side, and a crease in the middle of the path, it was 0.12 away with a bar of 0.10. Both misses are of a higher order in the jump. On the CBE surface it is 1.2 to 3.3 times what a sampling of the fluctuations of the orbit gives.
-- The search looks along the orbit and along lines through each turning point. A crease that comes close to the orbit elsewhere, without crossing it, is not found. A cheap row pays for two lines only, and both can miss a crease beside a turning point.
-- Where the gradient grows across the crease on the side of the turning point, the continuation can stop with =continuation_failure=, because the discrete equations of the orbit need not have a solution there. In a model with one atom this happened for jumps of 3 % of the largest gradient and more. The refusal can take many minutes.
-- With =strictness = "certified"= an orbit whose residual falls slowly is treated as before and can be refused with =cosine_limit=.
-
 * What the Dirichlet-to-Neumann bar does not see
 The bar of =ColdFluctuation::DtnPanels= rests on stated assumptions about convergence and uniformity. It is not an enclosure, so =CertifyOptions::strict= refuses the route.
 

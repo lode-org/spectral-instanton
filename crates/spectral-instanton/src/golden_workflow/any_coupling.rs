@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, expm1_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
 use super::diabatic::{Crossing, Diabatic, StatesSummary};
@@ -52,8 +52,14 @@ use crate::workflow::{
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "a barrier left on the lower adiabatic surface and no inverted regime; \
     the formula that joins the two limits was up to 30 % wrong for the baths of its paper, and \
-    with modes faster than the electron the rate was up to 2.1 times the exact one; the error of \
+    with modes faster than the electron the rate was up to 2.3 times the exact one; the error of \
     each row is an estimate that has this in it";
+/// The same when the fast modes are kept.
+const VALIDITY_WITH_FAST_MODES: &str = "a barrier left on the lower adiabatic surface and no \
+    inverted regime; with keep_fast_modes that surface has all modes, also those faster than the \
+    electron, for which it does not hold: the rate was up to 2.5 times the exact one, and in 5 of \
+    310 cases the error of the row was too small, so this is for comparisons with other rates on \
+    that surface";
 
 /// Largest error of the formula itself against exact rates in the paper.
 const LARGEST_THEORY_ERROR: f64 = 0.3;
@@ -98,6 +104,9 @@ pub struct JoinedConfig {
     /// temperatures.
     #[serde(default = "one")]
     pub coupling_factors: Vec<f64>,
+    /// Keep the modes that are faster than the electron in the rates on the lower surface.
+    #[serde(default)]
+    pub keep_fast_modes: bool,
     #[serde(default)]
     pub output: Option<OutputConfig>,
 }
@@ -189,6 +198,7 @@ pub struct JoinedReport {
     pub system: String,
     pub model: &'static str,
     pub modes: usize,
+    pub keep_fast_modes: bool,
     pub provenance: Provenance,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub states: Option<StatesSummary>,
@@ -230,6 +240,9 @@ pub struct JoinedRecord {
     pub barrier_kcal_mol: Option<f64>,
     /// Crossover temperature of that barrier over the temperature.
     pub crossover_ratio: Option<f64>,
+    /// `log10` of the growth of the lower-surface rate with the coupling for the particles that
+    /// cross by heat, times their share.
+    pub log10_thermal_growth: Option<f64>,
     /// `log10(k beta hbar)` of the mean-field theory, see [`crate::mean_field`]. The reactant
     /// has no coupling, as in the paper.
     pub log10_mean_field: Option<f64>,
@@ -242,8 +255,10 @@ pub struct JoinedRecord {
     pub mean_field_crossover_ratio: Option<f64>,
     /// Why there is no mean-field rate.
     pub mean_field_refusal: Option<String>,
-    /// Frequency above which the modes only make the coupling smaller.
+    /// Frequency above which the modes only make the coupling smaller. Null when they are kept.
     pub fast_modes_from_cm1: Option<f64>,
+    /// Frequencies of the modes above it.
+    pub fast_modes_left_out_cm1: Option<Vec<f64>>,
     /// Their share of the reorganization energy.
     pub fast_mode_share: Option<f64>,
     /// Their factor of the coupling.
@@ -263,10 +278,11 @@ pub struct JoinedErrors {
     pub lower_surface_limit: f64,
     /// Anharmonicity of the reactant on the lower surface.
     pub reactant: f64,
-    /// The formula lets the golden rule grow with the coupling as much as the lower surface.
-    /// This is the change of the rate when the golden rule does not.
+    /// The formula lets the golden rule grow with the coupling. This is the change of the rate
+    /// when it does not.
     pub growth: f64,
-    /// Change of the rate with the line between fast and slow modes.
+    /// Change of the rate with the line between fast and slow modes, or without the fast modes
+    /// when they are kept.
     pub fast_modes: f64,
 }
 
@@ -283,7 +299,7 @@ impl JoinedErrors {
         ])
     }
 
-    fn largest(&self) -> &'static str {
+    fn largest(&self, keep_fast_modes: bool) -> &'static str {
         let parts = [
             (self.formula, "the formula that joins the two limits"),
             (self.golden_rule, "the golden rule"),
@@ -299,7 +315,11 @@ impl JoinedErrors {
             ),
             (
                 self.fast_modes,
-                "the choice of the line between fast and slow modes",
+                if keep_fast_modes {
+                    "the choice to keep the fast modes"
+                } else {
+                    "the choice of the line between fast and slow modes"
+                },
             ),
         ];
         let first = parts[0];
@@ -649,7 +669,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         Ok(join(ln_golden, golden.error.hypot(numerical), lower))
     }
 
-    fn row(&self, temperature: f64, factor: f64) -> JoinedRecord {
+    fn row(&self, temperature: f64, factor: f64, keep_fast_modes: bool) -> JoinedRecord {
         let started = Instant::now();
         let mut row = JoinedRecord {
             temperature_k: temperature,
@@ -657,7 +677,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
             status: "refused",
             ..JoinedRecord::default()
         };
-        if let Err(error) = self.fill(&mut row, factor) {
+        if let Err(error) = self.fill(&mut row, factor, keep_fast_modes) {
             row.refusal = Some(refused(&error));
         } else {
             row.status = "ok";
@@ -666,7 +686,12 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         row
     }
 
-    fn fill(&self, row: &mut JoinedRecord, factor: f64) -> Result<(), SiError> {
+    fn fill(
+        &self,
+        row: &mut JoinedRecord,
+        factor: f64,
+        keep_fast_modes: bool,
+    ) -> Result<(), SiError> {
         let beta = self.beta;
         let reduced = |ln_rate: f64| (ln_rate + ln_certified(beta)) / LN_10;
         let golden = self.golden.as_ref().map_err(SiError::clone)?;
@@ -700,14 +725,25 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
 
         let modes = Modes::at(self.states, &self.crossing)?;
         let coupling = factor * self.unit * self.states.coupling(&self.crossing).energy.abs();
-        let line = modes.line(coupling, beta)?;
-        row.fast_modes_from_cm1 = Some(line / INVERSE_CM);
+        let between = modes.line(coupling, beta)?;
+        let line = if keep_fast_modes {
+            f64::INFINITY
+        } else {
+            row.fast_modes_from_cm1 = Some(between / INVERSE_CM);
+            between
+        };
+        let left_out = modes.above(line).map(|w| w / INVERSE_CM);
+        row.fast_modes_left_out_cm1 = Some(left_out.collect());
         row.fast_mode_share = Some(modes.fast(line));
         row.fast_mode_factor = Some(modes.dressing(line, beta));
 
-        let mut lines = vec![line];
         let highest = modes.highest_frequency();
-        let moved = MOVED_LINES.map(|shift| shift * line);
+        let moved = if keep_fast_modes {
+            vec![between]
+        } else {
+            MOVED_LINES.map(|shift| shift * between).to_vec()
+        };
+        let mut lines = vec![line];
         // A line above all modes is as good as any other one there.
         lines.extend(moved.iter().filter(|moved| line.min(**moved) < highest));
         let mut found: Vec<Result<Joined, SiError>> = lines
@@ -727,9 +763,17 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         row.lower_surface_method = Some(lower.method.name());
         row.barrier_kcal_mol = Some(lower.barrier / beta / KCAL_MOL);
         row.crossover_ratio = Some(lower.crossover_ratio);
+        row.log10_thermal_growth = Some(lower.thermal_growth() / LN_10);
         row.adiabatic_weight = Some(weight);
         for (joined, moved) in moved.into_iter().zip(&lines[1..]) {
             let joined = joined.map_err(|error| {
+                if keep_fast_modes {
+                    return SiError::value(format!(
+                        "whether the fast modes are kept decides whether there is a rate. \
+                         Without those above {:.0} cm^-1 {error}",
+                        moved / INVERSE_CM
+                    ));
+                }
                 SiError::value(format!(
                     "the line between fast and slow modes decides whether there is a rate. It is \
                      at {:.0} cm^-1, and with a line at {:.0} cm^-1 {error}",
@@ -746,7 +790,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
                  {LARGEST_ERROR} the rate would say too little. Its largest part is {}. A smaller \
                  coupling usually has a smaller error, and an exact method for the bath has none of \
                  these. The golden rule of the row is no substitute",
-                errors.largest()
+                errors.largest(keep_fast_modes)
             )));
         }
         row.rate_per_s = Some(exp_certified(ln_rate - ln_certified(AU_TIME_S)));
@@ -780,6 +824,11 @@ impl<S: TwoStates> Reaction<'_, S> {
     }
 }
 
+/// The published formula multiplies the golden rule by the growth of the lower-surface rate with
+/// the coupling `D`. For particles that cross by heat it is about `exp(beta D)`, which is linear
+/// in `D`, while the exact rate has even powers alone. At a weak coupling such a particle is on
+/// the upper surface as often as on the lower one, and the mean of both is `cosh(beta D)`. The
+/// adiabatic share of the rate keeps the growth of the lower surface.
 fn join(ln_golden: f64, golden_error: f64, lower: LowerRate) -> Joined {
     let golden_weight = 1.0 / (1.0 + exp_certified(ln_golden - lower.limit));
     let weight = 1.0 / (1.0 + exp_certified(lower.limit - ln_golden));
@@ -792,18 +841,20 @@ fn join(ln_golden: f64, golden_error: f64, lower: LowerRate) -> Joined {
     } else {
         weight.max(golden_weight)
     };
-    let without_growth = exp_certified(lower.limit - lower.ln_rate);
+    let upper = 1.0 + 0.5 * golden_weight * expm1_certified(-2.0 * lower.thermal_growth());
+    let ln_upper = ln_certified(upper);
+    let without_growth = weight + golden_weight * exp_certified(lower.limit - lower.ln_rate);
     let errors = JoinedErrors {
         formula: formula * (weight / FULL_ERROR_FROM).min(1.0),
         golden_rule: golden_weight * golden_error,
         lower_surface: lower.error,
         lower_surface_limit: limit_weight * lower.limit_error,
         reactant: lower.reactant,
-        growth: ln_certified(weight + golden_weight * without_growth).abs(),
+        growth: (ln_certified(without_growth) - ln_upper).abs(),
         fast_modes: 0.0,
     };
     Joined {
-        ln_rate: lower.ln_rate + ln_certified(weight),
+        ln_rate: lower.ln_rate + ln_certified(weight) + ln_upper,
         weight,
         errors,
         lower,
@@ -817,7 +868,7 @@ fn rows<S: TwoStates + Sync>(
 ) -> Vec<JoinedRecord> {
     let factors = config.coupling_factors.iter();
     factors
-        .map(|factor| reaction.row(temperature, *factor))
+        .map(|factor| reaction.row(temperature, *factor, config.keep_fast_modes))
         .collect()
 }
 
@@ -850,10 +901,15 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     Ok(JoinedReport {
         schema_version: 1,
         command: "any-coupling",
-        validity: VALIDITY,
+        validity: if config.keep_fast_modes {
+            VALIDITY_WITH_FAST_MODES
+        } else {
+            VALIDITY
+        },
         system: config.system.name.clone(),
         model: config.model.kind(),
         modes: model.modes(),
+        keep_fast_modes: config.keep_fast_modes,
         provenance: provenance(),
         states: match &model {
             Model::Diabatic(states) => Some(states.summary()),
@@ -892,12 +948,15 @@ const CSV_COLUMNS: &[&str] = &[
     "error_fast_modes",
     "barrier_kcal_mol",
     "crossover_ratio",
+    "log10_thermal_growth",
     "log10_mean_field",
     "log10_mean_field_coupled_reactant",
     "mean_field_error",
     "mean_field_crossover_ratio",
     "mean_field_refusal",
+    "keep_fast_modes",
     "fast_modes_from_cm1",
+    "fast_modes_left_out_cm1",
     "fast_mode_share",
     "fast_mode_factor",
     "warning",
@@ -913,6 +972,8 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
     for row in &report.results {
         let part = |of: fn(&JoinedErrors) -> f64| optional(row.errors.as_ref().map(of));
         let refusal = row.refusal.as_ref();
+        let left_out = row.fast_modes_left_out_cm1.iter().flatten();
+        let left_out: Vec<String> = left_out.map(|w| optional(Some(*w))).collect();
         let cells: [String; CSV_COLUMNS.len()] = [
             report.system.clone(),
             report.command.to_string(),
@@ -942,12 +1003,15 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             part(|errors| errors.fast_modes),
             optional(row.barrier_kcal_mol),
             optional(row.crossover_ratio),
+            optional(row.log10_thermal_growth),
             optional(row.log10_mean_field),
             optional(row.log10_mean_field_coupled_reactant),
             optional(row.mean_field_error),
             optional(row.mean_field_crossover_ratio),
             row.mean_field_refusal.clone().unwrap_or_default(),
+            report.keep_fast_modes.to_string(),
             optional(row.fast_modes_from_cm1),
+            left_out.join(" "),
             optional(row.fast_mode_share),
             optional(row.fast_mode_factor),
             row.warning.clone().unwrap_or_default(),
@@ -996,6 +1060,7 @@ mod tests {
             limit: 0.0,
             limit_error: 0.3,
             follows_limit,
+            thermal_rise: 0.0,
             crossover_ratio: 0.5,
             barrier: 5.0,
         };
@@ -1011,5 +1076,48 @@ mod tests {
             let largest = weight.max(1.0 - weight);
             assert!((found[1] - 0.3 * largest).abs() < 1e-15, "{found:?}");
         }
+    }
+
+    /// The logarithm of the rate over the golden rule, and the parts of its error.
+    fn joined(ln_golden: f64, rise: f64, thermal_rise: f64) -> (f64, JoinedErrors) {
+        let limit = -3.0;
+        let lower = LowerRate {
+            ln_rate: limit + rise,
+            error: 0.0,
+            reactant: 0.0,
+            method: Method::Limit,
+            limit,
+            limit_error: 0.0,
+            follows_limit: true,
+            thermal_rise,
+            crossover_ratio: 0.5,
+            barrier: 5.0,
+        };
+        let joined = join(ln_golden, 0.0, lower);
+        (joined.ln_rate - ln_golden, joined.errors)
+    }
+
+    #[test]
+    fn heat_puts_a_weakly_coupled_particle_on_both_surfaces() {
+        for rise in [0.0_f64, 0.01, 0.5, 2.0] {
+            let (ratio, errors) = joined(-60.0, rise, rise);
+            let mean = rise.cosh().ln();
+            assert!((ratio - mean).abs() < 1e-13, "{ratio} {mean}");
+            assert!((errors.growth - mean).abs() < 1e-13, "{errors:?}");
+            // Without heat the formula is that of the paper.
+            let (ratio, errors) = joined(-60.0, rise, 0.0);
+            assert!((ratio - rise).abs() < 1e-13, "{ratio} {rise}");
+            assert!((errors.growth - rise).abs() < 1e-13, "{errors:?}");
+        }
+        // The particle crosses with less than the whole growth of the rate.
+        assert_eq!(joined(-60.0, 0.5, 0.8).0, joined(-60.0, 0.5, 0.5).0);
+        assert_eq!(joined(-60.0, -0.1, 0.3).0, joined(-60.0, -0.1, 0.0).0);
+    }
+
+    #[test]
+    fn a_strong_coupling_leaves_the_rate_on_the_lower_surface() {
+        let (ratio, errors) = joined(60.0, 2.0, 2.0);
+        assert!((ratio + 60.0 - (-3.0 + 2.0)).abs() < 1e-13, "{ratio}");
+        assert!(errors.growth < 1e-13);
     }
 }

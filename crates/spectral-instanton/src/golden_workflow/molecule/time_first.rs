@@ -95,7 +95,7 @@ impl ThermalPaths for AtLift<'_> {
         let start = self.start.clone();
         let found = self
             .channel
-            .lifted(self.lift, start, beta, coupling, options, None);
+            .lifted(self.lift, start, beta, coupling, options);
         if let Err(error) = &found {
             self.failed.set(Some(error.clone()));
         }
@@ -505,7 +505,6 @@ impl Channel<'_> {
                 first_pass: error,
                 returned: None,
                 settled: false,
-                apart: false,
                 deviation,
                 lift: Some(points[nearest].lift),
                 wall_unknown: false,

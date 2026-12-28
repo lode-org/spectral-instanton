@@ -26,6 +26,8 @@ const MOST_TIMES: usize = 60_000;
 const MOST_WINDOW_TIMES: usize = 200_000;
 /// Modulus over its value at the start where the first decay ends.
 const DECAYED: f64 = 1e-6;
+/// The same where the function has died out before its first return.
+const DIED_OUT: f64 = 1e-2;
 /// Most times of the search for the end of the first decay.
 const DECAY_TIMES: usize = 2500;
 /// Intervals of the first and of the last sum over the first decay.
@@ -260,6 +262,13 @@ pub(super) struct Windows {
     pub width: f64,
 }
 
+impl Settled {
+    /// Whether the integral does not depend on its end.
+    pub fn is_settled(&self) -> bool {
+        self.spread < SETTLED
+    }
+}
+
 /// The start of a line `s + i t`.
 #[derive(Clone, Copy)]
 struct Start {
@@ -402,9 +411,9 @@ impl Correlation {
         (log.is_finite() && start.converges).then_some(log)
     }
 
-    /// Product time and hopping point, in the coordinates of the surfaces, of the path that the
-    /// integral over the real time belongs to, for a path at `s` behind a singularity.
-    pub fn convergent_path(&self, s: f64) -> Option<(f64, Vec<f64>)> {
+    /// The interval of the time in which the trace converges, for a path at `s` in it or behind a
+    /// singularity.
+    fn convergent_interval(&self, s: f64) -> Option<[f64; 2]> {
         let converges = |s: f64| self.log_start(s).is_some();
         let near = |end: f64| {
             let mut steps = (1..=HALVINGS).map(|k| end + (s - end) * 0.5_f64.powi(k));
@@ -412,7 +421,29 @@ impl Correlation {
         };
         let inside = near(0.0).or_else(|| near(self.beta))?;
         let end = |outside: f64| bisect(inside, outside, converges);
-        let [low, high] = [-self.beta, 2.0 * self.beta].map(end);
+        Some([-self.beta, 2.0 * self.beta].map(end))
+    }
+
+    /// Where `C` is smallest between `low` and `high`, the ends of the interval in which the trace
+    /// converges. Its logarithm is convex there. The stationary point of the action alone can be
+    /// next to an end, where `C` diverges.
+    fn lowest(&self, [mut low, mut high]: [f64; 2]) -> f64 {
+        let log = |s: f64| self.log_start(s).unwrap_or(f64::INFINITY);
+        for _ in 0..2 * HALVINGS {
+            let third = (high - low) / 3.0;
+            if log(low + third) < log(high - third) {
+                high -= third;
+            } else {
+                low += third;
+            }
+        }
+        0.5 * (low + high)
+    }
+
+    /// Product time and hopping point, in the coordinates of the surfaces, of the path that the
+    /// integral over the real time belongs to, for a path at `s` behind a singularity.
+    pub fn convergent_path(&self, s: f64) -> Option<(f64, Vec<f64>)> {
+        let [low, high] = self.convergent_interval(s)?;
         // The slope of the action with `s` is the gap between the surfaces at the hopping point.
         // The logarithm of `C` is convex at every scale of the action, so the gap has one zero.
         let before = |s: f64| self.hop(s).is_ok_and(|hop| self.gap(&hop) > 0.0);
@@ -497,7 +528,7 @@ impl Correlation {
     }
 
     /// Logarithm of the integral of `C(s + i t)` over all `t`, with a molecule that turns
-    /// freely. `None` where the integral depends on its end or has no value above zero.
+    /// freely. `None` where one of the integrals has no value above zero.
     ///
     /// The trace of the rotation falls with the time where the two states have different moments
     /// of inertia. Without it a molecule that both states hold has separate levels and no rate.
@@ -513,7 +544,7 @@ impl Correlation {
         let spread = changes
             .iter()
             .fold(0.0, |most: f64, change| most.max(change.abs()));
-        (spread < SETTLED).then_some(Settled {
+        Some(Settled {
             log: logs[2],
             spread,
         })
@@ -730,6 +761,25 @@ impl Correlation {
         Some(exact_sum_f64(&terms)).filter(|curvature| curvature.is_finite())
     }
 
+    /// Logarithm of the integral of `C(s + i t)` over `t` to the first time where the function has
+    /// died out, for the path at `s`, which can be behind a singularity.
+    ///
+    /// Without a damped vibration the function comes back later. A path crosses once, so its rate
+    /// has no part of what comes after the function has died out. A rise before that belongs to the
+    /// first pass, since a fast vibration can make one while the others still decay. `None` when
+    /// the function does not die out.
+    pub fn log_first_pass(&self, s: f64) -> Option<f64> {
+        let s = self.lowest(self.convergent_interval(s)?);
+        let start = self.start(s)?;
+        let step = 0.1 / start.width;
+        let modulus = |k: usize| self.modulus(s, start, k as f64 * step);
+        let mut last = (1..=5 * DECAY_TIMES).find(|k| modulus(*k) <= DIED_OUT)?;
+        while modulus(last + 1) < modulus(last) && modulus(last) > DECAYED {
+            last += 1;
+        }
+        self.log_integral_to(s, start, last as f64 * step, true)
+    }
+
     /// Logarithm of the integral of `C(s + i t)` over `t`, to the end of the first decay.
     ///
     /// Vibrations that are not damped bring the function back later. A continuous spectrum has
@@ -751,6 +801,12 @@ impl Correlation {
         } else {
             half
         };
+        self.log_integral_to(s, start, end, decayed)
+    }
+
+    /// The integral up to the time `end`, over the second half of which a function that has not
+    /// `decayed` fades out.
+    fn log_integral_to(&self, s: f64, start: Start, end: f64, decayed: bool) -> Option<f64> {
         let first = self.log(s, 0.0);
         let sum = |intervals: usize| {
             let mut phase = 0.0;
@@ -949,11 +1005,12 @@ mod tests {
         let settled = |ratio: f64| {
             let constant = 2.0 * super::super::INVERSE_CM;
             let ratios = vec![ratio; 3];
-            correlation.log_settled(time, &FreeRotation { ratios, constant })
+            let all = correlation.log_settled(time, &FreeRotation { ratios, constant });
+            all.filter(Settled::is_settled)
         };
         assert!(settled(1.0).is_none());
         let all = settled(1.4).unwrap();
-        assert!(all.spread < SETTLED && all.log.is_finite(), "{all:?}");
+        assert!(all.log.is_finite(), "{all:?}");
     }
 
     /// Two coordinates with other frequencies and directions on each surface. The values are

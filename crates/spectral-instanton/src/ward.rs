@@ -21,6 +21,8 @@
 //! field), pass `include_rotations = false` to complete only the three
 //! translation columns.
 
+use rgsafemath_core::blue_norm2;
+
 use crate::error::SiError;
 use crate::linalg;
 use crate::pes::Pes;
@@ -345,7 +347,14 @@ pub fn ward_project_hessian(
     let basis = ward_rigid_basis(x, &vec![0.0; d], masses, true)?;
     let root: Vec<f64> = masses.iter().map(|m| m.sqrt()).collect();
     let mut force: Vec<f64> = gradient.iter().zip(&root).map(|(g, s)| g / s).collect();
+    let given = blue_norm2(&force);
+    // Once more takes out what rounding leaves of a net force above the rest. Without a rest
+    // there is no force.
     linalg::project_out(&basis.u, d, basis.rank, &mut force);
+    linalg::project_out(&basis.u, d, basis.rank, &mut force);
+    if blue_norm2(&force) <= d as f64 * linalg::EPS * given {
+        force.fill(0.0);
+    }
     let internal: Vec<f64> = force.iter().zip(&root).map(|(f, s)| f * s).collect();
     let columns = basis.columns(&internal, masses)?;
     let mut weighted = hessian.to_vec();
@@ -753,6 +762,29 @@ mod tests {
             [t * ux * uy + s * uz, t * uy * uy + c, t * uy * uz - s * ux],
             [t * ux * uz - s * uy, t * uy * uz + s * ux, t * uz * uz + c],
         ]
+    }
+
+    /// All of the force moves the molecule, and rounding leaves a little more.
+    #[test]
+    fn a_net_force_alone_leaves_the_rigid_directions_without_curvature() {
+        let x = [
+            0.0, 0.0, 0.1, 1.4, 0.3, -0.9, -1.5, 0.2, -0.8, 0.4, 2.1, 0.7,
+        ];
+        let masses: Vec<f64> = [15.999, 1.008, 12.011, 1.008]
+            .iter()
+            .flat_map(|mass| [mass * 1822.888; 3])
+            .collect();
+        let force: Vec<f64> = masses
+            .iter()
+            .zip([0.3, -0.7, 0.2].iter().cycle())
+            .map(|(mass, along)| 1e-5 * mass * along)
+            .collect();
+        let hessian: Vec<f64> = (0..144)
+            .map(|cell| if cell % 13 == 0 { 0.3 } else { 0.0 })
+            .collect();
+        let still = ward_project_hessian(&x, &[0.0; 12], &masses, &hessian).unwrap();
+        let pushed = ward_project_hessian(&x, &force, &masses, &hessian).unwrap();
+        assert!(frob_diff(&still, &pushed) < 1e-12);
     }
 
     #[test]

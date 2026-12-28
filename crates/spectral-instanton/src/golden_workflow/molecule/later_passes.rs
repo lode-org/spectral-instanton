@@ -344,20 +344,21 @@ impl Molecule {
     }
 
     /// The row of the grid in place of one without a path that has the wall. The row stays where a
-    /// kind of crossing point has no first pass on the grid.
+    /// kind of crossing point has no first pass on the grid. The second value says whether it was
+    /// replaced.
     pub(super) fn from_the_grid(
         &self,
         row: GoldenRecord,
         grids: &[Option<Result<AllPasses, NoResult>>],
         cost: &Cost,
         coupling: f64,
-    ) -> GoldenRecord {
+    ) -> (GoldenRecord, bool) {
         let usable = |one: &&AllPasses| one.first.is_a_rate();
         let found: Option<Vec<&AllPasses>> = (grids.iter())
             .map(|one| one.as_ref()?.as_ref().ok().filter(usable))
             .collect();
         let Some(found) = found else {
-            return row;
+            return (row, false);
         };
         let counts = self.crossings.kinds.iter().map(|kind| kind.count as f64);
         let counted: Vec<Counted> = (found.iter().zip(counts))
@@ -365,7 +366,7 @@ impl Molecule {
             .collect();
         let all = sum_of_passes(&counted, coupling);
         let Some(rate) = all.grid_first_pass_per_s.filter(|rate| *rate > 0.0) else {
-            return row;
+            return (row, false);
         };
         let later: Option<Vec<&Later>> = found.iter().map(|one| one.later.as_ref().ok()).collect();
         // Without a value for the later passes the error is that of the first one alone.
@@ -390,7 +391,7 @@ impl Molecule {
             channel.product_time_fraction = None;
             channel.harmonic_ratio_to_exact = None;
         }
-        GoldenRecord {
+        let row = GoldenRecord {
             status: "approximate",
             rate_per_s: Some(rate),
             ln_rate: Some(ln_certified(rate)),
@@ -414,7 +415,8 @@ impl Molecule {
             newton_steps: None,
             reach: None,
             ..row
-        }
+        };
+        (row, true)
     }
 }
 

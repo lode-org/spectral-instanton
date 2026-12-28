@@ -23,8 +23,8 @@ use super::bond::{unknown_interference, BondStates, Level, Probability};
 use super::correlation::{without_free_bends, Correlation, QuadraticPath};
 use super::fixed_energy::{
     BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter, log_rate,
-    near_the_lowest_level, reactant_states, require_bound_energy, require_rotation, separate_levels,
-    settles, thermal_density, Cost, Density, EnergyRecord, NoResult,
+    near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
+    separate_levels, settles, thermal_density, Cost, Density, EnergyRecord, NoResult,
     too_close_for_a_path,
 };
 use super::lowest_levels::{LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes};
@@ -2701,16 +2701,6 @@ fn comes_back(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool 
     solved.iter().flatten().flatten().any(Solved::comes_back)
 }
 
-/// Largest return that the rates do not contain and that makes them doubtful.
-fn doubtful_return(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<f64> {
-    let checked = solved.iter().flatten().flatten();
-    checked
-        .filter(|solved| solved.passages.needs_harmonic_check())
-        .filter_map(Solved::returned)
-        .filter(|share| *share > DOUBTFUL_RETURN)
-        .max_by(f64::total_cmp)
-}
-
 fn no_engine() -> SiError {
     SiError::value("the molecule has no engine")
 }
@@ -2734,7 +2724,9 @@ impl Solved {
     /// Whether so much comes back that the first pass is no rate. Its error then says nothing
     /// about the rate.
     fn comes_back(&self) -> bool {
-        self.check.held.is_some() || self.returned().is_some_and(|share| share > DOUBTFUL_RETURN)
+        self.passages.needs_harmonic_check()
+            && (self.check.held.is_some()
+                || self.returned().is_some_and(|share| share > DOUBTFUL_RETURN))
     }
 
     /// Take the overlap of the wave functions where it is more certain than the instanton, which
@@ -3798,8 +3790,9 @@ impl<'a> Channel<'a> {
     fn is_held_beyond_a_bend(&self, cost: &mut Cost) -> bool {
         let modes = self.internal[1].curvatures_and_slopes();
         let is_bent = modes.is_ok_and(|modes| {
-            let (downward, upward): (Vec<_>, Vec<_>) =
-                modes.into_iter().partition(|[curvature, _]| *curvature < 0.0);
+            let (downward, upward): (Vec<_>, Vec<_>) = modes
+                .into_iter()
+                .partition(|[curvature, _]| *curvature < 0.0);
             let is_free = |[curvature, slope]: &[f64; 2]| slope.powi(2) <= (-curvature).powf(1.5);
             !downward.is_empty() && !upward.is_empty() && downward.iter().all(is_free)
         });
@@ -5081,6 +5074,45 @@ mod tests {
         assert!((low.energy_kcal_mol - 3.0 * omega / KCAL_MOL).abs() < 1e-3);
         let warning = between.warning.unwrap();
         assert!(warning.contains("between the levels 3 and 4"), "{warning}");
+    }
+
+    /// The harmonic product at the crossing holds the bond and the real one does not. The overlap has
+    /// the real one, so nothing comes back.
+    #[test]
+    fn a_bond_whose_product_rises_only_next_to_the_crossing_does_not_come_back() {
+        let omega = 2000.0 * INVERSE_CM;
+        let mut open = two_atoms(omega, 2.2, 1.2, 0.05);
+        let [rest, crossing] = [open.minimum[5], open.crossing[5]];
+        let [stiffness, rise] = [0, 1].map(|state| open.crossed[state].hessian[35]);
+        let (slope, energy) = (open.crossed[1].gradient[5], open.crossed[1].energy);
+        let engine = |curve: Box<dyn Fn(f64) -> [f64; 2] + Send>| {
+            let surface: EngineEval = Box::new(move |x: &[f64]| {
+                let apart = [0, 1, 2].map(|k| x[3 + k] - x[k]);
+                let length = blue_norm2(&apart);
+                let [value, force] = curve(length);
+                let pull = apart.map(|part| force * part / length);
+                Ok((value, [pull.map(|part| -part), pull].concat()))
+            });
+            RefCell::new(RgpotGate::new(surface))
+        };
+        let bound = engine(Box::new(move |length| {
+            let step = length - rest;
+            [0.5 * stiffness * step * step, stiffness * step]
+        }));
+        let reach = 0.1;
+        let falling = engine(Box::new(move |length| {
+            let step = length - crossing;
+            let bump = rise * reach * reach * (-0.5 * (step / reach).powi(2)).exp();
+            [
+                energy + slope * step + rise * reach * reach - bump,
+                slope + bump * step / reach.powi(2),
+            ]
+        }));
+        open.engines = Some(Engines::new([bound, falling], 0.0, 0));
+        let row = open.energy_row(4.0 * omega / KCAL_MOL, None, 1e-3 * omega);
+        assert!(row.bond_overlap.is_some());
+        assert!(row.ln_error.is_some(), "{row:?}");
+        assert_eq!(row.status, "ok", "{:?}", row.warning);
     }
 
     /// The program that adds the calls of a row sees those for the curves along the bond.

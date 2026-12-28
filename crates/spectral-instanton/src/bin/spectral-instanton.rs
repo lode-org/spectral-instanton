@@ -42,8 +42,11 @@ enum Command {
     /// For a bath of harmonic modes or diabatic states from a file, with any number of
     /// coordinates, the rate joins the golden rule with the rate on the lower adiabatic
     /// surface. The report has both limits and an estimate of the error that includes the
-    /// theory. A row without one of the limits is refused, as in the inverted regime or with
-    /// less than 2 k_B T of a barrier left.
+    /// theory. A row without one of the limits is refused, as in the inverted regime or without
+    /// a barrier.
+    ///
+    /// Over a barrier below 2 k_B T the rate comes from the probability to pass it. It is
+    /// `approximate` where its error is above 0.5.
     ///
     /// A model with one coordinate has the exact rate beside it. It is a double well, with or without a bias, or a bound state that crosses a repulsive one.
     ///

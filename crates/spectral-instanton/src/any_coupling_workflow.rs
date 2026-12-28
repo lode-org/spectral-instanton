@@ -31,7 +31,9 @@ use crate::workflow::{
 
 /// Statement of the range of the method that every report carries.
 const VALIDITY: &str = "one coordinate, with a barrier left on the lower adiabatic surface; \
-    close to the crossover temperature the rate is up to 30 % too large; rate_error estimates \
+    close to the crossover temperature the rate is up to 30 % too large; over a barrier below \
+    2 k_B T the levels of a reactant leave within a few vibrations, and the rate depends on how \
+    they are counted, which is in rate_error; rate_error estimates \
     the whole error and is no bound, so compare the rate with the exact or the projected rate \
     of the row, and with the golden rule where a biased model has neither";
 

@@ -312,6 +312,34 @@ fn a_bound_reactant_keeps_its_rate_and_a_higher_product_does_not() {
 }
 
 #[test]
+fn two_ends_within_their_bars_share_one_level() {
+    let found = |apart: f64, [lower, upper]: [bool; 2]| {
+        let lower = PathEnd {
+            level_bar_hartree: 3.0e-4,
+            well: lower,
+            ..end(0.010, 0.5)
+        };
+        let upper = PathEnd {
+            well: upper,
+            ..end(0.010 + apart, 1.5)
+        };
+        let level = highest(None, &[checked(Some([lower, upper]), None)]).expect("two ends");
+        assert_eq!(level.energy, upper.level_hartree);
+        (level.bar, level.free_rotations, level.bound)
+    };
+    // A well refuses the cut only where the other end cannot be the higher one.
+    for (wells, bound) in [
+        ([false, true], false),
+        ([true, false], false),
+        ([true, true], true),
+    ] {
+        assert_eq!(found(3.0e-4, wells), (3.0e-4, Some(0.5), bound));
+    }
+    assert_eq!(found(5.0e-4, [false, true]), (1.0e-4, Some(1.5), true));
+    assert_eq!(found(5.0e-4, [true, false]), (1.0e-4, Some(1.5), false));
+}
+
+#[test]
 fn a_level_at_an_end_of_the_path_has_the_wave_there_in_the_bar() {
     let cut = |shift: f64, wave: Option<f64>| {
         let mut row = checked(None, wave);

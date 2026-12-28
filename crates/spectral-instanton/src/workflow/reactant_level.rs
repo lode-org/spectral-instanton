@@ -67,19 +67,27 @@ impl Level {
 }
 
 /// The highest of the known level of the reactants and of both ends of the path. An
-/// end counts against a known level only from what the two are known to. `None` where
-/// a reactant that is known to be bound is the highest.
+/// end counts against a known level only from what the two are known to. Between two
+/// ends that are closer than that, the level is that of both: a rotation then gives only
+/// what it loses at either end, and only two wells make it the level of a well. `None`
+/// where a reactant that is known to be bound is the highest.
 pub(super) fn highest(known: Option<Level>, rows: &[RateRecord]) -> Option<Level> {
     let mut ends = rows.iter().filter_map(|row| row.resonance.as_ref()?.ends);
     let Some([one, other]) = ends.next() else {
         return known.filter(|known| !known.bound);
     };
-    let end = if one.level_hartree > other.level_hartree {
-        one
+    let (upper, lower) = if one.level_hartree > other.level_hartree {
+        (one, other)
     } else {
-        other
+        (other, one)
     };
-    let end = Level::of_end(&end);
+    let mut end = Level::of_end(&upper);
+    let open = upper.level_bar_hartree + lower.level_bar_hartree;
+    if upper.level_hartree - lower.level_hartree <= open {
+        end.bar = end.bar.max(lower.level_bar_hartree);
+        end.free_rotations = Some(upper.free_rotations.min(lower.free_rotations));
+        end.bound = upper.well && lower.well;
+    }
     match known {
         Some(known) if end.energy <= known.energy + known.bar + end.bar => {
             (!known.bound).then_some(known)

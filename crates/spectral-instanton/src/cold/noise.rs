@@ -242,6 +242,9 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             allowed: size * asked.unwrap_or_else(crate::hill::action_tolerance) / share,
             target,
         };
+        if asked.is_none() && found.allowed >= size {
+            return Ok(false);
+        }
         if asked.is_none() || !(target <= LARGEST_TARGET) {
             known.times += 1;
             if known.times == PATIENCE {
@@ -395,6 +398,27 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
         assert!(noisy.gradients < 10_000, "{}", noisy.gradients);
+    }
+
+    /// Noise that its own target allows refuses no certified search.
+    #[test]
+    fn a_strict_search_names_only_noise_above_what_it_allows() {
+        let strict = || ColdOptions {
+            certify: CertifyOptions {
+                strict: true,
+                ..CertifyOptions::default()
+            },
+            ..ColdOptions::default()
+        };
+        for size in [1.0e-16, 1.0e-14, 1.0e-13, 1.0e-12, 1.0e-11] {
+            match rate(&mut NoisyForces::new(size, 1), 150.0, strict()) {
+                Err(SiError::ForceNoise { noise, allowed, .. }) => {
+                    assert!(allowed < noise, "{size:e}: {allowed:e} {noise:e}");
+                }
+                Ok(rate) => assert_eq!(rate.force_noise, None, "{size:e}"),
+                Err(_) => {}
+            }
+        }
     }
 
     /// A bend that noise of the forces leaves in a linear molecule is no

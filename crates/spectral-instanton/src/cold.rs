@@ -12974,7 +12974,8 @@ fn finish_with_hill<P: Pes>(
     // badly, so the two halves do not meet there.
     let crossed = kicks.times(map, omega)?;
     // A reflection matches in the middle, and is not used with a kick.
-    if !crossed.is_empty() && (!quarter || kicks.any(true)) {
+    let beside_a_jump = !crossed.is_empty() && (!quarter || kicks.any(true));
+    if beside_a_jump {
         let clear = |n: f64| {
             (crossed.iter())
                 .map(|tau| (tau / half * coarse as f64 - n).abs())
@@ -13102,7 +13103,22 @@ fn finish_with_hill<P: Pes>(
             };
             Ok((dirichlet, neumann))
         };
-    let (dirichlet, neumann) = zero_modes(coeff, &local.eval.path, tau_star)?;
+    // There the surface gives the acceleration, for one gradient.
+    let pushed = |pes: &mut NodeHessians<'_, P>, coeff: &[f64]| -> Result<Vec<f64>, SiError> {
+        let phi = map.forward(omega * tau_star)?;
+        let x = cosine_series(coeff, k_count, d, map, phi, 0);
+        let slope = (pes.try_evaluate(&x, 1, d, 1)?.gradient)
+            .filter(|slope| slope.len() == d && slope.iter().all(|g| g.is_finite()))
+            .ok_or_else(|| SiError::runtime("the surface gave no finite gradient on the orbit"))?;
+        let acceleration: Vec<f64> = slope.iter().zip(masses).map(|(g, m)| g / m).collect();
+        Ok(to_basis(&acceleration))
+    };
+    let mut pushes = 0;
+    let (mut dirichlet, neumann) = zero_modes(coeff, &local.eval.path, tau_star)?;
+    if beside_a_jump {
+        dirichlet.psi_dot = pushed(pes, coeff)?;
+        pushes += 1;
+    }
     let problem = SectorProblem {
         beta,
         masses,
@@ -13123,6 +13139,11 @@ fn finish_with_hill<P: Pes>(
     // The problem of the orbit, matched at `tau` in place of `τ*`.
     let matched_at = |tau: f64| -> Result<SectorProblem<'_, _>, SiError> {
         let (x, vel, acc) = orbit_motion(coeff, k_count, d, map, omega, tau)?;
+        let psi_dot = if tau == tau_star {
+            problem.dirichlet.psi_dot.clone()
+        } else {
+            to_basis(&acc)
+        };
         Ok(SectorProblem {
             beta,
             masses,
@@ -13134,7 +13155,7 @@ fn finish_with_hill<P: Pes>(
             omega_max,
             dirichlet: SectorModes {
                 psi: to_basis(&vel),
-                psi_dot: to_basis(&acc),
+                psi_dot,
                 ..problem.dirichlet.clone()
             },
             neumann: SectorModes {
@@ -13409,7 +13430,11 @@ fn finish_with_hill<P: Pes>(
             // The corner of the other path is a little beside this one. Matched
             // here too, it changes the measured error by a share of order h.
             let match_at = corner.unwrap_or(tau_star);
-            let (dirichlet, neumann) = zero_modes(&before, &path, match_at)?;
+            let (mut dirichlet, neumann) = zero_modes(&before, &path, match_at)?;
+            if beside_a_jump && corner.is_none() {
+                dirichlet.psi_dot = pushed(&mut *pes, &before)?;
+                pushes += 1;
+            }
             let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
             let log_rot_before = match rotor {
                 Some(transition) => {
@@ -13480,7 +13505,7 @@ fn finish_with_hill<P: Pes>(
     }) {
         let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
         if let Some(mut orbit) = moved {
-            orbit.forces += kicks.calls.forces;
+            orbit.forces += kicks.calls.forces + pushes;
             // The wrapper above is rebuilt on the surface underneath, so a
             // corrected orbit does not nest another NodeHessians.
             return finish_with_hill(
@@ -13616,7 +13641,8 @@ fn finish_with_hill<P: Pes>(
             .ok_or_else(|| SiError::runtime("the symmetry verification force count overflowed"))?,
         None => orbit_forces,
     } + node_gradients
-        + kicks.calls.forces;
+        + kicks.calls.forces
+        + pushes;
     let rate = ColdRate {
         log_kappa,
         bar,

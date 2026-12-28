@@ -6562,9 +6562,9 @@ enum SectorMatch<'r> {
 ///
 /// Both are taken on one grid of `panels` steps a half period, without
 /// extrapolation: the error of the step is almost the same for the two and
-/// cancels from the difference. `kicks` are those of `from` and of `to`. Where the common `τ*` of the two is no node of
+/// cancels from the difference. Where the common `τ*` of the two is no node of
 /// it, each side of `τ*` has a step length of its own, as in
-/// [`sector_ratio_at_corner`].
+/// [`sector_ratio_at_corner`]. `kicks` are those of `from` and of `to`.
 pub(crate) fn sector_ratio_change<X, Y, P>(
     from: &SectorProblem<'_, X>,
     to: &SectorProblem<'_, Y>,

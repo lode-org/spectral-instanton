@@ -2083,9 +2083,9 @@ impl Jump {
     }
 }
 
-/// Look for a jump of the force where the fluctuations of `orbit` reach. The
-/// rate does not rest on the geometries that this asks for, so a surface that
-/// fails there leaves it as it is.
+/// Look for a jump of the force where the fluctuations of `orbit` reach, beyond
+/// the `kicks` that its determinant holds. The rate does not rest on the
+/// geometries that this asks for, so a surface that fails there leaves it as it is.
 fn jump_of_the_force<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -2093,11 +2093,12 @@ fn jump_of_the_force<P: Pes>(
     orbit: &Orbit,
     products: u64,
     saddle: &mut Option<Vec<f64>>,
+    kicks: &[crate::ForceKick],
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) -> (Jump, SurfaceSnapshot) {
     let budget = (FORCE_JUMP_SHARE * products as f64) as u64;
     let (found, calls) =
-        crate::force_jump::ln_kappa_force_jump(pes, system, beta, orbit, budget, saddle);
+        crate::force_jump::ln_kappa_force_jump(pes, system, beta, orbit, budget, saddle, kicks);
     let mut after = monitor(pes);
     let found = match after.failure.take() {
         Some(reason) => Err(SiError::runtime(reason)),
@@ -2110,6 +2111,11 @@ fn jump_of_the_force<P: Pes>(
         products: calls.products,
     };
     (jump, after)
+}
+
+/// The jumps that the determinant of `rate` holds.
+fn kicks_of(rate: Option<&ColdRate>) -> &[crate::ForceKick] {
+    rate.and_then(|rate| rate.kicks.as_deref()).unwrap_or(&[])
 }
 
 /// Add the calls of the search for a jump to those of the orbit's rate.
@@ -2598,6 +2604,7 @@ fn run_rows<P: Pes>(
                         orbit,
                         hvps,
                         &mut saddle_hessian,
+                        kicks_of(solved.as_ref()),
                         &mut monitor,
                     );
                     gradients = gradients.map(|asked| asked + jump.forces);
@@ -2750,6 +2757,7 @@ fn run_rows<P: Pes>(
                             &orbit,
                             hvps,
                             &mut saddle_hessian,
+                            kicks_of(cold.as_deref().map(|rate| &**rate)),
                             &mut monitor,
                         );
                         if let Some(rate) = cold {
@@ -2978,8 +2986,17 @@ fn integrate_bend<P: Pes>(
                 if let Some(orbit) = &bend.bent_orbit {
                     let beta = 1.0 / (KB_DEFAULT * kelvin);
                     let hvps = bend.gaussian.hvps;
-                    (jump, _) =
-                        jump_of_the_force(pes, system, beta, orbit, hvps, saddle_hessian, monitor);
+                    let kicks = kicks_of(Some(&bend.gaussian));
+                    (jump, _) = jump_of_the_force(
+                        pes,
+                        system,
+                        beta,
+                        orbit,
+                        hvps,
+                        saddle_hessian,
+                        kicks,
+                        monitor,
+                    );
                     count_jump(&mut bend.gaussian, &jump);
                     bend.forces += jump.forces;
                     bend.hvps += jump.products;

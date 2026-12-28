@@ -65,6 +65,13 @@ fn first_order(jump: f64, square: f64, speed: f64, beta: f64) -> f64 {
     kicked.min(stayed)
 }
 
+/// Upper estimate of `|δ ln κ|` from the kick of a crossing, both ways.
+fn most(crossing: &Crossing, masses: &[f64], beta: f64) -> f64 {
+    let (size, normal) = across(&crossing.jump);
+    let speed = dot(&normal, &crossing.velocity).abs();
+    2.0 * first_order(size, free_square(masses, beta, &normal), speed, beta)
+}
+
 /// Length of `jump` and its unit normal.
 fn across(jump: &[f64]) -> (f64, Vec<f64>) {
     let size = dot(jump, jump).sqrt();
@@ -179,11 +186,20 @@ impl Kicks {
         }
     }
 
-    pub fn taken(&self) -> Vec<ForceKick> {
-        (self.found.iter().filter(|found| found.taken))
-            .map(|found| ForceKick {
-                phi: found.crossing.phi,
-                jump: found.crossing.jump.clone(),
+    pub fn len(&self) -> usize {
+        self.found.len()
+    }
+
+    /// Every crossing with the change of `ln κ` by its kick, where `changes` has
+    /// it, and an upper estimate otherwise.
+    pub fn measured(&self, changes: &[Option<f64>], masses: &[f64], beta: f64) -> Vec<ForceKick> {
+        (self.found.iter().enumerate())
+            .map(|(at, Found { crossing, taken })| ForceKick {
+                phi: crossing.phi,
+                jump: crossing.jump.clone(),
+                taken: *taken,
+                change: (changes.get(at).copied().flatten())
+                    .unwrap_or_else(|| most(crossing, masses, beta)),
             })
             .collect()
     }
@@ -196,8 +212,9 @@ impl Kicks {
     }
 
     /// The kicks on the path of `coeff`, in the order of their times: those that
-    /// are taken, or with `all` every one. `to_basis` weights a Cartesian
-    /// vector with the square roots of the masses and projects it.
+    /// are taken. The crossing `but` is there if it is not taken, and the other
+    /// way round. `to_basis` weights a Cartesian vector with the square roots of
+    /// the masses and projects it.
     pub fn on(
         &self,
         coeff: &[f64],
@@ -205,12 +222,15 @@ impl Kicks {
         map: ChirpMap,
         omega: f64,
         masses: &[f64],
-        all: bool,
+        but: Option<usize>,
         to_basis: impl Fn(&[f64]) -> Vec<f64>,
     ) -> Result<Vec<Kick>, SiError> {
         let d = masses.len();
         let mut kicks = Vec::new();
-        for found in self.found.iter().filter(|found| all || found.taken) {
+        for (at, found) in self.found.iter().enumerate() {
+            if found.taken == (but == Some(at)) {
+                continue;
+            }
             let Crossing { at, jump, .. } = &found.crossing;
             let mut phi = found.crossing.phi;
             let origin = dot(jump, at);
@@ -240,18 +260,6 @@ impl Kicks {
         }
         kicks.sort_by(|a, b| a.tau.total_cmp(&b.tau));
         Ok(kicks)
-    }
-
-    /// Upper estimate of `|δ ln κ|` from the kicks that are left out, both ways.
-    pub fn most_left_out(&self, masses: &[f64], beta: f64) -> f64 {
-        (self.found.iter().filter(|found| !found.taken))
-            .map(|found| {
-                let (size, normal) = across(&found.crossing.jump);
-                let speed = dot(&normal, &found.crossing.velocity).abs();
-                let square = free_square(masses, beta, &normal);
-                2.0 * first_order(size, square, speed, beta)
-            })
-            .sum()
     }
 
     /// Add the kicks that are taken to the mass-weighted second variation

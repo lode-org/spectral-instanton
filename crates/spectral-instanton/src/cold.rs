@@ -746,6 +746,13 @@ pub struct ForceKick {
     /// Jump of the gradient, of the side the orbit enters less that of the side
     /// it leaves as `phi` grows. It lies along the normal of the crease.
     pub jump: Vec<f64>,
+    /// Whether `log_det` holds the kick. It leaves one out where the orbit turns
+    /// round so close to the crease that the harmonic fluctuations do not
+    /// describe it, or where the determinant of the route takes none.
+    pub taken: bool,
+    /// Size of the change of `ln κ` by both passes of the crossing. It is
+    /// measured where the route can take kicks, and an upper estimate otherwise.
+    pub change: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -783,17 +790,13 @@ pub struct ColdRate {
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
     /// a rate read from a checkpoint.
     pub force_noise: Option<ForceNoise>,
-    /// Jumps of the force that `log_det` holds as kicks of the linearized
-    /// motion, in the first half of the period. The second half has the same
-    /// ones, mirrored. `None` for a rate from a checkpoint, which does not
-    /// store them.
+    /// Jumps of the force on the orbit, as kicks of the linearized motion, in
+    /// the first half of the period. The second half has the same ones, mirrored.
+    /// `None` for a rate from a checkpoint, which does not store them.
     pub kicks: Option<Vec<ForceKick>>,
-    /// Change of `ln κ` by the kicks that `log_det` does not hold, because the
-    /// orbit turns round so close to the crease that the harmonic fluctuations
-    /// do not describe them, or because the determinant of this route takes none.
-    /// The change is measured where the route can take them, and an upper
-    /// estimate of it otherwise. `bar` holds all of it. `None` where no kick is
-    /// left out, and for a rate from a checkpoint.
+    /// Sum of the changes of `ln κ` by the `kicks` that `log_det` does not hold.
+    /// `bar` holds all of it. `None` where no kick is left out, and for a rate
+    /// from a checkpoint.
     pub kicks_left_out: Option<f64>,
     /// Error that the distance of the point from the orbit leaves in `ln κ`,
     /// or the tolerance where that is larger. It is measured with the last
@@ -12681,10 +12684,11 @@ fn finish_with_hill<P: Pes>(
             precise: strict,
         })
     };
-    let kicks_on =
-        |coeff: &[f64], all: bool| kicks.on(coeff, k_count, map, omega, masses, all, to_basis);
-    let kicks_here = kicks_on(coeff, false)?;
-    let mut kicks_left_out = None;
+    let kicks_on = |coeff: &[f64], but: Option<usize>| {
+        kicks.on(coeff, k_count, map, omega, masses, but, to_basis)
+    };
+    let kicks_here = kicks_on(coeff, None)?;
+    let mut kick_changes = Vec::new();
     // A corner of the curvature at which the determinant was matched.
     let mut corner = None;
     let panel_determinant = |pes: &mut NodeHessians<'_, dyn Pes>,
@@ -12834,20 +12838,17 @@ fn finish_with_hill<P: Pes>(
                     } else {
                         removed?
                     };
-                    if kicks.any(false) {
-                        let other = kicks_on(coeff, true).and_then(|all| {
+                    for but in 0..kicks.len() {
+                        let other = kicks_on(coeff, Some(but)).and_then(|kicks| {
                             sector_det::sector_ratio_with_kicks(
                                 &problem,
                                 &mut *pes,
                                 tol,
                                 sector_options,
-                                &all,
+                                &kicks,
                             )
                         });
-                        kicks_left_out = Some(match other {
-                            Ok(other) => (other.raw - det.raw).abs(),
-                            Err(_) => kicks.most_left_out(masses, beta),
-                        });
+                        kick_changes.push(other.ok().map(|other| (other.raw - det.raw).abs()));
                     }
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
@@ -13020,7 +13021,7 @@ fn finish_with_hill<P: Pes>(
                     pes,
                     panels,
                     sector_options,
-                    [&kicks_here, &kicks_on(&before, false)?],
+                    [&kicks_here, &kicks_on(&before, None)?],
                 )?
             };
             (orbit_error(change + rest, correction.distance())?, products)
@@ -13160,8 +13161,10 @@ fn finish_with_hill<P: Pes>(
     };
     // The value steps by this much where the orbit starts to take the kick, and
     // the bars on both sides of the step have to meet. It refuses no rate.
+    let force_kicks = kicks.measured(&kick_changes, masses, beta);
+    let left_out = force_kicks.iter().filter(|kick| !kick.taken);
     let kicks_left_out =
-        kicks_left_out.or_else(|| (kicks.any(false)).then(|| kicks.most_left_out(masses, beta)));
+        (left_out.clone().count() > 0).then(|| left_out.map(|kick| kick.change).sum::<f64>());
     let bar = bar + kicks_left_out.unwrap_or(0.0);
     let hvps = saddle
         .products
@@ -13189,7 +13192,7 @@ fn finish_with_hill<P: Pes>(
         det_bar: split.det_bar,
         continuum_estimate,
         product_change,
-        kicks: Some(kicks.taken()),
+        kicks: Some(force_kicks),
         kicks_left_out,
         energy_bar,
         force_noise: *force_noise,
@@ -25956,9 +25959,11 @@ pub(crate) mod tests {
             let rate = cold_ln_kappa(&mut surface, &system, ratio * opacity)?;
             let error = rate.log_kappa - exact;
             assert!(error.abs() <= rate.bar, "{ratio}: {error:e} {:e}", rate.bar);
-            assert_eq!(rate.kicks.as_ref().map(Vec::len), Some(kicks), "{ratio}");
             let taken = kicks > 0;
-            assert_eq!(rate.kicks_left_out.is_some(), !taken, "{ratio}");
+            let found = rate.kicks.as_deref().unwrap_or(&[]);
+            assert_eq!(found.len(), 1, "{ratio}");
+            assert_eq!(found[0].taken, taken, "{ratio}");
+            assert_eq!(rate.kicks_left_out, (!taken).then_some(found[0].change));
             assert!(rate.bar >= rate.kicks_left_out.unwrap_or(0.0));
             if let Some((_, before, bar)) = last.filter(|(before, ..)| *before != taken) {
                 steps += 1;
@@ -26051,6 +26056,7 @@ pub(crate) mod tests {
         );
         let kicks = rate.kicks.unwrap_or_default();
         assert_eq!(kicks.len(), 1);
+        assert!(kicks[0].taken);
         let across = dot(&kicks[0].jump, &TurnedJump::AXES[1]);
         assert!(across.abs() < 1e-6 * dot(&kicks[0].jump, &TurnedJump::AXES[0]).abs());
         Ok(())

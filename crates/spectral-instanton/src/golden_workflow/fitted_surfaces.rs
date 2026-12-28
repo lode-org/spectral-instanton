@@ -64,6 +64,8 @@ const AGAIN: f64 = 1.4;
 /// Pairs of draws that choose a geometry, and those of the error.
 const PAIRS: usize = 8;
 const FINAL_PAIRS: usize = 16;
+/// Final draws that may be without the contour: one in sixteen of both draws of each pair.
+const FINAL_LOST: usize = 2 * FINAL_PAIRS / 16;
 /// Largest number of gradients for one temperature.
 const MOST_GRADIENTS: usize = 60;
 /// Gradients on each surface, besides those at the minimum, that a rate needs.
@@ -1204,7 +1206,7 @@ impl FittedSurfaces {
                     followed = Some(paths.integral.followed.clone());
                     let again = self.draws(&paths, FINAL_PAIRS, beta, coupling);
                     let done =
-                        same && again.spread() < AGAIN * SPREAD && again.lost() <= FINAL_PAIRS / 8;
+                        same && again.spread() < AGAIN * SPREAD && again.lost() <= FINAL_LOST;
                     if done && held.is_none() {
                         held = Some(n);
                     }
@@ -1223,7 +1225,7 @@ impl FittedSurfaces {
                             integral: paths.integral,
                             spread,
                             miss: self.miss(),
-                            contour_is_lost: again.lost() > FINAL_PAIRS / 8,
+                            contour_is_lost: again.lost() > FINAL_LOST,
                         }));
                     }
                 }

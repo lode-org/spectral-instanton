@@ -71,6 +71,18 @@ use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 /// temperature where the orbit splits. The Gaussian rate diverges there.
 pub(crate) const NEAR_SPLIT: &str = "the temperature is too close to";
 
+/// Start of every refusal of an integral over the bend that was begun and could
+/// not be finished. The bend can then move the rate by any amount.
+pub(crate) const UNFINISHED: &str = "the bend integral was not finished";
+/// Where a ray stops in units of the bend at which its ring ends. Close to that
+/// end the prefactor diverges, as the fourth root of the distance.
+const SHORT_OF_END: f64 = 0.95;
+/// Largest share of the integral over the bend that may lie beyond its end.
+const LARGEST_REST: f64 = 0.02;
+/// How often the rays may be shortened. Once is enough where every ray and both
+/// rings end at about the same bend.
+const ATTEMPTS: usize = 10;
+
 /// Rigid motions of a free nonlinear molecule.
 pub(crate) const RIGID: usize = 6;
 /// Vectors of the block inverse iteration for the modes nearest zero, in
@@ -1332,6 +1344,77 @@ impl Held {
     }
 }
 
+/// Why the rings could not be followed along a ray.
+#[derive(Debug)]
+enum Stop {
+    /// The relaxed ring ends at a finite bend: its unstable mode goes to zero
+    /// there, and it merges with a minimum. Beyond it a search finds no ring or
+    /// that minimum, whose index is 0. `at` is where this was seen.
+    Lost {
+        at: f64,
+        error: SiError,
+    },
+    Error(SiError),
+}
+
+impl From<SiError> for Stop {
+    fn from(error: SiError) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl From<Stop> for SiError {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Lost { error, .. } | Stop::Error(error) => error,
+        }
+    }
+}
+
+impl Stop {
+    /// The same stop with its amplitude on a ring of another number of beads.
+    fn scaled(self, scale: f64) -> Self {
+        match self {
+            Self::Lost { at, error } => Self::Lost {
+                at: at * scale,
+                error,
+            },
+            stop => stop,
+        }
+    }
+
+    /// The same stop, as that of an integral that was begun.
+    fn begun(self) -> Self {
+        match self {
+            Self::Error(error) => Self::Error(SiError::runtime(format!("{UNFINISHED}: {error}"))),
+            lost => lost,
+        }
+    }
+
+    /// The last stop of all attempts.
+    fn unfinished(self) -> Self {
+        match self {
+            Self::Lost { error, .. } => Self::Error(error).begun(),
+            error => error,
+        }
+    }
+}
+
+/// `attempt` with the largest bend that its rays may reach. Where a ring ends
+/// before that, the next attempt stops short of its end.
+fn within_reach<T>(mut attempt: impl FnMut(f64) -> Result<T, Stop>) -> Result<T, SiError> {
+    let mut reach = f64::INFINITY;
+    for _ in 0..ATTEMPTS {
+        match attempt(reach) {
+            Err(Stop::Lost { at, .. }) if at > 0.0 && at <= reach => reach = SHORT_OF_END * at,
+            other => return other.map_err(|stop| stop.unfinished().into()),
+        }
+    }
+    Err(SiError::runtime(format!(
+        "{UNFINISHED}: the relaxed ring ends again at every smaller amplitude, down to {reach:.1}"
+    )))
+}
+
 struct Ray<'r, 'p, P: Pes> {
     ring: &'r mut Ring<'p, P>,
     frame: &'r Frame,
@@ -1369,24 +1452,39 @@ impl<P: Pes> NaturalBranch for Ray<'_, '_, P> {
 }
 
 impl<P: Pes> Ray<'_, '_, P> {
-    fn follow(&mut self, from: Held, r: f64) -> Result<Held, SiError> {
+    fn follow(&mut self, from: Held, r: f64) -> Result<Held, Stop> {
         let at = from.trail[from.trail.len() - 1].0;
         let options = NaturalOptions::default().with_min_step(1e-3);
         match continue_natural(self, from, at, &[r], &options) {
             Ok(path) => Ok(path.point),
-            Err(ContinuationError::Branch(error)) => Err(error),
-            Err(error) => Err(SiError::runtime(format!(
-                "the bend was lost at amplitude {at:.3}: {error}"
-            ))),
+            Err(ContinuationError::Branch(error)) => Err(error.into()),
+            Err(error) => {
+                let last = match &error {
+                    ContinuationError::Stalled { at, .. } => *at,
+                    _ => at,
+                };
+                Err(Stop::Lost {
+                    at: last,
+                    error: SiError::runtime(format!(
+                        "the bend was lost at amplitude {at:.3}: {error}"
+                    )),
+                })
+            }
         }
     }
 
     /// Logarithm of the integrand over its value at the straight ring,
     /// without the factor `r`.
-    fn log_weight(&mut self, held: &Held) -> Result<f64, SiError> {
+    fn log_weight(&mut self, held: &Held) -> Result<f64, Stop> {
         let weight = self.ring.weight(held.ring(), self.frame, true)?;
-        weight.require_index_one()?;
-        Ok(weight.over(&self.frame.centre))
+        match weight.require_index_one() {
+            Ok(()) => Ok(weight.over(&self.frame.centre)),
+            Err(error) if weight.index == (0, 0) => Err(Stop::Lost {
+                at: held.trail[held.trail.len() - 1].0,
+                error,
+            }),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// `ln ∫₀^R r exp(W) dr`, which is `ln ∫/2π` when averaged over the
@@ -1395,7 +1493,7 @@ impl<P: Pes> Ray<'_, '_, P> {
         &mut self,
         radius: f64,
         orders: [usize; N],
-    ) -> Result<[f64; N], SiError> {
+    ) -> Result<[f64; N], Stop> {
         let mut nodes = Vec::new();
         for (which, &order) in orders.iter().enumerate() {
             let rule = gauss_jacobi_rule(order, 0.0, 1.0)?;
@@ -1410,14 +1508,14 @@ impl<P: Pes> Ray<'_, '_, P> {
         let mut held = Held::start(self.frame);
         let mut sums = [0.0; N];
         for (r, w, which) in nodes {
-            held = self.follow(held, r)?;
-            sums[which] += w * self.log_weight(&held)?.exp();
+            held = self.follow(held, r).map_err(Stop::begun)?;
+            sums[which] += w * self.log_weight(&held).map_err(Stop::begun)?.exp();
         }
         Ok(sums.map(f64::ln))
     }
 
     /// [`end_of`] the integrand on this ray.
-    fn end(&mut self, fall: f64) -> Result<End, SiError> {
+    fn end(&mut self, fall: f64, reach: f64) -> Result<End, Stop> {
         let across: Vec<f64> = self
             .frame
             .plane
@@ -1428,11 +1526,12 @@ impl<P: Pes> Ray<'_, '_, P> {
         // The factor from the far end of the ray before can lead the first step to
         // another ring.
         self.ring.kept = None;
-        end_of(Held::start(self.frame), unit, fall, |from, r| {
+        end_of(Held::start(self.frame), unit, fall, reach, |from, r| {
             let held = self.follow(from.clone(), r)?;
             let here = r.ln() + self.log_weight(&held)?;
             Ok((held, here))
         })
+        .map_err(Stop::begun)
     }
 }
 
@@ -1445,6 +1544,19 @@ struct End {
 }
 
 impl End {
+    /// Refuses an `integral`, as a logarithm, that leaves too much beyond the end.
+    fn require_small(&self, integral: f64) -> Result<(), SiError> {
+        let share = (self.beyond - integral).exp();
+        if share <= LARGEST_REST {
+            return Ok(());
+        }
+        Err(SiError::runtime(format!(
+            "{UNFINISHED}: the relaxed ring ends at amplitude {:.1}, and up to {share:.2} of the integral \
+             lies beyond",
+            self.radius
+        )))
+    }
+
     /// The larger of the two radii, with a tail that covers both rays. The
     /// tail of the shorter ray is even smaller at the larger radius.
     fn slower(self, other: Self) -> Self {
@@ -1460,21 +1572,35 @@ impl End {
 ///
 /// `value` gives the logarithm of the integrand at a radius, starting from the
 /// state at a smaller one. The first steps are `unit` long.
+///
+/// The integral stops at `reach` where the integrand has not fallen so far.
+/// Shortly beyond, the ring merges with a minimum. The highest pass between
+/// reactants and products can't vanish in this way, so another ring is that pass
+/// from there on, with an action that is not below. What is left out is then
+/// below the integrand at `reach` over its mean decay up to there, because the
+/// logarithm falls ever faster. It counts twice: the prefactor rises once more
+/// where the unstable mode goes to zero, as the fourth root of the distance.
 fn end_of<S>(
     start: S,
     unit: f64,
     fall: f64,
-    mut value: impl FnMut(&S, f64) -> Result<(S, f64), SiError>,
-) -> Result<End, SiError> {
+    reach: f64,
+    mut value: impl FnMut(&S, f64) -> Result<(S, f64), Stop>,
+) -> Result<End, Stop> {
     let mut step = unit;
     let mut top = f64::NEG_INFINITY;
+    let mut top_at = 0.0;
     // The last radius inside, and the first one found outside.
     let mut inside = (0.0, f64::NEG_INFINITY, start);
     let mut outside = None;
     for _ in 0..200 {
-        let next = outside.map_or(inside.0 + step, |outside: f64| 0.5 * (inside.0 + outside));
+        let next = outside.map_or((inside.0 + step).min(reach), |outside: f64| {
+            0.5 * (inside.0 + outside)
+        });
         let (state, here) = value(&inside.2, next)?;
-        top = top.max(here);
+        if here > top {
+            (top, top_at) = (here, next);
+        }
         let beyond = top - fall - here;
         if beyond > 0.0 {
             outside = Some(next);
@@ -1485,12 +1611,28 @@ fn end_of<S>(
             let decay = (inside.1 - here) / (next - inside.0);
             if !(decay > 0.0) {
                 return Err(SiError::runtime(
-                    "the bend integral has no end: the integrand rises again where it should have fallen",
-                ));
+                    "the integrand rises again where it should have fallen",
+                )
+                .into());
             }
             return Ok(End {
                 radius: next,
                 beyond: here - decay.ln(),
+            });
+        }
+        if beyond <= 0.0 && next == reach {
+            let mean = (top - here) / (reach - top_at);
+            let last = (inside.1 - here) / (reach - inside.0);
+            if !(mean > 0.0 && last >= (1.0 - 1e-9) * mean) {
+                return Err(SiError::runtime(format!(
+                    "the relaxed ring ends at amplitude {reach:.1}, \
+                     where the integrand does not fall ever faster"
+                ))
+                .into());
+            }
+            return Ok(End {
+                radius: reach,
+                beyond: here + (2.0 / mean).ln(),
             });
         }
         if beyond <= 0.0 {
@@ -1498,9 +1640,7 @@ fn end_of<S>(
             step = (1.3 * step).min(2.0 * unit);
         }
     }
-    Err(SiError::runtime(
-        "the bend integral has no end: the action does not confine the bend",
-    ))
+    Err(SiError::runtime("the action does not confine the bend").into())
 }
 
 /// Bend directions with respect to the threefold axis: `3φ = angle + offset`.
@@ -1551,7 +1691,7 @@ fn bent_ring<P: Pes>(
     along: [f64; 2],
     radius: f64,
     soft: f64,
-) -> Result<Vec<f64>, SiError> {
+) -> Result<Vec<f64>, Stop> {
     let mut ray = Ray {
         ring,
         frame,
@@ -1578,16 +1718,14 @@ fn bent_ring<P: Pes>(
             let start = held.predict(root);
             let bent = ring.release(frame, start)?;
             if !(ring.gradient(&bent)?.0 < frame.centre.action) {
-                return Err(SiError::runtime(
-                    "the bent orbit does not lie below the straight one",
-                ));
+                return Err(
+                    SiError::runtime("the bent orbit does not lie below the straight one").into(),
+                );
             }
             return Ok(bent);
         }
     }
-    Err(SiError::runtime(
-        "the straight orbit has index 3 but no bent orbit was found",
-    ))
+    Err(SiError::runtime("the straight orbit has index 3 but no bent orbit was found").into())
 }
 
 fn require_molecule(system: &ColdSystem<'_>) -> Result<(), SiError> {
@@ -1712,7 +1850,7 @@ pub(crate) fn shift_at_rest<P: Pes>(
             frame: &frame,
             direction,
         };
-        let end = ray.end(REST_FALL)?;
+        let end = ray.end(REST_FALL, f64::INFINITY)?;
         let [first, second] = ray.integrate(end.radius, REST_ORDERS)?;
         coarse += first.exp();
         sum += second.exp();
@@ -1826,121 +1964,36 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     let straight = Straight::solve(pes, system, beta)?;
     let n = straight.beads(beta, settings);
 
-    let mut ring = Ring::new(pes, system, beta, n);
-    let (y, coarse_eigenvalue, plane) = straight_ring(&mut ring, &straight.orbit)?;
-    let frame = ring.frame(y, plane)?;
-    let mut end = Ray {
-        ring: &mut ring,
-        frame: &frame,
-        direction: [1.0, 0.0],
-    }
-    .end(settings.fall)?;
-
-    let offset = threefold_offset(&mut ring, &frame, end.radius)?;
-    // The integrand falls fastest and slowest where `cos 3φ` is 1 and -1.
-    for angle in [0.0, PI] {
-        end = end.slower(
-            Ray {
-                ring: &mut ring,
-                frame: &frame,
-                direction: direction(angle, offset),
-            }
-            .end(settings.fall)?,
-        );
-    }
-    let radius = end.radius;
-
-    let angles = gauss_jacobi_rule(settings.angular, -0.5, -0.5)?;
-    let mut sum = 0.0;
-    for (x, w) in angles.nodes.iter().zip(&angles.weights) {
-        let [value] = Ray {
-            ring: &mut ring,
-            frame: &frame,
-            direction: direction(x.acos(), offset),
-        }
-        .integrate(radius, [settings.radial[1]])?;
-        sum += w * value.exp() / PI;
-    }
-    let coarse = sum.ln();
-    // The rule of order one has its node at a right angle.
-    let middle = direction(0.5 * PI, offset);
-    let [low, high] = Ray {
-        ring: &mut ring,
-        frame: &frame,
-        direction: middle,
-    }
-    .integrate(radius, settings.radial)?;
-
-    let tilted: Vec<f64> = frame
-        .plane
-        .chunks_exact(2 * ring.d)
-        .enumerate()
-        .flat_map(|(j, bead)| {
-            let scale = 1.0 + 0.5 * (PI * (j as f64 + 0.5) / n as f64).cos();
-            bead.iter().map(move |v| scale * v)
-        })
-        .collect();
-    let other = ring.frame(frame.y.clone(), tilted)?;
-    let [tilted_low] = Ray {
-        ring: &mut ring,
-        frame: &other,
-        direction: middle,
-    }
-    .integrate(radius, [settings.radial[0]])?;
-    let coordinate = tilted_low + other.centre.over(&frame.centre) - low;
-
-    // The orbit of index 1 on the coarse ring.
-    let bent = if straight.index() == 1 {
-        None
-    } else {
-        let along = direction(PI, offset);
-        Some(bent_ring(
-            &mut ring,
-            &frame,
-            along,
-            radius,
-            coarse_eigenvalue,
-        )?)
-    };
-    let stationary = bent.as_deref().unwrap_or(&frame.y);
-    let coarse_gaussian = ring.gaussian_integral(&frame, stationary)?;
-    let seed = bent.as_ref().map(|y| cosines_of(&ring, y));
-    let (mut forces, mut hvps, mut noise) = (ring.forces, ring.hvps, ring.noise);
-
-    let mut fine = Ring::new(pes, system, beta, 2 * n);
-    let (y, soft_eigenvalue, plane) = straight_ring(&mut fine, &straight.orbit)?;
-    if (soft_eigenvalue > 0.0) != (straight.index() == 1) {
-        return Err(SiError::runtime(format!(
-            "{NEAR_SPLIT} the split to tell the index of the straight orbit"
-        )));
-    }
-    // Turn the pair of the fine ring onto that of the coarse one.
-    let onto = refine(&frame.plane, n, 2 * fine.d);
-    let plane = combine(&plane, 2, &polar(&gram(&plane, 2, &onto, 2)), 2);
-    let fine_frame = fine.frame(y, plane)?;
-    let [fine_low] = Ray {
-        ring: &mut fine,
-        frame: &fine_frame,
-        direction: middle,
-    }
-    .integrate(radius * 2.0_f64.sqrt(), [settings.radial[0]])?;
-    let stationary = match &bent {
-        None => fine_frame.y.clone(),
-        Some(y) => {
-            let shift: Vec<f64> = y.iter().zip(&frame.y).map(|(a, b)| a - b).collect();
-            let start = fine_frame
-                .y
-                .iter()
-                .zip(refine(&shift, n, fine.d))
-                .map(|(a, b)| a + b)
-                .collect();
-            fine.release(&fine_frame, start)?
-        }
-    };
-    let fine_gaussian = fine.gaussian_integral(&fine_frame, &stationary)?;
-    noise += fine.noise;
-    forces += fine.forces + straight.forces;
-    hvps += fine.hvps + straight.hvps;
+    let mut spent = [straight.forces, straight.hvps];
+    let (sums, fine) = within_reach(|reach| {
+        let mut ring = Ring::new(pes, system, beta, n);
+        let sums = coarse_sums(&mut ring, &straight, settings, reach);
+        spent = [spent[0] + ring.forces, spent[1] + ring.hvps];
+        let noise = ring.noise;
+        let sums = sums?;
+        let mut ring = Ring::new(pes, system, beta, 2 * n);
+        let fine = fine_sums(&mut ring, &straight, settings, &sums);
+        spent = [spent[0] + ring.forces, spent[1] + ring.hvps];
+        let noise = noise + ring.noise;
+        Ok((sums, FineSums { noise, ..fine? }))
+    })?;
+    let CoarseSums {
+        end,
+        coarse,
+        low,
+        high,
+        coordinate,
+        gaussian: coarse_gaussian,
+        seed,
+        ..
+    } = sums;
+    let FineSums {
+        low: fine_low,
+        gaussian: fine_gaussian,
+        soft_eigenvalue,
+        noise,
+    } = fine;
+    let [mut forces, mut hvps] = spent;
 
     let straight_index = straight.index();
     let (path, beta_c) = (straight.orbit, straight.beta_c);
@@ -2011,6 +2064,178 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     })
 }
 
+/// Integrals over the bend on the coarse ring of [`bend_integrated_rate`], as
+/// logarithms over the integrand at the straight ring.
+struct CoarseSums {
+    frame: Frame,
+    end: End,
+    /// Direction between two bent orbits.
+    middle: [f64; 2],
+    /// Over all directions, with the larger radial rule.
+    coarse: f64,
+    /// Along `middle`, with both radial rules.
+    low: f64,
+    high: f64,
+    /// Change under other bend coordinates.
+    coordinate: f64,
+    /// The bent orbit, where the straight one has index 3, and its cosines.
+    bent: Option<Vec<f64>>,
+    seed: Option<(Vec<f64>, usize)>,
+    gaussian: f64,
+}
+
+/// The rays end at the bend `reach` at most.
+fn coarse_sums<P: Pes>(
+    ring: &mut Ring<'_, P>,
+    straight: &Straight,
+    settings: &BendSettings,
+    reach: f64,
+) -> Result<CoarseSums, Stop> {
+    let n = ring.n;
+    let (y, eigenvalue, plane) = straight_ring(ring, &straight.orbit)?;
+    let frame = ring.frame(y, plane)?;
+    let mut end = Ray {
+        ring,
+        frame: &frame,
+        direction: [1.0, 0.0],
+    }
+    .end(settings.fall, reach)?;
+
+    let offset = threefold_offset(ring, &frame, end.radius).map_err(Stop::begun)?;
+    // The integrand falls fastest and slowest where `cos 3φ` is 1 and -1.
+    for angle in [0.0, PI] {
+        end = end.slower(
+            Ray {
+                ring,
+                frame: &frame,
+                direction: direction(angle, offset),
+            }
+            .end(settings.fall, reach)?,
+        );
+    }
+    let radius = end.radius;
+
+    let angles = gauss_jacobi_rule(settings.angular, -0.5, -0.5).map_err(SiError::from)?;
+    let mut sum = 0.0;
+    for (x, w) in angles.nodes.iter().zip(&angles.weights) {
+        let [value] = Ray {
+            ring,
+            frame: &frame,
+            direction: direction(x.acos(), offset),
+        }
+        .integrate(radius, [settings.radial[1]])?;
+        sum += w * value.exp() / PI;
+    }
+    let coarse = sum.ln();
+    end.require_small(coarse)?;
+    // The rule of order one has its node at a right angle.
+    let middle = direction(0.5 * PI, offset);
+    let [low, high] = Ray {
+        ring,
+        frame: &frame,
+        direction: middle,
+    }
+    .integrate(radius, settings.radial)?;
+
+    let tilted: Vec<f64> = frame
+        .plane
+        .chunks_exact(2 * ring.d)
+        .enumerate()
+        .flat_map(|(j, bead)| {
+            let scale = 1.0 + 0.5 * (PI * (j as f64 + 0.5) / n as f64).cos();
+            bead.iter().map(move |v| scale * v)
+        })
+        .collect();
+    let other = ring.frame(frame.y.clone(), tilted)?;
+    let [tilted_low] = Ray {
+        ring,
+        frame: &other,
+        direction: middle,
+    }
+    .integrate(radius, [settings.radial[0]])?;
+    let coordinate = tilted_low + other.centre.over(&frame.centre) - low;
+
+    // The orbit of index 1 on the coarse ring.
+    let bent = if straight.index() == 1 {
+        None
+    } else {
+        let along = direction(PI, offset);
+        Some(bent_ring(ring, &frame, along, radius, eigenvalue).map_err(Stop::begun)?)
+    };
+    let gaussian = ring.gaussian_integral(&frame, bent.as_deref().unwrap_or(&frame.y))?;
+    let seed = bent.as_ref().map(|y| cosines_of(ring, y));
+    Ok(CoarseSums {
+        frame,
+        end,
+        middle,
+        coarse,
+        low,
+        high,
+        coordinate,
+        bent,
+        seed,
+        gaussian,
+    })
+}
+
+/// What [`bend_integrated_rate`] takes from the ring with twice the beads.
+struct FineSums {
+    /// As in [`CoarseSums`].
+    low: f64,
+    gaussian: f64,
+    soft_eigenvalue: f64,
+    noise: f64,
+}
+
+fn fine_sums<P: Pes>(
+    fine: &mut Ring<'_, P>,
+    straight: &Straight,
+    settings: &BendSettings,
+    sums: &CoarseSums,
+) -> Result<FineSums, Stop> {
+    let (n, frame) = (fine.n / 2, &sums.frame);
+    let (y, soft_eigenvalue, plane) = straight_ring(fine, &straight.orbit)?;
+    if (soft_eigenvalue > 0.0) != (straight.index() == 1) {
+        return Err(SiError::runtime(format!(
+            "{NEAR_SPLIT} the split to tell the index of the straight orbit"
+        ))
+        .into());
+    }
+    // Turn the pair of the fine ring onto that of the coarse one.
+    let onto = refine(&frame.plane, n, 2 * fine.d);
+    let plane = combine(&plane, 2, &polar(&gram(&plane, 2, &onto, 2)), 2);
+    let fine_frame = fine.frame(y, plane)?;
+    // The same bend has a norm that is larger by this on twice the beads.
+    let longer = 2.0_f64.sqrt();
+    let [low] = Ray {
+        ring: fine,
+        frame: &fine_frame,
+        direction: sums.middle,
+    }
+    .integrate(sums.end.radius * longer, [settings.radial[0]])
+    .map_err(|stop| stop.scaled(1.0 / longer))?;
+    let stationary = match &sums.bent {
+        None => fine_frame.y.clone(),
+        Some(y) => {
+            let shift: Vec<f64> = y.iter().zip(&frame.y).map(|(a, b)| a - b).collect();
+            let start = fine_frame
+                .y
+                .iter()
+                .zip(refine(&shift, n, fine.d))
+                .map(|(a, b)| a + b)
+                .collect();
+            fine.release(&fine_frame, start)
+                .map_err(|error| Stop::from(error).begun())?
+        }
+    };
+    Ok(FineSums {
+        low,
+        gaussian: fine.gaussian_integral(&fine_frame, &stationary)?,
+        soft_eigenvalue,
+        noise: 0.0,
+    })
+}
+
 /// The straight orbit at `beta` with the rate integrated over the bend on it.
 ///
 /// The rate is that of the coarse ring along the direction between the bent
@@ -2029,20 +2254,30 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
     let mut ring = Ring::new(pes, system, beta, straight.beads(beta, settings));
     let (y, eigenvalue, plane) = straight_ring(&mut ring, &straight.orbit)?;
     let frame = ring.frame(y, plane)?;
-    let end = Ray {
-        ring: &mut ring,
-        frame: &frame,
-        direction: [1.0, 0.0],
-    }
-    .end(settings.fall)?;
-    let offset = threefold_offset(&mut ring, &frame, end.radius)?;
-    let mut middle = Ray {
-        ring: &mut ring,
-        frame: &frame,
-        direction: direction(0.5 * PI, offset),
-    };
-    let radius = end.slower(middle.end(settings.fall)?).radius;
-    let [integral] = middle.integrate(radius, [settings.radial[0]])?;
+    let (offset, radius, integral, left) = within_reach(|reach| {
+        let end = Ray {
+            ring: &mut ring,
+            frame: &frame,
+            direction: [1.0, 0.0],
+        }
+        .end(settings.fall, reach)?;
+        let offset = threefold_offset(&mut ring, &frame, end.radius).map_err(Stop::begun)?;
+        let mut middle = Ray {
+            ring: &mut ring,
+            frame: &frame,
+            direction: direction(0.5 * PI, offset),
+        };
+        let end = end.slower(middle.end(settings.fall, reach)?);
+        let [integral] = middle.integrate(end.radius, [settings.radial[0]])?;
+        end.require_small(integral)?;
+        // An integral that ends as it should has no bar here for what it leaves.
+        let left = if end.radius == reach {
+            (end.beyond - integral).exp()
+        } else {
+            0.0
+        };
+        Ok((offset, end.radius, integral, left))
+    })?;
     let (gaussian, bar) = match straight.rate {
         Ok(rate) => {
             let about = ring.gaussian_integral(&frame, &frame.y)?;
@@ -2071,7 +2306,7 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
         system,
         [beta, straight.beta_c],
         &straight.orbit,
-        [gaussian + integral, bar],
+        [gaussian + integral, bar + left],
     )
 }
 
@@ -2081,7 +2316,7 @@ fn threefold_offset<P: Pes>(
     ring: &mut Ring<'_, P>,
     frame: &Frame,
     radius: f64,
-) -> Result<f64, SiError> {
+) -> Result<f64, Stop> {
     let mut harmonic = [0.0; 2];
     for third in 0..3 {
         let angle = 2.0 * PI * f64::from(third) / 3.0;
@@ -2352,13 +2587,74 @@ mod tests {
         let log = |r: f64| r.ln() - r.powi(8);
         let top = log(0.125_f64.powf(0.125));
         for unit in [0.01, 0.3, 0.45, 0.8] {
-            let end = end_of((), unit, 10.0, |(), r| Ok(((), log(r)))).expect("the integrand ends");
+            let end = end_of((), unit, 10.0, f64::INFINITY, |(), r| Ok(((), log(r))))
+                .expect("the integrand ends");
             let fall = top - log(end.radius);
             assert!((8.9..=11.1).contains(&fall), "{unit}: {fall}");
             let excess = end.beyond - log_integral(log, end.radius);
             assert!((0.0..10.0_f64.ln()).contains(&excess), "{unit}: {excess}");
         }
-        assert!(end_of((), 0.3, 10.0, |(), r| Ok(((), r.ln()))).is_err());
+        assert!(end_of((), 0.3, 10.0, f64::INFINITY, |(), r| Ok(((), r.ln()))).is_err());
+    }
+
+    /// A ring that ends before the integrand has fallen: the bar holds what is left,
+    /// also with a last rise where the ring ends.
+    #[test]
+    fn the_rest_beyond_the_end_of_a_ring_is_bounded() {
+        for (last, wall) in [(1.45, 0.3), (1.2, 0.3), (1.0, 3.0)] {
+            let log = |r: f64| r.ln() - wall * r.powi(8);
+            let edge = |r: f64| log(r) - 0.25 * (1.0 - r / last).ln();
+            let end = within_reach(|reach| {
+                end_of((), 0.2, 30.0, reach, |(), r| {
+                    if r < last {
+                        return Ok(((), log(r)));
+                    }
+                    Err(Stop::Lost {
+                        at: r,
+                        error: SiError::runtime("no ring"),
+                    })
+                })
+            })
+            .expect("an end");
+            assert!(end.radius < last && end.radius > 0.8 * last, "{end:?}");
+            let steps = 100_000;
+            let step = (last - end.radius) / f64::from(steps);
+            let rest: f64 = (0..steps)
+                .map(|i| step * edge(end.radius + step * (f64::from(i) + 0.5)).exp())
+                .sum();
+            assert!(end.beyond > rest.ln(), "{last} {wall}: {end:?} {rest}");
+        }
+    }
+
+    /// The bar can't hold a large rest, and a flat integrand gives no bound.
+    #[test]
+    fn a_ring_that_ends_too_early_leaves_the_integral_refused() {
+        let lost = |at: f64| Stop::Lost {
+            at,
+            error: SiError::runtime("no ring"),
+        };
+        let found = |last: f64, log: fn(f64) -> f64| {
+            within_reach(|reach| {
+                let end = end_of((), 0.05, 10.0, reach, |(), r| {
+                    if r < last {
+                        Ok(((), log(r)))
+                    } else {
+                        Err(lost(r))
+                    }
+                })
+                .map_err(Stop::begun)?;
+                Ok(end.require_small(0.0)?)
+            })
+        };
+        for (last, log) in [
+            (0.9, (|r| r.ln() - r * r) as fn(f64) -> f64),
+            (2.0, |r| r.ln()),
+        ] {
+            let error = found(last, log).expect_err("too much is left").to_string();
+            assert!(error.starts_with(UNFINISHED), "{error}");
+        }
+        let error = within_reach(|_| Err::<(), _>(lost(0.0))).expect_err("no ring at all");
+        assert!(error.to_string().contains("no ring"), "{error}");
     }
 
     /// Without a fall there is no tail estimate, and the other ray must not hide that.
@@ -2370,7 +2666,9 @@ mod tests {
             r if r < 3.5 => -9.2,
             _ => -50.0,
         };
-        let error = end_of((), 1.0, 10.0, |(), r| Ok(((), log(r)))).expect_err("no tail");
+        let error =
+            end_of((), 1.0, 10.0, f64::INFINITY, |(), r| Ok(((), log(r)))).expect_err("no tail");
+        let error = SiError::from(error);
         assert!(error.to_string().contains("rises again"), "{error}");
     }
 
@@ -2380,7 +2678,8 @@ mod tests {
         let ray = |wall: f64| move |r: f64| r.ln() - wall * r.powi(8);
         let ends = [3.0, 0.3].map(|wall| {
             let log = ray(wall);
-            end_of((), 0.2, 10.0, |(), r| Ok(((), log(r)))).expect("the integrand ends")
+            end_of((), 0.2, 10.0, f64::INFINITY, |(), r| Ok(((), log(r))))
+                .expect("the integrand ends")
         });
         assert!(ends[0].radius < 0.8 * ends[1].radius);
         for end in [ends[0].slower(ends[1]), ends[1].slower(ends[0])] {
@@ -2561,7 +2860,7 @@ mod tests {
         };
         let mut pass = || {
             let before = ray.ring.forces;
-            let end = ray.end(10.0).expect("end");
+            let end = ray.end(10.0, f64::INFINITY).expect("end");
             let between = ray.ring.forces;
             let [value] = ray.integrate(end.radius, [8]).expect("integral");
             let calls = [between - before, ray.ring.forces - between];

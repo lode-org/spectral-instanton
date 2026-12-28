@@ -476,8 +476,8 @@ fn apply(
     let warning = match (energies.below, path) {
         (_, true) if soft > 0.0 => Some(format!(
             "a mode across the path turns soft beside the barrier, as a bend that becomes a \
-             rotation does. That reflects a part of the wave, which this rate leaves out, so it can \
-             be too high{in_bar}"
+             rotation does. Such a mode is far from harmonic on the barrier too, and this rate has \
+             only a part of that{in_bar}"
         )),
         (true, false) => Some(format!(
             "{below}. A level of a well close to it can still raise or lower ln kappa by up to \

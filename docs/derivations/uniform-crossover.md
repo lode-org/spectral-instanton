@@ -627,10 +627,11 @@ of the harmonic value and the mean of the potential over all orientations, with 
 change between them. Where a mode falls below three quarters of its last frequency, its
 zero-point energy makes a well of its own. One curve has no coupling to the excited
 states of that mode, which weakens this well. The value leaves such a well out, and the
-bar has the changes with half of it and with all of it. The coupling also reflects a part
-of the wave into states of the mode that have no energy to leave. No single curve has
-that, so the bar has 0.4 more, a little above the largest loss in models with an exact
-rate.
+bar has the changes with half of it and with all of it. A mode that softens there is far
+from harmonic on the barrier too, and the integral over it takes only a part of that. The
+bar has 0.4 more for it, a little above the largest error in models with an exact rate.
+The error is as large in models where no reactant is slow, so the wave beside the barrier
+is not its reason.
 
 Two species meet with every angular momentum \(l\), and \(l(l+1)B\) with \(B=1/2I\)
 along the path is part of \(V\). The energy \(E\) of all of them starts at the level.

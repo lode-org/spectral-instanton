@@ -9,10 +9,10 @@ use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
     surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
-    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, FORCE_JUMP_SHARE, FORCE_NOISE,
-    REFUSED_TOO, UNCERTAIN,
+    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
+    FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
-use crate::bend::NEAR_SPLIT;
+use crate::bend::{NEAR_SPLIT, UNFINISHED};
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
@@ -864,6 +864,29 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         *bar += products;
     }
     forget_bar(row);
+    if row.status == "ok" && unfinished(config, row).is_some() {
+        row.status = BEND_UNFINISHED;
+    }
+}
+
+/// Why the integral over the soft mode of the row was begun and has no end.
+fn unfinished<'a>(config: &WorkflowConfig, row: &'a RateRecord) -> Option<&'a str> {
+    soft_refusal(config, row).filter(|why| why.contains(UNFINISHED) || why.contains(NEAR_SPLIT))
+}
+
+/// Why the integral over the soft mode of the row was refused.
+fn soft_refusal<'a>(config: &WorkflowConfig, row: &'a RateRecord) -> Option<&'a str> {
+    let refusal = if config.internal_rotation.is_some() {
+        (row.internal_rotation.as_ref()).and_then(|turn| turn.refusal.as_deref())
+    } else {
+        (row.bend.as_ref()).and_then(|bend| bend.refusal.as_deref())
+    };
+    // The refusal of an integral in place of the plain rate stands behind that
+    // of the plain rate.
+    refusal.or_else(|| {
+        let (_, reason) = row.plain_refusal.as_ref()?.reason.split_once(REFUSED_TOO)?;
+        Some(reason)
+    })
 }
 
 /// What the soft modes at the saddle add to the bar of a uniform rate.
@@ -907,10 +930,14 @@ fn charge_soft_modes(row: &mut RateRecord) {
 /// have taken off too much, and then it reaches back up to the rate without it.
 /// Where the row has the orbit for it, the first correction in `ħ` along the path
 /// is added: shallow wells make that the largest error.
+///
+/// Where the integral over a soft mode was begun and has no end, that is the cause.
+/// The status then names it, and the warning has both.
 fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     let Some(missing) = missing_error(row) else {
         return;
     };
+    let unfinished = unfinished(config, row).map(str::to_string);
     let uniform = row.uniform.as_ref();
     let at_saddle = uniform.and_then(|own| own.at_saddle.clone().or(own.soft_modes.clone()));
     let harmonic = row.unsettled.as_ref().map(|best| best.ln_kappa);
@@ -939,10 +966,20 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
         None => "It has no bar either".to_string(),
     };
     let uncertain = format!("this rate is uncertain: {missing}. {bar}");
-    let warnings: Vec<String> = [uncertain].into_iter().chain(kept).collect();
+    let mut warnings: Vec<String> = [uncertain].into_iter().chain(kept).collect();
+    let named = |reason: &String| warnings.iter().any(|warning| warning.contains(reason));
+    if let Some(reason) = unfinished.as_ref().filter(|reason| !named(reason)) {
+        warnings.push(format!(
+            "the integral over the soft mode was begun and refused: {reason}"
+        ));
+    }
     row.warning = Some(warnings.join(". "));
     if row.status == "ok" {
-        row.status = UNCERTAIN;
+        row.status = if unfinished.is_some() {
+            BEND_UNFINISHED
+        } else {
+            UNCERTAIN
+        };
     }
 }
 
@@ -1224,7 +1261,7 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
         ),
         _ => format!(
             "a soft bend would not show: the integral over its potential at the saddle {missing}. \
-             Where the bend is soft this rate is too high, and the bar does not contain that"
+             Where the bend is soft this rate can be too high or too low by more than the bar"
         ),
     })
 }
@@ -1282,21 +1319,12 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     if let Some(Err(_)) = part {
         return None;
     }
-    let (mode, wanted, refusal) = if config.internal_rotation.is_some() {
-        let turn = row.internal_rotation.as_ref();
-        let refusal = turn.and_then(|turn| turn.refusal.as_deref());
-        ("internal rotation", true, refusal)
+    let (mode, wanted) = if config.internal_rotation.is_some() {
+        ("internal rotation", true)
     } else {
-        let bend = row.bend.as_ref();
-        let refusal = bend.and_then(|bend| bend.refusal.as_deref());
-        ("bend of the orbit", integrates_bend(config), refusal)
+        ("bend of the orbit", integrates_bend(config))
     };
-    // The refusal of an integral in place of the plain rate stands behind that
-    // of the plain rate.
-    let refusal = refusal.or_else(|| {
-        let (_, reason) = row.plain_refusal.as_ref()?.reason.split_once(REFUSED_TOO)?;
-        Some(reason)
-    });
+    let refusal = soft_refusal(config, row);
     if let Some(reason) = refusal.filter(|reason| reason.contains(NEAR_SPLIT)) {
         let colder = if config.internal_rotation.is_some() && config.route == RateRoute::Uniform {
             ". Below that temperature use route = \"chirped\", which integrates over the rotation there"
@@ -1323,14 +1351,14 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
         return Some(format!(
             "the bar contains what the modes softer than the barrier do at the saddle, {size:.2}. A \
              {mode} that is softer than that would not show: the rate integrated over it {missing}. \
-             This rate is then too high, without limit towards the temperature where the orbit \
-             splits"
+             This rate can then be too high or too low by more than the bar. Towards the \
+             temperature where the orbit splits it grows without limit"
         ));
     }
     Some(format!(
         "a soft {mode} would not show: the rate integrated over it {missing}. Where it is soft \
-         this rate is too high, without limit towards the temperature where the orbit splits, and \
-         the bar does not contain that"
+         this rate can be too high or too low by more than the bar. Towards the temperature where \
+         the orbit splits it grows without limit"
     ))
 }
 
@@ -1943,6 +1971,27 @@ pub(super) mod tests {
         assert_eq!(seen(&refused), (UNCERTAIN, 4.0, Some(4.5)));
         assert!(refused.warning.expect("a warning").contains("two paths"));
 
+        // The status names the cause, and the warning says what each would have said.
+        for (soft_modes, formula) in [
+            (None, Formula::Plain),
+            (Some(Err("too soft".to_string())), Formula::Uniform),
+        ] {
+            let reason = format!("{UNFINISHED}: the ring was lost");
+            let mut both = alone(4.5, "no orbits", Ok(0.25));
+            both.bend = Some(BendSummary::refused(reason.clone()));
+            if let (Some(uniform), Some(_)) = (&mut both.uniform, &soft_modes) {
+                uniform.ln_kappa = Some(4.5);
+                both.recommended = Some(best(formula, 4.5));
+                uniform.soft_modes = soft_modes;
+            }
+            settle(&config, &mut both);
+            settle_counts(&config, &mut both, 0.0);
+            assert_eq!(seen(&both), (BEND_UNFINISHED, 4.5, Some(4.75)));
+            let warning = both.warning.expect("a warning");
+            assert!(warning.contains("this rate is uncertain"), "{warning}");
+            assert_eq!(warning.matches(&reason).count(), 1, "{warning}");
+        }
+
         for (soft_modes, status, bar) in [
             (Ok(0.5), "ok", 0.6),
             (Err("too soft".to_string()), UNCERTAIN, 2.25),
@@ -2081,7 +2130,19 @@ pub(super) mod tests {
         let refused = with(Some(BendSummary::refused("no path".to_string())), None);
         let text = warning("", &refused).expect("refused");
         assert!(text.contains("was refused: no path"), "{text}");
+        assert!(text.contains("too high or too low"), "{text}");
         assert!(warning("", &row(80.0, 78.0)).is_none());
+
+        // A row is not ok where the integral was begun and has no end. One that
+        // does not apply to the molecule says nothing about the bend.
+        let unfinished = format!("{UNFINISHED}: the ring was lost");
+        for (reason, status) in [(&unfinished[..], BEND_UNFINISHED), ("no path", "ok")] {
+            let mut row = with(Some(BendSummary::refused(reason.to_string())), None);
+            row.recommended = Some(best(Formula::Plain, 78.0));
+            settle(&config(""), &mut row);
+            assert_eq!(row.status, status);
+            assert!(row.warning.expect("a warning").contains(reason));
+        }
 
         // No plain orbit: the uniform rate tells the side of the crossover.
         let mut lost = with(None, None);
@@ -2231,7 +2292,9 @@ pub(super) mod tests {
         let (own, total, _, warning) = settled(Ok(0.7), Formula::Plain, 0.7, None);
         near(own, 0.1);
         near(total, 0.8);
-        assert!(warning.expect("a bend").contains("does not contain that"));
+        assert!(
+            (warning.expect("a bend")).contains("can be too high or too low by more than the bar")
+        );
         // A rate with the integral over the bend keeps it.
         for formula in [Formula::Uniform, Formula::UniformBendIntegrated] {
             let (own, total, _, _) = settled(Ok(0.7), formula, 1.2, Some(0.05));

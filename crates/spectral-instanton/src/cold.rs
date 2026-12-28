@@ -7956,7 +7956,7 @@ fn observed_rate<P: Pes>(
     if let Some(noise) = orbit.force_noise {
         accuracy.target = noise.target;
     }
-    let orbit = with_own_rotor(pes, system, beta, options, orbit)?;
+    let orbit = with_own_rotor(pes, system, beta, options, accuracy, orbit)?;
     let tol = accuracy.share();
     let mut sector_options = sector_options;
     if options.estimate.fairgrieve_jepson {
@@ -7994,6 +7994,7 @@ fn with_own_rotor<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
+    accuracy: Accuracy,
     orbit: ColdOrbit,
 ) -> Result<ColdOrbit, SiError> {
     let other = match &orbit.rotor {
@@ -8018,7 +8019,7 @@ fn with_own_rotor<P: Pes>(
         orbit.point.k_count,
         orbit.point.map,
         beta,
-        options.accuracy()?,
+        accuracy,
         SEEDED_RETRIES,
         ColdRotors::Any,
     )?;
@@ -8029,6 +8030,7 @@ fn with_own_rotor<P: Pes>(
     Ok(ColdOrbit {
         forces: total(orbit.forces, own.forces)?,
         hvps: total(orbit.hvps, own.hvps)?,
+        force_noise: orbit.force_noise,
         ..own
     })
 }

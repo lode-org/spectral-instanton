@@ -116,7 +116,7 @@ These are the rates $\log_{10}(k \beta \hbar)$ on the lower surface for bath S3 
 |                   1.3 |              -1.923 |    -1.083 |
 |                   4.2 |              -1.031 |    -0.301 |
 
-The error then has the whole change of the rate against that without the fast modes, in =fast_modes=. More rows are refused for it: with all modes neither row of this table has a joined rate. A refused row still has =log10_lower_surface= where that is known. For the baths of the two sections below, 3 of 254 exact rates are outside the error bars with this key, and none without it. The rate is up to 2.8 times too large with it, and up to 2.1 times without.
+The error then has the whole change of the rate against that without the fast modes, in =fast_modes=. More rows are refused for it: with all modes neither row of this table has a joined rate. A refused row still has =log10_lower_surface= where that is known. For the baths of the two sections below, 5 of 310 exact rates are outside the error bars with this key, and none of 317 without it. The rate is up to 2.5 times too large with it, and up to 2.3 times without.
 
 ** The error
 =log10_error= is an estimate of the whole error, and no bound. =errors= has its parts, which add up in squares:

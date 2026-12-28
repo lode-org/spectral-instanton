@@ -333,6 +333,7 @@ A test library serves both baths as two states of potlibc, a molecule of seven a
 |                     3 | -2.46 |  0.20 | -2.42 |             0.013 |
 
 *A weakly bound reactant has no rate.* For the surface =mch-wl= all rows from 300 to 2000 K are refused, at 0.01 to 2 times its coupling. The atom is bound so weakly that its valley ends within the thermal width of a vibration of 85 cm^{-1}. The smooth state of the reactant then has no usable minimum. The surface has a rate with the golden-rule command only.
+
 ** Refused rows
 A row has no rate when one of the limits is missing or the error is too large. =refusal_reason= has the reason with its numbers, and what gives a rate instead:
 

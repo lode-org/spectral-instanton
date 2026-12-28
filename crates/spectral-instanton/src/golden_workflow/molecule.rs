@@ -1419,8 +1419,8 @@ impl Molecule {
                 let (lowest, at_crossing, crossed) =
                     lowest_crossing(&states, &crossing.symbols, given, &masses)?;
                 let zero = well.energy;
-                let first_calls = force_calls(&reactant.1)? + force_calls(&product.1)?;
                 let noise = EngineNoise::measure(&states, &bottom, &at_crossing);
+                let first_calls = force_calls(&reactant.1)? + force_calls(&product.1)?;
                 let engines = Engines {
                     minimum: moved,
                     crossing: lowest,

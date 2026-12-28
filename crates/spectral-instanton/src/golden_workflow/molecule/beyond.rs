@@ -30,6 +30,9 @@ const SMALL: f64 = 0.01;
 /// Part of the change of `ln k` that the leading order can leave. The comparison with exact
 /// rates of a light atom in the field of heavy ones has it.
 const LEFT: f64 = 0.1;
+/// Largest distance of the path from that of the harmonic surfaces, in widths of the integrand,
+/// for an integral of these surfaces that belongs to the path.
+const SAME_PATH: f64 = 0.5;
 /// Error of `ln k` from which a rate is not `ok`.
 pub(super) const LARGE_ERROR: f64 = 0.5;
 
@@ -40,6 +43,8 @@ pub(super) struct Beyond {
     pub log: f64,
     /// `None` where it is not known.
     pub error: Option<f64>,
+    /// The part of the error that the first pass has. `None` where nothing checks it.
+    pub first_pass: Option<f64>,
     /// Return of the correlation function on the line of the integral.
     pub returned: Option<f64>,
     /// Whether the rate has every later pass.
@@ -52,6 +57,9 @@ pub(super) struct Beyond {
     /// Energy by which the product is higher for the path of the row, where this is not the
     /// instanton. The search for the time then came first, see [`super::time_first`].
     pub lift: Option<f64>,
+    /// Whether the product holds the molecule in a direction where it bends down at the crossing,
+    /// and nothing in the rate has this.
+    pub wall_unknown: bool,
     pub calls: SurfaceCalls,
 }
 
@@ -59,16 +67,6 @@ impl Beyond {
     pub fn is_certain(&self) -> bool {
         self.error.is_some_and(|error| error < LARGE_ERROR)
     }
-}
-
-/// The instanton alone can be wrong by any factor, so it is no rate.
-pub(super) fn no_time_integral() -> NoResult {
-    NoResult::new(
-        "no-time-integral",
-        "no path at another time on the product leads to the smallest value of the whole \
-         integrand, so the integral over the time is not known, and without it the rate of the \
-         instanton can be wrong by any factor",
-    )
 }
 
 /// The integral over the time of quadratic surfaces that turn.
@@ -105,6 +103,13 @@ impl Carried {
     }
 }
 
+/// What the integrand of the paths has besides that of the correlation function.
+fn beyond_harmonic(points: &[Lifted], correlation: &Correlation) -> Option<Polynomial> {
+    Polynomial::of_values(points, |point| {
+        Some(point.log_integrand() - correlation.log_start(point.time)?)
+    })
+}
+
 /// A rate from the paths so far.
 #[derive(Clone, Copy)]
 struct Estimate {
@@ -134,6 +139,81 @@ impl Channel<'_> {
         let (correlation, time) = self.fixed_correlation(beta)?;
         let leading = correlation.log_leading(time)?;
         Some(Carried::new(&correlation, time, None)?.log()? - leading)
+    }
+
+    /// The rate without paths at other times.
+    ///
+    /// The integral of the harmonic surfaces has what their own instanton misses, and in models
+    /// of bent molecules this is most of what the first pass misses. The whole of it is the error.
+    fn beyond_one_path(&self, first: Option<&Lifted>, check: &Check, beta: f64) -> Beyond {
+        let belongs = check
+            .quadratic
+            .as_ref()
+            .is_none_or(|own| matches!(own.integral, Integral::OfPath(_)));
+        let log = first.filter(|_| belongs).and_then(|first| {
+            let (_, time) = self.fixed_correlation(beta)?;
+            let distance = (first.time - time).abs() * first.curvature.sqrt();
+            self.fixed_factor(beta).filter(|_| distance < SAME_PATH)
+        });
+        let error = log.map(f64::abs);
+        Beyond {
+            log: log.unwrap_or(0.0),
+            error,
+            first_pass: error,
+            returned: None,
+            settled: false,
+            apart: false,
+            deviation: None,
+            lift: None,
+            wall_unknown: false,
+            calls: SurfaceCalls::default(),
+        }
+    }
+
+    /// Puts the later passes of an engine into the error, which has the first one until then.
+    ///
+    /// Their phase depends on the energy of the product, so what they change on the harmonic
+    /// surfaces counts with and without the shift of this energy that the paths say.
+    fn with_later_passes(
+        &self,
+        mut beyond: Beyond,
+        points: &[Lifted],
+        check: &Check,
+        beta: f64,
+        cost: &mut Cost,
+    ) -> Beyond {
+        if !check.returns() {
+            return beyond;
+        }
+        // Where the product bends down, its harmonic surface takes the molecule away for good,
+        // and the product itself holds it.
+        if check.held.is_some() {
+            beyond.error = None;
+            return beyond;
+        }
+        // The harmonic surface of a product that only pushes can still hold the molecule.
+        beyond.apart = self.falls_apart(check, cost);
+        if !beyond.apart {
+            let later = || -> Option<f64> {
+                let (correlation, time) = self.fixed_correlation(beta)?;
+                let rotation = self.free_rotation()?;
+                let change = |turning: Option<&Polynomial>| -> Option<f64> {
+                    let one = Carried::new(&correlation, time, turning)?;
+                    let all = one.correlation.log_settled(one.time, &rotation)?;
+                    Some((all.log - one.behaviour.log_integral?).abs() + all.spread)
+                };
+                let fixed = change(None)?;
+                match beyond_harmonic(points, &correlation).filter(|_| points.len() > 1) {
+                    Some(turning) => Some(fixed.max(change(Some(&turning))?)),
+                    None => Some(fixed),
+                }
+            };
+            beyond.error = beyond
+                .error
+                .zip(later())
+                .map(|(first, later)| first + later);
+        }
+        beyond
     }
 
     /// A path at another time on the product.
@@ -177,7 +257,8 @@ impl Channel<'_> {
         let log_coupling = ln_certified(coupling.abs());
         let mut calls = SurfaceCalls::default();
         let Some(first) = Lifted::of_path(path, 0.0, beta, log_coupling) else {
-            return Err(no_time_integral());
+            let alone = self.beyond_one_path(None, check, beta);
+            return Ok(self.with_later_passes(alone, &[], check, beta, cost));
         };
         let fixed = self.fixed_correlation(beta);
         // The whole integral of the surfaces themselves, where it belongs to this path.
@@ -186,9 +267,7 @@ impl Channel<'_> {
         });
         let carried = |points: &[Lifted]| {
             let (correlation, time) = own?;
-            let turning = Polynomial::of_values(points, |point| {
-                Some(point.log_integrand() - correlation.log_start(point.time)?)
-            })?;
+            let turning = beyond_harmonic(points, correlation)?;
             Carried::new(correlation, *time, Some(&turning))
         };
         let estimate = |points: &[Lifted]| {
@@ -245,7 +324,8 @@ impl Channel<'_> {
             let wanted = match next {
                 Some(next) => {
                     let small = (next.log - first.log).abs() < SMALL && change < SMALL;
-                    if reached(&points, next.time) && (small || points.len() > 2) {
+                    let enough = small || points.len() > 2 && change.is_finite();
+                    if reached(&points, next.time) && enough {
                         break;
                     }
                     next.lift
@@ -268,48 +348,43 @@ impl Channel<'_> {
                 others.map_or(moved, |far| moved.min((far.log - found.log).abs()))
             });
         }
-        let Some(found) = found else {
-            return Err(no_time_integral());
+        let mut alone = || {
+            let alone = Beyond {
+                calls,
+                ..self.beyond_one_path(Some(&first), check, beta)
+            };
+            Ok(self.with_later_passes(alone, &points[..1], check, beta, cost))
+        };
+        // One estimate alone says nothing about its error.
+        let Some(found) = found.filter(|_| own.is_some() || change.is_finite()) else {
+            return alone();
         };
         let numerical = found.error + change + left;
         let log = found.log - first.log;
         if own.is_none() {
             let error = numerical + LEFT * log.abs();
-            let harmonic = || -> Option<f64> {
-                // Where the product bends down, its harmonic surface takes the molecule away for
-                // good, and the product itself holds it.
-                let (correlation, time) = fixed.as_ref().filter(|_| check.held.is_none())?;
-                let one = Carried::new(correlation, *time, None)?;
-                let all = one
-                    .correlation
-                    .log_settled(one.time, &self.free_rotation()?)?;
-                Some((all.log - one.behaviour.log_integral?).abs() + all.spread)
-            };
-            let apart = self.falls_apart(check, cost);
-            let later = if check.returns() && !apart {
-                harmonic()
-            } else {
-                Some(0.0)
-            };
-            return Ok(Beyond {
+            let beyond = Beyond {
                 log,
-                error: later.map(|later| error + later),
+                error: Some(error),
+                first_pass: Some(error),
                 returned: None,
                 settled: false,
-                apart,
+                apart: false,
                 deviation: deviation_by_paths(points, drawn),
                 lift: None,
+                wall_unknown: false,
                 calls,
-            });
+            };
+            return Ok(self.with_later_passes(beyond, points, check, beta, cost));
         }
         let (Some(carried), Some((correlation, time))) = (carried(points), own) else {
-            return Err(no_time_integral());
+            return alone();
         };
         // The files do not say how the second order turns, so the difference is a part of the
         // error.
         let still = Carried::new(correlation, *time, None);
         let Some((still, fixed)) = still.and_then(|still| Some((still.log()?, still))) else {
-            return Err(no_time_integral());
+            return alone();
         };
         let rigid = log_rigid_factor(self.split.modes, self.split.log_det, beta);
         let turned = (found.log - still - rigid).abs();
@@ -320,11 +395,13 @@ impl Channel<'_> {
         let mut beyond = Beyond {
             log,
             error: Some(numerical + turned),
+            first_pass: Some(numerical + turned),
             returned,
             settled: false,
             apart: false,
             deviation: None,
             lift: None,
+            wall_unknown: false,
             calls,
         };
         let much = check.returns() || returned.is_some_and(|share| share > DOUBTFUL_RETURN);

@@ -496,15 +496,18 @@ impl Channel<'_> {
             calls += other.calls;
         }
         let log = last.log + 2.0 * log_coupling - path.log_rate_times_zr;
+        let error = error.filter(|error| error.is_finite());
         Some(TimeFirst {
             beyond: Beyond {
                 log,
-                error: error.filter(|error| error.is_finite()),
+                error,
+                first_pass: error,
                 returned: None,
                 settled: false,
                 apart: false,
                 deviation,
                 lift: Some(points[nearest].lift),
+                wall_unknown: false,
                 calls,
             },
             path,

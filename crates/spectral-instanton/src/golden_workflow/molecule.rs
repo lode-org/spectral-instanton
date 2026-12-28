@@ -65,7 +65,7 @@ use crate::workflow::{
 mod beyond;
 mod time_first;
 
-use beyond::Beyond;
+use beyond::{Beyond, LARGE_ERROR};
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
 const GRADIENT_ERROR: f64 = 3e-6;
@@ -1572,15 +1572,13 @@ impl Molecule {
             Err(error) => (Err(NoResult::from(error.clone())), Err(error.clone())),
             Ok((channels, partition, left, at_minimum)) => {
                 let solve = |channel: &Channel<'_>| -> Result<Solved, NoResult> {
-                    let (path, first) = match channel.held_bends(beta, &mut cost) {
+                    let held = channel.held_bends(beta, &mut cost);
+                    let found = held
+                        .as_ref()
+                        .and_then(|held| channel.time_first(held, coupling, &mut cost));
+                    let (path, first) = match found {
+                        Some(found) => (found.path, Some(found.beyond)),
                         None => (instanton(channel, beta, coupling)?, None),
-                        // The instanton is no way out where no path is found: it can be close to
-                        // the time where the bend makes it unstable.
-                        Some(held) => {
-                            let found = channel.time_first(&held, coupling, &mut cost);
-                            let found = found.ok_or_else(beyond::no_time_integral)?;
-                            (found.path, Some(found.beyond))
-                        }
                     };
                     let excess = channel.excess(&path, beta, coupling);
                     excess.require_states()?;
@@ -1592,6 +1590,13 @@ impl Molecule {
                         Some(found) => Beyond {
                             apart: channel.falls_apart(&check, &mut cost),
                             ..found
+                        },
+                        // The path is that of the action alone. The wall can change the rate by
+                        // any factor, so there is no error.
+                        None if held.is_some() => Beyond {
+                            error: None,
+                            wall_unknown: true,
+                            ..channel.beyond(&path, &check, beta, coupling, &mut cost)?
                         },
                         None => channel.beyond(&path, &check, beta, coupling, &mut cost)?,
                     };
@@ -2130,7 +2135,41 @@ impl Molecule {
                      By how much is not known here, so there is no error of the rate"
                 }
             ));
-        } else if factors().any(|one| one.beyond.is_some_and(|beyond| beyond.error.is_none())) {
+        }
+        let first = factors()
+            .filter_map(|one| one.beyond?.first_pass)
+            .fold(0.0, f64::max);
+        if first > LARGE_ERROR {
+            warnings.push(format!(
+                "the first pass of the integral over the time is known within a factor of {:.1} \
+                 only, because {}",
+                exp_certified(first),
+                if factors().any(Solved::has_its_own_time) {
+                    "the surfaces are far from harmonic around the path"
+                } else {
+                    "the paths at other times on the product do not say more"
+                }
+            ));
+        }
+        if factors().any(|one| one.beyond.is_some_and(|beyond| beyond.wall_unknown)) {
+            warnings.push(
+                "the product bends down at the crossing and holds the molecule further out, and no \
+                 path was found at the time where this wall puts the rate. The rate is without the \
+                 wall and can be wrong by any factor, so it has no error"
+                    .to_string(),
+            );
+        }
+        let unknown_first = |beyond: &Beyond| beyond.first_pass.is_none();
+        if factors().any(|one| one.beyond.as_ref().is_some_and(unknown_first)) {
+            warnings.push(
+                "nothing checks how far this is from the integral over the time: no path at \
+                 another time on the product was found, and the integral of the harmonic surfaces \
+                 does not belong to this path"
+                    .to_string(),
+            );
+        } else if !comes_back(solved)
+            && factors().any(|one| one.beyond.is_some_and(|beyond| beyond.error.is_none()))
+        {
             warnings.push(
                 "how far this is from the rate with all later passes is not known, because on the \
                  harmonic surfaces their integral over the time does not settle"
@@ -3884,7 +3923,7 @@ mod tests {
     }
 
     #[test]
-    fn a_molecule_without_a_path_at_another_time_has_no_rate() {
+    fn a_molecule_without_a_path_at_another_time_has_the_integral_of_its_harmonic_surfaces() {
         use std::sync::{
             atomic::{AtomicBool, Ordering::Relaxed},
             Arc,
@@ -3904,10 +3943,18 @@ mod tests {
         let cost = &mut Cost::default();
         let path = instanton(channel, beta, 1e-4).unwrap();
         let check = channel.check(&path, beta, 1e-4, cost);
-        assert!(channel.beyond(&path, &check, beta, 1e-4, cost).is_ok());
+        let with_paths = channel
+            .beyond(&path, &check, beta, 1e-4, cost)
+            .ok()
+            .unwrap();
         fails.store(true, Relaxed);
-        let refusal = channel.beyond(&path, &check, beta, 1e-4, cost).unwrap_err();
-        assert_eq!(refusal.refusal().kind, "no-time-integral");
+        let alone = channel
+            .beyond(&path, &check, beta, 1e-4, cost)
+            .ok()
+            .unwrap();
+        assert_eq!(Some(alone.log), channel.fixed_factor(beta));
+        assert_eq!(alone.first_pass, Some(alone.log.abs()));
+        assert!((alone.log - with_paths.log).abs() < alone.log.abs());
     }
 
     #[test]
@@ -3915,9 +3962,13 @@ mod tests {
         let molecule = flattening_pyramid(1.3, 0.1);
         let row = molecule.thermal_row(800.0, 1e-4);
         assert!(row.refusal.is_none(), "{:?}", row.refusal);
-        // The spring of the bond holds the molecule behind the place where it bends down.
+        // The spring of the bond holds the molecule behind the place where it bends down, and
+        // the harmonic surfaces are too far from this product for a path at the time of its levels.
         assert_eq!(row.status, "approximate");
-        assert!(row.warning.unwrap().contains("comes back"));
+        assert_eq!(row.ln_rate_error, None);
+        let warning = row.warning.unwrap();
+        assert!(warning.contains("comes back"), "{warning}");
+        assert!(warning.contains("without the wall"), "{warning}");
         assert_ne!(row.integral_over_leading, Some(1.0));
         // A search from the closed path of the quadratic surfaces takes 263 000 calls.
         assert!(
@@ -3993,17 +4044,23 @@ mod tests {
 
     /// The product falls so steeply at a curvature of 1.6 that it meets the reactant again close
     /// to its minimum. The integral over the time belongs to that crossing and is ten times as
-    /// large. The rate of the crossing in the file hardly changes.
+    /// large. The path of the crossing in the file hardly changes. No path at another time is
+    /// found at either curvature, so the rates have no more than what the harmonic surfaces say.
     #[test]
     fn a_rate_stays_at_its_crossing_where_the_surfaces_cross_again() {
         let [once, twice] = [1.3, 1.6].map(|curvature| {
             let row = steep_pyramid(1, curvature).thermal_row(300.0, 1e-4);
-            assert_eq!(row.status, "ok", "{:?}", row.refusal);
-            (row.ln_rate.unwrap(), row.warning.unwrap())
+            assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+            let factor = row.integral_over_leading.unwrap();
+            let leading = row.ln_rate.unwrap() - ln_certified(factor);
+            (leading, factor, row.ln_rate_error, row.warning.unwrap())
         });
         assert!((once.0 - twice.0).abs() < 0.01, "{} {}", once.0, twice.0);
-        assert!(!once.1.contains("second crossing"), "{}", once.1);
-        assert!(twice.1.contains("second crossing"), "{}", twice.1);
+        assert!(once.2.unwrap() >= ln_certified(once.1).abs(), "{once:?}");
+        assert_eq!((twice.1, twice.2), (1.0, None));
+        assert!(once.3.contains("within a factor of 2.1"), "{}", once.3);
+        assert!(!once.3.contains("second crossing"), "{}", once.3);
+        assert!(twice.3.contains("second crossing"), "{}", twice.3);
     }
 
     /// The moments are the second derivatives of the action of a separate closed path by the
@@ -4108,14 +4165,21 @@ mod tests {
             assert!(gap < largest && gap < last, "{temperature}: {gap:e}");
             last = gap;
         }
-        // Engines with the energy of the files have their rate, so the gap is that of the surfaces.
+        // Engines with the energy of the files have their instanton, so the gap is that of the
+        // surfaces. The files have the later passes in the rate, and the engines in the error.
         let engines = turning_engines(inverted_pyramid(true));
         let [a, b] = [&inverted_pyramid(false), &engines].map(|molecule| {
             let row = molecule.thermal_row(1_000.0, 1e-4);
             assert_ne!(row.status, "refused", "{:?}", row.refusal);
-            row.ln_rate.unwrap()
+            row
         });
-        assert!((a - b).abs() < 1e-3, "{a} and {b}");
+        let gap = of_instanton(&a) - of_instanton(&b);
+        assert!(gap.abs() < 1e-3, "{gap:e}");
+        let gap = a.ln_rate.unwrap() - b.ln_rate.unwrap();
+        assert!(
+            gap.abs() > 0.3 && gap.abs() < b.ln_rate_error.unwrap(),
+            "{gap}: {b:?}"
+        );
     }
 
     #[test]
@@ -5052,15 +5116,24 @@ mod tests {
             [(falling, false), (falling, true), (closed, true)].map(|(bond, engines)| {
                 pyramid_with([LIGHT; 3], bond, engines).thermal_row(600.0, 1e-4)
             });
+        // The integral of the harmonic surfaces is that of the other crossing, so it does not
+        // check this path.
+        for row in [&quadratic, &second, &only] {
+            assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+            assert_eq!(
+                (row.ln_rate_error, row.integral_over_leading),
+                (None, Some(1.0))
+            );
+            let warning = row.warning.as_ref().unwrap();
+            assert!(warning.contains("nothing checks how far"), "{warning}");
+        }
         for row in [&quadratic, &second] {
-            assert_eq!(row.status, "ok", "{:?}", row.refusal);
             let warning = row.warning.as_ref().unwrap();
             assert!(warning.contains("have a second crossing"), "{warning}");
             assert!(warning.contains("kcal/mol lower"), "{warning}");
             assert!(warning.contains("10^"), "{warning}");
             assert_eq!(row.harmonic_ratio_to_exact, None);
         }
-        assert_eq!(only.status, "ok", "{:?}", only.refusal);
         assert_eq!(only.harmonic_ratio_to_exact, None);
         assert_eq!(only.correlation_return, None);
         let warning = only.warning.unwrap();

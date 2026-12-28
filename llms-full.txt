@@ -1265,7 +1265,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =rate_per_s=, =exact_rate_per_s=  | Both rates in s⁻¹.                                                                               |
 | =classical_rate_per_s=            | Marcus theory, $\frac{\Delta^2}{\hbar} \sqrt{\pi \beta / \lambda}\, e^{-\beta (\lambda - \epsilon)^2 / 4 \lambda}$, in s⁻¹. |
 | =ln_rate=                         | Logarithm of =rate_per_s=.                                                                       |
-| =ln_rate_error=                   | Estimated numerical error of =ln_rate=. With an [[*The integral over real time][integral over real time]] it is the estimated distance to the exact rate, or null when nothing can estimate it. |
+| =ln_rate_error=                   | Estimated numerical error of =ln_rate=. With an [[*The integral over real time][integral over real time]] it is the estimated distance to the exact rate, or null when nothing can estimate it. With states from potlibc it also has [[*What the rate leaves out][what the first pass leaves out]]. |
 | =noise_bar=                       | The part of =ln_rate_error= that [[*Noise of the forces][noise of the forces]] makes. Only for a molecule with engines. |
 | =action=                          | $S / \hbar$ of the path.                                                                         |
 | =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
@@ -1282,7 +1282,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 
 CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
 
-=ln_rate_error= says how well the instanton equations are solved. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example. It is null when a [[*Warnings of a molecule][molecule comes back]] to the crossing point.
+=ln_rate_error= says how well the instanton equations are solved. Only with states from potlibc does it have more, see [[*What the rate leaves out][there]]. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example. It is null when a [[*Warnings of a molecule][molecule comes back]] to the crossing point.
 
 * The exact rate
 The rate is $\Delta^2$ times the integral of the flux correlation function over real time. It is taken along the line of the stationary imaginary time, where the integrand has no phase to first order. The integral ends at the first decay, where the integrand is below $10^{-12}$, as for the continuous bath. When this takes longer than half a period of the slowest mode, =exact_refusal= says so.
@@ -2230,12 +2230,19 @@ The instanton takes the vibrations as harmonic, apart from [[*The bend of a line
 | Field                   | Meaning                                                                                                      |
 |-------------------------+--------------------------------------------------------------------------------------------------------------|
 | =reactant=, =crossing=  | The least harmonic vibration at the minimum and in the crossing. =excess_over_kt= is how far the energy is above the harmonic one at the thermal width, over $k_B T$. It is null when the valley of the vibration ends before. |
-| =coupling=              | The vibration in the crossing that changes the coupling most. =ratio= is the coupling at the thermal width over the one at the crossing. |
+| =coupling=              | How the coupling changes around the hop. =wavenumber_cm1= is the vibration in the crossing that changes it most, and =ratios= has the coupling at both ends of its thermal width over the one at the hop. =ln_error= is the error of $\ln k$ from this, for all vibrations together and the direction across the crossing. |
 | =bend=                  | The integral over the softest bend of a linear crossing. =ln_factor= is its logarithm over the harmonic bend, and =ln_error= the error of the sum over its steps. Null without such a bend. |
 | =product_level_over_kt= | The lowest level of the product above the lowest one in the crossing, over $k_B T$. Null when the product has no minimum below the crossing. |
+| =ln_error=              | What the first pass leaves out of $\ln k$ at the crossing, from the coupling and from vibrations that are not harmonic. Null when it is not known. |
 | =not_covered=           | The reasons why the rate is approximate, in words. The last entry is there always: minima and crossings that are not in the configuration are not in the rate. |
 
-A row is =approximate= when an energy departs by more than a quarter of $k_B T$, when the square of the coupling changes by more than a quarter, or when the lowest level of the product is above the one in the crossing. These are signs and not an estimate of the error.
+A row is =approximate= when an energy departs by more than a quarter of $k_B T$, when the coupling can change $\ln k$ by more than a quarter, or when the lowest level of the product is above the one in the crossing.
+
+=reach.ln_error= has an estimate for two of these. The coupling is averaged over the thermal widths, with its hop up to half a width away from that of the path, and the largest change of $\ln k$ counts. A zero of the coupling near the hop so gives a large error, also when the coupling is as large on both sides. For the vibrations 0.4 is added, which no field of the row can narrow down.
+
+The two numbers were chosen on the two stretches of =mch-wl= and on random changes of its surfaces, each with random couplings. The estimate was then tested on seven other random changes that had no part in the choice, with 1176 pairs of a coupling and a temperature. In 959 of them the exact first pass is known. The error covers the distance to it in 95 % of these, and in 98 % within a factor of 1.5. The estimate looks only around one minimum and one crossing. Surfaces with a lower crossing or minimum elsewhere were left out before the test. On four of these it covered between none and 91 %.
+
+=reach.ln_error= is not the error of the rate: it holds for the first pass from one surface to the other. When the molecule comes back to the crossing, the later passes can change the rate by more, so =ln_rate_error= is null and =reach.ln_error= stays. When the molecule does not come back, =reach.ln_error= is added to =ln_rate_error=. That is null too when the valley of a vibration of the reactant ends within its thermal width.
 
 ** The bend of a linear crossing
 A linear molecule has pairs of bends. When the softest vibration in the crossing is such a pair, the rate has an integral over it in place of the harmonic bend. A harmonic bend with a low wavenumber turns the molecule further than its bonds allow, and the coupling changes on the way. In the example the wavenumber is 53 cm⁻¹. The energy stays flat up to a bend of about 70° and is then a wall, and the coupling doubles up to there.
@@ -2261,7 +2268,7 @@ All rows of the example are =approximate=, and the rate at low temperature is to
 Two causes are left:
 
 - The product has a well of its own just below the crossing, and the molecule vibrates in it. The path has the first pass from one surface to the other and not the later ones, in which the vibration comes back to the crossing. Here they cancel most of the first pass. In energies: at 300 K the rate goes through the lowest level of the two stretches of the product, and the coupling between this level and the reactant is close to a zero. For a molecule that does not rotate, the first pass alone is above the sum over the states by a factor of 4.5 at 300 K, 3.4 at 500 K, 1.7 at 1000 K and 1.2 at 2000 K. =not_covered= names this one.
-- The coupling is the one at the hop, and it has a zero about one thermal width away along the stretch. The stretch is not harmonic either. With the molecule held straight, the rate over the exact first pass is 1.10, 1.00, 0.74 and 0.48 at 300, 500, 1000 and 2000 K, and about half of the last one is the stretch that is not harmonic. At 300 K the errors cancel, so it is partly luck that the rate has the same factor of 4.5 as the first pass.
+- The coupling is the one at the hop, and it has a zero about one thermal width away along the stretch. The stretch is not harmonic either. With the molecule held straight, the rate over the exact first pass is 1.10, 1.00, 0.74 and 0.48 at 300, 500, 1000 and 2000 K, and about half of the last one is the stretch that is not harmonic. At 300 K the errors cancel, so it is partly luck that the rate has the same factor of 4.5 as the first pass. =reach.ln_error= is for this one.
 
 The energy of the lowest product level is in the rate already, so a rate without the energies below it would not be better. Such an error can also go the other way. In the two stretches alone at 300 K, with the well of the product up to 8 kcal/mol deeper, the first pass is between 100 times above the sum and half of it.
 

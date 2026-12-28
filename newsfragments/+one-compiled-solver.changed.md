@@ -1,0 +1,1 @@
+Building the crate and its tests takes much less memory. The solver was compiled again for every surface inside every counter or store of Hessians, and the compiler needed more than the 16 GB of a CI machine for the library's tests. The counters and stores now take any surface behind one type. Rates, bars and call counts are the same digit for digit.

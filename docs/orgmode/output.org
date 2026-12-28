@@ -98,6 +98,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =bend_estimate= | object or null | How far the bend would move the plain rate.     |
 | =straightening= | object         | Only where one of the orbit and the saddle is straight and the other bent: how far the bend moves the plain rate. |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
+| =resonance=     | object or null | Whether a resonance of the bend carries the rate. |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
 | =rate_constant= | object         | The rate constants of this row. See below.      |
@@ -191,6 +192,25 @@ A saddle can be straight while its orbit is bent, or bent while its orbit is str
 
 =recommended= has the shift and adds its size to the bar. [[file:method.org][The method page]] has the formula and its error. Such a pair has a rate with =route = "chirped"= only, and only where neither =bend_integral= nor =[internal_rotation]= is on. =anharmonic= is refused there.
 
+** =resonance=
+A bend that is stiff on both sides of a soft place of the barrier can hold a level between two barriers. The rate then passes at the energy of that level. No orbit shows it, and =ln_kappa= can be too low by several units.
+
+The check runs once per command where the bend is integrated. It follows the steepest-descent path and solves the coupled states of the bend along it with waves. Null at and above the crossover temperature, without a degenerate bend at the saddle, with =bend_integral = false=, with =[internal_rotation]=, and on a surface or route that leaves the bend out by default.
+
+| Field          | Meaning                                                                                                             |
+|----------------+---------------------------------------------------------------------------------------------------------------------|
+| =approximate=  | Whether one resonance carries more than a tenth of the rate. The row then has a =warning=, and =recommended.bar= contains =bar=. |
+| =share=        | Largest part of the rate in a window of 2 cm⁻¹.                                                                     |
+| =energy_cm1=   | Middle of that window above the lowest open level.                                                                  |
+| =ln_kappa=     | The rate over the states of the bend. It leaves out the curvature of the path, so it is not recommended.             |
+| =channels=     | States of the bend for each angular momentum.                                                                       |
+| =channel_step= | Change of =ln_kappa= by the last of them.                                                                           |
+| =bar=          | What the resonance adds to the bar: the distance of the recommended rate from =ln_kappa=, and =channel_step=. Null where no resonance carries the rate, and on a refused row. |
+| =evaluations=  | Surface calls of the path, on the first row with a rate that has the check. Without one, =crossover.evaluations= has them. |
+| =refusal=      | Why there is no check. The text output has it too.                                                                  |
+
+The rate itself does not change. A row whose =recommended.bar= is null keeps none, and its =warning= has the size of =bar=. [[file:limitations.org][Limitations]] has the test of this bar.
+
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -216,7 +236,7 @@ This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar
 =from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below. =bend-integrated-from-reactant-level= is the same for the rate integrated over the bend.
 
 ** =warning=
-A saddle or a reactant that is almost linear has a warning too, see [[file:limitations.org][the limitations]].
+A row whose rate a resonance carries has a warning, see [[*=resonance=][resonance]]. A saddle or a reactant that is almost linear has a warning too, see [[file:limitations.org][the limitations]].
 
 Both the plain and the uniform rate diverge where a mode across the orbit softens to zero. =warning= is set where the error of the products is unknown, see [[*=stopping_bar=][stopping_bar]]. It is also set for a molecule below the crossover when no rate was integrated over such a mode: because =bend_integral= is =false= or off by default, because the integral over the bend or the internal rotation was refused, or because the plain orbit it starts from was refused. The report then cannot tell whether that mode is soft, and the rate can be far too high. A row with a =bend_estimate= has a warning only where the bend is soft by that estimate and was not integrated. On the CBE surface of H + CH4 the plain rate is 0.08 above the integrated one at 300 K, 0.15 at 150 K and 3.5 at 60 K, beside a bar of about 0.4. The rate is still given, because it is a good one wherever the mode is stiff.
 
@@ -358,7 +378,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 Where the plain rate was refused every field in this object is null.
 
 ** =total_evaluations=
-The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening= and =internal_rotation=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
+The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening=, =internal_rotation= and =resonance=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
 
 | Field                    | Meaning                                                                                                                                       |
 |--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|

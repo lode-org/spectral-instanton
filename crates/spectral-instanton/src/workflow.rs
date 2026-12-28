@@ -52,6 +52,7 @@ mod anharmonic;
 mod crossover;
 mod rate_constant;
 mod reactant_level;
+mod resonance;
 pub(crate) mod saddle;
 mod symmetry;
 mod text;
@@ -70,6 +71,7 @@ pub use rate_constant::{
     RowRateConstants, SpeciesSummary,
 };
 pub use reactant_level::{LevelBar, LevelSummary};
+pub use resonance::ResonanceSummary;
 pub use saddle::StationaryPoint;
 use saddle::Target;
 pub use uniform::RateRoute;
@@ -483,6 +485,11 @@ pub struct RateRecord {
     /// not ask for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anharmonic: Option<AnharmonicSummary>,
+    /// Whether a resonance carries the rate. `None` where the bend is not
+    /// integrated, at and above the crossover temperature, and without a
+    /// degenerate bend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resonance: Option<ResonanceSummary>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1184,10 +1191,12 @@ impl TotalEvaluations {
         let uniform = row.uniform.as_ref().map(|uniform| uniform.evaluations);
         let estimate = (row.bend_estimate.as_ref()).map(|estimate| estimate.evaluations);
         let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
+        let resonance = (row.resonance.as_ref()).map(|check| check.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
-                (uniform.into_iter().chain(estimate).chain(straightening))
+                (uniform.into_iter().chain(estimate))
+                    .chain(straightening.into_iter().chain(resonance))
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1459,6 +1468,7 @@ fn run_surface(
                         total_evaluations: None,
                         internal_rotation: None,
                         anharmonic: None,
+                        resonance: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
@@ -2319,6 +2329,7 @@ fn run_generic_monitored<P: Pes + Send>(
             ),
         }
     }
+    resonance::charge(report);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
             monitor(pes).failure
@@ -3086,7 +3097,10 @@ fn run_rows<P: Pes>(
             row.stopping_bar.force_noise = Some(noise.size);
             row.stopping_bar.force_noise_allowed = Some(noise.allowed);
         }
-        let coordinates = geometry.coordinates_bohr.len();
+    }
+    resonance::check(config, pes, &system, report, &mut monitor);
+    let coordinates = geometry.coordinates_bohr.len();
+    for row in &mut report.results {
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
     }
     anharmonic::near_crossover(
@@ -3537,6 +3551,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
+        resonance: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
@@ -3565,6 +3580,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
+        resonance: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: refusal_reason(&error),
@@ -7429,6 +7445,7 @@ mod tests {
             total_evaluations: None,
             internal_rotation: None,
             anharmonic: None,
+            resonance: None,
             refusal: None,
             recommended: None,
             unsettled: None,
@@ -8096,6 +8113,7 @@ mod tests {
             }),
             internal_rotation: Some(RotationSummary::default()),
             anharmonic: None,
+            resonance: None,
             refusal,
             recommended: None,
             unsettled: None,

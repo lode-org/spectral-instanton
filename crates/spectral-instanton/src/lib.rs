@@ -27,6 +27,7 @@ mod acc1x;
 mod action;
 mod anharmonic;
 mod bend;
+mod bend_channels;
 mod rotation;
 mod bound;
 mod outer_path;

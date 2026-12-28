@@ -2473,7 +2473,6 @@ impl Molecule {
                     noise.map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
-                let check = channel.check(&flux.path, flux.at.beta, coupling, &mut cost);
                 let mut solved = Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
                     error: flux
@@ -3414,13 +3413,10 @@ fn cold_paths<'a>(
     coupling: f64,
 ) -> Result<ColdPaths<'a>, SiError> {
     let channel = Channel::new(molecule, kind, Rotation::Without)?;
-    let surfaces = channel.internal.iter().filter_map(Quadratic::frequencies);
-    let frequencies = surfaces
-        .flatten()
-        .chain(molecule.frequencies.iter().copied());
-    let softest = softest_vibration(frequencies);
     let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
-    let cost = Rc::new(Cell::new(Cost::default()));
+    let mut searched = Cost::default();
+    let [softest, resting] = channel.softest_vibrations(zero_point, &mut searched);
+    let cost = Rc::new(Cell::new(searched));
     let paid = Rc::clone(&cost);
     let nodes = ThermalNodes::new(softest, move |beta| {
         let path = instanton(&channel, beta, coupling)?;
@@ -3445,7 +3441,7 @@ fn cold_paths<'a>(
                 - turning(Rotor::of_atoms(path.orbit.hop(), &channel.masses)),
         })
     });
-    Ok((nodes, cost))
+    Ok((nodes.starting_from(resting), cost))
 }
 
 /// The crossing points of one kind with their golden-rule path.
@@ -3847,6 +3843,30 @@ impl<'a> Channel<'a> {
         let product =
             product.and_then(|well| level(well.coordinates.clone(), well.energy, &well.hessian));
         (None, product)
+    }
+
+    /// The softest vibration of both states, and that of the state in which the path rests in the
+    /// cold. `zero_point` is the energy of the lowest level at the minimum of the reactant.
+    ///
+    /// The path rests in the state whose lowest level is higher, and only the time there grows with
+    /// `beta`. The time in the other state stays that of the hop. A soft vibration of that state
+    /// separates no levels of the rate, unless both lowest levels are so close that the hop takes as
+    /// long as this vibration.
+    fn softest_vibrations(&self, zero_point: f64, cost: &mut Cost) -> [f64; 2] {
+        let (reactant, product) = self.lowest_levels(cost);
+        let product_is_higher =
+            product.is_some_and(|(_, level)| level > reactant.unwrap_or(zero_point));
+        let [reactant, product] = self
+            .internal
+            .each_ref()
+            .map(|surface| softest_vibration(surface.frequencies().into_iter().flatten()));
+        let minimum = softest_vibration(self.molecule.frequencies.iter().copied());
+        let reactant = reactant.min(minimum);
+        let softest = reactant.min(product);
+        // An engine can have a product minimum without having one next to the crossing point.
+        let resting = Some(if product_is_higher { product } else { reactant });
+        let resting = resting.filter(|one| one.is_finite());
+        [softest, resting.unwrap_or(softest)]
     }
 
     /// The states of the quadratic surface of the reactant at the crossing point, at an energy
@@ -7237,6 +7257,28 @@ mod tests {
         let bond = 1.05e-2;
         assert_eq!(softest_vibration([bond, 7.8e-10].into_iter()), bond);
         assert_eq!(softest_vibration([bond, 2e-6].into_iter()), 2e-6);
+    }
+
+    /// The path rests in the state with the higher lowest level.
+    #[test]
+    fn the_cold_paths_start_from_the_state_with_the_higher_level() {
+        let mut molecule = pyramid([LIGHT; 3], false);
+        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let of = |frequencies: &[f64]| softest_vibration(frequencies.iter().copied());
+        for (product_is_higher, energy) in [(false, -1.0), (true, 1.0)] {
+            molecule.crossed[1].energy = molecule.crossed[0].energy + energy;
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let [reactant, product] =
+                [0, 1].map(|k| of(&channel.internal[k].frequencies().unwrap()));
+            let reactant = reactant.min(of(&molecule.frequencies));
+            assert!(
+                (reactant / product - 1.0).abs() > 1e-3,
+                "{reactant} {product}"
+            );
+            let resting = if product_is_higher { product } else { reactant };
+            let found = channel.softest_vibrations(zero_point, &mut Cost::default());
+            assert_eq!(found, [reactant.min(product), resting]);
+        }
     }
 
     #[test]

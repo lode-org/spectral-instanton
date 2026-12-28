@@ -1,0 +1,1 @@
+`spectral-instanton golden-rule` at an energy no longer gets slower the softer a vibration of the product is. The search for the lowest level began at a temperature far below the one that it needs. It now starts from the softest vibration of the state in which the path rests in the cold, and goes colder only while the energy of the level still changes.

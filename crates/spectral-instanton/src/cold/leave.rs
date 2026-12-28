@@ -1220,12 +1220,16 @@ mod tests {
                 self.at(&there).1
             };
             let [rest, up, down, far_up, far_down] = [0.0, 1.0, -1.0, 2.0, -2.0].map(gradient);
+            let largest = [&up, &down, &far_up, &far_down]
+                .into_iter()
+                .flatten()
+                .fold(0.0, |most: f64, value| most.max(value.abs()));
             let mut out = DirectionalProduct {
                 value: Vec::new(),
                 cubic: Vec::new(),
                 quartic: Vec::new(),
                 ops: 40,
-                scale: 0.0,
+                scale: largest / STEP,
             };
             for i in 0..x.len() {
                 let (near, far) = (0.5 * (up[i] - down[i]), 0.5 * (far_up[i] - far_down[i]));

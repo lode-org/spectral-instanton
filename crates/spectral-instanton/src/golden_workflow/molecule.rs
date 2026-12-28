@@ -54,7 +54,7 @@ use crate::rearrangements::{
 use crate::potlibc::states::{Part, PotlibcStates, SecondOrder, StatesReader};
 use crate::potlibc::{PotlibcStatesConfig, SurfaceCharge};
 use crate::spectral::{molecule_is_linear, ExternalMotion};
-use crate::state_count::{log_smooth_density, Rotation, Rotor};
+use crate::state_count::{log_smooth_density, Bond, Rotation, Rotor};
 use crate::units::{BOHR_TO_ANGSTROM, KB_HARTREE};
 use crate::RgpotGate;
 use crate::workflow::saddle::{self, Target};
@@ -1939,20 +1939,27 @@ impl Molecule {
                         .map_err(NoResult::closed),
                 );
             }
-            let states = match log_smooth_density(&self.frequencies, (&rotor, rotation), energy)? {
-                Some((log, error)) => Density {
-                    log,
-                    error: error + noise,
-                    next_order: None,
-                    remainder: (log - density.log).abs(),
-                },
-                None => Density {
-                    log: density.log,
-                    error: density.total_error() + noise,
-                    next_order: Some(density.next_order),
-                    remainder: density.remainder,
-                },
-            };
+            let mut states =
+                match log_smooth_density(&self.frequencies, (&rotor, rotation), energy)? {
+                    Some((log, error)) => Density {
+                        log,
+                        error: error + noise,
+                        next_order: None,
+                        remainder: (log - density.log).abs(),
+                    },
+                    None => Density {
+                        log: density.log,
+                        error: density.total_error() + noise,
+                        next_order: Some(density.next_order),
+                        remainder: density.remainder,
+                    },
+                };
+            if let Some(found) = self.real_bond(rotation, energy + zero_point, &mut cost) {
+                (states.log, states.error) = match found {
+                    Some((log, error)) => (log, states.error + error),
+                    None => (states.log, f64::INFINITY),
+                };
+            }
             Ok((open, states, density.beta))
         };
         let prepared = prepare();
@@ -2020,12 +2027,18 @@ impl Molecule {
         let next_order = found.and_then(|_| orders().max_by(furthest));
         let reactant_next_order =
             found.and_then(|_| density.as_ref().and_then(|density| density.next_order));
-        let settled = density.as_ref().is_none_or(|one| settles(one.remainder))
+        let settled = (density.as_ref())
+            .is_none_or(|one| one.error.is_finite() && settles(one.remainder))
             && (solved.iter().flatten().flatten()).all(|one| settles(one.remainder))
             && (solved.iter().flatten().flatten()).all(|one| !self.is_doubtful(2.0, one.beta));
         // The coldest path has the narrowest window.
         let coldest = (solved.iter().flatten().flatten()).map(|one| one.beta);
         let width = 1.0 / coldest.fold(0.0, f64::max);
+        let unknown_levels = (density.as_ref().filter(|one| one.error.is_infinite())).map(|_| {
+            "the bond is not held on both sides at this energy, or the engine fails on its way, so \
+             the density of states is that of the harmonic vibration"
+                .to_string()
+        });
         let level_scatter = found.zip(filled).and_then(|(_, beta)| {
             let rotor =
                 Rotor::of_atoms(&self.minimum, &coordinate_masses(&self.masses_amu)).ok()?;
@@ -2067,7 +2080,8 @@ impl Molecule {
             ln_error: found
                 .and_then(|total| total.error)
                 .zip(density.as_ref())
-                .map(|(error, density)| error + density.error + density.remainder),
+                .map(|(error, density)| error + density.error + density.remainder)
+                .filter(|error| error.is_finite()),
             level_scatter,
             time_integral_factor: found.and_then(|total| total.time_factor),
             noise_bar: found.and_then(|total| total.noise),
@@ -2117,7 +2131,8 @@ impl Molecule {
                                 .chain(flux)
                                 .chain(states)
                                 .chain(near)
-                                .chain(levels),
+                                .chain(levels)
+                                .chain(unknown_levels),
                         )
                     })
                     .into_iter())
@@ -2129,6 +2144,47 @@ impl Molecule {
             wall_seconds: started.elapsed().as_secs_f64(),
         }
         .with_a_number()
+    }
+
+    /// Logarithm of the density of states of two atoms on the surface of the engine at an `energy`
+    /// above the minimum, and its error. The outer `None` is for a molecule that has no such
+    /// density, and the inner one for a bond that is not held at this energy.
+    fn real_bond(
+        &self,
+        rotation: Rotation,
+        energy: f64,
+        cost: &mut Cost,
+    ) -> Option<Option<(f64, f64)>> {
+        let engines = self.engines.as_ref()?;
+        let (&[first, second], &[omega]) = (&self.masses_amu[..], &self.frequencies[..]) else {
+            return None;
+        };
+        let way: Vec<f64> = (0..3)
+            .map(|k| self.minimum[3 + k] - self.minimum[k])
+            .collect();
+        let length = blue_norm2(&way);
+        let bond = Bond {
+            reduced_mass: first * second / (first + second) * AMU_TO_AU,
+            length,
+            omega,
+        };
+        let engine = &mut *engines.states[0].borrow_mut();
+        let before = engine.calls();
+        let found = bond.log_density(
+            &mut |stretched| {
+                let mut x = self.minimum.clone();
+                for (k, part) in way.iter().enumerate() {
+                    x[3 + k] = x[k] + part * stretched / length;
+                }
+                let (height, gradient) = engine.settled(&x)?;
+                let slope = exact_dot_f64(&gradient[3..], &way) / length;
+                Ok((height - engines.zero, slope))
+            },
+            rotation,
+            energy,
+        );
+        cost.gradients += (engine.calls() - before) as usize;
+        Some(found.ok().flatten())
     }
 
     /// The only channel of a row, whose path is that of the row.
@@ -4405,6 +4461,76 @@ mod tests {
                 assert!(left.abs() < 4e-3, "{level}: {left}");
             }
         }
+    }
+
+    /// A Morse bond with engines has the distance of its real levels, which falls with the energy.
+    #[test]
+    fn a_bond_with_engines_has_the_density_of_its_real_levels() {
+        let (deep, wide, rest, bond) = (0.17_f64, 1.2_f64, 1.83_f64, 2.2_f64);
+        let masses = [15.994_914_62, 1.007_825_03];
+        let reduced = masses[0] * masses[1] / (masses[0] + masses[1]) * AMU_TO_AU;
+        let omega = wide * (2.0 * deep / reduced).sqrt();
+        // Energy, slope and curvature of the two states at a length.
+        let at = move |r: f64, product: bool| {
+            let morse = |r: f64| {
+                let part = (-wide * (r - rest)).exp();
+                let slope = 2.0 * deep * wide * part * (1.0 - part);
+                let curvature = 2.0 * deep * wide * wide * part * (2.0 * part - 1.0);
+                [deep * (1.0 - part).powi(2), slope, curvature]
+            };
+            if product {
+                let falls = 0.3 / r;
+                [
+                    morse(bond)[0] + falls - 0.3 / bond,
+                    -falls / r,
+                    2.0 * falls / (r * r),
+                ]
+            } else {
+                morse(r)
+            }
+        };
+        let along = |bond: f64| vec![0.0, 0.0, 0.0, 0.0, 0.0, bond];
+        let state = |r: f64, product: bool| {
+            let [energy, slope, curvature] = at(r, product);
+            let mut hessian = vec![0.0; 36];
+            for (axis, value) in [slope / r, slope / r, curvature].into_iter().enumerate() {
+                for (i, j, sign) in [(0, 0, 1.0), (3, 3, 1.0), (0, 3, -1.0), (3, 0, -1.0)] {
+                    hessian[(i + axis) * 6 + j + axis] = sign * value;
+                }
+            }
+            State {
+                energy,
+                gradient: vec![0.0, 0.0, -slope, 0.0, 0.0, slope],
+                hessian,
+            }
+        };
+        let engine = |product: bool| {
+            let surface: EngineEval = Box::new(move |x: &[f64]| {
+                let way = [0, 1, 2].map(|k| x[3 + k] - x[k]);
+                let length = blue_norm2(&way);
+                let [energy, slope, _] = at(length, product);
+                let pull = way.map(|part| slope * part / length);
+                Ok((energy, [pull.map(|part| -part), pull].concat()))
+            });
+            RefCell::new(RgpotGate::new(surface))
+        };
+        let elements = || vec!["O".to_string(), "H".to_string()];
+        let minimum = (elements(), along(rest), state(rest, false));
+        let crossed = [false, true].map(|product| state(bond, product));
+        let engines = Engines::new([engine(false), engine(true)], 0.0, 0);
+        let crossing = (elements(), along(bond), crossed);
+        let molecule = Molecule::new(&masses, minimum, crossing, Some(engines)).unwrap();
+        for energy in [5.0, 19.49] {
+            let row = molecule.energy_row(energy, None, 1e-4);
+            let bottom = energy * KCAL_MOL + 0.5 * omega;
+            let spacing = omega * (1.0 - bottom / deep).sqrt() / KCAL_MOL;
+            let found = row.reactant_states_per_kcal_mol.unwrap();
+            assert!((found * spacing - 1.0).abs() < 1e-5, "{energy}: {row:?}");
+            assert!(row.ln_error.is_some() && row.reactant_next_order.is_none());
+        }
+        // Above the energy where the bond breaks there are no levels to count.
+        let broken = molecule.real_bond(Rotation::Without, 1.01 * deep, &mut Cost::default());
+        assert_eq!(broken, Some(None));
     }
 
     /// The Hessians that a path has kept give its determinant and its curvature again.

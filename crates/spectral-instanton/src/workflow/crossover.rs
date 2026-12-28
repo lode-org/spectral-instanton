@@ -104,10 +104,9 @@ pub struct UniformSummary {
     /// crossover.
     #[serde(skip)]
     pub plain_is_wrong: bool,
-    /// The error of the products and of the saddle, and that of a jump of the
-    /// force, until [`settle`] puts them into the bars. No formula is chosen by
-    /// them: the row could not tell which one it would be where the measurement
-    /// of the products fails, and the jump moves every formula alike.
+    /// The error of the products and of the saddle, until [`settle`] puts it into
+    /// the bars. No formula is chosen by it: the row could not tell which one it
+    /// would be where the measurement of that error fails.
     #[serde(skip)]
     pub products: f64,
 }
@@ -451,21 +450,25 @@ pub(super) fn add_uniform<P: Pes>(
             let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
             // The errors of the products and of the saddle, together where the
             // row has an orbit.
+            let jump = row.stopping_bar.force_jump.unwrap_or(0.0);
+            // A failed measurement is not an error of the products. It must not
+            // choose the formula. The jump is already known and stays in the bar.
             let products = match &row.stopping_bar.products_failure {
                 Some(_) => Some(0.0),
                 None => row.stopping_bar.products,
             };
             let products = products.map_or_else(|| left.error(beta), Ok);
-            let jump = row.stopping_bar.force_jump.unwrap_or(0.0);
             let of_family = |family: &CrossoverFamily, bounded: bool| {
                 let rate = if bounded {
                     family.bounded(beta)?
                 } else {
                     family.uniform(beta)?
                 };
+                let mut rate = rate;
                 let products = products.as_ref().map_err(|error| error.to_string());
                 let products = *products.map_err(SiError::runtime)?;
-                Ok::<_, SiError>((rate, products + jump))
+                rate.bar.numerical += jump;
+                Ok::<_, SiError>((rate, products))
             };
             let mut rate = match &family {
                 Some(Ok(family)) => of_family(family, false).map_err(|error| error.to_string()),
@@ -482,15 +485,21 @@ pub(super) fn add_uniform<P: Pes>(
                 )),
             };
             if has_orbit && (ratio >= CrossoverFamily::OWN_ORBIT_FROM || rate.is_err()) {
+                // Products stay off the orbit until the formula is chosen. The
+                // energies and the force jump are already known.
+                let known = row.stopping_bar.energies.unwrap_or(0.0) + jump;
                 let (alone, spent) = counted(pes, monitor, |pes| {
                     let orbit = match orbit {
-                        Some(orbit) => orbit,
+                        Some(mut orbit) => {
+                            orbit.bar += known;
+                            orbit
+                        }
                         None => cold_ln_kappa_with_options(pes, system, beta, options())?,
                     };
                     OwnOrbit::new(pes, system, beta, beta_c, &orbit)?.uniform()
                 });
                 calls = spent;
-                let measured = row.stopping_bar.products.unwrap_or(0.0) + jump;
+                let measured = row.stopping_bar.products.unwrap_or(0.0);
                 rate = (alone.map(|rate| (rate, measured))).map_err(|error| error.to_string());
             }
             if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio) {
@@ -625,8 +634,8 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     forget_bars(row);
 }
 
-/// Put the error of the products and of the saddle, and that of a jump of the
-/// force, into the bars of the uniform and of the recommended rate.
+/// Put the error of the products and of the saddle into the bars of the uniform
+/// and of the recommended rate.
 fn charge_products(row: &mut RateRecord) {
     let Some(uniform) = &mut row.uniform else {
         return;

@@ -34,14 +34,15 @@ const MOLECULE_STEP: f64 = 0.75;
 const SPLIT_STEP: f64 = 0.45;
 const SMALLEST_RADIUS: f64 = 1e-12;
 const RADIUS_TRIES: usize = 20;
+/// Largest part of the residual that a step of [`improve`] leaves. A Newton step close to the
+/// path leaves far less, unless the noise of the surfaces is as large as the residual.
+const IMPROVED: f64 = 0.5;
+
 /// Largest length of the next step with the same matrix over that of a step that makes `|g|`
 /// larger and is still a good one. Newton's iteration converges from there.
 const NEXT_STEP: f64 = 0.5;
 /// Largest rest of a linear system over its right side, for a solution that counts.
 const SOLVED: f64 = 1e-8;
-/// Largest part of the residual that a step of [`improve`] leaves. A Newton step close to the
-/// path leaves far less, unless the noise of the surfaces is as large as the residual.
-const IMPROVED: f64 = 0.5;
 /// The largest residual of a path that counts as stationary. The component by
 /// `tau / (beta hbar)` is the mismatch of the energies at the hop over `k_B T`.
 pub(super) const LARGEST_TOLERANCE: f64 = 0.1;

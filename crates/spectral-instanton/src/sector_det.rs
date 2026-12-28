@@ -7215,6 +7215,7 @@ where
         let mut noises = Vec::with_capacity(draws as usize);
         for draw in 1..=draws {
             self.pes.redraw_noise(draw);
+            self.missing = 0;
             match self.independent_changes(levels, sums, |at| at.len() == NOISE_LEVELS) {
                 Ok(Some((changes, moved))) => {
                     let shift = match response {
@@ -7270,6 +7271,8 @@ where
     ) -> Option<Result<ProductChange, String>> {
         let small = FIRST_LEVEL_SHARE * tol;
         self.pes.measure_again();
+        // A product from the first way would hide its part of the change.
+        self.missing = MISSING_PRODUCTS;
         match self.independent_changes(levels, &[], |changes| match changes {
             [first] => 0.5 * first.abs() <= small,
             _ => true,
@@ -7384,7 +7387,6 @@ where
     ) -> Result<IndependentChanges, SiError> {
         self.drop_columns(self.generation);
         self.independent = true;
-        self.missing = 0;
         let mut changes = Vec::with_capacity(NOISE_LEVELS);
         let mut moved = Vec::new();
         for (at, level) in levels.iter().enumerate() {
@@ -7502,7 +7504,7 @@ where
             return Err(SiError::sector(SectorRefusal::ProductNoise {
                 level: at + 1,
                 bar,
-                limit: self.options.noise_limit(),
+                limit: tol,
             }));
         }
         let level = &levels[at];
@@ -7578,6 +7580,7 @@ where
             if !self.pes.redraw_noise(draw) {
                 return Ok(0.0);
             }
+            self.missing = 0;
             let changes = self.changes(levels, &[], &|_| false);
             self.independent = false;
             self.drop_columns(self.generation);

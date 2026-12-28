@@ -997,11 +997,10 @@ impl Diabatic {
             _ => 0.0,
         };
         // Those whose rate is in the row. The others are there to compare with.
-        let counts =
-            |path: &Found| !inverted[path.crossing] && by_paths[path.well] && !path.repeats;
+        let counts = |path: &Found| !inverted[path.crossing] && by_paths[path.well];
         let solved: Vec<&LobattoGoldenRate> = paths
             .iter()
-            .filter(|path| counts(path))
+            .filter(|path| counts(path) && !path.repeats)
             .filter_map(Found::solved)
             .collect();
         let error = found.and_then(|total| match (useless, any_inverted) {
@@ -1266,7 +1265,7 @@ impl Diabatic {
         let mut rest = 1.0;
         let mut unchecked = 0.0;
         for (place, path) in paths.iter().enumerate() {
-            let Some(rate) = path.solved().filter(|_| counts(path)) else {
+            let Some(rate) = path.solved().filter(|_| counts(path) && !path.repeats) else {
                 continue;
             };
             let share = exp_certified(rate.log_rate_times_zr - total.log_partition - total.log);

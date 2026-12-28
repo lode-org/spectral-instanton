@@ -71,12 +71,6 @@ pub(crate) fn straightening_shift<P: Pes>(
     let saddle_rotor = system_rotor_for(pes, system)?
         .ok_or_else(|| SiError::value("only a molecule straightens"))?;
     let masses = system.masses;
-    let grid = ChirpGrid::new(map, beta, dealias_m(k_count))?;
-    let path = chirp::grid_series(coeff, k_count, masses.len(), &grid, 0)?;
-    let (inertia, _) = averaged_inertia(&path, &grid, masses, 0.5 * beta)?;
-    // The least moment of inertia is the one about the line.
-    let (_, axes) = linalg::eigh(&inertia, 3)?;
-    let line = [axes[0], axes[3], axes[6]];
     let found = crossover(pes, system)?;
     pes.set_phase(Phase::Orbit);
     let rotor = saddle_rotor.allowing(ColdRotors::Any, &found.saddle);
@@ -89,9 +83,14 @@ pub(crate) fn straightening_shift<P: Pes>(
         beta_exact: None,
     };
     let local = machine.local(&point)?;
-    let Some(kind) = local.rotor.as_ref().map(|own| own.kind) else {
+    let Some(own) = &local.rotor else {
         return Ok(None);
     };
+    let kind = own.kind;
+    let (inertia, _) = averaged_inertia(&local.eval.path, &local.grid, masses, 0.5 * beta)?;
+    // The least moment of inertia is the one about the line.
+    let (_, axes) = linalg::eigh(&inertia, 3)?;
+    let line = [axes[0], axes[3], axes[6]];
     let mut search = Search {
         machine: &mut machine,
         point,

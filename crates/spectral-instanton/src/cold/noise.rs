@@ -151,7 +151,7 @@ fn weighted_noise(gradient: &[f64], masses: &[f64]) -> Result<f64, SiError> {
 }
 
 /// The smallest positive one of `curvatures`.
-fn softest_vibration(curvatures: &[f64]) -> f64 {
+pub(super) fn softest_vibration(curvatures: &[f64]) -> f64 {
     (curvatures.iter().copied())
         .filter(|value| *value > 0.0)
         .fold(f64::INFINITY, f64::min)

@@ -923,8 +923,9 @@ pub struct ColdRate {
     /// transverse Hessian `trans` on the Fairgrieve–Jepson route). Above 192
     /// cosines `max |λ_i|` is its upper bound, the largest sum over a row. `min |λ_i|` is
     /// then read after the stiff cosines are eliminated, which can put it slightly
-    /// above the smallest eigenvalue, so that the ratio is an estimate. Where half of
-    /// the cosines settle the index, it is that of their part of the matrix.
+    /// above the smallest eigenvalue, so that the ratio is an estimate. Where
+    /// half of the cosines settle the index, it is that of their part of the
+    /// matrix.
     pub morse_hessian_cond: f64,
     /// Orientation-invariant Fairgrieve–Jepson Wronskian kink Schur complement
     /// `σ̂_FJ` when `fairgrieve_jepson` is enabled (`0.0` on the removal route).
@@ -6849,11 +6850,12 @@ fn index_on_half<P: Pes>(
         action_jacobian_with_curvatures(pes, masses, k_count, &grid, &path, nodes, false)?;
     let weighted = mass_weighted(&jac, n, masses)?;
     let (projected, _) = shifted_off_rigid(&weighted, n, &rigid)?;
-    let values = linalg::eigvalsh_values(&projected, n)?;
+    let values = second_variation::deciding_eigenvalues(&projected, k_count, d)?;
     let tolerance = morse_tolerance(&weighted, n)?.max(morse_tolerance(&projected, n)?);
     let inertia = enclosed_inertia(&values, tolerance)?;
-    let width = k_count.div_ceil(2) * d;
-    let before = linalg::eigvalsh_values(&principal_submatrix(&projected, n, width), width)?;
+    let lower = k_count.div_ceil(2);
+    let quarter = principal_submatrix(&projected, n, lower * d);
+    let before = second_variation::deciding_eigenvalues(&quarter, lower, d)?;
     let clear = |at: usize| values[at].abs() > CLEAR_EIGENVALUE * (values[at] - before[at]).abs();
     if inertia.negative != 1 || inertia.unresolved > 0 || !clear(0) || !clear(1) {
         return Ok((None, products));

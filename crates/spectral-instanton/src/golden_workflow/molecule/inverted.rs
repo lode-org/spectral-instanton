@@ -335,7 +335,7 @@ impl Molecule {
         };
         let target_met = wide.is_none();
         let is_doubtful = found.doubt.is_some() || wide.is_some();
-        let warnings = [found.doubt, wide, self.almost_linear.clone()];
+        let warnings = [found.doubt, wide, self.almost_linear(&Ok(Vec::new()))];
         let warning = joined(warnings.into_iter().flatten());
         GoldenRecord {
             temperature_k: temperature,

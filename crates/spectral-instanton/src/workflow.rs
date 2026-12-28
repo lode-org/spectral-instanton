@@ -2949,26 +2949,22 @@ fn run_rows<P: Pes>(
                         pes, &system, beta, coeff, *k_count, *map,
                     )
                 });
-                record.straightening = match shift {
-                    Ok(None) => {
+                match shift.transpose() {
+                    Some(shift) => {
+                        record.straightening = Some(StraighteningSummary {
+                            evaluations,
+                            refusal: shift.as_ref().err().map(ToString::to_string),
+                            shift: shift.ok(),
+                        });
+                    }
+                    None => {
                         record.evaluations.forces += evaluations.forces;
                         record.evaluations.hvps += evaluations.hvps;
-                        if let Some(more) = evaluations.hessians {
-                            *record.evaluations.hessians.get_or_insert(0) += more;
+                        if let Some(hessians) = evaluations.hessians {
+                            *record.evaluations.hessians.get_or_insert(0) += hessians;
                         }
-                        None
                     }
-                    Ok(shift) => Some(StraighteningSummary {
-                        shift,
-                        evaluations,
-                        refusal: None,
-                    }),
-                    Err(error) => Some(StraighteningSummary {
-                        shift: None,
-                        evaluations,
-                        refusal: Some(error.to_string()),
-                    }),
-                };
+                }
                 previous = monitor(pes);
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }

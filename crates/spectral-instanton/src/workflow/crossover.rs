@@ -847,6 +847,12 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         or_two_passes(row, or_straightened(row, best))
     });
     row.warning = soft_mode_warning(config, row, counts);
+    if let Some(unknown) = unknown_second_pass(row) {
+        row.warning = Some(match row.warning.take() {
+            Some(other) => format!("{unknown}. {other}"),
+            None => unknown,
+        });
+    }
     charge_soft_modes(row);
     let uniform = row.uniform.as_ref();
     let products = uniform.map_or(0.0, |uniform| uniform.products + uniform.charged);
@@ -972,22 +978,21 @@ fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
     let Some(second) = &row.second_pass else {
         return best;
     };
-    let unknown = |best: Recommendation, why: &str| Recommendation {
+    let unknown = |why: &str| Recommendation {
         bar: None,
         reason: format!(
             "{}. The potential has a second pass or a shoulder next to the saddle, and nothing \
              measures how far that moves this rate: {why}",
             best.reason
         ),
-        ..best
+        ..best.clone()
     };
-    let Some(ln_kappa) = second.ln_kappa else {
-        let why = second.refusal.as_deref().unwrap_or("");
-        return unknown(best, why);
-    };
-    if row.straightening.is_some() {
-        return unknown(best, "the molecule becomes straight as well");
+    if let Some(why) = lost_second_pass(row) {
+        return unknown(why);
     }
+    let Some(ln_kappa) = second.ln_kappa else {
+        return best;
+    };
     let (share, rest) = (second.share, 1.0 - second.share);
     let gap = best.ln_kappa - ln_kappa;
     let own = second.bar.total;
@@ -1013,6 +1018,23 @@ fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
             best.formula.name(),
         ),
     }
+}
+
+/// Why the rate over both passes is not in a row that needs it.
+fn lost_second_pass(row: &RateRecord) -> Option<&str> {
+    let second = row.second_pass.as_ref()?;
+    if second.ln_kappa.is_none() {
+        return Some(second.refusal.as_deref().unwrap_or(""));
+    }
+    (row.straightening.is_some()).then_some("the molecule becomes straight as well")
+}
+
+fn unknown_second_pass(row: &RateRecord) -> Option<String> {
+    let why = lost_second_pass(row)?;
+    Some(format!(
+        "the rate has no error bar, because the potential has a second pass or a shoulder next to \
+         the saddle and the rate over both was not found: {why}"
+    ))
 }
 
 /// How far the integral over the soft mode of the row moves its plain rate.

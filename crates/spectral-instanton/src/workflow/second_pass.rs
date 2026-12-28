@@ -166,7 +166,7 @@ pub(super) fn add<P: Pes>(
         };
         let started = Instant::now();
         let (rate, evaluations) = counted(pes, monitor, |pes| {
-            shared_rate(pes, system, hessian, beta, &probe.orbit, &second)
+            shared_rate(pes, system, hessian, beta, &probe.orbit, &second, share)
         });
         row.second_pass = Some(match rate {
             Ok(rate) => {

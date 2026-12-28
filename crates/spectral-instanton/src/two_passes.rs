@@ -46,6 +46,8 @@ const MARGIN: f64 = 0.55;
 const WIDTHS: f64 = 2.5;
 /// Longest step of a component of the mass-weighted path, in `√m_e` bohr.
 const LONGEST: f64 = 8.0;
+/// The same between two rounds where the strip does not lead to the path.
+const FOLLOWED: f64 = 3.0;
 /// Step at which the path counts as found, and that at which the small strip has done
 /// its part.
 const FOUND: f64 = 0.05;
@@ -91,6 +93,8 @@ const VALLEY_GRADIENTS: usize = 8;
 const ON_FLOOR: f64 = 0.3;
 const ON_SADDLE: f64 = 0.03;
 const LEVEL: f64 = 1.0e-6;
+/// Energy, in hartree, below which a place counts as on the floor.
+const NO_ENERGY: f64 = 1.0e-9;
 /// Least curvature across the way that counts, in units of that along it at the saddle.
 const SOFTEST: f64 = 0.02;
 /// Difference in energy below which two passes are images of each other, in hartree.
@@ -764,7 +768,10 @@ impl Floor {
                 .iter_mut()
                 .zip(&step)
                 .for_each(|(z, step)| *z += part * step);
-            if largest < close {
+            // How much energy the rest of the way to the floor has, which a soft twist never
+            // finishes and which a stiff mode has only next to it.
+            let rest = 0.5 * dot(&force, &step).abs();
+            if largest < close || rest < NO_ENERGY {
                 let barrier = values[0] < 0.0;
                 return Ok(Some(OnFloor {
                     y,
@@ -1614,49 +1621,14 @@ fn hold(a: &mut [f64], fixed: &[Vec<f64>], shift: f64) {
     }
 }
 
-/// Newton's method for the path in half the period, on the table alone. Returns the
-/// path and the variation there.
+/// The path in half the period on the table alone, by Newton's method.
 fn newton(table: &Table, start: &Array2<f64>, rigid: usize) -> Result<Array2<f64>, SiError> {
-    let (steps, k) = (table.steps, start.ncols());
-    let fixed = fixed_means(rigid, k, steps);
     let mut z = start.clone();
-    for axis in 0..rigid {
-        let mean: f64 = (0..steps).map(|i| z[[folded(i, steps), axis]]).sum::<f64>() / steps as f64;
-        z.column_mut(axis).iter_mut().for_each(|v| *v -= mean);
-    }
     for _ in 0..NEWTON {
-        let here = table.vary(z.view());
-        let (mut second, places) = here.sector(true);
-        let size = places.len() * k;
-        let mut force: Vec<f64> = (places.iter())
-            .flat_map(|&i| {
-                let weight = even_weight(i, steps);
-                here.gradient
-                    .row(i)
-                    .to_vec()
-                    .into_iter()
-                    .map(move |g| -weight * g)
-            })
-            .collect();
-        let scale = (0..size).map(|i| second[i * size + i]).sum::<f64>() / size as f64;
-        hold(&mut second, &fixed, scale);
-        for v in &fixed {
-            let c = dot(v, &force);
-            force.iter_mut().zip(v).for_each(|(f, v)| *f -= c * v);
-        }
-        let mut step = linalg::solve(&second, size, &force)?;
-        for (i, row) in step.chunks_exact_mut(k).enumerate() {
-            let weight = even_weight(i, steps);
-            row.iter_mut().for_each(|v| *v /= weight);
-        }
-        let largest = step.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        let largest = newton_step(table, &mut z, rigid, LONGEST, false)?;
         if !largest.is_finite() {
             break;
         }
-        let share = (LONGEST / largest).min(1.0);
-        z.iter_mut()
-            .zip(&step)
-            .for_each(|(z, step)| *z += share * step);
         if largest < 1.0e-6 {
             return Ok(z);
         }
@@ -1664,6 +1636,68 @@ fn newton(table: &Table, start: &Array2<f64>, rigid: usize) -> Result<Array2<f64
     Err(SiError::runtime(
         "the path that serves both passes was not found",
     ))
+}
+
+/// Moves the path `z` by one step of Newton's method, by no more than `longest` in any
+/// component, and returns what the whole step has there. With `follow` it goes up along
+/// the softest direction and down along all others, whatever their curvatures are here.
+fn newton_step(
+    table: &Table,
+    z: &mut Array2<f64>,
+    rigid: usize,
+    longest: f64,
+    follow: bool,
+) -> Result<f64, SiError> {
+    let (steps, k) = (table.steps, z.ncols());
+    let fixed = fixed_means(rigid, k, steps);
+    for axis in 0..rigid {
+        let mean: f64 = (0..steps).map(|i| z[[folded(i, steps), axis]]).sum::<f64>() / steps as f64;
+        z.column_mut(axis).iter_mut().for_each(|v| *v -= mean);
+    }
+    let here = table.vary(z.view());
+    let (mut second, places) = here.sector(true);
+    let size = places.len() * k;
+    let mut force: Vec<f64> = (places.iter())
+        .flat_map(|&i| {
+            let weight = even_weight(i, steps);
+            here.gradient
+                .row(i)
+                .to_vec()
+                .into_iter()
+                .map(move |g| -weight * g)
+        })
+        .collect();
+    let scale = (0..size).map(|i| second[i * size + i]).sum::<f64>() / size as f64;
+    hold(&mut second, &fixed, scale);
+    for v in &fixed {
+        let c = dot(v, &force);
+        force.iter_mut().zip(v).for_each(|(f, v)| *f -= c * v);
+    }
+    let mut step = if follow {
+        let (values, vectors) = linalg::eigh(&second, size)?;
+        let mut step = vec![0.0; size];
+        for (mode, value) in values.iter().enumerate() {
+            let along: f64 = (0..size).map(|a| vectors[a * size + mode] * force[a]).sum();
+            let up = if mode == 0 { -1.0 } else { 1.0 };
+            let part = up * along / value.abs();
+            (0..size).for_each(|a| step[a] += part * vectors[a * size + mode]);
+        }
+        step
+    } else {
+        linalg::solve(&second, size, &force)?
+    };
+    for (i, row) in step.chunks_exact_mut(k).enumerate() {
+        let weight = even_weight(i, steps);
+        row.iter_mut().for_each(|v| *v /= weight);
+    }
+    let largest = step.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+    if largest.is_finite() {
+        let share = (longest / largest).min(1.0);
+        z.iter_mut()
+            .zip(&step)
+            .for_each(|(z, step)| *z += share * step);
+    }
+    Ok(largest)
 }
 
 /// The path at the angles `theta`, from half the period in equal steps.
@@ -1787,7 +1821,18 @@ impl<'a> Solver<'a> {
         for _ in 0..ROUNDS {
             let table = Table::new(&strip, self.beta, steps, &y, false)?;
             let z = if strip.times > 1 {
-                newton(&table, &table.z, self.frame.rigid)?
+                newton(&table, &table.z, self.frame.rigid).or_else(|error| {
+                    // Close to the crossover the path is soft, and the surface next to the
+                    // strip does not reach it. One step still leads towards it.
+                    let mut z = table.z.clone();
+                    let rigid = self.frame.rigid;
+                    let largest = newton_step(&table, &mut z, rigid, FOLLOWED, true)?;
+                    if largest.is_finite() {
+                        Ok(z)
+                    } else {
+                        Err(error)
+                    }
+                })?
             } else {
                 rest(&table, self.frame.rigid)?
             };
@@ -2069,7 +2114,8 @@ fn times(ratio: f64) -> usize {
     }
 }
 
-/// The rate over both passes at `β`. `orbit` is that of the row and starts the search.
+/// The rate over both passes at `β`, which has this `share` in that of the row. `orbit` is
+/// that of the row and starts the search.
 pub(crate) fn shared_rate<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -2077,6 +2123,7 @@ pub(crate) fn shared_rate<P: Pes>(
     beta: f64,
     orbit: &Orbit,
     second: &Pass,
+    share: f64,
 ) -> Result<Shared, SiError> {
     let frame = Frame::new(system, &second.x)?;
     let vibrations = saddle_modes(system, frame.motion, hessian)?;
@@ -2157,7 +2204,7 @@ pub(crate) fn shared_rate<P: Pes>(
         [ln_kappa - still.level, numerical],
         next_order,
     )?;
-    let uniform = own.uniform()?;
+    let uniform = own.uniform_with_share(share)?;
     let top = here.weight.nrows() / 2;
     let on = |second: bool| -> f64 {
         (here.weight.row(top).iter().zip(&y))

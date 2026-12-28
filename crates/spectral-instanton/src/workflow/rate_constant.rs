@@ -869,10 +869,7 @@ impl Reaction {
             Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => (turned, 0.0),
             _ if crossover::plain(row).is_some() => (own, excess),
             Some(
-                Formula::Plain
-                | Formula::Uniform
-                | Formula::TwoPasses
-                | Formula::FromReactantLevel,
+                Formula::Plain | Formula::Uniform | Formula::TwoPasses | Formula::FromReactantLevel,
             )
             | None => {
                 let colder = (rows.iter())

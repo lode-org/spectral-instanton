@@ -18,7 +18,7 @@
 
 use std::f64::consts::PI;
 
-use super::super::{averaged_inertia, orbit_kind, ColdRotors, RotorKind};
+use super::super::{averaged_inertia, nearly_straight, noise, orbit_kind, ColdRotors, RotorKind};
 use super::*;
 
 /// Smallest share of a mode across the line of a straight orbit that makes it a
@@ -33,9 +33,10 @@ const NEAR_ONE: f64 = 0.2;
 /// integral then has no value of its own, and only its first order is taken.
 const FIRST_ORDER: f64 = 0.3;
 
-/// Whether the orbit at `coeff` is straight beside a bent saddle, or bent beside a
-/// straight one. This makes no call of the surface.
-pub(crate) fn has_another_shape<P: Pes>(
+/// Whether the orbit at `coeff` can be straight beside a bent saddle, or bent beside
+/// a straight one. This makes no call of the surface, so it does not know what noise
+/// of the forces does to the orbit. [`straightening_shift`] does.
+pub(crate) fn can_have_another_shape<P: Pes>(
     pes: &P,
     system: &ColdSystem<'_>,
     beta: f64,
@@ -49,11 +50,17 @@ pub(crate) fn has_another_shape<P: Pes>(
     let masses = system.masses;
     let grid = ChirpGrid::new(map, beta, dealias_m(k_count))?;
     let path = chirp::grid_series(coeff, k_count, masses.len(), &grid, 0)?;
-    Ok(orbit_kind(&path, masses)? != rotor.kind)
+    let (inertia, _) = averaged_inertia(&path, &grid, masses, 0.5 * beta)?;
+    let (moments, _) = linalg::eigh(&inertia, 3)?;
+    Ok(
+        nearly_straight(moments[0], moments[2]) && rotor.kind == RotorKind::Nonlinear
+            || orbit_kind(&path, masses)? != rotor.kind,
+    )
 }
 
 /// What the integral over the bend adds to the harmonic `ln κ` of the orbit at
-/// `coeff`, which [`has_another_shape`].
+/// `coeff`, which [`can_have_another_shape`]. `None` where it has the shape of its
+/// saddle and only noise of the forces hides that.
 pub(crate) fn straightening_shift<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -61,21 +68,15 @@ pub(crate) fn straightening_shift<P: Pes>(
     coeff: &[f64],
     k_count: usize,
     map: ChirpMap,
-) -> Result<f64, SiError> {
+) -> Result<Option<f64>, SiError> {
     let saddle_rotor = system_rotor_for(pes, system)?
         .ok_or_else(|| SiError::value("only a molecule straightens"))?;
     let masses = system.masses;
-    let grid = ChirpGrid::new(map, beta, dealias_m(k_count))?;
-    let path = chirp::grid_series(coeff, k_count, masses.len(), &grid, 0)?;
-    let kind = orbit_kind(&path, masses)?;
-    let (inertia, _) = averaged_inertia(&path, &grid, masses, 0.5 * beta)?;
-    // The least moment of inertia is the one about the line.
-    let (_, axes) = linalg::eigh(&inertia, 3)?;
-    let line = [axes[0], axes[3], axes[6]];
     let found = crossover(pes, system)?;
     pes.set_phase(Phase::Orbit);
     let rotor = RotorModel {
         allowed: ColdRotors::Any,
+        softest: noise::softest_vibration(&found.saddle.values),
         ..saddle_rotor
     };
     let mut machine = machine(pes, system, &found.saddle, rotor.into(), found.omega_b);
@@ -87,6 +88,14 @@ pub(crate) fn straightening_shift<P: Pes>(
         beta_exact: None,
     };
     let local = machine.local(&point)?;
+    let Some(own) = &local.rotor else {
+        return Ok(None);
+    };
+    let kind = own.kind;
+    let (inertia, _) = averaged_inertia(&local.eval.path, &local.grid, masses, 0.5 * beta)?;
+    // The least moment of inertia is the one about the line.
+    let (_, axes) = linalg::eigh(&inertia, 3)?;
+    let line = [axes[0], axes[3], axes[6]];
     let mut search = Search {
         machine: &mut machine,
         point,
@@ -100,6 +109,7 @@ pub(crate) fn straightening_shift<P: Pes>(
         RotorKind::Nonlinear => search.of_bent_orbit(line),
         RotorKind::Linear => search.of_straight_orbit(line),
     }
+    .map(Some)
 }
 
 /// `ln[(1 + erf √D) / 2]`.
@@ -365,6 +375,8 @@ mod tests {
     struct Row {
         first: f64,
         second: f64,
+        /// Largest error in a component of the force.
+        noise: f64,
     }
 
     const PAIRS: [(usize, usize); 3] = [(0, 1), (1, 2), (0, 2)];
@@ -373,10 +385,12 @@ mod tests {
         const BENDS: Self = Self {
             first: 0.02,
             second: -0.046,
+            noise: 0.0,
         };
         const STRAIGHTENS: Self = Self {
             first: -0.01,
             second: 0.05,
+            noise: 0.0,
         };
 
         fn saddle(&self) -> [f64; 9] {
@@ -471,10 +485,10 @@ mod tests {
                 },
             )?;
             let (coeff, k_count, map) = orbit.expect("the orbit of a rate");
-            let shift = has_another_shape(&pes, &system, beta, &coeff, k_count, map)?
+            let shift = can_have_another_shape(&pes, &system, beta, &coeff, k_count, map)?
                 .then(|| straightening_shift(&mut pes, &system, beta, &coeff, k_count, map))
                 .transpose()?;
-            Ok((rate, shift))
+            Ok((rate, shift.flatten()))
         }
     }
 
@@ -485,7 +499,18 @@ mod tests {
                 .collect();
             PesDeriv {
                 energy: all.iter().map(|at| at.0).collect(),
-                gradient: (deriv > 0).then(|| all.into_iter().flat_map(|at| at.1).collect()),
+                gradient: (deriv > 0).then(|| {
+                    let scatter = (0..xs.len()).map(|at| {
+                        let bits = xs[at].to_bits() ^ xs[at / 9 * 9 + 8].to_bits() ^ at as u64;
+                        let part = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+                        self.noise * (part as f64 / (1_u64 << 23) as f64 - 1.0)
+                    });
+                    let exact = all.into_iter().flat_map(|at| at.1);
+                    exact
+                        .zip(scatter)
+                        .map(|(exact, error)| exact + error)
+                        .collect()
+                }),
                 hessian: None,
             }
         }
@@ -516,6 +541,54 @@ mod tests {
             let moved = moved.expect("another shape");
             assert!((moved - shift).abs() < 0.02, "{ratio}: {moved}");
         }
+        Ok(())
+    }
+
+    /// The error of the forces moves the atoms of a straight orbit off its line. The
+    /// saddle is straight too, so no bend moves the rate. A bend that the noise cannot
+    /// make still does.
+    #[test]
+    fn noise_gives_an_orbit_no_other_shape() -> Result<(), SiError> {
+        let masses = [12.0, 1.0, 12.0].map(|mass| [1822.89 * mass; 3]).concat();
+        let x_ts = Row::BENDS.saddle();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: Row::BENDS.at(&x_ts, &[0.0; 9]).0,
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.2 * crossover(&mut Row::BENDS, &system)?.lam_c.exp();
+        let mut found = None;
+        found_or_on_the_surface(
+            &mut Row::BENDS,
+            &system,
+            beta,
+            ColdOptions::default(),
+            Default::default(),
+            Missed::Searched,
+            |coeff, k_count, map| {
+                found = Some((coeff.to_vec(), k_count, map));
+                Ok(())
+            },
+        )?;
+        let (straight, k_count, map) = found.expect("the orbit of a rate");
+        let shift = |noise: f64, off: f64| {
+            let mut coeff = straight.clone();
+            // The middle atom goes to and fro across the line, on the way between the ends.
+            coeff[2 * masses.len() + 4] += off;
+            let mut pes = Row {
+                noise,
+                ..Row::BENDS
+            };
+            let can = can_have_another_shape(&pes, &system, beta, &coeff, k_count, map);
+            assert_eq!(can.expect("shape"), off > 0.0);
+            straightening_shift(&mut pes, &system, beta, &coeff, k_count, map)
+        };
+        assert_eq!(shift(0.0, 0.0)?, None);
+        assert_eq!(shift(1.0e-6, 1.0e-4)?, None);
+        assert!(!matches!(shift(0.0, 1.0e-4), Ok(None)));
+        assert!(!matches!(shift(1.0e-6, 0.1), Ok(None)));
         Ok(())
     }
 

@@ -7257,7 +7257,58 @@ impl<'p> CountedPes<'p> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl Pes for CountedPes<'_> {
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.counter.add(1, 1);
+        self.inner.settled(x)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        self.counter.hessian += (n_points * n_directions) as u64;
+        self.inner
+            .products(points, directions, n_points, n_dof, n_directions)
+    }
+
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        self.inner.redraw_noise(draw)
+    }
+
+    fn measure_again(&mut self) {
+        self.inner.measure_again();
+    }
+
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        self.inner.expect_hessians(points, half)
+    }
+
+    fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
+        self.inner.expect_jumps(jumps);
+    }
+
+    fn noise_is_open(&self) -> bool {
+        self.inner.noise_is_open()
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        self.inner.product_noise()
+    }
+
+    fn charge_noise(&mut self, noise: f64) {
+        self.inner.charge_noise(noise);
+    }
+
     fn evaluate(
         &mut self,
         xs: &[f64],

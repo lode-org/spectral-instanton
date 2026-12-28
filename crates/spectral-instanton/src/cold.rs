@@ -8099,12 +8099,12 @@ fn observed_rate<P: Pes>(
             }
         }
     };
-    observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     let mut accuracy = options.accuracy()?;
     if let Some(noise) = orbit.force_noise {
         accuracy.target = noise.target;
     }
     let orbit = with_own_rotor(pes, system, beta, options, orbit)?;
+    observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     let tol = accuracy.share();
     let mut sector_options = sector_options;
     if options.estimate.fairgrieve_jepson {

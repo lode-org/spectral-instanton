@@ -6,6 +6,8 @@
 //! action supplied by the rgpot gate. Neither call diagonalises a dense
 //! finite-difference Hessian.
 
+use std::collections::VecDeque;
+use std::f64::consts::SQRT_2;
 use std::sync::Mutex;
 
 use ndarray::{s, Array1, Array2, ArrayView1, ArrayView2};
@@ -95,10 +97,12 @@ impl FreeMotion {
     /// easily in every plane, while one that is bent for good turns freely and
     /// resists only a change of its angle. Such a rotation is therefore one of
     /// these motions only when its curvature is below that of the bend
-    /// in the plane of the atoms.
+    /// in the plane of the atoms, by more than errors of `noise` in the gradient
+    /// can explain.
     fn directions(
         self,
         x: ArrayView1<f64>,
+        noise: f64,
         gradient: impl Fn(ArrayView1<f64>) -> Result<Array1<f64>, SaddleError>,
     ) -> Result<Array2<f64>, SaddleError> {
         // Shortest and longest motion of an orthonormal rotation, as a ratio.
@@ -169,7 +173,7 @@ impl FreeMotion {
                     // Both are a curvature times the square of `length`.
                     let across = |vector: &Array1<f64>| combined(&turned(vector), column);
                     let force = gradient(x)?;
-                    let turning = norm(&across(&force)) * length;
+                    let turning = (norm(&across(&force)) + NOISE_BAR * noise) * length;
                     let off = -across(&across(&centred));
                     // Half a turn about the line reverses the bend, so the energy is
                     // even in its size. The force by the size is then linear in the
@@ -256,10 +260,11 @@ fn bent_line(
     (bent, slope)
 }
 
-/// A surface that names its free motions, which an index check leaves out.
+/// A surface with the directions of its free motions, which an index check
+/// leaves out.
 struct Loose<'a, S> {
     surface: &'a S,
-    motion: FreeMotion,
+    free: Array2<f64>,
 }
 
 impl<S: PointSurface> PointSurface for Loose<'_, S> {
@@ -275,8 +280,8 @@ impl<S: PointSurface> PointSurface for Loose<'_, S> {
         self.surface.hessian_vector(x, v)
     }
 
-    fn excluded_modes(&self, x: ArrayView1<f64>) -> Result<Array2<f64>, SaddleError> {
-        (self.motion).directions(x, |x| Ok(self.surface.eval(x)?.1))
+    fn excluded_modes(&self, _: ArrayView1<f64>) -> Result<Array2<f64>, SaddleError> {
+        Ok(self.free.clone())
     }
 }
 
@@ -352,7 +357,7 @@ fn product_noise<S: PointSurface>(
 pub(crate) fn counted_index<S: PointSurface>(
     surface: &S,
     x: ArrayView1<f64>,
-    check: IndexCheck,
+    mut check: IndexCheck,
     motion: FreeMotion,
 ) -> Result<IndexReport, SiError> {
     if let FreeMotion::Cell(dimension) | FreeMotion::Molecule(dimension) = motion {
@@ -363,11 +368,19 @@ pub(crate) fn counted_index<S: PointSurface>(
             )));
         }
     }
-    let loose = Loose { surface, motion };
+    let free = |noise: f64| {
+        let gradient = |x: ArrayView1<f64>| Ok(surface.eval(x)?.1);
+        motion.directions(x, noise, gradient).map_err(failed)
+    };
+    let mut loose = Loose {
+        surface,
+        free: free(0.0)?,
+    };
     let mut best: Option<IndexReport> = None;
     let mut least = (true, usize::MAX, f64::INFINITY);
-    let (mut noise, mut evaluations) = (0.0, 0);
-    for factor in std::iter::once(1.0).chain(LONGER_STEPS) {
+    let (mut noise, mut evaluations) = (None, 0);
+    let mut factors = VecDeque::from([1.0, LONGER_STEPS[0], LONGER_STEPS[1]]);
+    while let Some(factor) = factors.pop_front() {
         let step = factor * check.step;
         let mut report = index_at(&loose, x, check.with_step(step)).map_err(failed)?;
         let ran_out = report.evaluations > 2 * check.max_actions;
@@ -383,10 +396,17 @@ pub(crate) fn counted_index<S: PointSurface>(
         let modes = report.vectors.slice(s![.., ..probed]);
         let twice = products(surface, x, modes, 2.0 * step)?;
         evaluations += 2 * probed;
-        if best.is_none() {
+        if noise.is_none() {
             let (measured, calls) = product_noise(surface, x, modes, step, &twice)?;
-            noise = measured;
+            noise = Some(measured);
             evaluations += calls;
+            // A product is the difference of two gradients by twice the step.
+            let certain = free(SQRT_2 * step * measured)?;
+            if certain.nrows() < loose.free.nrows() {
+                loose.free = certain;
+                factors.push_front(factor);
+                continue;
+            }
         }
         let changes = twice.columns().into_iter().zip(modes.columns());
         let changes: Vec<f64> = changes
@@ -399,7 +419,7 @@ pub(crate) fn counted_index<S: PointSurface>(
         (report.negative, report.unresolved) = (0, 0);
         for ((bar, change), value) in (report.residuals.iter_mut().zip(changes)).zip(&report.values)
         {
-            *bar = bar.max(NOISE_BAR * noise / factor) + change;
+            *bar = bar.max(NOISE_BAR * noise.unwrap_or(0.0) / factor) + change;
             if value + *bar < check.negative {
                 report.negative += 1;
             } else if value - *bar < check.negative {
@@ -407,8 +427,16 @@ pub(crate) fn counted_index<S: PointSurface>(
                 widest = widest.max(*bar);
             }
         }
+        let last = report.values.iter().zip(&report.residuals).next_back();
+        let more = last.is_some_and(|(value, bar)| value - bar < check.negative)
+            && listed < x.len() - loose.free.nrows();
         if ran_out {
             report.unresolved = report.unresolved.max(1);
+        } else if more && check.lowest < 2 * listed {
+            // The modes past the end of the list can be open as well.
+            check = check.with_lowest(2 * listed);
+            factors.push_front(factor);
+            continue;
         }
         let settled = report.unresolved == 0;
         let open = (ran_out, report.unresolved, widest);
@@ -934,6 +962,31 @@ mod tests {
     }
 
     #[test]
+    fn noise_never_hides_a_falling_bend_next_to_a_line() -> Result<(), SiError> {
+        for noise in [1e-5, 1e-4, 1e-3, 1e-2] {
+            for draw in 1..=100 {
+                let gate = two_bonds(noise, |r, s, cosine| {
+                    let (first, last) = (r - 1.0, s - 1.2);
+                    let energy = 5.0 * first * first + 4.0 * last * last - 0.05 * (1.0 + cosine);
+                    (energy, [10.0 * first, 8.0 * last, -0.05])
+                });
+                let off = 3e-4 * f64::from(draw);
+                let along = |bond: f64| (bond * bond - off * off).sqrt();
+                let x = [-along(1.0), 0.0, 0.0, 0.0, off, 0.0, along(1.2), 0.0, 0.0];
+                let (_, report) = saddle_index(gate.with_layout(Some(3), false), &x)?;
+                let most = report.negative + report.unresolved;
+                assert!(
+                    report.negative <= 2 && 2 <= most,
+                    "{noise}, {off}: {}, {most}, {:?}",
+                    report.negative,
+                    report.values
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_molecule_bent_by_a_few_degrees_turns_about_its_long_axis() -> Result<(), SiError> {
         // A saddle with 175 degrees between its bonds, and geometries that miss
         // it by what an optimizer leaves.
@@ -1014,6 +1067,25 @@ mod tests {
         let open = (report.values.iter().zip(&report.residuals))
             .filter(|&(value, bar)| value - bar < -1e-4 && -1e-4 <= value + bar);
         assert_eq!(open.count(), report.unresolved);
+        Ok(())
+    }
+
+    #[test]
+    fn every_mode_within_the_noise_is_counted() -> Result<(), SiError> {
+        // Twelve falling modes, more than an index check lists by itself.
+        let gate = RgpotGate::new(|x: &[f64]| {
+            let slopes = x.iter().enumerate();
+            let mut gradient: Vec<f64> = slopes.map(|(i, x)| -0.01 * (i + 1) as f64 * x).collect();
+            add_noise(1e-2, x, &mut gradient);
+            Ok((0.0, gradient))
+        });
+        let (_, report) = saddle_index(gate, &[0.1; 12])?;
+        assert_eq!(
+            report.negative + report.unresolved,
+            12,
+            "{:?}",
+            report.values
+        );
         Ok(())
     }
 
@@ -1199,7 +1271,7 @@ mod tests {
         let line = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0];
         let count = |motion: FreeMotion, x: &[f64]| -> Result<usize, SaddleError> {
             let still = |x: ArrayView1<f64>| Ok(Array1::zeros(x.len()));
-            let rows = motion.directions(ArrayView1::from(x), still)?;
+            let rows = motion.directions(ArrayView1::from(x), 0.0, still)?;
             for (i, one) in rows.rows().into_iter().enumerate() {
                 for (j, other) in rows.rows().into_iter().enumerate() {
                     let expected = f64::from(u8::from(i == j));

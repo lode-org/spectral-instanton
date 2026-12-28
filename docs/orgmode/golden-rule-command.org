@@ -371,7 +371,7 @@ N(E) = 4 \pi^2 \Delta^2 \left( \frac{2 m}{\hbar^2 F\, \delta F} \right)^{2/3}
 | =lowest_levels=                                            | Of a molecule, the energy and the weight of the levels that are not in $N_r(E)$, in kcal/mol, each with its =time_integral_factor=. In CSV the values of the levels are in one cell with =;= between them. |
 | =without_lowest_levels=                                    | $N_r(E)$, as its own =cumulative_probability= with a =time_integral_factor= and a =ln_error=. |
 | =bond_overlap=                                             | Of two atoms, where $N(E)$ comes from the wave functions along the bond, see above. =ln_instanton_probability= is $\ln N$ of the instanton. =interpolated_between_levels= has the quantum number and the energy of the two levels that the row lies between. Absent in other rows and in the CSV file. |
-| =noise_bar=                                                | The part of =ln_error= that [[*Noise of the forces][noise of the forces]] makes. Only for a molecule with engines. |
+| =noise_bar=                                                | The part of =ln_error= that [[*Noise of the forces][noise of the forces]] makes, with its choice of the temperatures. Only for a molecule with engines. |
 | =next_order=, =reactant_next_order=                        | $c$ for $N$ and for $\rho$. A negative one is contained in them. The second is null for the exact $\rho$ of a molecule. |
 | =stationary_temperature_k=                                 | Temperature of the minimum of $W$.                                                               |
 | =correlation_return=                                       | As above, for the bath or the molecule at this temperature.                                      |

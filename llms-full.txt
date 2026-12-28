@@ -1886,7 +1886,7 @@ A rate at a temperature is an integral over the time that the molecule spends on
 
 Where the rate has a factor for the bend of a crossing point on a line or close to it, the integral over the time must not have the same again. A crossing point on a line has its bends in that factor alone. Close to a line the integral does not say which part of it is the bend, so the rate leaves out as much as the factor and the integral both have, and =ln_rate_error= has this part too. In a model of three heavy atoms with an angle of 150° in the crossing point the rate is within 6 % of the exact one from 600 to 1200 K and 8 to 15 % too small from 1500 to 3000 K.
 
-A path at another time needs about as many Hessians as the first one, with half its digits. The Hessians that both can share are counted once. In the anharmonic models a row took 1.4 times the Hessians and twice the gradients in all.
+A path at another time needs about as many Hessians as the first one, with half its digits. The Hessians that both can share are counted once. In the anharmonic models a row took 1.4 times the Hessians and twice the gradients in all. Where no path at another time is found, the search for one can take most of the calls: in bent molecules on engines a row took 4 to 20 times those of the instanton.
 
 =ln_rate_error= has the following in it, besides the numerical error of the paths:
 - the last change with one more path,

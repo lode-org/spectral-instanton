@@ -284,13 +284,14 @@ impl Channel<'_> {
         beyond
     }
 
-    /// A path at another time on the product.
+    /// A path at another time on the product, see [`Self::search`] for `thorough`.
     fn at_another_time(
         &self,
         path: &LobattoGoldenRate,
         lift: f64,
         beta: f64,
         coupling: f64,
+        thorough: bool,
     ) -> Option<LobattoGoldenRate> {
         let options = LobattoGoldenOptions {
             element_shares: Some(ElementLengths::of_path(&path.orbit).shares()),
@@ -307,7 +308,7 @@ impl Channel<'_> {
             .into_iter()
             .chain([Start::of_path(path, beta)]);
         starts.find_map(|start| {
-            self.lifted(lift, start, beta, coupling, &options, true)
+            self.lifted(lift, start, beta, coupling, &options, thorough)
                 .ok()
         })
     }
@@ -371,8 +372,11 @@ impl Channel<'_> {
             }
             None => -FIRST_LIFT * unit,
         };
+        // Where the thorough search finds no path, it seldom finds one at a nearer time.
+        let mut thorough = true;
         for _ in 0..MOST_LIFTS {
-            let path = self.at_another_time(path, lift, beta, coupling);
+            let path = self.at_another_time(path, lift, beta, coupling, thorough);
+            thorough &= path.is_some();
             let point = path.and_then(|path| {
                 calls += path.calls;
                 left = left.max(path.error.total()?);

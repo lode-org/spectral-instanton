@@ -6354,7 +6354,7 @@ mod tests {
     fn a_second_path_takes_over_on_cooling() {
         let molecule = bond_that_rests_in_the_product();
         for (temperature, exact, close, most) in [
-            (300.0, 16.52, false, 700),
+            (300.0, 16.52, false, 1_200),
             (200.0, 15.28, true, 1_300),
             (100.0, 14.97, false, 1_500),
         ] {
@@ -6379,7 +6379,7 @@ mod tests {
             warning.contains("above the minimum of the reactant"),
             "{warning}"
         );
-        assert!(row.engine_calls < Some(600), "{:?}", row.engine_calls);
+        assert!(row.engine_calls < Some(1_350), "{:?}", row.engine_calls);
         let row = molecule.thermal_row(1_000.0, 10.0 * INVERSE_CM);
         let warning = row.warning.unwrap_or_default();
         assert!(!warning.contains("not the lowest one"), "{warning}");

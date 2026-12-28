@@ -674,7 +674,7 @@ fn an_unknown_name_lists_the_closest_ones() {
     let message = refusal(library, "Watter", "O H H", "");
     assert!(message.contains("no surface `Watter`"), "{message}");
     assert!(
-        message.contains("closest of its 4 names are water"),
+        message.contains("closest of its 5 names are water"),
         "{message}"
     );
     let library = refusal(Path::new("/no/libpotlibc.so"), "water", "O H H", "");

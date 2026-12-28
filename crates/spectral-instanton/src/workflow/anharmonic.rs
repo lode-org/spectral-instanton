@@ -1313,7 +1313,9 @@ mod tests {
         }
     }
 
-    /// Products only, with an error of the size `noise` and a random sign.
+    /// Products only, with an error of the size `noise` and a random sign for a
+    /// vector of length one. As in a difference of forces along the unit vector, the
+    /// error is as long as the vector.
     struct Noisy {
         surface: AsymmetricEckart,
         noise: f64,
@@ -1327,7 +1329,7 @@ mod tests {
 
         fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
             let mut out = self.surface.directional(x, v)?;
-            out.value[0] += random_sign(&mut self.random, self.noise);
+            out.value[0] += random_sign(&mut self.random, self.noise * v[0].abs());
             (out.cubic, out.quartic) = (Vec::new(), Vec::new());
             Ok(out)
         }

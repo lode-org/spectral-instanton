@@ -206,8 +206,10 @@ fn a_nearly_free_split_does_not_change_the_rate() {
                 rate => rate.unwrap(),
             };
             let error = rate.error.total().unwrap();
-            // The bar does not contain the errors of the gradients.
-            assert_close(&what, rate.log_rate, full.log_rate, error + 1e-3);
+            // The bar does not contain the errors of the gradients, which move the split by
+            // more the smaller its curvature is.
+            let gradients = 1e-3 + 4e-8 / full.tau_curvature.abs();
+            assert_close(&what, rate.log_rate, full.log_rate, error + gradients);
             if beta < 28.0 {
                 assert!(error < 2e-3, "{what}: {:?}", rate.error);
             }

@@ -963,16 +963,8 @@ mod tests {
                         interpolated_with_orbit(&mut pes, system, beta, options, missed, observe)
                             .is_ok()
                     } else {
-                        found_or_on_the_surface(
-                            &mut pes,
-                            system,
-                            beta,
-                            options,
-                            missed,
-                            Default::default(),
-                            observe,
-                        )
-                        .is_ok()
+                        found_or_on_the_surface(&mut pes, system, beta, options, missed, observe)
+                            .is_ok()
                     }
                 });
                 assert!(pes.failed);

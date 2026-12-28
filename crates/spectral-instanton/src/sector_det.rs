@@ -6065,14 +6065,14 @@ fn lebesgue_constant(nodes: &[f64]) -> f64 {
 /// [`LN_KAPPA_CERTIFICATION_BAR`]: crate::hill::LN_KAPPA_CERTIFICATION_BAR
 pub const PRODUCT_NOISE_LIMIT: f64 = 1.0e-2;
 
-/// The same on forces whose noise has lifted the target of the orbit already. The
-/// error is propagated to first order, which says nothing beyond a factor `e`.
-const NOISY_FORCES_LIMIT: f64 = 1.0;
-
 /// The same for one of several orbits behind a fit. The rate of H + CH4 at 300 K
 /// moves by 0.005 without one of its four orbits. Without two it has only the
 /// orbit of the temperature itself, and moves by 0.04.
 const FITTED_NOISE_LIMIT: f64 = 1.0e-1;
+
+/// The same on forces whose noise has lifted the target of the orbit already. The
+/// error is propagated to first order, which says nothing beyond a factor `e`.
+const NOISY_FORCES_LIMIT: f64 = 1.0;
 
 /// Levels that are propagated a second time to measure the noise.
 pub(crate) const NOISE_LEVELS: usize = 4;

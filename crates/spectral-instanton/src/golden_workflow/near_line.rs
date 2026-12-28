@@ -181,6 +181,12 @@ impl NearLine {
         self.error
     }
 
+    /// Whether the rate has a factor from here in place of the harmonic bend of the crossing. Who
+    /// changes the bend in another way asks this, and not when a crossing needs a factor.
+    pub(super) fn has_bend_of_crossing(&self) -> bool {
+        self.crossing.is_some()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.reactant.is_none() && self.crossing.is_none()
     }
@@ -692,7 +698,7 @@ fn require_known(open: f64, what: impl FnOnce() -> String) -> Result<(), SiError
     )))
 }
 
-fn axis_of(x: &[f64]) -> Result<[f64; 3], SiError> {
+pub(super) fn axis_of(x: &[f64]) -> Result<[f64; 3], SiError> {
     let count = (x.len() / 3) as f64;
     let centre = [0, 1, 2].map(|k| {
         let sum: f64 = x.iter().skip(k).step_by(3).sum();

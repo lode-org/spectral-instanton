@@ -778,6 +778,32 @@ fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
     assert_eq!(&rows[0][place], warning);
 }
 
+/// The turning of this molecule bends the integrand down far from the path, and a search for the
+/// time of the next path that runs there gives a rate that is wrong by a factor of eight. The
+/// exact numbers are sums over the levels of both surfaces, with the molecule turning.
+#[test]
+fn a_molecule_whose_integrand_bends_down_far_from_the_path_has_the_exact_rate() {
+    let config = molecule(
+        "far-turning",
+        &[
+            ("[1000.0]", "[400.0, 800.0]"),
+            (
+                &format!("14.003074, {LIGHT}"),
+                "12.0, 14.003074, 15.9949146, 15.9949146, 15.9949146",
+            ),
+            ("model_pyramid", "model_far_turning"),
+        ],
+    );
+    let report = report(&golden_rule(&config, &[]));
+    for (row, exact) in [(0, 10.9337), (1, 17.0723)] {
+        let row = &report["results"][row];
+        let off = (number(row, "ln_rate") - exact).abs();
+        assert!(off < 0.02, "{off}: {row}");
+        assert!(number(row, "ln_rate_error") > off, "{off}: {row}");
+        assert!(number(row, "ln_rate_error") < 0.3, "{row}");
+    }
+}
+
 /// The function of the cold molecule returns, so the integral over the time says nothing there.
 #[test]
 fn a_molecule_has_its_ratio_to_the_exact_rate_of_the_harmonic_surfaces() {

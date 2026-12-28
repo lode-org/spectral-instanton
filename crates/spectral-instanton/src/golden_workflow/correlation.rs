@@ -46,8 +46,8 @@ const GROWTH: f64 = 1.0 + 1.0 / 16.0;
 /// Most strides of this search, to 2000 times the whole time.
 const MOST_STRIDES: i32 = 128;
 
-/// Halvings of the time in the search for the smallest value on the real axis.
-const SMALLEST: usize = 60;
+/// First stride from the time of a path to the smallest value on the real axis, over `beta`.
+const FIRST_STRIDE: f64 = 1.0 / 1024.0;
 /// Longest window for the later passes, 0.5 ps in atomic units. A slow vibration has one of its
 /// own period. The lines of a rotation that is not classical come together later.
 const LONGEST_WINDOW: f64 = 20_670.7;
@@ -462,29 +462,28 @@ impl Correlation {
         })
     }
 
-    /// The time where `ln C(s) + more(s)` is smallest on the part of the real axis around `from`
-    /// where the trace converges. `None` where it diverges at `from`.
+    /// The time of the minimum of `ln C(s) + more(s)` that is downhill from `from`, on the part of
+    /// the real axis where the trace converges. `None` where it diverges at `from` or where the
+    /// function falls up to an end.
     ///
-    /// `ln C` is convex there and infinite at the ends, see [`Self::log_start`]. So the time is
-    /// the only one where the slope is zero, also beyond the times of a path. The integral is far
-    /// smaller than its leading order at a time where the function is still large, and a line
-    /// there loses it to the end of the first decay.
+    /// `ln C` is convex there and infinite at the ends, see [`Self::log_start`], and has this
+    /// minimum only, also beyond the times of a path. `more` can bend it down, and is known near
+    /// `from` only. The integral is far smaller than its leading order at a time where the function
+    /// is still large, and a line there loses it to the end of the first decay.
     pub fn smallest(&self, from: f64, more: impl Fn(f64) -> f64) -> Option<f64> {
         self.log_start(from)?;
-        let converges = |s: f64| self.log_start(s).is_some();
-        let [mut low, mut high] =
-            [-self.beta, 2.0 * self.beta].map(|end| bisect(from, end, converges));
-        let value = |s: f64| self.log_start(s).map_or(f64::INFINITY, |log| log + more(s));
         let step = 1e-6 * self.beta;
-        for _ in 0..SMALLEST {
-            let middle = 0.5 * (low + high);
-            if value(middle + step) > value(middle - step) {
-                high = middle;
-            } else {
-                low = middle;
-            }
-        }
-        Some(0.5 * (low + high))
+        let searched = -self.beta + step..=2.0 * self.beta - step;
+        let value = |s: f64| self.log_start(s).map_or(f64::INFINITY, |log| log + more(s));
+        let rises = |s: f64| value(s + step) > value(s - step);
+        let side = if rises(from) { -1.0 } else { 1.0 };
+        let falls = |s: f64| {
+            searched.contains(&s) && self.log_start(s).is_some() && rises(s) == (side < 0.0)
+        };
+        let place = |k: i32| from + side * FIRST_STRIDE * self.beta * strides(k);
+        let behind = (1..=MOST_STRIDES).find(|k| !falls(place(*k)))?;
+        let time = bisect(place(behind - 1), place(behind), falls);
+        searched.contains(&(time + side * step)).then_some(time)
     }
 
     /// Minus the second derivative of `ln C` along the line from `s`.
@@ -569,7 +568,7 @@ impl Correlation {
         let stride = -half.copysign(rise(half)?) / STRIDES;
         let falls = |s: f64| rise(s).is_some_and(|rise| rise * stride < 0.0);
         // The function also rises towards the singularity where the trace stops to converge.
-        let place = |k: i32| half + stride * (GROWTH.powi(k) - 1.0) / (GROWTH - 1.0);
+        let place = |k: i32| half + stride * strides(k);
         let behind = (1..=MOST_STRIDES).find(|k| !falls(place(*k)))?;
         self.behaviour(bisect(place(behind - 1), place(behind), falls))?
             .returned
@@ -756,6 +755,11 @@ impl Correlation {
     }
 }
 
+/// The length of `count` strides, each longer than the last one by [`GROWTH`].
+fn strides(count: i32) -> f64 {
+    (GROWTH.powi(count) - 1.0) / (GROWTH - 1.0)
+}
+
 /// The last place from `from` to `to` where `holds` is true, which it is at `from`.
 fn bisect(mut from: f64, mut to: f64, holds: impl Fn(f64) -> bool) -> f64 {
     for _ in 0..HALVINGS {
@@ -801,7 +805,13 @@ pub(super) fn without_free_bends(
         return Ok(None);
     }
     let kept: Vec<Vec<f64>> = kept.into_iter().map(mode).collect();
-    Ok(Some(surfaces.map(|(energy, gradient, hessian)| {
+    Ok(Some(within(surfaces, &kept)))
+}
+
+/// Both surfaces along these directions, with no step along any other one.
+pub(super) fn within(surfaces: [(f64, &[f64], &[f64]); 2], kept: &[Vec<f64>]) -> [Surface; 2] {
+    surfaces.map(|(energy, gradient, hessian)| {
+        let n = gradient.len();
         let rows: Vec<&[f64]> = hessian.chunks_exact(n).collect();
         let bent = |b: &[f64]| -> Vec<f64> { rows.iter().map(|r| exact_dot_f64(r, b)).collect() };
         let bent: Vec<Vec<f64>> = kept.iter().map(|b| bent(b)).collect();
@@ -811,7 +821,7 @@ pub(super) fn without_free_bends(
             .flat_map(|a| bent.iter().map(|b| exact_dot_f64(a, b)))
             .collect();
         (energy, slopes, within)
-    })))
+    })
 }
 
 /// Logarithm of the determinant of a complex symmetric matrix, whose lower part `a` has, and
@@ -947,6 +957,28 @@ mod tests {
             assert!((integral + 11.063_069).abs() < 1e-4, "{s}: {integral}");
             assert!(behaviour.returned.unwrap() < 1e-3);
         }
+    }
+
+    /// What the turning adds is a polynomial, which can fall without end far from the paths.
+    #[test]
+    fn the_smallest_value_is_the_one_downhill_from_the_path() {
+        let reactant = [1.0, 0.2, 0.2, 0.5];
+        let product = [1.3, -0.1, -0.1, 0.8];
+        let surfaces = [
+            (12.0, &[8.0, 3.2][..], &reactant[..]),
+            (12.0, &[-9.6, 2.4][..], &product[..]),
+        ];
+        let correlation = Correlation::new(surfaces, 3.0).unwrap();
+        let alone = correlation.smallest(1.0, |_| 0.0).unwrap();
+        let slope = |s: f64| correlation.log_start(s + 1e-4).unwrap();
+        assert!((slope(alone) - slope(alone - 2e-4)).abs() < 1e-6);
+        let steep = 10.0 * correlation.curvature(alone).unwrap();
+        for from in [alone - 0.3, alone + 0.02] {
+            let found = correlation.smallest(from, |s| -steep * (s - alone).powi(3));
+            assert!((found.unwrap() - alone).abs() < 1e-4, "{found:?} {alone}");
+        }
+        let beside = correlation.smallest(alone + 0.1, |s| -steep * (s - alone).powi(3));
+        assert!(beside.unwrap() > alone + 0.5);
     }
 
     /// The stationary point of the action alone is at a singularity here, so the line has to start

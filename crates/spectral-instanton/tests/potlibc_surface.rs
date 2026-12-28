@@ -761,6 +761,10 @@ fn a_linear_crossing_has_the_integral_over_its_bend() {
         });
         let expected = (0.003 * beta * terms.sum::<f64>()).ln();
         assert!((bend - expected).abs() < 0.05, "{bend} and {expected}");
+        // The stretches of these heavy atoms add 0.4 % in the integral over the time. With the
+        // bend, which the rate already has, it would be 2 %.
+        let over_leading = row["integral_over_leading"].as_f64().expect("integral");
+        assert!((over_leading - 1.0).abs() < 0.01, "{over_leading}");
         (row, bend)
     });
     for field in ["rate_per_s", "classical_rate_per_s"] {

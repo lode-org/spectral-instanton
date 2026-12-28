@@ -1871,7 +1871,9 @@ A path that leaves the symmetry of its crossing point is refused, because its mi
 A rate at a temperature is an integral over the time that the molecule spends on the product. The instanton takes this time where the action alone is stationary, and the rest of the integrand, the fluctuations, as constant around it. For a light atom or a flat crossing they are not: the instanton of OH with a weak coupling was 1.5 times too large at 40 K, and that of a molecule with quadratic surfaces 26000 times. The command therefore calculates one to four more paths at other times, and =rate_per_s= is that of the integral. Rates at a fixed energy have it in =time_integral_factor= only.
 
 - *Engines:* the time is the one where the whole integrand of the paths is stationary. For OH this leaves 2 % between 40 and 300 K. In anharmonic models with a light atom, from 100 to 500 K, half of the rates were within 1.5 % of the exact one, against 13 % with the instanton. The largest errors, up to 30 %, are at 100 K.
-- *Quadratic surfaces:* the integral over the time has a closed form when the surfaces do not turn with the molecule. The paths give what the turning changes.
+- *Quadratic surfaces:* the integral over the time has a closed form when the surfaces do not turn with the molecule. The paths give what the turning changes. When they do not agree on it, the rate has what the first path alone says, and the difference to the others is in =ln_rate_error=.
+
+Where the rate has a factor for the bend of a crossing point on a line or close to it, that factor has the whole bend, and the integral over the time leaves out what the bend adds to it. For a point close to a line this part is not always clear, and =ln_rate_error= has what is open.
 
 A path at another time needs about as many Hessians as the first one, with half its digits. The Hessians that both can share are counted once. In the anharmonic models a row took 1.4 times the Hessians and twice the gradients in all.
 
@@ -1879,6 +1881,7 @@ A path at another time needs about as many Hessians as the first one, with half 
 - the last change with one more path,
 - for engines the next order of the integral, and a tenth of the logarithm of =integral_over_leading=,
 - for quadratic surfaces the change by the turning, because the files say it to first order only,
+- for quadratic surfaces the share of the correlation function that comes back, when it is small,
 - the change of the later passes with the end of the integral, when the molecule comes back.
 
 A row is =approximate= when this error is 0.5 or more or is not known. When the first pass alone has such an error, =warning= has it as a factor.

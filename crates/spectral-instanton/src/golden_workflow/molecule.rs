@@ -2096,6 +2096,10 @@ impl Molecule {
             Some((Err(unsure), _)) => Some(unsure),
             None => None,
         };
+        // The engines see the bend once, and only where there is a path.
+        let looked = OnceCell::new();
+        let look = || looked.get_or_init(|| self.reach(beta)).as_ref();
+        let has_free_bend = || look().is_some_and(|reach| reach.bend.is_some());
         let (mut solved, mut classical) = match &prepared {
             Err(error) => (Err(NoResult::from(error.clone())), Err(error.clone())),
             Ok((channels, partition, left, at_minimum)) => {
@@ -2103,13 +2107,14 @@ impl Molecule {
                     let near_line = channel.near_line(beta, self.has_coupling())?;
                     let extra_turn = channel.log_extra_turn();
                     let path = instanton(channel, beta, coupling)?;
-                    let excess = channel.excess(&path, beta, coupling);
+                    let has_bend = near_line.has_bend_of_crossing() || has_free_bend();
+                    let excess = channel.excess(&path, beta, coupling, has_bend);
                     excess.require_states()?;
                     cost.gradients += path.calls.gradients;
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
                     let check = channel.check(&path, beta, coupling, &mut cost);
-                    let beyond = channel.beyond(&path, &check, beta, coupling)?;
+                    let beyond = channel.beyond(&path, &check, beta, coupling, has_bend)?;
                     let along = beyond.deviation.or_else(|| self.deviation_by_path(&path));
                     let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
                     // The crossing follows below, where its bend is known.
@@ -2156,7 +2161,8 @@ impl Molecule {
             }
         };
         let total = self.total(&solved);
-        let reach = total.as_ref().ok().and_then(|_| self.reach(beta));
+        let looked = looked.into_inner();
+        let reach = (total.as_ref().ok()).and_then(|_| looked.unwrap_or_else(|| self.reach(beta)));
         let bend = reach.as_ref().and_then(|reach| reach.bend);
         if bend.is_none() && self.has_coupling() && solved.is_ok() {
             if let Err(error) = self.require_bends(beta) {
@@ -4551,7 +4557,7 @@ impl<'a> Channel<'a> {
     /// the part below the lowest level. A surface that has a lowest level itself makes the rate
     /// too large by no more than its distance from the one of the minimum. Where a path next to
     /// this one is missing, the energy of this one decides.
-    fn excess(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Excess {
+    fn excess(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64, has_bend: bool) -> Excess {
         if self.molecule.engines.is_some() {
             return Self::excess_of_path(path, beta);
         }
@@ -4585,7 +4591,7 @@ impl<'a> Channel<'a> {
         // The integral over the time changes with the temperature in another way than the
         // instanton. The turning does not matter for this difference.
         let factors = [MEAN_ENERGY_STEP, 0.0, -MEAN_ENERGY_STEP]
-            .map(|step| self.fixed_factor(beta * (1.0 + step)));
+            .map(|step| self.fixed_factor(beta * (1.0 + step), has_bend));
         let factors = match factors {
             [Some(colder), Some(middle), Some(hotter)] => [colder, middle, hotter],
             _ => [0.0; 3],
@@ -5102,7 +5108,7 @@ mod tests {
         let first = ElementLengths::of(&channel.options(beta)).count();
         assert!(ElementLengths::of_path(&path.orbit).count() > first);
         assert!(matches!(
-            channel.excess(&path, beta, 1e-4),
+            channel.excess(&path, beta, 1e-4, false),
             Excess::BelowLevel(_)
         ));
     }
@@ -5170,7 +5176,7 @@ mod tests {
             let channel = &molecule.channels(Rotation::Without).unwrap()[0];
             let beta = 1.0 / thermal;
             let path = instanton(channel, beta, 1e-4).unwrap();
-            channel.excess(&path, beta, 1e-4)
+            channel.excess(&path, beta, 1e-4, false)
         };
         for depth in [-1.0, -1e-9, 0.0, 1e-9, 1e-3, 0.5] {
             let Excess::Small(log) = excess(depth) else {
@@ -5259,12 +5265,46 @@ mod tests {
         let beta = 1.0 / (KB_HARTREE * 800.0);
         let path = instanton(channel, beta, 1e-4).unwrap();
         let check = channel.check(&path, beta, 1e-4, &mut Cost::default());
-        let with_paths = channel.beyond(&path, &check, beta, 1e-4).ok().unwrap();
+        let with_paths = channel
+            .beyond(&path, &check, beta, 1e-4, false)
+            .ok()
+            .unwrap();
         fails.store(true, Relaxed);
-        let alone = channel.beyond(&path, &check, beta, 1e-4).ok().unwrap();
-        assert_eq!(Some(alone.log), channel.fixed_factor(beta));
+        let alone = channel
+            .beyond(&path, &check, beta, 1e-4, false)
+            .ok()
+            .unwrap();
+        assert_eq!(Some(alone.log), channel.fixed_factor(beta, false));
         assert_eq!(alone.first_pass, Some(alone.log.abs()));
         assert!((alone.log - with_paths.log).abs() < alone.log.abs());
+    }
+
+    /// Two parts in ten thousand of the correlation function come back. The rate has the first pass
+    /// only, and the exact one is 0.1069 lower in `ln k`.
+    #[test]
+    fn a_small_part_that_comes_back_is_in_the_error() {
+        let file = |state: &str| {
+            let file = format!("testdata/model_small_return_{state}.json");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(file)
+        };
+        let surfaces = SurfacesConfig::Quadratic {
+            minimum: file("minimum"),
+            reactant: file("reactant"),
+            product: file("product"),
+            crossing_height_kcal_mol: None,
+        };
+        let molecule = Molecule::read(&[12.0, 14.003074, 12.0, LIGHT], &surfaces).unwrap();
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 100.0);
+        let coupling = 10.0 * INVERSE_CM;
+        let path = instanton(channel, beta, coupling).unwrap();
+        let check = channel.check(&path, beta, coupling, &mut Cost::default());
+        let beyond = channel.beyond(&path, &check, beta, coupling, false);
+        let beyond = beyond.ok().unwrap();
+        let share = beyond.returned.unwrap();
+        assert!(share > 1e-4 && share < 0.01, "{share:e}");
+        assert_eq!(beyond.error.unwrap(), beyond.first_pass.unwrap() + share);
+        assert!(beyond.error.unwrap() > 0.1066, "{:?}", beyond.error);
     }
 
     #[test]
@@ -5419,7 +5459,7 @@ mod tests {
         }
     }
 
-    /// The rates of a search a thousand times tighter. The tolerance alone left the path so far
+    /// The instantons of a search a thousand times tighter. The tolerance alone left the path so far
     /// along a soft direction that the rate was off by twice its error, and fell as the
     /// temperature rose.
     #[test]
@@ -5427,7 +5467,8 @@ mod tests {
         let molecule = pyramid([LIGHT; 3], true);
         for (kelvin, ln_rate) in [(30.0, 18.803_490), (31.0, 18.803_820)] {
             let row = molecule.thermal_row(kelvin, 10.0 * INVERSE_CM);
-            let gap = (row.ln_rate.unwrap() - ln_rate).abs();
+            let instanton = row.ln_rate.unwrap() - row.integral_over_leading.unwrap().ln();
+            let gap = (instanton - ln_rate).abs();
             assert!(gap < 1e-3, "{kelvin}: {gap:e}");
         }
     }

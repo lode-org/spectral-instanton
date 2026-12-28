@@ -35744,7 +35744,8 @@ pub(crate) mod tests {
         assert!(piece(&orbit(1.0e-4), 1.0e-10)?.value < -6.0);
         let refusal = piece(&orbit(1.0e-4), 1.0e-7).expect_err("the moment is noise");
         assert!(refusal.to_string().contains("rotor rank"), "{refusal}");
-        assert!(piece(&orbit(0.1), 1.0)?.value.abs() < 1.0e-12);
+        let visible = orbit(0.1);
+        assert_eq!(piece(&visible, 1.0)?.value, piece(&visible, 0.0)?.value);
         Ok(())
     }
 

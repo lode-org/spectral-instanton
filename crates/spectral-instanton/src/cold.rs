@@ -24549,12 +24549,12 @@ pub(crate) mod tests {
     }
 
     /// A surface with every energy divided by `softer`.
-    struct SofterWell {
-        inner: CoupledWell,
+    struct SofterWell<P> {
+        inner: P,
         softer: f64,
     }
 
-    impl Pes for SofterWell {
+    impl<P: Pes> Pes for SofterWell<P> {
         fn evaluate(
             &mut self,
             xs: &[f64],
@@ -24619,6 +24619,41 @@ pub(crate) mod tests {
             let cold = at(softer)?;
             let off = (cold.log_kappa - warm.log_kappa).abs();
             assert!(off < 3.0e-7, "{softer:e}: {off:e}");
+        }
+        Ok(())
+    }
+
+    /// The same with noise in the forces, which is divided like the forces. The
+    /// orbit then stops at the noise, and the bar says what that leaves in
+    /// `ln κ`. It must not shrink with the crossover, as it did by the root of
+    /// `softer` when the noise was compared with one limit for all of them.
+    #[test]
+    fn noise_leaves_a_colder_crossover_the_same_bar() -> Result<(), SiError> {
+        let at = |softer: f64| {
+            let masses: Vec<f64> = coupled_masses().iter().map(|mass| mass * softer).collect();
+            let mut pes = SofterWell {
+                inner: super::noise::tests::NoisyForces::new(1.0e-6, 1),
+                softer,
+            };
+            let x_ts = vec![0.0, 0.0];
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts: pes.evaluate(&x_ts, 1, 2, 0).energy[0],
+                molecule: false,
+                periodic: false,
+            };
+            cold_ln_kappa(&mut pes, &system, softer / (spectral::KB_DEFAULT * 150.0))
+        };
+        let target = |rate: &ColdRate| rate.force_noise.map_or(0.0, |noise| noise.target);
+        let cold = at(1.0e3)?;
+        assert!(target(&cold) > 0.0);
+        for softer in [1.0e4, 1.0e5, 1.0e6] {
+            let colder = at(softer)?;
+            let ratio = target(&colder) / target(&cold);
+            assert!((0.5..2.0).contains(&ratio), "{softer:e}: {ratio:e}");
+            let off = (colder.log_kappa - cold.log_kappa).abs();
+            assert!(off <= colder.bar + cold.bar, "{softer:e}: {off:e}");
         }
         Ok(())
     }

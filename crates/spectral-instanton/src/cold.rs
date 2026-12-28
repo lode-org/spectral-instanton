@@ -7414,23 +7414,27 @@ pub fn cold_ln_kappa_with_options<P: Pes>(
     beta: f64,
     options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
-    let determinant = sector_det::SectorOptions::default();
-    let missed = Missed::Searched;
-    found_or_on_the_surface(
-        pes,
-        system,
-        beta,
-        options,
-        missed,
-        determinant,
-        |_, _, _| Ok(()),
-    )
+    found_or_on_the_surface(pes, system, beta, options, Missed::Searched, |_, _, _| {
+        Ok(())
+    })
 }
 
-/// [`cold_ln_kappa_with_options`] with the options of its determinant. It hands
-/// out the orbit before each determinant, so also when its Morse index is
-/// refused.
+/// [`cold_ln_kappa_with_options`] that hands out the orbit before each
+/// determinant, so also when its Morse index is refused.
 pub(crate) fn found_or_on_the_surface<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: ColdOptions<'_>,
+    missed: Missed,
+    observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    let sector_options = sector_det::SectorOptions::default();
+    found_with_sector_options(pes, system, beta, options, missed, sector_options, observe)
+}
+
+/// [`found_or_on_the_surface`] with the options of its determinant.
+pub(crate) fn found_with_sector_options<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,

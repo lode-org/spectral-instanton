@@ -885,6 +885,10 @@ impl BendSummary {
 pub struct RotationSummary {
     pub integrated: RotationIntegrated,
     pub gaussian: RotationGaussian,
+    /// What the potential of the other modes softer than the barrier does to `ln κ` at
+    /// the saddle. It is in the recommended bar where the integral starts from the
+    /// plain rate, and not in the one of [`Self::integrated`].
+    pub other_soft_modes: Option<f64>,
     /// Integrated `κ` over the Gaussian one.
     pub integrated_over_gaussian: Option<f64>,
     /// 1 where the orbit continued from the saddle is stable against the
@@ -967,6 +971,7 @@ impl RotationSummary {
                 bar: Some(rate.gaussian_bar),
                 morse_index: Some(1),
             },
+            other_soft_modes: None,
             integrated_over_gaussian: Some((rate.log_kappa - rate.gaussian).exp()),
             saddle_orbit_morse_index: Some(rate.saddle_orbit_index),
             symmetry_number: Some(rate.symmetry),

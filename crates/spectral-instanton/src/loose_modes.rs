@@ -50,11 +50,17 @@ const WIDEST: f64 = 12.0;
 const POINTS: usize = 2000;
 /// The uniform formula is the limit from the side above the crossover there.
 const NEXT_TO_CROSSOVER: f64 = 1.0 - 1e-6;
+/// Rounds that settle the parabola of a ring.
+const ROUNDS: usize = 40;
+/// A ring in a potential that bends down falls apart at `x = π`.
+const LAST_TURN: f64 = 0.9;
 /// Largest `1/A` that is the rounding of a mode that does not follow the path.
 const UNCOUPLED: f64 = 1e-6;
 
 #[derive(Clone, Debug)]
 struct Mode {
+    /// Place among the vibrations, and that of the partner in a pair.
+    at: [Option<usize>; 2],
     curvature: f64,
     cubic: f64,
     quartic: f64,
@@ -84,6 +90,9 @@ pub(crate) struct LooseModes {
     /// `v` of the path with every mode relaxed.
     quartic: f64,
     modes: Vec<Mode>,
+    /// Every vibration.
+    all: Paired,
+    root: Vec<f64>,
 }
 
 /// Inertia over its moments at the saddle, `1 + q S`, linear along a mode.
@@ -179,11 +188,14 @@ impl LooseModes {
             .ok_or_else(|| SiError::runtime("the saddle has no unstable mode"))?;
         let barrier = -values[unstable];
         let omega = barrier.sqrt();
+        let root: Vec<f64> = system.masses.iter().map(|mass| mass.sqrt()).collect();
         let mut out = Self {
             beta_c: 2.0 * PI / omega,
             omega,
             quartic: 0.0,
             modes: Vec::new(),
+            all: modes.clone(),
+            root: root.clone(),
         };
         let mut loose: Vec<usize> = (0..values.len())
             .filter(|&k| values[k] > 0.0 && values[k] < barrier)
@@ -192,7 +204,6 @@ impl LooseModes {
             return Ok(out);
         }
         loose.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
-        let root: Vec<f64> = system.masses.iter().map(|mass| mass.sqrt()).collect();
         // Second difference of the gradient along a `direction` in every mode, and
         // the fourth derivative along it.
         let mut along = |direction: &[(usize, f64)]| -> Result<(Vec<f64>, f64), SiError> {
@@ -242,6 +253,7 @@ impl LooseModes {
             let Some(partner) = modes.partner(k) else {
                 let [cubic, quartic] = relaxed(&[(k, 1.0)])?;
                 out.modes.push(Mode {
+                    at: [Some(k), None],
                     curvature: values[k],
                     cubic,
                     quartic,
@@ -273,6 +285,7 @@ impl LooseModes {
                 _ => (0.0, quartic, 0.0, 0.0),
             };
             out.modes.push(Mode {
+                at: [Some(k), Some(other)],
                 curvature: values[k],
                 cubic,
                 quartic,
@@ -291,32 +304,69 @@ impl LooseModes {
     /// The part of the bar of `ln κ` at `beta`. A rate with the integral over a bend
     /// needs it too: `h` of the orbits has a part of what that integral takes off.
     pub fn size(&self, beta: f64) -> Result<f64, SiError> {
-        let ratio = (beta / self.beta_c).min(NEXT_TO_CROSSOVER);
-        let inverse = |quartic: f64| quartic / (4.0 * self.beta_c * self.omega.powi(4));
         let mut sum = 0.0;
         for mode in &self.modes {
-            let x = 0.5 * beta * mode.curvature.sqrt();
-            let mut size = mode.shift(beta).abs();
-            if inverse(mode.taken) > UNCOUPLED {
-                if inverse(self.quartic) <= UNCOUPLED {
-                    return Err(SiError::runtime(
-                        "a soft mode that follows the path takes the whole quartic part of the \
-                         barrier away",
-                    ));
+            sum += (mode.shift(beta).abs() + self.of_path(mode, beta)?) * mode.classical(beta);
+        }
+        finite(sum)
+    }
+
+    /// The same for a plain rate with an integral over a coordinate, without what
+    /// that integral holds. `slope` is the gradient of the coordinate at the saddle.
+    ///
+    /// The integral takes every other mode relaxed and harmonic. So it holds the
+    /// potential along the coordinate and what the path does in it, and nothing of
+    /// the other modes. A mode counts with the part of its thermal motion that does
+    /// not move the coordinate, `1 - (∂φ/∂q)²/λ / Σ (∂φ/∂q)²/λ`.
+    ///
+    /// Such a rate is far below the crossover, where the zero-point part of a mode
+    /// that is mostly quartic is the larger one. It is in here.
+    pub fn size_beside(&self, beta: f64, slope: &[f64]) -> Result<f64, SiError> {
+        let spreads: Vec<f64> = (self.all.values.iter().zip(&self.all.vectors))
+            .map(|(value, vector)| {
+                let parts = vector.iter().zip(slope).zip(&self.root);
+                let along: f64 = parts.map(|((v, slope), root)| v * slope / root).sum();
+                if *value > 0.0 {
+                    along * along / value
+                } else {
+                    0.0
                 }
-                let change = self.at_top(ratio, self.quartic)?
-                    - self.at_top(ratio, self.quartic + mode.taken)?;
-                size += change.abs();
-            }
-            sum += size * x / x.sinh();
+            })
+            .collect();
+        let whole: f64 = spreads.iter().sum();
+        if !(whole > 0.0) {
+            return Err(SiError::runtime(
+                "no vibration moves the integrated coordinate",
+            ));
         }
-        if sum.is_finite() {
-            Ok(sum)
-        } else {
-            Err(SiError::runtime(
-                "the integral over the potential of a soft mode is not finite",
-            ))
+        let share = |mode: &Mode| {
+            let own = mode.at.iter().flatten();
+            let modes = own.clone().count() as f64;
+            1.0 - own.map(|&k| spreads[k]).sum::<f64>() / whole / modes
+        };
+        let mut sum = 0.0;
+        for mode in &self.modes {
+            let of_path = self.of_path(mode, beta)? * mode.classical(beta);
+            sum += share(mode) * (mode.quantum_shift(beta).abs() + of_path);
         }
+        finite(sum)
+    }
+
+    /// Change of the uniform rate when the `mode` does not follow the path.
+    fn of_path(&self, mode: &Mode, beta: f64) -> Result<f64, SiError> {
+        let ratio = (beta / self.beta_c).min(NEXT_TO_CROSSOVER);
+        let inverse = |quartic: f64| quartic / (4.0 * self.beta_c * self.omega.powi(4));
+        if inverse(mode.taken) <= UNCOUPLED {
+            return Ok(0.0);
+        }
+        if inverse(self.quartic) <= UNCOUPLED {
+            return Err(SiError::runtime(
+                "a soft mode that follows the path takes the whole quartic part of the barrier away",
+            ));
+        }
+        let change =
+            self.at_top(ratio, self.quartic)? - self.at_top(ratio, self.quartic + mode.taken)?;
+        Ok(change.abs())
     }
 
     /// `ln κ` of the quartic barrier along the path at and above the crossover.
@@ -328,9 +378,115 @@ impl LooseModes {
     }
 }
 
+fn finite(sum: f64) -> Result<f64, SiError> {
+    if sum.is_finite() {
+        Ok(sum)
+    } else {
+        Err(SiError::runtime(
+            "the integral over the potential of a soft mode is not finite",
+        ))
+    }
+}
+
+/// Curvatures along and across a direction at a point of a potential of fourth order,
+/// over `kT` and in thermal widths, and the fourth derivatives along, mixed and across.
+struct Local {
+    curvature: [f64; 2],
+    fourth: [f64; 3],
+}
+
+/// Mean square of the fluctuations about the centroid of a ring in a parabola of
+/// `curvature`, and `ln (sinh x / x)` with `x²` = `curvature` times `quarter`.
+fn fluctuations(curvature: f64, quarter: f64) -> [f64; 2] {
+    let square = curvature * quarter;
+    if square.abs() < 1e-4 {
+        return [quarter / 3.0 * (1.0 - square / 15.0), square / 6.0];
+    }
+    let x = square.abs().sqrt();
+    if square > 0.0 {
+        let log = x + (-(-2.0 * x).exp_m1() / (2.0 * x)).ln();
+        [(x / x.tanh() - 1.0) / curvature, log]
+    } else {
+        [(x / x.tan() - 1.0) / curvature, (x.sin() / x).ln()]
+    }
+}
+
+impl Local {
+    /// What the fluctuations add to the potential of a centroid over `kT`, in the best
+    /// parabola for each direction. `quarter` is `(βω)²/4` of a mode of curvature one.
+    fn smeared(&self, quarter: f64, directions: usize) -> f64 {
+        let lowest = -(LAST_TURN * PI).powi(2) / quarter;
+        let [along, mixed, across] = self.fourth;
+        let fourth = [[along, mixed], [mixed, across]];
+        let best = |spread: [f64; 2]| {
+            [0, 1].map(|i| {
+                let more = 0.5 * (fourth[i][0] * spread[0] + fourth[i][1] * spread[1]);
+                (self.curvature[i] + more).max(lowest)
+            })
+        };
+        let of = |curvature: [f64; 2]| {
+            let mut spread = curvature.map(|curvature| fluctuations(curvature, quarter)[0]);
+            spread[directions..].fill(0.0);
+            spread
+        };
+        let mut spread = of(self.curvature.map(|curvature| curvature.max(lowest)));
+        for _ in 0..ROUNDS {
+            let next = of(best(spread));
+            spread = [0, 1].map(|i| 0.5 * (spread[i] + next[i]));
+        }
+        let parabola = best(spread);
+        let quartic: f64 = (0..2)
+            .map(|i| spread[i] * (fourth[i][0] * spread[0] + fourth[i][1] * spread[1]))
+            .sum();
+        (0..directions)
+            .map(|i| {
+                0.5 * (self.curvature[i] - parabola[i]) * spread[i]
+                    + fluctuations(parabola[i], quarter)[1]
+            })
+            .sum::<f64>()
+            + quartic / 8.0
+    }
+}
+
 impl Mode {
+    /// Share of a size that is not zero-point motion, `x / sinh x`.
+    fn classical(&self, beta: f64) -> f64 {
+        let x = 0.5 * beta * self.curvature.sqrt();
+        x / x.sinh()
+    }
+
     /// `ln` of the integral over the mode over that of its parabola.
     fn shift(&self, beta: f64) -> f64 {
+        self.over(beta, |_, _, _| 0.0)
+    }
+
+    /// The same with the zero-point motion: the integral over the centroid of a ring
+    /// in the potential that its fluctuations smear.
+    fn quantum_shift(&self, beta: f64) -> f64 {
+        let quarter = 0.25 * beta * beta * self.curvature;
+        let directions = if self.plane.is_some() { 2 } else { 1 };
+        let harmonic = directions as f64 * fluctuations(1.0, quarter)[1];
+        // `cos 3φ` and `cos 4φ` with their powers of the radius have no Laplacian.
+        self.over(beta, |x, [third, fourth], ripple| {
+            let at = Local {
+                curvature: [
+                    1.0 + x * (6.0 * third + 12.0 * x * (fourth + ripple)),
+                    1.0 - x * (6.0 * third - x * (4.0 * fourth - 12.0 * ripple)),
+                ],
+                fourth: [
+                    24.0 * (fourth + ripple),
+                    8.0 * fourth - 24.0 * ripple,
+                    24.0 * (fourth + ripple),
+                ],
+            };
+            at.smeared(quarter, directions) - harmonic
+        })
+    }
+
+    /// `shift` with what `more` adds to the potential over `kT` at a place in thermal
+    /// widths, from the third and fourth order there and the part of the latter that
+    /// goes with `cos 4φ`.
+    fn over(&self, beta: f64, more: impl Fn(f64, [f64; 2], f64) -> f64) -> f64 {
         let width = (beta * self.curvature).sqrt();
         if let Some(plane) = &self.plane {
             let sum: f64 = (0..DIRECTIONS)
@@ -338,8 +494,8 @@ impl Mode {
                     let angle = 2.0 * PI * i as f64 / DIRECTIONS as f64;
                     let volume = self.volume.toward(&plane.volume, plane.start + angle);
                     let cubic = self.cubic * (3.0 * angle).cos();
-                    let quartic = self.quartic + plane.ripple * (4.0 * angle).cos();
-                    self.side(beta, [cubic, quartic], |x| {
+                    let ripple = plane.ripple * (4.0 * angle).cos();
+                    self.side(beta, [cubic, self.quartic, ripple], &more, |x| {
                         x * volume.at(x / width).max(0.0)
                     })
                 })
@@ -349,7 +505,7 @@ impl Mode {
         let both: f64 = [1.0, -1.0]
             .iter()
             .map(|sign| {
-                self.side(beta, [sign * self.cubic, self.quartic], |x| {
+                self.side(beta, [sign * self.cubic, self.quartic, 0.0], &more, |x| {
                     self.volume.at(sign * x / width).max(0.0)
                 })
             })
@@ -360,15 +516,25 @@ impl Mode {
     /// `∫ weight e^{-βV}` over one side of the mode, in thermal widths. It ends
     /// [`TOP`] above the saddle, or at the top of a potential that then falls for
     /// good: the molecule leaves the saddle there.
-    fn side(&self, beta: f64, [cubic, quartic]: [f64; 2], weight: impl Fn(f64) -> f64) -> f64 {
+    fn side(
+        &self,
+        beta: f64,
+        [cubic, quartic, ripple]: [f64; 3],
+        more: impl Fn(f64, [f64; 2], f64) -> f64,
+        weight: impl Fn(f64) -> f64,
+    ) -> f64 {
         let thermal = beta * self.curvature;
         let third = beta * cubic / thermal.powf(1.5) / 6.0;
-        let fourth = beta * quartic / (thermal * thermal) / 24.0;
-        let energy = |x: f64| x * x * (0.5 + x * (third + x * fourth));
+        let scale = beta / (thermal * thermal) / 24.0;
+        let fourth = beta * (quartic + ripple) / (thermal * thermal) / 24.0;
+        let energy = |x: f64| {
+            let own = x * x * (0.5 + x * (third + x * fourth));
+            own + more(x, [third, scale * quartic], scale * ripple)
+        };
         // Narrow steps at the start, where a stiff quartic part ends the mode.
         let at = |i: usize| WIDEST * (i as f64 / POINTS as f64).powi(2);
         let levels: Vec<f64> = (0..=POINTS).map(|i| energy(at(i))).collect();
-        let end = (levels.iter().position(|&level| level > TOP)).unwrap_or_else(|| {
+        let end = (levels.iter().position(|&level| level > levels[0] + TOP)).unwrap_or_else(|| {
             let highest = |a: &usize, b: &usize| levels[*a].total_cmp(&levels[*b]);
             (0..=POINTS).max_by(highest).unwrap_or(POINTS)
         });
@@ -456,6 +622,65 @@ mod tests {
         LooseModes::new(pes, &system, &modes).expect("derivatives")
     }
 
+    /// An integral along `y` holds everything of the mode there, and one along `x`
+    /// nothing of it. In between it is the part of the thermal motion.
+    #[test]
+    fn an_integral_over_a_coordinate_takes_its_mode_out() {
+        let own = modes(&mut Plane { c: 3e-9, ..PLANE });
+        let beta = 0.8 * own.beta_c;
+        let size = own.size(beta).expect("a size");
+        assert!(size > 1e-3);
+        let beside = |slope: [f64; 2]| own.size_beside(beta, &slope);
+        assert!(beside([0.3, 1.0]).expect("a size") < 1e-9 * size);
+        assert!(beside([1.0, 0.0]).is_err());
+
+        // The other mode moves the coordinate as much and is four times as soft.
+        let mut two = own.clone();
+        two.all.values = vec![0.25 * own.modes[0].curvature, own.modes[0].curvature];
+        let left = two.size_beside(beta, &[1.0, 1.0]).expect("a size");
+        let whole = own.modes[0].quantum_shift(beta).abs();
+        assert!((left - 0.8 * whole).abs() < 1e-9 * whole, "{left} {whole}");
+    }
+
+    /// Against the levels of each potential, from the cold to the classical side. The
+    /// parabolas are too stiff by up to a thirtieth of the number.
+    #[test]
+    fn the_zero_point_motion_follows_the_exact_levels() {
+        let beta = 1500.0_f64;
+        // Frequency, quartic part at the thermal width, cubic part, part that goes with
+        // `cos 4φ`, and `ln` of the partition function over the harmonic one.
+        for (omega, size, cubic, ripple, pair, exact) in [
+            (3e-4, 0.3, 0.0, 0.0, false, -0.2266),
+            (1e-3, 0.3, 0.7, 0.0, false, -0.1488),
+            (3e-3, 0.02, 0.7, 0.0, false, 0.0774),
+            (3e-3, 2.0, 0.0, 0.0, false, -3.3964),
+            (3e-4, 2.0, 0.0, 0.0, true, -1.2170),
+            (1e-3, 0.3, 0.5, 0.0, true, -0.7139),
+            (3e-3, 0.3, 0.0, 0.5, true, -2.8601),
+        ] {
+            let curvature: f64 = omega * omega;
+            let quartic = 24.0 * size * curvature * curvature * beta * 0.6;
+            let mode = Mode {
+                at: [None; 2],
+                curvature,
+                cubic: cubic * (3.0 * curvature * quartic).sqrt(),
+                quartic,
+                taken: 0.0,
+                plane: pair.then(|| super::Plane {
+                    ripple: ripple * quartic,
+                    start: 0.0,
+                    volume: Volume(Vec::new()),
+                }),
+                volume: Volume(Vec::new()),
+            };
+            let found = mode.quantum_shift(beta);
+            assert!(
+                (found - exact).abs() < 0.035 * exact.abs() + 3e-4,
+                "{found} {exact}"
+            );
+        }
+    }
+
     /// `x / sinh x` of the mode at `ratio` times the crossover `β`.
     fn share(ratio: f64) -> f64 {
         let x = PI * ratio * PLANE.lambda.sqrt() / PLANE.omega;
@@ -523,6 +748,7 @@ mod tests {
     #[test]
     fn the_bend_of_a_linear_molecule_is_radial() {
         let mode = Mode {
+            at: [None; 2],
             curvature: 2e-6,
             cubic: 0.0,
             quartic: 3e-9,
@@ -543,6 +769,7 @@ mod tests {
             omega: 2.0 * PI / beta,
             quartic: 1e-6,
             modes: vec![mode],
+            ..modes(&mut Plane { ..PLANE })
         };
         assert!(own.size(beta).unwrap() > 0.1);
     }
@@ -550,6 +777,7 @@ mod tests {
     #[test]
     fn a_potential_that_falls_ends_at_its_top() {
         let mode = Mode {
+            at: [None; 2],
             curvature: 1e-6,
             cubic: 0.0,
             quartic: -4e-10,
@@ -734,6 +962,7 @@ mod tests {
     fn a_pair_is_integrated_over_its_plane() {
         for (cubic, ripple) in [(4e-9, 0.0), (0.0, 9e-12)] {
             let mode = Mode {
+                at: [None; 2],
                 curvature: 2e-6,
                 cubic,
                 quartic: 3e-11,

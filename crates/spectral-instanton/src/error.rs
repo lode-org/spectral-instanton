@@ -1407,6 +1407,15 @@ pub enum SiError {
         allowed: f64,
         target: f64,
     },
+    /// The last corrections of a strict orbit stop getting smaller at `size`,
+    /// above `target`. `size` is the root mean square of the last
+    /// `corrections`. The error of the forces moves the orbit by that much
+    /// along the softest direction of its Jacobian.
+    OrbitFloor {
+        size: f64,
+        target: f64,
+        corrections: usize,
+    },
     /// A kink-tail reactant is not a minimum.
     ///
     /// `eigenvalue` is a curvature of `M^{-1/2} H M^{-1/2}` that is not
@@ -1653,7 +1662,9 @@ impl SiError {
         self.has_no_series()
             || matches!(
                 self,
-                Self::ForceNoise { .. } | Self::Sector(SectorRefusal::ProductNoise { .. })
+                Self::ForceNoise { .. }
+                    | Self::OrbitFloor { .. }
+                    | Self::Sector(SectorRefusal::ProductNoise { .. })
             )
     }
 
@@ -1663,6 +1674,8 @@ impl SiError {
             self,
             Self::ColdContinuation(_)
                 | Self::Continuation(_)
+                | Self::ForceNoise { .. }
+                | Self::OrbitFloor { .. }
                 | Self::Sector(SectorRefusal::ProductNoise { .. })
         )
     }
@@ -2749,6 +2762,14 @@ impl fmt::Display for SiError {
             } => write!(
                 f,
                 "force_noise:noise={noise:.1e}:allowed={allowed:.1e}:target={target:.1e}"
+            ),
+            SiError::OrbitFloor {
+                size,
+                target,
+                corrections,
+            } => write!(
+                f,
+                "the fixed-beta corrections of the orbit stop falling at {size:.3e}, the root mean square of the last {corrections}, above the target {target:.3e}: the error of the forces over the softest eigenvalue of the Jacobian"
             ),
             SiError::UnstableReactant { eigenvalue, cutoff } => write!(
                 f,

@@ -3368,7 +3368,7 @@ enum TerminalStage {
         contracted: Option<Box<(Point, Local)>>,
     },
     /// The corrections do not define the orbit to the target.
-    Refused(String),
+    Refused(SiError),
 }
 
 fn trust_region_event(
@@ -3567,17 +3567,21 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
 
     /// The refusal of a stationary fixed-β point whose corrections do not
     /// settle for `reason`. A Morse index other than one is the refusal; an
-    /// index one that its nested sequence leaves open is added to `reason`.
-    fn unsettled_refusal(&mut self, point: &Point, local: &Local, reason: String) -> SiError {
+    /// index one that its nested sequence leaves open is added to a `reason`
+    /// that is only a text.
+    fn unsettled_refusal(&mut self, point: &Point, local: &Local, reason: SiError) -> SiError {
         let (found, resolution) = match self.fixed_index(point, local) {
             Ok(index) => index,
             Err(error) => return error,
         };
         if let (1, Err(SiError::Runtime(open))) = (found, &resolution) {
-            return SiError::runtime(format!("{reason}; {open}"));
+            return match reason {
+                SiError::Runtime(reason) => SiError::runtime(format!("{reason}; {open}")),
+                reason => reason,
+            };
         }
         match classify_refusal_index(found, resolution) {
-            Ok(()) => SiError::runtime(reason),
+            Ok(()) => reason,
             Err(error) => error,
         }
     }
@@ -4916,9 +4920,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let rel = forcing_tolerance(g, target, quadratic, true)?.min(f64::EPSILON.sqrt());
         match self.terminal_corrections(point, local, pre, target, rel) {
             Ok(stage) => Ok(stage),
-            Err(LinearFailure::Unresolved(reason)) => Ok(TerminalStage::Refused(format!(
+            Err(LinearFailure::Unresolved(reason)) => Ok(TerminalStage::Refused(SiError::runtime(format!(
                 "the softest direction of the fixed-beta Jacobian is not resolved in this arithmetic: {reason}"
-            ))),
+            )))),
             Err(LinearFailure::Failed(error)) => Err(error),
         }
     }
@@ -4952,7 +4956,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         diagnostic,
                         contracted,
                     },
-                    None => TerminalStage::Refused(NOT_A_CONTRACTION.into()),
+                    None => TerminalStage::Refused(SiError::runtime(NOT_A_CONTRACTION)),
                 });
             }
             let size = self.correction_norm(&last, 0.0, k_count);
@@ -4968,11 +4972,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         point: trial,
                         local: trial_local,
                         diagnostic,
-                    })
+                    });
                 }
                 CorrectionVerdict::Open => {}
                 CorrectionVerdict::Stalled { slope, .. } if slope >= 1.0 => {
-                    return Ok(TerminalStage::Refused(NOT_A_CONTRACTION.into()))
+                    return Ok(TerminalStage::Refused(SiError::runtime(NOT_A_CONTRACTION)))
                 }
                 CorrectionVerdict::Stalled { slope, .. } if slope > HALVING => {
                     return Ok(TerminalStage::Newton {
@@ -4983,9 +4987,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 CorrectionVerdict::Stalled {
                     size, corrections, ..
                 } => {
-                    return Ok(TerminalStage::Refused(format!(
-                        "the fixed-beta corrections of the orbit stop falling at {size:.3e}, the root mean square of the last {corrections}, above the target {target:.3e}: the rounding of the residual over the softest eigenvalue of the Jacobian"
-                    )))
+                    return Ok(TerminalStage::Refused(SiError::OrbitFloor {
+                        size,
+                        target,
+                        corrections,
+                    }))
                 }
             }
             trial = self.moved(&trial, &last);
@@ -17356,6 +17362,16 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
             out.f64(*allowed);
             out.f64(*target);
         }
+        SiError::OrbitFloor {
+            size,
+            target,
+            corrections,
+        } => {
+            out.u8(81);
+            out.f64(*size);
+            out.f64(*target);
+            put_usize(out, *corrections)?;
+        }
         SiError::UnstableReactant { eigenvalue, cutoff } => {
             out.u8(73);
             out.f64(*eigenvalue);
@@ -18428,6 +18444,11 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
             allowed: inp.f64()?,
             target: inp.f64()?,
         }),
+        81 => Ok(SiError::OrbitFloor {
+            size: inp.f64()?,
+            target: inp.f64()?,
+            corrections: get_usize(inp)?,
+        }),
         12 => Ok(SiError::uncertified(read_uncertified(inp)?)),
         _ => Err(SiError::runtime("cold checkpoint error tag is unknown")),
     }
@@ -19224,6 +19245,7 @@ pub(crate) mod tests {
             | SiError::KinkTail { .. }
             | SiError::CosineLimit { .. }
             | SiError::ForceNoise { .. }
+            | SiError::OrbitFloor { .. }
             | SiError::UnstableReactant { .. }
             | SiError::InconsistentCurvature { .. }
             | SiError::UnpricedColumnRoundoff { .. }
@@ -20165,6 +20187,11 @@ pub(crate) mod tests {
                 noise: 1.0e-4,
                 allowed: 1.0e-8,
                 target: 1.0,
+            },
+            SiError::OrbitFloor {
+                size: 5.0e-7,
+                target: 5.0e-9,
+                corrections: 7,
             },
             SiError::UnstableReactant {
                 eigenvalue: -1.0e-4,
@@ -28845,10 +28872,20 @@ pub(crate) mod tests {
     /// The coupled well with a scatter on every component of its gradient, a
     /// function of the coordinate's bits and of `salt`. It sets the rounding
     /// floor of the residual, whatever the linear-algebra library rounds.
-    struct RoughWell {
+    pub(crate) struct RoughWell {
         inner: CoupledWell,
         scatter: f64,
         salt: u64,
+    }
+
+    impl RoughWell {
+        pub(crate) fn new(scatter: f64, salt: u64) -> Self {
+            Self {
+                inner: CoupledWell::new(1.0),
+                scatter,
+                salt: salt.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            }
+        }
     }
 
     impl Pes for RoughWell {
@@ -28882,11 +28919,7 @@ pub(crate) mod tests {
     /// The strict rate of the coupled well at 80 K with a gradient scatter.
     fn rough_rate_at_80_kelvin(scatter: f64, salt: u64) -> Result<ColdRate, SiError> {
         let masses = coupled_masses();
-        let mut pes = RoughWell {
-            inner: CoupledWell::new(1.0),
-            scatter,
-            salt: salt.wrapping_mul(0x9e37_79b9_7f4a_7c15),
-        };
+        let mut pes = RoughWell::new(scatter, salt);
         let x_ts = vec![0.0, 0.0];
         let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
         let system = ColdSystem {
@@ -28950,9 +28983,9 @@ pub(crate) mod tests {
     fn a_strict_rate_whose_floor_is_above_the_target_is_refused_by_its_size() {
         for salt in 0..4 {
             match rough_rate_at_80_kelvin(1.0e-11, salt) {
-                Err(SiError::Runtime(message)) => assert!(
-                    message.starts_with("the fixed-beta corrections of the orbit stop falling at"),
-                    "gradient scatter {salt}: {message}"
+                Err(SiError::OrbitFloor { size, target, .. }) => assert!(
+                    (20.0..500.0).contains(&(size / target)),
+                    "gradient scatter {salt}: {size:e} {target:e}"
                 ),
                 Err(error) => panic!("gradient scatter {salt}: {error}"),
                 Ok(rate) => panic!("gradient scatter {salt}: accepted {}", rate.log_kappa),

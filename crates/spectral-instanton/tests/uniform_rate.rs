@@ -541,32 +541,44 @@ fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
 #[test]
 fn a_mode_across_an_orbit_through_a_corner_leaves_its_rate() {
     for ratio in [1.22, 1.6] {
-        let case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);
-        let beta = ratio * case.beta_c;
-        let mut line = Barrier::line(ridge::<1>);
-        let alone = cold_ln_kappa(&mut line, &case.system(), beta).expect("one coordinate");
         for (direction, side) in [
             ([0.6, -0.8], 3.0),
             ([0.8, 0.6], 3.0),
             ([0.28, 0.96], 0.3),
             ([1.0, 0.0], 12.0),
         ] {
-            let mut case = Case::new(ridge::<1>, 0.0, 0.0, 12.0);
-            case.masses = vec![case.masses[0]; 2];
-            case.top = vec![0.0; 2];
-            let mut barrier = Barrier {
-                profile: ridge::<1>,
-                direction: direction.to_vec(),
-                side,
-            };
-            let place = format!("{ratio} {direction:?} {side}");
-            let rate = cold_ln_kappa(&mut barrier, &case.system(), beta)
-                .unwrap_or_else(|error| panic!("{place}: {error}"));
-            assert!(rate.bar < 1e-4, "{place}: {}", rate.bar);
-            let apart = (rate.log_kappa - alone.log_kappa).abs();
-            assert!(apart < rate.bar + alone.bar, "{place}: {apart:e}");
+            assert_no_part_of_the_mode(ridge::<1>, ratio, direction, side);
         }
     }
+}
+
+/// Many other pieces of the orbit stand out beside this corner, which falls on
+/// one of the time steps.
+#[test]
+fn a_strong_corner_on_a_time_step_is_no_noise() {
+    assert_no_part_of_the_mode(ridge::<10>, 1.6, [0.6, -0.8], 6.0);
+}
+
+/// The barrier along `direction`, with a mode across it, has the rate of one
+/// coordinate at `ratio` times `β_c`.
+fn assert_no_part_of_the_mode(profile: Profile, ratio: f64, direction: [f64; 2], side: f64) {
+    let mut case = Case::new(profile, 0.0, 0.0, 12.0);
+    let beta = ratio * case.beta_c;
+    let mut line = Barrier::line(profile);
+    let alone = cold_ln_kappa(&mut line, &case.system(), beta).expect("one coordinate");
+    case.masses = vec![case.masses[0]; 2];
+    case.top = vec![0.0; 2];
+    let mut barrier = Barrier {
+        profile,
+        direction: direction.to_vec(),
+        side,
+    };
+    let place = format!("{ratio} {direction:?} {side}");
+    let rate = cold_ln_kappa(&mut barrier, &case.system(), beta)
+        .unwrap_or_else(|error| panic!("{place}: {error}"));
+    assert!(rate.bar < 1e-4, "{place}: {}", rate.bar);
+    let apart = (rate.log_kappa - alone.log_kappa).abs();
+    assert!(apart < rate.bar + alone.bar, "{place}: {apart:e}");
 }
 
 /// The rate at `1.4 β_c`, and the products after its last refused table.

@@ -581,17 +581,17 @@ The command writes the surface of a file to second order in the lengths of the b
 
 What the files leave open is a part of =ln_rate_error=. It grows with the distance to the point and with the change of the vibrations on the way, and soft vibrations count most. A file at the minimum adds nothing to it. When this part allows a factor of more than 2, the row is =approximate=, and from a factor of 1.2 on it has a [[*Warnings of a molecule][warning]].
 
-This was checked with GFN2-xTB. 56 molecules with 3 to 14 atoms were optimized to five thresholds, three times each, and 110 made-up crossing points of 63 molecules to the same thresholds. The table has the largest difference of $\ln k$ from the tightly optimized molecule at 600 K, and the median:
+This was checked with GFN2-xTB. 60 molecules with 3 to 14 atoms were optimized to five thresholds, three times each, and 110 made-up crossing points of 63 molecules to the same thresholds. The table has the largest difference of $\ln k$ from the tightly optimized molecule at 600 K, and the median:
 
 | Largest force left, hartree/bohr | Minimum      | Crossing point |
 |----------------------------------+--------------+----------------|
 | 1.5e-5                           | 0.05, 0.0000 | 0.04, 0.0000   |
-| 1.9e-4                           | 0.40, 0.0011 | 0.21, 0.0011   |
-| 4.5e-4                           | 0.39, 0.0015 | 0.21, 0.0021   |
-| 1e-3                             | 1.13, 0.0055 | 0.58, 0.0053   |
-| 2.5e-3                           | 1.55, 0.0089 | 0.86, 0.0113   |
+| 1.9e-4                           | 0.40, 0.0012 | 0.21, 0.0011   |
+| 4.5e-4                           | 0.39, 0.0016 | 0.21, 0.0021   |
+| 1e-3                             | 1.13, 0.0058 | 0.58, 0.0053   |
+| 2.5e-3                           | 1.55, 0.0093 | 0.86, 0.0113   |
 
-Rows with the status =ok= were within 0.1. The large values belong to molecules with an almost free methyl group, and to methyl formate most of all. The error covered the difference in all of 550 rates with a loose crossing point and in 838 of 840 with a loose minimum. The other two are ozone, 0.0002 outside of an error of 0.0005: the surface does not contain that one bond gets softer when the other one becomes longer.
+Rows with the status =ok= were within 0.1. The large values belong to molecules with an almost free methyl group, and to methyl formate most of all. The error covered the difference in all of 550 rates with a loose crossing point and in 898 of 900 with a loose minimum. The other two are ozone, 0.0002 outside of an error of 0.0005: the surface does not contain that one bond gets softer when the other one becomes longer.
 
 Sometimes the files do not show where the point is, because the surface in these coordinates curves down along a turn. Examples are methyl formate and pairs of molecules that a weak bond holds together. The row then has the rate with the vibrations of the structure and is always =approximate=. Its error lets each vibration that the files do not fix be as low as 10 cm⁻¹. When the Hessian of the file curves down too, there is no error, and for a reactant no rate.
 

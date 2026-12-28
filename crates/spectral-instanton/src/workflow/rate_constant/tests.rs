@@ -244,7 +244,7 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     assert_eq!(summary.reactants[1].frequencies_cm1.len(), 1);
     let zero_point = 0.5 * summary.reactants[1].frequencies_cm1[0] / 219_474.631_363_2;
     let level = energy - summary.barrier_hartree + zero_point;
-    let found = reaction.lowest_level(energy).unwrap();
+    let found = reaction.lowest_level(energy);
     assert!((found.energy - level).abs() < 1.0e-9, "{found:?} {level}");
     assert!(found.bar >= reaction.interaction && found.bar < 1.0e-5);
 }
@@ -523,7 +523,7 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
     };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let reaction = Reaction::solve(&settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
-    assert!(reaction.lowest_level(energy).is_none());
+    assert!(reaction.lowest_level(energy).bound);
     for (temperature, reference) in FOUR_ATOMS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
         let k = reaction

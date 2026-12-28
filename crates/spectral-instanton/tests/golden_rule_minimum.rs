@@ -276,6 +276,15 @@ fn the_error_holds_the_noise_of_the_forces() {
             1e-4,
             12,
         ),
+        // So much noise takes the wide range of temperatures, which the overlap does not need.
+        (
+            "energy",
+            "energies_kcal_mol = [5.0]",
+            "ln_cumulative_probability",
+            "ln_error",
+            1e-5,
+            12,
+        ),
     ] {
         let run = |level: f64, seed: u64| -> Vec<[f64; 3]> {
             let name = format!("noise-{kind}-{level:e}-{seed}");
@@ -294,7 +303,7 @@ fn the_error_holds_the_noise_of_the_forces() {
             );
             let found: Vec<[f64; 3]> = noisy.iter().map(|rows| rows[k]).collect();
             for [log, error, bar] in &found {
-                assert!((log - exact).abs() <= *error, "{kind} {k}: {log} {error:e}");
+                assert!((log - exact).abs() <= *bar, "{kind} {k}: {log} {bar:e}");
                 assert!(bar < error, "{kind} {k}: {bar:e} {error:e}");
             }
             let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {

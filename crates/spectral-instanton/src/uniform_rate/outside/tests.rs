@@ -115,6 +115,30 @@ fn the_partial_waves_share_one_energy() {
     }
 }
 
+/// The sum over the partial waves of species of a million amu took many minutes
+/// before it was refused.
+#[test]
+fn a_sum_over_partial_waves_that_cannot_end_is_not_begun() {
+    let quantum = (2.0 * PI * KB_DEFAULT * 340.71).powi(2) / (4.0 * HEIGHT);
+    let of = |radius: f64| {
+        let sides = [
+            side(70.0, 2000.0, radius, 1.0, 12.0),
+            side(70.0, 2000.0, radius, -1.0, 4.0),
+        ];
+        Outside::new([&sides[0], &sides[1]], 0.0, quantum)
+    };
+    let started = std::time::Instant::now();
+    let error = of(3.0e5).err().expect("a refusal").to_string();
+    assert!(error.contains("do not end"), "{error}");
+    assert!(started.elapsed().as_secs() < 20);
+
+    let light = of(3.0e2).expect("outside");
+    for (energy, expected) in [(5.0, 0.3931), (20.0, 0.4732), (60.0, 0.3575)] {
+        let found = light.mean(0.99 * energy * CM, 1.01 * energy * CM)[0].ln();
+        assert!((found - expected).abs() < 1.0e-3, "{energy} {found}");
+    }
+}
+
 #[test]
 fn what_the_stations_are_known_to_makes_further_factors() {
     let quantum = (2.0 * PI * KB_DEFAULT * 340.71).powi(2) / (4.0 * HEIGHT);

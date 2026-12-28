@@ -5,6 +5,8 @@
 //! the couplings between them with the crossings where the state can change. The configuration
 //! names the state that reacts and the one that is made, see [`StatesConfig`].
 
+pub(crate) mod bridged;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

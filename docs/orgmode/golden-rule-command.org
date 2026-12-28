@@ -98,12 +98,21 @@ This is every diabatic crossing seen from close by, and the exact result is know
 | =reactant_symmetry_number=, =crossing_symmetry_number= | integer | Optional, 1. Rotational symmetry numbers $\sigma_R$ and $\sigma_X$.       |
 | =crossing_optical_isomers=         | integer         | Optional, 1. Number $m$ of mirror images of the crossing point.                           |
 
+** =[model]= with =kind = "bridge"=
+| Key           | Type            | Meaning                                                                              |
+|---------------+-----------------+--------------------------------------------------------------------------------------|
+| =masses_amu=  | list of numbers | Mass of each coordinate in the file, or of each atom of a molecule.                  |
+| =states=      | table           | The three states and the two couplings, from [[*A bridge between the two states][a file]]. |
+| =surfaces=    | table           | In place of =states=: the outer two states of a molecule, as for =kind = "molecule"=. |
+| =bridge=      | table           | With =surfaces=: the bridge, with =engine= and =config= next to engines, and with =file= next to files. |
+| =reactant_bridge_coupling_cm1=, =bridge_product_coupling_cm1= | number | With =surfaces=: the two couplings as wavenumbers, not zero. |
+
 ** Largest and smallest values
 A value outside these limits is an error that names it, with the exit status 2. The limits are far from every system. Outside them a rate would overflow or be zero, or the calculation would need more memory than a computer has.
 
 | Key                                                          | Limits of its size                                      |
 |--------------------------------------------------------------+---------------------------------------------------------|
-| =coupling_cm1=                                               | $10^{-100}$ to $10^{100}$ cm⁻¹                          |
+| =coupling_cm1= and the two couplings of a bridge             | $10^{-100}$ to $10^{100}$ cm⁻¹                          |
 | =reorganization_energy_kcal_mol=, =driving_force_kcal_mol=   | at most $10^6$ kcal/mol                                 |
 | =cutoff_cm1=, =oscillator_cm1=, =friction_cm1=               | at most $10^6$ cm⁻¹                                     |
 | =temperatures=                                               | at most $10^6$ K                                        |
@@ -114,7 +123,7 @@ A value outside these limits is an error that names it, with the exit status 2. 
 | =mean_gradient_hartree_bohr=, =gradient_difference_hartree_bohr= | $10^{-10}$ to $10^6$ hartree/bohr                   |
 | =reactant_gradient_hartree_bohr=, =product_gradient_hartree_bohr= | each number at most $10^6$ hartree/bohr            |
 
-A temperature is also too low when $\beta \hbar \omega$ of the stiffest vibration is above 30000. This is 0.14 K for a vibration of 3000 cm⁻¹. The vibrations are those of the reactant at its minimum and of both states at the crossing points. The coupling in a file of diabatic states has no limits.
+A temperature is also too low when $\beta \hbar \omega$ of the stiffest vibration is above 30000. This is 0.14 K for a vibration of 3000 cm⁻¹. The vibrations are those of the reactant at its minimum and of both states at the crossing points. The couplings in a file of diabatic states have no limits.
 
 * Report
 The report has =schema_version=, =command=, =validity=, =system=, =model=, =modes=, =provenance= as for the [[file:output.org][other commands]], and =results= with one row for each temperature. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused.
@@ -904,3 +913,127 @@ The energy of the lowest product level is in the rate already, so a rate without
 The harmonic partition function of the reactant is wrong too, which the ratios do not show. A classical integral over the well gives 0.74 of it at 300 K, so the instanton is about 3.4 times above the rate there. The well is only 1.3 kcal/mol deep. At 1000 K and above this is less than $k_B T$, and a rate out of the well has little meaning.
 
 Do not use such a rate as a number.
+
+* A bridge between the two states
+The reactant and the product can have no coupling of their own and still react, when both couple to a third state. With this state far above the crossing, the reaction is known as superexchange. The rate is that of a direct coupling of about $\Delta_{RB} \Delta_{BP} / (V_B - V)$, with the energy $V_B - V$ of the bridge over the crossing. The command has the full expression, so that the bridge can also be close to the crossing.
+
+The configuration =crates/spectral-instanton/examples/config/golden-rule-bridge.toml= is the carbon atom [[*Diabatic states from a file][above]] with a third state between the well and the line:
+
+#+begin_src toml
+schema_version = 1
+temperatures = [300.0, 200.0]
+
+[system]
+name = "carbon atom that leaves its well through a third state"
+
+[model]
+kind = "bridge"
+masses_amu = [12.0]
+
+[model.states]
+kind = "polynomial"
+file = "../../testdata/model_well_bridge_and_line.json"
+reactant = "bound"
+bridge = "ion pair"
+product = "repulsive"
+#+end_src
+
+| Temperature | =status=      | =rate_per_s=           | =ln_rate_error= | Exact rate, s⁻¹        |
+|-------------+---------------+------------------------+-----------------+------------------------|
+| 200 K       | =ok=          | $2.389 \times 10^{-5}$ | 0.07            | $2.442 \times 10^{-5}$ |
+| 300 K       | =ok=          | 0.0471                 | 0.07            | 0.0480                 |
+| 450 K       | =ok=          | 65.0                   | 0.07            | 66.0                   |
+| 600 K       | =approximate= | 3878                   | 1.06            | 3984                   |
+
+The exact rates are the decay rates of the levels of the reactant with all three states and both couplings to all orders. They are not in the report.
+
+** The formula
+The rate is of second order in each of the two couplings. Ansari, Trenins and Richardson, "Uniform instanton theory for bridge-mediated nonadiabatic tunneling" (arXiv:2610.03462), write it as an integral over the two times $\tau'$ and $\tau''$ that a closed path spends on the bridge:
+\[
+k = \frac{1}{Z_R} \int_0^\infty\!\! d\tau' \int_0^\infty\!\! d\tau''\, W(\tau', \tau''),
+\qquad
+W = \frac{\sqrt{2 \pi}\, |\Delta_{RB} \Delta_{BP}|^2\, e^{-S}}{\sqrt{-S_{\tau\tau} \det(M - 1)}},
+\qquad \hbar = 1 .
+\]
+$S$ is the action of the path with these two times and $M$ its stability matrix. The paper takes the integral by steepest descent for a low bridge, from the exponent to first order around $\tau' = \tau'' = 0$ for a high one, and to second order for a formula that holds in both cases. The command finds the path at each node of a quadrature instead, 16 over the sum of the two times and 4 over their difference. The next order in $\hbar$ is in the rate too, for states from a file in the times and the positions, and for a molecule only in the time between the reactant and the product. The quadrature, the next order and the errors are not in the paper.
+
+** Where the formula ends
+The formula holds only as long as heat does not populate the bridge. The paper says so, and expects a mechanism of two steps at high temperature, with a rate from two ordinary golden rules and chemical kinetics. Then the paths stay on the bridge for as long as they can, and the integral over the time has no end of its own.
+
+The command therefore also has the golden rule for the first step $k_1$ from the reactant to the bridge and for the second step $k_2$ from the bridge to the product. With the way back from the bridge the two steps have the rate
+\[
+\frac{k_1 k_2 Z_B}{k_1 Z_R + k_2 Z_B} .
+\]
+
+- *ok.* The first step is at most 0.1 times the rate through the bridge, and the integral over the time on the bridge ends. For a molecule the bridge is also above the crossing and the error at most 0.7. The rate is that of the formula.
+- *approximate.* In every other case the rate is the sum of the one through the bridge and that of the two steps. This sum is not in the paper. The exact rate is expected between that through the bridge alone and that with a first step from which nothing comes back. This can be a factor of 100 or more, and =warning= says why.
+- *refused.* Only a row without any number, for example without a finite rate at the crossing.
+
+The first step is a rate into a continuum of levels. A small molecule in the gas phase has few levels on the bridge, and its rate is then closer to =through_bridge_per_s= than to =rate_per_s=. The error has both.
+
+** How good it is
+Random models with one coordinate and anharmonic states, a bridge from 7 kcal/mol below to 30 above the crossing, 80 to 400 K and couplings of 5 to 300 cm⁻¹. The exact rates have both couplings to all orders. The rule and the models of each set were fixed before the comparison.
+
+| Set               | =ok= rows inside the error | Median and largest error of $\ln k$ | Median =ln_rate_error= | =approximate= rows inside |
+|-------------------+----------------------------+-------------------------------------+------------------------+---------------------------|
+| States, first     | 57 of 60                   | 0.010, 0.24                         | 0.04                   | 55 of 55                  |
+| States, second    | 61 of 63                   | 0.006, 0.16                         | 0.04                   | 49 of 49                  |
+| Molecules, second | 37 of 37                   | 0.004, 0.03                         | 0.21                   | 79 of 79                  |
+
+The median error of an =approximate= row is 5 in $\ln k$ for states and 10 for molecules. With two to six coordinates the exact rates of second order were inside the error in all 16 =ok= rows that have one. The models have no friction and no solvent, so there is no comparison for a bridge that relaxes.
+
+** The states in a file
+The file has the form of that for [[*Diabatic states from a file][two states]], with three states and two couplings. The couplings are those of the bridge to the reactant and to the product.
+
+- The reactant has one entry in =minima_bohr=.
+- Each coupling has at least one entry in =crossings_bohr=, a point near the crossing of its two states. Two states that do not cross have a point where they come close. The path in imaginary time can still change the state there.
+- The command looks for the crossing of the reactant and the product itself. It starts from the points in the file and from halfway to the minimum. An entry in =minima_bohr= of the bridge is one more start.
+- A coupling between the reactant and the product is an error, because the rate has no interference of the two ways.
+- The rate is for the lowest crossing of the outer two states. A second one is only in the error, as =other_crossings=.
+
+** A molecule with a bridge
+=[model.surfaces]= has the minimum, the crossing point and the outer two states as for [[*A molecule from files][a molecule]], and =[model.bridge]= the third surface. With engines it is one more engine:
+
+#+begin_src toml
+[model]
+kind = "bridge"
+masses_amu = [15.99491462, 1.00782503]
+reactant_bridge_coupling_cm1 = 100.0
+bridge_product_coupling_cm1 = 150.0
+
+[model.surfaces]
+kind = "rgpot"
+minimum = "minimum.xyz"
+crossing = "crossing.xyz"
+reactant = { engine = "libengine.so", config = "reactant.txt" }
+product = { engine = "libengine.so", config = "product.txt" }
+
+[model.bridge]
+engine = "libengine.so"
+config = "bridge.txt"
+#+end_src
+
+With =kind = "quadratic"= it is =file= with the energy, the gradient and the Hessian of the bridge at the crossing point of the other two, in the form of =reactant= and =product=.
+
+The path is the one between the reactant and the product. The bridge changes its rate by the integral over the times on the bridge with the quadratic surfaces of all three states at the crossing point, relative to the same surfaces without the bridge. This needs one Hessian of the bridge for a run and no call for a temperature. The price is an error of at least 0.13 in $\ln k$, =quadratic_surfaces=, which grows as the bridge comes close to the crossing.
+
+** The rows
+=bridge= in the report has the minimum, the crossing, the energy of the bridge above it and the two couplings. A row has:
+
+| Field                                   | Meaning                                                                                    |
+|-----------------------------------------+--------------------------------------------------------------------------------------------|
+| =status=                                | =ok=, =approximate= or =refused=, see above.                                               |
+| =rate_per_s=, =ln_rate=                 | The rate.                                                                                  |
+| =ln_rate_range=                         | Where the exact $\ln k$ is expected. An =approximate= row has a range that is not symmetric. |
+| =ln_rate_error=                         | Distance of =ln_rate= to the farther end of this range.                                    |
+| =through_bridge_per_s=                  | The rate as if the bridge had no population.                                               |
+| =two_step_rate_per_s=                   | The rate of the two steps, with the way back.                                              |
+| =first_step_rate_per_s=                 | The first step alone.                                                                      |
+| =bridge_gap_kcal_mol=                   | Energy of the bridge over that of the hop of the path between the outer states.            |
+| =effective_coupling_cm1=                | The direct coupling of the outer states that has the same rate.                            |
+| =mean_bridge_time_fs=                   | Mean of $\tau' + \tau''$.                                                                  |
+| =error_parts=                           | =numerical=, =next_order=, =coupling= for the orders after the second one, =coupling_change= along the path, =quadratic_surfaces= of a molecule, =other_crossings= and =two_steps=. |
+| =engine_calls=                          | For a molecule with engines, the calls of this row.                                        |
+| =warning=, =refusal=, =wall_seconds=    | As in the other models.                                                                    |
+
+The rows are for temperatures only. CSV has both ends of the range as =ln_rate_low= and =ln_rate_high=, and no =error_parts=.

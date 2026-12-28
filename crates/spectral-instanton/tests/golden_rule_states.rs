@@ -1014,6 +1014,59 @@ fn a_crossing_behind_an_inverted_one_does_not_count_again_with_two_wells() {
     assert!(holds(row, exact), "{row}");
 }
 
+/// Both states share a coordinate with two wells and a low barrier, so the rate is that of the first
+/// coordinate. The line falls through each well at two places. A path from one well can end in the
+/// other one, and no path behind an inverted crossing counts again.
+#[test]
+fn no_well_counts_a_crossing_behind_an_inverted_one_again() {
+    let square = (0.003_f64 / 0.05).sqrt();
+    let side = square.sqrt();
+    let shared = |well: Vec<Value>| -> Vec<Value> {
+        let barrier = [
+            constant(0.003),
+            term(-0.1 * square, "y", 2),
+            term(0.05, "y", 4),
+        ];
+        well.into_iter().chain(barrier).collect()
+    };
+    let [near, far] = [0.423_982_782, 0.881_853_611];
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: shared(vec![
+            term(0.389_269_394_489_447_2, "x", 2),
+            term(-0.683_653_660_399_093_6, "x", 3),
+            term(0.710_572_360_198_231_8, "x", 4),
+            term(-0.439_558_965_097_994_36, "x", 5),
+            term(0.350_283_438_103_792_7, "x", 6),
+        ]),
+        product: shared(vec![
+            constant(-0.108_611_265_743_674_32),
+            term(0.343_069_958_085_117_75, "x", 1),
+        ]),
+        coupling: vec![constant(0.000_4)],
+        minima: json!([[0.0, -side], [0.0, side]]),
+        crossings: json!([[near, -side], [near, side], [far, -side], [far, side]]),
+    };
+    let one = Model {
+        coordinates: json!(["x"]),
+        reactant: model.reactant[..5].to_vec(),
+        product: model.product[..2].to_vec(),
+        coupling: model.coupling.clone(),
+        minima: json!([[0.0]]),
+        crossings: json!([[near], [far]]),
+    };
+    let one = one.run("one-well-crossed-twice", &[1.007_825_03], &[1000.0]);
+    let exact = number(&one["results"][0], "exact_rate_per_s");
+    let report = model.run("low-barrier", &[1.007_825_03, 2.014_101_78], &[1000.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    let ratio = number(row, "rate_per_s") / exact;
+    assert!((ratio - 1.0).abs() < 0.05, "{ratio} {row}");
+    assert!(holds(row, exact), "{row}");
+    let others = row["time_integral"]["other_wells"].as_array().unwrap();
+    assert_eq!(others.len(), 1, "{row}");
+}
+
 /// The correlation function comes back in the real time, so its integral has no end.
 #[test]
 fn an_inverted_crossing_to_a_bound_product_keeps_the_rate_of_its_path() {

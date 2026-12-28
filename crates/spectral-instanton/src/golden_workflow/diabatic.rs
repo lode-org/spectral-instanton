@@ -75,7 +75,8 @@ const SAME_PATH: f64 = 1e-6;
 const FASTEST: f64 = 1.3;
 
 /// Place of a crossing between two wells, as a part of their distance, from which on it is at the
-/// barrier. A crossing at an outer wall next to a shared coordinate is at zero.
+/// barrier, from either side. A crossing at an outer wall next to a shared coordinate is at zero or
+/// one.
 const BETWEEN: f64 = 0.05;
 
 /// Error of a rate, as a factor, above which it is approximate.
@@ -178,6 +179,8 @@ struct Found {
     crossing: usize,
     /// `None` when the well has no path at this temperature.
     rate: Option<Result<LobattoGoldenRate, SiError>>,
+    /// The well has an inverted crossing on the way to this one, and its path has this rate already.
+    repeats: bool,
 }
 
 impl Found {
@@ -580,6 +583,14 @@ impl Diabatic {
             let missing = rates.is_empty().then_some(None);
             let rates = rates.into_iter().map(Some).chain(missing);
             for rate in rates {
+                // With several coordinates a path can end in another well than its start.
+                let solved = rate.as_ref().and_then(|rate| rate.as_ref().ok());
+                let well = match solved {
+                    Some(rate) if self.masses.len() > 1 => {
+                        self.nearest_well(rate.orbit.turning_reactant())
+                    }
+                    _ => well,
+                };
                 // The coupling is that of the hop.
                 let rate = rate.map(|rate| {
                     let rate = rate?;
@@ -593,6 +604,7 @@ impl Diabatic {
                     well,
                     crossing,
                     rate,
+                    repeats: false,
                 };
                 let same = |other: &Found| match (one.solved(), other.solved()) {
                     (Some(a), Some(b)) => {
@@ -609,6 +621,18 @@ impl Diabatic {
             }
         }
         each_integral_once(found, beta)
+    }
+
+    fn nearest_well(&self, point: &[f64]) -> usize {
+        let away = |minimum: &[f64]| {
+            let parts = point.iter().zip(minimum).zip(&self.masses);
+            let squares: Vec<f64> = parts.map(|((x, x0), m)| m * (x - x0) * (x - x0)).collect();
+            exact_sum_f64(&squares)
+        };
+        let wells = 0..=self.other_minima.len();
+        wells
+            .min_by(|a, b| away(self.minimum(*a)).total_cmp(&away(self.minimum(*b))))
+            .unwrap_or(0)
     }
 
     /// The integral over real time for all paths that leave the minimum of a well.
@@ -646,9 +670,8 @@ impl Diabatic {
             let point = away(point);
             let mut others = self.minima().map(|other| away(other));
             others.any(|other| {
-                let along = exact_dot_f64(&point, &other);
-                along > BETWEEN * exact_dot_f64(&other, &other)
-                    && along < exact_dot_f64(&other, &other)
+                let along = exact_dot_f64(&point, &other) / exact_dot_f64(&other, &other);
+                along > BETWEEN && along < 1.0 - BETWEEN
             })
         })
     }
@@ -689,7 +712,7 @@ impl Diabatic {
                 continue;
             };
             let own = paths.iter().filter(|path| path.well == well);
-            let path = log_of_paths(own.filter(|path| !behind[path.crossing]));
+            let path = log_of_paths(own.filter(|path| !behind[path.crossing] && !path.repeats));
             if all_paths && self.is_at_barrier(well) {
                 let lowest = found.as_ref().ok();
                 let lowest = lowest.map(|own| own.log_rate_times_z() - own.error());
@@ -778,43 +801,54 @@ impl Diabatic {
     /// crossing once more.
     ///
     /// With several wells such a crossing can also lie between two of them, and its path then counts.
-    /// It is left out only when every well with a path through it, in `paths`, has the inverted
-    /// crossing on the way.
+    /// It is left out only when all of its `paths` repeat another one.
     fn behind(&self, paths: &[Found]) -> Vec<bool> {
-        let shares = self.crossings.iter();
-        let shares: Vec<f64> = shares
-            .map(|point| Crossing::new(self, point).share)
-            .collect();
-        let inverted: Vec<usize> = (0..shares.len()).filter(|k| shares[*k] > 1.0).collect();
-        let one_well = self.other_minima.is_empty();
-        let wells = |crossing: usize| {
-            let own = paths.iter().filter(move |path| path.crossing == crossing);
-            own.filter(|path| path.rate.is_some()).map(|path| path.well)
-        };
-        let passed = |well: usize, crossing: usize| {
-            inverted.iter().any(|&first| {
-                wells(first).any(|own| own == well) && self.is_beyond(well, first, crossing)
-            })
-        };
+        let shares = self.shares();
+        let any_inverted = shares.iter().any(|share| *share > 1.0);
         let left_out = |crossing: usize| {
-            one_well || {
-                let mut own = wells(crossing).peekable();
-                own.peek().is_some() && own.all(|well| passed(well, crossing))
-            }
+            let own = paths.iter().filter(|path| path.crossing == crossing);
+            let mut own = own.filter(|path| path.rate.is_some()).peekable();
+            self.other_minima.is_empty() || (own.peek().is_some() && own.all(|path| path.repeats))
         };
         (shares.iter().enumerate())
-            .map(|(k, share)| *share < 0.0 && !inverted.is_empty() && left_out(k))
+            .map(|(k, share)| *share < 0.0 && any_inverted && left_out(k))
             .collect()
     }
 
-    /// Whether `crossing` is further from the well than the crossing `first`, in its direction.
-    fn is_beyond(&self, well: usize, first: usize, crossing: usize) -> bool {
-        let away = |point: &[f64]| -> Vec<f64> {
-            let parts = point.iter().zip(self.minimum(well)).zip(&self.masses);
-            parts.map(|((x, x0), m)| (x - x0) * m.sqrt()).collect()
-        };
-        let [first, crossing] = [first, crossing].map(|k| away(&self.crossings[k]));
-        exact_dot_f64(&first, &crossing) > exact_dot_f64(&first, &first)
+    fn shares(&self) -> Vec<f64> {
+        let crossings = self.crossings.iter();
+        crossings
+            .map(|point| Crossing::new(self, point).share)
+            .collect()
+    }
+
+    /// Marks the paths of several wells that repeat the one through an inverted crossing.
+    fn mark_repeats(&self, paths: &mut [Found]) {
+        if self.other_minima.is_empty() {
+            return;
+        }
+        let shares = self.shares();
+        let inverted = paths.iter().filter(|path| shares[path.crossing] > 1.0);
+        let inverted: Vec<usize> = inverted
+            .filter(|path| path.rate.is_some())
+            .map(|path| path.well)
+            .collect();
+        for path in paths.iter_mut().filter(|path| shares[path.crossing] < 0.0) {
+            path.repeats =
+                inverted.contains(&path.well) && self.has_passed_inverted(path.well, path.crossing);
+        }
+    }
+
+    /// Whether the line from the well comes to `crossing` from the side where the product is above the
+    /// reactant, although it is below at the minimum. Then an inverted crossing is on the way.
+    fn has_passed_inverted(&self, well: usize, crossing: usize) -> bool {
+        let [reactant, product] = self.states.each_ref();
+        let (minimum, point) = (self.minimum(well), &self.crossings[crossing]);
+        let slopes = product.gradient(point).into_iter();
+        let slopes = slopes.zip(reactant.gradient(point)).map(|(b, a)| b - a);
+        let along: Vec<f64> = point.iter().zip(minimum).map(|(x, x0)| x - x0).collect();
+        product.energy(minimum) < reactant.energy(minimum)
+            && exact_dot_f64(&slopes.collect::<Vec<_>>(), &along) < 0.0
     }
 
     /// `ln k` through the first crossing, without the integral over the energy.
@@ -834,9 +868,10 @@ impl Diabatic {
         let partitions = self.log_partitions(beta);
         let crossings = 0..self.crossings.len();
         let lines: Vec<_> = crossings.map(|crossing| self.lines(crossing)).collect();
-        let paths: Vec<Found> = (lines.iter().enumerate())
+        let mut paths: Vec<Found> = (lines.iter().enumerate())
             .flat_map(|(crossing, lines)| self.paths_through(crossing, lines, beta))
             .collect();
+        self.mark_repeats(&mut paths);
         // The paths through these crossings are there for comparison only.
         let mut inverted = self.inverted();
         let is_inverted = inverted.contains(&true);
@@ -879,7 +914,9 @@ impl Diabatic {
         // One that has no path counts in the error next to the integral over real time.
         let has_path = |crossing: usize, well: usize| {
             let mut own = paths.iter();
-            own.any(|own| (own.crossing, own.well) == (crossing, well) && own.rate.is_some())
+            own.any(|own| {
+                (own.crossing, own.well) == (crossing, well) && own.rate.is_some() && !own.repeats
+            })
         };
         let counted: Vec<Vec<bool>> = (0..self.crossings.len())
             .map(|crossing| {
@@ -897,7 +934,9 @@ impl Diabatic {
             (Ok([_, all]), Ok(wells)) => self
                 .without_paths(&lines, &paths, &inverted, &by_paths, beta)
                 .and_then(|unknown| {
-                    let own = paths.iter().filter(|path| by_paths[path.well]);
+                    let own = paths
+                        .iter()
+                        .filter(|path| by_paths[path.well] && !path.repeats);
                     let own: Vec<&Found> = own.filter(|path| !inverted[path.crossing]).collect();
                     Total::with_wells(&own, wells, &unknown, inverted.len(), *all)
                 }),
@@ -942,7 +981,7 @@ impl Diabatic {
         };
         let solved: Vec<&LobattoGoldenRate> = paths
             .iter()
-            .filter(|path| !inverted[path.crossing] && by_paths[path.well])
+            .filter(|path| !inverted[path.crossing] && by_paths[path.well] && !path.repeats)
             .filter_map(Found::solved)
             .collect();
         let error = found.and_then(|total| match (useless, any_inverted) {
@@ -1181,7 +1220,9 @@ impl Diabatic {
         let mut parts = Vec::with_capacity(paths.len());
         let mut unchecked = 0.0;
         for (place, path) in paths.iter().enumerate() {
-            let Some(rate) = path.solved() else { continue };
+            let Some(rate) = path.solved().filter(|_| !path.repeats) else {
+                continue;
+            };
             let share = exp_certified(rate.log_rate_times_zr - total.log_partition - total.log);
             if (0.0..=beta).contains(&rate.orbit.tau()) {
                 parts.push(share);
@@ -1403,7 +1444,8 @@ impl Total {
         let crossings = inverted.len();
         let mut parts = Vec::with_capacity(paths.len() + 1);
         let mut through = Vec::with_capacity(paths.len());
-        for own in paths.iter().filter(|own| !inverted[own.crossing]) {
+        let counted = |own: &&Found| !inverted[own.crossing] && !own.repeats;
+        for own in paths.iter().filter(counted) {
             let Some(rate) = &own.rate else { continue };
             let path = rate.as_ref().map_err(SiError::clone)?;
             parts.push((path.log_rate_times_zr, path.error.total()));

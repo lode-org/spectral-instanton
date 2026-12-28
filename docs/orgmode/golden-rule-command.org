@@ -1008,7 +1008,7 @@ For all other states in more than one coordinate the command takes the straight 
 When the integral or the line that a row needs gives no ratio, =status= is =approximate= and the =warning= says why. The ratio is a check and not a correction, so the command does not multiply the rate by it.
 
 ** Paths
-=paths= in a row has one entry for each path from a well through a crossing, and one for a well without a path:
+=paths= in a row has one entry for each path from a well through a crossing, and one for a well without a path. With several coordinates the well is the minimum next to where the path turns on the reactant:
 
 | Field                                                   | Meaning                                                        |
 |---------------------------------------------------------+----------------------------------------------------------------|

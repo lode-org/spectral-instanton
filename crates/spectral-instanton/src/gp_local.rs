@@ -467,6 +467,10 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         self.inner.check_orbit(at)
     }
 
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.inner.shorten_a_mixed_step()
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.inner.whole_hessian(x)
     }

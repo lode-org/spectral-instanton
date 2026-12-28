@@ -485,9 +485,11 @@ impl Path {
             .collect()
     }
 
-    /// The inverse of [`Self::position`], and the cell end next to `x`. `None`
-    /// for a geometry farther from the path than one cell. The search starts at
-    /// the end `near`: a determinant goes along the path.
+    /// The inverse of [`Self::position`], and the cell end next to `x`. The path
+    /// goes straight on at its ends, so a geometry past a turning point has a
+    /// place beyond `[-1, 1]`. `None` for a geometry farther from the path than
+    /// one cell. The search starts at the end `near`: a determinant goes along
+    /// the path.
     fn locate(&self, x: &[f64], near: usize) -> Option<(f64, usize)> {
         let point: Vec<f64> = x
             .iter()
@@ -503,7 +505,8 @@ impl Path {
         };
         let cells = self.cells();
         // The place next to an end, if the path is at most `off` cells away there.
-        let place_at = |(nearest, squared): (usize, f64), off: f64| -> Option<(f64, usize)> {
+        // Only the search over all ends (`far`) may put it far past a turning point.
+        let place_at = |(nearest, squared): (usize, f64), off: f64, far: bool| {
             let (low, high) = (nearest.saturating_sub(1), (nearest + 1).min(cells));
             let (mut along, mut chord) = (0.0, 0.0);
             for ((at, end), (a, b)) in point
@@ -517,8 +520,9 @@ impl Path {
             let across = squared - along * along / chord;
             let square = self.cell * self.cell;
             let place = nearest as f64 + (high - low) as f64 * along / chord;
-            (across <= off * off * square && squared <= 4.0 * square)
-                .then(|| ((2.0 * place / cells as f64 - 1.0).clamp(-1.0, 1.0), nearest))
+            let past = far && (place < 0.0 || place > cells as f64);
+            (across <= off * off * square && (squared <= 4.0 * square || past))
+                .then(|| (2.0 * place / cells as f64 - 1.0, nearest))
         };
         let mut nearest = near.min(cells);
         let mut squared = gap(nearest);
@@ -530,9 +534,9 @@ impl Path {
         while let Some(next) = behind(nearest).filter(|next| *next <= squared) {
             (nearest, squared) = (nearest - 1, next);
         }
-        place_at((nearest, squared), NEXT_TO_PATH).or_else(|| {
+        place_at((nearest, squared), NEXT_TO_PATH, false).or_else(|| {
             let ends = (0..=cells).map(|index| (index, gap(index)));
-            place_at(ends.min_by(|a, b| a.1.total_cmp(&b.1))?, 1.0)
+            place_at(ends.min_by(|a, b| a.1.total_cmp(&b.1))?, 1.0, true)
         })
     }
 }
@@ -560,6 +564,35 @@ impl HessianTable {
             nodes,
             entries: measured.concat(),
         })
+    }
+
+    /// How far past `[-1, 1]` the table may be read.
+    ///
+    /// The values at the points have the largest effect on the value at `1 + e`
+    /// when they alternate in sign, and their polynomial is then the Chebyshev
+    /// polynomial `T_n`. At `e = 2 / n²` it is below `cosh 2 = 3.8`, so an error
+    /// of the Hessians grows by no more than that. Farther out it grows
+    /// exponentially.
+    fn reach(&self) -> f64 {
+        let degree = self.nodes.len().saturating_sub(1).max(1) as f64;
+        2.0 / (degree * degree)
+    }
+
+    /// The Hessian on an orbit that the determinant has moved, which can turn
+    /// past the end of the path. A Hessian that stays constant there has a kink
+    /// in time, and the grids of the determinant do not converge on one.
+    fn at_or_past_the_end(&self, place: f64) -> Result<Vec<f64>, SiError> {
+        let past = place.abs() - 1.0;
+        if past > self.reach() {
+            return Err(SiError::coarse(format!(
+                "the determinant moved the orbit, and it turns {past:.1e} of half the path length \
+                 past the {} points where the Hessians were measured. They can be extrapolated by \
+                 {:.1e}; use the direct determinant",
+                self.nodes.len(),
+                self.reach()
+            )));
+        }
+        self.at(place)
     }
 
     pub(crate) fn at(&self, place: f64) -> Result<Vec<f64>, SiError> {
@@ -623,7 +656,7 @@ impl Course {
                 return Ok(None);
             };
             self.near = near;
-            self.hessian = self.table.at(place)?;
+            self.hessian = self.table.at_or_past_the_end(place)?;
             self.at = x.to_vec();
         }
         // The points have symmetric Hessians, so this one is symmetric to the last
@@ -1861,6 +1894,139 @@ mod tests {
             assert!(found.rate.bar > LN_KAPPA_CERTIFICATION_BAR);
             assert!((found.rate.det_bar - rate.det_bar - noisy.noise).abs() < 1e-12);
         });
+    }
+
+    #[test]
+    fn the_hessian_goes_on_past_a_turning_point() {
+        // x = cos φ, so the path starts at x = 1.
+        let map = ChirpMap::plain(0.5 * PI).expect("map");
+        let path = Path::new(&[1.0], &[0.0, 1.0], 2, map, 2_000, 400).expect("path");
+        let hessian = |u: f64| 1.0 + u + u * u * u;
+        let nodes = chebyshev_lobatto(17);
+        let measured: Vec<Vec<f64>> = nodes.iter().map(|&u| vec![hessian(u)]).collect();
+        let measured: Vec<&[f64]> = measured.iter().map(Vec::as_slice).collect();
+        let mut fit = Course::new(nodes, &measured).expect("table");
+        let mut at = |x: f64| fit.product(&path, &[x], &[1.0]).expect("product");
+        for beyond in [1.0e-6, 1.0e-4, 5.0e-3] {
+            for side in [-1.0, 1.0] {
+                let u = side * (1.0 + beyond);
+                let found = at(-u).expect("next to the path")[0];
+                // The ends of the cells are placed to about 1e-4 of a cell. A
+                // Hessian that stays constant past the end misses by 4 `beyond`.
+                let miss = (found - hessian(u)).abs();
+                assert!(miss < 1.0e-3 * beyond, "{u}: {miss:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_far_past_the_measured_path_is_refused() {
+        let map = ChirpMap::plain(0.5 * PI).expect("map");
+        let path = Path::new(&[1.0], &[0.0, 1.0], 2, map, 2_000, 400).expect("path");
+        for &points in &LEVELS {
+            let nodes = chebyshev_lobatto(points);
+            // The measured values that grow fastest behind the end.
+            let sign = |j: usize| if j % 2 == 0 { 1.0 } else { -1.0 };
+            let measured: Vec<Vec<f64>> = (0..points).map(|j| vec![sign(j)]).collect();
+            let measured: Vec<&[f64]> = measured.iter().map(Vec::as_slice).collect();
+            let mut fit = Course::new(nodes, &measured).expect("table");
+            let degree = (points - 1) as f64;
+            for side in [-1.0, 1.0] {
+                let mut at = |reaches: f64| {
+                    let x = side * (1.0 + reaches * 2.0 / (degree * degree));
+                    fit.product(&path, &[x], &[1.0])
+                };
+                for reaches in [0.0, 0.5, 0.99] {
+                    let found = at(reaches).expect("a Hessian").expect("on the path")[0];
+                    assert!(found.abs() < 2.0_f64.cosh(), "{points}, {reaches}: {found}");
+                }
+                for reaches in [1.01, 3.0, 100.0] {
+                    let refusal = at(reaches).expect_err("too far").to_string();
+                    assert!(refusal.contains("use the direct determinant"), "{refusal}");
+                }
+            }
+        }
+    }
+
+    /// `V(x) = h exp(-u² - 2u⁴)`, `u = x/a`, with its crossover at 300 K.
+    struct SteepBarrier;
+
+    impl SteepBarrier {
+        const TOP: f64 = 2.0 * KB_DEFAULT * 300.0;
+
+        /// `V` and its first four derivatives.
+        fn jet(x: f64) -> [f64; 5] {
+            let width = 2.0 / (PI * (2.0 * Self::TOP).sqrt());
+            let u = x / width;
+            let exponent = [
+                -2.0 * u - 8.0 * u.powi(3),
+                -2.0 - 24.0 * u * u,
+                -48.0 * u,
+                -48.0,
+            ];
+            let mut jet = [
+                Self::TOP * (-u * u - 2.0 * u.powi(4)).exp(),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ];
+            for n in 0..4 {
+                let mut binomial = 1.0;
+                for k in 0..=n {
+                    jet[n + 1] += binomial * exponent[k] * jet[n - k];
+                    binomial *= (n - k) as f64 / (k + 1) as f64;
+                }
+            }
+            std::array::from_fn(|n| jet[n] / width.powi(n as i32))
+        }
+    }
+
+    impl Pes for SteepBarrier {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
+            let jets: Vec<_> = xs.iter().map(|&x| Self::jet(x)).collect();
+            PesDeriv {
+                energy: jets.iter().map(|jet| jet[0]).collect(),
+                gradient: (deriv > 0).then(|| jets.iter().map(|jet| jet[1]).collect()),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let (jet, v) = (Self::jet(x[0]), v[0]);
+            Ok(DirectionalProduct {
+                value: vec![jet[2] * v],
+                cubic: vec![jet[3] * v * v],
+                quartic: vec![jet[4] * v * v * v],
+                ops: 60,
+                scale: jet[2..].iter().fold(0.0, |most, term| term.abs().max(most)),
+            })
+        }
+    }
+
+    /// The determinant moves this orbit, and it then turns 8e-6 of the path past
+    /// the ends of the one with the measured Hessians.
+    #[test]
+    fn an_orbit_that_turns_past_the_measured_path_has_a_rate() -> Result<(), SiError> {
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: SteepBarrier::TOP,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 59.6);
+        let usual = ColdOptions::default;
+        let direct = cold_ln_kappa_with_options(&mut SteepBarrier, &system, beta, usual())?;
+        let found = cold_ln_kappa_interpolated(&mut SteepBarrier, &system, beta, usual())?;
+        let miss = (found.rate.log_kappa - direct.log_kappa).abs();
+        assert!(miss < 1.0e-6, "{miss:e}");
+        assert!(
+            found.rate.bar <= LN_KAPPA_CERTIFICATION_BAR,
+            "{:e}",
+            found.rate.bar
+        );
+        Ok(())
     }
 
     #[test]

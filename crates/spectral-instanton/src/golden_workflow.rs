@@ -665,7 +665,8 @@ pub struct GoldenRecord {
     pub engine_calls: Option<u64>,
     /// Why the rate is less certain than its status says, from [`joined`]: that it is far from
     /// the exact rate and by which factor, what the harmonic surfaces of a molecule show,
-    /// or that steepest descent does not hold for paths next to a barrier.
+    /// that steepest descent does not hold for paths next to a barrier, or that a molecule is
+    /// almost linear.
     pub warning: Option<String>,
     pub refusal: Option<Refusal>,
     pub exact_refusal: Option<Refusal>,

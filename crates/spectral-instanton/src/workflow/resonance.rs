@@ -183,6 +183,7 @@ mod tests {
             bar: Some(0.4),
             reason: String::new(),
             zero_point_push: 0.0,
+            numerical: 0.0,
         });
         row
     }

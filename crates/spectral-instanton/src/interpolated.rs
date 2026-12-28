@@ -1930,7 +1930,7 @@ mod tests {
         let hessian = |u: f64| 1.0 + u + u * u * u;
         let nodes = chebyshev_lobatto(17);
         let measured: Vec<Vec<f64>> = nodes.iter().map(|&u| vec![hessian(u)]).collect();
-        let mut fit = Course::new(nodes, &measured).expect("table");
+        let mut fit = Course::new(&[], &[measured]).expect("table");
         let mut at = |x: f64| fit.product(&path, &[x], &[1.0]).expect("product");
         for beyond in [1.0e-6, 1.0e-4, 5.0e-3] {
             for side in [-1.0, 1.0] {
@@ -1948,12 +1948,11 @@ mod tests {
     fn a_turn_far_past_the_measured_path_is_refused() {
         let map = ChirpMap::plain(0.5 * PI).expect("map");
         let path = Path::new(&[1.0], &[0.0, 1.0], 2, map, 2_000, 400).expect("path");
-        for &points in &LEVELS {
-            let nodes = chebyshev_lobatto(points);
+        for points in [9, 17, 33, 65, 129, 257] {
             // The measured values that grow fastest behind the end.
             let sign = |j: usize| if j % 2 == 0 { 1.0 } else { -1.0 };
             let measured: Vec<Vec<f64>> = (0..points).map(|j| vec![sign(j)]).collect();
-            let mut fit = Course::new(nodes, &measured).expect("table");
+            let mut fit = Course::new(&[], &[measured]).expect("table");
             let degree = (points - 1) as f64;
             for side in [-1.0, 1.0] {
                 let mut at = |reaches: f64| {

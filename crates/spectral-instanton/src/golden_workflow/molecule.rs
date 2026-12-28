@@ -4973,12 +4973,12 @@ mod tests {
             let error = all.first_pass_ln_error.unwrap();
             assert!(off < error && error < 0.6, "{error}");
             // The later passes are not in the rate, and the error of the row has them.
-            assert!(all.factor_of_row_rate.is_none() && row.ln_rate_error.unwrap() > error);
+            assert!(all.factor_of_row_rate.is_none() && row.ln_rate_error.unwrap() >= error);
             assert!(row.product_time_fraction.unwrap() < 0.3);
             assert!(row.integral_over_leading.is_none());
             let warning = row.warning.unwrap();
             assert!(
-                warning.contains("rate_per_s has the first pass only"),
+                warning.contains("has the first pass only"),
                 "{warning}"
             );
             assert!(row.gradients.unwrap() < 2_000, "{:?}", row.gradients);

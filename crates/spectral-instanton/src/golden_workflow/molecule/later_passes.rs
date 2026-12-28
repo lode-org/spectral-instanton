@@ -45,6 +45,11 @@ const PLATEAU: f64 = 0.1;
 const DETUNED: f64 = 0.05;
 /// Step between the differences of the energies that are tried, in hartree.
 const DETUNED_STEP: f64 = 1e-4;
+/// The least error of the later passes of a molecule of three atoms. Its product has so few levels
+/// that their exact energies decide how the passes add up, and no part of the error above shows
+/// this. Chosen on 17 molecules with exact rates, where one factor was 1.13 off in its logarithm
+/// with an error of 0.28.
+const FEW_LEVELS: f64 = 1.5;
 /// Inverse widths of the first pass that hold 95 % of it on each side.
 const FIRST_PASS: f64 = 2.0;
 /// Distance of the logarithms of two first passes above which neither is a rate.
@@ -679,7 +684,10 @@ impl States<'_> {
             .max(ANHARMONIC),
         };
         let less = less.each_ref().map(|(one, _)| one);
-        let later = Self::later(&full, less, &moved, numerical);
+        let mut later = Self::later(&full, less, &moved, numerical);
+        if let (3, Ok(later)) = (self.channel.masses.len(), &mut later) {
+            later.error = later.error.max(FEW_LEVELS);
+        }
         Ok(AllPasses { first, later })
     }
 

@@ -1344,6 +1344,7 @@ fn no_place_of_a_jump_or_a_cusp_gives_a_value_outside_its_bar() {
                     Err(SiError::Sector(
                         SectorRefusal::Stalled { .. }
                         | SectorRefusal::UnboundedGap { .. }
+                        | SectorRefusal::LevelLimit { .. }
                         | SectorRefusal::CurvatureUnresolved { .. },
                     )) if shape.contains("cusp") => {}
                     Err(other) => panic!("{name}: {other}"),

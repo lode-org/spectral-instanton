@@ -613,7 +613,7 @@ pub(super) fn add_uniform<P: Pes>(
             family
         });
     let mut closer: Option<Option<CrossoverFamily>> = None;
-    for (at, (row, orbit)) in report.results.iter_mut().zip(orbits).enumerate() {
+    for (at, (row, mut orbit)) in report.results.iter_mut().zip(orbits).enumerate() {
         let beta = beta_of(row);
         let ratio = beta / beta_c;
         summary.temperature_k = Some(row.temperature_k * ratio);
@@ -669,57 +669,62 @@ pub(super) fn add_uniform<P: Pes>(
                     1.0 / ratio
                 )),
             };
-            if has_orbit && (ratio >= CrossoverFamily::OWN_ORBIT_FROM || rate.is_err()) {
-                // Products stay off the orbit until the formula is chosen. The
-                // force jump is already known, and the bar of the orbit has the
-                // error of the energies.
-                let (alone, spent) = counted(pes, monitor, |pes| {
-                    let mut orbit = match orbit {
-                        Some(orbit) => orbit,
-                        None => cold_ln_kappa_with_options(pes, system, beta, options())?,
-                    };
-                    orbit.bar += jump;
-                    // It moves ln κ and not the size of the orbit.
-                    orbit.orbit_bar += jump;
-                    own.insert(OwnOrbit::new(pes, system, beta, beta_c, &orbit)?)
-                        .uniform()
-                });
-                calls = spent;
-                let measured = row.stopping_bar.products.unwrap_or(0.0);
-                rate = (alone.map(|rate| (rate, measured))).map_err(|error| error.to_string());
-            }
-            if rate.is_err() && is_near {
-                // The rate must not depend on whether another row needed them.
-                let family = &*family.get_or_insert_with(|| {
-                    let (family, calls) = usual(pes, monitor);
-                    summary.take(&family, calls, &mut neighbours);
-                    family
-                });
-                let closer = closer.get_or_insert_with(|| {
-                    let known = family.as_ref().map_or(&[][..], |family| &family.orbits);
-                    let (closer, calls) = counted(pes, monitor, |pes| {
-                        CrossoverFamily::of_saddle(pes, system, &modes, &options, Some(known))
+            // Next to the crossover the orbits of a family go before the one of the
+            // row: they meet it where it takes over, and nowhere before.
+            let is_far = ratio >= CrossoverFamily::OWN_ORBIT_FROM;
+            for takes_own in [is_far, !is_far] {
+                if takes_own && has_orbit && (is_far || rate.is_err()) {
+                    // Products stay off the orbit until the formula is chosen. The
+                    // force jump is already known, and the bar of the orbit has the
+                    // error of the energies.
+                    let (alone, spent) = counted(pes, monitor, |pes| {
+                        let mut orbit = match orbit.take() {
+                            Some(orbit) => orbit,
+                            None => cold_ln_kappa_with_options(pes, system, beta, options())?,
+                        };
+                        orbit.bar += jump;
+                        // It moves ln κ and not the size of the orbit.
+                        orbit.orbit_bar += jump;
+                        own.insert(OwnOrbit::new(pes, system, beta, beta_c, &orbit)?)
+                            .uniform()
                     });
-                    summary.count(calls);
-                    let closer = closer.ok();
-                    if let Some(closer) = &closer {
-                        summary.list(closer);
-                        neighbours.add(closer, true);
-                        summary.refusal = None;
+                    calls = spent;
+                    let measured = row.stopping_bar.products.unwrap_or(0.0);
+                    rate = (alone.map(|rate| (rate, measured))).map_err(|error| error.to_string());
+                }
+                if !takes_own && rate.is_err() && is_near {
+                    // The rate must not depend on whether another row needed them.
+                    let family = &*family.get_or_insert_with(|| {
+                        let (family, calls) = usual(pes, monitor);
+                        summary.take(&family, calls, &mut neighbours);
+                        family
+                    });
+                    let closer = closer.get_or_insert_with(|| {
+                        let known = family.as_ref().map_or(&[][..], |family| &family.orbits);
+                        let (closer, calls) = counted(pes, monitor, |pes| {
+                            CrossoverFamily::of_saddle(pes, system, &modes, &options, Some(known))
+                        });
+                        summary.count(calls);
+                        let closer = closer.ok();
+                        if let Some(closer) = &closer {
+                            summary.list(closer);
+                            neighbours.add(closer, true);
+                            summary.refusal = None;
+                        }
+                        closer
+                    });
+                    let tries = [
+                        (closer.as_ref(), false, true),
+                        (closer.as_ref(), true, true),
+                        (family.as_ref().ok(), true, false),
+                    ];
+                    let read = tries.into_iter().find_map(|(family, bounded, is_closer)| {
+                        Some((of_family(family?, bounded).ok()?, is_closer))
+                    });
+                    if let Some((read, is_closer)) = read {
+                        rate = Ok(read);
+                        off_closer = is_closer;
                     }
-                    closer
-                });
-                let tries = [
-                    (closer.as_ref(), false, true),
-                    (closer.as_ref(), true, true),
-                    (family.as_ref().ok(), true, false),
-                ];
-                let read = tries.into_iter().find_map(|(family, bounded, is_closer)| {
-                    Some((of_family(family?, bounded).ok()?, is_closer))
-                });
-                if let Some((read, is_closer)) = read {
-                    rate = Ok(read);
-                    off_closer = is_closer;
                 }
             }
             rate

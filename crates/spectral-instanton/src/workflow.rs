@@ -450,7 +450,8 @@ pub struct RateRecord {
     /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
     /// when the integral over the bend was begun and could not be finished, so the
     /// bar of the rate does not hold what the bend does. `uncertain` when the run
-    /// could not measure the error of the approximation for another reason, see
+    /// could not measure the error of the approximation for another reason, or when
+    /// the bar is so wide that it says nothing about the rate, see
     /// [`RateRecord::warning`].
     pub status: &'static str,
     /// The value to use, and why.
@@ -515,7 +516,7 @@ const NOISE_LIMITED: &str = "noise-limited";
 const BEND_UNFINISHED: &str = "bend-unfinished";
 
 /// `status` of a row with a rate and no measure of its error but the size of the
-/// tunnelling itself.
+/// tunnelling itself, or with a bar as wide as that.
 const UNCERTAIN: &str = "uncertain";
 
 /// What an error of the forces across the line of an almost linear molecule leaves open,
@@ -737,7 +738,7 @@ fn above_target(
     let noisy = bar - added > target.max(added);
     let source = match formula {
         Some(RateFormula::Gaussian) if noisy => {
-            "the forces are noisy, and what that does to the determinant is not limited by the \
+            "the forces are noisy, and what that does to the rate is not limited by the \
              target"
                 .to_string()
         }
@@ -1152,9 +1153,13 @@ impl StoppingBar {
             return;
         };
         self.target_met = Some(total <= target && status != NOISE_LIMITED);
-        // The noise is in the other parts of the bar too, which shrink with it at best.
-        if let Some((noise, allowed)) = self.force_noise.zip(self.force_noise_allowed.as_mut()) {
-            *allowed = allowed.min(noise * target / total);
+        // Noise that kept this orbit from the target is in the other parts of the bar too,
+        // which shrink with it at best.
+        let noise = self.force_noise.filter(|_| !self.noise_of_neighbours);
+        if let Some((noise, allowed)) = noise.zip(self.force_noise_allowed.as_mut()) {
+            if noise > *allowed {
+                *allowed = allowed.min(noise * target / total);
+            }
         }
         // The noise that limits a row has given its reason where it was found.
         if status != NOISE_LIMITED || self.above_target.is_none() {
@@ -1475,6 +1480,7 @@ pub fn execute(
     for row in &mut report.results {
         row.stopping_bar.compare(target, row.formula, row.status);
     }
+    crossover::mark_wide_bars(&mut report.results);
     Remedies::of(config, report.hvp).add_to_report(&mut report);
     Ok(report)
 }
@@ -4665,6 +4671,8 @@ pub(crate) struct EngineSurface {
     other_steps: u64,
     /// The line of the last one of them.
     mixed: Option<Line>,
+    /// Whether the orbit was seen to be smooth after that one.
+    smooth_orbit: bool,
     /// Differences disagreed on a smooth surface, and the step cannot be shortened.
     too_long: bool,
     /// What was last said of a jump or of a step that is too long.
@@ -4737,6 +4745,7 @@ impl EngineSurface {
                 jumped: false,
                 other_steps: 0,
                 mixed: None,
+                smooth_orbit: false,
                 too_long: false,
                 misfit: None,
                 beside: Vec::new(),
@@ -5043,6 +5052,7 @@ impl EngineSurface {
                     if factor != 1.0 {
                         self.other_steps += 1;
                         self.mixed = Some(line());
+                        self.smooth_orbit = false;
                     }
                     let points = sides.chunks_exact(2).zip(widths);
                     self.beside = points
@@ -5209,11 +5219,17 @@ impl EngineSurface {
     /// A step that fits everywhere, in place of one that some products could not take. The
     /// surface has no jump where the last one of them was. A jump there can be beside the
     /// orbit, so it says nothing about other products, and [`Self::check_orbit`] looks for
-    /// one on the orbit.
+    /// one on the orbit. Where it found none, the last line is not asked: it can reach a jump
+    /// past the end of the orbit while the step was too long for the other products.
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         let before = self.factor;
         if let Some(line) = self.mixed.take().filter(|_| self.own_step && !self.jumped) {
-            match self.roughness(&LINE_INTERVALS, |share| line.at(share))? {
+            let rough = if self.smooth_orbit {
+                Rough::Not
+            } else {
+                self.roughness(&LINE_INTERVALS, |share| line.at(share))?
+            };
+            match rough {
                 Rough::Not => {
                     self.shorten();
                 }
@@ -5260,6 +5276,7 @@ impl EngineSurface {
         let rough = self.roughness(&ORBIT_INTERVALS, |share| at(share * std::f64::consts::PI))?;
         if first_step {
             self.mixed.take_if(|_| rough == Rough::Jump);
+            self.smooth_orbit = rough == Rough::Not;
             return Ok(());
         }
         self.jumped = rough == Rough::Jump;
@@ -6904,6 +6921,7 @@ mod tests {
                 jumped: false,
                 other_steps: 0,
                 mixed: None,
+                smooth_orbit: false,
                 too_long: false,
                 misfit: None,
                 beside: Vec::new(),
@@ -8870,6 +8888,36 @@ mod tests {
             (numericals[3] - numericals[1]).abs() < 1.0e-3,
             "{numericals:?}"
         );
+    }
+
+    /// The barrier is a third of the quantum of its top, so the bar is about 2.5
+    /// at every temperature. In the cold there is more tunnelling than that.
+    #[test]
+    fn a_rate_with_a_bar_wider_than_its_tunnelling_is_uncertain() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                temperatures = [270.0, 100.0]
+                [system]
+                name = "eckart"
+                [pes]
+                kind = "eckart"
+                opacity = 2.0
+                crossover_temperature = 300.0
+            "#,
+        )
+        .expect("config");
+        let report = execute(&config, WorkflowCommand::Rate).unwrap();
+        let [warm, cold] = &report.results[..] else {
+            panic!("two rows");
+        };
+        let bar = |row: &RateRecord| crossover::best(row).and_then(|best| best.bar);
+        assert_eq!((warm.status, cold.status), (UNCERTAIN, "ok"));
+        assert!(bar(warm) > Some(2.0) && bar(cold) > Some(2.0));
+        let warning = warm.warning.as_ref().expect("a warning");
+        assert!(warning.contains("without tunnelling"), "{warning}");
+        let text = render(&report, OutputFormat::Text).unwrap();
+        assert_eq!(text.matches(" (uncertain)").count(), 1, "{text}");
     }
 
     #[test]

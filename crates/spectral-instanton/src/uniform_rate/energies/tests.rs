@@ -220,6 +220,10 @@ fn a_mode_that_turns_soft_widens_the_bar() {
         );
         let wider = soft.rest.total() - stiff.rest.total();
         assert!((wider - expected).abs() < 1.0e-5, "{kelvin}: {wider}");
+        let shaped = soft.with_shape_of_soft_mode();
+        assert_eq!(shaped.soft, 0.0);
+        let wider = shaped.rest.total() - stiff.rest.total();
+        assert!(wider.abs() < 1.0e-5, "{kelvin}: {wider}");
     }
 }
 

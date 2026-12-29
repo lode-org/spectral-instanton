@@ -1046,6 +1046,14 @@ pub(super) fn over_bend(row: &RateRecord) -> Option<&OverBend> {
     row.uniform.as_ref()?.over_bend.as_ref()
 }
 
+/// Whether the rate has the bend at the saddle in its own shape and no orbit moves the
+/// path away from there.
+pub(super) fn has_shape_of_bend(row: &RateRecord) -> bool {
+    row.uniform
+        .as_ref()
+        .is_some_and(|uniform| uniform.over_bend.is_some() && uniform.temperature_ratio >= 1.0)
+}
+
 /// Whether the row needs the integral over the bend along its orbit whatever the
 /// estimate of its size.
 pub(super) fn needs_bend_along_orbit(row: &RateRecord) -> bool {
@@ -2094,6 +2102,16 @@ pub(super) mod tests {
             ..BendEstimate::default()
         });
         row
+    }
+
+    #[test]
+    fn a_rate_has_the_shape_of_the_bend_from_the_crossover_up() {
+        for (ratio, has) in [(0.99, false), (1.0, true), (2.0, true)] {
+            assert_eq!(has_shape_of_bend(&held_straight(ratio, None)), has);
+        }
+        let mut harmonic = held_straight(2.0, None);
+        harmonic.uniform.as_mut().expect("uniform").over_bend = None;
+        assert!(!has_shape_of_bend(&harmonic));
     }
 
     #[test]

@@ -554,7 +554,11 @@ impl Behind {
             return Err((Some([energies.mean, energies.spread]), reason));
         }
         energies.orbits_at = orbits_at;
-        Ok(energies)
+        Ok(if crossover::has_shape_of_bend(row) {
+            energies.with_shape_of_soft_mode()
+        } else {
+            energies
+        })
     }
 }
 

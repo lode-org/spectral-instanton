@@ -196,6 +196,13 @@ impl Energies {
         }
     }
 
+    /// The same for a rate that has the shape of its soft mode on the barrier.
+    pub fn with_shape_of_soft_mode(mut self) -> Self {
+        self.rest.threshold = (self.rest.threshold - self.soft).max(0.0);
+        self.soft = 0.0;
+        self
+    }
+
     /// What a level higher by `bar` changes, for a normal distribution of the
     /// energies. That is close, because `bar` is small against the spread.
     pub fn if_level_moves(&self, bar: f64) -> Result<f64, SiError> {

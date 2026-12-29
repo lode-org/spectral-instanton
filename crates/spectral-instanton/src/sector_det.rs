@@ -7576,8 +7576,9 @@ where
         // Each leg gives the node half of its own step.
         let halves = [left, right].map(|leg| 0.5 * leg.h.abs());
         let step = 2.0 * halves[0].min(halves[1]);
-        // No reading is beyond a turning point or a jump at the other end.
-        let room = [left, right].map(|leg| leg.h.abs() * leg.steps as f64);
+        // No reading is beyond a turning point or in the smear of a jump at the
+        // other end, next to which the stretch is read first.
+        let room = [left, right].map(|leg| (at - leg.ends[0]).abs());
         let widest = room[0].min(room[1]) / NEXT_ORDER.len() as f64;
         let least = JUMP_SHARE * tol;
         let mut best = (0.0, f64::INFINITY);

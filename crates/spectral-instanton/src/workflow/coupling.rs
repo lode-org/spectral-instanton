@@ -77,11 +77,15 @@ impl CouplingSummary {
 pub(super) fn cost(summary: &CouplingSummary) -> Option<String> {
     let from = summary.whole_from?;
     let calls = &summary.evaluations;
-    let mut parts = vec![
-        format!("{} forces", calls.forces),
-        format!("{} Hessian-vector products", calls.hvps),
-    ];
-    parts.extend(calls.hessians.map(|n| format!("{n} Hessians")));
+    let parts: Vec<_> = [
+        (calls.forces, "forces"),
+        (calls.hvps, "Hessian-vector products"),
+        (calls.hessians.unwrap_or(0), "Hessians"),
+    ]
+    .iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}"))
+    .collect();
     let shared = if from == CROSSOVER {
         ". The orbits next to the crossover are in the first such row, and the others share them"
     } else {
@@ -422,6 +426,10 @@ mod tests {
         assert!(text.ends_with("8103 forces, 13288 Hessian-vector products"));
         summary.whole_from = Some(CROSSOVER);
         assert!(cost(&summary).expect("a note").contains("share them"));
+        (summary.evaluations.forces, summary.evaluations.hessians) = (0, Some(0));
+        assert!(cost(&summary)
+            .expect("a note")
+            .contains("took 13288 Hessian-vector products. "));
     }
 
     #[test]

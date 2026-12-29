@@ -7833,6 +7833,11 @@ where
             at / (0.5 * self.problem.beta)
         );
         let error = unknown + unlike;
+        let average = if self.pes.averages_over_a_step() {
+            area.min(AVERAGE_SHARE * tol)
+        } else {
+            0.0
+        };
         if moved <= least {
             return Ok(None);
         }
@@ -7847,7 +7852,7 @@ where
             after: at + clear,
             clear,
             error,
-            average: area.min(AVERAGE_SHARE * tol),
+            average,
             beside: sides,
             ..jump.clone()
         }))

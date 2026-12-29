@@ -370,6 +370,13 @@ pub trait Pes {
         None
     }
 
+    /// Whether [`Self::product`] is a difference of forces over a finite step. It is
+    /// then an average of the products along that step, and smears out a corner or a
+    /// jump of the curvature.
+    fn averages_over_a_step(&self) -> bool {
+        false
+    }
+
     /// Takes the part of [`crate::cold::ColdRate::det_bar`] that is charged for
     /// noise in the products of the determinant and the saddle.
     fn charge_noise(&mut self, _noise: f64) {}
@@ -651,6 +658,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).product_noise()
     }
 
+    fn averages_over_a_step(&self) -> bool {
+        (**self).averages_over_a_step()
+    }
+
     fn charge_noise(&mut self, noise: f64) {
         (**self).charge_noise(noise)
     }
@@ -808,6 +819,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
     fn product_noise(&self) -> Option<f64> {
         self.surface.product_noise()
+    }
+
+    fn averages_over_a_step(&self) -> bool {
+        self.surface.averages_over_a_step()
     }
 
     fn charge_noise(&mut self, noise: f64) {
@@ -999,6 +1014,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn product_noise(&self) -> Option<f64> {
         self.surface.product_noise()
+    }
+
+    fn averages_over_a_step(&self) -> bool {
+        self.surface.averages_over_a_step()
     }
 
     fn charge_noise(&mut self, noise: f64) {
@@ -2032,6 +2051,11 @@ mod tests {
             Some(1.0)
         }
 
+        fn averages_over_a_step(&self) -> bool {
+            self.hear("averages_over_a_step");
+            true
+        }
+
         fn charge_noise(&mut self, _: f64) {
             self.hear("charge_noise");
         }
@@ -2162,6 +2186,7 @@ mod tests {
         let _ = pes.shorten_a_mixed_step();
         pes.noise_is_open();
         pes.product_noise();
+        pes.averages_over_a_step();
         pes.charge_noise(1.0);
         let _ = pes.directional(&x, &v);
         pes.curvature_without_surface_calls();
@@ -2186,7 +2211,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 35);
+        assert_eq!(methods.len(), 36);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

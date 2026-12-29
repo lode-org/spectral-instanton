@@ -340,6 +340,11 @@ impl Pes for Surface<'_> {
         }
     }
 
+    /// Some of the curvatures are averages, and the exact ratio is that of the sharp one.
+    fn averages_over_a_step(&self) -> bool {
+        true
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         let d = self.masses.len();
         let mut out = vec![0.0; d];
@@ -1609,6 +1614,121 @@ fn a_corner_that_force_differences_smear_out_has_a_value() -> Result<(), SiError
     }
     println!("refused {refused} of 48 long steps");
     assert!(refused < 24, "{refused} of 48 corners have no value");
+    Ok(())
+}
+
+/// A direction without a closed form. Its two solutions are integrated in time, in
+/// pieces that end at the `bends` of the curvature and at their half widths.
+fn integrated(w: Function, bends: &[(f64, f64)], beta: f64) -> Direction {
+    let half = 0.5 * beta;
+    let mut ends = vec![0.0, half];
+    for (at, wide) in bends {
+        ends.extend([at - wide, *at, at + wide]);
+    }
+    ends.sort_by(f64::total_cmp);
+    let mut y = [1.0, 0.0, 0.0, 1.0];
+    for piece in ends.windows(2).filter(|piece| piece[1] - piece[0] > 1e-13) {
+        let (from, to) = (piece[0], piece[1]);
+        let steps = ((to - from) / 1e-3).ceil().max(8.0) as usize;
+        let h = (to - from) / steps as f64;
+        // No step reads the other side of a jump at its end.
+        let slope = |tau: f64, y: [f64; 4]| {
+            let k = w(tau.clamp(from + 1e-13, to - 1e-13));
+            [y[1], k * y[0], y[3], k * y[2]]
+        };
+        let moved = |y: [f64; 4], k: [f64; 4], by: f64| std::array::from_fn(|i| y[i] + by * k[i]);
+        for step in 0..steps {
+            let tau = from + step as f64 * h;
+            let first = slope(tau, y);
+            let second = slope(tau + 0.5 * h, moved(y, first, 0.5 * h));
+            let third = slope(tau + 0.5 * h, moved(y, second, 0.5 * h));
+            let last = slope(tau + h, moved(y, third, h));
+            y = std::array::from_fn(|i| {
+                y[i] + h / 6.0 * (first[i] + 2.0 * (second[i] + third[i]) + last[i])
+            });
+        }
+    }
+    Direction {
+        w,
+        zero: Zero::None,
+        mode: Box::new(|_| 0.0),
+        norm: 0.0,
+        raw: -0.5 * (4.0 * y[2] * y[1]).ln(),
+    }
+}
+
+/// The ratio as the caller finds it: from the plain table, or with the corner that
+/// is looked for after its refusal.
+fn plain_or_at_corner(problem: &Problem, tol: f64) -> Result<SectorDet, SiError> {
+    match problem.shoot(problem.panels(), tol, 1) {
+        Err(refused) if refused.has_no_series() => Ok(problem.at_corner(tol)?.1),
+        found => found,
+    }
+}
+
+/// The curvature between two corners is on the course of neither side, and no step
+/// is short enough to see it.
+#[test]
+fn two_corners_closer_than_every_step_are_not_one() -> Result<(), SiError> {
+    let beta = 16.0;
+    for apart in [1e-5, 1e-4, 1e-3, 5e-3] {
+        for slopes in [[3.0, -2.5], [-1.0, 1.4], [40.0, -39.0]] {
+            for at in [2.41, 4.27] {
+                let next = at + apart;
+                let w = move |tau: f64| {
+                    2.0 + 0.1 * (0.3 * tau).sin()
+                        + slopes[0] * (tau - at).max(0.0)
+                        + slopes[1] * (tau - next).max(0.0)
+                };
+                let direction = integrated(Box::new(w), &[(at, 0.0), (next, 0.0)], beta);
+                let problem = Problem::new(beta, 3.0, vec![direction, harmonic(1.1, beta)]);
+                let det = plain_or_at_corner(&problem, 5e-5)?;
+                problem.covered_by(&format!("{slopes:?} at {at}, {apart} apart"), &det);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Averaged over a short time, a corner beside a small jump bends the curvature in
+/// up to four places within one step. The rows are half width, distance of the jump
+/// in half widths, jump, slopes before and after, and place.
+#[test]
+fn an_averaged_corner_beside_an_averaged_jump_has_the_right_value() -> Result<(), SiError> {
+    let beta = 16.0;
+    for (wide, beside, jump, slopes, at) in [
+        (0.02, 0.3, 0.03, [0.6, 0.6], 2.41),
+        (0.02, 0.3, 0.03, [0.6, 0.6], 4.27),
+        (0.02, -0.9, 0.03, [0.2, 0.2], 2.41),
+        (0.02, 0.9, 0.05, [0.6, 0.6], 2.53),
+        (0.05, 0.9, 0.05, [1.0, 0.4], 2.53),
+        (0.03, 0.9, 0.07, [3.0, 1.0], 3.87),
+        (0.03, 0.7, 0.03, [0.6, 0.6], 3.87),
+        (0.02, 2.0, 0.015, [0.2, 0.2], 2.53),
+        (0.01, 0.0, 0.1, [3.0, 1.0], 2.41),
+        (1e-3, 4.0, 0.03, [0.6, 0.6], 4.27),
+        (0.0, 0.0, 0.05, [0.6, 0.6], 3.3),
+        (0.0, 0.0, 0.1, [1.5, 3.0], 2.77),
+    ] {
+        let there = at + beside * wide;
+        let sharp = move |tau: f64| {
+            let step = if tau > there { jump } else { 0.0 };
+            2.0 + slopes[usize::from(tau > at)] * (tau - at).abs() + step
+        };
+        let area = move |tau: f64| {
+            let slope = slopes[usize::from(tau > at)];
+            2.0 * tau + 0.5 * slope * (tau - at) * (tau - at).abs() + jump * (tau - there).max(0.0)
+        };
+        let w = move |tau: f64| match wide {
+            0.0 => sharp(tau),
+            _ => (area(tau + wide) - area(tau - wide)) / (2.0 * wide),
+        };
+        let direction = integrated(Box::new(w), &[(at, wide), (there, wide)], beta);
+        let problem = Problem::new(beta, 2.0, vec![direction, harmonic(1.1, beta)]);
+        let det = plain_or_at_corner(&problem, 5e-5)?;
+        let name = format!("{slopes:?} at {at}, jump {jump} {beside} beside it, half width {wide}");
+        problem.covered_by(&name, &det);
+    }
     Ok(())
 }
 

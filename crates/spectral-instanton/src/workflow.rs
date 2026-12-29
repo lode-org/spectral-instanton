@@ -5370,6 +5370,7 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     gate.set_remedies(Remedies::of_forces(Some(source)));
     let curvature = Arc::clone(&handle);
     gate.set_product(move |x, v| lock_engine(&curvature)?.product(source, x, v));
+    gate.set_averages(source.method != HvpMethod::Exact);
     let path = Arc::clone(&handle);
     gate.set_orbit_check(move |at| lock_engine(&path)?.check_orbit(at));
     let mixed = Arc::clone(&handle);
@@ -5817,6 +5818,13 @@ impl Pes for WorkflowOracle {
         match self {
             Self::Cbe(pes) => pes.has_directional_second_derivative(),
             Self::Rgpot(pes) => pes.has_directional_second_derivative(),
+        }
+    }
+
+    fn averages_over_a_step(&self) -> bool {
+        match self {
+            Self::Cbe(pes) => pes.averages_over_a_step(),
+            Self::Rgpot(pes) => pes.averages_over_a_step(),
         }
     }
 

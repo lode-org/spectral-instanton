@@ -1300,6 +1300,10 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         self.surface.product_noise()
     }
 
+    fn averages_over_a_step(&self) -> bool {
+        self.surface.averages_over_a_step()
+    }
+
     fn charge_noise(&mut self, noise: f64) {
         self.surface.charge_noise(noise);
     }

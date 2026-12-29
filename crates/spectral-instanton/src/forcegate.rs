@@ -110,6 +110,8 @@ pub struct RgpotGate<F> {
     energies: Option<Box<dyn FnMut() -> Vec<[f64; 3]> + Send>>,
     orbit_check: Option<OrbitCheck>,
     mixed_step: Option<Box<dyn FnMut() -> Result<bool, SiError> + Send>>,
+    /// See [`Pes::averages_over_a_step`].
+    averages: bool,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     batch: Option<Batch>,
     expected: Option<Expected>,
@@ -147,6 +149,7 @@ where
             energies: None,
             orbit_check: None,
             mixed_step: None,
+            averages: false,
             hessian: None,
             batch: None,
             expected: None,
@@ -233,6 +236,11 @@ where
         H: FnMut() -> Result<bool, SiError> + Send + 'static,
     {
         self.mixed_step = Some(Box::new(shorten));
+    }
+
+    /// See [`Pes::averages_over_a_step`].
+    pub(crate) fn set_averages(&mut self, averages: bool) {
+        self.averages = averages;
     }
 
     /// Exact energy Hessian. A later call replaces the one stored here.
@@ -497,6 +505,10 @@ where
         self.mixed_step
             .as_mut()
             .map_or(Ok(false), |shorten| shorten())
+    }
+
+    fn averages_over_a_step(&self) -> bool {
+        self.averages
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

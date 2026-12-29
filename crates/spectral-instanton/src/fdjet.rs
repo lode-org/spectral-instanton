@@ -356,6 +356,10 @@ impl<P: Pes> Pes for FdJetPes<P> {
         false
     }
 
+    fn averages_over_a_step(&self) -> bool {
+        true
+    }
+
     /// `H(x) v` from the cached central-difference Hessian of each geometry.
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         let d = self.n_dof;

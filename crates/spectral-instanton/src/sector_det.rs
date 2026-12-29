@@ -1375,6 +1375,9 @@ struct Jump {
     /// What the curvature has before and after it, beyond its continuation from
     /// outside. See [`Beside`].
     beside: [Beside; 2],
+    /// The part of the ratio from there that can be an average. See
+    /// [`AVERAGE_SHARE`].
+    average: f64,
 }
 
 /// What the curvature has close to a place at which the grid is divided, beyond
@@ -7607,6 +7610,7 @@ where
             error,
             most: 0.5 * whole,
             beside: Default::default(),
+            average: 0.0,
         }))
     }
 
@@ -7685,6 +7689,7 @@ where
             error,
             most: 0.0,
             beside: Default::default(),
+            average: 0.0,
         }))
     }
 
@@ -7724,6 +7729,8 @@ where
             }
             errors.push(error_of_window(&known, wide, clear, response)?);
         }
+        // The widest one that shows a place inside, and then a narrower one as long as
+        // the error falls as it does where no such place lies between the two.
         for (doubling, error) in errors.iter().enumerate().skip(1).rev() {
             let wide = 1 << doubling;
             let clear = unit * f64::from(wide);
@@ -7740,7 +7747,14 @@ where
                 off = off.max(clear * response.of(&apart)?);
             }
             if off > least.max(LEAST_FALL * error) {
-                return Ok((clear, *error));
+                let mut best = (clear, *error);
+                for narrower in errors[..doubling].iter().rev() {
+                    if best.1 <= least || *narrower > best.1 / SMOOTH_FALL {
+                        break;
+                    }
+                    best = (0.5 * best.0, *narrower);
+                }
+                return Ok(best);
             }
         }
         let mut best = (unit, errors.first().copied().unwrap_or(f64::INFINITY));
@@ -7819,14 +7833,21 @@ where
             at / (0.5 * self.problem.beta)
         );
         let error = unknown + unlike;
-        if moved <= least.max(LEAST_FALL * unlike) || error >= jump.error + moved {
+        if moved <= least {
             return Ok(None);
+        }
+        if error >= moved {
+            return Ok(Some(Jump {
+                error: jump.error + moved,
+                ..jump.clone()
+            }));
         }
         Ok(Some(Jump {
             before: at - clear,
             after: at + clear,
             clear,
-            error: error + area.min(AVERAGE_SHARE * tol),
+            error,
+            average: area.min(AVERAGE_SHARE * tol),
             beside: sides,
             ..jump.clone()
         }))
@@ -8010,6 +8031,9 @@ fn error_of_window(
 const BESIDE_WINDOW: f64 = 0.5 / LAST_LEVEL as f64;
 /// So many windows are compared, each twice as wide as the one before.
 const WIDER_WINDOWS: usize = 5;
+/// The error of a continuation falls by 64 with half the window where the curvature
+/// is smooth, and by less than this where one more place lies outside.
+const SMOOTH_FALL: f64 = 8.0;
 /// Where the curvature is not smooth over the narrowest one, so many that are each
 /// [`BESIDE_RATIO`] as wide are tried.
 const NARROWER_WINDOWS: usize = 3;
@@ -8704,7 +8728,9 @@ where
         let sums = NodeSumErrors {
             defects,
             jumps,
-            placed: table.jumps.iter().map(|jump| jump.error).sum(),
+            placed: (table.jumps.iter())
+                .map(|jump| jump.error + jump.average)
+                .sum(),
         };
         let room = if self.options.noisy_forces {
             NOISY_SCATTER_ROOM
@@ -9316,11 +9342,12 @@ where
                     error: 0.0,
                     most: 0.0,
                     beside: Default::default(),
+                    average: 0.0,
                 }];
                 if let Some(response) = Response::to(&sums, problem.dim, half)? {
                     prop.look_beside(&mut corner, half / coarse as f64, &response, tol)?;
                 }
-                if corner[0].clear > 0.0 {
+                if corner[0].clear > 0.0 || corner[0].error > 0.0 {
                     jumps.extend(corner);
                     continue 'grids;
                 }
@@ -9424,6 +9451,7 @@ where
                     // The gaps do not show what the curvature does between
                     // the nodes before they have reached it.
                     let placed: f64 = jumps.iter().map(|jump| jump.error).sum();
+                    let average: f64 = jumps.iter().map(|jump| jump.average).sum();
                     let grid = |sums: &[Vec<f64>], newest: Option<&CurvatureRecord>| {
                         let sums =
                             periodic_sums(sums, newest, divided, quarter_reflection, problem)?;
@@ -9471,9 +9499,12 @@ where
                     let mut det = SectorDet {
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
-                        bar: summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?,
-                        continuum_estimate: truncation.max(defect),
-                        step_estimate: steps.max(defect),
+                        bar: summed_sector_bar(
+                            bar.max(defect) + average,
+                            levels[level - 1].column_bar,
+                        )?,
+                        continuum_estimate: truncation.max(defect) + average,
+                        step_estimate: steps.max(defect) + average,
                         noise: 0.0,
                         products: prop.products,
                         levels: level,
@@ -9493,9 +9524,12 @@ where
                     }
                     if let Some(finest) = nodes.last().filter(|_| !more.is_empty()) {
                         defect = defect.max(error_of_jumps_inside(&nodes, *finest, &more));
-                        det.bar = summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?;
-                        det.continuum_estimate = truncation.max(defect);
-                        det.step_estimate = steps.max(defect);
+                        det.bar = summed_sector_bar(
+                            bar.max(defect) + average,
+                            levels[level - 1].column_bar,
+                        )?;
+                        det.continuum_estimate = truncation.max(defect) + average;
+                        det.step_estimate = steps.max(defect) + average;
                     }
                     let better = |(old, _): &(SectorDet, _)| {
                         !(of_this_grid || finer.is_some()) || det.bar < old.bar
@@ -9659,7 +9693,10 @@ where
             };
             let periodic = periodic_sums(used.0, used.1, divided, quarter_reflection, problem)?;
             let defect = defect_of(&nodes[..at], &periodic[..at], divided, problem.dim, half)?
-                + jumps.iter().map(|jump| jump.error).sum::<f64>();
+                + jumps
+                    .iter()
+                    .map(|jump| jump.error + jump.average)
+                    .sum::<f64>();
             let inside = (nodes.last()).map_or(0.0, |finest| {
                 error_of_jumps_inside(&nodes[..at], *finest, &more)
             });
@@ -10283,6 +10320,7 @@ mod tests {
                     most: 0.5 * CURVATURE_DEFECT_MARGIN / f64::from(levels)
                         * response.of(&[1.0])?,
                     beside: Default::default(),
+                    average: 0.0,
                 };
                 let finest = f64::from(levels).powi(-2);
                 let most = error_of_jumps_inside(&nodes, finest, &[jump]);

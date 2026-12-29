@@ -1390,10 +1390,12 @@ struct Jump {
 /// the frames go through the rest of the curvature at the place itself.
 #[derive(Debug, Clone, Default)]
 struct Beside {
-    /// Integral of the rest, and the same with the time from the place. Empty
-    /// where there is none.
-    area: Vec<f64>,
-    moment: Vec<f64>,
+    /// `C⁻¹ E − 1`, where `C` takes a frame from the place to the first point
+    /// outside with the continuation, and `E` with the curvature itself. Empty
+    /// where the two are the same.
+    leaving: Vec<f64>,
+    /// `E⁻¹ C − 1`, for a frame that arrives at the place.
+    arriving: Vec<f64>,
 }
 
 /// The curvature at the nodes of one stretch, in the order of its steps.
@@ -3064,20 +3066,17 @@ where
     ) -> Result<TwoFloat, SiError> {
         let beside = stretch.beside[end]
             .and_then(|(jump, side)| self.beside.get(jump).map(|sides| &sides[side]))
-            .filter(|beside| !beside.area.is_empty());
-        let Some(Beside { area, moment }) = beside else {
+            .map(|beside| [&beside.leaving, &beside.arriving][end])
+            .filter(|change| !change.is_empty());
+        let Some(change) = beside else {
             return Ok(TwoFloat::from(0.0));
         };
-        let way = stretch.h.signum();
         let dim = y.len();
         for (y, p) in y.iter_mut().zip(p.iter_mut()) {
-            let (from_y, from_p) = (y.clone(), p.clone());
-            for i in 0..dim {
-                for j in 0..dim {
-                    let area = TwoFloat::from(way * area[i * dim + j]);
-                    let moment = TwoFloat::from(way * moment[i * dim + j]);
-                    p[i] += area * from_y[j] + moment * from_p[j];
-                    y[i] -= moment * from_y[j];
+            let from: Vec<TwoFloat> = y.iter().chain(p.iter()).copied().collect();
+            for (to, row) in (y.iter_mut().chain(p.iter_mut())).zip(change.chunks(2 * dim)) {
+                for (weight, from) in row.iter().zip(&from) {
+                    *to += TwoFloat::from(*weight) * *from;
                 }
             }
         }
@@ -7816,15 +7815,16 @@ where
             let close = least / largest;
             let off = difference(&line(0.0), &self.curvature_at(read)?);
             at_nodes += 0.5 * step * response.of(&off)?;
-            let (beside, left) = Beside::read(way * clear, close, least, response, |away| {
+            let (rest, left) = read_rest(way * clear, close, least, response, |away| {
                 Ok(difference(&self.curvature_at(at + away)?, &line(away)))
             })?;
-            let second = self.problem.omega_max.powi(2) * left[1];
-            unknown += CURVATURE_DEFECT_MARGIN * (left[0] + second);
-            for (total, area) in whole.iter_mut().zip(&beside.area) {
-                *total += area;
+            unknown += CURVATURE_DEFECT_MARGIN * left;
+            for piece in &rest {
+                for (total, area) in whole.iter_mut().zip(piece.area()) {
+                    *total += area;
+                }
             }
-            *side = beside;
+            *side = Beside::between(&rest, line, self.problem.dim);
         }
         let area = response.of(&whole)?;
         let moved = area + at_nodes;
@@ -8056,99 +8056,222 @@ const BESIDE_LEAST: f64 = 1e-3;
 const AVERAGE_SHARE: f64 = 0.2;
 /// Most readings on one side of a place.
 const BESIDE_READINGS: usize = 40;
-/// The part of the area that may stay unknown.
-const BESIDE_SHARE: f64 = 1e-3;
+/// The part of the area that may stay unknown. The whole area can move the ratio of
+/// an almost unstable vibration by one, so this part has to be far below the tolerance.
+const BESIDE_SHARE: f64 = 1e-5;
+
+/// The curvature between two readings is a parabola where its bulge is as expected
+/// up to this part.
+const AS_EXPECTED: f64 = 0.25;
+/// Steps of the integration between two readings.
+const BESIDE_STEPS: usize = 2;
 
 impl Beside {
-    /// Reads the area between a place and the time `end` from there, both
-    /// measured from the place. `beyond` is the rest of the curvature at such a
-    /// time. Below `close` nothing matters, and `least` may stay unknown. The
-    /// second result is the unknown part, and the area times the square of the
-    /// time, as the ratio responds to them.
-    fn read(
-        end: f64,
-        close: f64,
-        least: f64,
-        response: &Response,
-        mut beyond: impl FnMut(f64) -> Result<Vec<f64>, SiError>,
-    ) -> Result<(Self, [f64; 2]), SiError> {
-        #[derive(Clone)]
-        struct Reading {
-            away: f64,
-            rest: Vec<f64>,
-            size: f64,
+    /// From the `rest` of the curvature beyond the continuation `line`, in the
+    /// order away from the place.
+    ///
+    /// The readings hold all that this needs. A kick by the area alone is off by
+    /// the square of the time between the corners, which an almost unstable
+    /// vibration shows.
+    fn between(rest: &[Piece], line: impl Fn(f64) -> Vec<f64>, dim: usize) -> Self {
+        let (wide, square) = (2 * dim, dim * dim);
+        // The frame with the continuation, and how far the other one is from it.
+        // The coordinates are the first `dim` rows of each.
+        let mut frames = vec![0.0; 2 * wide * wide];
+        for i in 0..wide {
+            frames[i * wide + i] = 1.0;
         }
-        /// Two readings next to each other. A line between them is off by at
-        /// most `unknown` in the area.
-        struct Piece {
-            ends: [Reading; 2],
-            unknown: f64,
-        }
-        let mut reading = |away: f64| {
-            let rest = beyond(away)?;
-            let size = response.of(&rest)?;
-            Ok::<_, SiError>(Reading { away, rest, size })
-        };
-        // At the end the continuation is the curvature.
-        let mut last = reading(end)?;
-        let mut readings = 1;
-        let mut pieces: Vec<Piece> = Vec::new();
-        loop {
-            let within = last.away.abs() <= close || readings >= BESIDE_READINGS / 2;
-            let next = if within {
-                Reading {
-                    away: 0.0,
-                    ..last.clone()
-                }
-            } else {
-                readings += 1;
-                reading(BESIDE_RATIO * last.away)?
-            };
-            pieces.push(Piece {
-                unknown: (last.away - next.away).abs() * last.size.max(next.size),
-                ends: [last, next.clone()],
-            });
-            if within {
-                break;
-            }
-            last = next;
-        }
-        loop {
-            let unknown: f64 = pieces.iter().map(|piece| piece.unknown).sum();
-            let known: f64 = (pieces.iter())
-                .map(|Piece { ends: [a, b], .. }| (a.away - b.away).abs() * (a.size + b.size) / 2.0)
-                .sum();
-            if unknown <= least.max(BESIDE_SHARE * known) || readings >= BESIDE_READINGS {
-                let (mut out, mut second) = (Self::default(), 0.0);
-                out.area = vec![0.0; pieces[0].ends[0].rest.len()];
-                out.moment = out.area.clone();
-                for Piece { ends: [a, b], .. } in &pieces {
-                    let length = (a.away - b.away).abs();
-                    second += length * (a.away.powi(2) * a.size + b.away.powi(2) * b.size) / 2.0;
-                    for (i, (l, r)) in a.rest.iter().zip(&b.rest).enumerate() {
-                        out.area[i] += length * (l + r) / 2.0;
-                        out.moment[i] += length
-                            * (l * (2.0 * a.away + b.away) + r * (a.away + 2.0 * b.away))
-                            / 6.0;
+        let slope = |frames: &[f64], line: &[f64], rest: &[f64]| {
+            let mut out = vec![0.0; frames.len()];
+            let (with, apart) = frames.split_at(wide * wide);
+            let (out_with, out_apart) = out.split_at_mut(wide * wide);
+            out_with[..dim * wide].copy_from_slice(&with[dim * wide..]);
+            out_apart[..dim * wide].copy_from_slice(&apart[dim * wide..]);
+            for i in 0..dim {
+                for j in 0..dim {
+                    let (line, rest) = (line[i * dim + j], rest[i * dim + j]);
+                    for k in 0..wide {
+                        let (to, from) = ((dim + i) * wide + k, j * wide + k);
+                        out_with[to] += line * with[from];
+                        out_apart[to] += (line + rest) * apart[from] + rest * with[from];
                     }
                 }
-                return Ok((out, [unknown, second]));
             }
-            let widest = (0..pieces.len())
-                .max_by(|a, b| pieces[*a].unknown.total_cmp(&pieces[*b].unknown))
-                .unwrap_or(0);
-            let [left, right] = pieces.swap_remove(widest).ends;
-            let middle = reading(0.5 * (left.away + right.away))?;
+            out
+        };
+        for piece in rest {
+            let [far, near] = [&piece.ends[0], &piece.ends[1]].map(|reading| reading.away);
+            let h = (far - near) / BESIDE_STEPS as f64;
+            let at = |step: f64| {
+                let rest = piece.rest(1.0 - step / BESIDE_STEPS as f64);
+                (
+                    symmetric(&line(near + h * step), dim),
+                    symmetric(&rest, dim),
+                )
+            };
+            for step in 0..BESIDE_STEPS {
+                let mut total = vec![0.0; frames.len()];
+                let mut k = vec![0.0; frames.len()];
+                for (part, weight) in [(0.0, 1.0), (0.5, 2.0), (0.5, 2.0), (1.0, 1.0)] {
+                    let (line, rest) = at(step as f64 + part);
+                    let moved: Vec<f64> = (frames.iter().zip(&k))
+                        .map(|(value, k)| value + part * h * k)
+                        .collect();
+                    k = slope(&moved, &line, &rest);
+                    for (total, k) in total.iter_mut().zip(&k) {
+                        *total += weight * h / 6.0 * k;
+                    }
+                }
+                for (value, change) in frames.iter_mut().zip(&total) {
+                    *value += change;
+                }
+            }
+        }
+        // The inverse of a symplectic matrix is its transpose with the blocks
+        // changed over.
+        let inverse = |matrix: &[f64], i: usize, j: usize| {
+            let sign = if (i < dim) == (j < dim) { 1.0 } else { -1.0 };
+            sign * matrix[(j + dim) % wide * wide + (i + dim) % wide]
+        };
+        let (with, apart) = frames.split_at(wide * wide);
+        let mut leaving = vec![0.0; 4 * square];
+        for i in 0..wide {
+            for j in 0..wide {
+                leaving[i * wide + j] = (0..wide)
+                    .map(|k| inverse(with, i, k) * apart[k * wide + j])
+                    .sum();
+            }
+        }
+        let arriving = (0..4 * square)
+            .map(|at| inverse(&leaving, at / wide, at % wide))
+            .collect();
+        Self { leaving, arriving }
+    }
+}
+
+/// The rest of the curvature at a time measured from the place.
+#[derive(Clone)]
+struct Reading {
+    away: f64,
+    rest: Vec<f64>,
+    size: f64,
+}
+
+/// The rest of the curvature between two readings next to each other, the one
+/// further away first: a line, and a parabola that is `bulge` in the middle.
+struct Piece {
+    ends: [Reading; 2],
+    bulge: Vec<f64>,
+    /// The bulge if the curvature has no bend in here or in the piece that this
+    /// is one half of.
+    expected: Vec<f64>,
+    /// The most that this is off by in the area.
+    unknown: f64,
+}
+
+impl Piece {
+    fn length(&self) -> f64 {
+        (self.ends[0].away - self.ends[1].away).abs()
+    }
+
+    /// The rest at this `part` of the way to the nearer end.
+    fn rest(&self, part: f64) -> Vec<f64> {
+        let [far, near] = &self.ends;
+        (far.rest.iter().zip(&near.rest).zip(&self.bulge))
+            .map(|((far, near), bulge)| {
+                far + part * (near - far) + 4.0 * part * (1.0 - part) * bulge
+            })
+            .collect()
+    }
+
+    fn area(&self) -> impl Iterator<Item = f64> + '_ {
+        let [far, near] = &self.ends;
+        (far.rest.iter().zip(&near.rest).zip(&self.bulge))
+            .map(|((far, near), bulge)| self.length() * (0.5 * (far + near) + 2.0 / 3.0 * bulge))
+    }
+}
+
+/// Reads the curvature between a place and the time `end` from there, both
+/// measured from the place. `beyond` is the rest of the curvature at such a
+/// time. Below `close` nothing matters, and `least` may stay unknown. The
+/// result is in the order away from the place, with the unknown part of the
+/// area as the ratio responds to it.
+fn read_rest(
+    end: f64,
+    close: f64,
+    least: f64,
+    response: &Response,
+    mut beyond: impl FnMut(f64) -> Result<Vec<f64>, SiError>,
+) -> Result<(Vec<Piece>, f64), SiError> {
+    let mut reading = |away: f64| {
+        let rest = beyond(away)?;
+        let size = response.of(&rest)?;
+        Ok::<_, SiError>(Reading { away, rest, size })
+    };
+    // At the end the continuation is the curvature.
+    let mut last = reading(end)?;
+    let mut readings = 1;
+    let mut pieces: Vec<Piece> = Vec::new();
+    loop {
+        let within = last.away.abs() <= close || readings >= BESIDE_READINGS / 2;
+        let next = if within {
+            Reading {
+                away: 0.0,
+                ..last.clone()
+            }
+        } else {
             readings += 1;
-            let off: Vec<f64> = (middle.rest.iter())
-                .zip(left.rest.iter().zip(&right.rest))
-                .map(|(m, (l, r))| m - 0.5 * (l + r))
-                .collect();
-            // A line with one bend is off by at most this on the two halves.
-            let unknown = 0.25 * (left.away - right.away).abs() * response.of(&off)?;
-            for ends in [[left, middle.clone()], [middle, right]] {
-                pieces.push(Piece { ends, unknown });
-            }
+            reading(BESIDE_RATIO * last.away)?
+        };
+        pieces.push(Piece {
+            unknown: (last.away - next.away).abs() * last.size.max(next.size),
+            bulge: vec![0.0; next.rest.len()],
+            expected: vec![0.0; next.rest.len()],
+            ends: [last, next.clone()],
+        });
+        if within {
+            break;
+        }
+        last = next;
+    }
+    loop {
+        let unknown: f64 = pieces.iter().map(|piece| piece.unknown).sum();
+        let known: f64 = (pieces.iter())
+            .map(|piece| piece.length() * (piece.ends[0].size + piece.ends[1].size) / 2.0)
+            .sum();
+        if unknown <= least.max(BESIDE_SHARE * known) || readings >= BESIDE_READINGS {
+            pieces.sort_by(|a, b| a.ends[0].away.abs().total_cmp(&b.ends[0].away.abs()));
+            return Ok((pieces, unknown));
+        }
+        let widest = (0..pieces.len())
+            .max_by(|a, b| pieces[*a].unknown.total_cmp(&pieces[*b].unknown))
+            .unwrap_or(0);
+        let piece = pieces.swap_remove(widest);
+        let middle = reading(0.5 * (piece.ends[0].away + piece.ends[1].away))?;
+        readings += 1;
+        let bulge: Vec<f64> = (middle.rest.iter())
+            .zip(piece.ends[0].rest.iter().zip(&piece.ends[1].rest))
+            .map(|(middle, (far, near))| middle - 0.5 * (far + near))
+            .collect();
+        let off = response.of(&difference(&bulge, &piece.expected))?;
+        let whole = response.of(&bulge)?;
+        // Half of a parabola bulges by a quarter. A line with a bend in here is
+        // off by at most a quarter of the bulge on the halves.
+        let smooth = off <= AS_EXPECTED * whole;
+        let unknown = 0.25 * piece.length() * if smooth { off } else { whole };
+        let expected: Vec<f64> = bulge.iter().map(|bulge| 0.25 * bulge).collect();
+        let [far, near] = piece.ends;
+        for ends in [[far, middle.clone()], [middle, near]] {
+            pieces.push(Piece {
+                ends,
+                bulge: if smooth {
+                    expected.clone()
+                } else {
+                    vec![0.0; expected.len()]
+                },
+                expected: expected.clone(),
+                unknown,
+            });
         }
     }
 }

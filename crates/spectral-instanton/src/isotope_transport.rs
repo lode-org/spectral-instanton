@@ -35,8 +35,10 @@
 //! - M. Ceriotti and T. E. Markland, J. Chem. Phys. 138, 014112 (2013),
 //!   doi:10.1063/1.4772676.
 
+use crate::erfcx_moments::{quartic_radial_sensitivities_wide, ERFCX_MOMENTS_MAX_ORDER};
 use crate::error::SiError;
 use crate::soft_mode::erfcx;
+use rgsafemath_core::Interval;
 use std::f64::consts::PI;
 
 /// Exact equal-action quartic ray map and triangular spherical volume Jacobian.
@@ -103,6 +105,32 @@ pub fn quartic_radial_integral(a: f64, b: f64) -> Result<f64, SiError> {
     }
     let s = 2.0 * a.sqrt();
     Ok((PI.sqrt() / s) * erfcx(b / s))
+}
+
+/// Certified outward enclosures of the signed sensitivity derivatives
+/// `(-1)^k ∂^k/∂b^k I(a, b) = √π / (2 √a)^{k+1} F_k(b / (2 √a))` for
+/// `k = 0..=max_order` (`max_order <= 64`).
+///
+/// Uses strict decreasing monotonicity of `F_k(x)` to enclose rounding of the
+/// reduced coordinate `x = b / (2 √a)`, avoiding the multi-order accuracy loss
+/// of naive forward differentiation at higher derivative orders.
+pub fn quartic_radial_integral_sensitivities(
+    a: f64,
+    b: f64,
+    max_order: usize,
+) -> Result<Vec<Interval>, SiError> {
+    if !(a.is_finite() && a > 0.0 && b.is_finite() && b >= 0.0) {
+        return Err(SiError::value(
+            "quartic_radial_integral_sensitivities requires a > 0, b >= 0",
+        ));
+    }
+    if max_order > ERFCX_MOMENTS_MAX_ORDER {
+        return Err(SiError::value(
+            "quartic_radial_integral_sensitivities requires max_order <= 64",
+        ));
+    }
+    quartic_radial_sensitivities_wide(a, b, max_order)
+        .ok_or_else(|| SiError::value("quartic_radial_integral_sensitivities failed or overflowed"))
 }
 
 /// Defensive mixture deterministic weight ceiling `1 / ε` when mixing fraction
@@ -384,5 +412,40 @@ mod tests {
         assert!(res.whitened_weight_min > 0.0 && res.whitened_weight_max.is_finite());
         let (lo, hi) = whitened_ray_weight_bounds(0.5, 16).unwrap();
         assert!(lo > 0.0 && hi == 1.0);
+    }
+
+    #[test]
+    fn quartic_radial_sensitivities_remain_tight_through_order_8_over_774_profile_points() {
+        let tau = 8.0_f64;
+        let nu = 2.0 * PI / tau;
+        let a_q = 0.36_f64;
+        let mut count = 0usize;
+        let mut max_rel_width = 0.0_f64;
+        for &m in &[1.0_f64, 2.0] {
+            for idx in 0..129 {
+                let c = 6.0 * (idx as f64) / 128.0;
+                let b = tau * (0.5 * (m * nu * nu + 0.2) + 0.18 * c * c);
+                let sens = quartic_radial_integral_sensitivities(a_q, b, 8).unwrap();
+                let fast_i0 = quartic_radial_integral(a_q, b).unwrap();
+                assert!(
+                    fast_i0 >= sens[0].lo.next_down().next_down()
+                        && fast_i0 <= sens[0].hi.next_up().next_up()
+                );
+                for &k in &[2usize, 4, 8] {
+                    let iv = sens[k];
+                    assert!(iv.lo > 0.0 && iv.hi.is_finite() && iv.lo <= iv.hi);
+                    let rel = (iv.hi - iv.lo) / iv.lo;
+                    if rel > max_rel_width {
+                        max_rel_width = rel;
+                    }
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, 774);
+        assert!(
+            max_rel_width < 6.7e-14,
+            "max relative width {max_rel_width:e} exceeded 6.7e-14"
+        );
     }
 }

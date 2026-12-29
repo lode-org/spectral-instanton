@@ -151,6 +151,8 @@ mod complex_special;
 mod spd_chol;
 pub mod transmission_enclosure;
 pub mod isotope_transport;
+pub mod erfcx_moments;
+pub mod schur_rails;
 pub mod channel_operator;
 pub mod cap_slab_channels;
 pub mod coherent_certificate;

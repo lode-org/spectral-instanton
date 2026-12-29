@@ -8953,10 +8953,15 @@ mod tests {
             let off = (rate / expected).ln().abs();
             assert!(off < 0.05, "{rate:e}");
             let warning = row.warning.unwrap();
-            // The molecule comes back from the product of the bent reactant, so that rate has no
+            // The product of the bent reactant holds the molecule. The force along the bonds bends
+            // its harmonic surface down, so the return is that without the bend. That rate has no
             // error.
             assert_eq!(row.ln_rate_error.is_some(), linear_reactant);
-            assert_eq!(warning.contains(COMES_BACK), !linear_reactant, "{warning}");
+            assert_eq!(
+                warning.contains(CAN_COME_BACK),
+                !linear_reactant,
+                "{warning}"
+            );
             assert!(row
                 .ln_rate_error
                 .is_none_or(|error| off < error && error < 0.4));

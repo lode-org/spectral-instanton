@@ -433,9 +433,19 @@ impl EngineLine {
     /// The exact rate on the line for a coupling of one hartree at the hop.
     fn exact(&self, beta: f64) -> Result<ExactRate, SiError> {
         let fine = self.exact_on(&self.fine, beta)?;
-        // Noise of the engines and too long a step both change it.
-        let coarse = self.exact_on(&self.coarse, beta)?;
-        let error = fine.error + (fine.log_rate - coarse.log_rate).abs();
+        // Noise of the engines and too long a step both change it, and hardly more in the cold, where
+        // rounding errors can take the rate on the coarse steps first.
+        let steps = match self.away_from_coarse(&fine, beta) {
+            Err(SiError::Runtime(lost)) => {
+                let mut warmer = WARMER.iter().filter_map(|part| {
+                    let fine = self.exact_on(&self.fine, part * beta).ok()?;
+                    self.away_from_coarse(&fine, part * beta).ok()
+                });
+                warmer.next().ok_or(SiError::Runtime(lost))?
+            }
+            steps => steps?,
+        };
+        let error = fine.error + steps;
         if !within(FAR_FROM_EXACT, error) {
             // Not a runtime error, which stands for a rate that is lost in rounding errors.
             return Err(SiError::value(format!(
@@ -443,6 +453,12 @@ impl EngineLine {
             )));
         }
         Ok(ExactRate { error, ..fine })
+    }
+
+    /// Distance of `ln` of the exact rate to that on the coarse steps.
+    fn away_from_coarse(&self, fine: &ExactRate, beta: f64) -> Result<f64, SiError> {
+        let coarse = self.exact_on(&self.coarse, beta)?;
+        Ok((fine.log_rate - coarse.log_rate).abs())
     }
 
     fn exact_on(&self, on: &OnSteps, beta: f64) -> Result<ExactRate, SiError> {

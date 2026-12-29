@@ -3717,7 +3717,10 @@ fn cold_paths<'a>(
     kind: &'a EquivalentCrossings,
     coupling: f64,
 ) -> Result<ColdPaths<'a>, SiError> {
-    let channel = Channel::new(molecule, kind, Rotation::Without)?;
+    let channel = Channel {
+        for_levels: true,
+        ..Channel::new(molecule, kind, Rotation::Without)?
+    };
     channel.shift_paths(Shifted::Always);
     let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
     let mut searched = Cost::default();
@@ -3795,6 +3798,8 @@ pub(super) struct Channel<'a> {
     /// The last temperature, as `beta`, whose first path was not the lowest one.
     second: RefCell<Option<(f64, SecondPath)>>,
     shifted: Cell<Shifted>,
+    /// Whether its paths are only for the lowest levels.
+    for_levels: bool,
     /// Shift of the product by `beta`, see [`Self::product_shift`].
     shifts: RefCell<Vec<(f64, Option<f64>)>>,
     /// Calls of the engines for these shifts.
@@ -4058,6 +4063,7 @@ impl<'a> Channel<'a> {
             refused: RefCell::default(),
             second: RefCell::new(None),
             shifted: Cell::new(Shifted::WhereNeeded),
+            for_levels: false,
             shifts: RefCell::default(),
             searched: Cell::default(),
         })
@@ -5490,6 +5496,10 @@ impl ThermalPaths for Channel<'_> {
 
     fn is_settled(&self, beta: f64) -> bool {
         self.refused.borrow().settled(beta).is_some() || self.missing_path(beta).is_some()
+    }
+
+    fn gives_up(&self) -> bool {
+        self.for_levels
     }
 
     fn log_internal_flux(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {

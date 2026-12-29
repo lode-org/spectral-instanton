@@ -1363,13 +1363,17 @@ mod tests {
         )
     }
 
-    /// Noise that is over the limit of the first search sends it to the default
+    /// A first search that the noise ends without a rate sends it to the default
     /// target. The shared part of the bar then follows from that one. Some of the
     /// larger noises leave no rate.
     #[test]
     fn the_target_is_the_one_of_the_search_that_found_the_orbit() {
         let mut lowered = [0, 0];
-        for noise in [2.0e-3, 4.0e-3, 1.45e-2, 1.55e-2, 1.63e-2, 1.88e-2, 1.9e-2] {
+        let noises = [2.0e-3, 4.0e-3, 1.45e-2, 1.55e-2, 1.63e-2, 1.88e-2, 1.9e-2];
+        for noise in noises
+            .into_iter()
+            .chain((0..24).map(|at| 0.15 + 0.0175 * f64::from(at)))
+        {
             let Ok((rate, target)) = quieter(noise, ColdCurvature::Surface, false) else {
                 continue;
             };

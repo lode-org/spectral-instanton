@@ -2351,6 +2351,8 @@ pub(crate) struct RestIntegral {
     harmonic: f64,
     /// The integral past the ends of the rays.
     beyond: f64,
+    /// Largest noise of the action where a molecule stopped in it.
+    noise: f64,
 }
 
 impl RestIntegral {
@@ -2396,11 +2398,12 @@ impl RestIntegral {
             nodes,
             harmonic: REST_RAYS.len() as f64 / curvature,
             beyond,
+            noise: ring.noise,
         })
     }
 
     /// Logarithm of the mean of the factor over the bend, over a harmonic bend. The
-    /// second number is the error of the quadrature.
+    /// second number is the error of the quadrature and of the noise.
     pub(crate) fn ln_mean(
         &self,
         ln_factor: impl Fn(f64, f64) -> Result<f64, SiError>,
@@ -2413,7 +2416,7 @@ impl RestIntegral {
         }
         let [coarse, fine] = sums;
         let mean = largest + (fine / self.harmonic).ln();
-        let error = (coarse / fine).ln().abs() + self.beyond / fine;
+        let error = (coarse / fine).ln().abs() + self.beyond / fine + 2.0 * self.noise;
         if !(mean + error).is_finite() {
             return Err(SiError::NonFinite {
                 quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
@@ -3502,6 +3505,7 @@ mod tests {
             nodes: vec![node(0, 0.5, 1.0), node(1, 0.3, 0.5), node(1, 0.7, 0.5)],
             harmonic: 1.0,
             beyond: 0.01,
+            noise: 0.0,
         };
         let error = |factor: &dyn Fn(f64) -> f64| {
             let mean = rest.ln_mean(|bend, _| Ok(factor(bend)));
@@ -3509,6 +3513,9 @@ mod tests {
         };
         assert!((error(&|_| 0.0) - 0.01).abs() < 1.0e-12);
         assert!(error(&|bend| 0.4 * (20.0 * bend).sin()) > 0.2);
+        let noisy = RestIntegral { noise: 0.1, ..rest };
+        let (_, error) = noisy.ln_mean(|_, _| Ok(0.0)).expect("a mean");
+        assert!((error - 0.21).abs() < 1.0e-12, "{error}");
     }
 
     /// In the harmonic limit the mean over the bend of what the barrier frequency
@@ -3533,6 +3540,7 @@ mod tests {
             nodes: rest(0).chain(rest(1)).collect(),
             harmonic: 1.0,
             beyond: 0.0,
+            noise: 0.0,
         };
         for slope in [-8.0, 0.0, 8.0_f64] {
             let (mean, error) = rest

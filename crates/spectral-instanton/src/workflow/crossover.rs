@@ -417,10 +417,12 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
             soft,
         ) => {
             let bar = match (shift_at_rest(row), soft) {
+                // The bend held straight needs no orbit in the row, and with one it has
+                // more than the error of the integral along it.
+                _ if over_bend(row).is_some() => row.bend_estimate.as_ref()?.bar,
                 (Some((_, bar)), _) => Some(bar),
                 (None, Some((_, _, bar))) => bar.map(|bar| bar - shared_error(row)),
-                // The bend held straight needs no orbit in the row.
-                (None, None) => over_bend(row).map(|_| row.bend_estimate.as_ref()?.bar)?,
+                (None, None) => None,
             };
             (
                 row.recommended.as_ref()?.ln_kappa,
@@ -606,14 +608,10 @@ pub(super) fn add_uniform<P: Pes>(
         .map(|row| may_have_soft_bend(row, beta_of(row) / beta_c))
         .collect();
     let mut too_soft = None;
-    let known = match &family {
-        Some(Ok(family)) => Some(family),
-        _ => None,
-    };
     let straight = (looks_at_bends(config) && allows_soft.contains(&true))
         .then(|| {
             let (straight, calls) = counted(pes, monitor, |pes| {
-                StraightFamily::where_soft(pes, system, &modes, &options, known)
+                StraightFamily::where_soft(pes, system, &modes, &options)
             });
             summary.count(calls);
             straight.transpose()
@@ -2152,6 +2150,20 @@ pub(super) mod tests {
             assert_eq!((whole.ln_kappa, whole.bar), (1.2, Some(0.1)));
             assert!((whole.numerical.expect("an error") - 0.12).abs() < 1.0e-12);
         }
+    }
+
+    /// The part that the uniform rate has beyond the orbit has an error of its own.
+    #[test]
+    fn the_numerical_error_of_a_bend_held_straight_has_all_its_parts() {
+        let mut row = held_straight(0.8, Some((0.2, 0.03)));
+        row.uniform.as_mut().expect("a uniform rate").bar.numerical = Some(0.1);
+        row.recommended = settled_over_bend(&mut row);
+        let own = row.bend_estimate.as_ref().and_then(|bend| bend.bar);
+        let numerical = super::best(&row).and_then(|best| best.numerical);
+        let along = over_soft_mode(&row).and_then(|(_, _, bar)| bar);
+        let [own, numerical, along] = [own, numerical, along].map(|bar| bar.expect("a bar"));
+        assert!((own - along - 0.03).abs() < 1.0e-12, "{own} {along}");
+        assert!((numerical - 0.1 - own).abs() < 1.0e-12, "{numerical} {own}");
     }
 
     /// The soft bend itself is in no other part of the bar once the rate is integrated

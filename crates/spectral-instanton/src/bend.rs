@@ -304,6 +304,10 @@ impl Pes for Counted<'_> {
         self.pes.noise_is_open()
     }
 
+    fn products_are_smooth(&self) -> bool {
+        self.pes.products_are_smooth()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         self.pes.product_noise()
     }

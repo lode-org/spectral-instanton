@@ -4702,6 +4702,8 @@ pub(crate) struct EngineSurface {
     /// The `beta` of a row that this search did not help, and the steps that it has yet to
     /// try, the last one first. It tries each once, so that it does not start again for ever.
     untried: (f64, Vec<f64>),
+    /// The step before a shorter one made the bar of a certified row narrower.
+    before_narrow: Option<f64>,
     /// A jump was seen where products disagreed or on an orbit. The run then keeps the first
     /// step, which is less likely to miss one.
     jumped: bool,
@@ -4776,6 +4778,7 @@ impl EngineSurface {
                 shortened: 1.0,
                 sought: Sought::No,
                 untried: (0.0, Vec::new()),
+                before_narrow: None,
                 jumped: false,
                 other_steps: 0,
                 mixed: None,
@@ -5783,7 +5786,18 @@ fn seek_step(
 ) -> Result<(), SiError> {
     let (first, refused) = {
         let mut engine = lock_engine(handle)?;
-        if engine.jumped || !engine.can_be_shorter() {
+        if engine.jumped {
+            return Ok(());
+        }
+        // An earlier row had room for the noise of its shorter step. This one can have none.
+        if !certified {
+            let before = engine.before_narrow.take();
+            if let Some(step) = before.filter(|&step| step > engine.shortened) {
+                engine.take_step(step);
+                return Ok(());
+            }
+        }
+        if !engine.can_be_shorter() {
             return Ok(());
         }
         // One search for each temperature. A second one ends them all, which only a row
@@ -5835,6 +5849,9 @@ fn seek_step(
     let step = *found.as_ref().unwrap_or(&first);
     let mut engine = lock_engine(handle)?;
     engine.untried = (beta, vec![step, first]);
+    if certified && step < first {
+        engine.before_narrow.get_or_insert(first);
+    }
     engine.take_step(step);
     found.map(|_| ())
 }
@@ -6802,6 +6819,7 @@ mod tests {
                 shortened: 1.0,
                 sought: super::Sought::No,
                 untried: (0.0, Vec::new()),
+                before_narrow: None,
                 jumped: false,
                 other_steps: 0,
                 mixed: None,
@@ -7785,6 +7803,22 @@ mod tests {
             let error = |_| Ok(0.08 * share().powi(4) + noise / share());
             seek_step(&handle, 1.0, None, true, error).expect("a search");
             assert_eq!(share(), step, "{noise}");
+        }
+
+        // A later row that is refused with that step takes the one before, and then seeks its own.
+        let (_, handle) = surface_gate(quartic::narrow_barrier(), source);
+        lock_engine(&handle).expect("engine").own_step = true;
+        for (beta, bend, certified, step) in [
+            (1.0, 1e-2, true, 0.0625),
+            (2.0, 4e-5, false, 1.0),
+            (2.0, 4e-5, false, 0.25),
+            (2.0, 4e-5, false, 0.25),
+        ] {
+            let share = || lock_engine(&handle).expect("engine").shortened;
+            let refused = lock_engine(&handle).expect("engine").shorter_step();
+            let error = |_| Ok(bend * share().powi(4));
+            seek_step(&handle, beta, refused, certified, error).expect("a search");
+            assert_eq!(share(), step);
         }
 
         let (_, handle) = surface_gate(quartic::narrow_barrier(), source);

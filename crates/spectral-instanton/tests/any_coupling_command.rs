@@ -423,8 +423,12 @@ fn biased_wells_at_medium_coupling_have_their_exact_rate_beside_them() {
         close(number(&found, "ratio_to_projected"), 1.0, 0.05),
         "{found}"
     );
-    assert!(number(&found, "levels") > 2.0 && found["warning"].is_null());
-    assert!(number(&found, "rate_error") > 0.1, "{found}");
+    assert!(number(&found, "levels") > 2.0);
+    // The levels are wide here, so the rate is uncertain and the row says so.
+    let error = number(&found, "rate_error");
+    assert!(error > 0.2 && error < 0.3, "{found}");
+    let warning = found["warning"].as_str().unwrap();
+    assert!(warning.contains("only a low barrier"), "{warning}");
     let refused = strong(
         "strong-surface",
         "[solver]\nsurface_position = 2.6\n[output]",

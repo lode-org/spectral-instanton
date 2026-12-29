@@ -438,44 +438,65 @@ pub(crate) mod tests {
         }
     }
 
+    /// The rate of a noisy Eckart barrier at `ratio` times its crossover
+    /// temperature, and the exact one. `share` is the noise in units of the
+    /// height over the width.
+    fn noisy_barrier(
+        (opacity, ratio, share, seed): (f64, f64, f64, u32),
+        crossover: f64,
+    ) -> Result<(ColdRate, f64), SiError> {
+        let exact =
+            0.5 * (4.0 * PI * opacity * ratio).ln() + opacity * (1.0 - ratio).powi(2) / ratio;
+        let beta_c = 1.0 / (KB_DEFAULT * crossover);
+        let height = opacity / beta_c;
+        let width = (2.0 * height).sqrt() * beta_c / (2.0 * PI);
+        let mut noisy = NoisyBarrier {
+            barrier: Eckart::from_opacity(opacity, crossover)?,
+            width,
+            size: share * height / width,
+            seed,
+        };
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: height,
+            molecule: false,
+            periodic: false,
+        };
+        let options = on(ColdCurvature::Surface);
+        let found = cold_ln_kappa_with_options(&mut noisy, &system, beta_c / ratio, options)?;
+        Ok((found, exact))
+    }
+
     /// The colder the crossover, the smaller the forces, and the fewer cosines
     /// meet a limit of the residual. Noise has to be told from what they leave of
     /// the path. A search that knows of noise below the target that was asked for
     /// must not take shorter and shorter steps either.
     #[test]
     fn noise_is_found_alike_at_every_crossover() -> Result<(), SiError> {
-        for (opacity, ratio, share, seed) in [
+        for case in [
             (27.0, 0.92, 3.0e-5, 4),
             (35.0, 0.85, 1.0e-5, 2),
             (35.0, 0.92, 1.0e-5, 1),
             (40.0, 0.85, 1.0e-5, 2),
         ] {
-            let exact =
-                0.5 * (4.0 * PI * opacity * ratio).ln() + opacity * (1.0 - ratio).powi(2) / ratio;
             for crossover in [600.0, 60.0, 6.0] {
-                let beta_c = 1.0 / (KB_DEFAULT * crossover);
-                let height = opacity / beta_c;
-                let width = (2.0 * height).sqrt() * beta_c / (2.0 * PI);
-                let mut noisy = NoisyBarrier {
-                    barrier: Eckart::from_opacity(opacity, crossover)?,
-                    width,
-                    size: share * height / width,
-                    seed,
-                };
-                let system = ColdSystem {
-                    masses: &[1.0],
-                    x_ts: &[0.0],
-                    e_ts: height,
-                    molecule: false,
-                    periodic: false,
-                };
-                let options = on(ColdCurvature::Surface);
-                let found =
-                    cold_ln_kappa_with_options(&mut noisy, &system, beta_c / ratio, options)?;
+                let (found, exact) = noisy_barrier(case, crossover)?;
                 let off = (found.log_kappa - exact).abs();
                 assert!(off <= found.bar, "{crossover} K: {off:e} {:e}", found.bar);
             }
         }
+        Ok(())
+    }
+
+    /// A step to a point whose residual and correction both meet the target is
+    /// done, and noise that keeps the residual there does not shorten it. One of
+    /// the steps here was rejected for that, besides two for other reasons.
+    #[test]
+    fn a_step_inside_the_target_is_not_shortened_for_noise() -> Result<(), SiError> {
+        let (found, exact) = noisy_barrier((15.0, 0.92, 3.0e-5, 6), 600.0)?;
+        assert!(found.rejected <= 2, "{}", found.rejected);
+        assert!((found.log_kappa - exact).abs() <= found.bar);
         Ok(())
     }
 

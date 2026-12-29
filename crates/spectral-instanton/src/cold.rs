@@ -5678,12 +5678,6 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     true
                 } else if carried {
                     false
-                } else if !strict && g <= target && dz <= target {
-                    // Nothing is left to correct. Noise of the forces or
-                    // rounding keeps the residual from falling.
-                    beside = Some(LastCorrection::untaken(dc, dz, 0.0, rel));
-                    excursion = None;
-                    continue;
                 } else {
                     // Along the softest direction the second-order term of a
                     // long correction can exceed a residual that meets the
@@ -5750,6 +5744,12 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 may_leave = false;
                 *radius = radius_before;
                 leaves = true;
+            } else if !accepted && !carried && !strict && g <= target && dz <= target {
+                // Nothing is left to correct. Noise of the forces or rounding
+                // keeps the residual from falling.
+                *radius = radius_before;
+                beside = Some(LastCorrection::untaken(dc, dz, 0.0, rel));
+                continue;
             }
             // The residual hardly shows a shift of the jumps against each other,
             // and so meets its target on a model that is wrong there. On one

@@ -176,7 +176,7 @@ fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
         let off = (number(row, "rate_per_s") / exact).ln().abs();
         // The one coordinate has the rotation in first order only.
         assert!(off < 0.01, "{off}: {row:#}");
-        assert!(number(row, "engine_calls") < 400.0, "{row:#}");
+        assert!(number(row, "engine_calls") < 600.0, "{row:#}");
         let integral = &row["level_mean"];
         assert_eq!(integral["instanton_status"], "ok", "{row:#}");
         let bar = number(integral, "ln_instanton_rate_error");

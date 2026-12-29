@@ -291,8 +291,9 @@ fn another_path_still_gives_the_rate_after_a_refused_one() {
         masses: [M06.masses[0], H, mass],
         ..M06
     };
-    // It took 5 623 calls from the crossing point.
-    assert_rate(&light(1.1), 600.0, 26.494_973_11, 600);
+    // It took 5 623 calls from the crossing point. The product has a shallow well there, and up to
+    // 400 calls show whether it falls apart behind it.
+    assert_rate(&light(1.1), 600.0, 26.494_973_11, 1_000);
     // It took 5 793 calls from the crossing point.
     assert_rate(&light(1.01), 900.0, 26.598_748_50, 600);
 }

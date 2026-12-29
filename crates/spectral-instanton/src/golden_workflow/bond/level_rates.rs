@@ -346,7 +346,15 @@ impl BondStates {
             })
         };
         let (near, finer) = self.near(&mut sample);
-        let far = near.last().map(|last| self.far(*last, &mut sample));
+        let far = near.last().map(|last| {
+            let (far, is_cut) = self.far(*last, &mut sample);
+            if is_cut {
+                let mut end = self.end_of(&near);
+                end.extend(&far[1..]);
+                return end;
+            }
+            far
+        });
         let wall = self.wall(&near, &mut sample);
         self.samples = far.map(|far| RateSamples {
             near,
@@ -404,21 +412,26 @@ impl BondStates {
     /// for the curves with half of the samples, so that the error has that of the limit.
     fn common_samples(&self) -> RateSamples {
         let near = self.points();
-        let start = self.turning[0] * self.omega.sqrt();
-        let longest = near.last().map_or(0.0, |last| start + last.place);
-        let is_after = |point: &Point, share: f64| start + point.place >= share * longest;
-        let far = (near.iter())
-            .filter(|point| is_after(point, OUTER[0]))
-            .map(|point| Point {
-                coarse: point.coarse && is_after(point, OUTER[1]),
-                ..*point
-            });
         RateSamples {
-            far: far.collect(),
+            far: self.end_of(&near),
             wall: near.first().copied().into_iter().collect(),
             near,
             finer: 0,
         }
+    }
+
+    /// The last part of the common samples, from which the product goes on.
+    fn end_of(&self, near: &[Point]) -> Vec<Point> {
+        let start = self.turning[0] * self.omega.sqrt();
+        let longest = near.last().map_or(0.0, |last| start + last.place);
+        let is_after = |point: &Point, share: f64| start + point.place >= share * longest;
+        (near.iter())
+            .filter(|point| is_after(point, OUTER[0]))
+            .map(|point| Point {
+                coarse: point.coarse && is_after(point, OUTER[1]),
+                ..*point
+            })
+            .collect()
     }
 
     /// The samples of both curves in the direction in which the bond gets longer.
@@ -532,16 +545,18 @@ impl BondStates {
         wall
     }
 
-    /// The product from the `last` common sample on.
-    fn far(&self, last: Point, sample: &mut dyn FnMut(f64) -> Option<Point>) -> Vec<Point> {
+    /// The product from the `last` common sample on, and whether the surfaces end before its limit.
+    fn far(&self, last: Point, sample: &mut dyn FnMut(f64) -> Option<Point>) -> (Vec<Point>, bool) {
         let change = self.turning[1].abs() / self.omega.sqrt();
         let length = |place: f64| self.turning[0] + change * place;
         let mut far = vec![last];
         let (mut place, mut step) = (last.place, self.curves[1].step);
+        let mut is_cut = false;
         while far.len() % 2 == 0 || length(place) < FARTHEST * self.turning[0] {
             place += step;
             step *= FARTHER;
             let Some(mut point) = sample(place) else {
+                is_cut = true;
                 break;
             };
             point.coarse = far.len() % 2 == 0;
@@ -555,7 +570,7 @@ impl BondStates {
         if far.len() % 2 == 0 {
             far.pop();
         }
-        far
+        (far, is_cut)
     }
 
     /// The levels with the square of the angular momentum `square` up to [`Self::highest`], from
@@ -1606,6 +1621,40 @@ mod tests {
         for (own, plain) in levels.iter().zip(plain).skip(1) {
             let miss = (own.overlap / plain.overlap - 1.0).abs();
             assert!(miss < 1e-4, "{own:?} {plain:?}");
+        }
+    }
+
+    /// An engine can fail just past the bond. The limit of the product then comes from what is
+    /// known before.
+    #[test]
+    fn a_product_that_ends_past_the_bond_has_rates() {
+        let (mut bond, _) = bond([NONE; 2], 1.0);
+        let levels = bond.level_rates(156.0).unwrap();
+        let all = bond.samples.take().unwrap();
+        let (last, omega) = (all.near.last().unwrap().place, bond.omega);
+        for known in [0, 1, 2, 3, 6] {
+            let mut left = known;
+            let mut state = |distance: f64| {
+                let place = distance * omega.sqrt();
+                if place > last + 1e-9 {
+                    if left == 0 {
+                        return None;
+                    }
+                    left -= 1;
+                }
+                let root = MASS.sqrt();
+                let bottom = curves(STEEP, [NONE; 2], 1.83)[0][0];
+                let part = |[value, slope]: [f64; 2]| [value - bottom, slope / root];
+                Some(curves(STEEP, [NONE; 2], CROSSING + distance / root).map(part))
+            };
+            bond.sample_for_rates(&mut state);
+            for (own, cut) in levels.iter().zip(bond.level_rates(156.0).unwrap()).skip(1) {
+                let miss = (own.rate() - cut.rate()).abs();
+                assert!(
+                    miss < cut.rate_error() + own.rate_error(),
+                    "{known}: {own:?} {cut:?}"
+                );
+            }
         }
     }
 

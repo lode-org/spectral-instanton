@@ -25,8 +25,8 @@ use super::bond::level_rates::{AtAnEnergy, Product};
 use super::bond::{unknown_interference, BondStates, Level, Probability};
 use super::correlation::{without_free_bends, Correlation, QuadraticPath};
 use super::fixed_energy::{
-    counted_density, BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter,
-    log_rate, near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
+    BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter, log_rate,
+    near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
     separate_levels, settles, thermal_density, too_close_for_a_path, Cost, Density, EnergyRecord,
     Flux, NoResult,
 };
@@ -185,10 +185,6 @@ const SAME_ACTION: f64 = 0.01;
 const SAME_TIMES: f64 = 1e-3;
 /// Difference of the actions of two paths below which a rate has a warning.
 const CLOSE_ACTIONS: f64 = 3.0;
-/// Largest distance of the logarithms of the smooth density of states and of the counted levels where
-/// the smooth one holds. The smooth one is an average over the quanta of all vibrations. The energy
-/// often does not reach that of a fast one, which then has only its lowest level.
-const SAME_COUNT: f64 = 0.02;
 /// Largest difference of the Hessians of one state from two sources, by the largest entry.
 const SAME_CURVATURE: f64 = 1e-3;
 /// Largest slope in hartree/bohr along the seam at the lowest crossing of two engines.
@@ -2351,7 +2347,7 @@ impl Molecule {
                     + bends(beta)
             })?;
             let noise = (raised.log - density.log).abs();
-            // The exact density below does not have the bends.
+            // The density of one vibration below does not have the bends.
             let of_bends = density.log - harmonic.log;
             let mut open = Vec::with_capacity(channels.len());
             for channel in channels {
@@ -2380,25 +2376,12 @@ impl Molecule {
                         .map_err(NoResult::closed),
                 );
             }
-            let smooth = log_smooth_density(&self.frequencies, (&rotor, rotation), energy)?;
-            let counted = || -> Result<Option<f64>, SiError> {
-                let decay = rotor.decay(rotation, harmonic.beta)?;
-                Ok(counted_density(
-                    &self.frequencies,
-                    (rotor.classical_power(rotation), &decay),
-                    log_vibrational_partition(&self.frequencies, harmonic.beta)
-                        + turning(harmonic.beta),
-                    harmonic.beta,
-                    energy,
-                ))
-            };
-            // One vibration has one level in a quantum at every energy.
-            let known = match (smooth, self.modes()) {
-                (smooth, 1) => smooth,
-                (smooth, _) => counted()?.map_or(smooth, |count| {
-                    let close = |(log, _): &(f64, f64)| (log - count).abs() < SAME_COUNT;
-                    Some(smooth.filter(close).unwrap_or((count, 0.0)))
-                }),
+            // One vibration has one level in a quantum at every energy, and steepest descent is off by
+            // several percent. With more of them the density is that of N(E), so that both sides of
+            // the rate are the same average over the levels.
+            let known = match self.modes() {
+                1 => log_smooth_density(&self.frequencies, (&rotor, rotation), energy)?,
+                _ => None,
             };
             let mut states = match known {
                 Some((log, error)) => Density {
@@ -6914,6 +6897,30 @@ mod tests {
             let left = distance - row.time_integral_factor.unwrap().ln();
             assert!(left.abs() < 0.005, "{energy}: {left}");
         }
+    }
+
+    /// With several vibrations the density of a row comes from steepest descent, as its `N(E)`. One
+    /// vibration has the exact density of its levels.
+    #[test]
+    fn the_density_of_a_row_is_of_the_kind_of_its_probability() {
+        let molecule = pyramid([LIGHT, HEAVY, HEAVY], false);
+        assert!(molecule.modes() > 1);
+        let energy = 5.0;
+        let row = molecule.energy_row(energy, None, 1e-4);
+        let density = thermal_density(molecule.modes(), energy * KCAL_MOL, &|beta| {
+            log_vibrational_partition(&molecule.frequencies, beta)
+        })
+        .unwrap();
+        let found = (row.reactant_states_per_kcal_mol.unwrap() / KCAL_MOL).ln();
+        assert!((found - density.log).abs() < 1e-9, "{found} {density:?}");
+        assert_eq!(row.reactant_next_order, Some(density.next_order));
+        assert!(row.ln_error.unwrap() > density.remainder);
+
+        let omega = 2000.0 * INVERSE_CM;
+        let row = two_atoms(omega, 3.5, 2.0, -0.3).energy_row(2.0 * omega / KCAL_MOL, None, 1e-4);
+        let quanta = row.reactant_states_per_kcal_mol.unwrap() * omega / KCAL_MOL;
+        assert!((quanta - 1.0).abs() < 1e-9, "{quanta}");
+        assert_eq!(row.reactant_next_order, None);
     }
 
     /// A Morse bond with engines has the distance of its real levels, which falls with the energy.

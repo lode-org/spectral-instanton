@@ -31,9 +31,9 @@ use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{
-    curvature_corner, curvature_corners, sector_ratio_at_corner, sector_ratio_change,
-    sector_ratio_with_options, sector_ratio_with_reflection, SectorDet, SectorModes, SectorOptions,
-    SectorProblem,
+    curvature_corner, curvature_corners, fewer_corners_than, sector_ratio_at_corner,
+    sector_ratio_change, sector_ratio_with_options, sector_ratio_with_reflection, SectorDet,
+    SectorModes, SectorOptions, SectorProblem,
 };
 use crate::sector_dtn::{dtn_ratio, DtnDet, DtnModes, DtnProblem};
 
@@ -539,6 +539,7 @@ impl Problem {
         let found = self.propagated(self.panels(), self.tau_star, |problem, pes| {
             curvature_corners(problem, pes, SectorOptions::default())
         })?;
+        let found = found.ok_or_else(|| SiError::runtime("too many corners"))?;
         let corner = *(found.first()).ok_or_else(|| SiError::runtime("no corner"))?;
         Ok((corner, self.at_all(&found, tol)?))
     }
@@ -1577,7 +1578,7 @@ fn a_smooth_curvature_has_no_corner_that_stops_its_determinant() -> Result<(), S
     let found = problem.propagated(problem.panels(), problem.tau_star, |problem, pes| {
         curvature_corners(problem, pes, SectorOptions::default())
     })?;
-    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(found, Some(Vec::new()));
     Ok(())
 }
 
@@ -1612,10 +1613,11 @@ fn corners_that_lie_close_together_are_all_found() -> Result<(), SiError> {
                 1.0 + 0.2 * (2.0 * PI * tau / beta).cos() + places.map(bend).iter().sum::<f64>()
             });
             let problem = Problem::new(beta, 2.5, vec![kinked, harmonic(0.4, beta)]);
-            let mut found =
-                problem.propagated(problem.panels(), problem.tau_star, |own, pes| {
+            let mut found = problem
+                .propagated(problem.panels(), problem.tau_star, |own, pes| {
                     curvature_corners(own, pes, SectorOptions::default())
-                })?;
+                })?
+                .unwrap_or_default();
             found.sort_by(f64::total_cmp);
             let near = |(found, (place, _)): (&f64, (f64, f64))| (found - place).abs() < 1e-3;
             assert!(
@@ -1661,9 +1663,11 @@ fn a_corner_that_hides_others_is_taken_out_of_the_places_around_it() -> Result<(
         });
         let problem = Problem::new(beta, 3.5, vec![kinked, harmonic(1.1, beta)]);
         let sharp = problem.at_all(&places.map(|(place, _)| place), 1e-8)?;
-        let found = problem.propagated(problem.panels(), problem.tau_star, |own, pes| {
-            curvature_corners(own, pes, SectorOptions::default())
-        })?;
+        let found = problem
+            .propagated(problem.panels(), problem.tau_star, |own, pes| {
+                curvature_corners(own, pes, SectorOptions::default())
+            })?
+            .unwrap_or_default();
         let det = problem.at_all(&found, 5e-5)?;
         let error = (det.raw - sharp.raw).abs();
         assert!(
@@ -1705,15 +1709,22 @@ fn the_knots_of_a_cubic_spline_are_found_along_the_path() -> Result<(), SiError>
         });
         let problem = Problem::new(beta, 2.5, vec![direction, harmonic(1.1, beta)]);
         let sharp = problem.at_all(&knots, 1e-8)?;
-        let found = problem.propagated(problem.panels(), problem.tau_star, |own, pes| {
-            curvature_corners(own, pes, SectorOptions::default())
-        })?;
+        let found = problem
+            .propagated(problem.panels(), problem.tau_star, |own, pes| {
+                curvature_corners(own, pes, SectorOptions::default())
+            })?
+            .unwrap_or_default();
         assert!(
             found.len() >= fewest,
             "{} of {} knots",
             found.len(),
             knots.len()
         );
+        // A search that ends early does not pass for one that found nothing.
+        let stopped = problem.propagated(problem.panels(), problem.tau_star, |own, pes| {
+            fewer_corners_than(fewest, own, pes, SectorOptions::default())
+        })?;
+        assert_eq!(stopped, None);
         for at in &found {
             let nearest = knots
                 .iter()

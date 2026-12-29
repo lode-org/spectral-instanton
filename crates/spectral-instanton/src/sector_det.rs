@@ -8075,20 +8075,35 @@ const WEAK_CORNER: f64 = 2.5e-4;
 /// apart on a finer mesh.
 ///
 /// More than [`FEW_CORNERS`] are the knots of a spline. The search then goes on for
-/// weaker ones, also on a finer mesh.
+/// weaker ones, also on a finer mesh. `None` where it ended at [`MOST_CORNERS`]:
+/// no determinant that knows only some of them can be trusted then.
 pub(crate) fn curvature_corners<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
     options: SectorOptions,
-) -> Result<Vec<f64>, SiError>
+) -> Result<Option<Vec<f64>>, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    let Some(mut scan) = CornerScan::open(problem, pes, options)? else {
-        return Ok(Vec::new());
-    };
-    scan.corners()
+    fewer_corners_than(MOST_CORNERS, problem, pes, options)
+}
+
+/// [`curvature_corners`] where there are fewer than `most`.
+pub(crate) fn fewer_corners_than<X, P>(
+    most: usize,
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    options: SectorOptions,
+) -> Result<Option<Vec<f64>>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    match CornerScan::open(problem, pes, options)? {
+        Some(mut scan) => scan.corners(most),
+        None => Ok(Some(Vec::new())),
+    }
 }
 
 /// The corner at the largest fourth difference of a uniform mesh. It takes few
@@ -8127,13 +8142,13 @@ pub(crate) fn corners_behind_noise<X, P>(
     pes: &mut P,
     options: SectorOptions,
     levels: usize,
-) -> Result<Vec<f64>, SiError>
+) -> Result<Option<Vec<f64>>, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
     let Some(mut scan) = CornerScan::open(problem, pes, options)? else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
     // Legs that meet at the middle have an even number of panels.
     let middle = (problem.tau_star / scan.half - 0.5).abs() < 4.0 * f64::EPSILON;
@@ -8142,10 +8157,10 @@ where
         let nodes = finer * coarse * levels;
         let failing = scan.failing_nodes(nodes)? as f64;
         if failing > most * nodes as f64 {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
     }
-    scan.corners()
+    scan.corners(MOST_CORNERS)
 }
 
 /// A large fourth difference of the curvature.
@@ -8248,8 +8263,8 @@ where
         Ok((nodes, step))
     }
 
-    /// See [`curvature_corners`].
-    fn corners(&mut self) -> Result<Vec<f64>, SiError> {
+    /// See [`curvature_corners`]. `None` where there are `most` or more.
+    fn corners(&mut self, most: usize) -> Result<Option<Vec<f64>>, SiError> {
         let (mut nodes, mut step) = self.expect_the_mesh()?;
         let bends = self.bends(0.0, step, nodes)?;
         let largest = bends.first().map_or(0.0, |bend| bend.size);
@@ -8260,7 +8275,7 @@ where
             for _ in 0..=FINER_SCANS {
                 let before = self.kinks.len();
                 self.measure_bends(step)?;
-                self.corners_on(nodes, step, MOST_CORNERS, |step| weakest * step)?;
+                self.corners_on(nodes, step, most, |step| weakest * step)?;
                 if self.kinks.len() == before {
                     break;
                 }
@@ -8268,11 +8283,9 @@ where
                 step *= 0.5;
             }
         }
-        // The search ended early, and nobody would see that in the rate.
-        if self.kinks.len() == MOST_CORNERS {
-            return Ok(Vec::new());
-        }
-        Ok(self.kinks.iter().map(|kink| kink.at).collect())
+        let ended_early = self.kinks.len() >= most;
+        let places = self.kinks.iter().map(|kink| kink.at).collect();
+        Ok((!ended_early).then_some(places))
     }
 
     /// Takes the corners out of the curvature that show on a uniform mesh, until

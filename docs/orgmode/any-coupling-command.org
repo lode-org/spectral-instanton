@@ -482,7 +482,9 @@ All 271 rates from the levels are within 10 % of the exact ones, and 260 within 
 
 All 400 low barriers have a rate, and 300 had one before the levels could pass over a barrier. For 86 of these 100 no exact rate is good to 5 %, mostly because a bond decays as fast as it vibrates.
 
-An earlier draw of 2,000 rows had 1,556 with an exact rate, and in 515 of these the path has less than 2.2 times the zero-point energy above both wells. There the rate of the path was 0.70 to 1.42 times the exact one, and the levels give 0.95 to 1.10 times. The exact rate of the bonds and of the biased wells is a sum over the widths of levels too, and it comes from other code at the full coupling.
+An earlier draw of 2,000 rows had 1,556 with an exact rate, and in 515 of these the path has less than 2.2 times the zero-point energy above both wells. There the rate of the path was 0.70 to 1.42 times the exact one, and the levels give 0.95 to 1.10 times. The exact rate of the bonds and of the biased wells is a sum over the widths of levels too, and it came from other code at the full coupling.
+
+The levels of bonds and biased wells were tested at strong couplings too, against levels from complex scaling in separate code. The draw had 160 bonds, 80 bonds with the curves of SH, 160 biased wells and 40 double wells, with couplings up to 31 quanta and barriers of at least 2 $k_B T$. No rate of the 272 closed models with an exact one is outside its =rate_error=, and those from the levels are 0.79 to 1.12 times the exact one. The sum over the levels and =projected_rate_zr= of a biased well now use the same code for their levels, so their agreement is no test of either.
 
 The estimate is still often several times the distance where the rate is good, mostly because of =theory_error=. So =ratio_to_exact= is better where there is one, and =ratio_to_projected= where a row has it.
 

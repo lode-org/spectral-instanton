@@ -827,6 +827,10 @@ pub struct ColdRate {
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
     /// a rate read from a checkpoint.
     pub force_noise: Option<ForceNoise>,
+    /// The noise of the forces where the search measured it, also where it leaves
+    /// room for the target. `None` where nothing asked for it, and on a rate read
+    /// from a checkpoint.
+    pub measured_noise: Option<ForceNoise>,
     /// Error that the distance of the point from the orbit leaves in `ln κ`,
     /// or the tolerance where that is larger. It is measured with the last
     /// correction of the fixed-β corrector, unless the distance is too small to
@@ -7643,6 +7647,7 @@ pub(crate) fn found_leaving_the_options<P: Pes>(
     missed: Missed,
     observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
+    let asked = options.ln_kappa_target;
     let mut orbit = LastOrbit::default();
     let found = orbit_hessians::or_on_the_surface(
         pes,
@@ -7665,6 +7670,11 @@ pub(crate) fn found_leaving_the_options<P: Pes>(
     handed?;
     if abandoned.is_some() {
         rate.carried_fallback = abandoned;
+    }
+    if options.ln_kappa_target != asked {
+        for noise in [&mut rate.force_noise, &mut rate.measured_noise] {
+            *noise = noise.map(|noise| noise.beside(asked));
+        }
     }
     Ok(rate)
 }
@@ -8246,15 +8256,8 @@ fn with_own_rotor<P: Pes>(
     Ok(ColdOrbit {
         forces: total(orbit.forces, own.forces)?,
         hvps: total(orbit.hvps, own.hvps)?,
-        // The later search names only noise that asks for more than the first,
-        // and not what the target of the row allows.
-        force_noise: match (own.force_noise, orbit.force_noise) {
-            (Some(more), Some(first)) => Some(ForceNoise {
-                allowed: first.allowed,
-                ..more
-            }),
-            (more, first) => more.or(first),
-        },
+        force_noise: ForceNoise::of_both(own.force_noise, orbit.force_noise),
+        measured_noise: ForceNoise::of_both(own.measured_noise, orbit.measured_noise),
         ..own
     })
 }
@@ -8645,6 +8648,8 @@ pub(crate) struct ColdOrbit {
     rung_lams: Vec<f64>,
     /// Noise of the forces that has lifted the target.
     force_noise: Option<ForceNoise>,
+    /// The same where the target has room for it, too.
+    measured_noise: Option<ForceNoise>,
 }
 
 impl ColdOrbit {
@@ -9317,6 +9322,7 @@ fn correct_seeded_orbit<P: Pes>(
     let newton = machine.newton.clone();
     let rotor = machine.rotor.clone();
     let force_noise = machine.linear.noise.lifted();
+    let measured_noise = machine.linear.noise.measured();
     drop(machine);
     let orbit = ColdOrbit {
         saddle,
@@ -9335,6 +9341,7 @@ fn correct_seeded_orbit<P: Pes>(
         newton,
         rung_lams: Vec::new(),
         force_noise,
+        measured_noise,
     };
     Ok(orbit)
 }
@@ -10889,6 +10896,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         newton,
         rung_lams: Vec::new(),
         force_noise: None,
+        measured_noise: None,
     };
     let rate = finish(
         pes,
@@ -11268,6 +11276,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         newton,
         rung_lams,
         force_noise: None,
+        measured_noise: None,
     };
     finish(
         pes,
@@ -12227,6 +12236,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         newton,
         rung_lams,
         force_noise,
+        measured_noise,
         rotor,
     ) = {
         let mut machine = Machine {
@@ -12372,6 +12382,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
             marched.newton,
             marched.rung_lams,
             machine.linear.noise.lifted(),
+            machine.linear.noise.measured(),
             machine.rotor,
         )
     };
@@ -12392,6 +12403,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         newton,
         rung_lams,
         force_noise,
+        measured_noise,
     })
 }
 
@@ -12597,6 +12609,7 @@ fn finish_with_hill<P: Pes>(
         newton,
         rung_lams: _,
         force_noise,
+        measured_noise,
     } = orbit;
     let (
         orbit_forces,
@@ -13702,6 +13715,7 @@ fn finish_with_hill<P: Pes>(
         product_change,
         energy_bar,
         force_noise: *force_noise,
+        measured_noise: *measured_noise,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -15057,6 +15071,7 @@ fn read_rate(
         product_change: None,
         energy_bar: None,
         force_noise: None,
+        measured_noise: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -21015,6 +21030,7 @@ pub(crate) mod tests {
             product_change: None,
             energy_bar: None,
             force_noise: None,
+            measured_noise: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -24519,6 +24535,7 @@ pub(crate) mod tests {
             product_change: None,
             energy_bar: None,
             force_noise: None,
+            measured_noise: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -28008,6 +28025,7 @@ pub(crate) mod tests {
                 product_change,
                 energy_bar,
                 force_noise,
+                measured_noise,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -31892,6 +31910,7 @@ pub(crate) mod tests {
             product_change: None,
             energy_bar: None,
             force_noise: None,
+            measured_noise: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -38446,6 +38465,7 @@ pub(crate) mod tests {
             newton: Vec::new(),
             rung_lams: Vec::new(),
             force_noise: None,
+            measured_noise: None,
         };
         let direct = finish(
             &mut Silent,
@@ -40289,6 +40309,7 @@ pub(crate) mod tests {
             newton: Vec::new(),
             rung_lams: Vec::new(),
             force_noise: None,
+            measured_noise: None,
         };
         let direct = finish(
             &mut Silent,

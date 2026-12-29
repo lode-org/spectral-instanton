@@ -169,7 +169,7 @@ pub struct BridgeRecord {
     pub ln_rate_range: Option<[f64; 2]>,
     /// The rate through the bridge as if it had no population.
     pub through_bridge_per_s: Option<f64>,
-    /// The two steps with the way back from the bridge.
+    /// The two steps with the way back from the bridge. `None` where one of them is not known.
     pub two_step_rate_per_s: Option<f64>,
     /// The first step alone, which bounds the rate of the two.
     pub first_step_rate_per_s: Option<f64>,
@@ -234,7 +234,9 @@ pub(super) struct Mechanisms {
     pub first_step: Option<f64>,
     /// Whether the first step is an upper limit and not a rate.
     pub first_step_is_limit: bool,
+    /// A rough value where `second_unknown` says why it is not known.
     pub second_step: Option<f64>,
+    pub second_unknown: Option<&'static str>,
     pub errors: BridgeErrors,
     /// `ln` of the part of the integral over the times on the bridge that is missing.
     pub left: f64,
@@ -252,7 +254,8 @@ pub(super) struct Mechanisms {
 }
 
 impl Mechanisms {
-    /// `ln k` of both steps with the way back.
+    /// `ln k` of both steps with the way back. Without the second step it is that of the first one,
+    /// which is as fast as they can be.
     fn two_steps(&self) -> Option<f64> {
         let first = self.first_step?;
         Some(match self.second_step {
@@ -268,14 +271,14 @@ impl Mechanisms {
         started: Instant,
     ) -> BridgeRecord {
         let two_steps = self.two_steps();
+        let known = two_steps.filter(|_| self.second_unknown.is_none());
         let passed = self.through_bridge.zip(self.first_step);
         self.errors.two_steps = passed.map_or(0.0, |(v, first)| log_add(v, first) - v);
         let own = self.errors.through_bridge();
         let missing = exp_certified(self.left.min(0.0));
         let mut reasons = std::mem::take(&mut self.reasons);
-        let notes = std::mem::take(&mut self.notes)
-            .into_iter()
-            .map(String::from);
+        let notes = std::mem::take(&mut self.notes);
+        let mut notes: Vec<String> = notes.into_iter().map(String::from).collect();
         if own.is_none() && self.through_bridge.is_some() {
             reasons.push(
                 "the error of the rate of the reactant and the product alone is not known, so \
@@ -311,6 +314,19 @@ impl Mechanisms {
                     .to_string(),
             );
         }
+        if let Some(why) = self.second_unknown.filter(|_| two_steps.is_some()) {
+            let instead = match self.second_step {
+                _ if self.through_bridge.is_none() || reasons.is_empty() => "",
+                Some(_) => ". rate_per_s has a rough value of it",
+                None => ". rate_per_s has the first step in place of both",
+            };
+            notes.push(format!(
+                "the second step from the bridge is not known: {why}. So there is no \
+                 two_step_rate_per_s, which is at most first_step_rate_per_s{instead}"
+            ));
+        } else if known.is_some() && self.first_step_is_limit {
+            notes.push("two_step_rate_per_s is an upper limit too".into());
+        }
         let found = match (self.through_bridge, two_steps) {
             (Some(v), _) if reasons.is_empty() => {
                 let error = own.map(|own| own + self.errors.two_steps + 2.0 * missing);
@@ -333,7 +349,7 @@ impl Mechanisms {
                     }),
                 ))
             }
-            (None, Some(steps)) => {
+            (None, Some(steps)) if known.is_some() => {
                 let first = self.first_step.unwrap_or(steps);
                 reasons.push("there is no rate through the bridge, only that of two steps".into());
                 Some((
@@ -342,7 +358,7 @@ impl Mechanisms {
                     Some([steps - WITHOUT_PATH, first + WITHOUT_PATH]),
                 ))
             }
-            (None, None) => None,
+            (None, _) => None,
         };
         let found = found.filter(|(_, value, range)| {
             value.is_finite() && range.iter().flatten().all(|end| end.is_finite())
@@ -361,7 +377,7 @@ impl Mechanisms {
                 .map(|(value, [low, high])| (value - low).max(high - value)),
             ln_rate_range: range,
             through_bridge_per_s: rate(self.through_bridge),
-            two_step_rate_per_s: rate(two_steps),
+            two_step_rate_per_s: rate(known),
             first_step_rate_per_s: rate(self.first_step),
             bridge_gap_kcal_mol: self.gap.map(|gap| gap / KCAL_MOL),
             effective_coupling_cm1: self.effective_coupling.map(|own| own / INVERSE_CM),
@@ -369,7 +385,7 @@ impl Mechanisms {
             error_parts: found.map(|_| self.errors),
             engine_calls,
             refusal: found.is_none().then(|| match &warning {
-                Some(why) if self.through_bridge.is_none() && two_steps.is_none() => Refusal {
+                Some(why) if self.through_bridge.is_none() && known.is_none() => Refusal {
                     reason: format!("no rate through the bridge and none of two steps: {why}"),
                     ..no_number()
                 },
@@ -514,6 +530,9 @@ impl BridgeModel {
             first_step: steps[0].map(|(log, _)| log),
             first_step_is_limit: steps[0].is_some_and(|(_, from)| from.is_limit()),
             second_step: steps[1].map(|(log, _)| log),
+            second_unknown: steps[1]
+                .is_none()
+                .then_some("it has no path and no crossing"),
             errors: BridgeErrors {
                 numerical: Some(0.0),
                 ..BridgeErrors::default()
@@ -521,7 +540,9 @@ impl BridgeModel {
             left: f64::NEG_INFINITY,
             has_path: false,
             reasons: Vec::new(),
-            notes: (steps[0].and_then(|(_, from)| from.note()).into_iter()).collect(),
+            notes: (steps[0].and_then(|(_, from)| from.note()).into_iter())
+                .chain(steps[1].and_then(|(_, from)| from.second_note()))
+                .collect(),
             above: ABOVE,
             gap: None,
             effective_coupling: None,
@@ -638,11 +659,16 @@ mod tests {
     }
 
     fn row_with(through_bridge: Option<f64>, first: Option<f64>, limit: bool) -> BridgeRecord {
-        let found = Mechanisms {
+        rates(through_bridge, first, limit).row(300.0, None, Instant::now())
+    }
+
+    fn rates(through_bridge: Option<f64>, first: Option<f64>, limit: bool) -> Mechanisms {
+        Mechanisms {
             through_bridge,
             first_step: first.map(|first| 10.0 + first),
             first_step_is_limit: limit,
             second_step: Some(30.0),
+            second_unknown: None,
             errors: BridgeErrors {
                 numerical: Some(0.01),
                 ..BridgeErrors::default()
@@ -655,8 +681,47 @@ mod tests {
             gap: Some(-0.01),
             effective_coupling: None,
             mean_time: None,
+        }
+    }
+
+    #[test]
+    fn two_steps_have_no_rate_without_the_second_one() {
+        let without = |through: Option<f64>, first: f64, second: Option<f64>| {
+            let mut found = rates(through, Some(first), false);
+            found.second_step = second;
+            found.second_unknown = Some("its path ends");
+            found.row(300.0, None, Instant::now())
         };
-        found.row(300.0, None, Instant::now())
+        for (first, status, second, text) in [
+            (-10.0, "ok", Some(1.0), "at most first_step_rate_per_s"),
+            (2.0, "approximate", Some(1.0), "a rough value of it"),
+            (2.0, "approximate", None, "the first step in place of both"),
+        ] {
+            let row = without(Some(10.0), first, second);
+            assert_eq!((row.status, row.two_step_rate_per_s), (status, None));
+            assert!(row.first_step_rate_per_s.is_some() && row.ln_rate_range.is_some());
+            let warning = row.warning.unwrap();
+            for text in ["is not known: its path ends", text] {
+                assert!(warning.contains(text), "{warning}");
+            }
+            assert_eq!(warning.contains("rate_per_s has"), status != "ok");
+        }
+        // Without a rate through the bridge there is nothing left.
+        let row = without(None, 2.0, Some(1.0));
+        assert_eq!((row.status, row.rate_per_s), ("refused", None));
+        assert!(row.first_step_rate_per_s.is_some());
+        assert!(row.refusal.unwrap().reason.contains("its path ends"));
+    }
+
+    #[test]
+    fn an_upper_limit_of_the_first_step_is_one_of_both() {
+        for limit in [true, false] {
+            let row = row(Some(-10.0), limit);
+            assert!(row.two_step_rate_per_s.is_some());
+            let warning = row.warning.unwrap();
+            let text = "two_step_rate_per_s is an upper limit too";
+            assert_eq!(warning.contains(text), limit, "{warning}");
+        }
     }
 
     #[test]

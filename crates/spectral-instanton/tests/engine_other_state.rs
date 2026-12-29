@@ -168,7 +168,7 @@ fn noise_in_the_products_names_the_two_settings_of_an_engine() {
 }
 
 /// The second measurement of the products gives only their error. When the engine fails there,
-/// the row keeps its rate, says what failed and has no error bar.
+/// the row keeps its rate, is uncertain, says what failed and has no error bar.
 #[test]
 fn a_failure_while_the_error_is_measured_leaves_the_rate() {
     let row = |name: &str, wrong: &str| {
@@ -190,7 +190,7 @@ fn a_failure_while_the_error_is_measured_leaves_the_rate() {
             assert!(number(bar, "total") > 0.0, "{at}: {bar}");
             continue;
         };
-        assert_eq!(failed["status"], "ok", "{at}");
+        assert_eq!(failed["status"], "uncertain", "{at}");
         assert_eq!(failed["ln_kappa"], clean["ln_kappa"], "{at}");
         assert!(bar["total"].is_null() && bar["products"].is_null(), "{bar}");
         assert!(bar["target_met"].is_null(), "{bar}");

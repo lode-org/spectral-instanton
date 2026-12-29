@@ -49,6 +49,7 @@ const OTHER_PRODUCT_STEPS: [f64; 3] = [0.9, 1.1, 0.5];
 const LARGEST_STEP_CHANGE: f64 = 0.05;
 
 mod anharmonic;
+mod coupling;
 mod crossover;
 mod rate_constant;
 mod reactant_level;
@@ -72,6 +73,7 @@ pub use rate_constant::{
     RowRateConstants, SpeciesSummary,
 };
 pub use reactant_level::{LevelBar, LevelSummary};
+pub use coupling::CouplingSummary;
 pub use resonance::ResonanceSummary;
 pub use saddle::StationaryPoint;
 use remedy::{Remedies, JUMPING_ERROR, START_AGAIN, STEP_TOO_LONG, THE_DETERMINANT_NEEDS};
@@ -496,6 +498,10 @@ pub struct RateRecord {
     /// degenerate bend.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resonance: Option<ResonanceSummary>,
+    /// What the motion along the path and across it do to each other. `None` where
+    /// the recommended rate is not the plain one, or `resonance` has a rate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_coupling: Option<CouplingSummary>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1252,11 +1258,12 @@ impl TotalEvaluations {
         let estimate = (row.bend_estimate.as_ref()).map(|estimate| estimate.evaluations);
         let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
         let resonance = (row.resonance.as_ref()).map(|check| check.evaluations);
+        let coupling = (row.path_coupling.as_ref()).map(|coupling| coupling.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
                 (uniform.into_iter().chain(estimate))
-                    .chain(straightening.into_iter().chain(resonance))
+                    .chain(straightening.into_iter().chain(resonance).chain(coupling))
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1531,6 +1538,7 @@ fn run_surface(
                         internal_rotation: None,
                         anharmonic: None,
                         resonance: None,
+                        path_coupling: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
@@ -2394,6 +2402,7 @@ fn run_generic_monitored<P: Pes + Send>(
     }
     reactant_level::name_unknown_side(config, known.is_some(), &mut report.results);
     resonance::charge(report);
+    coupling::charge(report);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
             monitor(pes).failure
@@ -2559,6 +2568,7 @@ fn run_rows<P: Pes>(
     let mut limited: Vec<Option<NoisyForces>> = Vec::new();
     let mut lost_to_noise = Vec::new();
     let mut orbits = Vec::new();
+    let mut coupled = Vec::new();
     let mut straight = Vec::new();
     // `execute` asked for the energy at the saddle before this loop. The first
     // accepted row of the uniform route counts it.
@@ -3156,7 +3166,9 @@ fn run_rows<P: Pes>(
             }
         }
         // A row that a soft mode was integrated for has another orbit.
-        orbits.push(solved.filter(|_| record.formula == Some(RateFormula::Gaussian)));
+        let plain = record.formula == Some(RateFormula::Gaussian);
+        coupled.push(orbit.filter(|_| plain && command == WorkflowCommand::Rate));
+        orbits.push(solved.filter(|_| plain));
         limited.push(noisy);
         orbit_limit.push(too_noisy_for);
         report.results.push(record);
@@ -3263,6 +3275,7 @@ fn run_rows<P: Pes>(
         }
     }
     resonance::check(config, pes, &system, report, &mut monitor);
+    coupling::measure(config, pes, &system, &coupled, report, &mut monitor);
     let coordinates = geometry.coordinates_bohr.len();
     for row in &mut report.results {
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
@@ -3753,6 +3766,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         internal_rotation: None,
         anharmonic: None,
         resonance: None,
+        path_coupling: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
@@ -3782,6 +3796,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         internal_rotation: None,
         anharmonic: None,
         resonance: None,
+        path_coupling: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: refusal_reason(&error),
@@ -7952,6 +7967,7 @@ mod tests {
             internal_rotation: None,
             anharmonic: None,
             resonance: None,
+            path_coupling: None,
             refusal: None,
             recommended: None,
             unsettled: None,
@@ -8627,6 +8643,7 @@ mod tests {
             internal_rotation: Some(RotationSummary::default()),
             anharmonic: None,
             resonance: None,
+            path_coupling: None,
             refusal,
             recommended: None,
             unsettled: None,

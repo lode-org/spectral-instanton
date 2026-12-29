@@ -27,6 +27,10 @@
 //! V‴(g,b,c) = −V″(Lb,c) − V″(b,Lc),
 //! V⁗(g,b,c,d) = −V‴(Lb,c,d) − V‴(b,Lc,d) − V‴(b,c,Ld).
 //! ```
+//!
+//! The change of the Hessian along the path is the third derivatives with a leg
+//! along it, and their change the fourth ones. [`PathDerivatives::coupling_only`]
+//! takes no others, so it asks the surface for the Hessians alone.
 
 use std::f64::consts::PI;
 
@@ -62,6 +66,9 @@ pub(crate) const REDRAWN: usize = 2;
 /// derivative has a peak as narrow as [`STEP`], which takes hundreds.
 const FEWEST: usize = 8;
 const MOST: usize = 1024;
+/// The same for [`PathDerivatives::coupling_only`]. A second derivative along the
+/// path is not known better with more times where the Hessians have noise.
+const MOST_OF_COUPLING: usize = 128;
 
 /// Third derivatives and `V⁗(s,s,t,u)` at one time.
 struct Orders {
@@ -100,6 +107,81 @@ struct Time {
     higher: Option<Higher>,
 }
 
+/// Derivatives by `cos φ` of values at `n` equal steps of `φ` from 0 to `π`, row by
+/// row. They are those of the polynomial through the values.
+fn slopes_in_cosine(n: usize) -> Vec<f64> {
+    let last = n - 1;
+    let u: Vec<f64> = (0..n)
+        .map(|j| (PI * j as f64 / last as f64).cos())
+        .collect();
+    let weight = |j: usize| {
+        let end = if j == 0 || j == last { 2.0 } else { 1.0 };
+        if j % 2 == 0 {
+            end
+        } else {
+            -end
+        }
+    };
+    let mut out = vec![0.0; n * n];
+    for i in 0..n {
+        for j in (0..n).filter(|&j| j != i) {
+            let slope = weight(i) / weight(j) / (u[i] - u[j]);
+            out[i * n + j] = slope;
+            out[i * n + i] -= slope;
+        }
+    }
+    out
+}
+
+/// The symmetric third derivatives whose contraction with the unit vector `e` is
+/// `slope`, and that vanish on three vectors across `e`.
+fn with_a_leg_along(e: &[f64], slope: &[f64]) -> Vec<f64> {
+    let d = e.len();
+    let once = combine(slope, d, e, 1);
+    let twice = dot(e, &once);
+    let mut out = Vec::with_capacity(d * d * d);
+    for a in 0..d {
+        for b in 0..d {
+            for c in 0..d {
+                out.push(
+                    e[a] * slope[b * d + c] + e[b] * slope[a * d + c] + e[c] * slope[a * d + b]
+                        - e[a] * e[b] * once[c]
+                        - e[a] * e[c] * once[b]
+                        - e[b] * e[c] * once[a]
+                        + e[a] * e[b] * e[c] * twice,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// `T(a,b,·)`.
+fn contracted(third: &[f64], a: &[f64], b: &[f64]) -> Vec<f64> {
+    let d = a.len();
+    let mut out = vec![0.0; d];
+    for (a, slab) in a.iter().zip(third.chunks_exact(d * d)) {
+        for (b, row) in b.iter().zip(slab.chunks_exact(d)) {
+            out.iter_mut().zip(row).for_each(|(o, v)| *o += a * b * v);
+        }
+    }
+    out
+}
+
+/// `V⁗(v,v,v,·)` of the symmetric fourth derivatives whose contraction with the
+/// unit vector `e` is `slope`, and that vanish on four vectors across `e`.
+fn quartic_along(e: &[f64], slope: &[f64], v: &[f64]) -> Vec<f64> {
+    let on = dot(e, v);
+    let none = contracted(slope, v, v);
+    let one = contracted(slope, e, v);
+    let two = contracted(slope, e, e);
+    let along = dot(&none, v) - 3.0 * on * dot(&one, v) + 3.0 * on * on * dot(&two, v)
+        - on.powi(3) * dot(&two, e);
+    (0..e.len())
+        .map(|k| 3.0 * on * none[k] - 3.0 * on * on * one[k] + on.powi(3) * two[k] + e[k] * along)
+        .collect()
+}
+
 /// `V‴(v,v,·)` and `V⁗(v,v,v,·)`.
 struct Tower {
     cubic: Vec<f64>,
@@ -112,6 +194,7 @@ pub(crate) struct PathDerivatives<'m> {
     root: Vec<f64>,
     steps: usize,
     times: Vec<Time>,
+    coupling_only: bool,
 }
 
 impl<'m> PathDerivatives<'m> {
@@ -129,6 +212,7 @@ impl<'m> PathDerivatives<'m> {
                 hessian: Vec::new(),
                 higher: None,
             }],
+            coupling_only: false,
         }
     }
 
@@ -150,9 +234,22 @@ impl<'m> PathDerivatives<'m> {
             root,
             steps: FEWEST,
             times: Vec::new(),
+            coupling_only: false,
         };
         out.fill();
         out
+    }
+
+    /// Leave out the third and fourth derivatives that have no leg along the path.
+    pub(crate) fn coupling_only(self) -> Self {
+        Self {
+            coupling_only: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn has_coupling_only(&self) -> bool {
+        self.coupling_only
     }
 
     /// Mass-weighted positions of the distinct beads of a ring on the path.
@@ -229,7 +326,12 @@ impl<'m> PathDerivatives<'m> {
 
     /// Halve the steps. `false` where they are the finest.
     pub(crate) fn refine(&mut self) -> bool {
-        if matches!(self.source, Source::Rest) || 2 * self.steps > MOST {
+        let most = if self.coupling_only {
+            MOST_OF_COUPLING
+        } else {
+            MOST
+        };
+        if matches!(self.source, Source::Rest) || 2 * self.steps > most {
             return false;
         }
         self.steps *= 2;
@@ -323,6 +425,9 @@ impl<'m> PathDerivatives<'m> {
         own: &[Vec<f64>],
     ) -> Result<(), SiError> {
         self.hessians(ring)?;
+        if self.coupling_only {
+            return self.couple(own);
+        }
         let missing: Vec<usize> = (0..self.times.len())
             .filter(|&i| self.times[i].higher.is_none())
             .collect();
@@ -351,6 +456,63 @@ impl<'m> PathDerivatives<'m> {
                 orders,
                 noise,
             });
+        }
+        Ok(())
+    }
+
+    /// The derivatives with a leg along the path, from the Hessians. The path turns
+    /// back at both ends, so it and the Hessians are smooth in `cos φ`.
+    fn couple(&mut self, own: &[Vec<f64>]) -> Result<(), SiError> {
+        let (d, n) = (self.root.len(), self.times.len());
+        let slopes = slopes_in_cosine(n);
+        let change = |values: &[&[f64]], i: usize| -> Vec<f64> {
+            let mut out = vec![0.0; values[0].len()];
+            for (weight, values) in slopes[i * n..(i + 1) * n].iter().zip(values) {
+                (out.iter_mut().zip(*values)).for_each(|(o, v)| *o += weight * v);
+            }
+            out
+        };
+        let positions: Vec<&[f64]> = self.times.iter().map(|time| &time.y[..]).collect();
+        let hessians: Vec<&[f64]> = self.times.iter().map(|time| &time.hessian[..]).collect();
+        let mut speeds = Vec::with_capacity(n);
+        let mut tangents = Vec::with_capacity(n);
+        let mut thirds = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut tangent = change(&positions, i);
+            let speed = length(&tangent);
+            if speed == 0.0 {
+                return Err(SiError::runtime("the path has no direction at one time"));
+            }
+            tangent.iter_mut().for_each(|v| *v /= speed);
+            let mut slope = change(&hessians, i);
+            slope.iter_mut().for_each(|v| *v /= speed);
+            thirds.push(with_a_leg_along(&tangent, &slope));
+            tangents.push(tangent);
+            speeds.push(speed);
+        }
+        let views: Vec<&[f64]> = thirds.iter().map(|third| &third[..]).collect();
+        let mut found = Vec::with_capacity(n);
+        for (i, tangent) in tangents.iter().enumerate() {
+            let mut slope = change(&views, i);
+            slope.iter_mut().for_each(|v| *v /= speeds[i]);
+            let (basis, rigid, turns) = self.frame(&self.times[i].y, &own[i])?;
+            let towers: Vec<Tower> = (sums_of_pairs(&columns(&basis, d)).iter())
+                .map(|v| Tower {
+                    cubic: contracted(&thirds[i], v, v),
+                    quartic: quartic_along(tangent, &slope, v),
+                })
+                .collect();
+            let orders = self.orders(&self.times[i].hessian, &basis, &rigid, &turns, &towers);
+            found.push(Higher {
+                basis,
+                rigid,
+                turns,
+                orders: vec![orders],
+                noise: None,
+            });
+        }
+        for (time, higher) in self.times.iter_mut().zip(found) {
+            time.higher = Some(higher);
         }
         Ok(())
     }

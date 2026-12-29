@@ -12,8 +12,8 @@ use super::{
     WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::anharmonic::{
-    generators, noise_bar, path_sum, path_sum_with, Generator, Held, Path, PathSettings, PathSum,
-    NOISE_DRAWS,
+    coupling_sum, generators, noise_bar, path_sum, path_sum_with, Generator, Held, Path,
+    PathSettings, PathSum, NOISE_DRAWS,
 };
 use crate::path_derivatives::PathDerivatives;
 use crate::cbe::saddle_modes;
@@ -40,6 +40,8 @@ const LARGEST_NUMERICAL: f64 = 0.1;
 const COLDEST_RATIO: f64 = 0.6;
 /// Accepted change of the sum at the barrier top. The poles multiply it.
 const SADDLE_SETTLED: f64 = 2e-4;
+/// The same for the coupling along the path, of which only the bar of a rate is made.
+const COUPLING_SETTLED: f64 = 5e-3;
 /// Displacement in bohr off the line of a linear run that is still rounding.
 const OFF_LINE: f64 = 1e-6;
 
@@ -390,14 +392,14 @@ pub(super) fn of_path<P: Pes>(
 }
 
 /// What every sum of one system shares.
-struct Rigid {
+pub(super) struct Rigid {
     motions: Vec<Generator>,
     stiffest: f64,
     beta_c: f64,
 }
 
 impl Rigid {
-    fn of<P: Pes>(pes: &mut P, system: &ColdSystem<'_>) -> Result<Self, SiError> {
+    pub(super) fn of<P: Pes>(pes: &mut P, system: &ColdSystem<'_>) -> Result<Self, SiError> {
         let motion = crate::cold::system_motion(system)?;
         let modes = saddle_modes(pes, system.x_ts, system.masses, motion)?.values;
         let lowest = modes.iter().copied().fold(f64::INFINITY, f64::min);
@@ -408,6 +410,32 @@ impl Rigid {
                 .sqrt(),
             beta_c: 2.0 * std::f64::consts::PI / (-lowest).max(0.0).sqrt(),
         })
+    }
+
+    /// [`coupling_sum`] of an orbit. `None` where nothing lies across the path.
+    pub(super) fn coupling<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        orbit: &Orbit,
+    ) -> Result<Option<PathSum>, SiError> {
+        if system.masses.len() <= self.motions.len() + 1 {
+            return Ok(None);
+        }
+        coupling_sum(
+            pes,
+            system,
+            beta,
+            self.stiffest,
+            &self.motions,
+            orbit,
+            &PathSettings {
+                settled: COUPLING_SETTLED,
+                ..PathSettings::default()
+            },
+        )
+        .map(Some)
     }
 
     fn sum<P: Pes>(

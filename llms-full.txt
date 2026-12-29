@@ -2842,6 +2842,7 @@ It does not include:
 - A cold rate that is integrated from the reactant level up (=reactant_level=) takes the wave beside the barrier from one channel: the energy along the path plus the zero-point energy of the modes across it. It leaves out how these modes exchange energy with the motion along the path. A mode that loses more than a quarter of its frequency between two points of the path may turn free there, and the wave then follows it only in part. The value leaves the well out that its zero-point energy would dig, and the bar has what half and all of it would change, and 0.4 for how far such a mode is from harmonic on the barrier, of which the rate has only a part. That size comes from models of an atom and a rotor with an exact rate, where the rate was up to 0.31 too high at 60 and 40 K once the bend was integrated. The same rows are its only test. The limit of a quarter was chosen on models with a known rate. This was tested against exact rates on 24 one-dimensional barriers, 22 of them with wells, at 0.12 to 0.45 of the crossover temperature. All 144 rates were inside the bar. They were within 0.02 of the exact =ln κ= where the rate is an integral over the energies, and up to 0.05 too low where the change goes over to zero. The bar there is much wider, 0.15 to 0.42. On twelve models with a bend that turns free, treated as harmonic (=molecule = false=), the rate was 0.08 too low to 0.80 too high at 60 to 100 K, inside the bar of 0.26 to 1.18 in all 36 rows. At 60 K most of them were more than 0.2 too high, so take the bar there.
 - The bar of =rate_constant.plain_instanton= is this bar plus the distance of the plain rate from the recommended one. On H + CH4 the plain rate constant is 2.2 times the exact one at 300 K and 1.4 times at 250 K, inside its bar both times.
 - A rate that exists only as an integral over a soft bend or an internal rotation has no such bar. Its =stopping_bar.total= is the error of the integral.
+- On a path that bends, the plain rate is too low, and its bar has =path_coupling.bar= for that. This was tested against exact rates of 40 atoms in a curved valley, drawn after the rule was fixed, at 0.71, 0.56 and 0.43 of the crossover temperature. The exact rate converged in 97 of the 120 rows. All 97 were inside the bar, and without this part 4 were outside. The error was 0.02 to 0.07 in =ln κ=, at most nine tenths of the bar, and the bar was 0.055 in the middle in place of 0.047. The valleys have harmonic vibrations across the path. On a molecule their own anharmonicity adds an error that the bar leaves out. The bar of a recommended uniform rate has no such part. At 0.91 of the crossover temperature, where it is recommended, none of 92 rates of such models was outside the bar.
 - Below the crossover the plain rate can come closer to the exact one than the uniform rate does. On the Eckart barrier of opacity 12 at 0.8 times the crossover temperature it is off by 0.04 and the uniform rate by 0.19. Two errors of opposite sign cancel there, and nothing in a run shows this.
 
 * What the first-order anharmonic correction does not hold
@@ -3033,7 +3034,7 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - That step was tested on 18 models with an exact rate, by a rule that was fixed before any of these rates was known, from 150 to 60 K. It moved the rate by more than 0.05 in 67 rows. There the rate was up to 2.9 too high in =ln κ= without it and the bar missed the exact rate in 30 rows. With it the bar contained the exact rate in all 67, the error was 0.14 in the middle and at most 0.50. One bar failed the rule: it was 2.05 wider than the error, where 2.0 was allowed, on a straight path less than 20 K above the temperature where the orbit splits. The rule asked to keep the energies in the rate after such a failure and to widen the bar alone. The command leaves them out all the same, because the rate that has them misses its bar in those 30 rows.
 - Both models with a strongly curved path were inside the bar as well. On one known model with such a path and equal sides the rate from 120 K down is up to 0.56 too /low/ beside a bar of 0.24. That error comes from the curvature and not from the energies. The bar has a part for it now, see the next point.
 - *On a strongly curved path the rate can be too low.* Such a path gains much by cutting its corners, and the orbit does not find all of it. The command measures the gain $D$ against a rate that does not know the curvature, widens the bar and warns, see [[file:output.org][=resonance=]]. It does not correct the rate. The part was tested on 10 new models with an exact rate, by a rule that was fixed before any of these rates was known, from 150 to 60 K and up to a gain of 12. The exact rate was inside the bar in all 48 rows, and outside the bar without this part in 16. The bar was at most 1.5 wider than the error, which was the limit, but for one row: there the bar without this part was already 9 too wide, because a mode across the orbit is soft. On three of the models the exact rate did not settle in the cold, and those rows are not counted. Above a gain of 12 nothing is tested. H + CH4 on CBE has 7.5 at 100 K and 13.9 at 60 K.
-- All these models have harmonic vibrations across the path. On a real molecule the anharmonicity of the other vibrations can change the missing part. So the warning says that the rate can be too low, not that it is.
+- Where the states of the bend were not calculated, as with =bend_integral = false=, =path_coupling.bar= takes the place of this part. All these models have harmonic vibrations across the path. On a real molecule the anharmonicity of the other vibrations can change the missing part. So the warning says that the rate can be too low, not that it is.
 - At the bottom of a well next to the barrier the reactant may be bound, and then no energy has to be left out. This was not tested against an exact rate.
 
 * The rate integrated over an internal rotation
@@ -3395,6 +3396,14 @@ This leaves out how the determinant of the other modes changes along the bend, s
 with $\delta$ the change by the last channel. The recommended rate has none of the resonance and the rate over the channels all of it, so the distance holds what the orbit misses. The channels leave out the curvature of the path, which the distance then holds too. So it widens the bar and does not correct the rate.
 
 *A strongly curved path.* Without a resonance the distance $D = \ln\kappa - \ln\kappa_\mathrm{channels}$ is mostly what the orbit gains by cutting the corners of the path. Steepest descent takes too little of a large gain, so the bar gets $\min(0.02 D^2, 0.12 D)$ for a positive $D$. Both numbers come from models with an exact rate. The rate itself stays.
+
+*The bend of any other path.* Where the channels of the bend were not solved, the bar of the plain rate gets the first order in $\hbar$ of what the motion along the path and across it do to each other. That is the sum of =[anharmonic]=, but of the third and fourth derivatives it has only those with a leg along the path. With the unit vector $e$ along the path and the length $s$ on it these are
+
+\[
+V'''(e,a,b) = \frac{d}{ds} V''(a,b), \qquad V''''(e,a,b,c) = \frac{d}{ds} V'''(a,b,c) ,
+\]
+
+so Hessians on the path are enough. Everything purely across the path is taken as zero. On a straight path whose spring changes along it, this is the whole first order. On a strongly bent one it is most of it: the orbit cuts the corner, and what is harmonic across the valley is then not quite harmonic across the orbit.
 
 *The higher side of the barrier.* The path has two ends, and nothing reacts at an energy below the lowest level $E_0$ of the higher one. The orbits do not know this: a cold orbit can lie below $E_0$, and the rate over it is then too high. The recommended rate is therefore the integral over the energies from $E_0$ up. A rotation counts with the part $1 - I_\mathrm{saddle}/I_\mathrm{end}$ of its $k_B T / 2$, because its angular momentum stays and the rest of its energy never leaves the rotation.
 
@@ -3859,6 +3868,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =straightening= | object         | Only where one of the orbit and the saddle is straight and the other bent: how far the bend moves the plain rate. |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =resonance=     | object or null | Whether a resonance of the bend carries the rate. |
+| =path_coupling= | object         | Only where the plain rate is recommended: what the bend of the path adds to its bar. |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
 | =rate_constant= | object         | The rate constants of this row. See below.      |
@@ -3986,7 +3996,22 @@ The rate itself does not change. A row whose =recommended.bar= is null keeps non
 \min(0.02\,D^2,\; 0.12\,D) .
 \]
 
-It is zero where =ln_kappa= is the larger one. From 0.25 on the row has a =warning= that the path is strongly curved, and above $D = 12$ the warning says that this part is not tested. With =[anharmonic]= the same part is in =anharmonic.bar.next_order=, and =recommended.bar= has the larger one of it and =reactant_level.bar.first_order=. A row for which the states of the bend were not calculated says that nobody looked at the curvature. [[file:limitations.org][Limitations]] has the test.
+It is zero where =ln_kappa= is the larger one. From 0.25 on the row has a =warning= that the path is strongly curved, and above $D = 12$ the warning says that this part is not tested. With =[anharmonic]= the same part is in =anharmonic.bar.next_order=, and =recommended.bar= has the larger one of it and =reactant_level.bar.first_order=. A row for which the states of the bend were not calculated has [[*=path_coupling=][=path_coupling=]] in place of this part. Where that is missing too, the row says that nobody looked at the curvature. [[file:limitations.org][Limitations]] has the test.
+
+** =path_coupling=
+The plain rate takes the vibrations across the path as harmonic, with the frequencies that they have on it. Where the path bends or these frequencies change along it, the motion along the path and the one across it push each other, and the plain rate leaves that out. This object has the first order of it, and the bar of the recommended rate contains its size. The rate itself does not change.
+
+It is absent where another rate than the plain one is recommended, where =resonance.ln_kappa= is known, because =resonance.curvature= then takes its place, and on a path of one coordinate.
+
+| Field         | Meaning                                                                                                             |
+|---------------+---------------------------------------------------------------------------------------------------------------------|
+| =first_order= | Change of =ln κ= by it, with the first correction along the path in it. No rate contains it.                        |
+| =numerical=   | Numerical error of =first_order=.                                                                                   |
+| =bar=         | What it adds to =recommended.bar=, see below.                                                                       |
+| =evaluations= | Surface calls: only Hessians on the path. On model barriers they add about a tenth to the calls of the row.         |
+| =refusal=     | Why it is not known. The bar then leaves it out, and the text output says so.                                       |
+
+The bar has the first correction along the path twice already, as =uniform.bar.next_order=. So =bar= is the size of =first_order= and its =numerical= error, less half of =uniform.bar.next_order=, and never below zero. Where the bar also has =reactant_level.bar.first_order=, it gets only the larger one of the two. What the vibrations across the path do by themselves is not in it, see [[file:limitations.org][the limitations]].
 
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
@@ -4171,7 +4196,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 Where the plain rate was refused every field in this object is null.
 
 ** =total_evaluations=
-The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening=, =internal_rotation= and =resonance=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
+The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening=, =internal_rotation=, =resonance= and =path_coupling=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
 
 | Field                    | Meaning                                                                                                                                       |
 |--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|

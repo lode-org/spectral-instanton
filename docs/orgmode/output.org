@@ -99,6 +99,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =straightening= | object         | Only where one of the orbit and the saddle is straight and the other bent: how far the bend moves the plain rate. |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =resonance=     | object or null | Whether a resonance of the bend carries the rate. |
+| =path_coupling= | object         | Only where the plain rate is recommended: what the bend of the path adds to its bar. |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
 | =rate_constant= | object         | The rate constants of this row. See below.      |
@@ -226,7 +227,22 @@ The rate itself does not change. A row whose =recommended.bar= is null keeps non
 \min(0.02\,D^2,\; 0.12\,D) .
 \]
 
-It is zero where =ln_kappa= is the larger one. From 0.25 on the row has a =warning= that the path is strongly curved, and above $D = 12$ the warning says that this part is not tested. With =[anharmonic]= the same part is in =anharmonic.bar.next_order=, and =recommended.bar= has the larger one of it and =reactant_level.bar.first_order=. A row for which the states of the bend were not calculated says that nobody looked at the curvature. [[file:limitations.org][Limitations]] has the test.
+It is zero where =ln_kappa= is the larger one. From 0.25 on the row has a =warning= that the path is strongly curved, and above $D = 12$ the warning says that this part is not tested. With =[anharmonic]= the same part is in =anharmonic.bar.next_order=, and =recommended.bar= has the larger one of it and =reactant_level.bar.first_order=. A row for which the states of the bend were not calculated has [[*=path_coupling=][=path_coupling=]] in place of this part. Where that is missing too, the row says that nobody looked at the curvature. [[file:limitations.org][Limitations]] has the test.
+
+** =path_coupling=
+The plain rate takes the vibrations across the path as harmonic, with the frequencies that they have on it. Where the path bends or these frequencies change along it, the motion along the path and the one across it push each other, and the plain rate leaves that out. This object has the first order of it, and the bar of the recommended rate contains its size. The rate itself does not change.
+
+It is absent where another rate than the plain one is recommended, where =resonance.ln_kappa= is known, because =resonance.curvature= then takes its place, and on a path of one coordinate.
+
+| Field         | Meaning                                                                                                             |
+|---------------+---------------------------------------------------------------------------------------------------------------------|
+| =first_order= | Change of =ln κ= by it, with the first correction along the path in it. No rate contains it.                        |
+| =numerical=   | Numerical error of =first_order=.                                                                                   |
+| =bar=         | What it adds to =recommended.bar=, see below.                                                                       |
+| =evaluations= | Surface calls: only Hessians on the path. On model barriers they add about a tenth to the calls of the row.         |
+| =refusal=     | Why it is not known. The bar then leaves it out, and the text output says so.                                       |
+
+The bar has the first correction along the path twice already, as =uniform.bar.next_order=. So =bar= is the size of =first_order= and its =numerical= error, less half of =uniform.bar.next_order=, and never below zero. Where the bar also has =reactant_level.bar.first_order=, it gets only the larger one of the two. What the vibrations across the path do by themselves is not in it, see [[file:limitations.org][the limitations]].
 
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
@@ -411,7 +427,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 Where the plain rate was refused every field in this object is null.
 
 ** =total_evaluations=
-The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening=, =internal_rotation= and =resonance=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
+The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening=, =internal_rotation=, =resonance= and =path_coupling=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
 
 | Field                    | Meaning                                                                                                                                       |
 |--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|

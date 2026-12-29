@@ -279,6 +279,31 @@ pub(crate) fn path_sum<P: Pes>(
     )
 }
 
+/// The part of `Γ` of an orbit by the motion along it: of the third and fourth
+/// derivatives it has only those with a leg along the path. What the vibrations
+/// across the path have by themselves is not in it, and reactants have much the same
+/// of that. It has no `largest_mode` and no `push`, and takes no more than Hessians
+/// on the path.
+pub(crate) fn coupling_sum<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    stiffest: f64,
+    motions: &[Generator],
+    orbit: &Orbit,
+    settings: &PathSettings,
+) -> Result<PathSum, SiError> {
+    let root = system.masses.iter().map(|m| m.sqrt()).collect();
+    let mut along = PathDerivatives::along(orbit, root, motions).coupling_only();
+    let path = Path::Orbit {
+        orbit,
+        held: Held::Nothing,
+    };
+    path_sum_with(
+        pes, system, beta, stiffest, motions, &path, settings, &mut along,
+    )
+}
+
 /// [`path_sum`] with the derivatives in `along`, which takes those that are
 /// missing. At rest they are the same at every temperature.
 #[allow(clippy::too_many_arguments)]
@@ -341,7 +366,7 @@ pub(crate) fn path_sum_with<P: Pes>(
                 out.noise = ring.noise(along, now.total() + out.flux, |along| {
                     ring.frequency_shift(beta, along, &modes, REDRAWN)
                 })?;
-            } else {
+            } else if !along.has_coupling_only() {
                 // Every ring takes the same derivatives, so their noise is not in
                 // the change with the beads.
                 out.noise = ring.noise(along, now.total(), |_| Ok(0.0))?;
@@ -1426,7 +1451,7 @@ fn rigid_border(y: &[f64], d: usize, motions: &[Generator]) -> Result<(Vec<f64>,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::node_hessians::random_sign;
     use crate::path_derivatives::STEP;
@@ -1491,6 +1516,167 @@ mod tests {
                 *o += random_sign(&mut self.random, self.noise);
             }
             Ok(out)
+        }
+    }
+
+    /// One atom in a tube of constant bend, `V = U(s) + ½ k(s) (across)²`. The spring
+    /// is the only force across the path, and it is harmonic.
+    pub(crate) struct BentTube {
+        pub barrier: f64,
+        pub width: f64,
+        pub radius: f64,
+        pub spring: f64,
+        /// Relative change of the spring at the top.
+        pub swell: f64,
+    }
+
+    impl BentTube {
+        pub(crate) fn top(&self) -> [f64; 3] {
+            [self.radius, 0.0, 0.0]
+        }
+
+        /// The unit vectors out of the bend and along it, and what the derivatives of
+        /// the energy by `r`, `s` and `z` are made of.
+        fn at(&self, x: &[f64]) -> Place {
+            let r = x[0].hypot(x[1]);
+            let u = self.radius * x[1].atan2(x[0]) / self.width;
+            let top = u.cosh().powi(-2);
+            let across = [r - self.radius, x[2]];
+            let square = 0.5 * (across[0].powi(2) + across[1].powi(2));
+            let swell = self.spring * self.swell;
+            Place {
+                r,
+                turn: self.radius / r,
+                out: [x[0] / r, x[1] / r],
+                across,
+                spring: self.spring + swell * top,
+                change: -2.0 * swell * top * u.tanh() / self.width,
+                height: self.barrier * top + (self.spring + swell * top) * square,
+                slope: -2.0 * (self.barrier + swell * square) * top * u.tanh() / self.width,
+                bend: (self.barrier + swell * square) * top * (4.0 - 6.0 * top)
+                    / self.width.powi(2),
+            }
+        }
+    }
+
+    struct Place {
+        r: f64,
+        /// `∂s` over the step along the bend.
+        turn: f64,
+        out: [f64; 2],
+        across: [f64; 2],
+        spring: f64,
+        /// Of the spring with `s`.
+        change: f64,
+        height: f64,
+        slope: f64,
+        bend: f64,
+    }
+
+    impl Place {
+        fn split(&self, v: &[f64]) -> [f64; 3] {
+            let [c, s] = self.out;
+            [c * v[0] + s * v[1], c * v[1] - s * v[0], v[2]]
+        }
+
+        fn joined(&self, [out, along, up]: [f64; 3]) -> Vec<f64> {
+            let [c, s] = self.out;
+            vec![c * out - s * along, s * out + c * along, up]
+        }
+    }
+
+    impl Pes for BentTube {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, _: u8) -> PesDeriv {
+            let places: Vec<Place> = xs.chunks_exact(d).map(|x| self.at(x)).collect();
+            let gradient = |p: &Place| {
+                let [out, up] = p.across.map(|q| p.spring * q);
+                p.joined([out, p.slope * p.turn, up])
+            };
+            PesDeriv {
+                energy: places.iter().map(|p| p.height).collect(),
+                gradient: Some(places.iter().flat_map(gradient).collect()),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let p = self.at(x);
+            let [out, along, up] = p.split(v);
+            let mixed = p.turn * (p.change * p.across[0] - p.slope / p.r);
+            let lifted = p.turn * p.change * p.across[1];
+            let own = p.bend * p.turn.powi(2) + p.spring * p.across[0] / p.r;
+            Ok(DirectionalProduct {
+                value: p.joined([
+                    p.spring * out + mixed * along,
+                    mixed * out + own * along + lifted * up,
+                    lifted * along + p.spring * up,
+                ]),
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 64,
+                scale: 1.0,
+            })
+        }
+    }
+
+    pub(crate) fn orbit_of<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+    ) -> (f64, Orbit) {
+        let mut orbit = None;
+        let rate = crate::cold::cold_ln_kappa_with_orbit(
+            pes,
+            system,
+            beta,
+            crate::ColdOptions::default(),
+            |coeff, k_count, map| {
+                orbit = Some(Orbit::new(coeff, k_count, map));
+                Ok(())
+            },
+        )
+        .expect("rate");
+        (rate.log_kappa, orbit.expect("orbit"))
+    }
+
+    /// The tube is as good as straight, and its spring changes along it. Nothing
+    /// across the path is anharmonic by itself, so the part with a leg along the path
+    /// is all of `Γ`.
+    #[test]
+    fn the_hessians_along_a_straight_tube_give_its_whole_first_order() {
+        let mut tube = BentTube {
+            barrier: 0.02,
+            width: 0.9,
+            radius: 1e5,
+            spring: 0.05,
+            swell: 0.6,
+        };
+        let masses = [20.0 * 1822.888_486_209; 3];
+        let x_ts = tube.top();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: tube.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let stiffest = (tube.spring * 1.6 / masses[0]).sqrt();
+        let settings = PathSettings::default();
+        for kelvin in [42.0, 30.0] {
+            let beta = 1.0 / (crate::KB_DEFAULT * kelvin);
+            let orbit = orbit_of(&mut tube, &system, beta).1;
+            let path = Path::Orbit {
+                orbit: &orbit,
+                held: Held::Nothing,
+            };
+            let all = path_sum(&mut tube, &system, beta, stiffest, &[], &path, &settings)
+                .expect("the whole sum");
+            let part = coupling_sum(&mut tube, &system, beta, stiffest, &[], &orbit, &settings)
+                .expect("the part along the path");
+            println!("{kelvin} {} {}", all.gamma, part.gamma);
+            assert!((all.gamma - part.gamma).abs() < 2e-3);
+            assert!(part.gamma.abs() > 0.02);
+            assert!(4 * part.hvps < all.hvps);
         }
     }
 

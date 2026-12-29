@@ -99,7 +99,10 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         let unchecked = (row.resonance.as_ref())
             .and_then(|check| check.refusal.as_ref())
             .map(|reason| format!("not checked for a resonance of the bend: {reason}"));
-        for text in warning.into_iter().chain(unchecked) {
+        let uncoupled = (row.path_coupling.as_ref())
+            .and_then(|coupling| coupling.refusal.as_ref())
+            .map(|reason| format!("the bar leaves out what the bend of the path does: {reason}"));
+        for text in warning.into_iter().chain(unchecked).chain(uncoupled) {
             match warnings.iter_mut().find(|(_, same)| *same == text) {
                 Some((kelvin, _)) => *kelvin += &format!(", {}", row.temperature_k),
                 None => warnings.push((row.temperature_k.to_string(), text)),

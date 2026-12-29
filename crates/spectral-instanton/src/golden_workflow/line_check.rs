@@ -27,7 +27,7 @@ const SAMPLES: usize = 2_000;
 const STEP: f64 = 0.02;
 /// Largest term of a state at the hop, by the largest of all, that is left out as a rounding error
 /// of the direction of the line.
-const ROUNDING: f64 = 1e-12;
+pub(super) const ROUNDING: f64 = 1e-12;
 /// The check takes these parts of the thermal time, one after the other, until both rates on the
 /// line are known. The exact rate of deep tunnelling is lost in rounding errors, and in the cold
 /// the ratio hardly changes with the temperature.

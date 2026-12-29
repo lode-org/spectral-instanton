@@ -63,6 +63,7 @@ static const surface surfaces[] = {
     {"any-size", 0, {0}},    {"no-charge", 1, {1}},   {"turn", 4, {1, 6, 8, 1}},
     {"free-pair", 2, {1, 1}}, {"three-states", 2, {0, 1}},
     {"tight-bend", 3, {6, 8, 16}}, {"wide-bend", 3, {6, 8, 16}},
+    {"two-wells", 3, {6, 8, 16}},
     {"softens", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
@@ -94,7 +95,7 @@ static int turns(const surface *s)
  * second bond is longer than at rest by about half its thermal width at 600 K. */
 static int bends(const surface *s)
 {
-    return is(s, "tight-bend") || is(s, "wide-bend") || is(s, "short-bend");
+    return is(s, "tight-bend") || is(s, "wide-bend") || is(s, "short-bend") || is(s, "two-wells");
 }
 
 /* The force on the first of two atoms on a spring that nothing else holds. */
@@ -152,10 +153,11 @@ static double complex apart(const double complex *x, int i, int j);
 #ifdef LATER_VERSION
 /* The states of "three-states" along the first bond, and in both the same second bond and the
  * same energy of the bend. With u = 1 - cos(angle) it is 0.003 u and a wall of u^2, so both
- * surfaces have the same harmonic bend. The last value is the coupling. */
+ * surfaces have the same harmonic bend. The product of "two-wells" is a second spring in place
+ * of the line, and its bend is stiff. The last value is the coupling. */
 static void bend_energies(const surface *s, const double complex *x, double complex *values)
 {
-    double wall = is(s, "wide-bend") ? 0.02 : 0.08;
+    double wall = is(s, "wide-bend") || is(s, "two-wells") ? 0.02 : 0.08;
     double complex a = apart(x, 0, 1), b = apart(x, 1, 2), dot = 0.0;
     for (int k = 0; k < 3; ++k) {
         dot += (x[3 + k] - x[k]) * (x[6 + k] - x[3 + k]);
@@ -164,6 +166,10 @@ static void bend_energies(const surface *s, const double complex *x, double comp
     double complex both = 0.2 * (b - 2.0) * (b - 2.0) + 0.003 * u + wall * u * u;
     values[0] = 0.17 * s1 * s1 + both;
     values[1] = 0.0575 - 0.06 * s1 + both;
+    if (is(s, "two-wells")) {
+        values[0] += 0.06 * u;
+        values[1] = 0.019 + 0.17 * (s1 - 0.7) * (s1 - 0.7) + both + 0.06 * u;
+    }
     values[2] = 2e-4 * (1.0 + u);
 }
 
@@ -181,6 +187,9 @@ static int evaluate_bend(const surface *s, const double *x, double *states, doub
     states[0] = creal(values[0]);
     states[1] = creal(values[1]);
     coupling[0] = creal(values[2]);
+    if (!states_gradient) {
+        return SUCCESS;
+    }
     for (int i = 0; i < 9; ++i) {
         z[i] = x[i] + 1e-30 * I;
         bend_energies(s, z, values);
@@ -241,12 +250,10 @@ int potlibc_get_diabatic_state_count(const surface *s, size_t *states)
 
 /* States of the distance r of two atoms. The first is a spring at rest at 2.5 bohr, the third
  * falls along a line, and their coupling grows with r. The second is far above both. */
-int potlibc_evaluate_diabatic_states(const surface *s, size_t count, const double *x, double *states,
-                                     double *coupling, double *states_gradient,
-                                     double *coupling_gradient)
+static int evaluate_states(const surface *s, const double *x, double *states, double *coupling,
+                           double *states_gradient, double *coupling_gradient)
 {
     double r = 0.0;
-    (void)count;
     if (bends(s)) {
         return evaluate_bend(s, x, states, coupling, states_gradient, coupling_gradient);
     }
@@ -262,12 +269,31 @@ int potlibc_evaluate_diabatic_states(const surface *s, size_t count, const doubl
     for (int i = 0; i < 3; ++i) {
         states[i] = energies[i];
         coupling[i] = couplings[i];
+        if (!states_gradient) {
+            continue;
+        }
         for (int k = 0; k < 3; ++k) {
             double along = (x[3 + k] - x[k]) / r;
             states_gradient[6 * i + k] = -slopes[i] * along;
             states_gradient[6 * i + 3 + k] = slopes[i] * along;
             coupling_gradient[6 * i + k] = -coupling_slopes[i] * along;
             coupling_gradient[6 * i + 3 + k] = coupling_slopes[i] * along;
+        }
+    }
+    return SUCCESS;
+}
+
+/* Several geometries are asked for without gradients only. */
+int potlibc_evaluate_diabatic_states(const surface *s, size_t count, const double *x, double *states,
+                                     double *coupling, double *states_gradient,
+                                     double *coupling_gradient)
+{
+    size_t d = 3 * s->atoms, n = bends(s) ? 2 : 3;
+    for (size_t k = 0; k < count; ++k) {
+        int status = evaluate_states(s, x + d * k, states + n * k, coupling + n * (n - 1) / 2 * k,
+                                     states_gradient, coupling_gradient);
+        if (status != SUCCESS) {
+            return status;
         }
     }
     return SUCCESS;

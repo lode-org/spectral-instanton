@@ -41,13 +41,14 @@ use std::f64::consts::PI;
 use rgsafemath_core::{ln_certified, tan_certified};
 
 use super::{
-    action_jacobian_with_curvatures, crossover, dealias_m, dense_order, dot, native_cosines, norm2,
-    null_direction, opening_map, sector_det, system_motion, system_rotor_for, BorderedSolver,
-    ColdGridMap, ColdOptions, ColdPreconditioner, ColdRate, FoundOrbit, HillHessian, KrylovTrace,
-    Linear, Local, Machine, Point, RateControls, RotorModel, SaddleModes, DEPENDENT_GENERATORS,
+    action_jacobian_with_curvatures, crossover, dealias_m, dense_order, dot, native_cosines, noise,
+    norm2, null_direction, opening_map, sector_det, system_motion, system_rotor_for,
+    BorderedSolver, ColdGridMap, ColdOptions, ColdPreconditioner, ColdRate, FoundOrbit,
+    HillHessian, KrylovTrace, Linear, Local, Machine, Point, RateControls, RotorModel, SaddleModes,
+    DEPENDENT_GENERATORS,
 };
 use crate::bend::is_pair;
-use crate::carried::NodalCurvature;
+use crate::carried::{NodalCurvature, NOISE_MARGIN};
 use crate::chirp::{self, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
 use crate::error::SiError;
@@ -562,10 +563,29 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         Variation::of(self.machine, &self.local, self.point.k_count)
     }
 
+    /// Whether noise of the forces alone makes steps of this `length` on a path
+    /// with these `modes`. No step then leads closer to the stationary path. The
+    /// rate judges the orbit that starts here.
+    fn is_noise(&self, modes: &Modes, length: f64) -> Result<bool, SiError> {
+        if length > PASSING {
+            return Ok(false);
+        }
+        let noise = noise::of_the_residual(&self.local, self.machine.system.masses)?;
+        let give = norm2(
+            &modes
+                .values
+                .iter()
+                .map(|value| 1.0 / value)
+                .collect::<Vec<_>>(),
+        );
+        Ok(length <= NOISE_MARGIN * noise * give / self.unit)
+    }
+
     /// Goes with Newton steps to the stationary path next to this one, until a
-    /// step is shorter than `shortest`. With `held` the path does not move along
-    /// that direction, and the force along it stays. Steps that do not contract
-    /// are refused: they would lead to some other path.
+    /// step is shorter than `shortest` or [no more than noise](Self::is_noise).
+    /// With `held` the path does not move along that direction, and the force
+    /// along it stays. Steps that do not contract are refused: they would lead to
+    /// some other path.
     fn correct(&mut self, shortest: f64, held: Option<&[f64]>) -> Result<Modes, SiError> {
         let mut measured = false;
         for _ in 0..STEPS {
@@ -597,6 +617,9 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
                     measured = false;
                     continue;
                 }
+            }
+            if self.is_noise(&modes, length)? {
+                return Ok(modes);
             }
             if measured {
                 break;

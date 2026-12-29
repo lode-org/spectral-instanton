@@ -12,6 +12,7 @@ use std::time::Instant;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::Serialize;
 
+use super::bound_to_bound::{BoundToBound, LevelAverage};
 use super::bound_to_free::{BoundToFree, ExactRate};
 use super::correlation::Correlation;
 use super::harmonic_orders::{harmonic_orders, HarmonicOrders};
@@ -50,9 +51,11 @@ const COUPLING_CHANGE: f64 = 0.5;
 /// 2.2 times the exact rate, and those that had more than 1.2 were 0.54 to 0.77 times it.
 const STEEPEST_DESCENT: RangeInclusive<f64> = 0.9..=1.2;
 
-/// Factor to the exact rate on the line, in either direction, above which an inverted rate is not
-/// `ok`. It is smaller than [`WRONG`], since coupled coordinates add an error of their own.
+/// Factor to the exact rate on the line, in either direction, above which a rate is not `ok`. It is smaller than [`WRONG`], since coupled coordinates add an error of their own.
 const WRONG_ON_LINE: f64 = 1.35;
+/// Height of a hop above the bottom of the well, in quanta, from which on steepest descent holds in
+/// the normal regime.
+const HIGH_CROSSING: f64 = 1.0;
 /// Factor to the exact rate, in either direction, above which an inverted rate is refused.
 const USELESS_RATE: f64 = 100.0;
 
@@ -136,8 +139,8 @@ pub struct PathRecord {
     /// branch point of the flux correlation function.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_point: Option<BranchRecord>,
-    /// For an inverted path in more than one coordinate: the instanton rate over the exact rate
-    /// on the straight line from the minimum of the reactant to the hop.
+    /// The instanton rate over the exact rate on the straight line from the minimum of the reactant
+    /// to the hop, where the check of the row needs it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instanton_over_exact_on_line: Option<f64>,
     pub refusal: Option<Refusal>,
@@ -1020,6 +1023,16 @@ impl Diabatic {
             true => error.map(|error| error.max(missed.unwrap_or(0.0))),
             false => error,
         };
+        // The integral over real time has an error bar of its own, and all crossings of its well.
+        let checked = match (found, &exact) {
+            (Some(total), Err(_)) => self.check(&paths, counts, total, correction, beta),
+            _ => PathCheck::default(),
+        };
+        // With several wells the bar is no longer that of one path.
+        let several = from_time || !self.other_minima.is_empty();
+        let to_levels = checked.levels.as_ref().filter(|_| several);
+        let to_levels = to_levels.map_or(0.0, |(_, log_ratio)| log_ratio.abs());
+        let error = error.map(|error| error.max(to_levels));
         let wide = error
             .filter(|error| from_time && *error > ln_certified(APPROXIMATE))
             .map(|error| {
@@ -1086,11 +1099,6 @@ impl Diabatic {
             };
             far_from_exact(rate, log_ratio)
         });
-        // The integral over real time has an error bar of its own, and all crossings of its well.
-        let checked = match (found, &exact) {
-            (Some(total), Err(_)) => self.inverted_check(&paths, counts, total, beta),
-            _ => InvertedCheck::default(),
-        };
         let known = log_ratio.is_some_and(|log_ratio| within(WRONG, log_ratio));
         let closed = (is_inverted || from_time) && !known;
         let closed = closed.then(|| self.closed_product(beta)).flatten();
@@ -1181,6 +1189,7 @@ impl Diabatic {
             },
             reach: None,
             state_sum: None,
+            level_average: checked.levels.map(|(levels, _)| levels),
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         match refuses.filter(|_| found.is_some()) {
@@ -1199,7 +1208,9 @@ impl Diabatic {
     /// `ln` of the rate over the exact one, when both states are quadratic and the coupling does
     /// not change. The integral of the correlation function over the time is then known in any
     /// number of coordinates.
-    fn log_ratio_of_quadratic_states(&self, total: &Total, beta: f64) -> Option<f64> {
+    ///
+    /// With `once` there is no ratio when the function comes back before it has died out.
+    fn log_ratio_of_quadratic_states(&self, total: &Total, once: bool, beta: f64) -> Option<f64> {
         if !self.is_harmonic() {
             return None;
         }
@@ -1212,37 +1223,111 @@ impl Diabatic {
         let scaled = [scaled(&self.states[0])?, scaled(&self.states[1])?];
         let surfaces = scaled.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
         let correlation = Correlation::new(surfaces, beta).ok()?;
+        if once && !correlation.passes_once() {
+            return None;
+        }
         let coupling = ln_certified(self.coupling.energy(&self.minimum).abs());
         let exact = correlation.log_first_pass()? + 2.0 * coupling;
         Some(total.log + total.log_partition - exact)
     }
 
-    /// Compares the inverted paths with the exact rate of quadratic states, or each of them with
-    /// the exact rate on a line, see [`Line`]. Only the paths that `counts` holds for are in the
-    /// rate.
-    fn inverted_check(
+    /// The rate over the average over the levels of a product that is bound in one coordinate.
+    fn level_average(&self, log_rate: f64, beta: f64) -> Result<LevelAverage, SiError> {
+        let [mass] = self.masses.as_slice() else {
+            return Err(SiError::value(
+                "the levels of both states are known for one coordinate only",
+            ));
+        };
+        let minima: Vec<f64> = self.minima().map(|x| x[0]).collect();
+        let energy = |x: &Vec<f64>| self.states[0].energy(x);
+        let first = self.minima().zip(&self.frequencies);
+        let first = first.map(|(x, own)| energy(x) + own.iter().copied().fold(0.0, f64::max));
+        BoundToBound {
+            reactant: &self.states[0],
+            product: &self.states[1],
+            coupling: &self.coupling,
+            mass: *mass,
+            minima: [
+                minima.iter().copied().fold(f64::INFINITY, f64::min),
+                minima.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            ],
+            highest: self
+                .crossings
+                .iter()
+                .map(energy)
+                .chain(first)
+                .fold(f64::NEG_INFINITY, f64::max),
+        }
+        .compare(log_rate, beta)
+    }
+
+    /// Checks a rate that has no exact one beside it: with the levels of both states in one
+    /// coordinate, and with the paths where there are no such levels or a path is inverted.
+    /// `correction` is what the rate has on top of the `total`.
+    fn check(
         &self,
         paths: &[Found],
         counts: impl Fn(&Found) -> bool,
         total: &Total,
+        correction: f64,
         beta: f64,
-    ) -> InvertedCheck {
-        let solved = paths.iter().filter(|path| counts(path));
-        let solved = solved.filter_map(Found::solved);
-        let mut inverted = solved.filter(|path| !(0.0..=beta).contains(&path.orbit.tau()));
-        if inverted.next().is_none() {
-            return InvertedCheck::default();
+    ) -> PathCheck {
+        let levels = self.level_average(total.log + correction, beta).ok();
+        let settled = levels.as_ref().is_some_and(LevelAverage::is_settled);
+        let check = self.path_check(paths, counts, total, settled, beta);
+        let Some(levels) = levels else {
+            return check;
+        };
+        // Light atoms have few levels, and the average then changes with their width. What is far
+        // off at every width is wrong all the same.
+        let (log_ratio, far) = match settled {
+            true => (levels.farthest(), FAR_FROM_EXACT),
+            false => (levels.closest(), WRONG),
+        };
+        let warning = (!within(far, log_ratio)).then(|| levels.warning(log_ratio));
+        PathCheck {
+            good: check.good && within(WRONG, log_ratio),
+            warning: joined(check.warning.into_iter().chain(warning)),
+            levels: Some((levels, log_ratio)),
+            ..check
         }
-        if let Some(log_ratio) = self.log_ratio_of_quadratic_states(total, beta) {
-            return InvertedCheck {
+    }
+
+    /// Compares the paths with the exact rate of quadratic states, or each of them with the exact
+    /// rate on a line, see [`Line`]. Only the paths that `counts` holds for are in the rate, and
+    /// with `inverted_only` those of the normal regime are taken as exact.
+    fn path_check(
+        &self,
+        paths: &[Found],
+        counts: impl Fn(&Found) -> bool,
+        total: &Total,
+        inverted_only: bool,
+        beta: f64,
+    ) -> PathCheck {
+        let is_normal = |path: &LobattoGoldenRate| (0.0..=beta).contains(&path.orbit.tau());
+        let share = |path: &LobattoGoldenRate| {
+            exp_certified(path.log_rate_times_zr - total.log_partition - total.log)
+        };
+        let solved = paths.iter().filter(|path| counts(path) && !path.repeats);
+        let solved: Vec<_> = solved.filter_map(Found::solved).collect();
+        if solved.is_empty() {
+            return PathCheck::default();
+        }
+        let inverted = solved.iter().filter(|path| !is_normal(path));
+        let all_normal = inverted.map(|path| share(path)).sum::<f64>() <= SMALL_SHARE;
+        if all_normal && inverted_only {
+            return PathCheck::default();
+        }
+        if let Some(log_ratio) = self.log_ratio_of_quadratic_states(total, all_normal, beta) {
+            return PathCheck {
                 good: within(WRONG, log_ratio),
                 warning: far_from_exact("the instanton rate", log_ratio),
                 harmonic: Some(exp_certified(log_ratio)),
-                on_line: Vec::new(),
+                ..PathCheck::default()
             };
         }
-        if self.is_harmonic() {
-            return InvertedCheck {
+        if self.is_harmonic() && !all_normal {
+            return PathCheck {
                 good: false,
                 warning: Some(
                     "the rate is in the inverted regime, where it can be far from the exact one, \
@@ -1250,14 +1335,14 @@ impl Diabatic {
                      correlation function of the quadratic states has no integral over its first decay"
                         .to_string(),
                 ),
-                ..InvertedCheck::default()
+                ..PathCheck::default()
             };
         }
-        let mut check = InvertedCheck {
+        let mut check = PathCheck {
             on_line: vec![None; paths.len()],
-            ..InvertedCheck::default()
+            ..PathCheck::default()
         };
-        // The exact rate over the instanton rate, with the paths of the normal regime as exact.
+        // The exact rate over the instanton rate.
         let mut parts = Vec::with_capacity(paths.len() + 1);
         // What is left is the integral over real time of other wells.
         let mut rest = 1.0;
@@ -1266,27 +1351,38 @@ impl Diabatic {
             let Some(rate) = path.solved().filter(|_| counts(path) && !path.repeats) else {
                 continue;
             };
-            let share = exp_certified(rate.log_rate_times_zr - total.log_partition - total.log);
+            let share = share(rate);
             rest -= share;
-            if (0.0..=beta).contains(&rate.orbit.tau()) {
+            let normal = is_normal(rate);
+            if normal && inverted_only {
                 parts.push(share);
                 continue;
             }
-            let line = Line::new(self, self.minimum(path.well), rate.orbit.hop());
+            let hop = rate.orbit.hop();
+            let line = Line::new(self, self.minimum(path.well), hop);
+            let quanta = line.as_ref().map_or(0.0, Line::quanta_to_hop);
             match line.and_then(|line| line.log_ratio(beta)) {
                 Ok(log_ratio) => {
                     parts.push(share * exp_certified(-log_ratio));
                     check.on_line[place] = Some(exp_certified(log_ratio));
                 }
+                Err(_) if normal && quanta >= HIGH_CROSSING => parts.push(share),
                 Err(_) if unchecked + share <= SMALL_SHARE => {
                     unchecked += share;
                     parts.push(share);
                 }
                 Err(error) => {
+                    let whose = match normal {
+                        false => "the rate is in the inverted regime".to_string(),
+                        true => format!(
+                            "the path changes the state {quanta:.2} quanta above the bottom of the \
+                             well"
+                        ),
+                    };
                     check.good = false;
                     check.warning = Some(format!(
-                        "the rate is in the inverted regime, where it can be far from the exact \
-                         one, and the check on a line was not possible: {error}"
+                        "{whose}, where it can be far from the exact one, and the check on a line \
+                         was not possible: {error}"
                     ));
                     return check;
                 }
@@ -1296,10 +1392,14 @@ impl Diabatic {
         let log_ratio = -ln_certified(exact_sum_f64(&parts));
         check.good = within(WRONG_ON_LINE, log_ratio);
         check.warning = (!within(FAR_FROM_EXACT, log_ratio)).then(|| {
+            let ratio = exp_certified(log_ratio);
+            let start = match all_normal {
+                true => "",
+                false => "the rate is in the inverted regime, and ",
+            };
             format!(
-                "the rate is in the inverted regime, and on the straight line from the minimum of \
-                 the reactant to the hop the instanton rate is {:.2} times the exact one",
-                exp_certified(log_ratio)
+                "{start}on the straight line from the minimum of the reactant to the hop the \
+                 instanton rate is {ratio:.2} times the exact one"
             )
         });
         check
@@ -1387,23 +1487,26 @@ impl Diabatic {
     }
 }
 
-/// How far the inverted paths of a row can be trusted.
-struct InvertedCheck {
+/// How far the rate of a row without an exact one can be trusted.
+struct PathCheck {
     good: bool,
     warning: Option<String>,
     /// Rate over exact rate when the states are quadratic.
     harmonic: Option<f64>,
     /// Instanton rate over exact rate on the line of each path, where it was calculated.
     on_line: Vec<Option<f64>>,
+    /// The average over the levels of a bound product, and `ln` of the rate over it.
+    levels: Option<(LevelAverage, f64)>,
 }
 
-impl Default for InvertedCheck {
+impl Default for PathCheck {
     fn default() -> Self {
         Self {
             good: true,
             warning: None,
             harmonic: None,
             on_line: Vec::new(),
+            levels: None,
         }
     }
 }

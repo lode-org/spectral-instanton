@@ -12,6 +12,7 @@
 
 pub mod any_coupling;
 mod bond;
+mod bound_to_bound;
 mod bound_to_free;
 mod bridge;
 mod correlation;
@@ -58,6 +59,7 @@ use crate::workflow::{
 
 pub use crate::diabatic_states::bridged::BridgedStatesConfig;
 pub use crate::diabatic_states::StatesConfig;
+pub use bound_to_bound::LevelAverage;
 pub use bridge::{BridgeConfig, BridgeErrors, BridgeRecord, BridgeSummary, BridgeSurfaceConfig};
 use bridge::Bridged;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
@@ -744,6 +746,10 @@ pub struct GoldenRecord {
     /// Where it has a rate, that is the rate of the row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_sum: Option<StateSumRecord>,
+    /// For states in one coordinate whose product is bound, the rate over the average over its
+    /// levels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level_average: Option<LevelAverage>,
     pub wall_seconds: f64,
 }
 
@@ -1122,6 +1128,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         target_met: None,
         reach: None,
         state_sum: None,
+        level_average: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()

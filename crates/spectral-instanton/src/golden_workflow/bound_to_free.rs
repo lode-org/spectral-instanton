@@ -64,10 +64,10 @@ pub(super) struct ExactRate {
 }
 
 /// Points `first + i step`.
-struct Grid {
-    first: f64,
-    step: f64,
-    points: usize,
+pub(super) struct Grid {
+    pub first: f64,
+    pub step: f64,
+    pub points: usize,
 }
 
 impl BoundToFree<'_> {
@@ -199,26 +199,6 @@ impl BoundToFree<'_> {
         })
     }
 
-    /// Levels of the reactant, and its functions as the columns of a row-major matrix.
-    fn levels(&self, grid: &Grid) -> Result<(Vec<f64>, Vec<f64>), SiError> {
-        let n = grid.points;
-        let unit = 1.0 / (2.0 * self.mass * grid.step * grid.step);
-        let mut hamiltonian = vec![0.0; n * n];
-        for (i, row) in hamiltonian.chunks_exact_mut(n).enumerate() {
-            for (j, value) in row.iter_mut().enumerate() {
-                let apart = i.abs_diff(j);
-                *value = match apart {
-                    0 => unit * PI * PI / 3.0 + self.reactant.energy(&[grid.at(i)]),
-                    _ => {
-                        let sign = if apart % 2 == 0 { 2.0 } else { -2.0 };
-                        sign * unit / (apart * apart) as f64
-                    }
-                };
-            }
-        }
-        linalg::eigh(&hamiltonian, n)
-    }
-
     /// The product at `energy` on the points of the grid, normalized in energy.
     fn product_wave(&self, grid: &Grid, energy: f64, open: f64) -> Result<Vec<f64>, SiError> {
         let n = grid.points;
@@ -333,7 +313,7 @@ impl BoundToFree<'_> {
     ) -> Result<(ExactRate, f64), SiError> {
         let grid = self.grid(highest, finer)?;
         let n = grid.points;
-        let (levels, functions) = self.levels(&grid)?;
+        let (levels, functions) = levels(self.reactant, self.mass, &grid)?;
         let couplings: Vec<f64> = (0..n)
             .map(|i| self.coupling.energy(&[grid.at(i)]))
             .collect();
@@ -393,8 +373,32 @@ impl BoundToFree<'_> {
     }
 }
 
+/// Levels of a state, and its functions as the columns of a row-major matrix.
+pub(super) fn levels(
+    state: &Polynomial,
+    mass: f64,
+    grid: &Grid,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let n = grid.points;
+    let unit = 1.0 / (2.0 * mass * grid.step * grid.step);
+    let mut hamiltonian = vec![0.0; n * n];
+    for (i, row) in hamiltonian.chunks_exact_mut(n).enumerate() {
+        for (j, value) in row.iter_mut().enumerate() {
+            let apart = i.abs_diff(j);
+            *value = match apart {
+                0 => unit * PI * PI / 3.0 + state.energy(&[grid.at(i)]),
+                _ => {
+                    let sign = if apart % 2 == 0 { 2.0 } else { -2.0 };
+                    sign * unit / (apart * apart) as f64
+                }
+            };
+        }
+    }
+    linalg::eigh(&hamiltonian, n)
+}
+
 impl Grid {
-    fn at(&self, i: usize) -> f64 {
+    pub fn at(&self, i: usize) -> f64 {
         self.first + i as f64 * self.step
     }
 }

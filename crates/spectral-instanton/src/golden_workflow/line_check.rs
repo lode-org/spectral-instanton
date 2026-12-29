@@ -1,6 +1,7 @@
-//! Check of an inverted instanton in one coordinate.
+//! Check of an instanton in one coordinate.
 //!
-//! The leading order can be far too small or too large in the inverted regime. One reason is a
+//! Steepest descent fails where the hop is less than about one quantum above the bottom of the
+//! well. In the inverted regime the leading order can be far too small or too large too. One reason is a
 //! branch point of the correlation function between time zero and the instanton, another one is
 //! the interference of two complex hops. Neither shows in the path or in its fluctuations. In one
 //! coordinate the exact rate is known, so the check takes the states on the straight line from the
@@ -78,6 +79,13 @@ impl Line {
         states.other_minima = other_minima(&states.states[0], length);
         let model = Diabatic::of_states(states)?;
         Ok(Self { model, hop: length })
+    }
+
+    /// Energy of the hop above the bottom of the well, over that of a quantum on the line.
+    pub fn quanta_to_hop(&self) -> f64 {
+        let reactant = &self.model.states[0];
+        let [bottom, _, curvature] = reactant.along(0.0);
+        (reactant.energy(&[self.hop]) - bottom) / curvature.max(0.0).sqrt()
     }
 
     /// `ln` of the instanton rate over the exact rate on the line.

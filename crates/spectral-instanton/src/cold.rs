@@ -2801,6 +2801,9 @@ struct LastCorrection {
     size: f64,
     /// Estimated distance of the point from the orbit, in lengths of `step`.
     left: f64,
+    /// A step as long as this one to the other side, where noise makes the orbit
+    /// as likely to be there.
+    ahead: Option<Vec<f64>>,
 }
 
 impl LastCorrection {
@@ -2811,6 +2814,20 @@ impl LastCorrection {
             step,
             size,
             left: 1.0 / (1.0 - theta) + rel,
+            ahead: None,
+        }
+    }
+
+    /// Stands for the `distance` that rounding leaves, along a correction it made.
+    /// Taking it would only draw the rounding again, so it is twice as long and
+    /// `left` below one: `finish` measures with it and leaves the point.
+    fn rounding(correction: &[f64], size: f64, distance: f64) -> Self {
+        let length = 2.0 * distance / size;
+        Self {
+            step: correction.iter().map(|value| length * value).collect(),
+            size: 2.0 * distance,
+            left: 0.5,
+            ahead: None,
         }
     }
 
@@ -3293,6 +3310,11 @@ const WINDOW_CORRECTIONS: usize = 32;
 /// from a slope of one.
 const STALL_CORRECTIONS: usize = 8;
 
+/// The most targets at which corrections held by rounding still end a strict
+/// search. What they leave in `ln κ` is measured. Further away the point is
+/// refused by their size.
+const FLOOR_TARGETS: f64 = 10.0;
+
 const NOT_A_CONTRACTION: &str = "the converged fixed-beta residual is not a contraction";
 
 /// Why a fixed-β linear solve returned no correction.
@@ -3325,6 +3347,53 @@ struct CorrectionPair {
     trial_local: Local,
     newton: Vec<f64>,
     simplified: Vec<f64>,
+    /// The linear solves of `newton` and of `simplified`.
+    solves: [SolveRecord; 2],
+}
+
+/// What a [`NewtonIterate`] tells of its linear solve.
+#[derive(Debug, Clone, Copy)]
+struct SolveRecord {
+    krylov: KrylovTrace,
+    system_norm: f64,
+    solver: Option<KrylovSolver>,
+}
+
+impl SolveRecord {
+    /// The record of a fixed-β correction of length `size` that was taken in a
+    /// terminal stage and left the residual `after`. The corrector sets its
+    /// index and its trust radius.
+    fn taken(
+        self,
+        (scaled, raw): (&[f64], &[f64]),
+        size: f64,
+        after: f64,
+        target: f64,
+    ) -> NewtonIterate {
+        NewtonIterate {
+            iteration: 0,
+            residual_norm: after,
+            step_norm: size,
+            step_metric: StepMetric::ColdPath,
+            krylov_iterations: self.krylov.iterations,
+            relative_residual: self.krylov.relative(),
+            linear_residual: if self.krylov.estimated {
+                LinearResidual::MinresEstimate
+            } else {
+                LinearResidual::True
+            },
+            line_search: None,
+            trust_radius: None,
+            accepted: true,
+            tolerance: target,
+            state_step_norm: norm(raw),
+            weighted_step_norm: norm(scaled),
+            krylov_solver: self.solver,
+            krylov_final_relative_residual: self
+                .solver
+                .and_then(|_| self.krylov.relative_to(self.system_norm)),
+        }
+    }
 }
 
 /// What a [`CorrectionSequence`] says after one more correction.
@@ -3449,11 +3518,14 @@ impl CorrectionSequence {
 /// How the terminal stage of a strict fixed-β corrector ends.
 enum TerminalStage {
     /// `point` meets the residual target, and its corrections are inside the
-    /// target with the estimate `diagnostic` of its distance from the orbit.
+    /// target or held near it by rounding, with the estimate `diagnostic` of its
+    /// distance from the orbit.
     Settled {
         point: Point,
         local: Local,
         diagnostic: f64,
+        /// The corrections that led to `point`, in the order taken.
+        steps: Vec<NewtonIterate>,
     },
     /// One Jacobian does not carry the start to the orbit; a Newton step
     /// decides. `diagnostic` is [`contraction_diagnostic`] of the first pair.
@@ -3461,7 +3533,7 @@ enum TerminalStage {
     /// simplified correction there is at most half of it.
     Newton {
         diagnostic: Option<f64>,
-        contracted: Option<Box<(Point, Local)>>,
+        contracted: Option<Box<(Point, Local, NewtonIterate)>>,
     },
     /// The corrections do not define the orbit to the target.
     Refused(SiError),
@@ -3956,6 +4028,164 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let found = self.try_solve(local, pre, k_count, &rhs, f64::EPSILON.sqrt());
         let u = local.rigid.pop().unwrap_or_default();
         Ok((found?, u))
+    }
+
+    /// Whether the softest vibration of the saddle is a motion such as the turn of
+    /// a methyl group, along which noise moves an orbit far.
+    fn has_a_soft_motion(&self) -> bool {
+        noise::softest_vibration(&self.saddle.values) <= SOFT * self.omega_b.powi(2)
+    }
+
+    /// The evaluation of the surface at `point`, whose Jacobian calls the surface.
+    fn on_the_surface(&mut self, point: &Point) -> Result<Local, SiError> {
+        let mut local = local_at(
+            self.pes,
+            &mut self.counter,
+            self.system,
+            self.rotor.as_ref(),
+            self.principal_axes,
+            point,
+        )?;
+        keep_mirrored(&mut local.rq, self.linear.mirror.as_deref());
+        Ok(local)
+    }
+
+    /// The residual at `point` from the forces at more places on the same path,
+    /// in which their noise averages out better.
+    fn finer_residual(&mut self, point: &Point) -> Result<Vec<f64>, SiError> {
+        let largest = crate::orbit::COSINE_LIMIT.max(point.k_count);
+        let k_count = (FINER * point.k_count).min(largest);
+        let mut rq = self
+            .on_the_surface(&Point {
+                coeff: lift(&point.coeff, point.k_count, self.d(), k_count),
+                k_count,
+                ..*point
+            })?
+            .rq;
+        rq.truncate(point.coeff.len());
+        Ok(rq)
+    }
+
+    /// The orbit that `found` stands for, moved to where only the noise of the
+    /// forces is left.
+    ///
+    /// Along a soft motion the residual says little about the distance from the
+    /// orbit. A straight step along it also stretches the stiff bonds, which lifts
+    /// the residual in second order, and carried Hessians are wrong by more than
+    /// its stiffness. The search takes all of that for noise and ends too early.
+    fn refined(&mut self, mut found: Corrected) -> Result<Corrected, SiError> {
+        if !self.linear.noise.found() || !self.has_a_soft_motion() {
+            return Ok(found);
+        }
+        let between = |from: &Point, to: &Point| -> Vec<f64> {
+            let ends = to.coeff.iter().zip(&from.coeff);
+            ends.map(|(to, from)| to - from).collect()
+        };
+        let mut size = f64::INFINITY;
+        let mut last = None;
+        for _ in 0..REFINEMENTS {
+            let rq = self.finer_residual(&found.point)?;
+            let whole = match self.solved_on_the_surface(&found.point, &rq, &[]) {
+                Ok(step) => step,
+                Err(LinearFailure::Unresolved(_)) if last.is_some() => break,
+                // The distance from the orbit would stay unknown.
+                Err(error) => return Err(error.into()),
+            };
+            let length = self.correction_norm(&whole, 0.0, found.point.k_count);
+            let most = WORSE * inf_norm(&found.local.rq)?;
+            let mut there = None;
+            for shorter in SHORTER {
+                let step: Vec<f64> = whole.iter().map(|q| q / shorter).collect();
+                let point = self.along_the_bend(&found.point, &step)?;
+                let local = self.local(&point)?;
+                last = Some((
+                    between(&found.point, &point),
+                    step,
+                    length / shorter,
+                    shorter,
+                ));
+                if inf_norm(&local.rq)? <= most {
+                    there = Some((point, local, shorter));
+                    break;
+                }
+            }
+            let Some((point, local, shorter)) = there else {
+                break;
+            };
+            found.residual_norm = inf_norm(&self.scaled(&local.eval.residual, point.k_count))?;
+            (found.point, found.local) = (point, local);
+            if shorter == 1.0 {
+                if length > HALVING * size {
+                    break;
+                }
+                size = length;
+            }
+        }
+        // The last step can also be one that was not taken. The orbit can be as far
+        // away as its end.
+        if let Some((step, again, size, left)) = last {
+            let ahead = self.along_the_bend(&found.point, &again)?;
+            found.local.correction = Some(LastCorrection {
+                step,
+                size,
+                left,
+                ahead: Some(between(&found.point, &ahead)),
+            });
+        }
+        Ok(found)
+    }
+
+    /// The end of the step `dq` from `point`, where all that the step does to the
+    /// stiff motions relaxes, without going back along it.
+    fn along_the_bend(&mut self, point: &Point, dq: &[f64]) -> Result<Point, SiError> {
+        let mut end = self.moved(point, dq);
+        let length = norm(dq);
+        if length == 0.0 {
+            return Ok(end);
+        }
+        let held = [dq.iter().map(|q| q / length).collect::<Vec<_>>()];
+        let mut before = (f64::INFINITY, end.clone());
+        for relaxations in 0..=RELAXATIONS {
+            let mut rq = self.finer_residual(&end)?;
+            project(&mut rq, &held);
+            let residual = inf_norm(&rq)?;
+            // Noise lifts the residual a little where the stiff motions come closer.
+            if residual > WORSE * before.0 {
+                return Ok(before.1);
+            }
+            if residual > HALVING * before.0 || relaxations == RELAXATIONS {
+                break;
+            }
+            let step = match self.solved_on_the_surface(&end, &rq, &held) {
+                Ok(step) => step,
+                Err(LinearFailure::Unresolved(_)) => break,
+                Err(LinearFailure::Failed(error)) => return Err(error),
+            };
+            let next = self.moved(&end, &step);
+            before = (residual, std::mem::replace(&mut end, next));
+        }
+        Ok(end)
+    }
+
+    /// The Newton step from `point` that takes the residual `rq` away and leaves the
+    /// directions `held` alone.
+    fn solved_on_the_surface(
+        &mut self,
+        point: &Point,
+        rq: &[f64],
+        held: &[Vec<f64>],
+    ) -> Result<Vec<f64>, LinearFailure> {
+        // Hessians that were carried here are wrong by more than a soft motion's
+        // own curvature. Where none are measured, the surface gives the products.
+        let mut local = self.local(point)?;
+        if !self.measure_again(&mut local)? {
+            local.curvature = None;
+        }
+        let pre = self.precond(&local, point.k_count)?;
+        local.rigid.extend_from_slice(held);
+        let rhs: Vec<f64> = rq.iter().map(|r| -r).collect();
+        self.solve_guess = None;
+        self.try_solve(&local, &pre, point.k_count, &rhs, FINER_FORCING)
     }
 
     /// Measures the interpolated Hessians on the path of `local`. Those that
@@ -4790,15 +5020,41 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     ) -> Result<CorrectionPair, LinearFailure> {
         let rhs: Vec<f64> = local.rq.iter().map(|v| -v).collect();
         let newton = self.try_solve(local, pre, point.k_count, &rhs, rel)?;
+        let first = self.last_solve();
         let trial = self.moved(point, &newton);
         let trial_local = self.local(&trial)?;
         let simplified = self.simplified_fixed(local, pre, &trial_local, point.k_count, rel)?;
+        let solves = [first, self.last_solve()];
         Ok(CorrectionPair {
             trial,
             trial_local,
             newton,
             simplified,
+            solves,
         })
+    }
+
+    fn last_solve(&self) -> SolveRecord {
+        SolveRecord {
+            krylov: self.last_krylov,
+            system_norm: self.last_system_norm,
+            solver: self.last_krylov_solver,
+        }
+    }
+
+    /// Puts a correction of a terminal stage into the Newton record.
+    fn record_taken(&mut self, mut step: NewtonIterate, iteration: &mut usize, radius: f64) {
+        step.iteration = *iteration;
+        step.trust_radius = Some(radius);
+        *iteration += 1;
+        if let Some(sink) = self.trace.as_deref_mut() {
+            sink.record(&SolverEvent::NonlinearResidual {
+                newton_step: *iteration,
+                residual_norm: step.residual_norm,
+                tolerance: step.tolerance,
+            });
+        }
+        self.newton.push(step);
     }
 
     /// Preconditioned residual-contraction pre-screen `Θ_res/(1−Θ_res) ‖δz‖`,
@@ -5037,9 +5293,14 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// at which the last one was measured, so that the diagnostic describes
     /// the point returned.
     ///
-    /// The forcing term is at most `√ε`. A looser one lets MINRES stop on the
-    /// stiff directions before the soft one enters its Krylov space, and the
-    /// correction then misses the only direction in which the point is wrong.
+    /// The forcing term is `√ε`. A looser one lets MINRES stop on the stiff
+    /// directions before the soft one enters its Krylov space, and the
+    /// correction then misses the only direction in which the point is wrong. A
+    /// tighter one resolves the rounding of a residual that has converged.
+    ///
+    /// Rounding that holds the corrections within [`FLOOR_TARGETS`] of the target
+    /// ends the search too, and the largest of them goes along for the error of
+    /// `ln κ` ([`orbit_error`]).
     ///
     /// `pre` is the corrector's own preconditioner, so a corrector builds at
     /// most one. With the saddle blocks it is the same operator at every
@@ -5052,12 +5313,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         point: &Point,
         local: &Local,
         pre: &Precond,
-        quadratic: Option<f64>,
         target: f64,
     ) -> Result<TerminalStage, SiError> {
-        let g = inf_norm(&local.rq)?;
-        let rel = forcing_tolerance(g, target, quadratic, true)?.min(f64::EPSILON.sqrt());
-        match self.terminal_corrections(point, local, pre, target, rel) {
+        match self.terminal_corrections(point, local, pre, target, f64::EPSILON.sqrt()) {
             Ok(stage) => Ok(stage),
             Err(LinearFailure::Unresolved(reason)) => Ok(TerminalStage::Refused(SiError::runtime(format!(
                 "the softest direction of the fixed-beta Jacobian is not resolved in this arithmetic: {reason}"
@@ -5080,16 +5338,21 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             mut trial_local,
             newton,
             simplified,
+            solves: [first, mut solve],
         } = self.correction_pair(point, local, pre, rel)?;
         let step = self.correction_norm(&newton, 0.0, k_count);
         let after = self.correction_norm(&simplified, 0.0, k_count);
         let diagnostic = contraction_diagnostic(step, after)?;
+        let raw = self.scaled(&newton, k_count);
+        let mut steps =
+            vec![first.taken((&newton, &raw), step, inf_norm(&trial_local.rq)?, target)];
         let mut sequence = CorrectionSequence::new(target, step);
         let (mut before, mut last) = (newton, simplified);
+        let mut largest = (0.0, Vec::new());
         loop {
             if inf_norm(&trial_local.rq)? > target {
                 let contracted = (sequence.simplified == 0 && after <= HALVING * step)
-                    .then(|| Box::new((trial, trial_local)));
+                    .then(|| Box::new((trial, trial_local, steps.remove(0))));
                 return Ok(match diagnostic {
                     Some(_) => TerminalStage::Newton {
                         diagnostic,
@@ -5100,17 +5363,22 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             }
             let size = self.correction_norm(&last, 0.0, k_count);
             let overlap = self.metric_dot(&before, &last, k_count);
+            if size > largest.0 {
+                largest = (size, last.clone());
+            }
             match sequence.push(size, overlap)? {
                 CorrectionVerdict::Settled(diagnostic) => {
                     trial_local.correction = (size > 0.0).then(|| LastCorrection {
                         step: self.scaled(&last, k_count),
                         size,
                         left: diagnostic / size,
+                        ahead: None,
                     });
                     return Ok(TerminalStage::Settled {
                         point: trial,
                         local: trial_local,
                         diagnostic,
+                        steps,
                     });
                 }
                 CorrectionVerdict::Open => {}
@@ -5122,6 +5390,22 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         diagnostic,
                         contracted: None,
                     })
+                }
+                CorrectionVerdict::Stalled { size, slope, .. }
+                    if size <= FLOOR_TARGETS * target =>
+                {
+                    let distance = size / (1.0 - slope);
+                    trial_local.correction = Some(LastCorrection::rounding(
+                        &self.scaled(&largest.1, k_count),
+                        largest.0,
+                        distance,
+                    ));
+                    return Ok(TerminalStage::Settled {
+                        point: trial,
+                        local: trial_local,
+                        diagnostic: distance,
+                        steps,
+                    });
                 }
                 CorrectionVerdict::Stalled {
                     size, corrections, ..
@@ -5135,7 +5419,10 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             }
             trial = self.moved(&trial, &last);
             trial_local = self.local(&trial)?;
+            let raw = self.scaled(&last, k_count);
+            steps.push(solve.taken((&last, &raw), size, inf_norm(&trial_local.rq)?, target));
             let next = self.simplified_fixed(local, pre, &trial_local, k_count, rel)?;
+            solve = self.last_solve();
             before = std::mem::replace(&mut last, next);
         }
     }
@@ -5155,9 +5442,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// diagnostic `Θ/(1−Θ) ‖δz‖` in the path metric of [`Machine::metric_dot`]:
     /// `δz` is the Newton correction and `Θ = ‖δz̄‖/‖δz‖` is the simplified
     /// correction at the same Jacobian. That quantity is a monitor, not an
-    /// a-posteriori error bound. A strict corrector at an iterate that meets
-    /// the residual target without that diagnostic moves it to the orbit in
-    /// [`Machine::terminal_stage`] and accepts the point it was moved to. A
+    /// a-posteriori error bound. A strict corrector moves every iterate that
+    /// meets the residual target to the orbit in [`Machine::terminal_stage`]
+    /// and accepts the point it was moved to. A
     /// resumed fixed-β iteration whose carried diagnostic misses the target in
     /// force returns [`SiError::Resumed`] and does not take another Newton
     /// step.
@@ -5220,7 +5507,18 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         }
         let again = (fixed && params.strict && !params.resume).then(|| start.clone());
         let mut outcome = self.correct_carrying(start, params, settled);
-        if let (Err(_), Some(start)) = (&outcome, again) {
+        // Rounding can also hold an accepted orbit above the target. It then
+        // starts the search on the mirrored paths.
+        let (held, start) = match (&outcome, again) {
+            (Ok(Outcome::Accepted(corrected)), Some(_)) => (
+                corrected.contraction_diagnostic.filter(|&d| d > target),
+                Some(corrected.point.clone()),
+            ),
+            (Err(_), start) => (Some(f64::INFINITY), start),
+            _ => (None, None),
+        };
+        if let (Some(held), Some(start)) = (held, start) {
+            let taken = (self.newton.len(), self.newton_steps);
             let mirrored = self.correct_mirrored(
                 &start,
                 CorrectParams {
@@ -5234,8 +5532,17 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     strict: true,
                 },
             );
-            if let Ok(Some(corrected)) = mirrored {
-                outcome = Ok(Outcome::Accepted(corrected));
+            match mirrored {
+                Ok(Some(corrected))
+                    if corrected.contraction_diagnostic.is_some_and(|d| d <= held) =>
+                {
+                    outcome = Ok(Outcome::Accepted(corrected));
+                }
+                // The record ends with the step to the orbit that is kept.
+                _ => {
+                    self.newton.truncate(taken.0);
+                    self.newton_steps = taken.1;
+                }
             }
         }
         self.carry = carry;
@@ -5245,8 +5552,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         outcome
     }
 
-    /// A strict fixed-β corrector that was refused, run again on the paths
-    /// that a reflection of the surface maps onto themselves.
+    /// A strict fixed-β corrector that was refused, or whose orbit rounding held
+    /// above the target, run again on the paths that a reflection of the surface
+    /// maps onto themselves.
     ///
     /// The shift of the kink against the antikink is the softest direction of
     /// the Jacobian, with an eigenvalue that falls as `e^{−ωβ/2}`. The rounding
@@ -5464,21 +5772,28 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 last = Some(step);
             }
             let mut contracted = None;
-            if strict && matches!(constraint, Constraint::Fixed) && g <= target && !settled {
+            // The stage takes the step that is predicted to meet the target, too.
+            let ends = g <= target || quadratic.is_some_and(|c| c * g < 1.0 && c * g * g <= target);
+            if strict && matches!(constraint, Constraint::Fixed) && ends && !settled {
                 if built.is_none() {
                     built = Some(self.precond(&local, point.k_count)?);
                 }
                 let Some(pre) = built.as_ref() else {
                     return Err(SiError::runtime("the corrector has no preconditioner"));
                 };
-                match self.terminal_stage(&point, &local, pre, quadratic, target)? {
+                match self.terminal_stage(&point, &local, pre, target)? {
                     TerminalStage::Settled {
                         point: orbit,
                         local: orbit_local,
                         diagnostic: distance,
+                        steps,
                     } => {
                         point = orbit;
                         local = orbit_local;
+                        self.newton_steps += steps.len();
+                        for step in steps {
+                            self.record_taken(step, &mut iteration, radius.radius);
+                        }
                         g = inf_norm(&local.rq)?;
                         diagnostic = Some(distance);
                         settled = true;
@@ -5490,6 +5805,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         diagnostic = first;
                         contracted = moved;
                     }
+                    TerminalStage::Refused(_) if g > target => {}
                     // A converged residual whose corrections do not settle
                     // cannot define a rate. The residual has reached its own
                     // bar, so this point is stationary enough to classify
@@ -5718,12 +6034,13 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     // the point that is returned are the same.
                     if let Some(moved) = contracted {
                         last = None;
-                        let (to, to_local) = *moved;
+                        let (to, to_local, step) = *moved;
                         stationary = Some((
                             std::mem::replace(&mut point, to),
                             std::mem::replace(&mut local, to_local),
                         ));
-                        iteration += 1;
+                        // The step that did not descend is counted already.
+                        self.record_taken(step, &mut iteration, radius.radius);
                         continue;
                     }
                     if strict && g <= jump_settled {
@@ -5866,7 +6183,10 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             settled = settles;
             last = None;
             if matches!(constraint, Constraint::Fixed) {
-                if settled && g1 <= target {
+                // The solve of this step stops on the stiff directions. A strict
+                // corrector judges the point in its terminal stage, whose solves
+                // reach the soft one.
+                if settled && g1 <= target && !strict {
                     let n1 = norm(&s1);
                     let _ = self.residual_contraction_step(n0, n1, rel, dz)?;
                     let correction =
@@ -6251,6 +6571,29 @@ fn contraction_diagnostic(step: f64, simplified: f64) -> Result<Option<f64>, SiE
     }
     Ok(Some(estimate))
 }
+
+/// Largest curvature of a soft vibration, in units of that of the barrier.
+const SOFT: f64 = 0.01;
+
+/// How many times more cosines the residual of [`Machine::finer_residual`] has.
+const FINER: usize = 4;
+
+/// Largest relative residual of the linear solves on it.
+const FINER_FORCING: f64 = 0.01;
+
+/// Most Newton steps on it.
+const REFINEMENTS: usize = 8;
+
+/// How many times shorter such a step gets where the end of the whole one does not
+/// relax.
+const SHORTER: [f64; 3] = [1.0, 4.0, 16.0];
+
+/// How many times larger the residual may get in a step that is kept. Noise alone
+/// changes it by less.
+const WORSE: f64 = 2.0;
+
+/// Most relaxations at the end of such a step.
+const RELAXATIONS: usize = 4;
 
 /// Largest relative residual of the linear solve for the last correction of
 /// an orbit, by which the orbit's error is measured.
@@ -8679,6 +9022,7 @@ impl ColdOrbit {
             step: last.step.clone(),
             size: last.size,
             left,
+            ahead: None,
         });
         let total = |a: u64, b: u64| {
             a.checked_add(b)
@@ -11166,7 +11510,9 @@ fn cold_ln_kappa_tangent<P: Pes>(
             resume = true;
             target = machine.residual_limit(tol, start.coeff.len());
             let lifted_residual = inf_norm(&fine.rq)?;
-            if fine_residual_in_bar(lifted_residual, target) && machine.interpolation.is_none() {
+            // A strict corrector measures its corrections in its terminal stage.
+            let measures = !options.certify.strict && machine.interpolation.is_none();
+            if fine_residual_in_bar(lifted_residual, target) && measures {
                 match fine_basis_contraction(
                     machine.contraction_at(&start, &fine, None, target, options.certify.strict)?,
                     target,
@@ -11880,6 +12226,11 @@ fn march_to<P: Pes>(
                 ));
             }
             continue;
+        };
+        let corrected = if terminal {
+            machine.refined(corrected)?
+        } else {
+            corrected
         };
         rungs += 1;
         rung_lams.push(corrected.point.lam);
@@ -13501,64 +13852,74 @@ fn finish_with_hill<P: Pes>(
         .correction
         .as_ref()
         .filter(|correction| !correction.negligible(tol));
+    // What `ln κ` is at another path less what it is at this one.
+    let mut change_to = |other: &[f64]| -> Result<(f64, u64), SiError> {
+        let path = chirp::grid_series(other, k_count, d, grid, 0)?;
+        // The corner of the other path is a little beside this one. Matched
+        // here too, it changes the measured error by a share of order h.
+        let match_at = corner.unwrap_or(tau_star);
+        let (dirichlet, neumann) = zero_modes(other, &path, match_at)?;
+        let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
+        let log_rot_there = match rotor {
+            Some(transition) => {
+                molecular_log_rot(&path, grid, half, masses, system.x_ts, transition, aside)?.value
+            }
+            None => 0.0,
+        };
+        let there = SectorProblem {
+            beta,
+            masses,
+            basis: &basis,
+            dim,
+            free,
+            orbit_at: |tau: f64| {
+                let phi = map.forward(omega * tau)?;
+                Ok(cosine_series(other, k_count, d, map, phi, 0))
+            },
+            tau_star: match_at,
+            omega_max,
+            dirichlet,
+            neumann,
+            removed,
+            precise: strict,
+        };
+        let rest =
+            spectral::thermal_phase(b_int * kinetic)? + log_rot_there - (phase + log_rot.value);
+        let (change, products) = if dtn.is_some() {
+            let there = panel_determinant(pes, other, &there.dirichlet, &there.neumann)?;
+            (there.raw - det_raw, there.products)
+        } else {
+            // Twice the coarse grid on which the levels converged. The
+            // cells of the log-domain determinant are no such grid.
+            let doublings = match determinant {
+                ColdDeterminant::ChirpLogDomain => 1,
+                _ => det_panels.div_ceil(coarse),
+            };
+            let panels = doublings
+                .checked_mul(2 * coarse)
+                .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
+            let here = matched_at(match_at)?;
+            sector_det::sector_ratio_change(&here, &there, pes, panels, sector_options)?
+        };
+        Ok((change + rest, products))
+    };
     let (orbit_error, error_products) = match measured {
         None => (0.0, 0),
         Some(correction) => {
-            let step = |at: usize| correction.step.get(at).copied().unwrap_or(0.0);
-            let before: Vec<f64> = coeff
-                .iter()
-                .enumerate()
-                .map(|(at, c)| c - step(at))
-                .collect();
-            let path = chirp::grid_series(&before, k_count, d, grid, 0)?;
-            // The corner of the other path is a little beside this one. Matched
-            // here too, it changes the measured error by a share of order h.
-            let match_at = corner.unwrap_or(tau_star);
-            let (dirichlet, neumann) = zero_modes(&before, &path, match_at)?;
-            let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
-            let log_rot_before = match rotor {
-                Some(transition) => {
-                    molecular_log_rot(&path, grid, half, masses, system.x_ts, transition, aside)?
-                        .value
-                }
-                None => 0.0,
+            let mut beside = |step: &[f64], sign: f64| {
+                let steps = step.iter().copied().chain(std::iter::repeat(0.0));
+                let other: Vec<f64> = coeff.iter().zip(steps).map(|(c, s)| c + sign * s).collect();
+                change_to(&other)
             };
-            let other = SectorProblem {
-                beta,
-                masses,
-                basis: &basis,
-                dim,
-                free,
-                orbit_at: |tau: f64| {
-                    let phi = map.forward(omega * tau)?;
-                    Ok(cosine_series(&before, k_count, d, map, phi, 0))
-                },
-                tau_star: match_at,
-                omega_max,
-                dirichlet,
-                neumann,
-                removed,
-                precise: strict,
-            };
-            let rest = spectral::thermal_phase(b_int * kinetic)? + log_rot_before
-                - (phase + log_rot.value);
-            let (change, products) = if dtn.is_some() {
-                let there = panel_determinant(pes, &before, &other.dirichlet, &other.neumann)?;
-                (there.raw - det_raw, there.products)
-            } else {
-                // Twice the coarse grid on which the levels converged. The
-                // cells of the log-domain determinant are no such grid.
-                let doublings = match determinant {
-                    ColdDeterminant::ChirpLogDomain => 1,
-                    _ => det_panels.div_ceil(coarse),
-                };
-                let panels = doublings
-                    .checked_mul(2 * coarse)
-                    .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
-                let here = matched_at(match_at)?;
-                sector_det::sector_ratio_change(&here, &other, pes, panels, sector_options)?
-            };
-            (orbit_error(change + rest, correction.left)?, products)
+            let (mut change, mut products) = beside(&correction.step, -1.0)?;
+            // `ln κ` has an extremum along a soft motion, and can be the same on
+            // both sides of it.
+            if let Some(ahead) = &correction.ahead {
+                let (ahead, more) = beside(ahead, 1.0)?;
+                change = change.abs().max(ahead.abs());
+                products += more;
+            }
+            (orbit_error(change, correction.left)?, products)
         }
     };
     let det_hvps = det_hvps
@@ -13578,7 +13939,9 @@ fn finish_with_hill<P: Pes>(
     // asymmetry of the path. The parity tolerance follows the residual, which
     // falls with the correction while the asymmetry does not.
     if let Some(correction) = measured.filter(|correction| {
-        correction.left >= 1.0 && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
+        correction.ahead.is_none()
+            && correction.left >= 1.0
+            && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
     }) {
         let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
         if let Some(orbit) = moved {
@@ -13618,8 +13981,9 @@ fn finish_with_hill<P: Pes>(
     // The share also covers what the finite basis leaves, which no correction
     // shows, so a smaller measured error does not lower the bar.
     let orbit_bar = tol.max(orbit_error);
-    // The products can be all of it then, and their noise refuses no rate here.
-    let noise_bar = if orbit_error <= products_error {
+    // Noise can be all of it then, and refuses no rate here.
+    let of_forces = measured.is_some_and(|correction| correction.ahead.is_some());
+    let noise_bar = if of_forces || orbit_error <= products_error {
         noise_bar + (orbit_bar - tol)
     } else {
         noise_bar
@@ -28979,8 +29343,11 @@ pub(crate) mod tests {
                 "{name} after {steps} Newton steps"
             );
         }
-        assert_eq!(cases[0].1, 0, "the converged case takes no Newton step");
-        assert!(cases[1].1 > 0, "the perturbed case takes a Newton step");
+        assert_eq!(cases[0].1, 1, "the converged case moves in its last stage");
+        assert!(
+            cases[1].1 > 1,
+            "the perturbed case takes a Newton step before"
+        );
         Ok(())
     }
 
@@ -29588,6 +29955,27 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A gradient scatter of 2e-13 and 3e-13 holds the corrections at a few
+    /// targets. The rate comes with what they leave in it.
+    #[test]
+    fn a_strict_rate_whose_floor_is_near_the_target_holds_the_smooth_rate() -> Result<(), SiError> {
+        let smooth = try_proton_rate_at(80.0, None)?;
+        let target = crate::hill::action_tolerance() / (smooth.coeff.len() as f64).sqrt();
+        let mut above = 0;
+        for scatter in [2.0e-13, 3.0e-13] {
+            for salt in 0..8 {
+                let case = format!("gradient scatter {scatter:e}, draw {salt}");
+                let rate = rough_rate_at_80_kelvin(scatter, salt)
+                    .map_err(|error| SiError::runtime(format!("{case}: {error}")))?;
+                let off = (rate.log_kappa - smooth.log_kappa).abs();
+                assert!(off <= rate.bar + smooth.bar, "{case}: off by {off:e}");
+                above += usize::from(rate.contraction_diagnostic > target);
+            }
+        }
+        assert!(above > 0, "no draw was held above the target");
+        Ok(())
+    }
+
     /// A gradient scatter of 1e-11 leaves corrections of about 5e-7 at 80 K, a
     /// hundred targets, while the residual meets its own. The refusal names their
     /// size.
@@ -29605,11 +29993,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// A start `1e-6` from the orbit along the softest direction of its
-    /// Jacobian meets the residual target as it stands. The strict corrector
-    /// takes no Newton step from it and returns the orbit.
-    #[test]
-    fn a_strict_corrector_moves_a_converged_residual_to_the_orbit() -> Result<(), SiError> {
+    /// Runs the strict corrector from `soft` beside the orbit along the softest
+    /// direction of its Jacobian, with one coefficient moved by `push`. The
+    /// residual of the start and the distance of the accepted point from the
+    /// orbit, both in units of the target, and the record of the Newton steps.
+    fn strict_from_beside(
+        temperature: f64,
+        soft: f64,
+        push: Option<(usize, f64)>,
+    ) -> Result<(f64, f64, Vec<NewtonIterate>), SiError> {
         let masses = coupled_masses();
         let mut pes = CoupledWell::new(1.0);
         let x_ts = vec![0.0, 0.0];
@@ -29626,7 +30018,7 @@ pub(crate) mod tests {
         let orbit = cold_orbit(
             &mut pes,
             &system,
-            1.0 / (spectral::KB_DEFAULT * 80.0),
+            1.0 / (spectral::KB_DEFAULT * temperature),
             options,
             ColdPreconditioner::Saddle,
         )?;
@@ -29670,12 +30062,15 @@ pub(crate) mod tests {
             }
         }
         for value in &mut away {
-            *value *= 1.0e-6;
+            *value *= soft;
         }
-        let start = machine.moved(&orbit.point, &away);
+        let mut start = machine.moved(&orbit.point, &away);
+        if let Some((at, by)) = push {
+            start.coeff[at] += by;
+        }
         let residual = inf_norm(&machine.local(&start)?.rq)?;
-        assert!(residual <= target, "residual {residual:e} of the start");
         let mut radius = RtrRadius::new(1.0);
+        let held = radius.radius;
         let Outcome::Accepted(corrected) = machine.correct(
             start,
             CorrectParams {
@@ -29692,16 +30087,54 @@ pub(crate) mod tests {
         else {
             return Err(SiError::runtime("the strict corrector rejected the point"));
         };
-        assert_eq!(machine.newton_steps, 0);
         assert!(matches!(corrected.contraction_diagnostic, Some(value) if value <= target));
         let from: Vec<f64> = machine.weighted(&orbit.point.coeff, k_count);
         let to: Vec<f64> = machine.weighted(&corrected.point.coeff, k_count);
         let gap: Vec<f64> = to.iter().zip(&from).map(|(a, b)| a - b).collect();
         let distance = machine.correction_norm(&gap, 0.0, k_count);
-        assert!(
-            distance <= 2.0 * target,
-            "the accepted point is {distance:e} from the orbit, target {target:e}"
-        );
+        let steps = std::mem::take(&mut machine.newton);
+        assert_eq!(steps.len(), machine.newton_steps);
+        // A refused corrector runs again on the mirrored paths, from index zero.
+        assert_eq!(steps[0].iteration, 0);
+        assert!(steps
+            .windows(2)
+            .all(|pair| [0, pair[0].iteration + 1].contains(&pair[1].iteration)));
+        assert!(steps
+            .iter()
+            .all(|step| step.accepted && step.trust_radius == Some(held)));
+        assert!(steps
+            .last()
+            .is_some_and(|step| step.residual_norm <= target));
+        Ok((residual / target, distance / target, steps))
+    }
+
+    /// The residual of a start `1e-6` from the orbit meets the target as it
+    /// stands. The strict corrector moves it to the orbit in its last stage, and
+    /// the record holds that step.
+    #[test]
+    fn a_strict_corrector_moves_a_converged_residual_to_the_orbit() -> Result<(), SiError> {
+        let (residual, distance, steps) = strict_from_beside(80.0, 1.0e-6, None)?;
+        assert!(residual <= 1.0, "residual {residual:e} of the start");
+        assert!((steps[0].step_norm / 1.0e-6 - 1.0).abs() < 0.1, "{steps:?}");
+        assert!(distance <= 2.0, "{distance:e} targets from the orbit");
+        Ok(())
+    }
+
+    /// One Newton step brings a pushed start below the residual target. Its
+    /// linear solve stops before the soft direction, along which the point stays
+    /// `1e-5` from the orbit. The strict corrector does not accept it there.
+    #[test]
+    fn a_strict_corrector_does_not_stop_at_a_newton_step_into_the_target() -> Result<(), SiError> {
+        for at in [2, 3, 7, 21] {
+            let (residual, distance, steps) = strict_from_beside(35.0, 1.0e-5, Some((at, 1.0e-9)))?;
+            assert!(residual > 1.0, "residual {residual:e} of the start");
+            // The step into the target is not the last one.
+            assert!(steps.len() > 1, "coefficient {at}: {steps:?}");
+            assert!(
+                distance <= 2.0,
+                "coefficient {at}: {distance:e} targets from the orbit"
+            );
+        }
         Ok(())
     }
 
@@ -30774,6 +31207,17 @@ pub(crate) mod tests {
                 "proton {temp} K (CODATA 2018): ln {:.13} bar {:.3e} k {} forces {} hvps {} steps {}",
                 rate.log_kappa, rate.bar, rate.k_count, rate.forces, rate.hvps, rate.newton_steps
             );
+        }
+    }
+
+    /// Rounding holds the kink's shift above the target at some of these
+    /// temperatures. The mirrored paths do not have that direction, so every
+    /// orbit settles.
+    #[test]
+    fn a_strict_orbit_of_a_symmetric_surface_settles_to_the_target() {
+        for step in 0..60 {
+            let kelvin = 35.0 + 25.0 * f64::from(step) / 59.0;
+            assert_certified(&proton_rate_at(kelvin, None), 1);
         }
     }
 

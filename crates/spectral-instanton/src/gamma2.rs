@@ -4536,19 +4536,25 @@ fn cross(axis: usize, relative: [f64; 3]) -> [f64; 3] {
     }
 }
 
+/// A vector of which less than this share is new is rounding, such as the turn of a
+/// straight fragment about its own axis.
+const SMALLEST_NEW_SHARE: f64 = 1e-10;
+
 fn orthonormalize(vectors: Vec<Vec<f64>>) -> Result<Vec<Vec<f64>>, SiError> {
     let mut basis: Vec<Vec<f64>> = Vec::new();
     for mut vector in vectors {
-        for previous in &basis {
-            let dot = dot_vec(previous, &vector);
-            for (component, along) in vector.iter_mut().zip(previous) {
-                *component -= dot * along;
+        let whole = dot_vec(&vector, &vector).sqrt();
+        // Twice, for a vector that is almost dependent on those before it.
+        for _ in 0..2 {
+            for previous in &basis {
+                let dot = dot_vec(previous, &vector);
+                for (component, along) in vector.iter_mut().zip(previous) {
+                    *component -= dot * along;
+                }
             }
         }
         let norm = dot_vec(&vector, &vector).sqrt();
-        let scale = vectors_scale(&basis, &vector);
-        let roundoff = (basis.len() + 1) as f64 * f64::EPSILON * scale;
-        if norm <= roundoff {
+        if norm <= SMALLEST_NEW_SHARE * whole {
             continue;
         }
         for component in &mut vector {
@@ -5976,6 +5982,23 @@ mod tests {
         let bar = rounding_gamma(64 * big * big).expect("Green comparison count") * scale;
         assert!(scale.is_finite() && scale > 0.0);
         assert!(gap <= bar, "deflated krylov green gap {gap} exceeds {bar}");
+    }
+
+    #[test]
+    fn a_straight_fragment_has_five_rigid_motions_in_every_direction() {
+        for turn in 0..200 {
+            let angle = 0.7 + 0.3 * f64::from(turn);
+            let height = (0.01 * f64::from(turn) - 1.0) * 0.99;
+            let around = (1.0 - height * height).sqrt();
+            let axis = [around * angle.cos(), around * angle.sin(), height];
+            let geom: Vec<f64> = [-1.3, 0.2, 1.7]
+                .iter()
+                .flat_map(|along| axis.map(|part| along * part))
+                .collect();
+            let masses: Vec<f64> = [12.0, 1.0, 16.0].iter().flat_map(|m| [*m; 3]).collect();
+            let modes = cluster_rigid_modes(&geom, &masses, &[vec![0, 1, 2]]).expect("modes");
+            assert_eq!(modes.len(), 5, "{axis:?}");
+        }
     }
 
     #[test]

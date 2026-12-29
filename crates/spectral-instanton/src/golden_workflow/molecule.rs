@@ -41,6 +41,7 @@ use super::reach::{Around, ReachRecord, Vibrations};
 use super::three_atoms::{StateSum, ThreeAtoms};
 use super::turning::{turned_hessian, turned_vector, Frame, Turning};
 use super::valence::{self, point_behind, vibrations_without_point, Behind, Doubted};
+use super::wide_bend::{AngleForces, Bend};
 use super::{
     instanton, is_normal, joined, start_share, within, GoldenRecord, ThermalPaths,
     TimeIntegralRecord, FAR_FROM_EXACT, FINE_ENOUGH, INVERSE_CM, INVERTED_SHARE, KCAL_MOL,
@@ -1520,6 +1521,10 @@ impl Molecule {
                     Found::of_file(elements, crossing, &mut crossed, &masses)?,
                 ];
                 let [mut well] = well;
+                let bends = angle_forces(&minimum.coordinates_bohr, &well, &masses)?;
+                if let Some(bends) = bends {
+                    bends.require_curved(elements)?;
+                }
                 let depth = match found[0].point() {
                     Some(point) => -point.energy_change_hartree,
                     None => {
@@ -1759,6 +1764,7 @@ impl Molecule {
     /// is already the one of its minimum, and the error is that of the vibrations there and at the
     /// crossing point.
     fn minimum_error(&self, beta: f64) -> Result<f64, SiError> {
+        self.require_reactant_bend(beta)?;
         let moved = self.moved.iter().flatten();
         let onto_line: f64 = moved.map(|moved| moved.log_error(beta)).sum();
         let Some(engines) = &self.engines else {
@@ -1775,6 +1781,21 @@ impl Molecule {
             .error(beta)
             .map(|error| error + onto_line)
             .map_err(|error| remedies.added_to_error(error))
+    }
+
+    /// The softest bend of a straight reactant at its minimum.
+    fn reactant_bend(&self, beta: f64) -> Result<Option<Bend>, SiError> {
+        let masses = coordinate_masses(&self.masses_amu);
+        let bends = angle_forces(&self.minimum, &self.reactant, &masses)?;
+        AngleForces::softest(bends.as_slice(), &[beta])
+    }
+
+    /// Refuses a straight reactant whose harmonic bend is wider than the sphere.
+    fn require_reactant_bend(&self, beta: f64) -> Result<(), SiError> {
+        match self.reactant_bend(beta)? {
+            Some(bend) => bend.require(0, &self.elements),
+            None => Ok(()),
+        }
     }
 
     /// Error of the logarithm of the rate from structures of files that are not optimized well,
@@ -2086,8 +2107,19 @@ impl Molecule {
         Some(look().unwrap_or_else(|error: SiError| ReachRecord::new(Err(error), Ok(None), None)))
     }
 
-    /// The sum over the quantum states of three atoms.
-    fn state_sum(&self, beta: f64) -> Option<Result<StateSum, SiError>> {
+    /// The sum over quantum states is over the harmonic partition function of the reactant. An
+    /// error is the reason why there is none, and a warning is that of a wide bend.
+    fn reactant_of_sum(&self, beta: f64) -> Result<Option<String>, SiError> {
+        self.minimum_error(beta)?;
+        let masses = coordinate_masses(&self.masses_amu);
+        reactant_partition(&self.well(), &masses, beta, 1.0, true)?;
+        let bend = self.reactant_bend(beta)?.filter(Bend::is_wide);
+        Ok(bend.map(|bend| bend.warning(0, &self.elements)))
+    }
+
+    /// The sum over the quantum states of three atoms, with the warning of
+    /// [`Self::reactant_of_sum`].
+    fn state_sum(&self, beta: f64) -> Option<Result<(StateSum, Option<String>), SiError>> {
         let engines = self.engines.as_ref()?;
         let (coupling, true) = (engines.coupling.as_ref()?, engines.sums_states) else {
             return None;
@@ -2103,7 +2135,8 @@ impl Molecule {
             states: &|geometries| coupling.energies(geometries),
         };
         let _one_thread = BlasThreadScope::new(1);
-        Some(molecule.rate(beta))
+        let bend = self.reactant_of_sum(beta);
+        Some(bend.and_then(|bend| Ok((molecule.rate(beta)?, bend))))
     }
 
     /// The row of a temperature with the paths that it is from. A crossing whose product has no
@@ -2174,7 +2207,10 @@ impl Molecule {
                     let near_line = channel.near_line(beta, self.has_coupling())?;
                     let extra_turn = channel.log_extra_turn();
                     let path = instanton(channel, beta, coupling)?;
-                    let near_line = channel.along_path(near_line, &path, beta);
+                    let near_line = channel.along_path(near_line, &path, [beta; 2])?;
+                    if !self.has_coupling() {
+                        near_line.require_bends(&self.elements)?;
+                    }
                     let excess = channel.excess(&path, beta, coupling);
                     excess.require_states()?;
                     cost.gradients += path.calls.gradients;
@@ -2223,6 +2259,9 @@ impl Molecule {
                     .map(|channel| {
                         let rate = self.classical(channel, beta, coupling)?;
                         let near_line = channel.near_line(beta, self.has_coupling())?;
+                        if !self.has_coupling() {
+                            channel.require_classical_bend(near_line, beta)?;
+                        }
                         let [reactant, crossing] = [near_line.reactant, near_line.crossing]
                             .map(|bend| exp_certified(bend.unwrap_or_default().ln_factor));
                         let rate = rate.na_tst_rate * channel.kind.count as f64 / reactant;
@@ -2244,6 +2283,17 @@ impl Molecule {
                 solved = Err(NoResult::from(error.clone()));
                 classical = classical.and(Err(error));
             }
+            let mut paths = solved.iter().flatten().flatten();
+            let straight = paths.try_for_each(|own| own.near_line.require_bends(&self.elements));
+            if let Err(error) = straight {
+                solved = Err(NoResult::from(error));
+            }
+            classical = classical.and_then(|rates| {
+                for channel in self.channels(Rotation::Without)? {
+                    channel.require_classical_bend(channel.near_line(beta, false)?, beta)?;
+                }
+                Ok(rates)
+            });
         }
         for solved in solved.iter_mut().flatten().flatten() {
             let (factor, error) = match bend {
@@ -2256,7 +2306,7 @@ impl Molecule {
             };
             solved.log += factor;
             let error = error + solved.near_line.ln_error();
-            solved.error = solved.error.map(|known| known + error);
+            solved.error = (solved.error.map(|known| known + error)).filter(|sum| sum.is_finite());
             // The error of a rate whose molecule comes back stays unknown.
             if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
                 let known = solved.error.zip(reach.error_of_the_rate());
@@ -2380,6 +2430,7 @@ impl Molecule {
                         error: solved.error,
                         log_internal: channel.log_internal_flux(&solved.path, beta),
                         log_ratio_to_exact: solved.log_ratio_to_exact(),
+                        has_wide_bend: solved.near_line.has_wide_bend(),
                         path: solved.path,
                         channel,
                     })
@@ -2598,7 +2649,10 @@ impl Molecule {
                 excess.require_states()?;
                 let near_line =
                     channel.near_line_at([beta, flux.at.beta], channel.needed, false)?;
-                let near_line = channel.along_path(near_line, &flux.path, flux.at.beta);
+                let near_line = channel.along_path(near_line, &flux.path, [beta, flux.at.beta])?;
+                near_line.require_bends(&self.elements)?;
+                // The density of states has the higher temperature of the two.
+                self.require_reactant_bend(beta)?;
                 // The vibrations of the minimum are in the density of states too, with at most the
                 // weight that they have here.
                 let left = 2.0 * self.minimum_error(flux.at.beta)?;
@@ -3257,7 +3311,7 @@ impl Molecule {
                 None => UNKNOWN_ERROR.to_string(),
             });
         }
-        warnings.extend(open_bends(solved).map(|near_line| near_line.warning()));
+        warnings.extend(open_bends(solved).map(|near_line| near_line.warning(&self.elements)));
         if comes_back(solved) {
             warnings.push(COMES_BACK.to_string());
         }
@@ -4058,6 +4112,8 @@ pub(super) struct Crossed<'a> {
     pub log_internal: f64,
     /// `ln` of the instanton over the exact rate on the harmonic surfaces.
     pub log_ratio_to_exact: Option<f64>,
+    /// Whether a harmonic bend is so wide that the error is not known.
+    pub has_wide_bend: bool,
 }
 
 /// The crossing points of one kind.
@@ -4071,6 +4127,10 @@ pub(super) struct Channel<'a> {
     bends: [Option<BendPlane>; 2],
     /// Their moments of inertia about the long axis, where they are not linear.
     moments: [Option<f64>; 2],
+    /// The bends of both states at a straight crossing point.
+    angles: Option<[AngleForces; 2]>,
+    /// Share of the reactant in the energy of the crossing.
+    share: f64,
     /// Whether both have a factor in a rate at one energy.
     needed: bool,
     /// The turn of the states to second order at the crossing point.
@@ -4271,6 +4331,14 @@ impl Start {
     }
 }
 
+/// The bends of a state at a straight geometry. `None` where it is bent or has two atoms.
+fn angle_forces(x: &[f64], state: &State, masses: &[f64]) -> Result<Option<AngleForces>, SiError> {
+    match RigidSplit::new(x, masses, true)?.modes {
+        5 => AngleForces::new(x, &state.gradient, &state.hessian),
+        _ => Ok(None),
+    }
+}
+
 fn plane_of_minimum(
     x: &[f64],
     state: &State,
@@ -4333,7 +4401,11 @@ impl<'a> Channel<'a> {
                  rate with all of them",
             ));
         }
-        let (crossing, _) = plane_of_crossing(&molecule.crossing, &molecule.crossed, &masses)?;
+        let (crossing, share) = plane_of_crossing(&molecule.crossing, &molecule.crossed, &masses)?;
+        let [reactant, product] = &molecule.crossed;
+        let angles = angle_forces(&molecule.crossing, reactant, &masses)?
+            .zip(angle_forces(&molecule.crossing, product, &masses)?)
+            .map(|(reactant, product)| [reactant, product]);
         let reduce = |state: &State| -> Result<Quadratic, SiError> {
             let slope = per_root_mass(&state.gradient, &masses);
             let columns = split.internal.columns().into_iter();
@@ -4360,6 +4432,8 @@ impl<'a> Channel<'a> {
             split,
             bends: [molecule.bends, crossing],
             moments,
+            angles,
+            share,
             needed: false,
             frame,
             internal,
@@ -4419,10 +4493,40 @@ impl<'a> Channel<'a> {
         NearLine::new(self.planes(), needed, betas, may_follow)
     }
 
-    /// `near_line` with the error of the bend of the crossing along `path`.
-    fn along_path(&self, near_line: NearLine, path: &LobattoGoldenRate, beta: f64) -> NearLine {
+    /// `near_line` with the error of the bend of the crossing along `path`, and with the bends
+    /// that are too wide. The reactant has the inverse temperature `of_reactant`.
+    fn along_path(
+        &self,
+        near_line: NearLine,
+        path: &LobattoGoldenRate,
+        [of_reactant, beta]: [f64; 2],
+    ) -> Result<NearLine, SiError> {
         let on_reactant = path.orbit.tau();
-        near_line.along_path(self.planes()[1], [on_reactant, beta - on_reactant])
+        let times = [on_reactant, beta - on_reactant];
+        let near_line = near_line.along_path(self.planes()[1], times);
+        let reactant = self.molecule.reactant_bend(of_reactant)?;
+        Ok(near_line.with_bends([reactant, self.bend_of_crossing(times)?]))
+    }
+
+    /// The softest bend of a straight crossing point after these times on the reactant and the
+    /// product.
+    fn bend_of_crossing(&self, times: [f64; 2]) -> Result<Option<Bend>, SiError> {
+        match &self.angles {
+            Some(angles) => AngleForces::softest(angles, &times),
+            None => Ok(None),
+        }
+    }
+
+    /// The same without a path, in the lowest crossing.
+    fn bend_in_crossing(&self, beta: f64) -> Result<Option<Bend>, SiError> {
+        self.bend_of_crossing([self.share, 1.0 - self.share].map(|share| beta * share))
+    }
+
+    /// Refuses a classical rate whose harmonic bend at the crossing is wider than the sphere.
+    fn require_classical_bend(&self, near_line: NearLine, beta: f64) -> Result<(), SiError> {
+        near_line
+            .with_bends([None, self.bend_in_crossing(beta)?])
+            .require_bends(&self.molecule.elements)
     }
 
     /// Whether the turn about the long axis is a bend in one of the two structures, and an energy

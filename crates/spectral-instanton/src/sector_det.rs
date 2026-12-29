@@ -130,7 +130,10 @@
 //! the tolerance, or has not fallen with the step, is refused as
 //! [`SectorRefusal::CurvatureUnresolved`].
 //! The caller then looks for a corner ([`curvature_corner`]) and lets the two
-//! legs meet there, on a grid of two stretches ([`sector_ratio_at_corner`]).
+//! legs meet there ([`sector_ratio_at_corner`]). Where that table is refused as
+//! well, it looks for all of them ([`curvature_corners`]) and makes the others
+//! nodes. It does so too where the table is refused for noise that lies at a few nodes only
+//! ([`corners_behind_noise`]).
 //!
 //! Products from differences of forces carry the noise of those forces, which
 //! the extrapolation amplifies by the same `Λ`. Their gaps stop falling far
@@ -1313,6 +1316,19 @@ struct Jump {
     /// The most that the jump moves it with the node sum of the grid that showed
     /// the jump, if it stays between two nodes there.
     most: f64,
+}
+
+impl Jump {
+    /// A place where only the slope of the curvature jumps.
+    fn corner(at: f64) -> Self {
+        Self {
+            at,
+            before: at,
+            after: at,
+            error: 0.0,
+            most: 0.0,
+        }
+    }
 }
 
 /// The curvature at the nodes of one stretch, in the order of its steps.
@@ -7996,19 +8012,21 @@ where
 /// `τ*` is.
 ///
 /// The error of the propagation is a series in `h²` only between two times at
-/// which the curvature is smooth. With `τ*` at a [`curvature_corner`] both legs
-/// see one smooth piece each.
+/// which the curvature is smooth. With `τ*` at one of the
+/// [`curvature_corners`] and the `others` as nodes of every level, each stretch is
+/// smooth.
 pub(crate) fn sector_ratio_at_corner<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
+    others: &[f64],
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner(others))
 }
 
 /// Panels of the corner search per panel of the coarse mesh. `ω h ≤ 1/8` there,
@@ -8020,14 +8038,46 @@ const CORNER_SCAN: usize = 8;
 /// left is of a higher order in the movement.
 const CORNER_SHIFT: f64 = 1e-4;
 
-/// The time in `(0, T)` at which the slope of the propagated curvature jumps.
+/// Nodes on each side that a fourth difference takes in.
+const CORNER_REACH: usize = 2;
+
+/// Places that are looked at for one more corner, and the most corners.
+const CORNER_TRIES: usize = 24;
+/// How often the mesh around a place is halved to tell two corners apart.
+const CORNER_HALVINGS: usize = 5;
+/// The widest window that a corner has to hold in, in units of its accuracy.
+const CORNER_WINDOW: f64 = 64.0;
+/// Fourth differences below this part of the largest one are left alone.
+const CORNER_LEAST: f64 = 1e-3;
+
+/// The times in `(0, T)` at which the slope of the propagated curvature jumps,
+/// the largest jump on the mesh first.
 ///
 /// A surface that is written with an odd power of `|q|` has such a corner where
-/// the orbit crosses `q = 0`. The search starts at the largest fourth
-/// difference on a uniform mesh. It then continues the curvature from both
-/// sides with cubics and moves to the time at which the two meet, on a window
-/// that shrinks fourfold. The jump of the slope stays at a corner and falls
-/// 64-fold per round where the curvature is smooth, which gives `None`.
+/// the orbit crosses `q = 0`, and one with a switching function has one at each
+/// end of the switch. The search starts at the largest fourth differences on a
+/// uniform mesh. It then continues the curvature from both sides with cubics
+/// and moves to the time at which the two meet, on a window that shrinks
+/// fourfold. The jump of the slope stays at a corner and falls 64-fold per
+/// round where the curvature is smooth. Two corners in one window are told
+/// apart on a finer mesh.
+pub(crate) fn curvature_corners<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    options: SectorOptions,
+) -> Result<Vec<f64>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let Some(mut scan) = CornerScan::open(problem, pes, options)? else {
+        return Ok(Vec::new());
+    };
+    scan.corners()
+}
+
+/// The corner at the largest fourth difference of a uniform mesh. It takes few
+/// products more than that mesh and is not looked at twice.
 pub(crate) fn curvature_corner<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
@@ -8037,94 +8087,382 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    const ROUNDS: usize = 6;
-    const FOURTH: [f64; 5] = [1.0, -4.0, 6.0, -4.0, 1.0];
-    /// Distances of the four samples of one side, in half-windows.
-    const SAMPLES: [f64; 4] = [1.0, 1.5, 2.0, 2.5];
-    let half = 0.5 * problem.beta;
-    let coarse = (problem.omega_max * half).ceil();
-    let nodes = coarse as usize * CORNER_SCAN;
-    if !(coarse.is_finite() && nodes > 2 * CORNER_SCAN) {
-        return Ok(None);
+    match CornerScan::open(problem, pes, options)? {
+        Some(mut scan) => scan.corner_found_once(),
+        None => Ok(None),
     }
-    let step = half / nodes as f64;
-    let mut prop = open_propagator(problem, pes, options, None)?;
-    prop.pes.expect_hessians(
-        &mut (1..nodes).map(|node| {
-            let tau = step * node as f64;
-            (tau, (problem.orbit_at)(tau))
-        }),
-        half,
-    )?;
-    let axes = identity_columns(problem.dim, 1.0);
-    let mut curvature = |tau: f64| -> Result<Vec<f64>, SiError> {
-        let x = (problem.orbit_at)(tau)?;
-        Ok(prop.curvature_shared(&x, &axes)?.concat())
+}
+
+/// Part of the summed squares of the fourth differences that the failing nodes
+/// hold.
+const GATHERED_SHARE: f64 = 0.9;
+/// The most failing nodes that can belong to corners, as a part of all: on the
+/// mesh of the refused table, and on one twice as fine.
+const GATHERED_NODES: [f64; 2] = [0.3, 0.15];
+
+/// [`curvature_corners`] for a table of `levels` that was refused for noise.
+///
+/// Noise is read from the scatter of stored Hessians, and a corner raises it as
+/// noise does. Noise scatters all along the orbit, a corner moves the few nodes
+/// beside it, on a finer mesh a smaller part of them. Only then it is looked for.
+/// Most noise shows on the mesh of the table, whose Hessians are known. A table
+/// with half the step has those of both meshes.
+pub(crate) fn corners_behind_noise<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    options: SectorOptions,
+    levels: usize,
+) -> Result<Vec<f64>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let Some(mut scan) = CornerScan::open(problem, pes, options)? else {
+        return Ok(Vec::new());
     };
-
-    let mut window: VecDeque<Vec<f64>> = VecDeque::new();
-    let mut largest = (0.0, 0);
-    for node in 1..nodes {
-        window.push_back(curvature(step * node as f64)?);
-        if window.len() < FOURTH.len() {
-            continue;
+    // Legs that meet at the middle have an even number of panels.
+    let middle = (problem.tau_star / scan.half - 0.5).abs() < 4.0 * f64::EPSILON;
+    let coarse = scan.coarse + if middle { scan.coarse % 2 } else { 0 };
+    for (finer, most) in [1, 2].into_iter().zip(GATHERED_NODES) {
+        let nodes = finer * coarse * levels;
+        let failing = scan.failing_nodes(nodes)? as f64;
+        if failing > most * nodes as f64 {
+            return Ok(Vec::new());
         }
-        let size: f64 = (0..window[0].len())
-            .map(|i| {
-                let difference: f64 = FOURTH.iter().zip(&window).map(|(c, w)| c * w[i]).sum();
-                difference * difference
-            })
-            .sum();
-        if size > largest.0 {
-            largest = (size, node - FOURTH.len() / 2);
-        }
-        window.pop_front();
     }
+    scan.corners()
+}
 
-    let mut corner = step * largest.1 as f64;
-    let mut width = 3.0 * step;
-    let mut before: Option<f64> = None;
-    for _ in 0..ROUNDS {
-        let reach = SAMPLES[SAMPLES.len() - 1] * width;
-        if !(corner - reach > 0.0 && corner + reach < half) {
+/// A large fourth difference of the curvature.
+struct Bend {
+    at: f64,
+    step: f64,
+    size: f64,
+    /// How often the mesh was halved here.
+    halved: usize,
+}
+
+/// A corner, with the slope of the curvature after it less that before it.
+#[derive(Clone)]
+struct Kink {
+    at: f64,
+    slope: Vec<f64>,
+}
+
+struct CornerScan<'p, 's, X, P> {
+    prop: Propagator<'p, 's, X, P>,
+    half: f64,
+    /// Panels of the coarse mesh in the half period.
+    coarse: usize,
+    /// How close to a corner is close enough.
+    close: f64,
+    axes: Vec<Vec<f64>>,
+    /// The curvature at each time that was asked for.
+    known: HashMap<u64, Vec<f64>>,
+    /// The corners found so far, which are taken out of the curvature.
+    kinks: Vec<Kink>,
+}
+
+impl<'p, 's, X, P> CornerScan<'p, 's, X, P>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    fn open(
+        problem: &'p SectorProblem<'s, X>,
+        pes: &'p mut P,
+        options: SectorOptions,
+    ) -> Result<Option<Self>, SiError> {
+        let half = 0.5 * problem.beta;
+        let coarse = (problem.omega_max * half).ceil();
+        if !(coarse.is_finite() && coarse > 2.0) {
             return Ok(None);
         }
-        // Right less left: the value and the slope of the cubics at `corner`.
-        let (mut value, mut slope) = (vec![], vec![]);
-        for side in [1.0, -1.0] {
-            for (k, at) in SAMPLES.iter().enumerate() {
-                let others = || SAMPLES.iter().enumerate().filter(move |(j, _)| *j != k);
-                let weight: f64 = others().map(|(_, b)| b / (b - at)).product();
-                let rate = -weight * others().map(|(_, b)| 1.0 / b).sum::<f64>();
-                let sample = curvature(corner + side * at * width)?;
-                value.resize(sample.len(), 0.0);
-                slope.resize(sample.len(), 0.0);
-                for (i, w) in sample.iter().enumerate() {
-                    value[i] += side * weight * w;
-                    slope[i] += rate * w / width;
+        Ok(Some(Self {
+            prop: open_propagator(problem, pes, options, None)?,
+            half,
+            coarse: coarse as usize,
+            close: CORNER_SHIFT * half / coarse,
+            axes: identity_columns(problem.dim, 1.0),
+            known: HashMap::new(),
+            kinks: Vec::new(),
+        }))
+    }
+
+    /// The fewest nodes of a mesh that hold [`GATHERED_SHARE`] of the fourth
+    /// differences.
+    fn failing_nodes(&mut self, nodes: usize) -> Result<usize, SiError> {
+        // Rounded as in [`Legs::uniform`], so that the Hessians are known.
+        let step = self.half / nodes as f64;
+        let star = (self.prop.problem.tau_star / step).round() as usize;
+        let half = self.half;
+        let time = |node: isize| {
+            let node = node.unsigned_abs();
+            let node = node.min((2 * nodes).saturating_sub(node));
+            if node <= star {
+                step * node as f64
+            } else {
+                half - step * (nodes - node) as f64
+            }
+        };
+        let sizes = self.fourth_differences(nodes, time)?;
+        let total: f64 = sizes.iter().map(|(size, _)| size * size).sum();
+        let mut held = 0.0;
+        let failing = sizes.iter().take_while(|(size, _)| {
+            let more = held < GATHERED_SHARE * total;
+            held += size * size;
+            more
+        });
+        Ok(failing.count())
+    }
+
+    /// The panels of the uniform mesh of the search and their length.
+    fn expect_the_mesh(&mut self) -> Result<(usize, f64), SiError> {
+        let nodes = self.coarse * CORNER_SCAN;
+        let step = self.half / nodes as f64;
+        let problem = self.prop.problem;
+        self.prop.pes.expect_hessians(
+            &mut (1..nodes).map(|node| {
+                let tau = step * node as f64;
+                (tau, (problem.orbit_at)(tau))
+            }),
+            self.half,
+        )?;
+        Ok((nodes, step))
+    }
+
+    /// See [`curvature_corners`].
+    fn corners(&mut self) -> Result<Vec<f64>, SiError> {
+        let (nodes, step) = self.expect_the_mesh()?;
+        // The places of the uniform mesh that have no corner.
+        let mut smooth: Vec<Bend> = Vec::new();
+        let mut least = None;
+        'mesh: while self.kinks.len() < CORNER_TRIES {
+            let mut tries = 0;
+            // A corner that was taken out may have hidden another one.
+            let mut places: VecDeque<Bend> = self.bends(0.0, step, nodes)?.into();
+            let least =
+                *least.get_or_insert(CORNER_LEAST * places.front().map_or(0.0, |bend| bend.size));
+            places.retain(|place| {
+                let same = |old: &Bend| {
+                    old.at == place.at && (old.size - place.size).abs() < 0.1 * old.size
+                };
+                !smooth.iter().any(same)
+            });
+            while let Some(place) = places.pop_front().filter(|place| place.size > least) {
+                if tries == CORNER_TRIES {
+                    break 'mesh;
+                }
+                tries += 1;
+                // A corner leaves half of the difference on half of the step, a
+                // smooth curvature one part in sixteen.
+                let mut finer = self.bends(place.at - 4.0 * place.step, 0.5 * place.step, 16)?;
+                finer.retain(|bend| bend.size > least.max(0.1 * place.size));
+                if !finer.is_empty() {
+                    if let Some(kink) = self.corner_at(&place)? {
+                        let new = self
+                            .kinks
+                            .iter()
+                            .all(|other| (other.at - kink.at).abs() > 4.0 * self.close);
+                        if new && self.is_inside(kink.at) {
+                            self.kinks.push(kink);
+                            continue 'mesh;
+                        }
+                    } else if place.halved < CORNER_HALVINGS {
+                        for bend in finer.into_iter().rev() {
+                            places.push_front(Bend {
+                                halved: place.halved + 1,
+                                ..bend
+                            });
+                        }
+                    }
+                }
+                if place.halved == 0 {
+                    smooth.push(place);
+                }
+            }
+            break;
+        }
+        Ok(self.kinks.iter().map(|kink| kink.at).collect())
+    }
+
+    /// Whether the legs can meet at `at`. The curvature is even about both ends, so
+    /// a steep change beside one looks like a corner on it.
+    fn is_inside(&self, at: f64) -> bool {
+        at > self.close && self.half - at > self.close
+    }
+
+    /// The corner at the largest fourth difference, found without a check.
+    fn corner_found_once(&mut self) -> Result<Option<f64>, SiError> {
+        let (nodes, step) = self.expect_the_mesh()?;
+        let ends = 2.5 * step;
+        let places = self.bends(0.0, step, nodes)?;
+        let inside = |bend: &Bend| bend.at > ends && self.half - bend.at > ends;
+        let Some(place) = places.into_iter().find(inside) else {
+            return Ok(None);
+        };
+        let found = self.corner_near(place.at, 3.0 * step, f64::INFINITY)?;
+        Ok(found.map(|kink| kink.at).filter(|at| self.is_inside(*at)))
+    }
+
+    /// The corner that makes a large fourth difference. The scatter of noisy
+    /// products can look like one, so it has to be found again from another start
+    /// with another step.
+    fn corner_at(&mut self, place: &Bend) -> Result<Option<Kink>, SiError> {
+        const OTHER_START: f64 = 0.6;
+        const OTHER_WIDTH: f64 = 1.7;
+        let narrow = CORNER_WINDOW * self.close;
+        for width in [3.0, 1.0] {
+            // A corner of slope `J` has a fourth difference between `J h / 2` and
+            // `2 J h` at the node beside it. In a narrow window noise makes a slope
+            // far above that.
+            let found = self
+                .corner_near(place.at, width * place.step, narrow)?
+                .filter(|kink| {
+                    let jump = norm(&kink.slope) * place.step;
+                    (kink.at - place.at).abs() < 1.5 * place.step
+                        && 4.0 * jump > place.size
+                        && jump < 4.0 * place.size
+                });
+            let Some(kink) = found else { continue };
+            // The curvature beside a corner may bend too much for the wide one.
+            for width in [place.step, 0.1 * place.step] {
+                let start = kink.at + OTHER_START * width;
+                let again = self.corner_near(start, OTHER_WIDTH * width, narrow)?;
+                if again.is_some_and(|again| (again.at - kink.at).abs() <= 4.0 * self.close) {
+                    return Ok(Some(kink));
                 }
             }
         }
-        let jump = crate::bend::dot(&slope, &slope);
-        if !(jump.is_finite() && jump > 0.0) {
-            return Ok(None);
-        }
-        let shift = -crate::bend::dot(&slope, &value) / jump;
-        if shift.abs() > width {
-            return Ok(None);
-        }
-        corner += shift;
-        // The first windows are as wide as the orbit's own changes and may
-        // not show the jump yet.
-        let jump = jump.sqrt();
-        let steady = before.is_some_and(|before| 0.5 * before <= jump && jump <= 2.0 * before);
-        if steady && shift.abs() <= CORNER_SHIFT * half / coarse {
-            return Ok(Some(corner));
-        }
-        before = Some(jump);
-        width *= 0.25;
+        Ok(None)
     }
-    Ok(None)
+
+    /// The curvature less its known corners, which is even about both ends of the
+    /// half period.
+    fn curvature(&mut self, tau: f64) -> Result<Vec<f64>, SiError> {
+        let tau = tau.abs();
+        let tau = if tau > self.half {
+            2.0 * self.half - tau
+        } else {
+            tau
+        };
+        let mut value = match self.known.get(&tau.to_bits()) {
+            Some(known) => known.clone(),
+            None => {
+                let x = (self.prop.problem.orbit_at)(tau)?;
+                let new = self.prop.curvature_shared(&x, &self.axes)?.concat();
+                self.known.insert(tau.to_bits(), new.clone());
+                new
+            }
+        };
+        for kink in &self.kinks {
+            // The parabola keeps the curvature even about both ends.
+            let taken = (tau - kink.at).max(0.0) - 0.5 * tau * tau / self.half;
+            for (v, slope) in value.iter_mut().zip(&kink.slope) {
+                *v -= slope * taken;
+            }
+        }
+        Ok(value)
+    }
+
+    /// The fourth differences at the nodes `0..=steps`, and the number of each
+    /// node, the largest first. The nodes are evenly spaced, at `time`.
+    fn fourth_differences(
+        &mut self,
+        steps: usize,
+        time: impl Fn(isize) -> f64,
+    ) -> Result<Vec<(f64, usize)>, SiError> {
+        const FOURTH: [f64; 5] = [1.0, -4.0, 6.0, -4.0, 1.0];
+        let mut window: VecDeque<Vec<f64>> = VecDeque::new();
+        let mut sizes: Vec<(f64, usize)> = Vec::new();
+        for node in 0..=steps + 2 * CORNER_REACH {
+            let tau = time(node as isize - CORNER_REACH as isize);
+            window.push_back(self.curvature(tau)?);
+            if window.len() < FOURTH.len() {
+                continue;
+            }
+            let difference: Vec<f64> = (0..window[0].len())
+                .map(|i| FOURTH.iter().zip(&window).map(|(c, w)| c * w[i]).sum())
+                .collect();
+            sizes.push((norm(&difference), node - 2 * CORNER_REACH));
+            window.pop_front();
+        }
+        sizes.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(sizes)
+    }
+
+    /// The largest fourth differences at the `steps + 1` nodes from `start` on,
+    /// one for each group of nodes that a corner reaches.
+    fn bends(&mut self, start: f64, step: f64, steps: usize) -> Result<Vec<Bend>, SiError> {
+        let sizes = self.fourth_differences(steps, |node| start + step * node as f64)?;
+        let mut largest: Vec<(f64, usize)> = Vec::new();
+        for (size, node) in sizes {
+            let apart = |other: &(f64, usize)| other.1.abs_diff(node) > CORNER_REACH;
+            if size > 0.0 && largest.iter().all(apart) {
+                largest.push((size, node));
+            }
+        }
+        let bend = |(size, node)| Bend {
+            at: start + step * node as f64,
+            step,
+            size,
+            halved: 0,
+        };
+        Ok(largest.into_iter().map(bend).collect())
+    }
+
+    /// The corner at most `width` from `place`, which holds in a window of
+    /// `narrow` or less.
+    fn corner_near(
+        &mut self,
+        place: f64,
+        mut width: f64,
+        narrow: f64,
+    ) -> Result<Option<Kink>, SiError> {
+        const ROUNDS: usize = 6;
+        /// Distances of the four samples of one side, in half-windows.
+        const SAMPLES: [f64; 4] = [1.0, 1.5, 2.0, 2.5];
+        let mut corner = place;
+        let mut before: Option<f64> = None;
+        for _ in 0..ROUNDS {
+            // Right less left: the value and the slope of the cubics at `corner`.
+            let (mut value, mut slope) = (vec![], vec![]);
+            for side in [1.0, -1.0] {
+                for (k, at) in SAMPLES.iter().enumerate() {
+                    let others = || SAMPLES.iter().enumerate().filter(move |(j, _)| *j != k);
+                    let weight: f64 = others().map(|(_, b)| b / (b - at)).product();
+                    let rate = -weight * others().map(|(_, b)| 1.0 / b).sum::<f64>();
+                    let sample = self.curvature(corner + side * at * width)?;
+                    value.resize(sample.len(), 0.0);
+                    slope.resize(sample.len(), 0.0);
+                    for (i, w) in sample.iter().enumerate() {
+                        value[i] += side * weight * w;
+                        slope[i] += rate * w / width;
+                    }
+                }
+            }
+            let jump = crate::bend::dot(&slope, &slope);
+            if !(jump.is_finite() && jump > 0.0) {
+                return Ok(None);
+            }
+            let shift = -crate::bend::dot(&slope, &value) / jump;
+            if shift.abs() > width {
+                return Ok(None);
+            }
+            corner += shift;
+            // The first windows are as wide as the orbit's own changes and may
+            // not show the jump yet.
+            let jump = jump.sqrt();
+            let steady = before.is_some_and(|before| 0.5 * before <= jump && jump <= 2.0 * before);
+            // Two corners look like one between them from further away.
+            if steady && shift.abs() <= self.close && width <= narrow {
+                return Ok(Some(Kink { at: corner, slope }));
+            }
+            before = Some(jump);
+            width *= 0.25;
+        }
+        Ok(None)
+    }
 }
 
 /// Where the two legs of the propagation meet.
@@ -8137,8 +8475,9 @@ enum SectorMatch<'r> {
     Middle,
     /// At the middle, where the second leg is the reflected first one.
     Reflection(&'r [f64]),
-    /// At `τ*`, with a step length of its own on each side.
-    Corner,
+    /// At `τ*`, with a step length of its own on each side and between the
+    /// corners that are given beside it.
+    Corner(&'r [f64]),
 }
 
 /// Change of [`SectorDet::raw`] from `from` to `to`, two paths of one orbit
@@ -8245,7 +8584,7 @@ where
     }
     let quarter_reflection = match place {
         SectorMatch::Reflection(matrix) => Some(matrix),
-        SectorMatch::Node | SectorMatch::Middle | SectorMatch::Corner => None,
+        SectorMatch::Node | SectorMatch::Middle | SectorMatch::Corner(_) => None,
     };
     let half = 0.5 * problem.beta;
     let mut base_coarse = (problem.omega_max * half).ceil() as usize;
@@ -8266,7 +8605,11 @@ where
     }
     let mut prop = open_propagator(problem, pes, options, quarter_reflection)?;
     let mut doubling = 0u8;
-    let mut jumps: Vec<Jump> = Vec::new();
+    let mut jumps: Vec<Jump> = match place {
+        SectorMatch::Corner(others) => others.iter().map(|at| Jump::corner(*at)).collect(),
+        _ => Vec::new(),
+    };
+    jumps.sort_by(|a, b| a.at.total_cmp(&b.at));
     // With the levels of its own grid.
     let mut fallback: Option<(SectorDet, Vec<TableLevel>)> = None;
     // With half the step, the defect that the longer one left.
@@ -8282,10 +8625,10 @@ where
         let n_star = match place {
             SectorMatch::Node => at.round() as usize,
             SectorMatch::Middle | SectorMatch::Reflection(_) => coarse / 2,
-            SectorMatch::Corner => at.ceil() as usize,
+            SectorMatch::Corner(_) => at.ceil() as usize,
         };
         let inside = match place {
-            SectorMatch::Corner => problem.tau_star > 0.0 && problem.tau_star < half,
+            SectorMatch::Corner(_) => problem.tau_star > 0.0 && problem.tau_star < half,
             SectorMatch::Node | SectorMatch::Middle | SectorMatch::Reflection(_) => {
                 n_star > 0 && n_star < coarse
             }
@@ -8300,7 +8643,7 @@ where
         // time, so an offset between the two is an error that no gap shows.
         // A caller's node and `at` are four roundings apart at most.
         let modes = problem.dirichlet.count + problem.neumann.count;
-        if !matches!(place, SectorMatch::Corner)
+        if !matches!(place, SectorMatch::Corner(_))
             && modes > 0
             && (at - n_star as f64).abs() > 4.0 * f64::EPSILON * at
         {
@@ -8327,9 +8670,9 @@ where
         let mut of_this_grid = false;
         let mut level = 0usize;
         // Every level has a node at a jump, and at a corner, where the legs meet.
-        let divided = matches!(place, SectorMatch::Corner) || !jumps.is_empty();
+        let divided = matches!(place, SectorMatch::Corner(_)) || !jumps.is_empty();
         let mut bounds: Vec<(f64, f64)> = jumps.iter().map(|j| (j.before, j.after)).collect();
-        if matches!(place, SectorMatch::Corner) {
+        if matches!(place, SectorMatch::Corner(_)) {
             bounds.push((problem.tau_star, problem.tau_star));
         }
         prop.pes.expect_jumps(&bounds);

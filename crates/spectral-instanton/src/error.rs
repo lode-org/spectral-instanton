@@ -1667,6 +1667,14 @@ impl SiError {
         matches!(self, Self::Sector(SectorRefusal::ProductNoise { .. }))
     }
 
+    /// The level of a table that was refused for noise of its products.
+    pub(crate) fn product_noise_level(&self) -> Option<usize> {
+        match self {
+            Self::Sector(SectorRefusal::ProductNoise { level, .. }) => Some(*level),
+            _ => None,
+        }
+    }
+
     /// Whether a tighter orbit is refused for the same cause. It has the same
     /// curvature, the same forces and the same products.
     pub(crate) fn stays_on_a_tighter_orbit(&self) -> bool {

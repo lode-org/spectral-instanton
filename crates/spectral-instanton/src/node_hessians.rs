@@ -276,6 +276,60 @@ impl Differences {
         least
     }
 
+    /// [`Self::least`] without the differences across `corners` and one of `pieces`,
+    /// for each of these.
+    ///
+    /// Only the few differences near a piece cross it. The sums before and after
+    /// them are taken once for all pieces, so the cost is that of the course and not
+    /// its square. No sum is subtracted: that of a corner hides all the others.
+    fn least_without_each(&self, corners: &[(f64, f64)], pieces: &[(f64, f64)]) -> Vec<f64> {
+        let end = 2.0 * self.half;
+        let mut least = vec![f64::INFINITY; pieces.len()];
+        for order in &self.orders {
+            let kept: Vec<Option<f64>> = (order.iter())
+                .map(|(a, b, square)| (!self.crosses(*a, *b, corners)).then_some(*square))
+                .collect();
+            let add = |sum: &mut (f64, usize), square: &Option<f64>| {
+                if let Some(square) = square {
+                    *sum = (sum.0 + square, sum.1 + 1);
+                }
+                Some(*sum)
+            };
+            let none = || std::iter::once((0.0, 0));
+            let before: Vec<_> = none().chain(kept.iter().scan((0.0, 0), add)).collect();
+            let after: Vec<_> = none()
+                .chain(kept.iter().rev().scan((0.0, 0), add))
+                .collect();
+            for (least, (a, b)) in least.iter_mut().zip(pieces) {
+                let mut across = [(*a, *b), (-b, -a), (end - b, end - a)].map(|(a, b)| {
+                    let first = order.partition_point(|(_, last, _)| *last <= a);
+                    (first, order.partition_point(|(first, _, _)| *first < b))
+                });
+                across.sort_unstable();
+                let across = across.iter().filter(|(first, next)| first < next);
+                let (mut sum, mut from) = ((0.0, 0), None);
+                for (first, next) in across {
+                    match from {
+                        None => sum = before[*first],
+                        Some(from) if from < *first => {
+                            kept[from..*first].iter().for_each(|square| {
+                                add(&mut sum, square);
+                            })
+                        }
+                        Some(_) => {}
+                    }
+                    from = Some(from.map_or(*next, |from: usize| from.max(*next)));
+                }
+                let left = after[order.len() - from.unwrap_or(0)];
+                let (squares, count) = (sum.0 + left.0, sum.1 + left.1);
+                if 2 * count >= order.len() && count > 0 {
+                    *least = least.min(squares / count as f64);
+                }
+            }
+        }
+        least
+    }
+
     /// Whether `corners` are more than the worst places of noise that is not even.
     ///
     /// The answers of an engine that iterates to a tolerance are much worse on some
@@ -373,12 +427,8 @@ fn corners_in(
     let mut without = known.to_vec();
     let mut least = differences.least(known);
     while worst.len() < WORST_PLACES && least > exact {
-        let (beside, at) = (0..pieces.len())
-            .map(|at| {
-                let without = [without.as_slice(), &[pieces[at]]].concat();
-                (differences.least(&without), at)
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let each = differences.least_without_each(&without, &pieces);
+        let (at, beside) = (each.into_iter().enumerate()).min_by(|a, b| a.1.total_cmp(&b.1))?;
         if beside > LITTLE_LESS * least {
             break;
         }
@@ -980,6 +1030,12 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
         !surface.linear_product()
             && !surface.curvature_without_surface_calls()
             && !surface.curvature_depends_on_phase()
+    }
+
+    /// Whether products are answered from stored Hessians, which then also show
+    /// their noise.
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
     }
 
     /// Whether [`invariant_hessian`] is meant for a system on `surface`. That it
@@ -1728,6 +1784,33 @@ mod tests {
         (times.iter().copied())
             .zip(hessians.iter().map(Vec::as_slice))
             .collect()
+    }
+
+    /// The running sums give what each piece would by itself, also next to a turn,
+    /// where a piece and its mirror image cross the same differences.
+    #[test]
+    fn the_sums_without_each_piece_are_those_of_the_whole_course() {
+        let half = 12.0;
+        for count in [6, 14, 60] {
+            let times: Vec<f64> = (0..count)
+                .map(|n| half * (n as f64 / (count - 1) as f64).powf(1.3))
+                .collect();
+            let hessians: Vec<Vec<f64>> = (times.iter().enumerate())
+                .map(|(n, t)| vec![(t - 5.0).abs(), (n as f64 * 1.7).sin()])
+                .collect();
+            let course = with_times(&times, &hessians);
+            let differences = Differences::new(&course, half);
+            let pieces: Vec<(f64, f64)> = times.windows(2).map(|p| (p[0], p[1])).collect();
+            for others in [&[][..], &[pieces[2]], &[pieces[0], pieces[4]]] {
+                let found = differences.least_without_each(others, &pieces);
+                assert_eq!(found.len(), pieces.len());
+                for (found, piece) in found.into_iter().zip(&pieces) {
+                    let expected = differences.least(&[others, &[*piece]].concat());
+                    let same = found == expected || (found / expected - 1.0).abs() < 1.0e-12;
+                    assert!(same, "{count} {piece:?}: {found:e} {expected:e}");
+                }
+            }
+        }
     }
 
     /// A corner that the noise hides in most of the differences is one all the same.

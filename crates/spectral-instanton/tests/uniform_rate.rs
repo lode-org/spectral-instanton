@@ -115,6 +115,48 @@ fn seamed(x: f64) -> [f64; 3] {
     [g, -slope * g, (slope * slope - 2.0 - 6.0 * past) * g]
 }
 
+/// A Gaussian that falls faster beyond each of three places, on its two sides.
+/// Two of them lie so close together that the orbit passes them within a third
+/// of a step of the search for corners.
+fn chipped(x: f64) -> [f64; 3] {
+    let (mut fall, mut slope, mut bend) = (x * x, 2.0 * x, 2.0);
+    for place in [0.02, 0.06, -0.4_f64] {
+        let past = ((x - place) * place.signum()).max(0.0);
+        fall += past.powi(3);
+        slope += 3.0 * past * past * place.signum();
+        bend += 6.0 * past;
+    }
+    let g = (-fall).exp();
+    [g, -slope * g, (slope * slope - bend) * g]
+}
+
+/// A Gaussian of which a switching function takes a tenth away between `x = 0.1`
+/// and `0.5`. The third derivative jumps at both ends of the switch.
+fn switched(x: f64) -> [f64; 3] {
+    let width = 0.4;
+    let t = ((x - 0.1) / width).clamp(0.0, 1.0);
+    let part = 1.0 - 0.1 * t.powi(3) * (10.0 - 15.0 * t + 6.0 * t * t);
+    let slope = -3.0 * (t * (1.0 - t)).powi(2) / width;
+    let bend = -6.0 * t * (1.0 - t) * (1.0 - 2.0 * t) / width.powi(2);
+    let [g, g1, g2] = gaussian(x);
+    [
+        g * part,
+        g1 * part + g * slope,
+        g2 * part + 2.0 * g1 * slope + g * bend,
+    ]
+}
+
+/// A Gaussian that falls faster from `x = 0.1` on, by a power that is no whole
+/// number. The curvature along an orbit has an infinite slope there, so a time
+/// step at that place does not make the table converge as `h²`.
+fn torn(x: f64) -> [f64; 3] {
+    let past = (x - 0.1).max(0.0);
+    let slope = 2.0 * x + 2.5 * past.powf(1.5);
+    let bend = 2.0 + 3.75 * past.sqrt();
+    let g = (-x * x - past.powf(2.5)).exp();
+    [g, -slope * g, (slope * slope - bend) * g]
+}
+
 /// Eckart barrier whose right asymptote lies 0.5 above the left one.
 fn uphill(x: f64) -> [f64; 3] {
     let t = x.tanh();
@@ -601,6 +643,40 @@ fn with_noise(profile: Profile, noise: f64, by_phase: bool) -> (Result<ColdRate,
     };
     let rate = cold_ln_kappa(&mut surface, &case.system(), 1.4 * case.beta_c);
     (rate, surface.asked)
+}
+
+/// Every corner of the curvature gets a time step. The references are
+/// `½ ln(-dE/dβ / 2π) - W - Eβ + ln 2πβ + β` from quadrature of the period and
+/// the action of the orbit, broken at the corners. In the last two rows the
+/// scatter of the stored Hessians beside the corners passes for noise first.
+#[test]
+fn an_orbit_through_several_corners_of_its_curvature_has_a_rate() {
+    let cases: [(Profile, f64, f64, f64); 6] = [
+        (seamed, 1.4, 0.0, 5.626310037),
+        (seamed, 1.8, 1.5, 9.649078023),
+        (switched, 1.4, 0.0, 4.476406760),
+        (switched, 1.4, 1.5, 4.476406760),
+        (chipped, 1.4, 6.0, 5.679176114),
+        (chipped, 3.0, 0.0, 23.145281691),
+    ];
+    for (profile, ratio, side, exact) in cases {
+        let case = Case::new(profile, 0.0, 0.0, 12.0);
+        let mut barrier = Barrier::line(profile);
+        let mut system = case.system();
+        let masses = [case.masses[0]; 2];
+        if side > 0.0 {
+            barrier.direction = vec![0.6, -0.8];
+            barrier.side = side;
+            system.masses = &masses;
+            system.x_ts = &[0.0; 2];
+        }
+        let place = format!("{ratio} {side} {exact}");
+        let rate = cold_ln_kappa(&mut barrier, &system, ratio * case.beta_c)
+            .unwrap_or_else(|error| panic!("{place}: {error}"));
+        assert!(rate.bar < 1e-4, "{place}: {}", rate.bar);
+        let error = (rate.log_kappa - exact).abs();
+        assert!(error < rate.bar, "{place}: {error:e}");
+    }
 }
 
 /// Noise that is too large ends the determinant with its own refusal, and no
@@ -1160,10 +1236,10 @@ fn the_integral_over_the_energies_covers_a_narrow_barrier_or_refuses_it() {
 
 #[test]
 fn an_orbit_whose_determinant_stalls_is_not_solved_again() {
-    let case = Case::new(seamed, 0.0, 0.0, 12.0);
+    let case = Case::new(torn, 0.0, 0.0, 12.0);
     let solves = std::cell::Cell::new(0);
     let refusal = CrossoverFamily::new(
-        &mut Barrier::line(seamed),
+        &mut Barrier::line(torn),
         &case.system(),
         case.beta_c,
         || {
@@ -1174,7 +1250,7 @@ fn an_orbit_whose_determinant_stalls_is_not_solved_again() {
             }
         },
     )
-    .expect_err("the curvature has corners between the time steps");
+    .expect_err("the curvature has an infinite slope between the time steps");
     assert!(refusal.to_string().contains("stalled"), "{refusal}");
     assert_eq!(solves.get(), 4, "{refusal}");
 }

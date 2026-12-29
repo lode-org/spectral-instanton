@@ -679,12 +679,15 @@ mod tests {
         assert!(soft.bend.is_some());
         assert_eq!(value(uniform).0, Formula::UniformBendIntegrated);
         // The path shows both sides, and the higher one is a well. Only the reactants,
-        // which this input does not name, tell whether anything is bound in it.
+        // which this input does not name, tell whether anything is bound in it. The sign
+        // of the unstable mode, which is arbitrary, decides which end comes first.
         for row in [soft, uniform] {
-            let [one, other] = (row.resonance.as_ref())
+            let mut ends = (row.resonance.as_ref())
                 .and_then(|check| check.ends)
                 .expect("both sides");
-            assert!(one.well && one.level_hartree > other.level_hartree);
+            ends.sort_by(|a, b| a.level_hartree.total_cmp(&b.level_hartree));
+            let [lower, higher] = ends;
+            assert!(higher.well && higher.level_hartree > lower.level_hartree);
             let warning = row.warning.as_ref().expect("a well on the higher side");
             assert!(warning.contains("that side is a well"), "{warning}");
             assert!(!warning.contains("was not looked at"), "{warning}");

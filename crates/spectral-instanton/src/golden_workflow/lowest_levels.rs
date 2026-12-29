@@ -71,7 +71,8 @@ pub struct SharpLevel {
     /// level with a small weight can be missing. Below it the paths rest in the wrong state.
     pub energy_error_kcal_mol: Option<f64>,
     /// The same of the logarithm of the weight, which is that of all levels within the error of the
-    /// energy. `None` also where the distance is the error of the energy.
+    /// energy. `None` also where the distance is the error of the energy, unless the coldest path is
+    /// too warm to tell it from zero.
     pub ln_weight_error: Option<f64>,
     /// As in [`EnergyRecord::time_integral_factor`](super::EnergyRecord).
     pub time_integral_factor: Option<f64>,
@@ -440,9 +441,16 @@ impl LowestLevels {
         let of_weight = colder.error + energy_error(0.0) * cold_beta + noise_bar(&[colder.noise]);
         let of_energy = energy_error(nodes.noise_of_zero);
         let from_floor = nodes.floor.map_or(0.0, |floor| (energy - floor).abs());
+        // The coldest path does not tell a level at this distance from the one found, so the weight
+        // is that of both.
+        let shift = from_floor * cold_beta;
         let errors = [
             Some(of_energy.max(from_floor)),
-            Some(of_weight).filter(|_| from_floor <= of_energy),
+            if from_floor <= of_energy {
+                Some(of_weight)
+            } else {
+                Some(of_weight + shift).filter(|_| shift < SETTLED)
+            },
         ];
         let lowest = Exponential {
             energy,
@@ -1022,6 +1030,19 @@ mod tests {
             "{error} {distance}"
         );
         assert_eq!(level.ln_weight_error, None);
+    }
+
+    /// The levels at a minimum and those from the paths differ by the rounding of an engine.
+    #[test]
+    fn a_level_next_to_that_of_a_state_keeps_the_error_of_its_weight() {
+        let mut nodes = nodes(ladder).with_floor(LEVEL + 1e-8);
+        let levels = LowestLevels::separate(&mut nodes, Rotation::Without).unwrap();
+        let level = levels.sharp(1.0)[0];
+        let miss = (level.energy_kcal_mol - LEVEL / KCAL_MOL).abs();
+        assert!(miss < level.energy_error_kcal_mol.unwrap(), "{level:?}");
+        let miss = ln_certified(level.weight_kcal_mol * KCAL_MOL / WEIGHT).abs();
+        let error = level.ln_weight_error.unwrap();
+        assert!(miss < error && error < 2e-2, "{miss} {error}");
     }
 
     #[test]

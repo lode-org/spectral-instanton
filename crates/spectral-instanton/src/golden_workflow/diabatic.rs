@@ -45,6 +45,10 @@ use crate::workflow::Refusal;
 /// hop. The rate has the square of the value and misses about the square of this change.
 const COUPLING_CHANGE: f64 = 0.5;
 
+/// Distance from the hop, in bohr, within which a coupling may vanish without a rate. It is far
+/// above the rounding of a hop and far below the width of a reactant.
+const HOP_ROUNDING: f64 = 1e-6;
+
 /// Range of the thermal integral over the energy, divided by its value by steepest descent, that
 /// needs no warning.
 ///
@@ -337,6 +341,23 @@ impl Deref for Diabatic {
     }
 }
 
+/// Largest change of the coupling within [`HOP_ROUNDING`] of the hop along one coordinate. A
+/// smaller coupling can't be told from zero, and it changes by far more than its value over the
+/// width of the reactant.
+fn least_coupling(coupling: &Polynomial, hop: &[f64]) -> f64 {
+    let value = coupling.energy(hop);
+    let mut near = hop.to_vec();
+    let mut least = f64::MIN_POSITIVE;
+    for (k, &center) in hop.iter().enumerate() {
+        for step in [-HOP_ROUNDING, HOP_ROUNDING] {
+            near[k] = center + step;
+            least = least.max((coupling.energy(&near) - value).abs());
+        }
+        near[k] = center;
+    }
+    least
+}
+
 impl Diabatic {
     pub fn read(masses_amu: &[f64], states: &StatesConfig) -> Result<Self, SiError> {
         let mut states = DiabaticStates::read(masses_amu, states)?;
@@ -549,9 +570,21 @@ impl Diabatic {
     ) -> Result<DiabaticPair<Polynomial, Polynomial>, SiError> {
         let [reactant, product] = self.states.clone();
         let field = self.coupling.clone();
+        // Rounding decides whether a coupling that vanishes at the hop is 0 or 1e-26 there, and
+        // it can differ between two meshes. Both have a rate that follows the least coupling, so
+        // that the path goes on and `require_even_coupling` refuses them for the coupling.
+        let nonzero = move |hop: &[f64]| {
+            let value = field.energy(hop);
+            let least = least_coupling(&field, hop);
+            if value.abs() < least {
+                least
+            } else {
+                value
+            }
+        };
         Ok(
             DiabaticPair::new(reactant, product, coupling, 1.0, self.masses.clone(), beta)?
-                .with_coupling_field(move |hop| Ok(field.energy(hop))),
+                .with_coupling_field(move |hop| Ok(nonzero(hop))),
         )
     }
 
@@ -576,6 +609,7 @@ impl Diabatic {
         });
         let change = exact_sum_f64(&parts.collect::<Vec<_>>()).sqrt();
         let value = self.coupling.energy(hop).abs();
+        let change = change.max(least_coupling(&self.coupling, hop));
         if change <= COUPLING_CHANGE * value {
             return Ok(());
         }

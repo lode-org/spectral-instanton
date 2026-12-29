@@ -267,7 +267,22 @@ Isotopes can make several kinds of crossings. Each kind has its own rate, and th
 
 *A bath as a molecule has its exact rates.* An engine for the test turns and moves the 15 vibrations of the bath above as a molecule of seven atoms. The rates are within 0.004 in $\log_{10}$ of those of the bath itself, so the exact ones are within 0.03 and inside all error bars.
 
-@@BOND@@
+*A bond has its exact rate inside the error.* The engine has the two curves of SH of the example =any-coupling-predissociation.toml=, and the molecule turns. The exact rate is the mean of the widths of all levels, from the poles of the two coupled curves for every angular momentum. Its reactant has the levels with the coupling, as the reactant of the lower surface has. At a thousandth of 100 cm^{-1} the rate is within 0.0004 of the exact one in $\ln k$ from 99 to 1000 K, with an error of 0.0007 to 0.016. The growth is that over the golden rule:
+
+| Temperature | Coupling in cm^{-1} | Coupling over $k_B T$ | Growth | Error bar | Exact growth |
+|-------------+---------------------+-----------------------+--------+-----------+--------------|
+| 300 K       |                 100 |                   0.5 |   1.02 |      1.03 |         1.01 |
+| 300 K       |                 200 |                   1.0 |   1.05 |      1.10 |         1.02 |
+| 300 K       |                 400 |                   1.9 |   1.10 |      1.47 |         1.09 |
+| 300 K       |                 700 |                   3.4 |   1.33 |      1.71 |         1.28 |
+| 300 K       |                1000 |                   4.8 |   1.68 |      1.79 |         1.63 |
+| 500 K       |                 100 |                   0.3 |   1.01 |      1.09 |         1.00 |
+| 500 K       |                 200 |                   0.6 |   1.12 |      1.64 |         1.02 |
+| 500 K       |                 400 |                   1.2 |   1.09 |      1.62 |         1.07 |
+| 500 K       |                 700 |                   2.0 |   1.11 |      1.53 |         1.21 |
+| 500 K       |                1000 |                   2.9 |   1.17 |      1.50 |         1.46 |
+
+At a strong coupling and 500 K the growth is too small, by a factor of 1.25 at 1000 cm^{-1}. For one bond the predissociation model below is the better choice.
 
 *The methoxy cation* has no exact rate. At a thousandth of its coupling the rate is the golden rule within $10^{-8}$. The coupling changes it little up to 400 cm^{-1}:
 

@@ -7,7 +7,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 | Status | Meaning                                                                     |
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
-| 3      | The report was written and no row has =status= =ok=: each is =refused=, =noise-limited= or =bend-unfinished=. |
+| 3      | The report was written and no row has =status= =ok=: each is =refused=, =noise-limited=, =bend-unfinished= or =hill-undecided=. |
 | 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
@@ -76,14 +76,14 @@ Null for the =orbit= command and with =uniform = false=.
 | =evaluations=   | Gradients (=forces=), Hessian-vector products (=hvps=) and whole Hessians (=hessians=, null without an rgpot engine) for the saddle and these orbits, and for those of =reactant_level=. The rows do not count them. |
 | =wall_seconds=  | Time for all uniform rates of the report.                                                                                              |
 | =path=          | The path from the saddle to the separate species on both sides, see =reactant_level= of a row: =stations= on either side, =evaluations=, which =crossover.evaluations= contains, and =refusal=. Null where no row needed it. |
-| =further_hill=  | The search for a hill behind the wells beside the barrier, see [[*=further_hill=][=further_hill=]]: =stations= on either side, how each path ended (=ends=: =flat=, =wall= or =lost=), =evaluations=, which =crossover.evaluations= contains, and =refusal=, where a side was not searched or not to its end. |
+| =further_hill=  | The search for a hill behind the wells beside the barrier, see [[*=further_hill=][=further_hill=]]: =stations= on either side, how each path ended (=ends=: =flat=, =wall=, =lost=, or =start= where it came back over a hill to where the reaction starts), =evaluations=, which =crossover.evaluations= contains, and =refusal=, where a side was not searched or not to its end. |
 | =refusal=       | Why there is no crossover temperature, or why these orbits gave no uniform rate. Otherwise null.                                       |
 
 * Result row
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
-| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), =bend-unfinished= when the integral over the bend or the internal rotation was begun and refused, so the bar lacks its effect (see [[*=warning=][below]]), else =refused=. |
+| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), =bend-unfinished= when the integral over the bend or the internal rotation was begun and refused, so the bar lacks its effect (see [[*=warning=][below]]), =hill-undecided= when it is not known what a further hill takes off, so the rate over it has no bar (see [[*=further_hill=][below]]), else =refused=. |
 | =recommended=   | object or null | The value to use, and why.                      |
 | =warning=       | string or null | What can make the rate wrong by more than its bar. |
 | =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
@@ -302,13 +302,15 @@ An orbit gives the rate into the well where it turns. If another hill stands beh
 | =over_further_hill=       | The rate over the barrier and the hill, with the same fields.                             |
 | =loss=                    | The first =ln_kappa= minus the second.                                                    |
 | =bar.levels=              | What the loss adds to the bar for the single levels in the well, in place of their mean.  |
-| =bar.shape=               | The same for the path over the hill, which is the floor of the valley and not the best tunnelling path. |
+| =bar.shape=               | The same for the path over the hill: what its relaxation has left, its number of points, what a path at another energy would gain, and a third of what its curvature does to the modes across. |
 | =bar.zero_point=          | The same for the modes across the path at the hill, and for the heat in them.             |
 | =bar.barrier=             | The same for the action of the barrier at energies away from that of the orbit.           |
-| =hills=                   | Each hill: its =side= (the entry of =orbit.turning_points=), =height_hartree= of its top above the saddle, its =action= in =ħ= at the energy of the orbit, =barrier_action= of the barrier there, and =well_is_end=. |
+| =hills=                   | Each hill: its =side= (the entry of =orbit.turning_points=), =height_hartree= of its top above the saddle, its =action= in =ħ= at the energy of the orbit on the shortest path that was found, =floor_action= on the floor of the valley, =barrier_action= of the barrier there, and =well_is_end=. |
 | =note=                    | Which rate this is, why, and what the other one is.                                       |
 
-The rate over both is recommended unless the well is an end of the reaction. It is one where =well_is_end= in [[file:config.org][the configuration]] is =true=, or where it holds the one reactant of =[rate_constant]=. In a periodic cell the wells count as ends as well, and no hill is searched for without =well_is_end = false=. =warning= has the note where the rate over both is recommended. [[file:method.org][The method page]] has the formula.
+The rate over both is recommended unless the well is an end of the reaction. It is one where =well_is_end= in [[file:config.org][the configuration]] is =true=, or where it holds the one reactant of =[rate_constant]=. In a periodic cell the wells count as ends as well, and no hill is searched for without =well_is_end = false=. A hill that leads back to where the reaction starts takes nothing off. =warning= has the note where the rate over both is recommended.
+
+The =status= is =hill-undecided= and the rate over both has no bar in two cases. Nothing shows whether the hill leads on or back to the start: then the rate into the well is the right one if it leads back. Or the shortest path over the hill is not known, because it did not settle or two paths compete: then the loss can be too large. =note= says which one it is. [[file:method.org][The method page]] has the formula.
 
 ** =uniform=
 | Field               | Meaning                                                                                                                                    |

@@ -18,14 +18,25 @@ use crate::cbe::SaddleModes;
 use crate::cold::system_motion;
 use crate::golden_workflow::valence::bonds;
 use crate::held::FreeCoordinates;
+use crate::outer_path::cut::{cut, Cut, Three};
 use crate::outer_path::ends::{compare, ends, End, Match};
 use crate::outer_path::floor::{across, between, floor, minimum, Ending, Floor, Rest, Size};
-use crate::uniform_rate::hills::{loss, place, rough_loss, Across, Behind, Hill, Loss, Profile, Terms};
+use crate::uniform_rate::hills::{
+    action, loss, place, rough_loss, Across, Behind, Hill, Loss, Passage, Profile, Terms,
+};
 use crate::spectral::ExternalMotion;
 use crate::{ColdSystem, OwnOrbit, Pes, SiError, KB_DEFAULT};
 
 /// Loss below which a hill is left out.
 const VISIBLE: f64 = 1.0e-3;
+/// Least part of the loss that is due to a hill for which a shorter path is looked for,
+/// and its least action.
+const FELT: f64 = 0.02;
+const CLOSED: f64 = 1.0;
+/// Action that a path from another energy may have too much before a new one is relaxed.
+const CLOSE: f64 = 0.05;
+/// Energies that one row may ask for, one after the other.
+const MOST_CUTS: usize = 3;
 /// What the zero-point energy may lift a hill by before a Hessian is spent on it,
 /// as a part of the barrier.
 const LIFTED: f64 = 0.25;
@@ -122,8 +133,10 @@ pub struct HillRecord {
     pub side: usize,
     /// Height of its top against the saddle, without zero-point energies.
     pub height_hartree: f64,
-    /// Its action in `ħ` at the energy of the orbit, and that of the barrier.
+    /// Its action in `ħ` at the energy of the orbit on the shortest path that was found,
+    /// the one on the floor of the valley, and that of the barrier.
     pub action: f64,
+    pub floor_action: f64,
     pub barrier_action: f64,
     /// The well in front of it is an end of the reaction.
     pub well_is_end: bool,
@@ -189,6 +202,25 @@ struct Known {
     /// Frequencies across the path at its top.
     top: Vec<f64>,
     end: Verdict,
+    hessians: Three,
+    /// The shorter paths over it, each from another energy.
+    cuts: Vec<Cut>,
+    /// What one from another energy has too much, over the square of the difference.
+    gap: Option<f64>,
+    apart: f64,
+    /// Why the shortest path is not known.
+    doubt: Option<String>,
+}
+
+impl Known {
+    fn passage(&self) -> Passage<'_> {
+        Passage {
+            hill: self.hill,
+            across: self.across,
+            cuts: &self.cuts,
+            apart: self.apart,
+        }
+    }
 }
 
 /// Whether the well in front of a hill is an end of the reaction.
@@ -453,7 +485,7 @@ impl Search<'_> {
                 hills,
             });
         }
-        let deepest = place(&start.own, start.ratio, self.beta_c)[0];
+        let deepest = self.deepest(start, &ways, rows);
         let mut known: Vec<Known> = Vec::new();
         let mut starts = Starts::default();
         for side in 0..2 {
@@ -464,17 +496,52 @@ impl Search<'_> {
                     break;
                 }
                 let way = &ways[side];
-                let (across, top) = self.modes(pes, &way.path, &way.profile, hill, deepest)?;
+                let (across, top, hessians) =
+                    self.modes(pes, &way.path, &way.profile, hill, deepest)?;
                 known.push(Known {
                     side,
                     hill: *hill,
                     across,
                     top,
                     end,
+                    hessians,
+                    cuts: Vec::new(),
+                    gap: None,
+                    apart: 0.0,
+                    doubt: None,
                 });
             }
         }
+        self.shorten(pes, &ways, &mut known, rows);
         Ok((ways.into_iter().map(|way| way.profile).collect(), known))
+    }
+
+    /// Mean energy below the saddle of what passes the barrier and all hills in the
+    /// coldest row, with the zero-point energy of the saddle everywhere.
+    fn deepest(&self, start: &Start, ways: &[Way], rows: &[RateRecord]) -> f64 {
+        let across = Across::Constant(self.zero_point());
+        let behind: Vec<Behind<'_>> = (ways.iter())
+            .map(|way| Behind {
+                profile: &way.profile,
+                hills: (way.hills.iter())
+                    .map(|hill| Passage {
+                        hill: *hill,
+                        across,
+                        cuts: &[],
+                        apart: 0.0,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let coldest = (rows.iter())
+            .filter_map(|row| Some((self.terms(row), orbit_of(row)?)))
+            .max_by(|a, b| a.0.ratio.total_cmp(&b.0.ratio));
+        coldest
+            .and_then(|(terms, own)| rough_loss(&own, &behind, terms).ok())
+            .map_or(
+                place(&start.own, start.ratio, self.beta_c)[0],
+                |[_, depth]| depth,
+            )
     }
 
     /// Whether the hill takes something off the rate of a row if it is a little
@@ -483,11 +550,16 @@ impl Search<'_> {
         let lifted = Across::Constant(self.zero_point() + LIFTED * self.size.barrier);
         let behind = [Behind {
             profile,
-            hills: vec![(hill, lifted)],
+            hills: vec![Passage {
+                hill,
+                across: lifted,
+                cuts: &[],
+                apart: 0.0,
+            }],
         }];
         rows.iter().any(|row| {
             orbit_of(row).is_some_and(|own| {
-                rough_loss(&own, &behind, self.terms(row)).map_or(true, |loss| loss >= VISIBLE)
+                rough_loss(&own, &behind, self.terms(row)).map_or(true, |[loss, _]| loss >= VISIBLE)
             })
         })
     }
@@ -510,8 +582,8 @@ impl Search<'_> {
     }
 
     /// Zero-point energy across the path along a hill, from its top and from both
-    /// flanks at the energy of the coldest orbit, `deepest` below the saddle. And
-    /// the frequencies at the top.
+    /// flanks at the energy that counts in the coldest row, `deepest` below the saddle. And
+    /// the frequencies at the top and the three Hessians.
     fn modes<P: Pes>(
         &self,
         pes: &mut P,
@@ -519,7 +591,7 @@ impl Search<'_> {
         profile: &Profile,
         hill: &Hill,
         deepest: f64,
-    ) -> Result<(Across, Vec<f64>), SiError> {
+    ) -> Result<(Across, Vec<f64>, Three), SiError> {
         let motion = system_motion(self.system)?;
         // Not so close to the top that a curve through the three means nothing.
         let energy =
@@ -527,15 +599,114 @@ impl Search<'_> {
         let [inner, outer] = profile.flanks(hill, energy);
         let mut top = Vec::new();
         let mut three = [(0.0, 0.0); 3];
-        for (entry, s) in three.iter_mut().zip([inner, hill.s, outer]) {
-            let (q, along) = path.at(s);
-            let (value, found) = across(pes, self.system, motion, &q, &along, self.size)?;
+        let mut hessians = Three::default();
+        for ((entry, whole), s) in (three.iter_mut().zip(&mut hessians)).zip([inner, hill.s, outer])
+        {
+            let (q, along) = path.smooth(s);
+            let (value, found, hessian) = across(pes, self.system, motion, &q, &along, self.size)?;
             if s == hill.s {
                 top = found;
             }
             *entry = (s, value);
+            *whole = (s, hessian);
         }
-        Ok((Across::Along(three, true), top))
+        Ok((Across::Along(three, true), top, hessians))
+    }
+
+    /// Look for shorter paths over the hills than the floor of the valley, at the
+    /// energies that count in the rows, from the coldest one up. What a path takes off
+    /// another one at its energy shows whether the next row needs its own.
+    fn shorten<P: Pes>(&self, pes: &mut P, ways: &[Way], known: &mut [Known], rows: &[RateRecord]) {
+        let mut order: Vec<(Terms, OwnOrbit)> = (rows.iter())
+            .filter_map(|row| Some((self.terms(row), orbit_of(row)?)))
+            .collect();
+        order.sort_by(|a, b| b.0.ratio.total_cmp(&a.0.ratio));
+        let profiles: Vec<&Profile> = ways.iter().map(|way| &way.profile).collect();
+        for (terms, own) in &order {
+            for _ in 0..MOST_CUTS {
+                let all: Vec<&Known> = known.iter().collect();
+                let rough = |hills: &[&Known]| rough_loss(own, &behind(&profiles, hills), *terms);
+                let Ok([loss, depth]) = rough(&all) else {
+                    break;
+                };
+                let felt: Vec<bool> = (0..all.len())
+                    .map(|at| {
+                        let mut others = all.clone();
+                        others.remove(at);
+                        rough(&others).is_ok_and(|[without, _]| loss - without >= FELT)
+                    })
+                    .collect();
+                let mut found = false;
+                for (known, felt) in known.iter_mut().zip(felt) {
+                    if felt && known.doubt.is_none() {
+                        found |= self.cut(pes, &ways[known.side], known, terms.top - depth);
+                    }
+                }
+                if !found {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Relax a path over the hill at `energy`, unless one from another energy is as good.
+    fn cut<P: Pes>(&self, pes: &mut P, way: &Way, known: &mut Known, energy: f64) -> bool {
+        let Some(flanks) = way.profile.crossed(&known.hill, &known.across, energy) else {
+            return false;
+        };
+        let before = action(&way.profile, known.passage(), energy);
+        if before < CLOSED {
+            return false;
+        }
+        let away = |cut: &&Cut| (cut.energy - energy).abs();
+        let near = (known.cuts.iter()).min_by(|a, b| away(a).total_cmp(&away(b)));
+        let square = near.map(|near| away(&near).powi(2));
+        // Below its energy a path is followed by its slope, and that is a closer guess.
+        let above = near.is_some_and(|near| energy > near.energy);
+        if let Some(square) = square {
+            let least = (LIFTED * CLOSE * self.size.barrier).powi(2);
+            let more = known.gap.map_or(f64::INFINITY, |gap| gap * square);
+            if square < least || more < CLOSE {
+                known.apart = known.apart.max(more.min(CLOSE));
+                return false;
+            }
+        }
+        let motion = match system_motion(self.system) {
+            Ok(motion) => motion,
+            Err(error) => {
+                known.doubt = Some(error.to_string());
+                return false;
+            }
+        };
+        let across = known.across;
+        let found = cut(
+            pes,
+            self.system,
+            motion,
+            self.size,
+            &way.path,
+            flanks,
+            |s| across.at(s),
+            &known.hessians,
+            energy,
+            near,
+        );
+        match found {
+            Ok(found) => {
+                known.doubt = found.doubt.map(String::from);
+                known.cuts.push(found);
+                if let Some(square) = square.filter(|_| above) {
+                    let less = before - action(&way.profile, known.passage(), energy);
+                    let gap = less.max(0.0) / square;
+                    known.gap = Some(known.gap.map_or(gap, |known| known.max(gap)));
+                }
+                true
+            }
+            Err(error) => {
+                known.doubt = Some(error.to_string());
+                false
+            }
+        }
     }
 
     /// Whether the well in front of the hill `at = [side, hill]` ends the reaction. A
@@ -782,18 +953,26 @@ impl Search<'_> {
             return;
         }
         let terms = self.terms(row);
-        let [depth, action] = place(&own, terms.ratio, terms.beta_c);
+        let [depth, of_barrier] = place(&own, terms.ratio, terms.beta_c);
         let records = (hills.iter())
             .map(|known| HillRecord {
                 side: known.side,
                 height_hartree: known.hill.energy - self.system.e_ts,
-                action: profiles[known.side].action(&known.hill, &known.across, terms.top - depth),
-                barrier_action: action,
+                action: action(&profiles[known.side], known.passage(), terms.top - depth),
+                floor_action: (profiles[known.side]).action(
+                    &known.hill,
+                    &known.across,
+                    terms.top - depth,
+                ),
+                barrier_action: of_barrier,
                 well_is_end: matches!(known.end, Verdict::End(_)),
             })
             .collect();
         let undecided = over
             .then(|| self.undecided(row, &own, profiles, &counted, loss.loss))
+            .flatten();
+        let doubt = over
+            .then(|| self.doubt(row, &own, profiles, &counted, loss.loss))
             .flatten();
         let total = loss.bar.total();
         let why = |wanted: bool| {
@@ -821,6 +1000,12 @@ impl Search<'_> {
                  on or back to where the reaction starts: {why}. This rate is the one over both \
                  and has no bar. If the hill leads back, it takes nothing off, and ln kappa = \
                  {other:.2} into the well is the right one. {KEY} = false or true decides it"
+            )
+        } else if let Some(why) = doubt {
+            format!(
+                "the shortest path over the further hill behind the well beside the barrier is \
+                 not known: {why}. So the loss at this hill can be too large, and this rate has \
+                 no bar. The right one can be higher, up to ln kappa = {other:.2} into the well"
             )
         } else if over {
             let key = if sure && self.config.well_is_end.is_some() {
@@ -853,7 +1038,8 @@ impl Search<'_> {
             over_further_hill: WellRate {
                 formula: Formula::OverFurtherHill,
                 ln_kappa: best.ln_kappa - loss.loss,
-                bar: (best.bar.filter(|_| undecided.is_none())).map(|bar| bar + total),
+                bar: (best.bar.filter(|_| undecided.is_none() && doubt.is_none()))
+                    .map(|bar| bar + total),
             },
             loss: loss.loss,
             bar: HillBar {
@@ -882,7 +1068,7 @@ impl Search<'_> {
                 numerical: best.numerical,
             });
             row.warn(&summary.note);
-            if undecided.is_some() && row.status == "ok" {
+            if (undecided.is_some() || doubt.is_some()) && row.status == "ok" {
                 row.status = UNDECIDED;
             }
             if let Some(first_order) = &mut row.anharmonic {
@@ -890,6 +1076,25 @@ impl Search<'_> {
             }
         }
         row.further_hill = Some(summary);
+    }
+
+    /// Why the shortest path over a hill that the row feels is not known.
+    fn doubt<'b>(
+        &self,
+        row: &RateRecord,
+        own: &OwnOrbit,
+        profiles: &[Profile],
+        counted: &[&'b Known],
+        all: f64,
+    ) -> Option<&'b str> {
+        counted.iter().find_map(|known| {
+            let why = known.doubt.as_deref()?;
+            let others: Vec<&Known> = (counted.iter().copied())
+                .filter(|other| !std::ptr::eq(*other, *known))
+                .collect();
+            let without = self.loss(row, own, profiles, &others);
+            (!without.is_ok_and(|without| all - without.loss < FELT)).then_some(why)
+        })
     }
 
     /// Why it is not known that a hill leads on, if that hill changes the loss `all`.
@@ -923,15 +1128,8 @@ impl Search<'_> {
         if hills.is_empty() {
             return Ok(Loss::default());
         }
-        let behind: Vec<Behind<'_>> = (profiles.iter().enumerate())
-            .map(|(side, profile)| Behind {
-                profile,
-                hills: (hills.iter())
-                    .filter(|known| known.side == side)
-                    .map(|known| (known.hill, known.across))
-                    .collect(),
-            })
-            .collect();
+        let profiles: Vec<&Profile> = profiles.iter().collect();
+        let behind = behind(&profiles, hills);
         let terms = self.terms(row);
         let beta = terms.ratio * terms.beta_c;
         let heat = |omega: f64| -(-(-(beta * omega).max(SOFTEST)).exp()).ln_1p();
@@ -941,6 +1139,18 @@ impl Search<'_> {
             .fold(0.0_f64, |a, b| if b.abs() > a.abs() { b } else { a });
         loss(own, &behind, terms, thermal)
     }
+}
+
+fn behind<'a>(profiles: &[&'a Profile], hills: &[&'a Known]) -> Vec<Behind<'a>> {
+    (profiles.iter().enumerate())
+        .map(|(side, profile)| Behind {
+            profile,
+            hills: (hills.iter())
+                .filter(|known| known.side == side)
+                .map(|known| known.passage())
+                .collect(),
+        })
+        .collect()
 }
 
 #[cfg(test)]

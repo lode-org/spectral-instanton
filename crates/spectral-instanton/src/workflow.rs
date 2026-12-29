@@ -454,7 +454,8 @@ pub struct RateRecord {
     /// noise of the forces keeps that rate from the `certified` that was asked
     /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
     /// when the integral over the bend was begun and could not be finished, so the
-    /// bar of the rate does not hold what the bend does.
+    /// bar of the rate does not hold what the bend does. `hill-undecided` when it is
+    /// not known what a further hill takes off, and the rate over it has no bar.
     pub status: &'static str,
     /// The value to use, and why.
     pub recommended: Option<Recommendation>,

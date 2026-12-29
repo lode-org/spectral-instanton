@@ -314,8 +314,8 @@ impl Molecule {
         })
     }
 
-    /// The exact rate of two atoms and its error where neither an integral nor an instanton gives
-    /// one.
+    /// The exact rate of two atoms and its error where there is no instanton and the integral is in
+    /// doubt.
     pub(super) fn without_an_instanton(
         &self,
         unsure: &Unsure,
@@ -327,7 +327,7 @@ impl Molecule {
             error: self.minimum_error(beta).ok().map(|left| error + left),
             doubt: Some(format!(
                 "the rate is the exact one of the engines along the bond, because there is no \
-                 instanton and the integral over real time has no result: {}",
+                 instanton and the integral over real time is not certain: {}",
                 unsure.reason
             )),
             returned: None,

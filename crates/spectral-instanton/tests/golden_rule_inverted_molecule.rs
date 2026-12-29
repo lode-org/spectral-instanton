@@ -129,7 +129,7 @@ fn molecule(name: &str, curves: &Curves, largest: f64, temperatures: &[f64]) -> 
 }
 
 /// The same bond as two states with one coordinate, which has an exact rate.
-fn one_coordinate(name: &str, curves: &Curves, temperatures: &[f64]) -> Value {
+fn one_coordinate(name: &str, curves: &Curves, coupling: &[f64], temperatures: &[f64]) -> Value {
     let place = directory(name);
     let terms = |first: i32, values: &[f64]| -> Vec<Value> {
         let of = |(power, value): (i32, &f64)| match power {
@@ -146,7 +146,7 @@ fn one_coordinate(name: &str, curves: &Curves, temperatures: &[f64]) -> Value {
         ],
         "couplings": [{
             "between": ["well", "line"],
-            "energy_hartree": [{ "coefficient": COUPLING }],
+            "energy_hartree": terms(0, coupling),
             "crossings_bohr": [[curves.crossing]],
         }],
     });
@@ -173,7 +173,7 @@ fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
     let temperatures = [1000.0, 526.0, 300.0];
     let (found, exact) = (
         molecule("rate", &INVERTED, 100.0, &temperatures),
-        one_coordinate("exact", &INVERTED, &temperatures),
+        one_coordinate("exact", &INVERTED, &[COUPLING], &temperatures),
     );
     for (k, row) in found["results"].as_array().unwrap().iter().enumerate() {
         let without_fit = &exact["results"][k];
@@ -226,7 +226,7 @@ fn a_product_without_a_result_at_the_reactant_leaves_an_approximate_instanton() 
 fn a_bond_whose_second_path_has_the_rate_gets_the_exact_one() {
     let temperatures = [393.0, 221.0];
     let found = molecule("shoulder", &SHOULDER, 100.0, &temperatures);
-    let exact = one_coordinate("shoulder-exact", &SHOULDER, &temperatures);
+    let exact = one_coordinate("shoulder-exact", &SHOULDER, &[COUPLING], &temperatures);
     let row = |k: usize| (&found["results"][k], &exact["results"][k]);
     // The bond turns with the length that it has at the hop.
     let rotation = 2.0 * (1.0 + SHOULDER.crossing / REST).ln();
@@ -252,4 +252,79 @@ fn a_bond_whose_second_path_has_the_rate_gets_the_exact_one() {
     // The second temperature has the line of the first.
     let calls = |row: &Value| number(row, "engine_calls");
     assert!(calls(cold.0) < 460.0, "{:#}", cold.0);
+}
+
+/// The same bond with a coupling that depends on it, from a stand-in for potlibc.
+fn with_a_coupling(name: &str, curves: &Curves, coupling: &[f64], temperatures: &[f64]) -> Value {
+    let place = directory(name);
+    let library = place.join("states.so");
+    let list = |terms: &[f64]| {
+        let terms: Vec<String> = terms.iter().map(|term| format!("{term:e}")).collect();
+        terms.join(",")
+    };
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/potlibc_bond.c");
+    let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&library)
+        .arg(format!("-DREST={REST:e}"))
+        .arg(format!("-DREACTANT=0.0,0.0,{}", list(curves.well)))
+        .arg(format!("-DPRODUCT={}", list(&curves.line)))
+        .arg(format!("-DCOUPLING={}", list(coupling)))
+        .arg(source)
+        .arg("-lm")
+        .status()
+        .expect("run the C compiler");
+    assert!(built.success());
+    for (file, bond) in [
+        ("minimum.xyz", REST),
+        ("crossing.xyz", REST + curves.crossing),
+    ] {
+        let text = format!("2\n\nH 0 0 0\nH 0 0 {}\n", bond * BOHR);
+        std::fs::write(place.join(file), text).expect("write");
+    }
+    let config = place.join("config.toml");
+    let text = format!(
+        r#"
+            schema_version = 1
+            temperatures = {temperatures:?}
+            [system]
+            name = "two atoms"
+            [model]
+            kind = "diabatic"
+            masses_amu = [{mass}, {mass}]
+            [model.states]
+            kind = "potlibc"
+            surface = "bond"
+            library = {library:?}
+            reactant = 1
+            product = 2
+            minimum = "minimum.xyz"
+            crossing = "crossing.xyz"
+        "#,
+        mass = 2.0 * MASS,
+    );
+    std::fs::write(&config, text).expect("write");
+    golden_rule(&config)
+}
+
+/// The coupling at the minimum is 245 times that at the hop, and the second path has more of it than
+/// the instanton. A line with one coupling would give 0.13 times the exact rate.
+#[test]
+fn a_bond_with_a_coupling_that_changes_along_it_gets_its_exact_rate() {
+    const GROWTH: f64 = -8.0;
+    let at_minimum = 1.0 - GROWTH * SHOULDER.crossing;
+    let coupling = [
+        COUPLING * at_minimum * at_minimum,
+        COUPLING * 2.0 * at_minimum * GROWTH,
+        COUPLING * GROWTH * GROWTH,
+    ];
+    let found = with_a_coupling("changing", &SHOULDER, &coupling, &[221.0]);
+    let exact = one_coordinate("changing-exact", &SHOULDER, &coupling, &[221.0]);
+    let (row, exact) = (&found["results"][0], &exact["results"][0]);
+    assert_eq!(row["status"], "approximate", "{row:#}");
+    let on_line = number(&row["channels"][0], "instanton_over_exact_on_line");
+    assert!((on_line - 0.0139).abs() < 5e-4, "{row:#}");
+    let rotation = 2.0 * (1.0 + SHOULDER.crossing / REST).ln();
+    let away = (number(row, "rate_per_s") / number(exact, "exact_rate_per_s")).ln() - rotation;
+    assert!(away.abs() < 0.02, "{away}: {row:#}");
 }

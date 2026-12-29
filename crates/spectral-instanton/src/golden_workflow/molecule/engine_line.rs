@@ -7,7 +7,7 @@
 //! for states from a file.
 
 use super::*;
-use crate::diabatic_states::{Polynomial, Surface};
+use crate::diabatic_states::Surface;
 use crate::golden_workflow::bound_to_free::{BoundToFree, ExactRate};
 use crate::golden_workflow::diabatic::{USELESS_RATE, WRONG_ON_LINE};
 use crate::golden_workflow::line_check::kept_product;
@@ -168,9 +168,17 @@ struct EngineLine {
     length: f64,
     /// Energy up to which the engines give the reactant.
     highest: f64,
-    states: [Sampled; 2],
+    fine: OnSteps,
     /// The same from every second step.
-    coarse: [Sampled; 2],
+    coarse: OnSteps,
+    /// Whether the coupling is the same at all steps.
+    has_one_coupling: bool,
+}
+
+struct OnSteps {
+    states: [Sampled; 2],
+    /// The coupling over that at the hop, which the instanton has.
+    coupling: Sampled,
 }
 
 /// What the line says about an instanton.
@@ -182,6 +190,9 @@ pub(super) struct LineRatio {
     pub error: f64,
 }
 
+/// Value and slope of both states and of the coupling at one place. A constant coupling is one.
+type Node = [[f64; 2]; 3];
+
 /// The engines at places of the line that are whole numbers of steps from the minimum.
 struct Way<'a> {
     engines: &'a Engines,
@@ -192,10 +203,10 @@ struct Way<'a> {
 }
 
 impl Way<'_> {
-    fn at(&mut self, place: f64) -> Result<[[f64; 2]; 2], SiError> {
+    fn at(&mut self, place: f64) -> Result<Node, SiError> {
         let x = self.minimum.iter().zip(&self.step);
         let x: Vec<f64> = x.map(|(x, step)| x + place * step).collect();
-        let mut found = [[0.0; 2]; 2];
+        let mut found: Node = [[0.0; 2], [0.0; 2], [1.0, 0.0]];
         for (own, engine) in found.iter_mut().zip(&self.engines.states) {
             let (energy, gradient) = engine.borrow_mut().settled(&x)?;
             *own = [
@@ -203,6 +214,10 @@ impl Way<'_> {
                 exact_dot_f64(&gradient, &self.step),
             ];
             self.calls += 1;
+        }
+        if let Some(coupling) = &self.engines.coupling {
+            let (value, gradient) = coupling.energy_and_gradient(Part::Coupling, &x)?;
+            found[2] = [value, exact_dot_f64(&gradient, &self.step)];
         }
         Ok(found)
     }
@@ -234,10 +249,13 @@ impl EngineLine {
             let inside: Result<Vec<_>, SiError> = (0..=parts).map(|i| way.at(i as f64)).collect();
             let inside = inside?;
             let top = inside[parts][0][0];
+            if inside[parts][2][0] == 0.0 {
+                return Err(SiError::value("the coupling is zero at the hop"));
+            }
             let highest = top + ABOVE / beta;
             // An engine without a result ends the line as a high energy does.
             let mut behind = |start: usize, sign: f64| {
-                let mut found: Vec<[[f64; 2]; 2]> = Vec::new();
+                let mut found: Vec<Node> = Vec::new();
                 let mut last = inside[start][0][0];
                 for i in 1..=MOST_BEHIND {
                     if last > highest {
@@ -269,11 +287,12 @@ impl EngineLine {
                     return Ok(line);
                 }
                 let step = length / parts as f64;
-                let between = &nodes[..nodes.len() - 1];
-                let missed = (between.iter().enumerate().skip(1).step_by(2))
+                let inner = nodes.iter().enumerate().take(nodes.len() - 1).skip(1);
+                let missed = inner
+                    .filter(|(i, _)| i.abs_diff(start) % 2 == 1)
                     .flat_map(|(i, node)| {
                         let x = (i as f64 - start as f64) * step;
-                        let coarse = &line.coarse;
+                        let coarse = &line.coarse.states;
                         [0, 1].map(|state| match node[state][0] < highest {
                             true => coarse[state].energy(&[x]) - node[state][0],
                             false => 0.0,
@@ -302,28 +321,37 @@ impl EngineLine {
     }
 
     /// `nodes` have the slopes by the step.
-    fn of(nodes: &[[[f64; 2]; 2]], start: usize, parts: usize, length: f64, highest: f64) -> Self {
+    fn of(nodes: &[Node], start: usize, parts: usize, length: f64, highest: f64) -> Self {
         let step = length / parts as f64;
+        let at_hop = nodes[start + parts][2][0];
+        // The minimum and the hop are among the steps of both.
         let of = |every: usize| {
-            [0, 1].map(|state| {
-                let own = nodes.iter().step_by(every).map(|node| node[state]);
-                let own: Vec<[f64; 2]> =
-                    own.map(|[energy, slope]| [energy, slope / step]).collect();
-                let first = -(start as f64) * step;
-                Sampled::new(first, every as f64 * step, &own, state == 0)
-            })
+            let skipped = start % every;
+            let first = -((start - skipped) as f64) * step;
+            let sampled = |part: usize, unit: f64| {
+                let own = nodes.iter().skip(skipped).step_by(every);
+                let own: Vec<[f64; 2]> = own
+                    .map(|node| [node[part][0] / unit, node[part][1] / unit / step])
+                    .collect();
+                Sampled::new(first, every as f64 * step, &own, part == 0)
+            };
+            OnSteps {
+                states: [0, 1].map(|state| sampled(state, 1.0)),
+                coupling: sampled(2, at_hop),
+            }
         };
         Self {
             length,
             highest,
-            states: of(1),
+            fine: of(1),
             coarse: of(2),
+            has_one_coupling: nodes.iter().all(|node| node[2] == [at_hop, 0.0]),
         }
     }
 
     /// Energy above the hop up to which the engines give the reactant.
     fn above(&self) -> f64 {
-        self.highest - self.states[0].energy(&[self.length])
+        self.highest - self.fine.states[0].energy(&[self.length])
     }
 
     /// The instanton with the action `action` over the exact rate on the line.
@@ -348,8 +376,9 @@ impl EngineLine {
                 log: path - exact.log_rate,
                 error: exact.error,
             }),
-            // Deep tunnelling is lost in the rounding errors of the exact rate.
-            Err(error) if is_normal => {
+            // Deep tunnelling is lost in the rounding errors of the exact rate. The sum over all
+            // paths has the coupling of one hop.
+            Err(error) if is_normal && self.has_one_coupling => {
                 let sum = ln_over_classical(&wells[..1], 0, beta).ok_or(error)?;
                 Ok(LineRatio {
                     log: path - (sum + classical - partition),
@@ -361,12 +390,15 @@ impl EngineLine {
     }
 
     fn surfaces(&self) -> [&dyn Surface; 2] {
-        self.states.each_ref().map(|state| state as &dyn Surface)
+        self.fine
+            .states
+            .each_ref()
+            .map(|state| state as &dyn Surface)
     }
 
-    /// The exact rate on the line for a coupling of one hartree.
+    /// The exact rate on the line for a coupling of one hartree at the hop.
     fn exact(&self, beta: f64) -> Result<ExactRate, SiError> {
-        let fine = self.exact_on(&self.states, beta)?;
+        let fine = self.exact_on(&self.fine, beta)?;
         // Noise of the engines and too long a step both change it.
         let coarse = self.exact_on(&self.coarse, beta)?;
         let error = fine.error + (fine.log_rate - coarse.log_rate).abs();
@@ -378,8 +410,8 @@ impl EngineLine {
         Ok(ExactRate { error, ..fine })
     }
 
-    fn exact_on(&self, states: &[Sampled; 2], beta: f64) -> Result<ExactRate, SiError> {
-        let [reactant, product] = states;
+    fn exact_on(&self, on: &OnSteps, beta: f64) -> Result<ExactRate, SiError> {
+        let [reactant, product] = &on.states;
         let crossing = reactant.energy(&[self.length]);
         let place = |i: usize| reactant.first + i as f64 * reactant.step;
         let steps = (0..reactant.pieces.len()).map(|i| [i, i + 1].map(place));
@@ -393,7 +425,7 @@ impl EngineLine {
         BoundToFree {
             reactant,
             product,
-            coupling: &Polynomial::in_one_coordinate(&[1.0]),
+            coupling: &on.coupling,
             mass: 1.0,
             minima: [
                 minima.iter().copied().fold(0.0, f64::min),
@@ -525,6 +557,7 @@ impl Molecule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diabatic_states::Polynomial;
 
     /// A polynomial is its own interpolation, also in its derivatives.
     #[test]

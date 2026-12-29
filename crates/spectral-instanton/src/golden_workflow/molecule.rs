@@ -934,6 +934,16 @@ impl QuadraticCheck {
         self.returned.is_some_and(|share| share > DOUBTFUL_RETURN)
     }
 
+    /// Whether a singularity separates the path from the integral, and these surfaces do not say
+    /// how far the rate is off.
+    fn is_beyond_singularity(&self) -> bool {
+        match self.integral {
+            Integral::Unknown => true,
+            Integral::OfOtherCrossing(_) => self.log_leading.is_none(),
+            Integral::OfQuadraticSurfacesOnly | Integral::OfPath(_) => false,
+        }
+    }
+
     /// The ratio to the whole integral, or that to the first pass where it is missing. The integral
     /// and its leading order have the same surfaces, so it is known for a reactant that bends down
     /// at the crossing point too.
@@ -2510,6 +2520,7 @@ impl Molecule {
                 }
                 Some(_) if is_unconfirmed(&solved) => "approximate",
                 Some(_) if open_bends(&solved).is_some() || may_be_far => "approximate",
+                Some(_) if has_unknown_error(&solved) => "approximate",
                 Some(_) if misses(&solved, error) || self.is_far_from_integral(&solved) => {
                     "approximate"
                 }
@@ -2531,7 +2542,8 @@ impl Molecule {
             classical_rate_per_s: classical_rate,
             ln_rate: found.map(|total| total.log),
             ln_rate_error: error
-                .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && !may_be_far),
+                .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && !may_be_far)
+                .filter(|_| !has_unknown_error(&solved)),
             noise_bar: found.and_then(|total| total.noise),
             action: single.map(|solved| solved.path.orbit.action()),
             product_time_fraction: single.map(Solved::product_share),
@@ -2580,7 +2592,7 @@ impl Molecule {
                     let solved = solved.ok()?;
                     Some(Crossed {
                         log_rate: solved.log + per_second + ln_certified(channel.kind.count as f64),
-                        error: solved.error,
+                        error: solved.error.filter(|_| !solved.has_unknown_error()),
                         log_internal: channel.log_internal_flux(&solved.path, beta)
                             - channel.log_bends(1, beta),
                         log_ratio_to_exact: solved.log_ratio_to_exact(),
@@ -2944,6 +2956,7 @@ impl Molecule {
         // The estimate, and the error with the comparison in its place.
         let errors = found
             .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && narrow.is_none())
+            .filter(|_| !has_unknown_error(&solved))
             .zip(density.as_ref())
             .map(|(total, density)| {
                 let estimate = total.error.map(|error| error + density.remainder);
@@ -3007,6 +3020,7 @@ impl Molecule {
                         && (solved.iter().flatten().flatten())
                             .all(|one| one.passages.is_certain())
                         && !comes_back(&solved)
+                        && !has_unknown_error(&solved)
                         && self.inverted_is_right(&solved)
                         && open_bends(&solved).is_none()
                         && !rests_above(&solved)
@@ -3658,14 +3672,12 @@ impl Molecule {
                 exp_certified(ratio)
             ));
         }
-        let mut unknown = false;
         let mut only_quadratic = false;
         let mut other: Option<(f64, &OtherCrossing)> = None;
         for check in quadratic() {
             match &check.integral {
                 Integral::OfOtherCrossing(crossing) => {
                     let Some(leading) = check.log_leading else {
-                        unknown = true;
                         continue;
                     };
                     let ratio = crossing.log_integral - leading;
@@ -3673,9 +3685,8 @@ impl Molecule {
                         other = Some((ratio, crossing));
                     }
                 }
-                Integral::Unknown => unknown = true,
                 Integral::OfQuadraticSurfacesOnly => only_quadratic = true,
-                Integral::OfPath(_) => {}
+                Integral::Unknown | Integral::OfPath(_) => {}
             }
         }
         if let Some((ratio, crossing)) = other {
@@ -3717,7 +3728,7 @@ impl Molecule {
                     .to_string(),
             );
         }
-        if unknown {
+        if has_unknown_error(solved) {
             warnings.push(
                 "a singularity of the correlation function of the harmonic surfaces separates the \
                  path from the integral over the time, and nothing is known about the error of the \
@@ -3885,6 +3896,7 @@ impl Molecule {
                     .filter(|rate| rate.is_finite()),
                 ln_error: found
                     .filter(|solved| !solved.comes_back() && !solved.is_unconfirmed())
+                    .filter(|solved| !solved.has_unknown_error())
                     .and_then(|solved| solved.whole_error(self.engines.is_none())),
                 action: found.map(|solved| solved.path.orbit.action()),
                 product_time_fraction: found.map(Solved::product_share),
@@ -3938,6 +3950,10 @@ fn open_bends(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Optio
 /// Whether so much comes back in one of the channels that the first pass is no rate.
 fn comes_back(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
     solved.iter().flatten().flatten().any(Solved::comes_back)
+}
+
+fn has_unknown_error(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+    (solved.iter().flatten().flatten()).any(Solved::has_unknown_error)
 }
 
 fn no_engine() -> SiError {
@@ -4030,6 +4046,13 @@ impl Solved {
 
     fn exact(&self) -> Option<&Measured> {
         self.measured.as_ref()?.as_ref().ok()
+    }
+
+    /// Whether nothing says how far the rate is off. The exact `N(E)` of the harmonic surfaces does
+    /// not exist behind a singularity either.
+    fn has_unknown_error(&self) -> bool {
+        self.passages.needs_harmonic_check()
+            && (self.check.quadratic.as_ref()).is_ok_and(QuadraticCheck::is_beyond_singularity)
     }
 
     /// The logarithm of [`Miss`], and 0 where it is not known.
@@ -10207,6 +10230,60 @@ mod tests {
         let cold = molecule.thermal_row(50.0, 1e-4);
         assert_eq!(cold.refusal.unwrap().kind, "far-from-integral");
         assert!(cold.rate_per_s.is_none());
+    }
+
+    /// The singlet and the triplet of N2O on Hartree-Fock surfaces. The rate at 1000 K is 0.84 above
+    /// the classical one in the logarithm, and the harmonic surfaces do not show it.
+    #[test]
+    fn a_rate_behind_a_singularity_has_no_error() {
+        let bottom = [2.079_323_83, 2.332_704_9, -1.0];
+        let well: Bent = |[a, b, z]| {
+            let (a, b) = (a - 2.079_323_83, b - 2.332_704_9);
+            0.5 * (1.626_38 * a * a + 0.414_15 * b * b) + 0.130_23 * a * b + 0.0857 * (1.0 + z)
+        };
+        let crossing = [2.053_92, 3.0781, -1.0];
+        let singlet: Bent = |[a, b, z]| {
+            let (a, b) = (a - 2.053_92, b - 3.0781);
+            0.020_355_738
+                + 0.002_05 * a
+                + 0.014_54 * b
+                + 0.5 * (1.859_74 * a * a - 0.034_74 * b * b)
+                + 0.008_22 * a * b
+                + 0.020_26 * (1.0 + z)
+        };
+        let triplet: Bent = |[a, b, z]| {
+            let (a, b) = (a - 2.053_92, b - 3.0781);
+            0.020_355_738 - 0.027_73 * a - 0.197_07 * b
+                + 0.5 * (1.679_53 * a * a + 0.3152 * b * b)
+                + 0.045_13 * a * b
+                - 0.0829 * (1.0 + z)
+        };
+        let elements: Vec<String> = ["N", "N", "O"].map(String::from).into();
+        let (minimum, reactant) = three_atoms(well, bottom);
+        let (x, first) = three_atoms(singlet, crossing);
+        let (_, second) = three_atoms(triplet, crossing);
+        let molecule = Molecule::new(
+            &[14.003, 14.003, 15.995],
+            (elements.clone(), minimum, reactant),
+            (elements, x, [first, second]),
+            None,
+        )
+        .unwrap();
+        let unknown = "nothing is known about the error of the rate";
+        let row = molecule.thermal_row(1000.0, 1e-4);
+        let warning = row.warning.unwrap();
+        assert!(warning.contains(unknown), "{warning}");
+        assert_eq!(row.status, "approximate");
+        assert!(row.rate_per_s.is_some());
+        assert_eq!(row.ln_rate_error, None);
+        assert_eq!(row.channels.unwrap()[0].ln_error, None);
+
+        let row = molecule.energy_row(25.0, None, 1e-4);
+        let warning = row.warning.unwrap();
+        assert!(warning.contains(unknown), "{warning}");
+        assert_eq!(row.status, "approximate");
+        assert!(row.rate_per_s.is_some());
+        assert_eq!(row.ln_error, None);
     }
 
     /// A linear reactant with a crossing at 150 degrees, or the other way round.

@@ -12625,13 +12625,20 @@ fn finish_with_hill<P: Pes>(
     }
     let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
     let on_orbit = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
+    // The limit is the same for both routes, and the bar of the strict one lies far
+    // below it.
+    let asked = if strict {
+        limit.min(crate::hill::LN_KAPPA_TARGET)
+    } else {
+        limit
+    };
     let (from_saddle, link_forces) = energy_fit::from_saddle(
         pes,
         (system.x_ts, system.e_ts),
         &local.eval.path,
         &local.eval.energy,
         &local.eval.gradient,
-        energy_fit::SMALLEST_SHARE * limit / beta,
+        energy_fit::SMALLEST_SHARE * asked / beta,
     )?;
     let mismatch = on_orbit + from_saddle;
     let mut nodal: Option<(NodalCurvature, Vec<f64>)> = None;
@@ -30710,12 +30717,8 @@ pub(crate) mod tests {
             let kelvin = spectral::pre_codata_kelvin(temp);
             let rate = proton_rate_at(kelvin, None);
             assert_referee(&rate, referee, 1);
-            assert!(
-                rate.bar <= crate::hill::LN_KAPPA_TARGET,
-                "proton {temp} K: {:e} with {:?} from the energies",
-                rate.bar,
-                rate.energy_bar
-            );
+            assert!(rate.bar <= crate::hill::LN_KAPPA_TARGET);
+            assert_eq!(rate.energy_bar, None, "proton {temp} K");
             let started = std::time::Instant::now();
             let (negative, oscillations, maslov) = proton_periodic_index(&rate, kelvin);
             let wall_s = started.elapsed().as_secs_f64();
@@ -33067,7 +33070,7 @@ pub(crate) mod tests {
         assert_referee(&rate, 2.273_406_797_500_543, 1);
         assert_eq!(rate.k_count, 24);
         assert_eq!(rate.newton_steps, 17);
-        assert_eq!(rate.forces, 1_162);
+        assert_eq!(rate.forces, 1_169);
         // A Newton step ends its Krylov solve at a relative residual, and the
         // last digits decide whether one more iteration of `2k + 1` products
         // runs.
@@ -41645,7 +41648,7 @@ pub(crate) mod tests {
         let strict = cbe_rate_at(335.55)?;
         // The strict rate on 192 cosines, whose residual is 6e-16.
         assert_referee(&strict, 2.272_732_913_092_209_4, 1);
-        assert_eq!(strict.forces, 1_270);
+        assert_eq!(strict.forces, 1_273);
         assert_eq!(strict.newton_steps, 17);
         assert_eq!(strict.k_count, 24);
         let default = cbe_rate_at_with_options(335.55, false)?;

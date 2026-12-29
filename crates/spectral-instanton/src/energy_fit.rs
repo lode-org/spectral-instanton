@@ -171,8 +171,9 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::{
-        cold_ln_kappa, cold_ln_kappa_interpolated, coupled_masses, uniform_ln_kappa, ColdOptions,
-        ColdSystem, CoupledWell, DirectionalProduct, PesDeriv, KB_DEFAULT,
+        cold_ln_kappa, cold_ln_kappa_interpolated, cold_ln_kappa_with_options, coupled_masses,
+        uniform_ln_kappa, ColdOptions, ColdSystem, CoupledWell, DirectionalProduct, PesDeriv,
+        KB_DEFAULT,
     };
 
     const X_TS: [f64; 2] = [0.0, 0.0];
@@ -312,6 +313,28 @@ mod tests {
         }
     }
 
+    /// The bar of a certified rate is far below the usual accuracy.
+    #[test]
+    fn a_certified_rate_has_a_jump_below_the_usual_accuracy_in_its_bar() {
+        let masses = coupled_masses();
+        let beta = 1.0 / (KB_DEFAULT * 150.0);
+        let jump = 1.5e-7 / beta;
+        assert!(beta * jump < SMALLEST_SHARE * ColdOptions::default().ln_kappa_target);
+        let [smooth, jumped] = [0.0, jump].map(|jump| {
+            let mut pes = Jump::new(f64::INFINITY, 0.0);
+            let system = system(&masses, saddle_energy() + jump);
+            let mut options = ColdOptions::default();
+            options.certify.strict = true;
+            cold_ln_kappa_with_options(&mut pes, &system, beta, options).expect("rate")
+        });
+        assert_eq!(smooth.energy_bar, None);
+        let miss = (jumped.log_kappa - smooth.log_kappa).abs();
+        assert!(
+            miss > smooth.bar && miss <= jumped.bar,
+            "{miss:e} {jumped:?}"
+        );
+    }
+
     #[test]
     fn the_line_from_the_saddle_takes_gradients_only_in_doubt() {
         let mut pes = Jump::new(f64::INFINITY, 0.0);
@@ -341,7 +364,8 @@ mod tests {
         );
         assert_eq!(taken, pes.gradients as u64);
         let (misfit, _) = far(&mut pes, e_ts + 2e-5, 1e-9).expect("a small jump");
-        assert!((1.99e-5..2.3e-5).contains(&misfit), "{misfit:e}");
+        // Both energies are near one hartree and have its rounding.
+        assert!((misfit - 2e-5).abs() < 1e-12, "{misfit:e}");
         pes.model = true;
         let (misfit, _) = far(&mut pes, e_ts + 2e-5, 1e-9).expect("a model");
         assert_eq!(misfit, 0.0);

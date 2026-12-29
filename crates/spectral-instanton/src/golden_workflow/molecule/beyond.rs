@@ -294,10 +294,10 @@ impl Channel<'_> {
             ..self.options(beta)
         };
         let own = Start::of_path(path, beta);
+        let shift = self.product_shift(beta).unwrap_or(0.0);
         let raised = self.correlation(beta).and_then(|surfaces| {
-            let [still, raised] = [0.0, lift].map(|lift| {
-                let surfaces = surfaces.lifted(lift);
-                let path = self.harmonic_path(&surfaces)?;
+            let [still, raised] = [shift, lift].map(|lift| {
+                let path = self.lifted_path(&surfaces, lift)?;
                 Ok::<_, SiError>(self.placed(Start::of_harmonic(&surfaces, &path)))
             });
             Ok([still?, raised?])
@@ -329,10 +329,14 @@ impl Channel<'_> {
         let has_bend = ln_bend.is_some();
         let log_coupling = ln_certified(coupling.abs());
         let mut calls = SurfaceCalls::default();
+        // The path of a rate can have a higher product, whose energy its rate does not contain.
+        let shift = self.product_shift(beta).unwrap_or(0.0);
         let Some(first) = Lifted::of_path(path, 0.0, beta, log_coupling) else {
             let alone = self.beyond_one_path(None, check, beta, ln_bend);
             return Ok(self.with_later_passes(alone, &[], check, beta, has_bend));
         };
+        let instanton = first.log;
+        let first = first.raised(shift);
         let of_bend = self.log_of_bend(path, beta, has_bend);
         let fixed = self.fixed_correlation(beta, has_bend);
         // The whole integral of the surfaces themselves, where it belongs to this path.
@@ -358,7 +362,7 @@ impl Channel<'_> {
             Some(Estimate {
                 log: found.log()?,
                 time: found.time,
-                lift: first.curvature * (found.time - first.time),
+                lift: shift + first.curvature * (found.time - first.time),
                 error: 0.0,
             })
         };
@@ -371,9 +375,10 @@ impl Channel<'_> {
         // The fluctuations mostly grow towards the reactant.
         let mut lift = match found.filter(|_| own.is_some()) {
             Some(found) => {
-                found.lift.abs().clamp(0.5 * FIRST_LIFT * unit, unit) * found.lift.signum()
+                let more = found.lift - shift;
+                shift + more.abs().clamp(0.5 * FIRST_LIFT * unit, unit) * more.signum()
             }
-            None => -FIRST_LIFT * unit,
+            None => shift - FIRST_LIFT * unit,
         };
         // Where the thorough search finds no path, it seldom finds one at a nearer time.
         let mut thorough = true;
@@ -389,7 +394,7 @@ impl Channel<'_> {
                 Some((point, noise))
             });
             let Some((point, noise)) = point else {
-                lift = another(&points, 0.5 * lift / unit) * unit;
+                lift = another(&points, 0.5 * (shift + lift) / unit) * unit;
                 continue;
             };
             points.push(point);
@@ -402,7 +407,7 @@ impl Channel<'_> {
             found = next;
             let wanted = match next {
                 Some(next) => {
-                    let small = (next.log - first.log).abs() < SMALL && change < SMALL;
+                    let small = (next.log - instanton).abs() < SMALL && change < SMALL;
                     let enough = small || points.len() > 2 && change.is_finite();
                     if reached(&points, next.time) && enough {
                         break;
@@ -420,7 +425,7 @@ impl Channel<'_> {
         // that is used far from the paths, or that still changes with the last one.
         let nearest = estimate(&points[..1]).filter(|_| own.is_some());
         if let Some(nearest) = nearest {
-            let moved = (nearest.log - first.log).abs();
+            let moved = (nearest.log - instanton).abs();
             let apart = |other: Estimate| (other.log - nearest.log).abs();
             let wide = match found {
                 Some(found) => moved.max(apart(found)),
@@ -446,7 +451,7 @@ impl Channel<'_> {
             return alone();
         };
         let numerical = found.error + change + left;
-        let log = found.log - first.log;
+        let log = found.log - instanton;
         let [twice, open] = self.twice(ln_bend, log);
         if own.is_none() {
             let log = log - twice;
@@ -527,7 +532,7 @@ impl Channel<'_> {
                 } else {
                     (log + twice - found.log).abs()
                 };
-                beyond.log = log - first.log;
+                beyond.log = log - instanton;
                 beyond.settled = true;
                 beyond.error = Some(numerical + turned + own.spread.max(fixed.spread) + later);
             }
@@ -639,13 +644,14 @@ fn downhill(points: &[Lifted]) -> f64 {
 /// curvature.
 fn another(points: &[Lifted], wanted: f64) -> f64 {
     let unit = points[0].curvature.sqrt();
-    let wanted = wanted.clamp(-LARGEST_LIFT, LARGEST_LIFT);
+    let own = points[0].lift / unit;
+    let wanted = wanted.clamp(own - LARGEST_LIFT, own + LARGEST_LIFT);
     let free = |lift: &f64| {
         points
             .iter()
             .all(|point| (point.lift / unit - lift).abs() > SMALLEST_STEP)
     };
-    let side = if wanted < 0.0 { -1.0 } else { 1.0 };
+    let side = if wanted < own { -1.0 } else { 1.0 };
     let steps = (0..=2 * MOST_LIFTS).map(|k| wanted + side * 2.0 * SMALLEST_STEP * k as f64);
     let mut steps = steps.filter(free);
     steps.next().unwrap_or(wanted)

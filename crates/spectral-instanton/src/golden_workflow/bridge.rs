@@ -243,7 +243,7 @@ pub(super) struct Mechanisms {
     /// Reasons against `ok` that the caller has.
     pub reasons: Vec<String>,
     /// What else the warning says.
-    pub notes: Vec<&'static str>,
+    pub notes: Vec<String>,
     /// What the upper end of an `approximate` row has more.
     pub above: f64,
     pub gap: Option<f64>,
@@ -273,9 +273,7 @@ impl Mechanisms {
         let own = self.errors.through_bridge();
         let missing = exp_certified(self.left.min(0.0));
         let mut reasons = std::mem::take(&mut self.reasons);
-        let notes = std::mem::take(&mut self.notes)
-            .into_iter()
-            .map(String::from);
+        let notes = std::mem::take(&mut self.notes);
         if own.is_none() && self.through_bridge.is_some() {
             reasons.push(
                 "the error of the rate of the reactant and the product alone is not known, so \
@@ -521,7 +519,9 @@ impl BridgeModel {
             left: f64::NEG_INFINITY,
             has_path: false,
             reasons: Vec::new(),
-            notes: (steps[0].and_then(|(_, from)| from.note()).into_iter()).collect(),
+            notes: (steps[0].and_then(|(_, from)| from.note()).into_iter())
+                .map(String::from)
+                .collect(),
             above: ABOVE,
             gap: None,
             effective_coupling: None,
@@ -650,7 +650,7 @@ mod tests {
             left: f64::NEG_INFINITY,
             has_path: true,
             reasons: Vec::new(),
-            notes: vec!["a note on the first step"],
+            notes: vec!["a note on the first step".into()],
             above: ABOVE,
             gap: Some(-0.01),
             effective_coupling: None,

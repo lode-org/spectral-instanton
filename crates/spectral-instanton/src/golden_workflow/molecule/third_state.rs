@@ -13,7 +13,7 @@ use super::bridge_factor::{AtKind, Place};
 use super::{
     coordinate_masses, distance, engine_gate, force_calls, read_xyz, Channel, EngineGate,
     HvpMethod, LobattoGoldenRate, Molecule, Rotation, State, SurfacePoint, SurfacesConfig,
-    SAME_POINT,
+    CHOICE_OF_PATH, SAME_POINT,
 };
 use crate::bridge_state::path::log_partition;
 use crate::dft::AU_TIME_S;
@@ -168,6 +168,10 @@ impl BridgedMolecule {
         };
         let over_first_step =
             (row.ln_rate).map(|log| log - 2.0 * ln_certified(over_gap) - of_step(0));
+        // The warning of a row that is not `ok` is among the reasons below.
+        let choice = (places.iter())
+            .filter(|_| row.status == "ok")
+            .find_map(|(channel, _)| channel.opposite_orders(CHOICE_OF_PATH));
         let all: Vec<AtKind> = (places.into_iter())
             .filter_map(|(channel, path)| {
                 let place = Place {
@@ -263,7 +267,10 @@ impl BridgedMolecule {
             left: main.map_or(f64::NEG_INFINITY, |found| found.left),
             has_path: main.is_some(),
             reasons,
-            notes: all.first().and_then(|one| one.note).into_iter().collect(),
+            notes: (all.first().and_then(|one| one.note).into_iter())
+                .map(String::from)
+                .chain(choice.map(|orders| orders.warning()))
+                .collect(),
             above: ABOVE_MOLECULE,
             gap: Some(gap),
             effective_coupling: Some(first * second * exp_certified(0.5 * factor)),
@@ -276,7 +283,7 @@ impl BridgedMolecule {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{lose_the_noise, pyramid, LIGHT};
+    use super::super::tests::{in_opposite_orders, lose_the_noise, pyramid, LIGHT};
     use super::*;
     use crate::golden_workflow::bridge::csv_cells;
 
@@ -289,6 +296,19 @@ mod tests {
             bridge,
             couplings: [1e-3, 1e-3],
         }
+    }
+
+    #[test]
+    fn a_bridge_has_the_error_for_the_choice_of_the_path_too() {
+        let row = bridged(in_opposite_orders()).thermal_row(2_000.0);
+        assert_eq!(row.error_parts.unwrap().numerical, Some(CHOICE_OF_PATH));
+        assert!(row.ln_rate_error.unwrap() >= CHOICE_OF_PATH);
+        let warning = row.warning.unwrap();
+        assert_eq!(
+            warning.matches("have opposite orders").count(),
+            1,
+            "{warning}"
+        );
     }
 
     #[test]

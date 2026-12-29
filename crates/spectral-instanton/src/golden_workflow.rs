@@ -28,9 +28,11 @@ mod line_paths;
 mod lowest_levels;
 mod molecule;
 mod near_line;
+mod on_line;
 mod noise;
 mod reach;
 mod real_time;
+mod three_atoms;
 mod turning;
 mod valence;
 
@@ -69,9 +71,11 @@ pub use molecule::{
     ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfaceFitRecord, SurfacesConfig,
 };
 pub use near_line::{AlmostStraight, NearLine};
+pub use on_line::{MovedOntoLine, OntoLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use real_time::TimeIntegralRecord;
+pub use three_atoms::{StateSum, StateSumError};
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
 const KCAL_MOL: f64 = 1.0 / 627.509_474_063_1;
@@ -267,6 +271,11 @@ trait ThermalPaths {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError>;
+
+    /// Whether the refusal of the path at `beta` stays on every finer mesh.
+    fn is_settled(&self, _beta: f64) -> bool {
+        false
+    }
 
     /// `ln(k Z)` of a path without its free motions as a rigid body.
     fn log_internal_flux(&self, path: &LobattoGoldenRate, _beta: f64) -> f64 {
@@ -687,11 +696,13 @@ pub struct GoldenRecord {
     /// Estimated error of `ln_rate` as a solution of the instanton equations. The
     /// distance of the instanton from the exact rate is not part of it. With an integral over
     /// a bend it has the error of the sum over its steps. With an integral over real time the
-    /// estimated distance to the exact rate is part of it.
+    /// estimated distance to the exact rate is part of it. With a sum over quantum states it is
+    /// the error of that sum, and nothing is left out but what [`StateSumRecord`] names.
     /// `None` when a molecule comes back to the crossing point, because the rate has the first
-    /// pass only.
+    /// pass only. An integral over real time keeps the error of the first pass then.
     pub ln_rate_error: Option<f64>,
-    /// Whether `ln_rate_error` is at most a factor of 2, for a row with an integral over real time.
+    /// Whether `ln_rate_error` is at most a factor of 2 and no molecule comes back, for a row with an
+    /// integral over real time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_met: Option<bool>,
     /// Part of `ln_rate_error` that the noise of the forces of an engine sets.
@@ -729,6 +740,10 @@ pub struct GoldenRecord {
     /// What the rate leaves out, for the states of a potlibc surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<ReachRecord>,
+    /// For three atoms with the states of a potlibc surface, the sum over their quantum states.
+    /// Where it has a rate, that is the rate of the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_sum: Option<StateSumRecord>,
     pub wall_seconds: f64,
 }
 
@@ -767,6 +782,118 @@ impl GoldenRecord {
             ..self
         }
     }
+}
+
+/// The sum over quantum states in a row, or why it has none.
+#[derive(Clone, Debug, Serialize)]
+pub struct StateSumRecord {
+    #[serde(flatten)]
+    pub sum: Option<StateSum>,
+    /// The row then has the rate of the instanton.
+    pub refusal: Option<Refusal>,
+    /// The instanton that the sum takes the place of. The path, `reach` and the other numbers of
+    /// the row are its own.
+    pub instanton: Option<InstantonRecord>,
+}
+
+/// What a row without the sum has.
+#[derive(Clone, Debug, Serialize)]
+pub struct InstantonRecord {
+    pub status: &'static str,
+    pub rate_per_s: Option<f64>,
+    pub ln_rate: Option<f64>,
+    pub ln_rate_error: Option<f64>,
+    pub warning: Option<String>,
+    pub refusal: Option<Refusal>,
+}
+
+impl GoldenRecord {
+    /// Puts the sum over quantum states in the place of the instanton. A sum without a rate
+    /// leaves the row as it is.
+    fn with_state_sum(self, sum: Option<Result<StateSum, SiError>>, started: Instant) -> Self {
+        let wall_seconds = started.elapsed().as_secs_f64();
+        let sum = match sum {
+            None => return self,
+            Some(Ok(sum)) => sum,
+            Some(Err(error)) => {
+                let refusal = Refusal {
+                    kind: refusal_kind(&error).to_string(),
+                    reason: error.to_string(),
+                };
+                return Self {
+                    state_sum: Some(StateSumRecord {
+                        sum: None,
+                        refusal: Some(refusal),
+                        instanton: None,
+                    }),
+                    wall_seconds,
+                    ..self
+                };
+            }
+        };
+        let rate = exp_certified(sum.ln_rate);
+        let error = (!sum.is_sure()).then(|| {
+            format!(
+                "the sum over quantum states has an error of {:.2} in ln k",
+                sum.ln_rate_error
+            )
+        });
+        let warning = joined(
+            error
+                .into_iter()
+                .chain(self.reach.as_ref().and_then(harmonic_reactant)),
+        );
+        Self {
+            status: if warning.is_none() {
+                "ok"
+            } else {
+                "approximate"
+            },
+            rate_per_s: Some(rate),
+            ln_rate: Some(sum.ln_rate),
+            ln_rate_error: Some(sum.ln_rate_error),
+            target_met: self
+                .target_met
+                .map(|_| sum.ln_rate_error <= std::f64::consts::LN_2),
+            ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
+            warning,
+            refusal: None,
+            state_sum: Some(StateSumRecord {
+                sum: Some(sum),
+                refusal: None,
+                instanton: Some(InstantonRecord {
+                    status: self.status,
+                    rate_per_s: self.rate_per_s,
+                    ln_rate: self.ln_rate,
+                    ln_rate_error: self.ln_rate_error,
+                    warning: self.warning,
+                    refusal: self.refusal,
+                }),
+            }),
+            wall_seconds,
+            ..self
+        }
+    }
+}
+
+/// Largest departure of a vibration of the reactant from the harmonic one over `k_B T`, at its
+/// thermal width, for a harmonic partition function.
+const HARMONIC: f64 = 0.25;
+
+/// Why the partition function of the reactant is not the harmonic one that a sum over quantum
+/// states is divided by.
+fn harmonic_reactant(reach: &ReachRecord) -> Option<String> {
+    let found = reach.reactant.as_ref()?;
+    let harmonic = found
+        .excess_over_kt
+        .is_some_and(|excess| excess.abs() <= HARMONIC);
+    (!harmonic).then(|| {
+        format!(
+            "the rate is over the harmonic partition function of the reactant, and its vibration \
+             of {:.0} cm^-1 is not harmonic",
+            found.wavenumber_cm1
+        )
+    })
 }
 
 /// Error of `ln k` that needs no finer path. The instanton itself is not better than one
@@ -824,11 +951,11 @@ fn path_on(
 /// ends at [`MOST_ELEMENTS`], or when it no longer helps because the error is one of rounding. A
 /// mesh without a result does not end it, but [`MOST_FAILURES`] of them do once there is a result.
 /// Without any result the refusal is that of the finest mesh, and says how many elements that
-/// has.
+/// has. `solve` returns no other mesh when a finer one has the same refusal.
 pub(super) fn on_a_fine_mesh<T>(
     coarsest: ElementLengths,
     enough: f64,
-    mut solve: impl FnMut(&ElementLengths, usize) -> (Result<T, SiError>, ElementLengths),
+    mut solve: impl FnMut(&ElementLengths, usize) -> (Result<T, SiError>, Option<ElementLengths>),
     error: impl Fn(&T) -> f64,
 ) -> Result<T, SiError> {
     let mut elements = coarsest;
@@ -839,16 +966,21 @@ pub(super) fn on_a_fine_mesh<T>(
         if before <= enough {
             return best;
         }
-        if finer.count() > MOST_ELEMENTS {
+        let ends = match &finer {
+            None => Some("more of them give the same path".to_string()),
+            Some(finer) => (finer.count() > MOST_ELEMENTS)
+                .then(|| format!("the command uses at most {MOST_ELEMENTS}")),
+        };
+        if let Some(why) = ends {
             return best.map_err(|error| match refusal_kind(&error) {
                 "numerical-refusal" => SiError::runtime(format!(
-                    "no rate on {} elements, and the command uses at most {MOST_ELEMENTS}: {error}",
+                    "no rate on {} elements, and {why}: {error}",
                     elements.count()
                 )),
                 _ => error,
             });
         }
-        elements = finer;
+        elements = finer.unwrap_or(elements);
         let found;
         let failed = before.is_finite() && failures > 0;
         (found, finer) = solve(&elements, if failed { FEW_STEPS } else { usize::MAX });
@@ -872,26 +1004,18 @@ fn instanton(
     beta: f64,
     coupling: f64,
 ) -> Result<LobattoGoldenRate, SiError> {
-    instanton_within(FINE_ENOUGH, model, beta, coupling)
-}
-
-/// The same with an error of at most `enough`, where a mesh allows it.
-fn instanton_within(
-    enough: f64,
-    model: &impl ThermalPaths,
-    beta: f64,
-    coupling: f64,
-) -> Result<LobattoGoldenRate, SiError> {
     let options = model.options(beta);
     on_a_fine_mesh(
         ElementLengths::of(&options),
-        enough,
+        FINE_ENOUGH,
         |elements, steps| {
             let options = LobattoGoldenOptions {
                 max_iterations: options.max_iterations.min(steps),
                 ..options.clone()
             };
-            path_on(model, beta, coupling, elements, options)
+            let (found, finer) = path_on(model, beta, coupling, elements, options);
+            let settled = found.is_err() && model.is_settled(beta);
+            (found, (!settled).then_some(finer))
         },
         |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
     )
@@ -997,6 +1121,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         time_integral: None,
         target_met: None,
         reach: None,
+        state_sum: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()
@@ -1296,7 +1421,7 @@ mod tests {
         let solve = |elements: &ElementLengths, steps: usize| {
             let found = errors[solved.len()].ok_or_else(|| SiError::runtime("no path"));
             solved.push(steps > FEW_STEPS);
-            (found, elements.finer(None))
+            (found, Some(elements.finer(None)))
         };
         let found = on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |error| *error);
         (found.ok(), solved)

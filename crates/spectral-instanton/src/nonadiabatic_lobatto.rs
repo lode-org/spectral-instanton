@@ -54,6 +54,7 @@ mod partition;
 mod path_curvature;
 mod path_hessian;
 mod refine;
+mod refused;
 mod ring;
 mod sparse;
 mod start;
@@ -85,7 +86,7 @@ pub use branch_point::BranchCrossing;
 pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub(crate) use dense::{mass_weighted, row_major};
-pub(crate) use guided::lobatto_golden_rule_guided_rate;
+pub(crate) use guided::{lobatto_golden_rule_guided_rate, Guide};
 pub(crate) use mesh::PanelSamples;
 pub(crate) use partition::{
     harmonic_minimum, height_of_minimum, largest_component, log_extra_turn, log_rigid_factor,
@@ -99,6 +100,7 @@ pub use path_curvature::{
     OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
 };
 pub(crate) use refine::{path_error, StoredPath};
+pub(crate) use refused::RefusedPaths;
 pub(crate) use sparse::{lobatto_golden_rule_sparse_rate, NearbyHessians, PlacedHessian};
 pub use ring::{rpi_golden_rule_rate, RpiGoldenRate};
 
@@ -664,6 +666,21 @@ impl LobattoGoldenRate {
             BranchPart::Close(crossing) => Some(crossing),
             BranchPart::Unknown => None,
         }
+    }
+
+    /// The rate of the same path when the energy of the product is lower by `shift`.
+    ///
+    /// The path is stationary only with the higher product. The integral over the real time has
+    /// the same value on every line `beta - tau + i t`, so its leading order can be taken here too.
+    pub(crate) fn with_lower_product(mut self, shift: f64) -> Self {
+        let gain = shift * (self.orbit.period - self.orbit.tau());
+        self.orbit.action -= gain;
+        let gain = gain / self.orbit.hbar;
+        self.log_rate += gain;
+        self.log_rate_times_zr += gain;
+        self.rate = self.log_rate.exp();
+        self.rate_times_zr = self.log_rate_times_zr.exp();
+        self
     }
 }
 

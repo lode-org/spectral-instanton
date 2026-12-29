@@ -14,6 +14,7 @@
 
 use ndarray::Array2;
 
+use super::guided::{guided_start, Guide};
 use super::mesh::{
     assemble_hessian, surface, surface_hessians, weighted_square, LobattoAction, OrbitSamples,
     PanelMesh, SurfaceCalls,
@@ -24,6 +25,7 @@ use super::newton::{
 };
 use super::path_hessian::PathHessian;
 use super::path_curvature::{sample_path_curvature, Curvature, PanelLength};
+use super::refused::RefusedPaths;
 use super::start::{search_split, SplitSearch};
 use super::{
     lobatto_golden_rule_path_rate, lobatto_golden_rule_rate, prefactor, split_allowed,
@@ -520,7 +522,12 @@ impl Sparse<'_> {
 /// [`lobatto_golden_rule_rate`] with few Hessians of the surfaces.
 ///
 /// `nearby` are Hessians close to the path, and those along the path replace them. `noise`
-/// is the error of a component of a gradient of the surfaces.
+/// is the error of a component of a gradient of the surfaces. The search ends when it comes to
+/// a path that is `refused` already, and adds those that it finds. `thorough` allows a search with
+/// the Hessians at every node of each step where the others find no path, which takes about a
+/// hundred times their calls. Next to the path of a `guide` only the iteration of all variables is
+/// tried, because a search can leave this path for another one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
     seed: &LobattoGoldenSeed,
@@ -528,6 +535,28 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     refinement: &PathCurvatureOptions,
     nearby: &mut NearbyHessians,
     noise: f64,
+    refused: &mut RefusedPaths,
+    thorough: bool,
+    guide: Option<&Guide<'_>>,
+) -> Result<LobattoGoldenRate, SiError> {
+    refused.during(|refused| {
+        search_sparse_rate(
+            pair, seed, options, refinement, nearby, noise, refused, thorough, guide,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_sparse_rate<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoGoldenOptions,
+    refinement: &PathCurvatureOptions,
+    nearby: &mut NearbyHessians,
+    noise: f64,
+    refused: &mut RefusedPaths,
+    thorough: bool,
+    guide: Option<&Guide<'_>>,
 ) -> Result<LobattoGoldenRate, SiError> {
     options.validate()?;
     let mesh = options.mesh(pair.masses.len())?;
@@ -536,11 +565,15 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
         options,
         refinement,
         noise,
-        start: mesh.seed(seed, pair.period, 0.0)?,
+        start: match guide {
+            Some(guide) => guided_start(&mesh, guide, seed.tau),
+            None => mesh.seed(seed, pair.period, 0.0)?,
+        },
         mesh,
     };
     let trace = options.newton().trace;
     let mut calls = SurfaceCalls::default();
+    let mut last = None;
     // The iteration of all variables is the shorter way from a start that is close. The
     // Hessians of the caller can be too far away for both ways.
     for (own, along_split) in [(false, false), (false, true), (true, true)] {
@@ -548,7 +581,10 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
             sparse
                 .along_start(pair, &mut calls)
                 .and_then(|along| sparse.orbit(pair, &along, along_split, &mut calls))
-        } else if split_allowed(seed.tau, pair.period, options.min_split) || along_split {
+        } else if guide.is_some()
+            || along_split
+            || split_allowed(seed.tau, pair.period, options.min_split)
+        {
             sparse.orbit(pair, nearby, along_split, &mut calls)
         } else {
             continue;
@@ -569,15 +605,28 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
                 return prefactor(pair, &orbit, seed, options, Curvature::Surface, calls);
             }
             (Err(error), Ok(_)) if !matches!(error, SiError::Golden(_)) => return Err(error),
+            (Err(error @ SiError::Golden(GoldenRefusal::OrbitIndex { even, odd })), Ok(orbit))
+                if refused.meets(&orbit, [even, odd], options.free_cartesian) =>
+            {
+                return Err(error);
+            }
             (Err(error), _) => {
                 if let Some(label) = trace {
                     eprintln!("[{label}] no path on the model: {error}");
                 }
-                if matches!(error, SiError::Golden(GoldenRefusal::CoarsePath { .. })) {
+                if guide.is_some() {
+                    return Err(error);
+                }
+                let coarse = matches!(error, SiError::Golden(GoldenRefusal::CoarsePath { .. }));
+                last = Some(error);
+                if coarse {
                     break;
                 }
             }
         }
+    }
+    if let Some(error) = last.filter(|_| !thorough) {
+        return Err(error);
     }
     let mut rate = lobatto_golden_rule_rate(pair, seed, options)?;
     rate.calls += calls;

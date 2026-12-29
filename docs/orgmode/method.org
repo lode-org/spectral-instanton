@@ -252,6 +252,24 @@ The uniform rate between the crossover and 1.22 times below it comes from orbits
 
 This leaves out how the determinant of the other modes changes along the bend, so the recommended rate adds the size of the shift to its bar. For twelve such pairs of random three-atom molecules it was compared with an integral on a ring of 64 beads that has the determinant at every bend. The harmonic rates are up to 6.1 above that integral, and the moved ones lie within 0.33 of it. Where a second bend is almost as soft as the first the error can be larger than the shift: on a model surface the moved rate was 1.1 too low, with a shift of $-0.3$. A bend whose action falls below the harmonic one ($b < 0$) by more than a first order of 0.3 has no such integral and is refused.
 
+*A resonance of the bend.* A bend that is soft at the barrier and stiff on both sides of it makes two barriers with a well between them in the energy of its states. A level in that well lets the reaction pass at one energy, and no orbit shows it. The =rate= command therefore solves the scattering along the steepest-descent path once. The potential is the one on the path with half the frequency of every other mode, the bend is quadratic plus quartic at each point, and its lowest states of each angular momentum are the channels. They are coupled by their overlaps from one point to the next, and states are added until $\ln\kappa$ changes by less than 0.05. A path on which the quartic term is negative is refused. Where 2 cm^{-1} hold more than a tenth of the rate over the channels, a resonance carries it. The bar of the recommended rate then grows by
+
+\[
+|\ln\kappa - \ln\kappa_\mathrm{channels}| + \delta ,
+\]
+
+with $\delta$ the change by the last channel. The recommended rate has none of the resonance and the rate over the channels all of it, so the distance holds what the orbit misses. The channels leave out the curvature of the path, which the distance then holds too. So it widens the bar and does not correct the rate.
+
+*The higher side of the barrier.* The path has two ends, and nothing reacts at an energy below the lowest level $E_0$ of the higher one. The orbits do not know this: a cold orbit can lie below $E_0$, and the rate over it is then too high. The recommended rate is therefore the integral over the energies from $E_0$ up. A rotation counts with the part $1 - I_\mathrm{saddle}/I_\mathrm{end}$ of its $k_B T / 2$, because its angular momentum stays and the rest of its energy never leaves the rotation.
+
+At $E_0$ the wave does what no orbit shows. It is reflected by the potential beside the barrier or held by a well there, and the states of the bend exchange energy. The channels above have all of this. The same channels as separate barriers with the transmission $1/(1 + e^{2S(E)})$, each from the higher of its own ends up, have none of it. The size of
+
+\[
+\ln \Phi = \ln\kappa_\mathrm{channels} - \ln\kappa_\mathrm{separate} ,
+\]
+
+and at least 0.45, goes into the bar. Adding $\ln\Phi$ to the rate does not make it better: in 78 of 187 rows of known models it is farther from the exact rate with it.
+
 * A rate integrated over an internal rotation
 In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.
 

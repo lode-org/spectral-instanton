@@ -213,44 +213,39 @@ fn a_file_without_a_minimum_near_it_is_refused_with_the_reason() {
     }
 }
 
-/// The lowest level has nearly the whole rate of a single bond at these temperatures.
-///
-/// It must not be asked for more than about 0.75 of the thermal rate. The rows have the energy of
-/// the vibration only, and the level has one weight from the coldest paths. The thermal rate also
-/// has the rotation of the path, whose bond is longer than the one of the minimum, and it rises with
-/// the temperature for that reason. This rise is missing in the sum, although no level is lost.
+/// The logarithms of the exact rates per second are those of the levels without rotation, from
+/// finite differences and the Green's function of the product in an independent program. The fifth
+/// level of the light bond is next to a zero of the rate.
 #[test]
-fn the_lowest_level_of_a_single_bond_has_most_of_the_thermal_rate() {
-    const LARGEST_DEMAND: f64 = 0.75;
-    for (name, hydrogen) in [("light", LIGHT), ("heavy", HEAVY)] {
-        let run = |kind: &str, rows: &str| {
-            let engines = [String::new(), String::new()];
-            let name = format!("level-{name}-{kind}");
-            report(command_masses(&name, 0.0, engines, hydrogen, rows)).expect("a report")
-        };
-        let thermal = run("thermal", "temperatures = [100.0, 200.0]");
-        let row = run("energy", "energies_kcal_mol = [5.0]")["results"][0].clone();
+fn a_single_bond_has_every_level_with_its_exact_rate() {
+    let light = [17.96799, 22.68815, 17.96514, 19.19613, 12.68278, 19.49513];
+    let heavy = [15.18442, 21.21396, 23.11414, 22.24225, 21.73349, 21.80432];
+    for (name, hydrogen, exact) in [("light", LIGHT, light), ("heavy", HEAVY, heavy)] {
+        let engines = [String::new(), String::new()];
+        let rows = "energies_kcal_mol = [5.0, 130.0]";
+        let found = command_masses(&format!("level-{name}"), 0.0, engines, hydrogen, rows);
+        let found = report(found).expect("a report");
+        let row = &found["results"][0];
         let levels = row["lowest_levels"].as_array().expect("levels");
-        assert!(
-            number(&levels[0], "energy_kcal_mol").abs() < 0.01,
-            "{row:#}"
-        );
-        for hot in thermal["results"].as_array().expect("rows") {
-            let kelvin = number(hot, "temperature_k");
-            let per_kcal_mol = 1.0 / (3.166_811_563e-6 * 627.509_474_063_1 * kelvin);
-            let of_level = |level: &Value| {
-                number(level, "weight_kcal_mol") / 627.509_474_063_1
-                    * (-per_kcal_mol * number(level, "energy_kcal_mol")).exp()
-            };
-            // The vibration has one state at these temperatures.
-            let rate = levels.iter().map(of_level).sum::<f64>()
-                / (2.0 * std::f64::consts::PI * 2.418_884_326_585_7e-17);
-            let part = rate / number(hot, "rate_per_s");
+        for (level, exact) in levels.iter().zip(exact) {
+            assert_eq!(number(level, "time_integral_factor"), 1.0);
+            // Planck's constant in kcal/mol times seconds.
+            let rate = number(level, "weight_kcal_mol") / 9.537_076e-14;
             assert!(
-                (LARGEST_DEMAND..1.02).contains(&part),
-                "{name} at {kelvin} K: {part}"
+                (rate.ln() - exact).abs() < 2e-3,
+                "{name}: {} {exact}",
+                rate.ln()
             );
         }
+        let smooth = &row["without_lowest_levels"];
+        assert_eq!(number(smooth, "cumulative_probability"), 0.0);
+        // The bond breaks at 107 kcal/mol.
+        let above = &found["results"][1];
+        assert!(above["without_lowest_levels"].is_null(), "{above:#}");
+        let warning = above["warning"].as_str().expect("a warning");
+        assert!(warning.contains("still held on both sides"), "{warning}");
+        let last = number(levels.last().unwrap(), "energy_kcal_mol");
+        assert!((80.0..107.0).contains(&last), "{last}");
     }
 }
 
@@ -275,6 +270,15 @@ fn the_error_holds_the_noise_of_the_forces() {
             1e-6,
             12,
         ),
+        // So much noise takes the wide range of temperatures, which the overlap does not need.
+        (
+            "energy",
+            "energies_kcal_mol = [5.0]",
+            "ln_cumulative_probability",
+            "ln_error",
+            1e-5,
+            12,
+        ),
     ] {
         let row = |level: f64, seed: u64| {
             let name = format!("noise-{kind}-{level:e}-{seed}");
@@ -287,7 +291,7 @@ fn the_error_holds_the_noise_of_the_forces() {
         assert!(rounding < 1e-2 * narrow, "{kind}: {rounding:e} {narrow:e}");
         let found: Vec<[f64; 3]> = (1..=seeds).map(|seed| row(noise, seed)).collect();
         for [log, error, bar] in &found {
-            assert!((log - exact).abs() <= *error, "{kind}: {log} {error:e}");
+            assert!((log - exact).abs() <= *bar, "{kind}: {log} {bar:e}");
             assert!(bar < error, "{kind}: {bar:e} {error:e}");
         }
         let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {
@@ -295,6 +299,6 @@ fn the_error_holds_the_noise_of_the_forces() {
         };
         // The bar is three times the standard deviation.
         let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
-        assert!((1.5..8.0).contains(&ratio), "{kind}: {ratio}");
+        assert!((1.5..8.0).contains(&ratio), "{kind} {noise:e}: {ratio}");
     }
 }

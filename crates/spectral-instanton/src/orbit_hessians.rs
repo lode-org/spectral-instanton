@@ -783,6 +783,30 @@ mod tests {
         }
     }
 
+    /// A jump of the curvature of a ten-thousandth of the barrier height leaves
+    /// no trace in the time steps of the table. The rates are the
+    /// one-dimensional formula, integrated without the solver.
+    #[test]
+    fn a_small_jump_of_the_curvature_has_the_exact_rate() {
+        for (corner, exact) in [
+            (1e-4, 1.75426558),
+            (3e-4, 1.75422292),
+            (1e-3, 1.75407363),
+            (3e-3, 1.75364699),
+            (1e-2, 1.75215281),
+        ] {
+            let mut surface = Skewed {
+                corner,
+                ..Skewed::default()
+            };
+            let rate = surface.rate(2.5, 0.8, ColdCurvature::Surface);
+            let miss = (rate.log_kappa - exact).abs();
+            println!("{corner:e}: {miss:.2e} of {:.2e}", rate.bar);
+            assert!(miss <= rate.bar, "{corner:e}: {miss:.3e} {:.3e}", rate.bar);
+            assert!(rate.bar < 1.5e-4, "{corner:e}: {:.3e}", rate.bar);
+        }
+    }
+
     #[test]
     fn strict_certification_and_fixed_energies_refuse_the_model() {
         proton(150.0, |system, beta| {
@@ -960,8 +984,10 @@ mod tests {
                     };
                     let missed = Missed::Searched;
                     if interpolated {
-                        interpolated_with_orbit(&mut pes, system, beta, options, missed, observe)
-                            .is_ok()
+                        interpolated_with_orbit(
+                            &mut pes, system, beta, options, missed, None, observe,
+                        )
+                        .is_ok()
                     } else {
                         found_or_on_the_surface(
                             &mut pes,

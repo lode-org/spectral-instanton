@@ -199,7 +199,7 @@ fn run(
         different_files()?;
         spectral_instanton::write_orbit_file(&config, command, &report)?;
         if report.results.iter().all(|row| row.status != "ok") {
-            eprintln!("spectral-instanton: no configured temperature reached the accuracy that was asked for");
+            eprintln!("spectral-instanton: no configured temperature reached the accuracy that was asked for with a known error");
             std::process::exit(NO_ROW_AS_ASKED);
         }
     }
@@ -268,7 +268,7 @@ fn main() {
         Ok(true) => {}
         Ok(false) => {
             eprintln!(
-                "spectral-instanton: every configured temperature or energy was refused or is noise-limited"
+                "spectral-instanton: every configured temperature or energy was refused, is noise-limited, is uncertain or has an unfinished bend"
             );
             std::process::exit(NO_ROW_AS_ASKED);
         }

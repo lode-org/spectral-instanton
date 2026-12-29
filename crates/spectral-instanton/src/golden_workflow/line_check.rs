@@ -12,7 +12,7 @@ use rgsafemath_core::blue_norm2;
 use super::bound_to_free::BoundToFree;
 use super::diabatic::Diabatic;
 use super::KCAL_MOL;
-use crate::diabatic_states::{DiabaticStates, Polynomial};
+use crate::diabatic_states::{DiabaticStates, Polynomial, Surface};
 use crate::error::SiError;
 
 /// `int |p| dx` behind the turning point at the energy of the hop up to which the product is taken
@@ -27,7 +27,7 @@ const SAMPLES: usize = 2_000;
 const STEP: f64 = 0.02;
 /// Largest term of a state at the hop, by the largest of all, that is left out as a rounding error
 /// of the direction of the line.
-const ROUNDING: f64 = 1e-12;
+pub(super) const ROUNDING: f64 = 1e-12;
 /// The check takes these parts of the thermal time, one after the other, until both rates on the
 /// line are known. The exact rate of deep tunnelling is lost in rounding errors, and in the cold
 /// the ratio hardly changes with the temperature.
@@ -105,52 +105,13 @@ impl Line {
         at(&WARMER[0]).or_else(|error| warmer.find_map(Result::ok).ok_or(error))
     }
 
-    /// Where the reactant ends on the side `sign`: behind its turning point at the energy of the
-    /// hop.
     fn end(&self, sign: f64) -> Result<f64, SiError> {
-        let reactant = &self.model.states[0];
-        let height = reactant.energy(&[self.hop]);
-        let momentum = |x: f64| (2.0 * (reactant.energy(&[x]) - height)).max(0.0).sqrt();
-        let step = STEP
-            / (2.0 * (height - reactant.energy(&[0.0])).abs())
-                .sqrt()
-                .max(1.0 / self.hop);
-        let (mut x, mut decay) = (0.0_f64, 0.0);
-        while decay < REACH {
-            x += sign * step;
-            decay += step * momentum(x);
-            if x.abs() > FARTHEST * self.hop {
-                return Err(SiError::value(
-                    "the reactant is not bound on the line from its minimum to the hop",
-                ));
-            }
-        }
-        Ok(x)
+        end(&self.model.states[0], self.hop, sign)
     }
 
-    /// Region of the line where the product is taken as it is.
     fn kept_product(&self) -> Result<[f64; 2], SiError> {
-        let product = &self.model.states[1];
-        let slope = product.along(self.hop)[1];
-        let steep = |x: f64| product.along(x)[1] / slope >= SMALLEST_SLOPE;
-        // The product falls from the hop towards `open`.
-        let open = -slope.signum();
-        let ends = [open, -open].map(|sign| -> Result<f64, SiError> {
-            let end = self.end(sign)?;
-            let points =
-                (0..=SAMPLES).map(|i| self.hop + (end - self.hop) * i as f64 / SAMPLES as f64);
-            Ok(points.take_while(|x| steep(*x)).last().unwrap_or(self.hop))
-        });
-        let [falling, rising] = ends;
-        let (falling, rising) = (falling?, rising?);
-        // The minimum of the reactant is at 0.
-        if falling * open < 0.0 || rising * open > 0.0 {
-            return Err(SiError::value(
-                "the product turns between the hop and the minimum of the reactant, on the line \
-                 through both",
-            ));
-        }
-        Ok([falling.min(rising), falling.max(rising)])
+        let [reactant, product] = &self.model.states;
+        kept_product(reactant, product, self.hop)
     }
 
     /// Height above the lowest level of the reactant of the barrier that closes the product at that
@@ -213,6 +174,55 @@ impl Line {
             .filter(|energy| *energy < height - 1e-3 * KCAL_MOL)
             .min_by(f64::total_cmp)
     }
+}
+
+/// Where the reactant ends on the side `sign`: behind its turning point at the energy of the
+/// hop.
+fn end(reactant: &dyn Surface, hop: f64, sign: f64) -> Result<f64, SiError> {
+    let height = reactant.energy(&[hop]);
+    let momentum = |x: f64| (2.0 * (reactant.energy(&[x]) - height)).max(0.0).sqrt();
+    let step = STEP
+        / (2.0 * (height - reactant.energy(&[0.0])).abs())
+            .sqrt()
+            .max(1.0 / hop);
+    let (mut x, mut decay) = (0.0_f64, 0.0);
+    while decay < REACH {
+        x += sign * step;
+        decay += step * momentum(x);
+        if x.abs() > FARTHEST * hop {
+            return Err(SiError::value(
+                "the reactant is not bound on the line from its minimum to the hop",
+            ));
+        }
+    }
+    Ok(x)
+}
+
+/// Region of the line where the product is taken as it is.
+pub(super) fn kept_product(
+    reactant: &dyn Surface,
+    product: &dyn Surface,
+    hop: f64,
+) -> Result<[f64; 2], SiError> {
+    let slope = product.along(hop)[1];
+    let steep = |x: f64| product.along(x)[1] / slope >= SMALLEST_SLOPE;
+    // The product falls from the hop towards `open`.
+    let open = -slope.signum();
+    let ends = [open, -open].map(|sign| -> Result<f64, SiError> {
+        let end = end(reactant, hop, sign)?;
+        let points = (0..=SAMPLES).map(|i| hop + (end - hop) * i as f64 / SAMPLES as f64);
+        Ok(points.take_while(|x| steep(*x)).last().unwrap_or(hop))
+    });
+    let [falling, rising] = ends;
+    let (falling, rising) = (falling?, rising?);
+    // The minimum of the reactant is at 0.
+    if falling * open < 0.0 || rising * open > 0.0 {
+        return Err(SiError::value(
+            "the product turns between the hop and the minimum of the reactant, on the line \
+             through both",
+        ));
+    }
+    Ok([falling.min(rising), falling.max(rising)])
 }
 
 /// The wells of a state on the line that are lower than its energy at the hop, without the one at

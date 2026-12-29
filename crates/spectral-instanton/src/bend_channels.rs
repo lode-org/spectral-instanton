@@ -565,9 +565,14 @@ impl<P: Pes> Walker<'_, P> {
                 let others = known.iter().filter(|&&other| other != at);
                 let others: Vec<Station> = others.map(|&other| path[other].station).collect();
                 let here = &path[at].station;
-                let predicted = read_off(&others, here)?;
-                let off = (predicted.others - here.others).abs()
-                    + (lowest_state(&predicted) - lowest_state(here)).abs();
+                // Two points predict nothing.
+                let off = if others.len() < 3 {
+                    f64::INFINITY
+                } else {
+                    let predicted = read_off(&others, here)?;
+                    (predicted.others - here.others).abs()
+                        + (lowest_state(&predicted) - lowest_state(here)).abs()
+                };
                 if off > tolerance {
                     wanted.extend([(before + at) / 2, (at + after).div_ceil(2)]);
                 }
@@ -2068,6 +2073,24 @@ mod tests {
             parts.push(part);
         }
         assert!(parts[0] < parts[1] && parts[1] < 1.0, "{parts:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_of_few_stations_is_measured_between_its_ends() -> Result<(), SiError> {
+        // Nothing but the saddle and the two minima is measured on the way.
+        let well = |s: f64| 1.6e-5 * (1.0 - (s / 16.0).powi(2)).powi(2);
+        let mut pes = Straight::new(well, |_| ((2000.0 * WAVENUMBER).powi(2), 1.0e-10));
+        let system = ColdSystem {
+            masses: &[1.0; 3],
+            x_ts: &[0.0; 3],
+            e_ts: well(0.0),
+            molecule: false,
+            periodic: false,
+        };
+        let (path, _) =
+            rates_along_path(&mut pes, &system, &[1.0 / (KELVIN * 20.0)])?.expect("a path");
+        assert!((5..=7).contains(&path.stations.len()), "{path:?}");
         Ok(())
     }
 

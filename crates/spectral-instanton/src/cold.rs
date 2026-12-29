@@ -5316,7 +5316,18 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         }
         let again = (fixed && params.strict && !params.resume).then(|| start.clone());
         let mut outcome = self.correct_carrying(start, params, settled);
-        if let (Err(_), Some(start)) = (&outcome, again) {
+        // Rounding can also hold an accepted orbit above the target. It then
+        // starts the search on the mirrored paths.
+        let (held, start) = match (&outcome, again) {
+            (Ok(Outcome::Accepted(corrected)), Some(_)) => (
+                corrected.contraction_diagnostic.filter(|&d| d > target),
+                Some(corrected.point.clone()),
+            ),
+            (Err(_), start) => (Some(f64::INFINITY), start),
+            _ => (None, None),
+        };
+        if let (Some(held), Some(start)) = (held, start) {
+            let taken = (self.newton.len(), self.newton_steps);
             let mirrored = self.correct_mirrored(
                 &start,
                 CorrectParams {
@@ -5330,8 +5341,17 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     strict: true,
                 },
             );
-            if let Ok(Some(corrected)) = mirrored {
-                outcome = Ok(Outcome::Accepted(corrected));
+            match mirrored {
+                Ok(Some(corrected))
+                    if corrected.contraction_diagnostic.is_some_and(|d| d <= held) =>
+                {
+                    outcome = Ok(Outcome::Accepted(corrected));
+                }
+                // The record ends with the step to the orbit that is kept.
+                _ => {
+                    self.newton.truncate(taken.0);
+                    self.newton_steps = taken.1;
+                }
             }
         }
         self.carry = carry;
@@ -5341,8 +5361,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         outcome
     }
 
-    /// A strict fixed-β corrector that was refused, run again on the paths
-    /// that a reflection of the surface maps onto themselves.
+    /// A strict fixed-β corrector that was refused, or whose orbit rounding held
+    /// above the target, run again on the paths that a reflection of the surface
+    /// maps onto themselves.
     ///
     /// The shift of the kink against the antikink is the softest direction of
     /// the Jacobian, with an eigenvalue that falls as `e^{−ωβ/2}`. The rounding
@@ -30838,6 +30859,17 @@ pub(crate) mod tests {
                 "proton {temp} K (CODATA 2018): ln {:.13} bar {:.3e} k {} forces {} hvps {} steps {}",
                 rate.log_kappa, rate.bar, rate.k_count, rate.forces, rate.hvps, rate.newton_steps
             );
+        }
+    }
+
+    /// Rounding holds the kink's shift above the target at some of these
+    /// temperatures. The mirrored paths do not have that direction, so every
+    /// orbit settles.
+    #[test]
+    fn a_strict_orbit_of_a_symmetric_surface_settles_to_the_target() {
+        for step in 0..60 {
+            let kelvin = 35.0 + 25.0 * f64::from(step) / 59.0;
+            assert_certified(&proton_rate_at(kelvin, None), 1);
         }
     }
 

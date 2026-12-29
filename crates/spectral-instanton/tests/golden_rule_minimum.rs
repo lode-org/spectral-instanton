@@ -250,8 +250,8 @@ fn a_single_bond_has_every_level_with_its_exact_rate() {
 }
 
 /// The error holds what the noise of the forces does, and without noise it is as narrow as
-/// that of the path. The second energy is next to a zero of the rate, where the noise of the
-/// zero-point energy changes the rate most.
+/// that of the path. The second energy is next to a zero of the rate, where the rate changes most
+/// with the energy.
 #[test]
 fn the_error_holds_the_noise_of_the_forces() {
     for (kind, rows, log, error, noise, seeds) in [

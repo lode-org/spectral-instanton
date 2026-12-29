@@ -2598,13 +2598,27 @@ impl Molecule {
         let energy_average = found
             .and_then(|total| total.measured.as_ref())
             .map(|(rate, _, thermal)| EnergyAverage::new(*thermal, rate));
+        let ln_error = found
+            .filter(|_| !comes_back(&solved))
+            .zip(density.as_ref())
+            .and_then(|(total, density)| {
+                let estimate = total.error.map(|error| error + density.remainder);
+                let measured =
+                    (total.measured.as_ref()).map(|(rate, rest, _)| rest + largest(rate));
+                let error = with_measured(estimate, measured, self.engines.is_none())?;
+                Some(error + density.error)
+            })
+            .filter(|error| error.is_finite());
         let unmeasured = (solved.iter().flatten().flatten())
             .find_map(|one| one.measured.as_ref()?.as_ref().err())
             .map(|reason| {
-                format!(
-                    "ln_error has only an estimate of the distance to the exact rate of the \
-                     harmonic surfaces: {reason}"
-                )
+                let known = "the exact rate of the harmonic surfaces is not known here";
+                match ln_error {
+                    Some(_) => format!(
+                        "{known}, so ln_error only has an estimate of the distance to it: {reason}"
+                    ),
+                    None => format!("{known}: {reason}"),
+                }
             });
         let log = found.map(|total| total.log);
         let rate = |log: f64| {
@@ -2643,16 +2657,7 @@ impl Molecule {
                 .filter(|_| found.is_some())
                 .map(|density| exp_certified(density.log) * KCAL_MOL),
             ln_cumulative_probability: log,
-            ln_error: found
-                .filter(|_| !comes_back(&solved))
-                .zip(density.as_ref())
-                .and_then(|(total, density)| {
-                    let estimate = total.error.map(|error| error + density.remainder);
-                    let measured = (total.measured.as_ref()).map(|(rate, rest, _)| rest + largest(rate));
-                    let error = with_measured(estimate, measured, self.engines.is_none())?;
-                    Some(error + density.error)
-                })
-                .filter(|error| error.is_finite()),
+            ln_error,
             energy_average: energy_average.clone(),
             level_scatter,
             time_integral_factor: found.and_then(|total| total.time_factor),
@@ -6437,11 +6442,12 @@ mod tests {
         let refused = channel.path(beta, 1e-4, &channel.options(beta));
         let refused = refused.err().unwrap().to_string();
         let other = channel.refusal_at_energy(SiError::runtime("another reason"));
-        assert_eq!(other.kind, "numerical-refusal");
+        assert_eq!(other.refusal().kind, "numerical-refusal");
         let again = channel.path(beta, 1e-4, &channel.options(beta));
         assert_eq!(again.err().unwrap().to_string(), refused);
         let found = channel.refusal_at_energy(SiError::runtime(format!("at 300 K: {refused}")));
-        assert_eq!((found.kind, found.reason), ("no-rate", refused));
+        let found = found.refusal();
+        assert_eq!((found.kind.as_str(), found.reason), ("no-rate", refused));
     }
 
     /// The engines have a path, and the quadratic surfaces that it is compared with have none.
@@ -7352,24 +7358,23 @@ mod tests {
     }
 
     /// The distance to harmonic surfaces is zero, so the noise can hide only that of others. The
-    /// product falls apart: a molecule that comes back is approximate without noise too.
+    /// product falls apart: a molecule that comes back has no error.
     #[test]
     fn noise_that_hides_what_steepest_descent_leaves_is_said_in_words() {
         let mut molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), true);
         let expected = molecule.energy_row(12.0, None, 1e-4);
-        assert_eq!(expected.status, "ok");
         let says_why = |text: &str| text.contains("less noise may show that it is less");
-        assert!(!says_why(&serde_json::to_string(&expected).unwrap()));
+        let row_says_why = |row: &EnergyRecord| says_why(&serde_json::to_string(row).unwrap());
+        assert!(!row_says_why(&expected));
 
         // The first of these that is too much for the row.
         let mut hidden = [1e-4, 3e-4, 1e-3, 3e-3].into_iter().map(|size| {
             set_noise(&mut molecule, 0.0, size);
             molecule.energy_row(12.0, None, 1e-4)
         });
-        let row = hidden.find(|row| row.status != "ok").unwrap();
+        let row = hidden.find(row_says_why).unwrap();
         assert_eq!(row.status, "approximate");
         assert!(row.ln_error > expected.ln_error);
-        assert!(says_why(&serde_json::to_string(&row).unwrap()));
         assert!(fixed_energy::csv_cells(&row)
             .iter()
             .any(|cell| says_why(cell)));
@@ -7497,7 +7502,9 @@ mod tests {
         let [closed, open] = <[_; 2]>::try_from(row.channels.unwrap()).unwrap();
         let refusal = closed.refusal.unwrap();
         assert!(refusal.reason.contains("product"), "{}", refusal.reason);
-        assert_eq!((row.status, closed.rate_per_s), ("ok", None));
+        assert_eq!((row.status, closed.rate_per_s), ("approximate", None));
+        // The instanton on these surfaces is less than half of their exact rate.
+        assert!(row.energy_average.unwrap().ratios_to_exact[0] < 1.0 / WRONG);
         let (rate, only) = (row.rate_per_s.unwrap(), open.rate_per_s.unwrap());
         assert!((rate / only - 1.0).abs() < 1e-12, "{rate} {only}");
     }

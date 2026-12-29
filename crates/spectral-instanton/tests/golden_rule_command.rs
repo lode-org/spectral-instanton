@@ -958,7 +958,7 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_for_every_width() {
     }
     // Next to the lowest level the average is not positive, and the row says that it has no check.
     assert!(rows[0]["energy_average"].is_null(), "{:#}", rows[0]);
-    assert!(warning(&rows[0]).contains("ln_error has only an estimate"));
+    assert!(warning(&rows[0]).contains("ln_error only has an estimate"));
     // Far above it no width matters.
     let far = values(&rows[3], "ratios_to_exact");
     assert_close("width", far[0], far[2], 0.01);

@@ -1216,30 +1216,12 @@ fn inverse_spd(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
 }
 
 /// `V diag(scales) Vᵀ`, with the eigenvectors in the columns of the row-major
-/// `V`.
-///
-/// Every entry adds its terms in the order of the eigenvalues. The rows of
-/// `Vᵀ` are read in memory order, because the plain triple loop over the
-/// columns of `V` misses the cache on every read once `n` is a few hundred.
+/// `V`. The result is symmetric to the last bit.
 fn spectral_sum(vectors: &[f64], scales: &[f64], n: usize) -> Vec<f64> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut columns = vec![0.0; n * n];
-    for (r, row) in vectors.chunks_exact(n).enumerate() {
-        for (j, value) in row.iter().enumerate() {
-            columns[j * n + r] = *value;
-        }
-    }
+    let columns = linalg::to_col(vectors, n, n);
     let mut out = vec![0.0; n * n];
-    for (r, row) in out.chunks_exact_mut(n).enumerate() {
-        for (column, scale) in columns.chunks_exact(n).zip(scales) {
-            let weight = column[r] * scale;
-            for (entry, value) in row.iter_mut().zip(column) {
-                *entry += weight * value;
-            }
-        }
-    }
+    linalg::add_weighted_rows(&mut out, &columns, scales, n);
+    linalg::mirror_lower(&mut out, n);
     out
 }
 
@@ -25123,33 +25105,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_preconditioner_root_keeps_every_bit_of_the_sum_over_eigenvalues() -> Result<(), SiError> {
-        let n = 24usize;
-        let mut a = vec![0.0; n * n];
-        for r in 0..n {
-            for c in 0..n {
-                a[r * n + c] = 1.0 / (1.0 + (r + c) as f64);
-            }
-            a[r * n + r] += 1.0 + r as f64;
-        }
-        let (values, vectors) = linalg::eigh(&a, n)?;
-        let root = inverse_root(&a, n)?;
-        let inverse = inverse_spd(&a, n)?;
-        for r in 0..n {
-            for c in 0..n {
-                let (mut half, mut whole) = (0.0_f64, 0.0_f64);
-                for (j, value) in values.iter().enumerate() {
-                    let (left, right) = (vectors[r * n + j], vectors[c * n + j]);
-                    half += left * value.sqrt().recip() * right;
-                    whole += left * value.recip() * right;
+    fn a_preconditioner_root_is_the_symmetric_sum_over_eigenvalues() -> Result<(), SiError> {
+        for n in [1usize, 24, 96] {
+            let mut a = vec![0.0; n * n];
+            for r in 0..n {
+                for c in 0..n {
+                    a[r * n + c] = 1.0 / (1.0 + (r + c) as f64);
                 }
-                assert_eq!(root[r * n + c].to_bits(), half.to_bits(), "{r} {c}");
-                assert_eq!(inverse[r * n + c].to_bits(), whole.to_bits(), "{r} {c}");
+                a[r * n + r] += 1.0 + r as f64;
             }
+            let (values, vectors) = linalg::eigh(&a, n)?;
+            let root = inverse_root(&a, n)?;
+            let inverse = inverse_spd(&a, n)?;
+            for r in 0..n {
+                for c in 0..n {
+                    let (mut half, mut whole) = (0.0_f64, 0.0_f64);
+                    for (j, value) in values.iter().enumerate() {
+                        let (left, right) = (vectors[r * n + j], vectors[c * n + j]);
+                        half += left * value.sqrt().recip() * right;
+                        whole += left * value.recip() * right;
+                    }
+                    // No eigenvalue is below 1, so no sum of moduli is above 1.
+                    let allowed = 2.0 * rounding_gamma(n + 3)?;
+                    assert!((root[r * n + c] - half).abs() <= allowed, "{n} {r} {c}");
+                    assert!((inverse[r * n + c] - whole).abs() <= allowed, "{n} {r} {c}");
+                    assert_eq!(root[r * n + c].to_bits(), root[c * n + r].to_bits());
+                    assert_eq!(inverse[r * n + c].to_bits(), inverse[c * n + r].to_bits());
+                }
+            }
+            a[0] = -1.0e3;
+            assert!(inverse_root(&a, n).is_err());
+            assert!(inverse_spd(&a, n).is_err());
         }
-        a[0] = -1.0e3;
-        assert!(inverse_root(&a, n).is_err());
-        assert!(inverse_spd(&a, n).is_err());
         Ok(())
     }
 

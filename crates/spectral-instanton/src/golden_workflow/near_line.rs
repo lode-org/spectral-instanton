@@ -51,6 +51,7 @@ use rgsafemath_core::{
 use serde::Serialize;
 
 use super::on_line::{log_change_along_path, log_change_of_pair};
+use super::wide_bend::Bend;
 use super::INVERSE_CM;
 use crate::error::SiError;
 use crate::linalg;
@@ -121,6 +122,10 @@ pub struct NearLine {
     /// other one has no value.
     #[serde(skip)]
     left_out: bool,
+    /// The bends of straight structures that are too wide for the harmonic vibration, where the
+    /// rate has no factor for them.
+    #[serde(skip)]
+    wide: [Option<Bend>; 2],
 }
 
 impl NearLine {
@@ -187,7 +192,7 @@ impl NearLine {
                 reactant: Some((*reactant).into()),
                 crossing: Some((*crossing).into()),
                 error: both.open + both.wide,
-                left_out: false,
+                ..Self::default()
             });
         }
         for (place, own) in found.iter_mut().enumerate() {
@@ -203,7 +208,7 @@ impl NearLine {
             reactant: found[0].map(AlmostStraight::from),
             crossing: found[1].map(AlmostStraight::from),
             error: found.iter().flatten().map(|own| own.open + own.wide).sum(),
-            left_out: false,
+            ..Self::default()
         })
     }
 
@@ -212,8 +217,34 @@ impl NearLine {
         Self {
             crossing: None,
             error: self.reactant.map_or(0.0, |own| own.ln_error),
+            wide: [self.wide[0], None],
             ..self
         }
+    }
+
+    /// With the harmonic `bends` of the structures that are straight. A bend with a factor has its
+    /// fourth order in it.
+    pub(super) fn with_bends(self, bends: [Option<Bend>; 2]) -> Self {
+        let [reactant, crossing] = bends.map(|bend| bend.filter(Bend::is_wide));
+        Self {
+            wide: [
+                reactant.filter(|_| self.reactant.is_none()),
+                crossing.filter(|_| self.crossing.is_none()),
+            ],
+            ..self
+        }
+    }
+
+    pub(super) fn has_wide_bend(&self) -> bool {
+        self.wide.iter().any(Option::is_some)
+    }
+
+    /// Refuses a harmonic bend that is wider than the sphere.
+    pub(super) fn require_bends(&self, elements: &[String]) -> Result<(), SiError> {
+        let bends = self.wide.iter().enumerate();
+        bends
+            .filter_map(|(place, bend)| Some(bend.as_ref()?.require(place, elements)))
+            .collect()
     }
 
     /// With the error of the bend of the crossing `plane` along a path with these times on the
@@ -233,8 +264,12 @@ impl NearLine {
         of(self.crossing) - of(self.reactant)
     }
 
+    /// Infinite with a bend whose width is open.
     pub(super) fn ln_error(&self) -> f64 {
-        self.error
+        match self.has_wide_bend() {
+            true => f64::INFINITY,
+            false => self.error,
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -242,7 +277,13 @@ impl NearLine {
     }
 
     /// What a row says about an error from here that is large.
-    pub(super) fn warning(&self) -> String {
+    pub(super) fn warning(&self, elements: &[String]) -> String {
+        if self.has_wide_bend() {
+            let bends = self.wide.iter().enumerate();
+            let bends =
+                bends.filter_map(|(place, bend)| Some(bend.as_ref()?.warning(place, elements)));
+            return bends.collect::<Vec<_>>().join("; ");
+        }
         let by = exp_certified(self.error);
         if self.left_out {
             return format!(
@@ -775,7 +816,7 @@ fn require_known(open: f64, what: impl FnOnce() -> String) -> Result<(), SiError
     )))
 }
 
-fn axis_of(x: &[f64]) -> Result<[f64; 3], SiError> {
+pub(super) fn axis_of(x: &[f64]) -> Result<[f64; 3], SiError> {
     let count = (x.len() / 3) as f64;
     let centre = [0, 1, 2].map(|k| {
         let sum: f64 = x.iter().skip(k).step_by(3).sum();
@@ -1041,7 +1082,7 @@ mod tests {
             let found = of_rate(planes).unwrap();
             assert!(found.is_empty());
             assert_eq!((found.ln_factor(), found.ln_error()), (0.0, size));
-            assert!(found.warning().contains("one of them only"));
+            assert!(found.warning(&[]).contains("one of them only"));
         }
         let far = of_rate([Some(&bent(1.0, 5.1)), None]).unwrap();
         assert_eq!(far.ln_error(), 0.0);

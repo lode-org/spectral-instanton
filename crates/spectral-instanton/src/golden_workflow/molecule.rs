@@ -24,12 +24,12 @@ use crate::spin_boson::log_vibrational_partition;
 
 use super::bond::level_rates::{AtAnEnergy, Product};
 use super::bond::{unknown_interference, BondStates, Level, Probability};
-use super::correlation::{without_free_bends, Correlation, QuadraticPath};
+use super::correlation::{without_free_bends, Average, Correlation, QuadraticPath, SUM_ERROR, WIDTHS};
 use super::fixed_energy::{
-    counted_density, BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter,
-    log_rate, near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
-    separate_levels, settles, thermal_density, too_close_for_a_path, Cost, Density, EnergyRecord,
-    Flux, NoResult,
+    counted_density, descends, descent_warning, flux, level_scatter, log_rate,
+    near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
+    separate_levels, settles, thermal_density, too_close_for_a_path, BondLevel, BondOverlap, Cost,
+    Density, EnergyAverage, EnergyRecord, Flux, NoResult,
 };
 use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
@@ -576,6 +576,9 @@ struct Solved {
     next_order: Option<f64>,
     /// What steepest descent leaves of it, for a row at an energy.
     remainder: f64,
+    /// Against the exact rate of the harmonic surfaces, or why it is not known. Only for a row at an
+    /// energy.
+    measured: Option<Result<Measured, String>>,
     /// Where the noise of an engine is known.
     certain: Option<WithoutNoise>,
     /// Distance of the energy to the lowest level of the reactant surface over the width of the
@@ -653,6 +656,38 @@ fn square_of(momentum: u32) -> f64 {
 fn no_state(state: &str) -> NoResult {
     let reason = format!("the {state} has no state at this energy");
     NoResult::new("no-rate", reason).closed()
+}
+
+/// The exact rate of the harmonic surfaces at an energy over that of their instanton.
+struct Measured {
+    /// Logarithms for the averages with the first ones of the [`WIDTHS`], in `N(E)`.
+    flux: Vec<Average>,
+    /// The same with the density of states.
+    rate: Vec<Average>,
+    /// What the error of the row has beside this distance.
+    rest: f64,
+}
+
+/// Whether the exact rate of the harmonic surfaces confirms a rate. `distances` are its logarithms
+/// over the rate for the first ones of the [`WIDTHS`]. A narrower average that depends on the window
+/// says nothing about the rate, and one that does not can still be far from it.
+fn is_confirmed(distances: &[Average]) -> bool {
+    let is_right = |log: f64| within(WRONG, log);
+    let mut averages = distances.iter();
+    let thermal = averages.next().and_then(Average::steady);
+    thermal.is_some_and(is_right)
+        && averages.all(|one| one.steady().is_none() || one.own().is_some_and(is_right))
+}
+
+/// The error of a row. A distance that is measured on the harmonic surfaces takes the place of the
+/// estimate of it. On other surfaces it is an estimate too, and the larger one of both counts.
+fn with_measured(estimate: Option<f64>, measured: Option<f64>, harmonic: bool) -> Option<f64> {
+    match measured {
+        Some(measured) if harmonic => Some(measured),
+        Some(measured) => estimate.map(|estimate| estimate.max(measured)),
+        None => estimate,
+    }
+    .filter(|error| error.is_finite())
 }
 
 /// What the row of a molecule of two atoms knows of its passages through the crossing.
@@ -893,6 +928,22 @@ struct Total {
     noise: Option<f64>,
     /// One of them has no error because of the noise, or because it was not measured.
     unknown_error: bool,
+    /// `None` where no channel has a [`Measured`], or where one is not compared because its molecule
+    /// comes back.
+    measured: Option<MeasuredSum>,
+}
+
+/// [`Measured`] for the sum of the channels. One without an exact rate counts with the rate of its
+/// instanton, and one that lacks the narrow widths with its narrowest average there.
+struct MeasuredSum {
+    rate: Vec<Average>,
+    /// The mean of [`Measured::rest`], with the whole estimate of the error for a channel without an
+    /// exact rate. `None` where such a channel has no estimate.
+    rest: Option<f64>,
+    /// The mean thermal width of the averages.
+    thermal: f64,
+    /// Part of the rate from the channels with an exact rate.
+    share: f64,
 }
 
 /// What is known about a structure that has to be the minimum of the reactant or the lowest
@@ -2158,6 +2209,7 @@ impl Molecule {
                         beta,
                         next_order: None,
                         remainder: 0.0,
+                        measured: None,
                         certain: None,
                         widths: None,
                         log_time_factor: None,
@@ -2457,21 +2509,22 @@ impl Molecule {
                 );
             }
             let smooth = log_smooth_density(&self.frequencies, (&rotor, rotation), energy)?;
-            let counted = || -> Result<Option<f64>, SiError> {
-                let decay = rotor.decay(rotation, harmonic.beta)?;
-                Ok(counted_density(
+            let counted = move |beta: f64, longest: f64| {
+                counted_density(
                     &self.frequencies,
-                    (rotor.classical_power(rotation), &decay),
-                    log_vibrational_partition(&self.frequencies, harmonic.beta)
-                        + turning(harmonic.beta),
-                    harmonic.beta,
+                    (
+                        rotor.classical_power(rotation),
+                        &rotor.decay(rotation, beta).ok()?,
+                    ),
+                    log_vibrational_partition(&self.frequencies, beta) + turning(beta),
+                    [beta, longest],
                     energy,
-                ))
+                )
             };
             // One vibration has one level in a quantum at every energy.
             let known = match (smooth, self.modes()) {
                 (smooth, 1) => smooth,
-                (smooth, _) => counted()?.map_or(smooth, |count| {
+                (smooth, _) => counted(harmonic.beta, harmonic.beta).map_or(smooth, |count| {
                     let close = |(log, _): &(f64, f64)| (log - count).abs() < SAME_COUNT;
                     Some(smooth.filter(close).unwrap_or((count, 0.0)))
                 }),
@@ -2503,7 +2556,14 @@ impl Molecule {
                     None => states.error = f64::INFINITY,
                 }
             }
-            Ok((open, states, density.beta))
+            // Without the bends, as the exact rate of the harmonic surfaces.
+            let known = known.map(|(log, _)| log);
+            // The levels have the same weight here as in N(E), so levels with one rate give this rate
+            // in every window.
+            let over_counted = known.map(|known| {
+                move |beta: f64, width: f64| Some(known - counted(beta, beta / width)?)
+            });
+            Ok((open, states, density.beta, over_counted))
         };
         let prepared = prepare();
         let no_state = match &prepared {
@@ -2517,7 +2577,7 @@ impl Molecule {
         let too_close = separate.as_ref().and_then(|separate| separate.too_close);
         let mut density = None;
         let mut filled = None;
-        let solved = prepared.map(|(channels, states, beta)| {
+        let solved = prepared.map(|(channels, states, beta, over_counted)| {
             density = Some(states);
             filled = Some(beta);
             type Open<'a> = Result<(Channel<'a>, f64, f64), NoResult>;
@@ -2533,10 +2593,8 @@ impl Molecule {
                 let start = channel.start_beta(energy)?.max(*coldest);
                 let mut solve = |shifted: Shifted| {
                     channel.shift_paths(shifted);
-                    flux(channel, energy, start, coupling, &mut cost).map_err(|error| {
-                        let missing = channel.require_path(start).err();
-                        missing.unwrap_or_else(|| error.into())
-                    })
+                    flux(channel, energy, start, coupling, &mut cost)
+                        .map_err(|error| channel.refusal_at_energy(error))
                 };
                 let cold = |flux: &Flux| {
                     let mut betas = flux.at.betas().into_iter();
@@ -2571,16 +2629,16 @@ impl Molecule {
                     .map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
+                let rest = exact_sum_f64(&loose) + near_line.ln_error();
+                let check = channel.check(&flux.path, flux.at.beta, &mut cost);
                 let mut solved = Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
-                    error: flux
-                        .error()
-                        .map(|error| {
-                            loose.iter().fold(error, |sum, part| sum + part) + near_line.ln_error()
-                        })
+                    error: (flux.error())
+                        .map(|error| error + rest)
                         .filter(|error| error.is_finite()),
                     // `flux.error` has the part of the width already.
                     noise: noise.map(|noise| noise + flux.at.error_by_width()),
+                    measured: None,
                     beta: flux.at.beta,
                     next_order: Some(flux.at.next_order),
                     remainder: flux.at.remainder,
@@ -2589,11 +2647,32 @@ impl Molecule {
                     log_time_factor: flux.log_time_factor(),
                     passages: Passages::Averaged,
                     near_line,
-                    check: channel.check(&flux.path, flux.at.beta, &mut cost),
+                    check,
                     excess,
-                    path: flux.path,
+                    path: flux.path.clone(),
                     line: None,
                 };
+                // Two atoms have separate levels at every energy, and the overlap knows these.
+                if self.modes() > 1 && !solved.comes_back() {
+                    let found = channel.log_exact_over_instanton(&flux, energy);
+                    let found = found.and_then(|over_instanton| {
+                        let over_counted = (over_counted.as_ref())
+                            .ok_or("the levels of the reactant cannot be counted")?;
+                        let averages = over_instanton.iter().zip(WIDTHS);
+                        let rate = averages.map(|(average, width)| {
+                            average.map(|log, window| {
+                                Some(log + over_counted(flux.at.beta, width * window)?)
+                            })
+                        });
+                        let rate = rate.collect();
+                        Ok(Measured {
+                            flux: over_instanton,
+                            rate,
+                            rest: flux.total_error() + rest + SUM_ERROR,
+                        })
+                    });
+                    solved.measured = Some(found);
+                }
                 if self.modes() == 1 && of_bond.is_none() {
                     let overlap = channel.overlap(energy, left, &mut cost)?;
                     if self.engines.is_some() {
@@ -2637,6 +2716,57 @@ impl Molecule {
             let turning = rotor.decay(rotation, beta).ok()?;
             level_scatter(&self.frequencies, (power, &turning), beta, energy, width)
         });
+        let energy_average = found
+            .and_then(|total| total.measured.as_ref())
+            .and_then(|sum| EnergyAverage::new(sum.thermal, &sum.rate));
+        // The estimate, and the error with the comparison in its place.
+        let errors = found
+            .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved))
+            .zip(density.as_ref())
+            .map(|(total, density)| {
+                let estimate = total.error.map(|error| error + density.remainder);
+                let error = match &total.measured {
+                    None => estimate,
+                    Some(sum) => sum.rate[0]
+                        .steady()
+                        .zip(sum.rest)
+                        .and_then(|(distance, rest)| {
+                            let measured = Some(rest + distance);
+                            with_measured(estimate, measured, self.engines.is_none())
+                        }),
+                };
+                [estimate, error].map(|error| {
+                    let error = error.map(|error| error + density.error);
+                    error.filter(|error| error.is_finite())
+                })
+            });
+        let [estimate, ln_error] = errors.unwrap_or_default();
+        let unmeasured = (solved.iter().flatten().flatten())
+            .find_map(|one| one.measured.as_ref()?.as_ref().err())
+            .map(|reason| {
+                let known = "the exact rate of the harmonic surfaces is not known here";
+                let known = match found.and_then(|total| total.measured.as_ref()) {
+                    Some(sum) => {
+                        let missing = 100.0 * (1.0 - sum.share);
+                        let part = if missing < 0.01 {
+                            "less than 0.01 %".to_string()
+                        } else {
+                            format!("{missing:.2} %")
+                        };
+                        format!(
+                            "{known} for {part} of the rate, from crossing points of another kind. \
+                             energy_average has that part with the rate of its instanton"
+                        )
+                    }
+                    None => known.to_string(),
+                };
+                match ln_error {
+                    Some(_) => format!(
+                        "{known}, so ln_error only has an estimate of the distance to it: {reason}"
+                    ),
+                    None => format!("{known}: {reason}"),
+                }
+            });
         let log = found.map(|total| total.log);
         let rate = |log: f64| {
             density
@@ -2658,6 +2788,7 @@ impl Molecule {
                         && open_bends(&solved).is_none()
                         && !rests_above(&solved)
                         && !is_unconfirmed(&solved)
+                        && (total.measured.as_ref()).is_none_or(|sum| is_confirmed(&sum.rate))
                         && descends(reactant_next_order)
                         && orders().all(|next| descends(Some(next))) =>
                 {
@@ -2674,12 +2805,8 @@ impl Molecule {
                 .filter(|_| found.is_some())
                 .map(|density| exp_certified(density.log) * KCAL_MOL),
             ln_cumulative_probability: log,
-            ln_error: found
-                .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved))
-                .and_then(|total| total.error)
-                .zip(density.as_ref())
-                .map(|(error, density)| error + density.error + density.remainder)
-                .filter(|error| error.is_finite()),
+            ln_error,
+            energy_average: energy_average.clone(),
             level_scatter,
             time_integral_factor: found.and_then(|total| total.time_factor),
             noise_bar: found
@@ -2732,7 +2859,9 @@ impl Molecule {
                         let passages = || (solved.iter().flatten().flatten()).map(|one| &one.passages);
                         let levels = level_scatter
                             .filter(|_| !passages().any(Passages::is_overlap))
-                            .and_then(|scatter| separate_levels(scatter, width));
+                            .and_then(|scatter| {
+                                separate_levels(scatter, width, energy_average.as_ref())
+                            });
                         let interference = passages().filter_map(|one| one.warning(zero_point));
                         joined(
                             self.warning(&solved, total)
@@ -2740,6 +2869,8 @@ impl Molecule {
                                 .chain(flux)
                                 .chain(states)
                                 .chain(near)
+                                .chain(energy_average.as_ref().and_then(|average| average.warning(estimate)))
+                                .chain(unmeasured)
                                 .chain(levels)
                                 .chain(unknown_levels)
                                 .chain(interference),
@@ -3027,12 +3158,49 @@ impl Molecule {
             .iter()
             .any(|(_, solved)| solved.noise.as_ref().is_some_and(unknown));
         let known = |noise: Option<f64>| noise.filter(|noise| !unknown(noise));
+        let measured = || {
+            if parts.iter().any(|(_, solved)| solved.measured.is_none()) {
+                return None;
+            }
+            let widths = (parts.iter())
+                .filter_map(|(_, solved)| Some(solved.exact()?.rate.len()))
+                .max()?;
+            // The exact rate of all channels together over that of their instantons.
+            let ratio = |k: usize| {
+                Average(std::array::from_fn(|window| {
+                    let ratio = |solved: &Solved| match solved.exact() {
+                        Some(found) => {
+                            let average = found.rate.get(k).or(found.rate.last())?;
+                            average.0[window].map(exp_certified)
+                        }
+                        None => Some(1.0),
+                    };
+                    mean(&ratio).map(ln_certified)
+                }))
+            };
+            let share = mean(&|solved| Some(f64::from(solved.exact().is_some())))?;
+            if share == 0.0 {
+                return None;
+            }
+            let thermal = mean(&|solved| Some(solved.exact().map_or(0.0, |_| 1.0 / solved.beta)))?;
+            Some(MeasuredSum {
+                rate: (0..widths).map(ratio).collect(),
+                rest: mean(&|solved| {
+                    solved
+                        .exact()
+                        .map_or(solved.error, |found| Some(found.rest))
+                }),
+                thermal: thermal / share,
+                share,
+            })
+        };
         Ok(Total {
             log: largest + ln_certified(sum),
             error: mean(&|solved| solved.error),
             time_factor: mean(&|solved| solved.log_time_factor.map(exp_certified)),
             noise: mean(&|solved| known(solved.noise)),
             unknown_error,
+            measured: measured(),
         })
     }
 
@@ -3415,7 +3583,7 @@ impl Molecule {
                     .filter(|rate| rate.is_finite()),
                 ln_error: found
                     .filter(|solved| !solved.comes_back() && !solved.is_unconfirmed())
-                    .and_then(|solved| solved.error),
+                    .and_then(|solved| solved.whole_error(self.engines.is_none())),
                 action: found.map(|solved| solved.path.orbit.action()),
                 product_time_fraction: found.map(Solved::product_share),
                 harmonic_ratio_to_exact: found
@@ -3530,6 +3698,22 @@ impl Solved {
         self.passages.needs_harmonic_check()
             && (self.check.held.is_some()
                 || self.returned().is_some_and(|share| share > DOUBTFUL_RETURN))
+    }
+
+    fn exact(&self) -> Option<&Measured> {
+        self.measured.as_ref()?.as_ref().ok()
+    }
+
+    /// The error with the distance to the exact `N(E)` of the harmonic surfaces, see
+    /// [`with_measured`].
+    fn whole_error(&self, harmonic: bool) -> Option<f64> {
+        match self.exact() {
+            Some(found) => {
+                let distance = found.flux.first()?.steady()?;
+                with_measured(self.error, Some(found.rest + distance), harmonic)
+            }
+            None => with_measured(self.error, None, harmonic),
+        }
     }
 
     /// Take the overlap of the wave functions where it is more certain than the instanton, which
@@ -3976,6 +4160,8 @@ pub(super) struct Channel<'a> {
     nearby: RefCell<NearbyHessians>,
     /// Paths of the engines that have unstable fluctuations.
     refused: RefCell<RefusedPaths>,
+    /// Why the last temperature without an instanton has none.
+    without_path: RefCell<Option<String>>,
     /// The last temperature, as `beta`, whose first path was not the lowest one.
     second: RefCell<Option<(f64, SecondPath)>>,
     /// The inverse temperature and the action of each path that [`Self::path`] gave, with what the
@@ -4274,6 +4460,7 @@ impl<'a> Channel<'a> {
                 }]
             })),
             refused: RefCell::default(),
+            without_path: RefCell::default(),
             second: RefCell::new(None),
             judged: RefCell::default(),
             shifted: Cell::new(Shifted::WhereNeeded),
@@ -5208,6 +5395,49 @@ impl<'a> Channel<'a> {
         path.err()
     }
 
+    /// The refusal of a row at an energy, whose paths have many temperatures. When one of these is a
+    /// temperature without an instanton, the surfaces are the reason and not the numerics.
+    fn refusal_at_energy(&self, error: SiError) -> NoResult {
+        match self.without_path.take() {
+            Some(reason) if error.to_string().contains(&reason) => NoResult::new("no-rate", reason),
+            _ => error.into(),
+        }
+    }
+
+    /// The exact `N(E)` of the harmonic surfaces over that of their instanton, for the averages with
+    /// the [`WIDTHS`]. `energy` is that of the surfaces.
+    fn log_exact_over_instanton(&self, flux: &Flux, energy: f64) -> Result<Vec<Average>, String> {
+        let beta = flux.at.beta;
+        let text = |error: SiError| error.to_string();
+        let correlation = self.correlation(beta).map_err(text)?;
+        let time = self.harmonic_path(&correlation).map_err(text)?.time;
+        let logs = self.harmonic_flux(&flux.at, &flux.path).map(|(log, _)| log);
+        let instanton = (flux.at.of(logs))
+            .ok_or("their instanton has no stationary temperature next to that of the row")?;
+        let log_rotation = self.log_rotation(&flux.path, beta);
+        let exact = if self.rotation == Rotation::Without {
+            correlation.log_at_energy(time, energy, None)?
+        } else {
+            let linear = flux.path.dtn.rigid_modes == 5;
+            let rotor = Rotor::of_moments(flux.path.dtn.moments_path, linear).map_err(text)?;
+            let power = rotor.classical_power(self.rotation);
+            let levels = rotor.decay(self.rotation, beta).map_err(text)?;
+            let turning = |time: f64| {
+                let (size, phase) = levels(time);
+                let part = time / beta;
+                (
+                    ln_certified(size) - power * ln_certified(part.hypot(1.0)),
+                    phase - power * part.atan(),
+                )
+            };
+            correlation.log_at_energy(time, energy, Some(&turning))?
+        };
+        let over_instanton = |exact: Average| {
+            exact.map(|log, _| Some(log + log_rotation - ln_certified(2.0 * PI) - instanton.log))
+        };
+        Ok(exact.into_iter().map(over_instanton).collect())
+    }
+
     fn require_path(&self, beta: f64) -> Result<(), NoResult> {
         match self.missing_path(beta) {
             Some(error) => Err(NoResult::new("no-rate", error.to_string())),
@@ -5790,6 +6020,7 @@ impl ThermalPaths for Channel<'_> {
             return Err(refusal);
         }
         if let Some(refusal) = self.missing_path(beta) {
+            self.without_path.replace(Some(refusal.to_string()));
             return Err(refusal);
         }
         self.refused.borrow_mut().begin();
@@ -5870,9 +6101,11 @@ impl ThermalPaths for Channel<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::correlation::WINDOWS;
     use super::super::fixed_energy::thermal_density;
     use super::super::{csv_cells, fixed_energy, input_range::require_warm, instanton, Model};
     use super::*;
+    use crate::crossed_lines::airy;
     use crate::dft::BOHR_PER_ANGSTROM;
     use crate::spin_boson::log_vibrational_partition;
     use crate::workflow::EngineEval;
@@ -6634,6 +6867,25 @@ mod tests {
                 refusal.reason
             );
         }
+    }
+
+    /// The search for an energy goes through many temperatures, and only some of them can be without
+    /// an instanton.
+    #[test]
+    fn a_temperature_without_an_instanton_refuses_the_energy_with_that_reason() {
+        let mut molecule = pyramid([LIGHT; 3], false);
+        molecule.crossed = without_instanton();
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 300.0);
+        let refused = channel.path(beta, 1e-4, &channel.options(beta));
+        let refused = refused.err().unwrap().to_string();
+        let other = channel.refusal_at_energy(SiError::runtime("another reason"));
+        assert_eq!(other.refusal().kind, "numerical-refusal");
+        let again = channel.path(beta, 1e-4, &channel.options(beta));
+        assert_eq!(again.err().unwrap().to_string(), refused);
+        let found = channel.refusal_at_energy(SiError::runtime(format!("at 300 K: {refused}")));
+        let found = found.refusal();
+        assert_eq!((found.kind.as_str(), found.reason), ("no-rate", refused));
     }
 
     /// The engines have a path, and the quadratic surfaces that it is compared with have none.
@@ -7821,24 +8073,23 @@ mod tests {
     }
 
     /// The distance to harmonic surfaces is zero, so the noise can hide only that of others. The
-    /// product falls apart: a molecule that comes back is approximate without noise too.
+    /// product falls apart: a molecule that comes back has no error.
     #[test]
     fn noise_that_hides_what_steepest_descent_leaves_is_said_in_words() {
         let mut molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), true);
         let expected = molecule.energy_row(12.0, None, 1e-4);
-        assert_eq!(expected.status, "ok");
         let says_why = |text: &str| text.contains("less noise may show that it is less");
-        assert!(!says_why(&serde_json::to_string(&expected).unwrap()));
+        let row_says_why = |row: &EnergyRecord| says_why(&serde_json::to_string(row).unwrap());
+        assert!(!row_says_why(&expected));
 
         // The first of these that is too much for the row.
         let mut hidden = [1e-4, 3e-4, 1e-3, 3e-3].into_iter().map(|size| {
             set_noise(&mut molecule, 0.0, size);
             molecule.energy_row(12.0, None, 1e-4)
         });
-        let row = hidden.find(|row| row.status != "ok").unwrap();
+        let row = hidden.find(row_says_why).unwrap();
         assert_eq!(row.status, "approximate");
         assert!(row.ln_error > expected.ln_error);
-        assert!(says_why(&serde_json::to_string(&row).unwrap()));
         assert!(fixed_energy::csv_cells(&row)
             .iter()
             .any(|cell| says_why(cell)));
@@ -7966,9 +8217,110 @@ mod tests {
         let [closed, open] = <[_; 2]>::try_from(row.channels.unwrap()).unwrap();
         let refusal = closed.refusal.unwrap();
         assert!(refusal.reason.contains("product"), "{}", refusal.reason);
-        assert_eq!((row.status, closed.rate_per_s), ("ok", None));
+        assert_eq!((row.status, closed.rate_per_s), ("approximate", None));
+        // The instanton on these surfaces is less than half of their exact rate.
+        assert!(row.energy_average.unwrap().ratios_to_exact[0].unwrap() < 1.0 / WRONG);
         let (rate, only) = (row.rate_per_s.unwrap(), open.rate_per_s.unwrap());
         assert!((rate / only - 1.0).abs() < 1e-12, "{rate} {only}");
+    }
+
+    /// The fast vibration hops onto a line that falls, and the two slow ones are the same in both
+    /// states. So every level without a quantum of the fast one has the same rate, and only a few
+    /// of them are in a window. Every average over them is then that rate. With the levels counted
+    /// at the temperature of their own density it is 0.2 off here.
+    #[test]
+    fn levels_with_one_rate_give_it_in_every_window() {
+        const FAST: f64 = 3600.0 / 219_474.63;
+        const SLOW: [f64; 2] = [900.0 / 219_474.63, 1300.0 / 219_474.63];
+        const HEIGHT: f64 = 20.0 * KCAL_MOL;
+        let coupling = 1e-4;
+        let masses_amu = [200.0, 210.0, 220.0];
+        let masses = coordinate_masses(&masses_amu);
+        let crossing = vec![0.0, 0.0, 0.0, 4.0, 0.0, 0.0, -1.0, 4.0, 0.0];
+        let split = RigidSplit::new(&crossing, &masses, true).unwrap();
+        let directions: Vec<Vec<f64>> = (split.internal.columns().into_iter())
+            .map(|column| column.to_vec())
+            .collect();
+        let hop = (2.0 * HEIGHT).sqrt() / FAST;
+        let (slope, fall) = (FAST * FAST * hop, 0.8 * FAST * FAST * hop);
+        let state = |energy: f64, slope: f64, frequencies: [f64; 3]| {
+            let along = |i: usize, k: usize| directions[k][i] * masses[i].sqrt();
+            let curvature = |i: usize, j: usize| -> f64 {
+                let modes = (0..3).map(|k| frequencies[k].powi(2) * along(i, k) * along(j, k));
+                modes.sum()
+            };
+            State {
+                energy,
+                gradient: (0..9).map(|i| slope * along(i, 0)).collect(),
+                hessian: (0..81).map(|cell| curvature(cell / 9, cell % 9)).collect(),
+            }
+        };
+        let [first, second] = SLOW;
+        let minimum = (0..9).map(|i| crossing[i] - hop * directions[0][i] / masses[i].sqrt());
+        let elements: Vec<String> = ["C", "N", "O"].map(String::from).to_vec();
+        let bound = [FAST, first, second];
+        let molecule = Molecule::new(
+            &masses_amu,
+            (elements.clone(), minimum.collect(), state(0.0, 0.0, bound)),
+            (
+                elements,
+                crossing.clone(),
+                [
+                    state(HEIGHT, slope, bound),
+                    state(HEIGHT, -fall, [0.0, first, second]),
+                ],
+            ),
+            None,
+        )
+        .unwrap();
+
+        // The overlap of the lowest state of the fast vibration with the state of the line that
+        // has the same energy, by the golden rule.
+        let unit = (2.0 * fall).cbrt();
+        let step = 1e-3 / FAST.sqrt();
+        let overlap: f64 = (-9000..=9000)
+            .map(|k| {
+                let moved = f64::from(k) * step;
+                let on_line = airy(-unit * (moved - hop + (0.5 * FAST - HEIGHT) / fall)).unwrap();
+                let bound = (FAST / PI).powf(0.25) * (-0.5 * FAST * moved * moved).exp();
+                bound * on_line.value * on_line.log_scale.exp()
+            })
+            .sum();
+        let overlap = overlap * step * unit / fall.sqrt();
+        let one = 2.0 * PI * (coupling * overlap).powi(2) / AU_TIME_S;
+
+        for energy in [2.0, 3.0] {
+            let row = molecule.energy_row(energy, None, coupling);
+            let rate = row.rate_per_s.unwrap();
+            let average = row.energy_average.unwrap();
+            assert_eq!(average.ratios_to_exact.len(), 3, "{average:?}");
+            for ratio in &average.ratios_to_exact {
+                let distance = (rate / ratio.unwrap() / one).ln();
+                assert!(distance.abs() < 0.01, "{energy}: {distance} {average:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_steady_average_checks_a_rate() {
+        let average = |ratios: [f64; WINDOWS.len()]| {
+            Average(ratios.map(|ratio| (ratio > 0.0).then(|| ratio.ln())))
+        };
+        let right = average([1.2, 1.1, 1.0]);
+        assert_eq!(right.steady(), Some(1.2_f64.ln()));
+        assert!(is_confirmed(&[right]));
+        // The rate is right for one window and not for another one.
+        let turning = average([1.6, 1.0, 1.0]);
+        let vanishing = average([1.0, 1.0, -1.0]);
+        for unsteady in [turning, vanishing, average([-1.0; WINDOWS.len()])] {
+            assert_eq!(unsteady.steady(), None);
+            assert!(!is_confirmed(&[unsteady]), "{unsteady:?}");
+            assert!(is_confirmed(&[right, unsteady]), "{unsteady:?}");
+        }
+        let far = average([1.7, 1.6, 1.5]);
+        assert_eq!(far.steady(), Some(1.7_f64.ln()));
+        assert!(!is_confirmed(&[far]));
+        assert!(!is_confirmed(&[right, far]));
     }
 
     /// The quadratic surfaces of an engine are those of the files, so both have one return.
@@ -8600,32 +8952,123 @@ mod tests {
         assert!(warning.contains("up to 3 times too large"), "{warning}");
     }
 
+    fn solved_with_rate_one(channel: &Channel<'_>, beta: f64) -> Solved {
+        let path = instanton(channel, beta, 1e-4).unwrap();
+        Solved {
+            log: 0.0,
+            error: None,
+            noise: None,
+            beta,
+            next_order: None,
+            remainder: 0.0,
+            measured: None,
+            certain: None,
+            widths: None,
+            log_time_factor: None,
+            passages: Passages::Averaged,
+            near_line: NearLine::default(),
+            check: channel.check(&path, beta, &mut Cost::default()),
+            excess: Excess::Small(0.0),
+            path,
+            line: None,
+        }
+    }
+
+    /// The deuterium crosses at one place and the light hydrogens at two, all with the same rate.
+    /// Exact rates of 4 and twice 1/4 of it add up to 1.5 times the sum of the three.
+    #[test]
+    fn the_exact_rates_of_two_kinds_of_crossing_add_up() {
+        let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let ratios = [[4.0_f64, 1.0], [0.25, 1.0]];
+        let solved = channels.iter().zip(ratios).map(|(channel, ratios)| {
+            let rate = ratios.map(|ratio| Average([Some(ratio.ln()); WINDOWS.len()]));
+            let rate = rate.to_vec();
+            let (flux, rest) = (rate.clone(), 0.0);
+            let measured = Some(Ok(Measured { flux, rate, rest }));
+            Ok(Solved {
+                measured,
+                ..solved_with_rate_one(channel, beta)
+            })
+        });
+        let total = molecule.total(&Ok(solved.collect())).unwrap();
+        let rate = total.measured.unwrap().rate;
+        assert_eq!(rate.len(), 2);
+        for (average, sum) in rate.iter().zip([1.5_f64, 1.0]) {
+            let is_sum = |log: &Option<f64>| log.is_some_and(|log| (log - sum.ln()).abs() < 1e-12);
+            assert!(average.0.iter().all(is_sum), "{rate:?}");
+        }
+    }
+
+    /// The deuterium has an exact rate of 4 times its instanton, which is 2 times the sum when the
+    /// light hydrogens count with their instantons.
+    #[test]
+    fn a_kind_of_crossing_without_an_exact_rate_leaves_the_distance_of_the_others() {
+        let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let rows = |estimate: Option<f64>| {
+            let rate = vec![Average([Some(4.0_f64.ln()); WINDOWS.len()])];
+            let (flux, rest) = (rate.clone(), 0.1);
+            let measured = [
+                Ok(Measured { flux, rate, rest }),
+                Err("it takes too many times".to_string()),
+            ];
+            let solved = channels.iter().zip(measured).map(|(channel, measured)| {
+                Ok(Solved {
+                    measured: Some(measured),
+                    error: estimate,
+                    ..solved_with_rate_one(channel, beta)
+                })
+            });
+            let total = molecule.total(&Ok(solved.collect())).unwrap();
+            total.measured.unwrap()
+        };
+        let sum = rows(Some(0.4));
+        let distance = sum.rate[0].steady().unwrap();
+        assert!((distance - 2.0_f64.ln()).abs() < 1e-12, "{distance}");
+        assert!(!is_confirmed(&sum.rate));
+        assert!((sum.rest.unwrap() - 0.3).abs() < 1e-12, "{:?}", sum.rest);
+        assert!((sum.thermal * beta - 1.0).abs() < 1e-12);
+        assert!((sum.share - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(rows(None).rest, None);
+    }
+
+    /// A narrow width takes too many times for the light hydrogens only.
+    #[test]
+    fn a_width_that_one_kind_of_crossing_lacks_is_not_lost_for_the_others() {
+        let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let ratios = [vec![1.0_f64, 4.0], vec![1.3]];
+        let solved = channels.iter().zip(ratios).map(|(channel, ratios)| {
+            let rate = (ratios.iter()).map(|ratio| Average([Some(ratio.ln()); WINDOWS.len()]));
+            let rate: Vec<Average> = rate.collect();
+            let (flux, rest) = (rate.clone(), 0.0);
+            Ok(Solved {
+                measured: Some(Ok(Measured { flux, rate, rest })),
+                ..solved_with_rate_one(channel, beta)
+            })
+        });
+        let total = molecule.total(&Ok(solved.collect())).unwrap();
+        let rate = total.measured.unwrap().rate;
+        let own: Vec<f64> = rate.iter().map(|one| one.own().unwrap().exp()).collect();
+        assert_eq!(own.len(), 2);
+        assert!(
+            (own[0] - 1.2).abs() < 1e-12 && (own[1] - 2.2).abs() < 1e-12,
+            "{own:?}"
+        );
+        assert!(is_confirmed(&rate[..1]) && !is_confirmed(&rate));
+    }
+
     /// The return is that of one kind of crossing, and the missing integral that of the other.
     #[test]
     fn a_missing_integral_has_a_warning_beside_another_channel_that_returns() {
         let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
         let beta = 1.0 / (KB_HARTREE * 600.0);
         let channels = molecule.channels(Rotation::Without).unwrap();
-        let solve = |channel: &Channel<'_>| {
-            let path = instanton(channel, beta, 1e-4).unwrap();
-            Ok(Solved {
-                log: 0.0,
-                error: None,
-                noise: None,
-                beta,
-                next_order: None,
-                remainder: 0.0,
-                certain: None,
-                widths: None,
-                log_time_factor: None,
-                passages: Passages::Averaged,
-                near_line: NearLine::default(),
-                check: channel.check(&path, beta, &mut Cost::default()),
-                excess: Excess::Small(0.0),
-                path,
-                line: None,
-            })
-        };
+        let solve = |channel| Ok(solved_with_rate_one(channel, beta));
         let mut solved: Vec<Result<Solved, NoResult>> = channels.iter().map(solve).collect();
         let quadratic = solved[1]
             .as_mut()

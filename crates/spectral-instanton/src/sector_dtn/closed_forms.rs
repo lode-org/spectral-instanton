@@ -536,16 +536,18 @@ impl Problem {
 
     /// The corner of the curvature and the determinant matched there.
     fn at_corner(&self, tol: f64) -> Result<(f64, SectorDet), SiError> {
-        let options = SectorOptions::default();
-        let panels = self.panels();
-        let found = self.propagated(panels, self.tau_star, |problem, pes| {
-            curvature_corners(problem, pes, options)
+        let found = self.propagated(self.panels(), self.tau_star, |problem, pes| {
+            curvature_corners(problem, pes, SectorOptions::default())
         })?;
         let corner = *(found.first()).ok_or_else(|| SiError::runtime("no corner"))?;
-        let det = self.propagated(panels, corner, |problem, pes| {
-            sector_ratio_at_corner(problem, pes, tol, options, &found[1..])
-        })?;
-        Ok((corner, det))
+        Ok((corner, self.at_all(&found, tol)?))
+    }
+
+    /// The determinant matched at the first of `corners`, with a node at each.
+    fn at_all(&self, corners: &[f64], tol: f64) -> Result<SectorDet, SiError> {
+        self.propagated(self.panels(), corners[0], |problem, pes| {
+            sector_ratio_at_corner(problem, pes, tol, SectorOptions::default(), &corners[1..])
+        })
     }
 
     /// Poses the propagated determinant with the match at `tau_star`.
@@ -1601,7 +1603,7 @@ fn no_corner_is_found_at_an_end_of_the_half_period() -> Result<(), SiError> {
 #[test]
 fn corners_that_lie_close_together_are_all_found() -> Result<(), SiError> {
     let beta = 16.0;
-    for apart in [0.01, 0.03, 0.1, 0.4] {
+    for apart in [0.003, 0.01, 0.03, 0.1, 0.4] {
         for at in [2.0, 2.05, 2.11, 3.3] {
             let places = [(at, 1.0), (at + apart, 0.6), (6.1, 0.3)];
             let mut kinked = harmonic(1.0, beta);
@@ -1622,6 +1624,107 @@ fn corners_that_lie_close_together_are_all_found() -> Result<(), SiError> {
             );
         }
     }
+    Ok(())
+}
+
+/// Three corners in a thousandth of the half period, and one a little apart that
+/// hides them until it is taken out.
+#[test]
+fn a_corner_that_hides_others_is_taken_out_of_the_places_around_it() -> Result<(), SiError> {
+    for (beta, places) in [
+        (
+            19.65,
+            [
+                (3.18684, 0.107),
+                (3.18736, 0.632),
+                (3.1951, 0.603),
+                (3.20952, 0.438),
+            ],
+        ),
+        (
+            14.1,
+            [
+                (3.05085, 0.89),
+                (3.05177, 0.441),
+                (3.05557, -0.079),
+                (3.06519, 0.975),
+            ],
+        ),
+    ] {
+        let mut kinked = harmonic(1.0, beta);
+        kinked.w = Box::new(move |tau: f64| {
+            let bend = |(place, slope): (f64, f64)| {
+                let after = (tau - place).max(0.0);
+                slope * after * (1.0 - after / beta)
+            };
+            2.0 + 0.3 * (2.0 * PI * tau / beta).cos() + places.map(bend).iter().sum::<f64>()
+        });
+        let problem = Problem::new(beta, 3.5, vec![kinked, harmonic(1.1, beta)]);
+        let sharp = problem.at_all(&places.map(|(place, _)| place), 1e-8)?;
+        let found = problem.propagated(problem.panels(), problem.tau_star, |own, pes| {
+            curvature_corners(own, pes, SectorOptions::default())
+        })?;
+        let det = problem.at_all(&found, 5e-5)?;
+        let error = (det.raw - sharp.raw).abs();
+        assert!(
+            error <= det.bar + sharp.bar,
+            "off by {error:e} with {found:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The second derivative of a cubic spline is a line from knot to knot. Two
+/// distances that change along one path pass their knots at places of their own.
+#[test]
+fn the_knots_of_a_cubic_spline_are_found_along_the_path() -> Result<(), SiError> {
+    const SPACE: f64 = 0.1;
+    let beta = 24.0;
+    let along =
+        move |(middle, reach): (f64, f64), tau: f64| middle + reach * (2.0 * PI * tau / beta).cos();
+    let distances = [(2.0, 1.13), (1.93, 0.94)];
+    let course = |q: f64| 1.0 / (0.4 + (q - 1.6).powi(2));
+    let between_knots = move |q: f64| {
+        let knot = (q / SPACE).floor() * SPACE;
+        let part = (q - knot) / SPACE;
+        course(knot) * (1.0 - part) + course(knot + SPACE) * part
+    };
+    let mut knots: Vec<f64> = Vec::new();
+    for (middle, reach) in distances {
+        let knot = |k: i32| (f64::from(k) * SPACE - middle) / reach;
+        let passed = (0..40).map(knot).filter(|cosine| cosine.abs() < 1.0);
+        knots.extend(passed.map(|cosine| cosine.acos() * beta / (2.0 * PI)));
+    }
+    let mut direction = harmonic(1.0, beta);
+    direction.w = Box::new(move |tau| {
+        1.0 + distances
+            .map(|distance| between_knots(along(distance, tau)))
+            .iter()
+            .sum::<f64>()
+    });
+    let problem = Problem::new(beta, 2.5, vec![direction, harmonic(1.1, beta)]);
+    let sharp = problem.at_all(&knots, 1e-8)?;
+    let found = problem.propagated(problem.panels(), problem.tau_star, |own, pes| {
+        curvature_corners(own, pes, SectorOptions::default())
+    })?;
+    assert!(found.len() > 24, "{} of {} knots", found.len(), knots.len());
+    for at in &found {
+        let nearest = knots
+            .iter()
+            .map(|knot| (knot - at).abs())
+            .fold(1.0, f64::min);
+        assert!(
+            nearest < 2e-3,
+            "a corner at {at} is {nearest:e} from a knot"
+        );
+    }
+    let det = problem.at_all(&found, 5e-5)?;
+    let error = (det.raw - sharp.raw).abs();
+    assert!(
+        error <= det.bar + sharp.bar,
+        "off by {error:e}, bar {:e}",
+        det.bar
+    );
     Ok(())
 }
 

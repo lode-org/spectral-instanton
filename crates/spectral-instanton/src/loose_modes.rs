@@ -89,6 +89,8 @@ pub(crate) struct LooseModes {
     omega: f64,
     /// `v` of the path with every mode relaxed.
     quartic: f64,
+    /// What each vibration takes off that, the ones stiffer than the barrier too.
+    taken: Vec<f64>,
     modes: Vec<Mode>,
     /// Every vibration.
     all: Paired,
@@ -193,6 +195,7 @@ impl LooseModes {
             beta_c: 2.0 * PI / omega,
             omega,
             quartic: 0.0,
+            taken: Vec::new(),
             modes: Vec::new(),
             all: modes.clone(),
             root: root.clone(),
@@ -236,7 +239,8 @@ impl LooseModes {
         let (pull, whole) = along(&[(unstable, 1.0)])?;
         let taken =
             |k: usize| pull[k].powi(2) * (2.0 / values[k] + 1.0 / (values[k] + 4.0 * barrier));
-        out.quartic = whole - (0..values.len()).map(taken).sum::<f64>();
+        out.taken = (0..values.len()).map(taken).collect();
+        out.quartic = whole - out.taken.iter().sum::<f64>();
         // Third derivative along a direction, and the fourth with the modes across
         // it relaxed.
         let mut relaxed = |direction: &[(usize, f64)]| -> Result<[f64; 2], SiError> {
@@ -319,7 +323,8 @@ impl LooseModes {
     /// potential along the coordinate and what the path does in it, and nothing of
     /// the other modes. A mode counts with the part of its thermal motion that does
     /// not move the coordinate, `1 - (∂φ/∂q)²/λ / Σ (∂φ/∂q)²/λ`. The rest of it is
-    /// held while the path relaxes, so it takes nothing of the quartic part away.
+    /// held while the path relaxes, so it takes nothing of the quartic part away. That
+    /// holds for a mode stiffer than the barrier too, which has no part of its own.
     ///
     /// Such a rate is far below the crossover, where the zero-point part of a mode
     /// that is mostly quartic is the larger one. It is in here.
@@ -346,8 +351,8 @@ impl LooseModes {
             let modes = own.clone().count() as f64;
             1.0 - own.map(|&k| spreads[k]).sum::<f64>() / whole / modes
         };
-        let held: f64 = (self.modes.iter())
-            .map(|mode| (1.0 - share(mode)) * mode.taken)
+        let held: f64 = (spreads.iter().zip(&self.taken))
+            .map(|(spread, taken)| spread / whole * taken)
             .sum();
         let mut sum = 0.0;
         for mode in &self.modes {
@@ -670,6 +675,7 @@ mod tests {
         second.taken = 0.1 * PLANE.q;
         own.all.values.push(second.curvature);
         own.all.vectors.push(vec![0.0, 0.0]);
+        own.taken.push(second.taken);
         own.quartic -= second.taken;
         own.modes.push(second);
         let own_part = |own: &LooseModes| {
@@ -680,8 +686,15 @@ mod tests {
         };
         let size = own.size_beside(beta, &[0.0, 1.0]).expect("a size");
         assert!((size - own_part(&own)).abs() < 1e-5 * size, "{size}");
+        // The same with a held mode that is stiffer than the barrier.
+        let mut stiff = own.clone();
+        let held = stiff.modes.remove(0).at[0].expect("a place");
+        stiff.all.values[held] = 2.0 * barrier;
+        assert!((stiff.size_beside(beta, &[0.0, 1.0]).expect("a size") - size).abs() < 1e-9 * size);
+
         own.quartic -= PLANE.q;
         own.modes[1].taken += PLANE.q;
+        own.taken[2] += PLANE.q;
         assert!(own.size_beside(beta, &[0.0, 1.0]).is_err());
     }
 

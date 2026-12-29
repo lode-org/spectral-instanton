@@ -1,0 +1,1 @@
+The bar of a rate with an integral over a rotation or a bend keeps what a mode stiffer than the barrier takes off the quartic part of the barrier, where that mode moves the integrated coordinate. Such a rate lost its bar or had one that was too wide.

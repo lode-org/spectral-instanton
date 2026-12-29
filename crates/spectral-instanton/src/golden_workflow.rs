@@ -1014,7 +1014,7 @@ fn instanton(
     coupling: f64,
 ) -> Result<LobattoGoldenRate, SiError> {
     let options = model.options(beta);
-    let mut has_path = false;
+    let mut may_be_found = false;
     on_a_fine_mesh(
         ElementLengths::of(&options),
         FINE_ENOUGH,
@@ -1024,15 +1024,18 @@ fn instanton(
                 ..options.clone()
             };
             let (found, finer) = path_on(model, beta, coupling, elements, options);
-            has_path |= found.is_ok();
-            let finer = match &found {
-                Err(_) if model.is_settled(beta) => Err("more of them give the same path"),
+            let unfound = matches!(
+                found,
                 Err(SiError::Golden(GoldenRefusal::StationaryTau { .. }))
-                    if model.gives_up() && !has_path =>
-                {
-                    Err("this search is not repeated on more of them")
-                }
-                _ => Ok(finer),
+            );
+            // A path that is too coarse for its error is an error too, but finer elements help it.
+            may_be_found |= !unfound;
+            let finer = if found.is_err() && model.is_settled(beta) {
+                Err("more of them give the same path")
+            } else if model.gives_up() && !may_be_found {
+                Err("this search is not repeated on more of them")
+            } else {
+                Ok(finer)
             };
             (found, finer)
         },
@@ -1468,10 +1471,12 @@ mod tests {
         }
     }
 
-    /// A path whose search has no stationary point before the mesh of this number.
+    /// A path whose search has no stationary point on these meshes, and whose first mesh can be too
+    /// coarse for an estimate of its error.
     struct Unconverged {
         lines: Lines,
-        meshes: usize,
+        meshes: std::ops::Range<usize>,
+        coarse: bool,
         gives_up: bool,
         solved: std::cell::Cell<usize>,
     }
@@ -1492,14 +1497,18 @@ mod tests {
         ) -> Result<LobattoGoldenRate, SiError> {
             let solved = self.solved.get();
             self.solved.set(solved + 1);
-            if solved < self.meshes {
+            if self.meshes.contains(&solved) {
                 return Err(SiError::golden(GoldenRefusal::StationaryTau {
                     residual: 1.0,
                     tolerance: 1e-10,
                     iterations: 60,
                 }));
             }
-            self.lines.path(beta, coupling, options)
+            let mut rate = self.lines.path(beta, coupling, options)?;
+            if self.coarse && solved == 0 {
+                rate.error.path = f64::INFINITY;
+            }
+            Ok(rate)
         }
 
         fn gives_up(&self) -> bool {
@@ -1511,21 +1520,28 @@ mod tests {
     /// each finer mesh. A rate still has all of them.
     #[test]
     fn only_a_path_of_a_rate_is_searched_again_on_finer_elements() {
-        for (gives_up, meshes, solved) in [(false, 1, 2), (true, 1, 1), (true, 0, 1)] {
+        for (gives_up, coarse, meshes, solved) in [
+            (false, false, 0..1, 2),
+            (true, false, 0..1, 1),
+            (true, false, 0..0, 1),
+            (true, true, 1..2, 3),
+        ] {
+            let found_once = !meshes.contains(&0);
             let model = Unconverged {
                 lines: Lines {
                     lines: CrossedLines::new(AMU_TO_AU, [0.03, -0.02]).unwrap(),
                     attempt: None,
                 },
                 meshes,
+                coarse,
                 gives_up,
                 solved: Default::default(),
             };
             let beta = model.lines.start(-5.0 * KCAL_MOL).unwrap();
             let found = instanton(&model, beta, 5e-5);
-            assert_eq!(model.solved.get(), solved, "{gives_up} {meshes}");
+            assert_eq!(model.solved.get(), solved, "{gives_up} {coarse}");
             match found {
-                Ok(_) => assert!(!gives_up || meshes == 0),
+                Ok(_) => assert!(!gives_up || found_once),
                 Err(error) => {
                     let reason = error.to_string();
                     let expected = "elements, and this search is not repeated on more of them: \

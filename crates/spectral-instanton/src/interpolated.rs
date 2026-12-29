@@ -1303,6 +1303,8 @@ impl<'p, P: Pes> Fitted<'p, P> {
 /// It draws other noise for [`Pes::independent_product`] itself and asks the
 /// surface for none, so [`Pes::measure_again`], [`Pes::noise_is_open`],
 /// [`Pes::expect_hessians`] and [`Pes::expect_jumps`] keep their defaults.
+/// So does [`Pes::shorten_a_mixed_step`]: a determinant without a series may only
+/// lack points, and [`converged`] asks for the shorter step once no more follow.
 impl<P: Pes> Pes for Fitted<'_, P> {
     fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         self.surface.settled(x)
@@ -1310,15 +1312,6 @@ impl<P: Pes> Pes for Fitted<'_, P> {
 
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         self.surface.check_orbit(at)
-    }
-
-    /// The Hessians of the fit are made of the products of the surface, so
-    /// different steps of those scatter in it too. No more points are measured
-    /// after that: their Hessians would have another step than the rest.
-    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
-        let shorter = self.surface.shorten_a_mixed_step()?;
-        self.surface_refused |= shorter;
-        Ok(shorter)
     }
 
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
@@ -1729,30 +1722,6 @@ mod tests {
         let mut asked = CallCounter::default();
         let refused = fit.measure(&mut surface, &[1.0; 9], &[MOVED.to_vec()], &mut asked);
         assert!(refused.is_err());
-    }
-
-    /// A surface that can always take a shorter step.
-    struct Shortened;
-
-    impl Pes for Shortened {
-        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
-            unreachable!()
-        }
-
-        fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
-            Ok(true)
-        }
-    }
-
-    #[test]
-    fn a_shorter_step_ends_the_points() {
-        let map = ChirpMap::plain(0.5 * PI).expect("map");
-        let path = Path::new(&[1.0], &[0.0, 1.0], 2, map, 2_000, 400).expect("path");
-        let mut surface = Shortened;
-        let mut fitted = Fitted::on(&mut surface, path, false);
-        assert!(!fitted.surface_refused);
-        assert!(fitted.shorten_a_mixed_step().expect("an answer"));
-        assert!(fitted.surface_refused);
     }
 
     #[test]

@@ -963,18 +963,18 @@ impl Diabatic {
         Ok(wells)
     }
 
-    /// `ln (k Z)` of the wells `without` a path through a crossing.
+    /// `ln (k Z)` of the wells `without` a path through a crossing, and the error of their shares.
     fn without_paths(
         &self,
         lines: &[Vec<CrossingLines<'_>>],
         without: &[&Found],
         shares: &[Anharmonic],
         beta: f64,
-    ) -> Result<Vec<f64>, SiError> {
+    ) -> Result<Vec<(f64, f64)>, SiError> {
         let log = |path: &&Found| {
             let own = &shares[path.well];
             let log = self.along_lines(&lines[path.crossing], path.crossing, path.well, beta)?;
-            Ok(log + own.log + own.error)
+            Ok((log + own.log, own.error))
         };
         without.iter().map(log).collect()
     }
@@ -1278,8 +1278,15 @@ impl Diabatic {
         let (estimated, others): (Vec<&Found>, Vec<&Found>) = without
             .into_iter()
             .partition(|path| own_integral[path.crossing] && !as_it_is(path.crossing, path.well));
+        // Such a row has a rate although a crossing has no path at all. What the deeper wells have
+        // there is in the error: in the rate it made most of the known ones worse.
+        let has_some = |crossing: usize| (0..by_paths.len()).any(|well| has_path(crossing, well));
+        let shallow = |path: &Found| as_it_is(path.crossing, path.well);
+        let lacks_some = !estimated.is_empty() || others.iter().any(|path| shallow(path));
         let unknown: Vec<&Found> = (others.into_iter())
-            .filter(|path| !wells.is_empty() || as_it_is(path.crossing, path.well))
+            .filter(|path| {
+                !wells.is_empty() || shallow(path) || (lacks_some && !has_some(path.crossing))
+            })
             .collect();
         let total = match (&partitions, &over_time) {
             (Ok([_, all]), Ok(wells))
@@ -1294,7 +1301,9 @@ impl Diabatic {
                     .filter(|path| by_paths[path.well] && !path.repeats);
                 let own: Vec<&Found> = own.filter(|path| !inverted[path.crossing]).collect();
                 without(&estimated).and_then(|estimated| {
-                    Total::with_wells(&own, wells, &estimated, &without(&unknown)?, *all)
+                    let unknown = without(&unknown)?;
+                    let unknown: Vec<f64> = unknown.iter().map(|(log, more)| log + more).collect();
+                    Total::with_wells(&own, wells, &estimated, &unknown, *all)
                 })
             }
             (Err(error), _) | (_, Err(error)) => Err(error.clone()),
@@ -1961,11 +1970,11 @@ impl Total {
     /// of all lowest and of all highest rates, and the `unknown` ones that can come on top. The
     /// integral over real time from the other side of the crossing can have the same passages, so
     /// those count in the error only. The `estimated` rates count, with an error as large as they
-    /// are.
+    /// are and that of their share.
     fn with_wells(
         paths: &[&Found],
         wells: &[OverTime],
-        estimated: &[f64],
+        estimated: &[(f64, f64)],
         unknown: &[f64],
         log_partition: f64,
     ) -> Result<Self, SiError> {
@@ -1990,8 +1999,12 @@ impl Total {
                 "no well has more than an upper limit of its rate",
             ));
         }
-        logs.extend(estimated);
-        highest.extend(estimated.iter().map(|log| log + 2.0_f64.ln()));
+        logs.extend(estimated.iter().map(|(log, _)| log));
+        highest.extend(
+            estimated
+                .iter()
+                .map(|(log, more)| log + more + 2.0_f64.ln()),
+        );
         let log = log_sum(&logs);
         let limits = wells.iter().filter(|own| own.log.is_none());
         let limits: Vec<f64> = limits

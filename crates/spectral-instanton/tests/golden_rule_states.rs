@@ -1590,6 +1590,46 @@ fn a_well_that_can_add_more_than_the_others_refuses_the_row() {
     assert!(reason.contains("a well without a rate"), "{reason}");
 }
 
+/// Two of the four crossings have no path from any well. The rate of the other two was printed, and
+/// the golden-rule sum over the levels is about 50 times larger.
+#[test]
+fn a_crossing_without_a_path_that_can_add_more_than_the_others_refuses_the_row() {
+    let model = three_wells(
+        [
+            0.004_380_502_246_318_264,
+            0.003_328_915_601_852_436_4,
+            0.216_406_560_243_904_84,
+            -0.479_243_346_752_671_2,
+            0.263_720_950_978_297_1,
+        ],
+        [0.026_856_245_972_066_504, 0.039_528_342_146_084_54],
+        [-0.956_521_666_995_766_6, -0.007_693_363_029_275_586, 0.0],
+        0.0,
+    );
+    let mut product = model.product.clone();
+    product.push(term(0.091_469_289_467_340_62, "x", 2));
+    let model = Model {
+        product,
+        minima: json!([[-0.956_521_666_995_766_6], [-0.007_693_363_029_275_586]]),
+        crossings: json!([
+            [-1.205_506_694_748_249_8],
+            [-0.526_665_636_533_850_1],
+            [-0.376_879_531_491_017_5],
+            [1.274_430_458_715_774],
+        ]),
+        ..model
+    };
+    let output = golden_rule(
+        &states("no-path", &model.file(), &[1.007_825_03], &[1000.0]),
+        &[],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "refused", "{row}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("a well without a rate"), "{reason}");
+}
+
 /// The correlation function comes back in the real time, so its integral has no end.
 #[test]
 fn an_inverted_crossing_to_a_bound_product_keeps_the_rate_of_its_path() {

@@ -531,7 +531,8 @@ impl Place<'_, '_> {
             Some(Err(why @ (Unknown::NotLeast | Unknown::TooFar))) => {
                 (rough(), Some(why.of_second()))
             }
-            // The surfaces of the crossing point can have the path that the engines do not show.
+            // The surfaces of the crossing point can have the path that the engines do not show or
+            // do not settle, and they hold along it.
             _ if second_unknown.is_none() => (second.map(|(step, _)| step), None),
             _ => (rough().or(second.map(|(step, _)| step)), second_unknown),
         };

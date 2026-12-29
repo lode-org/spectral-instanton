@@ -367,8 +367,8 @@ impl<S: TwoStates> TwoStates for Slow<'_, S> {
         local
     }
 
-    fn path_tolerance(&self) -> f64 {
-        self.states.path_tolerance()
+    fn path_tolerance(&self, beta: f64) -> (f64, Option<f64>) {
+        self.states.path_tolerance(beta)
     }
 }
 
@@ -408,6 +408,7 @@ impl<S: TwoStates> Pes for Surface<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lower_adiabatic::rounding_at;
 
     /// Two sets of oscillators with the frequencies `W`, displaced by `SHIFT`.
     struct Oscillators;
@@ -498,6 +499,13 @@ mod tests {
                 assert!(minimum[k].abs() < close, "{minimum:?}");
             }
         }
+        // The random parts are evenly spread over their size.
+        for size in [1e-9, 1e-6] {
+            let found = rounding_at(&Rounded(size), &start) / size * 12.0_f64.sqrt();
+            assert!((0.7..1.4).contains(&found), "{found}");
+        }
+        let found = rounding_at(&Oscillators, &start);
+        assert!(found < 1e-13, "{found}");
         // This is no rounding, and the rate would feel it.
         assert!(lowest_crossing(&Rounded(0.1), &start, BETA).is_err());
         assert!(minimum_of(&Rounded(0.1), &start, BETA).is_err());

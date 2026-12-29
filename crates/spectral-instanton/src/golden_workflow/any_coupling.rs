@@ -785,11 +785,13 @@ fn ln_limit_over_golden<S: TwoStates>(
 
 /// The slow states with their golden-rule path.
 impl<S: TwoStates> ThermalPaths for Slow<'_, S> {
-    fn options(&self, _beta: f64) -> LobattoGoldenOptions {
+    fn options(&self, beta: f64) -> LobattoGoldenOptions {
+        let (newton_tolerance, newton_goal) = self.path_tolerance(beta);
         LobattoGoldenOptions {
             reactant_check: ReactantCheck::NoReactant,
             hop_held: true,
-            newton_tolerance: self.path_tolerance(),
+            newton_tolerance,
+            newton_goal,
             ..LobattoGoldenOptions::default()
         }
     }

@@ -52,7 +52,10 @@ const AT_REST: f64 = 1e-14;
 const WITHOUT_PROGRESS: usize = 8;
 /// Largest rounding in which a search may end, over the thermal width of a coordinate or over
 /// `k_B T`. The logarithm of a rate changes by about as much.
-const LARGEST_ROUNDING: f64 = 1e-4;
+pub(crate) const LARGEST_ROUNDING: f64 = 1e-4;
+/// Places that show the rounding in an energy, and the step between them.
+const ROUNDING_PLACES: usize = 24;
+const ROUNDING_STEP: f64 = 1e-7;
 /// Displacement along a vibration for its third and fourth derivatives, over its width.
 const DISPLACEMENT: f64 = 0.05;
 
@@ -93,6 +96,26 @@ impl Rounding {
     }
 }
 
+/// Rounding error of the energies of the states next to `x`: the scatter over a way so short that
+/// they are parabolas on it. It is the larger one of the two states.
+pub(crate) fn rounding_at<S: TwoStates>(states: &S, x: &[f64]) -> f64 {
+    let of = |which: usize| {
+        let energies: Vec<f64> = (0..ROUNDING_PLACES)
+            .map(|k| {
+                let place: Vec<f64> = x.iter().map(|x| x + k as f64 * ROUNDING_STEP).collect();
+                states.state(which, &place).energy
+            })
+            .collect();
+        let thirds = energies
+            .windows(4)
+            .map(|e| (e[3] - e[0]) - 3.0 * (e[2] - e[1]));
+        let thirds: Vec<f64> = thirds.collect();
+        // The square of a third difference has twenty times that of one energy.
+        blue_norm2(&thirds) / (20.0 * thirds.len() as f64).sqrt()
+    };
+    of(0).max(of(1))
+}
+
 /// Two diabatic states with their coupling, in atomic units.
 pub(crate) trait TwoStates {
     fn masses(&self) -> &[f64];
@@ -102,9 +125,10 @@ pub(crate) trait TwoStates {
 
     fn coupling(&self, x: &[f64]) -> Local;
 
-    /// Accepted gradient of the action of a golden-rule path on these states.
-    fn path_tolerance(&self) -> f64 {
-        LobattoGoldenOptions::default().newton_tolerance
+    /// Accepted gradient of the action of a golden-rule path on these states, and the smaller one
+    /// to which the search goes on while it can.
+    fn path_tolerance(&self, _beta: f64) -> (f64, Option<f64>) {
+        (LobattoGoldenOptions::default().newton_tolerance, None)
     }
 }
 

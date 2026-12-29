@@ -1033,6 +1033,32 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
 /// Bar from which the rate over two passes gives way to that of the orbit if both agree.
 const WIDE_BAR: f64 = 1.0;
 
+/// Whether the row has no rate only because the orbits below the crossover do not fix the
+/// uniform one.
+pub(super) fn waits(row: &RateRecord) -> bool {
+    let uniform = (row.uniform.as_ref()).is_some_and(|uniform| uniform.refusal.is_some());
+    uniform && row.ln_kappa.is_none() && row.recommended.is_none() && !has_noisy_forces(row)
+}
+
+/// Gives the rate over two passes to a row that has none of the orbit.
+pub(super) fn take_over(row: &mut RateRecord, ln_kappa: f64, bar: f64, numerical: f64) {
+    let why = (row.uniform.as_ref()).and_then(|uniform| uniform.refusal.as_deref());
+    row.recommended = Some(Recommendation {
+        formula: Formula::TwoPasses,
+        ln_kappa,
+        bar: Some(bar),
+        zero_point_push: 0.0,
+        numerical,
+        reason: format!(
+            "a second pass or a shoulder lies next to the saddle, and the motion from one to the \
+             other is one with a single rate. The orbits of the saddle alone give none here: {}",
+            why.unwrap_or("there is no orbit")
+        ),
+    });
+    row.status = "ok";
+    row.plain_refusal = row.refusal.take();
+}
+
 /// Next to a second pass or a shoulder the orbit does not have the rate, and the one over
 /// both takes its place, by its share. Where that place or that rate was not found,
 /// nothing measures how far the rate of the orbit is off.
@@ -1052,7 +1078,10 @@ fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
     if let Some(why) = lost_second_pass(row) {
         return unknown(why);
     }
-    let Some(ln_kappa) = second.ln_kappa else {
+    let Some(ln_kappa) = second
+        .ln_kappa
+        .filter(|_| best.formula != Formula::TwoPasses)
+    else {
         return best;
     };
     let (share, rest) = (second.share, 1.0 - second.share);

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use super::crossover::{counted, integrated_formula, is_asked, UniformCalls};
+use super::crossover::{counted, integrated_formula, is_asked, take_over, waits, UniformCalls};
 use super::rate_constant::HARTREE_TO_KCAL_MOL;
 use super::saddle::{locate_within, Target};
 use super::{
@@ -64,8 +64,8 @@ pub struct SecondPassBar {
 }
 
 /// Follows the pointers of the rows to a second pass, and puts the rate over both
-/// passes into every row that has a rate. One without an orbit, as above the crossover, takes
-/// those of the `family` that its rate comes from. A run whose rows point to none asks the
+/// passes into every row that has a rate, and into one next to or above the crossover whose
+/// orbits do not fix one. A row without an orbit takes those of the `family`. A run whose rows point to none asks the
 /// surface for nothing here and reports nothing.
 pub(super) fn add<P: Pes>(
     config: &WorkflowConfig,
@@ -111,7 +111,8 @@ pub(super) fn add<P: Pes>(
     };
     let pointers: Vec<Option<(f64, Pointer)>> = (probes.iter().zip(&betas).zip(&report.results))
         .map(|((probe, beta), row)| {
-            let probe = (probe.as_ref()).or(coldest.as_ref().filter(|_| has_rate(row)))?;
+            let probe =
+                (probe.as_ref()).or(coldest.as_ref().filter(|_| has_rate(row) || waits(row)))?;
             // The pointer is a look at numbers that are there. Where they do not allow
             // it, the row stays as it is.
             let found = pointer(system, hessian, *beta, probe).ok()??;
@@ -182,10 +183,17 @@ pub(super) fn add<P: Pes>(
     let rows = report.results.iter_mut().zip(probes).zip(points);
     for (((row, probe), points), beta) in rows.zip(betas) {
         let share = second.share(beta);
-        if !points || share <= 0.0 || !has_rate(row) || integrated_formula(row).is_some() {
+        let alone = !has_rate(row);
+        // The rest of a share below one is that of a rate which such a row does not have.
+        let served = if alone {
+            waits(row) && share == 1.0
+        } else {
+            share > 0.0
+        };
+        if !points || !served || integrated_formula(row).is_some() {
             continue;
         }
-        let start = probe.as_ref().or(warmest.as_ref());
+        let start = probe.as_ref().or(warmest.as_ref()).filter(|_| !alone);
         let started = Instant::now();
         let (rate, evaluations) = counted(pes, monitor, |pes| {
             let mut anchor = |pes: &mut _| {
@@ -223,6 +231,14 @@ pub(super) fn add<P: Pes>(
                         "the correction is that of one orbit, and the rate is over two passes"
                             .to_string(),
                     ));
+                }
+                if alone {
+                    take_over(
+                        row,
+                        rate.ln_kappa,
+                        rate.model + rate.numerical,
+                        rate.numerical,
+                    );
                 }
                 SecondPassSummary {
                     share,

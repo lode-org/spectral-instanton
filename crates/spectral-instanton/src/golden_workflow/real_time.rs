@@ -1593,6 +1593,13 @@ impl<'a> RealTime<'a> {
         nodes
     }
 
+    /// The two-loop term of `ln Z` of the reactant around the minimum, which its harmonic value
+    /// lacks.
+    pub fn ln_anharmonic_partition(&self) -> Result<f64, SiError> {
+        let counts = self.counts(c64::new(0.0, 0.0))?;
+        Ok(self.next_order(&self.rest(counts, false)?, false)?.re)
+    }
+
     /// The two-loop term of `ln C`, or that of the partition function without the coupling.
     fn next_order(&self, path: &Path, coupled: bool) -> Result<c64, SiError> {
         let (d, p) = (self.d(), DEGREE);

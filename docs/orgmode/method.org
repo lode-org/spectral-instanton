@@ -24,7 +24,7 @@ x(\tau) = \sum_{k=0}^{K-1} c_k \cos\!\left(\frac{2\pi k \tau}{\beta}\right).
 
 Every integral below covers the full period =β=. Reflection reconstructs the second half of a retracing orbit.
 
-The coefficients solve the Galerkin projection of =M ẍ = ∇V(x)=. Oversampling the nonlinear term on a Clenshaw--Curtis grid reduces aliasing of its projection. Newton's method solves for the coefficients; the number of cosines doubles until the action stops changing within the orbit's share of the tolerance. Colder temperatures are reached by continuation in =β= from an orbit just below the crossover,
+The coefficients solve the Galerkin projection of =M ẍ = ∇V(x)=. Oversampling the nonlinear term on a Clenshaw--Curtis grid reduces aliasing of its projection. Newton's method solves for the coefficients; the number of cosines doubles until the action stops changing within the orbit's share of the tolerance. Where the curvature along the path has a corner, as on a surface made of splines, the integral of the force is worse than the cosines. The command compares it with the integral on every second point, which takes no call of the surface. Where the two differ by enough to matter, it takes the forces at two and four times the points on the same path and corrects the orbit for the difference. Colder temperatures are reached by continuation in =β= from an orbit just below the crossover,
 
 \[
 \beta_c = \frac{2\pi}{\omega_b},
@@ -246,6 +246,12 @@ At the temperature where the orbit straightens, the harmonic rate is infinite fr
 
 For a bent orbit $D$ is the action that the bend saves, an eighth of the curvature along the bend times the squared amplitude. For a straight one $b$ comes from the force on a path that is held at the bend where the action has risen by one.
 
+The excess of the harmonic rate does not depend on the shape of the saddle, so an orbit that is as straight, or as bent, as its saddle has the same shift. Its bend is read from the Hessians that the rate has already. For a bent orbit that is all. For a straight one the forces on one to three bent paths show whether the shift can matter, and only then are the bent paths searched.
+
+The shift is too small where the bend is almost free, because the action is then quartic for small bends only. For three-atom molecules whose energy rises by 0.15 to 2.3 $k_BT$ up to a right angle it was in one case 0.4 where 1.1 to 1.5 were needed. The rate and its bar then stay as they were without the shift, and the bar held the path-integral value in all of these rows.
+
+The uniform rate between the crossover and 1.22 times below it comes from orbits farther below. The plain rate of the row itself lies above the one that these orbits give for it by a gap $g \ge 0$, which is the part of the excess that they do not have. The uniform rate moves by the rest, the shift plus $g$, and not at all where $g$ is larger than the shift. Farther below the crossover it has the orbit of the row and moves by the whole shift. For five rows of three random molecules, next to the temperature where the orbit straightens, path integrals give 1.0 to 2.1. The uniform rate moved by the whole shift lies 1.4 to 4.2 below them, and the one moved by the rest within 0.42 of them.
+
 This leaves out how the determinant of the other modes changes along the bend, so the recommended rate adds the size of the shift to its bar. For twelve such pairs of random three-atom molecules it was compared with an integral on a ring of 64 beads that has the determinant at every bend. The harmonic rates are up to 6.1 above that integral, and the moved ones lie within 0.33 of it. Where a second bend is almost as soft as the first the error can be larger than the shift: on a model surface the moved rate was 1.1 too low, with a shift of $-0.3$. A bend whose action falls below the harmonic one ($b < 0$) by more than a first order of 0.3 has no such integral and is refused.
 
 *A resonance of the bend.* A bend that is soft at the barrier and stiff on both sides of it makes two barriers with a well between them in the energy of its states. A level in that well lets the reaction pass at one energy, and no orbit shows it. The =rate= command therefore solves the scattering along the steepest-descent path once. The potential is the one on the path with half the frequency of every other mode, the bend is quadratic plus quartic at each point, and its lowest states of each angular momentum are the channels. They are coupled by their overlaps from one point to the next, and states are added until $\ln\kappa$ changes by less than 0.05. A path on which the quartic term is negative is refused. Where 2 cm^{-1} hold more than a tenth of the rate over the channels, a resonance carries it. The bar of the recommended rate then grows by
@@ -256,6 +262,8 @@ This leaves out how the determinant of the other modes changes along the bend, s
 
 with $\delta$ the change by the last channel. The recommended rate has none of the resonance and the rate over the channels all of it, so the distance holds what the orbit misses. The channels leave out the curvature of the path, which the distance then holds too. So it widens the bar and does not correct the rate.
 
+*A strongly curved path.* Without a resonance the distance $D = \ln\kappa - \ln\kappa_\mathrm{channels}$ is mostly what the orbit gains by cutting the corners of the path. Steepest descent takes too little of a large gain, so the bar gets $\min(0.02 D^2, 0.12 D)$ for a positive $D$. Both numbers come from models with an exact rate. The rate itself stays.
+
 *The higher side of the barrier.* The path has two ends, and nothing reacts at an energy below the lowest level $E_0$ of the higher one. The orbits do not know this: a cold orbit can lie below $E_0$, and the rate over it is then too high. The recommended rate is therefore the integral over the energies from $E_0$ up. A rotation counts with the part $1 - I_\mathrm{saddle}/I_\mathrm{end}$ of its $k_B T / 2$, because its angular momentum stays and the rest of its energy never leaves the rotation.
 
 At $E_0$ the wave does what no orbit shows. It is reflected by the potential beside the barrier or held by a well there, and the states of the bend exchange energy. The channels above have all of this. The same channels as separate barriers with the transmission $1/(1 + e^{2S(E)})$, each from the higher of its own ends up, have none of it. The size of
@@ -265,6 +273,17 @@ At $E_0$ the wave does what no orbit shows. It is reflected by the potential bes
 \]
 
 and at least 0.45, goes into the bar. Adding $\ln\Phi$ to the rate does not make it better: in 78 of 187 rows of known models it is farther from the exact rate with it.
+
+* A saddle that can become straight
+Between the crossover and 1.22 times below it the rate can also be averaged over the bend. The straight molecule is found first. The bend is then held at each amplitude $r$ from there outwards, every other coordinate relaxes, and
+
+\[
+\kappa = \frac{1}{Z}\int_0^\infty r\,J(r)\, e^{-\beta V(r)}\, \kappa(r) \prod_i \frac{1}{\omega_i(r)}\, dr .
+\]
+
+$J$ is the volume of the rotations over $r$, $\omega_i(r)$ are the vibrations with the bend held, and $Z$ is the same product for the harmonic saddle. $\kappa(r)$ is the uniform rate of the barrier that is left at this bend, with its fourth-order part and with how the other modes stiffen along it. The bend is quantum: $V - \ln\kappa/\beta$ is smeared with the width of its free fluctuations, by the variational effective potential of Feynman and Kleinert.
+
+No orbit is needed, so nothing diverges where one straightens. A path along the bend that ends early counts its whole length once more at the last weight. Where this is more than 0.3 of the integral the average is refused. It is refused too where the energy falls again along the bend, because the integral then has no end.
 
 * A rate integrated over an internal rotation
 In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.

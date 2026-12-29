@@ -40,13 +40,13 @@ use std::f64::consts::PI;
 
 use super::{
     action_jacobian_with_curvatures, correct_seeded_orbit, crossover, dealias_m, dense_order, dot,
-    native_cosines, norm, finish, null_direction, opening_map, project_symmetric, sector_det,
-    system_motion, system_rotor_for, BorderedSolver, ColdCurvature, ColdGridMap, ColdOptions,
-    ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear, Local, Machine, Point,
-    QuarterSymmetry, RotorModel, SaddleModes, DEPENDENT_GENERATORS, SEEDED_RETRIES,
+    native_cosines, noise, norm, finish, null_direction, opening_map, project_symmetric,
+    sector_det, system_motion, system_rotor_for, BorderedSolver, ColdCurvature, ColdGridMap,
+    ColdOptions, ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear, Local, Machine,
+    Point, QuarterSymmetry, RotorModel, SaddleModes, DEPENDENT_GENERATORS, SEEDED_RETRIES,
 };
 use crate::bend::is_pair;
-use crate::carried::NodalCurvature;
+use crate::carried::{NodalCurvature, NOISE_MARGIN};
 use crate::chirp::{self, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
 use crate::error::SiError;
@@ -54,7 +54,9 @@ use crate::pes::{Pes, Phase};
 use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
 
+mod same_shape;
 mod straighten;
+pub(crate) use same_shape::{is_near_a_line, soft_bend_shift};
 #[cfg(test)]
 pub(crate) use straighten::tests::Row;
 pub(crate) use straighten::{may_have_another_shape, straightening_shift};
@@ -173,23 +175,22 @@ struct Variation {
 
 impl Variation {
     fn of<P: Pes>(
-        machine: &mut Machine<'_, '_, '_, P>,
-        local: &Local,
+        pes: &mut P,
+        masses: &[f64],
+        (grid, path, rigid): (&ChirpGrid, &[f64], &[Vec<f64>]),
+        curvature: Option<&NodalCurvature>,
         k_count: usize,
     ) -> Result<Self, SiError> {
-        let masses = machine.system.masses;
         let d = masses.len();
         let n = dense_order(k_count, d)?;
-        let curvature = local
-            .curvature
-            .as_ref()
-            .ok_or_else(|| SiError::runtime("the path has no Hessians to follow"))?;
+        let curvature =
+            curvature.ok_or_else(|| SiError::runtime("the path has no Hessians to follow"))?;
         let (jacobian, _, _) = action_jacobian_with_curvatures(
-            machine.pes,
+            pes,
             masses,
             k_count,
-            &local.grid,
-            &local.eval.path,
+            grid,
+            path,
             Some(curvature),
             false,
         )?;
@@ -201,8 +202,8 @@ impl Variation {
                 weighted[row * n + column] = mean / (roots[row % d] * roots[column % d]);
             }
         }
-        let mut matrix = project_symmetric(&weighted, n, &local.rigid);
-        raise(&mut matrix, &local.rigid);
+        let mut matrix = project_symmetric(&weighted, n, rigid);
+        raise(&mut matrix, rigid);
         Ok(Self { n, matrix })
     }
 
@@ -560,13 +561,38 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
     }
 
     fn variation(&mut self) -> Result<Variation, SiError> {
-        Variation::of(self.machine, &self.local, self.point.k_count)
+        Variation::of(
+            self.machine.pes,
+            self.machine.system.masses,
+            (&self.local.grid, &self.local.eval.path, &self.local.rigid),
+            self.local.curvature.as_ref(),
+            self.point.k_count,
+        )
+    }
+
+    /// Whether noise of the forces alone makes steps of this `length` on a path
+    /// with these `modes`. No step then leads closer to the stationary path. The
+    /// rate judges the orbit that starts here.
+    fn is_noise(&self, modes: &Modes, length: f64) -> Result<bool, SiError> {
+        if length > PASSING {
+            return Ok(false);
+        }
+        let noise = noise::of_the_residual(&self.local, self.machine.system.masses)?;
+        let give = norm(
+            &modes
+                .values
+                .iter()
+                .map(|value| 1.0 / value)
+                .collect::<Vec<_>>(),
+        );
+        Ok(length <= NOISE_MARGIN * noise * give / self.unit)
     }
 
     /// Goes with Newton steps to the stationary path next to this one, until a
-    /// step is shorter than `shortest`. With `held` the path does not move along
-    /// that direction, and the force along it stays. Steps that do not contract
-    /// are refused: they would lead to some other path.
+    /// step is shorter than `shortest` or [no more than noise](Self::is_noise).
+    /// With `held` the path does not move along that direction, and the force
+    /// along it stays. Steps that do not contract are refused: they would lead to
+    /// some other path.
     fn correct(&mut self, shortest: f64, held: Option<&[f64]>) -> Result<Modes, SiError> {
         let mut measured = false;
         for _ in 0..STEPS {
@@ -598,6 +624,9 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
                     measured = false;
                     continue;
                 }
+            }
+            if self.is_noise(&modes, length)? {
+                return Ok(modes);
             }
             if measured {
                 break;
@@ -650,6 +679,12 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         self.machine.reference.clone_from(&measured);
         self.local.curvature = measured;
         Ok(())
+    }
+
+    /// Takes `hessians` as those of the surface at the nodes of this path.
+    fn know(&mut self, hessians: &NodalCurvature) {
+        self.machine.reference = Some(hessians.clone());
+        self.local.curvature = Some(hessians.clone());
     }
 
     fn at(&self) -> (Point, Option<NodalCurvature>) {
@@ -1139,7 +1174,8 @@ pub(crate) fn rate_from<P: Pes>(
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     options.curvature = ColdCurvature::Surface;
-    let (orbit, tol) = correct_seeded_orbit(
+    let accuracy = options.accuracy()?;
+    let orbit = correct_seeded_orbit(
         pes,
         system,
         beta,
@@ -1147,10 +1183,12 @@ pub(crate) fn rate_from<P: Pes>(
         start.k_count,
         start.map,
         beta,
-        options.accuracy()?,
+        accuracy,
         SEEDED_RETRIES,
         options.rotors,
     )?;
+    let accuracy = accuracy.beside(orbit.force_noise);
+    options.noisy_forces |= orbit.force_noise.is_some();
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     finish(
         pes,
@@ -1158,12 +1196,13 @@ pub(crate) fn rate_from<P: Pes>(
             system,
             orbit: &orbit,
             beta,
-            tol,
+            tol: accuracy.share(),
             strict: options.certify.strict,
-            limit: options.ln_kappa_target,
+            limit: accuracy.target,
             principal_axes: options.principal_axes,
             sector_options: sector_det::SectorOptions {
                 fairgrieve_jepson: options.estimate.fairgrieve_jepson,
+                noisy_forces: sector_options.noisy_forces || options.noisy_forces,
                 ..sector_options
             },
             symmetry: QuarterSymmetry::HalfPeriod,

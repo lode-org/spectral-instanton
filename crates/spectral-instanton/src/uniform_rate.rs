@@ -26,8 +26,8 @@
 use crate::cbe::{saddle_modes, SaddleModes};
 use crate::chirp::ChirpMap;
 use crate::cold::{
-    found_or_on_the_surface, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
-    ColdSystem,
+    found_leaving_the_options, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
+    ColdSystem, ForceNoise,
 };
 use crate::crossover_orbits::Ladder;
 use crate::error::SiError;
@@ -110,6 +110,8 @@ pub struct OwnOrbit {
     /// the symmetric Eckart barrier. On one that narrows fast the correction
     /// grows with the depth, and this is the larger.
     pub next_order_here: f64,
+    /// Noise of the forces that its search measured.
+    pub(crate) force_noise: Option<ForceNoise>,
 }
 
 /// Parts of the error estimate of `ln κ`. None is a bound.
@@ -655,21 +657,22 @@ pub(crate) fn crossover_beta_of(modes: &SaddleModes) -> Result<f64, SiError> {
 /// the fit makes 0.3 of that.
 const LARGE_NOISE: f64 = 3.0e-2;
 
-/// The rate of an orbit behind a fit. Where its noise is large, the search without
-/// interpolated Hessians ends on an orbit with other noise, and the one with the
-/// smaller bar counts.
+/// The rate of an orbit behind a fit, and the target of the search that found it.
+/// Where its noise is large, the search without interpolated Hessians ends on an
+/// orbit with other noise, and the one with the smaller bar counts. Noise of the
+/// forces is the same in every search, and a second one leaves the bar as it is.
 fn quieter_rate<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     mut options: ColdOptions<'_>,
-) -> Result<ColdRate, SiError> {
+) -> Result<(ColdRate, f64), SiError> {
     let behind_a_fit = SectorOptions {
         behind_a_fit: true,
         ..SectorOptions::default()
     };
-    let mut find = |options: ColdOptions<'_>| {
-        found_or_on_the_surface(
+    let mut find = |options: &mut ColdOptions<'_>| {
+        found_leaving_the_options(
             pes,
             system,
             beta,
@@ -679,16 +682,17 @@ fn quieter_rate<P: Pes>(
             |_, _, _| Ok(()),
         )
     };
-    let interpolated = options.curvature == ColdCurvature::Interpolated;
-    let first = find(options.reborrow(true))?;
-    let noisy = first.bar - first.orbit_bar > LARGE_NOISE;
-    if !(noisy && interpolated && first.carried_fallback.is_none()) {
-        return Ok(first);
+    let mut taken = options.reborrow(true);
+    let first = find(&mut taken)?;
+    let (target, curvature) = (taken.ln_kappa_target, taken.curvature);
+    let other = curvature == ColdCurvature::Interpolated && !taken.noisy_forces;
+    if !(other && first.bar - first.orbit_bar > LARGE_NOISE) {
+        return Ok((first, target));
     }
     options.curvature = ColdCurvature::Surface;
-    Ok(match find(options) {
-        Ok(second) if second.bar < first.bar => second,
-        _ => first,
+    Ok(match find(&mut options) {
+        Ok(second) if second.bar < first.bar => (second, options.ln_kappa_target),
+        _ => (first, target),
     })
 }
 
@@ -718,14 +722,18 @@ impl OwnOrbit {
     ) -> Result<Self, SiError> {
         let orbit = path_of(rate)?;
         let path = [-rate.action, (rate.b_int - rate.action) / beta];
-        Self::read(
+        let own = Self::read(
             pes,
             system,
             [beta, beta_c],
             &orbit,
             path,
             [rate.log_kappa, rate.bar, rate.orbit_bar],
-        )
+        )?;
+        Ok(Self {
+            force_noise: rate.measured_noise,
+            ..own
+        })
     }
 
     /// `orbit` with a rate `ln_kappa` that is not its own Gaussian one, such as
@@ -808,6 +816,7 @@ impl OwnOrbit {
             h: (ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
+            force_noise: None,
         };
         let read = [
             own.ln_a,
@@ -1007,11 +1016,10 @@ impl CrossoverFamily {
                 continue;
             }
             let mut solve = |options: ColdOptions<'_>| {
-                let tolerance = 0.5 * options.ln_kappa_target;
-                let rate = quieter_rate(pes, system, beta, options)?;
+                let (rate, target) = quieter_rate(pes, system, beta, options)?;
                 let mut orbit = OwnOrbit::new(pes, system, beta, beta_c, &rate)?;
                 // Noise of the forces can leave the orbit further away.
-                orbit.tolerance = orbit.tolerance.min(tolerance);
+                orbit.tolerance = orbit.tolerance.min(0.5 * target);
                 let path = SolvedOrbit::new(orbit.ratio, &rate, rate.hvps)?;
                 Ok((orbit, path))
             };
@@ -1204,6 +1212,12 @@ impl CrossoverFamily {
             .checked(continuation)
     }
 
+    /// The measured noise of the forces that asks for the largest target.
+    pub(crate) fn force_noise(&self) -> Option<ForceNoise> {
+        (self.orbits.iter().filter_map(|orbit| orbit.force_noise))
+            .max_by(|a, b| a.target.total_cmp(&b.target))
+    }
+
     fn largest_bar(&self) -> f64 {
         self.orbits.iter().map(|o| o.bar).fold(0.0, f64::max)
     }
@@ -1271,5 +1285,133 @@ impl CrossoverFamily {
             )));
         }
         Ok(ratio)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pes::PesDeriv;
+
+    /// `exp(-x²)` with an error in its products and none in its forces.
+    struct NoisyProducts {
+        noise: f64,
+    }
+
+    impl NoisyProducts {
+        fn at(x: f64) -> [f64; 3] {
+            let top = (-x * x).exp();
+            [top, -2.0 * x * top, (4.0 * x * x - 2.0) * top]
+        }
+
+        fn product(&self, x: &[f64], v: &[f64], phase: f64) -> Vec<f64> {
+            let noise = self.noise * (1.0e4 * x[0] + phase).sin();
+            vec![(Self::at(x[0])[2] + noise) * v[0]]
+        }
+    }
+
+    impl Pes for NoisyProducts {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let at: Vec<[f64; 3]> = xs[..n * d].iter().map(|x| Self::at(*x)).collect();
+            let part = |order: usize| at.iter().map(|value| value[order]).collect();
+            PesDeriv {
+                energy: part(0),
+                gradient: (deriv >= 1).then(|| part(1)),
+                hessian: (deriv >= 2).then(|| part(2)),
+            }
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(Self::product(self, x, v, 0.9))
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            Ok(Some(Self::product(self, x, v, 2.9)))
+        }
+    }
+
+    fn quieter(
+        noise: f64,
+        curvature: ColdCurvature,
+        noisy_forces: bool,
+    ) -> Result<(ColdRate, f64), SiError> {
+        let beta_c = 12.0;
+        let system = ColdSystem {
+            masses: &[2.0 * (beta_c / (2.0 * PI)).powi(2)],
+            x_ts: &[0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let options = ColdOptions {
+            curvature,
+            ln_kappa_target: 1.0e-2,
+            noisy_forces,
+            ..ColdOptions::default()
+        };
+        quieter_rate(
+            &mut NoisyProducts { noise },
+            &system,
+            1.22 * beta_c,
+            options,
+        )
+    }
+
+    /// Noise that is over the limit of the first search sends it to the default
+    /// target. The shared part of the bar then follows from that one. Some of the
+    /// larger noises leave no rate.
+    #[test]
+    fn the_target_is_the_one_of_the_search_that_found_the_orbit() {
+        let mut lowered = [0, 0];
+        for noise in [2.0e-3, 4.0e-3, 1.45e-2, 1.55e-2, 1.63e-2, 1.88e-2, 1.9e-2] {
+            let Ok((rate, target)) = quieter(noise, ColdCurvature::Surface, false) else {
+                continue;
+            };
+            let again = rate.carried_fallback.is_some();
+            let expected = if again {
+                ColdOptions::default().ln_kappa_target
+            } else {
+                1.0e-2
+            };
+            assert_eq!(target, expected, "{noise:e}");
+            lowered[usize::from(again)] += 1;
+        }
+        assert!(lowered.iter().all(|&rates| rates > 0), "{lowered:?}");
+    }
+
+    /// The first search ends at the default target, still with interpolated
+    /// Hessians: at the smaller noise on a noisier orbit than the direct one, at
+    /// the larger on a quieter one.
+    #[test]
+    fn a_search_with_a_smaller_target_is_followed_by_the_direct_one() -> Result<(), SiError> {
+        for noise in [9.2e-3, 1.23e-2] {
+            let (direct, _) = quieter(noise, ColdCurvature::Surface, false)?;
+            let (kept, _) = quieter(noise, ColdCurvature::Interpolated, false)?;
+            assert!(
+                kept.bar <= direct.bar,
+                "{noise:e}: {} {}",
+                kept.bar,
+                direct.bar
+            );
+        }
+        Ok(())
+    }
+
+    /// Every search has the noise of the forces.
+    #[test]
+    fn noisy_forces_start_no_second_search() -> Result<(), SiError> {
+        let (first, _) = quieter(8.0e-3, ColdCurvature::Interpolated, true)?;
+        assert!(first.bar - first.orbit_bar > LARGE_NOISE);
+        let (second, _) = quieter(8.0e-3, ColdCurvature::Interpolated, false)?;
+        assert!(second.bar < first.bar, "{} {}", second.bar, first.bar);
+        Ok(())
     }
 }

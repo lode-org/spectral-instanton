@@ -111,7 +111,8 @@ pub(super) fn highest(known: Option<Level>, rows: &[RateRecord]) -> Option<Level
 }
 
 /// Say on every row below the crossover that nobody looked at the other side of the
-/// barrier. `known` is whether the level of the reactants is.
+/// barrier or at the curvature of the path, which both take the same walk. `known` is
+/// whether the level of the reactants is.
 pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut [RateRecord]) {
     // Both sides of that barrier lie at zero.
     if config.pes.kind() == "eckart" {
@@ -136,17 +137,25 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
             continue;
         }
         let check = row.resonance.as_ref();
+        let refusal = check.and_then(|check| check.refusal.clone());
         if check.is_some_and(|check| check.ends.is_some()) {
+            if let Some(refusal) = refusal {
+                row.warn(&format!(
+                    "how strongly the path over the barrier is curved was not looked at. Where it \
+                     is, this rate can be too low, and the bar does not contain that. The rate \
+                     over the states of the bend was refused: {refusal}"
+                ));
+            }
             continue;
         }
-        let refusal = check.and_then(|check| check.refusal.as_ref());
         let how = refusal.map_or(how.to_string(), |refusal| {
             format!("The path to both sides was refused: {refusal}")
         });
         row.warn(&format!(
             "the lowest level on both sides of the barrier was not looked at. Where {than}, this \
              rate has energies at which nothing can react and is too high, and the bar does not \
-             contain that. {how}"
+             contain that. How strongly the path is curved was not looked at either. Where it \
+             is, this rate can be too low, and the bar does not contain that. {how}"
         ));
     }
 }
@@ -429,8 +438,11 @@ fn orbit_of(row: &RateRecord) -> (Option<OwnOrbit>, Result<Reach, &'static str>)
     }
     let own = row.uniform.as_ref().and_then(|uniform| uniform.own);
     let gaussian = row.formula == Some(RateFormula::Gaussian);
+    // The bar of that rate has the whole of what the bend moves it by.
+    let same_shape = (row.straightening.as_ref()).is_some_and(|bend| bend.same_shape);
     let whole = match formula {
         Some(Formula::Plain | Formula::Uniform) if gaussian => Ok(Reach::Gaussian),
+        Some(Formula::BendIntegrated) if gaussian && same_shape => Ok(Reach::Gaussian),
         Some(Formula::Plain | Formula::Uniform) => Err("the plain rate was refused"),
         _ => Err(
             "the rate is integrated over a mode across the orbit, and the energies of the \

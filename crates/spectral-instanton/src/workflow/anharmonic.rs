@@ -114,6 +114,8 @@ pub struct AnharmonicSummary {
 #[derive(Clone, Debug, Default)]
 struct Parts {
     orbit: Option<PathSum>,
+    /// The sum without the integrated mode, where `orbit` has every mode.
+    without_mode: Option<PathSum>,
     /// `β/β_c` of a row that needs the orbits of [`Crossing`].
     near: Option<f64>,
     crossing: Option<Through>,
@@ -159,7 +161,8 @@ pub struct AnharmonicBar {
     pub noise: Option<f64>,
     /// The size of the last order that is kept, as the estimate of what the
     /// left ones add: `correction`, or `largest_mode`, `resummation` or
-    /// `zero_point_push` where that is larger.
+    /// `zero_point_push` where that is larger. On a curved path it also has what
+    /// `resonance.curvature` says the orbit can miss.
     pub next_order: Option<f64>,
     /// Next to the crossover, the bar of the orbits and the largest change when
     /// one is left out of the integral over the energy, or the energies past
@@ -205,11 +208,15 @@ impl AnharmonicSummary {
     }
 
     fn add(&mut self, sum: &PathSum) {
+        self.add_bars(sum);
+        self.count(sum);
+    }
+
+    fn add_bars(&mut self, sum: &PathSum) {
         let more = |slot: &mut Option<f64>, value: f64| *slot = Some(slot.unwrap_or(0.0) + value);
         more(&mut self.bar.beads, sum.beads_bar);
         more(&mut self.bar.step, sum.step.abs());
         more(&mut self.bar.noise, noise_bar(&sum.noise));
-        self.count(sum);
     }
 
     fn count(&mut self, sum: &PathSum) {
@@ -346,7 +353,7 @@ pub(super) fn of_path<P: Pes>(
                 return Ok(None);
             };
             let sum = rigid.sum(pes, system, beta, &Path::Orbit { orbit, held })?;
-            summary.add(&sum);
+            summary.count(&sum);
             Ok(Some(sum))
         };
         let rest = held.map(&mut add).transpose()?.flatten();
@@ -359,14 +366,14 @@ pub(super) fn of_path<P: Pes>(
         };
         summary.path_of_integrated_mode =
             (whole.zip(rest)).map(|(whole, rest)| whole.gamma - rest.gamma);
+        let own = rest.or(whole);
         if near {
             // The sums above are here for their difference only.
-            summary.bar = AnharmonicBar::default();
             summary.parts.near = Some(ratio);
         } else {
             summary.parts.orbit = whole.or(rest);
+            summary.parts.without_mode = whole.and(rest);
         }
-        let own = rest.or(whole);
         summary.largest_mode = own.map(|sum| sum.largest_mode);
         summary.bar.zero_point_push = own.and_then(|sum| sum.push);
         summary.integrates = match held {
@@ -865,6 +872,8 @@ pub(super) fn finish(
     reactants: &mut impl FnMut(f64) -> Reactants,
 ) {
     let base = Base::of(row);
+    let straightens = crossover::straightening_shift(row);
+    let averaged = crossover::is_averaged(row);
     let Some(summary) = &mut row.anharmonic else {
         return;
     };
@@ -901,6 +910,14 @@ pub(super) fn finish(
             return;
         }
     };
+    // Less what the integrated mode adds to it, the sum with every mode is the one
+    // without that mode, and its own errors cancel.
+    let of_path = (parts.without_mode.as_ref())
+        .filter(|_| summary.path_of_integrated_mode.is_some())
+        .or(parts.orbit.as_ref());
+    if let Some(sum) = of_path {
+        summary.add_bars(sum);
+    }
     let mut apart = 0.0;
     for (name, sum) in &terms {
         apart += sum.gamma;
@@ -959,7 +976,19 @@ pub(super) fn finish(
     summary.bar.numerical = Some(numerical);
     summary.bar.next_order = Some(next_order);
     summary.bar.resummation = Some(resummation);
-    summary.warning = if mode.abs() > LARGEST_PART && integrated_through {
+    summary.warning = if averaged {
+        Some(
+            "the recommended rate is averaged over the bend and the turn of the saddle, and this \
+             correction has the bend to first order only"
+                .to_string(),
+        )
+    } else if let Some(shift) = straightens {
+        Some(format!(
+            "a bend of the orbit is soft, because the orbit is near the temperature where it \
+             straightens. The integral over the bend moves the recommended rate by {shift:+.2}, and \
+             this correction has the bend to first order only"
+        ))
+    } else if mode.abs() > LARGEST_PART && integrated_through {
         Some(format!(
             "next to the crossover the integral over the energy takes the integrated mode to first \
              order too, and there it gives {mode:+.2}, above the size limit {LARGEST_PART}"
@@ -1202,6 +1231,79 @@ mod tests {
         row.stopping_bar.products_failure = Some("no answer".to_string());
         row.forget_bars();
         assert_eq!(Base::of(&row).unwrap().integral, Some((shift, None)));
+    }
+
+    /// The errors of the sum with every mode cancel only where the integral over the
+    /// mode takes its first order off.
+    #[test]
+    fn the_numerical_error_is_that_of_the_sum_in_the_correction() {
+        let of = |gamma, beads_bar| PathSum {
+            gamma,
+            beads_bar,
+            ..PathSum::default()
+        };
+        let finished = |integrated: bool| {
+            let mut row = crossover::tests::row(1.0, 0.8);
+            if !integrated {
+                row.bend = None;
+            }
+            row.anharmonic = Some(AnharmonicSummary {
+                integrates: Some("bend"),
+                path_of_integrated_mode: Some(0.1),
+                parts: Parts {
+                    orbit: Some(of(0.3, 0.04)),
+                    without_mode: Some(of(0.2, 0.01)),
+                    ..Parts::default()
+                },
+                ..AnharmonicSummary::default()
+            });
+            finish(&mut row, 1.0, &mut |_| Ok(Vec::new()));
+            let own = row.anharmonic.expect("correction");
+            (own.correction.unwrap(), own.bar.numerical.unwrap())
+        };
+        for (integrated, correction, bar) in [(true, 0.2, 0.01), (false, 0.3, 0.04)] {
+            let found = finished(integrated);
+            assert!((found.0 - correction).abs() < 1e-15, "{found:?}");
+            assert!((found.1 - bar).abs() < 1e-15, "{found:?}");
+        }
+    }
+
+    /// The correction has the bend to first order, and the recommended rate has the
+    /// integral over it.
+    #[test]
+    fn a_bend_that_moves_the_recommended_rate_leaves_no_corrected_one() {
+        let finished = |formula| {
+            let mut row = crossover::tests::row(1.0, 0.8);
+            row.bend = None;
+            row.straightening = Some(crate::workflow::StraighteningSummary {
+                same_shape: true,
+                shift: Some(-0.2),
+                ..Default::default()
+            });
+            row.recommended = Some(crossover::tests::best(formula, 0.8));
+            row.anharmonic = Some(AnharmonicSummary {
+                parts: Parts {
+                    orbit: Some(PathSum {
+                        gamma: 0.1,
+                        ..PathSum::default()
+                    }),
+                    ..Parts::default()
+                },
+                ..AnharmonicSummary::default()
+            });
+            finish(&mut row, 1.0, &mut |_| Ok(Vec::new()));
+            row.anharmonic.expect("correction")
+        };
+        let moved = finished(Formula::BendIntegrated);
+        assert_eq!((moved.formula_ln_kappa, moved.ln_kappa), (Some(1.0), None));
+        let warning = moved.warning.expect("the bend is soft");
+        assert!(warning.contains("by -0.20"), "{warning}");
+        let averaged = finished(Formula::BendAveraged);
+        assert_eq!(averaged.ln_kappa, None);
+        let warning = averaged.warning.expect("the bend is soft");
+        assert!(warning.contains("averaged over the bend"), "{warning}");
+        let held = finished(Formula::Plain);
+        assert_eq!((held.ln_kappa, held.warning), (Some(1.1), None));
     }
 
     /// The barrier `y/(1+y) V∞ + 4 V0 y/(1+y)²` with the given `V1/kTc` and

@@ -7237,8 +7237,8 @@ mod tests {
         quartic::JUMP.set([0.0187, 1.7e-4, 0.0]);
         quartic::WIDER.set(0.0134 / quartic::NARROW[1]);
         let row = |config: &WorkflowConfig| narrow_rows(config, true, 0).0.pop().expect("a row");
-        let certified = row(&narrow_config(&[597.1], Strictness::Certified));
-        let mut config = narrow_config(&[597.1], Strictness::Production);
+        let certified = row(&barrier_config(&[597.1], Strictness::Certified));
+        let mut config = barrier_config(&[597.1], Strictness::Production);
         config.determinant = crate::DeterminantRoute::Interpolated;
         let found = row(&config);
         quartic::JUMP.set([0.0; 3]);
@@ -7266,7 +7266,7 @@ mod tests {
         for (width, kelvin, kink, certified) in rows {
             quartic::JUMP.set(kink);
             quartic::WIDER.set(width / quartic::NARROW[1]);
-            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            let mut config = barrier_config(&[kelvin], Strictness::Production);
             config.determinant = crate::DeterminantRoute::Interpolated;
             let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
             quartic::JUMP.set([0.0; 3]);
@@ -7288,7 +7288,7 @@ mod tests {
         quartic::JUMP.set([0.02, 1.0e-3, 0.0]);
         quartic::WIDER.set(1.6);
         quartic::STIFFER.set(100.0);
-        let mut config = narrow_config(&[562.5], Strictness::Production);
+        let mut config = barrier_config(&[562.5], Strictness::Production);
         let mut row = |route| {
             config.determinant = route;
             narrow_rows(&config, true, 0).0.pop().expect("a row")
@@ -7352,7 +7352,7 @@ mod tests {
     fn enough_samples_tell_the_step_error_of_an_interpolated_row() {
         let products = |wider: f64, kelvin: f64| {
             quartic::WIDER.set(wider);
-            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            let mut config = barrier_config(&[kelvin], Strictness::Production);
             config.determinant = crate::DeterminantRoute::Interpolated;
             let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
             quartic::WIDER.set(1.0);

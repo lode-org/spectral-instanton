@@ -1,0 +1,1 @@
+A rate just below the crossover temperature was refused as not resolved from the saddle where the orbit crosses a jump of the force between two nodes of the time grid. The check summed the force over the nodes and missed a part of the jump. It now has that part in closed form.

@@ -8602,7 +8602,7 @@ pub(crate) fn cold_path<P: Pes>(
     if index_one_count != 1 {
         return Err(SiError::index(1, index_one_count));
     }
-    onset::refuse_collapsed(system, &orbit, beta)?;
+    onset::refuse_collapsed(system, &orbit, beta, &kick::Kicks::default())?;
     Ok(ColdPath {
         coeff: orbit.point.coeff.clone(),
         k_count: orbit.point.k_count,
@@ -11942,8 +11942,11 @@ fn march_to<P: Pes>(
     // first since then.
     // Behind a jump of the force a shorter step can be rejected for ever: the
     // residual on the nodes jumps as a node passes the crease, and can have no
-    // zero on one basis. Another basis has one.
+    // zero on one basis. Another basis has one. The steps to the target count
+    // together, also when shorter ones between them are taken: those only halve
+    // the distance to a target that this basis does not reach.
     let mut in_a_row: Option<(usize, f64)> = None;
+    let mut target_missed = false;
     let mut other_bases = 0;
     let (solved_coeff, solved_count, final_local, residual_norm, contraction_diagnostic) = loop {
         // The largest useful step lands on the target along the tangent;
@@ -11954,7 +11957,10 @@ fn march_to<P: Pes>(
         let lam_pred = point.lam + radius.radius * tangent.lam;
         // An energy stop never jumps to the target: λ is not prescribed.
         let by_energy = matches!(stop, MarchStop::Energy { .. });
-        let terminal = !by_energy && tangent.lam > 0.0 && (overshot || lam_pred >= lam_target);
+        // At this distance the predicted λ can stay below the target for ever.
+        let arrived = lam_target - point.lam <= 8.0 * f64::EPSILON * lam_target.abs();
+        let terminal =
+            !by_energy && tangent.lam > 0.0 && (overshot || lam_pred >= lam_target || arrived);
         overshot = false;
         let step = if terminal {
             (lam_target - point.lam) / tangent.lam
@@ -12068,6 +12074,7 @@ fn march_to<P: Pes>(
                 Outcome::Rejected => {
                     let (steps, first) = in_a_row.unwrap_or((0, radius_before));
                     in_a_row = Some((steps + 1, first));
+                    target_missed |= terminal;
                     let many = steps + 1 >= REJECTIONS_BEFORE_ANOTHER_BASIS;
                     let stuck = !strict && many;
                     // Another basis has a zero too, but none meets the target of
@@ -12110,13 +12117,15 @@ fn march_to<P: Pes>(
                         rough_basis = None;
                         radius.radius = first;
                         in_a_row = Some((0, first));
+                        target_missed = false;
                         break None;
                     }
                     // The reference update floors the radius at the
                     // smallest positive normal. Once a rejection no
                     // longer reduces it, the next proposal is the same
                     // stored step and the loop cannot advance.
-                    stalled = rejection_stalled(radius_before, radius.radius);
+                    stalled =
+                        rejection_stalled(radius_before, radius.radius) || (terminal && arrived);
                     break None;
                 }
                 Outcome::Accepted(c) => c,
@@ -12236,8 +12245,15 @@ fn march_to<P: Pes>(
                 rough_basis = Some((c.point.k_count, shift_before));
                 break Some(c);
             }
-            if strict && shift > target && !doubling_reaches(target, shift, shift_before, k_new) {
-                machine.refuse_a_jump(&c.point, tol)?;
+            if strict && shift > target {
+                // The steps before the last one have a larger target. A basis that
+                // meets it can have a hundred times the calls, and the last step
+                // refuses all the same.
+                let last = machine.residual_limit(last_tol, fine.rq.len());
+                let last = machine.above_noise(last, Some(fine.rq.len())).min(target);
+                if !doubling_reaches(last, shift, shift_before, k_new) {
+                    machine.refuse_a_jump(&c.point, tol)?;
+                }
             }
             shift_before = shift;
             refuse_basis_without_comparison(k_new)?;
@@ -12292,7 +12308,9 @@ fn march_to<P: Pes>(
             continue;
         };
         rungs += 1;
-        (in_a_row, other_bases) = (None, 0);
+        if !target_missed {
+            (in_a_row, other_bases) = (None, 0);
+        }
         rung_lams.push(corrected.point.lam);
         quadratic = corrected.quadratic;
         branch_target = target;
@@ -13309,7 +13327,7 @@ fn finish_with_hill<P: Pes>(
         }
         ColdFluctuation::DtnPanels => None,
     };
-    onset::refuse_collapsed(system, orbit, beta)?;
+    onset::refuse_collapsed(system, orbit, beta, &kicks)?;
     let d = masses.len();
     let grid = &local.grid;
     let map = grid.map;
@@ -27440,7 +27458,7 @@ pub(crate) mod tests {
             barrier,
         };
         let system = surface.barrier.system();
-        let mut last: Option<(bool, f64, f64)> = None;
+        let mut last: Option<(bool, f64, f64, f64)> = None;
         let mut steps = 0;
         for (ratio, exact, kicks) in [
             (1.2, 2.423_435_2, 0),
@@ -27462,13 +27480,14 @@ pub(crate) mod tests {
             assert_eq!(found[0].reach >= 1.0, taken, "{ratio}: {}", found[0].reach);
             assert_eq!(rate.jump_next_order(), next);
             assert!(rate.bar >= rate.kicks_left_out.unwrap_or(0.0));
-            if let Some((_, before, bar)) = last.filter(|(before, ..)| *before != taken) {
+            if let Some((_, before, bar, kick)) = last.filter(|(before, ..)| *before != taken) {
                 steps += 1;
                 let step = (error - before).abs();
-                assert!(step > 4.0 * rate.bar, "no step: {step:e}");
+                assert!(step > rate.bar, "no step: {step:e}");
+                assert!((step - kick).abs() < 0.15 * kick, "{step:e} for {kick:e}");
                 assert!(step <= bar + rate.bar, "{step:e} against {bar:e}");
             }
-            last = Some((taken, error, rate.bar));
+            last = Some((taken, error, rate.bar, found[0].change));
         }
         assert_eq!(steps, 1);
         Ok(())

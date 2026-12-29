@@ -24,6 +24,7 @@
 //! A residual of `ρ · ½ β Δ a` moves the amplitude by `ρ a/2`, because
 //! `S''(a*) = β Δ`.
 
+use super::kick::Kicks;
 use super::{dealias_m, dot, AmplitudeMode, ColdMap, ColdOptions, Machine, Point, Tangent};
 use crate::cbe::SaddleModes;
 use crate::chirp::{self, ChirpGrid, ChirpMap};
@@ -235,13 +236,15 @@ pub(super) fn grid_frequency(curvatures: &[f64], beta: f64, omega_max: f64) -> f
 ///
 /// The force is `F = ∮ (∇V·b − ẍ·b) cos θ dτ`, zero on an orbit. Next to the
 /// saddle it is `−½ β Δ a`, so a point the solver left there has a share of
-/// one however small its residual is.
+/// one however small its residual is. The sum over the nodes misses a part of
+/// the jumps of the force in `kicks`, which can be larger than the limit.
 pub(super) fn refuse_collapsed(
     system: &ColdSystem<'_>,
     orbit: &super::ColdOrbit,
     beta: f64,
+    kicks: &Kicks,
 ) -> Result<(), SiError> {
-    let (_, share) = balance(system, orbit, beta)?;
+    let (_, share) = balance(system, orbit, beta, kicks)?;
     let limit = match orbit.force_noise {
         Some(_) => NOISY_SHARE,
         None => COLLAPSED_SHARE,
@@ -260,6 +263,7 @@ fn balance(
     system: &ColdSystem<'_>,
     orbit: &super::ColdOrbit,
     beta: f64,
+    kicks: &Kicks,
 ) -> Result<(f64, f64), SiError> {
     let masses = system.masses;
     let d = masses.len();
@@ -287,6 +291,8 @@ fn balance(
             pull += weight * mode[i] / root * gradient[t * d + i];
         }
     }
+    let direction: Vec<f64> = mode.iter().zip(masses).map(|(v, m)| v / m.sqrt()).collect();
+    pull -= kicks.missed_along(&direction, grid)?;
     let force = 2.0 * (omega * omega * amplitude + pull);
     let share = force.abs() / (2.0 * (detuning * amplitude).abs());
     // No amplitude at all is 0/0.
@@ -374,7 +380,7 @@ mod tests {
                 strictness(true),
                 ColdPreconditioner::Saddle,
             )?;
-            let (amplitude, share) = balance(system, &orbit, beta)?;
+            let (amplitude, share) = balance(system, &orbit, beta, &Kicks::default())?;
             assert!(share < 1e-6, "share {share:e}");
             Ok((amplitude.abs() / onset.amplitude - 1.0).abs())
         }
@@ -450,7 +456,7 @@ mod tests {
                 ColdOptions::default(),
                 ColdPreconditioner::Saddle,
             )?;
-            refuse_collapsed(&system, &orbit, beta)?;
+            refuse_collapsed(&system, &orbit, beta, &Kicks::default())?;
             for value in &mut orbit.point.coeff {
                 *value *= scale;
             }

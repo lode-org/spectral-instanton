@@ -378,6 +378,25 @@ impl Kicks {
             .collect()
     }
 
+    /// What the sum over the nodes of `grid` has too much of
+    /// `∫₀^{β/2} cos(2πτ/β) ∇V · direction dτ`, as in [`missed_by_the_nodes`].
+    pub fn missed_along(&self, direction: &[f64], grid: &ChirpGrid) -> Result<f64, SiError> {
+        let mut missed = 0.0;
+        if grid.map.amplitude_mode() == AmplitudeMode::Envelope {
+            return Ok(missed);
+        }
+        let omega = 2.0 * PI / grid.beta;
+        for Found { crossing, .. } in &self.found {
+            let theta = grid.map.inverse(crossing.phi)?.theta;
+            let sum: f64 = (0..grid.nodes())
+                .filter(|t| grid.phi[*t] > crossing.phi)
+                .map(|t| grid.weights[t] / grid.rate[t] * (omega * grid.tau[t]).cos())
+                .sum();
+            missed += dot(&crossing.jump, direction) * (sum + theta.sin() / omega);
+        }
+        Ok(missed)
+    }
+
     /// Times of all crossings.
     pub fn times(&self, map: ChirpMap, omega: f64) -> Result<Vec<f64>, SiError> {
         (self.found.iter())
@@ -538,6 +557,52 @@ mod tests {
                 );
                 assert!(
                     before > 0.1 && after < left * before,
+                    "{m} {before} {after}"
+                );
+            }
+        }
+    }
+
+    /// The same for the force along one direction.
+    #[test]
+    fn a_jump_between_two_nodes_is_whole_along_a_mode() {
+        let (beta, jump) = (700.0, 0.3);
+        for (map, left) in [
+            (ChirpMap::plain(1.0).unwrap(), 1.0e-9),
+            (ChirpMap::new(1.3, 0.6).unwrap(), 0.2),
+        ] {
+            let kicks = Kicks {
+                found: vec![Found {
+                    crossing: Crossing {
+                        phi: 1.2,
+                        at: vec![0.4, 0.0],
+                        jump: vec![jump, 0.0],
+                        velocity: vec![-1.0, 0.0],
+                    },
+                    taken: false,
+                    reach: 0.0,
+                    widths: [0.0; 2],
+                }],
+                calls: Calls::default(),
+            };
+            let summed = |m: usize| {
+                let grid = ChirpGrid::new(map, beta, m).unwrap();
+                let sum: f64 = (0..grid.nodes())
+                    .map(|t| {
+                        let force = grid.phi[t].cos() + if grid.phi[t] > 1.2 { jump } else { 0.0 };
+                        let angle = 2.0 * PI / beta * grid.tau[t];
+                        force * grid.weights[t] / grid.rate[t] * angle.cos()
+                    })
+                    .sum();
+                (sum, kicks.missed_along(&[1.0, 0.0], &grid).unwrap())
+            };
+            let (whole, rest) = summed(1 << 20);
+            let whole = whole - rest;
+            for m in [36, 41, 48] {
+                let (sum, missed) = summed(m);
+                let (before, after) = ((sum - whole).abs(), (sum - whole - missed).abs());
+                assert!(
+                    before > 0.02 && after < left * before,
                     "{m} {before} {after}"
                 );
             }

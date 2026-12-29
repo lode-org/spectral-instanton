@@ -114,7 +114,8 @@ pub struct EnergyRecord {
     /// Of a molecule, the levels that a smooth `N(E)` does not contain. The sum over them of
     /// `weight exp(-beta energy)` and the integral of `N(E) exp(-beta E)` of
     /// `without_lowest_levels` are together the thermal rate times `2 pi hbar Q`, when each of
-    /// them has its `time_integral_factor`.
+    /// them has its `time_integral_factor`. Two atoms without the whole rotation have every level
+    /// of the bond here, and `Q` is then the sum over the same levels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lowest_levels: Option<Vec<SharpLevel>>,
     /// `N(E)` of all other levels. A refused row has it too, when the energy is above the lowest
@@ -135,7 +136,9 @@ pub struct EnergyRecord {
 #[derive(Clone, Debug, Serialize)]
 pub struct BondOverlap {
     /// `ln N(E)` of the instanton, which above the crossing is the mean over the interference.
-    pub ln_instanton_probability: f64,
+    /// Absent where there is no instanton.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_instanton_probability: Option<f64>,
     /// The two levels that `N(E)` is interpolated between. Absent at a level, and for a sum over
     /// the angular momenta.
     #[serde(skip_serializing_if = "Option::is_none")]

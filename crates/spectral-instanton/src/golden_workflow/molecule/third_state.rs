@@ -259,6 +259,7 @@ impl BridgedMolecule {
             first_step: step(0),
             first_step_is_limit: all.first().is_some_and(|one| one.limit),
             second_step: step(1),
+            second_unknown: all.first().and_then(|one| one.second_unknown),
             errors,
             left: main.map_or(f64::NEG_INFINITY, |found| found.left),
             has_path: main.is_some(),
@@ -333,6 +334,33 @@ mod tests {
         assert_eq!((row.ln_rate_error, row.ln_rate_range), (None, None));
         let warning = row.warning.unwrap();
         for text in ["falls along a vibration", "not known whether the bridge"] {
+            assert!(warning.contains(text), "{warning}");
+        }
+    }
+
+    #[test]
+    fn a_first_step_far_from_the_crossing_point_is_not_known() {
+        // The bridge has the slopes of the product, so it meets the reactant close by. The atoms
+        // swing the farther around that place the hotter they are.
+        let mut molecule = bridged(pyramid([LIGHT; 3], true));
+        molecule.bridge.energy = molecule.molecule.crossed[0].energy + 0.01;
+        molecule.bridge.gradient = molecule.molecule.crossed[1].gradient.clone();
+        let near = molecule.thermal_row(1_000.0);
+        assert!(near.first_step_rate_per_s.is_some(), "{:?}", near.warning);
+        // The bridge falls beside the product and never meets it, so there is no second step.
+        assert_eq!(near.two_step_rate_per_s, None);
+        let warning = near.warning.unwrap();
+        assert!(!warning.contains("first step to"), "{warning}");
+        assert!(warning.contains("second step from the bridge is not known"));
+        let far = molecule.thermal_row(4_000.0);
+        assert_eq!(far.status, "approximate");
+        assert_eq!(
+            (far.first_step_rate_per_s, far.two_step_rate_per_s),
+            (None, None)
+        );
+        assert!(far.through_bridge_per_s.is_some());
+        let warning = far.warning.unwrap();
+        for text in ["too far from the crossing", "not known whether the bridge"] {
             assert!(warning.contains(text), "{warning}");
         }
     }

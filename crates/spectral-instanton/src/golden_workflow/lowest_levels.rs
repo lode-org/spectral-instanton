@@ -63,7 +63,8 @@ pub struct SharpLevel {
     pub weight_kcal_mol: f64,
     /// Estimated distance of the energy from that of the lowest level of the instanton, by the
     /// paths, the noise of the engine and what colder paths can still change. `None` where the
-    /// noise is not known, and for the second level, which stands for a part of several levels.
+    /// noise is not known, for the second level, which stands for a part of several levels, and for
+    /// the levels of two atoms.
     ///
     /// The lowest level is not below that of either state. Where the energy is farther from the
     /// higher one of these two than by these errors, the distance is the error. Above it a lower

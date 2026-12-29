@@ -7565,8 +7565,9 @@ mod tests {
             let (noisy, row) = rows(size, seed);
             for (row, expected) in noisy.iter().zip(&thermal) {
                 let of_minimum = size / (KB_HARTREE * expected.temperature_k);
+                let least = bar_from_samples(DIRECTIONS, &[of_minimum]);
                 let bar = row.noise_bar.unwrap();
-                assert!(bar > 3.0 * of_minimum && bar < 4.0 * of_minimum, "{bar}");
+                assert!(bar > least && bar < 4.0 / 3.0 * least, "{bar} {least}");
                 let moved = (row.ln_rate.unwrap() - expected.ln_rate.unwrap()).abs();
                 assert!(
                     moved < bar && bar < row.ln_rate_error.unwrap(),

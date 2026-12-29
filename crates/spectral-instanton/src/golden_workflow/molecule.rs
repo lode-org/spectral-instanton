@@ -34,7 +34,7 @@ use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
 };
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
-use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
+use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, BendSlopes, NearLine, States};
 use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
 use super::three_atoms::{StateSum, ThreeAtoms};
@@ -1152,6 +1152,14 @@ impl EngineNoise {
         size * 2.0_f64.sqrt() * FOUR_CALL_STEP_BOHR
     }
 
+    /// [`HessianNoise::first_order`] of both states where they cross.
+    fn first_order(&self, crossed: &[State; 2]) -> f64 {
+        let states = self.path.iter().zip(crossed);
+        states.fold(1.0, |least, (noise, state)| {
+            least.min(noise.first_order(&state.hessian))
+        })
+    }
+
     fn measure(
         [reactant, product]: &[RefCell<EngineGate>; 2],
         minimum: &[f64],
@@ -1542,7 +1550,7 @@ impl Molecule {
             ));
         }
         let masses = coordinate_masses(masses_amu);
-        let plane = plane_of_minimum(&minimum, &reactant, &masses)?;
+        let plane = plane_of_minimum(&minimum, &reactant.hessian, &masses)?;
         let at_minimum = (plane.and_then(|plane| plane.off_line()))
             .map(|pair| {
                 let states = std::slice::from_mut(&mut reactant);
@@ -1585,7 +1593,7 @@ impl Molecule {
             moved: [at_minimum, at_crossing],
             bends: None,
         };
-        molecule.bends = plane_of_minimum(&molecule.minimum, &molecule.reactant, &masses)?;
+        molecule.bends = plane_of_minimum(&molecule.minimum, &molecule.reactant.hessian, &masses)?;
         // The frequencies do not depend on the temperature.
         let (partition, _) = reactant_partition(&molecule.well(), &masses, 1.0, 1.0, true)?;
         molecule.frequencies = partition.frequencies;
@@ -1740,14 +1748,59 @@ impl Molecule {
         Ok(Some(deviation_of(changes, scale)))
     }
 
+    /// Change of the logarithm of a rate by its `bends` at the minimum with the Hessian of `well`.
+    fn change_by_bends(
+        &self,
+        bends: Option<&BendSlopes>,
+        well: &ReactantWell<'_>,
+    ) -> Result<f64, SiError> {
+        let Some(bends) = bends else {
+            return Ok(0.0);
+        };
+        let masses = coordinate_masses(&self.masses_amu);
+        bends.change(plane_of_minimum(&self.minimum, well.hessian, &masses)?.as_ref())
+    }
+
+    /// Standard deviation of what a rate has from the bends in the crossing, by the noise of the
+    /// Hessians of both states there. `masses` are those of the coordinates in the crossing.
+    fn deviation_by_crossing(
+        &self,
+        masses: &[f64],
+        bends: &BendSlopes,
+    ) -> Result<Option<f64>, SiError> {
+        let noise = match self.engines.as_ref().map(|engines| &engines.noise) {
+            None | Some(Ok(None)) => return Ok(None),
+            Some(Err(_)) => return Ok(Some(f64::INFINITY)),
+            Some(Ok(Some(noise))) => noise,
+        };
+        let (scale, mut signs) = (noise.first_order(&self.crossed), Signs::new(5));
+        let changes = (0..DRAWS)
+            .map(|_| {
+                let mut noisy = self.crossed.clone();
+                for (state, noise) in noisy.iter_mut().zip(&noise.path) {
+                    let change = noise.draw(&mut signs, scale);
+                    state
+                        .hessian
+                        .iter_mut()
+                        .zip(change)
+                        .for_each(|(h, c)| *h += c);
+                }
+                let (plane, _) = plane_of_crossing(&self.crossing, &noisy, masses)?;
+                bends.change(plane.as_ref())
+            })
+            .collect();
+        Ok(Some(deviation_of(changes, scale)))
+    }
+
     /// Standard deviation of the logarithm of `N(E)` or of the rate, the larger one, by the
     /// noise of the energy and of the Hessian of the minimum. The energy counts from its lowest
-    /// level, and the rate has the density of states too.
+    /// level, and the rate has the density of states too, with its `bends`.
     fn deviation_at_energy(
         &self,
         energy: f64,
         rotation: Rotation,
         beta: f64,
+        bends: Option<&BendSlopes>,
     ) -> Result<Option<f64>, SiError> {
         let masses = coordinate_masses(&self.masses_amu);
         let turning = Rotor::of_atoms(&self.minimum, &masses)?.log_partition(rotation)?;
@@ -1757,7 +1810,8 @@ impl Molecule {
             let density = thermal_density(self.modes(), energy, &|beta| {
                 log_vibrational_partition(&partition.frequencies, beta) + turning(beta)
             })?;
-            Ok([probability, probability - density.log])
+            let of_bends = self.change_by_bends(bends, well)?;
+            Ok([probability, probability - density.log + of_bends])
         };
         let probability = self.deviation_by_minimum(|well| Ok(logs(well)?[0]))?;
         let rate = self.deviation_by_minimum(|well| Ok(logs(well)?[1]))?;
@@ -1775,10 +1829,7 @@ impl Molecule {
             return Some(f64::INFINITY);
         };
         let noise = noise.as_ref()?;
-        let scale = [0, 1]
-            .map(|state| noise.path[state].first_order(&self.crossed[state].hessian))
-            .into_iter()
-            .fold(1.0, f64::min);
+        let scale = noise.first_order(&self.crossed);
         let mut signs = Signs::new(3);
         let mut draw = |state: usize| noise.path[state].draw(&mut signs, scale);
         let changes = path.changes_by_hessian_noise(DRAWS, &mut draw);
@@ -2027,17 +2078,17 @@ impl Molecule {
         let mut cost = Cost::default();
         let mut newton_steps = 0;
         let masses = coordinate_masses(&self.masses_amu);
+        let log_partition = |well: &ReactantWell<'_>| {
+            reactant_partition(well, &masses, beta, 1.0, true).map(|(partition, _)| partition)
+        };
         let prepared = self.minimum_error(beta).and_then(|left| {
-            let partition = |well: &ReactantWell<'_>| {
-                reactant_partition(well, &masses, beta, 1.0, true).map(|(partition, _)| partition)
-            };
             let of_energy = beta * self.energy_noise()[0];
             let noise = self
-                .deviation_by_minimum(|well| Ok(partition(well)?.log))?
+                .deviation_by_minimum(|well| Ok(log_partition(well)?.log))?
                 .map(|of_hessian| blue_norm2(&[of_hessian, of_energy]));
             Ok((
                 self.channels(Rotation::Without)?,
-                partition(&self.well())?,
+                log_partition(&self.well())?,
                 left,
                 noise,
             ))
@@ -2081,7 +2132,20 @@ impl Molecule {
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
                     let along = self.deviation_by_path(&path);
-                    let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
+                    let follows = self.has_coupling();
+                    let needed = needed(channel.planes(), beta);
+                    let bends = channel.bend_slopes(&near_line, needed, [beta; 2], follows)?;
+                    let at_minimum = match &bends {
+                        Some([bends, _]) => self.deviation_by_minimum(|well| {
+                            let of_bends = self.change_by_bends(Some(bends), well)?;
+                            Ok(log_partition(well)?.log - of_bends)
+                        })?,
+                        None => *at_minimum,
+                    };
+                    let of_bends = channel.deviation_by_bends(bends.as_ref())?;
+                    let noise = along
+                        .zip(at_minimum)
+                        .map(|(a, b)| noise_bar(&[a, b, of_bends]));
                     // The crossing follows below, where its bend is known.
                     let of_bend = near_line.reactant.unwrap_or_default();
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
@@ -2477,10 +2541,15 @@ impl Molecule {
                     let harmonic = channel.harmonic_flux(&flux.at, &flux.path);
                     flux.take_noise_out(along, harmonic)
                 });
-                let minimum = self.deviation_at_energy(*above, rotation, flux.at.beta)?;
+                let betas = [beta, flux.at.beta];
+                let bends = channel.bend_slopes(&near_line, channel.needed, betas, false)?;
+                let at_minimum = bends.as_ref().map(|[at_minimum, _]| at_minimum);
+                let minimum =
+                    self.deviation_at_energy(*above, rotation, flux.at.beta, at_minimum)?;
+                let of_bends = channel.deviation_by_bends(bends.as_ref())?;
                 let noise = along
                     .zip(minimum)
-                    .map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
+                    .map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum, of_bends]));
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
                 let mut solved = Solved {
@@ -3986,17 +4055,11 @@ impl Start {
 
 fn plane_of_minimum(
     x: &[f64],
-    state: &State,
+    hessian: &[f64],
     masses: &[f64],
 ) -> Result<Option<BendPlane>, SiError> {
     let split = RigidSplit::new(x, masses, true)?;
-    BendPlane::new(
-        x,
-        masses,
-        &split,
-        &mass_weighted(&state.hessian, masses)?,
-        None,
-    )
+    BendPlane::new(x, masses, &split, &mass_weighted(hessian, masses)?, None)
 }
 
 /// The plane of the bends of the two states at the crossing point `x`, and the share of the
@@ -4128,6 +4191,42 @@ impl<'a> Channel<'a> {
             ));
         }
         NearLine::new(self.planes(), needed, betas, may_follow)
+    }
+
+    /// How the factor of `near_line` in a rate at these inverse temperatures changes with the
+    /// bends at the minimum and in the crossing. `None` where the rate has no such factor.
+    fn bend_slopes(
+        &self,
+        near_line: &NearLine,
+        needed: bool,
+        betas: [f64; 2],
+        may_follow: bool,
+    ) -> Result<Option<[BendSlopes; 2]>, SiError> {
+        if near_line.is_empty() {
+            return Ok(None);
+        }
+        let may_follow = may_follow && self.moments[1].is_none();
+        let factor = |planes: [Option<&BendPlane>; 2]| {
+            NearLine::new(planes, needed, betas, may_follow).map(|found| found.ln_factor())
+        };
+        let [reactant, crossing] = self.planes();
+        Ok(Some([
+            BendSlopes::new(reactant, |own| factor([Some(own), crossing]))?,
+            BendSlopes::new(crossing, |own| factor([reactant, Some(own)]))?,
+        ]))
+    }
+
+    /// Standard deviation of the logarithm of a rate by the noise of the bends in the crossing,
+    /// beside that of the path. The bends at the minimum have the Hessian of its vibrations and
+    /// change together with them.
+    fn deviation_by_bends(&self, bends: Option<&[BendSlopes; 2]>) -> Result<f64, SiError> {
+        let Some([_, crossing]) = bends else {
+            return Ok(0.0);
+        };
+        let found = self
+            .molecule
+            .deviation_by_crossing(&self.masses, crossing)?;
+        Ok(found.unwrap_or(0.0))
     }
 
     /// `near_line` with the error of the bend of the crossing along `path`.
@@ -7189,6 +7288,14 @@ mod tests {
         assert!(changes(0.0).abs() < 1e-12, "{:e}", changes(0.0));
         let ratio = changes(2e-6) / changes(1e-6);
         assert!((ratio - 2.0).abs() < 1e-3, "{ratio}");
+        // Only the Hessians of the engines have noise, and the others lie between them.
+        let mut drawn = 0;
+        let mut count = |_| {
+            drawn += 1;
+            vec![0.0; 144]
+        };
+        path.changes_by_hessian_noise(1, &mut count).unwrap();
+        assert_eq!(drawn, path.calls.hessians);
 
         let light = solved(false);
         assert_eq!(light.log_rate, path.log_rate);
@@ -7420,7 +7527,7 @@ mod tests {
         let mut molecule = pyramid([LIGHT; 3], true);
         set_noise(&mut molecule, 1e-5, 0.0);
         let [still, turning] = [Rotation::Without, Rotation::Whole].map(|rotation| {
-            let found = molecule.deviation_at_energy(9.0 * KCAL_MOL, rotation, 300.0);
+            let found = molecule.deviation_at_energy(9.0 * KCAL_MOL, rotation, 300.0, None);
             found.unwrap().unwrap()
         });
         assert!(

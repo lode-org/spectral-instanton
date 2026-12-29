@@ -923,7 +923,14 @@ fn h_ch4_cbe_example_runs_end_to_end() {
     let output = run("rate", &config, "json");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
     let row = &report["results"][0];
-    assert_eq!(row["recommended"], recommended);
+    // The same rate. Only its bar has what the unused integral moves it by.
+    let best = &row["recommended"];
+    for key in ["formula", "ln_kappa"] {
+        assert_eq!(best[key], recommended[key]);
+    }
+    let [with, without] =
+        [best, &recommended].map(|rate| rate["bar"].as_f64().expect("recommended bar"));
+    assert!(with > without && with < without + 0.1, "{without} {with}");
     let total = &row["total_evaluations"]["gradient_equivalents"];
     assert!(total.as_u64().expect("total") > 400_000, "{total}");
     assert_eq!(row["bend"]["gaussian"]["ln_kappa"], row["ln_kappa"]);

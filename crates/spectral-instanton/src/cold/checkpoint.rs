@@ -1161,6 +1161,7 @@ fn decode(
         amplitude_coefficient,
         ln_kappa_target: LN_KAPPA_CERTIFICATION_BAR,
         rotors: ColdRotors::Same,
+        noisy_forces: false,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
@@ -1436,6 +1437,7 @@ mod tests {
             amplitude_coefficient: -0.25,
             ln_kappa_target: LN_KAPPA_CERTIFICATION_BAR,
             rotors: ColdRotors::Same,
+            noisy_forces: false,
         }
     }
 

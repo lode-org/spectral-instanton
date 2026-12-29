@@ -215,6 +215,232 @@ pub(crate) fn walk<P: Pes>(
     Ok(side)
 }
 
+/// A line on the surface.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Line {
+    /// In mass-weighted coordinates, and so are the gradients.
+    pub points: Vec<Vec<f64>>,
+    pub energies: Vec<f64>,
+    pub gradients: Vec<Vec<f64>>,
+}
+
+impl Line {
+    fn push(&mut self, point: &Local) {
+        self.points.push(point.q.clone());
+        self.energies.push(point.energy);
+        self.gradients.push(point.gradient.clone());
+    }
+}
+
+/// A minimum of the surface beside the saddle.
+#[derive(Clone, Debug)]
+pub(crate) struct Dip {
+    /// In mass-weighted coordinates.
+    pub point: Vec<f64>,
+    pub energy: f64,
+    /// Its mode along the path, away from the saddle.
+    pub direction: Vec<f64>,
+    /// Frequency along the path.
+    pub along: f64,
+    /// Zero-point energy of the other modes.
+    pub zero_point: f64,
+}
+
+/// Most Newton steps to the bottom of a dip.
+const MOST_NEWTON_STEPS: usize = 20;
+/// Energy that a Newton step may still gain at a minimum or a top, in the same quantum.
+const SETTLED: f64 = 1.0e-6;
+/// Longest step of a [`Line`], in widths of the barrier.
+const LONGEST_STEP: f64 = 0.4;
+/// Quantum energies above the saddle at which a rising line is given up.
+const HOPELESS: f64 = 100.0;
+
+/// Searches the line from the saddle through a dip beside it, over the next hill and
+/// down to where the potential is flat or has a minimum.
+pub(crate) struct Beyond<'a, P> {
+    walker: Walker<'a, P>,
+    saddle: Vec<f64>,
+}
+
+impl<'a, P: Pes> Beyond<'a, P> {
+    pub fn new(
+        pes: &'a mut P,
+        system: &ColdSystem<'a>,
+        motion: ExternalMotion,
+        scale: Scale,
+    ) -> Self {
+        let root: Vec<f64> = system.masses.iter().map(|m| m.sqrt()).collect();
+        let saddle = system.x_ts.iter().zip(&root).map(|(x, m)| x * m).collect();
+        let walker = Walker {
+            pes,
+            masses: system.masses,
+            root,
+            motion,
+            frequencies: Vec::new(),
+            scale,
+        };
+        Self { walker, saddle }
+    }
+
+    /// The vibrations at a place, with their curvatures.
+    fn modes(&mut self, here: &Local) -> Result<Vec<(f64, Vec<f64>)>, SiError> {
+        let d = here.q.len();
+        let (values, vectors) = eigh(&here.hessian, d)?;
+        let rank = self.walker.rigid(&here.q)?.len();
+        let mut order: Vec<usize> = (0..d).collect();
+        order.sort_by(|a, b| values[*a].abs().total_cmp(&values[*b].abs()));
+        Ok((order[rank..].iter())
+            .map(|k| (values[*k], (0..d).map(|i| vectors[i * d + k]).collect()))
+            .collect())
+    }
+
+    /// The minimum next to the point `from` in mass-weighted coordinates. `None` where
+    /// Newton's method leaves the neighbourhood or ends elsewhere.
+    pub fn dip(&mut self, from: &[f64]) -> Result<Option<Dip>, SiError> {
+        let away: Vec<f64> = from.iter().zip(&self.saddle).map(|(a, b)| a - b).collect();
+        let longest = dot(&away, &away).sqrt();
+        let away = normalized(away);
+        let mut q = from.to_vec();
+        for _ in 0..MOST_NEWTON_STEPS {
+            let here = self.walker.local(q.clone(), None)?;
+            let modes = self.modes(&here)?;
+            if modes.iter().any(|(value, _)| *value <= 0.0) {
+                return Ok(None);
+            }
+            let mut change = vec![0.0; q.len()];
+            let mut gain = 0.0;
+            for (value, mode) in &modes {
+                let part = dot(mode, &here.gradient);
+                gain += part * part / (2.0 * value);
+                for (change, mode) in change.iter_mut().zip(mode) {
+                    *change -= part / value * mode;
+                }
+            }
+            if gain < SETTLED * self.walker.scale.quantum {
+                let along = nearest(&modes, &away);
+                let side = dot(&modes[along].1, &away).signum();
+                return Ok(Some(Dip {
+                    energy: here.energy,
+                    direction: modes[along].1.iter().map(|v| side * v).collect(),
+                    along: modes[along].0.sqrt(),
+                    zero_point: (modes.iter().enumerate())
+                        .filter(|(k, _)| *k != along)
+                        .map(|(_, (value, _))| 0.5 * value.sqrt())
+                        .sum(),
+                    point: q,
+                }));
+            }
+            let size = dot(&change, &change).sqrt();
+            let by = (0.5 * longest / size).min(1.0);
+            for (q, change) in q.iter_mut().zip(&change) {
+                *q += by * change;
+            }
+        }
+        Ok(None)
+    }
+
+    /// The top of the next hill and the direction there, away from the dip. The climb goes
+    /// up the mode that leads out of the dip and down all others.
+    pub fn top(&mut self, dip: &Dip) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+        let scale = self.walker.scale;
+        let longest = LONGEST_STEP * scale.width;
+        let (mut q, mut along) = (dip.point.clone(), dip.direction.clone());
+        for _ in 0..MOST_STATIONS {
+            let here = self.walker.local(q.clone(), None)?;
+            if here.energy > scale.level + HOPELESS * scale.quantum {
+                return Err(SiError::runtime(
+                    "the potential behind the dip rises without a top",
+                ));
+            }
+            let modes = self.modes(&here)?;
+            let up = nearest(&modes, &along);
+            let side = dot(&modes[up].1, &along).signum();
+            along = modes[up].1.iter().map(|v| side * v).collect();
+            let mut gain = 0.0;
+            let mut falls = 0;
+            for (k, (value, mode)) in modes.iter().enumerate() {
+                let part = dot(mode, &here.gradient);
+                gain += part * part / (2.0 * value.abs());
+                let by = if k != up {
+                    -part / value.abs()
+                } else if *value < 0.0 {
+                    part / value.abs()
+                } else {
+                    side * longest
+                };
+                falls += usize::from(*value < 0.0);
+                let by = by.clamp(-longest, longest);
+                q.iter_mut().zip(mode).for_each(|(q, mode)| *q += by * mode);
+            }
+            if modes[up].0 < 0.0 && falls == 1 && gain < SETTLED * scale.quantum {
+                return Ok((here.q, along));
+            }
+        }
+        Err(SiError::runtime(
+            "no top of the hill behind the dip was found",
+        ))
+    }
+
+    /// From `q` down, first in the direction `along`.
+    pub fn down(&mut self, q: Vec<f64>, along: &[f64]) -> Result<Line, SiError> {
+        let scale = self.walker.scale;
+        let mut here = self.walker.local(q, None)?;
+        let mut line = Line::default();
+        line.push(&here);
+        let mut step = 0.1 * scale.width;
+        while line.points.len() < MOST_STATIONS {
+            let count = line.points.len();
+            let (next, _) = self.walker.advance(&here, along, step, true, count)?;
+            let change: Vec<f64> = next.0.iter().zip(&here.q).map(|(a, b)| a - b).collect();
+            let model =
+                dot(&here.gradient, &change) + 0.5 * dot(&change, &apply(&here.hessian, &change));
+            let miss = (next.1 - here.energy - model).abs();
+            let allowed = STEP_MISS[0] * scale.quantum;
+            let better = (allowed / miss.max(1.0e-3 * allowed)).cbrt();
+            if miss > 8.0 * allowed && step > 1.0e-3 * scale.width {
+                step *= (0.8 * better).clamp(0.1, 0.5);
+                continue;
+            }
+            if dot(&change, &change).sqrt() < 0.1 * step {
+                return Ok(line);
+            }
+            here = self.walker.local(next.0, Some((next.1, next.2)))?;
+            line.push(&here);
+            let size = dot(&here.gradient, &here.gradient).sqrt();
+            if size * scale.width < FLAT * scale.quantum || dot(&here.gradient, &change) >= 0.0 {
+                return Ok(line);
+            }
+            step = (step * (0.9 * better).clamp(0.3, 2.0)).min(LONGEST_STEP * scale.width);
+        }
+        Ok(line)
+    }
+
+    /// Points on the straight line from `from` to `to`, without the first one.
+    pub fn straight(&mut self, from: &[f64], to: &[f64]) -> Result<Line, SiError> {
+        let whole: Vec<f64> = to.iter().zip(from).map(|(a, b)| a - b).collect();
+        let step = 0.5 * LONGEST_STEP * self.walker.scale.width;
+        let count = (dot(&whole, &whole).sqrt() / step).ceil().max(4.0) as usize;
+        let mut line = Line::default();
+        for i in 1..=count {
+            let part = i as f64 / count as f64;
+            let q: Vec<f64> = (from.iter().zip(&whole))
+                .map(|(q, v)| q + part * v)
+                .collect();
+            let (energy, gradient) = self.walker.point(&q)?;
+            line.points.push(q);
+            line.energies.push(energy);
+            line.gradients.push(gradient);
+        }
+        Ok(line)
+    }
+}
+
+/// The mode that lies closest to the direction `along`.
+fn nearest(modes: &[(f64, Vec<f64>)], along: &[f64]) -> usize {
+    let part = |k: usize| dot(&modes[k].1, along).abs();
+    (1..modes.len()).fold(0, |best, k| if part(k) > part(best) { k } else { best })
+}
+
 impl<P: Pes> Walker<'_, P> {
     fn cartesian(&self, q: &[f64]) -> Vec<f64> {
         q.iter().zip(&self.root).map(|(q, m)| q / m).collect()

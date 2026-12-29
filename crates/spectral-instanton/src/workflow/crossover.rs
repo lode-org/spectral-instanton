@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use super::saddle::Left;
 use super::{
-    effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
+    next_hill, effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
     surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
@@ -560,6 +560,7 @@ pub(super) fn add_uniform<P: Pes>(
         .iter()
         .enumerate()
         .filter(|(_, row)| integrated_formula(row).is_none() && !has_noisy_forces(row))
+        .filter(|(_, row)| next_hill::bar(row).is_none())
         .any(|(at, row)| {
             let ratio = beta_of(row) / beta_c;
             if is_lost(at, ratio) {
@@ -600,6 +601,8 @@ pub(super) fn add_uniform<P: Pes>(
                 "the plain orbit is unstable against the integrated mode at this temperature"
                     .to_string(),
             )
+        } else if next_hill::bar(row).is_some() {
+            Err(ONE_HILL.to_string())
         } else if has_noisy_forces(row) {
             Err("the forces of the surface are too noisy for an orbit".to_string())
         } else {
@@ -1148,6 +1151,9 @@ fn missing_error(row: &RateRecord) -> Option<String> {
     let too_high = "it can be far too high, because the orbits near the crossover temperature are \
                     straight where the saddle is bent, or bent where it is straight. The bend and \
                     the turn about the axis belong together there, and this rate has them apart";
+    if let Some(missing) = next_hill::missing(row) {
+        return Some(missing);
+    }
     let refused = (row.straightening.as_ref()).filter(|bend| bend.shift.is_none());
     if let Some(bend) = refused {
         let reason = bend.refusal.as_deref().unwrap_or("");
@@ -1568,8 +1574,24 @@ pub(super) fn has_modes_across(
     moving > rigid + 1
 }
 
+/// Why a row with the orbit over two hills has no uniform rate.
+const ONE_HILL: &str = "the orbit goes through two hills, and the uniform rate has only the lower";
+
 /// The rate of a row whose uniform rate was refused for `reason`.
 fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
+    if let Some(bar) = next_hill::bar(row) {
+        return row.ln_kappa.map(|ln_kappa| Recommendation {
+            formula: Formula::Plain,
+            ln_kappa,
+            bar: Some(bar + row.stopping_bar.total.unwrap_or(0.0)),
+            zero_point_push: 0.0,
+            numerical: row.stopping_bar.total.unwrap_or(0.0),
+            reason: "the orbit from the saddle ends in a dip too shallow for a level, and this is \
+                     the rate of the orbit through both hills. A wave on the path over them sets \
+                     the bar"
+                .to_string(),
+        });
+    }
     if let Some(formula) = integrated_formula(row) {
         return row.ln_kappa.map(|ln_kappa| Recommendation {
             formula,

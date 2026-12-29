@@ -50,6 +50,7 @@ mod jet;
 mod kink_nufft;
 mod morse_index;
 mod newton;
+mod next_hill;
 pub use kink_nufft::{
     direct_prefactor, kink_prefactor, kink_prefactor_with_limit, production_prefactor,
     production_prefactor_with_limit, uniform_column, KinkPrefactor, PrefactorLimit,

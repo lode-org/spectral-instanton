@@ -308,7 +308,7 @@ fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
         (M11, 1520.0, 24.673_846_97, 8_000),
         (M12, 1300.0, 23.417_442_07, 1_800),
         (M13, 1000.0, 23.670_178_02, 3_700),
-        (SPRINGS, 1000.0, 22.851_266_39, 63),
+        (SPRINGS, 1000.0, 22.931_765_60, 69),
     ] {
         assert_instanton(&molecule, temperature, ln_instanton, calls);
     }

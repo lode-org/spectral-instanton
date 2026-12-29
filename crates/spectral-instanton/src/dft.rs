@@ -1164,7 +1164,6 @@ pub fn ln_kappa_from_ts_product(
 #[cfg(feature = "gpridge")]
 fn orthogonal_complement(probed: &[Vec<f64>], d: usize) -> Result<Vec<Vec<f64>>, SiError> {
     let mut basis = Vec::new();
-    let roundoff = ((probed.len() + 1) * d) as f64 * f64::EPSILON;
     for axis in 0..d {
         let mut vec = vec![0.0; d];
         vec[axis] = 1.0;
@@ -1172,7 +1171,7 @@ fn orthogonal_complement(probed: &[Vec<f64>], d: usize) -> Result<Vec<Vec<f64>>,
         against.extend(basis.iter().cloned());
         reorthogonalize(&mut vec, &against, &[])?;
         let norm: f64 = vec.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if norm > roundoff {
+        if norm > crate::cbe::SMALLEST_START {
             for v in &mut vec {
                 *v /= norm;
             }

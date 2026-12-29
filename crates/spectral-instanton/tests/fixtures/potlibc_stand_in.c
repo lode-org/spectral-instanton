@@ -63,7 +63,8 @@ static const surface surfaces[] = {
     {"any-size", 0, {0}},    {"no-charge", 1, {1}},   {"turn", 4, {1, 6, 8, 1}},
     {"free-pair", 2, {1, 1}}, {"three-states", 2, {0, 1}},
     {"tight-bend", 3, {6, 8, 16}}, {"wide-bend", 3, {6, 8, 16}},
-    {"two-wells", 3, {6, 8, 16}},
+    {"two-wells", 3, {6, 8, 16}}, {"flat-reactant", 3, {6, 8, 16}},
+    {"soft-reactant", 3, {6, 8, 16}},
     {"softens", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
@@ -95,7 +96,8 @@ static int turns(const surface *s)
  * second bond is longer than at rest by about half its thermal width at 600 K. */
 static int bends(const surface *s)
 {
-    return is(s, "tight-bend") || is(s, "wide-bend") || is(s, "short-bend") || is(s, "two-wells");
+    return is(s, "tight-bend") || is(s, "wide-bend") || is(s, "short-bend") || is(s, "two-wells") ||
+           is(s, "flat-reactant") || is(s, "soft-reactant");
 }
 
 /* The force on the first of two atoms on a spring that nothing else holds. */
@@ -154,10 +156,11 @@ static double complex apart(const double complex *x, int i, int j);
 /* The states of "three-states" along the first bond, and in both the same second bond and the
  * same energy of the bend. With u = 1 - cos(angle) it is 0.003 u and a wall of u^2, so both
  * surfaces have the same harmonic bend. The product of "two-wells" is a second spring in place
- * of the line, and its bend is stiff. The last value is the coupling. */
+ * of the line, and its bend is stiff. "flat-reactant" and "soft-reactant" are "two-wells" with
+ * another bend at the reactant. The last value is the coupling. */
 static void bend_energies(const surface *s, const double complex *x, double complex *values)
 {
-    double wall = is(s, "wide-bend") || is(s, "two-wells") ? 0.02 : 0.08;
+    double wall = is(s, "tight-bend") || is(s, "short-bend") ? 0.08 : 0.02;
     double complex a = apart(x, 0, 1), b = apart(x, 1, 2), dot = 0.0;
     for (int k = 0; k < 3; ++k) {
         dot += (x[3 + k] - x[k]) * (x[6 + k] - x[3 + k]);
@@ -169,6 +172,10 @@ static void bend_energies(const surface *s, const double complex *x, double comp
     if (is(s, "two-wells")) {
         values[0] += 0.06 * u;
         values[1] = 0.019 + 0.17 * (s1 - 0.7) * (s1 - 0.7) + both + 0.06 * u;
+    }
+    if (is(s, "flat-reactant") || is(s, "soft-reactant")) {
+        values[1] = 0.019 + 0.17 * (s1 - 0.7) * (s1 - 0.7) + both + 0.06 * u;
+        values[0] -= is(s, "flat-reactant") ? 0.00299 * u : 0.0;
     }
     values[2] = 2e-4 * (1.0 + u);
 }

@@ -2099,6 +2099,22 @@ pub(super) mod tests {
                 assert!((found - 0.105 - own - others).abs() < 1.0e-12, "{found}");
             }
         }
+
+        // The orbit of the row has no uniform rate and an integral without an end. Neither
+        // is behind this rate, so it is uncertain only where its own bar lacks a part.
+        for (others, status) in [
+            (Ok(0.07), "ok"),
+            (Err("no gradient".to_string()), UNCERTAIN),
+        ] {
+            let mut row = held_straight(0.97, None);
+            row.bend = Some(BendSummary::refused(format!("{UNFINISHED}: lost")));
+            row.recommended = plain_alone(&row, "no orbits");
+            assert!(row.recommended.is_some());
+            row.uniform.as_mut().expect("a uniform rate").soft_modes = Some(others);
+            settle(&config, &mut row);
+            assert_eq!(row.status, status);
+            assert_eq!(row.warning.is_some(), status == UNCERTAIN);
+        }
     }
 
     #[test]

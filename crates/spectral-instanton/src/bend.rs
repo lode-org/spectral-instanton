@@ -3127,7 +3127,7 @@ mod tests {
         assert!(soft > 1.5 * harmonic, "{soft} {harmonic}");
         end(&exponential(0.03)).expect("a barrier that thins slowly");
         let error = SiError::from(end(&exponential(0.15)).expect_err("no mean"));
-        assert!(error.to_string().contains("has no end"), "{error}");
+        assert!(error.to_string().contains("does not confine"), "{error}");
         // Here the curvature at the straight path is negative and the mean exists.
         let bounded = |energy: f64| 0.5 * (0.6 * energy / (1.0 + energy)).ln_1p();
         let slope = 9.0 * (1.36_f64.powi(2) - 1.0) / 1.36 * 0.3;

@@ -209,6 +209,12 @@ fn converged<P: Pes>(
         Err(error) if session.borrow().has_orbit() => error,
         found => return found,
     };
+    // Products with different steps scatter in the Hessians, and would in the
+    // direct determinant. The row starts again when the step became shorter.
+    let scatters = refused.has_no_series() || refused.is_product_noise();
+    if scatters && session.borrow_mut().surface.shorten_a_mixed_step()? {
+        return Err(refused);
+    }
     let (nodes, products) = {
         let mut session = session.borrow_mut();
         session.rewind(false);

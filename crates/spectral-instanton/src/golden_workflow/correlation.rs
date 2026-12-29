@@ -139,6 +139,7 @@ pub(super) struct Correlation {
     directions: Vec<f64>,
     /// Directions of the vibrations of the product in those of the reactant, row-major.
     turn: Vec<f64>,
+    most_times: usize,
 }
 
 /// One state for a complex time: its part of `ln C`, and the Gaussian of the end points.
@@ -235,16 +236,26 @@ impl Correlation {
             states: [reactant, product],
             turn: (0..n * n).map(|cell| overlap(cell / n, cell % n)).collect(),
             directions: from,
+            most_times: MOST_TIMES,
         })
+    }
+
+    /// Looks for a return at up to eight times as many times, for one very soft vibration beside
+    /// stiff ones.
+    pub fn with_more_times(self) -> Self {
+        Self {
+            most_times: 8 * MOST_TIMES,
+            ..self
+        }
     }
 
     pub fn beta(&self) -> f64 {
         self.beta
     }
 
-    /// Whether the reactant bends down in a direction. It then has no levels.
-    pub fn reactant_bends_down(&self) -> bool {
-        self.states[0].frequencies.iter().any(|w| w.im > 0.0)
+    /// Whether a state bends down in a direction. It then has no levels.
+    pub fn bends_down(&self, state: usize) -> bool {
+        self.states[state].frequencies.iter().any(|w| w.im > 0.0)
     }
 
     /// `ln C(s + i t)`, in the vibrations of the reactant.
@@ -453,7 +464,7 @@ impl Correlation {
 
     fn returned(&self, modulus: &impl Fn(f64) -> f64, half: f64, width: f64) -> Option<f64> {
         let count = (2.0 * half * width).ceil().max(16.0);
-        if count * (2 * PERIODS) as f64 > MOST_TIMES as f64 {
+        if count * (2 * PERIODS) as f64 > self.most_times as f64 {
             return None;
         }
         let count = count as usize;

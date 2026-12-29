@@ -11958,11 +11958,8 @@ fn march_to<P: Pes>(
     // first since then.
     // Behind a jump of the force a shorter step can be rejected for ever: the
     // residual on the nodes jumps as a node passes the crease, and can have no
-    // zero on one basis. Another basis has one. The steps to the target count
-    // together, also when shorter ones between them are taken: those only halve
-    // the distance to a target that this basis does not reach.
+    // zero on one basis. Another basis has one.
     let mut in_a_row: Option<(usize, f64)> = None;
-    let mut target_missed = false;
     let mut other_bases = 0;
     let (solved_coeff, solved_count, final_local, residual_norm, contraction_diagnostic) = loop {
         // The largest useful step lands on the target along the tangent;
@@ -12089,7 +12086,6 @@ fn march_to<P: Pes>(
                 Outcome::Rejected => {
                     let (steps, first) = in_a_row.unwrap_or((0, radius_before));
                     in_a_row = Some((steps + 1, first));
-                    target_missed |= terminal;
                     let many = steps + 1 >= REJECTIONS_BEFORE_ANOTHER_BASIS;
                     let stuck = !strict && many;
                     // Another basis has a zero too, but none meets the target of
@@ -12132,7 +12128,6 @@ fn march_to<P: Pes>(
                         rough_basis = None;
                         radius.radius = first;
                         in_a_row = Some((0, first));
-                        target_missed = false;
                         break None;
                     }
                     // The reference update floors the radius at the
@@ -12322,9 +12317,7 @@ fn march_to<P: Pes>(
             continue;
         };
         rungs += 1;
-        if !target_missed {
-            (in_a_row, other_bases) = (None, 0);
-        }
+        (in_a_row, other_bases) = (None, 0);
         rung_lams.push(corrected.point.lam);
         quadratic = corrected.quadratic;
         branch_target = target;

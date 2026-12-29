@@ -1,1 +1,0 @@
-A rate on a surface whose force jumps could run without end where the last step of the orbit search met no orbit on one basis. The shorter steps between two attempts hid that, and the search never took another basis. It now does, and the row has its rate.

@@ -31,6 +31,7 @@
 use std::f64::consts::PI;
 
 use crate::anharmonic::Generator;
+use crate::bead_times::BeadTimes;
 use crate::bend::{combine, dot, gram, Ring};
 use crate::error::SiError;
 use crate::linalg;
@@ -48,7 +49,7 @@ enum Source<'m> {
 
 /// Displacement in bohr of the shorter step for surfaces that give products
 /// only. Third and fourth derivatives are then differences of products.
-const STEP: f64 = 0.02;
+pub(crate) const STEP: f64 = 0.02;
 /// One more pair of products at every time shows their noise. With this multiple
 /// of [`STEP`] between the other two, the weights below take a slope or a
 /// curvature and its error of second order out of the three values.
@@ -154,20 +155,40 @@ impl<'m> PathDerivatives<'m> {
         out
     }
 
-    /// Mass-weighted positions of the `n` distinct beads of a ring on the path.
-    pub(crate) fn beads(&self, n: usize) -> Result<Vec<f64>, SiError> {
-        let mut out = Vec::with_capacity(n * self.root.len());
-        for k in 0..n {
+    /// Mass-weighted positions of the distinct beads of a ring on the path.
+    pub(crate) fn beads(&self, times: &BeadTimes) -> Result<Vec<f64>, SiError> {
+        let mut out = Vec::with_capacity(times.n * self.root.len());
+        for angle in times.angles() {
             match &self.source {
                 Source::Rest => out.extend_from_slice(&self.times[0].y),
                 Source::Orbit(orbit) => {
-                    let x = orbit.at(bead_angle(k, n))?;
+                    let x = orbit.at(angle)?;
                     out.extend(x.iter().zip(&self.root).map(|(x, r)| x * r));
                 }
-                Source::Ring(beads) => out.extend(self.between(beads, bead_angle(k, n))),
+                Source::Ring(beads) => out.extend(self.between(beads, angle)),
             }
         }
         Ok(out)
+    }
+
+    /// First and second derivatives of an orbit by the angle `2πτ/β` at the beads,
+    /// in mass-weighted coordinates. `None` for a path that is no orbit.
+    pub(crate) fn motion(&self, times: &BeadTimes) -> Result<Option<[Vec<f64>; 2]>, SiError> {
+        let Source::Orbit(orbit) = &self.source else {
+            return Ok(None);
+        };
+        let mut out = [Vec::new(), Vec::new()];
+        for angle in times.angles() {
+            let phi = orbit.map.forward(angle)?;
+            let at = orbit.map.inverse(phi)?;
+            let first = orbit.derivative_mapped(phi, 1);
+            let second = orbit.derivative_mapped(phi, 2);
+            for ((first, second), root) in first.iter().zip(second).zip(&self.root) {
+                out[0].push(root * first / at.g);
+                out[1].push(root * (second - first * at.g_phi / at.g) / (at.g * at.g));
+            }
+        }
+        Ok(Some(out))
     }
 
     fn between(&self, beads: &[f64], angle: f64) -> Vec<f64> {
@@ -216,18 +237,18 @@ impl<'m> PathDerivatives<'m> {
         true
     }
 
-    /// Weights of the times in the values at the `n` beads, row by row.
-    pub(crate) fn to_beads(&self, n: usize) -> Result<Vec<f64>, SiError> {
+    /// Weights of the times in the values at the beads, row by row.
+    pub(crate) fn to_beads(&self, beads: &BeadTimes) -> Result<Vec<f64>, SiError> {
         if matches!(self.source, Source::Rest) {
-            return Ok(vec![1.0; n]);
+            return Ok(vec![1.0; beads.n]);
         }
         let steps = self.steps;
         let at = |m: usize| PI * m as f64 / steps as f64;
-        let mut out = Vec::with_capacity(n * (steps + 1));
-        for k in 0..n {
+        let mut out = Vec::with_capacity(beads.n * (steps + 1));
+        for angle in beads.angles() {
             let phi = match &self.source {
-                Source::Orbit(orbit) => orbit.map.forward(bead_angle(k, n))?,
-                _ => bead_angle(k, n),
+                Source::Orbit(orbit) => orbit.map.forward(angle)?,
+                _ => angle,
             };
             let halved = |m: usize| if m == 0 || m == steps { 0.5 } else { 1.0 };
             out.extend(barycentric(phi, (0..=steps).map(|m| (at(m), halved(m)))));
@@ -235,27 +256,32 @@ impl<'m> PathDerivatives<'m> {
         Ok(out)
     }
 
-    /// Weights of the times in the mean of a value over imaginary time, by the
-    /// trapezoidal rule. It converges as fast as the interpolation where the value
+    /// Weights of the times in the mean of a value over the beads, by the trapezoidal
+    /// rule over imaginary time. It converges as fast as the interpolation where the value
     /// is smooth, and averages over narrow peaks that a few beads can miss.
-    pub(crate) fn mean_over_time(&self) -> Result<Vec<f64>, SiError> {
+    pub(crate) fn mean_over_beads(&self, beads: &BeadTimes) -> Result<Vec<f64>, SiError> {
         let end = |m: usize| if m == 0 || m == self.steps { 0.5 } else { 1.0 };
         let mut out = Vec::with_capacity(self.times.len());
         for (m, time) in self.times.iter().enumerate() {
-            let rate = match &self.source {
+            let phi = PI * time.at as f64 / MOST as f64;
+            let (angle, rate) = match &self.source {
                 Source::Rest => return Ok(vec![1.0]),
-                Source::Orbit(orbit) => orbit.map.inverse(PI * time.at as f64 / MOST as f64)?.g,
-                Source::Ring(_) => 1.0,
+                Source::Orbit(orbit) => {
+                    let at = orbit.map.inverse(phi)?;
+                    (at.theta, at.g)
+                }
+                Source::Ring(_) => (phi, 1.0),
             };
-            out.push(end(m) * rate / self.steps as f64);
+            let (_, beads_over_time) = beads.label_at(angle);
+            out.push(end(m) * rate * beads_over_time / self.steps as f64);
         }
         Ok(out)
     }
 
-    /// Weights of the `n` beads in the values at the times, row by row. At rest
-    /// one bead stands for all.
-    pub(crate) fn beads_to_times(&self, n: usize) -> Result<Vec<f64>, SiError> {
-        let mut out = Vec::with_capacity(n * self.times.len());
+    /// Weights of the beads in the values at the times, row by row. At rest one bead
+    /// stands for all.
+    pub(crate) fn beads_to_times(&self, beads: &BeadTimes) -> Result<Vec<f64>, SiError> {
+        let mut out = Vec::with_capacity(beads.n * self.times.len());
         for time in &self.times {
             let phi = PI * time.at as f64 / MOST as f64;
             let angle = match &self.source {
@@ -263,7 +289,7 @@ impl<'m> PathDerivatives<'m> {
                 Source::Orbit(orbit) => orbit.map.inverse(phi)?.theta,
                 Source::Ring(_) => phi,
             };
-            out.extend(cosine_weights(angle, n));
+            out.extend(cosine_weights(beads.label_at(angle).0, beads.n));
         }
         Ok(out)
     }
@@ -910,7 +936,7 @@ mod tests {
                 assert!(along.refine());
             }
             let values: Vec<f64> = along.times.iter().map(|time| time.y[0]).collect();
-            let weights = along.to_beads(n).unwrap();
+            let weights = along.to_beads(&BeadTimes::uniform(n)).unwrap();
             for (row, value) in weights.chunks_exact(steps + 1).zip(&ring) {
                 assert!((dot(row, &values) - value).abs() < 1e-13);
             }

@@ -67,19 +67,36 @@ impl Level {
 }
 
 /// The highest of the known level of the reactants and of both ends of the path. An
-/// end counts against a known level only from what the two are known to. `None` where
-/// a reactant that is known to be bound is the highest.
+/// end counts against a known level only from what the two are known to. Between two
+/// ends that are closer than that, the level is that of both: a rotation then gives only
+/// what it loses at either end, and only two wells make it the level of a well. `None`
+/// where a reactant that is known to be bound is the highest. The path can stop above the
+/// level of the separate reactants, so an end that is known to be on their side does not
+/// count against that level.
 pub(super) fn highest(known: Option<Level>, rows: &[RateRecord]) -> Option<Level> {
-    let mut ends = rows.iter().filter_map(|row| row.resonance.as_ref()?.ends);
-    let Some([one, other]) = ends.next() else {
+    let mut checks = rows.iter().filter_map(|row| {
+        let check = row.resonance.as_ref()?;
+        Some((check.ends?, check.reactant_end))
+    });
+    let Some((ends, reactant_end)) = checks.next() else {
         return known.filter(|known| !known.bound);
     };
-    let end = if one.level_hartree > other.level_hartree {
-        one
-    } else {
-        other
+    let [one, other] = match reactant_end {
+        Some(side) if known.is_some() => [ends[1 - side]; 2],
+        _ => ends,
     };
-    let end = Level::of_end(&end);
+    let (upper, lower) = if one.level_hartree > other.level_hartree {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    let mut end = Level::of_end(&upper);
+    let open = upper.level_bar_hartree + lower.level_bar_hartree;
+    if upper.level_hartree - lower.level_hartree <= open {
+        end.bar = end.bar.max(lower.level_bar_hartree);
+        end.free_rotations = Some(upper.free_rotations.min(lower.free_rotations));
+        end.bound = upper.well && lower.well;
+    }
     match known {
         Some(known) if end.energy <= known.energy + known.bar + end.bar => {
             (!known.bound).then_some(known)
@@ -94,7 +111,8 @@ pub(super) fn highest(known: Option<Level>, rows: &[RateRecord]) -> Option<Level
 }
 
 /// Say on every row below the crossover that nobody looked at the other side of the
-/// barrier. `known` is whether the level of the reactants is.
+/// barrier or at the curvature of the path, which both take the same walk. `known` is
+/// whether the level of the reactants is.
 pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut [RateRecord]) {
     // Both sides of that barrier lie at zero.
     if config.pes.kind() == "eckart" {
@@ -119,17 +137,25 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
             continue;
         }
         let check = row.resonance.as_ref();
+        let refusal = check.and_then(|check| check.refusal.clone());
         if check.is_some_and(|check| check.ends.is_some()) {
+            if let Some(refusal) = refusal {
+                row.warn(&format!(
+                    "how strongly the path over the barrier is curved was not looked at. Where it \
+                     is, this rate can be too low, and the bar does not contain that. The rate \
+                     over the states of the bend was refused: {refusal}"
+                ));
+            }
             continue;
         }
-        let refusal = check.and_then(|check| check.refusal.as_ref());
         let how = refusal.map_or(how.to_string(), |refusal| {
             format!("The path to both sides was refused: {refusal}")
         });
         row.warn(&format!(
             "the lowest level on both sides of the barrier was not looked at. Where {than}, this \
              rate has energies at which nothing can react and is too high, and the bar does not \
-             contain that. {how}"
+             contain that. How strongly the path is curved was not looked at either. Where it \
+             is, this rate can be too low, and the bar does not contain that. {how}"
         ));
     }
 }

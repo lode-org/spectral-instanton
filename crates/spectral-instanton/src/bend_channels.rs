@@ -115,7 +115,8 @@ pub struct PathEnd {
     pub level_bar_hartree: f64,
     /// Number of rotations of the saddle whose energy is there for the reaction. A
     /// rotation keeps its angular momentum. Its energy at the end of the path is lower
-    /// by the ratio of the moments of inertia, and zero where the parts are separate.
+    /// by the ratio of the moments of inertia about its axis, and zero where the parts
+    /// are separate.
     pub free_rotations: f64,
     /// Whether the end is the bottom of a well. The vibration along the path is not in
     /// the level then.
@@ -137,8 +138,50 @@ struct Station {
     softest: f64,
     /// Lowest squared frequency of all modes, that along the path included.
     lowest: f64,
-    /// Principal moments of inertia, the smallest first.
+    turns: Turns,
+}
+
+/// Principal moments of inertia, the smallest first, and their axes.
+#[derive(Clone, Copy, Debug)]
+struct Turns {
     moments: [f64; 3],
+    axes: [[f64; 3]; 3],
+}
+
+impl Turns {
+    /// Number of rotations whose energy is released on the way to `end`. The angular
+    /// momentum of each rotation has the same thermal energy at the saddle. The matrix has
+    /// what is left of it at `end` taken from that, and its eigenvalues do not depend on
+    /// how the axes of a symmetric saddle were chosen. The path does not turn the molecule,
+    /// so both sets of axes are in one frame. A linear molecule has a moment of zero.
+    fn released(&self, end: &Turns) -> Result<f64, SiError> {
+        let least = self.least();
+        let mut lost = [0.0; 9];
+        for (i, (one, axis)) in self.moments.iter().zip(&self.axes).enumerate() {
+            for (j, (two, other)) in self.moments.iter().zip(&self.axes).enumerate() {
+                if one.min(*two) <= least {
+                    continue;
+                }
+                let left: f64 = (end.moments.iter().zip(&end.axes))
+                    .map(|(moment, own)| dot(axis, own) * dot(other, own) / moment.max(least))
+                    .sum();
+                let whole = if i == j { 1.0 } else { 0.0 };
+                lost[i * 3 + j] = whole - (one * two).sqrt() * left;
+            }
+        }
+        Ok(eigh(&lost, 3)?.0.iter().map(|share| share.max(0.0)).sum())
+    }
+
+    /// Two for a linear molecule, three for any other.
+    fn count(&self) -> f64 {
+        let turning = self.moments.iter().filter(|moment| **moment > self.least());
+        turning.count() as f64
+    }
+
+    /// The largest moment that counts as that of a linear molecule about its own axis.
+    fn least(&self) -> f64 {
+        1.0e-6 * self.moments[2]
+    }
 }
 
 /// The potential of the path and of the bend across it.
@@ -149,6 +192,7 @@ pub(crate) struct BendPath {
     bend: f64,
     others: f64,
     ends: [PathEnd; 2],
+    shapes: [Vec<f64>; 2],
 }
 
 /// `None` where the saddle has no degenerate bend or `beta` is not below the
@@ -198,8 +242,10 @@ pub(crate) fn bend_path<P: Pes>(
         slope: 0.0,
         ..middle
     }];
-    for sign in [-1.0, 1.0] {
-        let side = walker.descend(&start, &mode, sign, pair.clone(), bend)?;
+    let mut shapes = [Vec::new(), Vec::new()];
+    for (sign, shape) in [-1.0, 1.0].into_iter().zip(&mut shapes) {
+        let side;
+        (side, *shape) = walker.descend(&start, &mode, sign, pair.clone(), bend)?;
         stations.extend(side.into_iter().map(|station| Station {
             s: sign * station.s,
             slope: -sign * station.slope,
@@ -207,36 +253,30 @@ pub(crate) fn bend_path<P: Pes>(
         }));
     }
     stations.sort_by(|a, b| a.s.total_cmp(&b.s));
-    let ends = [&stations[0], &stations[stations.len() - 1]]
-        .map(|end| path_end(end, system.e_ts, &middle.moments));
+    let end = |station: &Station| path_end(station, system.e_ts, &middle.turns);
+    let ends = [end(&stations[0])?, end(&stations[stations.len() - 1])?];
     Ok(Some(BendPath {
         stations,
         ends,
+        shapes,
         crossover,
         bend,
         others,
     }))
 }
 
-fn path_end(end: &Station, e_ts: f64, of_saddle: &[f64; 3]) -> PathEnd {
+fn path_end(end: &Station, e_ts: f64, of_saddle: &Turns) -> Result<PathEnd, SiError> {
     let separate = end.softest < FREE_BEND.powi(2);
-    let least = 1.0e-6 * of_saddle[2];
-    let turns = of_saddle.iter().zip(&end.moments);
-    let free = turns.filter(|(saddle, _)| **saddle > least);
-    PathEnd {
+    Ok(PathEnd {
         level_hartree: e_ts + end.energy + level(end).max(end.others),
         level_bar_hartree: if separate { SEPARATE_END_BAR } else { END_BAR },
-        free_rotations: free
-            .map(|(saddle, end)| {
-                if separate {
-                    1.0
-                } else {
-                    (1.0 - saddle / end).max(0.0)
-                }
-            })
-            .sum(),
+        free_rotations: if separate {
+            of_saddle.count()
+        } else {
+            of_saddle.released(&end.turns)?
+        },
         well: end.lowest > FREE_BEND.powi(2),
-    }
+    })
 }
 
 /// Follows the path in mass-weighted coordinates.
@@ -311,17 +351,21 @@ impl<P: Pes> Walker<'_, P> {
         Ok(h)
     }
 
-    fn moments(&self, y: &[f64]) -> Result<[f64; 3], SiError> {
-        let mut moments = [0.0; 3];
+    fn turns(&self, y: &[f64]) -> Result<Turns, SiError> {
+        let mut turns = Turns {
+            moments: [0.0; 3],
+            axes: [[0.0; 3]; 3],
+        };
         if matches!(self.motion, ExternalMotion::Molecule { .. }) {
-            let found = spectral::principal_inertia(&self.plain(y), self.masses)?.moments;
-            moments
-                .iter_mut()
-                .zip(found)
-                .for_each(|(to, from)| *to = from);
-            moments.sort_by(f64::total_cmp);
+            let found = spectral::principal_inertia(&self.plain(y), self.masses)?;
+            let mut order: Vec<usize> = (0..found.moments.len()).collect();
+            order.sort_by(|&a, &b| found.moments[a].total_cmp(&found.moments[b]));
+            for (k, &from) in order.iter().enumerate() {
+                turns.moments[k] = found.moments[from];
+                turns.axes[k] = found.axes[from];
+            }
         }
-        Ok(moments)
+        Ok(turns)
     }
 
     /// Orthonormal rigid motions of the whole molecule.
@@ -360,7 +404,7 @@ impl<P: Pes> Walker<'_, P> {
             quartic: 0.0,
             softest: (values[..kept].iter()).fold(f64::INFINITY, |least, v| least.min(*v)),
             lowest,
-            moments: self.moments(y)?,
+            turns: self.turns(y)?,
         };
         let mut chosen = Vec::new();
         if let Some(held) = pair.take() {
@@ -414,7 +458,7 @@ impl<P: Pes> Walker<'_, P> {
         sign: f64,
         pair: Pair,
         bend: f64,
-    ) -> Result<Vec<Station>, SiError> {
+    ) -> Result<(Vec<Station>, Vec<f64>), SiError> {
         let mut y: Vec<f64> = (saddle.iter().zip(mode))
             .map(|(y, v)| y + sign * FIRST_STATION * v)
             .collect();
@@ -423,6 +467,7 @@ impl<P: Pes> Walker<'_, P> {
         let mut pair = Some(pair);
         let mut former = bend;
         let mut side: Vec<Station> = Vec::new();
+        let mut shape = Vec::new();
         let mut tangent: Vec<f64> = mode.iter().map(|v| -sign * v).collect();
         let (mut stopped, mut flat) = (false, false);
         loop {
@@ -483,6 +528,7 @@ impl<P: Pes> Walker<'_, P> {
             }
             let across = self.across(&y, &hessian, &tangent, &mut pair, former)?;
             former = across.bend.max(0.0).sqrt();
+            shape = self.plain(&y);
             let settled = side
                 .last()
                 .is_some_and(|before| (level(before) - level(&across)).abs() < SETTLED);
@@ -521,7 +567,7 @@ impl<P: Pes> Walker<'_, P> {
                 STATION
             };
         }
-        Ok(side)
+        Ok((side, shape))
     }
 }
 
@@ -671,6 +717,11 @@ impl BendPath {
 
     pub(crate) fn ends(&self) -> [PathEnd; 2] {
         self.ends
+    }
+
+    /// The geometry at both ends in bohr.
+    pub(crate) fn shapes(&self) -> &[Vec<f64>; 2] {
+        &self.shapes
     }
 
     fn profile(&self) -> Result<Profile, SiError> {
@@ -1383,6 +1434,14 @@ mod tests {
 
     const KELVIN: f64 = 3.166_811_563_455_6e-6;
 
+    /// Moments about the given axes of the laboratory.
+    fn about(moments: [f64; 3], axes: [usize; 3]) -> Turns {
+        Turns {
+            moments,
+            axes: axes.map(|k| [0, 1, 2].map(|i| if i == k { 1.0 } else { 0.0 })),
+        }
+    }
+
     /// A path of 240 on both sides from its potential, the squared frequency of its
     /// bend and the quartic term.
     fn path(energy: impl Fn(f64) -> f64, bend: impl Fn(f64) -> (f64, f64)) -> BendPath {
@@ -1399,7 +1458,7 @@ mod tests {
                     quartic,
                     softest: w2,
                     lowest: 0.0,
-                    moments: [1.0; 3],
+                    turns: about([1.0; 3], [0, 1, 2]),
                 }
             })
             .collect();
@@ -1408,7 +1467,8 @@ mod tests {
             bend: bend(0.0).0.sqrt(),
             others: 0.0,
             ends: [&stations[0], &stations[stations.len() - 1]]
-                .map(|end| path_end(end, energy(0.0), &[1.0; 3])),
+                .map(|end| path_end(end, energy(0.0), &about([1.0; 3], [0, 1, 2])).unwrap()),
+            shapes: Default::default(),
             stations,
         }
     }
@@ -1470,8 +1530,8 @@ mod tests {
     }
 
     #[test]
-    fn a_rotation_gives_its_energy_as_far_as_the_moment_grows() {
-        let end = |softest: f64, moments: [f64; 3]| {
+    fn a_rotation_gives_its_energy_as_far_as_the_moment_grows() -> Result<(), SiError> {
+        let end = |softest: f64, turns: Turns| {
             let station = Station {
                 s: 0.0,
                 energy: -0.02,
@@ -1481,23 +1541,54 @@ mod tests {
                 quartic: 0.0,
                 softest,
                 lowest: softest,
-                moments,
+                turns,
             };
-            path_end(&station, 0.1, &[1.0, 2.0, 4.0])
+            path_end(&station, 0.1, &about([1.0, 2.0, 4.0], [0, 1, 2]))
         };
-        let bound = end(1.0e-6, [2.0, 2.0, 3.0]);
+        let bound = end(1.0e-6, about([2.0, 2.0, 3.0], [0, 1, 2]))?;
         assert!((bound.level_hartree - 0.085).abs() < 1e-15, "{bound:?}");
-        assert_eq!(bound.free_rotations, 0.5);
+        assert!((bound.free_rotations - 0.5).abs() < 1e-14, "{bound:?}");
         assert!(bound.well);
         assert_eq!(bound.level_bar_hartree, WAVENUMBER);
-        let separate = end(1.0e-9, [2.0, 1.0e4, 1.0e4]);
+        let separate = end(1.0e-9, about([2.0, 1.0e4, 1.0e4], [0, 1, 2]))?;
         assert_eq!(separate.free_rotations, 3.0);
         assert!(!separate.well);
         assert_eq!(separate.level_bar_hartree, 30.0 * WAVENUMBER);
         // A linear saddle has two rotations.
         let station = path(|_| 0.0, |_| (1.0e-6, 0.0)).stations[0];
-        let linear = path_end(&station, 0.0, &[0.0, 1.0, 1.0]);
-        assert_eq!(linear.free_rotations, 0.0);
+        let linear = path_end(&station, 0.0, &about([0.0, 1.0, 1.0], [0, 1, 2]))?;
+        assert!(linear.free_rotations < 1e-14, "{linear:?}");
+        // The moment about the first axis grows past the second, which stays.
+        let crossed = end(1.0e-6, about([2.0, 4.0, 5.0], [1, 0, 2]))?;
+        assert!((crossed.free_rotations - 0.95).abs() < 1e-14, "{crossed:?}");
+        // No energy can turn a linear end about its own axis.
+        let straight = end(1.0e-6, about([0.0, 4.0, 8.0], [0, 1, 2]))?;
+        assert!((straight.free_rotations - 1.0).abs() < 1e-9, "{straight:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_axes_of_a_symmetric_saddle_can_be_chosen_freely() -> Result<(), SiError> {
+        for (moments, end, free) in [
+            // One of the two equal moments grows and the other shrinks.
+            ([1.0, 1.0, 2.0], [0.5, 2.0, 2.5], 0.5 + 0.2),
+            ([0.0, 1.0, 1.0], [0.5, 2.0, 0.5], 0.5),
+        ] {
+            let at_end = about(end, [0, 1, 2]);
+            for turn in [0.0_f64, 0.3, 0.8, 1.5] {
+                let mut saddle = about(moments, [0, 1, 2]);
+                let first = if moments[0] == moments[1] { 0 } else { 1 };
+                saddle.axes[first] = [0.0; 3];
+                saddle.axes[first + 1] = [0.0; 3];
+                saddle.axes[first][first] = turn.cos();
+                saddle.axes[first][first + 1] = turn.sin();
+                saddle.axes[first + 1][first] = -turn.sin();
+                saddle.axes[first + 1][first + 1] = turn.cos();
+                let found = saddle.released(&at_end)?;
+                assert!((found - free).abs() < 1e-13, "{moments:?} {turn}: {found}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

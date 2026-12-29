@@ -2319,7 +2319,7 @@ impl Molecule {
                     Ok(flux) if !cold(&flux) => flux,
                     Ok(_) => solve(Shifted::Always)?,
                     Err(error) if channel.zero_point_shift().is_none() => return Err(error),
-                    Err(error) => solve(Shifted::Always).map_err(|_| error)?,
+                    Err(error) => solve(Shifted::Always).ok().filter(cold).ok_or(error)?,
                 };
                 let excess = channel.excess_at_energy(&flux.path, flux.at.beta);
                 excess.require_states()?;

@@ -10,8 +10,8 @@
 use std::f64::consts::PI;
 
 use rgsafemath_core::{
-    atan2_certified, cos_certified, exp_certified, hypot_certified, ln_certified, pow_certified,
-    repro_sum, sin_certified, sincospi_certified,
+    atan2_certified, blue_norm2, cos_certified, exp_certified, hypot_certified, ln_certified,
+    pow_certified, repro_sum, sin_certified, sincospi_certified,
 };
 
 use crate::error::SiError;
@@ -364,6 +364,17 @@ pub(crate) struct Bond {
     pub omega: f64,
 }
 
+/// What [`Bond::log_density`] finds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BondDensity {
+    /// Logarithm of the levels per energy.
+    pub log: f64,
+    /// The error of `log`, with `noise`.
+    pub error: f64,
+    /// What the noise of the energies does to `log`.
+    pub noise: f64,
+}
+
 impl Bond {
     /// Logarithm of the smooth density of states at an `energy` above the minimum of the surface,
     /// and its error, with `surface` as the energy and its slope at a length. `None` where the bond
@@ -373,12 +384,16 @@ impl Bond {
     /// over `2 pi`. The distance of the levels falls with the energy when the bond gets softer. An
     /// angular momentum acts as a force along the bond, and the whole rotation is classical, both
     /// with the length that the bond has on its way.
+    ///
+    /// `noise` is the error of every energy of the surface, each with a sign of its own. A sum
+    /// with more steps has points closer to the ends, where it changes more.
     pub fn log_density(
         &self,
         surface: &mut dyn FnMut(f64) -> Result<(f64, f64), SiError>,
         rotation: Rotation,
         energy: f64,
-    ) -> Result<Option<(f64, f64)>, SiError> {
+        noise: f64,
+    ) -> Result<Option<BondDensity>, SiError> {
         /// Difference of two sums that is small enough.
         const CLOSE: f64 = 1e-6;
         let turning = match rotation {
@@ -405,32 +420,49 @@ impl Bond {
         // over the middles of equal steps converges fast. A third of the steps keeps its middles.
         let (middle, half) = (0.5 * (longest + shortest), 0.5 * (longest - shortest));
         let mut terms = Vec::new();
-        let mut last = f64::NAN;
-        let mut error = f64::INFINITY;
+        // The change of each term by the noise, for each half of the way.
+        let mut changes = [Vec::new(), Vec::new()];
+        let mut found = BondDensity {
+            log: f64::NAN,
+            error: f64::INFINITY,
+            noise: 0.0,
+        };
         for steps in [8, 24, 72] {
             for step in (0..steps).filter(|step| steps == 8 || step % 3 != 1) {
                 let (sine, cosine) = sincospi_certified((f64::from(step) + 0.5) / f64::from(steps));
                 let length = middle + half * cosine;
                 let (left, _) = left(length)?;
                 if !(left > 0.0) {
-                    return Ok(None);
+                    // Next to an end this can be the noise, and the sum before has fewer points.
+                    let by_noise = left > -4.0 * noise && found.error.is_finite();
+                    return Ok(by_noise.then_some(found));
                 }
                 let width = half * sine;
-                terms.push(if rotation == Rotation::Whole {
+                let term = if rotation == Rotation::Whole {
                     let inertia = self.reduced_mass * length * length;
                     2.0 * inertia * (2.0 * self.reduced_mass * left).sqrt() * width
                 } else {
                     (0.5 * self.reduced_mass / left).sqrt() * width
-                });
+                };
+                terms.push(term);
+                changes[usize::from(2 * step < steps)].push(0.5 * noise * term / left);
             }
-            let log = ln_certified(repro_sum(&terms) / f64::from(steps));
-            error = (log - last).abs();
-            last = log;
-            if error < CLOSE {
+            let sum = repro_sum(&terms);
+            // An end that is off by the noise changes all terms of its half together.
+            let ends = changes.each_ref().map(|half| repro_sum(half));
+            let by_noise = blue_norm2(&[&changes[0][..], &changes[1], &ends].concat()) / sum;
+            let log = ln_certified(sum / f64::from(steps));
+            let apart = (log - found.log).abs();
+            found = BondDensity {
+                log,
+                error: apart + by_noise,
+                noise: by_noise,
+            };
+            if apart < CLOSE.max(by_noise) {
                 break;
             }
         }
-        Ok((last.is_finite() && error.is_finite()).then_some((last, error)))
+        Ok((found.log.is_finite() && found.error.is_finite()).then_some(found))
     }
 
     /// The first length in the direction of `swing` from the minimum where no energy is `left`.
@@ -630,14 +662,52 @@ pub(crate) mod tests {
                 if rotation == Rotation::Momentum(3) && energy < omega {
                     continue;
                 }
-                let found = bond.log_density(&mut surface, rotation, energy).unwrap();
-                let (log, error) = found.unwrap();
+                let found = bond
+                    .log_density(&mut surface, rotation, energy, 0.0)
+                    .unwrap();
+                let BondDensity { log, error, .. } = found.unwrap();
                 let apart = (log - expected.ln()).abs();
                 assert!(apart < 1e-6, "{rotation:?} {energy}: {apart:e} {error:e}");
             }
         }
-        let broken = bond.log_density(&mut surface, Rotation::Without, 1.01 * deep);
+        let broken = bond.log_density(&mut surface, Rotation::Without, 1.01 * deep, 0.0);
         assert_eq!(broken.unwrap(), None);
+    }
+
+    /// The time next to an end changes most by the noise of an energy, and more steps get closer
+    /// to it.
+    #[test]
+    fn noise_of_the_energies_is_in_the_error_of_a_real_bond() {
+        let (mass, deep, length) = (1700.0_f64, 0.17_f64, 1.8_f64);
+        let bond = Bond {
+            reduced_mass: mass,
+            length,
+            omega: (2.0 * deep / mass).sqrt() / length,
+        };
+        for noise in [1e-7, 1e-5] {
+            for energy in [0.01_f64, 0.05] {
+                let left = deep - energy;
+                let expected = ((0.5 * mass).sqrt() * deep * length / left.powf(1.5)).ln();
+                let (mut misses, mut bars) = (Vec::new(), Vec::new());
+                for seed in 0..40 {
+                    let mut surface = |r: f64| {
+                        let part = 1.0 - length / r;
+                        let one = (1e7 * r + f64::from(seed)).sin();
+                        let slope = 2.0 * deep * part * length / (r * r);
+                        Ok((deep * part * part + noise * one, slope))
+                    };
+                    let found = bond.log_density(&mut surface, Rotation::Without, energy, noise);
+                    let found = found.unwrap().unwrap();
+                    let miss = found.log - expected;
+                    assert!(miss.abs() < found.error, "{miss} {found:?}");
+                    misses.push(miss);
+                    bars.push(found.noise);
+                }
+                let size = |all: &[f64]| blue_norm2(all) / (all.len() as f64).sqrt();
+                let ratio = size(&bars) / size(&misses);
+                assert!(ratio < 15.0, "{noise} {energy}: {ratio}");
+            }
+        }
     }
 
     /// Close below the top of a centrifugal barrier, the length without energy is shorter than a
@@ -667,18 +737,18 @@ pub(crate) mod tests {
             })
             .fold(f64::MIN, f64::max);
         let mut at = |below: f64| {
-            bond.log_density(&mut surface, Rotation::Momentum(30), top - below)
+            bond.log_density(&mut surface, Rotation::Momentum(30), top - below, 0.0)
                 .unwrap()
                 .unwrap()
         };
         // The time to the top grows with the logarithm of the distance from it.
-        let [far, near, close] = [1e-4, 1e-5, 1e-6].map(|below| at(below).0.exp());
+        let [far, near, close] = [1e-4, 1e-5, 1e-6].map(|below| at(below).log.exp());
         assert!(
             ((close - near) / (near - far) - 1.0).abs() < 0.05,
             "{far} {near} {close}"
         );
         // Above the top the bond goes on to the wall.
-        assert!(at(-1e-5).0.exp() > 1.5 * close);
+        assert!(at(-1e-5).log.exp() > 1.5 * close);
     }
 
     /// Every combination of the quanta by three loops.

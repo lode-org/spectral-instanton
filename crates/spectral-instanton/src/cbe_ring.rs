@@ -122,6 +122,7 @@ fn apply(a: &[f64], x: &[f64], rows: usize, cols: usize) -> Vec<f64> {
     y
 }
 
+#[derive(Clone)]
 pub(crate) struct Factor {
     sinv: Vec<Vec<f64>>,
     what: Vec<Vec<f64>>,

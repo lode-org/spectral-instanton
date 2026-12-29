@@ -498,6 +498,10 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         self.inner.expect_independent_products(pairs)
     }
 
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        self.inner.energies_of_product()
+    }
+
     fn redraw_noise(&mut self, draw: u64) -> bool {
         self.inner.redraw_noise(draw)
     }

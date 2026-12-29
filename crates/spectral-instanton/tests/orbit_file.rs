@@ -287,8 +287,9 @@ fn number(frame: &ConFrame, key: &str) -> f64 {
         .expect("number")
 }
 
-/// The report of `orbit` and the frames of its orbit file, for H + CH4 at `temperature`.
-fn h_ch4_orbit(temperature: &str) -> (serde_json::Value, Vec<ConFrame>) {
+/// The report of `orbit` and the frames of its orbit file, for H + CH4 at `temperature`,
+/// where the command has to end with `exit`.
+fn h_ch4_orbit(temperature: &str, exit: i32) -> (serde_json::Value, Vec<ConFrame>) {
     let directory = temporary_directory(&format!("spectral-instanton-orbit-cbe-{temperature}"));
     let config = directory.join("cbe.toml");
     let text = h_ch4_cbe_example().replace("[300.0]", &format!("[{temperature}]"));
@@ -301,8 +302,9 @@ fn h_ch4_orbit(temperature: &str) -> (serde_json::Value, Vec<ConFrame>) {
         .arg(&path)
         .output()
         .expect("run spectral-instanton");
-    assert!(
-        output.status.success(),
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -385,7 +387,7 @@ fn largest_bend(frames: &[ConFrame]) -> f64 {
     ignore = "needs the H + CH4 surface: build with --features cbe-surface"
 )]
 fn h_ch4_cbe_orbit_file_gives_the_printed_action() {
-    let (report, frames) = h_ch4_orbit("300.0");
+    let (report, frames) = h_ch4_orbit("300.0", 0);
     let printed = report["results"][0]["components"]["action"]
         .as_f64()
         .expect("action");
@@ -403,8 +405,10 @@ fn h_ch4_cbe_orbit_file_gives_the_printed_action() {
     ignore = "needs the H + CH4 surface: build with --features cbe-surface"
 )]
 fn h_ch4_below_the_split_writes_the_bent_orbit() {
-    let (report, frames) = h_ch4_orbit("50.0");
+    // Only the integral over the bend exists here, and nothing measures its error.
+    let (report, frames) = h_ch4_orbit("50.0", 3);
     let row = &report["results"][0];
+    assert_eq!(row["status"], "uncertain");
     assert_eq!(row["formula"], "bend-integrated");
     assert_eq!(row["bend"]["gaussian"]["orbit"], "one-bent-orbit");
     let written = frames[0].header.metadata["spectral_orbit"]["action_over_hbar"]

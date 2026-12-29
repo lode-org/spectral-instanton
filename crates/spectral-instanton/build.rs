@@ -29,6 +29,10 @@ fn git_path(name: &str) -> Option<PathBuf> {
 /// Record the commit for run provenance. Without `git` or outside a
 /// checkout the value is `unknown`; the build does not fail.
 fn emit_git_sha() {
+    // `.cargo/config.toml` of the repository sets it to the path of the
+    // checkout. The files below belong to the checkout that was built last, and
+    // Cargo does not look at those of another one with the same target directory.
+    println!("cargo:rerun-if-env-changed=SPECTRAL_INSTANTON_CHECKOUT");
     let git_sha = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()

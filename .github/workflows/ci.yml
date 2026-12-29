@@ -11,6 +11,7 @@ on:
     paths:
       - "crates/spectral-instanton/**"
       - "clippy.toml"
+      - ".cargo/**"
       - ".github/workflows/ci.yml"
 
 permissions:

@@ -24,6 +24,7 @@ use std::f64::consts::PI;
 
 use rgsafemath_core::{hypot_certified, ln_certified, pow_certified, repro_sum};
 
+use super::super::noise::Signs;
 use super::{BondStates, Curve, Level, Probability, AT_A_LEVEL, FLOOR};
 
 mod moved_wall;
@@ -365,31 +366,48 @@ impl BondStates {
         self.steps = OnceCell::new();
     }
 
-    /// The same samples with `change` added to every slope, in atomic units and per mass-weighted
-    /// length.
-    pub fn with_changed_slopes(&self, change: &mut dyn FnMut() -> f64) -> Self {
-        let scale = 1.0 / (self.omega * self.omega.sqrt());
+    /// The same samples with noise of these standard deviations, on the energies of each state and
+    /// on every slope, in atomic units and per mass-weighted length.
+    pub fn with_noise(&self, energies: [f64; 2], slope: f64, signs: &mut Signs) -> Self {
+        let sizes = energies.map(|energy| {
+            [
+                energy / self.omega,
+                slope / (self.omega * self.omega.sqrt()),
+            ]
+        });
         let outward = self.turning[1].signum();
-        let mut changed = |slope: f64| slope + scale * change();
-        let curves = self.curves.each_ref().map(|curve| Curve {
-            start: curve.start,
-            step: curve.step,
-            values: curve.values.clone(),
-            slopes: curve.slopes.iter().map(|slope| changed(*slope)).collect(),
+        let mut noisy =
+            |state: usize, part: usize, value: f64| value + sizes[state][part] * signs.normal();
+        let curves = [0, 1].map(|state| {
+            let curve = &self.curves[state];
+            let values = curve.values.iter().map(|value| noisy(state, 0, *value));
+            let values = values.collect();
+            let slopes = curve.slopes.iter().map(|slope| noisy(state, 1, *slope));
+            Curve {
+                values,
+                slopes: slopes.collect(),
+                ..*curve
+            }
         });
         // The samples of the curves are among the others.
-        let common = |place: f64| -> Option<[f64; 2]> {
+        let common = |place: f64| -> Option<[[f64; 2]; 2]> {
             let at = (outward * place - curves[0].start) / curves[0].step;
             let i = at.round();
             let is_one = (at - i).abs() < 1e-6 && i >= 0.0;
-            let slope = |state: usize| Some(outward * curves[state].slopes.get(i as usize)?);
-            is_one.then(|| Some([slope(0)?, slope(1)?])).flatten()
+            let state = |state: usize| {
+                let curve: &Curve = &curves[state];
+                let slope = outward * curve.slopes.get(i as usize)?;
+                Some([*curve.values.get(i as usize)?, slope])
+            };
+            is_one.then(|| Some([state(0)?, state(1)?])).flatten()
         };
         let mut points = |points: &[Point]| -> Vec<Point> {
             let change = |point: &Point| {
-                let slopes = common(point.place)
-                    .unwrap_or_else(|| point.states.map(|[_, slope]| changed(slope)));
-                let states = [0, 1].map(|state| [point.states[state][0], slopes[state]]);
+                let states = common(point.place).unwrap_or_else(|| {
+                    [0, 1].map(|state| {
+                        [0, 1].map(|part| noisy(state, part, point.states[state][part]))
+                    })
+                });
                 Point { states, ..*point }
             };
             points.iter().map(change).collect()
@@ -1592,23 +1610,27 @@ mod tests {
         }
     }
 
-    /// The noise of a slope reaches all samples, also those behind the curves.
+    /// The noise of an energy and of a slope reaches all samples, also those behind the curves.
     #[test]
-    fn a_copy_with_other_slopes_has_other_rates() {
+    fn a_copy_with_noise_has_other_rates() {
         for outward in [1.0, -1.0] {
             let (bond, _) = bond([NONE, [0.012, 2.6, 0.01]], outward);
+            let rates = |energies: [f64; 2], slope: f64| {
+                let noisy = bond.with_noise(energies, slope, &mut Signs::new(1));
+                noisy.level_rates(0.0).unwrap()
+            };
             let levels = bond.level_rates(0.0).unwrap();
-            let same = bond.with_changed_slopes(&mut || 0.0);
-            let mut sign = 1.0;
-            let noisy = bond.with_changed_slopes(&mut || {
-                sign = -sign;
-                sign * 1e-6
-            });
-            let [same, noisy] = [same, noisy].map(|bond| bond.level_rates(0.0).unwrap());
-            for ((own, same), noisy) in levels.iter().zip(&same).zip(&noisy).skip(1) {
-                assert_eq!(own.overlap, same.overlap);
-                let change = (noisy.overlap / own.overlap - 1.0).abs();
-                assert!(change > 0.0 && change < 0.05, "{change}");
+            let same = rates([0.0; 2], 0.0);
+            for noisy in [
+                rates([0.0; 2], 1e-6),
+                rates([1e-6, 0.0], 0.0),
+                rates([0.0, 1e-6], 0.0),
+            ] {
+                for ((own, same), noisy) in levels.iter().zip(&same).zip(&noisy).skip(1) {
+                    assert_eq!(own.overlap, same.overlap);
+                    let change = (noisy.overlap / own.overlap - 1.0).abs();
+                    assert!(change > 0.0 && change < 0.05, "{change}");
+                }
             }
         }
     }

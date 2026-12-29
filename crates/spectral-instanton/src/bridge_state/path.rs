@@ -185,6 +185,14 @@ impl StepFrom {
             ),
         }
     }
+
+    /// What a row says about the rate of both steps for this second one.
+    pub fn second_note(self) -> Option<&'static str> {
+        (self == Self::Crossing).then_some(
+            "the second step from the bridge has no path, so two_step_rate_per_s has no \
+             tunnelling of it",
+        )
+    }
 }
 
 /// `ln |D|` and its gradient at a point, of the coupling with this number.
@@ -389,8 +397,8 @@ impl<S: Surface> ThreeStates<'_, S> {
             let log = log_weight(&path)? + at(hops[0]) + at(hops[1]);
             log.is_finite().then(|| {
                 let spread = spread_at(&ring, &DIRECT, &path, ring.end_of(&DIRECT, 0));
-                let mean = hops[0].to_vec();
-                (log, spread.map(|spread| Hop { mean, spread }))
+                let (mean, time) = (hops[0].to_vec(), path.times[1]);
+                (log, spread.map(|spread| Hop { mean, spread, time }))
             })
         });
         let levels = (!second)
@@ -599,7 +607,7 @@ mod tests {
         let levels = log_step_from_levels(&there, BETA).unwrap();
         // The closed form has only the error of the steepest descent over the real time.
         let exact = at_crossing([&reactant, &there, &reactant], BETA, None).unwrap();
-        let exact = exact.steps[0].unwrap();
+        let exact = exact.steps[0].unwrap().log;
         assert!(
             classical > exact + 2.0 && classical < levels,
             "{classical} {exact} {levels}"

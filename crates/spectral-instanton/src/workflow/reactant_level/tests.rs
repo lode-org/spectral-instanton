@@ -407,6 +407,15 @@ fn a_row_says_that_the_other_side_was_not_looked_at() {
 
 /// Rows at these `T/T_c` for `sech²` on a level that lies `depth/β_c` below its top.
 fn on_a_level(depth: f64, ratios: &[f64]) -> Vec<RateRecord> {
+    changed_on_a_level(depth, ratios, |_| {})
+}
+
+/// The same with a `change` of the rows before their energies are read.
+fn changed_on_a_level(
+    depth: f64,
+    ratios: &[f64],
+    change: impl FnOnce(&mut [RateRecord]),
+) -> Vec<RateRecord> {
     const CROSSOVER: f64 = 300.0;
     let config: WorkflowConfig = toml::from_str(
         "temperatures = [300.0]\nuniform = true\n[system]\nname = \"level\"\n[pes]\n\
@@ -442,6 +451,7 @@ fn on_a_level(depth: f64, ratios: &[f64]) -> Vec<RateRecord> {
         &mut report,
         &mut monitor,
     );
+    change(&mut report.results);
     let quantum = super::super::KB_DEFAULT * CROSSOVER;
     let level = Level::of_reactants(system.e_ts - depth * quantum, 0.0);
     cut(&config, &mut barrier, &system, level, &mut report, monitor);
@@ -477,4 +487,26 @@ fn the_energies_below_the_level_go_on_both_sides_of_the_crossover() {
             "{ratio}: {bars:?}"
         );
     }
+}
+
+#[test]
+fn a_row_without_a_crossover_leaves_the_next_ones_theirs() {
+    let rows = changed_on_a_level(8.0, &[0.9, 1.01], |rows| rows[0].uniform = None);
+    let [lost, next] = [0, 1].map(|i: usize| rows[i].reactant_level.as_ref().expect("a level"));
+    assert_eq!(lost.shift, None);
+    let reason = lost.refusal.as_deref().expect("a reason");
+    assert!(reason.contains("no crossover temperature"), "{reason}");
+    assert!(next.shift.is_some_and(|shift| shift < -0.1), "{next:?}");
+}
+
+#[test]
+fn a_bend_counts_before_it_is_integrated() {
+    let close = |formula: Formula, mean: f64| {
+        let mut row = row(0.2);
+        row.recommended.as_mut().expect("rate").formula = formula;
+        Behind::of(&row, false).may_be_close([mean, 1.0])
+    };
+    assert!(close(Formula::Uniform, 3.9) && !close(Formula::Uniform, 4.5));
+    let bent = Formula::UniformBendIntegrated;
+    assert!(close(bent, 4.5) && !close(bent, 5.1));
 }

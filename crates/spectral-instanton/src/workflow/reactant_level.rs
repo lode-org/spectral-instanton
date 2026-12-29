@@ -276,14 +276,13 @@ pub(super) fn cut<P: Pes>(
         };
         let kelvin = super::effective_temperature(config, row.temperature_k);
         let at = Behind::of(row, level.bound);
-        let energies = match known(level, kelvin) {
+        let beta_c = known(level, kelvin).and_then(|()| at.beta_c(kelvin));
+        let energies = match beta_c {
             Err(reason) => Err(reason),
-            Ok(()) => {
+            Ok(beta_c) => {
                 let (close, calls) = counted(pes, &mut monitor, |pes| {
                     let saddle = saddle.get_or_insert_with(|| {
-                        at.beta_c(kelvin)
-                            .and_then(|beta_c| against(pes, system, level, beta_c))
-                            .map_err(|error| error.to_string())
+                        against(pes, system, level, beta_c).map_err(|error| error.to_string())
                     });
                     let (threshold, _) = saddle
                         .as_ref()
@@ -380,6 +379,10 @@ const HANDS_OVER: [f64; 2] = [
     CrossoverFamily::OWN_ORBIT_FROM,
 ];
 
+/// Spreads by which the integral over a bend can lower the mean energy. It was up to 0.8
+/// for the soft bend of NH3+ + H2.
+const BEND_LOWERS: f64 = 1.0;
+
 /// What the energies of the recommended rate of a row can come from.
 struct Behind {
     /// `β/β_c`.
@@ -415,10 +418,10 @@ impl Behind {
         }
     }
 
-    fn beta_c(&self, kelvin: f64) -> Result<f64, SiError> {
+    fn beta_c(&self, kelvin: f64) -> Result<f64, String> {
         let ratio = (self.own.as_ref().map(|own| own.ratio))
             .or(self.ratio)
-            .ok_or_else(|| SiError::runtime("the row has no crossover"))?;
+            .ok_or("no orbit and no crossover temperature is known for this temperature")?;
         Ok(1.0 / (super::KB_DEFAULT * kelvin * ratio))
     }
 
@@ -446,8 +449,18 @@ impl Behind {
             return Ok(false);
         };
         let (source, _) = families.source(config, pes, system, row, ratio)?;
-        let [mean, spread] = threshold.of_source(&source, ratio)?;
-        Ok(mean < (UNTOUCHED + 1.0) * spread)
+        Ok(self.may_be_close(threshold.of_source(&source, ratio)?))
+    }
+
+    /// Whether the energies of the rate can come close to the level, from the mean and
+    /// the spread without the integral over the bend.
+    fn may_be_close(&self, [mean, spread]: [f64; 2]) -> bool {
+        let of_bend = if self.uniform == Ok(true) {
+            BEND_LOWERS
+        } else {
+            0.0
+        };
+        mean < (UNTOUCHED + 1.0 + of_bend) * spread
     }
 
     /// The energies of the rate, or what is known of them and why it keeps them all.
@@ -512,8 +525,7 @@ impl Behind {
             ));
         }
         let plain = threshold.of_source(&source, ratio).ok();
-        let is_close = plain.is_none_or(|[mean, spread]| mean < (UNTOUCHED + 1.0) * spread);
-        if over_bend && is_close {
+        if over_bend && plain.is_none_or(|energies| self.may_be_close(energies)) {
             source = families
                 .over_bend(pes, system, row, source)
                 .map_err(|error| (plain, error.to_string()))?;
@@ -674,7 +686,8 @@ fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2
     }
     let warm = plain.is_some_and(|[mean, spread]| spread > 0.0 && mean >= UNTOUCHED * spread);
     let from_path = summary.from_path;
-    let ratio = row.uniform.as_ref().map(|own| own.temperature_ratio);
+    let ratio = (row.uniform.as_ref().map(|own| own.temperature_ratio))
+        .or_else(|| orbit_of(row).0.map(|own| 1.0 / own.ratio));
     let nothing_known = plain.is_none() && ratio.is_some_and(|ratio| ratio >= WARM);
     if warm || nothing_known || ratio.is_none() {
         return;

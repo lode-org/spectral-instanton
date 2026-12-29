@@ -137,6 +137,7 @@ The error of the difference step is systematic: it moves every orbit and every b
 top at once, and every row has them with weights of its own. So the integral is taken
 again with \(\Gamma\) of the shorter step alone in all of them, and the bar of a row has
 the change of its own \(\ln\kappa\).
+At a barrier top the frequency changes with the step as well as the sum over the ring.
 
 *At \(T_c\)* the poles of the last two terms cancel. This is used to read
 \(W''(0)\), \(h'(0)\) and \(g(0)\) from the poles of \(\Gamma_\mathrm{top}\), and

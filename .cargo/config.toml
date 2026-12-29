@@ -1,0 +1,5 @@
+# Cargo sees no difference between two checkouts that share a target directory:
+# it calls the build of one of them up to date for the other. `build.rs` of
+# spectral-instanton watches this path, so each checkout is built for itself.
+[env]
+SPECTRAL_INSTANTON_CHECKOUT = { value = ".", relative = true, force = true }

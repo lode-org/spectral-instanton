@@ -667,6 +667,21 @@ impl LobattoGoldenRate {
             BranchPart::Unknown => None,
         }
     }
+
+    /// The rate of the same path when the energy of the product is lower by `shift`.
+    ///
+    /// The path is stationary only with the higher product. The integral over the real time has
+    /// the same value on every line `beta - tau + i t`, so its leading order can be taken here too.
+    pub(crate) fn with_lower_product(mut self, shift: f64) -> Self {
+        let gain = shift * (self.orbit.period - self.orbit.tau());
+        self.orbit.action -= gain;
+        let gain = gain / self.orbit.hbar;
+        self.log_rate += gain;
+        self.log_rate_times_zr += gain;
+        self.rate = self.log_rate.exp();
+        self.rate_times_zr = self.log_rate_times_zr.exp();
+        self
+    }
 }
 
 fn trace_label(variable: &str, label: &'static str) -> Option<&'static str> {

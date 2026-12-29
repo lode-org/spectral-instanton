@@ -85,6 +85,9 @@ use onset::Onset;
 /// Refusal of a path that is so nearly straight that rounding decides on its
 /// rotations.
 const DEPENDENT_GENERATORS: &str = "the orbit's rigid generators are not independent";
+/// Refusal of an orbit that is straight beside a bent saddle, or the reverse.
+pub(crate) const OTHER_ROTORS: &str =
+    "the orbit and transition state do not have the same rotor rank";
 
 /// The physical system: masses, the saddle, and the external frame.
 ///
@@ -1641,9 +1644,7 @@ fn rotational_piece(
         return Err(SiError::SingularInertia);
     }
     if kind != transition.kind {
-        return Err(SiError::runtime(
-            "the orbit and transition state do not have the same rotor rank",
-        ));
+        return Err(SiError::runtime(OTHER_ROTORS));
     }
     let averaged = rotor_model_from_inertia(average, average_bar, kind)?;
     let reference = 0.5 * (averaged.log_inertia - transition.log_inertia);
@@ -12383,8 +12384,10 @@ fn finish<P: Pes>(pes: &mut P, params: FinishParams<'_, '_>) -> Result<ColdRate,
 /// Whether the expanded form of the determinant can do better than `removed`.
 ///
 /// Both forms are of one matrix and sample the same curvature, so noise of the
-/// products is the same in them. The expanded one lowers only rounding. Where the
-/// time steps set the bar it gives nothing, and products from differences of
+/// products is the same in them. The expanded one lowers only rounding, so it is
+/// asked for where [`step_estimate`](sector_det::SectorDet::step_estimate) leaves
+/// more than half of the bar to it. Where the time steps set the bar it gives
+/// nothing, and products from differences of
 /// forces have another error along its columns. It asks for further levels,
 /// though, and at the `strict` tolerance those can still certify beside noise.
 fn expanded_may_help(
@@ -12393,7 +12396,7 @@ fn expanded_may_help(
     strict: bool,
 ) -> bool {
     match removed {
-        Ok(det) => det.bar - det.noise > tol.max(2.0 * det.continuum_estimate),
+        Ok(det) => det.bar - det.noise > tol.max(2.0 * det.step_estimate),
         Err(SiError::Sector(SectorRefusal::CurvatureUnresolved { .. })) => false,
         Err(error) => strict || !error.is_product_noise(),
     }
@@ -30911,6 +30914,7 @@ pub(crate) mod tests {
             raw,
             bar,
             continuum_estimate: 0.0,
+            step_estimate: 0.0,
             noise: 0.0,
             products: 3,
             levels: 2,
@@ -30958,6 +30962,32 @@ pub(crate) mod tests {
             Some(3.0)
         );
         assert!(better_determinant(refused(), refused()).is_err());
+    }
+
+    #[test]
+    fn rounding_asks_for_the_expanded_form_and_the_time_steps_do_not() {
+        let det = |bar: f64, step_estimate: f64| {
+            Ok(sector_det::SectorDet {
+                raw: 1.0,
+                bar,
+                // The rounding in the newest gap makes this as large as the bar.
+                continuum_estimate: bar,
+                step_estimate,
+                noise: 0.0,
+                products: 3,
+                levels: 13,
+                coarse_steps: 56,
+                dirichlet_cond: None,
+                neumann_cond: None,
+                product_change: None,
+                reflection_error: 0.0,
+                kink_schur_abs: None,
+            })
+        };
+        assert!(expanded_may_help(&det(8.0e-5, 0.0), 5.0e-5, false));
+        assert!(expanded_may_help(&det(8.0e-5, 3.9e-5), 5.0e-5, false));
+        assert!(!expanded_may_help(&det(8.0e-5, 4.1e-5), 5.0e-5, false));
+        assert!(!expanded_may_help(&det(4.0e-5, 0.0), 5.0e-5, false));
     }
 
     #[test]

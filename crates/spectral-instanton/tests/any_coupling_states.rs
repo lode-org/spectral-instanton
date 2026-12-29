@@ -608,7 +608,9 @@ fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bar
         let error = number(row, "log10_error");
         let distance = (number(row, "log10_reduced_rate") - exact).abs();
         assert!(distance < error && error < 0.4, "{exact}: {row}");
-        assert!(distance < 0.1, "{exact}: {row}");
+        // Up to 1.2 times the inverse crossover temperature the rate goes over to that of
+        // the own orbit at 1.22, which lies farther below the exact ones than the shared orbits.
+        assert!(distance < 0.11, "{exact}: {row}");
     }
 }
 

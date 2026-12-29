@@ -335,12 +335,11 @@ fn a_first_step_next_to_a_crossing_where_the_reactant_bends_down_is_known() {
     }
 }
 
-/// A long molecule of two atoms with quadratic surfaces along its bond, at its minimum and at the
-/// crossing of the outer states.
-#[test]
-fn a_molecule_from_files_has_the_exact_rate_inside_its_error() {
-    let folder = folder("files");
-    let (length, stretch) = (400.0, 0.5);
+/// A molecule of two atoms of this length with quadratic surfaces along its bond, at its minimum
+/// and at the crossing of the outer states. The bridge has this energy there, and the product this
+/// slope.
+fn two_atoms(name: &str, length: f64, bridge: f64, product: f64) -> Value {
+    let folder = folder(name);
     let point = |bond: f64, energy: f64, slope: f64, curvature: f64| {
         let mut hessian = vec![0.0; 36];
         for (axis, value) in [(0, curvature), (1, slope / bond), (2, slope / bond)] {
@@ -356,12 +355,12 @@ fn a_molecule_from_files_has_the_exact_rate_inside_its_error() {
             "hessian_hartree_bohr2": hessian,
         })
     };
-    let top = length + stretch;
+    let top = length + 0.5;
     for (file, value) in [
         ("minimum", point(length, 0.0, 0.0, 0.22)),
         ("reactant", point(top, 0.0275, 0.11, 0.22)),
-        ("bridge", point(top, 0.0525, 0.03, 0.26)),
-        ("product", point(top, 0.0275, -0.06, 0.0)),
+        ("bridge", point(top, bridge, 0.03, 0.26)),
+        ("product", point(top, 0.0275, product, 0.0)),
     ] {
         std::fs::write(folder.join(format!("{file}.json")), value.to_string()).unwrap();
     }
@@ -373,8 +372,38 @@ fn a_molecule_from_files_has_the_exact_rate_inside_its_error() {
          reactant = \"reactant.json\"\nproduct = \"product.json\"\n\
          [model.bridge]\nfile = \"bridge.json\"\n";
     std::fs::write(&config, text).unwrap();
-    let report = report(&golden_rule(&config, &[]));
-    let row = &report["results"][0];
+    report(&golden_rule(&config, &[]))["results"][0].clone()
+}
+
+#[test]
+fn a_molecule_from_files_has_the_exact_rate_inside_its_error() {
+    let row = two_atoms("files", 400.0, 0.0525, -0.06);
     assert_eq!(row["status"], "ok", "{row:#}");
-    assert_holds(row, 1.210_815e-2);
+    assert_holds(&row, 1.210_815e-2);
+}
+
+#[test]
+fn an_inverted_second_step_of_a_molecule_has_a_rate_only_with_a_path() {
+    // The product falls the same way as the bridge at their crossing. The exact rate of the second
+    // step is from the trace over both curves on a grid, continued to a negative time.
+    let row = two_atoms("inverted", 400.0, 0.0275, 0.06);
+    let two = number(&row, "two_step_rate_per_s");
+    assert!((two / 6.666 - 1.0).abs() < 0.01, "{row:#}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("two_step_rate_per_s is an upper limit too"),
+        "{warning}"
+    );
+
+    // With the bridge higher up these two never meet.
+    let row = two_atoms("apart", 400.0, 0.035, 0.06);
+    assert!(row["two_step_rate_per_s"].is_null(), "{row:#}");
+    assert!(number(&row, "first_step_rate_per_s") > 0.0);
+    let warning = row["warning"].as_str().unwrap();
+    for text in [
+        "second step from the bridge is not known",
+        "rate_per_s has the first step",
+    ] {
+        assert!(warning.contains(text), "{warning}");
+    }
 }

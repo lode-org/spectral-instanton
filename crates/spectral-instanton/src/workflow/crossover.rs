@@ -1160,7 +1160,7 @@ fn forget_bar(row: &mut RateRecord) {
 }
 
 /// How far the integral over the bend has moved the recommended rate.
-fn straightening_shift(row: &RateRecord) -> Option<f64> {
+pub(super) fn straightening_shift(row: &RateRecord) -> Option<f64> {
     let bend = row.straightening.as_ref()?;
     let best = row.recommended.as_ref();
     let moved = best.is_some_and(|best| {
@@ -1176,8 +1176,13 @@ fn straightening_shift(row: &RateRecord) -> Option<f64> {
 const LEFT_IN_THE_BAR: f64 = 0.5;
 
 /// The shift by a bend from which the recommended rate of the row moves, where the
-/// orbit has the shape of its saddle. `None` where no shift moves it.
+/// orbit has the shape of its saddle. `None` where no shift moves it. A row
+/// with the integral over a whole soft mode has that one in its place, and
+/// [`or_integrated`] uses it, so no rate has both.
 pub(super) fn shift_that_moves(row: &RateRecord) -> Option<f64> {
+    if over_soft_mode(row).is_some() {
+        return None;
+    }
     let best = (row.recommended.as_ref()).filter(|best| best.formula == Formula::Plain)?;
     best.bar?;
     Some(LEFT_IN_THE_BAR * allowed(Some(best)))
@@ -1724,7 +1729,7 @@ pub(super) mod tests {
         row
     }
 
-    fn best(formula: Formula, ln_kappa: f64) -> Recommendation {
+    pub(in crate::workflow) fn best(formula: Formula, ln_kappa: f64) -> Recommendation {
         Recommendation {
             formula,
             ln_kappa,
@@ -2079,6 +2084,12 @@ pub(super) mod tests {
             (uniform.formula, uniform.ln_kappa, uniform.bar),
             (Formula::Uniform, 2.0, Some(0.1))
         );
+
+        let mut integrated = row(2.0, 1.0);
+        integrated.recommended = Some(best(Formula::Plain, 2.0));
+        assert_eq!(shift_that_moves(&integrated), None);
+        integrated.bend = None;
+        assert_eq!(shift_that_moves(&integrated), Some(0.05));
 
         let (refused, warning) = settled(best(Formula::Plain, 2.0), None);
         assert_eq!((refused.formula, refused.ln_kappa), (Formula::Plain, 2.0));

@@ -872,6 +872,7 @@ pub(super) fn finish(
     reactants: &mut impl FnMut(f64) -> Reactants,
 ) {
     let base = Base::of(row);
+    let straightens = crossover::straightening_shift(row);
     let Some(summary) = &mut row.anharmonic else {
         return;
     };
@@ -974,7 +975,13 @@ pub(super) fn finish(
     summary.bar.numerical = Some(numerical);
     summary.bar.next_order = Some(next_order);
     summary.bar.resummation = Some(resummation);
-    summary.warning = if mode.abs() > LARGEST_PART && integrated_through {
+    summary.warning = if let Some(shift) = straightens {
+        Some(format!(
+            "a bend of the orbit is soft, because the orbit is near the temperature where it \
+             straightens. The integral over the bend moves the recommended rate by {shift:+.2}, and \
+             this correction has the bend to first order only"
+        ))
+    } else if mode.abs() > LARGEST_PART && integrated_through {
         Some(format!(
             "next to the crossover the integral over the energy takes the integrated mode to first \
              order too, and there it gives {mode:+.2}, above the size limit {LARGEST_PART}"
@@ -1252,6 +1259,40 @@ mod tests {
             assert!((found.0 - correction).abs() < 1e-15, "{found:?}");
             assert!((found.1 - bar).abs() < 1e-15, "{found:?}");
         }
+    }
+
+    /// The correction has the bend to first order, and the recommended rate has the
+    /// integral over it.
+    #[test]
+    fn a_bend_that_moves_the_recommended_rate_leaves_no_corrected_one() {
+        let finished = |formula| {
+            let mut row = crossover::tests::row(1.0, 0.8);
+            row.bend = None;
+            row.straightening = Some(crate::workflow::StraighteningSummary {
+                same_shape: true,
+                shift: Some(-0.2),
+                ..Default::default()
+            });
+            row.recommended = Some(crossover::tests::best(formula, 0.8));
+            row.anharmonic = Some(AnharmonicSummary {
+                parts: Parts {
+                    orbit: Some(PathSum {
+                        gamma: 0.1,
+                        ..PathSum::default()
+                    }),
+                    ..Parts::default()
+                },
+                ..AnharmonicSummary::default()
+            });
+            finish(&mut row, 1.0, &mut |_| Ok(Vec::new()));
+            row.anharmonic.expect("correction")
+        };
+        let moved = finished(Formula::BendIntegrated);
+        assert_eq!((moved.formula_ln_kappa, moved.ln_kappa), (Some(1.0), None));
+        let warning = moved.warning.expect("the bend is soft");
+        assert!(warning.contains("by -0.20"), "{warning}");
+        let held = finished(Formula::Plain);
+        assert_eq!((held.ln_kappa, held.warning), (Some(1.1), None));
     }
 
     /// The barrier `y/(1+y) V∞ + 4 V0 y/(1+y)²` with the given `V1/kTc` and

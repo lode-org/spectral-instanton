@@ -3106,7 +3106,8 @@ fn run_rows<P: Pes>(
         let undecided =
             integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
         straight.push(orbit.clone().filter(|_| undecided));
-        let asks = own_rotor && !failed && record.refusal.is_none();
+        // The integral over a rotation has an orbit of its own.
+        let asks = config.internal_rotation.is_none() && !failed && record.refusal.is_none();
         let mut soft = None;
         if let Some(Orbit {
             coeff,
@@ -3114,11 +3115,13 @@ fn run_rows<P: Pes>(
             map,
         }) = orbit.as_ref().filter(|_| asks)
         {
-            // A failure of this test is one of the shift too, which then says why.
-            let mut same_shape = !crate::cold::leave::may_have_another_shape(
-                pes, &system, beta, coeff, *k_count, *map,
-            )
-            .unwrap_or(true);
+            // A failure of this test is one of the shift too, which then says why. An
+            // orbit that had to have the rotations of its saddle has its shape.
+            let mut same_shape = !own_rotor
+                || !crate::cold::leave::may_have_another_shape(
+                    pes, &system, beta, coeff, *k_count, *map,
+                )
+                .unwrap_or(true);
             if !same_shape {
                 let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                     crate::cold::leave::straightening_shift(
@@ -3146,8 +3149,7 @@ fn run_rows<P: Pes>(
                 previous = monitor(pes);
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }
-            // The correction has the bend in it where one count of rotations is right.
-            if same_shape && config.anharmonic.is_none() {
+            if same_shape {
                 let masses = &geometry.masses_au;
                 if crate::cold::leave::is_near_a_line(masses, beta, coeff, *k_count, *map)
                     .unwrap_or(false)

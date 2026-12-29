@@ -48,6 +48,7 @@ use crate::orbit_hessians::{self, LastOrbit, Missed};
 use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
+use crate::sector_det::{self, SectorOptions};
 
 /// Points at first. The even points of a level are the level before.
 const FIRST_POINTS: usize = 9;
@@ -207,7 +208,20 @@ fn converged<P: Pes>(
     let session = RefCell::new(Session::new(&mut surface, system.masses));
     let refused = match on_points(&session, system, beta, options, start, &mut observe) {
         Err(error) if session.borrow().has_orbit() => error,
-        found => return found,
+        Err(error) => return Err(error),
+        Ok(found) => {
+            // The bar has room for the scatter of products with different steps, too. One step
+            // leaves less, and the direct determinant finds the products that need it.
+            let quiet = SectorOptions {
+                noisy_forces: found.rate.force_noise.is_some(),
+                ..Default::default()
+            };
+            let limit = quiet.noise_limit();
+            match sector_det::within_noise_limit(found.rate.det_levels, found.noise, limit) {
+                Err(error) => error,
+                Ok(()) => return Ok(found),
+            }
+        }
     };
     // Products with different steps scatter in the Hessians, and would in the
     // direct determinant. The row starts again when the step became shorter.
@@ -1342,6 +1356,15 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
 
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         self.0.borrow_mut().surface.check_orbit(at)
+    }
+
+    /// Only for the direct determinant. The caller asks for the one from the fit.
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        let session = &mut *self.0.borrow_mut();
+        if !session.asks_directly() {
+            return Ok(false);
+        }
+        session.surface.shorten_a_mixed_step()
     }
 
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {

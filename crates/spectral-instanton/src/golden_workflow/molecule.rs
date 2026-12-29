@@ -2456,9 +2456,9 @@ impl Molecule {
                     flux.take_noise_out(along, harmonic)
                 });
                 let minimum = self.deviation_at_energy(*above, rotation, flux.at.beta)?;
-                let noise = along
-                    .zip(minimum)
-                    .map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum]));
+                let noise = along.zip(minimum).map(|(along, minimum)| {
+                    bar_from_samples(DIRECTIONS, &[flux.at.noise(along), minimum])
+                });
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
                 let mut solved = Solved {
@@ -2484,7 +2484,7 @@ impl Molecule {
                 };
                 // The overlap has no Hessians along a path. The noise of the forces there moves it
                 // far less than that of the zero-point energy.
-                let of_minimum = minimum.map(|minimum| noise_bar(&[minimum]));
+                let of_minimum = minimum.map(|minimum| bar_from_samples(DIRECTIONS, &[minimum]));
                 if self.modes() == 1 && of_bond.is_none() {
                     // Noise that was not measured is infinite. The value stays the best one.
                     let loose = at_minimum + left + of_minimum.unwrap_or(0.0);
@@ -2730,7 +2730,8 @@ impl Molecule {
                 change(&changed, energy)
             });
             let of_slopes = deviation_of(Ok(changes.collect()), 1.0);
-            blue_norm2(&[shifted(noise_bar(&[deviation])), noise_bar(&[of_slopes])])
+            let of_minimum = shifted(bar_from_samples(DIRECTIONS, &[deviation]));
+            blue_norm2(&[of_minimum, noise_bar(&[of_slopes])])
         });
         let place = shifted(minimum) + shifted(self.zero_point_noise());
         Some(Ok(RowOfABond {

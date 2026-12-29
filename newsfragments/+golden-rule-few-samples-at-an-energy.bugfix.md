@@ -1,0 +1,1 @@
+With noise in the forces of an engine, the `noise_bar` of a `golden-rule` row at a fixed energy is now 4.28 standard deviations in place of three. The standard deviation comes from eight samples only, and is by chance too small for some engines. `ln_error` grows by the same amount. The rates do not change.

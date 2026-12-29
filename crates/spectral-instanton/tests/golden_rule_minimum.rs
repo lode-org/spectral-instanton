@@ -297,7 +297,7 @@ fn the_error_holds_the_noise_of_the_forces() {
         let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {
             (found.iter().map(|row| values(row).powi(2)).sum::<f64>() / seeds as f64).sqrt()
         };
-        // The bar is three times the standard deviation.
+        // The bar is 4.28 times the standard deviation, which comes from few samples.
         let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
         assert!((1.5..8.0).contains(&ratio), "{kind} {noise:e}: {ratio}");
     }

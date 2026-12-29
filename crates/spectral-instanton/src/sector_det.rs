@@ -1143,6 +1143,10 @@ struct Propagator<'p, 'a, X, P> {
     missing: usize,
     options: SectorOptions,
     quarter_reflection: Option<&'p [f64]>,
+    /// The corner at which the legs meet.
+    corner: Option<&'p Corner>,
+    /// [`Corner::error`] of it.
+    beside: f64,
     /// [`Pes::generation`] the stored columns were built at.
     generation: u64,
     /// Restarts allowed after a generation change inside one column build.
@@ -1399,6 +1403,20 @@ impl CurvatureRecord {
             self.nodes = None;
         } else if let Some(stretch) = nodes.last_mut() {
             stretch.values.push(omega);
+        }
+    }
+
+    /// Moves the curvature at the last node of a leg by `shift`.
+    fn move_the_end(&mut self, last: &Stretch, shift: &[f64]) {
+        if last.clear[1] > 0.0 || shift.is_empty() {
+            return;
+        }
+        for (total, value) in self.sum.iter_mut().zip(shift) {
+            *total += 0.5 * last.h.abs() * value;
+        }
+        let nodes = self.nodes.as_mut().and_then(|nodes| nodes.last_mut());
+        if let Some(end) = nodes.and_then(|stretch| stretch.values.last_mut()) {
+            end.iter_mut().zip(shift).for_each(|(end, s)| *end += s);
         }
     }
 
@@ -2236,6 +2254,8 @@ where
         missing: 0,
         options,
         quarter_reflection,
+        corner: None,
+        beside: 0.0,
         generation,
         restart_limit: options.curvature.generation_restarts,
         column_slots: slots,
@@ -3014,6 +3034,15 @@ where
             (y, p, grown) =
                 self.run_stormer(*stretch, y, p, [zero, dirichlet], (&mut r_inv, &mut r_log))?;
             log_det += grown;
+        }
+        if let (Some(corner), Some(last)) = (self.corner, leg.last()) {
+            let beside = &corner.beside[usize::from(last.h < 0.0)];
+            if beside.pass(last, &mut y, &mut p) {
+                log_det += orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
+                if let Some(record) = self.record.as_mut().filter(|_| !dirichlet) {
+                    record.move_the_end(last, &beside.node);
+                }
+            }
         }
         Ok((y, p, log_det, r_inv, r_log))
     }
@@ -8308,7 +8337,7 @@ where
         let sums = NodeSumErrors {
             defects,
             jumps,
-            placed: table.jumps.iter().map(|jump| jump.error).sum(),
+            placed: self.beside + table.jumps.iter().map(|jump| jump.error).sum::<f64>(),
         };
         let room = if self.options.noisy_forces {
             NOISY_SCATTER_ROOM
@@ -8553,12 +8582,13 @@ pub(crate) fn sector_ratio_at_corner<X, P>(
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
+    corner: &Corner,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner(corner))
 }
 
 /// Panels of the corner search per panel of the coarse mesh. `ω h ≤ 1/8` there,
@@ -8582,7 +8612,7 @@ pub(crate) fn curvature_corner<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
     options: SectorOptions,
-) -> Result<Option<f64>, SiError>
+) -> Result<Option<Corner>, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
@@ -8641,7 +8671,8 @@ where
         }
         // Right less left: the value and the slope of the cubics at `corner`.
         let (mut value, mut slope) = (vec![], vec![]);
-        for side in [1.0, -1.0] {
+        let mut sides = [1.0, -1.0].map(|_| Vec::with_capacity(SAMPLES.len()));
+        for (side, samples) in [1.0, -1.0].into_iter().zip(&mut sides) {
             for (k, at) in SAMPLES.iter().enumerate() {
                 let others = || SAMPLES.iter().enumerate().filter(move |(j, _)| *j != k);
                 let weight: f64 = others().map(|(_, b)| b / (b - at)).product();
@@ -8653,6 +8684,7 @@ where
                     value[i] += side * weight * w;
                     slope[i] += rate * w / width;
                 }
+                samples.push(sample);
             }
         }
         let jump = crate::bend::dot(&slope, &slope);
@@ -8663,18 +8695,228 @@ where
         if shift.abs() > width {
             return Ok(None);
         }
+        let from = corner;
         corner += shift;
         // The first windows are as wide as the orbit's own changes and may
         // not show the jump yet.
         let jump = jump.sqrt();
         let steady = before.is_some_and(|before| 0.5 * before <= jump && jump <= 2.0 * before);
-        if steady && shift.abs() <= CORNER_SHIFT * half / coarse {
-            return Ok(Some(corner));
+        let close = CORNER_SHIFT * half / coarse;
+        if steady && shift.abs() <= close {
+            let [after, before] = sides;
+            let least = jump * close * close;
+            let mut beside = |side: f64, samples: Vec<Vec<f64>>| {
+                let line = |tau: f64| {
+                    let at = side * (tau - from) / width;
+                    let mut value = vec![0.0; samples[0].len()];
+                    for (k, (own, sample)) in SAMPLES.iter().zip(&samples).enumerate() {
+                        let others = SAMPLES.iter().enumerate().filter(|(j, _)| *j != k);
+                        let weight: f64 = others.map(|(_, b)| (b - at) / (b - own)).product();
+                        value
+                            .iter_mut()
+                            .zip(sample)
+                            .for_each(|(v, w)| *v += weight * w);
+                    }
+                    value
+                };
+                let end = from + side * width;
+                Beside::read(corner, end, close, least, |tau| {
+                    Ok(difference(&curvature(tau)?, &line(tau)))
+                })
+            };
+            let beside = [beside(-1.0, before)?, beside(1.0, after)?];
+            return Ok(Some(Corner { at: corner, beside }));
         }
         before = Some(jump);
         width *= 0.25;
     }
     Ok(None)
+}
+
+/// A time at which the slope of the propagated curvature jumps.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Corner {
+    pub at: f64,
+    /// What the curvature has between the corner and the samples that its place
+    /// comes from, beyond their continuation, before it and after it.
+    beside: [Beside; 2],
+}
+
+/// Two corners that lie close together count as one, at the time where the
+/// curvatures outside the pair meet. That time lies outside the pair if the two
+/// slopes nearly cancel. The curvature then runs along neither side there, over
+/// a distance that is shorter than any step, and every level misses it by the
+/// same amount.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Beside {
+    /// Integral of what the curvature has beyond the continuation, and the same
+    /// with the time from the corner. Empty where there is nothing.
+    area: Vec<f64>,
+    moment: Vec<f64>,
+    /// Continuation less curvature at the corner.
+    node: Vec<f64>,
+    /// The part of the area that is not known, and that times the square of the
+    /// time from the corner.
+    unknown: f64,
+    second: f64,
+}
+
+/// Each interval between a corner and the samples beside it is this many times
+/// shorter than the next one. What the curvature has beyond the continuation
+/// begins at the corner, so one of the times lies in it.
+const BESIDE_RATIO: f64 = 0.25;
+/// Most readings on one side of a corner.
+const BESIDE_READINGS: usize = 40;
+/// The part of the area that may stay unknown.
+const BESIDE_SHARE: f64 = 1e-3;
+
+impl Beside {
+    /// Reads what the curvature has beyond its continuation between the `corner`
+    /// and `end`. An area below `least` is left out.
+    fn read(
+        corner: f64,
+        end: f64,
+        close: f64,
+        least: f64,
+        mut beyond: impl FnMut(f64) -> Result<Vec<f64>, SiError>,
+    ) -> Result<Self, SiError> {
+        /// Two readings next to each other. A line between them is off by at
+        /// most `unknown` in the area.
+        struct Piece {
+            ends: [(f64, Vec<f64>); 2],
+            unknown: f64,
+        }
+        let mut reach = end - corner;
+        let mut points = vec![(reach, beyond(end)?)];
+        while reach.abs() > close && points.len() < BESIDE_READINGS {
+            reach *= BESIDE_RATIO;
+            points.push((reach, beyond(corner + reach)?));
+        }
+        points.push((0.0, beyond(corner)?));
+        let mut readings = points.len();
+        let mut pieces: Vec<Piece> = Vec::new();
+        for pair in points.windows(2) {
+            let length = (pair[0].0 - pair[1].0).abs();
+            pieces.push(Piece {
+                unknown: length * norm(&pair[0].1).max(norm(&pair[1].1)),
+                ends: [pair[0].clone(), pair[1].clone()],
+            });
+        }
+        let known = |pieces: &[Piece]| {
+            let mut area = vec![0.0; points[0].1.len()];
+            let (mut moment, mut second) = (area.clone(), 0.0);
+            for Piece { ends, .. } in pieces {
+                let [(a, left), (b, right)] = ends;
+                let length = (a - b).abs();
+                second += length * (a * a * norm(left) + b * b * norm(right)) / 2.0;
+                for (i, (l, r)) in left.iter().zip(right).enumerate() {
+                    area[i] += length * (l + r) / 2.0;
+                    moment[i] += length * (l * (2.0 * a + b) + r * (a + 2.0 * b)) / 6.0;
+                }
+            }
+            (area, moment, second)
+        };
+        loop {
+            let (area, moment, second) = known(&pieces);
+            let unknown: f64 = pieces.iter().map(|piece| piece.unknown).sum();
+            if norm(&area) + unknown <= least {
+                return Ok(Self::default());
+            }
+            let enough = unknown <= least.max(BESIDE_SHARE * norm(&area));
+            if enough || readings >= BESIDE_READINGS {
+                let node = points[points.len() - 1].1.iter().map(|g| -g).collect();
+                return Ok(Self {
+                    area,
+                    moment,
+                    node,
+                    unknown,
+                    second,
+                });
+            }
+            let widest = (0..pieces.len())
+                .max_by(|a, b| pieces[*a].unknown.total_cmp(&pieces[*b].unknown))
+                .unwrap_or(0);
+            let Piece {
+                ends: [left, right],
+                ..
+            } = pieces.swap_remove(widest);
+            let middle = 0.5 * (left.0 + right.0);
+            let value = beyond(corner + middle)?;
+            readings += 1;
+            let off: Vec<f64> = (0..value.len())
+                .map(|i| value[i] - 0.5 * (left.1[i] + right.1[i]))
+                .collect();
+            // A line with one bend is off by at most this on the two halves.
+            let unknown = 0.25 * (left.0 - right.0).abs() * norm(&off);
+            for ends in [[left, (middle, value.clone())], [(middle, value), right]] {
+                pieces.push(Piece { ends, unknown });
+            }
+        }
+    }
+
+    /// Takes a leg that ends at the corner through the area, which lies within
+    /// its last step. `false` if there is none.
+    fn pass(&self, last: &Stretch, y: &mut [Vec<TwoFloat>], p: &mut [Vec<TwoFloat>]) -> bool {
+        if self.area.is_empty() {
+            return false;
+        }
+        // The node stands for half a step of the continuation. Where it is
+        // continued from beside the corner, it does so already.
+        let share = if last.clear[1] > 0.0 {
+            0.0
+        } else {
+            0.5 * last.h.abs()
+        };
+        let way = last.h.signum();
+        let dim = y.len();
+        for (y, p) in y.iter_mut().zip(p) {
+            let (from_y, from_p) = (y.clone(), p.clone());
+            for i in 0..dim {
+                for j in 0..dim {
+                    let at = i * dim + j;
+                    let area = TwoFloat::from(way * (self.area[at] + share * self.node[at]));
+                    let moment = TwoFloat::from(way * self.moment[at]);
+                    p[i] += area * from_y[j] + moment * from_p[j];
+                    y[i] -= moment * from_y[j];
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Corner {
+    /// Error of the ratio's logarithm from what is not known of the curvature
+    /// beside the corner.
+    fn error<X, P>(
+        &self,
+        problem: &SectorProblem<'_, X>,
+        pes: &mut P,
+        panels: usize,
+        options: SectorOptions,
+    ) -> Result<f64, SiError>
+    where
+        X: Fn(f64) -> Result<Vec<f64>, SiError>,
+        P: Pes,
+    {
+        let total = |part: fn(&Beside) -> f64| self.beside.iter().map(part).sum::<f64>();
+        let area = total(|beside| norm(&beside.area));
+        if area == 0.0 {
+            return Ok(0.0);
+        }
+        let mut products = 0;
+        let mut on =
+            |corner| log_det_on_one_grid(problem, pes, panels, options, corner, &mut products);
+        let moved = 0.5 * precise(on(Some(self))? - on(None)?).abs();
+        let left = total(|beside| beside.unknown);
+        let second = problem.omega_max.powi(2) * total(|beside| beside.second);
+        eprintln!(
+            "sector determinant: the curvature beside the corner moves ln kappa by {moved:.3e}, of which {:.1e} and {:.1e} are not known",
+            left / area,
+            second / area
+        );
+        Ok(moved * ((left + second) / area).min(1.0))
+    }
 }
 
 /// Where the two legs of the propagation meet.
@@ -8688,7 +8930,7 @@ enum SectorMatch<'r> {
     /// At the middle, where the second leg is the reflected first one.
     Reflection(&'r [f64]),
     /// At `τ*`, with a step length of its own on each side.
-    Corner,
+    Corner(&'r Corner),
 }
 
 /// Change of [`SectorDet::raw`] from `from` to `to`, two paths of one orbit
@@ -8713,8 +8955,8 @@ where
 {
     let mut products = 0;
     let mut change = |options| -> Result<f64, SiError> {
-        let there = log_det_on_one_grid(to, pes, panels, options, &mut products)?;
-        let here = log_det_on_one_grid(from, pes, panels, options, &mut products)?;
+        let there = log_det_on_one_grid(to, pes, panels, options, None, &mut products)?;
+        let here = log_det_on_one_grid(from, pes, panels, options, None, &mut products)?;
         Ok(-0.5 * precise(there - here))
     };
     let change = match change(options) {
@@ -8731,6 +8973,7 @@ fn log_det_on_one_grid<X, P>(
     pes: &mut P,
     panels: usize,
     options: SectorOptions,
+    corner: Option<&Corner>,
     products: &mut u64,
 ) -> Result<TwoFloat, SiError>
 where
@@ -8758,6 +9001,7 @@ where
         Legs::split(half, problem.tau_star, panels, 1, &[])
     };
     let mut prop = open_propagator(problem, pes, options, None)?;
+    prop.corner = corner;
     let odd = sector_log_det(&mut prop, &legs, None);
     let both = odd.and_then(|odd| {
         let even = sector_log_det(&mut prop, &legs, odd.state.as_ref())?;
@@ -8795,7 +9039,7 @@ where
     }
     let quarter_reflection = match place {
         SectorMatch::Reflection(matrix) => Some(matrix),
-        SectorMatch::Node | SectorMatch::Middle | SectorMatch::Corner => None,
+        SectorMatch::Node | SectorMatch::Middle | SectorMatch::Corner(_) => None,
     };
     let half = 0.5 * problem.beta;
     let mut base_coarse = (problem.omega_max * half).ceil() as usize;
@@ -8814,7 +9058,15 @@ where
             ));
         }
     }
+    let beside = match place {
+        SectorMatch::Corner(corner) => corner.error(problem, pes, base_coarse, options)?,
+        _ => 0.0,
+    };
     let mut prop = open_propagator(problem, pes, options, quarter_reflection)?;
+    if let SectorMatch::Corner(corner) = place {
+        prop.corner = Some(corner);
+    }
+    prop.beside = beside;
     let mut doubling = 0u8;
     let mut jumps: Vec<Jump> = Vec::new();
     // With the levels of its own grid.
@@ -8832,10 +9084,10 @@ where
         let n_star = match place {
             SectorMatch::Node => at.round() as usize,
             SectorMatch::Middle | SectorMatch::Reflection(_) => coarse / 2,
-            SectorMatch::Corner => at.ceil() as usize,
+            SectorMatch::Corner(_) => at.ceil() as usize,
         };
         let inside = match place {
-            SectorMatch::Corner => problem.tau_star > 0.0 && problem.tau_star < half,
+            SectorMatch::Corner(_) => problem.tau_star > 0.0 && problem.tau_star < half,
             SectorMatch::Node | SectorMatch::Middle | SectorMatch::Reflection(_) => {
                 n_star > 0 && n_star < coarse
             }
@@ -8850,7 +9102,7 @@ where
         // time, so an offset between the two is an error that no gap shows.
         // A caller's node and `at` are four roundings apart at most.
         let modes = problem.dirichlet.count + problem.neumann.count;
-        if !matches!(place, SectorMatch::Corner)
+        if !matches!(place, SectorMatch::Corner(_))
             && modes > 0
             && (at - n_star as f64).abs() > 4.0 * f64::EPSILON * at
         {
@@ -8878,9 +9130,9 @@ where
         let mut of_this_grid = false;
         let mut level = 0usize;
         // Every level has a node at a jump, and at a corner, where the legs meet.
-        let divided = matches!(place, SectorMatch::Corner) || !jumps.is_empty();
+        let divided = matches!(place, SectorMatch::Corner(_)) || !jumps.is_empty();
         let mut bounds: Vec<(f64, f64)> = jumps.iter().map(|j| (j.before, j.after)).collect();
-        if matches!(place, SectorMatch::Corner) {
+        if matches!(place, SectorMatch::Corner(_)) {
             bounds.push((problem.tau_star, problem.tau_star));
         }
         prop.pes.expect_jumps(&bounds);
@@ -9007,7 +9259,7 @@ where
                 if let Some((bar, truncation, steps)) = bar.filter(|(bar, ..)| *bar <= limit) {
                     // The gaps do not show what the curvature does between
                     // the nodes before they have reached it.
-                    let placed: f64 = jumps.iter().map(|jump| jump.error).sum();
+                    let placed = beside + jumps.iter().map(|jump| jump.error).sum::<f64>();
                     let grid = |sums: &[Vec<f64>], newest: Option<&CurvatureRecord>| {
                         let sums =
                             periodic_sums(sums, newest, divided, quarter_reflection, problem)?;
@@ -9240,6 +9492,7 @@ where
             };
             let periodic = periodic_sums(used.0, used.1, divided, quarter_reflection, problem)?;
             let defect = defect_of(&nodes[..at], &periodic[..at], divided, problem.dim, half)?
+                + beside
                 + jumps.iter().map(|jump| jump.error).sum::<f64>();
             let inside = (nodes.last()).map_or(0.0, |finest| {
                 error_of_jumps_inside(&nodes[..at], *finest, &more)
@@ -9332,7 +9585,7 @@ where
             let noise = product_noise.flatten();
             let noisy = least <= prop.defect_of_noise(&levels, &sums, &periodic, noise)?;
             if let Some(newest_level) = levels.last().filter(|_| !noisy) {
-                let corner = matches!(place, SectorMatch::Corner)
+                let corner = matches!(place, SectorMatch::Corner(_))
                     && jumps.iter().all(|jump| jump.at != problem.tau_star);
                 let response = Response::to(&periodic, problem.dim, half)?;
                 if let (true, Some(response)) = (unresolved && corner, &response) {

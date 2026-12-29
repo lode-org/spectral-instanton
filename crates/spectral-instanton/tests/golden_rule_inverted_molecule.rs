@@ -252,6 +252,11 @@ fn a_product_without_a_result_at_the_reactant_leaves_an_approximate_instanton() 
     assert_eq!(row["target_met"], false, "{row:#}");
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("the crossing is inverted"), "{warning}");
+    // The line has no rate either, so nothing knows the wells of the engines.
+    assert!(
+        warning.contains("was not checked with the engine"),
+        "{warning}"
+    );
     assert!(
         row["time_integral"]["refusal"]["reason"].is_string(),
         "{row:#}"

@@ -17,7 +17,7 @@ use std::f64::consts::PI;
 
 use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
 
-use crate::diabatic_states::Polynomial;
+use crate::diabatic_states::Surface;
 use crate::error::SiError;
 use crate::linalg;
 
@@ -43,9 +43,9 @@ const LARGEST_ERROR: f64 = 0.01;
 
 /// The two states, their coupling and the mass.
 pub(super) struct BoundToFree<'a> {
-    pub reactant: &'a Polynomial,
-    pub product: &'a Polynomial,
-    pub coupling: &'a Polynomial,
+    pub reactant: &'a dyn Surface,
+    pub product: &'a dyn Surface,
+    pub coupling: &'a dyn Surface,
     pub mass: f64,
     /// Lowest and highest coordinate of a minimum of the reactant.
     pub minima: [f64; 2],
@@ -74,9 +74,9 @@ impl BoundToFree<'_> {
     /// `ln k`, or why there is none: the product is bound or open on both sides, or the rate is
     /// zero to rounding.
     pub fn log_rate(&self, beta: f64) -> Result<ExactRate, SiError> {
-        let (degree, leading) = self.reactant.leading();
         // On a line only the part up to the walls counts, and `wall` checks it.
-        let bound = degree > 0 && degree % 2 == 0 && leading > 0.0;
+        let bound = (self.reactant.leading())
+            .is_some_and(|(degree, leading)| degree > 0 && degree % 2 == 0 && leading > 0.0);
         if self.product_within.is_none() && !bound {
             return Err(SiError::value(
                 "the exact rate needs a reactant that is bound on both sides",
@@ -110,7 +110,7 @@ impl BoundToFree<'_> {
 
     /// The side on which the polynomial of the product falls for ever.
     fn open_side(&self) -> Result<f64, SiError> {
-        let (degree, leading) = self.product.leading();
+        let (degree, leading) = self.product.leading().unwrap_or_default();
         if degree % 2 == 0 {
             return Err(SiError::value(if degree > 0 && leading > 0.0 {
                 "the product is bound in one coordinate. Its levels are separate, and the golden \
@@ -402,6 +402,7 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diabatic_states::Polynomial;
 
     fn polynomial(coefficients: &[f64]) -> Polynomial {
         Polynomial::in_one_coordinate(coefficients)

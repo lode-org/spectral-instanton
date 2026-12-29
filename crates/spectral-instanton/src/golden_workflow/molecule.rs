@@ -3864,6 +3864,9 @@ pub(super) struct Channel<'a> {
     refused: RefCell<RefusedPaths>,
     /// The last temperature, as `beta`, whose first path was not the lowest one.
     second: RefCell<Option<(f64, SecondPath)>>,
+    /// The inverse temperature and the action of each path that [`Self::path`] gave, with what the
+    /// second search said about it. The rate can come from a coarser mesh than the last one.
+    judged: RefCell<Vec<(f64, f64, Option<SecondPath>)>>,
     shifted: Cell<Shifted>,
     /// Shift of the product by `beta`, see [`Self::product_shift`].
     shifts: RefCell<Vec<(f64, Option<f64>)>>,
@@ -4142,6 +4145,7 @@ impl<'a> Channel<'a> {
             })),
             refused: RefCell::default(),
             second: RefCell::new(None),
+            judged: RefCell::default(),
             shifted: Cell::new(Shifted::WhereNeeded),
             shifts: RefCell::default(),
             searched: Cell::default(),
@@ -4707,6 +4711,7 @@ impl<'a> Channel<'a> {
         self.shifts.borrow_mut().clear();
         *self.last.borrow_mut() = None;
         *self.second.borrow_mut() = None;
+        self.judged.borrow_mut().clear();
         *self.refused.borrow_mut() = RefusedPaths::default();
     }
 
@@ -5506,6 +5511,14 @@ impl<'a> Channel<'a> {
         (*known == beta).then(|| second.clone())
     }
 
+    /// What the second search said about this path, and not about that of another mesh.
+    fn second_of(&self, path: &LobattoGoldenRate, beta: f64) -> Option<SecondPath> {
+        let judged = self.judged.borrow();
+        let own = (judged.iter().rev())
+            .find(|(known, action, _)| *known == beta && *action == path.orbit.action());
+        own.map_or_else(|| self.second(beta), |(_, _, second)| second.clone())
+    }
+
     /// See [`Check::elsewhere`]. In the inverted regime a path never comes from the crossing point,
     /// and the path of an engine is not the one of the quadratic surfaces.
     fn elsewhere(&self, path: &LobattoGoldenRate, beta: f64) -> Option<f64> {
@@ -5542,7 +5555,7 @@ impl<'a> Channel<'a> {
             quadratic,
             image: self.farthest_image(path),
             elsewhere: self.elsewhere(path, beta),
-            second: self.second(beta),
+            second: self.second_of(path, beta),
         }
     }
 
@@ -5647,6 +5660,8 @@ impl ThermalPaths for Channel<'_> {
             found = self.lowest_path(found, beta, coupling, options)?;
         }
         self.require_symmetry(&found)?;
+        let judged = (beta, found.orbit.action(), self.second(beta));
+        self.judged.borrow_mut().push(judged);
         Ok(found)
     }
 
@@ -7362,7 +7377,8 @@ mod tests {
         assert!(warning.contains("only a second search"), "{warning}");
     }
 
-    /// The check of a path forgets what an earlier one at the same temperature found.
+    /// The check of a path forgets what an earlier one at the same temperature found, and a path
+    /// keeps what its own check found.
     #[test]
     fn the_check_of_a_path_replaces_the_one_before() {
         let coupling = 10.0 * INVERSE_CM;
@@ -7393,6 +7409,21 @@ mod tests {
         let molecule = bond_with_hills([1_000.0, 6.317_702_06], shape, [hill, well]);
         let found = check(&molecule, 200.0);
         assert!(matches!(found, Some(SecondPath::Same)));
+
+        // A finer mesh starts again and is worse, so the rate keeps this path.
+        let beta = 1.0 / (KB_HARTREE * 200.0);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let path = channel
+            .path(beta, coupling, &channel.options(beta))
+            .unwrap();
+        for finer in [
+            None,
+            Some((beta, SecondPath::Missing(SiError::runtime("no path")))),
+        ] {
+            *channel.second.borrow_mut() = finer;
+            let own = channel.check(&path, beta, &mut Cost::default()).second;
+            assert!(matches!(own, Some(SecondPath::Same)));
+        }
     }
 
     /// A molecule at rest far out in a product that is a straight line has any low action. The

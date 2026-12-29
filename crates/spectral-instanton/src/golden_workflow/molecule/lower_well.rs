@@ -110,7 +110,12 @@ impl Engines {
         let zero = self.zero;
         let mut lowest = (0.0, None);
         let mut kind = Kind::Well;
+        // The minimizer takes an error for a step that is too long and tries shorter ones.
+        let mut ended = false;
         let gate = RgpotGate::new(|x: &[f64]| {
+            if ended {
+                return Err(SiError::value("the way down has ended"));
+            }
             let found = engine.one(x)?;
             let energy = found.0 - zero;
             if energy < lowest.0 {
@@ -120,9 +125,7 @@ impl Engines {
             if longest_link(x) > APART * longest_link(crossing) {
                 kind = Kind::Parts;
             }
-            if kind == Kind::Parts || (to - from).abs() < ARRIVED {
-                return Err(SiError::value("the way down has ended"));
-            }
+            ended = kind == Kind::Parts || (to - from).abs() < ARRIVED;
             Ok(found)
         });
         // The error is the end from above, or one of the engine behind the lowest point.

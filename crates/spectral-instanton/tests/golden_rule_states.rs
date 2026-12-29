@@ -113,7 +113,8 @@ fn the_shipped_states_have_a_rate_close_to_the_exact_one() {
         assert_eq!(row["status"], "ok", "{row}");
         let ratio = number(row, "rate_per_s") / number(row, "exact_rate_per_s");
         assert!((ratio - 1.0).abs() < 0.02, "{row}");
-        assert!(number(row, "ln_rate_error") < 1e-8, "{row}");
+        let away = ratio.ln().abs();
+        assert!((number(row, "ln_rate_error") - away).abs() < 1e-6, "{row}");
         assert!(row["refusal"].is_null() && row["exact_refusal"].is_null());
         assert_eq!(row["paths"].as_array().unwrap().len(), 1);
     }
@@ -306,7 +307,10 @@ fn a_rate_next_to_a_branch_point_is_close_to_the_exact_one() {
         let row = spectators(name, modes);
         assert_eq!(row["status"], "ok", "{row}");
         assert!(row["warning"].is_null(), "{row}");
-        assert!(number(&row, "ln_rate_error") < 1e-2, "{row}");
+        // The rows know the integral of the quadratic states, which is this exact rate.
+        let away = (number(&row, "rate_per_s") / exact).ln().abs();
+        let error = number(&row, "ln_rate_error");
+        assert!(away < error + 1e-3 && error < away + 0.02, "{away}: {row}");
         assert!(
             (number(&row, "rate_per_s") / exact - 1.0).abs() < 0.1,
             "{row}"
@@ -377,6 +381,10 @@ fn merging_wells() -> Model {
 fn sum_of_paths(row: &Value) -> f64 {
     let paths = row["paths"].as_array().unwrap().iter();
     paths.filter_map(|path| path["rate_per_s"].as_f64()).sum()
+}
+
+fn only_numerical(warning: &str) -> bool {
+    warning.contains("the error bar is that of the instanton equations alone")
 }
 
 fn warns_of_merging_paths(row: &Value) -> bool {
@@ -530,7 +538,8 @@ fn paths_that_merge_in_two_coordinates_have_a_warning_only() {
     assert!(warns_of_merging_paths(merging), "{merging}");
     assert!(number(merging, "integral_over_leading") < 0.6);
     assert_eq!(far["status"], "ok", "{far}");
-    assert!(far["warning"].is_null(), "{far}");
+    let warning = far["warning"].as_str();
+    assert!(warning.is_some_and(only_numerical), "{far}");
     for row in [merging, far] {
         assert!((number(row, "rate_per_s") / sum_of_paths(row) - 1.0).abs() < 1e-9);
     }
@@ -1706,6 +1715,8 @@ fn an_inverted_rate_of_quadratic_states_is_checked_with_the_time_integral() {
         assert_eq!(row["status"], status, "{row}");
         let found = number(row, "harmonic_ratio_to_exact");
         assert!((found - ratio).abs() < 2e-3, "{row}");
+        let more = number(row, "ln_rate_error") - found.ln().abs();
+        assert!((0.0..0.01).contains(&more), "{row}");
         assert!(row["paths"][0]["instanton_over_exact_on_line"].is_null());
     }
 }
@@ -1734,6 +1745,7 @@ fn an_instanton_in_the_rate_is_checked_on_the_line() {
     assert!((on_line - 2.06).abs() < 0.05, "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("2.08 times the exact"), "{warning}");
+    assert!(only_numerical(warning), "{warning}");
 }
 
 /// The well of the product next to the crossing is open only behind a barrier. The integral over

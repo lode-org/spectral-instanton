@@ -53,6 +53,16 @@ fn number(row: &Value, key: &str) -> f64 {
         .unwrap_or_else(|| panic!("{key} is {}", row[key]))
 }
 
+/// The error of a bath is the distance to the exact rate of the row and that of the equations.
+fn assert_error_reaches_the_exact_rate(row: &Value, equations: f64) {
+    let away = (number(row, "rate_per_s") / number(row, "exact_rate_per_s"))
+        .ln()
+        .abs();
+    let error = number(row, "ln_rate_error");
+    assert!(error > away - 1e-12, "{away}: {row}");
+    assert!(error < away + equations, "{away}: {row}");
+}
+
 /// Table 1 of Richardson, J. Chem. Phys. 143, 134116 (2015), doi:10.1063/1.4932362.
 #[test]
 fn the_shipped_bath_gives_the_published_rates() {
@@ -75,7 +85,7 @@ fn the_shipped_bath_gives_the_published_rates() {
         format!("{:.4}", number(row, "product_time_fraction")),
         "0.3116"
     );
-    assert!(number(row, "ln_rate_error") < 1e-7);
+    assert_error_reaches_the_exact_rate(row, 1e-7);
     assert!(number(row, "correlation_return") < 1e-8);
     let rate = number(row, "rate_per_s") / number(row, "classical_rate_per_s");
     assert!((rate / number(row, "ratio_to_classical") - 1.0).abs() < 1e-12);
@@ -107,7 +117,7 @@ fn assert_near_the_exact_rate(row: &Value, largest: f64) {
     assert!(row["refusal"].is_null(), "{row}");
     let ratio = number(row, "ratio_to_classical") / number(row, "exact_ratio_to_classical");
     assert!((ratio - 1.0).abs() < largest, "{row}");
-    assert!(number(row, "ln_rate_error") < 5e-3, "{row}");
+    assert_error_reaches_the_exact_rate(row, 5e-3);
 }
 
 #[test]
@@ -152,9 +162,15 @@ fn a_rate_far_from_the_exact_one_has_a_warning() {
             "ok"
         };
         assert_eq!(row["status"], status, "{row}");
-        assert!(number(row, "ln_rate_error") < 5e-3, "{row}");
+        assert_error_reaches_the_exact_rate(row, 5e-3);
         let text = times.map(|times| {
-            format!("the instanton rate is {times} times the exact golden-rule rate of this model")
+            let wide = match status {
+                "ok" => "",
+                _ => "the rate is approximate: its error bar is a factor of 2.3; ",
+            };
+            format!(
+                "{wide}the instanton rate is {times} times the exact golden-rule rate of this model"
+            )
         });
         assert_eq!(warning(row), text);
 
@@ -312,7 +328,7 @@ fn a_soft_bath_almost_without_a_barrier_has_a_rate_close_to_the_exact_one() {
         assert_ne!(row["status"], "refused", "{row}");
         let ratio = number(row, "ratio_to_classical") / number(row, "exact_ratio_to_classical");
         assert!((ratio - 1.0).abs() < 1e-3, "{row}");
-        assert!(number(row, "ln_rate_error") < 0.02, "{row}");
+        assert_error_reaches_the_exact_rate(row, 0.02);
     }
 }
 

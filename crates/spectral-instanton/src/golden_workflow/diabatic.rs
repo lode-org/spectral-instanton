@@ -23,8 +23,9 @@ use super::line_paths::{CrossingLines, LinePath, OnLine};
 use super::real_time::{INSTANTON, RealTime, Taken, TimeIntegral, TimeIntegralRecord, Unsure};
 use super::unlisted_wells::unlisted_wells;
 use super::{
-    far_from_exact, instanton, is_normal, joined, refused, start_share, within, GoldenRecord,
-    ThermalPaths, FAR_FROM_EXACT, INVERSE_CM, KCAL_MOL, WRONG,
+    error_from_exact, far_from_exact, instanton, is_normal, joined, refused, start_share, too_wide,
+    within, GoldenRecord, ThermalPaths, FAR_FROM_EXACT, INVERSE_CM, KCAL_MOL, WRONG,
+    NUMERICAL_ALONE,
 };
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig, Surface};
@@ -1368,10 +1369,6 @@ impl Diabatic {
         let missed = missed.map(|(total, exact)| (total.log + correction - exact.log_rate).abs());
         let missed =
             missed.filter(|away| (is_inverted || from_time) && *away > ln_certified(APPROXIMATE));
-        let error = match from_time {
-            true => error.map(|error| error.max(missed.unwrap_or(0.0))),
-            false => error,
-        };
         // The integral over real time has an error bar of its own, and all crossings of its well.
         let checked = match (found, &exact) {
             (Some(total), Err(_)) => self.inverted_check(&paths, counts, total, beta),
@@ -1391,21 +1388,26 @@ impl Diabatic {
             false => error,
         };
         let lower = lower.map(|(_, warning)| warning);
-        let away = found.zip(exact.as_ref().ok()).filter(|_| several);
-        let away = away
-            .map(|(total, exact)| (total.log + correction - exact.log_rate).abs() + exact.error);
-        let compared = error.zip(away).is_some_and(|(error, away)| away > error);
-        let error = error.map(|error| error.max(away.unwrap_or(0.0)));
+        // An exact rate shows the whole distance, and so does the one of quadratic states.
+        let away = match (found, &exact) {
+            (Some(total), Ok(exact)) => {
+                Some((total.log + correction - exact.log_rate).abs() + exact.error)
+            }
+            _ => checked.harmonic.map(|_| checked.error),
+        };
+        let estimated = from_time || several;
+        let compared = estimated && error.zip(away).is_some_and(|(error, away)| away > error);
+        let alone = !estimated && error.is_some() && away.is_none();
+        let error = error.map(|error| match (away, estimated) {
+            (Some(away), true) => error.max(away),
+            (Some(away), false) => error_from_exact(error, away),
+            (None, _) => error,
+        });
         let compared = compared.then(|| {
             "the error bar is the distance to the exact rate, and no estimate of the formula"
                 .to_string()
         });
-        let wide = error
-            .filter(|error| (from_time || several) && *error > ln_certified(APPROXIMATE))
-            .map(|error| {
-                let factor = exp_certified(error);
-                format!("the rate is approximate: its error bar is a factor of {factor:.1}")
-            });
+        let wide = error.and_then(too_wide);
         let large = matches!(&time_integral, Some(Ok(found)) if found.large.is_some());
         let doubtful = match (useless, large, of_path) {
             (Some(unsure), ..) => {
@@ -1558,6 +1560,7 @@ impl Diabatic {
                     wide,
                     far,
                     compared,
+                    alone.then(|| NUMERICAL_ALONE.to_string()),
                     checked.warning,
                     closed,
                     lower,
@@ -1798,7 +1801,8 @@ impl Diabatic {
 
 /// How far the inverted paths of a row can be trusted.
 struct InvertedCheck {
-    /// What the check adds to the error bar of a rate from several wells.
+    /// What the check adds to the error bar of a rate from several wells. For quadratic states it is
+    /// the distance to the exact rate, and in the error bar of every rate.
     error: f64,
     good: bool,
     warning: Option<String>,

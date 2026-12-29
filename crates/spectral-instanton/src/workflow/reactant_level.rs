@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use super::anharmonic;
 use super::crossover::{self, counted, PathSummary};
 use super::rate_constant::HARTREE_TO_WAVENUMBER;
 use super::{

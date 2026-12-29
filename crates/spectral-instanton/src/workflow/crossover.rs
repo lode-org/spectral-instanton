@@ -412,9 +412,11 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
             Some(uniform),
             soft,
         ) => {
-            let bar = match shift_at_rest(row) {
-                Some((_, bar)) => Some(bar),
-                None => soft?.2.map(|bar| bar - shared_error(row)),
+            let bar = match (shift_at_rest(row), soft) {
+                (Some((_, bar)), _) => Some(bar),
+                (None, Some((_, _, bar))) => bar.map(|bar| bar - shared_error(row)),
+                // The bend held straight needs no orbit in the row.
+                (None, None) => over_bend(row).map(|_| row.bend_estimate.as_ref()?.bar)?,
             };
             (
                 row.recommended.as_ref()?.ln_kappa,
@@ -2041,6 +2043,22 @@ pub(super) mod tests {
             Some((0.2, 0.03))
         )));
         assert!(settled_over_bend(&mut row(2.0, 1.0)).is_none());
+    }
+
+    /// Next to the crossover the orbit of a row and its integral can both be refused.
+    /// The rate with the bend held straight needs neither.
+    #[test]
+    fn a_bend_held_straight_has_a_rate_without_an_orbit() {
+        for ratio in [1.2, 0.97, 0.8] {
+            let mut row = held_straight(ratio, None);
+            (row.ln_kappa, row.bend) = (None, None);
+            let uniform = row.uniform.as_mut().expect("a uniform rate");
+            uniform.bar.numerical = Some(0.1);
+            row.recommended = Some(best(Formula::UniformBendIntegrated, 1.2));
+            let whole = super::best(&row).expect("a rate");
+            assert_eq!((whole.ln_kappa, whole.bar), (1.2, Some(0.1)));
+            assert!((whole.numerical.expect("an error") - 0.12).abs() < 1.0e-12);
+        }
     }
 
     /// The soft bend itself is in no other part of the bar once the rate is integrated

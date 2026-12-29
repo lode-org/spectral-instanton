@@ -3126,7 +3126,7 @@ mod tests {
         let soft = end(&square(0.2)).expect("a bend that the barrier makes softer");
         assert!(soft > 1.5 * harmonic, "{soft} {harmonic}");
         end(&exponential(0.03)).expect("a barrier that thins slowly");
-        let error = end(&exponential(0.15)).expect_err("no mean");
+        let error = SiError::from(end(&exponential(0.15)).expect_err("no mean"));
         assert!(error.to_string().contains("has no end"), "{error}");
         // Here the curvature at the straight path is negative and the mean exists.
         let bounded = |energy: f64| 0.5 * (0.6 * energy / (1.0 + energy)).ln_1p();

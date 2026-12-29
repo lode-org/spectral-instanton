@@ -72,6 +72,11 @@ const LEAST_OWN_PATH: f64 = 1.1;
 const CLOSER_ANCHOR: f64 = 1.2;
 const ANCHOR_CLOSE: f64 = 0.01;
 const ANCHOR_ROUNDS: usize = 8;
+/// Without an orbit the search for that path starts from waves of these sizes, in units of
+/// the classical length of the barrier. An Eckart barrier 3 to 20 times as high as its own
+/// frequency has an orbit of 2 to 6 there. The smallest comes first: one that is too small
+/// goes back to rest, which shows, and one that is too large can lead to another path.
+const WAVES: [f64; 3] = [2.0, 3.3, 5.5];
 /// Error of `ln κ` for the choice of the straight line between the passes as `y`. A
 /// line that is turned by the bend of one pass moved the rates of the test case by
 /// 0.01 to 0.05.
@@ -945,14 +950,14 @@ fn follow<P: Pes>(
         };
         let curvature = (here.slope - last.slope) / (here.y - last.y);
         bends.push((curvature, 0.5 * (here.y + last.y)));
+        // What lies this high or behind it has no part in the motion about the first pass.
+        // A flat place on the way here can have one, so the floor is not judged up there.
+        if lowness(here.energy - system.e_ts, own, hottest) <= 0.0 {
+            break;
+        }
         if curvature < least.0 {
             let y = 0.5 * (here.y + last.y);
             least = (curvature, y, between(&last, &here, y));
-        }
-        // What lies this high or behind it has no part in the motion about the first pass.
-        // A flat place on the way here can have one.
-        if lowness(here.energy - system.e_ts, own, hottest) <= 0.0 {
-            break;
         }
         if !here.barrier {
             if fell || flatness(least.0, own, hottest) > 0.0 {
@@ -1883,6 +1888,9 @@ struct Rest {
     /// See [`Shared`].
     second_side: f64,
     ridge: f64,
+    /// Where it rests, and the direction in which it begins to move.
+    place: Vec<f64>,
+    unstable: Vec<f64>,
 }
 
 /// What the passes and the path that serves both of them give at one temperature.
@@ -2042,6 +2050,8 @@ impl<'a> Solver<'a> {
             level: self.level(&table, &z, &here, -curvature)?,
             second_side,
             ridge,
+            place: z.row(0).to_vec(),
+            unstable: u,
         };
         Ok((rest, strip.asked))
     }
@@ -2285,17 +2295,17 @@ pub(crate) struct Anchor {
 }
 
 impl Anchor {
-    /// From an orbit at about `beta`.
+    /// From an orbit and its `β`, or without one from waves along the direction in which
+    /// the path at rest begins to move.
     pub fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
         hessian: &[f64],
-        beta: f64,
-        orbit: &Orbit,
+        orbit: Option<(&Orbit, f64)>,
         second: &Pass,
     ) -> Result<Self, SiError> {
         let frame = Frame::new(system, &second.x)?;
-        let mut path = |ratio: f64| Self::path(pes, system, &frame, hessian, beta, orbit, ratio);
+        let mut path = |ratio: f64| Self::path(pes, system, &frame, hessian, orbit, ratio);
         Ok(Self {
             family: path(ANCHOR)?,
             closer: path(CLOSER_ANCHOR).ok(),
@@ -2307,16 +2317,24 @@ impl Anchor {
         system: &ColdSystem<'_>,
         frame: &Frame,
         hessian: &[f64],
-        mut beta: f64,
-        orbit: &Orbit,
+        orbit: Option<(&Orbit, f64)>,
         ratio: f64,
     ) -> Result<CrossoverFamily, SiError> {
+        let mut beta = match orbit {
+            Some((_, beta)) => beta,
+            None => ratio * first_crossover(system, frame, hessian)?,
+        };
         for _ in 0..ANCHOR_ROUNDS {
             let solver = Solver::new(system, frame, hessian, beta)?;
             let (still, asked) = solver.at_rest(pes)?;
             let wanted = ratio * still.beta_c;
             if (wanted / beta - 1.0).abs() < ANCHOR_CLOSE {
-                let found = solver.shared(pes, &still, asked, orbit)?;
+                let found = match orbit {
+                    Some((orbit, _)) => {
+                        solver.shared(pes, &still, asked, solver.path_of(orbit)?)?
+                    }
+                    None => solver.shared_from_waves(pes, &still, asked)?,
+                };
                 return Ok(CrossoverFamily::of_one(found.own, still.beta_c));
             }
             beta = wanted;
@@ -2347,6 +2365,17 @@ impl Anchor {
         }
         Ok([ln_kappa, numerical, model])
     }
+}
+
+/// `β` at the crossover of the first pass.
+fn first_crossover(
+    system: &ColdSystem<'_>,
+    frame: &Frame,
+    hessian: &[f64],
+) -> Result<f64, SiError> {
+    let modes = saddle_modes(system, frame.motion, hessian)?;
+    let least = (modes.iter()).fold(0.0_f64, |least, (value, _)| least.min(*value));
+    Ok(2.0 * PI / (-least).sqrt())
 }
 
 /// What [`Solver::shared`] finds.
@@ -2394,7 +2423,7 @@ pub(crate) fn shared_rate<P: Pes>(
         });
     }
     let orbit = orbit.ok_or_else(|| SiError::runtime("no orbit leads to the path"))?;
-    let found = solver.shared(pes, &still, asked, orbit)?;
+    let found = solver.shared(pes, &still, asked, solver.path_of(orbit)?)?;
     let uniform = found.own.uniform_with_share(share)?;
     Ok(Shared {
         ln_kappa: still.level + uniform.ln_kappa,
@@ -2436,20 +2465,11 @@ impl<'a> Solver<'a> {
         })
     }
 
-    /// The path that moves, with the rate over it. `asked` counts the Hessians before.
-    fn shared<P: Pes>(
-        &self,
-        pes: &mut P,
-        still: &Rest,
-        asked: u64,
-        orbit: &Orbit,
-    ) -> Result<Found, SiError> {
-        let (system, frame, beta) = (self.system, self.frame, self.beta);
-        let times = times(beta / still.beta_c);
-        let place = {
-            let mean = orbit.at(0.5 * PI)?;
-            Placement::new(&mean, system.x_ts, system.masses, frame.motion)?
-        };
+    /// The orbit in the frame of the strip.
+    fn path_of(&self, orbit: &Orbit) -> Result<Array2<f64>, SiError> {
+        let (system, frame) = (self.system, self.frame);
+        let mean = orbit.at(0.5 * PI)?;
+        let place = Placement::new(&mean, system.x_ts, system.masses, frame.motion)?;
         let half = STEPS[0] / 2;
         let start = (0..=half)
             .map(|i| {
@@ -2457,8 +2477,43 @@ impl<'a> Solver<'a> {
                 Ok(frame.z_of(&place.placed(&x)))
             })
             .collect::<Result<Vec<_>, SiError>>()?;
-        let start = Array2::from_shape_vec((half + 1, frame.width()), start.concat())
-            .map_err(|error| SiError::runtime(error.to_string()))?;
+        Array2::from_shape_vec((half + 1, frame.width()), start.concat())
+            .map_err(|error| SiError::runtime(error.to_string()))
+    }
+
+    /// The path that moves, from waves about the path at rest.
+    fn shared_from_waves<P: Pes>(
+        &self,
+        pes: &mut P,
+        still: &Rest,
+        asked: u64,
+    ) -> Result<Found, SiError> {
+        let half = STEPS[0] / 2;
+        let unit = (still.beta_c / (2.0 * PI)).sqrt();
+        let mut last = SiError::runtime("no wave leads to the path that serves both passes");
+        for size in WAVES {
+            let start = Array2::from_shape_fn((half + 1, still.place.len()), |(i, a)| {
+                let wave = size * unit * (PI * i as f64 / half as f64).cos();
+                still.place[a] + wave * still.unstable[a]
+            });
+            match self.shared(pes, still, asked, start) {
+                Ok(found) => return Ok(found),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    /// The path that moves, with the rate over it. `asked` counts the Hessians before.
+    fn shared<P: Pes>(
+        &self,
+        pes: &mut P,
+        still: &Rest,
+        asked: u64,
+        start: Array2<f64>,
+    ) -> Result<Found, SiError> {
+        let (frame, beta) = (self.frame, self.beta);
+        let times = times(beta / still.beta_c);
         let (small, _, start) = self.path(pes, start, SMALL, STEPS[0], NEAR)?;
         let (strip, y, z) = self.path(pes, start, [times, PLACES], STEPS[1], FOUND)?;
         let table = Table::new(&strip, beta, STEPS[1], &y, false)?;
@@ -2550,5 +2605,76 @@ mod tests {
                 assert!(a >= b && a - b < 0.03, "{a} and {b}");
             }
         }
+    }
+
+    /// A barrier with one direction across it, whose floor bends least at `FLAT`, in
+    /// mass-weighted coordinates, and a little less still three times as far away.
+    struct TwoFlatPlaces;
+
+    const AMU: f64 = 1822.888486;
+    const FLAT: f64 = 15.0;
+
+    impl TwoFlatPlaces {
+        /// Not mass-weighted.
+        fn hessian(x: &[f64]) -> Vec<f64> {
+            Self.evaluate(x, 1, 2, 2).hessian.expect("asked")
+        }
+    }
+
+    impl Pes for TwoFlatPlaces {
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok((Self::hessian(x).chunks_exact(2).map(|row| dot(row, v))).collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> crate::PesDeriv {
+            const OWN: f64 = 3.0e-5;
+            const FALLS: f64 = 0.04 / FLAT;
+            let (root, q) = (AMU.sqrt(), PI / FLAT);
+            let mut all = [Vec::new(), Vec::new(), Vec::new()];
+            for x in xs.chunks_exact(2) {
+                let [x, u] = [x[0], x[1]].map(|x| x * root);
+                let floor = 0.25 * u * u + 0.5 * (1.0 - (q * u).cos()) / (q * q);
+                let slope = 0.5 * u + 0.5 * (q * u).sin() / q - 0.5 * FALLS * u * u;
+                let bend = 0.5 + 0.5 * (q * u).cos() - FALLS * u;
+                all[0].push(OWN * (floor - FALLS * u.powi(3) / 6.0 - x * x));
+                all[1].extend([-2.0 * OWN * x * root, OWN * slope * root]);
+                all[2].extend([-2.0 * OWN * AMU, 0.0, 0.0, OWN * bend * AMU]);
+            }
+            let [energy, gradient, hessian] = all;
+            crate::PesDeriv {
+                energy,
+                gradient: (deriv > 0).then_some(gradient),
+                hessian: (deriv > 1).then_some(hessian),
+            }
+        }
+    }
+
+    #[test]
+    fn a_flatter_place_that_lies_too_high_does_not_hide_the_shoulder() {
+        let mut pes = TwoFlatPlaces;
+        let system = ColdSystem {
+            masses: &[AMU; 2],
+            x_ts: &[0.0; 2],
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let hessian: Vec<f64> = (TwoFlatPlaces::hessian(system.x_ts).iter())
+            .map(|value| value / AMU)
+            .collect();
+        let distance = FLAT / AMU.sqrt();
+        let pointer = Pointer {
+            start: vec![0.0, distance],
+            distance,
+        };
+        let found = second_valley(&mut pes, &system, &hessian, &pointer, 2100.0);
+        let Ok(Valley::Shoulder(place)) = found else {
+            panic!("no shoulder");
+        };
+        assert!((place.x[1] / distance - 1.0).abs() < 0.2, "{:?}", place.x);
     }
 }

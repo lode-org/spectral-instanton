@@ -216,12 +216,12 @@ pub(super) fn add<P: Pes>(
         let (rate, evaluations) = counted(pes, monitor, |pes| {
             let mut anchor = |pes: &mut _| {
                 let known = close.get_or_insert_with(|| {
-                    let mut known =
-                        Err("no orbit leads to the path that serves both passes".to_string());
-                    for start in warmest.iter().chain(&coldest) {
-                        known =
-                            Anchor::new(pes, system, hessian, start.beta, &start.orbit, &second)
-                                .map_err(|error| error.to_string());
+                    let orbits = warmest.iter().chain(&coldest);
+                    let starts = orbits.map(|start| Some((&start.orbit, start.beta)));
+                    let mut known = Err(String::new());
+                    for start in starts.chain([None]) {
+                        known = Anchor::new(pes, system, hessian, start, &second)
+                            .map_err(|error| error.to_string());
                         if known.is_ok() {
                             break;
                         }
@@ -642,5 +642,53 @@ mod tests {
         let best = row.recommended.as_ref().expect("a rate");
         assert_eq!((row.status, best.bar), (UNCERTAIN, None));
         assert!(row.warning.is_some_and(|why| why.contains("no path")));
+    }
+
+    #[test]
+    fn the_path_next_to_the_crossover_is_found_without_an_orbit() {
+        let mut pes = TwoPasses {
+            depth: 0.05,
+            two: true,
+        };
+        let row = pes.rates(&[212.6]).results.remove(0);
+        let with_orbits = row.second_pass.and_then(|second| second.ln_kappa);
+        let x = pes.saddle();
+        let (e_ts, _, hessian) = pes.at(&x);
+        let hessian = hessian.map(|value| value / AMU);
+        let system = ColdSystem {
+            masses: &[AMU; 3],
+            x_ts: &x,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let mut place = x.clone();
+        place[1] = -x[1];
+        for _ in 0..50 {
+            let (_, gradient, hessian) = pes.at(&place);
+            place[1] -= gradient[1] / hessian[4];
+        }
+        let second = Pass {
+            kind: Kind::Saddle,
+            own: hessian[4],
+            energy: pes.at(&place).0 - e_ts,
+            distance: x[1] - place[1],
+            x: place,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 212.6);
+        let mut anchor = |pes: &mut _| Anchor::new(pes, &system, &hessian, None, &second);
+        let found = shared_rate(
+            &mut pes,
+            &system,
+            &hessian,
+            beta,
+            None,
+            &second,
+            1.0,
+            &mut anchor,
+        );
+        let [a, b] = [with_orbits, found.ok().map(|found| found.ln_kappa)];
+        let [a, b] = [a, b].map(|rate| rate.expect("a rate"));
+        assert!((a - b).abs() < 5.0e-3, "{a} and {b}");
     }
 }

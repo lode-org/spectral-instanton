@@ -250,6 +250,7 @@ pub use gamma2::{
     quartic_relative, quartic_relative_second, quartic_two_loop, CumulantCorrection,
     Gamma2Estimate, Gamma2System,
 };
+mod diffusion;
 mod dual;
 #[cfg(feature = "gpridge")]
 mod gp_local;

@@ -167,15 +167,10 @@ A cold reactant is in one or two levels, and an integral over the energy of a pa
 \[
 k Z_R = \frac{1}{\hbar} \sum_n \Gamma_n\, G_n\, e^{-\beta E'_n}, \qquad
 \Gamma_n = 2\pi \Delta^2\, \lvert \langle n | \chi(E_n) \rangle \rvert^2, \qquad
-G_n = \frac{\ln(1 + x(E'_n))}{x_0(E_n)}\, \frac{d E'_n}{d E_n} .
+G_n = \frac{P(E'_n)}{P_0(E_n)} , \qquad
+P = \frac{B(d')\, e^{-W/\hbar}}{1 + B(d')\, e^{-W/\hbar}} .
 \]
-$|n\rangle$ is a level of the diabatic reactant with the energy $E_n$, and $\chi$ is the wave of the product at this energy, normalized to the energy. $\Gamma_n$ is the golden rule of the level. $G_n$ is the growth of its width. It has three parts:
-
-- *The decay in one period.* A particle passes with the probability $T = x / (1 + x)$ each time it comes to the crossing. A level that loses $T$ in each period decays with $-\ln(1 - T) = \ln(1 + x)$, and not with $T$. It decays at most once in a period. In front of an open reactant every particle comes only once, and $T$ stays.
-- *The passage.* Close to the crossing the potentials are two straight lines with a constant coupling. $x$ comes from the equation of these two states in the momentum, so it holds below, at and above the crossing. Below the top of the lower surface it also has the factor $e^{(W_l - W)/\hbar}$, with the action $W$ on this surface and $W_l$ on that of the lines. Far below the top this is $x = B(d')\, e^{-W/\hbar}$, the growth of the last section. $x_0$ is the first order in $\Delta^2$, the square of an Airy function. From 1 to 1.7 times $(\hbar^2 F^4 / 2 m (F_0 - F_1)^2)^{1/3}$ above the crossing, with $F^2 = \lvert F_0 F_1 \rvert$, both go over to their means without the phase between the two passages, $x = 2 (e^{2 \pi d} - 1)$ and $x_0 = 4 \pi d$.
-- *The period.* The coupling moves the levels by different amounts, so their distance and with it the frequency changes. The derivative is that of the parabola through the level and its two neighbours, and it is kept between 0.5 and 2. Below the lowest level the bottom of the well is the neighbour.
-
-At a weak coupling $G_n = 1$ at every energy. No number in this is fitted. With a bias of about half of the reorganization energy the crossing lies at the zero-point level, and all three parts matter there. For wells at 2.2 with a bias of 5.2, a coupling of 0.46 and $\beta = 13$, a passage with the speed at the crossing gave 1.37 times the exact rate, and this gives 0.99 times.
+$|n\rangle$ is a level of the diabatic reactant with the energy $E_n$, and $\chi$ is the wave of the product at this energy, normalized to the energy. $\Gamma_n$ is the golden rule of the level. $G_n$ is the growth of the last section at the energy of the level, with the action $W$ on the lower adiabatic surface. $P$ is the probability to pass and never exceeds one, and $P_0$ is its first order in $\Delta^2$, which is $2 \pi d\, e^{-W_0/\hbar}$ with the action $W_0$ on the diabatic states. Above the top of the lower surface $W$ goes on with the slope that it has just below, as for a parabolic barrier, so it is negative there. Above the crossing $P = 2p / (1 + p)$ with the hop $p = 1 - e^{-2 \pi d}$ of Landau and Zener, because the particle passes it twice, and $P_0 = 4 \pi d$. At a weak coupling $G_n = 1$ at every energy. The speed at the crossing is at least that at half of the energy of an Airy function, $\tfrac{1}{2} (\hbar^2 (F_0 - F_1)^2 / 4 m)^{1/3}$. No number in this is fitted.
 
 - *The product is open.* Its potential is constant beyond the minimum of the lower adiabatic surface, as for the exact rate of the biased wells. Otherwise nothing leaves.
 - *A closed reactant* has the energies $E'_n = E_n + \Delta^2\, \mathrm{Re} \langle n | (E'_n - H_1)^{-1} | n \rangle$ with the Hamiltonian $H_1$ of the open product.
@@ -185,6 +180,24 @@ At a weak coupling $G_n = 1$ at every energy. No number in this is fitted. With 
 At weak coupling this is the exact golden rule, so it says nothing about the theory when the two agree there. The theory is in $G_n$ and $E'_n$.
 
 The sum replaces the other rates where the path has less than =LEAST_ENERGY_RATIO= times the zero-point energy above both wells. From 1.8 to 2.6 times it both are evaluated, and the difference is in the error on both sides. It replaces a growth with $u$ above 0.2 at any energy, and it stands in for a path without a rate when its error is below 1. $u$ is here the share of the levels above the barrier plus $e^{-W/\hbar}$ of the others, each times $\min(1, 2 \pi d)$ at its energy, because a weak hop is the golden rule with or without a barrier. =path_refusal= then says why no path has one. A given =xa_grid= always has the rate of this surface. =levels= is the number of levels with an equal share that would give the rate. For an open reactant it counts those of the box and has no meaning of its own. The error is $u / 2$, but at most 0.125, 4 % of the logarithm of the growth and 0.01. An open reactant adds $0.65\, \beta \delta\, \hbar\omega / g$ with the depth $\delta$ of the lowering at the well and the gap $g$ there. In the rows that set this part the exact rate is as uncertain, so it may be too large.
+
+** The transmission over a low barrier
+With less than 2 $k_B T$ of barrier on the lower adiabatic surface nearly all of the reaction goes over the top, and no path is clear of it. =low_barrier_rate= takes the rate from the probability $N(E)$ that a particle passes from one side to the other. $N(E)$ is computed with both states by multiplying reflections from sector to sector, as for the scattering rate, so it has every order of the coupling, the tunnelling and the reflection above the top. Both sides are open: the lower surface is constant beyond its minima, or beyond the place where a repulsive product is constant. A particle that has passed does not come back.
+
+*Two equal wells.* The rate is
+\[
+k Z_R = \frac{1}{2 \pi \hbar} \int N(E)\, e^{-\beta E}\, dE .
+\]
+Each level of the reactant has a partner in the product and none is emptied, so the reactant stays in equilibrium. The projected rate agrees with this.
+
+*Any other product.* The levels $E_n = U + (n + \tfrac{1}{2}) \hbar\omega$ of the reactant, with the minimum $U$ and the frequency $\omega$ of the lower surface, are emptied within a few vibrations. The rate then depends on how one counts:
+\[
+k Z_R = \frac{\omega}{2 \pi} \sum_n f(N(E_n))\, e^{-\beta E_n} .
+\]
+- The slowest count is the first passage of a thermal reactant, $f(N) = N$.
+- The fastest is the inverse time after which $1/e$ of the reactant is left. A level that loses the part $N$ in each vibration has $f(N) = -\ln(1 - N)$ for a small $N$ and $f(1) = 1 / (1 - 1/e)$. When most of the reactant is above the barrier from the start, it is no level, and wave packets on the exact surfaces leave faster than this. The sum is therefore multiplied by $1 + 0.6\, \bar N^2$ with the thermal mean $\bar N$ of $N(E_n)$. The 0.6 comes from the wave packets of 111 wells and bonds.
+
+The result is the geometric mean of the two, which differ by at most a factor of 2.5. The error is half of their distance, 1.5 times the change when the lowest level is at 0.4 in place of 0.5 quanta, the change when an end moves, the change with sectors of twice the size, and 0.1. For two equal wells it is the distance of the integral to the sum with $f(N) = N$, half of the change by the lowest level, the same two parts for the ends and the sectors, and 0.05.
 
 ** The rate
 The flux through the dividing surface has two parts. Positions count from the crossing of the diabatic potentials. The nuclear part is the flux of state 0 at $x = x_\alpha$ and of state 1 at $x = -x_\alpha$. The electronic part is the transition between the states inside $[-x_\alpha, x_\alpha]$. Two flux operators divide the ring of the imaginary time $\beta\hbar$ into $\tau$ on the reactant side and $\beta\hbar - \tau$ on the product side. A projection in the middle of each part keeps the path on its side of the surface. The action of the ring is

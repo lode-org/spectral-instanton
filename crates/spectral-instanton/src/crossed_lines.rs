@@ -39,16 +39,6 @@ const FAR: f64 = 20.0;
 /// Points for the mean closer to the crossing.
 const ROOT_POINTS: usize = 16;
 
-/// Largest change of the phase over one step through the crossing at a finite coupling, and how far
-/// beyond its turning points the two states are uncoupled, in units of the square of the momentum.
-const STEP_PHASE: f64 = 0.1;
-const UNCOUPLED: f64 = 60.0;
-/// Action of a barrier between which the passage goes over from the solution to the orbit. Below
-/// it the solution loses its digits, and the orbit has an error of about `0.1 / action`.
-const LONG_ORBIT: [f64; 2] = [7.0, 10.0];
-/// Gauss points for this action.
-const ORBIT_POINTS: usize = 48;
-
 /// The logarithm of an exact quantity.
 #[derive(Clone, Copy, Debug)]
 pub struct ExactLog {
@@ -161,80 +151,6 @@ pub(crate) fn ln_airy_square(z: f64) -> f64 {
     })
 }
 
-/// `ln B(d)` with `B(d) = 2 pi d^(2 d + 1) exp(-2 d) / Gamma(1 + d)^2`, the factor of a hop below
-/// the crossing. It is `2 pi d` for a small `d` and 1 for a large one.
-pub(crate) fn ln_hop(d: f64) -> f64 {
-    (2.0 * PI).ln() + (2.0 * d + 1.0) * d.ln() - 2.0 * d - 2.0 * libm::lgamma(1.0 + d)
-}
-
-/// Action of the orbit on the lower adiabatic surface of two lines, in the units of
-/// [`LinearCrossing::passage`].
-fn lowered_action(z: f64, g: f64) -> Result<f64, SiError> {
-    let depth = -0.5 * z;
-    if depth <= g {
-        return Ok(0.0);
-    }
-    let end = (depth * depth - g * g).sqrt();
-    let rule = gauss_legendre_rule(ORBIT_POINTS)?;
-    let parts = rule.nodes.iter().zip(&rule.weights).map(|(node, weight)| {
-        let u = 0.5 * (1.0 + node);
-        let height = depth - (end * (1.0 - u * u)).hypot(g);
-        4.0 * weight * end * u * (2.0 * height.max(0.0)).sqrt()
-    });
-    Ok(parts.sum())
-}
-
-/// `ln x` of [`LinearCrossing::passage`] from the equation itself.
-fn ln_passage(z: f64, g: f64) -> f64 {
-    let end = (UNCOUPLED + z.max(0.0) + 2.0 * g).sqrt();
-    let steps = (2.0 * end * (UNCOUPLED + 2.0 * g) / STEP_PHASE).ceil();
-    let step = 2.0 * end / steps;
-    // The adiabatic state is `(1, r)` up to its norm, and the other one is `(r*, 1)`. The imaginary
-    // part of `r` is the next order in the change of `s`, with opposite signs at the two ends.
-    let detuning = z - end * end;
-    let real = g / (0.5 * detuning.abs() + (0.25 * detuning * detuning - g * g).sqrt());
-    let imaginary = 2.0 * end * real / (detuning + 2.0 * g * real).powi(2);
-    let norm = 1.0 - real * real - imaginary * imaginary;
-    // `a` and `b` with their real and imaginary parts.
-    let mut a = [1.0, 0.0];
-    let mut b = [real, imaginary];
-    let mut log = 0.0;
-    for i in 0..steps as usize {
-        let u = (i as f64 + 0.5) * step - end;
-        // The mean over the step.
-        let half = 0.5 * (z - u * u - step * step / 12.0);
-        let square = g * g - half * half;
-        let root = square.abs().sqrt() * step;
-        let (even, odd) = if square > 0.0 {
-            (root.cosh(), root.sinh())
-        } else {
-            (root.cos(), root.sin())
-        };
-        let odd = if root > 1e-9 { odd / root } else { 1.0 } * step;
-        let (turn, hop) = (half * odd, g * odd);
-        [a, b] = [
-            [
-                even * a[0] + turn * a[1] + hop * b[1],
-                even * a[1] - turn * a[0] - hop * b[0],
-            ],
-            [
-                even * b[0] - turn * b[1] - hop * a[1],
-                even * b[1] + turn * b[0] + hop * a[0],
-            ],
-        ];
-        let size = a[0].hypot(a[1]);
-        if size > 1e100 {
-            log += size.ln();
-            [a, b] = [a, b].map(|state| state.map(|part| part / size));
-        }
-    }
-    let out = [
-        b[0] - real * a[0] - imaginary * a[1],
-        b[1] - real * a[1] + imaginary * a[0],
-    ];
-    2.0 * (log + out[0].hypot(out[1]).ln() - norm.ln())
-}
-
 /// A potential that is a straight line through the origin.
 #[derive(Clone, Copy, Debug)]
 pub struct Line {
@@ -299,49 +215,6 @@ impl LinearCrossing {
         let airy = airy(-energy / self.energy_unit())?;
         let scale = exp_certified(self.log_scale(coupling) + 2.0 * airy.log_scale);
         Ok(scale * airy.value * airy.value)
-    }
-
-    /// `ln` of [`Self::weak_coupling_probability`].
-    pub(crate) fn ln_weak_coupling_probability(
-        &self,
-        energy: f64,
-        coupling: f64,
-    ) -> Result<f64, SiError> {
-        let airy = airy(-energy / self.energy_unit())?;
-        Ok(self.log_scale(coupling) + 2.0 * (airy.log_scale + ln_certified(airy.value.abs())))
-    }
-
-    /// `ln x + W` and `W` at any coupling, where `T = x / (1 + x)` is the probability to pass at
-    /// `energy` and `W` the action of the orbit below the top of the lower adiabatic surface, zero
-    /// above it. `x` becomes [`Self::weak_coupling_probability`] at a weak coupling.
-    ///
-    /// In units of the momentum the two states of opposite slopes follow
-    /// ```text
-    /// i a' = s/2 a + g b,    i b' = -g a - s/2 b,    s = z - u^2,
-    /// ```
-    /// with `z` the energy in [`Self::energy_unit`], and `|a|^2 - |b|^2` is conserved. The top is at
-    /// `z = -2 g`. `x` is `|b|^2` at the end for the adiabatic state with `b = 0` at the start.
-    pub(crate) fn passage(&self, energy: f64, coupling: f64) -> Result<[f64; 2], SiError> {
-        let z = energy / self.energy_unit();
-        let g = exp_certified(0.5 * self.log_scale(coupling)) / (2.0 * PI);
-        let action = lowered_action(z, g)?;
-        let share = ((action - LONG_ORBIT[0]) / (LONG_ORBIT[1] - LONG_ORBIT[0])).clamp(0.0, 1.0);
-        let mut sum = 0.0;
-        if share < 1.0 {
-            sum += (1.0 - share) * (ln_passage(z, g) + action);
-        }
-        if share > 0.0 {
-            // What the golden rule of the orbit misses, times the factor of a strong hop.
-            let depth = -z;
-            let d = 0.5 * g * g / depth.sqrt();
-            let orbit = 4.0 / 3.0 * depth * depth.sqrt();
-            let airy = airy(depth)?;
-            let rest = 2.0 * (airy.log_scale + ln_certified(airy.value))
-                + orbit
-                + ln_certified(4.0 * PI * depth.sqrt());
-            sum += share * (ln_hop(d) + rest);
-        }
-        Ok([sum, action])
     }
 
     /// Probability of Landau and Zener for the two passages of the crossing,
@@ -568,63 +441,6 @@ mod tests {
         let expected =
             -zeta - 0.5 * PI.ln() - 0.25 * 400.0_f64.ln() - 2.0_f64.ln() - 5.0 / 72.0 / zeta;
         assert!((log - expected).abs() < 1e-7, "{log} {expected}");
-    }
-
-    /// `z`, `g` and `ln x` by an adaptive solver of order 8 from another library, at 1e-12.
-    const PASSAGES: [[f64; 3]; 7] = [
-        [-3.0, 1.0, -3.928_24],
-        [-1.5, 0.3, -3.749_71],
-        [0.0, 0.3, -0.506_946],
-        [0.0, 1.0, 4.699_233],
-        [0.0, 2.0, 13.906_66],
-        [1.0, 0.3, 0.381_047],
-        [1.5, 1.0, 6.295_041],
-    ];
-
-    #[test]
-    fn a_passage_of_two_coupled_lines_has_its_known_values() {
-        for [z, g, expected] in PASSAGES {
-            let got = ln_passage(z, g);
-            assert!((got - expected).abs() < 1e-4, "{z} {g}: {got} {expected}");
-        }
-    }
-
-    /// The golden rule at every energy, and the orbit with the factor of its hop far below the top.
-    /// The step between the two ways to a passage is less than a hundredth.
-    #[test]
-    fn a_passage_has_both_of_its_limits() {
-        let lines = LinearCrossing::new(1.0, 1.0, 2.0).unwrap();
-        let unit = lines.energy_unit();
-        for z in [-6.0, -4.0, -3.4, -2.0, 0.0, 1.0] {
-            let depth = f64::max(-z, 0.0);
-            let [passage, action] = lines.passage(z * unit, 1e-3).unwrap();
-            let golden = lines.ln_weak_coupling_probability(z * unit, 1e-3).unwrap();
-            assert!(
-                (action - 4.0 / 3.0 * depth.powf(1.5)).abs() < 2e-3,
-                "{action}"
-            );
-            assert!((passage - action - golden).abs() < 1e-3, "{z}: {passage}");
-        }
-        for g in [0.3_f64, 1.0, 2.0] {
-            // Just below, inside and just above the change from one to the other.
-            let at = |action: f64| {
-                let (mut low, mut high) = (-20.0, -2.0 * g);
-                for _ in 0..60 {
-                    let middle = 0.5 * (low + high);
-                    if lowered_action(middle, g).unwrap() > action {
-                        low = middle;
-                    } else {
-                        high = middle;
-                    }
-                }
-                low
-            };
-            let z = at(LONG_ORBIT[1]);
-            let solution = ln_passage(z, g) + LONG_ORBIT[1];
-            let coupling = g / (0.5 * lines.log_scale(1.0)).exp() * 2.0 * PI;
-            let orbit = lines.passage(z * unit, coupling).unwrap()[0];
-            assert!((solution - orbit).abs() < 0.03, "{g}: {solution} {orbit}");
-        }
     }
 
     /// There is no step where the series takes over from the integral.

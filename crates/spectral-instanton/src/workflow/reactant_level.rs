@@ -7,7 +7,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::anharmonic;
-use super::crossover::{self, counted, PathSummary};
+use super::crossover::{self, counted, Families, PathSummary};
 use super::rate_constant::HARTREE_TO_WAVENUMBER;
 use super::{
     cold_options, integrates_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot,
@@ -16,11 +16,11 @@ use super::{
 use crate::bend::{straight_orbit_over_bend, BendSettings};
 use crate::bend_channels::PathEnd;
 use crate::cbe::saddle_modes;
-use crate::cold::system_motion;
+use crate::cold::{system_motion, CountedPes};
 use crate::outer_path::{walk, Scale};
 use crate::spectral::PI;
 use crate::uniform_rate::{ln_share, Energies, Outside, Reach, Threshold, UNTOUCHED};
-use crate::{cold_ln_kappa_with_options, ColdSystem, OwnOrbit, Pes, SiError};
+use crate::{cold_ln_kappa_with_options, CrossoverFamily, ColdSystem, OwnOrbit, Pes, SiError};
 
 /// Smallest change of `ln κ` that is worth a sentence.
 const VISIBLE: f64 = 0.005;
@@ -30,6 +30,10 @@ const VISIBLE: f64 = 0.005;
 const LEAST_WAVE: f64 = 0.45;
 /// Change of `ln κ` by the level from which on all of that is in the bar.
 const WHOLE_WAVE: f64 = 0.05;
+
+/// `T/T_c` from which a rate whose energies are not known gets no warning. At 1.4 the
+/// part below the level was at most 0.05 in barriers of 16 to 60 `kT_c`.
+const WARM: f64 = 1.5;
 
 /// The lowest level at which anything can react, in hartree on the scale of the
 /// surface, and the most that it is known to.
@@ -156,6 +160,9 @@ pub struct LevelSummary {
     /// `β/β_c` of the orbits behind `shift`, without the one of the row.
     pub orbits_at: Vec<f64>,
     pub refusal: Option<String>,
+    /// The formula of the rate that `shift` was added to.
+    #[serde(skip)]
+    pub(super) cut_from: Option<Formula>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -253,6 +260,7 @@ pub(super) fn cut<P: Pes>(
         return;
     }
     let started = Instant::now();
+    let mut families = (report.crossover.as_mut()).and_then(|crossover| crossover.families.take());
     let mut saddle: Option<Result<(Threshold, Vec<f64>), String>> = None;
     let mut outside: Option<Option<Outside>> = None;
     let mut solved: Vec<((Reach, f64), Result<OwnOrbit, String>)> = Vec::new();
@@ -267,42 +275,27 @@ pub(super) fn cut<P: Pes>(
             ..LevelSummary::default()
         };
         let kelvin = super::effective_temperature(config, row.temperature_k);
-        let (own, mut whole) = orbit_of(row);
-        if level.bound {
-            whole = Err(
-                "that side is a well. A reactant that is bound in it reacts from single levels, \
-                 and then no energy has to be left out. Give the reactants in [rate_constant] or \
-                 as reactant_level_hartree",
-            );
-        }
-        let energies = match (known(level, kelvin), own) {
-            (Err(reason), _) => Err(reason),
-            (Ok(()), None) => match whole {
-                Ok(_) => {
-                    summary.refusal = Some("this temperature has no orbit of its own".to_string());
-                    row.reactant_level = Some(summary);
-                    continue;
-                }
-                Err(reason) => Err(reason.to_string()),
-            },
-            (Ok(()), Some(own)) => {
+        let at = Behind::of(row, level.bound);
+        let energies = match known(level, kelvin) {
+            Err(reason) => Err(reason),
+            Ok(()) => {
                 let (close, calls) = counted(pes, &mut monitor, |pes| {
                     let saddle = saddle.get_or_insert_with(|| {
-                        against(pes, system, level, &own, row.temperature_k, config)
+                        at.beta_c(kelvin)
+                            .and_then(|beta_c| against(pes, system, level, beta_c))
                             .map_err(|error| error.to_string())
                     });
                     let (threshold, _) = saddle
                         .as_ref()
                         .map_err(|reason| SiError::runtime(reason.clone()))?;
-                    if level.free_rotations.is_some() {
-                        return Ok(false);
-                    }
-                    whole.map_or(Ok(false), |reach| threshold.is_close(&own, reach))
+                    at.is_close(config, pes, system, threshold, row, families.as_mut())
                 });
                 if let Some(crossover) = &mut report.crossover {
                     crossover.count(calls);
                 }
-                if let (Ok(true), None, Some(Ok((threshold, along)))) = (close, &outside, &saddle) {
+                // The wave at an end of the path comes from its channels.
+                let close = matches!(close, Ok(true)) && level.free_rotations.is_none();
+                if let (true, None, Some(Ok((threshold, along)))) = (close, &outside, &saddle) {
                     let mut path = PathSummary::default();
                     let (found, calls) = counted(pes, &mut monitor, |pes| {
                         beside(pes, system, level.energy, threshold, along, &mut path)
@@ -325,27 +318,36 @@ pub(super) fn cut<P: Pes>(
                         .ok_or_else(|| SiError::runtime("the saddle was not read"))?
                         .as_ref()
                         .map_err(|reason| SiError::runtime(reason.clone()))?;
-                    let reach = match whole {
-                        Ok(reach) => reach,
-                        Err(reason) => {
-                            let plain = threshold.of_one_orbit(&own)?;
-                            return Ok(Found::Plain(plain, reason));
-                        }
+                    let along_orbits = |reach: Reach, own: &OwnOrbit, pes: &mut CountedPes<'_>| {
+                        threshold.energies(own, reach, beside, |ratio| {
+                            let known = solved.iter().find(|(at, _)| *at == (reach, ratio));
+                            let orbit = match known {
+                                Some((_, orbit)) => orbit.clone(),
+                                None => {
+                                    let beta_c = threshold.beta_c;
+                                    let orbit =
+                                        orbit_at(config, pes, system, reach, [beta_c, ratio])
+                                            .map_err(|error| error.to_string());
+                                    solved.push(((reach, ratio), orbit.clone()));
+                                    orbit
+                                }
+                            };
+                            orbit.map_err(SiError::runtime)
+                        })
                     };
-                    let energies = threshold.energies(&own, reach, beside, |ratio| {
-                        let known = solved.iter().find(|(at, _)| *at == (reach, ratio));
-                        let orbit = match known {
-                            Some((_, orbit)) => orbit.clone(),
-                            None => {
-                                let beta_c = threshold.beta_c;
-                                let orbit = orbit_at(config, pes, system, reach, [beta_c, ratio])
-                                    .map_err(|error| error.to_string());
-                                solved.push(((reach, ratio), orbit.clone()));
-                                orbit
-                            }
-                        };
-                        orbit.map_err(SiError::runtime)
-                    })?;
+                    let energies = at.energies(
+                        config,
+                        pes,
+                        system,
+                        (threshold, beside),
+                        row,
+                        families.as_mut(),
+                        along_orbits,
+                    )?;
+                    let energies = match energies {
+                        Ok(energies) => energies,
+                        Err((plain, reason)) => return Ok(Found::Plain(plain, reason)),
+                    };
                     let moved = energies.if_level_moves(level.bar)?;
                     Ok(Found::Cut(energies, moved, beside.is_some()))
                 });
@@ -359,22 +361,187 @@ pub(super) fn cut<P: Pes>(
             Ok(Found::Cut(energies, moved, path)) => {
                 apply(row, &mut summary, energies, moved, path);
             }
-            Ok(Found::Plain(plain, reason)) => leave(row, &mut summary, Some(plain), reason),
+            Ok(Found::Plain(plain, reason)) => leave(row, &mut summary, plain, &reason),
             Err(reason) => leave(row, &mut summary, None, &reason),
         }
         row.reactant_level = Some(summary);
     }
     if let Some(crossover) = &mut report.crossover {
+        crossover.families = families;
         crossover.wall_seconds += started.elapsed().as_secs_f64();
     }
 }
+
+/// `β/β_c` up to which the energies of a row come from the uniform rate alone, and from
+/// which they come from the orbits alone. Closer to the crossover than the first one an
+/// orbit shows too little of them, and from the second one on it has a rate of its own.
+const HANDS_OVER: [f64; 2] = [
+    CrossoverFamily::OWN_ORBIT_CAN,
+    CrossoverFamily::OWN_ORBIT_FROM,
+];
+
+/// What the energies of the recommended rate of a row can come from.
+struct Behind {
+    /// `β/β_c`.
+    ratio: Option<f64>,
+    own: Option<OwnOrbit>,
+    /// What `own` holds, or why its energies are not those of the rate.
+    reach: Result<Reach, &'static str>,
+    /// Whether the uniform rate has an integral over a bend. `Err` says why there is no
+    /// uniform rate with the energies of this one.
+    uniform: Result<bool, &'static str>,
+}
+
+type Energetic = Result<Energies, (Option<[f64; 2]>, String)>;
+
+impl Behind {
+    fn of(row: &RateRecord, bound: bool) -> Self {
+        let (own, mut reach) = orbit_of(row);
+        let formula = row.recommended.as_ref().map(|best| best.formula);
+        let mut uniform = match formula {
+            Some(Formula::Plain | Formula::Uniform) => Ok(false),
+            Some(Formula::BendIntegrated | Formula::UniformBendIntegrated) => Ok(true),
+            _ => Err(OTHER_MODE),
+        };
+        if bound {
+            reach = Err(BOUND);
+            uniform = Err(BOUND);
+        }
+        Self {
+            ratio: (row.uniform.as_ref()).map(|uniform| 1.0 / uniform.temperature_ratio),
+            own,
+            reach,
+            uniform,
+        }
+    }
+
+    fn beta_c(&self, kelvin: f64) -> Result<f64, SiError> {
+        let ratio = (self.own.as_ref().map(|own| own.ratio))
+            .or(self.ratio)
+            .ok_or_else(|| SiError::runtime("the row has no crossover"))?;
+        Ok(1.0 / (super::KB_DEFAULT * kelvin * ratio))
+    }
+
+    /// How much of the energies comes from the uniform rate where an orbit has them too.
+    fn part(&self) -> f64 {
+        let [near, far] = HANDS_OVER;
+        self.ratio
+            .map_or(0.0, |ratio| ((far - ratio) / (far - near)).clamp(0.0, 1.0))
+    }
+
+    /// Whether the wave beside the barrier matters for the row.
+    fn is_close<P: Pes>(
+        &self,
+        config: &WorkflowConfig,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        threshold: &Threshold,
+        row: &RateRecord,
+        families: Option<&mut Families>,
+    ) -> Result<bool, SiError> {
+        if let (Some(own), Ok(reach)) = (&self.own, self.reach) {
+            return threshold.is_close(own, reach);
+        }
+        let (Some(ratio), Some(families), Ok(_)) = (self.ratio, families, self.uniform) else {
+            return Ok(false);
+        };
+        let (source, _) = families.source(config, pes, system, row, ratio)?;
+        let [mean, spread] = threshold.of_source(&source, ratio)?;
+        Ok(mean < (UNTOUCHED + 1.0) * spread)
+    }
+
+    /// The energies of the rate, or what is known of them and why it keeps them all.
+    #[allow(clippy::too_many_arguments)]
+    fn energies<P: Pes>(
+        &self,
+        config: &WorkflowConfig,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        (threshold, beside): (&Threshold, Option<&Outside>),
+        row: &RateRecord,
+        families: Option<&mut Families>,
+        along_orbits: impl FnOnce(Reach, &OwnOrbit, &mut P) -> Result<Energies, SiError>,
+    ) -> Result<Energetic, SiError> {
+        let orbits = match (&self.own, self.reach) {
+            (Some(own), Ok(reach)) => Some(along_orbits(reach, own, pes)?),
+            _ => None,
+        };
+        // Where too few orbits have energies, one normal distribution stands for them.
+        let part = match &orbits {
+            Some(orbits) if orbits.refusal.is_none() => self.part(),
+            _ => 1.0,
+        };
+        let warm = if part > 0.0 {
+            self.of_uniform(config, pes, system, (threshold, beside), row, families)
+        } else {
+            Err((None, String::new()))
+        };
+        Ok(match (warm, orbits) {
+            (Ok(warm), Some(orbits)) if part < 1.0 => Ok(warm.joined(orbits, part)),
+            (Ok(warm), _) => Ok(warm),
+            (Err(_), Some(orbits)) => Ok(orbits),
+            (Err((plain, reason)), None) => {
+                let of_orbit = (self.own.as_ref())
+                    .map(|own| threshold.of_one_orbit(own))
+                    .transpose()?;
+                Err((plain.or(of_orbit), reason))
+            }
+        })
+    }
+
+    fn of_uniform<P: Pes>(
+        &self,
+        config: &WorkflowConfig,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        (threshold, beside): (&Threshold, Option<&Outside>),
+        row: &RateRecord,
+        families: Option<&mut Families>,
+    ) -> Energetic {
+        let over_bend = self.uniform.map_err(|reason| (None, reason.to_string()))?;
+        let (Some(ratio), Some(families)) = (self.ratio, families) else {
+            return Err((None, "there are no orbits near the crossover".to_string()));
+        };
+        let (mut source, orbits_at) = families
+            .source(config, pes, system, row, ratio)
+            .map_err(|error| (None, error.to_string()))?;
+        if ratio > source.coldest() {
+            return Err((
+                None,
+                "the orbits near the crossover end above it".to_string(),
+            ));
+        }
+        let plain = threshold.of_source(&source, ratio).ok();
+        let is_close = plain.is_none_or(|[mean, spread]| mean < (UNTOUCHED + 1.0) * spread);
+        if over_bend && is_close {
+            source = families
+                .over_bend(pes, system, row, source)
+                .map_err(|error| (plain, error.to_string()))?;
+        }
+        let mut energies = threshold
+            .energies_of_source(&source, ratio, beside)
+            .map_err(|error| (plain, error.to_string()))?;
+        if let Some(reason) = energies.refusal.take() {
+            return Err((Some([energies.mean, energies.spread]), reason));
+        }
+        energies.orbits_at = orbits_at;
+        Ok(energies)
+    }
+}
+
+const BOUND: &str = "that side is a well. A reactant that is bound in it reacts from single \
+                     levels, and then no energy has to be left out. Give the reactants in \
+                     [rate_constant] or as reactant_level_hartree";
+const OTHER_MODE: &str =
+    "the rate is integrated over a mode across the orbit, and the energies of \
+                          the harmonic mode are not those of that rate";
 
 enum Found {
     /// With what the bar of the level changes, and whether the potential beside
     /// the barrier is known.
     Cut(Energies, f64, bool),
-    /// Mean and spread of the plain rate, and why the recommended one is not cut.
-    Plain([f64; 2], &'static str),
+    /// Mean and spread of the rate where they are known, and why it is not cut.
+    Plain(Option<[f64; 2]>, String),
 }
 
 /// An uncertainty of `kT` in the level is one of a factor e in every rate from
@@ -415,10 +582,7 @@ fn orbit_of(row: &RateRecord) -> (Option<OwnOrbit>, Result<Reach, &'static str>)
     let whole = match formula {
         Some(Formula::Plain | Formula::Uniform) if gaussian => Ok(Reach::Gaussian),
         Some(Formula::Plain | Formula::Uniform) => Err("the plain rate was refused"),
-        _ => Err(
-            "the rate is integrated over a mode across the orbit, and the energies of the \
-             harmonic mode are not those of that rate",
-        ),
+        _ => Err(OTHER_MODE),
     };
     (own, whole)
 }
@@ -442,19 +606,16 @@ fn against<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     level: Level,
-    own: &OwnOrbit,
-    temperature: f64,
-    config: &WorkflowConfig,
+    beta_c: f64,
 ) -> Result<(Threshold, Vec<f64>), SiError> {
     let modes = saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
-    let kelvin = super::effective_temperature(config, temperature);
     let rotations = if system.molecule && !system.periodic {
         system.x_ts.len().saturating_sub(modes.values.len() + 3)
     } else {
         0
     };
     let threshold = Threshold {
-        beta_c: 1.0 / (super::KB_DEFAULT * kelvin * own.ratio),
+        beta_c,
         barrier: system.e_ts - level.energy,
         frequencies: (modes.values.iter())
             .filter(|curvature| **curvature > 0.0)
@@ -462,8 +623,7 @@ fn against<P: Pes>(
             .collect(),
         half_rotations: 0.5 * level.free_rotations.unwrap_or(rotations as f64),
     };
-    let top = threshold.barrier + 0.5 * threshold.frequencies.iter().sum::<f64>();
-    if top > 2.0 * PI / threshold.beta_c {
+    if threshold.top() > 2.0 * PI / threshold.beta_c {
         let along = modes
             .mode
             .iter()
@@ -515,7 +675,8 @@ fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2
     let warm = plain.is_some_and(|[mean, spread]| spread > 0.0 && mean >= UNTOUCHED * spread);
     let from_path = summary.from_path;
     let ratio = row.uniform.as_ref().map(|own| own.temperature_ratio);
-    if warm || ratio.is_none_or(|ratio| ratio >= 1.0) {
+    let nothing_known = plain.is_none() && ratio.is_some_and(|ratio| ratio >= WARM);
+    if warm || nothing_known || ratio.is_none() {
         return;
     }
     // An estimate for a normal distribution of the energies.
@@ -532,8 +693,13 @@ fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2
         _ => "the bar does not contain it".to_string(),
     };
     let of_plain = plain.map_or(String::new(), |[mean, _]| {
+        let kind = if ratio.is_some_and(|ratio| ratio >= 1.0) {
+            "uniform"
+        } else {
+            "plain"
+        };
         format!(
-            ". The mean energy of the plain rate lies {:.0} cm^-1 {} that level",
+            ". The mean energy of the {kind} rate lies {:.0} cm^-1 {} that level",
             mean.abs() * HARTREE_TO_WAVENUMBER,
             if mean < 0.0 { "below" } else { "above" }
         )
@@ -615,6 +781,7 @@ fn apply(
                 best.reason
             );
         }
+        summary.cut_from = Some(best.formula);
         best.formula = match best.formula {
             Formula::BendIntegrated | Formula::UniformBendIntegrated => {
                 Formula::BendIntegratedFromReactantLevel

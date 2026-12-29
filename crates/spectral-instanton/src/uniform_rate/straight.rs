@@ -38,6 +38,8 @@ const SOFT: f64 = 0.5;
 /// Least `δh` of an orbit with a bend that soft. A pair with `SOFT` of its curvature
 /// adds `-ln SOFT` to it, and stiffer modes take some of that away.
 const SOFT_SHARE: f64 = 0.35;
+/// Difference in `ln κ` that is rounding.
+const SAME: f64 = 1.0e-9;
 /// Distance `β/β_c - 1` past which the integral over the bend along the orbit
 /// describes a soft one.
 const FARTHEST_SOFT: f64 = FAMILY[1];
@@ -289,6 +291,19 @@ impl StraightFamily {
         self.held_by(|_| self.held[0].1.clone())
     }
 
+    /// `ln κ` at `ratio` for the straight path with that `shape` and a bend, as in
+    /// [`Self::bent`], with `share` of [`Shape::uniform`].
+    pub(super) fn ln_factor(
+        &self,
+        shape: &Shape,
+        ratio: f64,
+        share: f64,
+        held: (f64, f64),
+    ) -> Result<f64, SiError> {
+        let (shape, own) = Self::bent(shape, &self.held, ratio, held);
+        shape.blended(own, share)
+    }
+
     /// The rate at `beta` integrated over the bend.
     pub(crate) fn rate<P: Pes>(
         &self,
@@ -361,7 +376,7 @@ impl StraightFamily {
 impl Shape {
     /// How much of [`Self::uniform`] is in `ln_kappa`, which lies between that and
     /// the integral with the modes across the path under it.
-    fn share_multiplied(&self, ratio: f64, ln_kappa: f64) -> f64 {
+    pub(super) fn share_multiplied(&self, ratio: f64, ln_kappa: f64) -> f64 {
         if ratio >= CrossoverFamily::REPEATED_FROM {
             return 1.0;
         }
@@ -370,7 +385,8 @@ impl Shape {
             .ok()
             .zip(self.under_the_integral(ratio, 1.0).ok());
         match forms {
-            Some((outside, under)) if outside != under => {
+            // The two are nearly the same without modes across the path.
+            Some((outside, under)) if (outside - ln_kappa).abs() > SAME => {
                 ((ln_kappa - under) / (outside - under)).clamp(0.0, 1.0)
             }
             _ => 1.0,
@@ -379,7 +395,7 @@ impl Shape {
 
     /// [`Self::uniform`] with that `share`, and the integral for the rest of it or where
     /// it has no value. Every bend has the form of the straight path.
-    fn blended(&self, ratio: f64, share: f64) -> Result<f64, SiError> {
+    pub(super) fn blended(&self, ratio: f64, share: f64) -> Result<f64, SiError> {
         let outside = self.uniform(ratio);
         if ratio >= CrossoverFamily::REPEATED_FROM || (share == 1.0 && outside.is_ok()) {
             return outside;

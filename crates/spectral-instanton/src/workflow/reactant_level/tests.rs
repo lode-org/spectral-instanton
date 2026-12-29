@@ -157,7 +157,9 @@ fn a_rate_that_keeps_the_energies_below_the_level_says_so() {
     let text = cold(0.2, None).expect("nothing known");
     assert!(!text.contains("mean energy"), "{text}");
     assert_eq!(cold(0.9, Some([3.0e-3, 1.0e-3])), None);
-    assert_eq!(cold(1.1, None), None);
+    let text = cold(1.1, None).expect("above the crossover too");
+    assert!(text.contains("not taken out of this rate"), "{text}");
+    assert_eq!(cold(1.6, None), None);
 }
 
 #[test]
@@ -401,4 +403,78 @@ fn a_row_says_that_the_other_side_was_not_looked_at() {
     assert_eq!(text("bend_integral = true", false, known), None);
     plain.uniform.as_mut().expect("a ratio").temperature_ratio = 1.1;
     assert_eq!(text("", false, plain), None);
+}
+
+/// Rows at these `T/T_c` for `sech²` on a level that lies `depth/β_c` below its top.
+fn on_a_level(depth: f64, ratios: &[f64]) -> Vec<RateRecord> {
+    const CROSSOVER: f64 = 300.0;
+    let config: WorkflowConfig = toml::from_str(
+        "temperatures = [300.0]\nuniform = true\n[system]\nname = \"level\"\n[pes]\n\
+         kind = \"eckart\"\nopacity = 40.0\ncrossover_temperature = 300.0",
+    )
+    .expect("config");
+    let mut barrier = crate::Eckart::from_opacity(40.0, CROSSOVER).expect("barrier");
+    let masses = [barrier.mass];
+    let system = ColdSystem {
+        masses: &masses,
+        x_ts: &[0.0],
+        e_ts: barrier.barrier,
+        molecule: false,
+        periodic: false,
+    };
+    let mut report = crate::workflow::rate_constant::tests::empty_report(&config);
+    report.results = (ratios.iter())
+        .map(|ratio| {
+            let none = SiError::runtime("no orbit");
+            refused(ratio * CROSSOVER, none, Instant::now())
+        })
+        .collect();
+    let mut monitor = |_: &mut crate::Eckart| SurfaceSnapshot::default();
+    crossover::add_uniform(
+        &config,
+        &mut barrier,
+        &system,
+        &Default::default(),
+        || cold_options(&config),
+        vec![],
+        &[],
+        &mut None,
+        &mut report,
+        &mut monitor,
+    );
+    let quantum = super::super::KB_DEFAULT * CROSSOVER;
+    let level = Level::of_reactants(system.e_ts - depth * quantum, 0.0);
+    cut(&config, &mut barrier, &system, level, &mut report, monitor);
+    report.results
+}
+
+#[test]
+fn the_energies_below_the_level_go_on_both_sides_of_the_crossover() {
+    let ratios = [0.9, 0.99, 1.01, 1.1, 1.3];
+    let rows = on_a_level(8.0, &ratios);
+    let shift = |row: &RateRecord| row.reactant_level.as_ref().and_then(|level| level.shift);
+    let shifts: Vec<f64> = rows.iter().map(|row| shift(row).expect("a part")).collect();
+    assert!(shifts[0] < -0.4, "{shifts:?}");
+    assert!(
+        shifts.windows(2).all(|pair| pair[0] < pair[1]),
+        "{shifts:?}"
+    );
+    assert!(shifts[4] < 0.0, "{shifts:?}");
+    // The slope next to the crossover is that farther out, without a step at it.
+    let slope = |i: usize| (shifts[i + 1] - shifts[i]) / (ratios[i + 1] - ratios[i]);
+    assert!(slope(0) > slope(1) && slope(1) > slope(2), "{shifts:?}");
+    for (ratio, row) in ratios.iter().zip(&rows) {
+        let best = row.recommended.as_ref().expect("rate");
+        assert_eq!(best.formula, Formula::FromReactantLevel, "{ratio}");
+        // No other temperature of the input has a say.
+        let alone = &on_a_level(8.0, &[*ratio])[0];
+        let alone = alone.recommended.as_ref().expect("rate");
+        let apart = (alone.ln_kappa - best.ln_kappa).abs();
+        assert!(apart < 1.0e-9, "{ratio}: {apart:e}");
+        let bars = alone.bar.zip(best.bar).map(|(a, b)| (a - b).abs());
+        assert!(
+            bars.is_some_and(|apart| apart < 1.0e-9),
+            "{ratio}: {bars:?}"
+        );
+    }
 }

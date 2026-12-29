@@ -1,0 +1,1 @@
+`rate` leaves out the energies below the lowest level of the reactants next to the crossover temperature and above it too. The rate had them there, and could be too high by a factor of 2.6 just below the crossover. A row that keeps them says so in its `warning`, also above the crossover.

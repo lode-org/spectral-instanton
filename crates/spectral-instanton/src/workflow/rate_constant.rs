@@ -1660,4 +1660,4 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

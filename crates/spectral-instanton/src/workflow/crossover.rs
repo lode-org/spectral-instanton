@@ -13,12 +13,13 @@ use super::{
     BEND_UNFINISHED, FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
 use crate::bend::{NEAR_SPLIT, UNFINISHED};
+use crate::cbe::SaddleModes;
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
 use crate::loose_modes::LooseModes;
 use crate::rotation::angle_slope;
-use crate::uniform_rate::{crossover_beta_of, known_saddle, SolvedOrbit};
+use crate::uniform_rate::{crossover_beta_of, known_saddle, RestBends, SolvedOrbit, Source};
 use crate::uniform_rate::straight::{may_be_soft, OverBend, StraightFamily};
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
@@ -55,6 +56,87 @@ pub struct CrossoverSummary {
     /// The path from the saddle out to the separate species. `null` where every
     /// row is too warm for it, or without a level of the reactants.
     pub path: Option<PathSummary>,
+    #[serde(skip)]
+    pub(super) families: Option<Families>,
+}
+
+/// The orbits next to the crossover, kept for the energies behind the rates.
+#[derive(Clone, Debug)]
+pub(super) struct Families {
+    modes: SaddleModes,
+    usual: Option<Result<CrossoverFamily, String>>,
+    closer: Option<Option<CrossoverFamily>>,
+    straight: Option<StraightFamily>,
+    /// The integral over the bend at fixed temperatures, for the bend that is harmonic
+    /// in a family and for the one that is held straight.
+    bends: [Option<Result<RestBends, String>>; 2],
+}
+
+impl Families {
+    /// The rate of `row` as a function of the temperature. `ratio` is its `β/β_c`. The
+    /// orbits that no row has needed so far are solved here, so the other temperatures
+    /// of the input change nothing.
+    pub fn source<P: Pes>(
+        &mut self,
+        config: &WorkflowConfig,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        row: &RateRecord,
+        ratio: f64,
+    ) -> Result<(Source, Vec<f64>), SiError> {
+        let of = |family: &CrossoverFamily| -> Result<(Source, Vec<f64>), SiError> {
+            let orbits = family.orbits.iter().map(|orbit| orbit.ratio).collect();
+            Ok((Source::of(family, ratio)?, orbits))
+        };
+        if let (Some(_), Some(family)) = (over_bend(row), &self.straight) {
+            return of(family.family());
+        }
+        let options = || super::cold_options(config);
+        let usual = self.usual.get_or_insert_with(|| {
+            CrossoverFamily::of_saddle(pes, system, &self.modes, options, None)
+                .map_err(|error| error.to_string())
+        });
+        let refusal = match usual.as_ref().map(of) {
+            Ok(Ok(found)) => return Ok(found),
+            Ok(Err(error)) => error,
+            Err(reason) => SiError::runtime(reason.clone()),
+        };
+        let known = usual.as_ref().map_or(&[][..], |family| &family.orbits[..]);
+        let closer = self.closer.get_or_insert_with(|| {
+            CrossoverFamily::of_saddle(pes, system, &self.modes, options, Some(known)).ok()
+        });
+        closer.as_ref().map(of).unwrap_or(Err(refusal))
+    }
+
+    /// `source` with the integral over the bend that the rate of `row` has.
+    pub fn over_bend<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        row: &RateRecord,
+        source: Source,
+    ) -> Result<Source, SiError> {
+        let read = |bends: &Result<RestBends, String>| {
+            bends
+                .clone()
+                .map_err(|reason| SiError::runtime(format!("the integral over the bend: {reason}")))
+        };
+        let [harmonic, straight] = &mut self.bends;
+        if let (Some(_), Some(family)) = (over_bend(row), &self.straight) {
+            let bends = straight.get_or_insert_with(|| {
+                RestBends::of_straight(pes, system, family).map_err(|error| error.to_string())
+            });
+            return source.over_straight_bend(&read(bends)?, family);
+        }
+        let usual = self.usual.as_ref().and_then(|family| family.as_ref().ok());
+        let family = usual
+            .or_else(|| self.closer.as_ref()?.as_ref())
+            .ok_or_else(|| SiError::runtime("no orbits near the crossover"))?;
+        let bends = harmonic.get_or_insert_with(|| {
+            RestBends::of_harmonic(pes, system, family).map_err(|error| error.to_string())
+        });
+        source.over_harmonic_bend(&read(bends)?)
+    }
 }
 
 /// The path that gives the wave beside the barrier. Its calls are among
@@ -399,6 +481,9 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
             numerical,
         });
     }
+    // Without the energies below the reactant level it is the same calculation.
+    let cut_from = (row.reactant_level.as_ref()).and_then(|level| level.cut_from);
+    let formula = cut_from.or(formula);
     let (ln_kappa, numerical) = match (formula, &row.uniform, over_soft_mode(row)) {
         (Some(Formula::Uniform), Some(uniform), _) => (uniform.ln_kappa?, uniform.bar.numerical),
         (Some(Formula::FromReactantLevel), Some(uniform), _) => {
@@ -428,9 +513,10 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         }
         _ => (row.ln_kappa?, row.stopping_bar.total),
     };
+    let best = row.recommended.as_ref();
     Some(Estimate {
-        ln_kappa,
-        bar: row.recommended.as_ref().and_then(|best| best.bar),
+        ln_kappa: (best.filter(|_| cut_from.is_some())).map_or(ln_kappa, |best| best.ln_kappa),
+        bar: best.and_then(|best| best.bar),
         numerical,
     })
 }
@@ -840,6 +926,13 @@ pub(super) fn add_uniform<P: Pes>(
             }
         }
     }
+    summary.families = Some(Families {
+        modes,
+        usual: family,
+        closer,
+        straight: straight.map(|(straight, _)| straight),
+        bends: [None, None],
+    });
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
 }
@@ -2046,7 +2139,8 @@ pub(super) mod tests {
     }
 
     /// Next to the crossover the orbit of a row and its integral can both be refused.
-    /// The rate with the bend held straight needs neither.
+    /// The rate with the bend held straight needs neither, and the same goes for what is
+    /// left of it above the reactant level.
     #[test]
     fn a_bend_held_straight_has_a_rate_without_an_orbit() {
         for ratio in [1.2, 0.97, 0.8] {
@@ -2058,6 +2152,14 @@ pub(super) mod tests {
             let whole = super::best(&row).expect("a rate");
             assert_eq!((whole.ln_kappa, whole.bar), (1.2, Some(0.1)));
             assert!((whole.numerical.expect("an error") - 0.12).abs() < 1.0e-12);
+
+            row.recommended = Some(best(Formula::BendIntegratedFromReactantLevel, 0.9));
+            row.reactant_level = Some(reactant_level::LevelSummary {
+                cut_from: Some(Formula::UniformBendIntegrated),
+                ..Default::default()
+            });
+            let left = super::best(&row).expect("a rate");
+            assert_eq!((left.ln_kappa, left.numerical), (0.9, whole.numerical));
         }
     }
 

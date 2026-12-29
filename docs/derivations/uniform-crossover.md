@@ -734,6 +734,69 @@ that misses an orbit by 0.1 or more is not used.
 the integral replaces the steepest descent. In between the change is that of a Gaussian
 of energies, with a weight that falls from one to zero.
 
+**Above and just below the crossover** there are not enough orbits for that integral. A
+Gaussian is not good enough there. The energies behind the rate of a rounded barrier have
+a longer tail to the low side than to the high one, so a Gaussian counts too much below a
+level next to the mean energy and too little below one far from it. The rate itself has
+what is needed. With \(E\) counted from the level let
+
+\[
+K(\beta)=\ln\int N(E)\,e^{-\beta E}\,\mathrm dE,\qquad
+\langle E\rangle=-K'(\beta),\qquad \sigma^2=K''(\beta).
+\]
+
+Another temperature only tilts the same distribution, so \(K\) at the colder temperatures
+is its cumulant function. The part below the level is an integral over \(t\) of
+\(e^{K(\beta+t)-K(\beta)}/t\) whose saddle point is the temperature \(\beta_0\) at which
+the mean energy is the level, \(K'(\beta_0)=0\). The uniform form of that integral is
+
+\[
+q=\Phi(w)+\varphi(w)\Bigl(\frac1w-\frac1u\Bigr),\qquad
+w=\operatorname{sgn}(\beta-\beta_0)\sqrt{2\,[K(\beta)-K(\beta_0)]},\qquad
+u=(\beta-\beta_0)\sqrt{K''(\beta_0)} ,
+\]
+
+with the normal distribution \(\Phi\) and its density \(\varphi\) (Lugannani and Rice,
+Adv. Appl. Probab. 12, 475 (1980)). The bracket stays finite at \(\beta_0\). For a
+Gaussian it vanishes, and for gamma distributions of shape 9 to 40 the form is right to
+0.0003. The rate from the level up is \(e^{K(\beta)}(1-q)\).
+
+\(K\) is the uniform rate with the partition function of the modes across the path, and
+the integral over a soft bend where the rate has one. It is one function on both sides
+of the crossover. It comes from orbits at fixed \(\beta/\beta_c\), so a rate does not
+depend on the other temperatures of the input. Up to \(\beta/\beta_c=1.06\) it is used
+alone, and up to 1.22 it hands over to the integral over the orbits. From three to four
+spreads above the level the change goes over to zero.
+
+The wave factor \(f\) below is the mean over the energies above the level. Their density
+comes from the same \(K\) by steepest descent. It counts up to 0.8 of the top of the
+barrier above the level and is one from there on, where the uniform rate has the barrier
+itself.
+
+The bar has the changes with one orbit left out and with a flat continuation above the
+crossover. It also has a twentieth of the change itself for the error of the uniform
+rate. On \(\operatorname{sech}^2\) barriers of 16 to 60 \(kT_c\) with the level 6 to 9
+\(kT_c\) below the top, the part below the level was off by 0.034 at most.
+
+A soft bend can have no integral at the colder temperatures, and a level that lies far
+below the top is reached by none of these orbits. Such a rate keeps the energies below
+the level and has a warning.
+
+Exact rates on \(\operatorname{sech}^2\) barriers of depth \(\gamma\) that end in a flat
+potential 8.4 \(kT_c\) below the top, with the end four widths from it:
+
+| \(\gamma\) | \(T/T_c\) | exact | all energies | from the level up | bar |
+|---|---|---|---|---|---|
+| 30 | 0.92 | 2.376 | 2.765 | 2.353 | 0.191 |
+| 30 | 1.02 | 1.886 | 2.050 | 1.860 | 0.177 |
+| 30 | 1.20 | 1.315 | 1.335 | 1.288 | 0.146 |
+| 45 | 0.92 | 2.574 | 3.152 | 2.560 | 0.152 |
+| 45 | 1.02 | 2.015 | 2.246 | 2.000 | 0.131 |
+| 45 | 1.20 | 1.377 | 1.413 | 1.360 | 0.102 |
+| 60 | 0.92 | 2.483 | 3.454 | 2.445 | 0.138 |
+| 60 | 1.02 | 1.959 | 2.380 | 1.929 | 0.115 |
+| 60 | 1.20 | 1.351 | 1.459 | 1.325 | 0.081 |
+
 **Next to the level** the wave outside the barrier is not semiclassical, and no orbit
 shows that. The wave that grows out of the barrier on one side ends as a sine of wave
 number \(k\) and amplitude \(a\) where the potential is flat. With

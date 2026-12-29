@@ -889,13 +889,12 @@ impl QuadraticCheck {
         self.returned.is_some_and(|share| share > DOUBTFUL_RETURN)
     }
 
-    /// The ratio of [`Self::log_ratio_to_exact`], or that to the first pass where it is missing.
+    /// The ratio to the whole integral, or that to the first pass where it is missing. The integral
+    /// and its leading order have the same surfaces, so it is known for a reactant that bends down
+    /// at the crossing point too.
     fn miss(&self) -> Miss {
-        let whole = self.log_ratio_to_exact();
-        let first = || {
-            let known = self.log_first_pass.filter(|_| !self.reactant_bends_down);
-            Some(self.log_leading? - known?)
-        };
+        let whole = self.log_ratio();
+        let first = || Some(self.log_leading? - self.log_first_pass?);
         Miss {
             log_ratio: whole.or_else(first),
             of_first_pass: whole.is_none(),
@@ -6497,6 +6496,26 @@ mod tests {
             let error = row.ln_rate_error.unwrap();
             assert_eq!(far(error), curvature == 1.28, "{curvature}: {error}");
         }
+    }
+
+    /// The pull of the bonds of a straight molecule turns its bend down at the crossing point. In OCS
+    /// with heavy atoms the instanton was 1.55 times the integral, and 1.56 times the rate on the
+    /// surfaces of the engine.
+    #[test]
+    fn a_reactant_that_bends_down_keeps_what_the_instanton_misses() {
+        let check = |whole: Option<f64>, first: Option<f64>| QuadraticCheck {
+            returned: None,
+            falls_apart: false,
+            integral: Integral::OfPath(whole),
+            log_first_pass: first,
+            log_leading: Some(0.44),
+            reactant_bends_down: true,
+        };
+        for own in [check(Some(0.0), None), check(None, Some(0.0))] {
+            assert_eq!(own.log_ratio_to_exact(), None);
+            assert!((own.miss().log_error() - 0.51).abs() < 1e-12);
+        }
+        assert_eq!(check(None, None).miss().log_ratio, None);
     }
 
     #[test]

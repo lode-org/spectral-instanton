@@ -560,6 +560,18 @@ impl Correlation {
     /// first pass, since a fast vibration can make one while the others still decay. `None` when
     /// the function does not die out.
     pub fn log_first_pass(&self) -> Option<f64> {
+        let (s, start, end) = self.first_pass()?;
+        self.log_integral_to(s, start, end, true)
+    }
+
+    /// Whether the first pass is over within half a period of the slowest vibration. Otherwise the
+    /// function has come back in it, and [`Self::log_first_pass`] has more than one passage.
+    pub fn passes_once(&self) -> bool {
+        (self.first_pass()).is_some_and(|(_, start, end)| end <= start.half)
+    }
+
+    /// The line where the function is smallest, its start and the time where it has died out.
+    fn first_pass(&self) -> Option<(f64, Start, f64)> {
         let s = self.smallest_line(self.inside()?)?;
         let start = self.start(s)?;
         let step = 0.1 / start.width;
@@ -568,7 +580,7 @@ impl Correlation {
         while modulus(last + 1) < modulus(last) && modulus(last) > DECAYED {
             last += 1;
         }
-        self.log_integral_to(s, start, last as f64 * step, true)
+        Some((s, start, last as f64 * step))
     }
 
     /// Logarithm of the integral of `C(s + i t)` over `t`, to the end of the first decay.

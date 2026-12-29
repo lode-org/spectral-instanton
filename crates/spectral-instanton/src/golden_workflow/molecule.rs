@@ -2456,6 +2456,7 @@ impl Molecule {
             level_mean: None,
             reach,
             state_sum: None,
+            level_average: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         let crossed = match (record.refusal.is_none(), prepared, solved) {

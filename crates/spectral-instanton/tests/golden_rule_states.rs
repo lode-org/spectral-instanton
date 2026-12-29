@@ -538,7 +538,7 @@ fn paths_that_merge_in_two_coordinates_have_a_warning_only() {
     assert!(warns_of_merging_paths(merging), "{merging}");
     assert!(number(merging, "integral_over_leading") < 0.6);
     assert_eq!(far["status"], "ok", "{far}");
-    assert!(far["warning"].is_null(), "{far}");
+    assert!(!warns_of_merging_paths(far), "{far}");
     for row in [merging, far] {
         assert!((number(row, "rate_per_s") / sum_of_paths(row) - 1.0).abs() < 1e-9);
     }
@@ -2079,6 +2079,104 @@ fn a_temperature_too_low_for_the_product_is_an_error_that_names_it() {
     let errors = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{errors}");
     assert!(errors.contains("temperatures has 1e-1 K"), "{errors}");
-    let hot = model.run("stiff-product-hot", &[12.0], &[300.0]);
-    assert_eq!(hot["results"][0]["status"], "ok", "{hot}");
+    // The levels of this product are far apart, so the rate is not that of a sum over them.
+    let hot = &model.run("stiff-product-hot", &[12.0], &[300.0])["results"][0];
+    assert_eq!(hot["status"], "approximate", "{hot}");
+    assert!(hot["refusal"].is_null(), "{hot}");
+}
+
+/// A stiff well with a second coordinate that takes no part. Steepest descent fails for a crossing
+/// 0.05 quanta above the bottom and holds for one 3 quanta above it. The first ratio is that of
+/// the exact rate in one coordinate.
+#[test]
+fn a_crossing_low_in_a_well_of_two_coordinates_is_approximate() {
+    let model = |stretch: f64, height: f64, slope: f64, crossing: f64| Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![term(stretch, "x", 2), term(0.0030511858799175825, "y", 2)],
+        product: vec![
+            constant(height),
+            term(slope, "x", 1),
+            term(0.0030511858799175825, "y", 2),
+        ],
+        coupling: vec![constant(1e-4)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[crossing, 0.0]]),
+    };
+    let stretch = 0.17162920574536403;
+    let low = model(
+        stretch,
+        0.0013669005,
+        -0.010830513541562583,
+        0.06310414066491205,
+    );
+    let row = &low.run("low-crossing", &[1.00783; 2], &[300.0])["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    let on_line = |row: &Value| number(&row["paths"][0], "instanton_over_exact_on_line");
+    assert!((on_line(row) - 9.064).abs() < 0.01, "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("9.06 times the exact"), "{warning}");
+
+    // The product has half the slope of the reactant at the crossing, downwards.
+    let place = (6.0_f64 * 0.0136690 / stretch).sqrt() * 0.707_106_781;
+    let slope = -stretch * place;
+    let high = model(
+        stretch,
+        stretch * place * place - slope * place,
+        slope,
+        place,
+    );
+    let row = &high.run("high-crossing", &[1.00783; 2], &[300.0])["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    let ratio = number(row, "harmonic_ratio_to_exact");
+    assert!((ratio - 1.029).abs() < 0.005, "{row}");
+    assert!(row["warning"].is_null(), "{row}");
+}
+
+/// Three wells of deuterium and a product that is bound. The ratios are those of a sum over the
+/// levels of a program of its own.
+#[test]
+fn a_rate_into_a_bound_product_is_compared_with_its_levels() {
+    let model = Model {
+        coordinates: json!(["x"]),
+        reactant: vec![
+            constant(0.0031716700760478517),
+            term(-0.0013822283381530747, "x", 1),
+            term(0.05237296787006452, "x", 2),
+            term(-0.07783384625857004, "x", 4),
+            term(0.02831513169966227, "x", 6),
+        ],
+        product: vec![
+            constant(-0.004013061087553821),
+            term(-0.020729748258687328, "x", 1),
+            term(0.02271627163766085, "x", 2),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([
+            [1.18142663027188],
+            [0.013202849212543919],
+            [-1.1752215233934853]
+        ]),
+        crossings: json!([
+            [-1.5678167858869565],
+            [-0.5204675403110268],
+            [1.1100785889516973],
+            [1.3475289007270863]
+        ]),
+    };
+    let row = &model.run("three-wells-bound", &[2.01410178], &[300.0])["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(row["exact_rate_per_s"].is_null(), "{row}");
+    let ratios = row["level_average"]["ratios"].as_array().unwrap();
+    for (ratio, own) in ratios.iter().zip([1.88, 1.89, 1.96]) {
+        assert!((ratio.as_f64().unwrap() - own).abs() < 0.02, "{row}");
+    }
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("1.96 times the golden-rule sum"),
+        "{warning}"
+    );
+    assert!(
+        (number(row, "ln_rate_error") - 1.96_f64.ln()).abs() < 0.01,
+        "{row}"
+    );
 }

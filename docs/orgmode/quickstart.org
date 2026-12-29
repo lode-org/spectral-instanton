@@ -290,9 +290,9 @@ cargo run --release --bin spectral-instanton -- \
 
 #+begin_src text
 T (K)   ln kappa          numerical error             recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
-300     1.693101 ± 0.46   1.2e-2 (above the target)   1.0321e-19 (6.51e-20 to 1.64e-19)   1.8439e-19 (6.51e-20 to 5.22e-19)   1.8985e-20               uniform
-250     2.735544 ± 0.35   5.8e-5                      3.4670e-21 (2.44e-21 to 4.93e-21)   4.2244e-21 (2.44e-21 to 7.32e-21)   2.2486e-22               uniform
-200     5.244090 ± 0.30   5.8e-5                      5.6531e-23 (4.21e-23 to 7.60e-23)   5.6531e-23 (4.21e-23 to 7.60e-23)   2.9841e-25               gaussian
+300     1.693101 ± 0.51   1.2e-2 (above the target)   1.0321e-19 (6.22e-20 to 1.71e-19)   1.8439e-19 (6.22e-20 to 5.47e-19)   1.8985e-20               uniform
+250     2.735544 ± 0.40   5.8e-5                      3.4670e-21 (2.33e-21 to 5.16e-21)   4.2244e-21 (2.33e-21 to 7.66e-21)   2.2486e-22               uniform
+200     5.244090 ± 0.38   5.8e-5                      5.6531e-23 (3.87e-23 to 8.25e-23)   5.6531e-23 (3.87e-23 to 8.25e-23)   2.9841e-25               gaussian
 300 K: the bar 1.2e-2 is above the target 1.0e-4: the target does not limit every part of it
 #+end_src
 

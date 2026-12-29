@@ -30,7 +30,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =host=           | object         | Only with =[host]= in the configuration: what the job file of the host sets. See below.       |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
 | =results=        | array          | One row per temperature, in the order evaluated.                                              |
-| =bar_leaves_out= | string         | What no bar of =recommended=, =uniform= or a rate constant has a part for: the anharmonicity of the modes across the path, other than how their zero-point energy moves the path and what the ones softer than the barrier do at the saddle. Absent when only the path itself can move, and in a run without a rate. |
+| =bar_leaves_out= | string         | What no bar of =recommended=, =uniform= or a rate constant has a part for: the anharmonicity of the modes across the path, other than how their zero-point energy moves the path, what the ones softer than the barrier do at the saddle, and how far a soft bend moves the recommended rate. Absent when only the path itself can move, and in a run without a rate. |
 | =rate_constant=  | object         | See below. Only with =[rate_constant]= in the configuration, for a =rate= or =scan= with at least one =ok= row.|
 
 ** =charge=
@@ -204,7 +204,7 @@ Below the crossover the estimate follows the bend both ways along one direction,
 
 The estimate is refused where a harmonic bend has fallen by 0.5 and the logarithm of this integrand has fallen by 1 or more. The orbit is then about to split. That is so for H + CH4 at 85 K.
 
-The bend is integrated where the shift with its bar, or 1.5 times the shift, exceeds the bar of the recommended rate, or the shift exceeds 0.3. A bar of null counts as 0.1.
+The bend is integrated where the shift with its bar, or 1.5 times the shift, exceeds the bar of the recommended rate, or the shift exceeds 0.3. A bar of null counts as 0.1. Where it is not integrated, the shift and its bar are in the bar of the recommended rate. That bar is then the wider one, and the choice was made with the one before.
 
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
@@ -274,7 +274,7 @@ Towards the crossover the integrated rate fails with the plain one that it is bu
 
 This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the same sum. The integral lets the path follow the mode and so has =uniform.zero_point_push= for it. That share is therefore taken off the uniform rate and added to the bar. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, and the =shift= of =bend_estimate= from the saddle takes the place of the bracket. The two approximations meet at the crossover to within 0.1 in the models that were tested. Where the plain rate does not follow the orbits farther below the crossover, the uniform one is kept and =warning= names the shift that it leaves out.
 
-Where the integral moves the rate by no more than that part of the bar, the rate stays as it is, and the =bar= grows by the size of the shift, as =reason= says. A uniform rate has what the soft modes do at the saddle in its bar already, so there only the rest is added.
+Where the integral moves the rate by no more than that part of the bar, the rate stays as it is, and the =bar= grows by the size of the shift, as =reason= says. Where the bend is not integrated, the =bar= grows by the size of =bend_estimate.shift= and by its error, =bend_estimate.bar=. That also holds at and above the crossover. A uniform rate has what the soft modes do at the saddle in its bar already, so there only the rest is added. An estimate that is too large for the bar, or that was refused, is not added, and =warning= says so.
 
 =from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below. =bend-integrated-from-reactant-level= is the same for the rate integrated over the bend.
 

@@ -153,6 +153,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
                     left: HALVING,
                     measure: true,
                     noise: noise || !settled,
+                    ahead: None,
                 });
                 return Ok(Some(Refined {
                     residual_norm: inf_norm(&residual)?,

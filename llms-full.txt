@@ -3004,6 +3004,9 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - The returned =ln_kappa= changes its formula at the split temperature and jumps there. The row's =formula= names it.
 - Only the bar part =gaussian= is a stopping bar. The parts =beads=, =radial=, =angular=, =cut= and =coordinate= are estimates from the change of one numerical setting.
 - Every mode other than the bend stays Gaussian. The =coordinate= part shows how far the result depends on the choice of the two bend coordinates, which an exact integral does not. It is not a bound on this approximation. In a model with a barrier and a two-dimensional bend of similar softness, the integrated =ln κ= was off by 0.1 to 0.2 between 150 and 50 K and by 0.3 at 40 K against the exact rate. Most of that is the error of the semiclassical barrier factor itself.
+- One pair of modes is integrated: the one that moves =ln κ= most among those up to 3 times as stiff as the lowest pair. The others stay harmonic, and the bar has the size of what each would change. No sum over the pairs is taken, because two pairs that mix would count twice. See [[file:output.org][=bend_estimate=]].
+- *A pair of modes that nothing measures.* Along a pair that belongs to a vibration inside a reactant the relaxed ring can go over to a longer orbit of lower energy, where the integral is refused. In the five such pairs that were followed the weight still rose there, so nothing bounds the rest. The row is then =bend-unfinished= and names the pair, and the bar does not contain it. In models of an atom and a rotor this happened in most rows between 145 and 170 K, and in some of them the exact rate was outside the bar.
+- Real saddles can have such a pair below the bend. At the B3LYP/6-31G* saddle of H + CHCl_3 a deformation of the CCl_3 group at 259 cm^{-1} lies below the bend at 346 cm^{-1}, and at that of H + CH(CH_3)_3 a pair at 222 cm^{-1} lies below the bend at 318 cm^{-1}. No rate was run for either.
 - =κ= remains a ratio to the harmonic transition-state rate. The anharmonicity of the saddle's own bend is not in the denominator.
 - Close to the split the =beads= part grows, because the two rings split at slightly different temperatures. It is about 0.01 at 0.03 K from the split, against 0.001 or less a few kelvin away. Closer than that the row can be refused: on the CBE surface at 57.52 K the Gaussian solver itself does not reach its tolerance.
 - The forces of the CBE surface jump by about 1e-5 to 2e-5 hartree/bohr where the CH_3 group turns through its plane. The energy has no jump. At low temperature the widest rings of the bend integral reach that place. Exact products do not see the jump, and no part of the bar says what the jump itself does to the integral. The part =stopping_bar.force_jump= belongs to the Gaussian rate that the integral refers to, see [[file:method.org][the method page]]. Differenced products divide it by their step, which can lose the bend and refuse the row, or put a false peak into the integrand. At 40 K with four-call products at a step of 2e-3 bohr one such peak moves the integrated =ln κ= by 0.05, and with a slightly smaller largest bend by 0.17. The =radial= part of the bar shows it.
@@ -3823,7 +3826,7 @@ Null for the =orbit= command and with =uniform = false=.
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
-| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), =bend-unfinished= when the integral over the bend or the internal rotation was begun and refused, so the bar lacks its effect (see [[*=warning=][below]]), =uncertain= when the run could not measure its error for another reason (see [[*=recommended=][=recommended=]]), else =refused=. |
+| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), =bend-unfinished= when the integral over the bend, over another pair of modes that can be the bend, or over the internal rotation was begun and refused, so the bar lacks its effect (see [[*=warning=][below]]), =uncertain= when the run could not measure its error for another reason (see [[*=recommended=][=recommended=]]), else =refused=. |
 | =recommended=   | object or null | The value to use, and why.                      |
 | =warning=       | string or null | What can make the rate wrong by more than its bar. |
 | =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
@@ -3875,6 +3878,7 @@ Null on a refused row and where the bend is not integrated. Without =bend_integr
 | =beads=                             | The two ring sizes of the integral.                                                                                                                      |
 | =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out and =total_evaluations= has them. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                  |
+| =other_pairs=                       | The other pairs of equal modes that can be the bend, which the rate has harmonic: null where there is none, else =shift= and =refusal= as below.          |
 
 *When the bend is integrated.* An estimate decides it where the configuration does not, see =bend_estimate= below. A row whose straight orbit has index 3 has no other rate, and the bend is always integrated there.
 
@@ -3918,8 +3922,11 @@ Below the crossover it is null with =bend_integral= in the configuration, on a s
 | =bar=         | Error of the integral at the saddle. Null below the crossover, where nothing measures the estimate.                   |
 | =evaluations= | Gradients, products and whole Hessians that it took.                                                                 |
 | =refusal=     | Why there is no estimate. The bend then counts as soft.                                                              |
+| =other_pairs= | The other pairs of equal modes that can be the bend, null where there is none. =shift= adds up what the integral over each would change =ln κ= by, as sizes. =refusal= names the pairs for which nothing measures that, by their wavenumber, and says why. |
 
 Below the crossover the estimate follows the bend in one direction on a ring of few beads, to two points. The bend is integrated where 1.5 times the shift exceeds the bar of the recommended rate, or the shift exceeds 0.3. Beyond that it is too small: on the CBE surface of H + CH4 it was within 0.03 of the integral from 300 to 120 K, and gave −0.40 at 100 K where the integral gives −0.59. A bar of null counts as 0.1.
+
+*Which pair is the bend.* A straight orbit can have more than one pair of equal modes, and the lowest one can be a vibration inside a reactant. Each pair up to 3 times as stiff as the lowest one gets the estimate. Every pair whose estimate is at least half of the largest one is integrated, and the rate has the integral that moves =ln κ= most. A sum over the pairs would count twice where two of them mix. The others stay harmonic, and =recommended.bar= gets the size of what each would change: its integral where that was made, else its estimate. A pair whose integral or estimate was refused has no size. The bar does not contain it, =reason= and =warning= name it, and the =status= of the row is =bend-unfinished=.
 
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
@@ -3980,7 +3987,7 @@ Towards the crossover the integrated rate fails with the plain one that it is bu
 
 This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the same sum. The integral lets the path follow the mode and so has =uniform.zero_point_push= for it. That share is therefore taken off the uniform rate and added to the bar. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, and the =shift= of =bend_estimate= from the saddle takes the place of the bracket. The two approximations meet at the crossover to within 0.1 in the models that were tested. Where the plain rate does not follow the orbits farther below the crossover, the uniform one is kept and =warning= names the shift that it leaves out.
 
-Where the integral moves the rate by no more than that part of the bar, the rate stays as it is, and the =bar= grows by the size of the shift, as =reason= says. A uniform rate has what the soft modes do at the saddle in its bar already, so there only the rest is added.
+Where the integral moves the rate by no more than that part of the bar, the rate stays as it is, and the =bar= grows by the size of the shift, as =reason= says. A uniform rate has what the soft modes do at the saddle in its bar already, so there only the rest is added. Where the bend was only estimated, the bar grows by the size of =bend_estimate.shift= in the same way.
 
 =from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below. =bend-integrated-from-reactant-level= is the same for the rate integrated over the bend.
 
@@ -3994,6 +4001,8 @@ The bar of a recommended uniform rate contains what the soft modes do at the sad
 At and above the crossover the warning is set where that size is above 0.1 and the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.
 
 The integral follows the relaxed orbit to larger and larger bends. At some bend that orbit can end, because its unstable mode goes to zero and it merges with a minimum. The integral then stops at 0.95 of that bend, and =bend.integrated.bar.cut= has an estimate of the rest: twice the integrand there, over its mean decay up to there or its decay at the end, whichever is slower. Where that is more than 0.02 of the integral, or the integrand does not fall at the end, the integral is refused with "the bend integral was not finished". The row keeps the rate without it, and its =status= is =bend-unfinished=. A row that is =noise-limited= too has that =status=, and its =warning= says that the integral was refused. The =status= is the same where the temperature is too close to the one where the orbit splits.
+
+The integral over another pair of modes can be refused while the one over the bend is not. The rate is then the integrated one, and its =status= is =bend-unfinished= too, because nothing measures what that pair does to it.
 
 Where the orbit and the saddle are not both straight or both bent and =straightening= has no =shift=, the warning gives the reason. The rate is then too high close to the temperature where the orbit straightens, and nothing measures by how much.
 
@@ -4387,7 +4396,7 @@ Raises:
 - =ValueError= for an unknown =command= or =format=;
 - =RuntimeError= when the configuration cannot be read or the run cannot start, with the message the command would print.
 
-A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for. One with =bend-unfinished= has a rate whose bar lacks what the bend does. One with =uncertain= has a rate whose error the run could not measure; its bar reaches to the rate without tunnelling.
+A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for. One with =bend-unfinished= has a rate whose bar lacks what the bend or another pair of modes does. One with =uncertain= has a rate whose error the run could not measure; its bar reaches to the rate without tunnelling.
 
 #+begin_src python
 import json

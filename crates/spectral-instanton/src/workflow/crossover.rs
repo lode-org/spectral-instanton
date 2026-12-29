@@ -12,7 +12,7 @@ use super::{
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
-use crate::bend::{NEAR_SPLIT, UNFINISHED};
+use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
@@ -884,7 +884,8 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         *bar += products;
     }
     forget_bar(row);
-    charge_unused_integral(row, counts);
+    charge_harmonic_modes(row, counts);
+    name_unknown_pairs(row);
     if row.status == "ok" && unfinished(config, row).is_some() {
         row.status = BEND_UNFINISHED;
     }
@@ -969,32 +970,94 @@ fn charge_soft_modes(row: &mut RateRecord) {
     }
 }
 
-/// Put the shift by an integral over the soft mode that the recommended rate does
-/// without into its bar. The bar of a uniform rate gets what the soft modes do at
-/// the saddle, a part of the same, so here it gets only the rest. Where the plain
-/// rate is wrong the shift is too, and the bar of an uncertain rate is no estimate of
-/// its error. This comes after every step that can take the bar away, because the
-/// reason says that the bar has the shift.
-fn charge_unused_integral(row: &mut RateRecord, counts: f64) {
-    let unused = (row.recommended.as_ref())
-        .is_some_and(|best| matches!(best.formula, Formula::Plain | Formula::Uniform));
-    let known = unused && !plain_is_wrong(row) && missing_error(row).is_none();
-    let Some(shift) = soft_shift(row).filter(|_| known) else {
+/// The pairs of modes that can be the bend and that the rate of the row has harmonic.
+fn other_pairs(row: &RateRecord) -> Option<&OtherPairs> {
+    let made = (row.bend.as_ref()).and_then(|bend| bend.other_pairs.as_ref());
+    made.or_else(|| row.bend_estimate.as_ref()?.other_pairs.as_ref())
+}
+
+/// The pairs of modes among them whose effect nothing measures.
+fn unknown_pairs(row: &RateRecord) -> Option<&str> {
+    other_pairs(row)?.refusal.as_deref()
+}
+
+/// Put the shifts by the integrals over soft modes that the recommended rate does
+/// without into its bar: that of the mode that was integrated or only estimated, and
+/// those of the other pairs that can be the bend. The bar of a uniform rate gets what
+/// the soft modes do at the saddle, a part of the same, so here it gets only the rest.
+/// Where the plain rate is wrong the shifts are too, and the bar of an uncertain rate
+/// is no estimate of its error. This comes after every step that can take the bar away,
+/// because the reason says that the bar has the shift.
+fn charge_harmonic_modes(row: &mut RateRecord, counts: f64) {
+    let formula = row.recommended.as_ref().map(|best| best.formula);
+    let harmonic = matches!(formula, Some(Formula::Plain | Formula::Uniform));
+    let bend = matches!(
+        formula,
+        Some(Formula::BendIntegrated | Formula::UniformBendIntegrated)
+    );
+    let known = (harmonic || bend) && !plain_is_wrong(row) && missing_error(row).is_none();
+    // Beside a refused integral the warning says that the bar has no shift.
+    let refused = (row.bend.as_ref()).is_some_and(|bend| bend.integrated.ln_kappa.is_none());
+    if !known || refused {
+        return;
+    }
+    let made = soft_shift(row).map(|shift| (shift + counts).abs());
+    let guessed = (row.bend_estimate.as_ref()).and_then(|bend| Some(bend.shift?.abs()));
+    let gap = made.or(guessed).filter(|_| harmonic);
+    let beside = other_pairs(row).map(|others| others.shift);
+    let at_saddle = soft_part(row).filter(|_| formula == Some(Formula::Uniform));
+    let held = at_saddle.and_then(Result::ok).unwrap_or(0.0);
+    let Some(best) = &mut row.recommended else {
         return;
     };
-    let at_saddle = soft_part(row).filter(|_| rests_on_uniform(row));
-    let held = at_saddle.and_then(Result::ok).unwrap_or(0.0);
-    let gap = (shift + counts).abs();
-    if let Some(best) = &mut row.recommended {
-        if let Some(bar) = &mut best.bar {
-            *bar += (gap - held).max(0.0);
-            let _ = write!(
+    let Some(bar) = &mut best.bar else {
+        return;
+    };
+    *bar += (gap.unwrap_or(0.0) + beside.unwrap_or(0.0) - held).max(0.0);
+    if let Some(gap) = gap {
+        let _ = if made.is_some() {
+            write!(
                 best.reason,
                 ". The integral over the soft mode is not used, because it moves ln kappa by only \
                  {gap:.2}{}, which the bar contains",
                 with_counts(counts)
-            );
-        }
+            )
+        } else {
+            write!(
+                best.reason,
+                ". The integral over the bend would move ln kappa by about {gap:.2}, which the \
+                 bar contains"
+            )
+        };
+    }
+    if let Some(shift) = beside.filter(|shift| *shift > 0.0) {
+        let _ = write!(
+            best.reason,
+            ". Other pairs of equal modes across the orbit stay harmonic. The integrals over them \
+             would move ln kappa by about {shift:.2}, which the bar contains"
+        );
+    }
+}
+
+/// Name the pairs of modes that nothing measures. A few points along such a pair step
+/// over the place where the integral ends, so an estimate does not count for them.
+fn name_unknown_pairs(row: &mut RateRecord) {
+    let Some(pairs) = unknown_pairs(row) else {
+        return;
+    };
+    let unknown = format!(
+        "nothing measures what other modes across the orbit do to this rate, and the bar does not \
+         contain it: {pairs}"
+    );
+    if let Some(best) = &mut row.recommended {
+        let _ = write!(best.reason, ". But {unknown}");
+    }
+    row.warning = Some(match row.warning.take() {
+        Some(other) => format!("{other}. {unknown}"),
+        None => unknown,
+    });
+    if row.status == "ok" {
+        row.status = BEND_UNFINISHED;
     }
 }
 
@@ -1395,7 +1458,8 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     }
     if let Some(bend) = row.bend_estimate.as_ref().filter(|_| row.bend.is_none()) {
         let held = part.and_then(Result::ok).unwrap_or(0.0);
-        return left_out(bend, allowed(row.recommended.as_ref()), held);
+        let charged = !plain_is_wrong(row) && missing_error(row).is_none();
+        return left_out(bend, allowed(row.recommended.as_ref()), held, charged);
     }
     if let Some(Err(_)) = part {
         return None;
@@ -1444,8 +1508,9 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
 }
 
 /// The warning of a row whose bend was not integrated because the recommended
-/// rate would not change.
-fn left_out(bend: &BendEstimate, allowed: f64, held: f64) -> Option<String> {
+/// rate would not change. `held` is what the bar has for it from the saddle, and
+/// `charged` says that the bar gets the estimate too.
+fn left_out(bend: &BendEstimate, allowed: f64, held: f64, charged: bool) -> Option<String> {
     if stays_within(bend, allowed + held) {
         return None;
     }
@@ -1461,7 +1526,9 @@ fn left_out(bend: &BendEstimate, allowed: f64, held: f64) -> Option<String> {
             refusal.as_deref().unwrap_or("")
         ),
     };
-    let bar = if held > 0.0 {
+    let bar = if bend.shift.is_some() && charged {
+        "The bar contains this estimate, but not its error".to_string()
+    } else if held > 0.0 {
         format!("The bar has only {held:.2} for this, from the saddle")
     } else {
         "The bar does not contain this".to_string()
@@ -2246,11 +2313,76 @@ pub(super) mod tests {
         assert!(reason.contains("bend_integral = true"), "{reason}");
         assert!(warning.is_none());
         let (reason, warning) = settled(Some(-0.1), Formula::Uniform);
-        assert!(reason.is_empty() && warning.is_none(), "{reason}");
+        assert!(reason.contains("about 0.10, which the bar contains"));
+        assert!(warning.is_none(), "{reason}");
         for shift in [Some(-0.31), None] {
             let warning = settled(shift, Formula::Uniform).1.expect("a soft bend");
             assert!(warning.contains("not integrated"), "{warning}");
             assert!(warning.contains("bend_integral = true gives"), "{warning}");
+        }
+    }
+
+    /// Each pair that a rate has harmonic is in its bar once, whichever rate that is.
+    #[test]
+    fn the_other_pairs_of_modes_are_in_the_bar_or_in_the_status() {
+        let config = turning();
+        let others = |refusal: Option<&str>| OtherPairs {
+            shift: 0.2,
+            refusal: refusal.map(str::to_string),
+        };
+        let settled = |integrated: Option<f64>, refusal, formula| {
+            let mut row = row(80.0, integrated.unwrap_or(80.0));
+            row.bend_estimate = Some(BendEstimate {
+                shift: Some(0.05),
+                other_pairs: Some(others(refusal)),
+                ..BendEstimate::default()
+            });
+            match integrated {
+                Some(_) => row.bend.as_mut().unwrap().other_pairs = Some(others(refusal)),
+                None => row.bend = None,
+            }
+            row.uniform = Some(UniformSummary {
+                soft_modes: Some(Ok(0.04)),
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(formula, 80.0));
+            settle(&config, &mut row);
+            settle_counts(&config, &mut row, 0.0);
+            row
+        };
+        for (integrated, formula, last, bar) in [
+            (None, Formula::Plain, Formula::Plain, 0.1 + 0.05 + 0.2),
+            (None, Formula::Uniform, Formula::Uniform, 0.1 + 0.05 + 0.2),
+            (
+                Some(80.06),
+                Formula::Plain,
+                Formula::Plain,
+                0.1 + 0.06 + 0.2,
+            ),
+            (
+                Some(81.0),
+                Formula::Plain,
+                Formula::BendIntegrated,
+                0.11 + 0.2,
+            ),
+        ] {
+            let known = settled(integrated, None, formula);
+            let rate = known.recommended.expect("a rate");
+            assert_eq!((rate.formula, known.status), (last, "ok"));
+            assert!((rate.bar.expect("a bar") - bar).abs() < 1.0e-12, "{rate:?}");
+            assert!(rate.reason.contains("about 0.20, which the bar contains"));
+            assert!(known.warning.is_none());
+
+            let why = "the pair at 821 cm-1: Morse index 6";
+            let unknown = settled(integrated, Some(why), formula);
+            assert_eq!(unknown.status, BEND_UNFINISHED);
+            let rate = unknown.recommended.expect("a rate");
+            assert!((rate.bar.expect("a bar") - bar).abs() < 1.0e-12, "{rate:?}");
+            for text in [rate.reason, unknown.warning.expect("a warning")] {
+                assert!(text.contains(why), "{text}");
+                assert!(text.contains("the bar does not contain it"), "{text}");
+                assert_eq!(text.matches(why).count(), 1, "{text}");
+            }
         }
     }
 

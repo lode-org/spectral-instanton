@@ -468,17 +468,17 @@ The factors come from a comparison with the exact rates of other wells and bonds
 
 | Rows                                                        | Inside     | With a =growth= only | With =levels= | Median of =rate_error= | Median distance | More than 20 % away |
 |-------------------------------------------------------------+------------+----------------------+---------------+------------------------+-----------------+---------------------|
-| Low barriers of all three models, see below                 | 218 of 218 |                  113 |           102 |                   0.15 |           0.020 |                   1 |
-| High barriers, $x_0$ of 3.5 to 6, couplings of 0.7 to 1.5   | 49 of 49   |                   43 |             6 |                   0.04 |           0.004 |                   0 |
-| Biased wells, $x_0$ of 1.6 to 4.5, couplings of 0.02 to 1.5 | 71 of 71   |                   39 |            11 |                   0.04 |           0.012 |                   0 |
-| Nearly equal wells, a bias of at most half a quantum        | 55 of 55   |                   11 |            36 |                   0.02 |         < 0.001 |                   0 |
+| Low barriers of all three models, see below                 | 218 of 218 |                  113 |           102 |                   0.13 |           0.013 |                   1 |
+| High barriers, $x_0$ of 3.5 to 6, couplings of 0.7 to 1.5   | 49 of 49   |                   43 |             6 |                   0.03 |           0.004 |                   0 |
+| Biased wells, $x_0$ of 1.6 to 4.5, couplings of 0.02 to 1.5 | 71 of 71   |                   39 |            11 |                   0.05 |           0.008 |                   0 |
+| Nearly equal wells, a bias of at most half a quantum        | 55 of 55   |                   11 |            36 |                   0.01 |         < 0.001 |                   0 |
 | Double wells, $x_0$ of 1.6 to 5                             | 70 of 70   |                    9 |            45 |                   0.01 |         < 0.001 |                   0 |
-| SH and SD, 150 to 500 K, 10 to 1,600 cm^{-1}                | 86 of 86   |                   11 |            43 |                   0.09 |           0.006 |                   0 |
-| Other bonds with the same ranges                            | 63 of 63   |                   11 |            28 |                   0.10 |           0.005 |                   0 |
+| SH and SD, 150 to 500 K, 10 to 1,600 cm^{-1}                | 86 of 86   |                   11 |            43 |                   0.09 |         < 0.001 |                   0 |
+| Other bonds with the same ranges                            | 63 of 63   |                   11 |            28 |                   0.10 |           0.002 |                   0 |
 
-The low barriers have a coupling of 0.25 to 0.6 times the energy of the crossing above the higher well. This allows for =exact_error=. Without it 2 rows are outside. The row that is more than 20 % away has a =growth= of 74 and a =warning=, and it is 1.201 times the exact rate. Another 183 rows have an exact rate with an error of 5 to 25 %, and all are inside with it.
+The low barriers have a coupling of 0.25 to 0.6 times the energy of the crossing above the higher well. This allows for =exact_error=. Without it 1 row is outside. The row that is more than 20 % away has a =growth= of 74 and a =warning=, and it is 1.201 times the exact rate. Another 183 rows have an exact rate with an error of 5 to 25 %, and all are inside with it.
 
-All 271 rates from the levels are within 10 % of the exact ones, and 260 within 5 %. Many of them have a weak coupling, where the levels are the exact golden rule and had to agree. In 145 of them the coupling makes the rate more than 1.1 times the golden rule, and these are 0.95 to 1.08 times the exact ones. The 237 rates with a =growth= only are 0.91 to 1.20 times the exact ones, 220 of them within 5 %. A row without a =warning= is 0.89 to 1.10 times the exact rate.
+All 271 rates from the levels are within 10 % of the exact ones, and 269 within 5 %. Many of them have a weak coupling, where the levels are the exact golden rule and had to agree. In 145 of them the coupling makes the rate more than 1.1 times the golden rule, and these are 0.95 to 1.03 times the exact ones. The 237 rates with a =growth= only are 0.91 to 1.20 times the exact ones, 220 of them within 5 %. A row without a =warning= is 0.89 to 1.10 times the exact rate.
 
 All 400 low barriers have a rate, and 300 had one before the levels could pass over a barrier. For 86 of these 100 no exact rate is good to 5 %, mostly because a bond decays as fast as it vibrates.
 

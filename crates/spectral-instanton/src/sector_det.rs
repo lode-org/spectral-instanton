@@ -8041,14 +8041,26 @@ const CORNER_SHIFT: f64 = 1e-4;
 /// Nodes on each side that a fourth difference takes in.
 const CORNER_REACH: usize = 2;
 
-/// Places that are looked at for one more corner, and the most corners.
+/// Places that are looked at for one more corner, and two more for each corner
+/// found: its curvature may bend as well, which looks like a corner beside it.
 const CORNER_TRIES: usize = 24;
+/// The most corners. A spline has a knot every tenth of a bohr, and three
+/// distances change along the path of three atoms: 75 knots in half a period for
+/// H + H2 at 80 K, and more in the cold, where the orbit is longer.
+const MOST_CORNERS: usize = 256;
+/// The corners of a switching function that the orbit crosses there and back.
+/// More of them mean a spline, which has weak corners as well.
+const FEW_CORNERS: usize = 4;
+/// How often the mesh of the search is halved to find those.
+const FINER_SCANS: usize = 1;
 /// How often the mesh around a place is halved to tell two corners apart.
-const CORNER_HALVINGS: usize = 5;
+const CORNER_HALVINGS: usize = 8;
 /// The widest window that a corner has to hold in, in units of its accuracy.
 const CORNER_WINDOW: f64 = 64.0;
 /// Fourth differences below this part of the largest one are left alone.
 const CORNER_LEAST: f64 = 1e-3;
+/// The same for the weak corners of a spline, on the first mesh.
+const WEAK_CORNER: f64 = 2.5e-4;
 
 /// The times in `(0, T)` at which the slope of the propagated curvature jumps,
 /// the largest jump on the mesh first.
@@ -8061,19 +8073,37 @@ const CORNER_LEAST: f64 = 1e-3;
 /// fourfold. The jump of the slope stays at a corner and falls 64-fold per
 /// round where the curvature is smooth. Two corners in one window are told
 /// apart on a finer mesh.
+///
+/// More than [`FEW_CORNERS`] are the knots of a spline. The search then goes on for
+/// weaker ones, also on a finer mesh. `None` where it ended at [`MOST_CORNERS`]:
+/// no determinant that knows only some of them can be trusted then.
 pub(crate) fn curvature_corners<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
     options: SectorOptions,
-) -> Result<Vec<f64>, SiError>
+) -> Result<Option<Vec<f64>>, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    let Some(mut scan) = CornerScan::open(problem, pes, options)? else {
-        return Ok(Vec::new());
-    };
-    scan.corners()
+    fewer_corners_than(MOST_CORNERS, problem, pes, options)
+}
+
+/// [`curvature_corners`] where there are fewer than `most`.
+pub(crate) fn fewer_corners_than<X, P>(
+    most: usize,
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    options: SectorOptions,
+) -> Result<Option<Vec<f64>>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    match CornerScan::open(problem, pes, options)? {
+        Some(mut scan) => scan.corners(most),
+        None => Ok(Some(Vec::new())),
+    }
 }
 
 /// The corner at the largest fourth difference of a uniform mesh. It takes few
@@ -8112,13 +8142,13 @@ pub(crate) fn corners_behind_noise<X, P>(
     pes: &mut P,
     options: SectorOptions,
     levels: usize,
-) -> Result<Vec<f64>, SiError>
+) -> Result<Option<Vec<f64>>, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
     let Some(mut scan) = CornerScan::open(problem, pes, options)? else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
     // Legs that meet at the middle have an even number of panels.
     let middle = (problem.tau_star / scan.half - 0.5).abs() < 4.0 * f64::EPSILON;
@@ -8127,10 +8157,10 @@ where
         let nodes = finer * coarse * levels;
         let failing = scan.failing_nodes(nodes)? as f64;
         if failing > most * nodes as f64 {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
     }
-    scan.corners()
+    scan.corners(MOST_CORNERS)
 }
 
 /// A large fourth difference of the curvature.
@@ -8147,6 +8177,8 @@ struct Bend {
 struct Kink {
     at: f64,
     slope: Vec<f64>,
+    /// The same of the second derivative, where it was measured.
+    bend: Vec<f64>,
 }
 
 struct CornerScan<'p, 's, X, P> {
@@ -8231,41 +8263,80 @@ where
         Ok((nodes, step))
     }
 
-    /// See [`curvature_corners`].
-    fn corners(&mut self) -> Result<Vec<f64>, SiError> {
-        let (nodes, step) = self.expect_the_mesh()?;
-        // The places of the uniform mesh that have no corner.
+    /// See [`curvature_corners`]. `None` where there are `most` or more.
+    fn corners(&mut self, most: usize) -> Result<Option<Vec<f64>>, SiError> {
+        let (mut nodes, mut step) = self.expect_the_mesh()?;
+        let bends = self.bends(0.0, step, nodes)?;
+        let largest = bends.first().map_or(0.0, |bend| bend.size);
+        self.corners_on(nodes, step, FEW_CORNERS + 1, |_| CORNER_LEAST * largest)?;
+        if self.kinks.len() > FEW_CORNERS {
+            // The difference that a corner leaves goes with the step.
+            let weakest = WEAK_CORNER * largest / step;
+            for _ in 0..=FINER_SCANS {
+                let before = self.kinks.len();
+                self.measure_bends(step)?;
+                self.corners_on(nodes, step, most, |step| weakest * step)?;
+                if self.kinks.len() == before {
+                    break;
+                }
+                nodes *= 2;
+                step *= 0.5;
+            }
+        }
+        let ended_early = self.kinks.len() >= most;
+        let places = self.kinks.iter().map(|kink| kink.at).collect();
+        Ok((!ended_early).then_some(places))
+    }
+
+    /// Takes the corners out of the curvature that show on a uniform mesh, until
+    /// there are `most`. On a mesh of the given step they show with a fourth
+    /// difference above `least`.
+    fn corners_on(
+        &mut self,
+        nodes: usize,
+        step: f64,
+        most: usize,
+        least: impl Fn(f64) -> f64,
+    ) -> Result<(), SiError> {
+        // The places that have no corner.
         let mut smooth: Vec<Bend> = Vec::new();
-        let mut least = None;
-        'mesh: while self.kinks.len() < CORNER_TRIES {
-            let mut tries = 0;
+        'mesh: while self.kinks.len() < most {
             // A corner that was taken out may have hidden another one.
             let mut places: VecDeque<Bend> = self.bends(0.0, step, nodes)?.into();
-            let least =
-                *least.get_or_insert(CORNER_LEAST * places.front().map_or(0.0, |bend| bend.size));
-            places.retain(|place| {
-                let same = |old: &Bend| {
-                    old.at == place.at && (old.size - place.size).abs() < 0.1 * old.size
-                };
-                !smooth.iter().any(same)
-            });
-            while let Some(place) = places.pop_front().filter(|place| place.size > least) {
-                if tries == CORNER_TRIES {
+            let same = |old: &Bend, place: &Bend| {
+                old.at == place.at
+                    && old.step == place.step
+                    && (old.size - place.size).abs() < 0.1 * old.size
+            };
+            places.retain(|place| !smooth.iter().any(|old| same(old, place)));
+            let mut tries = 0;
+            while let Some(place) = places.pop_front() {
+                if place.size <= least(place.step) || smooth.iter().any(|old| same(old, &place)) {
+                    continue;
+                }
+                if tries == CORNER_TRIES + 2 * self.kinks.len() {
                     break 'mesh;
                 }
                 tries += 1;
                 // A corner leaves half of the difference on half of the step, a
                 // smooth curvature one part in sixteen.
                 let mut finer = self.bends(place.at - 4.0 * place.step, 0.5 * place.step, 16)?;
-                finer.retain(|bend| bend.size > least.max(0.1 * place.size));
+                finer.retain(|bend| bend.size > least(bend.step).max(0.1 * place.size));
                 if !finer.is_empty() {
-                    if let Some(kink) = self.corner_at(&place)? {
+                    let narrow = CORNER_WINDOW * self.close;
+                    if let Some(kink) = self.corner_at(&place, narrow)? {
+                        let kink = self.one_of_several(kink, narrow)?;
                         let new = self
                             .kinks
                             .iter()
                             .all(|other| (other.at - kink.at).abs() > 4.0 * self.close);
                         if new && self.is_inside(kink.at) {
+                            // It may have hidden others from the places around it.
+                            smooth.retain(|old| (old.at - kink.at).abs() > 4.0 * old.step);
                             self.kinks.push(kink);
+                            if self.kinks.len() > FEW_CORNERS {
+                                self.measure_bends(step)?;
+                            }
                             continue 'mesh;
                         }
                     } else if place.halved < CORNER_HALVINGS {
@@ -8277,13 +8348,11 @@ where
                         }
                     }
                 }
-                if place.halved == 0 {
-                    smooth.push(place);
-                }
+                smooth.push(place);
             }
             break;
         }
-        Ok(self.kinks.iter().map(|kink| kink.at).collect())
+        Ok(())
     }
 
     /// Whether the legs can meet at `at`. The curvature is even about both ends, so
@@ -8305,13 +8374,38 @@ where
         Ok(found.map(|kink| kink.at).filter(|at| self.is_inside(*at)))
     }
 
+    /// `kink`, or one of the corners that look like it from further away.
+    ///
+    /// Two knots of a spline can lie so close together that the windows of the
+    /// search take in both. A narrower window then shows another place or another
+    /// slope. Where no single corner is found there either, `kink` stays, because
+    /// noise of the products moves a corner in a narrow window as well.
+    fn one_of_several(&mut self, kink: Kink, narrow: f64) -> Result<Kink, SiError> {
+        const SAME_SLOPE: f64 = 0.05;
+        const PLACES: usize = 4;
+        let size = crate::bend::dot(&kink.slope, &kink.slope);
+        let [value, slope, _] = self.across(kink.at, 0.0625 * narrow)?;
+        let moved = crate::bend::dot(&kink.slope, &value).abs() > 2.0 * self.close * size;
+        let other = norm(&difference(&slope, &kink.slope)) > SAME_SLOPE * size.sqrt();
+        if !(moved || other) {
+            return Ok(kink);
+        }
+        let step = 0.25 * narrow;
+        let places = self.bends(kink.at - 8.0 * step, step, 16)?;
+        for place in places.iter().take(PLACES) {
+            if let Some(one) = self.corner_at(place, 0.25 * step)? {
+                return Ok(one);
+            }
+        }
+        Ok(kink)
+    }
+
     /// The corner that makes a large fourth difference. The scatter of noisy
     /// products can look like one, so it has to be found again from another start
     /// with another step.
-    fn corner_at(&mut self, place: &Bend) -> Result<Option<Kink>, SiError> {
+    fn corner_at(&mut self, place: &Bend, narrow: f64) -> Result<Option<Kink>, SiError> {
         const OTHER_START: f64 = 0.6;
         const OTHER_WIDTH: f64 = 1.7;
-        let narrow = CORNER_WINDOW * self.close;
         for width in [3.0, 1.0] {
             // A corner of slope `J` has a fourth difference between `J h / 2` and
             // `2 J h` at the node beside it. In a narrow window noise makes a slope
@@ -8337,6 +8431,55 @@ where
         Ok(None)
     }
 
+    /// Measures the jump of the second derivative at every corner. A spline has one
+    /// at each knot, and it leaves large fourth differences that hide weak corners.
+    ///
+    /// Another corner inside the window looks like a large one, so the smaller of
+    /// two windows is taken.
+    fn measure_bends(&mut self, step: f64) -> Result<(), SiError> {
+        for k in 0..self.kinks.len() {
+            let at = self.kinks[k].at;
+            self.kinks[k].bend.fill(0.0);
+            let [_, _, wide] = self.across(at, 0.25 * step)?;
+            let [_, _, near] = self.across(at, 0.0625 * step)?;
+            self.kinks[k].bend = if norm(&wide) < norm(&near) {
+                wide
+            } else {
+                near
+            };
+        }
+        Ok(())
+    }
+
+    /// The value, the slope and the second derivative at `at` of the cubic through
+    /// four times after it, less those of the cubic through four times before it.
+    fn across(&mut self, at: f64, width: f64) -> Result<[Vec<f64>; 3], SiError> {
+        /// Distances of the four samples of one side, in half-windows.
+        const SAMPLES: [f64; 4] = [1.0, 1.5, 2.0, 2.5];
+        let mut jumps = [vec![], vec![], vec![]];
+        for side in [1.0, -1.0] {
+            for away in SAMPLES {
+                let others = || SAMPLES.into_iter().filter(move |b| *b != away);
+                let weight: f64 = others().map(|b| b / (b - away)).product();
+                let first: f64 = others().map(|b| 1.0 / b).sum();
+                let squares: f64 = others().map(|b| 1.0 / (b * b)).sum();
+                let weights = [
+                    side * weight,
+                    -weight * first / width,
+                    side * weight * (first * first - squares) / (width * width),
+                ];
+                let sample = self.curvature(at + side * away * width)?;
+                for (jump, weight) in jumps.iter_mut().zip(weights) {
+                    jump.resize(sample.len(), 0.0);
+                    for (j, w) in jump.iter_mut().zip(&sample) {
+                        *j += weight * w;
+                    }
+                }
+            }
+        }
+        Ok(jumps)
+    }
+
     /// The curvature less its known corners, which is even about both ends of the
     /// half period.
     fn curvature(&mut self, tau: f64) -> Result<Vec<f64>, SiError> {
@@ -8356,10 +8499,13 @@ where
             }
         };
         for kink in &self.kinks {
-            // The parabola keeps the curvature even about both ends.
-            let taken = (tau - kink.at).max(0.0) - 0.5 * tau * tau / self.half;
-            for (v, slope) in value.iter_mut().zip(&kink.slope) {
-                *v -= slope * taken;
+            // The parabolas keep the curvature even about both ends.
+            let (after, rest) = ((tau - kink.at).max(0.0), self.half - kink.at);
+            let even = 0.5 * tau * tau / self.half;
+            let straight = after - even;
+            let bent = 0.5 * after * after - rest * even;
+            for ((v, slope), bend) in value.iter_mut().zip(&kink.slope).zip(&kink.bend) {
+                *v -= slope * straight + bend * bent;
             }
         }
         Ok(value)
@@ -8420,27 +8566,10 @@ where
         narrow: f64,
     ) -> Result<Option<Kink>, SiError> {
         const ROUNDS: usize = 6;
-        /// Distances of the four samples of one side, in half-windows.
-        const SAMPLES: [f64; 4] = [1.0, 1.5, 2.0, 2.5];
         let mut corner = place;
         let mut before: Option<f64> = None;
         for _ in 0..ROUNDS {
-            // Right less left: the value and the slope of the cubics at `corner`.
-            let (mut value, mut slope) = (vec![], vec![]);
-            for side in [1.0, -1.0] {
-                for (k, at) in SAMPLES.iter().enumerate() {
-                    let others = || SAMPLES.iter().enumerate().filter(move |(j, _)| *j != k);
-                    let weight: f64 = others().map(|(_, b)| b / (b - at)).product();
-                    let rate = -weight * others().map(|(_, b)| 1.0 / b).sum::<f64>();
-                    let sample = self.curvature(corner + side * at * width)?;
-                    value.resize(sample.len(), 0.0);
-                    slope.resize(sample.len(), 0.0);
-                    for (i, w) in sample.iter().enumerate() {
-                        value[i] += side * weight * w;
-                        slope[i] += rate * w / width;
-                    }
-                }
-            }
+            let [value, slope, _] = self.across(corner, width)?;
             let jump = crate::bend::dot(&slope, &slope);
             if !(jump.is_finite() && jump > 0.0) {
                 return Ok(None);
@@ -8456,7 +8585,12 @@ where
             let steady = before.is_some_and(|before| 0.5 * before <= jump && jump <= 2.0 * before);
             // Two corners look like one between them from further away.
             if steady && shift.abs() <= self.close && width <= narrow {
-                return Ok(Some(Kink { at: corner, slope }));
+                let bend = vec![0.0; slope.len()];
+                return Ok(Some(Kink {
+                    at: corner,
+                    slope,
+                    bend,
+                }));
             }
             before = Some(jump);
             width *= 0.25;

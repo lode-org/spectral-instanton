@@ -13249,6 +13249,8 @@ fn finish_with_hill<P: Pes>(
                     // One corner is found with few products and is the only one on most
                     // orbits, so the others are looked for when its table is refused.
                     let all_sought = Cell::new(false);
+                    // There are more than the search takes, and the row stays refused.
+                    let too_many = Cell::new(false);
                     let with_corners =
                         |pes: &mut NodeHessians<'_, dyn Pes>, options, corners: &mut Vec<f64>| {
                             let found = at_corners(&mut *pes, options, corners);
@@ -13259,6 +13261,10 @@ fn finish_with_hill<P: Pes>(
                                 return found;
                             }
                             let all = sector_det::curvature_corners(&problem, &mut *pes, options)?;
+                            let Some(all) = all else {
+                                too_many.set(true);
+                                return found;
+                            };
                             let known = |tau: &f64| (tau - corners[0]).abs() < SAME_CORNER * half;
                             if all.iter().all(known) {
                                 return found;
@@ -13321,7 +13327,7 @@ fn finish_with_hill<P: Pes>(
                         if corners.is_empty() {
                             // Only noise that is read from stored Hessians can be a corner.
                             let noisy_at = refusal.product_noise_level();
-                            corners = match noisy_at.filter(|_| pes.is_active()) {
+                            let all = match noisy_at.filter(|_| pes.is_active()) {
                                 _ if without_series => {
                                     sector_det::curvature_corners(&problem, &mut *pes, options)?
                                 }
@@ -13331,6 +13337,8 @@ fn finish_with_hill<P: Pes>(
                                 None => return found,
                             };
                             all_sought.set(true);
+                            too_many.set(all.is_none());
+                            corners = all.unwrap_or_default();
                         }
                         if corners.is_empty() {
                             return found;
@@ -13345,7 +13353,8 @@ fn finish_with_hill<P: Pes>(
                     };
                     let removed = ratio(sector_options);
                     has_one.set(removed.is_ok());
-                    let limited = !starts_again.get() && expanded_may_help(&removed, tol, strict);
+                    let limited = !(starts_again.get() || too_many.get())
+                        && expanded_may_help(&removed, tol, strict);
                     let mut det = if limited && !sector_options.fairgrieve_jepson {
                         let expanded = ratio(sector_options.with_fairgrieve_jepson(true));
                         better_determinant(removed, expanded)?

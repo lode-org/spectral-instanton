@@ -1,0 +1,1 @@
+`rate` with `determinant = "direct"` now gives a rate on a surface made of cubic splines, such as H + H2 on LSTH from 250 to 80 K. The curvature along the orbit has a corner at every knot, and the search missed knots that lie close together, weak ones, and all beyond the 24th. The determinant was then refused as `stalled` or `product_noise`.

@@ -606,7 +606,9 @@ pub fn any_coupling_na_rate(
             };
             let energy = path.path_energy().unwrap_or(0.0);
             if energy >= LEAST_ENERGY_RATIO && uncertain <= LOW_BARRIER {
-                path.compare(&levels);
+                if !sum.is_too_strong() {
+                    path.compare(&levels);
+                }
                 return Ok(path);
             }
             if sum.is_too_strong() {

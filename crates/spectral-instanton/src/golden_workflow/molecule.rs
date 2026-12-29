@@ -2016,7 +2016,7 @@ impl Molecule {
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
                     let check = channel.check(&path, beta, &mut cost);
-                    let beyond = channel.beyond(&path, &check, beta, coupling, ln_bend)?;
+                    let beyond = channel.beyond(&path, &check, beta, coupling, ln_bend);
                     let along = beyond.deviation.or_else(|| self.deviation_by_path(&path));
                     let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
                     // The crossing follows below, where its bend is known.
@@ -2821,7 +2821,11 @@ impl Molecule {
         if comes_back(solved) {
             let all = |has: fn(Beyond) -> bool| factors().all(|one| one.beyond.is_some_and(has));
             let rate = if all(|beyond| beyond.settled) {
-                "all later passes, for harmonic vibrations and a rigid molecule that turns"
+                "all later passes, for harmonic vibrations and a rigid molecule that turns, and its \
+                 error has what they change"
+            } else if self.engines.is_none() {
+                "the first pass only, because the integral over all of them does not settle. Its \
+                 error has what the longest integral changes"
             } else {
                 "the first pass only, and its error has what the later ones change on the harmonic \
                  surfaces"
@@ -2832,6 +2836,8 @@ impl Molecule {
                     "the molecule vibrates in the product and comes back to the crossing point. The \
                      rate has {rate}"
                 )
+            } else if self.engines.is_none() {
+                format!("{COMES_BACK}: the integral over all passes does not settle")
             } else {
                 COMES_BACK.to_string()
             });
@@ -5735,15 +5741,9 @@ mod tests {
         let beta = 1.0 / (KB_HARTREE * 800.0);
         let path = instanton(channel, beta, 1e-4).unwrap();
         let check = channel.check(&path, beta, &mut Cost::default());
-        let with_paths = channel
-            .beyond(&path, &check, beta, 1e-4, None)
-            .ok()
-            .unwrap();
+        let with_paths = channel.beyond(&path, &check, beta, 1e-4, None);
         fails.store(true, Relaxed);
-        let alone = channel
-            .beyond(&path, &check, beta, 1e-4, None)
-            .ok()
-            .unwrap();
+        let alone = channel.beyond(&path, &check, beta, 1e-4, None);
         assert_eq!(Some(alone.log), channel.fixed_factor(beta, false));
         assert_eq!(alone.first_pass, Some(alone.log.abs()));
         assert!((alone.log - with_paths.log).abs() < alone.log.abs());
@@ -5770,7 +5770,6 @@ mod tests {
         let path = instanton(channel, beta, coupling).unwrap();
         let check = channel.check(&path, beta, &mut Cost::default());
         let beyond = channel.beyond(&path, &check, beta, coupling, None);
-        let beyond = beyond.ok().unwrap();
         let share = beyond.returned.unwrap();
         assert!(share > 1e-4 && share < 0.01, "{share:e}");
         assert_eq!(beyond.error.unwrap(), beyond.first_pass.unwrap() + share);
@@ -7012,16 +7011,10 @@ mod tests {
         assert!(engine.correlation_return.unwrap() > 0.9);
         let warning = engine.warning.unwrap();
         assert!(warning.contains("first pass only"), "{warning}");
-        let refusal = pyramid([LIGHT; 3], false)
-            .thermal_row(300.0, 1e-4)
-            .refusal
-            .unwrap();
-        assert_eq!(refusal.kind, "no-rate");
-        assert!(
-            refusal.reason.contains("does not settle"),
-            "{}",
-            refusal.reason
-        );
+        let cold = pyramid([LIGHT; 3], false).thermal_row(300.0, 1e-4);
+        assert_eq!(cold.status, "approximate", "{:?}", cold.refusal);
+        let warning = cold.warning.unwrap();
+        assert!(warning.contains("does not settle"), "{warning}");
 
         let half = pyramid([LIGHT; 3], false).thermal_row(600.0, 1e-4);
         assert_eq!(half.status, "approximate", "{:?}", half.refusal);

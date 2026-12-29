@@ -94,6 +94,13 @@ impl Carried {
     fn log(&self) -> Option<f64> {
         Some(self.behaviour.log_integral? + self.turning)
     }
+
+    /// Steepest descent at the time where the whole function is smallest.
+    fn log_leading(&self) -> Option<f64> {
+        let curvature = self.correlation.curvature(self.time)?;
+        let start = self.correlation.log_start(self.time)?;
+        Some(start + 0.5 * ln_certified(2.0 * PI / curvature) + self.turning)
+    }
 }
 
 /// What the integrand of the paths has besides that of the correlation function.
@@ -316,8 +323,7 @@ impl Channel<'_> {
         })
     }
 
-    /// The rate beyond the instanton. A refusal says that the molecule has no rate, because it
-    /// comes back to the crossing and the integral over the time does not settle.
+    /// The rate beyond the instanton.
     pub(super) fn beyond(
         &self,
         path: &LobattoGoldenRate,
@@ -325,7 +331,7 @@ impl Channel<'_> {
         beta: f64,
         coupling: f64,
         ln_bend: Option<f64>,
-    ) -> Result<Beyond, NoResult> {
+    ) -> Beyond {
         let has_bend = ln_bend.is_some();
         let log_coupling = ln_certified(coupling.abs());
         let mut calls = SurfaceCalls::default();
@@ -333,7 +339,7 @@ impl Channel<'_> {
         let shift = self.product_shift(beta).unwrap_or(0.0);
         let Some(first) = Lifted::of_path(path, 0.0, beta, log_coupling) else {
             let alone = self.beyond_one_path(None, check, beta, ln_bend);
-            return Ok(self.with_later_passes(alone, &[], check, beta, has_bend));
+            return self.with_later_passes(alone, &[], check, beta, has_bend);
         };
         let instanton = first.log;
         let first = first.raised(shift);
@@ -444,7 +450,7 @@ impl Channel<'_> {
                 calls,
                 ..self.beyond_one_path(Some(&first), check, beta, ln_bend)
             };
-            Ok(self.with_later_passes(alone, &points[..1], check, beta, has_bend))
+            self.with_later_passes(alone, &points[..1], check, beta, has_bend)
         };
         // One estimate alone says nothing about its error.
         let Some(found) = found.filter(|_| own.is_some() || change.is_finite()) else {
@@ -469,7 +475,7 @@ impl Channel<'_> {
                 })
             });
             if let Some(other) = other {
-                return Ok(self.with_later_passes(other, &points[..1], check, beta, has_bend));
+                return self.with_later_passes(other, &points[..1], check, beta, has_bend);
             }
             let beyond = Beyond {
                 log,
@@ -480,7 +486,7 @@ impl Channel<'_> {
                 deviation: deviation_by_paths(points, drawn),
                 calls,
             };
-            return Ok(self.with_later_passes(beyond, points, check, beta, has_bend));
+            return self.with_later_passes(beyond, points, check, beta, has_bend);
         }
         let (Some(carried), Some((correlation, time))) = (carried(points), own) else {
             return alone();
@@ -511,42 +517,44 @@ impl Channel<'_> {
         let some = returned.is_none_or(|share| share > SMALL);
         if !much && !some {
             beyond.error = returned.map(|share| numerical + turned + share);
-            return Ok(beyond);
+            return beyond;
         }
+        // Where much comes back the function does not fall far enough for an integral of the first
+        // pass alone, and its leading order says more.
+        let leading = carried.log_leading().filter(|_| much);
+        let one_pass = leading.unwrap_or(found.log);
+        let fixed_leading = fixed.log_leading().filter(|_| much);
         // The turning shifts the energy of the product, and with it the phase of every later pass.
         // The files say this shift to first order only, so an integral that settles with or without
         // it is a rate, whose error has what the other one leaves open.
         let all = self.free_rotation().and_then(|rotation| {
             let [own, fixed] =
                 [&carried, &fixed].map(|one| one.correlation.log_settled(one.time, &rotation));
-            let both = own.zip(fixed);
-            both.filter(|(own, fixed)| own.is_settled() || fixed.is_settled())
+            own.zip(fixed)
+        });
+        let error = all.as_ref().map(|(own, fixed)| {
+            let turned = (own.log + carried.turning - fixed.log - rigid - twice).abs() + open;
+            // The later passes depend on the energies of the levels, which harmonic surfaces do not
+            // have as exactly as the passes ask for. So all that they change is in the error.
+            let still = fixed_leading.map_or(one_pass, |leading| leading + rigid);
+            let later = [one_pass, still].map(|first| (own.log + carried.turning - first).abs());
+            let later = later[0].max(later[1]);
+            numerical + turned + own.spread.max(fixed.spread) + later
         });
         match all {
-            Some((own, fixed)) => {
-                let log = own.log + carried.turning - twice;
-                let turned = (log - fixed.log - rigid).abs() + open;
-                // A small part that comes back leaves a rate without the rotation too.
-                let later = if much {
-                    0.0
-                } else {
-                    (log + twice - found.log).abs()
-                };
-                beyond.log = log - instanton;
+            Some((own, fixed)) if own.is_settled() || fixed.is_settled() => {
+                beyond.log = own.log + carried.turning - twice - instanton;
                 beyond.settled = true;
-                beyond.error = Some(numerical + turned + own.spread.max(fixed.spread) + later);
+                beyond.error = error;
             }
-            None if much => {
-                return Err(NoResult::new(
-                    "no-rate",
-                    "the molecule vibrates in the product and comes back to the crossing point, and \
-                     the integral over the time does not settle on its quadratic surfaces, also \
-                     when the molecule turns: no number is known for the rate",
-                ));
+            _ if much => {
+                let log = one_pass - instanton;
+                beyond.log = log - self.twice(ln_bend, log)[0];
+                beyond.error = error;
             }
-            None => beyond.error = returned.map(|share| numerical + turned + share),
+            _ => beyond.error = returned.map(|share| numerical + turned + share),
         }
-        Ok(beyond)
+        beyond
     }
 
     /// The rotation with each state at the bottom of its bound vibrations.

@@ -695,6 +695,9 @@ fn above_target(
     status: &str,
 ) -> Option<String> {
     let noise = parts.force_noise.zip(parts.force_noise_allowed);
+    // The orbit of a plain rate has met the target where its own search asked
+    // nothing about noise, whatever its neighbours met.
+    let of_others = parts.noise_of_neighbours && parts.total.is_some();
     if let (NOISE_LIMITED, Some((size, allowed))) = (status, noise) {
         return Some(format!(
             "the bar {bar:.1e} is above the accuracy that was asked for: {}. The row was calculated \
@@ -705,7 +708,7 @@ fn above_target(
     if bar <= target {
         return None;
     }
-    if let Some((size, allowed)) = noise {
+    if let Some((size, allowed)) = noise.filter(|(size, allowed)| size > allowed && !of_others) {
         return Some(format!(
             "the bar {bar:.1e} is above the target {target:.1e}: {}",
             too_noisy(size, allowed, "target")
@@ -1073,12 +1076,17 @@ pub struct StoppingBar {
     /// Why `total` is above the target.
     pub above_target: Option<String>,
     /// Typical error of one force component in hartree/bohr that jumps from one
-    /// geometry to the next. Set where that noise kept the orbit from the target,
-    /// or where a limit was lifted because `certified` was out of reach.
+    /// geometry to the next. Set where the search for an orbit measured it, or
+    /// where a limit was lifted because `certified` was out of reach.
     pub force_noise: Option<f64>,
     /// The `force_noise` at which the accuracy that was asked for can be reached.
-    /// The orbit then has the smallest target that this noise allows.
+    /// Where that is the smaller one, the orbit has the smallest target that the
+    /// noise allows.
     pub force_noise_allowed: Option<f64>,
+    /// Whether the search of the row measured no noise, and these two come from the
+    /// other orbits behind its uniform rate.
+    #[serde(skip)]
+    noise_of_neighbours: bool,
     /// What became of the row with a shorter step of the products, where the first one stays.
     #[serde(skip)]
     shorter_step: Option<String>,
@@ -3501,9 +3509,9 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
             record.formula = Some(RateFormula::BendIntegrated);
             record.ln_kappa = Some(rate.log_kappa);
             record.stopping_bar.total = Some(rate.bar.total());
-            record.stopping_bar.force_noise = gaussian.force_noise.map(|noise| noise.size);
+            record.stopping_bar.force_noise = gaussian.measured_noise.map(|noise| noise.size);
             record.stopping_bar.force_noise_allowed =
-                gaussian.force_noise.map(|noise| noise.allowed);
+                gaussian.measured_noise.map(|noise| noise.allowed);
             record.evaluations = Evaluations {
                 forces: gaussian.forces,
                 hvps: gaussian.hvps,
@@ -3705,8 +3713,8 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
             energies: rate.energy_bar,
-            force_noise: rate.force_noise.map(|noise| noise.size),
-            force_noise_allowed: rate.force_noise.map(|noise| noise.allowed),
+            force_noise: rate.measured_noise.map(|noise| noise.size),
+            force_noise_allowed: rate.measured_noise.map(|noise| noise.allowed),
             ..StoppingBar::default()
         },
         evaluations: Evaluations {
@@ -3879,20 +3887,23 @@ fn blank_refused_measurements(value: &mut serde_json::Value) {
             }
         }
         // These belong to the rate of the row, whichever that is.
-        let noise = [
+        let of_any_rate = [
             "target_met",
             "above_target",
             "force_noise",
             "force_noise_allowed",
         ];
-        let kept =
-            (status == NOISE_LIMITED).then(|| noise.map(|key| row["stopping_bar"][key].clone()));
+        let has_rate = !row_is_refused(
+            &status,
+            matches!(row.get("refusal"), Some(item) if !item.is_null()),
+        );
+        let kept = has_rate.then(|| of_any_rate.map(|key| row["stopping_bar"][key].clone()));
         for key in ["stopping_bar", "evaluations", "components", "orbit"] {
             if let Some(object) = row.get_mut(key) {
                 null_object_fields(object);
             }
         }
-        for (key, value) in noise.into_iter().zip(kept.into_iter().flatten()) {
+        for (key, value) in of_any_rate.into_iter().zip(kept.into_iter().flatten()) {
             row["stopping_bar"][key] = value;
         }
     }
@@ -8567,6 +8578,7 @@ mod tests {
                 above_target: Some("the bar is above the target".to_string()),
                 force_noise: Some(0.5),
                 force_noise_allowed: Some(0.25),
+                noise_of_neighbours: false,
                 shorter_step: None,
             },
             bend_estimate: None,
@@ -9771,6 +9783,15 @@ mod tests {
         report
     }
 
+    /// The cell of the first row in the column `name`.
+    fn csv_cell(csv: &str, name: &str) -> String {
+        let mut reader = csv::Reader::from_reader(csv.as_bytes());
+        let names = reader.headers().expect("names").clone();
+        let at = names.iter().position(|n| n == name).expect("a column");
+        let row = reader.records().next().expect("a row").expect("CSV");
+        row[at].to_string()
+    }
+
     /// The products are exact and the noise is far below what an orbit search
     /// notices. Only the last corrections of the certified orbit show it.
     #[test]
@@ -9921,6 +9942,79 @@ mod tests {
         }
     }
 
+    /// The search measures the noise and still reaches the target.
+    #[test]
+    fn noise_that_leaves_room_for_the_target_is_shown_and_blamed_for_nothing() {
+        for (noise, measured) in [(0.0, false), (3.0e-7, true), (3.0e-6, true)] {
+            let report = noisy_report("target = 1e-2", noise);
+            let row = &report.results[0];
+            assert_eq!(row.status, "ok", "{noise:e}");
+            let csv = render(&report, OutputFormat::Csv).expect("CSV");
+            let shown = ["force_noise", "force_noise_allowed"].map(|name| csv_cell(&csv, name));
+            let bar = &row.stopping_bar;
+            assert_eq!(shown[0].parse().ok(), bar.force_noise, "{noise:e}");
+            assert_eq!(shown[1].parse().ok(), bar.force_noise_allowed, "{noise:e}");
+            assert_eq!(bar.force_noise.is_some(), measured, "{noise:e}");
+            if let (Some(size), Some(allowed)) = (bar.force_noise, bar.force_noise_allowed) {
+                assert!(
+                    (0.5 * noise..2.0 * noise).contains(&size),
+                    "{noise:e}: {size:e}"
+                );
+                assert!(size < allowed, "{size:e} {allowed:e}");
+                let reason = bar.above_target.as_ref().expect("a reason");
+                assert!(!reason.contains("jumps from one geometry"), "{reason}");
+            }
+        }
+    }
+
+    /// Above the crossover only the uniform rate is left. The orbits below it have
+    /// measured the noise.
+    #[test]
+    fn a_row_with_the_uniform_rate_alone_has_the_noise_of_its_orbits() {
+        let mut config = proton("target = 1e-2");
+        config.uniform = Some(true);
+        let quiet = report_on(&mut ColdNoise::new(0.0, 1), config.clone());
+        let ratio = quiet.results[0].uniform.as_ref().unwrap().temperature_ratio;
+        config.temperatures = vec![1.02 * 150.0 / ratio];
+        for noise in [0.0, 1.0e-5] {
+            let report = report_on(&mut ColdNoise::new(noise, 1), config.clone());
+            let row = &report.results[0];
+            assert_eq!((row.status, row.ln_kappa), ("ok", None), "{noise:e}");
+            let size = row.stopping_bar.force_noise;
+            assert_eq!(size.is_some(), noise > 0.0, "{noise:e}: {size:?}");
+            assert!(size.is_none_or(|size| (0.5 * noise..2.0 * noise).contains(&size)));
+
+            let csv = render(&report, OutputFormat::Csv).expect("CSV");
+            assert_eq!(csv_cell(&csv, "force_noise").parse().ok(), size);
+            let json = render(&report, OutputFormat::Json).expect("JSON");
+            let json: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+            let bar = &json["results"][0]["stopping_bar"];
+            assert_eq!(bar["force_noise"].as_f64(), size);
+            assert_eq!(bar["force_noise_allowed"].is_null(), size.is_none());
+            assert!(bar["total"].is_null() && bar["target_met"].is_null());
+        }
+    }
+
+    #[test]
+    fn noise_of_other_orbits_is_no_reason_of_a_plain_rate() {
+        let noisy = StoppingBar {
+            total: Some(1.5e-3),
+            products: Some(1.45e-3),
+            force_noise: Some(2.0e-6),
+            force_noise_allowed: Some(1.0e-6),
+            ..StoppingBar::default()
+        };
+        for (of_others, reason) in [(false, "jumps from one geometry"), (true, "differences of")] {
+            let mut bar = StoppingBar {
+                noise_of_neighbours: of_others,
+                ..noisy.clone()
+            };
+            bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
+            let given = bar.above_target.expect("a reason");
+            assert!(given.contains(reason), "{of_others}: {given}");
+        }
+    }
+
     #[test]
     fn a_target_far_below_the_bar_stays_missed_in_a_row_limited_by_noise() {
         let mut bar = StoppingBar {
@@ -10043,9 +10137,7 @@ mod tests {
         row.uniform.as_mut().unwrap().bar.soft_modes = Some(0.25);
         let report = report_of(row);
         let csv = render(&report, OutputFormat::Csv).expect("CSV");
-        let mut csv = csv.lines().map(|line| line.split(',').collect::<Vec<_>>());
-        let (names, cells) = (csv.next().expect("names"), csv.next().expect("a row"));
-        let cell = |name: &str| cells[names.iter().position(|n| *n == name).expect("a column")];
+        let cell = |name| csv_cell(&csv, name);
         assert_eq!(cell("target_met"), "false");
         assert_eq!(cell("force_noise").parse(), Ok(2.0e-9));
         assert!(!cell("force_noise_allowed").is_empty());

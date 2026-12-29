@@ -446,7 +446,7 @@ impl Channel<'_> {
         let mut signs = Signs::new(5);
         let changes: Option<Vec<f64>> = (0..DRAWS)
             .map(|_| {
-                let noisy = bond.with_changed_slopes(&mut || size * signs.normal());
+                let noisy = bond.with_noise(self.molecule.energy_noise(), size, &mut signs);
                 Some(log_of(&noisy)? - own)
             })
             .collect();

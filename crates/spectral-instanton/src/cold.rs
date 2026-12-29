@@ -420,6 +420,11 @@ pub struct ColdOptions<'trace> {
     /// Whether the orbit may be straight beside a bent saddle, or bent beside a
     /// straight one. The ladder checkpoints take only the default.
     pub rotors: ColdRotors,
+    /// The forces are known to carry noise that keeps every orbit from the
+    /// default target. A search that finds it leaves it here. The noise of the
+    /// products may then take more of `ln κ`, because no other search has less. The
+    /// ladder checkpoints take only the default.
+    pub noisy_forces: bool,
 }
 
 /// The rotations of an orbit beside those of its saddle.
@@ -618,6 +623,7 @@ impl Default for ColdOptions<'_> {
             amplitude_coefficient: 0.0,
             ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             rotors: ColdRotors::Same,
+            noisy_forces: false,
         }
     }
 }
@@ -644,6 +650,7 @@ impl std::fmt::Debug for ColdOptions<'_> {
             .field("amplitude_coefficient", &self.amplitude_coefficient)
             .field("ln_kappa_target", &self.ln_kappa_target)
             .field("rotors", &self.rotors)
+            .field("noisy_forces", &self.noisy_forces)
             .finish()
     }
 }
@@ -664,6 +671,7 @@ impl<'trace> ColdOptions<'trace> {
             && self.amplitude_coefficient.to_bits() == other.amplitude_coefficient.to_bits()
             && self.ln_kappa_target.to_bits() == other.ln_kappa_target.to_bits()
             && self.rotors == other.rotors
+            && self.noisy_forces == other.noisy_forces
     }
 
     fn accuracy(&self) -> Result<Accuracy, SiError> {
@@ -705,6 +713,7 @@ impl<'trace> ColdOptions<'trace> {
             amplitude_coefficient: self.amplitude_coefficient,
             ln_kappa_target: self.ln_kappa_target,
             rotors: self.rotors,
+            noisy_forces: self.noisy_forces,
         }
     }
 }
@@ -723,6 +732,14 @@ impl Accuracy {
         strict: false,
         target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
     };
+
+    /// The same, or the target that `noise` of the forces allows.
+    fn beside(self, noise: Option<ForceNoise>) -> Self {
+        Self {
+            target: noise.map_or(self.target, |noise| noise.target),
+            ..self
+        }
+    }
 
     /// Allowance of the orbit, and again of the determinant.
     fn share(self) -> f64 {
@@ -810,6 +827,10 @@ pub struct ColdRate {
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
     /// a rate read from a checkpoint.
     pub force_noise: Option<ForceNoise>,
+    /// The noise of the forces where the search measured it, also where it leaves
+    /// room for the target. `None` where nothing asked for it, and on a rate read
+    /// from a checkpoint.
+    pub measured_noise: Option<ForceNoise>,
     /// Error that the distance of the point from the orbit leaves in `ln κ`,
     /// or the tolerance where that is larger. It is measured with the last
     /// correction of the fixed-β corrector, unless the distance is too small to
@@ -3477,6 +3498,12 @@ fn mass_scaled(r: &[f64], masses: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// [`Machine::residual_unit`] of a saddle with the crossover frequency `omega_b`.
+fn residual_unit(omega_b: f64) -> f64 {
+    let reference = 2.0 * PI * crate::spectral::KB_DEFAULT * REFERENCE_CROSSOVER;
+    (omega_b / reference).sqrt().min(1.0)
+}
+
 /// The evaluation of the surface on the path of `point`, without nodal
 /// Hessians.
 fn local_at<P: Pes>(
@@ -3584,8 +3611,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// limit of the residual is therefore looser by `ω_b^(-1/2)` for a colder
     /// crossover. Above the reference the limit stays as it is.
     fn residual_unit(&self) -> f64 {
-        let reference = 2.0 * PI * crate::spectral::KB_DEFAULT * REFERENCE_CROSSOVER;
-        (self.omega_b / reference).sqrt().min(1.0)
+        residual_unit(self.omega_b)
     }
 
     fn local(&mut self, point: &Point) -> Result<Local, SiError> {
@@ -5595,8 +5621,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             let mut actual = f0 - f1;
             let mut g1 = inf_norm(&trial_local.rq)?;
             let known = self.linear.noise.lifted().is_some();
-            // Inside the target the correction still has to meet it.
-            let unsettled = g1 > target || (g <= target && dz > target);
+            // Inside the target the correction still has to meet it, and noise
+            // below what the target allows can end the descent there, too.
+            let ends_inside =
+                fixed && !strict && !carried && self.linear.noise.may_lift() && !(actual > 0.0);
+            let unsettled = g1 > target || (g <= target && (dz > target || ends_inside));
             if !(g1 <= orbit_hessians::CONTRACTION * g) && (known || unsettled) {
                 let inside = self.linear.noise.found() && g <= self.above_noise(target, limited);
                 if inside || self.notice_noise(&point, &local, g)? {
@@ -6001,6 +6030,9 @@ const CORRECTION_STEPS: f64 = 10.0;
 fn correction_leaves_step(dz: f64, h: f64) -> bool {
     dz > CORRECTION_STEPS * h.max(1.0)
 }
+
+/// Shortest step along the branch, in the accuracy of its points.
+const SHORTEST_STEP: f64 = 0.01;
 
 /// A rejection stalls when the stored radius did not strictly shrink.
 ///
@@ -7600,11 +7632,27 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
     missed: Missed,
     observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
+    let options = &mut options;
+    found_leaving_the_options(pes, system, beta, options, sector_options, missed, observe)
+}
+
+/// [`found_or_on_the_surface`], which leaves the target and the curvature of the
+/// search that found the orbit in `options`.
+pub(crate) fn found_leaving_the_options<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &mut ColdOptions<'_>,
+    sector_options: sector_det::SectorOptions,
+    missed: Missed,
+    observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    let asked = options.ln_kappa_target;
     let mut orbit = LastOrbit::default();
     let found = orbit_hessians::or_on_the_surface(
         pes,
         (system, beta),
-        &mut options,
+        options,
         missed,
         |pes, options, start| {
             orbit.forget();
@@ -7622,6 +7670,11 @@ pub(crate) fn found_or_on_the_surface<P: Pes>(
     handed?;
     if abandoned.is_some() {
         rate.carried_fallback = abandoned;
+    }
+    if options.ln_kappa_target != asked {
+        for noise in [&mut rate.force_noise, &mut rate.measured_noise] {
+            *noise = noise.map(|noise| noise.beside(asked));
+        }
     }
     Ok(rate)
 }
@@ -7801,6 +7854,10 @@ impl Pes for CountedPes<'_> {
             self.counter.hessian += 1;
         }
         product
+    }
+
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        self.inner.energies_of_product()
     }
 
     fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
@@ -8107,17 +8164,28 @@ fn observed_rate<P: Pes>(
         }
     };
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
-    let mut accuracy = options.accuracy()?;
-    if let Some(noise) = orbit.force_noise {
-        accuracy.target = noise.target;
-    }
-    let orbit = with_own_rotor(pes, system, beta, options, orbit)?;
+    let accuracy = options.accuracy()?.beside(orbit.force_noise);
+    let mut orbit = with_own_rotor(pes, system, beta, options, accuracy, orbit)?;
+    let accuracy = accuracy.beside(orbit.force_noise);
     let tol = accuracy.share();
     let mut sector_options = sector_options;
+    // A determinant that noise refuses sends a search with a larger target to the
+    // default one. Where noise of the forces keeps that search away from it, the
+    // next orbit is no better than this one.
+    options.noisy_forces |= orbit.force_noise.is_some();
+    let searched_again = !options.certify.strict
+        && !options.noisy_forces
+        && accuracy.target > Accuracy::PRODUCTION.target;
+    if searched_again {
+        let omega_b = 2.0 * PI / crate::uniform_rate::crossover_beta_of(&orbit.saddle)?;
+        let default = Accuracy::PRODUCTION.target;
+        options.noisy_forces =
+            orbit.noise_forbids(pes, system, options.principal_axes, omega_b, default)?;
+    }
     if options.estimate.fairgrieve_jepson {
         sector_options.fairgrieve_jepson = true;
     }
-    sector_options.noisy_forces |= orbit.force_noise.is_some();
+    sector_options.noisy_forces |= options.noisy_forces;
     finish_with_hill(
         pes,
         FinishParams {
@@ -8149,6 +8217,7 @@ fn with_own_rotor<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
+    accuracy: Accuracy,
     orbit: ColdOrbit,
 ) -> Result<ColdOrbit, SiError> {
     let other = match &orbit.rotor {
@@ -8168,7 +8237,7 @@ fn with_own_rotor<P: Pes>(
         return Ok(orbit);
     }
     options.curvature = ColdCurvature::Surface;
-    let (own, _) = correct_seeded_orbit(
+    let own = correct_seeded_orbit(
         pes,
         system,
         beta,
@@ -8176,7 +8245,7 @@ fn with_own_rotor<P: Pes>(
         orbit.point.k_count,
         orbit.point.map,
         beta,
-        options.accuracy()?,
+        accuracy,
         SEEDED_RETRIES,
         ColdRotors::Any,
     )?;
@@ -8187,6 +8256,8 @@ fn with_own_rotor<P: Pes>(
     Ok(ColdOrbit {
         forces: total(orbit.forces, own.forces)?,
         hvps: total(orbit.hvps, own.hvps)?,
+        force_noise: ForceNoise::of_both(own.force_noise, orbit.force_noise),
+        measured_noise: ForceNoise::of_both(own.measured_noise, orbit.measured_noise),
         ..own
     })
 }
@@ -8577,6 +8648,8 @@ pub(crate) struct ColdOrbit {
     rung_lams: Vec<f64>,
     /// Noise of the forces that has lifted the target.
     force_noise: Option<ForceNoise>,
+    /// The same where the target has room for it, too.
+    measured_noise: Option<ForceNoise>,
 }
 
 impl ColdOrbit {
@@ -8976,7 +9049,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
     };
     let fitted_grid = ChirpGrid::new(fitted, seed_beta, dealias_m(k))?;
     let fitted_coeff = chirp::reproject(&coeff, k, d, &map, &fitted_grid)?;
-    let (orbit, _) = correct_seeded_orbit(
+    let orbit = correct_seeded_orbit(
         pes,
         system,
         beta,
@@ -9013,7 +9086,7 @@ fn correct_seeded_rate<P: Pes>(
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     // One attempt: the callers of the seeded rate fall back on its refusal.
-    let (orbit, tol) = correct_seeded_orbit(
+    let orbit = correct_seeded_orbit(
         pes,
         system,
         beta,
@@ -9025,6 +9098,7 @@ fn correct_seeded_rate<P: Pes>(
         1,
         ColdRotors::Same,
     )?;
+    let accuracy = accuracy.beside(orbit.force_noise);
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     finish(
         pes,
@@ -9032,12 +9106,13 @@ fn correct_seeded_rate<P: Pes>(
             system,
             orbit: &orbit,
             beta,
-            tol,
+            tol: accuracy.share(),
             strict: accuracy.strict,
             limit: accuracy.target,
             principal_axes: false,
             sector_options: sector_det::SectorOptions {
                 fairgrieve_jepson,
+                noisy_forces: orbit.force_noise.is_some(),
                 ..sector_det::SectorOptions::default()
             },
             symmetry: QuarterSymmetry::HalfPeriod,
@@ -9061,7 +9136,7 @@ fn correct_seeded_orbit<P: Pes>(
     accuracy: Accuracy,
     attempts: usize,
     rotors: ColdRotors,
-) -> Result<(ColdOrbit, f64), SiError> {
+) -> Result<ColdOrbit, SiError> {
     let d = system.masses.len();
     if system.x_ts.len() != d || d == 0 {
         return Err(SiError::value("the saddle does not match the masses"));
@@ -9111,7 +9186,10 @@ fn correct_seeded_orbit<P: Pes>(
         last_system_norm: 0.0,
         last_krylov_solver: None,
         solve_guess: None,
-        linear: Linear::default(),
+        linear: Linear {
+            noise: noise::Known::new(accuracy),
+            ..Linear::default()
+        },
         principal_axes: false,
         carry: false,
         reference: None,
@@ -9194,6 +9272,11 @@ fn correct_seeded_orbit<P: Pes>(
         let fine = machine.local(&lifted)?;
         let coarse = lift(&corrected.local.rq, corrected.point.k_count, d, k_new);
         let shift = sup_abs_diff(&fine.rq, &coarse)?;
+        let limited = Some(corrected.point.coeff.len());
+        target = machine.above_noise(target, limited);
+        if shift > target && machine.notice_noise(&lifted, &fine, shift)? {
+            target = machine.above_noise(target, limited);
+        }
         if shift <= target {
             corrected = machine.take_tail(corrected, lifted, fine, shift, tol, strict)?;
             break;
@@ -9203,7 +9286,8 @@ fn correct_seeded_orbit<P: Pes>(
         }
         shift_before = shift;
         doublings += 1;
-        target = machine.residual_limit(tol, lifted.coeff.len());
+        let limit = machine.residual_limit(tol, lifted.coeff.len());
+        target = machine.above_noise(limit, Some(lifted.coeff.len()));
         corrected = seeded_correct(
             &mut machine,
             &lifted,
@@ -9237,6 +9321,8 @@ fn correct_seeded_orbit<P: Pes>(
     let newton_steps = machine.newton_steps;
     let newton = machine.newton.clone();
     let rotor = machine.rotor.clone();
+    let force_noise = machine.linear.noise.lifted();
+    let measured_noise = machine.linear.noise.measured();
     drop(machine);
     let orbit = ColdOrbit {
         saddle,
@@ -9254,9 +9340,10 @@ fn correct_seeded_orbit<P: Pes>(
         newton_steps,
         newton,
         rung_lams: Vec::new(),
-        force_noise: None,
+        force_noise,
+        measured_noise,
     };
-    Ok((orbit, tol))
+    Ok(orbit)
 }
 
 /// Factor by which a doubling of the cosines lowers the residual that is left
@@ -10809,6 +10896,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         newton,
         rung_lams: Vec::new(),
         force_noise: None,
+        measured_noise: None,
     };
     let rate = finish(
         pes,
@@ -11188,6 +11276,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         newton,
         rung_lams,
         force_noise: None,
+        measured_noise: None,
     };
     finish(
         pes,
@@ -11563,7 +11652,9 @@ fn march_to<P: Pes>(
             lam_c,
             lam_target,
         )?;
-        if !moved {
+        // The branch point is known to `branch_target` only. A direction from
+        // steps far below that is noise, and the march would no longer advance.
+        if !moved || (!terminal && step < SHORTEST_STEP * branch_target) {
             return Err(SiError::cold_continuation(
                 ContinuationFailure::StepBelowBranchResolution {
                     step,
@@ -12145,6 +12236,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         newton,
         rung_lams,
         force_noise,
+        measured_noise,
         rotor,
     ) = {
         let mut machine = Machine {
@@ -12290,6 +12382,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
             marched.newton,
             marched.rung_lams,
             machine.linear.noise.lifted(),
+            machine.linear.noise.measured(),
             machine.rotor,
         )
     };
@@ -12310,6 +12403,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         newton,
         rung_lams,
         force_noise,
+        measured_noise,
     })
 }
 
@@ -12515,6 +12609,7 @@ fn finish_with_hill<P: Pes>(
         newton,
         rung_lams: _,
         force_noise,
+        measured_noise,
     } = orbit;
     let (
         orbit_forces,
@@ -13620,6 +13715,7 @@ fn finish_with_hill<P: Pes>(
         product_change,
         energy_bar,
         force_noise: *force_noise,
+        measured_noise: *measured_noise,
         orbit_bar: split.orbit_bar,
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
@@ -14975,6 +15071,7 @@ fn read_rate(
         product_change: None,
         energy_bar: None,
         force_noise: None,
+        measured_noise: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -18921,6 +19018,7 @@ fn decode_ladder(
         amplitude_coefficient,
         ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
         rotors: ColdRotors::Same,
+        noisy_forces: false,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
@@ -20932,6 +21030,7 @@ pub(crate) mod tests {
             product_change: None,
             energy_bar: None,
             force_noise: None,
+            measured_noise: None,
             orbit_bar: 1e-8,
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
@@ -23296,6 +23395,7 @@ pub(crate) mod tests {
             amplitude_coefficient: 0.0,
             ln_kappa_target: crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             rotors: ColdRotors::Same,
+            noisy_forces: false,
         };
         let refused = cold_ladder_resume(
             &mut pes,
@@ -24435,6 +24535,7 @@ pub(crate) mod tests {
             product_change: None,
             energy_bar: None,
             force_noise: None,
+            measured_noise: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -24965,12 +25066,12 @@ pub(crate) mod tests {
     }
 
     /// A surface with every energy divided by `softer`.
-    struct SofterWell {
-        inner: CoupledWell,
+    struct SofterWell<P> {
+        inner: P,
         softer: f64,
     }
 
-    impl Pes for SofterWell {
+    impl<P: Pes> Pes for SofterWell<P> {
         fn evaluate(
             &mut self,
             xs: &[f64],
@@ -25035,6 +25136,41 @@ pub(crate) mod tests {
             let cold = at(softer)?;
             let off = (cold.log_kappa - warm.log_kappa).abs();
             assert!(off < 3.0e-7, "{softer:e}: {off:e}");
+        }
+        Ok(())
+    }
+
+    /// The same with noise in the forces, which is divided like the forces. The
+    /// orbit then stops at the noise, and the bar says what that leaves in
+    /// `ln κ`. It must not shrink with the crossover, as it did by the root of
+    /// `softer` when the noise was compared with one limit for all of them.
+    #[test]
+    fn noise_leaves_a_colder_crossover_the_same_bar() -> Result<(), SiError> {
+        let at = |softer: f64| {
+            let masses: Vec<f64> = coupled_masses().iter().map(|mass| mass * softer).collect();
+            let mut pes = SofterWell {
+                inner: super::noise::tests::NoisyForces::new(1.0e-6, 1),
+                softer,
+            };
+            let x_ts = vec![0.0, 0.0];
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts: pes.evaluate(&x_ts, 1, 2, 0).energy[0],
+                molecule: false,
+                periodic: false,
+            };
+            cold_ln_kappa(&mut pes, &system, softer / (spectral::KB_DEFAULT * 150.0))
+        };
+        let target = |rate: &ColdRate| rate.force_noise.map_or(0.0, |noise| noise.target);
+        let cold = at(1.0e3)?;
+        assert!(target(&cold) > 0.0);
+        for softer in [1.0e4, 1.0e5, 1.0e6] {
+            let colder = at(softer)?;
+            let ratio = target(&colder) / target(&cold);
+            assert!((0.5..2.0).contains(&ratio), "{softer:e}: {ratio:e}");
+            let off = (colder.log_kappa - cold.log_kappa).abs();
+            assert!(off <= colder.bar + cold.bar, "{softer:e}: {off:e}");
         }
         Ok(())
     }
@@ -27448,13 +27584,11 @@ pub(crate) mod tests {
                     cosines,
                 }) => {
                     assert!(stalled.is_finite() && stalled > 0.0 && stalled < beta);
-                    let remaining = beta.ln() - stalled.ln();
-                    // The step is an arclength: in `ln β` and in the
-                    // coefficients it is shorter.
+                    // It ends at the first step below the limit, not at rounding.
+                    let limit = SHORTEST_STEP * if strict { 5.0e-8 } else { 5.0e-5 };
                     assert!(
-                        step > 0.0 && step <= 64.0 * f64::EPSILON * remaining,
-                        "step {step} remaining {remaining} ratio {}",
-                        step / remaining
+                        step < limit && step > 1.0e-3 * limit,
+                        "step {step} limit {limit}"
                     );
                     assert!(cosines >= minimum);
                 }
@@ -27891,6 +28025,7 @@ pub(crate) mod tests {
                 product_change,
                 energy_bar,
                 force_noise,
+                measured_noise,
                 orbit_bar,
                 roundoff_bar,
                 symmetry_bar,
@@ -31775,6 +31910,7 @@ pub(crate) mod tests {
             product_change: None,
             energy_bar: None,
             force_noise: None,
+            measured_noise: None,
             orbit_bar: 0.0,
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
@@ -38329,6 +38465,7 @@ pub(crate) mod tests {
             newton: Vec::new(),
             rung_lams: Vec::new(),
             force_noise: None,
+            measured_noise: None,
         };
         let direct = finish(
             &mut Silent,
@@ -40172,6 +40309,7 @@ pub(crate) mod tests {
             newton: Vec::new(),
             rung_lams: Vec::new(),
             force_noise: None,
+            measured_noise: None,
         };
         let direct = finish(
             &mut Silent,

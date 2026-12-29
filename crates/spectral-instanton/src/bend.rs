@@ -94,27 +94,35 @@ const SOFT_SWEEPS: usize = 12;
 const DEGENERACY: f64 = 1e-3;
 /// `1/3` of the change under a doubling is left of an error in `1/n²`.
 const RICHARDSON: f64 = 1.0 / 3.0;
-/// Largest `β_N ω` of the stiffest saddle mode on the ring of
-/// [`estimated_shift`]. Its shift is then within 0.03 of the one of the integral
-/// on H + CH4 between 300 and 120 K.
-const ESTIMATE_STEP: f64 = 0.7;
-/// Hessians of the whole ring after which [`estimated_shift`] gives up. It took 37
-/// on H + CH4 at 100 K, and 264 at 60 K without a result.
-const ESTIMATE_HESSIANS: usize = 50;
+/// Largest `β_N ω` on the ring of [`estimated_shift`], for the stiffest mode at
+/// the saddle or at either end of the orbit. The bond that is formed can be the
+/// stiffest one: on CD3 + H2 at 100 K a ring that only resolves the saddle has
+/// 25 beads, and its integral is off by 0.08.
+const ESTIMATE_STEP: f64 = 0.8;
+/// Beads of the second ring over those of the first. The change from one to the
+/// other gives the error of the first.
+const ESTIMATE_COARSE: f64 = 0.75;
+/// Where [`estimated_shift`] looks first, as `u = curvature r²/2`. A harmonic
+/// integrand has fallen by `u` there.
+const ESTIMATE_FIRST: f64 = 0.5;
+/// How far the integrand has fallen at the second point, and the largest `u` of
+/// that point.
+const ESTIMATE_FALL: f64 = 2.5;
+const ESTIMATE_LAST: f64 = 3.0;
+/// Fall at the first point beyond which a bend is too close to the split for two
+/// points. On H + CH4 it is 0.62 at 100 K and 0.95 at 90 K, where the estimate is
+/// off by 0.04.
+const ESTIMATE_SPLITS: f64 = 1.0;
+/// Hessians of the whole ring after which one ring of [`estimated_shift`] gives
+/// up. The two rings together took at most 70 on H + CH4, CH3 + H2 and CD3 + H2
+/// from 300 to 90 K.
+const ESTIMATE_HESSIANS: usize = 150;
 /// Largest Cartesian distance, in bohr, of a ring whose Hessians
 /// [`estimated_shift`] takes over. They move the shift by less than 1e-5.
 const SAME_RING: f64 = 1e-6;
 /// The Hessians of the ring before are used again while they make every step
 /// this much shorter than the last.
 const SHRINKS: f64 = 0.4;
-/// First two points of the Gauss-Laguerre rule of order three. The third one
-/// lies far out, where rings are hard to follow. Without its weight of 0.01 the
-/// estimated integral is too small, by at most 1 % of the Gaussian one.
-const LAGUERRE: [(f64, f64); 2] = [
-    (0.415_774_556_783_479_1, 0.711_093_009_929_173),
-    (2.294_280_360_279_042, 0.278_517_733_569_240_8),
-];
-
 /// Points on each ray of [`shift_at_rest`], and by how much its integrand has
 /// fallen at the end of the ray, in natural logarithms. The shift uses the second
 /// order and its error the change from the first.
@@ -186,8 +194,8 @@ pub struct BendBar {
     /// Integral beyond the last radius, over the whole integral, in the
     /// direction where the integrand falls most slowly.
     pub cut: f64,
-    /// Change under another choice of the two bend coordinates. The exact
-    /// integral does not depend on that choice. This one does, because it
+    /// Larger change under two other choices of the two bend coordinates. The
+    /// exact integral does not depend on that choice. This one does, because it
     /// keeps the other modes Gaussian.
     pub coordinate: f64,
 }
@@ -266,6 +274,10 @@ impl Pes for Counted<'_> {
         self.hvps += (n_points * n_directions) as u64;
         self.pes
             .products(points, directions, n_points, n_dof, n_directions)
+    }
+
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        self.pes.energies_of_product()
     }
 
     fn redraw_noise(&mut self, draw: u64) -> bool {
@@ -552,6 +564,10 @@ pub(crate) struct Unsettled {
     pub(crate) multiplier: f64,
 }
 
+/// Largest change of the velocities along a ring in one step of a bend, as a share
+/// of them.
+const LARGEST_CHANGE: f64 = 0.5;
+
 /// A ring that is even in imaginary time, stored as its `n` distinct beads at
 /// `τ = (j + ½) β_N`. Coordinates are mass weighted.
 pub(crate) struct Ring<'p, P: Pes> {
@@ -726,6 +742,35 @@ impl<'p, P: Pes> Ring<'p, P> {
             out.extend((0..d).map(|a| y[after * d + a] - y[before * d + a]));
         }
         out
+    }
+
+    /// The part of the gradient in [`Ring::gradient`] that comes from the springs.
+    pub(crate) fn tension(&self, y: &[f64]) -> Vec<f64> {
+        let d = self.d;
+        let mut out = Vec::with_capacity(y.len());
+        for j in 0..self.n {
+            let (before, after) = self.neighbours(j);
+            let bead = |j: usize| &y[j * d..(j + 1) * d];
+            out.extend(
+                (bead(j).iter().zip(bead(before)).zip(bead(after)))
+                    .map(|((v, before), after)| self.spring * ((v - before) + (v - after))),
+            );
+        }
+        out
+    }
+
+    /// Whether `y` is another path than `from`, and not the same one a short way
+    /// along a bend.
+    ///
+    /// The Newton steps at a held amplitude can end on a path at rest in a well, on
+    /// a smaller orbit or on the orbit run backwards. All of these are stationary.
+    /// The velocities along the ring tell them apart.
+    fn has_jumped(&self, from: &[f64], y: &[f64]) -> bool {
+        let before = self.velocity(from);
+        let change: Vec<f64> = (self.velocity(y).iter().zip(&before))
+            .map(|(a, b)| a - b)
+            .collect();
+        dot(&change, &change) > LARGEST_CHANGE.powi(2) * dot(&before, &before)
     }
 
     /// Action of the full ring, and the gradient of half of it over `β_N`.
@@ -1428,6 +1473,10 @@ impl<P: Pes> NaturalBranch for Ray<'_, '_, P> {
     fn advance(&mut self, from: &Held, leg: &Leg) -> Result<Advance<Held, SiError>, SiError> {
         let z = self.direction.map(|u| u * leg.to);
         match self.ring.hold(self.frame, z, from.predict(leg.to)) {
+            Ok((y, _)) if self.ring.has_jumped(from.ring(), &y) => Ok(Advance::Shorten {
+                cause: SiError::runtime("the ring jumped to another path"),
+                contraction: None,
+            }),
             Ok((y, slope)) => {
                 let mut trail = from.trail.clone();
                 if trail.len() == 3 {
@@ -1473,6 +1522,24 @@ impl<P: Pes> Ray<'_, '_, P> {
         }
     }
 
+    /// The ring at `r` from the one `guess`, or `None` where that is too far away.
+    fn jump(&mut self, from: &Held, r: f64, guess: Vec<f64>) -> Result<Option<Held>, SiError> {
+        match self
+            .ring
+            .hold(self.frame, self.direction.map(|u| u * r), guess)
+        {
+            Ok((y, slope)) => {
+                let mut trail = from.trail.clone();
+                trail.truncate(2);
+                trail.push((r, y));
+                let slope = dot(&slope, &self.direction);
+                Ok(Some(Held { trail, slope }))
+            }
+            Err(SiError::Runtime(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Logarithm of the integrand over its value at the straight ring,
     /// without the factor `r`.
     fn log_weight(&mut self, held: &Held) -> Result<f64, Stop> {
@@ -1494,6 +1561,20 @@ impl<P: Pes> Ray<'_, '_, P> {
         radius: f64,
         orders: [usize; N],
     ) -> Result<[f64; N], Stop> {
+        let (sums, stop) = self.sums_at_nodes(radius, orders)?;
+        match stop {
+            Some(stop) => Err(stop),
+            None => Ok(sums.map(|sums| sums[sums.len() - 1])),
+        }
+    }
+
+    /// What [`integrate`](Ray::integrate) gives, up to each node of each rule in
+    /// turn, and why the ray ended before its last node if it did.
+    fn sums_at_nodes<const N: usize>(
+        &mut self,
+        radius: f64,
+        orders: [usize; N],
+    ) -> Result<([Vec<f64>; N], Option<Stop>), Stop> {
         let mut nodes = Vec::new();
         for (which, &order) in orders.iter().enumerate() {
             let rule = gauss_jacobi_rule(order, 0.0, 1.0)?;
@@ -1507,11 +1588,22 @@ impl<P: Pes> Ray<'_, '_, P> {
         self.ring.kept = None;
         let mut held = Held::start(self.frame);
         let mut sums = [0.0; N];
+        let mut at_nodes = [(); N].map(|()| Vec::new());
         for (r, w, which) in nodes {
-            held = self.follow(held, r).map_err(Stop::begun)?;
-            sums[which] += w * self.log_weight(&held).map_err(Stop::begun)?.exp();
+            let next = self.follow(held, r).and_then(|next| {
+                let weight = self.log_weight(&next)?;
+                Ok((next, weight))
+            });
+            match next {
+                Ok((next, weight)) => {
+                    held = next;
+                    sums[which] += w * weight.exp();
+                    at_nodes[which].push(sums[which].ln());
+                }
+                Err(stop) => return Ok((at_nodes, Some(stop.begun()))),
+            }
         }
-        Ok(sums.map(f64::ln))
+        Ok((at_nodes, None))
     }
 
     /// [`end_of`] the integrand on this ray.
@@ -1577,9 +1669,11 @@ impl End {
 /// Shortly beyond, the ring merges with a minimum. The highest pass between
 /// reactants and products can't vanish in this way, so another ring is that pass
 /// from there on, with an action that is not below. What is left out is then
-/// below the integrand at `reach` over its mean decay up to there, because the
-/// logarithm falls ever faster. It counts twice: the prefactor rises once more
-/// where the unstable mode goes to zero, as the fourth root of the distance.
+/// below the integrand at `reach` over its decay there. That is the mean decay
+/// from the top or the one of the last step, whichever is slower: where the
+/// orbit has shrunk to a small one, the logarithm falls more slowly than before.
+/// It counts twice: the prefactor rises once more where the unstable mode goes to
+/// zero, as the fourth root of the distance.
 fn end_of<S>(
     start: S,
     unit: f64,
@@ -1623,16 +1717,17 @@ fn end_of<S>(
         if beyond <= 0.0 && next == reach {
             let mean = (top - here) / (reach - top_at);
             let last = (inside.1 - here) / (reach - inside.0);
-            if !(mean > 0.0 && last >= (1.0 - 1e-9) * mean) {
+            let decay = mean.min(last);
+            if !(decay > 0.0) {
                 return Err(SiError::runtime(format!(
                     "the relaxed ring ends at amplitude {reach:.1}, \
-                     where the integrand does not fall ever faster"
+                     where the integrand does not fall"
                 ))
                 .into());
             }
             return Ok(End {
                 radius: reach,
-                beyond: here + (2.0 / mean).ln(),
+                beyond: here + (2.0 / decay).ln(),
             });
         }
         if beyond <= 0.0 {
@@ -1752,60 +1847,332 @@ fn turns_freely<P: Pes>(
     rigid_motions_are_free(pes, system.masses, system.x_ts, &at_rest, stiffest)
 }
 
-/// Estimate of the `ln κ` integrated over the bend less the Gaussian one, for a
-/// straight `orbit` of Morse index 1.
-///
-/// The bend goes along one direction of a small ring, at the points of a
-/// Gauss-Laguerre rule for its own Gaussian. This takes about a hundredth of
-/// the calls of the integral. A softer bend reaches further out, so a bend that
-/// is about to split gives an error. `saddle` keeps the mass-weighted Hessian of
-/// the saddle.
-pub(crate) fn estimated_shift<P: Pes>(
-    pes: &mut P,
+/// Ring of `n` beads that saves calls, for [`estimated_shift`].
+fn thrifty_ring<'p, P: Pes>(
+    pes: &'p mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    orbit: &Orbit,
-    saddle: &mut Option<Vec<f64>>,
-) -> Result<f64, SiError> {
-    require_molecule(system)?;
-    let saddle = known_saddle(pes, system, saddle)?;
-    let stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v)).sqrt();
-    let n = (0.5 * beta * stiffest / ESTIMATE_STEP).ceil().max(8.0) as usize;
+    n: usize,
+    free: bool,
+) -> Ring<'p, P> {
     let mut ring = Ring::new(pes, system, beta, n);
-    let free = turns_freely(ring.pes, system, &saddle)?;
     ring.most_hvps = (ESTIMATE_HESSIANS * n * (ring.d - if free { RIGID } else { 0 })) as u64;
     ring.thrift = Some(Thrift {
         free,
         slope: Default::default(),
         bend: Default::default(),
     });
-    let (y, eigenvalue, plane) = straight_ring(&mut ring, orbit)?;
-    // The action rises as `curvature r²/2`.
-    let curvature = 2.0 * ring.step * eigenvalue;
-    if !(curvature > 0.0) {
+    ring
+}
+
+/// What one ray, or the mean of several, gives at the bend `u = curvature r²/2`.
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    u: f64,
+    /// Rise of the action, and its derivative with respect to `u`.
+    rise: f64,
+    slope: f64,
+    /// Rise of the logarithm of the prefactor.
+    prefactor: f64,
+}
+
+impl Look {
+    /// The mean integrand on two opposite rays. The change of the action with the
+    /// direction has threefold symmetry, so its sign is not the same on the two.
+    fn mean([one, other]: [Self; 2]) -> Self {
+        let half = 0.5 * (one.fall() - other.fall());
+        Self {
+            u: one.u,
+            rise: 0.5 * (one.rise + other.rise),
+            slope: 0.5 * (one.slope + other.slope),
+            prefactor: 0.5 * (one.prefactor + other.prefactor) + half.cosh().ln(),
+        }
+    }
+
+    /// By how much the logarithm of the integrand has fallen.
+    fn fall(&self) -> f64 {
+        self.rise - self.prefactor
+    }
+
+    /// The action less `u`, over `u²`. The action is `u` where the bend is small.
+    fn excess(&self) -> f64 {
+        (self.rise - self.u) / self.u.powi(2)
+    }
+
+    /// Where the integrand has fallen by [`ESTIMATE_FALL`], from the value and the
+    /// slope here.
+    fn next(&self) -> f64 {
+        let change = (self.slope - 1.0) / self.u.powi(2) - 2.0 * self.excess() / self.u;
+        let fall = |u: f64| {
+            u * (1.0 - self.prefactor / self.u) + u * u * (self.excess() + change * (u - self.u))
+        };
+        let mut u = self.u;
+        while u < ESTIMATE_LAST {
+            let step = 0.01 * u;
+            let (here, there) = (fall(u), fall(u + step));
+            if there >= ESTIMATE_FALL {
+                u += step * (ESTIMATE_FALL - here) / (there - here);
+                break;
+            }
+            u += step;
+        }
+        u.min(ESTIMATE_LAST)
+    }
+}
+
+/// `v₁ u + v₂ u² + v₃ u³`, by which the logarithm of the integrand has fallen.
+#[derive(Clone, Copy, Debug)]
+struct Fall {
+    v: [f64; 3],
+    /// The last point that it goes through.
+    last: f64,
+}
+
+impl Fall {
+    fn through([near, far]: [Look; 2]) -> Self {
+        let wide = far.u - near.u;
+        let third = (far.excess() - near.excess()) / wide;
+        let second = (far.prefactor / far.u - near.prefactor / near.u) / wide;
+        Self {
+            v: [
+                1.0 - near.prefactor / near.u + second * near.u,
+                near.excess() - third * near.u - second,
+                third,
+            ],
+            last: far.u,
+        }
+    }
+
+    fn at(&self, u: f64) -> f64 {
+        u * (self.v[0] + u * (self.v[1] + u * self.v[2]))
+    }
+
+    /// `ln ∫₀^∞ exp(-fall) du`, which is 0 for a harmonic bend. The polynomial
+    /// holds up to `reach`, or to where its slope is half the mean one up to the
+    /// last point, and goes on as a straight line.
+    fn log_integral(&self, reach: f64) -> f64 {
+        let slope = |u: f64| self.v[0] + u * (2.0 * self.v[1] + 3.0 * u * self.v[2]);
+        let least = 0.5 * self.at(self.last) / self.last;
+        let integrand = |u: f64| (-self.at(u)).exp();
+        let step = self.last / 200.0;
+        let (mut u, mut sum) = (0.0, 0.0);
+        while u < self.last - 0.5 * step || (u < reach - 0.5 * step && slope(u) >= least) {
+            let simpson = integrand(u) + 4.0 * integrand(u + 0.5 * step) + integrand(u + step);
+            sum += step / 6.0 * simpson;
+            u += step;
+        }
+        (sum + integrand(u) / slope(u).max(least)).ln()
+    }
+
+    fn shift(&self) -> f64 {
+        self.log_integral(2.0 * self.last)
+    }
+}
+
+/// One ray of [`estimated_shift`] with the factored ring where it stands.
+struct Side {
+    direction: [f64; 2],
+    held: Held,
+    kept: Option<(Sector, Factor)>,
+}
+
+/// A small straight ring that is bent along a few rays.
+struct Bent<'p, P: Pes> {
+    ring: Ring<'p, P>,
+    frame: Frame,
+    /// The action rises as `curvature r²/2`.
+    curvature: f64,
+}
+
+impl<'p, P: Pes> Bent<'p, P> {
+    fn new(mut ring: Ring<'p, P>, orbit: &Orbit) -> Result<Self, SiError> {
+        let (y, eigenvalue, plane) = straight_ring(&mut ring, orbit)?;
+        let curvature = 2.0 * ring.step * eigenvalue;
+        if !(curvature > 0.0) {
+            return Err(SiError::runtime(
+                "the straight ring is unstable against the bend",
+            ));
+        }
+        let frame = ring.frame(y, plane)?;
+        Ok(Self {
+            ring,
+            frame,
+            curvature,
+        })
+    }
+
+    /// A ray from the straight ring, before any other one has moved.
+    fn side(&self, direction: [f64; 2]) -> Side {
+        Side {
+            direction,
+            held: Held::start(&self.frame),
+            kept: self.ring.kept.clone(),
+        }
+    }
+
+    fn radius(&self, u: f64) -> f64 {
+        (2.0 * u / self.curvature).sqrt()
+    }
+
+    /// Takes `side` to the bend `u`, straight from the ring `guess` where there is
+    /// one that is close enough.
+    fn look(&mut self, side: &mut Side, u: f64, guess: Option<Vec<f64>>) -> Result<Look, SiError> {
+        let r = self.radius(u);
+        let mut ray = Ray {
+            ring: &mut self.ring,
+            frame: &self.frame,
+            direction: side.direction,
+        };
+        ray.ring.kept = None;
+        side.held = match guess.map(|y| ray.jump(&side.held, r, y)).transpose()? {
+            Some(Some(held)) => held,
+            _ => {
+                ray.ring.kept = side.kept.take();
+                ray.follow(side.held.clone(), r)?
+            }
+        };
+        let weight = self.ring.weight(side.held.ring(), &self.frame, true)?;
+        weight.require_index_one()?;
+        side.kept = self.ring.kept.take();
+        let centre = &self.frame.centre;
+        Ok(Look {
+            u,
+            rise: weight.action - centre.action,
+            slope: side.held.slope * r / (2.0 * u),
+            prefactor: weight.log_prefactor - centre.log_prefactor,
+        })
+    }
+
+    /// What the ring of `side` would be on the opposite ray if only the bend itself
+    /// changed its sign.
+    fn opposite(&self, side: &Side, u: f64) -> Vec<f64> {
+        let twice = side.direction.map(|c| -2.0 * self.radius(u) * c);
+        let across = combine(&self.frame.plane, 2, &twice, 1);
+        (side.held.ring().iter().zip(&across))
+            .map(|(y, a)| y + a)
+            .collect()
+    }
+
+    /// How far the bend has moved the ring of `side`.
+    fn moved(&self, side: &Side) -> Vec<f64> {
+        (side.held.ring().iter().zip(&self.frame.y))
+            .map(|(y, straight)| y - straight)
+            .collect()
+    }
+
+    /// This ring after a bend has moved another one by `moved`.
+    fn copied(&self, moved: &[f64]) -> Vec<f64> {
+        let d = self.ring.d;
+        let n = moved.len() / d;
+        let mut out = self.frame.y.clone();
+        for (j, bead) in out.chunks_exact_mut(d).enumerate() {
+            let at = (j as f64 + 0.5) * n as f64 / self.ring.n as f64 - 0.5;
+            let before = (at.max(0.0) as usize).min(n - 2);
+            let share = at - before as f64;
+            for (a, v) in bead.iter_mut().enumerate() {
+                let (b, c) = (moved[before * d + a], moved[(before + 1) * d + a]);
+                *v += (1.0 - share) * b + share * c;
+            }
+        }
+        out
+    }
+
+    /// The bend plane at the first bead, which rings of any size share.
+    fn first_bead(&self) -> &[f64] {
+        &self.frame.plane[..2 * self.ring.d]
+    }
+}
+
+/// Estimate of the `ln κ` integrated over the bend less the Gaussian one, for a
+/// straight `orbit` of Morse index 1, and its error.
+///
+/// The bend goes both ways along one direction of a small ring, to two points
+/// each. The axes of the bend plane are arbitrary, and the action has a part
+/// `A cos 3φ` in it, which the mean over the two ways does not have. What is left
+/// depends on the direction by less than `A²/4`, under 1e-3 on H + CH4 at 100 K.
+///
+/// The error has three parts: the change from a smaller ring, what the second
+/// point says of the prefactor beyond the first, and what lies beyond the second.
+/// This takes about a hundredth of the calls of the integral. `saddle` keeps the
+/// mass-weighted Hessian of the saddle.
+pub(crate) fn estimated_shift<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    orbit: &Orbit,
+    saddle: &mut Option<Vec<f64>>,
+) -> Result<(f64, f64), SiError> {
+    require_molecule(system)?;
+    let saddle = known_saddle(pes, system, saddle)?;
+    let free = turns_freely(pes, system, &saddle)?;
+    let mut stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v));
+    for end in [0.0, PI] {
+        let mut point = thrifty_ring(pes, system, beta, 1, free);
+        let x = orbit.at(end)?;
+        let y: Vec<f64> = x.iter().zip(&point.root).map(|(x, r)| x * r).collect();
+        point.gradient(&y)?;
+        let hessian = point.hessians(&point.cartesian(&y), 1)?;
+        let (values, _) = linalg::eigh(&hessian[0], point.d)?;
+        stiffest = values.iter().fold(stiffest, |a, v| a.max(*v));
+    }
+    let n = (0.5 * beta * stiffest.sqrt() / ESTIMATE_STEP)
+        .ceil()
+        .max(8.0) as usize;
+    let mut fine = Bent::new(thrifty_ring(pes, system, beta, n, free), orbit)?;
+    let mut sides = [[1.0, 0.0], [-1.0, 0.0]].map(|direction| fine.side(direction));
+    let mut both = |u: f64| -> Result<([Look; 2], Vec<f64>), SiError> {
+        let [one, other] = &mut sides;
+        let here = fine.look(one, u, None)?;
+        let guess = fine.opposite(one, u);
+        let there = fine.look(other, u, Some(guess))?;
+        Ok(([here, there], fine.moved(one)))
+    };
+    let (near, near_move) = both(ESTIMATE_FIRST)?;
+    let first = Look::mean(near);
+    if !(first.fall() < ESTIMATE_SPLITS) {
+        return Err(SiError::runtime(format!(
+            "the bend is about to split: where a harmonic one has fallen by {ESTIMATE_FIRST}, \
+             the logarithm of the integrand has fallen by {:.2}, and the estimate holds up to \
+             {ESTIMATE_SPLITS}",
+            first.fall()
+        )));
+    }
+    let (far, far_move) = both(first.next())?;
+    let last = Look::mean(far);
+    if !(last.fall() > 0.0) {
         return Err(SiError::runtime(
-            "the straight ring is unstable against the bend",
+            "the integrand of the bend does not fall, so its estimate has no end",
         ));
     }
-    let frame = ring.frame(y, plane)?;
-    let mut ray = Ray {
-        ring: &mut ring,
-        frame: &frame,
-        direction: [1.0, 0.0],
-    };
-    let mut held = Held::start(&frame);
-    let mut ratio = 0.0;
-    for (u, weight) in LAGUERRE {
-        held = ray.follow(held, (2.0 * u / curvature).sqrt())?;
-        ratio += weight * (ray.log_weight(&held)? + u).exp();
-    }
-    let shift = ratio.ln();
-    if !shift.is_finite() {
+    let fall = Fall::through([first, last]);
+    let shift = fall.shift();
+    let beyond = (shift - fall.log_integral(fall.last)).abs();
+    let prefactor = first.prefactor * last.u / first.u;
+    let steady = Fall::through([first, Look { prefactor, ..last }]);
+    let fluctuations = (shift - steady.shift()).abs();
+
+    // The axes of the two bend planes differ, and the ray has to be the same.
+    let swing: Vec<f64> = fine.first_bead().iter().step_by(2).copied().collect();
+    let m = (ESTIMATE_COARSE * n as f64).ceil() as usize;
+    let mut coarse = Bent::new(thrifty_ring(pes, system, beta, m, free), orbit)?;
+    let along = gram(coarse.first_bead(), 2, &swing, 1);
+    let length = dot(&along, &along).sqrt();
+    let mut side = coarse.side([along[0] / length, along[1] / length]);
+    let again = [
+        coarse.look(&mut side, first.u, Some(coarse.copied(&near_move)))?,
+        coarse.look(&mut side, last.u, Some(coarse.copied(&far_move)))?,
+    ];
+    let change = Fall::through([near[0], far[0]]).shift() - Fall::through(again).shift();
+    // The error of a ring falls as the square of its beads.
+    let beads = change.abs() / ((n as f64 / m as f64).powi(2) - 1.0);
+
+    let error = beads + fluctuations + beyond;
+    if !(shift + error).is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("estimate of the bend integral"),
         });
     }
-    Ok(shift)
+    Ok((shift, error))
 }
 
 /// The ring of one bead at the saddle with the curvature of the action along the
@@ -2029,7 +2396,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         radial: (high - low).abs(),
         angular: (coarse - high).abs(),
         cut: (end.beyond - coarse).exp(),
-        coordinate: coordinate.abs(),
+        coordinate,
     };
     if !(log_kappa.is_finite() && bar.total().is_finite()) {
         return Err(SiError::NonFinite {
@@ -2076,7 +2443,7 @@ struct CoarseSums {
     /// Along `middle`, with both radial rules.
     low: f64,
     high: f64,
-    /// Change under other bend coordinates.
+    /// Largest change under other bend coordinates.
     coordinate: f64,
     /// The bent orbit, where the straight one has index 3, and its cosines.
     bent: Option<Vec<f64>>,
@@ -2091,7 +2458,6 @@ fn coarse_sums<P: Pes>(
     settings: &BendSettings,
     reach: f64,
 ) -> Result<CoarseSums, Stop> {
-    let n = ring.n;
     let (y, eigenvalue, plane) = straight_ring(ring, &straight.orbit)?;
     let frame = ring.frame(y, plane)?;
     let mut end = Ray {
@@ -2130,30 +2496,17 @@ fn coarse_sums<P: Pes>(
     end.require_small(coarse)?;
     // The rule of order one has its node at a right angle.
     let middle = direction(0.5 * PI, offset);
-    let [low, high] = Ray {
+    let ([low_at, high_at], stop) = Ray {
         ring,
         frame: &frame,
         direction: middle,
     }
-    .integrate(radius, settings.radial)?;
-
-    let tilted: Vec<f64> = frame
-        .plane
-        .chunks_exact(2 * ring.d)
-        .enumerate()
-        .flat_map(|(j, bead)| {
-            let scale = 1.0 + 0.5 * (PI * (j as f64 + 0.5) / n as f64).cos();
-            bead.iter().map(move |v| scale * v)
-        })
-        .collect();
-    let other = ring.frame(frame.y.clone(), tilted)?;
-    let [tilted_low] = Ray {
-        ring,
-        frame: &other,
-        direction: middle,
+    .sums_at_nodes(radius, settings.radial)?;
+    if let Some(stop) = stop {
+        return Err(stop);
     }
-    .integrate(radius, [settings.radial[0]])?;
-    let coordinate = tilted_low + other.centre.over(&frame.centre) - low;
+    let (low, high) = (low_at[low_at.len() - 1], high_at[high_at.len() - 1]);
+    let coordinate = other_coordinates(ring, &frame, middle, radius, &low_at)?;
 
     // The orbit of index 1 on the coarse ring.
     let bent = if straight.index() == 1 {
@@ -2176,6 +2529,56 @@ fn coarse_sums<P: Pes>(
         seed,
         gaussian,
     })
+}
+
+/// Largest change of the integral along `direction` under two other bend
+/// coordinates. `sums` are the logarithms of the integral up to each node.
+///
+/// Each of the two counts the bend more at one end of the orbit and less at the
+/// other. Which end comes first is arbitrary, so both are taken. The ring can end
+/// on them where it goes on along the bend itself. They are then compared up to
+/// their last node, and one of them has to hold nearly the whole integral.
+fn other_coordinates<P: Pes>(
+    ring: &mut Ring<'_, P>,
+    frame: &Frame,
+    direction: [f64; 2],
+    radius: f64,
+    sums: &[f64],
+) -> Result<f64, Stop> {
+    let mut largest = 0.0_f64;
+    let mut ended = None;
+    let enough = sums[sums.len() - 1] + (1.0 - LARGEST_REST).ln();
+    let mut compared = false;
+    for tilt in [0.5, -0.5] {
+        let plane: Vec<f64> = frame
+            .plane
+            .chunks_exact(2 * ring.d)
+            .enumerate()
+            .flat_map(|(j, bead)| {
+                let scale = 1.0 + tilt * (PI * (j as f64 + 0.5) / ring.n as f64).cos();
+                bead.iter().map(move |v| scale * v)
+            })
+            .collect();
+        let other = ring.frame(frame.y.clone(), plane)?;
+        let ([tilted], stop) = Ray {
+            ring,
+            frame: &other,
+            direction,
+        }
+        .sums_at_nodes(radius, [sums.len()])?;
+        if let Some((tilted, sum)) = tilted.iter().zip(sums).next_back() {
+            largest = largest.max((tilted + other.centre.over(&frame.centre) - sum).abs());
+            compared |= *sum >= enough;
+        }
+        match stop {
+            Some(Stop::Error(error)) => return Err(error.into()),
+            stop => ended = ended.or(stop),
+        }
+    }
+    match ended {
+        Some(stop) if !compared => Err(stop),
+        _ => Ok(largest),
+    }
 }
 
 /// What [`bend_integrated_rate`] takes from the ring with twice the beads.
@@ -2453,6 +2856,190 @@ mod tests {
         ))
     }
 
+    /// Six atoms, three on a line and a ring of three around it. Each part of the
+    /// energy is `k u² / 2 + c u⁴` of the change `u` of a bond or of two.
+    struct Umbrella;
+
+    /// Two atoms and the sign of their distance in `u`.
+    type Bond = (usize, usize, f64);
+
+    impl Umbrella {
+        const PARTS: [(f64, f64, &'static [Bond]); 14] = [
+            (
+                -0.005_609_673_170_511_094,
+                0.000_619_523_686_452_418_5,
+                &[(0, 1, 1.0), (1, 2, -1.0)],
+            ),
+            (0.2 / 3.0, 0.0, &[(0, 1, 1.0), (1, 2, 1.0)]),
+            (Self::TO_RING, 0.0, &[(2, 3, 1.0)]),
+            (Self::TO_RING, 0.0, &[(2, 4, 1.0)]),
+            (Self::TO_RING, 0.0, &[(2, 5, 1.0)]),
+            (Self::IN_RING, 0.0, &[(3, 4, 1.0)]),
+            (Self::IN_RING, 0.0, &[(4, 5, 1.0)]),
+            (Self::IN_RING, 0.0, &[(3, 5, 1.0)]),
+            (Self::FROM_MIDDLE, 0.0, &[(1, 3, 1.0)]),
+            (Self::FROM_MIDDLE, 0.0, &[(1, 4, 1.0)]),
+            (Self::FROM_MIDDLE, 0.0, &[(1, 5, 1.0)]),
+            (Self::FROM_END, 0.0, &[(0, 3, 1.0)]),
+            (Self::FROM_END, 0.0, &[(0, 4, 1.0)]),
+            (Self::FROM_END, 0.0, &[(0, 5, 1.0)]),
+        ];
+        const TO_RING: f64 = 0.071_705_760_758_552_44;
+        const IN_RING: f64 = 0.014_671_754_440_961_178;
+        const FROM_MIDDLE: f64 = 0.004_311_239_256_160_928;
+        const FROM_END: f64 = 0.000_133_431_850_206_083_6;
+
+        /// The saddle, where every `u` is zero.
+        fn saddle() -> Vec<f64> {
+            let (s, c) = (2.0 * PI / 3.0).sin_cos();
+            [
+                [0.0, 0.0, -4.9],
+                [0.0, 0.0, -2.5],
+                [0.0, 0.0, 0.0],
+                [1.95, 0.0, 0.5],
+                [1.95 * c, 1.95 * s, 0.5],
+                [1.95 * c, -1.95 * s, 0.5],
+            ]
+            .concat()
+        }
+
+        fn gap(x: &[f64], (i, j, _): Bond) -> [f64; 3] {
+            [0, 1, 2].map(|a| x[3 * i + a] - x[3 * j + a])
+        }
+
+        /// The gradient of each part's `u`, and the product of its Hessian with
+        /// `v`, for a part with the first two derivatives `slope`.
+        fn along(x: &[f64], v: &[f64], mut add: impl FnMut(f64, [f64; 2], &[f64], &[f64])) {
+            let saddle = Self::saddle();
+            for (k, c, bonds) in Self::PARTS {
+                let (mut u, mut du, mut turned) = (0.0, vec![0.0; 18], vec![0.0; 18]);
+                for &bond in bonds {
+                    let (i, j, sign) = bond;
+                    let (gap, rest) = (Self::gap(x, bond), Self::gap(&saddle, bond));
+                    let w = Self::gap(v, bond);
+                    let length = dot(&gap, &gap).sqrt();
+                    let unit = gap.map(|g| g / length);
+                    let along = dot(&unit, &w);
+                    u += sign * (length - dot(&rest, &rest).sqrt());
+                    for a in 0..3 {
+                        let across = sign * (w[a] - along * unit[a]) / length;
+                        du[3 * i + a] += sign * unit[a];
+                        du[3 * j + a] -= sign * unit[a];
+                        turned[3 * i + a] += across;
+                        turned[3 * j + a] -= across;
+                    }
+                }
+                let slope = [k * u + 4.0 * c * u.powi(3), k + 12.0 * c * u * u];
+                add(0.5 * k * u * u + c * u.powi(4), slope, &du, &turned);
+            }
+        }
+    }
+
+    impl Pes for Umbrella {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, _: u8) -> PesDeriv {
+            let (mut energy, mut gradient) = (Vec::new(), Vec::new());
+            for x in xs.chunks_exact(d) {
+                let (mut e, mut g) = (0.0, vec![0.0; d]);
+                Self::along(x, &vec![0.0; d], |part, [first, _], du, _| {
+                    e += part;
+                    g.iter_mut().zip(du).for_each(|(g, du)| *g += first * du);
+                });
+                energy.push(e);
+                gradient.extend(g);
+            }
+            PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut out = vec![0.0; x.len()];
+            Self::along(x, v, |_, [first, second], du, turned| {
+                let along = second * dot(du, v);
+                for (out, (du, turned)) in out.iter_mut().zip(du.iter().zip(turned)) {
+                    *out += along * du + first * turned;
+                }
+            });
+            Ok(out)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The ring goes on along the bend itself, and ends on one of the two other
+    /// coordinates, or on both at the smallest mass. Rounding decides which of them
+    /// comes first. The integral changes smoothly with the masses.
+    #[test]
+    fn a_ring_that_ends_on_another_bend_coordinate_keeps_the_integral() {
+        for (by, expected) in [(0.85, 0.1664), (0.9, 0.1559), (1.0, 0.1368), (1.1, 0.1314)] {
+            let masses: Vec<f64> = [
+                24.899_474, 3.682_443, 6.244_021, 4.846_192, 4.846_192, 4.846_192,
+            ]
+            .iter()
+            .flat_map(|mass| [by * mass * 1_822.888_486; 3])
+            .collect();
+            let x_ts = Umbrella::saddle();
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts: 0.0,
+                molecule: true,
+                periodic: false,
+            };
+            let settings = BendSettings::default();
+            let rate = bend_integrated_rate(&mut Umbrella, &system, 65.178_273, &settings);
+            let rate = rate.unwrap_or_else(|error| panic!("{by}: {error}"));
+            let place = format!("{by}: {} {:?}", rate.log_kappa, rate.bar);
+            assert!((rate.log_kappa - expected).abs() < 1e-3, "{place}");
+            assert!(rate.bar.total() < 0.012, "{place}");
+            assert!(rate.bar.cut < 1e-3, "{place}");
+        }
+    }
+
+    #[test]
+    fn a_path_at_rest_or_run_backwards_is_another_one() {
+        let slope = |u: f64| [STIFFNESS * u, STIFFNESS];
+        let mut surface = Triangle {
+            slope,
+            noise: 0.0,
+            calls: 0,
+        };
+        let masses = [1837.0; 9];
+        let x_ts = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.7, 0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let ring = Ring::new(&mut surface, &system, 1000.0, 4);
+        // Four beads along the first bond, and an offset that all of them share.
+        let path = |size: f64, aside: f64| -> Vec<f64> {
+            let beads = [1.0, 0.4, -0.4, -1.0].map(|at| {
+                let mut x = x_ts;
+                x[0] += size * at;
+                x[7] += aside;
+                x.map(|x| x * ring.root[0])
+            });
+            beads.concat()
+        };
+        let from = path(0.5, 0.0);
+        for (size, aside, jumped) in [
+            (0.5, 0.3, false),
+            (0.4, 0.0, false),
+            (0.2, 0.0, true),
+            (0.0, 0.0, true),
+            (-0.5, 0.0, true),
+        ] {
+            assert_eq!(ring.has_jumped(&from, &path(size, aside)), jumped, "{size}");
+        }
+    }
+
     #[test]
     fn a_ring_that_still_moves_slowly_is_not_at_rest() {
         // Every Newton step takes a third of what is left of `u`. The force is
@@ -2624,6 +3211,23 @@ mod tests {
                 .sum();
             assert!(end.beyond > rest.ln(), "{last} {wall}: {end:?} {rest}");
         }
+    }
+
+    /// The integrand can fall more slowly once the orbit has shrunk to a small one.
+    #[test]
+    fn the_slower_fall_at_the_end_of_a_ring_bounds_the_rest() {
+        let end = |fall: f64| {
+            let log = move |r: f64| -20.0 * r.min(0.5) - fall * (r - 0.5).max(0.0);
+            end_of((), 0.1, 30.0, 2.0, |(), r| Ok(((), log(r)))).map(|end| (end, log(2.0)))
+        };
+        let (found, here) = end(5.0).expect("an end");
+        assert_eq!(found.radius, 2.0);
+        assert!(
+            (found.beyond - here - (2.0_f64 / 5.0).ln()).abs() < 1e-9,
+            "{found:?}"
+        );
+        let error = SiError::from(end(0.0).expect_err("no fall")).to_string();
+        assert!(error.contains("does not fall"), "{error}");
     }
 
     /// The bar can't hold a large rest, and a flat integrand gives no bound.

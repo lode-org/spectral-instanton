@@ -622,11 +622,14 @@ pub(super) fn add_uniform<P: Pes>(
             let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
             // The kicks that the determinant left out are in the bar of the orbit
             // and in the jump of the row. They stay off the orbit until the
-            // formula is chosen, because every formula has their error.
+            // formula is chosen, because every formula has their error. Where the
+            // row has a rate without any kick, its jump holds all of them.
             let held = row.stopping_bar.kicks_left_out.unwrap_or(0.0);
             let jump = (row.stopping_bar.force_jump.unwrap_or(0.0) - held).max(0.0);
-            let kicks =
-                |rate: &mut CrossoverRate| std::mem::take(&mut rate.bar.kicks_left_out).max(held);
+            let kicks = |rate: &mut CrossoverRate| {
+                let left_out = std::mem::take(&mut rate.bar.kicks_left_out);
+                if left_out > jump { left_out } else { 0.0 }.max(held)
+            };
             // The errors of the products and of the saddle, together where the
             // row has an orbit.
             // A failed measurement is not an error of the products. It must not

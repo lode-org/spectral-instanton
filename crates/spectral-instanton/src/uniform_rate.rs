@@ -142,7 +142,8 @@ pub struct CrossoverBar {
     /// other, and the fit through a family magnifies it next to the crossover.
     /// Never below the largest bar of an orbit. It is without `kicks_left_out`.
     pub numerical: f64,
-    /// What the determinants of the orbits left out of the jumps of the force.
+    /// What the jumps of the force that the determinants of the orbits left out
+    /// make of the rate.
     /// Every formula has it, so none is chosen by it.
     pub kicks_left_out: f64,
 }
@@ -216,6 +217,8 @@ pub struct CrossoverFamily {
     dropped: Vec<Shape>,
     /// The fit with one orbit moved, [`OwnOrbit::moved`].
     moved: Vec<Shape>,
+    /// The fit with one orbit moved by the kicks that it left out, for each that did.
+    kicked: Vec<Option<Shape>>,
     next_order: Vec<f64>,
     /// The orbits that were solved for this family, without those it was given.
     pub(crate) paths: Vec<SolvedOrbit>,
@@ -868,7 +871,10 @@ impl OwnOrbit {
 
     /// The orbit with `ln κ` moved by its numerical bar without the tolerance.
     fn moved(&self) -> Self {
-        let change = self.bar - self.tolerance;
+        self.moved_by(self.bar - self.tolerance)
+    }
+
+    fn moved_by(&self, change: f64) -> Self {
         Self {
             ln_kappa: self.ln_kappa + change,
             h: self.h + change / (self.ratio - 1.0),
@@ -1093,6 +1099,15 @@ impl CrossoverFamily {
                 Shape::through(&moved)
             })
             .collect::<Result<_, _>>()?;
+        // One that no fit goes through has the largest part itself in the bar.
+        let kicked = (0..orbits.len())
+            .filter(|at| orbits[*at].kicks_left_out > 0.0)
+            .map(|at| {
+                let mut kicked = orbits.clone();
+                kicked[at] = kicked[at].moved_by(kicked[at].kicks_left_out);
+                Shape::through(&kicked).ok()
+            })
+            .collect();
         let next_order = fit_polynomial(
             1,
             &orbits
@@ -1108,6 +1123,7 @@ impl CrossoverFamily {
             fit,
             dropped,
             moved,
+            kicked,
             next_order,
             paths,
         })
@@ -1197,6 +1213,7 @@ impl CrossoverFamily {
             orbits = orbits.max(change(shape, 1.0)?);
         }
         let numerical = self.numerical(|shape| change(shape, 1.0))?;
+        let kicks = self.of_the_kicks(|shape| change(shape, 1.0));
         // The integral does not cure what the slope of `ln A` leaves open. That
         // keeps a barrier refused that narrows too fast.
         // Without modes across the path `h` is that slope.
@@ -1205,7 +1222,8 @@ impl CrossoverFamily {
         barrier.h[0] = barrier.ln_a[1];
         let slope = (barrier.uniform(ratio)? - barrier.flat().uniform(ratio)?).abs();
         let push = self.fit.push(ratio);
-        self.rate(ratio, ln_kappa, [flat + classical, orbits, numerical], push)
+        let parts = [flat + classical, orbits, numerical, kicks];
+        self.rate(ratio, ln_kappa, parts, push)
             .checked(flat.max(classical).max(slope))
     }
 
@@ -1219,6 +1237,7 @@ impl CrossoverFamily {
             orbits = orbits.max(change(shape)?);
         }
         let numerical = self.numerical(change)?;
+        let kicks = self.of_the_kicks(change);
         let push = if ratio > 1.0 {
             (self.fit.pushed(ratio))
                 .map_or(self.fit.push(ratio), |(other, _)| (other - ln_kappa).abs())
@@ -1226,12 +1245,26 @@ impl CrossoverFamily {
         } else {
             0.0
         };
-        self.rate(ratio, ln_kappa, [continuation, orbits, numerical], push)
+        let parts = [continuation, orbits, numerical, kicks];
+        self.rate(ratio, ln_kappa, parts, push)
             .checked(continuation)
     }
 
     fn largest_bar(&self) -> f64 {
-        self.orbits.iter().map(|o| o.bar).fold(0.0, f64::max)
+        self.largest(|orbit| orbit.bar)
+    }
+
+    fn largest(&self, part: fn(&OwnOrbit) -> f64) -> f64 {
+        self.orbits.iter().map(part).fold(0.0, f64::max)
+    }
+
+    /// What the kicks that the orbits left out make of the rate, from the `change`
+    /// of it with a fit. Those of the coldest orbit matter less near the crossover.
+    fn of_the_kicks(&self, change: impl Fn(&Shape) -> Result<f64, SiError>) -> f64 {
+        (self.kicked.iter())
+            .map(|shape| change(shape.as_ref()?).ok())
+            .sum::<Option<f64>>()
+            .unwrap_or_else(|| self.largest(|orbit| orbit.kicks_left_out))
     }
 
     /// What the numerical bars of the orbits make of the rate, from the `change`
@@ -1249,14 +1282,13 @@ impl CrossoverFamily {
         &self,
         ratio: f64,
         ln_kappa: f64,
-        [continuation, orbits, numerical]: [f64; 3],
+        [continuation, orbits, numerical, kicks_left_out]: [f64; 4],
         push: f64,
     ) -> CrossoverRate {
         let delta = ratio - 1.0;
         // Above the crossover the barrier transmits from its top, and an
         // error of the exponent there enters through `β`.
         let next_order = horner(&self.next_order, delta.max(0.0)).abs() * ratio.min(1.0);
-        let largest = |part: fn(&OwnOrbit) -> f64| self.orbits.iter().map(part).fold(0.0, f64::max);
         CrossoverRate {
             ln_kappa,
             bar: CrossoverBar {
@@ -1267,11 +1299,11 @@ impl CrossoverFamily {
                 // orbit, and no step between them.
                 zero_point_push: push * (delta / FAMILY[0]).clamp(0.0, 1.0),
                 numerical,
-                kicks_left_out: largest(|orbit| orbit.kicks_left_out),
+                kicks_left_out,
             },
             zero_point_push: 0.0,
             neighbours_plain: (delta > 0.0).then(|| self.fit.plain(ratio)),
-            jump_next_order: largest(|orbit| orbit.jump_next_order),
+            jump_next_order: self.largest(|orbit| orbit.jump_next_order),
         }
     }
 

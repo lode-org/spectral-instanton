@@ -8485,11 +8485,10 @@ mod tests {
             }
             assert_eq!(report.results.len(), 2);
         }
-        // The orbit that is solved again has the errors of the one that was kept.
-        assert!(
-            (numericals[3] - numericals[1]).abs() < 1.0e-3,
-            "{numericals:?}"
-        );
+        // The orbit that is solved again has the errors of the one that was kept. Its
+        // jump is that of the row, whose rate knows no kicks, and so a wider one.
+        let [kept, again] = [1, 3].map(|at: usize| numericals[at]);
+        assert!(again > kept && again < 1.5 * kept, "{numericals:?}");
     }
 
     #[test]

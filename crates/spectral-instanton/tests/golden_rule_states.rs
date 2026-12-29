@@ -1357,6 +1357,64 @@ fn a_coupling_that_vanishes_at_the_crossing_is_refused() {
     }
 }
 
+/// The coupling is zero in a plane that is tilted against the coordinates. Rounding then leaves
+/// exactly zero on one mesh and 1e-19 on another one, which is no change of the path.
+#[test]
+fn a_coupling_that_vanishes_in_a_tilted_plane_is_refused_for_the_coupling() {
+    let mixed = |coefficient: f64| json!({"coefficient": coefficient, "powers": {"x": 1, "y": 1}});
+    for tilt in [0.0457_f64, 0.0971, 0.2513, 0.3027] {
+        let (sin, cos) = tilt.sin_cos();
+        let shift = 0.1;
+        // `0.13 (across - shift)^2` with `across = cos y - sin x`.
+        let across = [
+            term(0.13 * sin * sin, "x", 2),
+            term(0.13 * cos * cos, "y", 2),
+            term(0.26 * shift * sin, "x", 1),
+            term(-0.26 * shift * cos, "y", 1),
+            mixed(-0.26 * sin * cos),
+            constant(0.13 * shift * shift),
+        ];
+        let mut model = Model::shipped();
+        model.coordinates = json!(["x", "y"]);
+        model.reactant = across.to_vec();
+        model.reactant.extend([
+            term(0.1 * cos * cos, "x", 2),
+            term(0.1 * sin * sin, "y", 2),
+            mixed(0.2 * sin * cos),
+        ]);
+        model.product = across.to_vec();
+        model.product.extend([
+            constant(0.06),
+            term(-0.04 * cos, "x", 1),
+            term(-0.04 * sin, "y", 1),
+        ]);
+        model.coupling = vec![
+            term(-1e-3 * sin, "x", 1),
+            term(1e-3 * cos, "y", 1),
+            constant(-1e-3 * shift),
+        ];
+        let at = |along: f64, across: f64| {
+            json!([[along * cos - across * sin, along * sin + across * cos]])
+        };
+        model.minima = at(0.0, shift);
+        model.crossings = at(0.6, shift + 0.1);
+        let config = states(
+            &format!("tilted-{tilt}"),
+            &model.file(),
+            &[12.0, 12.0],
+            &[600.0, 300.0],
+        );
+        let report = report(&golden_rule(&config, &[]));
+        for row in report["results"].as_array().unwrap() {
+            let reason = row["refusal"]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("over the width of the reactant"),
+                "{tilt}: {reason}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_file_that_cannot_be_used_exits_two_and_says_why() {
     let good = Model::shipped().file();

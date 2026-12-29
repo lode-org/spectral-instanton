@@ -27,7 +27,7 @@ use crate::cbe::{saddle_modes, SaddleModes};
 use crate::chirp::ChirpMap;
 use crate::cold::{
     found_leaving_the_options, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
-    ColdSystem,
+    ColdSystem, ForceNoise,
 };
 use crate::crossover_orbits::Ladder;
 use crate::error::SiError;
@@ -116,6 +116,8 @@ pub struct OwnOrbit {
     /// the symmetric Eckart barrier. On one that narrows fast the correction
     /// grows with the depth, and this is the larger.
     pub next_order_here: f64,
+    /// Noise of the forces that its search measured.
+    pub(crate) force_noise: Option<ForceNoise>,
 }
 
 /// Parts of the error estimate of `ln κ`. None is a bound.
@@ -741,7 +743,7 @@ impl OwnOrbit {
         let orbit = path_of(rate)?;
         let path = [-rate.action, (rate.b_int - rate.action) / beta];
         let left_out = rate.kicks_left_out.unwrap_or(0.0);
-        Self::read(
+        let own = Self::read(
             pes,
             system,
             [beta, beta_c],
@@ -749,7 +751,11 @@ impl OwnOrbit {
             path,
             [rate.log_kappa, rate.bar - left_out, rate.orbit_bar],
             [left_out, rate.jump_next_order().unwrap_or(0.0)],
-        )
+        )?;
+        Ok(Self {
+            force_noise: rate.measured_noise,
+            ..own
+        })
     }
 
     /// `orbit` with a rate `ln_kappa` that is not its own Gaussian one, such as
@@ -836,6 +842,7 @@ impl OwnOrbit {
             h: (ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
+            force_noise: None,
         };
         let read = [
             own.ln_a,
@@ -1248,6 +1255,12 @@ impl CrossoverFamily {
         let parts = [continuation, orbits, numerical, kicks];
         self.rate(ratio, ln_kappa, parts, push)
             .checked(continuation)
+    }
+
+    /// The measured noise of the forces that asks for the largest target.
+    pub(crate) fn force_noise(&self) -> Option<ForceNoise> {
+        (self.orbits.iter().filter_map(|orbit| orbit.force_noise))
+            .max_by(|a, b| a.target.total_cmp(&b.target))
     }
 
     fn largest_bar(&self) -> f64 {

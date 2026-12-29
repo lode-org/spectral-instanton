@@ -936,6 +936,38 @@ fn three_atoms_have_the_sum_over_their_quantum_states() {
     assert!(heavy["rate_per_s"].is_f64() && heavy["state_sum"]["instanton"].is_null());
 }
 
+/// The sum over quantum states is over the harmonic partition function of the reactant. A bend that
+/// is wider than the sphere refuses it, and a wide one leaves its error open. The force constants
+/// are 0.005 and 1.6 k_BT.
+#[test]
+fn a_wide_bend_of_the_reactant_is_in_the_sum_over_quantum_states_too() {
+    let row = |surface| {
+        let atoms = ["C", "O", "S"];
+        rows(&golden_rule_with(
+            &libraries()[1],
+            surface,
+            &atoms,
+            [1, 2],
+            2.0,
+            "",
+        ))[0]
+            .clone()
+    };
+    let flat = row("flat-reactant");
+    assert_eq!(flat["status"], "refused", "{flat}");
+    assert!(flat["rate_per_s"].is_null());
+    for refusal in [&flat["refusal"], &flat["state_sum"]["refusal"]] {
+        let reason = refusal["reason"].as_str().expect("a reason");
+        assert!(reason.contains("bend S-O-C is flat"), "{reason}");
+    }
+    let soft = row("soft-reactant");
+    assert_eq!(soft["status"], "approximate", "{soft}");
+    assert!(soft["rate_per_s"].is_f64() && soft["ln_rate_error"].is_null());
+    assert_eq!(soft["ln_rate"], soft["state_sum"]["ln_rate"]);
+    let warning = soft["warning"].as_str().expect("a warning");
+    assert!(warning.contains("harmonic bend S-O-C is"), "{warning}");
+}
+
 #[test]
 fn states_that_a_surface_does_not_have_are_refused() {
     let [old, new] = libraries();

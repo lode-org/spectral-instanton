@@ -26,6 +26,9 @@ use crate::{
 
 /// Part of the bar below which the plain and the uniform rate count as one.
 const SAME_RATE: f64 = 0.1;
+/// Widest bar of a rate that is `ok`, a factor of 150. The plain and the uniform
+/// rate of such a row differ by at most [`SAME_RATE`] of it where they count as one.
+const WIDEST_BAR: f64 = 5.0;
 /// Distance in `ln κ` between a plain rate next to the crossover and the one
 /// its neighbours give that marks the plain one as wrong.
 const NEIGHBOUR_TOLERANCE: f64 = 0.1;
@@ -1120,6 +1123,36 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     }
 }
 
+/// A rate whose bar says nothing about it is not `ok`: a bar that reaches past the
+/// rate without tunnelling, or over more than [`WIDEST_BAR`]. With a second hill
+/// close behind the saddle a bar was 1028 and the rate 39 too low. Close to the
+/// crossover temperature `ln κ` itself is small, so a bar up to 1 is no reason.
+///
+/// This comes after every step that widens the bar.
+pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
+    for row in rows.iter_mut().filter(|row| row.status == "ok") {
+        let Some(best) = &row.recommended else {
+            continue;
+        };
+        let Some(bar) = best.bar else {
+            continue;
+        };
+        let why = if bar > best.ln_kappa.abs().max(1.0) {
+            "is larger than ln kappa itself, so it reaches past the rate without tunnelling"
+        } else if bar > WIDEST_BAR {
+            "leaves a factor of more than 100 in the rate open"
+        } else {
+            continue;
+        };
+        let text = format!("this rate is uncertain: its bar of {bar:.1} {why}");
+        row.warning = Some(match row.warning.take() {
+            Some(other) => format!("{text}. {other}"),
+            None => text,
+        });
+        row.status = UNCERTAIN;
+    }
+}
+
 /// Why the rate of a row that is integrated in place of the plain one has no error
 /// for the path. The bar of the integral is `stopping_bar.total`.
 const ONLY_INTEGRATED: &str = "the plain orbit is unstable against a soft mode, so only the rate \
@@ -1637,22 +1670,31 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
              {gap:.2} from it, within the bar"
         ));
     }
+    let reason = if gap > SAME_RATE * WIDEST_BAR {
+        format!(
+            "the plain and the uniform rate differ by {gap:.1}. That is less than a tenth of the \
+             bar only because the bar is so wide, and does not make them the same rate"
+        )
+    } else {
+        format!(
+            "far below the crossover temperature the two are the same rate: they differ by \
+             {gap:.1e}, less than a tenth of the bar"
+        )
+    };
     Recommendation {
         formula: Formula::Plain,
         ln_kappa: plain,
         bar: Some(total + gap),
         zero_point_push,
         numerical,
-        reason: format!(
-            "far below the crossover temperature the two are the same rate: they differ by \
-             {gap:.1e}, less than a tenth of the bar"
-        ),
+        reason,
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::{refused, BendSummary, RotationSummary, StraighteningSummary, NOISE_LIMITED};
+    use crate::CrossoverBar;
     use super::*;
 
     pub(in crate::workflow) fn row(plain: f64, integrated: f64) -> RateRecord {
@@ -1677,6 +1719,76 @@ pub(super) mod tests {
             zero_point_push: 0.0,
             numerical: 0.0,
         }
+    }
+
+    #[test]
+    fn a_wide_bar_does_not_make_two_rates_the_same() {
+        let recommended = |ln_kappa: f64, next_order: f64| {
+            let bar = CrossoverBar {
+                next_order,
+                ..CrossoverBar::default()
+            };
+            let rate = CrossoverRate {
+                ln_kappa,
+                bar,
+                zero_point_push: 0.0,
+                neighbours_plain: None,
+            };
+            recommend(&row(-21.75, 0.0), &rate, 3.0)
+        };
+        let close = recommended(-21.5, 4.0);
+        assert_eq!((close.formula, close.bar), (Formula::Plain, Some(4.25)));
+        assert!(
+            close.reason.contains("are the same rate"),
+            "{}",
+            close.reason
+        );
+        let far = recommended(1.0, 1000.0);
+        assert_eq!((far.ln_kappa, far.bar), (-21.75, Some(1022.75)));
+        assert!(far.reason.contains("differ by 22.8"), "{}", far.reason);
+        assert!(!far.reason.contains("are the same rate"), "{}", far.reason);
+    }
+
+    #[test]
+    fn a_bar_that_says_nothing_about_the_rate_makes_it_uncertain() {
+        for (ln_kappa, bar, status) in [
+            (-21.75, 1028.0, UNCERTAIN),
+            (1.5, 1.75, UNCERTAIN),
+            (-1.5, 1.75, UNCERTAIN),
+            (22.0, 5.5, UNCERTAIN),
+            (22.0, 5.0, "ok"),
+            (1.75, 1.5, "ok"),
+            // Little tunnelling is no fault of the bar.
+            (0.25, 1.0, "ok"),
+        ] {
+            let mut wide = row(ln_kappa, 0.0);
+            wide.warning = Some("another one".to_string());
+            wide.recommended = Some(Recommendation {
+                bar: Some(bar),
+                ..best(Formula::Plain, ln_kappa)
+            });
+            let mut rows = [wide.clone(), wide];
+            rows[1].status = NOISE_LIMITED;
+            mark_wide_bars(&mut rows);
+            assert_eq!(
+                (rows[0].status, rows[1].status),
+                (status, NOISE_LIMITED),
+                "{ln_kappa} {bar}"
+            );
+            let kept = rows[0].recommended.as_ref().expect("a rate");
+            assert_eq!((kept.ln_kappa, kept.bar), (ln_kappa, Some(bar)));
+            let warning = rows[0].warning.as_ref().expect("a warning");
+            assert!(warning.ends_with("another one"), "{warning}");
+            let named = warning.contains(&format!("its bar of {bar:.1}"));
+            assert_eq!(named, status == UNCERTAIN, "{warning}");
+        }
+        let mut without = row(22.0, 0.0);
+        without.recommended = Some(Recommendation {
+            bar: None,
+            ..best(Formula::Plain, 22.0)
+        });
+        mark_wide_bars(std::slice::from_mut(&mut without));
+        assert_eq!(without.status, "ok");
     }
 
     #[test]

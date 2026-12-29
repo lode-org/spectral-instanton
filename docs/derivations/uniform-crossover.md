@@ -472,6 +472,17 @@ forces for each of these modes and two along the path. A pair takes four, six ab
 axis of four positions, and two about one of more. Where a coupled path has
 \(v\le0\), the size does not exist and the rate has no bar.
 
+A force error \(\varepsilon\) makes a fourth derivative of about \(6\varepsilon/s^3\)
+over one step \(s\). A surface whose Hessian-vector products are differences of forces
+therefore has six steps, each twice as long as the last. The change from one step to the next, over
+that of \(s^2\), has no error of the saddle point and of \(\lambda\), and two of these
+changes give one without the next order in \(s^2\). The noise falls by four or more with
+each step and the orders that are left grow by sixteen, so the derivative is the one that
+differs least from the next. That takes six times as many forces. For a mode that is
+mostly quartic the longer steps can give the wrong derivative and the short one the right
+one. The short step is one of the six, so the bar has the larger of the two sizes, and
+none where one of them does not exist.
+
 The frequency of the barrier changes along the mode as well. That is not in the bar,
 because \(h\) has it: put on top of the formula it made the rates worse near the
 crossover. For the same reason \(s_1\) stays in the bar of a rate with the integral over

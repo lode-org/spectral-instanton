@@ -1,4 +1,5 @@
-//! Whether a resonance carries the rate of a row, which no orbit shows.
+//! Whether a resonance carries the rate of a row, which no orbit shows, and how
+//! much of the rate comes from cutting the corners of a curved path.
 
 use std::time::Instant;
 
@@ -47,6 +48,9 @@ pub struct ResonanceSummary {
     /// What a resonance adds to the bar. `None` where none carries the rate and on
     /// a refused row.
     pub bar: Option<f64>,
+    /// What the curvature of the path adds to the bar. `None` where `ln_kappa` is not
+    /// known, where `bar` holds it, and on a refused row.
+    pub curvature: Option<f64>,
     /// The path is the same for all rows, and the first one with a rate counts it.
     pub evaluations: UniformCalls,
     pub refusal: Option<String>,
@@ -174,10 +178,70 @@ fn of_rate(rate: &ChannelRate) -> ResonanceSummary {
     }
 }
 
-/// Put the resonances into the bars of the recommended rates. A rate that is still
-/// moved after this has the wrong bar.
+/// Put the resonances and the curvature of the path into the bars of the recommended
+/// rates. A rate that is still moved after this has the wrong bar.
 pub(super) fn charge(report: &mut WorkflowReport) {
-    report.results.iter_mut().for_each(mark);
+    for row in &mut report.results {
+        widen(row);
+        mark(row);
+    }
+}
+
+/// Part of the bar from which on a row has a warning about its curved path.
+const STRONG: f64 = 0.25;
+/// Largest gain of a model with an exact rate.
+const TESTED: f64 = 12.0;
+
+/// What a rate that is larger by `gain` in `ln κ` than that of the channels along the
+/// path may miss. The channels do not know that the path is curved, so `gain` is what
+/// cutting its corners brings. Steepest descent finds too little of it. On models with
+/// an exact rate that is up to 0.02 of the square, and from a gain of 6 on about a tenth
+/// of the gain at most.
+fn missed(gain: f64) -> f64 {
+    let gain = gain.max(0.0);
+    (0.02 * gain * gain).min(0.12 * gain)
+}
+
+/// The bar of a row that a resonance carries holds the whole distance already. The first
+/// order of the vibrations contains what the curvature does, so of the two only the
+/// larger one is in the bar.
+fn widen(row: &mut RateRecord) {
+    let Some(best) = crossover::best(row) else {
+        return;
+    };
+    let Some(summary) = row.resonance.as_mut().filter(|check| !check.approximate) else {
+        return;
+    };
+    let Some(channels) = summary.ln_kappa else {
+        return;
+    };
+    let gain = best.ln_kappa - channels;
+    let part = missed(gain);
+    summary.curvature = Some(part);
+    if let Some(own) = &mut row.anharmonic {
+        own.bar.next_order = own.bar.next_order.map(|bar| bar + part);
+    }
+    let held = (row.reactant_level.as_ref()).and_then(|level| level.bar.first_order);
+    let whole = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut());
+    let end = match whole {
+        Some(whole) => {
+            *whole += (part - held.unwrap_or(0.0)).max(0.0);
+            format!("The bar holds {part:.2} for it")
+        }
+        None => format!("This rate has no bar, and may miss about {part:.1} in ln kappa"),
+    };
+    let end = if gain > TESTED {
+        format!("{end}, which is not tested: no model with an exact rate has more than {TESTED}")
+    } else {
+        end
+    };
+    if part > STRONG {
+        row.warn(&format!(
+            "the path over the barrier is strongly curved, and this rate can be too low. Cutting \
+             the corners raises ln kappa by {gain:.1}, and on models with an exact rate the orbit \
+             did not find all of that. {end}"
+        ));
+    }
 }
 
 /// The channels have the resonance and the rate over the orbit does not, so their
@@ -215,7 +279,9 @@ fn mark(row: &mut RateRecord) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::anharmonic::AnharmonicSummary;
     use super::super::crossover::tests::row;
+    use super::super::reactant_level::LevelSummary;
     use super::super::{Formula, Recommendation};
     use super::*;
 
@@ -272,6 +338,61 @@ mod tests {
         };
         assert!((bar(true) - 4.4).abs() < 1e-12);
         assert!((bar(false) - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_strongly_curved_path_widens_the_bar_and_leaves_the_rate() {
+        let after = |ln_kappa: f64, share: f64| {
+            let mut row = recommended(ln_kappa);
+            row.resonance = Some(rate(share));
+            widen(&mut row);
+            row
+        };
+        let row = after(18.5, 0.02);
+        let best = row.recommended.as_ref().expect("a rate");
+        assert_eq!(best.ln_kappa, 18.5);
+        assert!((best.bar.expect("a bar") - 0.72).abs() < 1e-12);
+        assert!(row.warning.expect("a warning").contains("too low"));
+        let part = |row: RateRecord| row.resonance.and_then(|check| check.curvature);
+        assert!((part(after(24.5, 0.02)).expect("a part") - 1.2).abs() < 1e-12);
+        let untested = |ln_kappa| {
+            let warning = after(ln_kappa, 0.02).warning.expect("a warning");
+            warning.contains("is not tested")
+        };
+        assert!(!untested(24.5) && untested(28.5));
+        // A little curved, not at all, and with the whole distance in the bar.
+        let little = after(16.5, 0.02);
+        assert_eq!(little.warning, None);
+        assert!((part(little).expect("a part") - 0.08).abs() < 1e-12);
+        assert_eq!(part(after(13.0, 0.02)), Some(0.0));
+        assert_eq!(part(after(18.5, 0.9)), None);
+    }
+
+    #[test]
+    fn the_first_order_and_the_curvature_are_in_the_bar_once() {
+        let mut row = recommended(18.5);
+        row.resonance = Some(rate(0.02));
+        let mut first = AnharmonicSummary::default();
+        first.bar.next_order = Some(0.5);
+        row.anharmonic = Some(first);
+        let mut level = LevelSummary::default();
+        level.bar.first_order = Some(0.1);
+        row.reactant_level = Some(level);
+        widen(&mut row);
+        let bar = row.recommended.and_then(|best| best.bar).expect("a bar");
+        assert!((bar - 0.4 - 0.22).abs() < 1e-12, "{bar}");
+        let next = row.anharmonic.and_then(|own| own.bar.next_order);
+        assert!((next.expect("a size") - 0.82).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_strongly_curved_path_without_a_bar_has_the_warning() {
+        let mut row = recommended(18.5);
+        row.recommended.as_mut().expect("a rate").bar = None;
+        row.resonance = Some(rate(0.02));
+        widen(&mut row);
+        assert_eq!(row.recommended.expect("a rate").bar, None);
+        assert!(row.warning.expect("a warning").contains("has no bar"));
     }
 
     #[test]

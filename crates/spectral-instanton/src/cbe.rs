@@ -777,6 +777,13 @@ fn saddle_modes_locked<P: Pes>(
             "the vibrational Lanczos subspaces did not cover the complement of Eckart",
         ));
     }
+    let shared = largest_overlap(&locked, &eckart, rank);
+    if !(shared < LARGEST_OVERLAP) {
+        return Err(SiError::runtime(format!(
+            "the vibrations are not orthogonal to each other and to the rigid motions: \
+             two of them share {shared:.1e}"
+        )));
+    }
     let mut cartesian = vec![0.0; d];
     let mut norm = 0.0;
     for atom in 0..d {
@@ -860,6 +867,37 @@ fn translation_lock(masses: &[f64], spatial: usize) -> Result<(Vec<f64>, usize),
     Ok((packed, spatial))
 }
 
+/// Overlap of two directions above which the curvatures are not those of the
+/// vibrations. That of a complete search is rounding, below `1e-10`.
+const LARGEST_OVERLAP: f64 = 1e-8;
+
+/// Largest overlap of a vibration with a rigid motion or with another vibration.
+/// NaN where one has no value.
+fn largest_overlap(vibrations: &[Vec<f64>], eckart: &[f64], rank: usize) -> f64 {
+    let mut largest = 0.0_f64;
+    for (k, vibration) in vibrations.iter().enumerate() {
+        let rigid = (0..rank).map(|mode| {
+            (vibration.iter().enumerate())
+                .map(|(row, value)| eckart[row * rank + mode] * value)
+                .sum::<f64>()
+        });
+        let others = vibrations[..k].iter().map(|other| dot(other, vibration));
+        for overlap in rigid.chain(others) {
+            if overlap.is_nan() {
+                return overlap;
+            }
+            largest = largest.max(overlap.abs());
+        }
+    }
+    largest
+}
+
+/// Smallest part of an axis outside the locked vectors that starts a new block. The
+/// largest one is above `1/√d`, so there always is one. A smaller part is rounding
+/// that the locked vectors left, and scaled to a unit vector it is any direction, a
+/// rigid motion too.
+pub(crate) const SMALLEST_START: f64 = 1e-3;
+
 fn vibrational_start(
     locked: &[Vec<f64>],
     eckart: &[f64],
@@ -877,8 +915,7 @@ fn vibrational_start(
             }
         }
         let norm = dot(&probe, &probe).sqrt();
-        let roundoff = ((locked.len() + rank) * d) as f64 * f64::EPSILON;
-        if norm > roundoff {
+        if norm > SMALLEST_START {
             for value in &mut probe {
                 *value /= norm;
             }
@@ -3836,6 +3873,110 @@ mod tests {
             (sum - closed).abs() <= bar,
             "degenerate pair summed to {sum}, both copies are {closed}, bar {bar}, spectrum {spectrum:?}"
         );
+    }
+
+    /// Two rings of six atoms with a spring between every two atoms, at rest.
+    struct Rings;
+
+    impl Rings {
+        const MASSES: [f64; 2] = [12.0 * AMU, 1.0 * AMU];
+
+        fn at(turn: &[[f64; 3]; 3]) -> Vec<f64> {
+            (0..12)
+                .flat_map(|atom| {
+                    let radius = [2.64, 4.69][atom / 6];
+                    let angle = (atom % 6) as f64 * std::f64::consts::FRAC_PI_3;
+                    let place = [radius * angle.cos(), radius * angle.sin(), 0.0];
+                    turn.map(|row| dot(&row, &place))
+                })
+                .collect()
+        }
+    }
+
+    impl Pes for Rings {
+        fn evaluate(&mut self, _: &[f64], n_geom: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            crate::pes::PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut out = vec![0.0; x.len()];
+            for i in 0..12 {
+                for j in 0..i {
+                    let apart = |of: &[f64]| [0, 1, 2].map(|k| of[3 * i + k] - of[3 * j + k]);
+                    let (way, moved) = (apart(x), apart(v));
+                    let square = dot(&way, &way);
+                    let stiffness = 1.0 / (1.0 + square);
+                    let pull = stiffness * dot(&way, &moved) / square;
+                    for k in 0..3 {
+                        out[3 * i + k] += pull * way[k];
+                        out[3 * j + k] -= pull * way[k];
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// Next to the axes of the coordinates the search starts again from an axis that
+    /// the vectors found so far hold but for rounding.
+    #[test]
+    fn a_molecule_next_to_the_axes_has_no_rigid_motion_among_its_vibrations() {
+        let masses: Vec<f64> = (0..36).map(|i| Rings::MASSES[i / 18]).collect();
+        let motion = crate::spectral::ExternalMotion::Molecule { linear: false };
+        let curvatures = |x: &[f64]| {
+            let modes = saddle_modes(&mut Rings, x, &masses, motion).expect("vibrations");
+            let mut values = modes.values;
+            values.sort_by(f64::total_cmp);
+            values
+        };
+        let flat = curvatures(&Rings::at(&[
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]));
+        assert_eq!(flat.len(), 30);
+        let stiffest = flat[29];
+        for power in 1..16 {
+            let (sin, cos) = 10.0_f64.powi(-power).sin_cos();
+            // About two axes, and with each axis of the coordinates across the rings.
+            let turn = [
+                [cos, 0.0, sin],
+                [sin * sin, cos, -sin * cos],
+                [-sin * cos, sin, cos * cos],
+            ];
+            for first in 0..3 {
+                let turn = [0, 1, 2].map(|row| turn[(first + row) % 3]);
+                let turned = curvatures(&Rings::at(&turn));
+                for (a, b) in turned.iter().zip(&flat) {
+                    assert!(
+                        (a - b).abs() < 1e-12 * stiffest,
+                        "1e-{power}, {first}: {a:e} {b:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_overlap_with_a_rigid_motion_is_seen() {
+        let (half, root) = (0.5_f64.sqrt(), 1.0 / 3.0_f64.sqrt());
+        let eckart = [root, root, root];
+        let across = vec![half, -half, 0.0];
+        let along = vec![root, root, root];
+        assert!(largest_overlap(&[across.clone()], &eckart, 1) < 1e-15);
+        assert!((largest_overlap(&[across.clone(), along], &eckart, 1) - 1.0).abs() < 1e-12);
+        assert!(
+            (largest_overlap(&[across.clone(), across.clone()], &eckart, 1) - 1.0).abs() < 1e-12
+        );
+        assert!(largest_overlap(&[across, vec![f64::NAN; 3]], &eckart, 1).is_nan());
     }
 
     struct Diagonal(Vec<f64>);

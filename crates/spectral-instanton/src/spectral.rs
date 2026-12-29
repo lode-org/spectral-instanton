@@ -438,7 +438,7 @@ pub struct PrincipalInertia {
 
 /// The moments with a rotation, by their index: all three of a bent molecule. A linear one has
 /// none about its line, which has the smallest moment, and coincident atoms have none at all.
-fn present_moments(inertia: &PrincipalInertia, linear: bool) -> Vec<usize> {
+pub(crate) fn present_moments(inertia: &PrincipalInertia, linear: bool) -> Vec<usize> {
     let moments = &inertia.moments;
     let line = (0..moments.len()).min_by(|a, b| moments[*a].total_cmp(&moments[*b]));
     (0..moments.len())

@@ -380,7 +380,7 @@ An experiment or a simulation has its own width, and far above the lowest level 
 
 - *When the width matters:* a row has a =warning= with the smallest and the largest ratio when they are more than 10 % apart.
 - *When the instanton is far off:* the row is =approximate= when one of the ratios is more than a factor of 1.5 from 1.
-- *What it shows:* the integral is exact for harmonic surfaces only, so it says nothing about other surfaces. A molecule on quadratic surfaces has no others. With engines the surfaces are not harmonic, so the distance is an estimate, and =ln_error= has the larger one of this distance and the sum of the parts above.
+- *What it shows:* the integral is exact for harmonic surfaces only. For 200 random molecules of five atoms at 3 and 8 kcal/mol, a separate program had the exact rate at the width $k_B T$ inside =ln_error= in all 380 rows with an error, and the one at a fixed width of 100 cm⁻¹ in 377. This shows that the integral is right on harmonic surfaces, and not that the error holds on others. A molecule on quadratic surfaces has no others. With engines the surfaces are not harmonic, so the distance is an estimate, and =ln_error= has the larger one of this distance and the sum of the parts above.
 - *When it is missing:* the trace can diverge, the average can be zero or negative between two levels, and very cold rows can take too many times for every width. =ln_error= is then the sum of the parts above, and a =warning= has the reason. A row in which the molecule [[*Warnings of a molecule][comes back]] has no =ln_error=, and no =energy_average= either.
 
 *** The separate levels

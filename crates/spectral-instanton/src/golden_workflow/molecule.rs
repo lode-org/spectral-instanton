@@ -24,9 +24,7 @@ use crate::spin_boson::log_vibrational_partition;
 
 use super::bond::level_rates::{AtAnEnergy, Product};
 use super::bond::{unknown_interference, BondStates, Level, Probability};
-use super::correlation::{
-    without_free_bends, Average, Correlation, QuadraticPath, SUM_ERROR, WIDTHS, WINDOWS,
-};
+use super::correlation::{without_free_bends, Average, Correlation, QuadraticPath, SUM_ERROR, WIDTHS};
 use super::fixed_energy::{
     counted_density, descends, descent_warning, flux, level_scatter, log_rate,
     near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
@@ -5939,6 +5937,7 @@ impl ThermalPaths for Channel<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::correlation::WINDOWS;
     use super::super::fixed_energy::thermal_density;
     use super::super::{csv_cells, fixed_energy, input_range::require_warm, instanton, Model};
     use super::*;

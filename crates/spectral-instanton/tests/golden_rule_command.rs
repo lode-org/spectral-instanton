@@ -957,8 +957,8 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_at_the_thermal_width() {
         };
         assert_eq!(row["status"], expected, "{row:#}");
     }
-    // Next to the lowest level the average is not positive. That says nothing about the rate, so the
-    // row has no error, and the estimate is only in the warning.
+    // Next to the lowest level the average depends on its window. It says nothing about the rate, so
+    // the row has no error, and the estimate is only in the warning.
     let ratios = &rows[0]["energy_average"]["ratios_to_exact"];
     assert!(ratios.as_array().unwrap().iter().any(Value::is_null));
     assert_eq!(rows[0]["status"], "approximate", "{:#}", rows[0]);
@@ -967,7 +967,7 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_at_the_thermal_width() {
     for part in [
         "depends on its window",
         "no ln_error",
-        "without this check is 0.",
+        "without this check is 1.",
     ] {
         assert!(warning(&rows[0]).contains(part), "{:#}", rows[0]);
     }

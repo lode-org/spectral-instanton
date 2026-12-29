@@ -246,7 +246,10 @@ fn the_cold_rate_comes_from_the_state_with_the_higher_lowest_level() {
         let found = row["ln_rate"].as_f64().unwrap_or_else(|| panic!("{row}"));
         let error = row["ln_rate_error"].as_f64().unwrap();
         let distance = (found - expected).abs();
-        assert!(distance < error && error < 3.0, "{found} {expected} {error}");
+        assert!(
+            distance < error && error < 3.0,
+            "{found} {expected} {error}"
+        );
         let warning = row["warning"].as_str().unwrap();
         if warning.contains("does not settle") {
             assert!(distance < 0.3, "{found} {expected}");

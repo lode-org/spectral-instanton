@@ -14,11 +14,33 @@ const BONDS: [f64; 2] = [2.19, 2.95];
 const SLOPE: f64 = 0.12;
 const HEIGHT: f64 = 0.11;
 
+/// The product along the second bond: its energy and slope at the bond of the reactant, and its
+/// force constant.
+#[derive(Clone, Copy)]
+struct Product {
+    height: f64,
+    slope: f64,
+    constant: f64,
+}
+
+const STRAIGHT: Product = Product {
+    height: HEIGHT,
+    slope: SLOPE,
+    constant: 0.0,
+};
+
 /// One state in a harmonic surface, with the second bond longer by `stretch`.
-fn state(stretch: f64, product: bool, place: &dyn Fn(usize, [f64; 3]) -> [f64; 3]) -> Value {
+fn state(
+    stretch: f64,
+    product: Option<Product>,
+    place: &dyn Fn(usize, [f64; 3]) -> [f64; 3],
+) -> Value {
     let [first, second] = [BONDS[0], BONDS[1] + stretch];
-    let [k1, k2] = [STRETCHES[0], if product { 0.0 } else { STRETCHES[1] }];
-    let slope = if product { -SLOPE } else { k2 * stretch };
+    let [k1, k2] = [
+        STRETCHES[0],
+        product.map_or(STRETCHES[1], |product| product.constant),
+    ];
+    let slope = k2 * stretch - product.map_or(0.0, |product| product.slope);
     let along = [[-1.0, 1.0, 0.0], [0.0, -1.0, 1.0]];
     let across = [1.0 / first, -1.0 / first - 1.0 / second, 1.0 / second];
     let mut hessian = vec![0.0; 81];
@@ -39,11 +61,8 @@ fn state(stretch: f64, product: bool, place: &dyn Fn(usize, [f64; 3]) -> [f64; 3
     let mut gradient = [0.0; 9];
     gradient[5] = -slope;
     gradient[8] = slope;
-    let energy = if product {
-        HEIGHT - SLOPE * stretch
-    } else {
-        0.5 * k2 * stretch * stretch
-    };
+    let energy = product.map_or(0.0, |product| product.height - product.slope * stretch)
+        + 0.5 * k2 * stretch * stretch;
     let coordinates: Vec<f64> = [0.0, first, first + second]
         .iter()
         .enumerate()
@@ -59,13 +78,28 @@ fn state(stretch: f64, product: bool, place: &dyn Fn(usize, [f64; 3]) -> [f64; 3
 }
 
 fn run(name: &str, rows: &str, place: &dyn Fn(usize, [f64; 3]) -> [f64; 3]) -> Value {
+    run_with(name, rows, STRAIGHT, place)
+}
+
+fn run_with(
+    name: &str,
+    rows: &str,
+    product: Product,
+    place: &dyn Fn(usize, [f64; 3]) -> [f64; 3],
+) -> Value {
     let folder: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("linear-{name}"));
     std::fs::create_dir_all(&folder).unwrap();
-    let crossing = (-SLOPE + (SLOPE * SLOPE + 2.0 * STRETCHES[1] * HEIGHT).sqrt()) / STRETCHES[1];
+    let Product {
+        height,
+        slope,
+        constant,
+    } = product;
+    let bend = STRETCHES[1] - constant;
+    let crossing = (-slope + (slope * slope + 2.0 * bend * height).sqrt()) / bend;
     for (file, stretch, product) in [
-        ("minimum", 0.0, false),
-        ("reactant", crossing, false),
-        ("product", crossing, true),
+        ("minimum", 0.0, None),
+        ("reactant", crossing, None),
+        ("product", crossing, Some(product)),
     ] {
         let text = state(stretch, product, place).to_string();
         std::fs::write(folder.join(format!("{file}.json")), text).unwrap();
@@ -121,51 +155,95 @@ fn an_atom_next_to_the_line_changes_no_rate() {
     }
 }
 
-#[test]
-fn an_almost_linear_molecule_says_how_it_was_counted() {
-    let place = |atom: usize, [x, y, z]: [f64; 3]| [x + if atom == 1 { 1e-4 } else { 0.0 }, y, z];
-    let found = run("almost", THERMAL, &place);
-    assert_eq!(found["modes"], 3);
-    let warning = first(&found)["warning"].as_str().unwrap();
-    for part in [
-        "e-5 bohr in the reactant minimum and",
-        "e-5 bohr in the crossing point",
-        "almost linear",
-    ] {
-        assert!(warning.contains(part), "{warning}");
+/// `found` has the rates of `straight` within its errors, and says which structures were moved.
+fn has_the_rates_of_the_line(found: &Value, straight: &Value, moved: [Option<f64>; 2]) {
+    assert_eq!(found["modes"], 4);
+    let rows = |report: &Value| report["results"].as_array().unwrap().clone();
+    let rate = |row: &Value| {
+        row["rate_per_s"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{row}"))
+    };
+    for (row, expected) in rows(found).iter().zip(&rows(straight)) {
+        let off = (rate(row) / rate(expected)).ln().abs();
+        let error = row["ln_rate_error"].as_f64().unwrap();
+        assert!(off < error && off < 1e-3, "{off} {error}");
+        assert_eq!(row["status"], expected["status"], "{row}");
+        // The product is flat along its bond, and 1e-3 bohr off the line give it 0.01 per cm there,
+        // which is too slow to follow until it comes back.
+        let said = row["warning"].as_str();
+        let said =
+            said.filter(|text| !text.starts_with("the integral over the time on the harmonic"));
+        assert_eq!(said, expected["warning"].as_str());
+        assert!(expected["channels"][0]["moved_onto_line"].is_null());
+        for (name, distance) in ["reactant", "crossing"].into_iter().zip(moved) {
+            let place = &row["channels"][0]["moved_onto_line"][name];
+            let said = place["distance_bohr"].as_f64();
+            match (said, distance) {
+                (Some(said), Some(distance)) => {
+                    assert!(said > 0.3 * distance && said < distance, "{said}");
+                    assert!(place["ln_error"].as_f64().unwrap() <= error, "{place}");
+                }
+                (said, distance) => assert_eq!(said, distance),
+            }
+        }
     }
-    assert!(
-        warning.contains("counted as bent, with 3 rotations"),
-        "{warning}"
-    );
+}
+
+const DOWN_TO_THE_COLD: &str = "temperatures = [1000.0, 300.0, 150.0]";
+
+/// The bends of the two states differ, so a bend that is counted as a turn shows in the cold.
+#[test]
+fn an_almost_linear_molecule_is_put_onto_its_line() {
+    let straight = run("cold", DOWN_TO_THE_COLD, &|_, x| x);
+    let place = |atom: usize, [x, y, z]: [f64; 3]| [x + if atom == 1 { 1e-4 } else { 0.0 }, y, z];
+    let found = run("almost", DOWN_TO_THE_COLD, &place);
+    has_the_rates_of_the_line(&found, &straight, [Some(1e-4); 2]);
 }
 
 /// The minimum has more decimals than the crossing point.
 #[test]
-fn a_linear_minimum_with_a_bent_crossing_point_is_refused_with_the_reason() {
+fn a_crossing_point_off_the_line_of_a_linear_minimum_is_put_onto_it() {
+    let straight = run("cold-too", DOWN_TO_THE_COLD, &|_, x| x);
     let place = |atom: usize, [x, y, z]: [f64; 3]| {
         [x + if atom == 1 && z > 0.0 { 1e-3 } else { 0.0 }, y, z]
     };
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("linear-mixed");
-    run("mixed", THERMAL, &place);
-    let straight = state(0.0, false, &|_, x| x).to_string();
-    std::fs::write(folder.join("minimum.json"), straight).unwrap();
+    run("mixed", DOWN_TO_THE_COLD, &place);
+    let minimum = state(0.0, None, &|_, x| x).to_string();
+    std::fs::write(folder.join("minimum.json"), minimum).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("golden-rule")
         .arg(folder.join("linear.toml"))
         .output()
         .unwrap();
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let row = first(&report);
-    assert_eq!(row["status"], "refused");
-    let warning = row["warning"].as_str().unwrap();
-    assert!(
-        warning.contains("bohr in the crossing point. This is almost linear"),
-        "{warning}"
-    );
-    let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("give its coordinates with six decimals"),
-        "{reason}"
-    );
+    let found: Value = serde_json::from_slice(&output.stdout).unwrap();
+    has_the_rates_of_the_line(&found, &straight, [None, Some(1e-3)]);
+}
+
+/// The minimum of the product is above that of the reactant, and its lowest level is 1.1 kcal/mol
+/// below. The numbers are from steepest descent at the smallest correlation function of these
+/// surfaces, computed without the code of this crate.
+#[test]
+fn the_cold_rate_comes_from_the_state_with_the_higher_lowest_level() {
+    let product = Product {
+        height: 0.010_720_998_462_330_102,
+        slope: 2e-3,
+        constant: 2e-4,
+    };
+    let rows = |name: &str, rows: &str| {
+        let report = run_with(name, rows, product, &|_, x| x);
+        report["results"].as_array().unwrap().clone()
+    };
+    let expected = [-131.396, -126.484, -122.974, -107.581];
+    for (row, expected) in rows("higher", "temperatures = [5.0, 7.0, 10.0, 14.0]")
+        .iter()
+        .zip(expected)
+    {
+        let found = row["ln_rate"].as_f64().unwrap_or_else(|| panic!("{row}"));
+        assert!((found - expected).abs() < 0.3, "{found} {expected}");
+    }
+    let row = &rows("higher-energy", "energies_kcal_mol = [60.0]")[0];
+    let level = row["lowest_levels"][0]["energy_kcal_mol"].as_f64().unwrap();
+    assert!((level - 0.1710).abs() < 1e-3, "{level}");
 }

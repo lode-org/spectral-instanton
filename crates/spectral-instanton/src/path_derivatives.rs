@@ -51,7 +51,7 @@ enum Source<'m> {
 
 /// Displacement in bohr of the shorter step for surfaces that give products
 /// only. Third and fourth derivatives are then differences of products.
-const STEP: f64 = 0.02;
+pub(crate) const STEP: f64 = 0.02;
 /// One more pair of products at every time shows their noise. With this multiple
 /// of [`STEP`] between the other two, the weights below take a slope or a
 /// curvature and its error of second order out of the three values.

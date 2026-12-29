@@ -1,4 +1,7 @@
-//! `N(E)` of a molecule of two atoms from the overlap of two wave functions along the bond.
+//! `N(E)` of a molecule of two atoms from the overlap of two approximate wave functions along the
+//! bond. A row takes the exact functions of [`level_rates`] wherever they exist. This overlap is
+//! for the rest: a harmonic product that holds the atoms together, and an energy that breaks the
+//! bond of the reactant.
 //!
 //! Above the crossing the bond passes it on the way out and on the way back, and both passages
 //! interfere. One instanton has only their mean. With one vibration the golden rule is
@@ -6,7 +9,8 @@
 //! N(E) = V^2 a(E)^2,    a = 2 pi int dq psi_R(q) psi_P(q),
 //! ```
 //! where both functions are normalised per energy, and the semiclassical functions are close to
-//! the exact ones in all of space:
+//! the exact ones in all of space for a smooth curve. A bump of the length of a wave can make them
+//! wrong by more than the error of the overlap:
 //! - The reactant has the function of the oscillator with the same number of nodes, at the place
 //!   where the oscillator has the same action from the turning point.
 //! - The product has the Airy function, at the place with the same action from its turning point.
@@ -23,6 +27,9 @@
 //! Lengths are mass-weighted. They and the energies count in the units of the oscillator with the
 //! frequency of the reactant.
 
+pub(super) mod level_rates;
+
+use std::cell::OnceCell;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use rgsafemath_core::{
@@ -187,8 +194,14 @@ pub(super) struct BondStates {
     curves: [Curve; 2],
     /// Quantum of the reactant.
     omega: f64,
+    /// Highest energy at which the function of the reactant has decayed at both ends.
+    highest: f64,
     /// Square root of the moment of inertia at the crossing, and its change with the distance.
     turning: [f64; 2],
+    /// Of the states between and behind `curves`, for the rates of the levels.
+    samples: Option<level_rates::RateSamples>,
+    /// The states on the steps of these rates, with all samples and with half of them.
+    steps: OnceCell<[level_rates::Steps; 2]>,
 }
 
 /// `ln N(E)` for a coupling of one, with its error.
@@ -202,7 +215,7 @@ pub(super) struct Probability {
 }
 
 /// A level of the reactant, with its energy from the minimum.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Level {
     pub number: usize,
     pub energy: f64,
@@ -319,7 +332,10 @@ impl BondStates {
         Some(Self {
             curves: [curve(0), curve(1)],
             omega,
+            highest: high,
             turning,
+            samples: None,
+            steps: OnceCell::new(),
         })
     }
 
@@ -353,6 +369,11 @@ impl BondStates {
             vanishes: true,
             between,
         })
+    }
+
+    /// The highest energy for which the samples are far enough.
+    pub fn highest(&self) -> f64 {
+        self.highest * self.omega
     }
 
     /// `N(E)` summed over all angular momenta. With a classical rotation each vibrational level

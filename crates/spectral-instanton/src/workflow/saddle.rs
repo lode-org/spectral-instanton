@@ -9,6 +9,7 @@
 
 use serde::Serialize;
 
+use super::remedy::TOO_NOISY;
 use crate::cbe::{saddle_modes, SaddleModes};
 use crate::held::FreeCoordinates;
 use crate::line::{shape_behind_noise, straighten, MolecularLine, Shape, BENT_DISTANCE, NOISE_ASIDE};
@@ -177,9 +178,8 @@ impl Left {
             return Ok(error);
         }
         Err(SiError::runtime(format!(
-            "the forces of this surface are too noisy to find the {}: the logarithm of the rate \
-             stays uncertain by {error:.2}, and at most {LARGEST_LEFT} is accepted. Tighter \
-             convergence of the engine can help",
+            "{TOO_NOISY} to find the {}: the logarithm of the rate stays uncertain by {error:.2}, \
+             and at most {LARGEST_LEFT} is accepted",
             left.target.name()
         )))
     }
@@ -448,10 +448,9 @@ pub(super) fn shape<P: Pes>(
     }
     let name = target.name();
     Err(SiError::runtime(format!(
-        "the forces of this surface are too noisy to tell whether the {name} is linear: its atoms \
-         are {:.0e} bohr from one line, and the noise can move them by {noise:.0e} bohr. A linear \
-         molecule has one rotation less and one vibration more. Tighter convergence of the engine \
-         can help. If the {name} is linear, give its atoms on one line",
+        "{TOO_NOISY} to tell whether the {name} is linear: its atoms are {:.0e} bohr from one \
+         line, and the noise can move them by {noise:.0e} bohr. A linear molecule has one rotation \
+         less and one vibration more. If the {name} is linear, give its atoms on one line",
         line.off_axis
     )))
 }
@@ -688,8 +687,7 @@ pub(crate) fn locate_within<P: Pes>(
     let stalled = stall.steps.len() == STALLS;
     if !converged && !stalled && farthest(&x, &of_modes) <= SAME_MODES {
         return Err(SiError::runtime(format!(
-            "the forces of this surface are too noisy to find the {name}: their noise hides the \
-             sign of its softest curvature. Tighter convergence of the engine can help"
+            "{TOO_NOISY} to find the {name}: their noise hides the sign of its softest curvature"
         )));
     }
     if !converged && !stalled {

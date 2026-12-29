@@ -676,9 +676,19 @@ mod tests {
             panic!("three rows");
         };
         assert_eq!(value(soft).0, Formula::BendIntegrated);
-        assert!(soft.bend.is_some() && soft.warning.is_none());
+        assert!(soft.bend.is_some());
         assert_eq!(value(uniform).0, Formula::UniformBendIntegrated);
-        assert!(uniform.warning.is_none());
+        // The path shows both sides, and the higher one is a well. Only the reactants,
+        // which this input does not name, tell whether anything is bound in it.
+        for row in [soft, uniform] {
+            let [one, other] = (row.resonance.as_ref())
+                .and_then(|check| check.ends)
+                .expect("both sides");
+            assert!(one.well && one.level_hartree > other.level_hartree);
+            let warning = row.warning.as_ref().expect("a well on the higher side");
+            assert!(warning.contains("that side is a well"), "{warning}");
+            assert!(!warning.contains("was not looked at"), "{warning}");
+        }
         let own = uniform.uniform.as_ref().and_then(|rate| rate.ln_kappa);
         let bend = &uniform.bend.as_ref().expect("bend").integrated;
         let moved = own.zip(bend.ln_kappa).zip(uniform.ln_kappa);
@@ -800,10 +810,11 @@ mod tests {
         let (rows, received) = soft_bend_rows(&[120.0], true);
         assert_eq!(rows[0].formula, Some(RateFormula::BendIntegrated));
         let bend = rows[0].bend.as_ref().expect("bend");
+        let resonance = rows[0].resonance.as_ref().expect("check");
         // `attempt` has the energy at the saddle, the search for the saddle and
         // the calls of the straight orbit. No row counts the last two.
         assert_eq!(
-            rows[0].evaluations.forces + bend.evaluations.forces,
+            rows[0].evaluations.forces + bend.evaluations.forces + resonance.evaluations.forces,
             received - (attempt - 1)
         );
         let (both, _) = soft_bend_rows(&[120.0, 200.0], true);

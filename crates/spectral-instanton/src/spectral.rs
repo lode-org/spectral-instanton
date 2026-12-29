@@ -427,7 +427,7 @@ pub struct PrincipalInertia {
 
 /// The moments with a rotation, by their index: all three of a bent molecule. A linear one has
 /// none about its line, which has the smallest moment, and coincident atoms have none at all.
-fn present_moments(inertia: &PrincipalInertia, linear: bool) -> Vec<usize> {
+pub(crate) fn present_moments(inertia: &PrincipalInertia, linear: bool) -> Vec<usize> {
     let moments = &inertia.moments;
     let line = (0..moments.len()).min_by(|a, b| moments[*a].total_cmp(&moments[*b]));
     (0..moments.len())
@@ -1237,8 +1237,14 @@ pub fn inertia_tensor(frame: &[f64], m_atom: &[f64]) -> [f64; 9] {
 }
 
 /// `ln|det|` of the inertia tensor averaged over the `nq` Cartesian frames of
-/// `path`. `masses` has one entry per coordinate.
-pub(crate) fn log_mean_inertia(path: &[f64], nq: usize, masses: &[f64]) -> Result<f64, SiError> {
+/// `path`. `masses` has one entry per coordinate. A linear molecule has no
+/// moment about its axis, and its two others stand for the determinant.
+pub(crate) fn log_mean_inertia(
+    path: &[f64],
+    nq: usize,
+    masses: &[f64],
+    linear: bool,
+) -> Result<f64, SiError> {
     let d = masses.len();
     if d == 0 || nq == 0 || path.len() != nq * d {
         return Err(SiError::value("rotational path"));
@@ -1253,7 +1259,19 @@ pub(crate) fn log_mean_inertia(path: &[f64], nq: usize, masses: &[f64]) -> Resul
     for entry in &mut mean {
         *entry /= nq as f64;
     }
-    log_abs_det3(&mean)
+    if !linear {
+        return log_abs_det3(&mean);
+    }
+    let (moments, _) = crate::linalg::eigh(&mean, 3)?;
+    let log_i: f64 = moments[1..]
+        .iter()
+        .map(|moment| ln_certified(*moment))
+        .sum();
+    if log_i.is_finite() {
+        Ok(log_i)
+    } else {
+        Err(SiError::SingularInertia)
+    }
 }
 
 fn unique_fold_count(nq: usize) -> usize {

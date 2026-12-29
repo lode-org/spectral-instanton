@@ -90,6 +90,9 @@ use rgsafemath_core::{
 /// Refusal of a path that is so nearly straight that rounding decides on its
 /// rotations.
 const DEPENDENT_GENERATORS: &str = "the orbit's rigid generators are not independent";
+/// Refusal of an orbit that is straight beside a bent saddle, or the reverse.
+pub(crate) const OTHER_ROTORS: &str =
+    "the orbit and transition state do not have the same rotor rank";
 
 /// The physical system: masses, the saddle, and the external frame.
 ///
@@ -1319,11 +1322,17 @@ impl SaddleBlocks {
         let (kin, pot) = chirp::gram_matrices(k_count, grid)?;
         let mut roots = Vec::with_capacity(saddle.values.len());
         for value in &saddle.values {
-            roots.push(inverse_root_columns(&saddle_block(&kin, &pot, *value), k_count)?);
+            roots.push(inverse_root_columns(
+                &saddle_block(&kin, &pot, *value),
+                k_count,
+            )?);
         }
         let rigid = spectral::rigid_modes(motion, spectral::frame_atoms(motion, d)?).count() > 0;
         let rigid_root = if rigid {
-            Some(inverse_root_columns(&rigid_block(&kin, k_count), k_count - 1)?)
+            Some(inverse_root_columns(
+                &rigid_block(&kin, k_count),
+                k_count - 1,
+            )?)
         } else {
             None
         };
@@ -1349,7 +1358,10 @@ impl SaddleBlocks {
             ));
         }
         let (kin, _) = chirp::gram_matrices(k_count, grid)?;
-        self.rigid_root = Some(inverse_root_columns(&rigid_block(&kin, k_count), k_count - 1)?);
+        self.rigid_root = Some(inverse_root_columns(
+            &rigid_block(&kin, k_count),
+            k_count - 1,
+        )?);
         Ok(())
     }
 
@@ -1703,9 +1715,7 @@ fn rotational_piece(
         return Err(SiError::SingularInertia);
     }
     if kind != transition.kind {
-        return Err(SiError::runtime(
-            "the orbit and transition state do not have the same rotor rank",
-        ));
+        return Err(SiError::runtime(OTHER_ROTORS));
     }
     let averaged = rotor_model_from_inertia(average, average_bar, kind)?;
     let reference = 0.5 * (averaged.log_inertia - transition.log_inertia);
@@ -5874,7 +5884,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             // Inside the target the correction still has to meet it.
             let unsettled = g1 > target || (g <= target && dz > target);
             if !(g1 <= orbit_hessians::CONTRACTION * g) && (known || unsettled) {
-                let inside = known && g <= self.above_noise(target, limited);
+                let inside = self.linear.noise.found() && g <= self.above_noise(target, limited);
                 if inside || self.notice_noise(&point, &local, g)? {
                     target = self.above_noise(target, limited);
                     if g <= target {
@@ -6021,6 +6031,12 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 may_leave = false;
                 *radius = radius_before;
                 leaves = true;
+            } else if !accepted && !carried && !strict && g <= target && dz <= target {
+                // Nothing is left to correct. Noise of the forces or rounding
+                // keeps the residual from falling.
+                *radius = radius_before;
+                beside = Some(LastCorrection::untaken(dc, dz, 0.0, rel));
+                continue;
             }
             // The residual hardly shows a shift of the jumps against each other,
             // and so meets its target on a model that is wrong there. On one
@@ -8358,6 +8374,24 @@ impl FoundOrbit {
         Ok(rate)
     }
 
+    /// The rate of [`cold_ln_kappa_with_options`] on this orbit, with the calls of
+    /// the search.
+    pub(crate) fn rate_on_the_surface<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        options: &ColdOptions<'_>,
+    ) -> Result<ColdRate, SiError> {
+        let controls = RateControls {
+            symmetry: default_symmetry(system, options),
+            ..RateControls::default()
+        };
+        let hill = HillHessian::SectorProducts;
+        self.rate(pes, system, beta, options, &controls, hill)
+            .map(|(rate, _)| rate)
+    }
+
     /// Refuses a Morse index other than one of the path `coeff`, which is that of
     /// this orbit or of a rate that moved it. Returns the condition number of the
     /// second variation and the Schur complement of the kink, and leaves `pes` in
@@ -8406,6 +8440,16 @@ impl FoundOrbit {
         Ok((rate, certificate))
     }
 
+    /// The accuracy that `options` ask for, or the one that noise of the forces
+    /// left to the search.
+    fn accuracy(&self, options: &ColdOptions<'_>) -> Result<Accuracy, SiError> {
+        let mut accuracy = options.accuracy()?;
+        if let Some(noise) = self.orbit.force_noise {
+            accuracy.target = noise.target;
+        }
+        Ok(accuracy)
+    }
+
     fn params<'a, 's>(
         &'a self,
         system: &'a ColdSystem<'s>,
@@ -8413,10 +8457,7 @@ impl FoundOrbit {
         options: &ColdOptions<'_>,
         controls: &RateControls<'_>,
     ) -> Result<FinishParams<'a, 's>, SiError> {
-        let mut accuracy = options.accuracy()?;
-        if let Some(noise) = self.orbit.force_noise {
-            accuracy.target = noise.target;
-        }
+        let accuracy = self.accuracy(options)?;
         let mut sector_options = controls.sector_options;
         if options.estimate.fairgrieve_jepson {
             sector_options.fairgrieve_jepson = true;
@@ -12767,8 +12808,10 @@ fn finish<P: Pes>(pes: &mut P, params: FinishParams<'_, '_>) -> Result<ColdRate,
 /// Whether the expanded form of the determinant can do better than `removed`.
 ///
 /// Both forms are of one matrix and sample the same curvature, so noise of the
-/// products is the same in them. The expanded one lowers only rounding. Where the
-/// time steps set the bar it gives nothing, and products from differences of
+/// products is the same in them. The expanded one lowers only rounding, so it is
+/// asked for where [`step_estimate`](sector_det::SectorDet::step_estimate) leaves
+/// more than half of the bar to it. Where the time steps set the bar it gives
+/// nothing, and products from differences of
 /// forces have another error along its columns. It asks for further levels,
 /// though, and at the `strict` tolerance those can still certify beside noise.
 fn expanded_may_help(
@@ -12777,7 +12820,7 @@ fn expanded_may_help(
     strict: bool,
 ) -> bool {
     match removed {
-        Ok(det) => det.bar - det.noise > tol.max(2.0 * det.continuum_estimate),
+        Ok(det) => det.bar - det.noise > tol.max(2.0 * det.step_estimate),
         Err(SiError::Sector(SectorRefusal::CurvatureUnresolved { .. })) => false,
         Err(error) => strict || !error.is_product_noise(),
     }
@@ -14097,9 +14140,13 @@ fn rate_stage<P: Pes>(
     // The noise of the products has a limit of its own.
     let refuse_total = |total: f64| -> Result<(), SiError> {
         if !total.is_finite() || exceeds_share || total - noise_bar > limit {
-            Err(SiError::runtime(format!(
-                "cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}"
-            )))
+            Err(past_the_bar(
+                total,
+                total - noise_bar,
+                orbit_bar,
+                det_bar,
+                limit,
+            ))
         } else {
             Ok(())
         }
@@ -14434,6 +14481,26 @@ fn averaged_inertia(
     let average_bar =
         weighted_matrix_bar + rounding_gamma(operations)? * frobenius(&accumulation_scale);
     Ok((avg, average_bar))
+}
+
+/// The refusal of a rate whose bar is `total`, `limited` of it without the noise.
+/// The orbit and the determinant of a strict rate may each take half of the
+/// `limit`. Where the whole is inside, the refusal names the part that is not.
+fn past_the_bar(total: f64, limited: f64, orbit_bar: f64, det_bar: f64, limit: f64) -> SiError {
+    SiError::runtime(if limited <= limit {
+        let (part, bar) = if det_bar > orbit_bar {
+            ("determinant", det_bar)
+        } else {
+            ("orbit", orbit_bar)
+        };
+        format!(
+            "cold ln kappa bar {bar:.6e} of the {part} exceeds certification bar {:.6e}, which is \
+             half of the one for the whole rate",
+            0.5 * limit
+        )
+    } else {
+        format!("cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}")
+    })
 }
 
 /// Add the saddle spectrum bar and refuse a total above `limit`. `noise_bar`,
@@ -31785,6 +31852,25 @@ pub(crate) mod tests {
             }
         }
 
+        // The first form of the determinant can end at its rounding here, too far
+        // from the target, with gaps that show nothing else. The other form has to take
+        // over. The values are from another multiple shooting, in 120 digits, that
+        // also gives those above.
+        for (temp, referee) in [
+            (44.5, 6_047.280_234_203_482),
+            (46.5, 5_745.294_799_462_322),
+            (53.0, 4_921.234_163_817_48),
+            (59.0, 4_321.710_496_574_395),
+        ] {
+            let rate = proton_rate_at(spectral::pre_codata_kelvin(temp), None);
+            assert_referee(&rate, referee, 1);
+            assert!(
+                rate.bar <= 1.1 * crate::hill::LN_KAPPA_TARGET,
+                "proton {temp} K: bar {:.3e}",
+                rate.bar
+            );
+        }
+
         for temp in [150.0, 100.0, 50.0] {
             let rate = proton_rate_at(temp, None);
             assert_certified(&rate, 1);
@@ -32067,6 +32153,7 @@ pub(crate) mod tests {
             raw,
             bar,
             continuum_estimate: 0.0,
+            step_estimate: 0.0,
             noise: 0.0,
             products: 3,
             levels: 2,
@@ -32114,6 +32201,32 @@ pub(crate) mod tests {
             Some(3.0)
         );
         assert!(better_determinant(refused(), refused()).is_err());
+    }
+
+    #[test]
+    fn rounding_asks_for_the_expanded_form_and_the_time_steps_do_not() {
+        let det = |bar: f64, step_estimate: f64| {
+            Ok(sector_det::SectorDet {
+                raw: 1.0,
+                bar,
+                // The rounding in the newest gap makes this as large as the bar.
+                continuum_estimate: bar,
+                step_estimate,
+                noise: 0.0,
+                products: 3,
+                levels: 13,
+                coarse_steps: 56,
+                dirichlet_cond: None,
+                neumann_cond: None,
+                product_change: None,
+                reflection_error: 0.0,
+                kink_schur_abs: None,
+            })
+        };
+        assert!(expanded_may_help(&det(8.0e-5, 0.0), 5.0e-5, false));
+        assert!(expanded_may_help(&det(8.0e-5, 3.9e-5), 5.0e-5, false));
+        assert!(!expanded_may_help(&det(8.0e-5, 4.1e-5), 5.0e-5, false));
+        assert!(!expanded_may_help(&det(4.0e-5, 0.0), 5.0e-5, false));
     }
 
     #[test]
@@ -34076,7 +34189,7 @@ pub(crate) mod tests {
         assert_referee(&rate, 2.273_406_797_500_543, 1);
         assert_eq!(rate.k_count, 24);
         assert_eq!(rate.newton_steps, 17);
-        assert_eq!(rate.forces, 1_162);
+        assert_eq!(rate.forces, 950);
         // A Newton step ends its Krylov solve at a relative residual, and the
         // last digits decide whether one more iteration of `2k + 1` products
         // runs.
@@ -42885,7 +42998,7 @@ pub(crate) mod tests {
         let strict = cbe_rate_at(335.55)?;
         // The strict rate on 192 cosines, whose residual is 6e-16.
         assert_referee(&strict, 2.272_732_913_092_209_4, 1);
-        assert_eq!(strict.forces, 1_270);
+        assert_eq!(strict.forces, 1_072);
         assert_eq!(strict.newton_steps, 17);
         assert_eq!(strict.k_count, 24);
         let default = cbe_rate_at_with_options(335.55, false)?;
@@ -45335,6 +45448,25 @@ pub(crate) mod tests {
         assert_eq!(
             refused.to_string(),
             format!("cold ln kappa bar {total_text} exceeds certification bar {limit:.6e}")
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_part_that_is_past_its_half() {
+        let text = |total, orbit, det| past_the_bar(total, total, orbit, det, 1.0e-4).to_string();
+        let half =
+            "exceeds certification bar 5.000000e-5, which is half of the one for the whole rate";
+        assert_eq!(
+            text(7.0e-5, 1.0e-5, 6.0e-5),
+            format!("cold ln kappa bar 6.000000e-5 of the determinant {half}")
+        );
+        assert_eq!(
+            text(7.0e-5, 6.0e-5, 1.0e-5),
+            format!("cold ln kappa bar 6.000000e-5 of the orbit {half}")
+        );
+        assert_eq!(
+            text(1.2e-4, 6.0e-5, 6.0e-5),
+            "cold ln kappa bar 1.200000e-4 exceeds certification bar 1.000000e-4"
         );
     }
 

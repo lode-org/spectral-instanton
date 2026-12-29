@@ -151,6 +151,8 @@ impl SurfaceHandle {
 const FORCES: u8 = 1;
 const PRODUCT: u8 = 2;
 const STATES: u8 = 3;
+/// Energies of the states at many geometries. Their number comes first.
+const MANY_STATES: u8 = 4;
 
 const ANSWER: u8 = 0;
 const INVALID_INPUT: u8 = 1;
@@ -373,6 +375,12 @@ fn serve(
         let answer = if request[0] == PRODUCT {
             pipe.read_exact(&mut arrays)?;
             surface.product(&doubles(&arrays[..length]), &doubles(&arrays[length..]))
+        } else if let (MANY_STATES, Some(states)) = (request[0], &states) {
+            let mut count = [0; 8];
+            pipe.read_exact(&mut count)?;
+            let mut many = vec![0; f64::from_ne_bytes(count) as usize * length];
+            pipe.read_exact(&mut many)?;
+            Ok(states.energies(&surface, &doubles(&many)))
         } else {
             pipe.read_exact(&mut arrays[..length])?;
             let x = doubles(&arrays[..length]);

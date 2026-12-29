@@ -700,10 +700,12 @@ mod tests {
             )
         }
 
-        /// The points of the evaluations around the trial of the correction.
+        /// The points of the grids around the trial of the correction. A grid with
+        /// twice the steps of the one before asks only for the points between.
         fn around_the_trial(&self) -> [usize; 3] {
             let tried = self.batches.windows(3).filter(|batch| batch[1] == 5);
-            tried.last().expect("a trial").try_into().expect("three")
+            let batches: [usize; 3] = tried.last().expect("a trial").try_into().expect("three");
+            batches.map(|asked| if asked % 2 == 0 { 2 * asked + 1 } else { asked })
         }
 
         /// The rate at `share` of the crossover, for a barrier of `opacity`.
@@ -780,6 +782,30 @@ mod tests {
             }
             let miss = (rate.log_kappa - reference).abs();
             assert!(miss <= rate.bar, "{noise:e} {corner:e}: {miss:.3e}");
+        }
+    }
+
+    /// A jump of the curvature of a ten-thousandth of the barrier height leaves
+    /// no trace in the time steps of the table. The rates are the
+    /// one-dimensional formula, integrated without the solver.
+    #[test]
+    fn a_small_jump_of_the_curvature_has_the_exact_rate() {
+        for (corner, exact) in [
+            (1e-4, 1.75426558),
+            (3e-4, 1.75422292),
+            (1e-3, 1.75407363),
+            (3e-3, 1.75364699),
+            (1e-2, 1.75215281),
+        ] {
+            let mut surface = Skewed {
+                corner,
+                ..Skewed::default()
+            };
+            let rate = surface.rate(2.5, 0.8, ColdCurvature::Surface);
+            let miss = (rate.log_kappa - exact).abs();
+            println!("{corner:e}: {miss:.2e} of {:.2e}", rate.bar);
+            assert!(miss <= rate.bar, "{corner:e}: {miss:.3e} {:.3e}", rate.bar);
+            assert!(rate.bar < 1.5e-4, "{corner:e}: {:.3e}", rate.bar);
         }
     }
 
@@ -960,8 +986,10 @@ mod tests {
                     };
                     let missed = Missed::Searched;
                     if interpolated {
-                        interpolated_with_orbit(&mut pes, system, beta, options, missed, observe)
-                            .is_ok()
+                        interpolated_with_orbit(
+                            &mut pes, system, beta, options, missed, None, observe,
+                        )
+                        .is_ok()
                     } else {
                         found_or_on_the_surface(
                             &mut pes,

@@ -1,4 +1,7 @@
-use super::super::{run_generic_monitored, OutputFormat, ProductError, RateRecord, SurfaceSnapshot};
+use super::super::{
+    run_generic_monitored, OutputFormat, ProductError, RateRecord, ResonanceSummary,
+    SurfaceSnapshot,
+};
 use super::*;
 
 /// A surface of the distances of three or four atoms, with its Hessian
@@ -241,7 +244,7 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     assert_eq!(summary.reactants[1].frequencies_cm1.len(), 1);
     let zero_point = 0.5 * summary.reactants[1].frequencies_cm1[0] / 219_474.631_363_2;
     let level = energy - summary.barrier_hartree + zero_point;
-    let found = reaction.lowest_level(energy).unwrap();
+    let found = reaction.lowest_level(energy);
     assert!((found.energy - level).abs() < 1.0e-9, "{found:?} {level}");
     assert!(found.bar >= reaction.interaction && found.bar < 1.0e-5);
 }
@@ -520,7 +523,7 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
     };
     let energy = pes.gradient(&geometry.coordinates_bohr).0;
     let reaction = Reaction::solve(&settings, &geometry, energy, ACCURACY, &mut pes).unwrap();
-    assert!(reaction.lowest_level(energy).is_none());
+    assert!(reaction.lowest_level(energy).bound);
     for (temperature, reference) in FOUR_ATOMS {
         let beta = 1.0 / (KB_DEFAULT * temperature);
         let k = reaction
@@ -1044,6 +1047,25 @@ fn an_almost_linear_saddle_has_one_warning_for_all_temperatures() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn rows_without_a_check_for_a_resonance_say_so_in_one_note() {
+    let config = leps_config("", ATOM_AND_DIATOMIC);
+    let mut report = run(&config, WorkflowCommand::Rate, false);
+    for row in &mut report.results {
+        row.warning = Some("a warning".to_string());
+        row.resonance = Some(ResonanceSummary {
+            refusal: Some("the reason".to_string()),
+            ..Default::default()
+        });
+    }
+    let text = super::super::render(&report, OutputFormat::Text).unwrap();
+    assert!(text.contains("250, 200 K warning: a warning\n"), "{text}");
+    assert!(
+        text.contains("250, 200 K not checked for a resonance of the bend: the reason\n"),
+        "{text}"
+    );
 }
 
 #[test]

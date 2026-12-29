@@ -384,6 +384,30 @@ impl Turn {
     }
 }
 
+/// Gradient of the angle of `rotation` at `x`, or none where it names no four atoms
+/// of `x`.
+pub(crate) fn angle_slope(rotation: &Rotation, x: &[f64]) -> Option<Vec<f64>> {
+    let Rotation { axis, rotor, frame } = rotation;
+    let named = axis.iter().chain(rotor).chain(frame);
+    if rotor.is_empty() || frame.is_empty() || named.copied().any(|atom| 3 * atom >= x.len()) {
+        return None;
+    }
+    let share = 1.0 / (rotor.len() * frame.len()) as f64;
+    let mut slope = vec![0.0; x.len()];
+    for &f in frame {
+        for &r in rotor {
+            let four = [f, axis[0], axis[1], r];
+            let (_, parts) = dihedral(&four.map(|i| place(x, i)));
+            for (atom, part) in four.iter().zip(&parts) {
+                for (to, part) in slope[3 * atom..].iter_mut().zip(part) {
+                    *to += share * part.re;
+                }
+            }
+        }
+    }
+    slope.iter().all(|part| part.is_finite()).then_some(slope)
+}
+
 /// Turn `atoms` of one geometry by `angle` about `axis`.
 fn turn_atoms(x: &mut [f64], axis: [usize; 2], atoms: impl Iterator<Item = usize>, angle: f64) {
     let at = |i: usize| [x[3 * i], x[3 * i + 1], x[3 * i + 2]];

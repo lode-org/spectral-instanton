@@ -534,7 +534,7 @@ dependencies = [
  "minimage",
  "ndarray",
  "rgsaddle",
- "rgsafemath-core 0.14.1",
+ "rgsafemath-core 0.18.0",
  "rustfft",
  "rustix",
  "serde",
@@ -1085,9 +1085,9 @@ dependencies = [
 
 [[package]]
 name = "rgsafemath-core"
-version = "0.14.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "629127cbcc4c5be13c2b6bc50e96da0e5214993e27314284c12d879bd632c0ce"
+checksum = "dec80c14275a42b394bb5c8f135499aefdba78794a47f3ec0eb5a65915974c45"
 
 [[package]]
 name = "rustfft"

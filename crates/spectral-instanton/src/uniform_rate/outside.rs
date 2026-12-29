@@ -43,6 +43,7 @@ const PHASE: f64 = 0.25;
 const MOST_HALVINGS: usize = 45;
 /// `l` go on until a term is this part of the sum.
 const LAST_TERM: f64 = 1.0e-4;
+const MOST_MOMENTUM: usize = 3000;
 
 /// The potential of one side in short steps.
 struct Mesh {
@@ -529,6 +530,25 @@ fn tabulate(meshes: &[Mesh; 2], quantum: f64) -> Result<Table, SiError> {
     let count = grid.len();
     let action = Action::new(meshes, &grid, quantum);
     let turns = meshes[0].steps[0].nodes[0][1] > 0.0;
+    // One `l` stands for the `stride` from it on, with the one in the middle.
+    let semiclassical = |l: usize, stride: usize| -> Vec<f64> {
+        let middle = l + stride / 2;
+        let momentum = (middle * (middle + 1)) as f64;
+        (0..count)
+            .map(|i| {
+                let (from, to) = (if i == 0 { 0.0 } else { grid[i - 1] }, grid[i]);
+                let energy = 0.5 * (from + to);
+                let rotation = action.read(energy, &action.rotation);
+                let own = action.value(energy - momentum * rotation) - action.value(energy);
+                weight(l, stride) * exp_certified(-own) * (to - from)
+            })
+            .collect()
+    };
+    // Each wave costs more the heavier the two species are, so a sum that cannot end
+    // is not begun.
+    if turns && !ends(count, semiclassical) {
+        return Err(endless());
+    }
 
     // Per cell between two energies: the exact sum and the semiclassical one.
     let mut exact = vec![0.0; count];
@@ -536,26 +556,15 @@ fn tabulate(meshes: &[Mesh; 2], quantum: f64) -> Result<Table, SiError> {
     let mut l = 0usize;
     let mut stride = 1usize;
     loop {
-        // One `l` stands for the `stride` from it on, with the one in the middle.
-        let middle = l + stride / 2;
-        let weight: f64 = (l..l + stride).map(|l| (2 * l + 1) as f64).sum();
-        let momentum = (middle * (middle + 1)) as f64;
-        let areas = areas(meshes, &grid, middle);
+        let areas = areas(meshes, &grid, l + stride / 2);
         let mut largest = 0.0_f64;
-        for i in 0..count {
-            let (from, to) = (if i == 0 { 0.0 } else { grid[i - 1] }, grid[i]);
-            let energy = 0.5 * (from + to);
-            let rotation = action.read(energy, &action.rotation);
-            let own = action.value(energy - momentum * rotation) - action.value(energy);
-            let parts = [
-                weight * areas[i],
-                weight * exp_certified(-own) * (to - from),
-            ];
-            exact[i] += parts[0];
-            plain[i] += parts[1];
-            largest = largest.max(parts[1] / plain[i]);
+        for (i, own) in semiclassical(l, stride).into_iter().enumerate() {
+            let area = weight(l, stride) * areas[i];
+            exact[i] += area;
+            plain[i] += own;
+            largest = largest.max(own / plain[i]);
             if exact[i] > 0.0 {
-                largest = largest.max(parts[0] / exact[i]);
+                largest = largest.max(area / exact[i]);
             }
         }
         l += stride;
@@ -563,10 +572,8 @@ fn tabulate(meshes: &[Mesh; 2], quantum: f64) -> Result<Table, SiError> {
         if !turns || largest < LAST_TERM * stride as f64 {
             break;
         }
-        if l > 3000 {
-            return Err(SiError::runtime(
-                "the partial waves beside the barrier do not end",
-            ));
+        if l > MOST_MOMENTUM {
+            return Err(endless());
         }
     }
     let mut table = Table {
@@ -585,6 +592,35 @@ fn tabulate(meshes: &[Mesh; 2], quantum: f64) -> Result<Table, SiError> {
             "the wave beside the barrier has no finite flux",
         ))
     }
+}
+
+fn endless() -> SiError {
+    SiError::runtime("the partial waves beside the barrier do not end")
+}
+
+/// The number of states of the `stride` angular momenta from `l` on.
+fn weight(l: usize, stride: usize) -> f64 {
+    (l..l + stride).map(|l| (2 * l + 1) as f64).sum()
+}
+
+/// Whether the sum over the terms of `l` and its stride ends by [`MOST_MOMENTUM`] in
+/// each of the `count` cells.
+fn ends(count: usize, terms: impl Fn(usize, usize) -> Vec<f64>) -> bool {
+    let mut sums = vec![0.0; count];
+    let (mut l, mut stride) = (0, 1);
+    while l <= MOST_MOMENTUM {
+        let mut largest = 0.0_f64;
+        for (sum, term) in sums.iter_mut().zip(terms(l, stride)) {
+            *sum += term;
+            largest = largest.max(term / *sum);
+        }
+        l += stride;
+        stride = (l / 12).max(1);
+        if largest < LAST_TERM * stride as f64 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Integral of the flux through both sides over each cell of `grid`, over the

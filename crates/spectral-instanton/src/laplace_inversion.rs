@@ -47,7 +47,7 @@ const COST_OF_WIDTH: f64 = 0.05;
 const NOISE_FACTOR: f64 = 3.0;
 /// Intervals of the finest interpolation. The coarser ones use every second and every
 /// fourth sample.
-const INTERVALS: usize = 8;
+pub const INTERVALS: usize = 8;
 /// Degree of the polynomial that gives the third and the fourth derivative. A higher one
 /// would mostly add the errors of the samples: the last Chebyshev polynomial of the finest
 /// interpolation has a fourth derivative 20 times that of the one of degree four.
@@ -165,7 +165,20 @@ impl AtEnergy {
         if self.next_order < 0.0 {
             self.error + self.next_order_error
         } else {
-            self.error
+            self.error + self.error_by_width()
+        }
+    }
+
+    /// The part of [`Self::total_error`] from the wide interval: its polynomial leaves more out of
+    /// the next order than that of the narrow one. Only noise of the samples selects this
+    /// interval, so this part comes from the noise too, but [`Self::noise`] does not have it: it
+    /// moves the results of all samples with this noise to the same side. `log` leaves a positive
+    /// next order out, and then only what is left of the error below zero counts.
+    pub fn error_by_width(&self) -> f64 {
+        if self.interval.half_width > HALF_WIDTH {
+            (self.next_order_error - self.next_order.max(0.0)).max(0.0)
+        } else {
+            0.0
         }
     }
 
@@ -184,22 +197,20 @@ impl AtEnergy {
         std::array::from_fn(|j| self.interval.place(j))
     }
 
-    /// `ln f(E)` with `F` multiplied by a factor that changes little over the interval.
-    /// `log_factors` are its logarithms at [`Self::betas`].
-    pub fn log_with(&self, log_factors: [f64; INTERVALS + 1]) -> Option<f64> {
-        let values: Vec<f64> = (self.values.iter().zip(log_factors))
-            .map(|(value, factor)| value + factor)
-            .collect();
-        let fine = Interpolant::new(self.interval, self.energy, &values, INTERVALS);
-        let minimum = fine.minimum(1.0)?;
-        let smooth = Interpolant::new(self.interval, self.energy, &values, SMOOTH_DEGREE);
-        let next_order = smooth.next_order(minimum).min(0.0);
-        let log = fine.leading(minimum).ok()? + next_order;
-        log.is_finite().then_some(log)
+    /// The transform of `F` multiplied by a factor that changes little over the interval.
+    /// `log_factors` are its logarithms at [`Self::betas`], without an error.
+    pub fn with(&self, log_factors: [f64; INTERVALS + 1]) -> Option<Self> {
+        let samples = std::array::from_fn(|j| ThermalLog {
+            log: self.values[j] + log_factors[j],
+            error: 0.0,
+        });
+        let found = descend(self.interval, self.energy, &samples).ok()?;
+        found.log.is_finite().then_some(found)
     }
 
     /// Standard error of `log` when each sample has an independent error with the standard
-    /// deviation `sample`. It is not a part of [`Self::total_error`]. The next order has the
+    /// deviation `sample`. It is not a part of [`Self::total_error`], and the choice of the
+    /// interval by the noise is not in it, see [`Self::error_by_width`]. The next order has the
     /// most of it, and counts here where the noise decides whether `log` contains it.
     pub fn noise(&self, sample: f64) -> f64 {
         let [leading, whole] = self.by_sample_noise.map(|noise| noise * sample);
@@ -839,9 +850,9 @@ mod tests {
             })
         })
         .unwrap();
-        let log = got.log_with(got.betas().map(|beta| -beta.ln())).unwrap();
+        let log = got.with(got.betas().map(|beta| -beta.ln())).unwrap().log;
         assert!((log - (64.0_f64 / 720.0).ln()).abs() < 1e-3, "{log}");
-        assert!((got.log_with([0.0; INTERVALS + 1]).unwrap() - got.log).abs() < 1e-12);
+        assert!((got.with([0.0; INTERVALS + 1]).unwrap().log - got.log).abs() < 1e-12);
     }
 
     /// Independent errors of the samples scatter the result as [`AtEnergy::noise`] says.
@@ -964,6 +975,45 @@ mod tests {
         let [narrow, wide] = [largest(None), largest(Some(size))];
         assert!(wide[0] < 0.2 * narrow[0], "{wide:?} {narrow:?}");
         assert!(wide[1] < 0.1 * narrow[1], "{wide:?} {narrow:?}");
+    }
+
+    /// The wide interval moves the result to one side, and the scatter by the noise does not say so.
+    #[test]
+    fn the_error_by_the_width_holds_what_the_wide_interval_moves() {
+        let mut state = 1_u64;
+        let mut transform = |level: f64, told: Option<f64>| {
+            let mut sample = |beta: f64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let uniform = (state >> 11) as f64 / (1_u64 << 53) as f64;
+                let factor = -0.6 * (1.0 + (beta / 3.0).powi(4)).ln();
+                Ok(ThermalLog {
+                    log: -6.0 * beta.ln() + factor + level * 12.0_f64.sqrt() * (uniform - 0.5),
+                    error: 0.0,
+                })
+            };
+            inverse_laplace_with_noise(2.0, 3.0, &mut sample, &|_| told).unwrap()
+        };
+        let clean = transform(0.0, None);
+        assert_eq!(clean.error_by_width(), 0.0);
+        for level in [1e-6, 1e-5, 3e-5] {
+            let mut beyond = [0; 2];
+            for _ in 0..100 {
+                let got = transform(level, Some(1e-3));
+                assert_eq!(got.interval.half_width, WIDE_HALF_WIDTH);
+                let (moved, scatter) = ((got.log - clean.log).abs(), 3.0 * got.noise(level));
+                let by_width = got.error_by_width();
+                for (beyond, bar) in beyond.iter_mut().zip([scatter, scatter + by_width]) {
+                    *beyond += usize::from(moved > bar);
+                }
+                assert!(by_width <= got.total_error(), "{level:e}: {got:?}");
+                assert!(moved <= scatter + got.total_error(), "{level:e}: {got:?}");
+            }
+            // The noise can also hide a part of what the polynomial leaves out.
+            assert!(beyond[1] <= 5, "{level:e}: {beyond:?}");
+            assert!(level > 1e-6 || beyond[0] == 100, "{beyond:?}");
+        }
     }
 
     #[test]

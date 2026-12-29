@@ -1,1 +1,0 @@
-`determinant = "interpolated"` no longer trusts two sets of points on the orbit that agree by chance. The bar also counts what the points still miss, as the fall of the Chebyshev coefficients of the Hessian shows it. On an Eckart barrier with a vibration that is softer in a narrow place, the error of `ln κ` was 3.3e-4 beside a bar of 8.2e-5.

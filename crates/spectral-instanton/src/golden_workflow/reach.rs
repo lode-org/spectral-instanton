@@ -9,7 +9,7 @@ mod free_bend;
 
 pub use free_bend::FreeBend;
 use ndarray::Array2;
-use rgsafemath_core::{blue_norm2, repro_dot, repro_sum, tanh_certified};
+use rgsafemath_core::{blue_norm2, ln_certified, repro_dot, repro_sum, tanh_certified};
 use serde::Serialize;
 
 use super::molecule::State;
@@ -18,9 +18,19 @@ use crate::error::SiError;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::{mass_weighted, per_root_mass, row_major, RigidSplit};
 
-/// Largest departure of an energy from the harmonic one over `k_B T`, and largest relative
-/// change of the square of the coupling, that a rate has without a remark.
+/// Largest departure of an energy from the harmonic one over `k_B T`, and largest error of the
+/// logarithm of the rate from the coupling, that a rate has without a remark.
 const LARGEST_DEPARTURE: f64 = 0.25;
+
+/// How far the center of the hops can be from the hop of the path, in thermal widths. With this
+/// and [`HARMONIC_ERROR`] the error covers 95 % of the distances to the exact first pass, and
+/// 98 % within a factor of 1.5, for random couplings on seven random changes of the two stretches
+/// of `mch-wl` that had no part in the choice of the two numbers.
+const HOP_SHIFT: f64 = 0.5;
+/// Error of the logarithm of the rate from vibrations that are not harmonic along the path. It
+/// was up to 0.38 with one coupling everywhere, and the energies at the thermal widths did not
+/// show it.
+const HARMONIC_ERROR: f64 = 0.4;
 
 /// Steps along a valley to the thermal width of a vibration.
 const VALLEY_STEPS: usize = 12;
@@ -43,13 +53,85 @@ pub struct Departure {
     pub excess_over_kt: Option<f64>,
 }
 
-/// The vibration that changes the coupling most.
+/// How the coupling changes around the hop.
 #[derive(Clone, Debug, Serialize)]
 pub struct CouplingChange {
-    pub wavenumber_cm1: f64,
-    /// Root of the mean square of the coupling at both ends of the thermal width, over the
-    /// coupling at the crossing point.
-    pub ratio: f64,
+    /// The vibration in the crossing that changes the coupling most. Null in a crossing without
+    /// vibrations.
+    pub wavenumber_cm1: Option<f64>,
+    /// Coupling at the two ends of its thermal width over the one at the hop. A negative number
+    /// has a zero of the coupling between the end and the hop.
+    pub ratios: Option<[f64; 2]>,
+    /// Error of the logarithm of the rate because it has the coupling at the hop only. Null when
+    /// it is not known.
+    pub ln_error: f64,
+}
+
+impl CouplingChange {
+    /// `vibrations` have their wavenumbers and the couplings at both ends of their thermal widths.
+    /// Without these the valley of the vibration ends before, and the error is not known.
+    fn new(center: f64, vibrations: &[(f64, Option<Sides>)], across: Sides) -> Self {
+        let sides = vibrations
+            .iter()
+            .map(|(_, ends)| ends.unwrap_or([f64::NAN; 2]));
+        let ln_error = coupling_error(center, &sides.collect::<Vec<_>>(), across);
+        let alone = |ends: Sides| coupling_error(center, &[ends], [0.0; 2]);
+        let most = vibrations
+            .iter()
+            .filter_map(|(wavenumber, ends)| ends.map(|ends| (*wavenumber, ends)))
+            .max_by(|(_, a), (_, b)| alone(*a).total_cmp(&alone(*b)));
+        Self {
+            wavenumber_cm1: most.map(|(wavenumber, _)| wavenumber),
+            ratios: most.map(|(_, ends)| ends),
+            ln_error,
+        }
+    }
+}
+
+/// Coupling at the two ends of the thermal width of one direction.
+type Sides = [f64; 2];
+
+/// Error of the logarithm of a rate that has the coupling at the hop only. All couplings are
+/// over the one at the hop: at the `center` of the crossing, at the `sides` of each vibration,
+/// and at those of the direction across the crossing.
+///
+/// The mean square of the coupling is taken over the thermal widths, with a line across the
+/// crossing and a parabola along each vibration. The hops do not have their center where the
+/// path has its hop, so the largest value within [`HOP_SHIFT`] counts. The slope of the coupling
+/// stays in it, and a coupling with a zero near by is not taken as constant because it is as
+/// large on both sides.
+fn coupling_error(center: f64, sides: &[Sides], across: Sides) -> f64 {
+    let half = |[back, forth]: &Sides| 0.5 * (forth - back);
+    let slopes: Vec<f64> = sides.iter().chain([&across]).map(half).collect();
+    let curves: Vec<f64> = sides
+        .iter()
+        .map(|[back, forth]| 0.5 * (forth + back) - center)
+        .chain([0.0])
+        .collect();
+    let steepest = blue_norm2(&slopes);
+    let mut ways: Vec<Vec<f64>> = (0..slopes.len())
+        .map(|k| (0..slopes.len()).map(|i| f64::from(i == k)).collect())
+        .collect();
+    if steepest > 0.0 {
+        ways.push(slopes.iter().map(|slope| slope / steepest).collect());
+    }
+    let spread = 2.0 * repro_dot(&curves, &curves);
+    let log_mean_square = |way: &[f64], shift: f64| {
+        let mut mean = vec![center];
+        let mut moved = Vec::with_capacity(slopes.len());
+        for ((slope, curve), part) in slopes.iter().zip(&curves).zip(way) {
+            let step = shift * part;
+            mean.extend([slope * step, curve * (1.0 + step.powi(2))]);
+            moved.push(slope + 2.0 * curve * step);
+        }
+        ln_certified(repro_sum(&mean).powi(2) + repro_dot(&moved, &moved) + spread)
+    };
+    ways.iter()
+        .flat_map(|way| [HOP_SHIFT, -HOP_SHIFT].map(|shift| log_mean_square(way, shift).abs()))
+        .fold(
+            0.0,
+            |most: f64, next| if next.is_nan() { next } else { most.max(next) },
+        )
 }
 
 /// What the rate of a row leaves out.
@@ -64,6 +146,10 @@ pub struct ReachRecord {
     /// Lowest vibrational level of the product minus the one in the crossing, over `k_B T`.
     /// Null when the product has no minimum below the crossing point.
     pub product_level_over_kt: Option<f64>,
+    /// What the first pass leaves out of the logarithm of the rate at the crossing: the change of
+    /// the coupling around the hop, and vibrations that are not harmonic. Null when it is not
+    /// known. This is not the error of the rate, see [`Self::error_of_the_rate`].
+    pub ln_error: Option<f64>,
     /// Why the rate is approximate, and what no number here covers.
     pub not_covered: Vec<String>,
     #[serde(skip)]
@@ -101,6 +187,14 @@ pub(super) struct Around {
     pub coupling: Option<CouplingChange>,
 }
 
+/// Whether the least harmonic vibration departs so little that [`HARMONIC_ERROR`] was tested for
+/// it.
+fn is_harmonic(departure: &Option<Departure>) -> bool {
+    departure
+        .as_ref()
+        .is_none_or(|found| found.excess_over_kt.is_some_and(|excess| !far(excess)))
+}
+
 impl ReachRecord {
     /// `around` is what the surfaces say within the thermal widths. Without an answer from there
     /// the other parts still hold.
@@ -129,20 +223,31 @@ impl ReachRecord {
                 "the bend in the crossing is harmonic in the rate, because its integral failed: {error}"
             ));
         }
-        if let Some(change) = coupling.as_ref().filter(|c| far(c.ratio.powi(2) - 1.0)) {
-            not_covered.push(format!(
-                "the rate has the coupling at the hop only: at the thermal width of the vibration \
-                 of {:.0} cm^-1 in the crossing the coupling is {:.2} times as large",
-                change.wavenumber_cm1, change.ratio
-            ));
+        if let Some(change) = coupling.as_ref().filter(|c| far(c.ln_error)) {
+            let mut remark = "the rate has the coupling at the hop only".to_string();
+            if let (Some(wavenumber), Some([one, other])) = (change.wavenumber_cm1, change.ratios) {
+                remark += &format!(
+                    ": at the thermal width of the vibration of {wavenumber:.0} cm^-1 in the \
+                     crossing the coupling is {one:.2} and {other:.2} times as large"
+                );
+            }
+            remark += &match change.ln_error {
+                error if error.is_finite() => format!(". This can change ln k by {error:.1}"),
+                _ => ". By how much this can change the rate is not known".to_string(),
+            };
+            not_covered.push(remark);
         }
         if let Some(level) = product_level_over_kt.filter(|level| *level > 0.0) {
             not_covered.push(format!(
                 "the lowest level of the product is {level:.1} k_B T above the lowest one in the \
                  crossing, so the rate goes through single levels of the product, which a path \
-                 does not resolve"
+                 does not resolve. By how much this can change the rate is not known"
             ));
         }
+        let ln_error = coupling
+            .as_ref()
+            .map(|change| change.ln_error + HARMONIC_ERROR)
+            .filter(|error| error.is_finite() && is_harmonic(&crossing));
         let approximate = !not_covered.is_empty();
         not_covered.push(OTHER_PLACES.to_string());
         Self {
@@ -151,15 +256,24 @@ impl ReachRecord {
             coupling,
             bend: bend.unwrap_or(None),
             product_level_over_kt,
+            ln_error,
             not_covered,
             approximate,
         }
+    }
+
+    /// What the error of a rate has to have besides that of its path, for a molecule that does not
+    /// come back. `None` when a vibration of the reactant is not harmonic either.
+    pub(super) fn error_of_the_rate(&self) -> Option<f64> {
+        self.ln_error.filter(|_| is_harmonic(&self.reactant))
     }
 }
 
 /// The states whose lowest point the vibrations belong to: one around a minimum, and two around
 /// the lowest point of their crossing.
 type Surfaces<'a> = dyn Fn(&[f64]) -> Result<Vec<State>, SiError> + 'a;
+
+type Coupling<'a> = dyn Fn(&[f64]) -> Result<f64, SiError> + 'a;
 
 /// Vibrations around one geometry of a free molecule.
 pub(super) struct Vibrations<'a> {
@@ -169,6 +283,9 @@ pub(super) struct Vibrations<'a> {
     rest: f64,
     /// Frequency in atomic units, and the direction in the mass-weighted coordinates.
     modes: Vec<(f64, Vec<f64>)>,
+    /// The same for the first state across the crossing of two. The frequency there is that of
+    /// the curvature without its sign.
+    across: Option<(f64, Vec<f64>)>,
 }
 
 /// One geometry in its internal directions, with the mass 1.
@@ -179,6 +296,8 @@ struct Local {
     hessian: Array2<f64>,
     /// Slope and value of the difference of two states.
     gap: Option<(Vec<f64>, f64)>,
+    /// Curvature of the first of two states along that slope.
+    across: Option<f64>,
 }
 
 impl Local {
@@ -192,10 +311,16 @@ impl Local {
             .collect();
         let mut hessian = split.reduce(&mass_weighted(&states[0].hessian, masses)?);
         let mut gradient = slopes[0].clone();
-        let mut gap = None;
+        let (mut gap, mut across) = (None, None);
         if let ([_, slope], [first, second]) = (slopes.as_slice(), states.as_slice()) {
             let normal: Vec<f64> = slope.iter().zip(&gradient).map(|(p, r)| p - r).collect();
             let share = -repro_dot(&gradient, &normal) / repro_dot(&normal, &normal);
+            let bent: Vec<f64> = hessian
+                .rows()
+                .into_iter()
+                .map(|row| repro_dot(&row.to_vec(), &normal))
+                .collect();
+            across = Some(repro_dot(&bent, &normal) / repro_dot(&normal, &normal));
             let other = split.reduce(&mass_weighted(&second.hessian, masses)?);
             hessian = &hessian * (1.0 - share) + &other * share;
             add(&mut gradient, share, &normal);
@@ -207,6 +332,7 @@ impl Local {
             gradient,
             hessian,
             gap,
+            across,
         })
     }
 
@@ -270,6 +396,7 @@ impl<'a> Vibrations<'a> {
             energy,
             hessian: mut matrix,
             gap,
+            across,
             ..
         } = Local::new(center, masses, surfaces)?;
         let n = matrix.nrows();
@@ -302,12 +429,18 @@ impl<'a> Vibrations<'a> {
             let direction = rows.map(|row| repro_dot(&row.to_vec(), &mode));
             modes.push((curvature.sqrt(), direction.collect()));
         }
+        let across = normal.zip(across).map(|(unit, curvature)| {
+            let rows = split.internal.rows().into_iter();
+            let direction = rows.map(|row| repro_dot(&row.to_vec(), &unit));
+            (curvature.abs().sqrt(), direction.collect())
+        });
         Ok(Self {
             center: center.to_vec(),
             masses,
             surfaces,
             rest: energy,
             modes,
+            across,
         })
     }
 
@@ -365,16 +498,19 @@ impl<'a> Vibrations<'a> {
         Ok((left <= VALLEY_TOLERANCE * step).then_some(change))
     }
 
-    /// The vibration whose energy departs most from the harmonic one, and the one that changes
-    /// `coupling` most. The softest ones up to `covered` are left out.
+    /// The vibration whose energy departs most from the harmonic one, and how `coupling` changes
+    /// from its value at the `hop`. The softest ones up to `covered` are left out.
     pub fn look(
         &self,
         beta: f64,
-        coupling: Option<&dyn Fn(&[f64]) -> Result<f64, SiError>>,
+        hop: Option<(&Coupling, f64)>,
         covered: usize,
     ) -> Result<(Option<Departure>, Option<CouplingChange>), SiError> {
         let mut worst: Option<Departure> = None;
-        let mut most: Option<CouplingChange> = None;
+        let mut sides = Vec::with_capacity(self.modes.len());
+        let ratio =
+            |x: &[f64]| hop.map(|(coupling, at_hop)| coupling(x).map(|value| value / at_hop));
+        let center = ratio(&self.center).transpose()?;
         for (frequency, direction) in self.modes.iter().skip(covered) {
             let wavenumber_cm1 = frequency / INVERSE_CM;
             let square = mean_square(*frequency, beta);
@@ -400,23 +536,28 @@ impl<'a> Vibrations<'a> {
                     excess_over_kt: excess,
                 });
             }
-            let (Some(coupling), [(first, _), (second, _)]) = (coupling, ends.as_slice()) else {
-                continue;
+            let found = match ends.as_slice() {
+                [(first, _), (second, _)] => ratio(first).zip(ratio(second)),
+                _ => None,
             };
-            let sides = [coupling(first)?, coupling(second)?];
-            let ratio = (blue_norm2(&sides) / 2.0_f64.sqrt() / coupling(&self.center)?).abs();
-            let change = |ratio: f64| (ratio.powi(2) - 1.0).abs();
-            if most
-                .as_ref()
-                .is_none_or(|m| change(m.ratio) < change(ratio))
-            {
-                most = Some(CouplingChange {
-                    wavenumber_cm1,
-                    ratio,
-                });
+            let found = found.map(|(one, other)| Ok::<_, SiError>([one?, other?]));
+            sides.push((wavenumber_cm1, found.transpose()?));
+        }
+        let Some(center) = center else {
+            return Ok((worst, None));
+        };
+        let mut across = [0.0; 2];
+        if let Some((frequency, direction)) = &self.across {
+            let width = mean_square(*frequency, beta).sqrt();
+            for (value, length) in across.iter_mut().zip([-width, width]) {
+                let step: Vec<f64> = direction.iter().map(|part| length * part).collect();
+                *value = match ratio(&self.moved(&self.center, &step)) {
+                    Some(there) if width.is_finite() => there?,
+                    _ => f64::NAN,
+                };
             }
         }
-        Ok((worst, most))
+        Ok((worst, Some(CouplingChange::new(center, &sides, across))))
     }
 
     /// Energy of the lowest level: that at the center with half a quantum of each vibration.
@@ -434,7 +575,7 @@ fn mean_square(frequency: f64, beta: f64) -> f64 {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use rgsafemath_core::exact_dot_f64;
+    use rgsafemath_core::repro_dot;
 
     /// An energy with its derivatives as differences.
     pub(in crate::golden_workflow) fn state(energy: &dyn Fn(&[f64]) -> f64, x: &[f64]) -> State {
@@ -478,13 +619,97 @@ pub(super) mod tests {
             let surfaces = |x: &[f64]| Ok(vec![state(&energy, x)]);
             let vibrations = Vibrations::new(&APART, &PAIR, &surfaces).unwrap();
             let coupling = |x: &[f64]| Ok(1.0 + 3.0 * stretch(x));
-            let (found, change) = vibrations.look(beta, Some(&coupling), 0).unwrap();
+            let (found, change) = vibrations.look(beta, Some((&coupling, 1.0)), 0).unwrap();
             let found = found.unwrap().excess_over_kt.unwrap();
             let expected = beta * quartic * square.powi(2);
             assert!((found - expected).abs() < 1e-3, "{found} {expected}");
-            let ratio = change.unwrap().ratio;
-            assert!((ratio.powi(2) - 1.0 - 9.0 * square).abs() < 1e-5, "{ratio}");
+            let (change, slope) = (change.unwrap(), 3.0 * square.sqrt());
+            let expected = ((1.0 + 0.5 * slope).powi(2) + slope.powi(2)).ln();
+            assert!((change.ln_error - expected).abs() < 1e-5, "{change:?}");
+            let ends = change.ratios.unwrap().map(|ratio| (ratio - 1.0).abs());
+            assert!(
+                ends.iter().all(|end| (end - slope).abs() < 1e-5),
+                "{change:?}"
+            );
         }
+    }
+
+    /// A coupling with a zero within the thermal width has nearly the same mean square at both
+    /// ends as at the hop.
+    #[test]
+    fn a_coupling_with_a_zero_near_by_is_not_taken_as_constant() {
+        assert_eq!(coupling_error(1.0, &[[1.0, 1.0]], [1.0; 2]), 0.0);
+        let sides = [-0.05, 1.41];
+        let mean_square: f64 = 0.5 * (sides[0] * sides[0] + sides[1] * sides[1]);
+        assert!((mean_square - 1.0).abs() < 0.01);
+        let error = coupling_error(1.0, &[sides], [0.0; 2]);
+        assert!(error > LARGEST_DEPARTURE, "{error}");
+        // The same change across the crossing or shared by two vibrations counts as much.
+        let line = coupling_error(1.0, &[[0.4, 1.6]], [0.0; 2]);
+        let across = coupling_error(1.0, &[], [0.4, 1.6]);
+        let part = 0.6 * 0.5_f64.sqrt();
+        let shared = coupling_error(1.0, &[[1.0 - part, 1.0 + part]; 2], [0.0; 2]);
+        assert!((line - across).abs() < 1e-12 && (line - shared).abs() < 1e-12);
+        assert!(coupling_error(1.0, &[], [f64::NAN; 2]).is_nan());
+    }
+
+    /// A vibration without a coupling at its thermal width can be the one with the zero.
+    #[test]
+    fn a_valley_that_ends_leaves_the_error_of_the_coupling_unknown() {
+        let mut vibrations = vec![(800.0, Some([0.9, 1.1])), (1300.0, Some([0.4, 1.6]))];
+        let whole = CouplingChange::new(1.0, &vibrations, [0.0; 2]);
+        assert!(whole.ln_error > 0.0);
+        for (place, wavenumber) in [(0, 60.0), (3, 2000.0)] {
+            vibrations.insert(place, (wavenumber, None));
+            let open = CouplingChange::new(1.0, &vibrations, [0.0; 2]);
+            assert!(open.ln_error.is_nan());
+            assert!(serde_json::to_value(&open).unwrap()["ln_error"].is_null());
+            assert_eq!(open.ratios, whole.ratios);
+            assert_eq!(
+                (open.wavenumber_cm1, open.ratios),
+                (Some(1300.0), Some([0.4, 1.6]))
+            );
+        }
+    }
+
+    /// The error of a row has the part of the coupling and of the vibrations, and is not known
+    /// when a valley ends before.
+    #[test]
+    fn a_row_has_no_error_where_a_vibration_is_not_harmonic() {
+        let record = |excess_over_kt, ln_error| {
+            let around = Around {
+                crossing: Some(Departure {
+                    wavenumber_cm1: 800.0,
+                    excess_over_kt,
+                }),
+                coupling: Some(CouplingChange {
+                    wavenumber_cm1: None,
+                    ratios: None,
+                    ln_error,
+                }),
+                ..Around::default()
+            };
+            ReachRecord::new(Ok(around), Ok(None), None)
+        };
+        let calm = record(Some(0.0), 0.1);
+        assert_eq!(calm.ln_error, Some(0.1 + HARMONIC_ERROR));
+        assert_eq!(calm.error_of_the_rate(), calm.ln_error);
+        assert!(!calm.approximate);
+        assert!(record(Some(0.0), 0.5).approximate);
+        for excess_over_kt in [None, Some(3.0), Some(-3.0)] {
+            assert_eq!(record(excess_over_kt, 0.1).ln_error, None);
+            let reactant = Some(Departure {
+                wavenumber_cm1: 85.0,
+                excess_over_kt,
+            });
+            let open = ReachRecord {
+                reactant,
+                ..calm.clone()
+            };
+            assert!(open.ln_error.is_some() && open.error_of_the_rate().is_none());
+        }
+        assert_eq!(record(Some(0.0), f64::NAN).ln_error, None);
+        assert!(record(Some(0.0), f64::NAN).not_covered[0].contains("not known"));
     }
 
     #[test]
@@ -533,7 +758,7 @@ pub(super) mod tests {
             a[2] * b[0] - a[0] * b[2],
             a[0] * b[1] - a[1] * b[0],
         ];
-        let angle = blue_norm2(&across).atan2(exact_dot_f64(&a, &b));
+        let angle = blue_norm2(&across).atan2(repro_dot(&a, &b));
         ([blue_norm2(&a), blue_norm2(&b)], angle)
     }
 

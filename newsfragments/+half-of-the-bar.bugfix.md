@@ -1,0 +1,1 @@
+A certified rate whose orbit or determinant leaves more than half of the certification bar is refused with the error of that part and its limit. The refusal named the error of the whole rate, which was below the limit that it was compared with.

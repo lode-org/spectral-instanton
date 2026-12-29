@@ -36,7 +36,19 @@ fn sparse<R: Pes, P: Pes>(
     options: &LobattoGoldenOptions,
     nearby: &mut NearbyHessians,
 ) -> LobattoGoldenRate {
-    lobatto_golden_rule_sparse_rate(pair, seed, options, &REFINEMENT, nearby, 1e-12).unwrap()
+    let mut refused = RefusedPaths::default();
+    let found = lobatto_golden_rule_sparse_rate(
+        pair,
+        seed,
+        options,
+        &REFINEMENT,
+        nearby,
+        1e-12,
+        &mut refused,
+        true,
+        None,
+    );
+    found.unwrap()
 }
 
 /// The rate is `exact` within its error, which is below `largest`.
@@ -194,6 +206,9 @@ fn a_nearly_free_split_does_not_change_the_rate() {
                 &REFINEMENT,
                 &mut nearby,
                 3e-6,
+                &mut RefusedPaths::default(),
+                true,
+                None,
             );
             let what = format!("beta {beta} from {start}");
             curvatures.push(full.tau_curvature.abs());

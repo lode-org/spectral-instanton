@@ -1,0 +1,316 @@
+//! Whether a resonance carries the rate of a row, which no orbit shows.
+
+use std::time::Instant;
+
+use serde::Serialize;
+
+use super::crossover::{self, counted, UniformCalls};
+use super::{
+    effective_temperature, integrates_bend, row_is_refused, RateRecord, SurfaceSnapshot,
+    WorkflowConfig, WorkflowReport,
+};
+use crate::bend_channels::{bend_path, channel_rates, ChannelRate, PathEnd, WINDOW};
+use crate::{ColdSystem, Pes, KB_DEFAULT};
+
+/// Part of the rate in [`WINDOW`] above which the row is approximate.
+const CARRIED: f64 = 0.1;
+/// How much farther apart two reactants are on their own side than on the other. Below
+/// that the sides cannot be told apart.
+const SIDES_DIFFER: f64 = 1.2;
+
+/// The rate over the coupled channels of the bend, which holds the resonances and
+/// leaves out the curvature of the path.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ResonanceSummary {
+    /// Whether one resonance carries more than a tenth of the rate. The bar of
+    /// `recommended` then has `bar` in it.
+    pub approximate: bool,
+    /// Largest part of the rate in a window of 2 cm⁻¹.
+    pub share: Option<f64>,
+    /// Middle of that window above the lowest open channel.
+    pub energy_cm1: Option<f64>,
+    /// `ln κ` over the channels. It measures and is not recommended.
+    pub ln_kappa: Option<f64>,
+    /// Bend channels of each angular momentum.
+    pub channels: Option<usize>,
+    /// Change of `ln_kappa` by the last channel.
+    pub channel_step: Option<f64>,
+    /// `ln_kappa` less that of the same channels as separate semiclassical barriers. A
+    /// rate that is cut at the level of an end of the path has it in the bar.
+    pub wave: Option<f64>,
+    /// The lowest level on both sides of the barrier. The higher one is the lowest
+    /// energy at which anything can react.
+    pub ends: Option<[PathEnd; 2]>,
+    /// Which of the two `ends` is on the side of the reactants, 0 or 1. `None` where
+    /// the input does not name two reactants or both ends have them equally far apart.
+    pub reactant_end: Option<usize>,
+    /// What a resonance adds to the bar. `None` where none carries the rate and on
+    /// a refused row.
+    pub bar: Option<f64>,
+    /// The path is the same for all rows, and the first one with a rate counts it.
+    pub evaluations: UniformCalls,
+    pub refusal: Option<String>,
+}
+
+/// Check the rows below the crossover temperature of a molecule whose bend is
+/// integrated.
+pub(super) fn check<P: Pes>(
+    config: &WorkflowConfig,
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    report: &mut WorkflowReport,
+    monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+) {
+    if !system.molecule || config.internal_rotation.is_some() || !integrates_bend(config) {
+        return;
+    }
+    if report.results.is_empty() || monitor(pes).failure.is_some() {
+        return;
+    }
+    let started = Instant::now();
+    let beta =
+        |row: &RateRecord| 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+    let coldest = report.results.iter().map(beta).fold(0.0, f64::max);
+    let (path, evaluations) = counted(pes, monitor, |pes| bend_path(pes, system, coldest));
+    let mut summaries: Vec<(usize, ResonanceSummary)> = Vec::new();
+    match path {
+        Ok(None) => {}
+        Ok(Some(path)) => {
+            let below: Vec<usize> = (0..report.results.len())
+                .filter(|&i| beta(&report.results[i]) > path.crossover())
+                .collect();
+            let betas: Vec<f64> = below.iter().map(|&i| beta(&report.results[i])).collect();
+            match channel_rates(&path, &betas) {
+                Ok(rates) => summaries.extend(below.into_iter().zip(rates.iter().map(of_rate))),
+                Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
+            }
+            let reactant_end = reactant_end(config, path.shapes());
+            for (_, summary) in &mut summaries {
+                summary.ends = Some(path.ends());
+                summary.reactant_end = reactant_end;
+            }
+        }
+        Err(error) => {
+            let below = (0..report.results.len()).filter(|&i| !is_above(&report.results[i]));
+            summaries.extend(below.map(|i| (i, refused(&error))));
+        }
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    let left = attach(&mut report.results, summaries, evaluations, seconds);
+    if let (Some(calls), Some(crossover)) = (left, &mut report.crossover) {
+        crossover.count(calls);
+        crossover.wall_seconds += seconds;
+    }
+}
+
+/// The end where the two reactants are farther apart. A reaction makes a bond between
+/// them, so their closest atoms are near each other on the side of the products.
+pub(super) fn reactant_end(config: &WorkflowConfig, shapes: &[Vec<f64>; 2]) -> Option<usize> {
+    let [one, other] = config.rate_constant.as_ref()?.reactants.as_slice() else {
+        return None;
+    };
+    let gaps = shapes.each_ref().map(|x| {
+        let place = |atom: &usize| x.chunks_exact(3).nth(*atom);
+        let from = |a: &[f64]| {
+            let others = other.atoms.iter().filter_map(place);
+            others
+                .map(|b| a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f64>())
+                .fold(f64::INFINITY, f64::min)
+        };
+        (one.atoms.iter().filter_map(place).map(from))
+            .fold(f64::INFINITY, f64::min)
+            .sqrt()
+    });
+    let far = usize::from(gaps[1] > gaps[0]);
+    (gaps[far] > SIDES_DIFFER * gaps[1 - far]).then_some(far)
+}
+
+/// Whether the row is known to lie above the crossover, where nothing is checked.
+fn is_above(row: &RateRecord) -> bool {
+    (row.uniform.as_ref()).is_some_and(|uniform| uniform.temperature_ratio >= 1.0)
+}
+
+/// The calls of the path go to the first row that has a rate, because a refused row
+/// has no sum of its calls. Without such a row they are returned.
+fn attach(
+    rows: &mut [RateRecord],
+    summaries: Vec<(usize, ResonanceSummary)>,
+    evaluations: UniformCalls,
+    seconds: f64,
+) -> Option<UniformCalls> {
+    let has_rate = |row: &RateRecord| !row_is_refused(row.status, row.refusal.is_some());
+    let mut left = Some(evaluations);
+    for (i, summary) in summaries {
+        let row = &mut rows[i];
+        row.resonance = Some(summary);
+        if !has_rate(row) {
+            continue;
+        }
+        if let (Some(calls), Some(check)) = (left.take(), &mut row.resonance) {
+            check.evaluations = calls;
+            row.wall_seconds += seconds;
+        }
+    }
+    left
+}
+
+fn refused(error: &crate::SiError) -> ResonanceSummary {
+    ResonanceSummary {
+        refusal: Some(error.to_string()),
+        ..Default::default()
+    }
+}
+
+fn of_rate(rate: &ChannelRate) -> ResonanceSummary {
+    ResonanceSummary {
+        approximate: rate.share > CARRIED,
+        share: Some(rate.share),
+        energy_cm1: Some(rate.energy),
+        ln_kappa: Some(rate.ln_kappa),
+        channels: Some(rate.channels),
+        channel_step: Some(rate.step),
+        wave: Some(rate.wave),
+        ..Default::default()
+    }
+}
+
+/// Put the resonances into the bars of the recommended rates. A rate that is still
+/// moved after this has the wrong bar.
+pub(super) fn charge(report: &mut WorkflowReport) {
+    report.results.iter_mut().for_each(mark);
+}
+
+/// The channels have the resonance and the rate over the orbit does not, so their
+/// distance holds all of it. It also holds what the wave does at the level of the
+/// higher side, which is in the bar already.
+fn mark(row: &mut RateRecord) {
+    let Some(best) = crossover::best(row) else {
+        return;
+    };
+    let Some(summary) = row.resonance.as_mut().filter(|check| check.approximate) else {
+        return;
+    };
+    let (Some(channels), Some(step)) = (summary.ln_kappa, summary.channel_step) else {
+        return;
+    };
+    let level = row.reactant_level.as_ref();
+    let held = level.filter(|level| level.from_path);
+    let held = held.and_then(|level| level.bar.threshold).unwrap_or(0.0);
+    let bar = (best.ln_kappa - channels).abs() + step;
+    summary.bar = Some(bar);
+    let whole = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut());
+    let end = match whole {
+        Some(whole) => {
+            *whole += (bar - held).max(0.0);
+            "The bar holds the change of ln kappa by it".to_string()
+        }
+        None => format!("This rate has no bar, and the resonance moves ln kappa by about {bar:.1}"),
+    };
+    row.warn(&format!(
+        "this rate is approximate, because one resonance carries more than a tenth of it: \
+         {WINDOW:.0} cm^-1 hold that much of the rate over the channels of the bend. No orbit \
+         shows a resonance. {end}",
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::crossover::tests::row;
+    use super::super::{Formula, Recommendation};
+    use super::*;
+
+    fn recommended(ln_kappa: f64) -> RateRecord {
+        let mut row = row(ln_kappa, ln_kappa);
+        row.recommended = Some(Recommendation {
+            formula: Formula::Plain,
+            ln_kappa,
+            bar: Some(0.4),
+            reason: String::new(),
+            zero_point_push: 0.0,
+            numerical: 0.0,
+        });
+        row
+    }
+
+    fn rate(share: f64) -> ResonanceSummary {
+        of_rate(&ChannelRate {
+            ln_kappa: 14.5,
+            step: 0.1,
+            share,
+            energy: 350.0,
+            channels: 5,
+            wave: 0.2,
+        })
+    }
+
+    #[test]
+    fn a_resonance_widens_the_bar_and_leaves_the_rate() {
+        let mut row = recommended(10.0);
+        row.resonance = Some(rate(0.9));
+        mark(&mut row);
+        let best = row.recommended.as_ref().expect("a rate");
+        assert_eq!(best.ln_kappa, 10.0);
+        assert!((best.bar.expect("a bar") - 5.0).abs() < 1e-12);
+        assert!(row.warning.expect("a warning").contains("approximate"));
+        assert!(row.resonance.expect("a check").approximate);
+    }
+
+    #[test]
+    fn the_wave_at_the_higher_side_counts_once() {
+        let bar = |from_path: bool| {
+            let mut row = recommended(10.0);
+            row.resonance = Some(rate(0.9));
+            let mut level = super::super::LevelSummary {
+                from_path,
+                ..Default::default()
+            };
+            level.bar.threshold = Some(0.6);
+            row.reactant_level = Some(level);
+            mark(&mut row);
+            assert_eq!(row.resonance.and_then(|check| check.bar), Some(4.6));
+            row.recommended.and_then(|best| best.bar).expect("a bar")
+        };
+        assert!((bar(true) - 4.4).abs() < 1e-12);
+        assert!((bar(false) - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_rate_without_a_resonance_stays_as_it_was() {
+        let mut row = recommended(10.0);
+        row.resonance = Some(rate(0.02));
+        mark(&mut row);
+        assert_eq!(row.recommended.expect("a rate").bar, Some(0.4));
+        assert_eq!(row.warning, None);
+        let check = row.resonance.expect("a check");
+        assert_eq!((check.approximate, check.bar), (false, None));
+    }
+
+    #[test]
+    fn a_rate_without_a_bar_gets_none_from_a_resonance() {
+        let mut row = recommended(10.0);
+        row.recommended.as_mut().expect("a rate").bar = None;
+        row.resonance = Some(rate(0.9));
+        mark(&mut row);
+        assert_eq!(row.recommended.expect("a rate").bar, None);
+        assert!(row.warning.expect("a warning").contains("has no bar"));
+    }
+
+    /// A refused row has no sum of its calls.
+    #[test]
+    fn the_calls_of_the_path_go_to_the_first_row_with_a_rate() {
+        let calls = UniformCalls {
+            forces: 100,
+            hvps: 1800,
+            hessians: None,
+        };
+        let mut lost = recommended(10.0);
+        lost.status = "refused";
+        let mut rows = vec![lost, recommended(10.0), recommended(10.0)];
+        let summaries = (0..3).map(|i| (i, rate(0.02))).collect();
+        assert!(attach(&mut rows, summaries, calls, 1.0).is_none());
+        let of = |row: &RateRecord| row.resonance.as_ref().map(|check| check.evaluations.forces);
+        let forces: Vec<_> = rows.iter().map(of).collect();
+        assert_eq!(forces, [Some(0), Some(100), Some(0)]);
+        assert!(attach(&mut rows, Vec::new(), calls, 1.0).is_some());
+    }
+}

@@ -137,6 +137,8 @@ struct Through {
     others: Vec<Terms>,
     /// The same with each draw of the noise. `None` where that leaves no rate.
     noisy: [Option<Terms>; NOISE_DRAWS],
+    /// The same with the shorter difference step alone.
+    shorter: Option<Terms>,
     /// Numerical bar of the orbits.
     bar: f64,
 }
@@ -206,7 +208,7 @@ impl AnharmonicSummary {
     fn add(&mut self, sum: &PathSum) {
         let more = |slot: &mut Option<f64>, value: f64| *slot = Some(slot.unwrap_or(0.0) + value);
         more(&mut self.bar.beads, sum.beads_bar);
-        more(&mut self.bar.step, sum.step_bar);
+        more(&mut self.bar.step, sum.step.abs());
         more(&mut self.bar.noise, noise_bar(&sum.noise));
         self.count(sum);
     }
@@ -428,6 +430,8 @@ struct Crossing {
     fewer: Vec<Table>,
     /// The tables with each draw of the noise in every orbit and barrier top.
     noisy: [Option<(Top, Table)>; NOISE_DRAWS],
+    /// The table with the shorter difference step alone in all of them.
+    shorter: Option<(Top, Table)>,
     /// `β/β_c` of an orbit with its sum.
     orbits: Vec<(f64, PathSum)>,
     tops: Vec<PathSum>,
@@ -478,20 +482,19 @@ impl Crossing {
                 Table::new(&rest, &top)
             })
             .collect::<Result<_, _>>()?;
-        let noisy = std::array::from_fn(|draw| {
-            let gammas: Vec<f64> = (tops.iter())
-                .map(|sum| sum.gamma + sum.noise[draw])
-                .collect();
+        let moved = |change: &dyn Fn(&PathSum) -> f64| {
+            let gammas: Vec<f64> = tops.iter().map(|sum| sum.gamma + change(sum)).collect();
             let mut samples = samples.clone();
             for (sample, (_, sum)) in samples.iter_mut().zip(&orbits) {
-                sample.gamma += sum.noise[draw];
+                sample.gamma += change(sum);
             }
             let top = Top::new(&gammas).ok()?;
             let table = Table::new(&samples, &top).ok()?;
             Some((top, table))
-        });
+        };
         Ok(Self {
-            noisy,
+            noisy: std::array::from_fn(|draw| moved(&|sum| sum.noise[draw])),
+            shorter: moved(&|sum| sum.step),
             whole: Table::new(&samples, &top)?,
             top,
             fewer,
@@ -503,11 +506,13 @@ impl Crossing {
 
     /// `own` is the sum of the barrier top at `ratio` where the table needs it.
     fn through(&self, ratio: f64, own: Option<&PathSum>) -> Result<Through, SiError> {
-        let noisy = std::array::from_fn(|draw| {
-            let (top, table) = self.noisy[draw].as_ref()?;
-            let own = own.map(|sum| sum.gamma + sum.noise[draw]);
+        let moved = |made: &Option<(Top, Table)>, change: &dyn Fn(&PathSum) -> f64| {
+            let (top, table) = made.as_ref()?;
+            let own = own.map(|sum| sum.gamma + change(sum));
             table.terms(top, ratio, own, false).ok()
-        });
+        };
+        let noisy = std::array::from_fn(|draw| moved(&self.noisy[draw], &|sum| sum.noise[draw]));
+        let shorter = moved(&self.shorter, &|sum| sum.step);
         let own = own.map(|sum| sum.gamma);
         let terms = |table: &Table, short| table.terms(&self.top, ratio, own, short);
         let mut others = vec![terms(&self.whole, true)?];
@@ -516,6 +521,7 @@ impl Crossing {
         }
         Ok(Through {
             noisy,
+            shorter,
             terms: terms(&self.whole, false)?,
             others,
             bar: self.bar,
@@ -568,6 +574,7 @@ impl Rigid {
             beta,
             options(),
             Missed::Searched,
+            None,
             |coeff, k_count, map| {
                 between = Some(Orbit::new(coeff, k_count, map));
                 Ok(())
@@ -657,7 +664,6 @@ pub(super) fn near_crossover<P: Pes>(
             }
             let worst = |bar: fn(&PathSum) -> f64| sums().map(bar).fold(0.0, f64::max);
             summary.bar.beads = Some(worst(|sum| sum.beads_bar));
-            summary.bar.step = Some(worst(|sum| sum.step_bar));
             let nearest = (crossing.orbits.iter())
                 .min_by(|a, b| (a.0 - ratio).abs().total_cmp(&(b.0 - ratio).abs()));
             // The integral takes the push to another energy at every energy.
@@ -919,11 +925,14 @@ pub(super) fn finish(
             (other.ln_kappa(apart)).map_or(f64::INFINITY, |[other, ..]| (other - with).abs())
         });
         summary.bar.orbits = Some(through.bar + change.fold(0.0, f64::max));
-        let noise = noise_bar(&through.noisy.map(|noisy| {
-            (noisy.and_then(|noisy| noisy.ln_kappa(apart).ok()))
-                .map_or(f64::INFINITY, |[noisy, ..]| noisy - with)
-        }));
+        let from_here = |moved: Option<Terms>| {
+            (moved.and_then(|moved| moved.ln_kappa(apart).ok()))
+                .map_or(f64::INFINITY, |[moved, ..]| moved - with)
+        };
+        let noise = noise_bar(&through.noisy.map(from_here));
         summary.bar.noise = Some(summary.bar.noise.unwrap_or(0.0) + noise);
+        let step = from_here(through.shorter).abs();
+        summary.bar.step = Some(summary.bar.step.unwrap_or(0.0) + step);
         (whole, leading) = (with - base.ln_kappa, without - base.ln_kappa);
         resummation = with - linear;
         summary.path = Some(ln_certified(
@@ -1207,8 +1216,12 @@ mod tests {
 
     impl Asymmetric {
         fn new(height: f64, asymptote: f64) -> Self {
+            Self::of_mass(height, asymptote, 1837.0)
+        }
+
+        /// The barrier of a heavier particle is narrower.
+        fn of_mass(height: f64, asymptote: f64, mass: f64) -> Self {
             let beta_c = 1.0 / (KB_DEFAULT * CROSSOVER);
-            let mass = 1837.0;
             // V1 = (A + B)²/4B with A = V∞ and B = 4 V0.
             let v1 = height / beta_c;
             let a = asymptote * v1;
@@ -1316,7 +1329,9 @@ mod tests {
         }
     }
 
-    /// Products only, with an error of the size `noise` and a random sign.
+    /// Products only, with an error of the size `noise` and a random sign for a
+    /// vector of length one. As in a difference of forces along the unit vector, the
+    /// error is as long as the vector.
     struct Noisy {
         surface: AsymmetricEckart,
         noise: f64,
@@ -1330,13 +1345,17 @@ mod tests {
 
         fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
             let mut out = self.surface.directional(x, v)?;
-            out.value[0] += random_sign(&mut self.random, self.noise);
+            out.value[0] += random_sign(&mut self.random, self.noise * v[0].abs());
             (out.cubic, out.quartic) = (Vec::new(), Vec::new());
             Ok(out)
         }
     }
 
-    /// The fit through the orbits and the barrier tops magnifies the noise.
+    /// The fit through the orbits and the barrier tops magnifies the noise. Next to
+    /// the crossover the value of the uniform formula cancels in the corrected rate,
+    /// so the bar is that of the corrected rate. The correction alone also has the
+    /// noise of that formula, which was large with the last seed. The test fails
+    /// when the noise part of the bar is a third too small.
     #[test]
     fn noise_in_the_products_is_in_the_bar_next_to_the_crossover() {
         let barrier = Asymmetric::new(22.0, -3.0);
@@ -1350,23 +1369,58 @@ mod tests {
             (barrier.on(&mut surface, &ratios, |_| SurfaceSnapshot::default()))
                 .into_iter()
                 .map(|row| row.anharmonic.expect("a correction"))
-                .map(|own| (own.correction.expect("a value"), own.bar))
+                .map(|own| (own.ln_kappa.expect("a value"), own.bar))
                 .collect()
         };
         let quiet = rows(0.0, 0);
-        let count = 8;
-        let draws: Vec<_> = (0..count).map(|draw| rows(1e-8, 1000 + draw)).collect();
+        let draws: Vec<_> = (1000..1016)
+            .chain([500_023])
+            .map(|random| rows(1e-8, random))
+            .collect();
+        let count = draws.len() as f64;
         for (k, (value, still)) in quiet.iter().enumerate() {
             let (mut squares, mut bars) = (0.0, 0.0);
             for (noisy, bar) in draws.iter().map(|rows| rows[k]) {
                 let numerical = bar.numerical.unwrap() + still.numerical.unwrap();
                 assert!((noisy - value).abs() < numerical, "{noisy} {value} {bar:?}");
                 squares += (noisy - value).powi(2);
-                bars += bar.noise.unwrap() / count as f64;
+                bars += bar.noise.unwrap() / count;
             }
-            let typical = (squares / count as f64).sqrt();
-            assert!(bars > typical, "{} {bars} {typical}", ratios[k]);
+            let typical = (squares / count).sqrt();
+            // By its construction the part is four times the typical error.
+            assert!(bars > 2.5 * typical, "{} {bars} {typical}", ratios[k]);
         }
+    }
+
+    /// The rows share the orbits, and each has them with weights of its own.
+    #[test]
+    fn every_row_next_to_the_crossover_has_its_own_error_of_the_difference_step() {
+        let barrier = Asymmetric::of_mass(22.0, -3.0, 20.0 * 1837.0);
+        let ratios = [0.4, 0.8, 1.02, 1.22];
+        let rows = |records: Vec<RateRecord>| -> Vec<(f64, AnharmonicBar)> {
+            (records.into_iter())
+                .map(|row| row.anharmonic.expect("a correction"))
+                .map(|own| (own.correction.expect("a value"), own.bar))
+                .collect()
+        };
+        let mut products = Noisy {
+            surface: barrier.surface.clone(),
+            noise: 0.0,
+            random: 0,
+        };
+        let differences = rows(barrier.on(&mut products, &ratios, |_| SurfaceSnapshot::default()));
+        let mut surface = barrier.surface.clone();
+        let exact = rows(barrier.on(&mut surface, &ratios, |_| SurfaceSnapshot::default()));
+        let steps: Vec<f64> = (differences.iter())
+            .map(|(_, bar)| bar.step.unwrap())
+            .collect();
+        for ((value, bar), (exact, own)) in differences.iter().zip(&exact) {
+            assert_eq!(own.step, Some(0.0));
+            let step = bar.step.unwrap();
+            assert!(step > 1e-5, "{steps:?}");
+            assert!((value - exact).abs() < step, "{value} {exact} {bar:?}");
+        }
+        assert!(steps[0] < 0.7 * steps[3], "{steps:?}");
     }
 
     /// The shape of this orbit changes with temperature, so that a rate that

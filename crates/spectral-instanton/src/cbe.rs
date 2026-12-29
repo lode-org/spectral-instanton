@@ -941,6 +941,13 @@ fn saddle_modes_locked(
             "the vibrational Lanczos subspaces did not cover the complement of Eckart",
         ));
     }
+    let shared = largest_overlap(&locked, &eckart, rank);
+    if !(shared < LARGEST_OVERLAP) {
+        return Err(SiError::runtime(format!(
+            "the vibrations are not orthogonal to each other and to the rigid motions: \
+             two of them share {shared:.1e}"
+        )));
+    }
     let mut cartesian = vec![0.0; d];
     let mut norm = 0.0;
     for atom in 0..d {
@@ -1024,6 +1031,37 @@ fn translation_lock(masses: &[f64], spatial: usize) -> Result<(Vec<f64>, usize),
     Ok((packed, spatial))
 }
 
+/// Overlap of two directions above which the curvatures are not those of the
+/// vibrations. That of a complete search is rounding, below `1e-10`.
+const LARGEST_OVERLAP: f64 = 1e-8;
+
+/// Largest overlap of a vibration with a rigid motion or with another vibration.
+/// NaN where one has no value.
+fn largest_overlap(vibrations: &[Vec<f64>], eckart: &[f64], rank: usize) -> f64 {
+    let mut largest = 0.0_f64;
+    for (k, vibration) in vibrations.iter().enumerate() {
+        let rigid = (0..rank).map(|mode| {
+            (vibration.iter().enumerate())
+                .map(|(row, value)| eckart[row * rank + mode] * value)
+                .sum::<f64>()
+        });
+        let others = vibrations[..k].iter().map(|other| dot(other, vibration));
+        for overlap in rigid.chain(others) {
+            if overlap.is_nan() {
+                return overlap;
+            }
+            largest = largest.max(overlap.abs());
+        }
+    }
+    largest
+}
+
+/// Smallest part of an axis outside the locked vectors that starts a new block. The
+/// largest one is above `1/√d`, so there always is one. A smaller part is rounding
+/// that the locked vectors left, and scaled to a unit vector it is any direction, a
+/// rigid motion too.
+pub(crate) const SMALLEST_START: f64 = 1e-3;
+
 fn vibrational_start(
     locked: &[Vec<f64>],
     eckart: &[f64],
@@ -1041,8 +1079,7 @@ fn vibrational_start(
             }
         }
         let norm = dot(&probe, &probe).sqrt();
-        let roundoff = ((locked.len() + rank) * d) as f64 * f64::EPSILON;
-        if norm > roundoff {
+        if norm > SMALLEST_START {
             for value in &mut probe {
                 *value /= norm;
             }
@@ -1925,7 +1962,7 @@ fn uniform_rate_on_orbit<P: Pes>(
     let half: Vec<usize> = (0..=n / 2).collect();
     let (mut fine, mut measured_nodes) = node_hessians(&mut *pes, n, &half)?;
     let mut forces_checked = false;
-    let mut bordered = |pes: &mut P, w: &[f64], nq: usize| {
+    let mut bordered = |pes: &mut P, w: &[f64], nq: usize, modes: Option<usize>| {
         let leak = hill::translation_level(
             pes,
             &hill_orbit,
@@ -1935,22 +1972,25 @@ fn uniform_rate_on_orbit<P: Pes>(
             &mut counter,
             &mut forces_checked,
         )?;
-        hill::hill_log_ratio_on_orbit(&hill_orbit, w, nq, None, true, eta, leak)
+        hill::hill_log_ratio_on_orbit(&hill_orbit, w, nq, modes, true, eta, leak)
     };
+    let mut refined = false;
     let mut coarser: Option<hill::HillRatio> = None;
     let mut interpolation_error = 0.0_f64;
-    let (ratio, samples) = loop {
+    let (mut ratio, mut samples) = loop {
         let samples = on_grid(&fine, n, nq);
-        // Interpolated samples are compared with those of half as many nodes.
-        let pair = bordered(pes, &samples, nq).and_then(|ratio| {
-            let before = if n == nq {
+        // The samples are compared with those of half as many nodes. That also
+        // holds once every node of the grid is measured: where the curvature
+        // has a corner, the grid itself is still too coarse.
+        let pair = bordered(pes, &samples, nq, None).and_then(|ratio| {
+            let before = if !hill.interpolation {
                 None
             } else if coarser.is_some() {
                 coarser.take()
             } else {
                 let every_other: Vec<f64> =
                     fine.chunks(block).step_by(2).flatten().copied().collect();
-                Some(bordered(pes, &on_grid(&every_other, n / 2, nq), nq)?)
+                Some(bordered(pes, &on_grid(&every_other, n / 2, nq), nq, None)?)
             };
             Ok((ratio, before))
         });
@@ -1958,11 +1998,17 @@ fn uniform_rate_on_orbit<P: Pes>(
             Ok((ratio, None)) => break (ratio, samples),
             Ok((ratio, Some(before))) => {
                 let change = (ratio.raw - before.raw).abs();
-                if change <= accept && ratio.n_negative_kept == before.n_negative_kept {
+                let settled = change <= accept && ratio.n_negative_kept == before.n_negative_kept;
+                if settled || n >= finest {
                     interpolation_error = change;
                     break (ratio, samples);
                 }
-                coarser = Some(ratio);
+                if n == nq {
+                    nq *= 2;
+                    refined = true;
+                } else {
+                    coarser = Some(ratio);
+                }
             }
             // The cutoff needs modes that this grid does not resolve.
             Err(SiError::Coarse(_)) if nq < finest => {
@@ -1987,6 +2033,24 @@ fn uniform_rate_on_orbit<P: Pes>(
         fine = merged;
         n *= 2;
     };
+    // A curvature that needed a finer grid may have a corner. Its harmonics fall
+    // so slowly that the estimate of what the mode cutoff leaves out is too
+    // small, so twice the modes measure it. That takes no new Hessian.
+    let mut cutoff_error = 0.0_f64;
+    for _ in 0..if refined { HILL_GRID_DOUBLINGS } else { 0 } {
+        let modes = 2 * ratio.modes;
+        // Mode `k` couples through weight `2k`, which needs `nq > 4k`.
+        nq = nq.max((4 * modes + 1).next_power_of_two());
+        let wider = on_grid(&fine, n, nq);
+        let next = bordered(pes, &wider, nq, Some(modes))?;
+        cutoff_error = (next.raw - ratio.raw).abs();
+        let settled = cutoff_error <= accept && next.n_negative_kept == ratio.n_negative_kept;
+        ratio = next;
+        samples = wider;
+        if settled {
+            break;
+        }
+    }
     if std::env::var("SI_PROFILE_HILL").is_ok() {
         eprintln!(
             "HILL nq={nq} modes={} matrix={} elapsed={:.3}s",
@@ -2049,8 +2113,8 @@ fn uniform_rate_on_orbit<P: Pes>(
     let (kinetic, b_int) = spectral::kinetic_integrals(&inst.coeff, inst.k_count, d, beta, &masses);
     let action = sum * (beta / nq as f64) + kinetic;
     let phase = spectral::thermal_phase(b_int)?;
-    let log_rot = if matches!(motion, spectral::ExternalMotion::Molecule { .. }) {
-        rotational_piece(&path, nq, masses, x_ts)?
+    let log_rot = if let spectral::ExternalMotion::Molecule { linear } = motion {
+        rotational_piece(&path, nq, masses, x_ts, linear)?
     } else {
         0.0
     };
@@ -2058,7 +2122,7 @@ fn uniform_rate_on_orbit<P: Pes>(
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("uniform ln kappa was not finite"));
     }
-    let bar = det_bar + interpolation_error + tol;
+    let bar = det_bar + interpolation_error + cutoff_error + tol;
     let orbit_response = orbit_response(
         &hill_orbit,
         &inst.correction,
@@ -2169,8 +2233,19 @@ pub(crate) fn saddle_log_2sinh(spectrum: &[f64], beta: f64) -> Result<f64, SiErr
     Ok(log_2sinh)
 }
 
-fn rotational_piece(path: &[f64], nq: usize, masses: &[f64], x_ts: &[f64]) -> Result<f64, SiError> {
-    let log_i = spectral::log_mean_inertia(path, nq, masses)?;
+fn rotational_piece(
+    path: &[f64],
+    nq: usize,
+    masses: &[f64],
+    x_ts: &[f64],
+    linear: bool,
+) -> Result<f64, SiError> {
+    if linear && !crate::line::MolecularLine::through(path)?.is_linear() {
+        return Err(SiError::runtime(
+            "the orbit and transition state do not have the same rotor rank",
+        ));
+    }
+    let log_i = spectral::log_mean_inertia(path, nq, masses, linear)?;
     let (_, log_i_ts, _) = spectral::eckart_basis(x_ts, masses)?;
     Ok(0.5 * (log_i - log_i_ts))
 }
@@ -2237,7 +2312,7 @@ fn score_at<P: Pes>(
     }
     let action = sum * (beta / nq as f64) + kinetic;
     let info = ts_from_spectrum(x_ts, spectrum, masses, beta)?;
-    let log_rot = rotational_piece(&x, nq, masses, x_ts)?;
+    let log_rot = rotational_piece(&x, nq, masses, x_ts, false)?;
     let orbit = hill::HillOrbit {
         coeff,
         k_count,
@@ -4057,6 +4132,110 @@ mod tests {
         );
     }
 
+    /// Two rings of six atoms with a spring between every two atoms, at rest.
+    struct Rings;
+
+    impl Rings {
+        const MASSES: [f64; 2] = [12.0 * AMU, 1.0 * AMU];
+
+        fn at(turn: &[[f64; 3]; 3]) -> Vec<f64> {
+            (0..12)
+                .flat_map(|atom| {
+                    let radius = [2.64, 4.69][atom / 6];
+                    let angle = (atom % 6) as f64 * std::f64::consts::FRAC_PI_3;
+                    let place = [radius * angle.cos(), radius * angle.sin(), 0.0];
+                    turn.map(|row| dot(&row, &place))
+                })
+                .collect()
+        }
+    }
+
+    impl Pes for Rings {
+        fn evaluate(&mut self, _: &[f64], n_geom: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            crate::pes::PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut out = vec![0.0; x.len()];
+            for i in 0..12 {
+                for j in 0..i {
+                    let apart = |of: &[f64]| [0, 1, 2].map(|k| of[3 * i + k] - of[3 * j + k]);
+                    let (way, moved) = (apart(x), apart(v));
+                    let square = dot(&way, &way);
+                    let stiffness = 1.0 / (1.0 + square);
+                    let pull = stiffness * dot(&way, &moved) / square;
+                    for k in 0..3 {
+                        out[3 * i + k] += pull * way[k];
+                        out[3 * j + k] -= pull * way[k];
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// Next to the axes of the coordinates the search starts again from an axis that
+    /// the vectors found so far hold but for rounding.
+    #[test]
+    fn a_molecule_next_to_the_axes_has_no_rigid_motion_among_its_vibrations() {
+        let masses: Vec<f64> = (0..36).map(|i| Rings::MASSES[i / 18]).collect();
+        let motion = crate::spectral::ExternalMotion::Molecule { linear: false };
+        let curvatures = |x: &[f64]| {
+            let modes = saddle_modes(&mut Rings, x, &masses, motion).expect("vibrations");
+            let mut values = modes.values;
+            values.sort_by(f64::total_cmp);
+            values
+        };
+        let flat = curvatures(&Rings::at(&[
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]));
+        assert_eq!(flat.len(), 30);
+        let stiffest = flat[29];
+        for power in 1..16 {
+            let (sin, cos) = 10.0_f64.powi(-power).sin_cos();
+            // About two axes, and with each axis of the coordinates across the rings.
+            let turn = [
+                [cos, 0.0, sin],
+                [sin * sin, cos, -sin * cos],
+                [-sin * cos, sin, cos * cos],
+            ];
+            for first in 0..3 {
+                let turn = [0, 1, 2].map(|row| turn[(first + row) % 3]);
+                let turned = curvatures(&Rings::at(&turn));
+                for (a, b) in turned.iter().zip(&flat) {
+                    assert!(
+                        (a - b).abs() < 1e-12 * stiffest,
+                        "1e-{power}, {first}: {a:e} {b:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_overlap_with_a_rigid_motion_is_seen() {
+        let (half, root) = (0.5_f64.sqrt(), 1.0 / 3.0_f64.sqrt());
+        let eckart = [root, root, root];
+        let across = vec![half, -half, 0.0];
+        let along = vec![root, root, root];
+        assert!(largest_overlap(&[across.clone()], &eckart, 1) < 1e-15);
+        assert!((largest_overlap(&[across.clone(), along], &eckart, 1) - 1.0).abs() < 1e-12);
+        assert!(
+            (largest_overlap(&[across.clone(), across.clone()], &eckart, 1) - 1.0).abs() < 1e-12
+        );
+        assert!(largest_overlap(&[across, vec![f64::NAN; 3]], &eckart, 1).is_nan());
+    }
+
     struct Diagonal(Vec<f64>);
 
     impl Pes for Diagonal {
@@ -4650,6 +4829,25 @@ mod tests {
             "collinear H3 Tc {crossover:.6} K T {temperature:.6} K log_kappa {:.12} bar {:.3e}",
             rate.log_kappa, rate.bar
         );
+
+        // The even grid keeps the same two rotations.
+        let even = uniform_ln_kappa(&mut LepsH2, &system, temperature).expect("even grid");
+        let shift = (even.log_kappa - rate.log_kappa).abs();
+        assert!(
+            shift <= even.bar + rate.bar,
+            "even grid {} +- {:.1e}, chirped {} +- {:.1e}",
+            even.log_kappa,
+            even.bar,
+            rate.log_kappa,
+            rate.bar
+        );
+        assert!((even.log_rot - rate.log_rot).abs() < 1e-8);
+
+        // A linear saddle has no rotation about its axis, and a bent orbit has.
+        let mut bent = [x_ts.clone(), x_ts.clone()].concat();
+        rotational_piece(&bent, 2, &masses, &x_ts, true).expect("a linear orbit");
+        bent[10] += 1e-3;
+        assert!(rotational_piece(&bent, 2, &masses, &x_ts, true).is_err());
 
         let forced = crate::galerkin::rigid_generators(
             &x_ts,

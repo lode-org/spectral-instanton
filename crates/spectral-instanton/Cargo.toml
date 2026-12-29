@@ -22,7 +22,7 @@ gauss-jacobi-quad = { version = "0.6.1", default-features = false, features = ["
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 lapack = "0.19"
 libc = "0.2"
-rgsafemath-core = { version = "0.14.1", features = ["ndarray"] }
+rgsafemath-core = { version = "0.18", features = ["ndarray"] }
 libloading = "0.8"
 rayon = "1.12.0"
 # rgsaddle asks for the same two versions. The C ABI of each may be linked once.

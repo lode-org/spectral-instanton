@@ -96,6 +96,26 @@ pub(crate) fn covariance<S: Surface>(
     linalg::solve_columns(&ring.hessian(pieces, path), size, &linalg::eye(size), size)
 }
 
+/// The covariance of one point of a path, row-major. `None` where the action of the path is not the
+/// least one among the paths around it.
+pub(crate) fn spread_at<S: Surface>(
+    ring: &Ring<'_, S>,
+    pieces: &[usize],
+    path: &ClosedPath,
+    point: usize,
+) -> Option<Vec<f64>> {
+    let (d, size) = (ring.dimension, path.x.len());
+    let factor = linalg::factor_spd(&ring.hessian(pieces, path), size).ok()?;
+    let own = point * d..(point + 1) * d;
+    let mut spread = Vec::with_capacity(d * d);
+    for k in own.clone() {
+        let mut unit = vec![0.0; size];
+        unit[k] = 1.0;
+        spread.extend_from_slice(&linalg::solve_spd(&factor, &unit).ok()?[own.clone()]);
+    }
+    Some(spread)
+}
+
 /// The terms with two loops from the third and the fourth derivatives of the surfaces, at fixed
 /// times. Zero for quadratic surfaces.
 pub(crate) fn over_points<S: Smooth>(

@@ -32,15 +32,6 @@ fn hump(height: f64, at: f64) -> impl Fn(f64) -> f64 {
     move |s| height / (s - at).cosh().powi(2)
 }
 
-fn on_floor(hill: Hill, across: f64) -> Passage<'static> {
-    Passage {
-        hill,
-        across: Across::Constant(across),
-        cuts: &[],
-        apart: 0.0,
-    }
-}
-
 #[test]
 fn the_action_of_the_barrier_is_the_one_of_its_potential() {
     let height = 8.0;
@@ -69,7 +60,7 @@ fn a_second_equal_barrier_halves_a_deep_rate() {
     assert_eq!(hills.len(), 1);
     let behind = [Behind {
         profile: &path,
-        hills: vec![on_floor(hills[0], 3.0)],
+        hills: vec![(hills[0], Across::Constant(3.0))],
     }];
     let terms = Terms {
         ratio: 1.6,
@@ -118,7 +109,7 @@ fn a_low_hill_takes_nothing() {
         hills: path
             .hills(height)
             .into_iter()
-            .map(|hill| on_floor(hill, 0.0))
+            .map(|hill| (hill, Across::Constant(0.0)))
             .collect(),
     }];
     let terms = Terms {

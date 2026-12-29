@@ -90,27 +90,6 @@ impl Floor {
         (q.collect(), normalized(step.collect()))
     }
 
-    /// The same on a smooth curve through the places.
-    pub fn smooth(&self, s: f64) -> (Vec<f64>, Vec<f64>) {
-        let last = self.places.len() - 1;
-        let next = (self.places.partition_point(|place| place.s < s)).clamp(1, last);
-        let (from, to) = (&self.places[next - 1], &self.places[next]);
-        let (width, t) = (
-            to.s - from.s,
-            ((s - from.s) / (to.s - from.s)).clamp(0.0, 1.0),
-        );
-        let (before, after) = (self.along(next - 1), self.along(next));
-        let r = 1.0 - t;
-        let (mut q, mut along) = (Vec::new(), Vec::new());
-        for i in 0..from.q.len() {
-            let (a, b) = (from.q[i], to.q[i]);
-            let (u, v) = (width * before[i], width * after[i]);
-            q.push(a + (b - a) * t * t * (3.0 - 2.0 * t) + u * t * r * r - v * t * t * r);
-            along.push(6.0 * (b - a) * t * r + u * r * (1.0 - 3.0 * t) + v * t * (3.0 * t - 2.0));
-        }
-        (q, normalized(along))
-    }
-
     /// Unit vector along the path at a place.
     fn along(&self, at: usize) -> Vec<f64> {
         let end = self.places.len() - 1;
@@ -129,7 +108,7 @@ pub(crate) struct Size {
     pub width: f64,
 }
 
-pub(super) fn walker<'a, P: Pes>(
+fn walker<'a, P: Pes>(
     pes: &'a mut P,
     system: &'a ColdSystem<'_>,
     motion: ExternalMotion,
@@ -197,7 +176,7 @@ pub(crate) fn between<P: Pes>(
     Ok(most)
 }
 
-/// Half the sum of the frequencies across the path, the frequencies and the Hessian.
+/// Half the sum of the frequencies across the path, and the frequencies.
 pub(crate) fn across<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -205,7 +184,7 @@ pub(crate) fn across<P: Pes>(
     q: &[f64],
     along: &[f64],
     size: Size,
-) -> Result<(f64, Vec<f64>, Vec<f64>), SiError> {
+) -> Result<(f64, Vec<f64>), SiError> {
     let mut walker = walker(pes, system, motion, size);
     let mut taken = walker.rigid(q)?;
     let mut own = along.to_vec();
@@ -222,7 +201,7 @@ pub(crate) fn across<P: Pes>(
     let found: Vec<f64> = (values[taken.len()..].iter())
         .map(|value| value.max(0.0).sqrt())
         .collect();
-    Ok((0.5 * found.iter().sum::<f64>(), found, hessian))
+    Ok((0.5 * found.iter().sum::<f64>(), found))
 }
 
 /// The minimum next to `q` and its energy, from the Hessian of the saddle.

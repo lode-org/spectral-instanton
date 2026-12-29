@@ -14,7 +14,6 @@
 
 use super::OwnOrbit;
 use crate::error::SiError;
-use crate::outer_path::cut::Cut;
 use crate::spectral::PI;
 
 /// Points between two stations of a path.
@@ -25,8 +24,8 @@ const LEVELS: usize = 3000;
 /// Largest part of the bar for the mean over the levels: what single levels do
 /// against their mean was at most a tenth where it was measured.
 const SINGLE_LEVELS: f64 = 0.1;
-/// Relative error of the action of a hill where no shorter path than the floor of the
-/// valley was looked for.
+/// Relative error of the action of a hill. The true path is a little shorter than
+/// the floor of the valley.
 const SHORTER: f64 = 0.02;
 
 /// The energy along a path, without the modes across it.
@@ -64,7 +63,7 @@ pub(crate) enum Across {
 }
 
 impl Across {
-    pub fn at(&self, s: f64) -> f64 {
+    fn at(&self, s: f64) -> f64 {
         match self {
             Self::Constant(value) => *value,
             Self::Along(three, curved) => {
@@ -174,19 +173,6 @@ impl Profile {
         (-2.0 * slopes / (left + right)).max(0.0).sqrt()
     }
 
-    /// Distances where the hill has the energy `energy` with the zero-point energy
-    /// across, inside and outside. `None` above its top.
-    pub fn crossed(&self, hill: &Hill, across: &Across, energy: f64) -> Option<[f64; 2]> {
-        let below = |i: &usize| self.v[*i] + across.at(self.s[*i]) <= energy;
-        let top = self.s.partition_point(|s| *s < hill.s);
-        if below(&top) {
-            return None;
-        }
-        let inner = (hill.from..top).rev().find(below).unwrap_or(hill.from);
-        let outer = (top..=hill.to).find(below).unwrap_or(hill.to);
-        Some([self.s[inner], self.s[outer]])
-    }
-
     /// Distances where the hill has the energy `energy`, inside and outside.
     pub fn flanks(&self, hill: &Hill, energy: f64) -> [f64; 2] {
         let energy = energy.max(hill.base);
@@ -234,71 +220,7 @@ impl Profile {
 #[derive(Clone, Debug)]
 pub(crate) struct Behind<'a> {
     pub profile: &'a Profile,
-    pub hills: Vec<Passage<'a>>,
-}
-
-/// A hill, the zero-point energy across it, and the shorter paths over it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Passage<'a> {
-    pub hill: Hill,
-    pub across: Across,
-    pub cuts: &'a [Cut],
-    /// Action that a path relaxed at the energy of the row would still take off.
-    pub apart: f64,
-}
-
-/// The action of a hill at any energy: the smallest one of all paths that are known.
-struct Shortest<'a> {
-    profile: &'a Profile,
-    passage: Passage<'a>,
-    /// Action on the floor at the energy of each cut.
-    floors: Vec<f64>,
-}
-
-impl<'a> Shortest<'a> {
-    fn new(profile: &'a Profile, passage: Passage<'a>) -> Self {
-        let floor = |cut: &Cut| profile.action(&passage.hill, &passage.across, cut.energy);
-        Self {
-            profile,
-            passage,
-            floors: passage.cuts.iter().map(floor).collect(),
-        }
-    }
-
-    /// The action and what is not certain of it.
-    fn at(&self, energy: f64) -> [f64; 2] {
-        let Passage {
-            hill,
-            across,
-            cuts,
-            apart,
-        } = &self.passage;
-        let floor = self.profile.action(hill, across, energy);
-        let mut best = [
-            floor,
-            if cuts.is_empty() {
-                SHORTER * floor
-            } else {
-                f64::INFINITY
-            },
-        ];
-        if floor <= 0.0 {
-            return [floor, 0.0];
-        }
-        for (cut, of_floor) in cuts.iter().zip(&self.floors) {
-            let [action, unsure] = cut.action(|s| across.at(s), energy.max(cut.energy));
-            // Below its energy it ends on the floor, which goes on there.
-            let action = if energy < cut.energy {
-                floor - (of_floor - action)
-            } else {
-                action
-            };
-            if action < best[0] || best[1].is_infinite() {
-                best = [action.min(floor), unsure + apart];
-            }
-        }
-        best
-    }
+    pub hills: Vec<(Hill, Across)>,
 }
 
 /// What the loss of one rate rests on.
@@ -405,25 +327,21 @@ fn ln_sum(a: f64, b: f64) -> f64 {
     a.max(b) + (-(a - b).abs()).exp().ln_1p()
 }
 
-/// `change` acts on the action of each hill and what is not certain of it.
+/// `change` acts on the action of each hill.
 fn mean(
     barrier: &Barrier,
     behind: &[Behind<'_>],
     terms: Terms,
-    change: impl Fn([f64; 2]) -> f64,
+    change: impl Fn(f64) -> f64,
 ) -> Result<(f64, [f64; 2]), SiError> {
     let beta = terms.ratio * terms.beta_c;
-    let hills: Vec<Shortest<'_>> = (behind.iter())
-        .flat_map(|side| {
-            side.hills
-                .iter()
-                .map(|hill| Shortest::new(side.profile, *hill))
-        })
-        .collect();
-    let highest = (hills.iter())
-        .map(|Shortest { passage, .. }| {
-            passage.hill.energy + passage.across.at(passage.hill.s) - terms.top
-        })
+    let hills = || {
+        behind
+            .iter()
+            .flat_map(|side| side.hills.iter().map(move |hill| (side, hill)))
+    };
+    let highest = hills()
+        .map(|(_, (hill, across))| hill.energy + across.at(hill.s) - terms.top)
         .fold(0.0_f64, f64::max);
     let first = -highest - 14.0 / beta;
     let mut last = barrier.deepest();
@@ -439,8 +357,9 @@ fn mean(
         let own = barrier.at(depth);
         let mut closed = ln_one_plus(own);
         into.push(beta * depth - closed);
-        for hill in &hills {
-            closed = ln_sum(closed, change(hill.at(terms.top - depth)));
+        for (side, (hill, across)) in hills() {
+            let action = side.profile.action(hill, across, terms.top - depth);
+            closed = ln_sum(closed, change(action));
         }
         over.push(beta * depth - closed);
         depths.push(depth);
@@ -469,25 +388,14 @@ fn mean(
     }
 }
 
-fn known([action, _]: [f64; 2]) -> f64 {
-    action
-}
-
-/// The action of a hill with the zero-point energy across, on the shortest known path.
-pub(crate) fn action(profile: &Profile, passage: Passage<'_>, energy: f64) -> f64 {
-    Shortest::new(profile, passage).at(energy)[0]
-}
-
-/// The loss without its bar, and the mean energy below the top of the saddle of what
-/// passes all barriers.
+/// The loss without its bar.
 pub(crate) fn rough_loss(
     orbit: &OwnOrbit,
     behind: &[Behind<'_>],
     terms: Terms,
-) -> Result<[f64; 2], SiError> {
+) -> Result<f64, SiError> {
     let barrier = Barrier::of(orbit, terms.ratio, terms.beta_c, false);
-    let (loss, [depth, _]) = mean(&barrier, behind, terms, known)?;
-    Ok([loss, depth])
+    Ok(mean(&barrier, behind, terms, |action| action)?.0)
 }
 
 /// The loss with its bar. `thermal` is what the heat of the modes across does to
@@ -500,34 +408,34 @@ pub(crate) fn loss(
 ) -> Result<Loss, SiError> {
     let barrier = Barrier::of(orbit, terms.ratio, terms.beta_c, false);
     let steady = Barrier::of(orbit, terms.ratio, terms.beta_c, true);
-    let (value, [depth, spread]) = mean(&barrier, behind, terms, known)?;
+    let (value, [depth, spread]) = mean(&barrier, behind, terms, |action| action)?;
     let against = |found: Result<(f64, [f64; 2]), SiError>| -> Result<f64, SiError> {
         Ok((found?.0 - value).abs())
     };
-    let moved = |by: f64| move |[action, unsure]: [f64; 2]| action + by * unsure;
+    let scaled = |by: f64| move |action: f64| if action > 0.0 { by * action } else { action };
     let straight: Vec<Behind<'_>> = (behind.iter())
         .map(|side| Behind {
             profile: side.profile,
             hills: (side.hills.iter())
-                .map(|passage| {
-                    let across = match passage.across {
-                        Across::Along(three, _) => Across::Along(three, false),
-                        constant => constant,
+                .map(|(hill, across)| {
+                    let across = match across {
+                        Across::Along(three, _) => Across::Along(*three, false),
+                        constant => *constant,
                     };
-                    Passage { across, ..*passage }
+                    (*hill, across)
                 })
                 .collect(),
         })
         .collect();
-    let shape = against(mean(&barrier, behind, terms, moved(-1.0)))?.max(against(mean(
+    let shape = against(mean(&barrier, behind, terms, scaled(1.0 - SHORTER)))?.max(against(mean(
         &barrier,
         behind,
         terms,
-        moved(1.0),
+        scaled(1.0 + SHORTER),
     ))?);
     let mut levels = value.min(SINGLE_LEVELS);
     for side in behind {
-        for Passage { hill, .. } in &side.hills {
+        for (hill, _) in &side.hills {
             let period = side.profile.period(hill, terms.top - depth);
             // Levels lie `2π/T` apart, and a mean over fewer of them is no mean.
             let covered = spread * period / (2.0 * PI);
@@ -539,9 +447,9 @@ pub(crate) fn loss(
         bar: LossBar {
             levels,
             shape,
-            zero_point: against(mean(&barrier, &straight, terms, known))?
-                + against(mean(&barrier, behind, terms, |hill| known(hill) - thermal))?,
-            barrier: against(mean(&steady, behind, terms, known))?,
+            zero_point: against(mean(&barrier, &straight, terms, |action| action))?
+                + against(mean(&barrier, behind, terms, |action| action - thermal))?,
+            barrier: against(mean(&steady, behind, terms, |action| action))?,
         },
         depth,
     })

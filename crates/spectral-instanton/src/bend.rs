@@ -986,7 +986,10 @@ impl<'p, P: Pes> Ring<'p, P> {
         rigid: &[f64],
     ) -> Result<(f64, Vec<f64>), SiError> {
         let blocks = self.blocks(y)?;
-        bend_of(&self.sector(&blocks, -1.0, rigid, rigid.len() / y.len()))
+        bend_of(
+            &self.sector(&blocks, -1.0, rigid, rigid.len() / y.len()),
+            &self.root,
+        )
     }
 
     /// The ring `y` before the last step of its search, where noise ended it, and
@@ -1254,8 +1257,8 @@ impl<'p, P: Pes> Ring<'p, P> {
 /// The lowest pair is the bend on both sides of the split. Pairs of one
 /// symmetry repel each other on cooling, so the pair that falls through zero
 /// stays the lowest one. The pair nearest zero can be another once the bend is
-/// well below zero.
-pub(crate) fn bend_of(sector: &Sector) -> Result<(f64, Vec<f64>), SiError> {
+/// well below zero. `root` has the square roots of the masses.
+pub(crate) fn bend_of(sector: &Sector, root: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
     let factor = sector.factor()?;
     // One negative mode is the unstable motion of the orbit. More of them hold
     // a pair, which a narrow block can miss.
@@ -1265,12 +1268,15 @@ pub(crate) fn bend_of(sector: &Sector) -> Result<(f64, Vec<f64>), SiError> {
             break;
         }
         let (values, block) = nearest_zero(sector, &factor, width)?;
-        if let Some(pair) = lowest_pair(&values).filter(|&i| !split || values[i] < 0.0) {
-            let plane = block
+        let plane = |pair: usize| -> Vec<f64> {
+            block
                 .chunks_exact(width)
                 .flat_map(|row| [row[pair], row[pair + 1]])
-                .collect();
-            return Ok((0.5 * (values[pair] + values[pair + 1]), plane));
+                .collect()
+        };
+        let pair = (0..width).find(|&i| is_pair(&values, i) && !is_translation(&plane(i), root));
+        if let Some(pair) = pair.filter(|&i| !split || values[i] < 0.0) {
+            return Ok((0.5 * (values[pair] + values[pair + 1]), plane(pair)));
         }
     }
     Err(SiError::runtime(
@@ -1324,9 +1330,24 @@ pub(crate) fn softest(sector: &Sector, factor: &Factor) -> Result<(Vec<f64>, Vec
     nearest_zero(sector, factor, width)
 }
 
-/// First of the two lowest equal values in an ascending list.
-fn lowest_pair(values: &[f64]) -> Option<usize> {
-    (0..values.len()).find(|&i| is_pair(values, i))
+/// Whether the beads of a molecule only move as a whole in the two columns of `plane`.
+///
+/// The three directions of that motion have equal eigenvalues. Where the third one has
+/// not converged, as it may at the edge of a block, the other two look like a pair. A
+/// translation is coupled to no other motion, so the share of it is zero or one.
+fn is_translation(plane: &[f64], root: &[f64]) -> bool {
+    let mass: f64 = root.iter().step_by(3).map(|r| r * r).sum();
+    let mut share = 0.0;
+    for bead in plane.chunks_exact(2 * root.len()) {
+        for (axis, column) in (0..3).flat_map(|axis| [(axis, 0), (axis, 1)]) {
+            let along: f64 = (axis..root.len())
+                .step_by(3)
+                .map(|a| root[a] * bead[2 * a + column])
+                .sum();
+            share += along * along / mass;
+        }
+    }
+    share > 1.0
 }
 
 /// Whether the ascending `values` at `i` and `i + 1` are a degenerate pair.
@@ -3352,7 +3373,8 @@ mod tests {
 
     /// Row numbers that hold the plane, and its eigenvalue.
     fn bend_rows(values: &[f64]) -> Result<(f64, Vec<usize>), SiError> {
-        let (value, plane) = bend_of(&uncoupled(values))?;
+        // Without masses there is no translation.
+        let (value, plane) = bend_of(&uncoupled(values), &[0.0])?;
         let rows = plane
             .chunks_exact(2)
             .enumerate()
@@ -3360,6 +3382,43 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         Ok((value, rows))
+    }
+
+    #[test]
+    fn two_translations_beside_a_third_that_has_not_converged_are_no_bend() {
+        let d = 15;
+        let root: Vec<f64> = (0..d).map(|a| 1.0 + (a / 3) as f64).collect();
+        let mut columns = vec![0.0; d * d];
+        for a in 0..d {
+            columns[a * d + a % 3] = root[a];
+            if a >= 3 {
+                columns[a * d + a] = 1.0;
+            }
+        }
+        let modes = orthonormal(&columns, d).expect("modes");
+        let bend = |bend: [f64; 2]| {
+            let mut values: Vec<f64> = (0..d).map(|i| 12.0 + i as f64).collect();
+            values[..6].copy_from_slice(&[3.0, 3.0, 3.3, bend[0], bend[1], -1.0]);
+            let scaled: Vec<f64> = (modes.iter().enumerate())
+                .map(|(at, v)| v * values[at % d])
+                .collect();
+            let block: Vec<f64> = (0..d * d)
+                .map(|at| dot(&scaled[at / d * d..][..d], &modes[at % d * d..][..d]))
+                .collect();
+            let sector = Sector {
+                m: 1,
+                d,
+                diag: vec![block],
+                off: Vec::new(),
+                border: Vec::new(),
+                k: 0,
+            };
+            bend_of(&sector, &root)
+        };
+        let (value, _) = bend([5.0, 5.0]).expect("the bend above them");
+        assert!((value - 5.0).abs() < 1.0e-6, "{value}");
+        let refusal = bend([5.0, 5.4]).expect_err("no pair").to_string();
+        assert!(refusal.contains("no doubly degenerate"), "{refusal}");
     }
 
     #[test]

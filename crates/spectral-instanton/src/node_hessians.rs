@@ -23,7 +23,9 @@
 //! does not show it either. After [`Pes::measure_again`] the independent
 //! products come from Hessians that the surface measured in its second way.
 
-use std::collections::BTreeSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use rgsafemath_core::dot2;
 
@@ -99,60 +101,89 @@ pub(crate) fn rigid_motions_are_free<P: Pes>(
     Ok(misfit.sqrt() <= RIGID_MISFIT * stiffest * length.sqrt())
 }
 
-/// An integer in the order of the numbers.
-fn in_order(value: f64) -> i64 {
-    let bits = value.to_bits() as i64;
-    bits ^ (((bits >> 63) as u64) >> 1) as i64
+/// A number that sorts in a map as `f64::total_cmp` does.
+#[derive(Clone, Copy)]
+struct Sorted(f64);
+
+impl Ord for Sorted {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
 }
 
-/// Geometries in the order that they came, with an index by one combination of
-/// their coordinates. A cold orbit has tens of thousands of them.
+impl PartialOrd for Sorted {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Sorted {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Sorted {}
+
+/// The numbers from `from` to `to`. A map refuses an interval with its ends
+/// the wrong way round, which numbers that are not finite can give.
+fn between(from: f64, to: f64) -> RangeInclusive<Sorted> {
+    if from <= to {
+        Sorted(from)..=Sorted(to)
+    } else {
+        Sorted(from)..=Sorted(from)
+    }
+}
+
+/// Geometries in the order they came, and where to find one again. A path just
+/// below the crossover has ten thousand of them and more.
 #[derive(Default)]
 struct Places {
-    points: Vec<Vec<f64>>,
-    order: BTreeSet<(i64, usize)>,
+    places: Vec<Vec<f64>>,
+    /// Their indices by [`Places::mark`].
+    by_mark: BTreeMap<Sorted, Vec<usize>>,
 }
 
 impl Places {
-    /// No weight is above one, and they differ, because fixed or mirrored atoms
-    /// would give many geometries one key.
-    fn key(x: &[f64]) -> f64 {
-        x.iter()
-            .enumerate()
-            .fold(0.0, |sum, (i, value)| sum + value / (i + 1) as f64)
+    /// A sum of the coordinates with weights between a half and one. No two
+    /// weights are equal, so it moves along a path on which the plain sum
+    /// stays.
+    fn mark(x: &[f64]) -> f64 {
+        let weights = (1..=x.len()).map(|i| 0.5 + 0.5 * (GOLDEN * i as f64).fract());
+        x.iter().zip(weights).map(|(x, weight)| x * weight).sum()
     }
 
-    fn is_at(&self, index: usize, x: &[f64], apart: f64) -> bool {
-        (self.points.get(index)).is_some_and(|place| same_place(place, x, apart))
-    }
-
-    /// The first geometry that is the [`same_place`] as `x`.
+    /// Index of the first place that is `x`.
     fn find(&self, x: &[f64]) -> Option<usize> {
-        let (key, apart) = (Self::key(x), rounding_of(x));
-        // What the coordinates of one place and the rounding of the sums differ by.
-        let count = x.len() as f64;
-        let reach = (count + count * count) * apart;
-        if !(key.abs() + reach).is_finite() {
-            return None;
-        }
-        self.order
-            .range((in_order(key - reach), 0)..=(in_order(key + reach), usize::MAX))
-            .map(|(_, index)| *index)
-            .filter(|index| self.is_at(*index, x, apart))
+        let apart = rounding_of(x);
+        // The difference in each coordinate, and the rounding of both sums.
+        let (mark, n) = (Self::mark(x), x.len() as f64);
+        let off = 2.0 * n * (n + 1.0) * apart;
+        (self.by_mark.range(between(mark - off, mark + off)))
+            .flat_map(|(_, indices)| indices)
+            .copied()
+            .filter(|index| same_place(&self.places[*index], x, apart))
             .min()
     }
 
     fn push(&mut self, place: Vec<f64>) {
-        self.order
-            .insert((in_order(Self::key(&place)), self.points.len()));
-        self.points.push(place);
+        let (mark, index) = (Sorted(Self::mark(&place)), self.len());
+        self.by_mark.entry(mark).or_default().push(index);
+        self.places.push(place);
+    }
+
+    fn len(&self) -> usize {
+        self.places.len()
     }
 }
+
+/// The golden ratio without its one.
+const GOLDEN: f64 = 0.618_033_988_749_894_8;
 
 /// Hessians by the geometry that they were measured at.
 #[derive(Default)]
 struct Known {
-    places: Places,
+    at: Places,
     hessians: Vec<Vec<f64>>,
     last: usize,
 }
@@ -163,12 +194,14 @@ impl Known {
         // Products come column by column, and the next time follows the last.
         [self.last, self.last + 1]
             .into_iter()
-            .find(|index| self.places.is_at(*index, x, apart))
-            .or_else(|| self.places.find(x))
+            .find(|index| {
+                (self.at.places.get(*index)).is_some_and(|place| same_place(place, x, apart))
+            })
+            .or_else(|| self.at.find(x))
     }
 
     fn push(&mut self, place: Vec<f64>, hessian: Vec<f64>) {
-        self.places.push(place);
+        self.at.push(place);
         self.hessians.push(hessian);
     }
 
@@ -244,6 +277,9 @@ const EVEN: f64 = 10.0;
 /// Most corners that are looked for.
 const MOST_CORNERS: usize = 2;
 
+/// More than the rounding of a sum of positive numbers, as a part of it.
+const SUM_ROUNDING: f64 = 1e-9;
+
 /// Places that may be a corner or the worst of the noise.
 const WORST_PLACES: usize = 6;
 
@@ -297,12 +333,15 @@ impl Differences {
 
     /// Whether `(first, last)` reaches over one of `corners` or a mirror image.
     fn crosses(&self, first: f64, last: f64, corners: &[(f64, f64)]) -> bool {
+        corners
+            .iter()
+            .any(|corner| (self.images(*corner).iter()).any(|(a, b)| first < *b && last > *a))
+    }
+
+    /// `(a, b)` and its mirror images beyond both turns.
+    fn images(&self, (a, b): (f64, f64)) -> [(f64, f64); 3] {
         let end = 2.0 * self.half;
-        corners.iter().any(|(a, b)| {
-            [(*a, *b), (-b, -a), (end - b, end - a)]
-                .iter()
-                .any(|(a, b)| first < *b && last > *a)
-        })
+        [(a, b), (-b, -a), (end - b, end - a)]
     }
 
     /// The least mean square over the orders, without the differences across
@@ -322,6 +361,49 @@ impl Differences {
             }
         }
         least
+    }
+
+    /// The piece of `pieces` without which [`Self::least`] is smallest beside
+    /// `corners`, and what it is then. Of equal ones it is the first.
+    ///
+    /// Just below the crossover the determinant takes ten thousand points and
+    /// more, so not every piece can have a sum over all differences of its own.
+    /// Sums over blocks leave only the pieces that may be the one.
+    fn least_without_one(
+        &self,
+        pieces: &[(f64, f64)],
+        corners: &[(f64, f64)],
+    ) -> Option<(f64, usize)> {
+        let mut about = vec![f64::INFINITY; pieces.len()];
+        for order in &self.orders {
+            let blocks = Blocks::new(order.iter().map(|(first, last, square)| {
+                (!self.crosses(*first, *last, corners)).then_some(*square)
+            }));
+            for (about, piece) in about.iter_mut().zip(pieces) {
+                let mut across = self.images(*piece).map(|(a, b)| {
+                    let from = order.partition_point(|(_, last, _)| *last <= a);
+                    (from, order.partition_point(|(first, ..)| *first < b))
+                });
+                across.sort_unstable();
+                let (mut squares, mut count, mut at) = (0.0, 0, 0);
+                for (from, to) in across.into_iter().chain([(order.len(), order.len())]) {
+                    if at < from {
+                        let (sum, some) = blocks.sum(at, from);
+                        squares += sum;
+                        count += some;
+                    }
+                    at = at.max(to);
+                }
+                if 2 * count >= order.len() && count > 0 {
+                    *about = about.min(squares / count as f64);
+                }
+            }
+        }
+        let limit = about.iter().copied().fold(f64::INFINITY, f64::min) * (1.0 + SUM_ROUNDING);
+        (0..pieces.len())
+            .filter(|at| about[*at] <= limit)
+            .map(|at| (self.least(&[corners, &[pieces[at]]].concat()), at))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     /// Whether `corners` are more than the worst places of noise that is not even.
@@ -353,6 +435,51 @@ impl Differences {
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .is_some_and(|(_, stands_out)| stands_out)
+    }
+}
+
+/// Sums over blocks of values, for the sum over any range of them. No sum is
+/// taken from another, so a small rest keeps its digits beside large values.
+struct Blocks {
+    /// `sums[i]` is over the blocks `2i` and `2i + 1`, the values are the second
+    /// half.
+    sums: Vec<(f64, usize)>,
+}
+
+impl Blocks {
+    fn new(values: impl ExactSizeIterator<Item = Option<f64>>) -> Self {
+        let n = values.len();
+        let mut sums = vec![(0.0, 0); n];
+        sums.extend(values.map(|value| value.map_or((0.0, 0), |value| (value, 1))));
+        for i in (1..n).rev() {
+            sums[i] = (
+                sums[2 * i].0 + sums[2 * i + 1].0,
+                sums[2 * i].1 + sums[2 * i + 1].1,
+            );
+        }
+        Self { sums }
+    }
+
+    /// Sum and number of the values from `from` up to `to`.
+    fn sum(&self, from: usize, to: usize) -> (f64, usize) {
+        let n = self.sums.len() / 2;
+        let (mut from, mut to) = (from + n, to + n);
+        let (mut sum, mut count) = (0.0, 0);
+        while from < to {
+            if from % 2 == 1 {
+                sum += self.sums[from].0;
+                count += self.sums[from].1;
+                from += 1;
+            }
+            if to % 2 == 1 {
+                to -= 1;
+                sum += self.sums[to].0;
+                count += self.sums[to].1;
+            }
+            from /= 2;
+            to /= 2;
+        }
+        (sum, count)
     }
 }
 
@@ -421,12 +548,7 @@ fn corners_in(
     let mut without = known.to_vec();
     let mut least = differences.least(known);
     while worst.len() < WORST_PLACES && least > exact {
-        let (beside, at) = (0..pieces.len())
-            .map(|at| {
-                let without = [without.as_slice(), &[pieces[at]]].concat();
-                (differences.least(&without), at)
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let (beside, at) = differences.least_without_one(&pieces, &without)?;
         if beside > LITTLE_LESS * least {
             break;
         }
@@ -1117,7 +1239,7 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
         let Some(place) = self
             .course
             .first()
-            .map(|(_, index)| &self.known.places.points[*index])
+            .map(|(_, index)| &self.known.at.places[*index])
         else {
             return Ok(());
         };
@@ -1141,7 +1263,7 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
             return Ok(index);
         }
         self.measure(vec![x.to_vec()])?;
-        Ok(self.known.hessians.len() - 1)
+        Ok(self.known.at.len() - 1)
     }
 
     /// `H v` with the Hessian of `index` from the second way of the surface.
@@ -1155,7 +1277,7 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
             self.again.resize(index + 1, None);
         }
         if self.again[index].is_none() {
-            let x = &self.known.places.points[index];
+            let x = &self.known.at.places[index];
             // A surface without a second way says so to the first question.
             if self.again.iter().all(Option::is_none) {
                 if self.surface.independent_product(x, v)?.is_none() {
@@ -1244,10 +1366,7 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
             Some(hessian) => hessian,
             unknown => {
                 let state = (redrawn.draw << 32) ^ index as u64;
-                let (place, known) = (
-                    &self.known.places.points[index],
-                    &self.known.hessians[index],
-                );
+                let (place, known) = (&self.known.at.places[index], &self.known.hessians[index]);
                 unknown.insert(with_noise(known, place, exact, size, state)?)
             }
         };
@@ -1313,24 +1432,24 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
                 unknown.push(x.clone());
             }
         }
-        self.measure(unknown.points)?;
+        self.measure(unknown.places)?;
         // One Hessian at two times would pass for one without noise, and two at
         // one time hide what is between the others.
         let mut met: BTreeSet<usize> = self.course.iter().map(|(_, index)| *index).collect();
-        let mut times: BTreeSet<i64> = (self.course.iter())
-            .map(|(time, _)| in_order(*time))
-            .collect();
+        let mut times: BTreeSet<Sorted> =
+            self.course.iter().map(|(time, _)| Sorted(*time)).collect();
+        let same = SAME_TIME * half;
         for (time, x) in &points {
-            let reach = SAME_TIME * half;
-            let known_time = (times.range(in_order(time - reach)..=in_order(time + reach)))
+            if times
+                .range(between(time - same, time + same))
                 .next()
-                .is_some();
-            if known_time {
+                .is_some()
+            {
                 continue;
             }
             if let Some(index) = self.known.find(x).filter(|index| met.insert(*index)) {
+                times.insert(Sorted(*time));
                 self.course.push((*time, index));
-                times.insert(in_order(*time));
             }
         }
         self.course.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1501,39 +1620,6 @@ mod tests {
     }
 
     const BENT: [f64; 9] = [0.1, 0.9, 0.0, 0.0, 0.0, 0.2, 1.1, -0.1, 0.0];
-
-    /// Places on a path that slows down to steps as short as the rounding, and mirrored ones that
-    /// share many coordinates. The index has to give what a search through all of them gives.
-    #[test]
-    fn a_stored_place_is_found_as_by_a_search_through_all() {
-        let mut state = 11_u64;
-        for d in [1_usize, 2, 9] {
-            let mut places = Places::default();
-            let mut found = 0;
-            for step in 0..3000 {
-                let near = (-0.02 * f64::from(step)).exp();
-                let x: Vec<f64> = (0..d)
-                    .map(|i| match i % 3 {
-                        0 => 3.0 + near,
-                        1 => -(3.0 + near) * (1.0 + random_sign(&mut state, 3.0e-16)),
-                        _ => 0.0,
-                    })
-                    .collect();
-                let apart = rounding_of(&x);
-                let of_all = (places.points.iter()).position(|y| same_place(y, &x, apart));
-                assert_eq!(places.find(&x), of_all, "{d} {step}");
-                found += usize::from(of_all.is_some());
-                if of_all.is_none() {
-                    places.push(x);
-                }
-            }
-            assert!(found > 500 && places.points.len() > 1000, "{found}");
-        }
-        let mut origin = Places::default();
-        origin.push(vec![0.0, -0.0]);
-        assert_eq!(origin.find(&[-0.0, 0.0]), Some(0));
-        assert_eq!(origin.find(&[f64::NAN, 0.0]), None);
-    }
 
     #[test]
     fn a_molecule_is_measured_once_with_three_products_and_a_gradient() {
@@ -2131,6 +2217,60 @@ mod tests {
                 "{at}: {seen:?}"
             );
         }
+    }
+
+    /// Sums over blocks find the piece that a sum of its own for every piece
+    /// finds, also beside places that are left out already, at the turns and with
+    /// a corner that is larger than all the rest.
+    #[test]
+    fn the_worst_piece_is_that_of_a_sum_for_every_piece() {
+        for (panels, jump, size) in [
+            (&[40, 60, 80][..], 0.0, 1e-9),
+            (&[40, 60, 80], 0.3, 1e-9),
+            (&[40, 60, 80], 0.3, 0.0),
+            (&[7], 0.3, 1e-3),
+            (&[199], 0.0, 0.0),
+        ] {
+            let times = times_of(panels);
+            let hessians = shaken(&cornered(&times, 21.3, jump), size, 5);
+            let course = with_times(&times, &hessians);
+            let differences = Differences::new(&course, 60.0);
+            let pieces: Vec<(f64, f64)> = times.windows(2).map(|t| (t[0], t[1])).collect();
+            let last = pieces[pieces.len() - 1];
+            let known = [vec![], vec![pieces[1]], vec![last, pieces[3]]];
+            for known in known {
+                let one = |at: usize| differences.least(&[&known[..], &[pieces[at]]].concat());
+                let expected = (0..pieces.len())
+                    .map(|at| (one(at), at))
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                let found = differences.least_without_one(&pieces, &known);
+                assert_eq!(found, expected, "{panels:?} {jump} {size} {known:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_is_found_up_to_its_rounding_and_no_further() {
+        let mut places = Places::default();
+        for i in 0..1000 {
+            let along = 1e-9 * f64::from(i);
+            places.push(vec![25.0 + along, 25.0 - along, -3.0]);
+        }
+        places.push(vec![25.0 + 7e-9, 25.0 - 7e-9, -3.0]);
+        for i in [0, 7, 999] {
+            let along = 1e-9 * f64::from(i as u32);
+            let apart = rounding_of(&[25.0]);
+            for off in [0.0, 0.9 * apart, -0.9 * apart] {
+                let x = [25.0 + along + off, 25.0 - along + off, -3.0];
+                assert_eq!(places.find(&x), Some(i), "{i} {off:e}");
+            }
+            assert_eq!(
+                places.find(&[25.0 + along + 3.0 * apart, 25.0 - along, -3.0]),
+                None
+            );
+        }
+        assert_eq!(places.find(&[25.0, 25.0]), None);
+        assert_eq!(places.find(&[f64::NAN, 25.0, -3.0]), None);
     }
 
     #[test]

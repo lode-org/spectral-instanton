@@ -99,7 +99,8 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   Far below it is `ln_kappa`, the plain rate of the single orbit.
 - `status` is `ok`, `noise-limited`, `bend-unfinished` or `refused`. A `noise-limited` row has
   a rate, but the forces are too noisy for the `certified` that was asked
-  for: it has the rate of `"production"`. A `bend-unfinished` row has a rate
+  for, or products from their differences are not exact enough: it has the
+  rate of `"production"`. A `bend-unfinished` row has a rate
   whose bar lacks what a soft mode does. A refused row has no rate; its
   `refusal` field says why. The program does not print a partial rate as a
   success.

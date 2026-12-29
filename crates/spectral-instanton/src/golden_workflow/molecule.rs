@@ -925,7 +925,8 @@ struct Total {
     noise: Option<f64>,
     /// One of them has no error because of the noise, or because it was not measured.
     unknown_error: bool,
-    /// The mean of [`Solved::least_error`].
+    /// The largest [`Solved::least_error`] of the channels. A mean would leave the row less than its
+    /// warning says.
     least_error: f64,
 }
 
@@ -2186,7 +2187,6 @@ impl Molecule {
                 let known = solved.error.zip(reach.error_of_the_rate());
                 solved.error = known.map(|(error, left_out)| error + left_out);
             }
-            solved.error = solved.error.map(|error| error.max(solved.least_error()));
         }
         let total = self.total(&solved);
         let classical = classical.map(|rates| {
@@ -2208,7 +2208,7 @@ impl Molecule {
         // The integral says how far an instanton can be off.
         let error = found.and_then(|total| match &unknown {
             Some(unsure) => Some(unsure.error(total.log).max(total.error.unwrap_or(0.0))),
-            None => total.error,
+            None => total.error.map(|error| error.max(total.least_error)),
         });
         let single = self.single(&solved);
         let rate = found.map(|total| exp_certified(total.log));
@@ -2986,7 +2986,7 @@ impl Molecule {
             time_factor: mean(&|solved| solved.log_time_factor.map(exp_certified)),
             noise: mean(&|solved| known(solved.noise)),
             unknown_error,
-            least_error: mean(&|solved| Some(solved.least_error())).unwrap_or(0.0),
+            least_error: (parts.iter()).fold(0.0, |most, (_, one)| one.least_error().max(most)),
         })
     }
 
@@ -7828,6 +7828,27 @@ mod tests {
         }
     }
 
+    /// The rate is the sum over two kinds of crossing, and one of them has the opposite orders.
+    #[test]
+    fn one_kind_of_crossing_in_opposite_orders_is_enough_for_the_least_error() {
+        let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let of = |channel: &Channel<'_>, opposite| {
+            Ok(Solved {
+                opposite,
+                ..solved_with_rate_one(channel, beta)
+            })
+        };
+        let orders = OppositeOrders {
+            minimum: -1e-4,
+            level: 1e-4,
+            error: CHOICE_OF_PATH,
+        };
+        let solved = Ok(vec![of(&channels[0], Some(orders)), of(&channels[1], None)]);
+        assert_eq!(molecule.total(&solved).unwrap().least_error, CHOICE_OF_PATH);
+    }
+
     /// The product of an engine rises along the paths of one crossing, and a rate that has no such
     /// path is refused.
     #[test]
@@ -8398,32 +8419,34 @@ mod tests {
         assert!(warning.contains("up to 3 times too large"), "{warning}");
     }
 
+    fn solved_with_rate_one(channel: &Channel<'_>, beta: f64) -> Solved {
+        let path = instanton(channel, beta, 1e-4).unwrap();
+        Solved {
+            log: 0.0,
+            error: None,
+            noise: None,
+            beta,
+            next_order: None,
+            remainder: 0.0,
+            certain: None,
+            widths: None,
+            log_time_factor: None,
+            passages: Passages::Averaged,
+            near_line: NearLine::default(),
+            check: channel.check(&path, beta, &mut Cost::default()),
+            excess: Excess::Small(0.0),
+            path,
+            opposite: None,
+        }
+    }
+
     /// The return is that of one kind of crossing, and the missing integral that of the other.
     #[test]
     fn a_missing_integral_has_a_warning_beside_another_channel_that_returns() {
         let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
         let beta = 1.0 / (KB_HARTREE * 600.0);
         let channels = molecule.channels(Rotation::Without).unwrap();
-        let solve = |channel: &Channel<'_>| {
-            let path = instanton(channel, beta, 1e-4).unwrap();
-            Ok(Solved {
-                log: 0.0,
-                error: None,
-                noise: None,
-                beta,
-                next_order: None,
-                remainder: 0.0,
-                certain: None,
-                widths: None,
-                log_time_factor: None,
-                passages: Passages::Averaged,
-                near_line: NearLine::default(),
-                check: channel.check(&path, beta, &mut Cost::default()),
-                excess: Excess::Small(0.0),
-                path,
-                opposite: None,
-            })
-        };
+        let solve = |channel| Ok(solved_with_rate_one(channel, beta));
         let mut solved: Vec<Result<Solved, NoResult>> = channels.iter().map(solve).collect();
         let quadratic = solved[1]
             .as_mut()

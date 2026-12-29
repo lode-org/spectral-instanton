@@ -28,6 +28,7 @@ mod line_paths;
 mod lowest_levels;
 mod molecule;
 mod near_line;
+mod on_line;
 mod noise;
 mod reach;
 mod real_time;
@@ -69,6 +70,7 @@ pub use molecule::{
     ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfaceFitRecord, SurfacesConfig,
 };
 pub use near_line::{AlmostStraight, NearLine};
+pub use on_line::{MovedOntoLine, OntoLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use real_time::TimeIntegralRecord;
@@ -882,20 +884,10 @@ fn instanton(
     beta: f64,
     coupling: f64,
 ) -> Result<LobattoGoldenRate, SiError> {
-    instanton_within(FINE_ENOUGH, model, beta, coupling)
-}
-
-/// The same with an error of at most `enough`, where a mesh allows it.
-fn instanton_within(
-    enough: f64,
-    model: &impl ThermalPaths,
-    beta: f64,
-    coupling: f64,
-) -> Result<LobattoGoldenRate, SiError> {
     let options = model.options(beta);
     on_a_fine_mesh(
         ElementLengths::of(&options),
-        enough,
+        FINE_ENOUGH,
         |elements, steps| {
             let options = LobattoGoldenOptions {
                 max_iterations: options.max_iterations.min(steps),

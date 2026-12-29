@@ -26,14 +26,14 @@ use crate::error::SiError;
 use crate::state_count::{Rotation, Rotor};
 use crate::units::KB_HARTREE;
 
-/// Quanta of the softest vibration in `k_B T` at the first temperature.
+/// Quanta of the softest vibration in `k_B T` at the temperature with the number zero.
 const FIRST_QUANTA: f64 = 3.0;
 /// Change of the energy of the level over `k_B T`, from one pair of temperatures to the next, below
 /// which only this level is left.
 const SETTLED: f64 = 3e-3;
 /// The same when the errors of the paths are larger.
 const SETTLED_AT_MOST: f64 = 3e-2;
-/// Coldest temperature, in steps from the first one.
+/// Number of the coldest temperature.
 const COLDEST: i32 = 12;
 /// Highest temperature of a path in kelvin.
 const HOTTEST: f64 = 3e4;
@@ -95,6 +95,8 @@ pub(super) struct ThermalNode {
 /// The thermal paths of one crossing at the temperatures that a separation needs.
 pub(super) struct ThermalNodes<'a> {
     first: f64,
+    /// Number of the temperature with which the search for the lowest level starts.
+    start: i32,
     solve: Box<dyn FnMut(f64) -> Result<ThermalNode, SiError> + 'a>,
     /// By the number of steps to colder temperatures.
     solved: BTreeMap<i32, Result<ThermalNode, String>>,
@@ -104,9 +106,19 @@ impl<'a> ThermalNodes<'a> {
     pub fn new(softest: f64, solve: impl FnMut(f64) -> Result<ThermalNode, SiError> + 'a) -> Self {
         Self {
             first: FIRST_QUANTA / softest,
+            start: 0,
             solve: Box::new(solve),
             solved: BTreeMap::new(),
         }
+    }
+
+    /// Starts the search where it would start for this `stiffer` vibration. The temperatures and the
+    /// coldest one stay those of the softest vibration, so the search still finds a level that
+    /// settles only there.
+    pub fn starting_from(mut self, stiffer: f64) -> Self {
+        let steps = ln_certified(stiffer * self.first / FIRST_QUANTA) / STEP;
+        self.start = -(steps.max(0.0).floor() as i32);
+        self
     }
 
     fn beta(&self, step: i32) -> f64 {
@@ -636,9 +648,13 @@ impl LowestLevels {
 /// temperatures where the mean energy no longer changes, and what is left of its change over
 /// `k_B T`.
 fn settled(nodes: &mut ThermalNodes<'_>) -> Result<(i32, f64, [ThermalNode; 2]), String> {
-    for step in 2..=COLDEST {
+    for step in nodes.start + 2..=COLDEST {
         let [a, b, c] = [step - 2, step - 1, step].map(|step| nodes.beta(step));
         let [hot, middle, cold] = [step - 2, step - 1, step].map(|step| nodes.at(step).cloned());
+        // The temperatures before number zero only save time.
+        if step < 2 && [&hot, &middle, &cold].iter().any(|node| node.is_err()) {
+            continue;
+        }
         let (hot, middle, cold) = (hot?, middle?, cold?);
         let nodes = [&hot, &middle, &cold];
         let whole_time = nodes.iter().all(|node| node.log_factor.is_some());
@@ -778,6 +794,38 @@ mod tests {
             assert_eq!(apart.too_close(kelvin(0.9)).is_some(), close);
             assert_eq!(apart.too_close(kelvin(1.1)), None);
         }
+    }
+
+    /// A soft vibration of the state in which the path does not rest is in no level.
+    #[test]
+    fn a_search_that_starts_hotter_finds_the_same_level_with_fewer_paths() {
+        let soft = 1e-3 * QUANTA[0];
+        let search = |stiffer: f64, log: &dyn Fn(f64) -> f64| {
+            let node = nodes(log);
+            let mut nodes = ThermalNodes {
+                first: FIRST_QUANTA / soft,
+                ..node
+            }
+            .starting_from(stiffer);
+            let levels = LowestLevels::separate(&mut nodes, Rotation::Without)
+                .unwrap()
+                .sharp(1.0);
+            let coldest = *nodes.solved.last_key_value().unwrap().0;
+            (levels[0].clone(), coldest, nodes.solved.len())
+        };
+        let (cold, last, all) = search(soft, &ladder);
+        let (hot, hotter, fewer) = search(QUANTA[0], &ladder);
+        assert_eq!((last, hotter), (2, -15));
+        assert!(fewer + 15 <= all, "{fewer} {all}");
+        assert!((hot.energy_kcal_mol - cold.energy_kcal_mol).abs() < 1e-3);
+        assert!((hot.weight_kcal_mol / cold.weight_kcal_mol - 1.0).abs() < 1e-2);
+
+        // The soft vibration separates the levels after all.
+        let soft_ladder = |beta: f64| ladder(beta) - (-(-beta * soft).exp()).ln_1p();
+        let from_soft = search(soft, &soft_ladder);
+        let from_stiff = search(QUANTA[0], &soft_ladder);
+        assert_eq!(from_soft.0.energy_kcal_mol, from_stiff.0.energy_kcal_mol);
+        assert_eq!(from_soft.0.weight_kcal_mol, from_stiff.0.weight_kcal_mol);
     }
 
     #[test]

@@ -424,8 +424,31 @@ V=\frac{\lambda q^2}{2}+\frac{V'''q^3}{6}
 \]
 
 \(J\) is the determinant of the inertia that is linear in \(q\), over its value at the
-saddle. The bend of a linear molecule is a pair and takes the integral over the plane,
-with \(J=1\).
+saddle.
+
+About an axis of three or more equal positions two bends have one curvature, and their
+directions are arbitrary. The program looks for axes of up to 12 positions. On a model with a threefold axis \(V''''-3\sum_l
+V_{qql}^2/\lambda_l\) of one direction was 8 or \(-16\), in units of
+\(\lambda^{3/2}\), depending on how the molecule was turned, because the other
+direction is among the modes \(l\). So \(s_1\) of a pair is the integral over the
+plane, and only the modes across it relax:
+
+\[
+V=\frac{\lambda r^2}{2}+\frac{c\,r^3\cos3\phi}{6}
++\frac{(q+p\cos4\phi)\,r^4}{24}
+\]
+
+with \(c\) only about an axis of three positions and \(p\) only about one of four. The
+bend of a linear molecule has neither, and \(J=1\). The path is symmetric about the axis,
+so \(t_k=0\) for both modes of a pair.
+
+The rotation of the molecule finds a pair, and the curvatures do not: noise splits a pair,
+and another mode can lie as close. The rotation takes a mode of a pair partly into the
+other one and a single mode to itself or its reverse. The Hessian of the modes that lie
+within 20 % of the next one is averaged over the rotation before that. An atom counts as turned
+into another one within 0.1 bohr, because noise moves the saddle too. A fixed frame, such
+as a surface site, has an axis that the atoms given to the program do not show, and its
+modes still count one by one.
 
 The second is the part of the path. A path \(a\cos\nu\tau\) along the unstable mode
 \(F\) has the action \(\beta v a^4/64\) of fourth order, and
@@ -441,9 +464,10 @@ A=\frac{4\beta_c\omega^4}{v}
 it is taken at the crossover.
 
 The bar gets \((|s_1|+|s_2|)\,x/\sinh x\) with \(x=\beta\sqrt\lambda/2\), summed over the
-modes with \(\lambda<\omega^2\). The last factor leaves out what a mode in its ground
+modes and the pairs with \(\lambda<\omega^2\). The last factor leaves out what a mode in its ground
 state has as zero-point energy. The value does not change. The derivatives take two
-forces for each of these modes and two along the path. Where a coupled path has
+forces for each of these modes and two along the path. A pair takes four, six about an
+axis of four positions, and two about one of more. Where a coupled path has
 \(v\le0\), the size does not exist and the rate has no bar.
 
 The frequency of the barrier changes along the mode as well. That is not in the bar,
@@ -652,10 +676,11 @@ of the harmonic value and the mean of the potential over all orientations, with 
 change between them. Where a mode falls below three quarters of its last frequency, its
 zero-point energy makes a well of its own. One curve has no coupling to the excited
 states of that mode, which weakens this well. The value leaves such a well out, and the
-bar has the changes with half of it and with all of it. The coupling also reflects a part
-of the wave into states of the mode that have no energy to leave. No single curve has
-that, so the bar has 0.4 more, a little above the largest loss in models with an exact
-rate.
+bar has the changes with half of it and with all of it. A mode that softens there is far
+from harmonic on the barrier too, and the integral over it takes only a part of that. The
+bar has 0.4 more for it, a little above the largest error in models with an exact rate.
+The error is as large in models where no reactant is slow, so the wave beside the barrier
+is not its reason.
 
 Two species meet with every angular momentum \(l\), and \(l(l+1)B\) with \(B=1/2I\)
 along the path is part of \(V\). The energy \(E\) of all of them starts at the level.

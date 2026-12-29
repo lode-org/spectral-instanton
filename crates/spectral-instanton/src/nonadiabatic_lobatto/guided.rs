@@ -18,7 +18,7 @@ use crate::pes::Pes;
 pub(crate) type Guide<'a> = dyn Fn(usize, f64) -> [Vec<f64>; 2] + 'a;
 
 /// `guide` in the basis of `mesh`, with the time `tau` on the reactant.
-fn guided_start(mesh: &PanelMesh, guide: &Guide<'_>, tau: f64) -> Vec<f64> {
+pub(super) fn guided_start(mesh: &PanelMesh, guide: &Guide<'_>, tau: f64) -> Vec<f64> {
     let d = mesh.layout.dim;
     let mut z = vec![0.0; mesh.layout.n_coord + 1];
     for alpha in 0..2 {

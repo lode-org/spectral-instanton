@@ -1041,7 +1041,7 @@ In a molecule with six vibrations whose reactant gets wider towards the crossing
 
 The fit was tested in a prototype of this code, with 50 random models of two and three coordinates at 200 to 1000 K. It changes $\ln k$ by at most 0.11 against the integral on the model's own surfaces, and its part of the bar holds this in all 720 rows. The median number of gradients after the Hessians is 4 to 7. One model with three coordinates takes 31, and 60 with noise of 3e-6 hartree/bohr in the forces.
 
-The prototype was also compared with exact rates of CF₂ and FNO on AM1 surfaces at 300, 500 and 1000 K, with the rates averaged over a time of 10 fs because both products hold the molecule. This is no promise of an accuracy. For FNO, which nothing in the method was set with, the bars hold the exact rates in all of nine runs, and at 300 and 500 K the rates are within 11 %. Near 1000 K they were 12 to 21 % too low.
+The prototype was also compared with exact rates of CF₂ and FNO on AM1 surfaces at 300, 500 and 1000 K, with the rates averaged over a time of 10 fs because both products hold the molecule. This is no promise of an accuracy. For FNO, which nothing in the method was set with, the bars hold the exact rates in all of nine runs, and at 300 and 500 K the rates are within 11 %. Near 1000 K they were 12 to 21 % too low. The command takes the forces of the engine as they are and is less accurate for FNO: its rates are 30, 21 and 12 % too low at 300, 500 and 1000 K. For CF₂ they are within 6 %. Its bars hold all six exact rates, and for FNO they are factors of 1.7 to 1.9.
 
 ** The exact rate
 With one coordinate, a reactant that is bound on both sides and a product that is open on one side the row has the exact rate

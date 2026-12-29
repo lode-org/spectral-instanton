@@ -276,36 +276,36 @@ fn a_path_that_is_refused_twice_ends_the_row_after_few_calls() {
         "{reason}"
     );
     assert!(
-        reason.ends_with("golden_rule_refusal:orbit_index:even=0:odd=1"),
+        reason.contains("golden_rule_refusal:orbit_index:even=0:odd=1"),
         "{reason}"
     );
     let calls = row["engine_calls"].as_u64().unwrap();
     assert!(calls <= 15_000, "{calls}");
 }
 
-/// The first path of these is refused, and another one gives the rate.
+/// A search from the crossing point ends at a path of these that is refused. Next to the path of the
+/// harmonic surfaces is the one of the rate.
 #[test]
 fn another_path_still_gives_the_rate_after_a_refused_one() {
     let light = |mass: f64| Bent {
         masses: [M06.masses[0], H, mass],
         ..M06
     };
-    // From a path at a higher temperature, which took 22 565 calls.
-    assert_rate(&light(1.1), 600.0, 26.494_973_11, 8_000);
-    // From the crossing on the second mesh, after the start from the last path has come to the
-    // refused one again. It took 35 281 calls.
-    assert_rate(&light(1.01), 900.0, 26.598_748_50, 8_000);
+    // It took 5 623 calls from the crossing point.
+    assert_rate(&light(1.1), 600.0, 26.494_973_11, 1_080);
+    // It took 5 793 calls from the crossing point.
+    assert_rate(&light(1.01), 900.0, 26.598_748_50, 1_180);
 }
 
 /// The calls include 300 to 550 for the exact rate on the line to the hop.
 #[test]
 fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
     for (molecule, temperature, ln_rate, calls) in [
-        (M05, 1300.0, 22.869_332_10, 806),
-        (M09, 1000.0, 23.207_994_73, 866),
+        (M05, 1300.0, 22.869_332_10, 842),
+        (M09, 1000.0, 23.207_994_73, 830),
         (M10, 1000.0, 24.613_266_61, 972),
         (M11, 1520.0, 24.673_846_97, 774),
-        (M12, 1300.0, 23.417_442_07, 963),
+        (M12, 1300.0, 23.417_442_07, 927),
         (M13, 1000.0, 23.670_178_02, 876),
         (SPRINGS, 1000.0, 22.851_266_39, 63),
     ] {

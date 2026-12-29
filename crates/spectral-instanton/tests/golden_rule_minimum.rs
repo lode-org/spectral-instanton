@@ -255,7 +255,8 @@ fn the_lowest_level_of_a_single_bond_has_most_of_the_thermal_rate() {
 }
 
 /// The error holds what the noise of the forces does, and without noise it is as narrow as
-/// that of the path.
+/// that of the path. The second energy is next to a zero of the rate, where the noise of the
+/// zero-point energy changes the rate most.
 #[test]
 fn the_error_holds_the_noise_of_the_forces() {
     for (kind, rows, log, error, noise, seeds) in [
@@ -269,10 +270,10 @@ fn the_error_holds_the_noise_of_the_forces() {
         ),
         (
             "energy",
-            "energies_kcal_mol = [5.0]",
+            "energies_kcal_mol = [10.0, 19.5]",
             "ln_cumulative_probability",
             "ln_error",
-            1e-6,
+            1e-4,
             12,
         ),
         // So much noise takes the wide range of temperatures, which the overlap does not need.
@@ -285,25 +286,32 @@ fn the_error_holds_the_noise_of_the_forces() {
             12,
         ),
     ] {
-        let row = |level: f64, seed: u64| {
+        let run = |level: f64, seed: u64| -> Vec<[f64; 3]> {
             let name = format!("noise-{kind}-{level:e}-{seed}");
             let engines = [(); 2].map(|()| format!("-1 {level} {seed}"));
             let report = run_engines(&name, 0.0, engines, rows).expect("a report");
-            let row = &report["results"][0];
-            [log, error, "noise_bar"].map(|field| number(row, field))
+            let rows = report["results"].as_array().expect("rows").iter();
+            rows.map(|row| [log, error, "noise_bar"].map(|field| number(row, field)))
+                .collect()
         };
-        let [exact, narrow, rounding] = row(0.0, 0);
-        assert!(rounding < 1e-2 * narrow, "{kind}: {rounding:e} {narrow:e}");
-        let found: Vec<[f64; 3]> = (1..=seeds).map(|seed| row(noise, seed)).collect();
-        for [log, error, bar] in &found {
-            assert!((log - exact).abs() <= *bar, "{kind}: {log} {bar:e}");
-            assert!(bar < error, "{kind}: {bar:e} {error:e}");
+        let still = run(0.0, 0);
+        let noisy: Vec<Vec<[f64; 3]>> = (1..=seeds).map(|seed| run(noise, seed)).collect();
+        for (k, [exact, narrow, rounding]) in still.into_iter().enumerate() {
+            assert!(
+                rounding < 1e-2 * narrow,
+                "{kind} {k}: {rounding:e} {narrow:e}"
+            );
+            let found: Vec<[f64; 3]> = noisy.iter().map(|rows| rows[k]).collect();
+            for [log, error, bar] in &found {
+                assert!((log - exact).abs() <= *bar, "{kind} {k}: {log} {bar:e}");
+                assert!(bar < error, "{kind} {k}: {bar:e} {error:e}");
+            }
+            let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {
+                (found.iter().map(|row| values(row).powi(2)).sum::<f64>() / seeds as f64).sqrt()
+            };
+            // The bar is three times the standard deviation.
+            let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
+            assert!((1.5..8.0).contains(&ratio), "{kind} {k}: {ratio}");
         }
-        let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {
-            (found.iter().map(|row| values(row).powi(2)).sum::<f64>() / seeds as f64).sqrt()
-        };
-        // The bar is three times the standard deviation.
-        let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
-        assert!((1.5..8.0).contains(&ratio), "{kind} {noise:e}: {ratio}");
     }
 }

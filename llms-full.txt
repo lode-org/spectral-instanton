@@ -3980,6 +3980,8 @@ Towards the crossover the integrated rate fails with the plain one that it is bu
 
 This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the same sum. The integral lets the path follow the mode and so has =uniform.zero_point_push= for it. That share is therefore taken off the uniform rate and added to the bar. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, and the =shift= of =bend_estimate= from the saddle takes the place of the bracket. The two approximations meet at the crossover to within 0.1 in the models that were tested. Where the plain rate does not follow the orbits farther below the crossover, the uniform one is kept and =warning= names the shift that it leaves out.
 
+Where the integral moves the rate by no more than that part of the bar, the rate stays as it is, and the =bar= grows by the size of the shift, as =reason= says. A uniform rate has what the soft modes do at the saddle in its bar already, so there only the rest is added.
+
 =from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below. =bend-integrated-from-reactant-level= is the same for the rate integrated over the bend.
 
 ** =warning=

@@ -91,8 +91,9 @@ pub(crate) const RIGID: usize = 6;
 /// turn until the bend is among them.
 const SOFT_BLOCKS: [usize; 3] = [6, 12, 24];
 const SOFT_SWEEPS: usize = 12;
-/// The same for all pairs that can be the bend.
-const PAIR_BLOCKS: [usize; 2] = [24, 48];
+/// The first block for all pairs that can be the bend. It is doubled until they are
+/// all in it.
+const PAIR_BLOCK: usize = 24;
 /// Two eigenvalues closer than this, relative to the gap to the next one, are
 /// a degenerate pair.
 const DEGENERACY: f64 = 1e-3;
@@ -1351,16 +1352,30 @@ impl Pair {
         if self.share(&lowest.1, width)? > 0.5 {
             return Ok(lowest);
         }
-        let mut best = (0.5, None);
-        for (value, plane) in soft_pairs(sector, f64::INFINITY)? {
-            let share = self.share(&plane, width)?;
-            if share > best.0 {
-                best = (share, Some((value, plane)));
+        let factor = sector.factor()?;
+        let all = sector.m * sector.d - sector.k;
+        // On its own ring the pair is within `STIFFEST_PAIR` of the lowest one.
+        let most = 2.0 * STIFFEST_PAIR * lowest.0.abs();
+        let mut modes = 2 * PAIR_BLOCK;
+        loop {
+            let (pairs, last) = pairs_among(sector, &factor, modes.min(all))?;
+            let mut best = (0.5, None);
+            for (value, plane) in pairs {
+                let share = self.share(&plane, width)?;
+                if share > best.0 {
+                    best = (share, Some((value, plane)));
+                }
             }
+            if let Some(found) = best.1 {
+                return Ok(found);
+            }
+            if last > most || modes >= all {
+                return Err(SiError::runtime(
+                    "the pair of modes of the bend was not found on another ring",
+                ));
+            }
+            modes *= 2;
         }
-        best.1.ok_or_else(|| {
-            SiError::runtime("the pair of modes of the bend was not found on another ring")
-        })
     }
 }
 
@@ -1372,7 +1387,18 @@ fn bends_of(sector: &Sector) -> Result<Vec<(f64, Vec<f64>)>, SiError> {
     if !(lowest.0 > 0.0) {
         return Ok(vec![lowest]);
     }
-    let mut pairs = soft_pairs(sector, STIFFEST_PAIR)?;
+    let factor = sector.factor()?;
+    let all = sector.m * sector.d - sector.k;
+    let mut modes = PAIR_BLOCK;
+    let mut pairs = loop {
+        let (mut pairs, last) = pairs_among(sector, &factor, modes.min(all))?;
+        let most = STIFFEST_PAIR * pairs.first().map_or(lowest.0, |(low, _)| *low);
+        pairs.retain(|(value, _)| *value <= most);
+        if last > most || modes >= all {
+            break pairs;
+        }
+        modes *= 2;
+    };
     match pairs.first_mut() {
         // The vectors of the narrow block.
         Some(first) if (first.0 / lowest.0 - 1.0).abs() < ONE_LEVEL => *first = lowest,
@@ -1382,32 +1408,25 @@ fn bends_of(sector: &Sector) -> Result<Vec<(f64, Vec<f64>)>, SiError> {
     Ok(pairs)
 }
 
-/// The pairs of equal positive eigenvalues of `sector` up to `stiffest` times the
-/// lowest one, in ascending order, without levels of more than two modes.
-fn soft_pairs(sector: &Sector, stiffest: f64) -> Result<Vec<(f64, Vec<f64>)>, SiError> {
-    let factor = sector.factor()?;
-    let mut pairs = Vec::new();
-    let all = sector.m * sector.d - sector.k;
-    for width in PAIR_BLOCKS.map(|width| width.min(all)) {
-        let (values, block) = nearest_zero(sector, &factor, width)?;
-        pairs = (0..width)
-            .filter(|&i| values[i] > 0.0 && is_pair(&values, i) && !is_of_many(&values, i))
-            .map(|i| {
-                let plane = (block.chunks_exact(width))
-                    .flat_map(|row| [row[i], row[i + 1]])
-                    .collect();
-                (0.5 * (values[i] + values[i + 1]), plane)
-            })
-            .collect();
-        let most = pairs
-            .first()
-            .map_or(f64::INFINITY, |(low, _)| stiffest * low);
-        pairs.retain(|(value, _)| *value <= most);
-        if values[width - 1] > most || width == all {
-            break;
-        }
-    }
-    Ok(pairs)
+/// The pairs of equal positive eigenvalues of `sector` among the `width` modes
+/// nearest zero, in ascending order, without levels of more than two modes, and the
+/// highest eigenvalue among these modes.
+fn pairs_among(
+    sector: &Sector,
+    factor: &Factor,
+    width: usize,
+) -> Result<(Vec<(f64, Vec<f64>)>, f64), SiError> {
+    let (values, block) = nearest_zero(sector, factor, width)?;
+    let pairs = (0..width)
+        .filter(|&i| values[i] > 0.0 && is_pair(&values, i) && !is_of_many(&values, i))
+        .map(|i| {
+            let plane = (block.chunks_exact(width))
+                .flat_map(|row| [row[i], row[i + 1]])
+                .collect();
+            (0.5 * (values[i] + values[i + 1]), plane)
+        })
+        .collect();
+    Ok((pairs, values[width - 1]))
 }
 
 /// The `width` modes of `sector` nearest zero, by inverse iteration outside its
@@ -3890,6 +3909,14 @@ mod tests {
                 .collect()
         };
         assert_eq!(found(&uncoupled(&values)), [9.2, 14.0, 14.6, 22.9]);
+        // More than 48 modes lie below the last pair.
+        let crowded: Vec<f64> = [-12.3, 9.2, 9.2]
+            .into_iter()
+            .chain((0..60).map(|i| 10.0 + 0.2 * f64::from(i)))
+            .chain([23.1, 23.1])
+            .chain((0..20).map(|i| 40.0 + f64::from(i * i)))
+            .collect();
+        assert_eq!(found(&uncoupled(&crowded)), [9.2, 23.1]);
         // A pair past its split is the bend.
         let split = [-7.0, -2.2, -2.2, 1.7, 1.7, 5.0, 9.0, 11.0, 14.0];
         assert_eq!(found(&uncoupled(&split)), [-2.2]);

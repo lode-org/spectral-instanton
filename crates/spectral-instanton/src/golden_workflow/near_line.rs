@@ -535,7 +535,7 @@ impl BendPlane {
                 ..
             } if (along - across).abs() <= SAME * along => Some(Pair {
                 curvatures: [*along, *across],
-                fourth_order: (along - across).abs() / (8.0 * square),
+                fourth_order: (along - across) / (8.0 * square),
             }),
             _ => None,
         }

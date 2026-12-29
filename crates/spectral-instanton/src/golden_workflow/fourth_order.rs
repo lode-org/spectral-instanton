@@ -14,6 +14,7 @@
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 use serde::Serialize;
 
+use super::joined;
 use super::molecule::State;
 use super::near_line::{log_ratio_by_fourth_order, NearLine};
 use super::on_line::{log_bend, Pair};
@@ -191,7 +192,8 @@ impl FourthOrders {
             changes[place] = Some(sign * change);
             if !order.is_doubtful(beta) {
                 let factor = factors[place].unwrap_or_default();
-                let left = sign * change - factor.ln_factor;
+                // Both are of the partition function of the structure.
+                let left = sign * (change - factor.ln_factor);
                 let size = (left.abs() - factor.ln_error).max(0.0);
                 sum += size.copysign(left);
                 sizes += size;
@@ -256,13 +258,16 @@ pub(super) fn warning(
     });
     let known = || {
         let largest = largest.filter(|largest| !largest.is_small())?;
-        let [reactant, crossing] =
-            [largest.reactant, largest.crossing].map(|place| place.unwrap_or(0.0));
+        let from_energies = |order: &FourthOrder| matches!(order, FourthOrder::Known(_));
+        if !orders.iter().flatten().any(from_energies) {
+            return None;
+        }
+        let changes = [largest.reactant, largest.crossing];
         let change = if largest.ln_error.is_finite() {
-            format!(
-                "changes ln k by {reactant:+.2} at the reactant and by {crossing:+.2} at the \
-                 crossing point"
-            )
+            let at = places().zip(changes).filter_map(|((place, _), change)| {
+                change.map(|change| format!("by {change:+.2} at the {place}"))
+            });
+            format!("changes ln k {}", at.collect::<Vec<_>>().join(" and "))
         } else {
             "lets the energy fall along the bend, so its change of ln k has no value".into()
         };
@@ -279,7 +284,7 @@ pub(super) fn warning(
                 .to_string()
         })
     };
-    doubtful.or_else(known).or_else(unknown)
+    doubtful.or_else(|| joined(known().into_iter().chain(unknown())))
 }
 
 /// The floor of the valley along the bends of a linear structure.
@@ -451,6 +456,7 @@ impl<'a> Floor<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::near_line::AlmostStraight;
     use super::*;
 
     const BETA: f64 = 8.0;
@@ -526,6 +532,52 @@ mod tests {
         assert!(falls.is_large() && says.unwrap().contains("no value"));
         let (zero, says, _) = at(&FourthOrder::Known(vec![bends(0.0)]));
         assert!(zero.ln_error == 0.0 && says.is_none());
+        let failed = [
+            Some(FourthOrder::Unknown),
+            Some(FourthOrder::Known(vec![bends(3.0)])),
+        ];
+        let found = FourthOrders::new(&failed, &none, BETA, false);
+        let says = warning(&failed, Some(found), BETA).unwrap();
+        assert!(
+            !says.contains("reactant") && says.contains("not known"),
+            "{says}"
+        );
+    }
+
+    /// The factor of a structure has a part of its fourth order, at the reactant as at the crossing.
+    #[test]
+    fn a_factor_of_either_structure_takes_its_part_out_of_the_error() {
+        let order = Some(FourthOrder::Known(vec![bends(3.0)]));
+        let change = bends(3.0).log_change(BETA);
+        let factor = Some(AlmostStraight {
+            ln_factor: change,
+            ..AlmostStraight::default()
+        });
+        for place in 0..2 {
+            let mut orders = [None, None];
+            orders[place].clone_from(&order);
+            let mut near_line = NearLine::default();
+            *[&mut near_line.reactant, &mut near_line.crossing][place] = factor;
+            let found = FourthOrders::new(&orders, &near_line, BETA, false);
+            assert!(found.ln_error.abs() < 1e-12, "{place}: {}", found.ln_error);
+        }
+    }
+
+    /// A falling bend changes the rate by more than a rising one with the same difference.
+    #[test]
+    fn a_file_keeps_the_sign_of_the_difference() {
+        let of = |curvatures: [f64; 2]| {
+            let fourth_order = (curvatures[0] - curvatures[1]) / 8.0;
+            let pair = Pair {
+                curvatures,
+                fourth_order,
+            };
+            FourthOrder::of_file(Some(pair))
+                .log_change(BETA, false)
+                .unwrap()
+        };
+        let [rising, falling] = [of([1.0, 0.98]), of([1.0, 1.02])];
+        assert!(rising < 0.0 && falling > -rising, "{rising} {falling}");
     }
 
     /// Two bonds that give way, and a bend that ties them with a force along the bend. The energy

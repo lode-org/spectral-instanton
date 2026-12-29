@@ -209,10 +209,19 @@ The check runs once per command where the bend is integrated. It follows the ste
 | =wave=         | =ln_kappa= less that of the same states as separate semiclassical barriers, each open from the higher of its two ends up. It is what the wave does at that level and what the states exchange. =reactant_level.bar.threshold= has its size. |
 | =ends=         | The lowest level on both sides of the barrier: =level_hartree= on the scale of the surface, =level_bar_hartree=, =free_rotations= and =well=, which are explained at [[*=reactant_level=][reactant_level]]. |
 | =bar=          | What the resonance adds to the bar: the distance of the recommended rate from =ln_kappa=, and =channel_step=. Null where no resonance carries the rate, and on a refused row. |
+| =curvature=    | What the curvature of the path adds to the bar, see below. Null where =ln_kappa= is not known, where =bar= holds it, and on a refused row. |
 | =evaluations=  | Surface calls of the path, on the first row with a rate that has the check. Without one, =crossover.evaluations= has them. |
 | =refusal=      | Why there is no check. The text output has it too.                                                                  |
 
 The rate itself does not change. A row whose =recommended.bar= is null keeps none, and its =warning= has the size of =bar=. [[file:limitations.org][Limitations]] has the test of this bar.
+
+*A strongly curved path.* The states of the bend do not know that the path is curved. What the recommended rate has above =ln_kappa= is therefore mostly what cutting the corners of the path brings, here $D$. The orbit does not find all of a large $D$, and the bar gets
+
+\[
+\min(0.02\,D^2,\; 0.12\,D) .
+\]
+
+It is zero where =ln_kappa= is the larger one. From 0.25 on the row has a =warning= that the path is strongly curved, and above $D = 12$ the warning says that this part is not tested. With =[anharmonic]= the same part is in =anharmonic.bar.next_order=, and =recommended.bar= has the larger one of it and =reactant_level.bar.first_order=. A row for which the states of the bend were not calculated says that nobody looked at the curvature. [[file:limitations.org][Limitations]] has the test.
 
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
@@ -338,7 +347,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =beads= | Change at the last doubling of the beads, and at the last doubling of the times along the path at which the surface is differentiated. |
 | =step= | Change of the correction when the third and fourth derivatives come from the shorter of the two difference steps alone. Next to the crossover it goes through the integral over the energy like the noise, so each row has its own. Zero where the surface gives these derivatives itself. |
 | =noise= | What noise in the forces leaves open where the Hessian-vector products are differences of forces: four times its typical effect on the correction. The noise is measured at every time along the path. Zero where the surface gives its third and fourth derivatives itself. |
-| =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction. |
+| =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction, and =resonance.curvature= on top of it. |
 | =resummation= | Next to the crossover, what =e^g= differs from =1 + g=. |
 | =zero_point_push= | How much of the first order is the push of the zero-point energy across the path on the path. |
 

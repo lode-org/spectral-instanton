@@ -4763,6 +4763,18 @@ impl<'a> Channel<'a> {
         }
     }
 
+    /// The coupling as [`Self::along_bond`] has the states. `None` when it is one number.
+    fn coupling_along_bond(&self) -> Option<impl Fn(f64) -> Option<[f64; 2]> + '_> {
+        let reader = self.molecule.engines.as_ref()?.coupling.as_ref()?;
+        let along = self.displacement(&[1.0]);
+        Some(move |distance| {
+            let geometry = self.geometry(&[distance]);
+            let found = reader.energy_and_gradient(Part::Coupling, &geometry);
+            let (value, slope) = found.ok()?;
+            Some([value, exact_dot_f64(&slope, &along)])
+        })
+    }
+
     fn bond_states(
         &self,
         states: &mut dyn FnMut(f64) -> Option<[[f64; 2]; 2]>,
@@ -4779,13 +4791,18 @@ impl<'a> Channel<'a> {
         [here, if there > here { 1.0 } else { -1.0 }]
     }
 
+    /// Distance of the minimum from the crossing along the bond.
+    fn bond_at_rest(&self) -> f64 {
+        let [crossing, outward] = self.bond_turning();
+        outward * (self.length_of(&self.molecule.minimum) - crossing)
+    }
+
     /// Quantum of the reactant that its lowest function sees, from the slopes at the ends of this
     /// function. A narrow dip or bump at the minimum has another curvature there, which would give
     /// the samples a wrong distance.
     fn bond_quantum(&self, states: &mut dyn FnMut(f64) -> Option<[[f64; 2]; 2]>) -> f64 {
         let harmonic = self.molecule.frequencies[0];
-        let [crossing, outward] = self.bond_turning();
-        let rest = outward * (self.length_of(&self.molecule.minimum) - crossing);
+        let rest = self.bond_at_rest();
         let mut quantum = harmonic;
         for step in 0..QUANTUM_STEPS {
             let away = quantum.sqrt().recip();

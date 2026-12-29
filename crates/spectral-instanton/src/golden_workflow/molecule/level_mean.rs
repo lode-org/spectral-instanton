@@ -35,6 +35,8 @@ const SAME_MEAN: f64 = 1e-4;
 const NOISE_STEP: u32 = 4;
 /// Angular momenta that the levels between two of them are interpolated from.
 const NODES: u32 = 4;
+/// Places in a mass-weighted length of one that are told apart.
+const PLACES_OF_COUPLING: f64 = 1e8;
 
 /// The instanton beside a rate over the levels, and how many levels the rate has.
 #[derive(Clone, Debug, Serialize)]
@@ -53,7 +55,8 @@ pub struct LevelMeanRecord {
     pub highest_angular_momentum: u32,
 }
 
-/// The mean over the levels for a coupling of one hartree, in atomic units.
+/// The mean over the levels for a coupling of one hartree, or of one [`OverLevels::Rate::unit`], in
+/// atomic units.
 struct Mean {
     log: f64,
     error: f64,
@@ -69,6 +72,8 @@ enum OverLevels {
         mean: Mean,
         /// Part of the error that the noise of the forces makes. Infinite when it is not known.
         noise: Option<f64>,
+        /// The coupling, or the unit of one that changes along the bond.
+        unit: f64,
     },
     /// The instanton stays, and this is why.
     Unknown(String),
@@ -294,12 +299,12 @@ impl Molecule {
             return (row.with_state_sum(self.state_sum(beta), started), paths);
         }
         let mut cost = Cost::default();
-        let found = match self.over_levels(beta, &mut cost) {
+        let found = match self.over_levels(beta, coupling, &mut cost) {
             Ok(found) => found,
             Err(error) => OverLevels::Unknown(error.refusal().reason),
         };
-        let (mean, noise) = match found {
-            OverLevels::Rate { mean, noise } => (mean, noise),
+        let (mean, noise, unit) = match found {
+            OverLevels::Rate { mean, noise, unit } => (mean, noise, unit),
             OverLevels::Unknown(reason) => {
                 let (row, paths) = row(true);
                 let row = GoldenRecord {
@@ -311,7 +316,7 @@ impl Molecule {
         };
         let (row, paths) = row(false);
         let count = self.crossings.kinds[0].count as f64;
-        let log = mean.log + ln_certified(count) + 2.0 * ln_certified(coupling.abs())
+        let log = mean.log + ln_certified(count) + 2.0 * ln_certified(unit.abs())
             - ln_certified(AU_TIME_S);
         let error = Some(mean.error + self.file_error(beta) + noise.unwrap_or(0.0))
             .filter(|error| error.is_finite());
@@ -365,17 +370,20 @@ impl Molecule {
         (row.with_a_number(), paths)
     }
 
-    fn over_levels(&self, beta: f64, cost: &mut Cost) -> Result<OverLevels, NoResult> {
+    fn over_levels(
+        &self,
+        beta: f64,
+        coupling: f64,
+        cost: &mut Cost,
+    ) -> Result<OverLevels, NoResult> {
         let unknown = |reason: &str| Ok(OverLevels::Unknown(reason.to_string()));
-        if self.has_coupling() {
-            return unknown("the coupling depends on the length of the bond");
-        }
         if self.crossings.kinds.len() != 1 {
             return unknown("the crossings are of more than one kind");
         }
         let channels = self.channels(Rotation::Without)?;
         let channel = &channels[0];
-        let Some(bond) = channel.bond_for_mean(beta, cost) else {
+        let unit = channel.unit_of_coupling().unwrap_or(coupling);
+        let Some(bond) = channel.bond_for_mean(beta, unit, cost) else {
             return unknown(
                 "the reactant does not hold the bond at its lowest level, or the engine fails on \
                  its way",
@@ -397,19 +405,42 @@ impl Molecule {
             );
         }
         let noise = channel.noise_of_mean(&bond, beta, &mean);
-        Ok(OverLevels::Rate { mean, noise })
+        Ok(OverLevels::Rate { mean, noise, unit })
     }
 }
 
 impl Channel<'_> {
-    /// Both states along the bond, up to the levels that a temperature needs.
-    fn bond_for_mean(&self, beta: f64, cost: &mut Cost) -> Option<BondStates> {
+    /// The larger one of the couplings at the minimum and at the crossing, for a coupling that
+    /// changes along the bond. It can be zero at one of them.
+    fn unit_of_coupling(&self) -> Option<f64> {
+        let coupling = self.coupling_along_bond()?;
+        let ends = [0.0, self.bond_at_rest()].map(|distance| coupling(distance));
+        let sizes = ends.iter().flatten().map(|[value, _]| value.abs());
+        Some(sizes.fold(0.0, f64::max))
+    }
+
+    /// Both states along the bond, up to the levels that a temperature needs, with a coupling that
+    /// changes along it in `unit`.
+    fn bond_for_mean(&self, beta: f64, unit: f64, cost: &mut Cost) -> Option<BondStates> {
         let calls = || self.molecule.engines.as_ref().map_or(0, Engines::calls);
         let before = calls();
         let mut states = self.along_bond();
+        let coupling = self.coupling_along_bond();
         let mut known = HashMap::new();
-        let mut states =
-            |distance: f64| *(known.entry(distance.to_bits())).or_insert_with(|| states(distance));
+        // The surface gives the coupling in the call for the states. The same place can come with
+        // another rounding.
+        let couplings = RefCell::new(HashMap::new());
+        let place = |distance: f64| (distance * PLACES_OF_COUPLING).round() as i64;
+        let mut states = |distance: f64| {
+            *known.entry(distance.to_bits()).or_insert_with(|| {
+                let found = states(distance);
+                if let Some(coupling) = &coupling {
+                    let there = coupling(distance);
+                    couplings.borrow_mut().insert(place(distance), there);
+                }
+                found
+            })
+        };
         let above = |energy: f64| energy.max(0.0) + TOP / beta;
         let mut highest = above(self.bond_crossing());
         let mut bond = None;
@@ -426,11 +457,20 @@ impl Channel<'_> {
             }
             highest = needed;
         }
-        if let Some(bond) = &mut bond {
-            bond.sample_for_rates(&mut states);
-        }
+        let mut in_unit = |distance: f64| {
+            let Some(coupling) = &coupling else {
+                return Some([1.0, 0.0]);
+            };
+            let known = couplings.borrow().get(&place(distance)).copied();
+            let [value, slope] = known.unwrap_or_else(|| coupling(distance))?;
+            Some([value / unit, slope / unit])
+        };
+        let sampled = bond.and_then(|mut bond| {
+            bond.sample_with_coupling(&mut states, &mut in_unit)?;
+            Some(bond)
+        });
         cost.gradients += (calls() - before) as usize;
-        bond
+        sampled
     }
 
     /// Error of the logarithm of a mean by the noise of the slopes along the bond. `None` for an

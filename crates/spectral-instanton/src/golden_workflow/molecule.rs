@@ -6357,38 +6357,55 @@ mod tests {
         Molecule::new(&masses, minimum, crossing, Some(engines)).unwrap()
     }
 
-    /// A Morse bond of oxygen and deuterium. The numbers are its depth and its range, the length at
-    /// the crossing point, the energy that the product loses from there on, how fast it does, and
-    /// the height of a bump of the product on this way.
-    fn falling_bond([deep, wide, bond, height, decay, bump]: [f64; 6]) -> Molecule {
+    const OXYGEN_DEUTERIUM: [f64; 2] = [15.994_914_62, 2.014_101_78];
+    /// No hill.
+    const FLAT: [f64; 3] = [0.0, 1.0, 1.0];
+
+    /// A Morse bond with a product that falls behind the crossing point. The numbers are the depth
+    /// and the range of the bond, its length at the crossing point, the energy that the product
+    /// loses from there on and how fast it does. Each hill of the product has a height, a place and
+    /// a width.
+    fn bond_with_hills(
+        masses: [f64; 2],
+        [deep, wide, bond, height, decay]: [f64; 5],
+        hills: [[f64; 3]; 2],
+    ) -> Molecule {
         let rest = 1.83;
-        let at = move |r: f64, product: bool| {
-            let morse = |r: f64| {
-                let part = (-wide * (r - rest)).exp();
-                let slope = 2.0 * deep * wide * part * (1.0 - part);
-                let curvature = 2.0 * deep * wide * wide * part * (2.0 * part - 1.0);
-                [deep * (1.0 - part).powi(2), slope, curvature]
-            };
-            let bumped = |r: f64| {
-                let (middle, width) = (2.770_921, 0.324_842_182);
-                let u = (r - middle) / width;
-                let height = bump * (-u * u).exp();
-                let slope = -2.0 * u / width * height;
-                let curvature = (4.0 * u * u - 2.0) / (width * width) * height;
-                [height, slope, curvature]
-            };
-            if !product {
-                return morse(r);
-            }
-            let falls = height * (-decay * (r - bond)).exp();
-            let [risen, slope, curvature] = bumped(r);
-            [
-                morse(bond)[0] + falls - height + risen - bumped(bond)[0],
-                slope - decay * falls,
-                curvature + decay * decay * falls,
-            ]
+        let morse = move |r: f64| {
+            let part = (-wide * (r - rest)).exp();
+            let slope = 2.0 * deep * wide * part * (1.0 - part);
+            let curvature = 2.0 * deep * wide * wide * part * (2.0 * part - 1.0);
+            [deep * (1.0 - part).powi(2), slope, curvature]
         };
-        bond_with_engines([15.994_914_62, 2.014_101_78], [rest, bond], at)
+        let falling = move |r: f64| {
+            let falls = height * (-decay * (r - bond)).exp();
+            let start = [falls, -decay * falls, decay * decay * falls];
+            hills.iter().fold(start, |sum, [height, middle, width]| {
+                let u = (r - middle) / width;
+                let hill = height * (-u * u).exp();
+                let curvature = (4.0 * u * u - 2.0) / (width * width) * hill;
+                let own = [hill, -2.0 * u / width * hill, curvature];
+                std::array::from_fn(|k| sum[k] + own[k])
+            })
+        };
+        let raised = morse(bond)[0] - falling(bond)[0];
+        let at = move |r: f64, product: bool| match product {
+            false => morse(r),
+            true => {
+                let [value, slope, curvature] = falling(r);
+                [value + raised, slope, curvature]
+            }
+        };
+        bond_with_engines(masses, [rest, bond], at)
+    }
+
+    /// The same for oxygen and deuterium with one hill, whose height is the last number.
+    fn falling_bond([deep, wide, bond, height, decay, bump]: [f64; 6]) -> Molecule {
+        bond_with_hills(
+            OXYGEN_DEUTERIUM,
+            [deep, wide, bond, height, decay],
+            [[bump, 2.770_921, 0.324_842_182], FLAT],
+        )
     }
 
     /// From the crossing point the search ends at a molecule that rests in the product at 50 K, and
@@ -6402,87 +6419,6 @@ mod tests {
             1.492_694_9,
             0.011_710_963,
         ])
-    }
-
-    /// A molecule at rest far out in a product that is a straight line has any low action. The
-    /// exact number has the levels of the bond and its rotation, from two programs that agree.
-    #[test]
-    fn a_product_that_falls_all_the_way_out_keeps_its_rate() {
-        let (rest, slope) = (60.0, -0.036_879_42);
-        let reactant = move |r: f64| {
-            let (deep, wide) = (0.214_096_95, 0.764_392_06);
-            let part = (-wide * (r - rest)).exp();
-            [
-                deep * (1.0 - part).powi(2),
-                2.0 * deep * wide * part * (1.0 - part),
-                2.0 * deep * wide * wide * part * (2.0 * part - 1.0),
-            ]
-        };
-        let height = 0.042_832_37;
-        let gap = |r: f64| reactant(r)[0] - height - slope * (r - rest);
-        let (mut near, mut far) = (rest, rest + 2.0);
-        for _ in 0..60 {
-            let middle = 0.5 * (near + far);
-            if gap(middle) < 0.0 {
-                near = middle;
-            } else {
-                far = middle;
-            }
-        }
-        let at = move |r: f64, product: bool| match product {
-            false => reactant(r),
-            true => [height + slope * (r - rest), slope, 0.0],
-        };
-        let mass = 4.242_609_757_9;
-        let molecule = bond_with_engines([mass, mass], [rest, near], at);
-        for (temperature, exact) in [(200.0, 4.541), (403.0, 6.694)] {
-            let row = molecule.thermal_row(temperature, 2.0 * INVERSE_CM);
-            let log = row.ln_rate.unwrap_or_else(|| panic!("{row:?}"));
-            assert!((log - exact).abs() < 0.15, "{temperature}: {log}");
-        }
-    }
-
-    /// The product falls below the reactant, rises above it again and has a deep well farther out.
-    /// No level of the reactant feels this well, and the rate is that without it.
-    #[test]
-    fn a_well_behind_a_dip_of_the_product_changes_no_rate() {
-        let (rest, bond) = (1.83, 2.296_687);
-        let gaussian = |r: f64, [height, middle, width]: [f64; 3]| {
-            let u = (r - middle) / width;
-            let value = height * (-u * u).exp();
-            let curvature = (4.0 * u * u - 2.0) / (width * width) * value;
-            [value, -2.0 * u / width * value, curvature]
-        };
-        let row = |depth: f64| {
-            let at = move |r: f64, product: bool| {
-                let (deep, wide) = (0.170_354, 1.173_091);
-                let part = (-wide * (r - rest)).exp();
-                if !product {
-                    return [
-                        deep * (1.0 - part).powi(2),
-                        2.0 * deep * wide * part * (1.0 - part),
-                        2.0 * deep * wide * wide * part * (2.0 * part - 1.0),
-                    ];
-                }
-                let crossing = deep * (1.0 - (-wide * (bond - rest)).exp()).powi(2);
-                let (height, decay) = (0.036_279, 2.594_717);
-                let falls = height * (-decay * (r - bond)).exp();
-                let hill = gaussian(r, [0.014_085, 5.197_058, 0.729_103]);
-                let well = gaussian(r, [-depth, 8.616_774, 0.521_046]);
-                [
-                    crossing - height + falls + hill[0] + well[0],
-                    -decay * falls + hill[1] + well[1],
-                    decay * decay * falls + hill[2] + well[2],
-                ]
-            };
-            bond_with_engines([1_000.0, 6.317_702], [rest, bond], at)
-                .thermal_row(200.0, 10.0 * INVERSE_CM)
-        };
-        let logs = [0.0, 0.133_105].map(|depth| {
-            let row = row(depth);
-            row.ln_rate.unwrap_or_else(|| panic!("{row:?}"))
-        });
-        assert!((logs[0] - logs[1]).abs() < 1e-3, "{logs:?}");
     }
 
     /// The exact number is the mean over the levels of the bond and its rotation, from two
@@ -6563,6 +6499,85 @@ mod tests {
         let again = channel.path(beta, coupling, &options).err().unwrap();
         assert_eq!(again.to_string(), text);
         assert_eq!(molecule.engine_calls(), Some(calls));
+    }
+
+    /// A molecule at rest far out in a product that is a straight line has any low action. The
+    /// exact number has the levels of the bond and its rotation, from two programs that agree.
+    #[test]
+    fn a_product_that_falls_all_the_way_out_keeps_its_rate() {
+        let (rest, slope) = (60.0, -0.036_879_42);
+        let reactant = move |r: f64| {
+            let (deep, wide) = (0.214_096_95, 0.764_392_06);
+            let part = (-wide * (r - rest)).exp();
+            [
+                deep * (1.0 - part).powi(2),
+                2.0 * deep * wide * part * (1.0 - part),
+                2.0 * deep * wide * wide * part * (2.0 * part - 1.0),
+            ]
+        };
+        let height = 0.042_832_37;
+        let gap = |r: f64| reactant(r)[0] - height - slope * (r - rest);
+        let (mut near, mut far) = (rest, rest + 2.0);
+        for _ in 0..60 {
+            let middle = 0.5 * (near + far);
+            if gap(middle) < 0.0 {
+                near = middle;
+            } else {
+                far = middle;
+            }
+        }
+        let at = move |r: f64, product: bool| match product {
+            false => reactant(r),
+            true => [height + slope * (r - rest), slope, 0.0],
+        };
+        let mass = 4.242_609_757_9;
+        let molecule = bond_with_engines([mass, mass], [rest, near], at);
+        for (temperature, exact) in [(200.0, 4.541), (403.0, 6.694)] {
+            let row = molecule.thermal_row(temperature, 2.0 * INVERSE_CM);
+            let log = row.ln_rate.unwrap_or_else(|| panic!("{row:?}"));
+            assert!((log - exact).abs() < 0.15, "{temperature}: {log}");
+        }
+    }
+
+    /// The product falls below the reactant, rises above it again and has a deep well farther out.
+    /// No level of the reactant feels this well, and the rate is that without it.
+    #[test]
+    fn a_well_behind_a_dip_of_the_product_changes_no_rate() {
+        let shape = [
+            0.170_353_87,
+            1.173_090_5,
+            2.296_686_7,
+            0.036_279_4,
+            2.594_717_4,
+        ];
+        let hill = [0.014_085_419, 5.197_058_5, 0.729_102_55];
+        let well = [-0.133_105_25, 8.616_774_3, 0.521_046_11];
+        let logs = [[hill, FLAT], [hill, well]].map(|hills| {
+            let molecule = bond_with_hills([1_000.0, 6.317_702_06], shape, hills);
+            let row = molecule.thermal_row(200.0, 10.0 * INVERSE_CM);
+            row.ln_rate.unwrap_or_else(|| panic!("{row:?}"))
+        });
+        assert!((logs[0] - logs[1]).abs() < 1e-3, "{logs:?}");
+    }
+
+    /// The second search ends at another path, and the product falls far below both. The exact
+    /// number has the levels of the bond and its rotation.
+    #[test]
+    fn a_second_path_in_a_product_that_falls_all_the_way_out_has_the_rate() {
+        let shape = [
+            0.198_000_56,
+            1.288_684_4,
+            2.354_456_1,
+            0.314_099_93,
+            0.429_340_41,
+        ];
+        let hill = [0.035_028_979, 2.736_388_4, 0.235_277_98];
+        let molecule = bond_with_hills(OXYGEN_DEUTERIUM, shape, [hill, FLAT]);
+        let row = molecule.thermal_row(500.0, 10.0 * INVERSE_CM);
+        let log = row.ln_rate.unwrap_or_else(|| panic!("{row:?}"));
+        assert!((log - 0.802).abs() < 0.3, "{log}");
+        let warning = row.warning.unwrap_or_default();
+        assert!(warning.contains("two paths"), "{warning}");
     }
 
     /// The Hessians that a path has kept give its determinant and its curvature again.

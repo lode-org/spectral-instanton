@@ -21,7 +21,7 @@ use crate::rotation::angle_slope;
 use crate::uniform_rate::{crossover_beta_of, known_saddle, SolvedOrbit};
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
-    OwnOrbit, Pes, SiError, KB_DEFAULT,
+    ForceNoise, OwnOrbit, Pes, SiError, KB_DEFAULT,
 };
 
 /// Part of the bar below which the plain and the uniform rate count as one.
@@ -622,7 +622,7 @@ pub(super) fn add_uniform<P: Pes>(
                 let products = products.as_ref().map_err(|error| error.to_string());
                 let products = *products.map_err(SiError::runtime)?;
                 rate.bar.numerical += jump;
-                Ok::<_, SiError>((rate, products))
+                Ok::<_, SiError>((rate, products, family.force_noise()))
             };
             let mut rate = match &family {
                 Some(Ok(family)) => of_family(family, false).map_err(|error| error.to_string()),
@@ -655,7 +655,8 @@ pub(super) fn add_uniform<P: Pes>(
                 });
                 calls = spent;
                 let measured = row.stopping_bar.products.unwrap_or(0.0);
-                rate = (alone.map(|rate| (rate, measured))).map_err(|error| error.to_string());
+                rate =
+                    (alone.map(|rate| (rate, measured, None))).map_err(|error| error.to_string());
                 shared = rate.is_err();
             }
             if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio) {
@@ -694,13 +695,13 @@ pub(super) fn add_uniform<P: Pes>(
         // A row without a plain rate had no orbit to search for a jump.
         let mut force_jump = None;
         let rate = match rate {
-            Ok((mut rate, products)) if row.ln_kappa.is_none() => {
+            Ok((mut rate, products, noise)) if row.ln_kappa.is_none() => {
                 let count = |calls| summary.count(calls);
                 let part = neighbours.jump(pes, system, beta_c, ratio, monitor, count);
                 part.map(|part| {
                     rate.bar.numerical += part;
                     force_jump = Some(part).filter(|part| *part > 0.0);
-                    (rate, products)
+                    (rate, products, noise)
                 })
             }
             rate => rate,
@@ -759,7 +760,7 @@ fn has_noisy_forces(row: &RateRecord) -> bool {
 
 fn apply(
     row: &mut RateRecord,
-    rate: Result<(CrossoverRate, f64), String>,
+    rate: Result<(CrossoverRate, f64, Option<ForceNoise>), String>,
     ratio: f64,
     calls: UniformCalls,
 ) {
@@ -769,8 +770,13 @@ fn apply(
         ..UniformSummary::default()
     };
     match rate {
-        Ok((rate, products)) => {
+        Ok((rate, products, noise)) => {
             summary.products = products;
+            // A row whose own search measured the noise keeps that.
+            if let (None, Some(noise)) = (row.stopping_bar.force_noise, noise) {
+                row.stopping_bar.force_noise = Some(noise.size);
+                row.stopping_bar.force_noise_allowed = Some(noise.allowed);
+            }
             summary.ln_kappa = Some(rate.ln_kappa);
             summary.zero_point_push = Some(rate.zero_point_push);
             summary.bar = UniformBar {

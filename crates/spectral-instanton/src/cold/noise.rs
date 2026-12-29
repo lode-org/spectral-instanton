@@ -118,6 +118,11 @@ impl Known {
         self.found.filter(|found| found.target > asked)
     }
 
+    /// The noise that the search measured, also where the target has room for it.
+    pub(super) fn measured(&self) -> Option<ForceNoise> {
+        self.asked.and(self.found)
+    }
+
     /// Whether noise is in the targets. It can be below the one that was asked for.
     pub(super) fn found(&self) -> bool {
         self.asked.is_some() && self.found.is_some()

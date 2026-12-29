@@ -37513,8 +37513,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The beta-tangent fallback keeps the non-strict march. From the
-    /// crossover of the coupled well to 150 K it takes exactly the iterates
+    /// The beta-tangent fallback keeps the non-strict march. From the orbit of
+    /// the coupled well at 300 K to 150 K it takes exactly the iterates
     /// of an explicit non-strict march, and not those of a strict one, which
     /// corrects the terminal jump to the tighter `action_tolerance`.
     #[test]
@@ -37537,8 +37537,10 @@ pub(crate) mod tests {
             lam_c,
         } = crossover(&mut well, &system)?;
         well.set_phase(Phase::Orbit);
-        let lam_target = (1.0 / (spectral::KB_DEFAULT * 150.0)).ln();
+        let lam_at = |kelvin: f64| (1.0 / (spectral::KB_DEFAULT * kelvin)).ln();
+        let lam_target = lam_at(150.0);
         let k0 = native_cosines(ColdOptions::default().minimum_cosines, masses.len())?;
+        let d = masses.len();
         let mut run = |strict: Option<bool>| -> Result<(u64, usize, u64), SiError> {
             let mut machine = Machine {
                 preconditioner: ColdPreconditioner::Saddle,
@@ -37564,40 +37566,49 @@ pub(crate) mod tests {
                 shorten_overshoot: false,
                 trace: None,
             };
-            let (point, null) = crossover_start(
+            let plan = |lam_target: f64, strict: bool| {
+                MarchPlan::fixed(FixedBeta {
+                    lam_target,
+                    grid_map: ColdGridMap::KineticMoments,
+                    slope_rung: false,
+                    accuracy: Accuracy {
+                        strict,
+                        ..Accuracy::PRODUCTION
+                    },
+                })
+            };
+            let (saddle_point, null) = crossover_start(
                 &machine,
                 &saddle.vectors[at],
                 lam_c,
                 k0,
                 opening_map(&ColdOptions::default())?,
             )?;
-            let half = std::f64::consts::FRAC_1_SQRT_2;
+            let warm = lam_at(300.0);
+            let radius = RtrRadius::new(warm - lam_c);
+            let seed = march(
+                &mut machine,
+                saddle_point,
+                null,
+                radius,
+                None,
+                plan(warm, false),
+            )?;
+            let swing = |point: &Point| point.coeff[d].abs();
+            let (point, wide) = (seed.point.clone(), swing(&seed.point));
             let tangent = Tangent {
-                q: null.q.iter().map(|v| v * half).collect(),
-                lam: half,
+                q: vec![0.0; point.coeff.len()],
+                lam: 1.0,
             };
             let marched = match strict {
                 None => tangent_fallback_march(&mut machine, point, tangent, lam_target)?,
                 Some(strict) => {
-                    let full = (lam_target - point.lam) / tangent.lam;
-                    march(
-                        &mut machine,
-                        point,
-                        tangent,
-                        RtrRadius::new(full),
-                        None,
-                        MarchPlan::fixed(FixedBeta {
-                            lam_target,
-                            grid_map: ColdGridMap::KineticMoments,
-                            slope_rung: false,
-                            accuracy: Accuracy {
-                                strict,
-                                ..Accuracy::PRODUCTION
-                            },
-                        }),
-                    )?
+                    let radius = RtrRadius::new(lam_target - point.lam);
+                    let plan = plan(lam_target, strict);
+                    march(&mut machine, point, tangent, radius, None, plan)?
                 }
             };
+            assert!(swing(&marched.point) > wide, "not an orbit");
             Ok((
                 marched.residual_norm.to_bits(),
                 marched.newton_steps,

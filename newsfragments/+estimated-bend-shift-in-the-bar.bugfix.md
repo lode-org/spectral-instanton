@@ -1,0 +1,1 @@
+Where the bend is not integrated because its estimate is small, `recommended.bar` now contains the size of the estimated shift and its error. The bar had this shift only where the integral had been run and was not used. For H + CH4 at 150 K on the CBE surface the bar is 0.42 in place of 0.24. `ln_kappa` and the choice of the formula do not change.

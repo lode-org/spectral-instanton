@@ -6694,6 +6694,8 @@ const BESIDE_A_CORNER: [f64; 2] = [1.0 / 32.0, 0.25];
 /// The curvature is as close to the course of its side there, in parts of the
 /// change of their distance over the two steps.
 const OFF_A_CORNER: f64 = 0.02;
+/// Steps to the crossing of two courses, which are close to straight there.
+const CROSSING_ROUNDS: usize = 5;
 /// Beyond the smear the curvature is as close to that of its side, in jumps.
 const LEFT_THE_SMEAR: f64 = 0.3;
 /// Panels of the node sum over a jump that force differences smear out.
@@ -6857,6 +6859,32 @@ impl Sides<'_> {
         })
     }
 
+    /// The second course less the first one.
+    fn apart(&self, t: f64) -> Vec<f64> {
+        difference(&self.predicted(1, t), &self.predicted(0, t))
+    }
+
+    /// Where the two courses are closest in the interval, by Gauss and Newton, and
+    /// the slope of their distance there.
+    fn crossing(&self) -> (f64, Vec<f64>) {
+        const STEP: f64 = 1.0e-3;
+        let slope = |t: f64| -> Vec<f64> {
+            let change = difference(&self.apart(t + STEP), &self.apart(t - STEP));
+            change.iter().map(|value| value / (2.0 * STEP)).collect()
+        };
+        let mut place = 0.5;
+        for _ in 0..CROSSING_ROUNDS {
+            let slope = slope(place);
+            let along = crate::bend::dot(&self.apart(place), &slope);
+            let step = along / crate::bend::dot(&slope, &slope);
+            if !step.is_finite() {
+                break;
+            }
+            place = (place - step).clamp(0.0, 1.0);
+        }
+        (place, slope(place))
+    }
+
     fn only(&self, mut value: Vec<f64>) -> Vec<f64> {
         for (value, _) in value
             .iter_mut()
@@ -6985,15 +7013,9 @@ where
         if CURVATURE_DEFECT_MARGIN * level.lebesgue * largest < least {
             return Ok(false);
         }
-        let apart = |t: f64| difference(&sides.predicted(1, t), &sides.predicted(0, t));
-        let (near, far) = (apart(0.0), apart(1.0));
-        let turn = difference(&far, &near);
-        let along: f64 = near.iter().zip(&turn).map(|(a, b)| a * b).sum();
-        let place = -along / norm(&turn).powi(2);
-        if !(0.0..=1.0).contains(&place) {
-            return Ok(false);
-        }
-        let mut off = norm(&apart(place));
+        let turn = difference(&sides.apart(1.0), &sides.apart(0.0));
+        let (place, _) = sides.crossing();
+        let mut off = norm(&sides.apart(place));
         for (side, way) in [(0, -1.0), (1, 1.0)] {
             for beside in BESIDE_A_CORNER {
                 let t = place + way * beside;
@@ -7105,6 +7127,53 @@ where
         Ok(Vec::new())
     }
 
+    /// Whether the curvature goes from one course to the other where the two cross,
+    /// without a jump larger than `least`. A corner in the interval or next to it
+    /// does this, and a few readings tell it from a jump. `low` and `high` keep the
+    /// last places that were on the first and on the second course.
+    fn only_crosses(
+        &mut self,
+        from: f64,
+        h: f64,
+        sides: &Sides<'_>,
+        response: &Response,
+        least: f64,
+        [low, high]: [&mut f64; 2],
+    ) -> Result<bool, SiError> {
+        let (place, slope) = sides.crossing();
+        let apart = sides.apart(place);
+        let missed = response.of(&apart)?;
+        let far = BESIDE_A_CORNER[0];
+        let near = least.max(2.0 * missed) / response.of(&slope)?;
+        if near.is_nan() || near >= far {
+            return Ok(false);
+        }
+        let mut step = apart.clone();
+        for off in [far, near] {
+            step.clone_from(&apart);
+            for (side, way) in [(0, -1.0), (1, 1.0)] {
+                let t = (place + way * off).clamp(0.0, 1.0);
+                let value = sides.only(self.curvature_at(from + h * t)?);
+                let own = difference(&value, &sides.predicted(side, t));
+                let on_its_own =
+                    norm(&own) <= norm(&difference(&value, &sides.predicted(1 - side, t)));
+                if (side == 0) == on_its_own {
+                    *low = t;
+                } else {
+                    *high = t;
+                }
+                if !on_its_own {
+                    return Ok(false);
+                }
+                for (step, own) in step.iter_mut().zip(own) {
+                    *step += way * own;
+                }
+            }
+        }
+        // The courses miss each other by their error. A jump would be as large.
+        Ok(missed <= 0.5 * least || norm(&step) <= 0.5 * norm(&apart))
+    }
+
     /// Place of the jump in the interval of length `h` behind `from`, whose
     /// `sides` predict different curvatures in it. A misplaced jump costs
     /// `whole` times the part of `h` by which it is off. `None` where the
@@ -7121,6 +7190,10 @@ where
         let close = 0.01 * JUMP_SHARE * tol;
         let (mut low, mut high) = (0.0_f64, 1.0_f64);
         let mut between = 0;
+        let least = JUMP_SHARE * tol / (0.5 * CURVATURE_DEFECT_MARGIN * h);
+        if self.only_crosses(from, h, sides, response, least, [&mut low, &mut high])? {
+            return Ok(None);
+        }
         while whole * (high - low) > close {
             let middle = 0.5 * (low + high);
             if middle <= low || middle >= high {
@@ -7130,11 +7203,7 @@ where
             let off = |side| norm(&difference(&value, &sides.predicted(side, middle)));
             // Two readings further apart than a smear is wide are not both in one.
             let nearest = off(0).min(off(1));
-            let apart = norm(&difference(
-                &sides.predicted(1, middle),
-                &sides.predicted(0, middle),
-            ));
-            between += usize::from(nearest > LEFT_THE_SMEAR * apart);
+            between += usize::from(nearest > LEFT_THE_SMEAR * norm(&sides.apart(middle)));
             if between == 2 && high - low >= 2.0 * MOST_SMEAR {
                 return Ok(None);
             }
@@ -7148,8 +7217,8 @@ where
         // the same length on both sides. The surface is read beyond that.
         let place = 0.5 * (low + high);
         // A bend at the same place parts the two courses everywhere else.
-        let jump = difference(&sides.predicted(1, place), &sides.predicted(0, place));
-        if 0.5 * CURVATURE_DEFECT_MARGIN * h * response.of(&jump)? <= JUMP_SHARE * tol {
+        let jump = sides.apart(place);
+        if response.of(&jump)? <= least {
             return Ok(None);
         }
         let step = norm(&jump);

@@ -500,10 +500,10 @@ mod tests {
     /// The orbit of the saddle alone is up to 2.4 away.
     #[test]
     fn the_rate_over_two_passes_has_the_exact_one_in_its_bar() {
-        let cases: [(f64, bool, &[(f64, f64)]); 2] = [
-            (0.05, false, &[(212.6, 3.067), (125.6, 8.421)]),
+        let cases = [
+            (0.05, false, [(212.6, 3.067), (125.6, 8.421)]),
             // The orbits of the saddle fix no rate at 137.7 K.
-            (5.0, true, &[(137.7, 2.032), (87.8, 5.497)]),
+            (5.0, true, [(137.7, 2.032), (87.8, 5.497)]),
         ];
         for (depth, shoulder, exact) in cases {
             let kelvin: Vec<f64> = exact.iter().map(|(kelvin, _)| *kelvin).collect();

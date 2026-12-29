@@ -1616,7 +1616,7 @@ impl Table {
         let path = |i: usize| z.row(folded(i, steps));
         let mut gradient = Array2::zeros((steps, k));
         for i in 0..steps {
-            let bend = &path(i) * 2.0 - &path(i + 1) - &path(i + steps - 1);
+            let bend = &path(i) * 2.0 - path(i + 1) - path(i + steps - 1);
             let row = bend / step + &force[folded(i, steps)] * step;
             gradient.row_mut(i).assign(&row);
         }

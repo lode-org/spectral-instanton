@@ -579,6 +579,7 @@ impl Rigid {
             beta,
             options(),
             Missed::Searched,
+            None,
             |coeff, k_count, map| {
                 between = Some(Orbit::new(coeff, k_count, map));
                 Ok(())

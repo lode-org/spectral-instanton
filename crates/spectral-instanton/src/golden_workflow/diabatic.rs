@@ -8,6 +8,8 @@
 //! not decay. The share of each well in the reactant has the anharmonic part of its partition
 //! function.
 
+mod unchecked;
+
 use std::ops::{Deref, RangeInclusive};
 use std::time::Instant;
 
@@ -42,6 +44,7 @@ use crate::nonadiabatic_lobatto::{
 use crate::rearrangements::distance;
 use crate::units::KB_HARTREE;
 use crate::workflow::Refusal;
+use unchecked::Estimate;
 
 /// Largest change of the coupling over the width of the reactant, relative to its value at the
 /// hop. The rate has the square of the value and misses about the square of this change.
@@ -1421,6 +1424,9 @@ impl Diabatic {
         let estimated = from_time || several;
         let compared = estimated && error.zip(away).is_some_and(|(error, away)| away > error);
         let alone = !estimated && error.is_some() && away.is_none();
+        let estimate = alone.then(|| self.estimate(&paths, counts, &checked.on_line, beta));
+        let estimate = estimate.flatten();
+        let away = away.or(estimate.as_ref().map(Estimate::log_error));
         let error = error.map(|error| match (away, estimated) {
             (Some(away), true) => error.max(away),
             (Some(away), false) => error_from_exact(error, away),
@@ -1583,7 +1589,10 @@ impl Diabatic {
                     wide,
                     far,
                     compared,
-                    alone.then(|| NUMERICAL_ALONE.to_string()),
+                    alone.then(|| match &estimate {
+                        Some(estimate) => estimate.warning(),
+                        None => NUMERICAL_ALONE.to_string(),
+                    }),
                     checked.warning,
                     closed,
                     lower,

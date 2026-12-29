@@ -437,7 +437,7 @@ Over a barrier above 2 $k_B T$ a row has the first one where all of these hold, 
 - The growth changes the rate by more than 0.1 %. With less, both rates are the golden rule.
 - =solver.surface_position= is not set.
 
-With less than 2.2 times the zero-point energy above both the reactant and the product, the sum over the levels replaces either of them. It also stands in where neither has a rate, unless its own error is above 1. A level can pass over a low barrier, with the probability of a parabolic one. With =solver.surface_position= the sum is never used.
+With less than 2.2 times the zero-point energy above both the reactant and the product, the sum over the levels replaces either of them. It also stands in where neither has a rate, unless its own error is above 1. A level can pass over a low barrier, with the probability of a parabolic one. With =solver.surface_position= the sum is never used. Above a coupling of 2 vibrational quanta of the reactant the sum is refused with the kind =strong-levels=, because it has the energies and the widths of the levels only to second order in the coupling, unless a dividing surface has a rate or the model is =double-harmonic=, whose wells are equal.
 
 Close to these limits the row computes both rates, and their difference is in =surface_error= on both sides. So the error covers a step from one to the other, except for a few per cent of the rate where the error of the path itself is large. Above 10 % the row has a =warning=, except beside a sum over the levels, where the difference is the error of the path. The [[file:nonadiabatic.org][page of the theory]] has the formula.
 
@@ -693,7 +693,7 @@ The report has =schema_version=, =command=, =validity=, =conventions=, =system=,
 | =return_excess=                                      | Part of the rate that its integral over one period of two closed wells does not have, negative when the rate is too small. Null when a well is open. |
 | =warning=                                            | Null, or why the rate may be wrong although it is not refused.                                       |
 | =elements_per_panel=, =potential_evaluations=        | Mesh and cost.                                                                                       |
-| =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =anharmonic=, =imaginary-time=, =no-decay=, =time-integral=, =time-spread=, =strong-coupling=, =mesh=, =unresolved=, =no-path=, =no-barrier=, =cancelled= and =invalid-input=. |
+| =refusal=                                            | Null, or the kind and the reason of a missing rate. The kinds are =no-maximum=, =anharmonic=, =imaginary-time=, =no-decay=, =time-integral=, =time-spread=, =strong-coupling=, =strong-levels=, =mesh=, =unresolved=, =no-path=, =no-barrier=, =cancelled= and =invalid-input=. |
 | =exact_refusal=                                      | Null, or the same for =exact_rate_zr=.                                                               |
 | =projected_refusal=                                  | Null, or the same for =projected_rate_zr=. Both are null where these levels cannot matter.            |
 | =scattering_refusal=, =flux_side_refusal=            | Null, or the same for the two exact rates.                                                           |

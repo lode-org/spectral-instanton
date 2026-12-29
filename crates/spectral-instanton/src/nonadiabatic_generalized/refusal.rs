@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::{Branch, RefusedBranch};
+use super::{Branch, RefusedBranch, LARGEST_LEVEL_COUPLING};
 use crate::error::{SiError, SpdRefusal};
 
 /// Why there is no rate.
@@ -50,6 +50,13 @@ pub enum GeneralizedNaRefusal {
     /// is the Landau--Zener exponent of the hop and the relative change of the rate by the
     /// higher orders of the coupling.
     StrongCoupling { hop_exponent: f64, change: f64 },
+    /// The coupling of `quanta` vibrational quanta of the reactant is too strong for the sum over
+    /// its levels, and nothing stands in for it: no path has a rate, for the reason in `path`, or
+    /// only a growth has one, which does not hold where the levels replace it.
+    StrongLevels {
+        quanta: f64,
+        path: Option<Box<GeneralizedNaRefusal>>,
+    },
     /// These branches have no value at the position `x_alpha` of the dividing surface, so
     /// their part of the rate is unknown.
     Unresolved {
@@ -61,6 +68,18 @@ pub enum GeneralizedNaRefusal {
     /// The rate still changes by the fraction `change` when the elements of a panel are
     /// halved to this number. It is infinite when a path has no value on one of the meshes.
     Mesh { elements: usize, change: f64 },
+}
+
+impl GeneralizedNaRefusal {
+    /// The reason why no path has a rate, where the levels have none either.
+    pub fn of_the_path(&self) -> &Self {
+        match self {
+            Self::StrongLevels {
+                path: Some(path), ..
+            } => path,
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for GeneralizedNaRefusal {
@@ -142,6 +161,21 @@ impl fmt::Display for GeneralizedNaRefusal {
                  of the coupling change the rate by {:.0} %",
                 100.0 * change
             ),
+            Self::StrongLevels { quanta, path } => {
+                write!(
+                    f,
+                    "the coupling is {quanta:.2} vibrational quanta of the reactant, and the sum \
+                     over its levels is refused above {LARGEST_LEVEL_COUPLING:.1}, because it has \
+                     their energies and widths only to second order in the coupling. "
+                )?;
+                match path {
+                    Some(path) => write!(f, "The path has no rate either: {path}"),
+                    None => f.write_str(
+                        "The golden rule times its growth does not hold for so low an energy of \
+                         the path or so low a barrier",
+                    ),
+                }
+            }
             Self::Cancelled { x_alpha } => write!(
                 f,
                 "the contributions of the branches cancel at x_alpha = {x_alpha:.6e}"

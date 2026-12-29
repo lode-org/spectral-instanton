@@ -2035,6 +2035,21 @@ impl Molecule {
         Ok(rate.na_tst_rate * channel.kind.count as f64)
     }
 
+    /// [`Self::classical_rate`] with what its bends change close to a line. That of the crossing is
+    /// the second number, because an integral over the bend takes its place.
+    fn classical_parts(
+        &self,
+        channel: &Channel<'_>,
+        beta: f64,
+        coupling: f64,
+    ) -> Result<[f64; 2], SiError> {
+        let rate = self.classical_rate(channel, beta, coupling)?;
+        let near_line = channel.near_line(beta, self.has_coupling())?;
+        let [reactant, crossing] = [near_line.reactant, near_line.crossing]
+            .map(|bend| exp_certified(bend.unwrap_or_default().ln_factor));
+        Ok([rate / reactant, crossing])
+    }
+
     /// What the rate at this temperature leaves out. An engine without a coupling of its own
     /// takes too long for the energies. `hop` is the geometry of the hop, or the crossing point
     /// when there are several paths.
@@ -2151,12 +2166,17 @@ impl Molecule {
             let mut channels = prepared.iter().flat_map(|(channels, ..)| channels);
             channels.find_map(|own| own.comes_back(beta, cost))
         };
+        let sum_of = |rates: &[[f64; 2]], bend: Option<f64>| {
+            let rates = rates.iter();
+            let rates = rates.map(|[rate, crossing]| rate * bend.unwrap_or(*crossing));
+            exact_sum_f64(&rates.collect::<Vec<_>>())
+        };
         let inverted = prepared.as_ref().ok().and_then(|(channels, ..)| {
-            let classical = channels
-                .iter()
-                .map(|own| self.classical_rate(own, beta, coupling));
+            let parts = channels.iter();
+            let parts = parts.map(|own| self.classical_parts(own, beta, coupling));
+            let classical = parts.collect::<Result<Vec<_>, SiError>>();
             let found = self.inverted_rate(channels, beta, coupling, &mut cost)?;
-            Some((found, classical.sum::<Result<f64, SiError>>()))
+            Some((found, classical.map(|parts| sum_of(&parts, None))))
         });
         let unknown = match inverted {
             Some((Ok(found), classical)) => {
@@ -2225,16 +2245,11 @@ impl Molecule {
                 let solved: Vec<_> = channels.iter().map(solve).collect();
                 let classical: Result<Vec<[f64; 2]>, SiError> = channels
                     .iter()
-                    .map(|channel| {
-                        let rate = self.classical(channel, beta, coupling)?;
-                        let near_line = channel.near_line(beta, self.has_coupling())?;
+                    .map(|own| {
                         if !self.has_coupling() {
-                            channel.require_classical_bend(near_line, beta)?;
+                            own.require_classical_bend(own.near_line(beta, false)?, beta)?;
                         }
-                        let [reactant, crossing] = [near_line.reactant, near_line.crossing]
-                            .map(|bend| exp_certified(bend.unwrap_or_default().ln_factor));
-                        let rate = rate.na_tst_rate * channel.kind.count as f64 / reactant;
-                        Ok([rate, crossing])
+                        self.classical_parts(own, beta, coupling)
                     })
                     .collect();
                 (Ok(solved), classical)
@@ -2285,10 +2300,7 @@ impl Molecule {
         let total = self.total(&solved);
         let classical = classical.map(|rates| {
             let whole = bend.map(|bend| exp_certified(bend.ln_factor));
-            let rates: Vec<f64> = (rates.iter())
-                .map(|[rate, crossing]| rate * whole.unwrap_or(*crossing))
-                .collect();
-            exact_sum_f64(&rates) * exp_certified(-per_second)
+            sum_of(&rates, whole) * exp_certified(-per_second)
         });
         let found = total.as_ref().ok();
         let best = unknown.as_ref().filter(|_| found.is_none());
@@ -2296,7 +2308,14 @@ impl Molecule {
             let exact = self.exact_of_bond(beta, coupling, &mut cost);
             exact
                 .map(|exact| self.without_an_instanton(unsure, exact, beta))
-                .or_else(|| self.best_contour(unsure, beta))
+                .or_else(|| {
+                    let channels = prepared.iter().flat_map(|(channels, ..)| channels);
+                    let near_line = channels
+                        .filter_map(|own| own.near_line(beta, false).ok())
+                        .next();
+                    let best = self.best_contour(unsure, beta)?;
+                    Some(best.with_bends(near_line.unwrap_or_default()))
+                })
         });
         if let Some(best) = best {
             let best = best.with_return(held(&mut cost));
@@ -2389,7 +2408,8 @@ impl Molecule {
                     Some(Crossed {
                         log_rate: solved.log + per_second + ln_certified(channel.kind.count as f64),
                         error: solved.error,
-                        log_internal: channel.log_internal_flux(&solved.path, beta),
+                        log_internal: channel.log_internal_flux(&solved.path, beta)
+                            - channel.log_bends(1, beta),
                         log_ratio_to_exact: solved.log_ratio_to_exact(),
                         has_wide_bend: solved.near_line.has_wide_bend(),
                         path: solved.path,
@@ -2456,6 +2476,12 @@ impl Molecule {
         // What noise of the energies does to the density of states along the only bond.
         let mut along_bond = 0.0;
         let of_bond = self.row_of_bond(apart, energy, rotation, &mut cost);
+        let still = self.channels(Rotation::Without);
+        // What the thermal paths do not have for a bend close to a line.
+        let mut without_bends = match still.iter().flatten().any(Channel::turns_alone) {
+            true => f64::INFINITY,
+            false => 0.0,
+        };
         let mut prepare = || -> Result<_, NoResult> {
             require_bound_energy(energy).map_err(NoResult::closed)?;
             let rotor = Rotor::of_atoms(&self.minimum, &coordinate_masses(&self.masses_amu))?;
@@ -2466,6 +2492,14 @@ impl Molecule {
             let mut channels = self.channels(rotation)?;
             for channel in &mut channels {
                 channel.needed = needed(channel.planes(), harmonic.beta);
+                let bends = [0, 1].map(|place| channel.log_bends(place, harmonic.beta).abs());
+                // No value of the factor leaves no value here either.
+                let open = channel.near_line_at([harmonic.beta; 2], channel.needed, false);
+                let open = open.map_or(f64::INFINITY, |near_line| near_line.ln_error());
+                without_bends = without_bends.max(match open.is_finite() {
+                    true => bends[0] + bends[1] + open,
+                    false => f64::INFINITY,
+                });
             }
             let bends = |beta: f64| channels[0].log_bends(0, beta);
             let density = match channels[0].has_bends() {
@@ -2573,8 +2607,18 @@ impl Molecule {
                 .all(|one| one.as_ref().is_err_and(|refusal| refusal.closed)),
             Err(refusal) => refusal.closed,
         };
-        let separate = (of_bond.is_some() || !no_state)
-            .then(|| apart.at(self, energy, rotation, coupling, &mut cost));
+        let has_no_levels = without_bends > ln_certified(DOUBTFUL_FACTOR);
+        let mut separate = (of_bond.is_some() || !no_state).then(|| match has_no_levels {
+            true => Separate::failed(
+                "the reactant or the crossing point is straight or almost straight, and its bend \
+                 is no vibration with separate levels",
+            ),
+            false => apart.at(self, energy, rotation, coupling, &mut cost),
+        });
+        let smooth = separate.as_mut().and_then(|own| own.smooth.as_mut());
+        if let Some(error) = smooth.and_then(|own| own.ln_error.as_mut()) {
+            *error += without_bends;
+        }
         let too_close = separate.as_ref().and_then(|separate| separate.too_close);
         let mut density = None;
         let mut filled = None;
@@ -5500,7 +5544,8 @@ impl<'a> Channel<'a> {
     }
 
     /// Logarithm of the flux on the quadratic surfaces at every temperature of `at`, and what the
-    /// whole integral over the time adds to it. The rotation is that of `path`.
+    /// whole integral over the time adds to it. The rotation is that of `path`,
+    /// and the bends are those of the flux.
     fn harmonic_flux(
         &self,
         at: &AtEnergy,
@@ -5517,7 +5562,8 @@ impl<'a> Channel<'a> {
             };
             let (leading, whole) = logs().unwrap_or((f64::NAN, None));
             let factor = whole.map_or(f64::NAN, |whole| whole - leading);
-            (leading + self.log_rotation(path, beta), factor)
+            let turned = self.log_rotation(path, beta) + self.log_bends(1, beta);
+            (leading + turned, factor)
         })
     }
 

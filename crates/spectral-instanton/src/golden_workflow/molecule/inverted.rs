@@ -284,17 +284,38 @@ impl InvertedRate {
         }
         self
     }
+
+    /// The rate of a molecule close to a line. The next order of the integral has a part of the
+    /// change by the bends, and which one is not known, so all of it is in the error.
+    pub(super) fn with_bends(mut self, near_line: NearLine) -> Self {
+        let open = near_line.ln_factor().abs() + near_line.ln_error();
+        self.error = self.error.map(|error| error + open);
+        if open > ln_certified(DOUBTFUL_FACTOR) {
+            let bends = format!(
+                "the reactant or the crossing point is almost straight. The integral over real \
+                 time has their bends to the next order in hbar only, and can be wrong by a factor \
+                 of {:.1} for them",
+                exp_certified(open)
+            );
+            self.doubt = joined(self.doubt.into_iter().chain([bends]));
+        }
+        self
+    }
 }
 
 impl Molecule {
     /// Whether the rate comes from an integral over real time: every crossing is inverted and the
     /// only one of its kind, and the surfaces are engines with a constant coupling and few enough
-    /// vibrations. A product that bends down at the crossing point and is held further out has its
-    /// rate from the instanton, see [`Channel::is_held_beyond_a_bend`].
+    /// vibrations. The surfaces are fitted to the vibrations of the minimum, which are not those of
+    /// the crossing point when only one of the two is linear. A product that bends down at the
+    /// crossing point and is held further out has its rate from the instanton, see
+    /// [`Channel::is_held_beyond_a_bend`].
     pub(super) fn has_time_integral(&self, channels: &[Channel<'_>], cost: &mut Cost) -> bool {
         let engines = self.engines.as_ref();
         let inverted = |channel: &Channel<'_>| {
-            channel.kind.count == 1 && start_share(channel.normal().1) > 1.0
+            channel.kind.count == 1
+                && channel.log_extra_turn() == 0.0
+                && start_share(channel.normal().1) > 1.0
         };
         engines.is_some_and(|engines| engines.coupling.is_none())
             && self.modes() <= MOST_MODES
@@ -304,7 +325,8 @@ impl Molecule {
     }
 
     /// The integral over real time on fitted surfaces. `None` where it is not the way to the rate,
-    /// or where no contour lets the correlation function decay, as for a product that is bound.
+    /// where no contour lets the correlation function decay, as for a product that is bound, or where
+    /// the bends close to a line leave no rate.
     pub(super) fn inverted_rate(
         &self,
         channels: &[Channel<'_>],
@@ -316,8 +338,9 @@ impl Molecule {
         if !self.has_time_integral(channels, cost) {
             return None;
         }
+        let near_line = channels[0].near_line(beta, false).ok()?;
         let found = self.fitted_rate(engines, beta, coupling).transpose()?;
-        Some(found.and_then(|found| Ok(self.with_wide_bend(found, beta)?)))
+        Some(found.and_then(|found| Ok(self.with_wide_bend(found.with_bends(near_line), beta)?)))
     }
 
     /// With no error where a straight reactant has a bend that is too wide for the harmonic

@@ -3,7 +3,7 @@
 
 use spectral_instanton::{
     cold_ln_kappa_with_options, ColdCurvature, ColdOptions, ColdRate, ColdSystem, Pes, PesDeriv,
-    KB_DEFAULT,
+    SiError, KB_DEFAULT,
 };
 
 const PI: f64 = std::f64::consts::PI;
@@ -97,6 +97,18 @@ impl Pes for Ridge {
             hessian: (order > 1).then_some(hessian),
         }
     }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let (_, _, bend) = self.at(x[0], x[1]);
+        Ok(bend
+            .chunks_exact(2)
+            .map(|row| row[0] * v[0] + row[1] * v[1])
+            .collect())
+    }
 }
 
 /// `ln κ` comes from the orbit integrated in time from the turning point to the
@@ -128,7 +140,7 @@ fn an_orbit_beside_a_corner_keeps_its_bar() {
             let [stiffness, corner, bend] = ridge;
             let mut surface = Ridge::new(stiffness, corner, bend);
             let rate = surface.rate(kelvin, curvature);
-            let miss = rate.ln_kappa - expected;
+            let miss = rate.log_kappa - expected;
             assert!(rate.bar < 1.1e-4, "{kelvin}: bar {:e}", rate.bar);
             assert!(miss.abs() < 3e-5, "{kelvin}: off by {miss:e}");
             assert!(surface.calls.contains(&(4 * rate.k_count)));
@@ -143,7 +155,7 @@ fn an_orbit_without_a_corner_takes_no_more_points() {
     for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
         let mut surface = Ridge::new(9.406242811482892e-5, 0.0, 0.0);
         let rate = surface.rate(130.0, curvature);
-        assert!((rate.ln_kappa - 10.98214908092742).abs() < 5e-6);
+        assert!((rate.log_kappa - 10.98214908092742).abs() < 5e-6);
         assert!(!surface.calls.contains(&(4 * rate.k_count)));
     }
 }

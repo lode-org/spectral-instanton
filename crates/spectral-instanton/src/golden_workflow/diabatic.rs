@@ -1562,7 +1562,7 @@ impl Diabatic {
     /// `ln` of the rate over the exact one, when both states are quadratic and the coupling does
     /// not change. The integral of the correlation function over the time is then known in any
     /// number of coordinates.
-    fn log_ratio_of_quadratic_states(&self, total: &Total, tau: f64, beta: f64) -> Option<f64> {
+    fn log_ratio_of_quadratic_states(&self, total: &Total, beta: f64) -> Option<f64> {
         if !self.is_harmonic() {
             return None;
         }
@@ -1576,7 +1576,7 @@ impl Diabatic {
         let surfaces = scaled.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
         let correlation = Correlation::new(surfaces, beta).ok()?;
         let coupling = ln_certified(self.coupling.energy(&self.minimum).abs());
-        let exact = correlation.log_first_pass(beta - tau)? + 2.0 * coupling;
+        let exact = correlation.log_first_pass()? + 2.0 * coupling;
         Some(total.log + total.log_partition - exact)
     }
 
@@ -1592,14 +1592,11 @@ impl Diabatic {
     ) -> InvertedCheck {
         let solved = paths.iter().filter(|path| counts(path));
         let solved = solved.filter_map(Found::solved);
-        let inverted = solved.filter(|path| !(0.0..=beta).contains(&path.orbit.tau()));
-        let Some(largest) =
-            inverted.max_by(|a, b| a.log_rate_times_zr.total_cmp(&b.log_rate_times_zr))
-        else {
+        let mut inverted = solved.filter(|path| !(0.0..=beta).contains(&path.orbit.tau()));
+        if inverted.next().is_none() {
             return InvertedCheck::default();
-        };
-        let tau = largest.orbit.tau();
-        if let Some(log_ratio) = self.log_ratio_of_quadratic_states(total, tau, beta) {
+        }
+        if let Some(log_ratio) = self.log_ratio_of_quadratic_states(total, beta) {
             return InvertedCheck {
                 error: log_ratio.abs(),
                 good: within(WRONG, log_ratio),

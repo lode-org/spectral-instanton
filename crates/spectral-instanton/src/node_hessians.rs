@@ -99,10 +99,60 @@ pub(crate) fn rigid_motions_are_free<P: Pes>(
     Ok(misfit.sqrt() <= RIGID_MISFIT * stiffest * length.sqrt())
 }
 
+/// An integer in the order of the numbers.
+fn in_order(value: f64) -> i64 {
+    let bits = value.to_bits() as i64;
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+/// Geometries in the order that they came, with an index by one combination of
+/// their coordinates. A cold orbit has more than 10^5 of them.
+#[derive(Default)]
+struct Places {
+    points: Vec<Vec<f64>>,
+    order: BTreeSet<(i64, usize)>,
+}
+
+impl Places {
+    /// No weight is above one, and they differ, because fixed or mirrored atoms
+    /// would give many geometries one key.
+    fn key(x: &[f64]) -> f64 {
+        x.iter()
+            .enumerate()
+            .fold(0.0, |sum, (i, value)| sum + value / (i + 1) as f64)
+    }
+
+    fn is_at(&self, index: usize, x: &[f64], apart: f64) -> bool {
+        (self.points.get(index)).is_some_and(|place| same_place(place, x, apart))
+    }
+
+    /// The first geometry that is the [`same_place`] as `x`.
+    fn find(&self, x: &[f64]) -> Option<usize> {
+        let (key, apart) = (Self::key(x), rounding_of(x));
+        // What the coordinates of one place and the rounding of the sums differ by.
+        let count = x.len() as f64;
+        let reach = (count + count * count) * apart;
+        if !(key.abs() + reach).is_finite() {
+            return None;
+        }
+        self.order
+            .range((in_order(key - reach), 0)..=(in_order(key + reach), usize::MAX))
+            .map(|(_, index)| *index)
+            .filter(|index| self.is_at(*index, x, apart))
+            .min()
+    }
+
+    fn push(&mut self, place: Vec<f64>) {
+        self.order
+            .insert((in_order(Self::key(&place)), self.points.len()));
+        self.points.push(place);
+    }
+}
+
 /// Hessians by the geometry that they were measured at.
 #[derive(Default)]
 struct Known {
-    places: Vec<Vec<f64>>,
+    places: Places,
     hessians: Vec<Vec<f64>>,
     last: usize,
 }
@@ -113,10 +163,8 @@ impl Known {
         // Products come column by column, and the next time follows the last.
         [self.last, self.last + 1]
             .into_iter()
-            .chain(0..self.places.len())
-            .find(|index| {
-                (self.places.get(*index)).is_some_and(|place| same_place(place, x, apart))
-            })
+            .find(|index| self.places.is_at(*index, x, apart))
+            .or_else(|| self.places.find(x))
     }
 
     fn push(&mut self, place: Vec<f64>, hessian: Vec<f64>) {
@@ -1028,8 +1076,8 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
                 break;
             };
             self.whole = true;
-            self.known.places.extend(left.next());
-            self.known.hessians.push(hessian);
+            self.known.push(x.clone(), hessian);
+            left.next();
         }
         let left: Vec<Vec<f64>> = left.collect();
         let Some(d) = left.first().map(Vec::len) else {
@@ -1069,7 +1117,7 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
         let Some(place) = self
             .course
             .first()
-            .map(|(_, index)| &self.known.places[*index])
+            .map(|(_, index)| &self.known.places.points[*index])
         else {
             return Ok(());
         };
@@ -1093,7 +1141,7 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
             return Ok(index);
         }
         self.measure(vec![x.to_vec()])?;
-        Ok(self.known.places.len() - 1)
+        Ok(self.known.hessians.len() - 1)
     }
 
     /// `H v` with the Hessian of `index` from the second way of the surface.
@@ -1107,7 +1155,7 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
             self.again.resize(index + 1, None);
         }
         if self.again[index].is_none() {
-            let x = &self.known.places[index];
+            let x = &self.known.places.points[index];
             // A surface without a second way says so to the first question.
             if self.again.iter().all(Option::is_none) {
                 if self.surface.independent_product(x, v)?.is_none() {
@@ -1196,7 +1244,10 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
             Some(hessian) => hessian,
             unknown => {
                 let state = (redrawn.draw << 32) ^ index as u64;
-                let (place, known) = (&self.known.places[index], &self.known.hessians[index]);
+                let (place, known) = (
+                    &self.known.places.points[index],
+                    &self.known.hessians[index],
+                );
                 unknown.insert(with_noise(known, place, exact, size, state)?)
             }
         };
@@ -1249,26 +1300,30 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         let points: Vec<(f64, Vec<f64>)> = points
             .map(|(time, point)| Ok((time, point?)))
             .collect::<Result<_, SiError>>()?;
-        let mut unknown: Vec<Vec<f64>> = Vec::new();
+        let mut unknown = Places::default();
         for (_, x) in &points {
-            let apart = rounding_of(x);
-            let met = unknown.iter().any(|y| same_place(y, x, apart));
-            if !met && self.known.find(x).is_none() {
+            if unknown.find(x).is_none() && self.known.find(x).is_none() {
                 unknown.push(x.clone());
             }
         }
-        self.measure(unknown)?;
+        self.measure(unknown.points)?;
         // One Hessian at two times would pass for one without noise, and two at
         // one time hide what is between the others.
         let mut met: BTreeSet<usize> = self.course.iter().map(|(_, index)| *index).collect();
+        let mut times: BTreeSet<i64> = (self.course.iter())
+            .map(|(time, _)| in_order(*time))
+            .collect();
         for (time, x) in &points {
-            let known_time =
-                (self.course.iter()).any(|(other, _)| (time - other).abs() <= SAME_TIME * half);
+            let reach = SAME_TIME * half;
+            let known_time = (times.range(in_order(time - reach)..=in_order(time + reach)))
+                .next()
+                .is_some();
             if known_time {
                 continue;
             }
             if let Some(index) = self.known.find(x).filter(|index| met.insert(*index)) {
                 self.course.push((*time, index));
+                times.insert(in_order(*time));
             }
         }
         self.course.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1439,6 +1494,39 @@ mod tests {
     }
 
     const BENT: [f64; 9] = [0.1, 0.9, 0.0, 0.0, 0.0, 0.2, 1.1, -0.1, 0.0];
+
+    /// Places on a path that slows down to steps as short as the rounding, and mirrored ones that
+    /// share many coordinates. The index has to give what a search through all of them gives.
+    #[test]
+    fn a_stored_place_is_found_as_by_a_search_through_all() {
+        let mut state = 11_u64;
+        for d in [1_usize, 2, 9] {
+            let mut places = Places::default();
+            let mut found = 0;
+            for step in 0..3000 {
+                let near = (-0.02 * f64::from(step)).exp();
+                let x: Vec<f64> = (0..d)
+                    .map(|i| match i % 3 {
+                        0 => 3.0 + near,
+                        1 => -(3.0 + near) * (1.0 + random_sign(&mut state, 3.0e-16)),
+                        _ => 0.0,
+                    })
+                    .collect();
+                let apart = rounding_of(&x);
+                let of_all = (places.points.iter()).position(|y| same_place(y, &x, apart));
+                assert_eq!(places.find(&x), of_all, "{d} {step}");
+                found += usize::from(of_all.is_some());
+                if of_all.is_none() {
+                    places.push(x);
+                }
+            }
+            assert!(found > 500 && places.points.len() > 1000, "{found}");
+        }
+        let mut origin = Places::default();
+        origin.push(vec![0.0, -0.0]);
+        assert_eq!(origin.find(&[-0.0, 0.0]), Some(0));
+        assert_eq!(origin.find(&[f64::NAN, 0.0]), None);
+    }
 
     #[test]
     fn a_molecule_is_measured_once_with_three_products_and_a_gradient() {

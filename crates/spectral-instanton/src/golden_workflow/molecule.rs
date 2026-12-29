@@ -60,9 +60,9 @@ use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_rate, lobatto_golden_rule_sparse_rate, log_extra_turn, log_rigid_factor,
     mass_weighted, minimum_offset, na_tst_and_wc_rate, per_root_mass, raised_by_noise,
     reactant_partition, rigid_part, row_major, CrossingPoint, ElementLengths, Guide,
-    LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, NearbyHessians,
-    PathCurvatureOptions, PlacedHessian, ReactantCheck, ReactantWell, RefusedPaths, RigidSplit,
-    RIGID_FORCE,
+    LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate,
+    NearbyHessians, PathCurvatureOptions, PlacedHessian, ReactantCheck, ReactantWell, RefusedPaths,
+    RigidSplit, RIGID_FORCE,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
@@ -146,6 +146,15 @@ const DOUBTFUL_SUM: f64 = 1.15;
 const LARGEST_EXCESS: f64 = 2.0;
 /// Relative change of `beta` for the mean energy of a rate.
 const MEAN_ENERGY_STEP: f64 = 0.01;
+/// Largest change of a distance between two atoms at the hop, in bohr, when only the shift of the
+/// product or the mesh changes. On the way to a shift of 5.6 kcal/mol the hop of a molecule moves by
+/// less than this, and the two crossings of one molecule are 0.65 apart.
+const SAME_CROSSING: f64 = 0.1;
+/// What the action of such a path can differ from the one that its times allow.
+const ACTION_ERROR: f64 = 0.02;
+const ANOTHER_CROSSING: &str = "the search went to another crossing";
+/// Smallest step to the shift of the product, as a part of it.
+const SMALLEST_RISE: f64 = 1.0 / 64.0;
 /// Largest distance between the crossing points of two quadratic surfaces, in bohr.
 const SAME_POINT: f64 = 1e-6;
 /// Temperatures from one path to the next one, on the way to a path that the crossing point
@@ -3875,6 +3884,40 @@ fn holds_hop(share: f64) -> bool {
     is_normal(share)
 }
 
+/// Largest change of a distance between two atoms from `x` to `y`. It has no rotation.
+fn largest_stretch(x: &[f64], y: &[f64]) -> f64 {
+    let apart =
+        |x: &[f64], i: usize, j: usize| distance(&x[3 * i..3 * i + 3], &x[3 * j..3 * j + 3]);
+    let pairs = (0..x.len() / 3).flat_map(|i| (0..i).map(move |j| (i, j)));
+    pairs
+        .map(|(i, j)| (apart(x, i, j) - apart(y, i, j)).abs())
+        .fold(0.0, f64::max)
+}
+
+/// Whether two paths of one temperature are at the same crossing. The product of the second one is
+/// higher by `rise`.
+///
+/// The hop then moves little. The derivative of the action by the energy of the product is the time
+/// on it, which changes in one direction, so the action changes by a value between those of the two
+/// times. A path at another crossing has another action.
+fn same_crossing([first, second]: [&LobattoGoldenOrbit; 2], beta: f64, rise: f64) -> bool {
+    let gains = [first, second].map(|orbit| rise * (beta - orbit.tau()));
+    let least = gains[0].min(gains[1]) - ACTION_ERROR;
+    let most = gains[0].max(gains[1]) + ACTION_ERROR;
+    largest_stretch(first.hop(), second.hop()) < SAME_CROSSING
+        && (least..=most).contains(&(second.action() - first.action()))
+}
+
+/// The refusal of a rate whose path is not known with the product higher by `shift`.
+fn without_rise(shift: f64, why: &SiError) -> SiError {
+    SiError::runtime(format!(
+        "the lowest levels of the two states are in another order than their minima, so the path in \
+         the order of the minima does not give the rate, and at its crossing there is none with the \
+         product moved by {:.2} kcal/mol, the difference of the zero-point energies: {why}",
+        shift / KCAL_MOL
+    ))
+}
+
 /// Whether a search has ended without a path. A path that was found and has no rate, or an
 /// engine that fails, is another error.
 fn no_path(error: &SiError) -> bool {
@@ -5102,6 +5145,66 @@ impl<'a> Channel<'a> {
         found.map_err(named)
     }
 
+    /// The shift of the product at `beta` that the path of engines has.
+    fn rise(&self, beta: f64) -> Option<f64> {
+        self.molecule.engines.as_ref()?;
+        self.product_shift(beta)
+    }
+
+    /// The path of the engines with the product higher by `shift`, from the one without the shift.
+    ///
+    /// The quadratic surfaces do not lead to it. With the shift their path is often at another
+    /// crossing, and a search from there ends at another crossing of the engines too. The path
+    /// without the shift starts at the crossing point, and a small step of the shift moves it
+    /// little, so the steps are halved until each path is at the crossing of the one before it.
+    fn risen_path(
+        &self,
+        shift: f64,
+        beta: f64,
+        coupling: f64,
+        options: &LobattoGoldenOptions,
+    ) -> Result<LobattoGoldenRate, SiError> {
+        let set = |shift: Option<f64>| {
+            for (own, known) in self.shifts.borrow_mut().iter_mut() {
+                if *own == beta {
+                    *known = shift;
+                }
+            }
+        };
+        set(None);
+        let found = self.search(self.first_starts(beta), beta, coupling, options, true);
+        let found = found.and_then(|mut path| {
+            let (mut lift, mut step) = (0.0, 1.0);
+            while lift < 1.0 {
+                let next = f64::min(lift + step, 1.0);
+                let start = Start::of_path(&path, beta);
+                let starts = [start.clone(), start];
+                let found = self.search_raised(next * shift, starts, beta, coupling, options, true);
+                let rise = (next - lift) * shift;
+                let found = found.and_then(|found| {
+                    if same_crossing([&path.orbit, &found.orbit], beta, rise) {
+                        return Ok(found);
+                    }
+                    Err(SiError::runtime(ANOTHER_CROSSING))
+                });
+                match found {
+                    Ok(mut found) => {
+                        found.calls += path.calls;
+                        path = found;
+                        lift = next;
+                    }
+                    Err(_) if step > SMALLEST_RISE => step *= 0.5,
+                    Err(why) => return Err(without_rise(shift, &why)),
+                }
+            }
+            Ok(path.with_lower_product(shift))
+        });
+        set(Some(shift));
+        let found = found?;
+        *self.last.borrow_mut() = Some((beta, Start::of_path(&found, beta)));
+        Ok(found)
+    }
+
     /// [`Self::search`], whose path is a start for the next one.
     fn solve(
         &self,
@@ -5486,8 +5589,26 @@ impl ThermalPaths for Channel<'_> {
         let mut checked = same(&self.last.borrow());
         let last = self.next_start(beta);
         let solve = |starts: [Start; 2], beta: f64| self.solve(starts, beta, coupling, options);
-        let again = |last: Start, beta: f64| solve([last.clone(), last], beta);
-        let first = || solve(self.first_starts(beta), beta);
+        let again = |last: Start, beta: f64| {
+            let hop = last.hop.clone();
+            let found = solve([last.clone(), last], beta);
+            let Some(shift) = self.rise(beta) else {
+                return found;
+            };
+            let found = found.and_then(|found| {
+                if largest_stretch(&hop, found.orbit.hop()) < SAME_CROSSING {
+                    return Ok(found);
+                }
+                *self.last.borrow_mut() = None;
+                Err(SiError::runtime(ANOTHER_CROSSING))
+            });
+            found.map_err(|why| without_rise(shift, &why))
+        };
+        let first_at = |beta: f64| match self.rise(beta) {
+            Some(shift) => self.risen_path(shift, beta, coupling, options),
+            None => solve(self.first_starts(beta), beta),
+        };
+        let first = || first_at(beta);
         let alone = last.is_none();
         let mut found = match last {
             Some(last) => again(last, beta).or_else(|_| {
@@ -5505,8 +5626,7 @@ impl ThermalPaths for Channel<'_> {
         // higher temperature.
         if alone && found.is_err() {
             let hotter = |step: i32| beta / COOLING.powi(step);
-            let warm = (1..=COOLING_STEPS)
-                .find(|step| solve(self.first_starts(hotter(*step)), hotter(*step)).is_ok());
+            let warm = (1..=COOLING_STEPS).find(|step| first_at(hotter(*step)).is_ok());
             for step in (0..warm.unwrap_or(0)).rev() {
                 let Some(last) = self.next_start(hotter(step)) else {
                     break;
@@ -7531,6 +7651,48 @@ mod tests {
         ]
         .map(|path| correlation.log_leading(path.unwrap().time).unwrap());
         assert!(path - compared > 5.0, "{path} {compared}");
+    }
+
+    /// The product of an engine rises along the paths of one crossing, and a rate that has no such
+    /// path is refused.
+    #[test]
+    fn a_risen_path_is_at_the_crossing_of_the_one_without_the_shift() {
+        let mut engines = turning_engines(soft_product());
+        let quadratic = engines.channels(Rotation::Without).unwrap()[0].internal[0].clone();
+        engines.frequencies = quadratic.frequencies().unwrap();
+        let channel = &engines.channels(Rotation::Without).unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 120.0);
+        let options = channel.options(beta);
+        let shift = channel.product_shift(beta).unwrap();
+        let paths = [None, Some(shift)].map(|shift| {
+            *channel.last.borrow_mut() = None;
+            *channel.shifts.borrow_mut() = vec![(beta, shift)];
+            channel.path(beta, 1e-4, &options).unwrap()
+        });
+        let start = Start::of_path(&paths[1], beta);
+        let [without, risen] = paths.map(|path| path.orbit);
+        let lift = |orbit: &LobattoGoldenOrbit| shift * (beta - orbit.tau());
+        let change = risen.action() + lift(&risen) - without.action();
+        let mut allowed = [lift(&without), lift(&risen)];
+        allowed.sort_by(f64::total_cmp);
+        assert!(allowed[0] < change && change < allowed[1], "{change}");
+        assert!(largest_stretch(without.hop(), risen.hop()) < SAME_CROSSING);
+        assert!(same_crossing([&without, &without], beta, 0.0));
+        assert!(!same_crossing([&without, &without], beta, shift));
+        assert!(!same_crossing([&without, &risen], beta, 0.0));
+
+        // The product is above the reactant everywhere with this shift.
+        for last in [None, Some((beta, start))] {
+            *channel.last.borrow_mut() = last;
+            *channel.shifts.borrow_mut() = vec![(beta, Some(1.0))];
+            *channel.refused.borrow_mut() = RefusedPaths::default();
+            let refusal = channel.path(beta, 1e-4, &options).err().unwrap();
+            let refusal = refusal.to_string();
+            assert!(
+                refusal.contains("in another order than their minima"),
+                "{refusal}"
+            );
+        }
     }
 
     /// The rate turns with the molecule in both. The factor compares two numbers in fixed

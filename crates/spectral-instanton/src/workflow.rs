@@ -554,8 +554,8 @@ struct NoisyForces {
     force: Option<f64>,
     /// How far two forms of the determinant were apart, where that showed it.
     forms_apart: Option<f64>,
-    /// No noise was found, but the determinant did not converge. Its size is not
-    /// known then, and the first field is what a rate may carry.
+    /// The determinant did not converge, which noise need not explain. Its size is
+    /// not known where none was found, and the first field is what a rate may carry.
     unsettled: bool,
 }
 
@@ -631,7 +631,7 @@ impl NoisyForces {
         if self.unsettled {
             return "the determinant does not converge to it with the time step. The products are \
                     differences of forces, which smear a jump or a corner of the curvature over \
-                    their step"
+                    their step, and noise of the forces can do the same"
                 .to_string();
         }
         self.force.zip(self.allowed()).map_or_else(
@@ -2615,10 +2615,14 @@ fn run_rows<P: Pes>(
     let mut first_rate: Option<FirstRate> = None;
     // Whether the row looks for another orbit than the one that no integral took.
     let mut searches = false;
+    // Whether a determinant of the row did not settle. Products with a shorter step have more
+    // noise, so what they are refused for need not be the first cause.
+    let mut did_not_settle = false;
     while let Some(&temperature) = temperatures.get(report.results.len()) {
         if again.is_none() {
             known = None;
             kept = None;
+            did_not_settle = false;
         }
         let (started, first) = again
             .take()
@@ -2794,7 +2798,7 @@ fn run_rows<P: Pes>(
                 }
                 _ => None,
             };
-            let Some(found) = met else {
+            let Some(mut found) = met else {
                 if went_back && matches!(result, Err(SiError::Sector(_))) {
                     went_back = false;
                     changes_step = true;
@@ -2809,6 +2813,7 @@ fn run_rows<P: Pes>(
             // that does not settle.
             let in_products =
                 found.unsettled || result.as_ref().is_err_and(SiError::is_product_noise);
+            did_not_settle |= found.unsettled;
             if in_products {
                 if let Some(orbit) = orbit.borrow().as_ref() {
                     let limiting = Differenced::Limiting {
@@ -2837,6 +2842,7 @@ fn run_rows<P: Pes>(
                 went_back = true;
                 changes_step = true;
             }
+            found.unsettled = did_not_settle;
             loosened = Some(announce(noisy.insert(found)));
         };
         let mut orbit = orbit.into_inner();

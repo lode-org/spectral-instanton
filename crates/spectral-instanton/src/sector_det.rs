@@ -1363,6 +1363,13 @@ struct Jump {
     most: f64,
 }
 
+impl Jump {
+    /// Whether the orbit between its turning points has both sides of the jump.
+    fn is_inside(&self, half: f64) -> bool {
+        self.before > 0.0 && self.after < half
+    }
+}
+
 /// The curvature at the nodes of one stretch, in the order of its steps.
 struct StretchNodes {
     stretch: Stretch,
@@ -7202,11 +7209,11 @@ where
                 }
                 let length = row.spacing * sides.span;
                 let whole = whole * sides.span;
-                // Noise can show one right behind a turning point, where the
-                // grid has nothing to divide.
+                // Noise can show one at a turning point, where the grid has
+                // nothing to divide.
                 let jump = self
                     .locate_jump(from, length, &sides, &response, whole, tol)?
-                    .filter(|jump| jump.at > 0.0 && jump.at < half);
+                    .filter(|jump| jump.is_inside(half));
                 found[at..at + span].fill(jump.is_some());
                 misses += usize::from(jump.is_none());
                 // The mirrored half repeats the jumps of the other one.
@@ -15666,6 +15673,27 @@ mod tests {
         }
         assert!(kept >= 30, "{kept}");
         Ok(())
+    }
+
+    /// Noise right behind a turning point can pass for a jump whose smear begins
+    /// before it, where the orbit has no geometry.
+    #[test]
+    fn a_jump_at_a_turning_point_does_not_divide_the_grid() {
+        let inside = |before: f64, at: f64, after: f64| {
+            let jump = Jump {
+                at,
+                before,
+                after,
+                clear: 0.0,
+                error: 0.0,
+                most: 0.0,
+            };
+            jump.is_inside(2.0)
+        };
+        assert!(inside(0.9, 1.0, 1.1));
+        assert!(!inside(-5e-10, 0.0, 5e-10));
+        assert!(!inside(-8e-11, 1e-10, 3e-10));
+        assert!(!inside(1.9, 1.99, 2.01));
     }
 
     /// A jump beside noise is divided out, refused, or inside the bar.

@@ -8997,7 +8997,8 @@ mod tests {
             let row = molecule.thermal_row(temperature, 1e-4);
             let error = row.ln_rate_error.unwrap();
             assert!(error > miss, "{temperature}: {error}");
-            assert_eq!(row.status == "ok", error <= valence::LARGEST_ERROR);
+            let ratio = ln_certified(row.harmonic_ratio_to_exact.unwrap());
+            assert_eq!(row.status == "ok", within(WRONG, ratio));
         }
         let cold = molecule.thermal_row(50.0, 1e-4);
         assert_eq!(cold.refusal.unwrap().kind, "far-from-integral");

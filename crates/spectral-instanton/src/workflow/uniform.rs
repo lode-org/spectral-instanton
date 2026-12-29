@@ -675,10 +675,20 @@ mod tests {
         let [soft, uniform, hot] = &used.results[..] else {
             panic!("three rows");
         };
+        // Below the crossover the row says that the other side was not looked at, and no more.
+        let only_the_level = |row: &RateRecord| {
+            let warning = row.warning.as_deref().unwrap_or_default();
+            let joined = ["; ", ". Also, "].iter().any(|with| warning.contains(with));
+            assert!(
+                warning.starts_with("the lowest level on both sides") && !joined,
+                "{warning}"
+            );
+        };
         assert_eq!(value(soft).0, Formula::BendIntegrated);
-        assert!(soft.bend.is_some() && soft.warning.is_none());
+        assert!(soft.bend.is_some());
+        only_the_level(soft);
         assert_eq!(value(uniform).0, Formula::UniformBendIntegrated);
-        assert!(uniform.warning.is_none());
+        only_the_level(uniform);
         let own = uniform.uniform.as_ref().and_then(|rate| rate.ln_kappa);
         let bend = &uniform.bend.as_ref().expect("bend").integrated;
         let moved = own.zip(bend.ln_kappa).zip(uniform.ln_kappa);

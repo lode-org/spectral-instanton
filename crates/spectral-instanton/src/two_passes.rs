@@ -484,21 +484,26 @@ impl Pass {
 /// Whether the way from the saddle to `x` takes the molecule through or next to a line.
 /// The pass on the other side of that line is then the saddle turned about it.
 pub(crate) fn straightens(system: &ColdSystem<'_>, x: &[f64]) -> Result<bool, SiError> {
-    const NEXT_TO_LINE: f64 = 0.25;
-    if !system.molecule {
-        return Ok(false);
-    }
-    let own = MolecularLine::through(system.x_ts)?.off_axis;
     for i in 0..=24 {
         let part = 0.05 * f64::from(i);
         let between: Vec<f64> = (system.x_ts.iter().zip(x))
             .map(|(a, b)| a + part * (b - a))
             .collect();
-        if MolecularLine::through(&between)?.off_axis < NEXT_TO_LINE * own {
+        if next_to_line(system, &between)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether the molecule is next to a line at `x`, for the bend that the saddle has.
+fn next_to_line(system: &ColdSystem<'_>, x: &[f64]) -> Result<bool, SiError> {
+    const NEXT_TO_LINE: f64 = 0.25;
+    if !system.molecule {
+        return Ok(false);
+    }
+    let own = MolecularLine::through(system.x_ts)?.off_axis;
+    Ok(MolecularLine::through(x)?.off_axis < NEXT_TO_LINE * own)
 }
 
 pub(crate) fn compare(
@@ -857,7 +862,12 @@ pub(crate) enum Valley {
 enum Followed {
     To(Valley),
     /// Past the place where the floor bends least, which is this one.
-    Flat(Box<Floor>, Pass),
+    Flat {
+        floor: Box<Floor>,
+        place: Pass,
+        /// Whether it bends more again behind it.
+        inside: bool,
+    },
 }
 
 /// Follows the floor in the direction of `pointer` to the place where it stops falling
@@ -871,7 +881,7 @@ pub(crate) fn second_valley<P: Pes>(
 ) -> Result<Valley, SiError> {
     let (floor, start) = match follow(pes, system, hessian, &pointer.start, hottest)? {
         Followed::To(valley) => return Ok(valley),
-        Followed::Flat(floor, pass) => (floor, pass),
+        Followed::Flat { floor, place, .. } => (floor, place),
     };
     if let Some(found) = shoulder(pes, system, *floor, start.x, start.own, hottest)? {
         return Ok(found);
@@ -881,7 +891,8 @@ pub(crate) fn second_valley<P: Pes>(
     let start = along_a_mode(system, hessian, &pointer.start)?;
     Ok(match follow(pes, system, hessian, &start, hottest)? {
         Followed::To(valley) => valley,
-        Followed::Flat(_, pass) => Valley::Shoulder(pass),
+        Followed::Flat { place, inside, .. } if inside => Valley::Shoulder(place),
+        Followed::Flat { .. } => Valley::Rises,
     })
 }
 
@@ -933,6 +944,7 @@ fn follow<P: Pes>(
     let mut before = start(-1.5 * length, vec![0.0; width]);
     let mut last = start(-0.5 * length, vec![0.0; width]);
     let mut fell = false;
+    let mut at_line = false;
     // The curvatures between two places, and the middle of these.
     let mut bends = vec![(own, last.y)];
     let mut least = (own, last.y, vec![0.0; width]);
@@ -963,8 +975,9 @@ fn follow<P: Pes>(
         }
         // What follows is the turn of the bend through the line, or the first pass turned
         // about it. The rate averaged over the bend has both.
-        if straightens(system, &floor.frame.at(here.y, &here.z))? {
-            return to(Valley::Rises);
+        if next_to_line(system, &floor.frame.at(here.y, &here.z))? {
+            at_line = true;
+            break;
         }
         if curvature < least.0 {
             let y = 0.5 * (here.y + last.y);
@@ -1020,6 +1033,11 @@ fn follow<P: Pes>(
     }
     let (mut bend, mut y, z) = least;
     let i = bends.iter().position(|at| at.1 == y).unwrap_or(0);
+    // A floor that bends less and less up to the line has its flat place on it.
+    let inside = bends[i + 1..].iter().any(|at| at.0 > bend);
+    if at_line && !inside {
+        return to(Valley::Rises);
+    }
     let three = bends.get(i.max(1) - 1..=i + 1);
     if let Some(&[(a, u), (b, v), (c, w)]) = three {
         // The lowest point of the parabola through three of them.
@@ -1040,7 +1058,11 @@ fn follow<P: Pes>(
         own,
         energy: place.energy - system.e_ts,
     };
-    Ok(Followed::Flat(Box::new(floor), pass))
+    Ok(Followed::Flat {
+        floor: Box::new(floor),
+        place: pass,
+        inside,
+    })
 }
 
 /// The place where the floor rises least, or where it bends least if it bends upwards
@@ -1137,6 +1159,9 @@ fn shoulder<P: Pes>(
             }
         }
         x = floor.frame.at((0.5 + t) * length, &own_z);
+        if next_to_line(system, &x)? {
+            return Ok(Some(Valley::Rises));
+        }
         if t.abs() > AROUND_FOUND {
             continue;
         }
@@ -2704,38 +2729,49 @@ mod tests {
         assert!((place.x[1] / distance - 1.0).abs() < 0.2, "{:?}", place.x);
     }
 
-    /// Three atoms with a barrier in the difference of their two distances. The bend is as
-    /// soft on either side of the line, and the line lies a little higher.
-    struct Bent;
+    /// Three atoms with a barrier in the difference of their two distances. The potential of
+    /// the bend is a parabola in the cosine, or with `flat` gets flat half the way to the line.
+    #[derive(Clone, Copy)]
+    struct Bent {
+        /// Cosine between the bonds of the saddle.
+        cosine: f64,
+        flat: bool,
+    }
 
     impl Bent {
         const LENGTH: f64 = 2.5;
-        /// Cosine between the bonds of the saddle, about 160 degrees.
-        const COSINE: f64 = -0.94;
 
-        fn saddle() -> Vec<f64> {
-            let (l, c) = (Self::LENGTH, Self::COSINE);
-            let sine = (1.0 - c * c).sqrt();
-            vec![l, 0.0, 0.0, 0.0, 0.0, 0.0, l * c, l * sine, 0.0]
+        /// The saddle, and a bend that has gone this part of the way to the line.
+        fn bent(&self, part: f64) -> Vec<f64> {
+            let own = self.cosine.acos();
+            let (sin, cos) = (own + part * (PI - own)).sin_cos();
+            let l = Self::LENGTH;
+            vec![l, 0.0, 0.0, 0.0, 0.0, 0.0, l * cos, l * sin, 0.0]
         }
 
-        fn energy(x: &[f64]) -> f64 {
+        fn energy(&self, x: &[f64]) -> f64 {
             let arm = |i: usize| [0, 1, 2].map(|a| x[i + a] - x[3 + a]);
             let (a, b) = (arm(0), arm(6));
             let (r, s) = (dot(&a, &a).sqrt(), dot(&b, &b).sqrt());
-            let bend = dot(&a, &b) / (r * s) - Self::COSINE;
-            0.3 * (r + s - 2.0 * Self::LENGTH).powi(2) - 0.02 * (r - s).powi(2) + 0.1 * bend * bend
+            let bend = dot(&a, &b) / (r * s) - self.cosine;
+            let bend = if self.flat {
+                let q = 2.0 * PI / (1.0 + self.cosine);
+                0.02 * bend * bend + 0.04 * (1.0 - (q * bend).cos()) / (q * q)
+            } else {
+                0.1 * bend * bend
+            };
+            0.3 * (r + s - 2.0 * Self::LENGTH).powi(2) - 0.02 * (r - s).powi(2) + bend
         }
 
-        fn change(x: &[f64], steps: &[(usize, f64)]) -> f64 {
+        fn change(&self, x: &[f64], steps: &[(usize, f64)]) -> f64 {
             let mut x = x.to_vec();
             steps.iter().for_each(|(i, h)| x[*i] += h);
-            Self::energy(&x)
+            self.energy(&x)
         }
 
-        fn hessian(x: &[f64]) -> Vec<f64> {
+        fn hessian(&self, x: &[f64]) -> Vec<f64> {
             const H: f64 = 1.0e-3;
-            let e = |i, a, j, b| Self::change(x, &[(i, a * H), (j, b * H)]);
+            let e = |i, a, j, b| self.change(x, &[(i, a * H), (j, b * H)]);
             (0..81)
                 .map(|at| (at / 9, at % 9))
                 .map(|(i, j)| {
@@ -2749,7 +2785,7 @@ mod tests {
 
     impl Pes for Bent {
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-            Ok((Self::hessian(x).chunks_exact(9).map(|row| dot(row, v))).collect())
+            Ok((self.hessian(x).chunks_exact(9).map(|row| dot(row, v))).collect())
         }
 
         fn has_directional_second_derivative(&self) -> bool {
@@ -2760,56 +2796,71 @@ mod tests {
             const H: f64 = 1.0e-4;
             let all = || xs.chunks_exact(9);
             let slope = |x: &[f64], i: usize| {
-                (Self::change(x, &[(i, H)]) - Self::change(x, &[(i, -H)])) / (2.0 * H)
+                (self.change(x, &[(i, H)]) - self.change(x, &[(i, -H)])) / (2.0 * H)
             };
             crate::PesDeriv {
-                energy: all().map(Self::energy).collect(),
+                energy: all().map(|x| self.energy(x)).collect(),
                 gradient: (deriv > 0).then(|| {
                     all()
                         .flat_map(|x| (0..9).map(move |i| slope(x, i)))
                         .collect()
                 }),
-                hessian: (deriv > 1).then(|| all().flat_map(Self::hessian).collect()),
+                hessian: (deriv > 1).then(|| all().flat_map(|x| self.hessian(x)).collect()),
             }
         }
     }
 
-    #[test]
-    fn the_first_pass_turned_about_the_line_is_no_second_one() {
-        let x = Bent::saddle();
+    /// What the search from the saddle finds towards the line, for a start that has gone
+    /// each `part` of the way there.
+    fn towards_the_line(mut pes: Bent, parts: &[f64]) -> Vec<Result<Valley, SiError>> {
+        let x = pes.bent(0.0);
+        let masses = [16.0, 1.0, 16.0].map(|m| [m * AMU; 3]).concat();
         let system = ColdSystem {
-            masses: &[
-                16.0 * AMU,
-                16.0 * AMU,
-                16.0 * AMU,
-                AMU,
-                AMU,
-                AMU,
-                16.0 * AMU,
-                16.0 * AMU,
-                16.0 * AMU,
-            ],
+            masses: &masses,
             x_ts: &x,
             e_ts: 0.0,
             molecule: true,
             periodic: false,
         };
         let roots = roots_of(system.masses);
-        let hessian: Vec<f64> = (Bent::hessian(&x).iter().enumerate())
+        let hessian: Vec<f64> = (pes.hessian(&x).iter().enumerate())
             .map(|(at, value)| value / (roots[at / 9] * roots[at % 9]))
             .collect();
-        let sine = x[7];
-        let towards = |part: f64| {
-            let mut start = x.clone();
-            start[7] -= part * sine;
-            Pointer {
-                start,
-                distance: part * sine,
-            }
+        let find = |part: &f64| {
+            let start = pes.bent(*part);
+            let distance =
+                (start.iter().zip(&x)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+            let pointer = Pointer { start, distance };
+            second_valley(&mut pes, &system, &hessian, &pointer, 1000.0)
         };
-        for part in [0.5, 1.0, 2.0] {
-            let found = second_valley(&mut Bent, &system, &hessian, &towards(part), 1000.0);
-            assert!(matches!(found, Ok(Valley::Rises)), "{part}: {found:?}");
+        parts.iter().map(find).collect()
+    }
+
+    #[test]
+    fn the_first_pass_turned_about_the_line_is_no_second_one() {
+        let bent = Bent {
+            cosine: -0.94,
+            flat: false,
+        };
+        for found in towards_the_line(bent, &[0.5, 1.0, 2.0]) {
+            assert!(matches!(found, Ok(Valley::Rises)));
+        }
+    }
+
+    #[test]
+    fn a_shoulder_on_this_side_of_the_line_is_found() {
+        let bent = Bent {
+            cosine: -0.3,
+            flat: true,
+        };
+        for found in towards_the_line(bent, &[0.2, 0.4]) {
+            let Ok(Valley::Shoulder(place)) = found else {
+                panic!("no shoulder");
+            };
+            let arm = |i: usize| [0, 1, 2].map(|a| place.x[i + a] - place.x[3 + a]);
+            let (a, b) = (arm(0), arm(6));
+            let cosine = dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt();
+            assert!((cosine + 0.65).abs() < 0.05, "{cosine}");
         }
     }
 

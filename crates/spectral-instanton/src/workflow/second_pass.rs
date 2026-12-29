@@ -323,6 +323,8 @@ fn search<P: Pes>(
     [slowest, hottest]: [f64; 2],
 ) -> Result<Option<Pass>, SiError> {
     let start = match second_valley(pes, system, hessian, pointer, hottest)? {
+        // No search has to find out that the valley is that of the first pass turned over.
+        Valley::Second(start) if straightens(system, &start)? => return Ok(None),
         Valley::Second(start) => start,
         Valley::Shoulder(pass) => return Ok((!straightens(system, &pass.x)?).then_some(pass)),
         Valley::Rises => return Ok(None),

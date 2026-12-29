@@ -296,6 +296,7 @@ pub(crate) fn path_sum_with<P: Pes>(
     let mut previous: Option<f64> = None;
     let mut of_times = 0.0;
     let mut out = PathSum::default();
+    let mut step_of_flux = 0.0;
     let extrapolated = |a: f64, b: f64| b + (b - a) / 3.0;
     let saddle = matches!(path, Path::Saddle(..));
     loop {
@@ -327,6 +328,9 @@ pub(crate) fn path_sum_with<P: Pes>(
             if saddle {
                 let modes = ring.modes_at_rest(along)?;
                 out.flux = ring.frequency_shift(beta, along, &modes, 0)?;
+                if along.has_shorter() {
+                    step_of_flux = ring.frequency_shift(beta, along, &modes, 1)? - out.flux;
+                }
                 out.noise = ring.noise(along, now.total() + out.flux, |along| {
                     ring.frequency_shift(beta, along, &modes, REDRAWN)
                 })?;
@@ -348,7 +352,7 @@ pub(crate) fn path_sum_with<P: Pes>(
                 sunset: extrapolated(before.sunset, now.sunset),
                 jacobian: extrapolated(before.jacobian, now.jacobian),
             };
-            out.step = coarse.map_or(0.0, |coarse| coarse - now.total());
+            out.step = coarse.map_or(0.0, |coarse| coarse - now.total() + step_of_flux);
             let value = extrapolated(whole, now.total());
             out.gamma = value + out.flux;
             if let Some(previous) = previous {
@@ -1331,7 +1335,9 @@ fn rigid_border(y: &[f64], d: usize, motions: &[Generator]) -> Result<(Vec<f64>,
 mod tests {
     use super::*;
     use crate::node_hessians::random_sign;
-    use crate::pes::PesDeriv;
+    use crate::path_derivatives::STEP;
+    use crate::pes::{DirectionalProduct, PesDeriv};
+    use crate::AsymmetricEckart;
 
     /// A spring between every two atoms.
     #[derive(Default)]
@@ -1391,6 +1397,90 @@ mod tests {
                 *o += random_sign(&mut self.random, self.noise);
             }
             Ok(out)
+        }
+    }
+
+    /// A barrier that gives products only, or as its own third and fourth
+    /// derivatives the differences of these with the shorter step alone.
+    struct Differenced {
+        barrier: AsymmetricEckart,
+        shorter: bool,
+    }
+
+    impl Pes for Differenced {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            self.barrier.evaluate(xs, n, d, deriv)
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let mut along = |shift: f64| self.barrier.directional(&[x[0] + shift], &[1.0]);
+            let mut out = along(0.0)?;
+            let [here, plus, minus] = [out.value[0], along(STEP)?.value[0], along(-STEP)?.value[0]];
+            out.value = vec![here * v[0]];
+            (out.cubic, out.quartic) = (Vec::new(), Vec::new());
+            if self.shorter {
+                let quartic = (plus - 2.0 * here + minus) / STEP.powi(2);
+                out.cubic = vec![(plus - minus) / (2.0 * STEP) * v[0].powi(2)];
+                out.quartic = vec![quartic * v[0].powi(3)];
+            }
+            Ok(out)
+        }
+    }
+
+    /// `Γ` of a barrier top has the change of the frequency besides the diagrams,
+    /// and both come from the same derivatives.
+    #[test]
+    fn the_step_error_of_a_barrier_top_has_the_change_of_its_frequency() {
+        let barrier = AsymmetricEckart {
+            barrier: 0.02,
+            asymptote: -0.02,
+            width: 0.25,
+            mass: 20.0 * 1837.0,
+        };
+        let (x, energy) = barrier.top().expect("top");
+        let masses = [barrier.mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[x],
+            e_ts: energy,
+            molecule: false,
+            periodic: false,
+        };
+        let motion = crate::cold::system_motion(&system).expect("motion");
+        let motions = generators(&[x], &masses, motion).expect("motions");
+        let curvature = (barrier.clone().directional(&[x], &[1.0]))
+            .expect("curvature")
+            .value[0];
+        let omega = (-curvature / barrier.mass).sqrt();
+        // At 0.5 the frequency does not change, since `tan ½βω` has its pole there.
+        for ratio in [0.3, 0.8] {
+            let beta = ratio * std::f64::consts::TAU / omega;
+            let [products, shorter] = [false, true].map(|shorter| {
+                let mut surface = Differenced {
+                    barrier: barrier.clone(),
+                    shorter,
+                };
+                path_sum(
+                    &mut surface,
+                    &system,
+                    beta,
+                    omega,
+                    &motions,
+                    &Path::Saddle(&[x], 1),
+                    &PathSettings::default(),
+                )
+                .expect("sum")
+            });
+            let change = shorter.gamma - products.gamma;
+            let of_flux = shorter.flux - products.flux;
+            println!("{ratio} {of_flux:.3e} {:.6e} {change:.6e}", products.step);
+            assert!(of_flux.abs() > 0.1 * change.abs(), "{of_flux} {change}");
+            assert!(
+                (products.step / change - 1.0).abs() < 0.02,
+                "{} {change}",
+                products.step
+            );
+            assert_eq!(shorter.step, 0.0);
         }
     }
 

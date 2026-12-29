@@ -1148,7 +1148,7 @@ Rotation couples the projections of the angular momentum on the line from the th
 
 The sum was tested on 24 random molecules at 300, 500, 1000 and 2000 K, 12 with a linear and 12 with a bent crossing. Half of them have a zero of the coupling within one thermal width of the lowest crossing. The reference is another program with a finer grid, more states and higher energies. The error held it in all 96 rows, with a largest distance of 0.8 times the error. The median error was 0.16 and the median distance 0.01 in $\ln k$. At 2000 K the median error was 0.40. For three of the molecules a third program in other coordinates and without such a basis has the same flux of the molecule that does not rotate within 0.002 in the logarithm.
 
-A heavier or a hotter molecule has more states. At most 5500 stretch states of both surfaces together are taken, and at most 3 million geometries. Above that the row has a refusal in =state_sum= and keeps the rate of the instanton, and also where the lowest states are all of one surface. With the surface and the masses of the example on eight threads:
+A heavier or a hotter molecule has more states. At most 5500 stretch states of both surfaces together are taken, and at most 3 million geometries. Above that the row has a refusal in =state_sum= and keeps the rate of the instanton, and also where the lowest states are all of one surface, or where at some angular momenta no two states have the same energy although at higher ones they do. With the surface and the masses of the example on eight threads:
 
 | Total mass in u | 300 K   | 500 K   | 1000 K  | 2000 K  |
 |-----------------+---------+---------+---------+---------|

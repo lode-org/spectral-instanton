@@ -58,7 +58,8 @@ const COUPLED_LEVELS: usize = 2400;
 const COMPARED_BASIS: usize = 1300;
 /// Least [`Top::above`] of a sum with the coupling of the projections.
 const LEAST_COUPLED: f64 = 4.0;
-/// Share of the last projections below which there are enough of them.
+/// Share of the last projections below which there are enough of them. Any smaller part of the
+/// flux counts as nothing.
 const LAST_SHARE: f64 = 2e-3;
 /// Largest `ln` error of a rate that is not approximate.
 const SURE: f64 = 0.3;
@@ -1205,9 +1206,9 @@ impl Summed {
         let below = flux
             .below
             .map(|below| exp_certified(below - flux.windows[1]));
-        if below[0] <= f64::MIN_POSITIVE {
+        if below[0] < LAST_SHARE {
             return Err(refuse(
-                "no two states of the same energy are below the highest complete level".to_string(),
+                "almost no states that meet are below the highest complete level".to_string(),
             ));
         }
         // The levels between the mark and the cutoff can add by chance what is missing above, so
@@ -1820,11 +1821,19 @@ mod tests {
         let beta = 1.0 / (KELVIN * 600.0);
         with_the_bent_molecule(|molecule| {
             let region = molecule.region(beta).unwrap();
-            let pair = molecule.pair(&region, beta, &COARSE).unwrap();
-            let mut flux = flat(0.0);
-            flux.below = [ln_certified(f64::MIN_POSITIVE); 2];
-            let sum = Summed::new(&pair, flux, 0.0, true, 0, pair.top, beta);
-            assert!(sum.is_err_and(|error| error.to_string().contains("complete level")));
+            let mut pair = molecule.pair(&region, beta, &COARSE).unwrap();
+            // Nothing below the mark has the smallest number for its flux, at any size of the whole.
+            for log in [0.0, -300.0] {
+                let mut flux = flat(log);
+                flux.below = [ln_certified(f64::MIN_POSITIVE); 2];
+                let sum = Summed::new(&pair, flux, 0.0, true, 0, pair.top, beta);
+                assert!(sum.is_err_and(|error| error.to_string().contains("complete level")));
+            }
+            let summed =
+                |pair: &Pair| Summed::new(pair, flat(0.0), 0.0, true, 0, pair.top, beta).unwrap();
+            finite(summed(&pair).log, summed(&pair).cutoff).unwrap();
+            pair.hops.clear();
+            assert!(finite(summed(&pair).log, summed(&pair).cutoff).is_err());
         });
     }
 

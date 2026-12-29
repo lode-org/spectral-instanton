@@ -3395,8 +3395,8 @@ enum SecondPath {
 /// A molecule at rest that has a lower action than a path in the same times on both surfaces.
 struct LowerRest {
     action: f64,
-    /// Lowest energy of the product on the way, or 0 where it comes down to the minimum of the
-    /// reactant.
+    /// Lowest energy of the product on the way with [`Channel::product_shift`], or 0 where it comes
+    /// down to the minimum of the reactant.
     energy: f64,
     /// Where the product has this energy.
     turning: Vec<f64>,
@@ -4266,8 +4266,9 @@ impl<'a> Channel<'a> {
         };
         let keep = |second: SecondPath| *self.second.borrow_mut() = Some((beta, second));
         // Only levels above the product have a rate, and no path knows where they are.
-        if rest.energy > 0.0 {
-            keep(SecondPath::Above(rest.energy));
+        let height = rest.energy - self.product_shift(beta).unwrap_or(0.0);
+        if rest.energy > 0.0 && height > 0.0 {
+            keep(SecondPath::Above(height));
             return Ok(path);
         }
         let first = path.orbit.action();

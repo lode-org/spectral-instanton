@@ -205,11 +205,15 @@ impl AnharmonicSummary {
     }
 
     fn add(&mut self, sum: &PathSum) {
+        self.add_bars(sum);
+        self.count(sum);
+    }
+
+    fn add_bars(&mut self, sum: &PathSum) {
         let more = |slot: &mut Option<f64>, value: f64| *slot = Some(slot.unwrap_or(0.0) + value);
         more(&mut self.bar.beads, sum.beads_bar);
         more(&mut self.bar.step, sum.step.abs());
         more(&mut self.bar.noise, noise_bar(&sum.noise));
-        self.count(sum);
     }
 
     fn count(&mut self, sum: &PathSum) {
@@ -346,7 +350,7 @@ pub(super) fn of_path<P: Pes>(
                 return Ok(None);
             };
             let sum = rigid.sum(pes, system, beta, &Path::Orbit { orbit, held })?;
-            summary.add(&sum);
+            summary.count(&sum);
             Ok(Some(sum))
         };
         let rest = held.map(&mut add).transpose()?.flatten();
@@ -359,14 +363,18 @@ pub(super) fn of_path<P: Pes>(
         };
         summary.path_of_integrated_mode =
             (whole.zip(rest)).map(|(whole, rest)| whole.gamma - rest.gamma);
+        let own = rest.or(whole);
         if near {
             // The sums above are here for their difference only.
-            summary.bar = AnharmonicBar::default();
             summary.parts.near = Some(ratio);
         } else {
             summary.parts.orbit = whole.or(rest);
+            // The correction is the sum with every mode less what the integrated one
+            // adds to it, so the errors of that sum cancel.
+            if let Some(own) = &own {
+                summary.add_bars(own);
+            }
         }
-        let own = rest.or(whole);
         summary.largest_mode = own.map(|sum| sum.largest_mode);
         summary.bar.zero_point_push = own.and_then(|sum| sum.push);
         summary.integrates = match held {

@@ -106,7 +106,7 @@ fn in_order(value: f64) -> i64 {
 }
 
 /// Geometries in the order that they came, with an index by one combination of
-/// their coordinates. A cold orbit has more than 10^5 of them.
+/// their coordinates. A cold orbit has tens of thousands of them.
 #[derive(Default)]
 struct Places {
     points: Vec<Vec<f64>>,

@@ -33,7 +33,9 @@ const SAME_HOP: f64 = 1e-3;
 /// the noise of an engine does not reach.
 const SAME_MINIMUM_ENERGY: f64 = 1.6e-4;
 /// Error of the logarithm of the exact rate of a bond by its rotation, which the line does not know.
-const ROTATION: f64 = 0.05;
+/// Against sums over the levels it was at most 0.04 for bonds of 60 bohr and 0.135 for bonds of 1.8
+/// to 5 bohr.
+const ROTATION: f64 = 0.15;
 
 /// Parts of the thermal time that give what the sum over all paths misses, where the exact rate is
 /// lost. The first two that have both rates count.

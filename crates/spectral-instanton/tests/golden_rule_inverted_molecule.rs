@@ -25,18 +25,22 @@ const LINE: [f64; 2] = [-0.006_247_765_947_821_499, -0.020_129_786_225_802_78];
 const CROSSING: f64 = -1.052_306_537_629_97;
 /// A bond with a normal crossing above a shoulder of the well.
 struct Curves {
+    /// Length of the bond at the minimum, in bohr.
+    rest: f64,
     well: &'static [f64],
     line: [f64; 2],
     crossing: f64,
 }
 
 const INVERTED: Curves = Curves {
+    rest: REST,
     well: &WELL,
     line: LINE,
     crossing: CROSSING,
 };
 /// At 221 K a second path has most of the rate, and the instanton 0.11 times the exact one.
 const SHOULDER: Curves = Curves {
+    rest: REST,
     well: &[
         0.040_864_931_262_869_84,
         -0.034_971_236_469_380_364,
@@ -47,6 +51,7 @@ const SHOULDER: Curves = Curves {
 };
 /// Below 100 K the exact rate of the bond is lost in rounding errors.
 const DEEP: Curves = Curves {
+    rest: REST,
     well: &[
         0.038_424_934_510_315_645,
         -0.053_421_619_626_620_204,
@@ -54,6 +59,17 @@ const DEEP: Curves = Curves {
     ],
     line: [0.069_663_900_585_817_58, 0.045_221_288_516_002_24],
     crossing: -0.677_656_410_400_206_6,
+};
+/// The rotation changes the rate of this bond by a factor of 1.6, and the instanton has 1.8.
+const SHORT: Curves = Curves {
+    rest: 2.708_297_687_325_451_6,
+    well: &[
+        0.031_872_072_675_655_56,
+        -0.040_797_583_261_755_71,
+        0.019_039_507_876_165_398,
+    ],
+    line: [0.122_880_539_387_573_46, -0.109_893_156_377_140_34],
+    crossing: 1.022_456_533_338_239_2,
 };
 /// Hartree.
 const COUPLING: f64 = 4e-4;
@@ -93,8 +109,8 @@ fn molecule(name: &str, curves: &Curves, largest: f64, temperatures: &[f64]) -> 
     assert!(built.success());
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
     for (file, bond) in [
-        ("minimum.xyz", REST),
-        ("crossing.xyz", REST + curves.crossing),
+        ("minimum.xyz", curves.rest),
+        ("crossing.xyz", curves.rest + curves.crossing),
     ] {
         write(file, format!("2\n\nH 0 0 0\nD 0 0 {}\n", bond * BOHR));
     }
@@ -107,11 +123,11 @@ fn molecule(name: &str, curves: &Curves, largest: f64, temperatures: &[f64]) -> 
     };
     write(
         "reactant.txt",
-        format!("{REST} 100 0 0 {}", text(curves.well)),
+        format!("{} 100 0 0 {}", curves.rest, text(curves.well)),
     );
     write(
         "product.txt",
-        format!("{REST} {largest} {}", text(&curves.line)),
+        format!("{} {largest} {}", curves.rest, text(&curves.line)),
     );
     write(
         "config.toml",
@@ -264,6 +280,19 @@ fn a_product_without_a_result_at_the_reactant_leaves_an_approximate_instanton() 
 /// `ln` of the rate over that of the same bond in one coordinate.
 fn away(row: &Value, exact: &Value) -> f64 {
     (number(row, "rate_per_s") / number(exact, "exact_rate_per_s")).ln()
+}
+
+/// The sum over the vibrations and rotations of the bond, with the energy of the rotation in both
+/// states.
+const EXACT_OF_SHORT: f64 = 7.427_534_98e9;
+
+#[test]
+fn the_error_of_a_short_bond_has_its_rotation() {
+    let found = molecule("short", &SHORT, 1000.0, &[569.652_593_686_728_8]);
+    let row = &found["results"][0];
+    assert_eq!(row["status"], "ok", "{row:#}");
+    let off = (number(row, "rate_per_s") / EXACT_OF_SHORT).ln();
+    assert!(off.abs() < number(row, "ln_rate_error"), "{off}: {row:#}");
 }
 
 #[test]

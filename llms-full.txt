@@ -2244,11 +2244,11 @@ An instanton is one path with harmonic fluctuations around it. In a well that is
 |-----------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|
 | Within a factor of 1.1                                    | The same rate and =status=. =ln_rate_error= has the logarithm of the ratio.                                                                   |
 | Within a factor of 1.5 for two atoms, or of 1.35 for more | The same, with the ratio in =warning=.                                                                                                        |
-| Further away, two atoms                                   | The rate is divided by the ratio, because the line is the only vibration. It is =approximate=, and =ln_rate_error= has 0.05 for the rotation. |
+| Further away, two atoms                                   | The rate is divided by the ratio, because the line is the only vibration. It is =approximate=, and =ln_rate_error= has 0.15 for the rotation. |
 | Further away, more atoms                                  | The rate of the instanton, =approximate=, with the logarithm of the ratio in =ln_rate_error=.                                                 |
 | Further away than a factor of 100, more atoms             | =refused=, with the ratio in the reason.                                                                                                      |
 
-An instanton that stays the rate has its distance from the exact rate on the line in =ln_rate_error=, however small it is. For two atoms the line is the whole molecule but its rotation, so the error has 0.05 for that too and holds the exact rate. With more atoms the vibrations beside the line can add to it.
+An instanton that stays the rate has its distance from the exact rate on the line in =ln_rate_error=, however small it is. For two atoms the line is the whole molecule but its rotation, so the error has 0.15 for that too. The rotation left at most 0.135 in the rates of 28 bonds of 1.8 to 5 bohr, and 0.04 in those of 60 bohr. With more atoms the vibrations beside the line can add to it.
 
 Equal atoms can have other numbers in the file of the minimum than in that of the crossing point, and on a line between the two they would go through each other. The line therefore starts at the image of the minimum that lies nearest to the hop, with atoms of the same element and mass exchanged and with the mirror image where that is nearer. When the engine of the reactant has another energy there, because it tells equal atoms apart by their numbers, the line starts at the minimum of the file.
 

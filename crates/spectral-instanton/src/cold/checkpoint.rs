@@ -1030,6 +1030,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         product_change: None,
         energy_bar: None,
         force_noise: None,
+        measured_noise: None,
         orbit_bar,
         roundoff_bar,
         symmetry_bar,
@@ -1159,6 +1160,7 @@ fn decode(
         amplitude_coefficient,
         ln_kappa_target: LN_KAPPA_CERTIFICATION_BAR,
         rotors: ColdRotors::Same,
+        noisy_forces: false,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
@@ -1357,6 +1359,7 @@ mod tests {
             product_change: None,
             energy_bar: None,
             force_noise: None,
+            measured_noise: None,
             orbit_bar: 2e-6,
             roundoff_bar: 3e-7,
             symmetry_bar: 0.0,
@@ -1432,6 +1435,7 @@ mod tests {
             amplitude_coefficient: -0.25,
             ln_kappa_target: LN_KAPPA_CERTIFICATION_BAR,
             rotors: ColdRotors::Same,
+            noisy_forces: false,
         }
     }
 

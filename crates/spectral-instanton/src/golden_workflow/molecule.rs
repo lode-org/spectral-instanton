@@ -136,7 +136,11 @@ const DOUBTFUL_RETURN: f64 = 0.05;
 /// Growth of the longest link between the atoms from which on a relaxation of the product has
 /// taken the molecule apart.
 const APART: f64 = 2.0;
-/// Distance below which two atoms are at the same place, in bohr. The bond of H2 has 1.4.
+/// Distance below which two atoms are at the same place, in bohr.
+///
+/// A surface without repulsion at short distances can pull two atoms onto each other. The slope
+/// jumps there, so the minimiser stops, and the Hessian from differences looks like that of a stiff
+/// well. The shortest bond, that of H2, has 1.4 bohr, so no molecule comes near this limit.
 const SHORTEST_BOND: f64 = 0.5;
 /// Largest step of an atom that takes a product from a saddle, in bohr.
 const PUSH: f64 = 0.2;
@@ -1158,7 +1162,8 @@ impl Engines {
 
     /// Whether the product is at a minimum, or reaches one with at most `pushes` along the softest
     /// vibration of a saddle. The two sides of a saddle can differ, and the molecule comes back
-    /// from a minimum on either one.
+    /// from a minimum on either one. A relaxation that stopped early beside a saddle is pushed too:
+    /// the way from there only goes down, and its end has to be a minimum in any case.
     fn holds_from(&self, well: &Well, masses: &[f64], pushes: usize, cost: &mut Cost) -> bool {
         let Ok((curvature, push)) = well.softest_vibration(masses) else {
             return false;

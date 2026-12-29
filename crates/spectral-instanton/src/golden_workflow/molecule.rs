@@ -2181,7 +2181,7 @@ impl Molecule {
                         passages: Passages::Averaged,
                         near_line,
                         fourth_orders: FourthOrders::default(),
-                        check: channel.check(&path, beta, coupling, &mut cost),
+                        check: channel.check(&path, beta, &mut cost),
                         excess,
                         path,
                     })
@@ -2588,7 +2588,7 @@ impl Molecule {
                     passages: Passages::Averaged,
                     near_line,
                     fourth_orders,
-                    check: channel.check(&flux.path, flux.at.beta, coupling, &mut cost),
+                    check: channel.check(&flux.path, flux.at.beta, &mut cost),
                     excess,
                     path: flux.path,
                 };
@@ -8579,7 +8579,7 @@ mod tests {
                 passages: Passages::Averaged,
                 near_line: NearLine::default(),
                 fourth_orders: FourthOrders::default(),
-                check: channel.check(&path, beta, 1e-4, &mut Cost::default()),
+                check: channel.check(&path, beta, &mut Cost::default()),
                 excess: Excess::Small(0.0),
                 path,
             })

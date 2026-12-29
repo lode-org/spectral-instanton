@@ -380,6 +380,13 @@ impl LooseModes {
         finite(sum)
     }
 
+    /// Size 1 alone: what the potential of the modes and the rotations along them do
+    /// to a rate without tunnelling.
+    pub fn at_saddle(&self, beta: f64) -> Result<f64, SiError> {
+        let part = |mode: &Mode| mode.shift(beta).abs() * mode.classical(beta);
+        finite(self.modes.iter().map(part).sum())
+    }
+
     /// Change of the uniform rate when a mode does not follow the path, which `taken`
     /// away from the `quartic` part of the barrier.
     fn of_path(&self, quartic: f64, taken: f64, beta: f64) -> Result<f64, SiError> {
@@ -842,6 +849,7 @@ mod tests {
                 (found + share(ratio) * expected).abs() < 1e-5,
                 "{found} {expected}"
             );
+            assert_eq!(own.at_saddle(beta).unwrap(), found);
         }
     }
 

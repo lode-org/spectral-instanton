@@ -4372,6 +4372,9 @@ pub(crate) struct EngineSurface {
     too_long: bool,
     /// What was last said of a jump or of a step that is too long.
     misfit: Option<String>,
+    /// The points of the last differenced product: their distance from the middle, and the
+    /// energies on both sides.
+    beside: Vec<[f64; 3]>,
 }
 
 /// The displacements of a differenced product.
@@ -4436,6 +4439,7 @@ impl EngineSurface {
                 mixed: None,
                 too_long: false,
                 misfit: None,
+                beside: Vec::new(),
             })
         };
         if let Some(angles) = skew_angles(&geometry.cell_angstrom) {
@@ -4736,6 +4740,10 @@ impl EngineSurface {
                         self.other_steps += 1;
                         self.mixed = Some(line());
                     }
+                    let points = sides.chunks_exact(2).zip(widths);
+                    self.beside = points
+                        .map(|(sides, width)| [factor * width, sides[0].0, sides[1].0])
+                        .collect();
                     found.push(differences.into_iter().map(|(along, _)| along).collect());
                     break;
                 }
@@ -5039,6 +5047,7 @@ impl EngineSurface {
         if x.len() != v.len() {
             return Err(SiError::value("HVP dimensions disagree"));
         }
+        self.beside.clear();
         let same = |(by, (at, along)): &Asked| *by == source && at == x && along == v;
         if self.ready.front().is_some_and(|(asked, _)| same(asked)) {
             if let Some((_, product)) = self.ready.pop_front() {
@@ -5180,6 +5189,13 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
         let again = Arc::clone(&handle);
         gate.set_independent_product(move |x, v| lock_engine(&again)?.product(halved, x, v));
     }
+    let beside = Arc::clone(&handle);
+    gate.set_energies_of_product(move || {
+        lock_engine(&beside).map_or_else(
+            |_| Vec::new(),
+            |mut engine| std::mem::take(&mut engine.beside),
+        )
+    });
     let batches = Arc::clone(&handle);
     gate.set_batch(move |points| lock_engine(&batches)?.many(points));
     let expected = Arc::clone(&handle);
@@ -6354,6 +6370,7 @@ mod tests {
                 mixed: None,
                 too_long: false,
                 misfit: None,
+                beside: Vec::new(),
             }
         }
     }
@@ -6576,6 +6593,29 @@ mod tests {
         match error {
             ProductError::Estimate(Some(size)) => size,
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// The noise of an energy is taken from these, so they must not cost a call.
+    #[test]
+    fn a_differenced_product_keeps_its_energies() {
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        let (mut gate, handle) = surface_gate(quartic::surface(false), source);
+        let (x, v) = ([0.7, -0.4, 1.1], [0.0, 0.0, 2.0]);
+        assert!(gate.energies_of_product().is_empty());
+        gate.product(&x, &v).expect("product");
+        let far = gate.energies_of_product();
+        gate.independent_product(&x, &v).expect("product");
+        let near = gate.energies_of_product();
+        assert_eq!(force_calls(&handle).expect("calls"), 8);
+        assert!(gate.energies_of_product().is_empty());
+        assert_eq!((near.len(), far.len()), (2, 2));
+        assert_eq!((near[0][0], near[1]), (0.5 * far[0][0], far[0]));
+        assert_eq!(far[1][0], 2.0 * far[0][0]);
+        for [step, sides @ ..] in near.into_iter().chain(far) {
+            for (side, energy) in [step, -step].into_iter().zip(sides) {
+                assert_eq!(gate.one(&[x[0], x[1], x[2] + side]).expect("one").0, energy);
+            }
         }
     }
 

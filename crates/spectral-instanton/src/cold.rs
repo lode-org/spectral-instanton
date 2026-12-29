@@ -7802,6 +7802,10 @@ impl Pes for CountedPes<'_> {
         product
     }
 
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        self.inner.energies_of_product()
+    }
+
     fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
         self.inner.expect_products(pairs)
     }

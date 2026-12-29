@@ -429,19 +429,23 @@ impl BondStates {
         Some(2.0 * self.omega / PI * exact_sum_f64(&terms.collect::<Vec<_>>()))
     }
 
-    /// The same samples with noise of this standard deviation on every slope.
-    pub fn with_noise(&self, slope: f64, signs: &mut Signs) -> Self {
-        let scale = slope / (self.omega * self.omega.sqrt());
-        Self {
-            curves: (self.curves.each_ref()).map(|curve| Curve {
-                slopes: (curve.slopes.iter())
-                    .map(|slope| slope + scale * signs.normal())
-                    .collect(),
-                values: curve.values.clone(),
+    /// The same samples with noise of these standard deviations, on the energies of each state and
+    /// on every slope.
+    pub fn with_noise(&self, energies: [f64; 2], slope: f64, signs: &mut Signs) -> Self {
+        let mut noisy = |values: &[f64], size: f64| {
+            let noise = values.iter().map(|value| value + size * signs.normal());
+            noise.collect::<Vec<_>>()
+        };
+        let slope = slope / (self.omega * self.omega.sqrt());
+        let curves = [0, 1].map(|state| {
+            let curve = &self.curves[state];
+            Curve {
+                slopes: noisy(&curve.slopes, slope),
+                values: noisy(&curve.values, energies[state] / self.omega),
                 ..*curve
-            }),
-            ..*self
-        }
+            }
+        });
+        Self { curves, ..*self }
     }
 
     /// Both states with the energy of the rotation.

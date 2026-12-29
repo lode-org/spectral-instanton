@@ -268,6 +268,10 @@ impl Pes for Counted<'_> {
             .products(points, directions, n_points, n_dof, n_directions)
     }
 
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        self.pes.energies_of_product()
+    }
+
     fn redraw_noise(&mut self, draw: u64) -> bool {
         self.pes.redraw_noise(draw)
     }

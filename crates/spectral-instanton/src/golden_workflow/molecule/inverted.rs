@@ -189,11 +189,7 @@ impl Engines {
         let Ok(Some(noise)) = &self.noise else {
             return GRADIENT_ERROR;
         };
-        let columns = noise.path.iter().flat_map(|own| own.columns.concat());
-        let entries: Vec<f64> = columns.collect();
-        let size = blue_norm2(&entries) / (entries.len() as f64).sqrt();
-        // A column is a central difference of two forces.
-        (size * 2.0_f64.sqrt() * FOUR_CALL_STEP_BOHR).max(LEAST_NOISE)
+        noise.of_a_force().max(LEAST_NOISE)
     }
 }
 

@@ -9179,8 +9179,14 @@ where
                                 expanded: options.fairgrieve_jepson,
                                 last: false,
                             };
-                            if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
-                                return Ok(det);
+                            match prop.noisy_ratio(&table, &mut product_noise, tol) {
+                                Ok(Some(det)) => return Ok(det),
+                                Ok(None) => {}
+                                // At a first rise the noise may be a jump that only
+                                // finer levels show.
+                                Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))
+                                    if stored => {}
+                                Err(error) => return Err(error),
                             }
                         }
                         gaps.refine_past(gap, roundoff, tol)

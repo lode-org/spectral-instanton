@@ -19,7 +19,7 @@ use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified}
 use crate::error::SiError;
 use crate::linalg;
 
-pub(super) use at_energy::{window, SUM_ERROR, WIDTHS};
+pub(super) use at_energy::{window, Average, SUM_ERROR, WIDTHS, WINDOWS};
 pub(super) use paths::QuadraticPath;
 
 /// Periods of the slowest vibration over which the function can come back, as for a bath.

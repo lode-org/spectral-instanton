@@ -20,10 +20,14 @@ use faer::c64;
 use rayon::prelude::*;
 use rgsafemath_core::{exp_certified, ln_certified};
 
+use super::super::{within, WRONG};
 use super::{Correlation, Evolution, HALVINGS};
 
 /// Widths of the averages over the energy, in `k_B T`.
 pub(in super::super) const WIDTHS: [f64; 3] = [1.0, 0.5, 0.25];
+/// The windows of an average over its width. An average that changes much between them shows the
+/// place of single levels and not a rate.
+pub(in super::super) const WINDOWS: [f64; 3] = [1.25, 1.0, 0.8];
 
 /// Time at which the window ends, over `hbar` divided by the width.
 const LONGEST: f64 = 5.0;
@@ -45,6 +49,45 @@ const VISIBLE: f64 = 3e-5;
 const NOTHING: f64 = -36.0;
 /// Most operations of an integral, counted as pairs of times and the cube of the vibrations.
 const MOST_WORK: f64 = 2e10;
+
+/// Logarithms of an average over the energy in each of the [`WINDOWS`]. `None` where the average is
+/// not positive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in super::super) struct Average(pub [Option<f64>; WINDOWS.len()]);
+
+impl Average {
+    /// The one with its width as the window.
+    pub fn own(&self) -> Option<f64> {
+        self.0[1]
+    }
+
+    /// The largest size of the logarithms, or `None` where the average depends on the window by
+    /// more than a factor of [`WRONG`].
+    pub fn steady(&self) -> Option<f64> {
+        let own = self.own()?;
+        self.0.iter().try_fold(0.0_f64, |most, log| {
+            let log = (*log)?;
+            within(WRONG, log - own).then(|| most.max(log.abs()))
+        })
+    }
+
+    /// `change` gets each logarithm and its window.
+    pub fn map(&self, change: impl Fn(f64, f64) -> Option<f64>) -> Self {
+        let mut windows = WINDOWS.into_iter();
+        Self(self.0.map(|log| {
+            let window = windows.next()?;
+            change(log?, window)
+        }))
+    }
+}
+
+/// The windows of the averages with the first `count` of the [`WIDTHS`], the narrowest one last.
+fn windows(count: usize) -> Vec<f64> {
+    let widths = WIDTHS[..count].iter();
+    widths
+        .flat_map(|width| WINDOWS.map(|window| width * window))
+        .collect()
+}
 
 /// The window of an average over the energy without a second moment, so that an `N(E)` with a
 /// curvature stays right. `square` is that of the time over `hbar` divided by the width.
@@ -137,19 +180,23 @@ impl Correlation {
         s: f64,
         energy: f64,
         turning: Option<Turning<'_>>,
-    ) -> Result<Vec<Option<f64>>, &'static str> {
+    ) -> Result<Vec<Average>, &'static str> {
         let nowhere = "their trace diverges on the way of the path";
         let line = self.line(s).ok_or(nowhere)?;
         let log = self.log_start(line).ok_or(nowhere)? + self.beta * energy;
         let mut sums = Err(nowhere);
         for count in (1..=WIDTHS.len()).rev() {
-            sums = self.at_energy(line, energy, turning, &WIDTHS[..count]);
+            sums = self.at_energy(line, energy, turning, &windows(count));
             if sums.is_ok() {
                 break;
             }
         }
-        let logs = |sum: Sum| sum.visible().map(|sum| log + ln_certified(sum));
-        Ok(sums?.into_iter().map(logs).collect())
+        let logs = |sum: &Sum| sum.visible().map(|sum| log + ln_certified(sum));
+        let averages = sums?;
+        let averages = averages.chunks_exact(WINDOWS.len());
+        Ok(averages
+            .map(|sums| Average(std::array::from_fn(|k| logs(&sums[k]))))
+            .collect())
     }
 
     /// The integrals of [`Self::log_at_energy`] over the exponential of the value at the start.
@@ -336,7 +383,9 @@ mod tests {
             let time = correlation.smallest_line(0.5 * beta).unwrap();
             let line = correlation.line(time).unwrap();
             let found = correlation.log_at_energy(time, energy, None).unwrap();
-            for (found, width) in found.into_iter().zip(WIDTHS) {
+            assert_eq!(found.len(), WIDTHS.len());
+            let found = found.into_iter().flat_map(|average| average.0);
+            for (found, width) in found.zip(windows(WIDTHS.len())) {
                 let mut sum = 0.0;
                 for (n, row) in overlap.iter().enumerate() {
                     for (m, overlap) in row.iter().enumerate() {
@@ -355,8 +404,10 @@ mod tests {
                     }
                 }
                 let distance = found.map(|log| log - sum.ln());
+                // Close to one of its zeros a positive average can be lost in the rounding.
+                let lost = sum < if found.is_none() { 0.1 } else { 1e-6 };
                 assert!(
-                    distance.is_some_and(|distance| distance.abs() < 2e-3) || sum < 1e-6,
+                    distance.is_some_and(|distance| distance.abs() < 2e-3) || lost,
                     "{energy} {width}: {found:?} and {sum}"
                 );
             }

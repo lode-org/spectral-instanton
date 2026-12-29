@@ -222,7 +222,25 @@ impl Molecule {
         if !self.has_time_integral(channels, cost) {
             return None;
         }
-        self.fitted_rate(engines, beta, coupling).transpose()
+        let found = self.fitted_rate(engines, beta, coupling).transpose()?;
+        Some(found.and_then(|found| Ok(self.with_wide_bend(found, beta)?)))
+    }
+
+    /// With no error where a straight reactant has a bend that is too wide for the harmonic
+    /// vibration. The integral over real time has the bends of the crossing on its contour, also
+    /// where the lowest crossing falls along them.
+    fn with_wide_bend(&self, found: InvertedRate, beta: f64) -> Result<InvertedRate, SiError> {
+        let bends = NearLine::default().with_bends([self.reactant_bend(beta)?, None]);
+        bends.require_bends(&self.elements)?;
+        if !bends.has_wide_bend() {
+            return Ok(found);
+        }
+        let warning = bends.warning(&self.elements);
+        Ok(InvertedRate {
+            error: None,
+            doubt: joined(found.doubt.into_iter().chain([warning])),
+            ..found
+        })
     }
 
     fn fitted_rate(
@@ -302,7 +320,7 @@ impl Molecule {
         let left = (self.minimum_error(beta).ok())
             .zip(self.turned(&self.crossing, &masses).ok())
             .map(|(left, turned)| left + turned.abs());
-        Some(InvertedRate {
+        let found = InvertedRate {
             log: best.log,
             error: best.error.zip(left).map(|(error, left)| error + left),
             doubt: Some(format!(
@@ -311,7 +329,8 @@ impl Molecule {
             )),
             returned: None,
             record: TimeIntegralRecord::new(&Err(unsure.clone()), None, beta),
-        })
+        };
+        self.with_wide_bend(found, beta).ok()
     }
 
     /// The row of a rate by [`Self::inverted_rate`].

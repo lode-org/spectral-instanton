@@ -34,6 +34,7 @@ mod reach;
 mod real_time;
 mod turning;
 mod valence;
+mod wide_bend;
 
 use std::fs;
 use std::path::Path;

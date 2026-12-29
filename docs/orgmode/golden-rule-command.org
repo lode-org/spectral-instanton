@@ -691,6 +691,13 @@ The command decides from the coordinates in the files whether the minimum and th
 
 When the Hessian shows that a structure a little off its line is really linear, the command puts its atoms onto the line first, however far away they are. A linear molecule has two bends of the same curvature, and a bent one has next to none for the turn about its long axis, so the two curvatures must agree to 1 %. The structure then counts as linear. =moved_onto_line= in =channels= has =distance_bohr=, the largest distance of an atom from the line before, and =ln_error=, what the move adds to the error of the rate, for the =reactant= and the =crossing=. It is absent when nothing was moved, and null for the structure that was not. [[file:limitations.org][The limitations]] have the reasons for these two numbers.
 
+*** A linear structure with a flat bend
+A harmonic bend with the force constant $k$ is $\sqrt{2 k_B T / k}$ wide. Its directions are on a plane, and those of a real bend on a sphere. Below $k = k_B T / 2$ the harmonic bend is wider than the whole sphere, and with a flat bend its partition function has no limit, so the rate can be too small by any factor. The second derivatives do not show what holds such a bend. A row whose reactant or crossing point is linear and has such a bend has no rate, and the reason names the three atoms of the bend. When the bend of the reactant has no curvature at all, the command stops with that reason before the first row.
+
+From there to $k = 4 k_B T$, where the bend is 40 degrees wide, the row has the rate of the harmonic bend and is =approximate=. It has no error, and =warning= has the width. The harmonic rate of a model with a strong fourth order was 5 times too small just inside the first limit. The force constant does not depend on the temperature, so the same molecule can have an =ok= row in the cold.
+
+A bend that has the factor of the next section, or the integral over [[*The bend of a linear crossing][the bend of a linear crossing]], has its width in there and is not counted here. Nor is the bend of the crossing point where the rate comes from the integral over real time. Only a reactant below $k_B T / 2$ has no rate in any case. =any-coupling= uses the same limits, and a row above the first one has no =log10_error=.
+
 *** A linear and a bent structure in one rate
 Acetylene, CO₂ and HCN are linear and can have a bent crossing. The linear structure has one vibration more and one rotation less. One bend of its equal pair becomes the turn about the long axis of the bent one, and the rate has both.
 

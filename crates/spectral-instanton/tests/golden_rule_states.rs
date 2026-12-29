@@ -538,8 +538,7 @@ fn paths_that_merge_in_two_coordinates_have_a_warning_only() {
     assert!(warns_of_merging_paths(merging), "{merging}");
     assert!(number(merging, "integral_over_leading") < 0.6);
     assert_eq!(far["status"], "ok", "{far}");
-    let warning = far["warning"].as_str();
-    assert!(warning.is_some_and(only_numerical), "{far}");
+    assert!(far["warning"].is_null(), "{far}");
     for row in [merging, far] {
         assert!((number(row, "rate_per_s") / sum_of_paths(row) - 1.0).abs() < 1e-9);
     }
@@ -1665,6 +1664,19 @@ fn a_rate_over_real_time_has_no_check_of_the_instanton() {
         assert!(row["warning"].is_null(), "{row}");
         assert!(path["instanton_over_exact_on_line"].is_null(), "{row}");
     }
+}
+
+/// A second vibration that is the same in both states changes no rate, but the row does not know the
+/// exact one any more.
+#[test]
+fn a_row_without_an_exact_rate_says_that_its_error_is_the_numerical_one() {
+    let one = Model::shipped().run("alone-one", &[12.0], &[300.0]);
+    let two = with_a_vibration(Model::shipped(), None).run("alone-two", &[12.0; 2], &[300.0]);
+    let [one, two] = [&one, &two].map(|report| &report["results"][0]);
+    assert!((number(one, "rate_per_s") / number(two, "rate_per_s") - 1.0).abs() < 1e-6);
+    assert!(one["warning"].is_null(), "{one}");
+    assert!(two["warning"].as_str().is_some_and(only_numerical), "{two}");
+    assert_eq!(two["status"], "ok", "{two}");
 }
 
 /// Quadratic states whose product holds the system, so that the correlation function comes back

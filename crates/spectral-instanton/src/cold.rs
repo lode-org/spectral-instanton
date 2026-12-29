@@ -7644,6 +7644,7 @@ pub(crate) fn found_leaving_the_options<P: Pes>(
     missed: Missed,
     observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
+    let asked = options.ln_kappa_target;
     let mut orbit = LastOrbit::default();
     let found = orbit_hessians::or_on_the_surface(
         pes,
@@ -7666,6 +7667,11 @@ pub(crate) fn found_leaving_the_options<P: Pes>(
     handed?;
     if abandoned.is_some() {
         rate.carried_fallback = abandoned;
+    }
+    if options.ln_kappa_target != asked {
+        for noise in [&mut rate.force_noise, &mut rate.measured_noise] {
+            *noise = noise.map(|noise| noise.beside(asked));
+        }
     }
     Ok(rate)
 }
@@ -8240,20 +8246,11 @@ fn with_own_rotor<P: Pes>(
         a.checked_add(b)
             .ok_or_else(|| SiError::runtime("the surface call count overflowed"))
     };
-    // The later search names only noise that asks for more than the first, and not
-    // what the target of the row allows.
-    let both = |own: Option<ForceNoise>, first: Option<ForceNoise>| match (own, first) {
-        (Some(more), Some(first)) => Some(ForceNoise {
-            allowed: first.allowed,
-            ..more
-        }),
-        (more, first) => more.or(first),
-    };
     Ok(ColdOrbit {
         forces: total(orbit.forces, own.forces)?,
         hvps: total(orbit.hvps, own.hvps)?,
-        force_noise: both(own.force_noise, orbit.force_noise),
-        measured_noise: both(own.measured_noise, orbit.measured_noise),
+        force_noise: ForceNoise::of_both(own.force_noise, orbit.force_noise),
+        measured_noise: ForceNoise::of_both(own.measured_noise, orbit.measured_noise),
         ..own
     })
 }

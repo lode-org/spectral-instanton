@@ -777,6 +777,7 @@ fn apply(
             if let (None, Some(noise)) = (row.stopping_bar.force_noise, noise) {
                 row.stopping_bar.force_noise = Some(noise.size);
                 row.stopping_bar.force_noise_allowed = Some(noise.allowed);
+                row.stopping_bar.noise_of_neighbours = true;
             }
             summary.ln_kappa = Some(rate.ln_kappa);
             summary.zero_point_push = Some(rate.zero_point_push);

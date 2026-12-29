@@ -671,6 +671,9 @@ fn above_target(
     status: &str,
 ) -> Option<String> {
     let noise = parts.force_noise.zip(parts.force_noise_allowed);
+    // The orbit of a plain rate has met the target where its own search asked
+    // nothing about noise, whatever its neighbours met.
+    let of_others = parts.noise_of_neighbours && parts.total.is_some();
     if let (NOISE_LIMITED, Some((size, allowed))) = (status, noise) {
         return Some(format!(
             "the bar {bar:.1e} is above the accuracy that was asked for: {}. The row was calculated \
@@ -681,7 +684,7 @@ fn above_target(
     if bar <= target {
         return None;
     }
-    if let Some((size, allowed)) = noise.filter(|(size, allowed)| size > allowed) {
+    if let Some((size, allowed)) = noise.filter(|(size, allowed)| size > allowed && !of_others) {
         return Some(format!(
             "the bar {bar:.1e} is above the target {target:.1e}: {}",
             too_noisy(size, allowed, "target")
@@ -1055,6 +1058,10 @@ pub struct StoppingBar {
     /// Where that is the smaller one, the orbit has the smallest target that the
     /// noise allows.
     pub force_noise_allowed: Option<f64>,
+    /// Whether the search of the row measured no noise, and these two come from the
+    /// other orbits behind its uniform rate.
+    #[serde(skip)]
+    noise_of_neighbours: bool,
     /// What became of the row with a shorter step of the products, where the first one stays.
     #[serde(skip)]
     shorter_step: Option<String>,
@@ -8412,6 +8419,7 @@ mod tests {
                 above_target: Some("the bar is above the target".to_string()),
                 force_noise: Some(0.5),
                 force_noise_allowed: Some(0.25),
+                noise_of_neighbours: false,
                 shorter_step: None,
             },
             bend_estimate: None,
@@ -9825,6 +9833,26 @@ mod tests {
             assert_eq!(bar["force_noise"].as_f64(), size);
             assert_eq!(bar["force_noise_allowed"].is_null(), size.is_none());
             assert!(bar["total"].is_null() && bar["target_met"].is_null());
+        }
+    }
+
+    #[test]
+    fn noise_of_other_orbits_is_no_reason_of_a_plain_rate() {
+        let noisy = StoppingBar {
+            total: Some(1.5e-3),
+            products: Some(1.45e-3),
+            force_noise: Some(2.0e-6),
+            force_noise_allowed: Some(1.0e-6),
+            ..StoppingBar::default()
+        };
+        for (of_others, reason) in [(false, "jumps from one geometry"), (true, "differences of")] {
+            let mut bar = StoppingBar {
+                noise_of_neighbours: of_others,
+                ..noisy.clone()
+            };
+            bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
+            let given = bar.above_target.expect("a reason");
+            assert!(given.contains(reason), "{of_others}: {given}");
         }
     }
 

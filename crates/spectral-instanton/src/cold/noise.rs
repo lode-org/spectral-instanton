@@ -118,6 +118,11 @@ impl Known {
         self.found.filter(|found| found.target > asked)
     }
 
+    /// Whether noise is in the targets. It can be below the one that was asked for.
+    pub(super) fn found(&self) -> bool {
+        self.asked.is_some() && self.found.is_some()
+    }
+
     /// `error` of a search, or the noise where it was found and no larger target
     /// is allowed.
     pub(super) fn reason(&self, error: SiError) -> SiError {
@@ -218,20 +223,23 @@ fn smallest_target(distance: f64, unit: f64) -> f64 {
 }
 
 /// Two finer grids on the path of `point` tell noise from a path that is not
-/// resolved and from a jump of the surface. `None` where it is not noise. `first`
-/// is what the grid of the search shows of it.
+/// resolved and from a jump of the surface. `None` where it is not noise. A path
+/// that only the grid of the search does not resolve gets a third one. `first` is
+/// what the grid of the search shows, and `explains` says whether as much on
+/// another grid is still enough for the question.
 fn on_finer_grids<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
     system: &ColdSystem<'_>,
     (rotor, principal_axes): (Option<&super::RotorModel>, bool),
     point: &Point,
-    first: f64,
+    mut first: f64,
+    explains: impl Fn(f64, &ChirpGrid) -> bool,
 ) -> Result<Option<Shown>, SiError> {
     let masses = system.masses;
     let d = masses.len();
-    let mut finer = Vec::with_capacity(2);
-    for refinement in [2, 4] {
+    let mut finer: Vec<Local> = Vec::with_capacity(2);
+    for refinement in [2, 4, 8] {
         let k_count = refinement * point.k_count;
         if k_count > crate::orbit::COSINE_LIMIT {
             return Ok(None);
@@ -241,17 +249,21 @@ fn on_finer_grids<P: Pes>(
             k_count,
             ..*point
         };
-        finer.push(local_at(
-            pes,
-            counter,
-            system,
-            rotor,
-            principal_axes,
-            &path,
-        )?);
-        let shown = weighted_noise(&finer[0].eval.gradient, masses)?;
-        if !(UNRESOLVED_LEFT * first..=NOISE_SHOWN * first).contains(&shown) {
-            return Ok(None);
+        let on_path = local_at(pes, counter, system, rotor, principal_axes, &path)?;
+        let shown = weighted_noise(&on_path.eval.gradient, masses)?;
+        let alike = (UNRESOLVED_LEFT * first..=NOISE_SHOWN * first).contains(&shown);
+        if finer.is_empty() && !alike {
+            // The first grid does not resolve the path. The next one can, and
+            // what it shows is noise then.
+            if refinement > 2 || !(shown < first && explains(shown, &on_path.grid)) {
+                return Ok(None);
+            }
+            first = shown;
+            continue;
+        }
+        finer.push(on_path);
+        if finer.len() == 2 {
+            break;
         }
     }
     let last = weighted_noise(&finer[1].eval.gradient, masses)?;
@@ -289,13 +301,16 @@ impl ColdOrbit {
         let first = weighted_noise(&self.local.eval.gradient, system.masses)?;
         let unit = residual_unit(omega_b);
         let root = (self.point.k_count as f64).sqrt();
-        let fast = in_the_residual(first, &self.local.grid) * root;
-        if !(smallest_target(fast, unit) > target) {
+        let explains = |level: f64, grid: &ChirpGrid| {
+            smallest_target(in_the_residual(level, grid) * root, unit) > target
+        };
+        if !explains(first, &self.local.grid) {
             return Ok(false);
         }
         let mut counter = CallCounter::default();
         let frame = (self.rotor.as_ref(), principal_axes);
-        let shown = on_finer_grids(pes, &mut counter, system, frame, &self.point, first)?;
+        let point = &self.point;
+        let shown = on_finer_grids(pes, &mut counter, system, frame, point, first, explains)?;
         self.forces = self
             .forces
             .checked_add(counter.gradient)
@@ -322,12 +337,15 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         stuck: f64,
     ) -> Result<bool, SiError> {
         let first = weighted_noise(&local.eval.gradient, self.system.masses)?;
-        if !(stuck <= SLOW_PART * in_the_residual(first, &local.grid)) {
+        let explains =
+            |level: f64, grid: &ChirpGrid| stuck <= SLOW_PART * in_the_residual(level, grid);
+        if !explains(first, &local.grid) {
             return Ok(false);
         }
         let frame = (self.rotor.as_ref(), self.principal_axes);
         let counter = &mut self.counter;
-        let shown = on_finer_grids(self.pes, counter, self.system, frame, point, first)?;
+        let system = self.system;
+        let shown = on_finer_grids(self.pes, counter, system, frame, point, first, explains)?;
         let Some(Shown { size, distance }) = shown else {
             return Ok(false);
         };
@@ -373,11 +391,13 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
 pub(crate) mod tests {
     use super::*;
     use crate::pes::DirectionalProduct;
+    use crate::quantum_rate::Eckart;
     use crate::KB_DEFAULT;
     use crate::{
         cold_ln_kappa_with_options, coupled_masses, CertifyOptions, ColdCurvature, ColdOptions,
         ColdRate, ColdSystem, CoupledWell, PesDeriv,
     };
+    use std::f64::consts::PI;
 
     /// The proton model with an error in its forces that changes from one
     /// geometry to the next, as after a self-consistent field that ends early.
@@ -472,6 +492,92 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// A barrier with a known rate and an error in its force.
+    struct NoisyBarrier {
+        barrier: Eckart,
+        width: f64,
+        size: f64,
+        seed: u32,
+    }
+
+    impl Pes for NoisyBarrier {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let mut made = self.barrier.evaluate(xs, n, d, deriv);
+            let seed = f64::from(self.seed);
+            for (x, g) in xs.iter().zip(made.gradient.iter_mut().flatten()) {
+                let phase = 1.0e6 * x / self.width * (seed + 1.0).sqrt() + seed;
+                *g += self.size * 2.0_f64.sqrt() * phase.sin();
+            }
+            made
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            self.barrier.directional(x, v)
+        }
+    }
+
+    /// The rate of a noisy Eckart barrier at `ratio` times its crossover
+    /// temperature, and the exact one. `share` is the noise in units of the
+    /// height over the width.
+    fn noisy_barrier(
+        (opacity, ratio, share, seed): (f64, f64, f64, u32),
+        crossover: f64,
+    ) -> Result<(ColdRate, f64), SiError> {
+        let exact =
+            0.5 * (4.0 * PI * opacity * ratio).ln() + opacity * (1.0 - ratio).powi(2) / ratio;
+        let beta_c = 1.0 / (KB_DEFAULT * crossover);
+        let height = opacity / beta_c;
+        let width = (2.0 * height).sqrt() * beta_c / (2.0 * PI);
+        let mut noisy = NoisyBarrier {
+            barrier: Eckart::from_opacity(opacity, crossover)?,
+            width,
+            size: share * height / width,
+            seed,
+        };
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: height,
+            molecule: false,
+            periodic: false,
+        };
+        let options = on(ColdCurvature::Surface);
+        let found = cold_ln_kappa_with_options(&mut noisy, &system, beta_c / ratio, options)?;
+        Ok((found, exact))
+    }
+
+    /// The colder the crossover, the smaller the forces, and the fewer cosines
+    /// meet a limit of the residual. Noise has to be told from what they leave of
+    /// the path. A search that knows of noise below the target that was asked for
+    /// must not take shorter and shorter steps either.
+    #[test]
+    fn noise_is_found_alike_at_every_crossover() -> Result<(), SiError> {
+        for case in [
+            (27.0, 0.92, 3.0e-5, 4),
+            (35.0, 0.85, 1.0e-5, 2),
+            (35.0, 0.92, 1.0e-5, 1),
+            (40.0, 0.85, 1.0e-5, 2),
+        ] {
+            for crossover in [600.0, 60.0, 6.0] {
+                let (found, exact) = noisy_barrier(case, crossover)?;
+                let off = (found.log_kappa - exact).abs();
+                assert!(off <= found.bar, "{crossover} K: {off:e} {:e}", found.bar);
+            }
+        }
+        Ok(())
+    }
+
+    /// A step to a point whose residual and correction both meet the target is
+    /// done, and noise that keeps the residual there does not shorten it. One of
+    /// the steps here was rejected for that, besides two for other reasons.
+    #[test]
+    fn a_step_inside_the_target_is_not_shortened_for_noise() -> Result<(), SiError> {
+        let (found, exact) = noisy_barrier((15.0, 0.92, 3.0e-5, 6), 600.0)?;
+        assert!(found.rejected <= 2, "{}", found.rejected);
+        assert!((found.log_kappa - exact).abs() <= found.bar);
+        Ok(())
     }
 
     #[test]

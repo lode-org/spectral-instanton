@@ -101,7 +101,7 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   a rate, but the forces are too noisy for the `certified` that was asked
   for, or products from their differences are not exact enough: it has the
   rate of `"production"`. A `bend-unfinished` row has a rate
-  whose bar lacks what a soft bend does. A refused row has no rate; its
+  whose bar lacks what a soft mode does. A refused row has no rate; its
   `refusal` field says why. The program does not print a partial rate as a
   success.
 - The exit status is 0 when at least one temperature is `ok`, 3 when none

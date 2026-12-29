@@ -32,8 +32,6 @@ enum Kind {
     Well,
     /// The molecule falls apart there.
     Parts,
-    /// Only the quadratic surface at the crossing point has it.
-    Quadratic,
 }
 
 /// See [`LowerWell::pair`].
@@ -87,11 +85,6 @@ impl LowerWell {
                  minimum. It gets to {place}. The rate counts from the given minimum, so its error \
                  is not known"
             ),
-            Kind::Quadratic => format!(
-                "the harmonic surface of the reactant at the crossing point has a lower well, \
-                 {place}. The files do not show whether the reactant itself has it. The rate \
-                 counts from the given minimum, so its error is not known"
-            ),
         }
     }
 }
@@ -143,32 +136,18 @@ impl Engines {
 
 impl Molecule {
     /// The well below the given minimum that the reactant has on the way to the crossing point,
-    /// where its molecules count at `beta`.
+    /// where its molecules count at `beta`. Files do not show it: the quadratic surface at the
+    /// crossing point has its bottom below the minimum for any bond that is stretched there.
     pub(super) fn lower_well(&self, beta: f64, cost: &mut Cost) -> Option<&LowerWell> {
-        let look = || match &self.engines {
-            Some(engines) => {
-                let linear = self.channels(Rotation::Without).ok()?[0].split.modes == 5;
-                let (found, calls) = engines.way_down(&self.minimum, &self.crossing, linear);
-                cost.gradients += calls as usize;
-                found
-            }
-            None => self.quadratic_well(),
+        let engines = self.engines.as_ref()?;
+        let look = || {
+            let linear = self.channels(Rotation::Without).ok()?[0].split.modes == 5;
+            let (found, calls) = engines.way_down(&self.minimum, &self.crossing, linear);
+            cost.gradients += calls as usize;
+            found
         };
         let found = self.lower.get_or_init(look).as_ref();
         found.filter(|well| well.counts(beta))
-    }
-
-    fn quadratic_well(&self) -> Option<LowerWell> {
-        let channels = self.channels(Rotation::Without).ok()?;
-        let wells = channels.iter().filter_map(|channel| {
-            let (internal, energy) = channel.internal[0].bottom()?;
-            let found = LowerWell::new(&self.minimum, &channel.geometry(&internal), energy)?;
-            Some(LowerWell {
-                kind: Kind::Quadratic,
-                ..found
-            })
-        });
-        wells.max_by(|a, b| a.depth.total_cmp(&b.depth))
     }
 }
 

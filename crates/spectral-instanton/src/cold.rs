@@ -4020,7 +4020,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 Err(error) => return Err(error.into()),
             };
             let length = self.correction_norm(&whole, 0.0, found.point.k_count);
-            let most = 2.0 * inf_norm(&found.local.rq)?;
+            let most = WORSE * inf_norm(&found.local.rq)?;
             let mut there = None;
             for shorter in SHORTER {
                 let step: Vec<f64> = whole.iter().map(|q| q / shorter).collect();
@@ -4066,24 +4066,31 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// The end of the step `dq` from `point`, where all that the step does to the
     /// stiff motions relaxes, without going back along it.
     fn along_the_bend(&mut self, point: &Point, dq: &[f64]) -> Result<Point, SiError> {
-        let length = norm(dq);
-        let held = [dq.iter().map(|q| q / length).collect::<Vec<_>>()];
         let mut end = self.moved(point, dq);
-        let mut left = f64::INFINITY;
-        for _ in 0..RELAXATIONS {
+        let length = norm(dq);
+        if length == 0.0 {
+            return Ok(end);
+        }
+        let held = [dq.iter().map(|q| q / length).collect::<Vec<_>>()];
+        let mut before = (f64::INFINITY, end.clone());
+        for relaxations in 0..=RELAXATIONS {
             let mut rq = self.finer_residual(&end)?;
             project(&mut rq, &held);
             let residual = inf_norm(&rq)?;
-            if !(residual <= HALVING * left) {
+            // Noise lifts the residual a little where the stiff motions come closer.
+            if residual > WORSE * before.0 {
+                return Ok(before.1);
+            }
+            if residual > HALVING * before.0 || relaxations == RELAXATIONS {
                 break;
             }
-            left = residual;
             let step = match self.solved_on_the_surface(&end, &rq, &held) {
                 Ok(step) => step,
                 Err(LinearFailure::Unresolved(_)) => break,
                 Err(LinearFailure::Failed(error)) => return Err(error),
             };
-            end = self.moved(&end, &step);
+            let next = self.moved(&end, &step);
+            before = (residual, std::mem::replace(&mut end, next));
         }
         Ok(end)
     }
@@ -6416,6 +6423,10 @@ const REFINEMENTS: usize = 8;
 /// How many times shorter such a step gets where the end of the whole one does not
 /// relax.
 const SHORTER: [f64; 3] = [1.0, 4.0, 16.0];
+
+/// How many times larger the residual may get in a step that is kept. Noise alone
+/// changes it by less.
+const WORSE: f64 = 2.0;
 
 /// Most relaxations at the end of such a step.
 const RELAXATIONS: usize = 4;

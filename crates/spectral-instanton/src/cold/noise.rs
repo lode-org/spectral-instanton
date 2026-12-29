@@ -404,7 +404,9 @@ pub(crate) mod tests {
                         .unwrap_or_else(|error| panic!("{what}: {error}"));
                     let error = (found.log_kappa - clean.log_kappa).abs();
                     assert!(error <= found.bar, "{what}: {error:.1e} {:.1e}", found.bar);
-                    assert!(noisy.gradients < 5000, "{what}: {}", noisy.gradients);
+                    // Rounding decides which noise a search meets. Over 500 seeds one
+                    // took up to 7,900 calls, and a search without end above 20,000.
+                    assert!(noisy.gradients < 9000, "{what}: {}", noisy.gradients);
                     let noise = found.force_noise.unwrap_or_else(|| panic!("{what}"));
                     assert!((3.0e-7..=3.0e-6).contains(&noise.size), "{what}: {noise:?}");
                     assert!(noise.allowed < noise.size, "{what}: {noise:?}");

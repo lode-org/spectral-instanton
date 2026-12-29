@@ -60,11 +60,12 @@ it and does not certify `ln kappa`.
 
 Version 11 stores the time map, the amplitude mode, and its coefficient after
 the curvature tag and again in each rate body. Version 2 has neither record
-and resumes on the analytic chirp with a zero amplitude. Version 13 is the
-version that is written. It adds the optional continuum estimate at the end of
-each rate body; a rate read from version 2 or 11 has none. Versions 3 through
-10, 12 and 14 belong to the ladder codec below and are refused by this
-reader.
+and resumes on the analytic chirp with a zero amplitude. Version 13 adds the
+optional continuum estimate at the end of each rate body; a rate read from
+version 2 or 11 has none. Version 15 is the version that is written. It adds,
+after that estimate, whether the orbit counts as straight; a rate read from an
+earlier version doesn't say. Versions 3 through 10, 12, 14 and 16 belong to the
+ladder codec below and are refused by this reader.
 
 ## Ladder resume
 
@@ -81,7 +82,7 @@ The replacement file is a new sibling opened with `O_EXCL`. A failed write
 removes that sibling. The named path appears only after the bytes are in
 place.
 
-### SICD versions 3 through 10, 12, and 14
+### SICD versions 3 through 10, 12, 14, and 16
 
 The file is little-endian.
 
@@ -133,7 +134,9 @@ the estimate and the residual and curvature error of each kind of zero mode.
 The gauged Schur complement is one logarithm there; the earlier versions store
 its eigenvalues, are read as their logarithm, and leave the added numbers zero.
 Version 14 stores what version 12 stores and, after each rate, its optional
-continuum estimate. A rate read from an earlier version has none.
+continuum estimate. A rate read from an earlier version has none. Version 16
+stores what version 14 stores and, after each rate, whether its orbit counts as
+straight. A rate read from an earlier version doesn't say.
 An acc1x refusal is error tag 51. An ambiguous crossing,
 an instanton Morse certificate, a Morse drift, and an index disagreement are
 error tags 52, 53, 54, and 55. A shape refusal, a Cholesky refusal, a

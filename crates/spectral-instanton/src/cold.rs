@@ -14635,6 +14635,15 @@ impl Put {
             }
         }
     }
+    fn opt_flag(&mut self, value: Option<bool>) {
+        match value {
+            None => self.u8(0),
+            Some(value) => {
+                self.u8(1);
+                self.flag(value);
+            }
+        }
+    }
     fn bytes(&mut self, value: &[u8]) -> Result<(), SiError> {
         let n = u64::try_from(value.len())
             .map_err(|_| SiError::runtime("a checkpoint byte string does not fit"))?;
@@ -14698,6 +14707,13 @@ impl<'a> Get<'a> {
             _ => Err(SiError::runtime("cold checkpoint optional was not 0 or 1")),
         }
     }
+    fn opt_flag(&mut self) -> Result<Option<bool>, SiError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.flag()?)),
+            _ => Err(SiError::runtime("cold checkpoint optional was not 0 or 1")),
+        }
+    }
     fn vec(&mut self) -> Result<Vec<f64>, SiError> {
         let n = usize::try_from(self.u64()?)
             .map_err(|_| SiError::runtime("cold checkpoint vector length does not fit"))?;
@@ -14753,13 +14769,21 @@ fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
 
 /// Ladder files whose rates carry [`ColdRate::continuum_estimate`].
 const LADDER_VERSION_CONTINUUM: u32 = 14;
+/// Ladder files whose rates carry [`ColdRate::linear`] too.
+const LADDER_VERSION_LINEAR: u32 = 16;
 
 /// Version 10 adds the time map and the amplitude, and version 12 the bounds and
 /// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
 /// version 9. Version 14 stores what version 12 stores and, after each rate,
-/// its continuum estimate. Versions 11 and 13 are the prefix checkpoint of the
-/// `checkpoint` module.
+/// its continuum estimate, and version 16 also whether its orbit is straight.
+/// Versions 11, 13 and 15 are the prefix checkpoint of the `checkpoint` module.
 fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
+    if rows
+        .iter()
+        .any(|row| matches!(row, Ok(rate) if rate.linear.is_some()))
+    {
+        return LADDER_VERSION_LINEAR;
+    }
     if rows
         .iter()
         .any(|row| matches!(row, Ok(rate) if rate.continuum_estimate.is_some()))
@@ -19138,6 +19162,9 @@ fn encode_ladder(
                 if version >= LADDER_VERSION_CONTINUUM {
                     out.opt_f64(rate.continuum_estimate);
                 }
+                if version >= LADDER_VERSION_LINEAR {
+                    out.opt_flag(rate.linear);
+                }
             }
             Err(err) => {
                 out.u8(1);
@@ -19289,6 +19316,9 @@ fn decode_ladder(
                     if let Some(value) = rate.continuum_estimate {
                         require_finite_stored(value)?;
                     }
+                }
+                if version >= LADDER_VERSION_LINEAR {
+                    rate.linear = inp.opt_flag()?;
                 }
                 rows.push(Ok(rate));
             }
@@ -21722,6 +21752,22 @@ pub(crate) mod tests {
                 assert_eq!(rate.dtn, Some(panel_record()));
             }
             other => panic!("{other:?}"),
+        }
+        // Version 16 says whether the orbit is straight, and keeps the fields
+        // before it.
+        for (linear, estimate) in [(true, None), (false, Some(7.0e-9))] {
+            let mut turning = blank_rate();
+            turning.linear = Some(linear);
+            turning.continuum_estimate = estimate;
+            let bytes = sealed(turning)?;
+            assert_eq!(open_sealed(&bytes)?.0, 16);
+            match decode(&bytes)?.as_slice() {
+                [Ok(rate)] => {
+                    assert_eq!(rate.linear, Some(linear));
+                    assert_eq!(rate.continuum_estimate, estimate);
+                }
+                other => panic!("{other:?}"),
+            }
         }
         // A zero in the stored spectrum has no logarithm.
         assert!(matches!(

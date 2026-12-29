@@ -655,6 +655,115 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A barrier along `x` that stretches an arm, which lies in the plane of the
+    /// other two coordinates and hardly resists a turn. A straight step along the
+    /// turn makes the arm longer.
+    struct Arm {
+        noise: f64,
+        seed: u32,
+    }
+
+    impl Arm {
+        const MASS: f64 = 5000.0;
+        const LENGTH: f64 = 2.0;
+        const SPRING: f64 = 0.3;
+        /// The turn has 8 cm⁻¹ and the barrier 620 cm⁻¹.
+        const TURN: f64 = 7.0e-6;
+
+        /// Energy, gradient and Hessian.
+        fn at(x: &[f64]) -> (f64, [f64; 3], [f64; 9]) {
+            let (height, width, pull) = (0.02, 1.0, 0.1);
+            let (s, t) = ((x[0] / width).cosh().recip().powi(2), (x[0] / width).tanh());
+            let long = x[1].hypot(x[2]);
+            let (a, b) = (x[1] / long, x[2] / long);
+            let tension = Self::SPRING * (long - Self::LENGTH - pull * s);
+            let ds = -2.0 * s * t / width;
+            let dds = (4.0 * s * t * t - 2.0 * s * s) / (width * width);
+            let energy = height * s
+                + 0.5 * tension * tension / Self::SPRING
+                + 0.5 * Self::TURN * x[1] * x[1];
+            let gradient = [
+                (height - pull * tension) * ds,
+                tension * a + Self::TURN * x[1],
+                tension * b,
+            ];
+            let xx = (height - pull * tension) * dds + Self::SPRING * (pull * ds).powi(2);
+            let (xa, xb) = (-Self::SPRING * pull * ds * a, -Self::SPRING * pull * ds * b);
+            let bend = tension / long;
+            let ab = (Self::SPRING - bend) * a * b;
+            let aa = Self::SPRING * a * a + bend * b * b + Self::TURN;
+            let bb = Self::SPRING * b * b + bend * a * a;
+            (energy, gradient, [xx, xa, xb, xa, aa, ab, xb, ab, bb])
+        }
+    }
+
+    impl Pes for Arm {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let mut made = PesDeriv {
+                energy: Vec::with_capacity(n),
+                gradient: (deriv > 0).then(Vec::new),
+                hessian: (deriv > 1).then(Vec::new),
+            };
+            for x in xs.chunks_exact(d) {
+                let (energy, mut gradient, hessian) = Self::at(x);
+                made.energy.push(energy);
+                if let Some(all) = &mut made.gradient {
+                    add_noise(x, &mut gradient, self.noise, self.seed);
+                    all.extend(gradient);
+                }
+                if let Some(all) = &mut made.hessian {
+                    all.extend(hessian);
+                }
+            }
+            made
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let (_, _, hessian) = Self::at(x);
+            let value = hessian.chunks_exact(3).map(|row| dot(row, v)).collect();
+            Ok(DirectionalProduct {
+                value,
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 1,
+                scale: 0.0,
+            })
+        }
+    }
+
+    #[test]
+    fn noise_does_not_stretch_what_turns_freely() {
+        let rate = |noise: f64, seed: u32| {
+            let x_ts = [0.0, 0.0, Arm::LENGTH + 0.1];
+            let system = ColdSystem {
+                masses: &[1837.0, Arm::MASS, Arm::MASS],
+                x_ts: &x_ts,
+                e_ts: Arm::at(&x_ts).0,
+                molecule: false,
+                periodic: false,
+            };
+            let mut arm = Arm { noise, seed };
+            let beta = 1.0 / (KB_DEFAULT * 140.0);
+            cold_ln_kappa_with_options(&mut arm, &system, beta, ColdOptions::default())
+        };
+        let clean = rate(0.0, 0).expect("rate");
+        // A straight step leaves the arm stretched in the first two, with errors
+        // of 4.4e-4 and 1.5e-4, and in the others it measures an error of the
+        // orbit that refuses the rate.
+        let draws = [(1.0e-8, 0), (1.0e-8, 4)];
+        for (noise, seed) in draws.into_iter().chain((2..10).map(|seed| (1.0e-7, seed))) {
+            let found =
+                rate(noise, seed).unwrap_or_else(|error| panic!("{noise:e}, draw {seed}: {error}"));
+            let error = (found.log_kappa - clean.log_kappa).abs();
+            let most = found.bar.min(1.0e4 * noise);
+            assert!(
+                error < most,
+                "{noise:e}, draw {seed}: {error:e}, bar {:e}",
+                found.bar
+            );
+        }
+    }
+
     #[test]
     fn noise_that_no_target_allows_is_refused() {
         for curvature in [ColdCurvature::Interpolated, ColdCurvature::Surface] {

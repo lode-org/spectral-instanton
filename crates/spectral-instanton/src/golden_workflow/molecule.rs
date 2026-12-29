@@ -2106,14 +2106,9 @@ impl Molecule {
         Some(molecule.rate(beta))
     }
 
-    /// The row of a temperature with the paths that it is from. A crossing whose product has no
-    /// state is not among them.
-    pub fn thermal(&self, temperature: f64, coupling: f64) -> (GoldenRecord, Vec<Crossed<'_>>) {
-        self.row_of_paths(temperature, coupling, true)
-    }
-
-    /// The same. A row that has the instanton only beside its rate does not `check` it on the line
-    /// to the hop, and does not look for narrow features.
+    /// The row of a temperature from its instanton, with the paths. A crossing whose product has
+    /// no state is not among them. A row that has the instanton only beside its rate does not
+    /// `check` it on the line to the hop, and does not look for narrow features.
     fn row_of_paths(
         &self,
         temperature: f64,

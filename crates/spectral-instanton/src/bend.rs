@@ -2844,10 +2844,12 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
 
 /// Of the integrals over the `candidates` the one that moves the rate most, and
 /// the pairs beside it. Every pair is integrated whose estimate is within [`CLOSE`]
-/// of the largest one that has an integral, and the lowest one if it has no estimate.
+/// of the largest one that has an integral, and every pair without an estimate, unless
+/// further modes are unstable along it already where the estimate looks. The integral
+/// goes farther out. The lowest pair is integrated then too, to say so.
 ///
-/// A pair whose integral was refused has no size. The relaxed ring goes over to
-/// another orbit there, and the few points of the estimate step over that.
+/// A pair whose integral was refused has no size. The few points of the estimate can
+/// step over the place where the ring becomes unstable.
 fn softest_of<S>(
     mut candidates: Vec<Candidate>,
     mut integrate: impl FnMut(&Pair) -> Result<((f64, f64), S), SiError>,
@@ -2859,7 +2861,16 @@ fn softest_of<S>(
     let mut done = vec![false; sizes.len()];
     loop {
         let largest = sizes.iter().flatten().copied().fold(0.0, f64::max);
-        let close = |i: usize| sizes[i].map_or(i == 0, |size| size >= CLOSE * largest);
+        let close = |i: usize| match (&candidates[i].shift, sizes[i]) {
+            (_, Some(size)) => size >= CLOSE * largest,
+            (
+                Err(SiError::Index {
+                    expected, found, ..
+                }),
+                None,
+            ) => i == 0 || found <= expected,
+            _ => true,
+        };
         let Some(i) = (0..sizes.len()).find(|&i| !done[i] && close(i)) else {
             break;
         };
@@ -3901,6 +3912,7 @@ mod tests {
     /// are added up.
     #[test]
     fn the_integral_runs_over_the_pair_that_moves_the_rate_most() {
+        let unstable = || SiError::index(1, 3);
         let run = |estimates: &[Option<f64>], integrals: &[Option<f64>]| {
             let candidates: Vec<Candidate> = (estimates.iter().enumerate())
                 .map(|(i, shift)| Candidate {
@@ -3909,9 +3921,7 @@ mod tests {
                         plane: Vec::new(),
                     },
                     eigenvalue: 1.0e-5,
-                    shift: shift
-                        .map(|shift| (shift, 0.0))
-                        .ok_or_else(|| SiError::runtime("lost")),
+                    shift: shift.map(|shift| (shift, 0.0)).ok_or_else(unstable),
                 })
                 .collect();
             let mut made = Vec::new();
@@ -3945,7 +3955,30 @@ mod tests {
         assert_eq!((made, shift, others.shift), (vec![1, 0], 0.2, 0.0));
         let refusal = others.refusal.expect("two refusals");
         assert!(refusal.contains("694 cm-1: no end"), "{refusal}");
-        assert!(refusal.contains("694 cm-1: lost"), "{refusal}");
+        assert!(refusal.contains("694 cm-1: Morse index 3"), "{refusal}");
+        // An estimate that stopped for another reason says nothing about the integral.
+        for (lost, expected) in [
+            (SiError::runtime("lost"), vec![0, 1]),
+            (SiError::index(1, 0), vec![0, 1]),
+            (unstable(), vec![0]),
+        ] {
+            let candidates = [Ok((0.1, 0.0)), Err(lost)].into_iter().enumerate();
+            let candidates = candidates.map(|(beads, shift)| Candidate {
+                pair: Pair {
+                    beads,
+                    plane: Vec::new(),
+                },
+                eigenvalue: 1.0e-5,
+                shift,
+            });
+            let mut made = Vec::new();
+            let found = softest_of(candidates.collect(), |pair| {
+                made.push(pair.beads);
+                Ok((([0.1, 1.6][pair.beads], 0.0), ()))
+            });
+            assert!(found.is_ok());
+            assert_eq!(made, expected);
+        }
         // A pair without another beside it is the one that is integrated.
         let alone = Candidate {
             pair: Pair {

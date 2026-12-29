@@ -38,6 +38,12 @@ use crate::{linalg, CallCounter, Pes, SiError};
 const PLACES: usize = 6;
 /// Time steps of the coarser and of the finer of the two paths.
 const STEPS: [usize; 2] = [48, 96];
+/// Passes farther apart than this many points of `y` have a barrier so classical along `y`
+/// that fewer steps do. They are at least so many, and no longer than this part of the
+/// fastest vibration in radians.
+const FAR_APART: f64 = 50.0;
+const FEWEST: usize = 16;
+const LONGEST_STEP: f64 = 0.4;
 /// Spacing of `y` in units of the thermal length of one time step.
 const SPACING: f64 = 0.6;
 /// How far the places go beyond either pass, in units of the distance of the two and of
@@ -954,6 +960,11 @@ fn follow<P: Pes>(
         // A flat place on the way here can have one, so the floor is not judged up there.
         if lowness(here.energy - system.e_ts, own, hottest) <= 0.0 {
             break;
+        }
+        // What follows is the turn of the bend through the line, or the first pass turned
+        // about it. The rate averaged over the bend has both.
+        if straightens(system, &floor.frame.at(here.y, &here.z))? {
+            return to(Valley::Rises);
         }
         if curvature < least.0 {
             let y = 0.5 * (here.y + last.y);
@@ -1910,8 +1921,7 @@ pub(crate) struct Shared {
 }
 
 /// Grid of `y` from one end to the other, `reach` beyond the places.
-fn grid(strip: &Strip<'_>, reach: [f64; 2], beta: f64) -> Vec<f64> {
-    let step = beta / STEPS[1] as f64;
+fn grid(strip: &Strip<'_>, reach: [f64; 2], step: f64) -> Vec<f64> {
     let first = strip.places[0] - reach[0];
     let last = strip.places[strip.places.len() - 1] + reach[1];
     let count = ((last - first) / (SPACING * step.sqrt())).ceil().max(16.0);
@@ -1919,6 +1929,18 @@ fn grid(strip: &Strip<'_>, reach: [f64; 2], beta: f64) -> Vec<f64> {
     (0..=count as usize)
         .map(|i| first + spacing * i as f64)
         .collect()
+}
+
+/// Time steps of the coarser and of the finer of the two paths between passes at this
+/// distance, with `fastest` the frequency of the stiffest vibration.
+fn time_steps(beta: f64, length: f64, fastest: f64) -> [usize; 2] {
+    if length < FAR_APART * SPACING * (beta / STEPS[1] as f64).sqrt() {
+        return STEPS;
+    }
+    // Half the period of either path is a whole number of steps.
+    let fine = 4 * (0.25 * beta * fastest / LONGEST_STEP).ceil() as usize;
+    let fine = fine.clamp(FEWEST, STEPS[1]);
+    [fine / 2, fine]
 }
 
 /// Width of the thermal motion along `y` with this curvature.
@@ -1944,6 +1966,8 @@ struct Solver<'a> {
     /// Squared frequencies of the first pass without the unstable one.
     vibrations: Vec<f64>,
     beta: f64,
+    /// [`STEPS`], or fewer where the passes are far apart.
+    steps: [usize; 2],
     /// Width of the motion along `y` at the first pass.
     width: f64,
 }
@@ -1970,7 +1994,7 @@ impl<'a> Solver<'a> {
         let y = grid(
             &strip,
             ends.map(|end| reach(end, self.beta, self.frame.length)),
-            self.beta,
+            self.beta / self.steps[1] as f64,
         );
         for _ in 0..ROUNDS {
             let table = Table::new(&strip, self.beta, steps, &y, false)?;
@@ -2004,12 +2028,12 @@ impl<'a> Solver<'a> {
     }
 
     fn at_rest<P: Pes>(&self, pes: &mut P) -> Result<(Rest, u64), SiError> {
-        let start = Array2::zeros((STEPS[0] / 2 + 1, self.frame.width()));
-        let (strip, y, z) = self.path(pes, start, [1, PLACES], STEPS[0], FOUND)?;
-        let table = Table::new(&strip, self.beta, STEPS[0], &y, false)?;
+        let start = Array2::zeros((self.steps[0] / 2 + 1, self.frame.width()));
+        let (strip, y, z) = self.path(pes, start, [1, PLACES], self.steps[0], FOUND)?;
+        let table = Table::new(&strip, self.beta, self.steps[0], &y, false)?;
         let here = table.vary(z.view());
         let k = self.frame.width();
-        let steps = STEPS[0];
+        let steps = self.steps[0];
         let mut first = vec![0.0; k * k];
         for (m, block) in here.second[0].iter().enumerate() {
             let wave = (2.0 * PI * m as f64 / steps as f64).cos();
@@ -2456,11 +2480,13 @@ impl<'a> Solver<'a> {
                 "the first of the two passes has no single unstable mode",
             ));
         }
+        let fastest = modes.iter().fold(0.0_f64, |most, value| most.max(*value));
         Ok(Self {
             system,
             frame,
             vibrations: modes.into_iter().filter(|value| *value > 0.0).collect(),
             beta,
+            steps: time_steps(beta, frame.length, fastest.sqrt()),
             width: spread(frame.curvature(hessian)?, beta).min(frame.length),
         })
     }
@@ -2470,7 +2496,7 @@ impl<'a> Solver<'a> {
         let (system, frame) = (self.system, self.frame);
         let mean = orbit.at(0.5 * PI)?;
         let place = Placement::new(&mean, system.x_ts, system.masses, frame.motion)?;
-        let half = STEPS[0] / 2;
+        let half = self.steps[0] / 2;
         let start = (0..=half)
             .map(|i| {
                 let x = orbit.at(PI * i as f64 / half as f64)?;
@@ -2488,7 +2514,7 @@ impl<'a> Solver<'a> {
         still: &Rest,
         asked: u64,
     ) -> Result<Found, SiError> {
-        let half = STEPS[0] / 2;
+        let half = self.steps[0] / 2;
         let unit = (still.beta_c / (2.0 * PI)).sqrt();
         let mut last = SiError::runtime("no wave leads to the path that serves both passes");
         for size in WAVES {
@@ -2514,16 +2540,16 @@ impl<'a> Solver<'a> {
     ) -> Result<Found, SiError> {
         let (frame, beta) = (self.frame, self.beta);
         let times = times(beta / still.beta_c);
-        let (small, _, start) = self.path(pes, start, SMALL, STEPS[0], NEAR)?;
-        let (strip, y, z) = self.path(pes, start, [times, PLACES], STEPS[1], FOUND)?;
-        let table = Table::new(&strip, beta, STEPS[1], &y, false)?;
+        let (small, _, start) = self.path(pes, start, SMALL, self.steps[0], NEAR)?;
+        let (strip, y, z) = self.path(pes, start, [times, PLACES], self.steps[1], FOUND)?;
+        let table = Table::new(&strip, beta, self.steps[1], &y, false)?;
         let here = table.vary(z.view());
         let [fine, still_error] = self.ln_kappa(&table, &z, &here)?;
-        let coarse = Table::new(&strip, beta, STEPS[0], &y, false)?;
+        let coarse = Table::new(&strip, beta, self.steps[0], &y, false)?;
         let coarse_z = newton(&coarse, &coarse.z, frame.rigid)?;
         let coarse_here = coarse.vary(coarse_z.view());
         let [rough, _] = self.ln_kappa(&coarse, &coarse_z, &coarse_here)?;
-        let simple = Table::new(&strip, beta, STEPS[0], &y, true)?;
+        let simple = Table::new(&strip, beta, self.steps[0], &y, true)?;
         let [simple, _] = self.ln_kappa(&simple, &coarse_z, &simple.vary(coarse_z.view()))?;
         let ends = here
             .weight
@@ -2676,5 +2702,123 @@ mod tests {
             panic!("no shoulder");
         };
         assert!((place.x[1] / distance - 1.0).abs() < 0.2, "{:?}", place.x);
+    }
+
+    /// Three atoms with a barrier in the difference of their two distances. The bend is as
+    /// soft on either side of the line, and the line lies a little higher.
+    struct Bent;
+
+    impl Bent {
+        const LENGTH: f64 = 2.5;
+        /// Cosine between the bonds of the saddle, about 160 degrees.
+        const COSINE: f64 = -0.94;
+
+        fn saddle() -> Vec<f64> {
+            let (l, c) = (Self::LENGTH, Self::COSINE);
+            let sine = (1.0 - c * c).sqrt();
+            vec![l, 0.0, 0.0, 0.0, 0.0, 0.0, l * c, l * sine, 0.0]
+        }
+
+        fn energy(x: &[f64]) -> f64 {
+            let arm = |i: usize| [0, 1, 2].map(|a| x[i + a] - x[3 + a]);
+            let (a, b) = (arm(0), arm(6));
+            let (r, s) = (dot(&a, &a).sqrt(), dot(&b, &b).sqrt());
+            let bend = dot(&a, &b) / (r * s) - Self::COSINE;
+            0.3 * (r + s - 2.0 * Self::LENGTH).powi(2) - 0.02 * (r - s).powi(2) + 0.1 * bend * bend
+        }
+
+        fn change(x: &[f64], steps: &[(usize, f64)]) -> f64 {
+            let mut x = x.to_vec();
+            steps.iter().for_each(|(i, h)| x[*i] += h);
+            Self::energy(&x)
+        }
+
+        fn hessian(x: &[f64]) -> Vec<f64> {
+            const H: f64 = 1.0e-3;
+            let e = |i, a, j, b| Self::change(x, &[(i, a * H), (j, b * H)]);
+            (0..81)
+                .map(|at| (at / 9, at % 9))
+                .map(|(i, j)| {
+                    e(i, 1.0, j, 1.0) - e(i, 1.0, j, -1.0) - e(i, -1.0, j, 1.0)
+                        + e(i, -1.0, j, -1.0)
+                })
+                .map(|sum| sum / (4.0 * H * H))
+                .collect()
+        }
+    }
+
+    impl Pes for Bent {
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok((Self::hessian(x).chunks_exact(9).map(|row| dot(row, v))).collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> crate::PesDeriv {
+            const H: f64 = 1.0e-4;
+            let all = || xs.chunks_exact(9);
+            let slope = |x: &[f64], i: usize| {
+                (Self::change(x, &[(i, H)]) - Self::change(x, &[(i, -H)])) / (2.0 * H)
+            };
+            crate::PesDeriv {
+                energy: all().map(Self::energy).collect(),
+                gradient: (deriv > 0).then(|| {
+                    all()
+                        .flat_map(|x| (0..9).map(move |i| slope(x, i)))
+                        .collect()
+                }),
+                hessian: (deriv > 1).then(|| all().flat_map(Self::hessian).collect()),
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_pass_turned_about_the_line_is_no_second_one() {
+        let x = Bent::saddle();
+        let system = ColdSystem {
+            masses: &[
+                16.0 * AMU,
+                16.0 * AMU,
+                16.0 * AMU,
+                AMU,
+                AMU,
+                AMU,
+                16.0 * AMU,
+                16.0 * AMU,
+                16.0 * AMU,
+            ],
+            x_ts: &x,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let roots = roots_of(system.masses);
+        let hessian: Vec<f64> = (Bent::hessian(&x).iter().enumerate())
+            .map(|(at, value)| value / (roots[at / 9] * roots[at % 9]))
+            .collect();
+        let sine = x[7];
+        let towards = |part: f64| {
+            let mut start = x.clone();
+            start[7] -= part * sine;
+            Pointer {
+                start,
+                distance: part * sine,
+            }
+        };
+        for part in [0.5, 1.0, 2.0] {
+            let found = second_valley(&mut Bent, &system, &hessian, &towards(part), 1000.0);
+            assert!(matches!(found, Ok(Valley::Rises)), "{part}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn far_passes_take_fewer_steps() {
+        let of = |length: f64, fastest: f64| time_steps(1500.0, length, fastest);
+        assert_eq!(of(20.0, 0.018), STEPS);
+        assert_eq!(of(400.0, 0.018), [34, 68]);
+        assert_eq!(of(400.0, 0.1), STEPS);
+        assert_eq!(of(400.0, 1.0e-4), [FEWEST / 2, FEWEST]);
     }
 }

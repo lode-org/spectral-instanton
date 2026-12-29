@@ -93,6 +93,7 @@ pub(super) fn add<P: Pes>(
     if !is_asked(config)
         || report.command == WorkflowCommand::Orbit
         || config.internal_rotation.is_some()
+        || is_linear(system)
     {
         return;
     }
@@ -301,6 +302,15 @@ pub(super) fn add<P: Pes>(
         });
         row.wall_seconds += started.elapsed().as_secs_f64();
     }
+}
+
+/// The bends of a linear saddle belong together, and the orbits that leave it can bend to
+/// any side: no single place lies beside it.
+fn is_linear(system: &ColdSystem<'_>) -> bool {
+    matches!(
+        crate::cold::system_motion(system),
+        Ok(crate::spectral::ExternalMotion::Molecule { linear: true })
+    )
 }
 
 /// The second pass or the shoulder, or `None` where the surface has neither. An error says
@@ -690,5 +700,19 @@ mod tests {
         let [a, b] = [with_orbits, found.ok().map(|found| found.ln_kappa)];
         let [a, b] = [a, b].map(|rate| rate.expect("a rate"));
         assert!((a - b).abs() < 5.0e-3, "{a} and {b}");
+    }
+
+    #[test]
+    fn a_linear_saddle_is_not_searched() {
+        let of = |y: f64| {
+            is_linear(&ColdSystem {
+                masses: &[AMU; 9],
+                x_ts: &[2.5, 0.0, 0.0, 0.0, 0.0, 0.0, -2.5, y, 0.0],
+                e_ts: 0.0,
+                molecule: true,
+                periodic: false,
+            })
+        };
+        assert_eq!([of(0.0), of(0.5)], [true, false]);
     }
 }

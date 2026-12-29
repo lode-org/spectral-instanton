@@ -1,0 +1,3 @@
+With `strictness = "certified"` and Hessian products from differences of forces, a row whose determinant does not converge now gets the rate and the bar of a `production` run and has `status = "noise-limited"`. A jump of the curvature by one part in ten thousand was enough to have it refused as `stalled`. The products are the mean over their step and smear such a jump, so that no time step reaches the certified accuracy.
+
+A row that misses `certified` also with the shorter step that was sought for it goes back to the step it had before. On a jump of the curvature the shorter step made its bar up to eight times as large as that of a `production` run. Where the first step gives no rate, the row still takes the shorter one.

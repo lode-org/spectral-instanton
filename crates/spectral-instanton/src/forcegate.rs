@@ -107,6 +107,7 @@ pub struct RgpotGate<F> {
     pot: PotentialImpl,
     product: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     independent: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
+    energies: Option<Box<dyn FnMut() -> Vec<[f64; 3]> + Send>>,
     orbit_check: Option<OrbitCheck>,
     mixed_step: Option<Box<dyn FnMut() -> Result<bool, SiError> + Send>>,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
@@ -143,6 +144,7 @@ where
             pot,
             product: None,
             independent: None,
+            energies: None,
             orbit_check: None,
             mixed_step: None,
             hessian: None,
@@ -207,6 +209,14 @@ where
         H: FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
     {
         self.independent = Some(Box::new(product));
+    }
+
+    /// Closure for [`Pes::energies_of_product`]. A later call replaces the one stored here.
+    pub(crate) fn set_energies_of_product<H>(&mut self, energies: H)
+    where
+        H: FnMut() -> Vec<[f64; 3]> + Send + 'static,
+    {
+        self.energies = Some(Box::new(energies));
     }
 
     /// Closure for [`Pes::check_orbit`]. A later call replaces the one stored here.
@@ -502,6 +512,12 @@ where
             return Err(SiError::value("Hessian action length"));
         }
         Ok(Some(out))
+    }
+
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        self.energies
+            .as_mut()
+            .map_or_else(Vec::new, |energies| energies())
     }
 
     fn expect_products(&mut self, pairs: Pairs) -> bool {

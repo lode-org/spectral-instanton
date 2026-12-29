@@ -20,7 +20,12 @@
 //! `x / sinh x`, `x = βω/2`, which leaves out its zero-point part.
 //!
 //! The derivatives are differences of two gradients along each mode and two along
-//! the path. A harmonic mode that does not couple to the path gives zero.
+//! the path. A harmonic mode that does not couple to the path gives zero. Where the
+//! derivatives of the surface have an error of their own, one step cannot tell it
+//! from an anharmonic mode: a force error `ε` gives a fourth derivative of about
+//! `6ε/s³`. Six steps, each twice as long as the last, show which one to take. For
+//! a mode that is mostly quartic the longer steps can be the wrong ones, so the
+//! value of the short step is there too, and the larger size counts.
 //!
 //! The two modes of a degenerate pair have no directions of their own, see
 //! [`crate::degenerate_pair`]. They are one entry, with the integral over their
@@ -41,6 +46,12 @@ use crate::spectral::{principal_inertia, ExternalMotion};
 
 /// Action of a step over `ħ`, `π ω s²`.
 const STEP: f64 = 0.25;
+/// Actions of the steps on a surface whose derivatives have an error of their own.
+const LADDER: [f64; 6] = [0.0625, STEP, 1.0, 4.0, 16.0, 64.0];
+/// Place of [`STEP`] among them.
+const SHORT: usize = 1;
+/// Fewest of these steps that show which of them to take.
+const FEWEST: usize = 4;
 /// Directions in the plane of a degenerate pair, a multiple of three and of four.
 const DIRECTIONS: usize = 24;
 /// Energy over `kT` where the integral over a mode ends.
@@ -95,6 +106,9 @@ pub(crate) struct LooseModes {
     /// Every vibration.
     all: Paired,
     root: Vec<f64>,
+    /// The same with the derivatives of one short step, where the others come from
+    /// several.
+    short: Option<Box<LooseModes>>,
 }
 
 /// Inertia over its moments at the saddle, `1 + q S`, linear along a mode.
@@ -174,7 +188,8 @@ impl LooseModes {
     /// Derivatives along the `modes` at the saddle. It takes two gradients for each
     /// mode softer than the barrier and two along the path, and none where every
     /// mode is stiffer. A pair takes four, six about an axis of four positions, and
-    /// two about one of more.
+    /// two about one of more. A surface whose derivatives have an error takes up to six
+    /// times as many.
     pub fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
@@ -199,6 +214,7 @@ impl LooseModes {
             modes: Vec::new(),
             all: modes.clone(),
             root: root.clone(),
+            short: None,
         };
         let mut loose: Vec<usize> = (0..values.len())
             .filter(|&k| values[k] > 0.0 && values[k] < barrier)
@@ -207,16 +223,23 @@ impl LooseModes {
             return Ok(out);
         }
         loose.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
+        let ahead: Vec<f64> = (modes.vectors[unstable].iter().zip(&root))
+            .map(|(v, root)| v / root)
+            .collect();
+        // Only forces enter below. A failed answer shows that the products are measured,
+        // and is no reason to go without the derivatives.
+        let noisy = !matches!(pes.independent_product(system.x_ts, &ahead), Ok(None));
+        let mut short = Vec::new();
         // Second difference of the gradient along a `direction` in every mode, and
         // the fourth derivative along it.
-        let mut along = |direction: &[(usize, f64)]| -> Result<(Vec<f64>, f64), SiError> {
+        let along = |direction: &[(usize, f64)]| -> Result<Derivatives, SiError> {
             let curvature = values[direction[0].0];
-            let step = (STEP / (PI * curvature.abs().sqrt())).sqrt();
-            let mut gradient = |sign: f64| -> Result<Vec<f64>, SiError> {
+            let length = |action: f64| (action / (PI * curvature.abs().sqrt())).sqrt();
+            let mut gradient = |shift: f64| -> Result<Vec<f64>, SiError> {
                 let mut moved = system.x_ts.to_vec();
                 for (k, part) in direction {
                     for ((x, v), root) in moved.iter_mut().zip(&modes.vectors[*k]).zip(&root) {
-                        *x += sign * step * part * v / root;
+                        *x += shift * part * v / root;
                     }
                 }
                 let (_, slope) = pes.settled(&moved)?;
@@ -227,20 +250,65 @@ impl LooseModes {
                     })
                     .collect())
             };
-            let (plus, minus) = (gradient(1.0)?, gradient(-1.0)?);
-            let second = (plus.iter().zip(&minus))
-                .map(|(plus, minus)| (plus + minus) / (step * step))
-                .collect();
-            let slope: f64 = (direction.iter())
-                .map(|(k, part)| part * (plus[*k] - minus[*k]) / (2.0 * step))
-                .sum();
-            Ok((second, 6.0 * (slope - curvature) / (step * step)))
+            // The sum of the gradients on both sides by modes, and the curvature last.
+            let mut both = |step: f64| -> Result<Vec<f64>, SiError> {
+                let (plus, minus) = (gradient(step)?, gradient(-step)?);
+                let mut sums: Vec<f64> = plus.iter().zip(&minus).map(|(a, b)| a + b).collect();
+                let slopes = (direction.iter()).map(|(k, part)| part * (plus[*k] - minus[*k]));
+                sums.push(slopes.sum::<f64>() / (2.0 * step));
+                Ok(sums)
+            };
+            let over = |step: f64, mut sums: Vec<f64>| -> Derivatives {
+                sums[values.len()] -= curvature;
+                split(sums.iter().map(|sum| sum / (step * step)).collect())
+            };
+            if noisy {
+                let mut levels = Vec::with_capacity(LADDER.len());
+                for (level, action) in LADDER.into_iter().enumerate() {
+                    match both(length(action)) {
+                        Ok(sums) => levels.push((length(action).powi(2), sums)),
+                        // The surface may end before the longest step.
+                        Err(error) if level < FEWEST => return Err(error),
+                        Err(_) => break,
+                    }
+                }
+                short.push(over(length(STEP), levels[SHORT].1.clone()));
+                Ok(split(settled(&levels)))
+            } else {
+                Ok(over(length(STEP), both(length(STEP))?))
+            }
         };
+        let volumes = volumes(system, motion, &modes.vectors)?;
+        let mut found = out.clone().with(unstable, &loose, &volumes, along)?;
+        if noisy {
+            // The directions are the same and come in the same order.
+            let mut short = short.into_iter();
+            let next = |_: &[(usize, f64)]| {
+                (short.next()).ok_or_else(|| SiError::runtime("a direction has no short step"))
+            };
+            out = out.with(unstable, &loose, &volumes, next)?;
+            found.short = Some(Box::new(out));
+        }
+        Ok(found)
+    }
+
+    /// Fill in the modes `loose` from the derivatives `along` each direction that they
+    /// need.
+    fn with(
+        mut self,
+        unstable: usize,
+        loose: &[usize],
+        volumes: &[Volume],
+        mut along: impl FnMut(&[(usize, f64)]) -> Result<Derivatives, SiError>,
+    ) -> Result<Self, SiError> {
+        let modes = &self.all;
+        let values = &modes.values;
+        let barrier = -values[unstable];
         let (pull, whole) = along(&[(unstable, 1.0)])?;
         let taken =
             |k: usize| pull[k].powi(2) * (2.0 / values[k] + 1.0 / (values[k] + 4.0 * barrier));
-        out.quartic = whole - (0..values.len()).map(taken).sum::<f64>();
-        out.pull = pull.clone();
+        self.quartic = whole - (0..values.len()).map(taken).sum::<f64>();
+        self.pull = pull.clone();
         // Third derivative along a direction, and the fourth with the modes across
         // it relaxed.
         let mut relaxed = |direction: &[(usize, f64)]| -> Result<[f64; 2], SiError> {
@@ -252,11 +320,10 @@ impl LooseModes {
             let cubic = direction.iter().map(|(k, part)| part * second[*k]).sum();
             Ok([cubic, own - 3.0 * across])
         };
-        let volumes = volumes(system, motion, &modes.vectors)?;
-        for &k in &loose {
+        for &k in loose {
             let Some(partner) = modes.partner(k) else {
                 let [cubic, quartic] = relaxed(&[(k, 1.0)])?;
-                out.modes.push(Mode {
+                self.modes.push(Mode {
                     at: [Some(k), None],
                     curvature: values[k],
                     cubic,
@@ -288,7 +355,7 @@ impl LooseModes {
                 }
                 _ => (0.0, quartic, 0.0, 0.0),
             };
-            out.modes.push(Mode {
+            self.modes.push(Mode {
                 at: [Some(k), Some(other)],
                 curvature: values[k],
                 cubic,
@@ -302,7 +369,17 @@ impl LooseModes {
                 volume: volumes[k].clone(),
             });
         }
-        Ok(out)
+        Ok(self)
+    }
+
+    /// The larger `part` of the two sets of derivatives where there are two. None of
+    /// them is right for every mode, and an error bar must not be too small.
+    pub fn larger(&self, part: &dyn Fn(&Self) -> Result<f64, SiError>) -> Result<f64, SiError> {
+        let own = part(self)?;
+        match &self.short {
+            Some(short) => Ok(own.max(part(short)?)),
+            None => Ok(own),
+        }
     }
 
     /// The part of the bar of `ln κ` at `beta`. A rate with the integral over a bend
@@ -416,6 +493,40 @@ impl LooseModes {
         let pair = PI * ratio / (PI * ratio).sin() * PI.sqrt() * phi;
         Ok(pair.ln() + ln_erfcx(phi)?)
     }
+}
+
+/// Third derivatives along a direction twice and every mode once, and the fourth one
+/// along it.
+type Derivatives = (Vec<f64>, f64);
+
+/// [`Derivatives`] from what the sum of the gradients on both sides and, last, the
+/// curvature change over the square of the step.
+fn split(mut changes: Vec<f64>) -> Derivatives {
+    let fourth = 6.0 * changes.pop().unwrap_or(f64::NAN);
+    (changes, fourth)
+}
+
+/// How each entry of `levels` grows with the square of the step, which comes first.
+///
+/// The change from one step to the next has no error of the saddle point and of its
+/// curvature. The one after it, which is four times as long in the square of the step,
+/// takes the next order out. The noise falls by four from step to step, and the higher
+/// orders grow by sixteen. So it is right where it changes least.
+fn settled(levels: &[(f64, Vec<f64>)]) -> Vec<f64> {
+    let entries = levels.first().map_or(0, |(_, first)| first.len());
+    (0..entries)
+        .map(|i| {
+            let changes: Vec<f64> = (levels.windows(2))
+                .map(|pair| (pair[1].1[i] - pair[0].1[i]) / (pair[1].0 - pair[0].0))
+                .collect();
+            let estimates: Vec<f64> = (changes.windows(2))
+                .map(|pair| (4.0 * pair[0] - pair[1]) / 3.0)
+                .collect();
+            (estimates.windows(2))
+                .min_by(|a, b| (a[1] - a[0]).abs().total_cmp(&(b[1] - b[0]).abs()))
+                .map_or(f64::NAN, |pair| pair[0])
+        })
+        .collect()
 }
 
 fn finite(sum: f64) -> Result<f64, SiError> {
@@ -601,6 +712,10 @@ mod tests {
         lambda: f64,
         c: f64,
         k: f64,
+        /// Error of the forces.
+        noise: f64,
+        /// Whether the second product of a noisy surface fails.
+        fails: bool,
         gradients: usize,
     }
 
@@ -609,6 +724,7 @@ mod tests {
             let (x, y) = (xs[0], xs[1]);
             let barrier = self.omega * self.omega;
             self.gradients += usize::from(deriv == 1);
+            let noise = |i: f64| self.noise * (1e3 * (x + 1.7 * y) + i).sin();
             PesDeriv {
                 energy: vec![
                     -0.5 * barrier * x * x
@@ -618,8 +734,8 @@ mod tests {
                         + 0.5 * self.k * x * x * y,
                 ],
                 gradient: Some(vec![
-                    -barrier * x + self.q * x.powi(3) / 6.0 + self.k * x * y,
-                    self.lambda * y + self.c * y.powi(3) / 6.0 + 0.5 * self.k * x * x,
+                    -barrier * x + self.q * x.powi(3) / 6.0 + self.k * x * y + noise(1.0),
+                    self.lambda * y + self.c * y.powi(3) / 6.0 + 0.5 * self.k * x * x + noise(2.0),
                 ]),
                 hessian: None,
             }
@@ -635,6 +751,17 @@ mod tests {
             ])
         }
 
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            if self.fails {
+                return Err(SiError::runtime("no answer"));
+            }
+            (self.noise != 0.0).then(|| self.product(x, v)).transpose()
+        }
+
         fn has_directional_second_derivative(&self) -> bool {
             false
         }
@@ -646,6 +773,8 @@ mod tests {
         lambda: 2e-6,
         c: 0.0,
         k: 0.0,
+        noise: 0.0,
+        fails: false,
         gradients: 0,
     };
 
@@ -660,6 +789,77 @@ mod tests {
         let motion = ExternalMotion::None;
         let modes = saddle_modes(pes, system.x_ts, system.masses, motion).expect("modes");
         LooseModes::new(pes, &system, &modes).expect("derivatives")
+    }
+
+    /// The noise is what 1e-3 eV/Å are for a hydrogen atom. Over one short step it is
+    /// a fourth derivative several times that of the mode.
+    #[test]
+    fn noise_of_the_forces_is_no_anharmonic_mode() {
+        for (c, k) in [(3e-9, 0.0), (3e-9, 1e-6), (0.0, 0.0)] {
+            let model = Plane { c, k, ..PLANE };
+            let still = modes(&mut Plane { ..model });
+            let beta = 0.8 * still.beta_c;
+            let exact = still.size(beta).expect("a size");
+            for noise in [1e-12, 5e-8, 5e-7] {
+                let own = modes(&mut Plane { noise, ..model });
+                let size = own.size(beta).expect("a size");
+                assert!(
+                    (size - exact).abs() < 0.02 + 0.2 * exact,
+                    "{c} {k} {noise}: {size} {exact}"
+                );
+                assert!((own.quartic / still.quartic - 1.0).abs() < 0.2, "{noise}");
+            }
+        }
+    }
+
+    /// With noise the short step gives half of this mode, or half as much again. The bar
+    /// takes the larger size, and needs both.
+    #[test]
+    fn the_larger_size_of_noisy_derivatives_counts() {
+        let model = Plane { c: 3e-9, ..PLANE };
+        let still = modes(&mut Plane { ..model });
+        assert!(still.short.is_none());
+        let beta = 0.8 * still.beta_c;
+        let size = |own: &LooseModes| own.size(beta);
+        let exact = still.larger(&size).expect("a size");
+        assert_eq!(exact, still.size(beta).expect("a size"));
+        let mut less = 0;
+        for noise in [1e-7, 3e-7, 5e-7, -1e-7, -3e-7, -5e-7] {
+            let own = modes(&mut Plane { noise, ..model });
+            let short = own.short.as_deref().expect("a short step");
+            let (long, short) = (own.size(beta).unwrap(), short.size(beta).unwrap());
+            let larger = own.larger(&size).expect("a size");
+            assert_eq!(larger, long.max(short));
+            assert!(larger > 0.75 * exact, "{noise}: {larger} {exact}");
+            less += usize::from(short < 0.75 * exact);
+        }
+        assert!(less > 0);
+
+        let mut lost = modes(&mut Plane {
+            noise: 1e-7,
+            ..model
+        });
+        lost.short.as_mut().expect("a short step").modes[0].quartic = f64::NAN;
+        assert!(lost.larger(&size).is_err());
+        assert!(lost.size(beta).is_ok());
+    }
+
+    #[test]
+    fn a_failed_second_product_keeps_the_size() {
+        let model = Plane {
+            c: 3e-9,
+            noise: 3e-7,
+            ..PLANE
+        };
+        let known = modes(&mut Plane { ..model });
+        let failed = modes(&mut Plane {
+            fails: true,
+            ..model
+        });
+        assert!(failed.short.is_some());
+        let beta = 0.8 * known.beta_c;
+        let size = |own: &LooseModes| own.larger(&|own| own.size(beta)).expect("a size");
+        assert_eq!(size(&failed), size(&known));
     }
 
     /// An integral along `y` holds everything of the mode there, and one along `x`

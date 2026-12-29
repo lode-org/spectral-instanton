@@ -1355,6 +1355,16 @@ Where the energy of the bridge falls along a vibration at the crossing point, it
 
 A molecule has no first step either where its path changes the state far from the crossing point, because the bridge has its only Hessian there. The measure is the change of the vector between two atoms from the crossing point to the change of state, over its length: the root of the mean square over the paths, with their thermal spread. From 0.3 on there is no =first_step_rate_per_s=, and =warning= says so, or =refusal= when there is no rate through the bridge. The hotter the molecule and the softer its bend, the sooner a row gets there. A path whose action is not the least one among those around it has no such spread, and gives no first step either. The limit comes from 4600 rows of three-atom molecules whose exact classical rates are known, and was checked on 1600 others. There 9 first steps with a path were off by more than a factor of 10, up to $e^{45}$, and all of them were beyond the limit. So were 19 of the 68 within a factor of $e$. The largest error left was a factor of 5.
 
+The second step from the bridge to the product is most often an inverted one: both surfaces fall in the same direction at their crossing. Its path has a negative time on one of them, and for quadratic surfaces its rate has a closed form too. A molecule has =two_step_rate_per_s= only with a path of the second step that holds:
+- The state changes nearer than 0.3 to the crossing point, with the measure of the first step.
+- The surfaces are known well enough along the path. For each state that has only its quadratic surface of the crossing point, the command takes the place halfway along the path on it. The change of the energy up to there, times the time on this state, times the change of the lengths, is a guess of what the terms after the second order do to $\ln k_2$. It has to be less than $\ln 10$.
+
+Otherwise =two_step_rate_per_s= is =null=, and =warning= says why the second step is not known. The two steps are then at most as fast as the first one, whose rate is still there. =rate_per_s= of an =approximate= row still has a rough second step in it, or the first step in place of both, and =warning= says which. Without a rate through the bridge such a row is =refused=. Where the first step is only an upper limit, =two_step_rate_per_s= is one too, and =warning= says so.
+
+For three states in a file a second step without a path has the classical rate of its crossing, because the surfaces have a value there. =two_step_rate_per_s= then has no tunnelling of the second step, and =warning= says so.
+
+Both limits were set on 2900 rows with known exact rates and checked on 2400 others. For three heavy atoms 73 of these rows have a first step that is a rate and not a limit. The command had 27 of their two-step rates off by more than a factor of 10. Now none is, and 38 have no two-step rate, among them 16 of the 46 that were right before. For O-H, C-H and N-O with Morse curves such a first step is there in 169 rows. The two-step rates off by more than a factor of 10 go from 53 to 18, and 22 of 116 right ones are lost. The 18 are off by up to $e^{5.6}$ without a mark. In 13 of them the first step is that far off too, because the bridge is a quadratic surface and not the Morse curve.
+
 ** The rows
 =bridge= in the report has the minimum, the crossing, the energy of the bridge above it and the two couplings. A row has:
 
@@ -1365,7 +1375,7 @@ A molecule has no first step either where its path changes the state far from th
 | =ln_rate_range=                         | Where the exact $\ln k$ is expected. An =approximate= row has a range that is not symmetric. |
 | =ln_rate_error=                         | Distance of =ln_rate= to the farther end of this range. Both are =null= where the first step has no rate, and where the outer two states of a molecule alone have no error; =warning= then says why. |
 | =through_bridge_per_s=                  | The rate of an undisturbed molecule, whose bridge has no population.                       |
-| =two_step_rate_per_s=                   | The rate of the two steps, with the way back.                                              |
+| =two_step_rate_per_s=                   | The rate of the two steps, with the way back. =null= where one of them is not known. An upper limit where the first step is one. |
 | =first_step_rate_per_s=                 | The first step without return, or its upper limit. =null= where neither is known.           |
 | =bridge_gap_kcal_mol=                   | Energy of the bridge over that of the hop of the path between the outer states.            |
 | =effective_coupling_cm1=                | The direct coupling of the outer states that has the same rate.                            |

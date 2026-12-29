@@ -85,6 +85,9 @@ use onset::Onset;
 /// Refusal of a path that is so nearly straight that rounding decides on its
 /// rotations.
 const DEPENDENT_GENERATORS: &str = "the orbit's rigid generators are not independent";
+/// Refusal of an orbit that is straight beside a bent saddle, or the reverse.
+pub(crate) const OTHER_ROTORS: &str =
+    "the orbit and transition state do not have the same rotor rank";
 
 /// The physical system: masses, the saddle, and the external frame.
 ///
@@ -1658,9 +1661,7 @@ fn rotational_piece(
         return Err(SiError::SingularInertia);
     }
     if kind != transition.kind {
-        return Err(SiError::runtime(
-            "the orbit and transition state do not have the same rotor rank",
-        ));
+        return Err(SiError::runtime(OTHER_ROTORS));
     }
     let averaged = rotor_model_from_inertia(average, average_bar, kind)?;
     let reference = 0.5 * (averaged.log_inertia - transition.log_inertia);

@@ -11542,6 +11542,39 @@ fn overshot_jump(tangent: &Tangent, h: f64, chord: &[f64], chord_lam: f64, dlam:
         .collect()
 }
 
+/// Amplitude of an orbit at rest, as a part of the largest on its branch.
+const AT_REST: f64 = 0.01;
+
+/// Most steps of one continuation. On 200 random molecules those that did not
+/// come to rest again took up to 60, and mostly fewer than 25.
+const MOST_STEPS: usize = 1000;
+
+/// The way back of a branch to a path at rest.
+///
+/// A branch starts from the saddle, where its orbit is at rest. When it comes to
+/// rest a second time, at another stationary point of the surface, the orbits
+/// behind that point are those before it, half a period later. The branch is then
+/// a closed curve, and following it further meets no orbit that it has not met.
+#[derive(Default)]
+struct Returning {
+    /// First cosine of the latest orbit, mass weighted.
+    swing: Vec<f64>,
+    widest: f64,
+}
+
+impl Returning {
+    /// Whether the branch has gone through rest on its step to an orbit with
+    /// the first cosine `swing`, or has come to it.
+    fn at_rest(&mut self, swing: &[f64]) -> bool {
+        let through = dot(&self.swing, swing) < 0.0;
+        let width = norm(swing);
+        let rests = through || width < AT_REST * self.widest;
+        self.widest = self.widest.max(width);
+        self.swing = swing.to_vec();
+        rests
+    }
+}
+
 fn march_to<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
     mut point: Point,
@@ -11599,6 +11632,7 @@ fn march_to<P: Pes>(
     let mut overshot = false;
     let mut rung_lams: Vec<f64> = Vec::new();
     let mut last_energy = stop;
+    let mut returning = Returning::default();
     let (solved_coeff, solved_count, final_local, residual_norm, contraction_diagnostic) = loop {
         // The largest useful step lands on the target along the tangent;
         // on a tangent that does not advance in λ the bound stays.
@@ -11883,6 +11917,21 @@ fn march_to<P: Pes>(
         };
         rungs += 1;
         rung_lams.push(corrected.point.lam);
+        if !terminal {
+            let orbit = &corrected.point;
+            let failure =
+                if returning.at_rest(&machine.weighted(&orbit.coeff, orbit.k_count)[d..2 * d]) {
+                    Some(ContinuationFailure::AtRestAgain { beta: orbit.beta() })
+                } else {
+                    (rungs + rejected > MOST_STEPS).then(|| ContinuationFailure::TooManySteps {
+                        steps: MOST_STEPS,
+                        beta: orbit.beta(),
+                    })
+                };
+            if let Some(failure) = failure {
+                return Err(SiError::cold_continuation(failure));
+            }
+        }
         quadratic = corrected.quadratic;
         branch_target = target;
         let mut next = corrected.point;
@@ -17411,6 +17460,15 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
             out.f64(*beta);
             put_usize(out, *cosines)?;
         }
+        SiError::ColdContinuation(ContinuationFailure::AtRestAgain { beta }) => {
+            out.u8(82);
+            out.f64(*beta);
+        }
+        SiError::ColdContinuation(ContinuationFailure::TooManySteps { steps, beta }) => {
+            out.u8(83);
+            put_usize(out, *steps)?;
+            out.f64(*beta);
+        }
         SiError::SpectralExclusion(text) => {
             out.u8(28);
             put_text(out, text)?;
@@ -18598,6 +18656,15 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
                 },
             ))
         }
+        82 => Ok(SiError::cold_continuation(
+            ContinuationFailure::AtRestAgain { beta: inp.f64()? },
+        )),
+        83 => Ok(SiError::cold_continuation(
+            ContinuationFailure::TooManySteps {
+                steps: get_usize(inp)?,
+                beta: inp.f64()?,
+            },
+        )),
         28 => Ok(SiError::SpectralExclusion(get_text(inp)?)),
         29 => Ok(SiError::UntrainedCurvature {
             source: get_label(inp)?,
@@ -19822,6 +19889,11 @@ pub(crate) mod tests {
                 step: 1.25e-19,
                 beta: 701.5,
                 cosines: 12,
+            }),
+            SiError::cold_continuation(ContinuationFailure::AtRestAgain { beta: 701.5 }),
+            SiError::cold_continuation(ContinuationFailure::TooManySteps {
+                steps: 1000,
+                beta: 701.5,
             }),
             SiError::OutsidePredictionSupport(vec![1.0, -0.0, f64::NAN, f64::INFINITY]),
             SiError::resumed("resumed"),

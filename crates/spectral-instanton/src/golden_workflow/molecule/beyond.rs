@@ -271,17 +271,24 @@ impl Channel<'_> {
         Some(of(self.best_surfaces())? - of(self.surfaces())?)
     }
 
-    /// [`Self::fixed_factor`] as the rate of files has it, the mean over both kinds of steps.
-    pub(super) fn factor_of_files(
+    /// Logarithms of the integral over its leading order for files at three temperatures. An
+    /// integral that belongs to the path at one of them only would be a jump between them, so the
+    /// second kind of steps counts at all of them or at none.
+    pub(super) fn factors_of_files(
         &self,
         path: &LobattoGoldenRate,
-        beta: f64,
+        betas: [f64; 3],
         has_bend: bool,
-    ) -> Option<f64> {
-        let straight = self.fixed_factor(beta, has_bend)?;
-        let first = Lifted::of_path(path, 0.0, beta, 0.0);
-        let more = first.and_then(|first| self.by_other_steps(&first, beta, has_bend));
-        Some(straight + 0.5 * more.unwrap_or(0.0))
+    ) -> [Option<f64>; 3] {
+        let more = |beta: f64| {
+            let first = Lifted::of_path(path, 0.0, beta, 0.0)?;
+            self.by_other_steps(&first, beta, has_bend)
+        };
+        let more = match betas.map(more) {
+            [Some(colder), Some(middle), Some(hotter)] => [colder, middle, hotter],
+            _ => [0.0; 3],
+        };
+        std::array::from_fn(|i| Some(self.fixed_factor(betas[i], has_bend)? + 0.5 * more[i]))
     }
 
     /// Logarithm of the integral of the quadratic surfaces over the part of it that belongs to the

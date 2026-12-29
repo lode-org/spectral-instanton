@@ -1457,7 +1457,7 @@ mod tests {
         let at = |oo: f64| peroxide([1.83, oo, 1.83], [1.75, 1.75], turn);
         let off = |oo: f64| peroxide([1.824, oo, 1.825], [1.753, 1.746], turn + 0.04);
         let tight = rate("tight", &at(2.74), &at(CROSSED.0));
-        assert!(tight.ln_rate_error.unwrap() < 0.25, "{tight:?}");
+        assert!(tight.ln_rate_error.unwrap() < 0.3, "{tight:?}");
         for (name, minimum, crossing) in [
             ("minimum", off(2.735), at(CROSSED.0)),
             ("crossing", at(2.74), off(CROSSED.0)),

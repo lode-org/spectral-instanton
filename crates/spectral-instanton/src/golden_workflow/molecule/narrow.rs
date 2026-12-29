@@ -75,18 +75,14 @@ impl Molecule {
         })
     }
 
-    /// The rests of all vibrations of the reactant, from one or two energies with gradients at
-    /// each place.
+    /// The rests of all vibrations of the reactant, from one energy with gradients at each place,
+    /// and a second one where a straight step is too far from the bottom of the valley.
     fn rests(&self, engines: &Engines, cost: &mut Cost) -> Result<Vec<Rest>, SiError> {
         let masses = coordinate_masses(&self.masses_amu);
         let at_minimum = |_: &[f64]| Ok(vec![self.reactant.clone()]);
         let vibrations = Vibrations::new(&self.minimum, &masses, &at_minimum)?;
         let modes = vibrations.modes();
         let mut engine = engines.states[0].borrow_mut();
-        let mut one = |x: &[f64]| {
-            cost.gradients += 1;
-            engine.one(x)
-        };
         let mut rests = Vec::with_capacity(modes.len());
         for (quantum, direction) in modes {
             let stiffer = || {
@@ -94,31 +90,37 @@ impl Molecule {
                     .iter()
                     .filter(|(w, _)| w * w > STIFFER * quantum * quantum)
             };
-            let mut from_harmonic = |place: f64| -> Result<f64, SiError> {
-                let length = place / (2.0 * quantum).sqrt();
-                let change: Vec<f64> = direction.iter().map(|part| length * part).collect();
-                let mut x = vibrations.moved(&self.minimum, &change);
-                let (mut energy, slope) = one(&x)?;
-                if stiffer().next().is_some() {
-                    // A bend turns the atoms and does not stretch their bonds.
-                    let slope: Vec<f64> = (slope.iter().zip(&masses))
-                        .map(|(g, m)| g / m.sqrt())
-                        .collect();
-                    let mut back = vec![0.0; slope.len()];
-                    for (frequency, mode) in stiffer() {
-                        let length = exact_dot_f64(mode, &slope) / (frequency * frequency);
-                        (back.iter_mut().zip(mode)).for_each(|(b, part)| *b -= length * part);
+            let mut look = |settled: bool| -> Result<Rest, SiError> {
+                let mut from_harmonic = |place: f64| -> Result<f64, SiError> {
+                    let length = place / (2.0 * quantum).sqrt();
+                    let change: Vec<f64> = direction.iter().map(|part| length * part).collect();
+                    let mut x = vibrations.moved(&self.minimum, &change);
+                    if settled {
+                        // The engine still has this one.
+                        let (_, slope) = engine.one(&x)?;
+                        let pairs = slope.iter().zip(&masses);
+                        let slope: Vec<f64> = pairs.map(|(g, m)| g / m.sqrt()).collect();
+                        let mut back = vec![0.0; slope.len()];
+                        for (frequency, mode) in stiffer() {
+                            let length = exact_dot_f64(mode, &slope) / (frequency * frequency);
+                            (back.iter_mut().zip(mode)).for_each(|(b, part)| *b -= length * part);
+                        }
+                        x = vibrations.moved(&x, &back);
                     }
-                    x = vibrations.moved(&x, &back);
-                    energy = one(&x)?.0;
+                    cost.gradients += 1;
+                    let (energy, _) = engine.one(&x)?;
+                    Ok(energy - engines.zero - 0.25 * quantum * place * place)
+                };
+                let mut energies = [[0.0; 2]; PLACES.len()];
+                for (sides, place) in energies.iter_mut().zip(PLACES) {
+                    *sides = [from_harmonic(-place)?, from_harmonic(place)?];
                 }
-                Ok(energy - engines.zero - 0.25 * quantum * place * place)
+                Ok(Rest::new(*quantum, energies))
             };
-            let mut energies = [[0.0; 2]; PLACES.len()];
-            for (sides, place) in energies.iter_mut().zip(PLACES) {
-                *sides = [from_harmonic(-place)?, from_harmonic(place)?];
-            }
-            rests.push(Rest::new(*quantum, energies));
+            let straight = look(false)?;
+            // A bend turns the atoms and does not stretch their bonds, as a straight step does.
+            let bends = straight.energy > LARGEST_REST * quantum && stiffer().next().is_some();
+            rests.push(if bends { look(true)? } else { straight });
         }
         Ok(rests)
     }

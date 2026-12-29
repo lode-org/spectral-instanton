@@ -835,9 +835,9 @@ The vibrations of the reactant are harmonic in the rate, and the path feels the 
 
 With engines and three or more atoms the command looks at the energies of the reactant along each of its vibrations, once in a run:
 
-- They are at 1/2, 1 and 3/2 standard deviations of the lowest level on both sides of the minimum. The atoms follow the stiffer vibrations there, so a bend turns them and does not stretch their bonds.
-- This takes 6 energies with gradients for each vibration, and 12 where there are stiffer ones.
-- The harmonic energy, a cubic term and a quartic term are taken off. When more than 0.01 of the quantum of the vibration is left, or of 4 $k_B T$ where that is more, the row is =approximate=, its error is null and =warning= has the vibration and the energy. A row at a fixed energy has this too.
+- They are at 1/2, 1 and 3/2 standard deviations of the lowest level on both sides of the minimum, which takes 6 energies with gradients for each vibration.
+- The harmonic energy, a cubic term and a quartic term are taken off. When more than 0.01 of the quantum of the vibration is left, the atoms at these places move to the lowest energy across the vibration, and it takes 6 more. A bend then turns the atoms and does not stretch their bonds.
+- When there is still more than 0.01 of the quantum left, or of 4 $k_B T$ where that is more, the row is =approximate=, its error is null and =warning= has the vibration and the energy. A row at a fixed energy has this too.
 
 The limit comes from molecules of two atoms with a bump or a dip at a random place, where the mean over the levels is exact. In 827 rows the instanton was off by more than a factor of 2 in 133. The limit finds 121 of them, and all 82 that were off by more than a factor of 3.5. It also marks 174 rows that were better than a factor of 2.
 

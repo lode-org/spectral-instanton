@@ -2845,10 +2845,11 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
 }
 
 /// Of the integrals over the `candidates` the one that moves the rate most, and
-/// the pairs beside it. Every pair is integrated whose estimate is within [`CLOSE`]
-/// of the largest one that has an integral, and every pair without an estimate, unless
-/// further modes are unstable along it already where the estimate looks. The integral
-/// goes farther out. The lowest pair is integrated then too, to say so.
+/// the pairs beside it. Every pair is integrated whose estimate can be within
+/// [`CLOSE`] of the largest one that has an integral, given the errors of both, and
+/// every pair without an estimate, unless further modes are unstable along it already
+/// where the estimate looks. The integral goes farther out. The lowest pair is
+/// integrated then too, to say so.
 ///
 /// A pair whose integral was refused has no size. The few points of the estimate can
 /// step over the place where the ring becomes unstable.
@@ -2857,14 +2858,18 @@ fn softest_of<S>(
     mut integrate: impl FnMut(&Pair) -> Result<((f64, f64), S), SiError>,
 ) -> Result<(S, Option<OtherPairs>), SiError> {
     let mut sizes: Vec<_> = (candidates.iter())
-        .map(|candidate| candidate.shift.as_ref().ok().map(|shift| shift.0.abs()))
+        .map(|candidate| {
+            let (shift, error) = candidate.shift.as_ref().ok()?;
+            Some((shift.abs(), *error))
+        })
         .collect();
     let mut best: Option<(usize, f64, S)> = None;
     let mut done = vec![false; sizes.len()];
     loop {
-        let largest = sizes.iter().flatten().copied().fold(0.0, f64::max);
+        let largest =
+            (sizes.iter().flatten()).fold(0.0, |most, (size, error)| f64::max(most, size - error));
         let close = |i: usize| match (&candidates[i].shift, sizes[i]) {
-            (_, Some(size)) => size >= CLOSE * largest,
+            (_, Some((size, error))) => size + error >= CLOSE * largest,
             (
                 Err(SiError::Index {
                     expected, found, ..
@@ -2879,8 +2884,9 @@ fn softest_of<S>(
         done[i] = true;
         match integrate(&candidates[i].pair) {
             Ok((shift, sums)) => {
-                candidates[i].shift = Ok(shift);
                 let size = shift.0.abs();
+                sizes[i] = Some((size, shift.1));
+                candidates[i].shift = Ok(shift);
                 if (best.as_ref()).is_none_or(|(_, most, _)| size > *most) {
                     best = Some((i, size, sums));
                 }
@@ -3951,6 +3957,25 @@ mod tests {
         let (shift, others) = found.expect("an integral");
         assert_eq!((made, shift), (vec![0, 1], -1.0));
         assert!((others.shift - 0.601).abs() < 1.0e-12, "{others:?}");
+        // The error of an estimate can hide which one is the largest.
+        for (error, second, expected) in [(0.0, 1.8, vec![1]), (3.0, 0.6, vec![0, 1])] {
+            let candidates = [(0.5, 0.3), (1.8, error)].into_iter().enumerate();
+            let candidates = candidates.map(|(beads, shift)| Candidate {
+                pair: Pair {
+                    beads,
+                    plane: Vec::new(),
+                },
+                eigenvalue: 1.0e-5,
+                shift: Ok(shift),
+            });
+            let mut made = Vec::new();
+            let found = softest_of(candidates.collect(), |pair| {
+                made.push(pair.beads);
+                Ok((([0.9, second][pair.beads], 0.01), pair.beads))
+            });
+            assert_eq!(found.expect("an integral").0, expected[0]);
+            assert_eq!(made, expected);
+        }
         // Without the integral of the largest the others decide what is close.
         let (made, found) = run(&[Some(0.1), Some(3.0), None], &[Some(0.2), None, None]);
         let (shift, others) = found.expect("an integral");

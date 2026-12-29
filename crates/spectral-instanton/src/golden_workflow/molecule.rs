@@ -2366,6 +2366,8 @@ impl Molecule {
                     channel.near_line_at([beta, flux.at.beta], channel.needed, false)?;
                 let near_line = channel.along_path(near_line, &flux.path, [beta, flux.at.beta])?;
                 near_line.require_bends(&self.elements)?;
+                // The density of states has the higher temperature of the two.
+                self.require_reactant_bend(beta)?;
                 // The vibrations of the minimum are in the density of states too, with at most the
                 // weight that they have here.
                 let left = 2.0 * self.minimum_error(flux.at.beta)?;

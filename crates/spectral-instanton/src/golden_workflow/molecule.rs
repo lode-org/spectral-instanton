@@ -2003,8 +2003,19 @@ impl Molecule {
         record.with_state_sum(self.state_sum(beta), started)
     }
 
-    /// The sum over the quantum states of three atoms.
-    fn state_sum(&self, beta: f64) -> Option<Result<StateSum, SiError>> {
+    /// The sum over quantum states is over the harmonic partition function of the reactant. An
+    /// error is the reason why there is none, and a warning is that of a wide bend.
+    fn reactant_of_sum(&self, beta: f64) -> Result<Option<String>, SiError> {
+        self.minimum_error(beta)?;
+        let masses = coordinate_masses(&self.masses_amu);
+        reactant_partition(&self.well(), &masses, beta, 1.0, true)?;
+        let bend = self.reactant_bend(beta)?.filter(Bend::is_wide);
+        Ok(bend.map(|bend| bend.warning(0, &self.elements)))
+    }
+
+    /// The sum over the quantum states of three atoms, with the warning of
+    /// [`Self::reactant_of_sum`].
+    fn state_sum(&self, beta: f64) -> Option<Result<(StateSum, Option<String>), SiError>> {
         let engines = self.engines.as_ref()?;
         let (coupling, true) = (engines.coupling.as_ref()?, engines.sums_states) else {
             return None;
@@ -2020,7 +2031,8 @@ impl Molecule {
             states: &|geometries| coupling.energies(geometries),
         };
         let _one_thread = BlasThreadScope::new(1);
-        Some(molecule.rate(beta))
+        let bend = self.reactant_of_sum(beta);
+        Some(bend.and_then(|bend| Ok((molecule.rate(beta)?, bend))))
     }
 
     /// The row of a temperature with the paths that it is from. A crossing whose product has no

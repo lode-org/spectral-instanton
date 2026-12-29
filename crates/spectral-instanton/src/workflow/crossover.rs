@@ -1760,6 +1760,7 @@ pub(super) mod tests {
                 bar,
                 zero_point_push: 0.0,
                 neighbours_plain: None,
+                jump_next_order: 0.0,
             };
             recommend(&row(-21.75, 0.0), &rate, 3.0)
         };

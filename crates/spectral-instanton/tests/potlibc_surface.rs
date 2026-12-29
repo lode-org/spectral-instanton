@@ -889,10 +889,17 @@ fn two_states_give_the_rate_of_the_same_states_in_one_coordinate() {
         let error = ratio(field) / inertia - 1.0;
         assert!(error.abs() < 0.03, "{field}: {error}");
     }
-    // The product falls apart, so what the first pass leaves out is in the error of the rate.
-    let [left_out, error] = [&molecule["reach"]["ln_error"], &molecule["ln_rate_error"]]
-        .map(|value| value.as_f64().expect("error"));
-    assert!(left_out > 0.4 && error >= left_out, "{left_out} {error}");
+    // The coupling grows along the bond, so there is no mean over the levels, and nothing says how
+    // far the instanton of two atoms is from it.
+    let left_out = molecule["reach"]["ln_error"].as_f64().expect("error");
+    assert!(left_out > 0.4, "{molecule}");
+    assert_eq!(molecule["status"], "approximate");
+    assert!(molecule["ln_rate_error"].is_null(), "{molecule}");
+    let warning = molecule["warning"].as_str().expect("warning");
+    assert!(
+        warning.contains("the coupling depends on the length of the bond"),
+        "{warning}"
+    );
 }
 
 /// Two surfaces with the same harmonic vibrations, one with less room for its bend. The bond

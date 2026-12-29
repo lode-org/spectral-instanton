@@ -154,11 +154,12 @@ fn an_anharmonic_molecule_grows_like_its_exact_rate() {
     let keys = format!("coupling_factors = {FACTORS:?}");
     let found = rows("any-coupling", &config("any.toml", &keys));
 
+    // The golden rule of two atoms is the mean over their levels, with the instanton beside it.
     let weak = number(&found[0], "rate_per_s") / FACTORS[0].powi(2);
-    assert!(
-        (weak / number(golden, "rate_per_s") - 1.0).abs() < 1e-4,
-        "{weak} {golden}"
-    );
+    let instanton = number(&golden["level_mean"], "ln_instanton_rate");
+    assert!((weak.ln() - instanton).abs() < 1e-4, "{weak} {golden}");
+    let mean = number(golden, "ln_rate");
+    assert!((mean - instanton - 0.087).abs() < 0.002, "{golden}");
     // The exact rate over the exact golden rule, from the same curves in the example
     // any-coupling-predissociation.toml with the reduced mass of SH.
     let exact = [1.0, 1.0028, 1.0459, 1.7174, 2.9554];

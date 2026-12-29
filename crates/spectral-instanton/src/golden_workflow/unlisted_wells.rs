@@ -42,8 +42,8 @@ pub(super) struct Unlisted {
 }
 
 /// The wells on the straight lines from the known wells through the crossings that are below a
-/// crossing or can have a part of the population, each moved to its minimum. In one coordinate these are all wells around the crossings. With
-/// more a well away from the lines is not found.
+/// crossing or can have a part of the population, each moved to its minimum. In one coordinate
+/// these are all wells around the crossings. With more a well away from the lines is not found.
 pub(super) fn unlisted_wells(states: &DiabaticStates) -> Unlisted {
     let listed: Vec<Vec<f64>> = std::iter::once(&states.minimum)
         .chain(&states.other_minima)

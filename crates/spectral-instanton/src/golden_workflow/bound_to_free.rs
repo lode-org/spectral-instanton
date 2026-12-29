@@ -38,9 +38,9 @@ const MOST_POINTS: usize = 2_000;
 const MOST_STEPS: usize = 20_000_000;
 /// Rounding error of the functions of the reactant, relative to their norm.
 const ROUNDING: f64 = 1e-15;
-/// Largest estimated error of `ln k`.
 /// Probability of a level in a well below which the well does not have it.
 const TAIL: f64 = 0.1;
+/// Largest estimated error of `ln k`.
 const LARGEST_ERROR: f64 = 0.01;
 
 /// The two states, their coupling and the mass.

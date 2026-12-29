@@ -6019,7 +6019,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             // With noise in the forces it can rise where the residual falls to
             // all that the noise leaves.
             if retaken
-                && !(actual > 0.0)
+                && actual <= 0.0
+                && actual.is_finite()
                 && g1 < g
                 && self.notice_noise(&trial, &trial_local, g1)?
             {

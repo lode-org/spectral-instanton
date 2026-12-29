@@ -12667,7 +12667,6 @@ fn finish_with_hill<P: Pes>(
     let reads_nodes = fluctuation == ColdFluctuation::Shooting
         && determinant == ColdDeterminant::UniformStormer
         && curvature != ColdCurvature::Carried
-        && !sector_options.one_product_per_column
         && NodeHessians::pays(pes);
     let mut turns_freely = NodeHessians::<P>::turns_freely(pes, system.molecule);
     let mut at_nodes: Option<(NodalCurvature, Vec<f64>)> = None;

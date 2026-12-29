@@ -588,6 +588,11 @@ impl NoisyForces {
                 unsettled = true;
                 (crate::hill::LN_KAPPA_CERTIFICATION_BAR, None)
             }
+            // The same where a table settles with a bar that no rate may carry.
+            error if differences && error.is_above_the_bar() => {
+                unsettled = true;
+                (crate::hill::LN_KAPPA_CERTIFICATION_BAR, None)
+            }
             _ => return None,
         };
         Some(Self {
@@ -2681,7 +2686,6 @@ fn run_rows<P: Pes>(
         };
         let mut stopped = None;
         let (mut changes_step, mut went_back) = (false, false);
-        let mut one_product_per_column = false;
         let result = loop {
             if std::mem::take(&mut changes_step) {
                 if let Err(error) = step_error(&system, beta, Differenced::SoughtInVain, 0, free) {
@@ -2729,11 +2733,7 @@ fn run_rows<P: Pes>(
                 (RateRoute::Chirped, crate::DeterminantRoute::Direct) => {
                     let mut find = |pes: &mut P, mut options: ColdOptions<'_>| {
                         let found = &mut found_orbit;
-                        let sector = SectorOptions {
-                            one_product_per_column: one_product_per_column
-                                && options.certify.strict,
-                            ..SectorOptions::default()
-                        };
+                        let sector = SectorOptions::default();
                         if let Some(orbit) = known.take() {
                             let options = &mut options.reborrow(true);
                             let found = &mut *found;
@@ -2788,25 +2788,6 @@ fn run_rows<P: Pes>(
                     })
                 }
             };
-            // All columns share the noise of a stored Hessian. It can keep a table from
-            // settling and still be too small to explain that. A product for each
-            // column averages it.
-            if let Err(error) = &result {
-                let unsettled = error.has_no_series() || error.is_above_the_bar();
-                let stores = config.strictness == Strictness::Certified
-                    && too_noisy_for.is_none()
-                    && config.route == RateRoute::Chirped
-                    && config.determinant == crate::DeterminantRoute::Direct;
-                if unsettled && stores && differences && !one_product_per_column {
-                    eprintln!(
-                        "spectral-instanton: measuring the determinant at {temperature} K again \
-                         with a product for each column: {error}"
-                    );
-                    one_product_per_column = true;
-                    known = orbit.borrow().as_ref().map(NearOrbit::from);
-                    continue;
-                }
-            }
             let met = match &result {
                 Err(error) if config.strictness == Strictness::Certified => {
                     NoisyForces::met_in(error, differences)
@@ -2941,7 +2922,6 @@ fn run_rows<P: Pes>(
                 NoisyForces::met_in(error, differences).is_some()
                     || error.stays_on_a_tighter_orbit()
                     || error.can_be_noise()
-                    || error.is_above_the_bar()
             }
         };
         let mut record = match (result, surface_failure) {
@@ -7640,8 +7620,7 @@ mod tests {
         quartic::NOISE.set(0.0);
     }
 
-    /// Differences of forces smear a jump of the curvature over their step. This can pass for
-    /// noise, and a shorter step that is sought for it does not help.
+    /// Differences of forces smear a jump of the curvature over their step.
     #[test]
     fn a_certified_row_on_a_jump_of_the_curvature_is_the_production_row() {
         let wider = 8.0;
@@ -7654,10 +7633,7 @@ mod tests {
             narrow_rows(&config, true, 0).0.pop().expect("a row")
         };
         assert_eq!(row(2300.0, Strictness::Certified).status, "ok");
-        for (kelvin, jump, cause) in [
-            (2300.0, 1.0e-4, "the forces carry an error"),
-            (1700.0, 1.0e-3, "smear a jump"),
-        ] {
+        for (kelvin, jump) in [(2300.0, 1.0e-4), (1700.0, 1.0e-3)] {
             quartic::CORNER.set([0.6 * width, jump * height / width.powi(2)]);
             let certified = row(kelvin, Strictness::Certified);
             let production = row(kelvin, Strictness::Production);
@@ -7668,7 +7644,7 @@ mod tests {
             let bar = certified.stopping_bar;
             assert_eq!(bar.target_met, Some(false));
             let reason = bar.above_target.expect("a reason");
-            assert!(reason.contains(cause), "{reason}");
+            assert!(reason.contains("smear a jump"), "{reason}");
             let apart = certified.ln_kappa.expect("a rate") - production.ln_kappa.expect("a rate");
             let plain = production.stopping_bar.total.expect("a bar");
             assert!(apart.abs() < 0.1 * plain, "{apart:e}");
@@ -10200,8 +10176,7 @@ mod tests {
             report.results.into_iter().next().expect("a row")
         };
         let narrow = row(0.0, 1);
-        // The noise asks for another step as well.
-        let kept = row(1.0e-6, 2);
+        let kept = row(1.0e-6, 1);
         let half = 0.5 * FOUR_CALL_STEP_BOHR;
         for (row, step, products) in [(&narrow, Some(half), None), (&kept, None, Some(WIDE))] {
             assert_eq!(row.status, "ok", "{:?}", row.refusal);
@@ -10263,49 +10238,6 @@ mod tests {
             assert_eq!(report.results[0].status, status);
             assert_eq!(searches, asked, "{scatter:e}");
         }
-    }
-
-    /// The proton model with a ripple in the columns of its Hessian, but not in products
-    /// along other directions.
-    struct RippledColumns(crate::CoupledWell, f64);
-
-    impl Pes for RippledColumns {
-        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> crate::PesDeriv {
-            self.0.evaluate(xs, n, d, deriv)
-        }
-
-        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-            let mut product = self.0.product(x, v)?;
-            if v.contains(&1.0) && v.contains(&0.0) {
-                let away_from_the_turns = (-(x[0] / 0.2).powi(2)).exp();
-                product[1] += self.1 * away_from_the_turns * (30.0 * x[0]).sin() * v[1];
-            }
-            Ok(product)
-        }
-
-        fn has_directional_second_derivative(&self) -> bool {
-            false
-        }
-    }
-
-    /// All columns of the determinant share the error of a stored Hessian. A product along
-    /// each of them does not have it here.
-    #[test]
-    fn a_product_for_each_column_certifies_where_a_stored_hessian_does_not() {
-        let config = proton("strictness = \"certified\"");
-        let h = atom("H", &[0.0, 0.0], &crate::coupled_masses());
-        let row = |ripple: f64| {
-            let mut pes = RippledColumns(crate::CoupledWell::new(1.0), ripple);
-            let (report, _) = rows_that_step(&config, &h, &mut pes, |_, _, _| {});
-            report.results.into_iter().next().expect("a row")
-        };
-        let [clean, rippled] = [0.0, 1.0e-5].map(row);
-        for row in [&clean, &rippled] {
-            assert_eq!(row.status, "ok", "{:?}", row.refusal);
-        }
-        let off = rippled.ln_kappa.expect("a rate") - clean.ln_kappa.expect("a rate");
-        assert!(off.abs() < 1.0e-9, "{off:e}");
-        assert!(rippled.evaluations.hvps > clean.evaluations.hvps);
     }
 
     /// The proton model with a step of the energy that its forces do not have.

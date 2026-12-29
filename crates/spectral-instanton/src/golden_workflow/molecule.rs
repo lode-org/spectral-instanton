@@ -34,7 +34,9 @@ use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
 };
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
-use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
+use super::near_line::{
+    log_turn, moment_about_axis, needed, AlmostStraight, BendPlane, NearLine, States,
+};
 use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
 use super::three_atoms::{StateSum, ThreeAtoms};
@@ -82,8 +84,10 @@ use crate::workflow::{
 };
 
 mod inverted;
+mod lower_well;
 
 use inverted::FittedMolecule;
+use lower_well::LowerWell;
 pub use inverted::SurfaceFitRecord;
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
@@ -1002,6 +1006,8 @@ pub(super) struct Molecule {
     moved: [Option<Moved>; 2],
     /// The bends at the minimum of the reactant.
     bends: Option<BendPlane>,
+    /// See [`Self::lower_well`], once a row asked for it.
+    lower: OnceCell<Option<LowerWell>>,
 }
 
 struct Engines {
@@ -1589,6 +1595,7 @@ impl Molecule {
             found: [Found::There, Found::There],
             moved: [at_minimum, at_crossing],
             bends: None,
+            lower: OnceCell::new(),
         };
         molecule.bends = plane_of_minimum(&molecule.minimum, &molecule.reactant, &masses)?;
         // The frequencies do not depend on the temperature.
@@ -2004,17 +2011,27 @@ impl Molecule {
     }
 
     /// The sum over quantum states is over the harmonic partition function of the reactant. An
-    /// error is the reason why there is none, and a warning is that of a wide bend.
-    fn reactant_of_sum(&self, beta: f64) -> Result<Option<String>, SiError> {
+    /// error is the reason why there is none, and a warning is that of a wide bend. The factor is
+    /// that of a reactant that is almost straight.
+    fn reactant_of_sum(
+        &self,
+        beta: f64,
+    ) -> Result<(Option<String>, Option<AlmostStraight>), SiError> {
         self.minimum_error(beta)?;
         let masses = coordinate_masses(&self.masses_amu);
         reactant_partition(&self.well(), &masses, beta, 1.0, true)?;
         let bend = self.reactant_bend(beta)?.filter(Bend::is_wide);
-        Ok(bend.map(|bend| bend.warning(0, &self.elements)))
+        let channels = self.channels(Rotation::Without)?;
+        let [reactant, crossing] = channels[0].planes();
+        let factor = match reactant {
+            Some(reactant) => reactant.alone(crossing, beta)?,
+            None => None,
+        };
+        Ok((bend.map(|bend| bend.warning(0, &self.elements)), factor))
     }
 
-    /// The sum over the quantum states of three atoms, with the warning of
-    /// [`Self::reactant_of_sum`].
+    /// The sum over the quantum states of three atoms, with a warning where its
+    /// error is not known.
     fn state_sum(&self, beta: f64) -> Option<Result<(StateSum, Option<String>), SiError>> {
         let engines = self.engines.as_ref()?;
         let (coupling, true) = (engines.coupling.as_ref()?, engines.sums_states) else {
@@ -2031,13 +2048,46 @@ impl Molecule {
             states: &|geometries| coupling.energies(geometries),
         };
         let _one_thread = BlasThreadScope::new(1);
-        let bend = self.reactant_of_sum(beta);
-        Some(bend.and_then(|bend| Ok((molecule.rate(beta)?, bend))))
+        let sum = || {
+            let (bend, factor) = self.reactant_of_sum(beta)?;
+            let sum = molecule.rate(beta)?.over_reactant(factor);
+            // The states of a lower well are in the sum also where it is not on the way.
+            let on_the_way = self.lower_well(beta, &mut Cost::default()).cloned();
+            let (energy, place) = &sum.lowest;
+            let on_the_grid = LowerWell::new(&self.minimum, place, *energy);
+            let well = on_the_way.or(on_the_grid.filter(|well| well.counts(beta)));
+            let well = well.map(|well| well.warning(&self.elements, beta));
+            let open = joined(bend.into_iter().chain(well));
+            Ok((sum, open))
+        };
+        Some(sum())
     }
 
     /// The row of a temperature with the paths that it is from. A crossing whose product has no
     /// state is not among them.
     pub fn thermal(&self, temperature: f64, coupling: f64) -> (GoldenRecord, Vec<Crossed<'_>>) {
+        let beta = 1.0 / (KB_HARTREE * temperature);
+        let (record, mut crossed) = self.from_the_minimum(temperature, coupling);
+        // Known from the calls of this row.
+        let Some(well) =
+            (self.lower.get().and_then(Option::as_ref)).filter(|well| well.counts(beta))
+        else {
+            return (record, crossed);
+        };
+        for one in &mut crossed {
+            one.error = None;
+            one.is_open = true;
+        }
+        let warning = well.warning(&self.elements, beta);
+        (record.above_a_well(warning), crossed)
+    }
+
+    /// [`Self::thermal`] without a look at other wells of the reactant.
+    fn from_the_minimum(
+        &self,
+        temperature: f64,
+        coupling: f64,
+    ) -> (GoldenRecord, Vec<Crossed<'_>>) {
         let started = Instant::now();
         let calls_before = self.engine_calls();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -2057,6 +2107,9 @@ impl Molecule {
                 noise,
             ))
         });
+        if prepared.is_ok() {
+            self.lower_well(beta, &mut cost);
+        }
         // The integral over real time has the first pass only, like an instanton.
         let held = |cost: &mut Cost| {
             let mut channels = prepared.iter().flat_map(|(channels, ..)| channels);
@@ -2286,7 +2339,7 @@ impl Molecule {
                         error: solved.error,
                         log_internal: channel.log_internal_flux(&solved.path, beta),
                         log_ratio_to_exact: solved.log_ratio_to_exact(),
-                        has_wide_bend: solved.near_line.has_wide_bend(),
+                        is_open: solved.near_line.has_wide_bend(),
                         path: solved.path,
                         channel,
                     })
@@ -2566,6 +2619,10 @@ impl Molecule {
         });
         let total = self.total(&solved);
         let found = total.as_ref().ok();
+        let well = found.zip(filled).and_then(|(_, beta)| {
+            let well = self.lower_well(beta, &mut cost)?;
+            Some(well.warning(&self.elements, beta))
+        });
         let single = self.single(&solved);
         let orders = || {
             let channels = solved.iter().flatten().flatten();
@@ -2719,6 +2776,15 @@ impl Molecule {
                 let levels = separate.and_then(|own| own.warning);
                 self.with_row_of_bond(record, row, instanton, levels, coupling)
             }
+            None => record,
+        };
+        let record = match well.filter(|_| record.rate_per_s.is_some()) {
+            Some(warning) => EnergyRecord {
+                status: "approximate",
+                ln_error: None,
+                warning: joined(record.warning.into_iter().chain([warning])),
+                ..record
+            },
             None => record,
         };
         EnergyRecord {
@@ -3816,8 +3882,8 @@ pub(super) struct Crossed<'a> {
     pub log_internal: f64,
     /// `ln` of the instanton over the exact rate on the harmonic surfaces.
     pub log_ratio_to_exact: Option<f64>,
-    /// Whether a harmonic bend is so wide that the error is not known.
-    pub has_wide_bend: bool,
+    /// Whether the error is not known, for a harmonic bend that is too wide or a lower well.
+    pub is_open: bool,
 }
 
 /// The crossing points of one kind.

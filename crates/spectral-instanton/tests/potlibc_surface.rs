@@ -727,10 +727,16 @@ fn golden_rule_with(
     ));
     std::fs::create_dir_all(&directory).expect("create the directory of the case");
     let masses = vec![mass.to_string(); atoms.len()].join(", ");
-    for (file, distance) in [("minimum", 1.33), ("crossing", 1.53)] {
-        let row = atoms.iter().zip([0.0, distance, distance + 1.06]);
-        let lines: String = row
-            .map(|(atom, z)| format!("{atom} 0.0 0.0 {z}\n"))
+    // Distance of the first two atoms, and how far the third is off their line.
+    let starts = match surface {
+        "almost-straight" => [(1.33, 0.15), (1.53, 0.0)],
+        "lower-well" => [(1.24, 0.0), (1.9, 0.0)],
+        _ => [(1.33, 0.0), (1.53, 0.0)],
+    };
+    for (file, (distance, off)) in ["minimum", "crossing"].iter().zip(starts) {
+        let row = [(0.0, 0.0), (0.0, distance), (off, distance + 1.06)];
+        let lines: String = (atoms.iter().zip(row))
+            .map(|(atom, (x, z))| format!("{atom} {x} 0.0 {z}\n"))
             .collect();
         std::fs::write(
             directory.join(format!("{file}.xyz")),
@@ -966,6 +972,44 @@ fn a_wide_bend_of_the_reactant_is_in_the_sum_over_quantum_states_too() {
     assert_eq!(soft["ln_rate"], soft["state_sum"]["ln_rate"]);
     let warning = soft["warning"].as_str().expect("a warning");
     assert!(warning.contains("harmonic bend S-O-C is"), "{warning}");
+}
+
+/// The harmonic bend and the turn of a reactant 8 degrees off its line have 1.69 times its
+/// classical partition function. The sum was over them, and its error was 0.10. The integral over
+/// the two distances and the angle is on the same surface.
+#[test]
+fn a_reactant_that_is_almost_straight_has_its_own_partition_function_in_the_sum() {
+    let atoms = ["C", "O", "S"];
+    let output = golden_rule_with(&libraries()[1], "almost-straight", &atoms, [1, 2], 2.0, "");
+    let row = &rows(&output)[0];
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    let expected = 401_826.42_f64.ln() + 0.526;
+    let distance = (number(&row["ln_rate"]) - expected).abs();
+    assert!(distance < number(&row["ln_rate_error"]), "{row:#}");
+    let own = &row["state_sum"]["reactant"];
+    assert!((number(&own["ln_factor"]) + 0.526).abs() < number(&own["ln_error"]));
+    assert_eq!(row["ln_rate"], row["state_sum"]["ln_rate"]);
+    assert_eq!(row["status"], "approximate");
+}
+
+/// The way from the crossing goes down to a well 0.0309 hartree below the minimum of the file.
+/// Without the sum the instanton counts from this minimum too.
+#[test]
+fn a_lower_well_on_the_way_to_the_crossing_leaves_the_error_open() {
+    let atoms = ["C", "O", "S"];
+    for keys in ["", "state_sum = false"] {
+        let output = golden_rule_with(&libraries()[1], "lower-well", &atoms, [1, 2], 2.0, keys);
+        let row = &rows(&output)[0];
+        assert_eq!(row["status"], "approximate", "{row:#}");
+        assert!(row["rate_per_s"].is_f64() && row["ln_rate_error"].is_null());
+        let warning = row["warning"].as_str().expect("a warning");
+        for part in ["lower well", "19.40 kcal/mol (16.3 k_B T)", "C 1 and O 2"] {
+            assert!(warning.contains(part), "{warning}");
+        }
+    }
+    let output = golden_rule_with(&libraries()[1], "two-wells", &atoms, [1, 2], 2.0, "");
+    let warning = &rows(&output)[0]["warning"];
+    assert!(warning.is_null(), "{warning}");
 }
 
 #[test]

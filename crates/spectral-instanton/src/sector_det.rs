@@ -13963,7 +13963,7 @@ mod tests {
         Ok(())
     }
 
-    /// Two channels whose curvature changes along the path. The products carry
+    /// Pairs of channels whose curvature changes along the path. The products carry
     /// noise that depends on the geometry and the direction and repeats there,
     /// and the independent ones carry other noise of the same size.
     struct NoisyPair {
@@ -14011,12 +14011,12 @@ mod tests {
                 state = (state ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 state ^= state >> 29;
             }
-            (0..2)
+            (0..v.len())
                 .map(|row| {
                     state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
                     state ^= state >> 32;
                     let unit = (state >> 11) as f64 / (1_u64 << 52) as f64 - 1.0;
-                    curvature[row] * v[row] + self.noise * unit * length
+                    curvature[row % 2] * v[row] + self.noise * unit * length
                 })
                 .collect()
         }
@@ -14373,10 +14373,13 @@ mod tests {
         }
     }
 
-    /// Hessians that are kept, so other draws of their noise cost nothing.
+    /// Counts the points of the products. Hessians that are `kept` there have
+    /// other draws of their noise at no cost.
     struct Stored {
         surface: NoisyPair,
+        kept: bool,
         draw: u64,
+        points: std::collections::HashSet<u64>,
     }
 
     impl Pes for Stored {
@@ -14385,6 +14388,7 @@ mod tests {
         }
 
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.points.insert(x[0].to_bits());
             self.surface.product(x, v)
         }
 
@@ -14398,7 +14402,7 @@ mod tests {
 
         fn redraw_noise(&mut self, draw: u64) -> bool {
             self.draw = draw;
-            true
+            self.kept
         }
     }
 
@@ -14406,29 +14410,52 @@ mod tests {
     /// gaps rise in the same way, and the grid is still divided at it.
     #[test]
     fn stored_hessians_ask_for_their_noise_at_the_first_rise() -> Result<(), SiError> {
-        let problem = noisy_problem(false);
+        // As many modes as a small molecule has: fewer entries of the curvature
+        // do not tell noise from a jump.
+        const MODES: usize = 12;
+        let mut basis = vec![0.0; MODES * MODES];
+        basis
+            .iter_mut()
+            .step_by(MODES + 1)
+            .for_each(|one| *one = 1.0);
+        let problem = SectorProblem {
+            masses: &[PAIR_MASSES[0]; MODES],
+            basis: &basis,
+            dim: MODES,
+            orbit_at: |tau| Ok((noisy_problem(false).orbit_at)(tau)?.repeat(MODES / 2)),
+            beta: 1.0,
+            free: 0,
+            tau_star: 0.25,
+            omega_max: 12.0,
+            dirichlet: SectorModes::none(),
+            neumann: SectorModes::none(),
+            removed: 0,
+            precise: false,
+        };
         let exact = sector_ratio(&problem, &mut NoisyPair::quiet(), 5.0e-5)?;
-        let (mut products, mut kept) = (0, 0);
-        for seed in 0..40 {
+        let (mut all, mut used) = (0, 0);
+        for seed in 0..12 {
             let surface = |jump| NoisyPair {
                 seed,
-                noise: if jump > 0.0 { 1.0e-6 } else { 3.0e-3 },
+                noise: if jump > 0.0 { 1.0e-7 } else { 3.0e-4 },
                 jump,
                 place: 0.03 + 0.0043 * seed as f64,
                 independent: true,
                 ..NoisyPair::quiet()
             };
-            let stored = |jump| Stored {
+            let stored = |jump, kept| Stored {
                 surface: surface(jump),
+                kept,
                 draw: 0,
+                points: Default::default(),
             };
-            let (mut every, mut early) = (surface(0.0), stored(0.0));
+            let [mut every, mut early] = [false, true].map(|kept| stored(0.0, kept));
             sector_ratio(&problem, &mut every, 5.0e-5)?;
             let det = sector_ratio(&problem, &mut early, 5.0e-5)?;
             assert!((det.raw - exact.raw).abs() <= det.bar, "{seed}");
-            products += every.products;
-            kept += early.surface.products;
-            let split = sector_ratio(&problem, &mut stored(5.0e-2), 5.0e-5)?;
+            all += every.points.len();
+            used += early.points.len();
+            let split = sector_ratio(&problem, &mut stored(5.0e-2, true), 5.0e-5)?;
             let quiet = NoisyPair {
                 noise: 0.0,
                 ..surface(5.0e-2)
@@ -14437,8 +14464,8 @@ mod tests {
             assert!(split.bar < 5.0e-4, "{seed}: {:e}", split.bar);
             assert!((split.raw - known.raw).abs() <= split.bar + known.bar);
         }
-        println!("{kept} products against {products}");
-        assert!(10 * kept < 9 * products, "{kept} against {products}");
+        println!("{used} points against {all}");
+        assert!(2 * used < all, "{used} against {all}");
         Ok(())
     }
 

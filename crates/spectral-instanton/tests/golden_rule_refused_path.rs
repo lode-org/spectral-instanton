@@ -300,13 +300,14 @@ fn another_path_still_gives_the_rate_after_a_refused_one() {
 
 #[test]
 fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
+    // Up to 24 of the calls look for a narrow feature next to the minimum.
     for (molecule, temperature, ln_rate, calls) in [
-        (M05, 1300.0, 22.869_332_10, 532),
-        (M09, 1000.0, 23.207_994_73, 532),
-        (M10, 1000.0, 24.613_266_61, 422),
-        (M11, 1520.0, 24.673_846_97, 424),
-        (M12, 1300.0, 23.417_442_07, 389),
-        (M13, 1000.0, 23.670_178_02, 426),
+        (M05, 1300.0, 22.869_332_10, 556),
+        (M09, 1000.0, 23.207_994_73, 556),
+        (M10, 1000.0, 24.613_266_61, 446),
+        (M11, 1520.0, 24.673_846_97, 448),
+        (M12, 1300.0, 23.417_442_07, 413),
+        (M13, 1000.0, 23.670_178_02, 450),
         (SPRINGS, 1000.0, 22.931_765_60, 69),
     ] {
         assert_rate(&molecule, temperature, ln_rate, calls);

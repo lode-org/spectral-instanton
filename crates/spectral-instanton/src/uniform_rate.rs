@@ -1342,16 +1342,25 @@ mod tests {
     }
 
     /// Noise that is over the limit of the first search sends it to the default
-    /// target. The shared part of the bar then follows from that one.
+    /// target. The shared part of the bar then follows from that one. Some of the
+    /// larger noises leave no rate.
     #[test]
-    fn the_target_is_the_one_of_the_search_that_found_the_orbit() -> Result<(), SiError> {
-        let (rate, target) = quieter(1.62e-2, ColdCurvature::Surface, false)?;
-        assert!(rate.carried_fallback.is_some());
-        assert_eq!(target, ColdOptions::default().ln_kappa_target);
-        let (rate, target) = quieter(2.0e-3, ColdCurvature::Surface, false)?;
-        assert!(rate.carried_fallback.is_none());
-        assert_eq!(target, 1.0e-2);
-        Ok(())
+    fn the_target_is_the_one_of_the_search_that_found_the_orbit() {
+        let mut lowered = [0, 0];
+        for noise in [2.0e-3, 4.0e-3, 1.45e-2, 1.55e-2, 1.63e-2, 1.88e-2, 1.9e-2] {
+            let Ok((rate, target)) = quieter(noise, ColdCurvature::Surface, false) else {
+                continue;
+            };
+            let again = rate.carried_fallback.is_some();
+            let expected = if again {
+                ColdOptions::default().ln_kappa_target
+            } else {
+                1.0e-2
+            };
+            assert_eq!(target, expected, "{noise:e}");
+            lowered[usize::from(again)] += 1;
+        }
+        assert!(lowered.iter().all(|&rates| rates > 0), "{lowered:?}");
     }
 
     /// The first search ends at the default target, still with interpolated

@@ -2367,7 +2367,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
             Ok((sums, FineSums { noise, ..fine? }))
         })
     };
-    let ((sums, fine), others) = if candidates.len() < 2 {
+    let ((sums, fine), others) = if candidates.is_empty() {
         (integrate(None)?, missing)
     } else {
         softest_of(candidates, |pair| {
@@ -3555,6 +3555,19 @@ mod tests {
         let refusal = others.refusal.expect("two refusals");
         assert!(refusal.contains("694 cm-1: no end"), "{refusal}");
         assert!(refusal.contains("694 cm-1: lost"), "{refusal}");
+        // A pair without another beside it is the one that is integrated.
+        let alone = Candidate {
+            pair: Pair {
+                beads: 7,
+                plane: Vec::new(),
+            },
+            eigenvalue: 1.0e-5,
+            shift: Ok(0.3),
+        };
+        let (beads, others) =
+            softest_of(vec![alone], |pair| Ok((0.4, pair.beads))).expect("an integral");
+        assert_eq!(beads, 7);
+        assert!(others.is_none());
         // Nothing says what the lowest pair does without its integral.
         let (made, found) = run(&[None, Some(1.0)], &[None, Some(1.0)]);
         assert_eq!(made, [0]);

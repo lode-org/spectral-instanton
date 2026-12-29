@@ -199,12 +199,16 @@ fn over_real_time(value: impl Fn(f64) -> Option<f64>, end: f64, start: f64) -> O
 }
 
 /// `ln(k Z)` of the golden rule between two quadratic surfaces at a coupling of 1, and the time
-/// on the second one. The path that starts from `near` comes first.
-fn between([first, second]: [&Principal; 2], beta: f64, near: Option<f64>) -> Option<(f64, f64)> {
-    let value = |time: f64| log_trace(&[(first, beta - time), (second, time)]);
+/// on the second one, from each start. The path that starts from `near` comes first.
+fn between<'a>(
+    [first, second]: [&'a Principal; 2],
+    beta: f64,
+    near: Option<f64>,
+) -> impl Iterator<Item = (f64, f64)> + 'a {
+    let value = move |time: f64| log_trace(&[(first, beta - time), (second, time)]);
     let starts = near.into_iter().chain(STARTS.map(|share| share * beta));
-    let mut inside = starts.filter(|time| *time > 0.0 && *time < beta);
-    inside.find_map(|start| over_real_time(value, beta, start))
+    let inside = starts.filter(move |time| *time > 0.0 && *time < beta);
+    inside.filter_map(move |start| over_real_time(value, beta, start))
 }
 
 /// Three quadratic surfaces in mass-weighted coordinates.
@@ -265,21 +269,22 @@ pub(crate) fn at_crossing(
     } = &principal;
     // Without a time where the path is stationary, the search can stop close to one of the ends,
     // where the curvature is only noise.
-    let first = between([reactant, bridge], beta, None).filter(|(_, time)| {
+    let first = between([reactant, bridge], beta, None).find(|(_, time)| {
         let h = STEP * time.min(beta - time);
         let value = |time: f64| log_trace(&[(reactant, beta - time), (bridge, time)]);
         (value(time + h).zip(value(time - h)))
             .is_some_and(|(after, before)| beta * (after - before).abs() < STATIONARY * 2.0 * h)
     });
-    let second = between([bridge, product], beta, None).map(|(log, _)| log);
-    let factor = between([reactant, product], beta, product_time).and_then(|direct| {
+    let second = between([bridge, product], beta, None).next();
+    let direct = between([reactant, product], beta, product_time).next();
+    let factor = direct.and_then(|direct| {
         let mut found = over_bridge_times(&mut principal, beta, gap, NODES, direct).ok()?;
         found.log -= direct.0;
         Some(found)
     });
     Ok(AtCrossing {
         factor,
-        steps: [first.map(|(log, _)| log), second],
+        steps: [first, second].map(|step| Some(step?.0)),
         first_time: first.map(|(_, time)| time),
     })
 }

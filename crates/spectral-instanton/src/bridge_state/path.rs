@@ -349,8 +349,8 @@ impl<S: Surface> ThreeStates<'_, S> {
     }
 
     /// `ln(k Z)` of the golden rule for the first step to the bridge, or for the second one from
-    /// there. It is at least that of the crossing without tunnelling. A first step to a bridge
-    /// that the reactant never meets has the levels of the bridge when it has no path.
+    /// there. Without a path it is that of the crossing without tunnelling. A first step to a
+    /// bridge that the reactant never meets has the levels of the bridge then.
     pub fn log_step(&self, second: bool, beta: f64) -> Result<(f64, StepFrom), SiError> {
         let step = self.log_step_on(RESOLUTION[0], second, beta)?;
         Ok((step.log, step.from))
@@ -412,9 +412,9 @@ impl<S: Surface> ThreeStates<'_, S> {
                 _ => Ok(log + 2.0 * at(place)),
             });
         let (log, from, hop) = match (tunnelling, classical) {
-            // Tunnelling does not make a rate smaller, so a path with less is another one.
-            (Some((log, hop)), Ok(classical)) => (log.max(classical), StepFrom::Path, hop),
-            (Some((log, hop)), Err(_)) => (log, StepFrom::Path, hop),
+            // The classical rate can be the higher one. It leaves out the vibration across the
+            // crossing, whose energy at rest is large on a light, stiff bridge.
+            (Some((log, hop)), _) => (log, StepFrom::Path, hop),
             (None, Ok(classical)) => (classical, StepFrom::Crossing, None),
             (None, Err(error)) => {
                 let log = levels.ok_or(error)?;
@@ -553,6 +553,7 @@ impl<S: Smooth> ThreeStates<'_, S> {
 mod tests {
     use super::*;
     use crate::bridge_state::expanded::Expanded;
+    use crate::bridge_state::quadratic::at_crossing;
     use crate::lower_adiabatic::Local;
 
     const BETA: f64 = 1000.0;
@@ -581,6 +582,31 @@ mod tests {
             log_couplings: &one,
         };
         model.log_step(false, BETA).unwrap()
+    }
+
+    #[test]
+    fn a_path_has_its_own_rate_below_the_classical_one() {
+        // The states cross above the bottom of the bridge, but below its lowest level.
+        let bridge = parabola(6.4e-3, 16.0, 1e-4);
+        let states = [&parabola(0.0, 0.0, 1e-4), &bridge];
+        let classical = (Crossing {
+            states,
+            place: &[12.0],
+        })
+        .log_classical(BETA)
+        .unwrap();
+        let [reactant, there] = states.map(|state| state.local(&[12.0]));
+        let levels = log_step_from_levels(&there, BETA).unwrap();
+        // The closed form has only the error of the steepest descent over the real time.
+        let exact = at_crossing([&reactant, &there, &reactant], BETA, None).unwrap();
+        let exact = exact.steps[0].unwrap();
+        assert!(
+            classical > exact + 2.0 && classical < levels,
+            "{classical} {exact} {levels}"
+        );
+        let (log, from) = first_step(&bridge, 12.0);
+        assert_eq!(from, StepFrom::Path);
+        assert!((log - exact).abs() < 0.02, "{log} {exact}");
     }
 
     #[test]
@@ -660,13 +686,7 @@ mod tests {
         let bridge = parabola(0.0, 12.0, 1e-4);
         let (log, from) = first_step(&bridge, 6.0);
         assert_eq!(from, StepFrom::Path);
-        // A thermal crossing with some tunnelling through the last 1.8 mhartree.
-        let classical = 0.5 * (2.0 * std::f64::consts::PI / BETA).ln()
-            - (1e-4_f64 * 12.0).ln()
-            - BETA * 0.5e-4 * 36.0;
-        assert!(
-            log > classical - 1e-9 && log < classical + 6.0,
-            "{log} {classical}"
-        );
+        // The trace over both parabolas on a grid, by steepest descent over the real time.
+        assert!((log - 2.13144).abs() < 1e-3, "{log}");
     }
 }

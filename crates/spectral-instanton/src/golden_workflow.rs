@@ -703,10 +703,12 @@ pub struct GoldenRecord {
     pub classical_rate_per_s: Option<f64>,
     /// `ln k` with `k` in inverse seconds.
     pub ln_rate: Option<f64>,
-    /// Estimated error of `ln_rate` as a solution of the instanton equations. The
-    /// distance of the instanton from the exact rate is not part of it. With an integral over
-    /// a bend it has the error of the sum over its steps. With an integral over real time the
-    /// estimated distance to the exact rate is part of it. With a sum over quantum states it is
+    /// Estimated error of `ln_rate`: that of the instanton equations and, for a bath and for states
+    /// from a file, the distance to `exact_rate_per_s` or the logarithm of
+    /// `harmonic_ratio_to_exact`. Where a row has neither, `warning` says that the distance is not
+    /// known. With an integral over a bend it has the error of the sum over its steps. With an
+    /// integral over real time and with several wells it is an estimate of the distance to the
+    /// exact rate, and at least that distance where it is known. With a sum over quantum states it is
     /// the error of that sum, and nothing is left out but what [`StateSumRecord`] names.
     /// `None` when a molecule comes back to the crossing point, because the rate has the first
     /// pass only. An integral over real time keeps the error of the first pass then.
@@ -1093,6 +1095,25 @@ fn far_from_exact(rate: &str, log_ratio: f64) -> Option<String> {
     })
 }
 
+/// The warning of a row that knows no distance to an exact rate.
+const NUMERICAL_ALONE: &str =
+    "the error bar is that of the instanton equations alone, and how far \
+    the instanton is from the exact rate is not known";
+
+/// Error of `ln k` where `numerical` is that of the equations and `away` the logarithm of the rate
+/// over the exact one. They are added, since the equations could have hidden a part of the distance.
+fn error_from_exact(numerical: f64, away: f64) -> f64 {
+    numerical + away.abs()
+}
+
+/// The warning of an error bar with which a rate is approximate.
+fn too_wide(error: f64) -> Option<String> {
+    (error > valence::LARGEST_ERROR).then(|| {
+        let factor = exp_certified(error);
+        format!("the rate is approximate: its error bar is a factor of {factor:.1}")
+    })
+}
+
 /// Whether a rate is within a factor of `limit` of the exact one, by the logarithm of the ratio.
 fn within(limit: f64, log_ratio: f64) -> bool {
     log_ratio.abs() <= ln_certified(limit)
@@ -1126,11 +1147,18 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         .zip(exact_log_rate)
         .map(|(found, exact)| found - exact);
     let close = log_ratio.is_none_or(|log_ratio| within(WRONG, log_ratio));
+    let numerical = solved.and_then(|rate| rate.error.total());
+    let error = numerical.map(|error| error_from_exact(error, log_ratio.unwrap_or(0.0)));
+    let wide = error.and_then(too_wide);
+    let far = log_ratio.and_then(|log_ratio| far_from_exact("the instanton rate", log_ratio));
+    let alone = numerical.filter(|_| log_ratio.is_none());
+    let alone = alone.map(|_| NUMERICAL_ALONE.to_string());
+    let damped_enough = returned.is_some_and(|share| share < APPROXIMATE_RETURN);
     GoldenRecord {
         temperature_k: temperature,
         status: match solved {
             None => "refused",
-            Some(_) if close && returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
+            Some(_) if close && wide.is_none() && damped_enough => "ok",
             Some(_) => "approximate",
         },
         integral_over_leading: None,
@@ -1142,7 +1170,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         exact_rate_per_s: exact_log_rate.map(rate),
         classical_rate_per_s: Some(rate(classical)),
         ln_rate: log_rate.map(|value| value - per_second),
-        ln_rate_error: solved.and_then(|rate| rate.error.total()),
+        ln_rate_error: error,
         noise_bar: None,
         action: solved.map(|rate| rate.orbit.action()),
         product_time_fraction: solved.map(|rate| 1.0 - rate.orbit.tau() / beta),
@@ -1150,7 +1178,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         gradients: solved.map(|rate| rate.calls.gradients),
         hessians: solved.map(|rate| rate.calls.hessians),
         engine_calls: None,
-        warning: log_ratio.and_then(|log_ratio| far_from_exact("the instanton rate", log_ratio)),
+        warning: joined([wide, far, alone].into_iter().flatten()),
         refusal: instanton.as_ref().err().map(refusal),
         exact_refusal: exact.as_ref().err().map(refusal),
         classical_refusal: None,

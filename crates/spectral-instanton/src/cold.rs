@@ -3360,8 +3360,8 @@ struct SolveRecord {
 }
 
 impl SolveRecord {
-    /// The record of a fixed-β correction of length `size` that was taken in a
-    /// terminal stage and left the residual `after`. The corrector sets its
+    /// The record of a fixed-β correction of length `size` that was taken after
+    /// the ordinary steps and left the residual `after`. The corrector sets its
     /// index and its trust radius.
     fn taken(
         self,
@@ -4357,7 +4357,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// the shift, and two points in a row have to agree on it: it moves with
     /// the residual that is left, and an eigenvalue below that error says
     /// nothing about the distance. The distance returned is the correction at
-    /// the point returned. `None` refuses the orbit.
+    /// the point returned. `None` refuses the orbit. `steps` gets every
+    /// correction that moved the point, also of an orbit that is refused.
     fn settle_shift(
         &mut self,
         before: &Local,
@@ -4365,6 +4366,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         mut local: Local,
         pre: &Precond,
         left: Remaining,
+        steps: &mut Vec<NewtonIterate>,
     ) -> Result<Option<(Point, Local, f64)>, LinearFailure> {
         let target = left.target;
         let k_count = point.k_count;
@@ -4397,9 +4399,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 break;
             }
             step_before = step;
+            let solve = self.last_solve();
             point = self.moved(&point, &correction);
             last = Some(std::mem::replace(&mut local, self.local(&point)?));
-            self.newton_steps += 1;
+            let raw = self.scaled(&correction, k_count);
+            steps.push(solve.taken((&correction, &raw), step, inf_norm(&local.rq)?, target));
             let Some(direction) = self.shift_direction(&point, &local, pre)? else {
                 return Ok(None);
             };
@@ -4462,9 +4466,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             } else {
                 (size_before, change_before) = (f64::INFINITY, change);
             }
+            let solve = self.last_solve();
             point = self.moved(&point, &correction);
             local = self.local(&point)?;
-            self.newton_steps += 1;
+            let raw = self.scaled(&correction, k_count);
+            steps.push(solve.taken((&correction, &raw), size, inf_norm(&local.rq)?, target));
         }
     }
 
@@ -5042,7 +5048,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         }
     }
 
-    /// Puts a correction of a terminal stage into the Newton record.
+    /// Puts a correction that followed the ordinary steps into the Newton record.
     fn record_taken(&mut self, mut step: NewtonIterate, iteration: &mut usize, radius: f64) {
         step.iteration = *iteration;
         step.trust_radius = Some(radius);
@@ -6220,8 +6226,14 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                             distance,
                             target,
                         };
-                        let found = self.settle_shift(&local, trial, trial_local, pre, left);
+                        let mut steps = Vec::new();
+                        let found =
+                            self.settle_shift(&local, trial, trial_local, pre, left, &mut steps);
                         self.last_krylov = krylov;
+                        self.newton_steps += steps.len();
+                        for step in steps {
+                            self.record_taken(step, &mut iteration, trust_radius);
+                        }
                         match found {
                             Ok(Some((orbit, orbit_local, distance))) => {
                                 (trial, trial_local) = (orbit, orbit_local);

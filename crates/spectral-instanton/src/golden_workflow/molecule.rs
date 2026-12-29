@@ -82,6 +82,7 @@ use crate::workflow::{
 
 mod inverted;
 mod level_mean;
+mod narrow;
 mod uphill;
 
 use inverted::FittedMolecule;
@@ -1051,6 +1052,9 @@ struct Engines {
     opening: Cell<f64>,
     /// The same for the molecule that moves from the crossing point, when it falls apart.
     behind_the_rim: OnceCell<Option<f64>>,
+    /// What the energies along the vibrations of the reactant have beside smooth curves, once a
+    /// row needed them.
+    narrow: OnceCell<Result<Vec<narrow::Rest>, SiError>>,
     /// The surfaces around the minimum of the reactant for an inverted crossing, once a row
     /// needed them.
     fit: RefCell<Option<FittedMolecule>>,
@@ -1074,6 +1078,7 @@ impl Engines {
             apart: Cell::new(false),
             opening: Cell::new(f64::INFINITY),
             behind_the_rim: OnceCell::new(),
+            narrow: OnceCell::new(),
             fit: RefCell::new(None),
         }
     }
@@ -2046,6 +2051,17 @@ impl Molecule {
     /// The row of a temperature with the paths that it is from. A crossing whose product has no
     /// state is not among them.
     pub fn thermal(&self, temperature: f64, coupling: f64) -> (GoldenRecord, Vec<Crossed<'_>>) {
+        self.row_of_paths(temperature, coupling, true)
+    }
+
+    /// The same. A row that has the instanton only beside its rate does not `look` for narrow
+    /// features.
+    fn row_of_paths(
+        &self,
+        temperature: f64,
+        coupling: f64,
+        look: bool,
+    ) -> (GoldenRecord, Vec<Crossed<'_>>) {
         let started = Instant::now();
         let calls_before = self.engine_calls();
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -2186,6 +2202,8 @@ impl Molecule {
         });
         let found = total.as_ref().ok();
         let opening = found.and_then(|_| self.next_to_the_opening(beta, &mut cost));
+        let narrow = (found.filter(|_| look)).and_then(|_| self.narrow_feature(beta, &mut cost));
+        let may_be_far = opening.is_some() || narrow.is_some();
         let best = unknown.as_ref().filter(|_| found.is_none());
         if let Some(best) = best.and_then(|unsure| self.best_contour(unsure, beta)) {
             let best = best.with_return(held(&mut cost));
@@ -2214,7 +2232,7 @@ impl Molecule {
                     "approximate"
                 }
                 Some(_) if is_unconfirmed(&solved) => "approximate",
-                Some(_) if open_bends(&solved).is_some() || opening.is_some() => "approximate",
+                Some(_) if open_bends(&solved).is_some() || may_be_far => "approximate",
                 Some(_) if self.is_doubtful(1.0, beta) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) => "ok",
@@ -2232,7 +2250,7 @@ impl Molecule {
             classical_rate_per_s: classical_rate,
             ln_rate: found.map(|total| total.log),
             ln_rate_error: error
-                .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && opening.is_none()),
+                .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && !may_be_far),
             noise_bar: found.and_then(|total| total.noise),
             action: single.map(|solved| solved.path.orbit.action()),
             product_time_fraction: single.map(Solved::product_share),
@@ -2254,6 +2272,7 @@ impl Molecule {
                     })
                     .into_iter())
                 .chain(opening)
+                .chain(narrow)
                 .chain(self.almost_linear(&solved)),
             ),
             refusal: total.as_ref().err().cloned(),
@@ -2574,6 +2593,9 @@ impl Molecule {
         // The coldest path has the narrowest window.
         let coldest = (solved.iter().flatten().flatten()).map(|one| one.beta);
         let width = 1.0 / coldest.fold(0.0, f64::max);
+        // Two atoms have the exact rate over the levels of their bond.
+        let narrow = (found.filter(|_| self.modes() > 1))
+            .and_then(|_| self.narrow_feature(1.0 / width, &mut cost));
         let unknown_levels = (density.as_ref().filter(|one| one.error.is_infinite())).map(|_| {
             "the bond is not held on both sides at this energy, or the engine fails on its way, so \
              the density of states is that of the harmonic vibration"
@@ -2600,6 +2622,7 @@ impl Molecule {
                 Some(total)
                     if !total.unknown_error
                         && settled
+                        && narrow.is_none()
                         && (solved.iter().flatten().flatten())
                             .all(|one| one.passages.is_certain())
                         && !comes_back(&solved)
@@ -2624,7 +2647,7 @@ impl Molecule {
                 .map(|density| exp_certified(density.log) * KCAL_MOL),
             ln_cumulative_probability: log,
             ln_error: found
-                .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved))
+                .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && narrow.is_none())
                 .and_then(|total| total.error)
                 .zip(density.as_ref())
                 .map(|(error, density)| error + density.error + density.remainder)
@@ -2694,6 +2717,7 @@ impl Molecule {
                     })
                     .into_iter())
                 .chain(separate.as_ref().and_then(|own| own.warning.clone()))
+                .chain(narrow)
                 .chain(self.almost_linear(&solved)),
             ),
             refusal: total.as_ref().err().cloned(),

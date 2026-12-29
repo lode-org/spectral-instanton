@@ -281,7 +281,7 @@ impl Molecule {
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
         let started = Instant::now();
         let calls_before = self.engine_calls();
-        let row = self.thermal(temperature, coupling).0;
+        let row = (self.row_of_paths(temperature, coupling, self.modes() != 1)).0;
         let beta = 1.0 / (KB_HARTREE * temperature);
         // The quadratic surfaces of files have the exact rate of their own beside the instanton.
         if self.modes() != 1 || self.engines.is_none() {

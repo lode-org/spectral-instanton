@@ -2738,7 +2738,7 @@ fn run_rows<P: Pes>(
                             let options = &mut options.reborrow(true);
                             let found = &mut *found;
                             match rate_again(pes, &system, beta, options, &orbit, sector, found) {
-                                Err(error) => eprintln!(
+                                Err(error) if !error.stays_on_a_tighter_orbit() => eprintln!(
                                     "searching for the orbit again, the known one gave: {error}"
                                 ),
                                 rate => return rate,
@@ -2805,7 +2805,11 @@ fn run_rows<P: Pes>(
             if kept.is_some() {
                 break result;
             }
-            if result.as_ref().is_err_and(SiError::is_product_noise) {
+            // Noise that all levels share, and a jump that the step smears, show as a table
+            // that does not settle.
+            let in_products =
+                found.unsettled || result.as_ref().is_err_and(SiError::is_product_noise);
+            if in_products {
                 if let Some(orbit) = orbit.borrow().as_ref() {
                     let limiting = Differenced::Limiting {
                         orbit,
@@ -2822,7 +2826,7 @@ fn run_rows<P: Pes>(
             // With a shorter step the row starts again below, and its products
             // scatter less.
             if stopped.is_some() || after.shorter_step != shorter_step {
-                if result.as_ref().is_err_and(SiError::is_product_noise) {
+                if in_products {
                     known = orbit.borrow().as_ref().map(NearOrbit::from);
                 }
                 break result;

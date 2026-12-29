@@ -294,6 +294,7 @@ The rate moves towards this value by the part of the difference that is larger t
 |----------------------+--------------------------------------------------------------------------------------------------------------|
 | =growth=             | Factor on the golden rule from =any_coupling_na_rate=, see above; none for the rate of a surface at the coupling itself |
 | =growth_error=       | Estimated relative error of the growth, a part of =theory_error=                                             |
+| =other_counts=       | $\ln$ of the rates over this one with less and with more decays of a wide level; none without such levels    |
 | =other_change=       | Relative change to the rate without the growth, or with it, close to the limits of the growth                |
 | =correction=         | Relative change that is already in the rate, see above; none where it does not apply                         |
 | =correction_left=    | Difference to the better value that is still in the rate, relative to it                                     |

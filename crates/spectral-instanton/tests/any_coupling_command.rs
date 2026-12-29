@@ -781,6 +781,35 @@ fn a_bond_without_a_single_exact_rate_says_where_that_starts() {
     assert!(number(light, "flux_side_rate_zr") > 0.0, "{light}");
 }
 
+/// Two ways to count the decays of the wide levels differ by more than the error here.
+#[test]
+fn a_rate_that_depends_on_the_count_of_wide_levels_is_not_ok() {
+    let bond = include_str!("../examples/config/any-coupling-predissociation.toml");
+    let text: String = bond
+        .lines()
+        .map(|line| match line.split(" =").next() {
+            Some("betas") => "betas = [791.9965]\n".to_owned(),
+            Some("couplings") => "couplings = [0.00874449]\n".to_owned(),
+            Some("mass") => "mass = 2656.70259\n".to_owned(),
+            Some("height") => "height = 0.0228020749\n".to_owned(),
+            Some("position") if line.contains("3.17") => "position = 3.18402558\n".to_owned(),
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("any-coupling-wide-count.toml");
+    std::fs::write(&path, text).expect("write the configuration");
+    let found = report(&any_coupling(&path, &[]))["results"][0].take();
+    assert_eq!(found["status"], "approximate", "{found}");
+    assert_eq!(found["rate_method"], "levels");
+    let error = number(&found, "rate_error");
+    assert!(error > 0.35 && error < 0.44, "{found}");
+    let warning = found["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("other ways to count give 21 % less to 25 % more"),
+        "{warning}"
+    );
+}
+
 /// At 275 K the rate comes from a distant surface. The path of SH at 150 K has the wrong
 /// imaginary time, and its rate would be 3.3 times the exact one. The levels have the rate there.
 #[test]

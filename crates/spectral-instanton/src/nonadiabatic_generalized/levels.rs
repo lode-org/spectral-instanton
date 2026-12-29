@@ -112,6 +112,8 @@ pub(super) struct LevelSum {
     /// in a period, half of what passes where a strong coupling leaves no levels, and energies
     /// above the dissociation of the reactant.
     pub(super) unresolved: f64,
+    /// See [`GeneralizedNaRate::other_counts`].
+    pub(super) other_counts: Option<[f64; 2]>,
     /// Number of levels with an equal share that the sum stands for.
     pub(super) number: f64,
     /// Coupling in vibrational quanta of the reactant.
@@ -132,6 +134,7 @@ fn without_path(system: &Reduced) -> GeneralizedNaRate {
         rate_zr: f64::NAN,
         growth: None,
         growth_error: None,
+        other_counts: None,
         other_change: None,
         other_way: None,
         levels: None,
@@ -447,6 +450,7 @@ impl<'a> Range<'a> {
             growth: rough.rate / (golden * coupling * coupling),
             uncertain: parts.uncertain / rate,
             unresolved: parts.unresolved(above),
+            other_counts: Some(parts.other_counts()),
             number: rate * rate / parts.squares,
             quanta: coupling / self.quantum,
             untested: false,
@@ -482,6 +486,7 @@ impl<'a> Range<'a> {
             growth: rate / golden,
             uncertain: uncertain / rate,
             unresolved: 0.0,
+            other_counts: None,
             number: rate * rate / squares,
             quanta: system.coupling / self.quantum,
             untested: !system.model.is_symmetric(),
@@ -517,6 +522,11 @@ struct LevelParts {
 }
 
 impl LevelParts {
+    /// See [`GeneralizedNaRate::other_counts`].
+    fn other_counts(&self) -> [f64; 2] {
+        [-self.fewer, self.more].map(|change| (change / self.rate).ln_1p())
+    }
+
     /// See [`LevelSum::unresolved`]. `above` is the part above the dissociation.
     fn unresolved(&self, above: f64) -> f64 {
         let widths = (self.fewer / self.rate).max((self.more / self.rate).ln_1p());
@@ -678,6 +688,7 @@ impl LevelSum {
             growth: Some(self.growth),
             growth_error: Some(error),
             levels: Some(self.number),
+            other_counts: self.other_counts,
             theory_error: error,
             time_error: 0.0,
             mesh_error: Some(self.mesh_error),

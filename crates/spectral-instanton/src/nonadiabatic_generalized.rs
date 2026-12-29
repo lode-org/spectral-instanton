@@ -423,6 +423,10 @@ pub struct GeneralizedNaRate {
     /// that is said about them belong to the rate that this one replaces. They are empty or not
     /// a number with a [`Self::path_refusal`].
     pub levels: Option<f64>,
+    /// `ln` of the rates over this one when a level that decays within a vibration counts less,
+    /// `1 - exp(-Gamma / once)` in a period, and when it counts more, with its whole width. For
+    /// [`Self::levels`] of a bond, a molecule or a well with a bias.
+    pub other_counts: Option<[f64; 2]>,
     /// Why no path has a rate, when the sum over the levels stands in for it.
     pub path_refusal: Option<Box<GeneralizedNaRefusal>>,
     /// Relative change that is already in [`Self::rate_zr`], from the sum over the paths to the
@@ -1103,6 +1107,7 @@ fn report(
         rate_zr,
         growth: None,
         growth_error: None,
+        other_counts: None,
         other_change: None,
         other_way: None,
         levels: None,

@@ -33,7 +33,7 @@ use super::fixed_energy::{
 use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
 };
-use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
+use super::noise::{bar_from_samples, deviation_of, noise_bar, HessianNoise, Signs, DIRECTIONS, DRAWS};
 use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
 use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
@@ -2125,7 +2125,9 @@ impl Molecule {
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
                     let along = self.deviation_by_path(&path);
-                    let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
+                    let noise = along
+                        .zip(*at_minimum)
+                        .map(|(a, b)| bar_from_samples(DIRECTIONS, &[a, b]));
                     // The crossing follows below, where its bend is known.
                     let of_bend = near_line.reactant.unwrap_or_default();
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
@@ -7674,8 +7676,9 @@ mod tests {
             let (noisy, row) = rows(size, seed);
             for (row, expected) in noisy.iter().zip(&thermal) {
                 let of_minimum = size / (KB_HARTREE * expected.temperature_k);
+                let least = bar_from_samples(DIRECTIONS, &[of_minimum]);
                 let bar = row.noise_bar.unwrap();
-                assert!(bar > 3.0 * of_minimum && bar < 4.0 * of_minimum, "{bar}");
+                assert!(bar > least && bar < 4.0 / 3.0 * least, "{bar} {least}");
                 let moved = (row.ln_rate.unwrap() - expected.ln_rate.unwrap()).abs();
                 assert!(
                     moved < bar && bar < row.ln_rate_error.unwrap(),

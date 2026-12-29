@@ -599,7 +599,6 @@ pub fn vibrational_spectrum<P: Pes>(
     let mut q_basis: Vec<Vec<f64>> = Vec::with_capacity(d);
     let mut h_mat = vec![0.0_f64; d * d];
     let mut products = 0u64;
-    let roundoff = (d as f64) * EPS;
     let mut h_norm = 0.0_f64;
 
     let mut apply_mw = |pes: &mut P, q_mw: &[f64]| -> Result<Vec<f64>, SiError> {
@@ -630,7 +629,7 @@ pub fn vibrational_spectrum<P: Pes>(
             candidate[axis] = 1.0;
             reorthogonalize(&mut candidate, basis, &[])?;
             let norm: f64 = candidate.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if norm > roundoff {
+            if norm > crate::cbe::SMALLEST_START {
                 for v in &mut candidate {
                     *v /= norm;
                 }
@@ -671,10 +670,21 @@ pub fn vibrational_spectrum<P: Pes>(
         if !breakdown.is_finite() {
             return Err(SiError::NonFiniteCurvature);
         }
+        let mut left = beta_j;
         if beta_j > breakdown {
+            // What the first pass leaves of an almost dependent product is rounding
+            // of the basis too, and as a unit vector it has to pass again.
             for v in &mut z {
                 *v /= beta_j;
             }
+            reorthogonalize(&mut z, &q_basis, &[])?;
+            let norm: f64 = z.iter().map(|v| v * v).sum::<f64>().sqrt();
+            left *= norm;
+            for v in &mut z {
+                *v /= norm;
+            }
+        }
+        if left > breakdown {
             w = z;
         } else if full_basis {
             match next_seed(&q_basis)? {

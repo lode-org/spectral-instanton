@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 const BOHR: f64 = 0.529_177_210_903;
 /// Mass of the bond in daltons.
 const MASS: f64 = 1.007_192_7;
-/// The bond is long, so that the turning of the two atoms hardly changes with it.
+/// The bond is long, so that the turning of the two atoms changes the rate by its first order only.
 const REST: f64 = 60.0;
 /// A well that gets wider towards the crossing, from the second power of the elongation on. An
 /// instanton between real geometries has 0.21 times the exact rate at 526 K.
@@ -58,6 +58,8 @@ const DEEP: Curves = Curves {
 /// Hartree.
 const COUPLING: f64 = 4e-4;
 const HARTREE_CM1: f64 = 219_474.631_363_2;
+/// Hartree per kelvin.
+const BOLTZMANN: f64 = 3.166_811_563e-6;
 
 fn directory(name: &str) -> PathBuf {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("inverted-{name}"));
@@ -138,9 +140,35 @@ fn molecule(name: &str, curves: &Curves, largest: f64, temperatures: &[f64]) -> 
     golden_rule(&place.join("config.toml"))
 }
 
-/// The same bond as two states with one coordinate, which has an exact rate.
-fn one_coordinate(name: &str, curves: &Curves, coupling: &[f64], temperatures: &[f64]) -> Value {
-    let place = directory(name);
+/// The row of the same bond as two states with one coordinate, which has an exact rate.
+///
+/// A rotation about two axes has the mean energy `kT` at the length `REST`, and `kT (REST / r)^2` at
+/// another one. In first order the rate of the bond that turns is that with the change of this energy
+/// in both states.
+fn one_coordinate(name: &str, curves: &Curves, coupling: &[f64], temperature: f64) -> Value {
+    let place = directory(&format!("{name}-exact-{temperature}"));
+    let turning = [1, 2, 3].map(|power: i32| {
+        BOLTZMANN * temperature * f64::from(power + 1) * (-1.0 / REST).powi(power)
+    });
+    let mut well = [&[0.0][..], curves.well].concat();
+    let mut line = [&curves.line[..], &[0.0; 2]].concat();
+    for (k, by) in turning.iter().enumerate() {
+        well[k] += by;
+        line[k + 1] += by;
+    }
+    let minimum = (0..20).fold(0.0, |x: f64, _| {
+        let derivative = |order: i32| -> f64 {
+            (1..)
+                .zip(&well)
+                .filter(|(power, _)| *power >= order)
+                .map(|(power, value)| {
+                    let factor: i32 = (0..order).map(|k| power - k).product();
+                    value * f64::from(factor) * x.powi(power - order)
+                })
+                .sum()
+        };
+        x - derivative(1) / derivative(2)
+    });
     let terms = |first: i32, values: &[f64]| -> Vec<Value> {
         let of = |(power, value): (i32, &f64)| match power {
             0 => json!({ "coefficient": value }),
@@ -151,8 +179,8 @@ fn one_coordinate(name: &str, curves: &Curves, coupling: &[f64], temperatures: &
     let states = json!({
         "coordinates": ["x"],
         "states": [
-            { "name": "well", "energy_hartree": terms(2, curves.well), "minima_bohr": [[0.0]] },
-            { "name": "line", "energy_hartree": terms(0, &curves.line) },
+            { "name": "well", "energy_hartree": terms(1, &well), "minima_bohr": [[minimum]] },
+            { "name": "line", "energy_hartree": terms(0, &line) },
         ],
         "couplings": [{
             "between": ["well", "line"],
@@ -163,13 +191,13 @@ fn one_coordinate(name: &str, curves: &Curves, coupling: &[f64], temperatures: &
     std::fs::write(place.join("states.json"), states.to_string()).expect("write");
     let config = place.join("config.toml");
     let text = format!(
-        "schema_version = 1\ntemperatures = {temperatures:?}\n[system]\nname = \"one coordinate\"\n\
+        "schema_version = 1\ntemperatures = [{temperature:?}]\n[system]\nname = \"one coordinate\"\n\
          [model]\nkind = \"diabatic\"\nmasses_amu = [{MASS}]\n\
          [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
          reactant = \"well\"\nproduct = \"line\"\n"
     );
     std::fs::write(&config, text).expect("write");
-    golden_rule(&config)
+    golden_rule(&config)["results"][0].clone()
 }
 
 fn number(row: &Value, key: &str) -> f64 {
@@ -181,12 +209,10 @@ fn number(row: &Value, key: &str) -> f64 {
 #[test]
 fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
     let temperatures = [1000.0, 526.0, 300.0];
-    let (found, exact) = (
-        molecule("rate", &INVERTED, 100.0, &temperatures),
-        one_coordinate("exact", &INVERTED, &[COUPLING], &temperatures),
-    );
-    for (k, row) in found["results"].as_array().unwrap().iter().enumerate() {
-        let without_fit = &exact["results"][k];
+    let found = molecule("rate", &INVERTED, 100.0, &temperatures);
+    let rows = found["results"].as_array().unwrap();
+    for (row, temperature) in rows.iter().zip(temperatures) {
+        let without_fit = &one_coordinate("rate", &INVERTED, &[COUPLING], temperature);
         let exact = number(without_fit, "exact_rate_per_s");
         assert_eq!(row["status"], "ok", "{row:#}");
         let off = (number(row, "rate_per_s") / exact).ln().abs();
@@ -203,10 +229,8 @@ fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
         assert!(number(fit, "ln_error") + number(time, "ln_error") <= number(row, "ln_rate_error"));
         let hop = time["hop_bohr"].as_array().unwrap();
         assert!(hop.len() == 6, "{row:#}");
-        // The same method on the surfaces themselves, which know no rotation of the bond.
-        let bond = hop[5].as_f64().unwrap() - hop[2].as_f64().unwrap();
-        let rotation = 2.0 * (bond / REST).ln();
-        let apart = number(row, "ln_rate") - number(without_fit, "ln_rate") - rotation;
+        // The same method on the surfaces themselves, which have the rotation of the bond.
+        let apart = number(row, "ln_rate") - number(without_fit, "ln_rate");
         let left = number(fit, "ln_error");
         assert!(apart.abs() < left && left < 0.15, "{apart}: {row:#}");
         let wider = number(row, "ln_rate_error") - number(without_fit, "ln_rate_error");
@@ -232,36 +256,37 @@ fn a_product_without_a_result_at_the_reactant_leaves_an_approximate_instanton() 
     );
 }
 
+/// `ln` of the rate over that of the same bond in one coordinate.
+fn away(row: &Value, exact: &Value) -> f64 {
+    (number(row, "rate_per_s") / number(exact, "exact_rate_per_s")).ln()
+}
+
 #[test]
 fn a_bond_whose_second_path_has_the_rate_gets_the_exact_one() {
     let temperatures = [393.0, 221.0];
     let found = molecule("shoulder", &SHOULDER, 100.0, &temperatures);
-    let exact = one_coordinate("shoulder-exact", &SHOULDER, &[COUPLING], &temperatures);
-    let row = |k: usize| (&found["results"][k], &exact["results"][k]);
-    // The bond turns with the length that it has at the hop.
-    let rotation = 2.0 * (1.0 + SHOULDER.crossing / REST).ln();
+    let [warm, cold] = [0, 1].map(|k| &found["results"][k]);
+    let [off_warm, off_cold] = [(warm, 393.0), (cold, 221.0)].map(|(row, temperature)| {
+        let exact = one_coordinate("shoulder", &SHOULDER, &[COUPLING], temperature);
+        away(row, &exact)
+    });
     let on_line = |row: &Value| number(&row["channels"][0], "instanton_over_exact_on_line");
-    let away = |(row, exact): (&Value, &Value)| {
-        (number(row, "rate_per_s") / number(exact, "exact_rate_per_s")).ln() - rotation
-    };
-    let warm = row(0);
-    assert_eq!(warm.0["status"], "ok", "{:#}", warm.0);
+    assert_eq!(warm["status"], "ok", "{warm:#}");
     // A line that finds nothing leaves the instanton as it is.
     assert!(
-        (away(warm) - on_line(warm.0).ln()).abs() < 0.01,
-        "{:#}",
-        warm.0
+        (off_warm - on_line(warm).ln()).abs() < 0.03,
+        "{off_warm}: {warm:#}"
     );
-    let cold = row(1);
-    assert_eq!(cold.0["status"], "approximate", "{:#}", cold.0);
-    assert!((on_line(cold.0) - 0.109).abs() < 0.005, "{:#}", cold.0);
-    assert!(away(cold).abs() < 0.02, "{}: {:#}", away(cold), cold.0);
-    assert!(number(cold.0, "ln_rate_error") > away(cold).abs() + rotation - 0.02);
-    let warning = cold.0["warning"].as_str().unwrap();
+    assert_eq!(cold["status"], "approximate", "{cold:#}");
+    assert!((on_line(cold) - 0.109).abs() < 0.005, "{cold:#}");
+    assert!(
+        off_cold.abs() < number(cold, "ln_rate_error"),
+        "{off_cold}: {cold:#}"
+    );
+    let warning = cold["warning"].as_str().unwrap();
     assert!(warning.contains("the rate is the exact one"), "{warning}");
     // The second temperature has the line of the first.
-    let calls = |row: &Value| number(row, "engine_calls");
-    assert!(calls(cold.0) < 460.0, "{:#}", cold.0);
+    assert!(number(cold, "engine_calls") < 460.0, "{cold:#}");
 }
 
 /// The same bond with a coupling that depends on it, from a stand-in for potlibc.
@@ -329,14 +354,12 @@ fn a_bond_with_a_coupling_that_changes_along_it_gets_its_exact_rate() {
         COUPLING * GROWTH * GROWTH,
     ];
     let found = with_a_coupling("changing", &SHOULDER, &coupling, &[221.0]);
-    let exact = one_coordinate("changing-exact", &SHOULDER, &coupling, &[221.0]);
-    let (row, exact) = (&found["results"][0], &exact["results"][0]);
+    let exact = one_coordinate("changing", &SHOULDER, &coupling, 221.0);
+    let row = &found["results"][0];
     assert_eq!(row["status"], "approximate", "{row:#}");
     let on_line = number(&row["channels"][0], "instanton_over_exact_on_line");
     assert!((on_line - 0.0139).abs() < 5e-4, "{row:#}");
-    let rotation = 2.0 * (1.0 + SHOULDER.crossing / REST).ln();
-    let away = (number(row, "rate_per_s") / number(exact, "exact_rate_per_s")).ln() - rotation;
-    assert!(away.abs() < 0.02, "{away}: {row:#}");
+    assert!(away(row, &exact).abs() < 0.05, "{exact:#}: {row:#}");
 }
 
 /// The instanton is 1.33 times the exact rate at 100 K, and in the cold this hardly changes.

@@ -1602,7 +1602,8 @@ fn a_crossing_low_in_a_well_of_two_coordinates_is_approximate() {
     );
     let row = &high.run("high-crossing", &[1.00783; 2], &[300.0])["results"][0];
     assert_eq!(row["status"], "ok", "{row}");
-    assert!((on_line(row) - 1.0).abs() < 0.1, "{row}");
+    let ratio = number(row, "harmonic_ratio_to_exact");
+    assert!((ratio - 1.029).abs() < 0.005, "{row}");
     assert!(row["warning"].is_null(), "{row}");
 }
 

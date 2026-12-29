@@ -717,6 +717,7 @@ pub(super) fn add_uniform<P: Pes>(
         let slope = turn.and_then(|turn| angle_slope(turn, system.x_ts));
         for row in report.results.iter_mut().filter(|row| wants(row)) {
             let beta = beta_of(row);
+            let drop = row.components.action.map(|action| -action);
             let read = |size: &dyn Fn(&LooseModes) -> Result<f64, SiError>| {
                 let loose = loose.as_ref().map_err(|error| error.to_string())?;
                 size(loose).map_err(|error| error.to_string())
@@ -728,8 +729,8 @@ pub(super) fn add_uniform<P: Pes>(
                 if !matches!(uniform.soft_modes, Some(Ok(_))) {
                     uniform.at_saddle = Some(read(&|loose| loose.at_saddle(beta)));
                 }
-                uniform.beside_rotation =
-                    (slope.as_ref()).map(|slope| read(&|loose| loose.size_beside(beta, slope)));
+                uniform.beside_rotation = (slope.as_ref())
+                    .map(|slope| read(&|loose| loose.size_beside(beta, slope, drop)));
             }
         }
     }
